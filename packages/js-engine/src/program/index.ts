@@ -77,6 +77,11 @@ export interface GeneralLoweringOptions {
     readonly module: string;
     readonly jobs: string;
   };
+  /** A JIT-enabled embedding supplies the managed Script service. */
+  readonly nodeVm?: {
+    readonly module: string;
+    readonly service: string;
+  };
   /** Optional host weak-slot module (`createWeakSlot`, `weakSlotKey`,
    * `weakSlotValue`, `setWeakSlotValue`, `clearWeakSlot`), wired only when
    * `WeakMap`/`WeakSet` (or dynamic global access) is referenced. */
@@ -129,6 +134,16 @@ const cryptoExports: readonly string[] = [
   "pbkdf2",
   "hash",
   "randomUUID",
+];
+const vmExports: readonly string[] = [
+  "Script",
+  "compileFunction",
+  "constants",
+  "createContext",
+  "isContext",
+  "runInContext",
+  "runInNewContext",
+  "runInThisContext",
 ];
 
 /** The general lowering used when the typed pipeline rejects a program: each
@@ -189,6 +204,10 @@ export function createGeneralLowering(
     syntheticModules.push(nodeBuiltins.workers.specifier);
   if (crypto !== undefined)
     syntheticModules.push(nodeBuiltins.crypto.specifier);
+  if (options.nodeVm !== undefined) {
+    runtimeModules.push(options.nodeVm.module);
+    syntheticModules.push(nodeBuiltins.vm.specifier);
+  }
   const objectViews = [
       "viewObjectValue",
       "viewSymbolValue",
@@ -812,6 +831,7 @@ function lowerGeneralProgram(
   const moduleCount = request.modules.length + request.boundaries.length;
   const crypto = options.nodeCrypto;
   const builtinStart = moduleCount + (workers === undefined ? 0 : 1);
+  const vmIndex = builtinStart + (crypto === undefined ? 0 : 1);
   if (workers !== undefined) {
     const exports = workerExports
       .map(
@@ -870,6 +890,26 @@ function lowerGeneralProgram(
       );
     };
     creates += addBuiltin(builtinStart, "crypto", cryptoExports);
+  }
+  if (options.nodeVm !== undefined) {
+    creates +=
+      "  case " +
+      vmIndex +
+      ": return createSyntheticModule(realm," +
+      JSON.stringify(["default", ...vmExports]) +
+      ",(module:ModuleRecord):void=>{const vm=createNodeVm(program,createProgramScriptService());" +
+      'setSyntheticModuleExport(module,"default",vm);' +
+      vmExports
+        .map(
+          (name): string =>
+            "setSyntheticModuleExport(module," +
+            JSON.stringify(name) +
+            ",getProperty<ScriptPropertyKey,unknown>(vm," +
+            JSON.stringify(name) +
+            ",vm,hooks));",
+        )
+        .join("") +
+      "},undefined);\n";
   }
   const selectedInstallers = installers.installers().slice();
   if (
@@ -931,7 +971,7 @@ function lowerGeneralProgram(
     imports,
     creates,
     edges,
-    builtinStart + (crypto === undefined ? 0 : 1),
+    vmIndex + (options.nodeVm === undefined ? 0 : 1),
     entryIndex,
     hostStart,
     request.start,
@@ -953,6 +993,7 @@ function lowerGeneralProgram(
     useWeakStorage,
     useSharedMemory,
     useDateTime ? options.dateTime?.timeZonePath : undefined,
+    options.nodeVm === undefined ? undefined : vmIndex,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -973,6 +1014,10 @@ function lowerGeneralProgram(
   if (crypto !== undefined) {
     hostDependencies.set("node-crypto", crypto.module);
     hostDependencies.set("node-crypto-jobs", crypto.jobs);
+  }
+  if (options.nodeVm !== undefined) {
+    hostDependencies.set("node-vm", options.nodeVm.module);
+    hostDependencies.set("script-service", options.nodeVm.service);
   }
   if (eventLoop !== undefined) {
     hostDependencies.set("node-event-globals", eventLoop.globals);
@@ -1647,6 +1692,7 @@ function generalHostSource(
   useWeakStorage = false,
   useSharedMemory = false,
   dateTimeZonePath?: string,
+  vmIndex?: number,
 ): string {
   let installs = "";
   const programInstallers: string[] = [];
@@ -1799,12 +1845,16 @@ import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-
       ? ""
       : `const nodeCrypto=createNodeCryptoModules(programRealmCore(),toRealmError);`;
   const builtinResolution =
-    crypto === undefined
+    (crypto === undefined
       ? ""
-      : `const specifier=request.specifier;
-  if(specifier===${JSON.stringify(nodeBuiltins.crypto.specifier)}){
+      : `if(request.specifier===${JSON.stringify(nodeBuiltins.crypto.specifier)}){
    finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${crypto.crypto})});return;
-  }`;
+  }`) +
+    (vmIndex === undefined
+      ? ""
+      : `if(request.specifier===${JSON.stringify(nodeBuiltins.vm.specifier)}){
+   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${vmIndex})});return;
+  }`);
   const entryWrapper =
     workers === undefined
       ? crypto === undefined
@@ -1956,6 +2006,7 @@ ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${workerImports}
 ${nodeCryptoImport}
+${vmIndex === undefined ? "" : 'import {createNodeVm} from "node-vm";\nimport {createProgramScriptService} from "script-service";'}
 ${write}
 function rejectArgument(realm:ErrorRealm):never{throw createRuntimeError(realm,"type");}
 function describe(value:unknown,hooks:ObjectHooks<unknown>,realm:ErrorRealm):string{

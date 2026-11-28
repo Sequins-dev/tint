@@ -46,6 +46,16 @@ export function programRealmCore(
 ): ProgramRealmCore {
   const existing = current;
   if (existing !== undefined) return existing;
+  const initialized = createProgramRealmCore(undefined, canSuspend);
+  current = initialized;
+  return initialized;
+}
+
+/** New intrinsics in the same agent and symbol registry as the parent. */
+export function createProgramRealmCore(
+  parent: ErrorRealm | undefined,
+  canSuspend: boolean = false,
+): ProgramRealmCore {
   const prototype = createObject<ScriptPropertyKey, unknown>(undefined);
   const object = createObject<ScriptPropertyKey, unknown>(prototype);
   const hooks: ObjectHooks<unknown> = {
@@ -53,15 +63,15 @@ export function programRealmCore(
     sameValue: (left, right): boolean => scriptSameValue(left, right),
     call: (callee, receiver, arguments_): unknown => {
       const result = callObjectValue(callee, receiver, arguments_, object);
-      if (result.error !== "none") throw "GENERAL_HOST_HOOK_CALL";
+      if (result.error !== "none") throw result.value;
       return result.value;
     },
   };
   const realm = createErrorRealm(
     prototype,
     hooks,
-    createSymbolRegistry(),
-    createScriptAgent(canSuspend),
+    parent?.symbolRegistry ?? createSymbolRegistry(),
+    parent?.agent ?? createScriptAgent(canSuspend),
   );
   const initialized: ProgramRealmCore = {
     object,
@@ -72,7 +82,6 @@ export function programRealmCore(
     arrayBufferInstalled: false,
     typedArrayInstalled: false,
   };
-  current = initialized;
   return initialized;
 }
 export function installProgramObjectIntrinsics(core: ProgramRealmCore): void {

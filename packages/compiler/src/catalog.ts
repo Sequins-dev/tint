@@ -1407,6 +1407,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-engine",
     },
     {
+      id: "packages/js-engine/src/node-vm.ts",
+      packageId: "js-engine",
+    },
+    {
       id: "packages/js-engine/src/program/function-fallback.ts",
       packageId: "js-engine",
     },
