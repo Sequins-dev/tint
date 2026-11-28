@@ -256,7 +256,7 @@ test("a callback witness cannot be repointed at a constructed closure", () => {
 
 test("managed entry assembly emits and selects every identity before returning code", async () => {
   const entry =
-    await import("../packages/compiler/src/native/managed-jit-entry.ts");
+    await import("../packages/compiler/src/native/managed-jit-arm64.ts");
   assert.equal(typeof entry.prepareManagedSurfaceEntry, "function");
   const functions = Array.from(
     {

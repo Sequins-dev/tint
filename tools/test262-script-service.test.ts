@@ -3,8 +3,28 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as native from "./test262-native.ts";
-import { workspaceSources } from "./workspace-sources.ts";
+import { workspaceModules, workspaceSources } from "./workspace-sources.ts";
 import { createScriptRuntimeRequest } from "./script-runtime-request.ts";
+import { prepareProgramScriptService } from "./program-script-service.ts";
+
+test("the VM Script service loads only its selected JIT backend", () => {
+  const snapshot = workspaceSources();
+  for (const [target, selected, other] of [
+    ["aarch64", "arm64", "x64"],
+    ["x86_64", "x64", "arm64"],
+  ] as const) {
+    const service = prepareProgramScriptService(snapshot, target);
+    const modules = workspaceModules(service.dependencies, snapshot);
+    const paths = new Set(modules.map((module) => module.id));
+    assert.ok(
+      paths.has(`packages/compiler/src/native/managed-jit-${selected}.ts`),
+    );
+    assert.equal(
+      paths.has(`packages/compiler/src/native/managed-jit-${other}.ts`),
+      false,
+    );
+  }
+});
 function withoutShadowRealm(value: native.NativeScriptEvaluation | undefined) {
   if (value === undefined) return undefined;
   // Shared literal-table entries postdate ShadowRealm hosts.

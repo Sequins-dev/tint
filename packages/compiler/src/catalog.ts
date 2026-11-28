@@ -443,6 +443,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "compiler",
     },
     {
+      id: "packages/compiler/src/native/managed-jit-arm64.ts",
+      packageId: "compiler",
+    },
+    {
       id: "packages/compiler/src/native/managed-jit-entry.ts",
       packageId: "compiler",
     },
@@ -464,6 +468,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/compiler/src/native/managed-jit-signatures.ts",
+      packageId: "compiler",
+    },
+    {
+      id: "packages/compiler/src/native/managed-jit-x64.ts",
       packageId: "compiler",
     },
     {
@@ -500,6 +508,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/compiler/src/native/scalar.ts",
+      packageId: "compiler",
+    },
+    {
+      id: "packages/compiler/src/native/script-service.ts",
       packageId: "compiler",
     },
     {
@@ -1396,6 +1408,18 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/js-engine/src/native/jit-debug.ts",
+      packageId: "js-engine",
+    },
+    {
+      id: "packages/js-engine/src/native/script-compile-arm64.ts",
+      packageId: "js-engine",
+    },
+    {
+      id: "packages/js-engine/src/native/script-compile-core.ts",
+      packageId: "js-engine",
+    },
+    {
+      id: "packages/js-engine/src/native/script-compile-x64.ts",
       packageId: "js-engine",
     },
     {
@@ -4248,6 +4272,11 @@ export function projectMappings(): ImportMapping[] {
     },
     {
       packageId: "compiler",
+      specifier: "@tint/codegen/scalar/signature",
+      target: "packages/codegen/src/scalar/signature.ts",
+    },
+    {
+      packageId: "compiler",
       specifier: "@tint/codegen/x86_64/isa",
       target: "packages/codegen/src/x86_64/isa.ts",
     },
@@ -5588,8 +5617,23 @@ export function projectMappings(): ImportMapping[] {
     },
     {
       packageId: "js-engine",
+      specifier: "@tint/compiler/native/managed-jit-arm64",
+      target: "packages/compiler/src/native/managed-jit-arm64.ts",
+    },
+    {
+      packageId: "js-engine",
+      specifier: "@tint/compiler/native/managed-jit-x64",
+      target: "packages/compiler/src/native/managed-jit-x64.ts",
+    },
+    {
+      packageId: "js-engine",
       specifier: "@tint/compiler/native/scalar",
       target: "packages/compiler/src/native/scalar.ts",
+    },
+    {
+      packageId: "js-engine",
+      specifier: "@tint/compiler/native/script-service",
+      target: "packages/compiler/src/native/script-service.ts",
     },
     {
       packageId: "js-engine",

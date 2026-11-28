@@ -12,6 +12,7 @@ import type { WorkspaceSourceSnapshot } from "./workspace-sources.ts";
 
 const memory = "packages/native-runtime/src/intrinsics/memory.ts";
 const host = "test262-script-host";
+const contracts = "packages/compiler/src/native/script-service.ts";
 export const programScriptServiceModule = "program-script-service";
 
 export function prepareProgramScriptService(
@@ -20,9 +21,14 @@ export function prepareProgramScriptService(
 ) {
   const dependencies = new Map([
     ["memory", memory],
-    ["contracts", "packages/compiler/src/native/index.ts"],
+    ["contracts", contracts],
     ["storage", "packages/js-engine/src/native/code-storage.ts"],
-    ["compile", "packages/js-engine/src/native/script-compile.ts"],
+    [
+      "compile",
+      arch === "x86_64"
+        ? "packages/js-engine/src/native/script-compile-x64.ts"
+        : "packages/js-engine/src/native/script-compile-arm64.ts",
+    ],
     ["evaluate", "packages/js-engine/src/script-evaluation.ts"],
     ["module-model", "packages/typescript/src/modules/model.ts"],
     ["syntax", "packages/typescript/src/syntax/index.ts"],
@@ -94,7 +100,7 @@ export function createProgramScriptService():ScriptEvaluationHost {
   );
   assert.ok(parsed.ok, JSON.stringify(parsed));
   const modules: SourceModule[] = [
-    ...nativeScriptServiceModules(snapshot),
+    ...nativeScriptServiceModules(snapshot, contracts),
     { id: programScriptServiceModule, module: parsed.value, dependencies },
   ];
   const hostBindings: NativeHostBinding[] = [

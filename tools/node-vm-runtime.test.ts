@@ -60,6 +60,7 @@ test("VM contexts and compilation use the native program realm", () => {
       allowJit: true,
       trustedExecutableCode: true,
       nodeVm: true,
+      optimization: "compact",
       runtimeEntry: "initializeGenerationalRuntime",
       managedBytes: 268435456,
       allocationCapacity: 8388608,

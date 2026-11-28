@@ -112,7 +112,7 @@
   "tools/node-process-timers-console.test.ts": 150,
   "tools/node-streams.test.ts": 175,
   "tools/node-test-runtime.test.ts": 175,
-  "tools/node-vm-runtime.test.ts": 200,
+  "tools/node-vm-runtime.test.ts": 600,
   "tools/node-util-assert-codecs.test.ts": 90,
   "tools/number-text-native.test.ts": 4,
   "tools/perf-profile.test.ts": 0,

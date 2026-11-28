@@ -8,10 +8,10 @@ import {
   nativeSignatureParameterByteLength,
   nativeSignatureVoidCode,
 } from "@tint/abi/function";
-import {
-  nativeSignatureTypeCode,
-  type NativeManagedPointerImport,
-  type NativeModule,
+import { nativeSignatureTypeCode } from "@tint/codegen/scalar/signature";
+import type {
+  NativeManagedPointerImport,
+  NativeModule,
 } from "@tint/codegen/aarch64/scalar";
 import type { X64Module } from "@tint/codegen/x86_64/scalar";
 import {

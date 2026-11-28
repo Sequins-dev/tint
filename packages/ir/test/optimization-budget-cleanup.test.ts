@@ -26,6 +26,20 @@ function copies(id: number): FunctionIR {
     ],
   };
 }
+test("local-only optimization skips whole-module rewrites without a work cap", () => {
+  const input: ModuleIR = { functions: [copies(0), copies(1)] };
+  const output = optimizeModule(input, Number.MAX_SAFE_INTEGER, {
+    localOnly: true,
+  });
+  assert.deepEqual(verify(output.module), { ok: true });
+  assert.deepEqual(
+    output.passes.map((pass) => pass.pass),
+    ["function-local-cleanup"],
+  );
+  assert.equal(output.budgetExhausted, false);
+  for (const fn of output.module.functions)
+    assert.deepEqual(fn.slots, ["number"]);
+});
 test("large graphs retain completed local cleanup within the total work bound", () => {
   const input: ModuleIR = {
     functions: Array.from({ length: 50 }, (_, id) => copies(id)),
