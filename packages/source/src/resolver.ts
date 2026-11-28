@@ -95,6 +95,7 @@ export const nodeBuiltins: {
   readonly streamWeb: SourceNodeBuiltin;
   readonly stringDecoder: SourceNodeBuiltin;
   readonly timers: SourceNodeBuiltin;
+  readonly test: SourceNodeBuiltin;
   readonly timersPromises: SourceNodeBuiltin;
   readonly url: SourceNodeBuiltin;
   readonly util: SourceNodeBuiltin;
@@ -212,6 +213,10 @@ export const nodeBuiltins: {
     specifier: "node:string_decoder",
     source: "packages/native-runtime/src/node/string-decoder.ts",
   },
+  test: {
+    specifier: "node:test",
+    source: "packages/native-runtime/src/node/test.ts",
+  },
   timers: {
     specifier: "node:timers",
     source: "packages/native-runtime/src/node/timers.ts",
@@ -250,6 +255,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.streamPromises,
   nodeBuiltins.streamWeb,
   nodeBuiltins.stringDecoder,
+  nodeBuiltins.test,
   nodeBuiltins.timers,
   nodeBuiltins.timersPromises,
   nodeBuiltins.url,

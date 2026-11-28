@@ -3267,6 +3267,14 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/test-mock.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/test.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/timers-promises.ts",
       packageId: "native-runtime",
     },

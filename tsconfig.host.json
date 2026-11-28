@@ -30,6 +30,8 @@
     "types/runtime-ffi.d.ts",
     "types/runtime-stream.d.ts",
     "types/runtime-web-streams.d.ts",
-    "types/runtime-stream-typecheck.ts"
+    "types/runtime-stream-typecheck.ts",
+    "types/runtime-test.d.ts",
+    "types/runtime-test-typecheck.ts"
   ]
 }

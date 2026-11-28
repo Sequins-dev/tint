@@ -1,0 +1,165 @@
+declare module "node:test" {
+  export interface HookOptions {
+    signal?: AbortSignal;
+    timeout?: number;
+  }
+  export interface TestOptions extends HookOptions {
+    only?: boolean;
+    skip?: boolean | string;
+    todo?: boolean | string;
+  }
+  export interface TestPlanOptions {
+    wait?: boolean | number;
+  }
+  export interface MockOptions {
+    times?: number;
+  }
+  type Callable = (...args: any[]) => any;
+  type Constructor = abstract new (...args: any[]) => any;
+  type Mockable = Callable | Constructor;
+  type MockParameters<F extends Mockable> = F extends Callable
+    ? Parameters<F>
+    : F extends Constructor
+      ? ConstructorParameters<F>
+      : never;
+  type MockResult<F extends Mockable> = F extends Callable
+    ? ReturnType<F>
+    : F extends Constructor
+      ? InstanceType<F>
+      : never;
+  export interface MockCall<F extends Mockable> {
+    readonly arguments: MockParameters<F>;
+    readonly error: unknown;
+    readonly result: MockResult<F> | undefined;
+    readonly stack: Error;
+    readonly target: Function | undefined;
+    readonly this: F extends Constructor
+      ? InstanceType<F> | undefined
+      : ThisParameterType<F>;
+  }
+  export interface MockFunctionContext<F extends Mockable> {
+    readonly calls: MockCall<F>[];
+    callCount(): number;
+    resetCalls(): void;
+    mockImplementation(implementation: F): void;
+    mockImplementationOnce(implementation: F, onCall?: number): void;
+    restore(): void;
+  }
+  export type Mock<F extends Mockable> = F & {
+    readonly mock: MockFunctionContext<F>;
+  };
+  type MethodKey<T> = {
+    [K in keyof T]-?: T[K] extends Callable
+      ? K extends string | symbol
+        ? K
+        : never
+      : never;
+  }[keyof T];
+  type Method<T, K extends keyof T> = Extract<T[K], Callable>;
+  export interface MockTracker {
+    fn(): Mock<() => undefined>;
+    fn<F extends Mockable>(original: F, options?: MockOptions): Mock<F>;
+    fn<F extends Mockable>(
+      original: F,
+      implementation: NoInfer<F>,
+      options?: MockOptions,
+    ): Mock<F>;
+    method<T extends object, K extends MethodKey<T>>(
+      object: T,
+      name: K,
+      options?: MockOptions,
+    ): Mock<Method<T, K>>;
+    method<T extends object, K extends MethodKey<T>>(
+      object: T,
+      name: K,
+      implementation: NoInfer<Method<T, K>>,
+      options?: MockOptions,
+    ): Mock<Method<T, K>>;
+    restoreAll(): void;
+    reset(): void;
+  }
+  type Assert = typeof import("node:assert/strict").default;
+  export interface TestContextAssert extends Omit<
+    Assert,
+    "Assert" | "AssertionError" | "strict"
+  > {
+    called<F extends Mockable>(fn: Mock<F>, message?: string): void;
+    callCount<F extends Mockable>(
+      fn: Mock<F>,
+      times: number,
+      message?: string,
+    ): void;
+    nthCalledWith<F extends Mockable>(
+      fn: Mock<F>,
+      n: number,
+      ...args: MockParameters<F>
+    ): void;
+    lastCalledWith<F extends Mockable>(
+      fn: Mock<F>,
+      ...args: MockParameters<F>
+    ): void;
+  }
+  type Done = (error?: unknown) => void;
+  export type TestFn = (
+    this: TestContext,
+    context: TestContext,
+    done: Done,
+  ) => unknown;
+  export interface SuiteContext {
+    readonly name: string;
+    readonly signal: AbortSignal;
+    diagnostic(message: string): void;
+  }
+  export type SuiteFn = (this: SuiteContext, context: SuiteContext) => unknown;
+  export type TestHook = (fn?: TestFn, options?: HookOptions) => void;
+  interface Register<Fn> {
+    (name?: string, fn?: Fn): Promise<void>;
+    (name: string | undefined, options: TestOptions, fn?: Fn): Promise<void>;
+    (options: TestOptions, fn?: Fn): Promise<void>;
+    (fn: Fn): Promise<void>;
+  }
+  interface WithFlags<Fn> extends Register<Fn> {
+    skip: Register<Fn>;
+    todo: Register<Fn>;
+    only: Register<Fn>;
+  }
+  export interface TestContext {
+    readonly name: string;
+    readonly signal: AbortSignal;
+    readonly assert: TestContextAssert;
+    readonly mock: MockTracker;
+    test: Register<TestFn>;
+    before: TestHook;
+    after: TestHook;
+    beforeEach: TestHook;
+    afterEach: TestHook;
+    skip(message?: string): void;
+    todo(message?: string): void;
+    diagnostic(message: string): void;
+    plan(count: number, options?: TestPlanOptions): void;
+  }
+  interface Test extends WithFlags<TestFn> {
+    test: Test;
+    it: Test;
+    describe: WithFlags<SuiteFn>;
+    suite: WithFlags<SuiteFn>;
+    mock: MockTracker;
+    before: TestHook;
+    after: TestHook;
+    beforeEach: TestHook;
+    afterEach: TestHook;
+  }
+  export const test: Test;
+  export const it: Test;
+  export const describe: WithFlags<SuiteFn>;
+  export const suite: typeof describe;
+  export const before: TestHook;
+  export const after: TestHook;
+  export const beforeEach: TestHook;
+  export const afterEach: TestHook;
+  export const skip: Register<TestFn>;
+  export const todo: Register<TestFn>;
+  export const only: Register<TestFn>;
+  export const mock: MockTracker;
+  export default test;
+}
