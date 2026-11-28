@@ -744,14 +744,17 @@ function storeConflictsWithLoad(
   storeKey: string | undefined,
   loadKey: string | undefined,
 ): boolean {
+  if (storeKey === undefined || loadKey === undefined) return true;
+  if (storeKey === loadKey) return true;
+  // An inline `property-store` of a safe non-index, non-`"length"`,
+  // non-`"__proto__"` own property (e.g. `obj.value = x`) cannot modify
+  // another distinct safe key OR `"length"`.
   if (
-    storeKey === undefined ||
-    loadKey === undefined ||
-    !isSafeDisambiguatedKey(storeKey) ||
-    !isSafeDisambiguatedKey(loadKey)
+    isSafeDisambiguatedKey(storeKey) &&
+    (isSafeDisambiguatedKey(loadKey) || loadKey === "length")
   )
-    return true;
-  return storeKey === loadKey;
+    return false;
+  return true;
 }
 
 /** A pure, non-trapping expression traceable to loop-invariant slots. */
@@ -853,7 +856,7 @@ interface CachedGlobal {
    * cell's general value (enables chaining into `property-load`, e.g. Math.*). */
   cellRecord?: number;
   valueField?: number;
-  valSlot?: number;
+  valSlot?: number | undefined;
 }
 
 interface LoopStoreOp {
@@ -896,6 +899,11 @@ interface LoopInfo {
   /** For slots written by exactly one `store` instruction in the loop (and no
    * terminator writes), maps `slot -> stored SSA value id`. */
   readonly singleStoreValue: ReadonlyMap<number, number>;
+  /** Location of the single in-loop `store` for each key of `singleStoreValue`. */
+  readonly singleStoreLoc: ReadonlyMap<
+    number,
+    { readonly blockId: number; readonly index: number }
+  >;
   /** For slots written by exactly one `record` read terminator in the loop
    * (and no other writes), maps `slot -> { object, record, field }`. */
   readonly singleRecordRead: ReadonlyMap<
@@ -1385,6 +1393,347 @@ export function cacheLoopProperties(
       : undefined;
   }
 
+  // Compute Cooper-Harvey-Kennedy dominators across all reachable blocks
+  // (including exception edges) so Phase 2 can prove dominating single-store
+  // general slot aliases inside loops.
+  const domVisited = new Uint8Array(blockCount);
+  const domPostorder: number[] = [];
+  const domStackBlk: number[] = [fn.entry];
+  const domStackIdx: number[] = [0];
+  domVisited[fn.entry] = 1;
+  while (domStackBlk.length > 0) {
+    const top = domStackBlk.length - 1;
+    const bid = domStackBlk[top];
+    const ni = domStackIdx[top];
+    if (bid === undefined || ni === undefined) break;
+    const blk = fn.blocks[bid];
+    if (blk === undefined) {
+      domStackBlk.pop();
+      domStackIdx.pop();
+      continue;
+    }
+    const succs = blockSuccessors(blk);
+    const excTarget = blk.exception?.target;
+    const totalSuccs = succs.length + (excTarget !== undefined ? 1 : 0);
+    if (ni < totalSuccs) {
+      domStackIdx[top] = ni + 1;
+      const s = ni < succs.length ? succs[ni] : excTarget;
+      if (s !== undefined && domVisited[s] === 0) {
+        domVisited[s] = 1;
+        domStackBlk.push(s);
+        domStackIdx.push(0);
+      }
+    } else {
+      domStackBlk.pop();
+      domStackIdx.pop();
+      domPostorder.push(bid);
+    }
+  }
+  const domRpo: number[] = [];
+  const domRpoIndex = new Int32Array(blockCount);
+  for (let i = 0; i < blockCount; i++) domRpoIndex[i] = -1;
+  for (let i = domPostorder.length - 1; i >= 0; i--) {
+    const bid = domPostorder[i];
+    if (bid === undefined) continue;
+    domRpoIndex[bid] = domRpo.length;
+    domRpo.push(bid);
+  }
+  const domPreds: number[][] = [];
+  for (let i = 0; i < blockCount; i++) domPreds.push([]);
+  for (const bid of domRpo) {
+    const blk = fn.blocks[bid];
+    if (blk === undefined) continue;
+    for (const s of blockSuccessors(blk)) {
+      if (s !== undefined && (domRpoIndex[s] ?? -1) >= 0) {
+        const list = domPreds[s];
+        if (list !== undefined && list.indexOf(bid) < 0) list.push(bid);
+      }
+    }
+    const excTarget = blk.exception?.target;
+    if (excTarget !== undefined && (domRpoIndex[excTarget] ?? -1) >= 0) {
+      const list = domPreds[excTarget];
+      if (list !== undefined && list.indexOf(bid) < 0) list.push(bid);
+    }
+  }
+  const loopIdom = new Int32Array(blockCount);
+  for (let i = 0; i < blockCount; i++) loopIdom[i] = -1;
+  loopIdom[fn.entry] = fn.entry;
+  function intersectLoopDom(a: number, b: number): number {
+    let f1 = a,
+      f2 = b;
+    while (f1 !== f2) {
+      while ((domRpoIndex[f1] ?? -1) > (domRpoIndex[f2] ?? -1))
+        f1 = loopIdom[f1] ?? -1;
+      while ((domRpoIndex[f2] ?? -1) > (domRpoIndex[f1] ?? -1))
+        f2 = loopIdom[f2] ?? -1;
+    }
+    return f1;
+  }
+  let loopDomChanged = true;
+  while (loopDomChanged) {
+    loopDomChanged = false;
+    for (let i = 1; i < domRpo.length; i++) {
+      const bid = domRpo[i];
+      if (bid === undefined) continue;
+      const ps = domPreds[bid];
+      if (ps === undefined) continue;
+      let newIdom = -1;
+      for (const p of ps) {
+        if (p !== undefined && (loopIdom[p] ?? -1) >= 0) {
+          newIdom = newIdom < 0 ? p : intersectLoopDom(p, newIdom);
+        }
+      }
+      if (newIdom >= 0 && loopIdom[bid] !== newIdom) {
+        loopIdom[bid] = newIdom;
+        loopDomChanged = true;
+      }
+    }
+  }
+  function dominatesBlock(a: number, b: number): boolean {
+    if (a === b) return true;
+    if ((domRpoIndex[a] ?? -1) < 0 || (domRpoIndex[b] ?? -1) < 0) return false;
+    let cur = b;
+    while (cur !== fn.entry && cur >= 0) {
+      const next = loopIdom[cur] ?? -1;
+      if (next === a) return true;
+      if (next === cur) break;
+      cur = next;
+    }
+    return a === fn.entry;
+  }
+
+  // Identify dedicated cold miss blocks (IC misses from property/element/global
+  // probes, and `!$inlDone` inline-candidate call fallbacks). Dirty-flag
+  // property invalidation (`cp.propSlot = absent`) is ONLY applied on these
+  // truly cold miss blocks — warm conditional user calls (e.g. `next.recalculate()`)
+  // and `storeRefreshOps`/`objectWriteOps` stay eager so remaining reads in the
+  // same iteration never fall back to runtime `getPropertyValue`.
+  const coldMissBlocks = new Set<number>();
+  {
+    const excTargets = new Set<number>();
+    const constBoolVals = new Map<number, boolean>();
+    const boolSlotFlags = new Uint8Array(fn.slots.length); // bit 0: false, bit 1: true, bit 2: non-const/param
+    for (let s = 0; s < fn.slots.length; s++) {
+      if (fn.slots[s] !== "boolean" || paramSlots[s] === 1)
+        boolSlotFlags[s] = 4;
+    }
+    for (const bid of domRpo) {
+      const blk = fn.blocks[bid];
+      if (blk === undefined) continue;
+      if (blk.exception !== undefined) excTargets.add(blk.exception.target);
+      const t = blk.terminator;
+      if (
+        (t.kind === "record" ||
+          t.kind === "record-cell" ||
+          t.kind === "cell") &&
+        t.operation === "read"
+      )
+        boolSlotFlags[t.slot] = 4;
+      for (const op of blk.instructions) {
+        if (op === undefined) continue;
+        if (op.kind === "constant") {
+          const val = op.value;
+          if (typeof val === "boolean") constBoolVals.set(op.id, val);
+        } else if (op.kind === "store" && fn.slots[op.slot] === "boolean") {
+          const bv = constBoolVals.get(op.value);
+          if (bv === false)
+            boolSlotFlags[op.slot] = (boolSlotFlags[op.slot] ?? 0) | 1;
+          else if (bv === true)
+            boolSlotFlags[op.slot] = (boolSlotFlags[op.slot] ?? 0) | 2;
+          else boolSlotFlags[op.slot] = 4;
+        }
+      }
+    }
+    function blockStartsScriptFallback(targetId: number): boolean {
+      let curId = targetId;
+      for (let hop = 0; hop < 3; hop++) {
+        const blk = fn.blocks[curId];
+        if (blk === undefined) return false;
+        for (const op of blk.instructions) {
+          if (
+            op !== undefined &&
+            (op.kind === "script-entry" ||
+              op.kind === "call-indirect" ||
+              (op.kind === "host-call" &&
+                op.operation === "native-function-signature"))
+          )
+            return true;
+        }
+        const bTerm = blk.terminator;
+        if (bTerm.kind !== "jump") return false;
+        curId = bTerm.target;
+      }
+      return false;
+    }
+    function blockHasNativeSigDispatch(targetId: number): boolean {
+      const blk = fn.blocks[targetId];
+      if (blk === undefined) return false;
+      for (const op of blk.instructions) {
+        if (
+          op !== undefined &&
+          op.kind === "host-call" &&
+          op.operation === "native-function-signature"
+        )
+          return true;
+      }
+      return false;
+    }
+    const missEdges = new Set<string>();
+    for (const bid of domRpo) {
+      const blk = fn.blocks[bid];
+      if (blk === undefined) continue;
+      const term = blk.terminator;
+      if (term.kind !== "branch") continue;
+      let lastLoadId = -1;
+      let lastStoreId = -1;
+      let lastGlobalId = -1;
+      const loadAliases = new Set<number>();
+      const loadAliasSlots = new Set<number>();
+      const storeAliases = new Set<number>();
+      const storeAliasSlots = new Set<number>();
+      const globalAliases = new Set<number>();
+      const globalAliasSlots = new Set<number>();
+      const refNones = new Set<number>();
+      const absentVals = new Set<number>();
+      const notAbsentVals = new Set<number>();
+      const notStoreVals = new Set<number>();
+      const globalMissVals = new Set<number>();
+      const globalHitVals = new Set<number>();
+      const optRefNullVals = new Set<number>();
+      const optRefNonNullVals = new Set<number>();
+      const doneLoadVals = new Set<number>();
+      const notDoneVals = new Set<number>();
+      for (const op of blk.instructions) {
+        if (op === undefined) continue;
+        if (
+          op.kind === "property-load" ||
+          op.kind === "element-load" ||
+          op.kind === "general-element-load" ||
+          op.kind === "element-length"
+        ) {
+          lastLoadId = op.id;
+          loadAliases.clear();
+          loadAliasSlots.clear();
+          loadAliases.add(op.id);
+        } else if (
+          op.kind === "property-store" ||
+          op.kind === "element-store" ||
+          op.kind === "general-element-store"
+        ) {
+          lastStoreId = op.id;
+          storeAliases.clear();
+          storeAliasSlots.clear();
+          notStoreVals.clear();
+          storeAliases.add(op.id);
+        } else if (op.kind === "global-cell") {
+          lastGlobalId = op.id;
+          globalAliases.clear();
+          globalAliasSlots.clear();
+          globalMissVals.clear();
+          globalHitVals.clear();
+          globalAliases.add(op.id);
+        } else if (op.kind === "reference-none") {
+          refNones.add(op.id);
+        } else if (op.kind === "store") {
+          if (loadAliases.has(op.value)) loadAliasSlots.add(op.slot);
+          else loadAliasSlots.delete(op.slot);
+          if (storeAliases.has(op.value)) storeAliasSlots.add(op.slot);
+          else storeAliasSlots.delete(op.slot);
+          if (globalAliases.has(op.value)) globalAliasSlots.add(op.slot);
+          else globalAliasSlots.delete(op.slot);
+        } else if (op.kind === "load") {
+          if (loadAliasSlots.has(op.slot)) loadAliases.add(op.id);
+          if (storeAliasSlots.has(op.slot)) storeAliases.add(op.id);
+          if (globalAliasSlots.has(op.slot)) globalAliases.add(op.id);
+          if (boolSlotFlags[op.slot] === 3) doneLoadVals.add(op.id);
+        } else if (op.kind === "general-is" && op.type === "absent") {
+          // `absent` is ONLY produced by property/element/length cache probes
+          // (even when the probe happened in a predecessor block).
+          absentVals.add(op.id);
+        } else if (
+          op.kind === "binary" &&
+          (op.operator === "===" || op.operator === "!==")
+        ) {
+          const cmpNone = refNones.has(op.left) || refNones.has(op.right);
+          const cmpGlobal =
+            (globalAliases.has(op.left) && refNones.has(op.right)) ||
+            (globalAliases.has(op.right) && refNones.has(op.left));
+          if (cmpGlobal) {
+            if (op.operator === "===") globalMissVals.add(op.id);
+            else globalHitVals.add(op.id);
+          } else if (cmpNone) {
+            if (op.operator === "===") optRefNullVals.add(op.id);
+            else optRefNonNullVals.add(op.id);
+          }
+        } else if (op.kind === "unary" && op.operator === "!") {
+          if (absentVals.has(op.operand)) notAbsentVals.add(op.id);
+          if (storeAliases.has(op.operand)) notStoreVals.add(op.id);
+          if (globalMissVals.has(op.operand)) globalHitVals.add(op.id);
+          if (globalHitVals.has(op.operand)) globalMissVals.add(op.id);
+          if (optRefNullVals.has(op.operand)) optRefNonNullVals.add(op.id);
+          if (optRefNonNullVals.has(op.operand)) optRefNullVals.add(op.id);
+          if (doneLoadVals.has(op.operand)) notDoneVals.add(op.id);
+        }
+      }
+      let missTarget: number | undefined;
+      if (absentVals.has(term.condition)) missTarget = term.consequent;
+      else if (notAbsentVals.has(term.condition)) missTarget = term.alternate;
+      else if (lastStoreId >= 0 && storeAliases.has(term.condition))
+        missTarget = term.alternate;
+      else if (lastStoreId >= 0 && notStoreVals.has(term.condition))
+        missTarget = term.consequent;
+      else if (lastGlobalId >= 0 && globalMissVals.has(term.condition))
+        missTarget = term.consequent;
+      else if (lastGlobalId >= 0 && globalHitVals.has(term.condition))
+        missTarget = term.alternate;
+      else if (
+        (notDoneVals.has(term.condition) ||
+          optRefNullVals.has(term.condition)) &&
+        blockStartsScriptFallback(term.consequent)
+      )
+        missTarget = term.consequent;
+      else if (
+        (doneLoadVals.has(term.condition) ||
+          optRefNonNullVals.has(term.condition)) &&
+        blockStartsScriptFallback(term.alternate)
+      )
+        missTarget = term.alternate;
+      else if (blockHasNativeSigDispatch(term.consequent))
+        missTarget = term.consequent;
+      else if (blockHasNativeSigDispatch(term.alternate))
+        missTarget = term.alternate;
+      if (missTarget !== undefined)
+        missEdges.add(String(bid) + "->" + String(missTarget));
+    }
+    let coldChanged = true;
+    while (coldChanged) {
+      coldChanged = false;
+      for (const bid of domRpo) {
+        if (bid === fn.entry || coldMissBlocks.has(bid)) continue;
+        if (excTargets.has(bid)) continue;
+        const blk = fn.blocks[bid];
+        if (blk === undefined) continue;
+        const ps = domPreds[bid];
+        if (ps === undefined || ps.length === 0) continue;
+        let allCold = true;
+        for (const p of ps) {
+          if (
+            p === undefined ||
+            (!missEdges.has(String(p) + "->" + String(bid)) &&
+              !coldMissBlocks.has(p))
+          ) {
+            allCold = false;
+            break;
+          }
+        }
+        if (allCold) {
+          coldMissBlocks.add(bid);
+          coldChanged = true;
+        }
+      }
+    }
+  }
+
   const loopInfo = new Map<NaturalLoop, LoopInfo | undefined>();
   const loopRejectReason = new Map<NaturalLoop, string>();
   function inspectLoop(loop: NaturalLoop): LoopInfo | undefined {
@@ -1406,6 +1755,10 @@ export function cacheLoopProperties(
     const writtenSlots = new Set<number>();
     for (const w of loop.writes) writtenSlots.add(w);
     const singleStoreValue = new Map<number, number>();
+    const singleStoreLoc = new Map<
+      number,
+      { readonly blockId: number; readonly index: number }
+    >();
     const singleRecordRead = new Map<
       number,
       {
@@ -1423,16 +1776,20 @@ export function cacheLoopProperties(
         readonly record: number;
         readonly field: number;
       },
+      storeLoc?: { readonly blockId: number; readonly index: number },
     ): void {
       if (multiWriteSlots.has(slot)) return;
       if (singleStoreValue.has(slot) || singleRecordRead.has(slot)) {
         singleStoreValue.delete(slot);
+        singleStoreLoc.delete(slot);
         singleRecordRead.delete(slot);
         multiWriteSlots.add(slot);
         return;
       }
-      if (storeVal !== undefined) singleStoreValue.set(slot, storeVal);
-      else if (recRead !== undefined) singleRecordRead.set(slot, recRead);
+      if (storeVal !== undefined) {
+        singleStoreValue.set(slot, storeVal);
+        if (storeLoc !== undefined) singleStoreLoc.set(slot, storeLoc);
+      } else if (recRead !== undefined) singleRecordRead.set(slot, recRead);
       else multiWriteSlots.add(slot);
     }
     for (const id of loop.body) {
@@ -1488,10 +1845,15 @@ export function cacheLoopProperties(
           invalidatingBlocks.add(id);
         }
       }
-      for (const op of block.instructions) {
+      for (let opIdx = 0; opIdx < block.instructions.length; opIdx++) {
+        const op = block.instructions[opIdx];
         if (op === undefined) throw "property cache instruction invariant";
         visited++;
-        if (op.kind === "store") markWrite(op.slot, op.value);
+        if (op.kind === "store")
+          markWrite(op.slot, op.value, undefined, {
+            blockId: id,
+            index: opIdx,
+          });
         if (op.kind === "property-store") {
           rawStoreOps.push({ op, blockId: id, site: op.site });
         } else if (mayHardInvalidateProperties(op)) {
@@ -1502,6 +1864,7 @@ export function cacheLoopProperties(
     }
     for (const slot of multiWriteSlots) {
       singleStoreValue.delete(slot);
+      singleStoreLoc.delete(slot);
       singleRecordRead.delete(slot);
     }
     if (effectBudgetExhausted) return undefined;
@@ -1541,6 +1904,7 @@ export function cacheLoopProperties(
       storeOps,
       writtenSlots,
       singleStoreValue,
+      singleStoreLoc,
       singleRecordRead,
     };
     for (const raw of rawStoreOps) {
@@ -1814,18 +2178,27 @@ export function cacheLoopProperties(
   // global-cell's value (+ cold invalidating fallbacks), so chained
   // property-loads (e.g. `Math.floor`) can hoist too!
   const loopGlobalValSlots = new Map<NaturalLoop, Map<number, CachedGlobal>>();
-  // Also track GlobalCell `record` read terminators we can bypass inside loops.
-  const bypassedGlobalReadTerms = new Map<number, CachedGlobal>();
-  // Track `record-read` instructions reading GlobalCell.value we can bypass.
-  const bypassedGlobalReadOps = new Map<Instruction, CachedGlobal>();
+  // Track GlobalCell `record` read terminators and `record-read` instructions
+  // reading GlobalCell.value (used both for bypassing on non-dirty loops and
+  // for chaining property-loads like `Direction.FORWARD` on all loops).
+  const bypassedGlobalReadTerms = new Map<
+    number,
+    { readonly loop: NaturalLoop; readonly cg: CachedGlobal }
+  >();
+  const bypassedGlobalReadOps = new Map<
+    Instruction,
+    { readonly loop: NaturalLoop; readonly cg: CachedGlobal }
+  >();
 
-  // Loops with many cold invalidating sites (>12) would multiply refresh chains
+  // Loops with many cold invalidating sites would multiply refresh chains
   // across every cold block, inflating function size past codegen cold-stub and
-  // register-allocation budgets. Give such loops a single boolean `dirtySlot`:
+  // register-allocation budgets. Give such loops a single boolean `dirtySlot`
+  // (plus a preheader-initialized `absentSlot` when properties are cached):
   // cold sites invalidate slots in-place with zero extra blocks (`none`/`absent`
   // + `dirty = true`), and a single shared latch check re-warms before the next
   // iteration. Skip `GlobalCell.value` bypasses on dirty loops so mid-iteration
-  // invalidation falls cleanly back to the slow path on any remaining read.
+  // invalidation falls cleanly back to the slow path on any remaining read,
+  // while still allowing chained property-loads (which check `absent`) to hoist.
   const dirtyLoopSlots = new Map<NaturalLoop, number>();
   for (const [loop] of selectedGlobals) {
     const info = loopInfo.get(loop);
@@ -1840,7 +2213,6 @@ export function cacheLoopProperties(
   }
 
   for (const [loop, globals] of selectedGlobals) {
-    if (dirtyLoopSlots.has(loop)) continue;
     const info = loopInfo.get(loop);
     if (info === undefined) continue;
     // Map each SSA value / slot inside the loop to the CachedGlobal it holds
@@ -2096,7 +2468,7 @@ export function cacheLoopProperties(
         slots.push("general");
       }
       if (item.cg.valSlot !== undefined)
-        bypassedGlobalReadTerms.set(item.blockId, item.cg);
+        bypassedGlobalReadTerms.set(item.blockId, { loop, cg: item.cg });
     }
     for (const item of candidateReadOps) {
       if (item.cg.cellRecord !== undefined && item.cg.valSlot === undefined) {
@@ -2104,7 +2476,7 @@ export function cacheLoopProperties(
         slots.push("general");
       }
       if (item.cg.valSlot !== undefined)
-        bypassedGlobalReadOps.set(item.op, item.cg);
+        bypassedGlobalReadOps.set(item.op, { loop, cg: item.cg });
     }
     if (validMap.size > 0) loopGlobalValSlots.set(loop, validMap);
   }
@@ -2133,7 +2505,7 @@ export function cacheLoopProperties(
         break;
       }
     }
-    for (let step = 0; step < 6; step++) {
+    for (let step = 0; step < 16; step++) {
       // Scan backwards in curBlock for writes to curSlot.
       let foundInBlock = false;
       for (let i = startIdx; i >= 0; i--) {
@@ -2147,7 +2519,7 @@ export function cacheLoopProperties(
         const valDef = definitions.get(prev.value);
         if (valDef === undefined) return undefined;
         const readCg = bypassedGlobalReadOps.get(valDef);
-        if (readCg !== undefined) return readCg;
+        if (readCg !== undefined && readCg.loop === loop) return readCg.cg;
         if (valDef.kind === "load") {
           curSlot = valDef.slot;
           startIdx = i - 1;
@@ -2171,8 +2543,12 @@ export function cacheLoopProperties(
           pTerm.operation === "read" &&
           pTerm.consequent === curBlock.id
         ) {
-          if (pTerm.slot === curSlot)
-            return bypassedGlobalReadTerms.get(predId);
+          if (pTerm.slot === curSlot) {
+            const readCg = bypassedGlobalReadTerms.get(predId);
+            return readCg !== undefined && readCg.loop === loop
+              ? readCg.cg
+              : undefined;
+          }
           curBlock = pred;
           startIdx = curBlock.instructions.length - 1;
           continue;
@@ -2238,7 +2614,10 @@ export function cacheLoopProperties(
       pTerm.slot === slot &&
       pTerm.consequent === targetId
     ) {
-      return bypassedGlobalReadTerms.get(pred.id);
+      const readCg = bypassedGlobalReadTerms.get(pred.id);
+      return readCg !== undefined && readCg.loop === loop
+        ? readCg.cg
+        : undefined;
     }
     if (
       pTerm.kind !== "jump" &&
@@ -2258,7 +2637,7 @@ export function cacheLoopProperties(
       const valDef = definitions.get(prev.value);
       if (valDef === undefined) return undefined;
       const readCg = bypassedGlobalReadOps.get(valDef);
-      if (readCg !== undefined) return readCg;
+      if (readCg !== undefined && readCg.loop === loop) return readCg.cg;
       if (valDef.kind === "load") {
         curSlot = valDef.slot;
         continue;
@@ -2280,6 +2659,76 @@ export function cacheLoopProperties(
             depth + 1,
           );
       }
+    }
+    return undefined;
+  }
+
+  /** Resolve a `general` slot that is only a copy of a loop-invariant `general`
+   * slot inside `loop` (through local block stores and dominating single-store
+   * loop temporaries such as inlined receiver/argument copies). */
+  function resolveInvariantGeneralSlot(
+    block: Block,
+    op: Instruction,
+    slot: number,
+    info: LoopInfo,
+  ): number | undefined {
+    if (!info.writtenSlots.has(slot)) return slot;
+    let curBlock = block;
+    let curIndex = -1;
+    for (let i = 0; i < curBlock.instructions.length; i++) {
+      if (curBlock.instructions[i] === op) {
+        curIndex = i;
+        break;
+      }
+    }
+    if (curIndex < 0) return undefined;
+    let curSlot = slot;
+    for (let hop = 0; hop < 8; hop++) {
+      let localFound = false;
+      for (let i = curIndex - 1; i >= 0; i--) {
+        const prev = curBlock.instructions[i];
+        if (
+          prev === undefined ||
+          prev.kind !== "store" ||
+          prev.slot !== curSlot
+        )
+          continue;
+        const valDef = definitions.get(prev.value);
+        if (
+          valDef === undefined ||
+          valDef.kind !== "load" ||
+          fn.slots[valDef.slot] !== "general"
+        )
+          return undefined;
+        curSlot = valDef.slot;
+        curIndex = i;
+        if (!info.writtenSlots.has(curSlot)) return curSlot;
+        localFound = true;
+        break;
+      }
+      if (localFound) continue;
+      const singleVal = info.singleStoreValue.get(curSlot);
+      const singleLoc = info.singleStoreLoc.get(curSlot);
+      if (singleVal === undefined || singleLoc === undefined) return undefined;
+      if (
+        singleLoc.blockId === curBlock.id
+          ? singleLoc.index >= curIndex
+          : !dominatesBlock(singleLoc.blockId, curBlock.id)
+      )
+        return undefined;
+      const valDef = definitions.get(singleVal);
+      if (
+        valDef === undefined ||
+        valDef.kind !== "load" ||
+        fn.slots[valDef.slot] !== "general"
+      )
+        return undefined;
+      const storeBlock = fn.blocks[singleLoc.blockId];
+      if (storeBlock === undefined) return undefined;
+      curSlot = valDef.slot;
+      if (!info.writtenSlots.has(curSlot)) return curSlot;
+      curBlock = storeBlock;
+      curIndex = singleLoc.index;
     }
     return undefined;
   }
@@ -2360,57 +2809,67 @@ export function cacheLoopProperties(
           }
         }
         if (info.writtenSlots.has(objDef.slot)) {
-          const cg = reachingCachedGlobal(block, op, objDef.slot, loop, info);
-          const cgValSlot = cg !== undefined ? cg.valSlot : undefined;
-          if (cg !== undefined && cgValSlot !== undefined) {
-            fromGlobal = cg;
-            objSlot = cgValSlot;
+          const resolvedRoot = resolveInvariantGeneralSlot(
+            block,
+            op,
+            objDef.slot,
+            info,
+          );
+          if (resolvedRoot !== undefined) {
+            objSlot = resolvedRoot;
           } else {
-            // If `objDef.slot` is only reassigned on cold branches inside the
-            // loop (e.g. `if (values.length === 64) values = []`), cache the
-            // property and refresh immediately after each store to `objDef.slot`.
-            const writeOps: Instruction[] = [];
-            let termWritesSlot = false;
-            for (const bId of loop.body) {
-              const b = fn.blocks[bId];
-              if (b === undefined) continue;
-              const bTerm = b.terminator;
-              if (
-                (bTerm.kind === "record" ||
-                  bTerm.kind === "record-cell" ||
-                  bTerm.kind === "cell") &&
-                bTerm.operation === "read" &&
-                bTerm.slot === objDef.slot
-              ) {
-                termWritesSlot = true;
-                break;
-              }
-              for (const bOp of b.instructions) {
+            const cg = reachingCachedGlobal(block, op, objDef.slot, loop, info);
+            const cgValSlot = cg !== undefined ? cg.valSlot : undefined;
+            if (cg !== undefined && cgValSlot !== undefined) {
+              fromGlobal = cg;
+              objSlot = cgValSlot;
+            } else {
+              // If `objDef.slot` is only reassigned on cold branches inside the
+              // loop (e.g. `if (values.length === 64) values = []`), cache the
+              // property and refresh immediately after each store to `objDef.slot`.
+              const writeOps: Instruction[] = [];
+              let termWritesSlot = false;
+              for (const bId of loop.body) {
+                const b = fn.blocks[bId];
+                if (b === undefined) continue;
+                const bTerm = b.terminator;
                 if (
-                  bOp !== undefined &&
-                  bOp.kind === "store" &&
-                  bOp.slot === objDef.slot
+                  (bTerm.kind === "record" ||
+                    bTerm.kind === "record-cell" ||
+                    bTerm.kind === "cell") &&
+                  bTerm.operation === "read" &&
+                  bTerm.slot === objDef.slot
                 ) {
-                  writeOps.push(bOp);
-                  combinedBlockers.add(bId);
+                  termWritesSlot = true;
+                  break;
+                }
+                for (const bOp of b.instructions) {
+                  if (
+                    bOp !== undefined &&
+                    bOp.kind === "store" &&
+                    bOp.slot === objDef.slot
+                  ) {
+                    writeOps.push(bOp);
+                    combinedBlockers.add(bId);
+                  }
                 }
               }
+              if (termWritesSlot || writeOps.length === 0) {
+                remarks?.({
+                  pass: "cache-loop-properties",
+                  outcome: "missed",
+                  function: fn.name,
+                  start: op.start,
+                  end: op.end,
+                  message:
+                    "property-load object slot written in loop (slot " +
+                    String(objDef.slot) +
+                    ")",
+                });
+                continue;
+              }
+              objectWriteOps = writeOps;
             }
-            if (termWritesSlot || writeOps.length === 0) {
-              remarks?.({
-                pass: "cache-loop-properties",
-                outcome: "missed",
-                function: fn.name,
-                start: op.start,
-                end: op.end,
-                message:
-                  "property-load object slot written in loop (slot " +
-                  String(objDef.slot) +
-                  ")",
-              });
-              continue;
-            }
-            objectWriteOps = writeOps;
           }
         }
         if (!hasCleanIteration(loop, combinedBlockers)) {
@@ -2581,7 +3040,70 @@ export function cacheLoopProperties(
           break;
         }
       }
-      for (let step = 0; step < 6; step++) {
+      function noInvalidationBetween(startId: number, endId: number): boolean {
+        if (startId === endId) return true;
+        if (info === undefined) return false;
+        const seen = new Set<number>();
+        const queue: number[] = [endId];
+        seen.add(endId);
+        for (let q = 0; q < queue.length; q++) {
+          const curId = queue[q];
+          if (curId === undefined || curId === startId) continue;
+          if (seen.size > 48) return false;
+          if (curId !== endId && info.invalidatingBlocks.has(curId))
+            return false;
+          const ps = predecessors.get(curId);
+          if (ps === undefined) return false;
+          for (const p of ps) {
+            if (p === undefined) continue;
+            if (!loop.body.has(p)) return false;
+            if (p === startId) continue;
+            if (!seen.has(p)) {
+              seen.add(p);
+              queue.push(p);
+            }
+          }
+        }
+        return true;
+      }
+      function resolveDominatingCachedProp(
+        slotId: number,
+        atBlockId: number,
+        atIndex: number,
+      ): CachedProperty | undefined {
+        if (info === undefined) return undefined;
+        let s = slotId;
+        let curBlkId = atBlockId;
+        let curIdx = atIndex;
+        for (let hop = 0; hop < 6; hop++) {
+          const singleVal = info.singleStoreValue.get(s);
+          const singleLoc = info.singleStoreLoc.get(s);
+          if (singleVal === undefined || singleLoc === undefined)
+            return undefined;
+          if (
+            singleLoc.blockId === curBlkId
+              ? singleLoc.index >= curIdx
+              : !dominatesBlock(singleLoc.blockId, curBlkId)
+          )
+            return undefined;
+          if (!noInvalidationBetween(singleLoc.blockId, curBlkId))
+            return undefined;
+          const direct = propIdToCp.get(singleVal);
+          if (direct !== undefined) return direct;
+          const valDef = definitions.get(singleVal);
+          if (
+            valDef === undefined ||
+            valDef.kind !== "load" ||
+            fn.slots[valDef.slot] !== "general"
+          )
+            return undefined;
+          s = valDef.slot;
+          curBlkId = singleLoc.blockId;
+          curIdx = singleLoc.index;
+        }
+        return undefined;
+      }
+      for (let step = 0; step < 16; step++) {
         let foundInBlock = false;
         for (let i = startIdx; i >= 0; i--) {
           const prev = curBlock.instructions[i];
@@ -2627,6 +3149,12 @@ export function cacheLoopProperties(
           startIdx = curBlock.instructions.length - 1;
           continue;
         }
+        const domCp = resolveDominatingCachedProp(
+          curSlot,
+          curBlock.id,
+          startIdx + 1,
+        );
+        if (domCp !== undefined) return domCp;
         function isColdPropBranch(blockId: number, depth: number = 0): boolean {
           if (info !== undefined && info.invalidatingBlocks.has(blockId))
             return true;
@@ -2780,6 +3308,73 @@ export function cacheLoopProperties(
   for (const [loop, _v] of selectedGlobals) activeLoops.add(loop);
   for (const [loop, _v] of selectedProps) activeLoops.add(loop);
 
+  // Extend dirty-flag loop-latch refresh to all active loops whose cold-miss
+  // invalidation-site × cached-slot product would multiply inline refresh code
+  // across cold blocks. Allocate a single preheader-initialized `absentSlot`
+  // per dirty loop with cached properties that has at least one cold-miss
+  // invalidation site, and drop unused `GlobalCell.value` diamonds on dirty loops.
+  const dirtyLoopAbsentSlots = new Map<NaturalLoop, number>();
+  for (const loop of activeLoops) {
+    const info = loopInfo.get(loop);
+    if (info === undefined) continue;
+    const gMap = selectedGlobals.get(loop);
+    const pMap = selectedProps.get(loop);
+    const gCount = gMap?.size ?? 0;
+    const pCount = pMap?.size ?? 0;
+    const invalSites =
+      info.invalidatingOps.size + info.invalidatingTerminators.size;
+    let coldInvalSites = 0;
+    for (const op of info.invalidatingOps) {
+      const id = instructionResult(op);
+      const bid = id !== undefined ? blockOfDef.get(id) : undefined;
+      if (bid !== undefined) {
+        if (coldMissBlocks.has(bid)) coldInvalSites++;
+      } else {
+        for (const bId of info.invalidatingBlocks) {
+          if (
+            coldMissBlocks.has(bId) &&
+            fn.blocks[bId]?.instructions.includes(op) === true
+          ) {
+            coldInvalSites++;
+            break;
+          }
+        }
+      }
+    }
+    for (const bId of info.invalidatingTerminators) {
+      if (coldMissBlocks.has(bId)) coldInvalSites++;
+    }
+    if (
+      !dirtyLoopSlots.has(loop) &&
+      ((gCount > 0 && invalSites > 12) ||
+        (pCount > 0 &&
+          coldInvalSites >= 4 &&
+          coldInvalSites * (gCount + pCount) > 24))
+    ) {
+      const dirtySlot = slots.length;
+      slots.push("boolean");
+      dirtyLoopSlots.set(loop, dirtySlot);
+    }
+    if (dirtyLoopSlots.has(loop)) {
+      if (pCount > 0 && coldInvalSites > 0) {
+        const absentSlot = slots.length;
+        slots.push("general");
+        dirtyLoopAbsentSlots.set(loop, absentSlot);
+      }
+      if (gMap !== undefined) {
+        const usedGlobals = new Set<CachedGlobal>();
+        if (pMap !== undefined) {
+          for (const [_k, cp] of pMap) {
+            if (cp.fromGlobal !== undefined) usedGlobals.add(cp.fromGlobal);
+          }
+        }
+        for (const [_k, cg] of gMap) {
+          if (!usedGlobals.has(cg)) cg.valSlot = undefined;
+        }
+      }
+    }
+  }
+
   // Phase 3: Rewrite in-loop global-cell, GlobalCell.value reads, and
   // property-load instructions to loads of their cached slots.
   const replaced = new Map<number, Block>();
@@ -2830,7 +3425,11 @@ export function cacheLoopProperties(
           continue;
         }
       } else if (op.kind === "record-read") {
-        const cg = bypassedGlobalReadOps.get(op);
+        const entry = bypassedGlobalReadOps.get(op);
+        const cg =
+          entry !== undefined && !dirtyLoopSlots.has(entry.loop)
+            ? entry.cg
+            : undefined;
         const cgValSlot = cg !== undefined ? cg.valSlot : undefined;
         if (cg !== undefined && cgValSlot !== undefined) {
           if (instructions === undefined)
@@ -2848,7 +3447,11 @@ export function cacheLoopProperties(
       }
       if (instructions !== undefined) instructions.push(op);
     }
-    const bypassedTerm = bypassedGlobalReadTerms.get(block.id);
+    const bypassedEntry = bypassedGlobalReadTerms.get(block.id);
+    const bypassedTerm =
+      bypassedEntry !== undefined && !dirtyLoopSlots.has(bypassedEntry.loop)
+        ? bypassedEntry.cg
+        : undefined;
     const bypassedValSlot =
       bypassedTerm !== undefined ? bypassedTerm.valSlot : undefined;
     const blockTerm = block.terminator;
@@ -3341,6 +3944,7 @@ export function cacheLoopProperties(
   }
 
   const opRefreshes = new Map<Instruction, RefreshSet>();
+  const eagerPropOps = new Set<Instruction>();
   const termRefreshes = new Map<number, RefreshSet>();
   for (const loop of activeLoops) {
     const info = loopInfo.get(loop);
@@ -3358,11 +3962,15 @@ export function cacheLoopProperties(
     for (const cp of pList) {
       const writeOps = cp.objectWriteOps;
       if (writeOps !== undefined) {
-        for (const writeOp of writeOps)
+        for (const writeOp of writeOps) {
+          eagerPropOps.add(writeOp);
           addRefresh(opRefreshes, writeOp, [], [cp]);
+        }
       }
-      for (const storeOp of cp.storeRefreshOps)
+      for (const storeOp of cp.storeRefreshOps) {
+        eagerPropOps.add(storeOp);
         addRefresh(opRefreshes, storeOp, [], [cp]);
+      }
     }
   }
 
@@ -3667,15 +4275,26 @@ export function cacheLoopProperties(
   }
 
   const dirtyGlobalSlot = new Map<CachedGlobal, number>();
+  const dirtyPropInfo = new Map<
+    CachedProperty,
+    { readonly dirtySlot: number; readonly absentSlot: number }
+  >();
   for (const [loop, dirtySlot] of dirtyLoopSlots) {
     const gMap = selectedGlobals.get(loop);
     if (gMap !== undefined) {
       for (const [_k, g] of gMap) dirtyGlobalSlot.set(g, dirtySlot);
     }
+    const pMap = selectedProps.get(loop);
+    const absentSlot = dirtyLoopAbsentSlots.get(loop);
+    if (pMap !== undefined && absentSlot !== undefined) {
+      for (const [_k, p] of pMap)
+        dirtyPropInfo.set(p, { dirtySlot, absentSlot });
+    }
   }
 
   function emitDirtyInvalidation(
     globals: readonly CachedGlobal[],
+    props: readonly CachedProperty[],
     into: Instruction[],
   ): void {
     const dirtySet = new Set<number>();
@@ -3683,6 +4302,11 @@ export function cacheLoopProperties(
       if (cg === undefined) continue;
       const ds = dirtyGlobalSlot.get(cg);
       if (ds !== undefined) dirtySet.add(ds);
+    }
+    for (const cp of props) {
+      if (cp === undefined) continue;
+      const info = dirtyPropInfo.get(cp);
+      if (info !== undefined) dirtySet.add(info.dirtySlot);
     }
     for (const ds of dirtySet) {
       const t = nextValue++;
@@ -3699,6 +4323,183 @@ export function cacheLoopProperties(
         { kind: "store", slot: cg.cellSlot, value: none, start: 0, end: 0 },
       );
     }
+    if (props.length > 0) {
+      const loadedAbsent = new Map<number, number>();
+      for (const cp of props) {
+        if (cp === undefined) continue;
+        const info = dirtyPropInfo.get(cp);
+        if (info === undefined) continue;
+        let absVal = loadedAbsent.get(info.absentSlot);
+        if (absVal === undefined) {
+          absVal = nextValue++;
+          into.push({
+            kind: "load",
+            id: absVal,
+            slot: info.absentSlot,
+            start: 0,
+            end: 0,
+          });
+          loadedAbsent.set(info.absentSlot, absVal);
+        }
+        into.push({
+          kind: "store",
+          slot: cp.propSlot,
+          value: absVal,
+          start: 0,
+          end: 0,
+        });
+      }
+    }
+  }
+
+  /** Emit a one-time preheader probe of `property-load(undefined, cp.site)`
+   * into `absentSlot`, producing the canonical `absent` sentinel with zero
+   * memory dereferences or side effects, then jump to `continuation`. */
+  function buildAbsentInit(
+    cp: CachedProperty,
+    absentSlot: number,
+    continuation: number,
+  ): number {
+    const entryId = nextBlock++;
+    let curId = entryId;
+    let curOps: Instruction[] = [];
+    function flush(terminator: Block["terminator"]): void {
+      added.push({ id: curId, instructions: curOps, terminator });
+    }
+    function emitSiteExpr(expr: InvariantExpr): number {
+      switch (expr.kind) {
+        case "slot": {
+          const id = nextValue++;
+          curOps.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
+          return id;
+        }
+        case "constant": {
+          const id = nextValue++;
+          curOps.push({
+            kind: "constant",
+            id,
+            value: expr.value,
+            start: 0,
+            end: 0,
+          });
+          return id;
+        }
+        case "closure-env": {
+          const id = nextValue++;
+          curOps.push({ kind: "closure-environment", id, start: 0, end: 0 });
+          return id;
+        }
+        case "function-env": {
+          const callee = emitSiteExpr(expr.callee);
+          const id = nextValue++;
+          curOps.push({
+            kind: "function-environment",
+            id,
+            callee,
+            start: 0,
+            end: 0,
+          });
+          return id;
+        }
+        case "record-read": {
+          const object = emitSiteExpr(expr.object);
+          if (recordReadDirectlyProven(expr)) {
+            const id = nextValue++;
+            curOps.push({
+              kind: "record-read",
+              id,
+              object,
+              record: expr.record,
+              field: expr.field,
+              start: 0,
+              end: 0,
+            });
+            return id;
+          }
+          const tmpSlot = slots.length;
+          slots.push(expr.fieldType);
+          const nextId = nextBlock++;
+          const trapId = nextBlock++;
+          flush({
+            kind: "record",
+            operation: "read",
+            object,
+            record: expr.record,
+            field: expr.field,
+            slot: tmpSlot,
+            consequent: nextId,
+            alternate: trapId,
+            start: 0,
+            end: 0,
+          });
+          added.push({
+            id: trapId,
+            instructions: [],
+            terminator: { kind: "trap", start: 0, end: 0 },
+          });
+          curId = nextId;
+          curOps = [];
+          const loaded = nextValue++;
+          curOps.push({
+            kind: "load",
+            id: loaded,
+            slot: tmpSlot,
+            start: 0,
+            end: 0,
+          });
+          return loaded;
+        }
+      }
+    }
+    const site = emitSiteExpr(cp.site);
+    const noneObj = nextValue++;
+    const absVal = nextValue++;
+    const t = cp.template;
+    const spillRecord = t.spillRecord;
+    const spillField = t.spillField;
+    curOps.push(
+      { kind: "general-none", id: noneObj, start: 0, end: 0 },
+      spillRecord !== undefined && spillField !== undefined
+        ? {
+            kind: "property-load",
+            id: absVal,
+            object: noneObj,
+            site,
+            record: t.record,
+            field: t.field,
+            count: t.count,
+            siteRecord: t.siteRecord,
+            siteField: t.siteField,
+            inherited: t.inherited,
+            entries: t.entries,
+            epochRecord: t.epochRecord,
+            epochField: t.epochField,
+            spillRecord,
+            spillField,
+            start: 0,
+            end: 0,
+          }
+        : {
+            kind: "property-load",
+            id: absVal,
+            object: noneObj,
+            site,
+            record: t.record,
+            field: t.field,
+            count: t.count,
+            siteRecord: t.siteRecord,
+            siteField: t.siteField,
+            inherited: t.inherited,
+            entries: t.entries,
+            epochRecord: t.epochRecord,
+            epochField: t.epochField,
+            start: 0,
+            end: 0,
+          },
+      { kind: "store", slot: absentSlot, value: absVal, start: 0, end: 0 },
+    );
+    flush({ kind: "jump", target: continuation, start: 0, end: 0 });
+    return entryId;
   }
 
   // Insert refreshes after each cold invalidating instruction. When a refresh
@@ -3721,6 +4522,7 @@ export function cacheLoopProperties(
     // points (only those requiring a GlobalCell.value branch diamond).
     const expanded: Instruction[] = [];
     const splitPoints: { index: number; refresh: RefreshSet }[] = [];
+    const isColdBlock = coldMissBlocks.has(block.id);
     for (let at = 0; at < current.instructions.length; at++) {
       const op = current.instructions[at];
       if (op === undefined) throw "property cache instruction invariant";
@@ -3734,9 +4536,16 @@ export function cacheLoopProperties(
         if (dirtyGlobalSlot.has(cg)) invalG.push(cg);
         else eagerG.push(cg);
       }
-      const eagerP: CachedProperty[] = refresh.props;
-      if (invalG.length > 0) {
-        emitDirtyInvalidation(invalG, expanded);
+      const allowDirtyProps = isColdBlock && !eagerPropOps.has(op);
+      const invalP: CachedProperty[] = [];
+      const eagerP: CachedProperty[] = [];
+      for (const cp of refresh.props) {
+        if (cp === undefined) continue;
+        if (allowDirtyProps && dirtyPropInfo.has(cp)) invalP.push(cp);
+        else eagerP.push(cp);
+      }
+      if (invalG.length > 0 || invalP.length > 0) {
+        emitDirtyInvalidation(invalG, invalP, expanded);
       }
       if (eagerG.length === 0 && eagerP.length === 0) continue;
       if (!refreshNeedsBranch(eagerG, eagerP)) {
@@ -3892,13 +4701,10 @@ export function cacheLoopProperties(
   }
 
   // Insert refresh chains on edges of invalidating terminators (record/cell
-  // writes). Note: if the block was split above, its terminator now lives in
-  // the last added segment; find it cleanly.
+  // writes). Record added edge-tail blocks per original block so dirty-loop
+  // latch redirection catches back-edges whose terminator was rewritten here.
+  const termEdgeTailIndices = new Map<number, number[]>();
   for (const [blockId, refresh] of termRefreshes) {
-    // Check replaced[blockId] first; if split, its original terminator moved to
-    // the last segment in `added`. Actually, if a block had an invalidating
-    // terminator AND was split, the terminator is on the last segment whose
-    // terminator matches `fn.blocks[blockId].terminator`.
     const origTerm = fn.blocks[blockId]?.terminator;
     if (
       origTerm === undefined ||
@@ -3933,22 +4739,38 @@ export function cacheLoopProperties(
       if (dirtyGlobalSlot.has(cg)) invalTermG.push(cg);
       else eagerTermG.push(cg);
     }
-    const eagerTermP: CachedProperty[] = refresh.props;
+    const allowDirtyTermProps = coldMissBlocks.has(blockId);
+    const invalTermP: CachedProperty[] = [];
+    const eagerTermP: CachedProperty[] = [];
+    for (const cp of refresh.props) {
+      if (cp === undefined) continue;
+      if (allowDirtyTermProps && dirtyPropInfo.has(cp)) invalTermP.push(cp);
+      else eagerTermP.push(cp);
+    }
     function buildTermEdgeTarget(continuation: number): number {
+      const startLen = added.length;
       let target =
         eagerTermG.length > 0 || eagerTermP.length > 0
           ? buildRefreshChain(eagerTermG, eagerTermP, continuation)
           : continuation;
-      if (invalTermG.length > 0) {
+      if (invalTermG.length > 0 || invalTermP.length > 0) {
         const invId = nextBlock++;
         const invOps: Instruction[] = [];
-        emitDirtyInvalidation(invalTermG, invOps);
+        emitDirtyInvalidation(invalTermG, invalTermP, invOps);
         added.push({
           id: invId,
           instructions: invOps,
           terminator: { kind: "jump", target, start: 0, end: 0 },
         });
         target = invId;
+      }
+      if (added.length > startLen) {
+        let list = termEdgeTailIndices.get(blockId);
+        if (list === undefined) {
+          list = [];
+          termEdgeTailIndices.set(blockId, list);
+        }
+        for (let idx = startLen; idx < added.length; idx++) list.push(idx);
       }
       return target;
     }
@@ -3993,8 +4815,13 @@ export function cacheLoopProperties(
     const pList: CachedProperty[] = [];
     if (pMap !== undefined) for (const [_k, p] of pMap) pList.push(p);
     const dirtySlot = dirtyLoopSlots.get(loop);
+    const absentSlot = dirtyLoopAbsentSlots.get(loop);
     let refreshEntry = buildRefreshChain(gList, pList, entryTerm.target);
     if (dirtySlot !== undefined) {
+      const firstProp = pList[0];
+      if (absentSlot !== undefined && firstProp !== undefined) {
+        refreshEntry = buildAbsentInit(firstProp, absentSlot, refreshEntry);
+      }
       const initCleanId = nextBlock++;
       const fVal = nextValue++;
       added.push({
@@ -4008,7 +4835,11 @@ export function cacheLoopProperties(
       refreshEntry = initCleanId;
 
       // Wire one shared dirty-check block across all latch back-edges to loop.header.
-      const latchRefreshEntry = buildRefreshChain(gList, [], loop.header);
+      const latchRefreshEntry = buildRefreshChain(
+        gList,
+        absentSlot !== undefined ? pList : [],
+        loop.header,
+      );
       const latchClearId = nextBlock++;
       const clearVal = nextValue++;
       added.push({
@@ -4064,6 +4895,17 @@ export function cacheLoopProperties(
         if (latchId === undefined) continue;
         const origLatch = fn.blocks[latchId];
         if (origLatch === undefined) continue;
+        const edgeIndices = termEdgeTailIndices.get(latchId);
+        if (edgeIndices !== undefined) {
+          for (const idx of edgeIndices) {
+            const edgeBlk = added[idx];
+            if (edgeBlk === undefined) continue;
+            const nextEdgeTerm = redirectToLatchCheck(edgeBlk.terminator);
+            if (nextEdgeTerm !== edgeBlk.terminator) {
+              added[idx] = { ...edgeBlk, terminator: nextEdgeTerm };
+            }
+          }
+        }
         let curLatch = replaced.get(latchId) ?? origLatch;
         let latchInAdded = -1;
         if (curLatch.terminator !== origLatch.terminator) {

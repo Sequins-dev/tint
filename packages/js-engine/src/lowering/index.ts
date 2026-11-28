@@ -11231,8 +11231,8 @@ function lowerScriptEntry(
             if (
               inlStmts !== undefined &&
               inlStmts.length > 0 &&
-              emittedNodes <= 2600 &&
-              currentInlineNodes + emittedNodes <= 14000
+              emittedNodes <= 1400 &&
+              currentInlineNodes + emittedNodes <= 4400
             ) {
               currentInlineCount++;
               currentInlineNodes += emittedNodes;

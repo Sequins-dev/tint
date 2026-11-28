@@ -3841,19 +3841,26 @@ function emitSingleCandidate(
           }
 
           // Recursive nested candidate method call (up to maxInlineDepth;
-          // limit polymorphic nested expansion at deeper levels).
+          // cap polymorphic and deep nested expansion to tiny leaf methods).
           const subCandidates = selectMethodCandidates(
             plan,
             callee,
             -1,
             evalArgs.length,
           );
+          let maxSubNodes = 0;
+          if (subCandidates !== undefined) {
+            for (const sc of subCandidates) {
+              if (sc !== undefined && sc.nodeCount > maxSubNodes)
+                maxSubNodes = sc.nodeCount;
+            }
+          }
           if (
             subCandidates !== undefined &&
             depth < maxInlineDepth &&
             (depth === 0 ||
-              (depth === 1 && subCandidates.length <= 2) ||
-              (depth === 2 && subCandidates.length === 1))
+              (depth === 1 && subCandidates.length <= 2 && maxSubNodes <= 48) ||
+              (depth === 2 && subCandidates.length === 1 && maxSubNodes <= 16))
           ) {
             const subRes = ctx.freshName("$isr");
             const subDone = ctx.freshName("$isd");
@@ -3937,10 +3944,21 @@ function emitSingleCandidate(
             evalArgs.push(emitIntoTemp(out, v, arg));
           }
           const subCandidates = plan.byIdentifier.get(callee.name);
+          let maxIdSubNodes = 0;
+          if (subCandidates !== undefined) {
+            for (const sc of subCandidates) {
+              if (sc !== undefined && sc.nodeCount > maxIdSubNodes)
+                maxIdSubNodes = sc.nodeCount;
+            }
+          }
           if (
             subCandidates !== undefined &&
             depth < maxInlineDepth &&
-            (depth < 2 || subCandidates.length === 1)
+            (depth === 0 ||
+              (depth === 1 && maxIdSubNodes <= 48) ||
+              (depth === 2 &&
+                subCandidates.length === 1 &&
+                maxIdSubNodes <= 16))
           ) {
             const subRes = ctx.freshName("$isr");
             const subDone = ctx.freshName("$isd");

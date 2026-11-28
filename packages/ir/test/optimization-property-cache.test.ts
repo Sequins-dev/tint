@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   verify,
+  type Block,
   type FunctionIR,
   type ModuleIR,
   type RecordLayout,
@@ -2413,4 +2414,502 @@ test("analyzeModulePropertySites resolves indirect createScriptPropertyCache cal
   assert.ok(mutatedShared !== undefined);
   assert.equal(mutatedShared.siteFieldName.get("10:0"), undefined);
   assert.equal(mutatedShared.siteFieldName.get("10:1"), undefined);
+});
+
+test("cacheLoopProperties resolves dominating receiver slot copies and chains 1-hop properties across pure multi-pred diamonds", () => {
+  // Mirrors `Plan.prototype.execute`:
+  //   slot 0 (`this`) is loop-invariant, copied inside loop to slot 5 (`$it`).
+  //   `this.v` -> slot 6, followed by a 2-pred pure diamond (like `isOrdinaryObject`),
+  //   followed by `this.v.elms` -> slot 7. Both loads must hoist.
+  const fn: FunctionIR = {
+    id: 0,
+    name: "receiverCopyAndDiamondChain",
+    exported: true,
+    // 0:this(general), 1:siteV(ref), 2:siteElms(ref), 3:flag(boolean),
+    // 4:i(number), 5:thisCopy(general), 6:v(general), 7:elms(general)
+    parameters: [0, 1, 2, 3],
+    slots: [
+      "general",
+      "reference",
+      "reference",
+      "boolean",
+      "number",
+      "general",
+      "general",
+      "general",
+    ],
+    returnType: "general",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...s },
+          { kind: "store", slot: 4, value: 0, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 4, ...s },
+          { kind: "constant", id: 2, value: 10, ...s },
+          { kind: "binary", id: 3, operator: "<", left: 1, right: 2, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 2,
+          alternate: 6,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          // Hot-path loop copy `thisCopy = this`
+          { kind: "load", id: 4, slot: 0, ...s },
+          { kind: "store", slot: 5, value: 4, ...s },
+          { kind: "load", id: 5, slot: 5, ...s },
+          { kind: "load", id: 6, slot: 1, ...s },
+          {
+            kind: "property-load",
+            id: 7,
+            object: 5,
+            site: 6,
+            ...propLayout,
+            ...s,
+          },
+          { kind: "store", slot: 6, value: 7, ...s },
+          { kind: "load", id: 8, slot: 3, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 8,
+          consequent: 3,
+          alternate: 4,
+          ...s,
+        },
+      },
+      // Pure 2-predecessor diamond (no invalidating ops, no writes to slot 6)
+      {
+        id: 3,
+        instructions: [],
+        terminator: { kind: "jump", target: 5, ...s },
+      },
+      {
+        id: 4,
+        instructions: [],
+        terminator: { kind: "jump", target: 5, ...s },
+      },
+      {
+        id: 5,
+        instructions: [
+          { kind: "load", id: 9, slot: 6, ...s },
+          { kind: "load", id: 10, slot: 2, ...s },
+          {
+            kind: "property-load",
+            id: 11,
+            object: 9,
+            site: 10,
+            ...propLayout,
+            ...s,
+          },
+          { kind: "store", slot: 7, value: 11, ...s },
+          { kind: "load", id: 12, slot: 4, ...s },
+          { kind: "constant", id: 13, value: 1, ...s },
+          { kind: "binary", id: 14, operator: "+", left: 12, right: 13, ...s },
+          { kind: "store", slot: 4, value: 14, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 6,
+        instructions: [{ kind: "load", id: 15, slot: 0, ...s }],
+        terminator: { kind: "return", value: 15, ...s },
+      },
+    ],
+  };
+  const module: ModuleIR = { records, functions: [fn] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const result = cacheLoopProperties(fn, module, 100000);
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 2);
+  assert.ok(
+    verify({ records, functions: [result.fn] }).ok,
+    JSON.stringify(verify({ records, functions: [result.fn] })),
+  );
+  // Both in-loop property-loads in b2 and b5 were rewritten to loads.
+  assert.equal(
+    result.fn.blocks[2]!.instructions.some((op) => op.kind === "property-load"),
+    false,
+  );
+  assert.equal(
+    result.fn.blocks[5]!.instructions.some((op) => op.kind === "property-load"),
+    false,
+  );
+});
+
+test("cacheLoopProperties treats safe own-property stores as disjoint from length loads", () => {
+  // Record 8 holds immutable $pc fields: field 0 -> "length", field 1 -> "value".
+  // Record 9 is a PropertySite layout with a transition entry at field 2.
+  const tableRecords: readonly RecordLayout[] = [
+    ...records,
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "reference", mutable: false },
+      ],
+    },
+    {
+      byteLength: 48,
+      fields: [
+        { offset: 8, type: "reference", mutable: true },
+        { offset: 16, type: "number", mutable: true },
+        { offset: 24, type: "optional-reference", mutable: true },
+        { offset: 32, type: "number", mutable: true },
+        { offset: 40, type: "reference", mutable: true },
+      ],
+    },
+  ];
+  const storeSiteLayout = { ...propLayout, siteRecord: 9 };
+  const fn: FunctionIR = {
+    id: 0,
+    name: "disjointValueStoreAndLengthLoad",
+    exported: true,
+    // 0:obj(general), 1:pcTable(ref), 2:val(general), 3:i(number), 4:siteLen(ref), 5:siteVal(ref), 6:out(general)
+    parameters: [0, 1, 2],
+    slots: [
+      "general",
+      "reference",
+      "general",
+      "number",
+      "reference",
+      "reference",
+      "general",
+    ],
+    returnType: "general",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...s },
+          { kind: "store", slot: 3, value: 0, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 3, ...s },
+          { kind: "constant", id: 2, value: 10, ...s },
+          { kind: "binary", id: 3, operator: "<", left: 1, right: 2, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 2,
+          alternate: 5,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 4, slot: 1, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 4,
+          record: 8,
+          field: 0,
+          slot: 4,
+          consequent: 3,
+          alternate: 6,
+          ...s,
+        },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 5, slot: 0, ...s },
+          { kind: "load", id: 6, slot: 4, ...s },
+          {
+            kind: "property-load",
+            id: 7,
+            object: 5,
+            site: 6,
+            ...propLayout,
+            ...s,
+          },
+          { kind: "store", slot: 6, value: 7, ...s },
+          { kind: "load", id: 8, slot: 1, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 8,
+          record: 8,
+          field: 1,
+          slot: 5,
+          consequent: 4,
+          alternate: 6,
+          ...s,
+        },
+      },
+      {
+        id: 4,
+        instructions: [
+          { kind: "load", id: 9, slot: 0, ...s },
+          { kind: "load", id: 10, slot: 2, ...s },
+          { kind: "load", id: 11, slot: 5, ...s },
+          {
+            kind: "property-store",
+            id: 12,
+            object: 9,
+            value: 10,
+            site: 11,
+            ...storeSiteLayout,
+            ...s,
+          },
+          { kind: "load", id: 13, slot: 3, ...s },
+          { kind: "constant", id: 14, value: 1, ...s },
+          { kind: "binary", id: 15, operator: "+", left: 13, right: 14, ...s },
+          { kind: "store", slot: 3, value: 15, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 5,
+        instructions: [{ kind: "load", id: 16, slot: 0, ...s }],
+        terminator: { kind: "return", value: 16, ...s },
+      },
+      { id: 6, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  };
+  const module: ModuleIR = { records: tableRecords, functions: [fn] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const shared = {
+    mutatedRecordFields: new Set<string>(),
+    siteFieldName: new Map<string, string>([
+      ["8:0", "length"],
+      ["8:1", "value"],
+    ]),
+    visited: 0,
+  };
+  const result = cacheLoopProperties(fn, module, 100000, undefined, shared);
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 1);
+  assert.ok(
+    verify({ records: tableRecords, functions: [result.fn] }).ok,
+    JSON.stringify(verify({ records: tableRecords, functions: [result.fn] })),
+  );
+  // Only 1 property-load total (in preheader): zero refresh after property-store("value")!
+  let propLoads = 0;
+  for (const blk of result.fn.blocks) {
+    if (blk === undefined) continue;
+    for (const op of blk.instructions) {
+      if (op?.kind === "property-load") propLoads++;
+    }
+  }
+  assert.equal(propLoads, 1);
+});
+
+test("cacheLoopProperties uses dirty-flag absentSlot on cold IC miss blocks while keeping warm conditional calls eager", () => {
+  // Loop caches 2 properties and has 14 cold `general-is(absent)` IC miss blocks
+  // (28 cold invalidation pairs > 24 threshold) plus 1 warm conditional call.
+  // Cold miss blocks invalidate via `absentSlot` (zero property-loads); the
+  // single warm conditional call refreshes eagerly; latch re-warms once.
+  const invalidator = epochWriterHelper;
+  const blocks: Block[] = [];
+  let nextId = 0;
+  // b0: preheader (counter = 0 -> b1)
+  const c0 = nextId++;
+  blocks.push({
+    id: 0,
+    instructions: [
+      { kind: "constant", id: c0, value: 0, ...s },
+      { kind: "store", slot: 4, value: c0, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  const warmTestId = 3 + 14 * 2; // 31
+  const warmCallId = warmTestId + 1; // 32
+  const latchId = warmTestId + 2; // 33
+  const exitId = warmTestId + 3; // 34
+  // b1: header (counter < 10 -> b2 else exit)
+  const lCnt = nextId++,
+    cLim = nextId++,
+    cmp = nextId++;
+  blocks.push({
+    id: 1,
+    instructions: [
+      { kind: "load", id: lCnt, slot: 4, ...s },
+      { kind: "constant", id: cLim, value: 10, ...s },
+      { kind: "binary", id: cmp, operator: "<", left: lCnt, right: cLim, ...s },
+    ],
+    terminator: {
+      kind: "branch",
+      condition: cmp,
+      consequent: 2,
+      alternate: exitId,
+      ...s,
+    },
+  });
+  // b2: two loop-invariant property-loads (siteA=slot 1, siteB=slot 2)
+  const lObj1 = nextId++,
+    lS1 = nextId++,
+    p1 = nextId++,
+    lObj2 = nextId++,
+    lS2 = nextId++,
+    p2 = nextId++;
+  blocks.push({
+    id: 2,
+    instructions: [
+      { kind: "load", id: lObj1, slot: 0, ...s },
+      { kind: "load", id: lS1, slot: 1, ...s },
+      {
+        kind: "property-load",
+        id: p1,
+        object: lObj1,
+        site: lS1,
+        ...propLayout,
+        ...s,
+      },
+      { kind: "store", slot: 6, value: p1, ...s },
+      { kind: "load", id: lObj2, slot: 0, ...s },
+      { kind: "load", id: lS2, slot: 2, ...s },
+      {
+        kind: "property-load",
+        id: p2,
+        object: lObj2,
+        site: lS2,
+        ...propLayout,
+        ...s,
+      },
+      { kind: "store", slot: 7, value: p2, ...s },
+    ],
+    terminator: { kind: "jump", target: 3, ...s },
+  });
+  // 14 cold `general-is(absent)` IC miss branches (blocks 3..30)
+  for (let k = 0; k < 14; k++) {
+    const testId = 3 + k * 2;
+    const coldId = 4 + k * 2;
+    const nextTarget = k === 13 ? warmTestId : 5 + k * 2;
+    const lVal = nextId++,
+      isAbs = nextId++;
+    blocks.push({
+      id: testId,
+      instructions: [
+        { kind: "load", id: lVal, slot: 6, ...s },
+        { kind: "general-is", id: isAbs, value: lVal, type: "absent", ...s },
+      ],
+      terminator: {
+        kind: "branch",
+        condition: isAbs,
+        consequent: coldId,
+        alternate: nextTarget,
+        ...s,
+      },
+    });
+    const lEp = nextId++,
+      callRes = nextId++;
+    blocks.push({
+      id: coldId,
+      instructions: [
+        { kind: "load", id: lEp, slot: 3, ...s },
+        { kind: "call", id: callRes, target: 1, arguments: [lEp], ...s },
+      ],
+      terminator: { kind: "jump", target: nextTarget, ...s },
+    });
+  }
+  // b31/b32: 1 warm conditional user call (plain boolean flag, NOT an IC miss)
+  const lFlag = nextId++;
+  blocks.push({
+    id: warmTestId,
+    instructions: [{ kind: "load", id: lFlag, slot: 5, ...s }],
+    terminator: {
+      kind: "branch",
+      condition: lFlag,
+      consequent: warmCallId,
+      alternate: latchId,
+      ...s,
+    },
+  });
+  const lEpWarm = nextId++,
+    warmCallRes = nextId++;
+  blocks.push({
+    id: warmCallId,
+    instructions: [
+      { kind: "load", id: lEpWarm, slot: 3, ...s },
+      { kind: "call", id: warmCallRes, target: 1, arguments: [lEpWarm], ...s },
+    ],
+    terminator: { kind: "jump", target: latchId, ...s },
+  });
+  // b33: latch
+  const lCur = nextId++,
+    cOne = nextId++,
+    inc = nextId++;
+  blocks.push({
+    id: latchId,
+    instructions: [
+      { kind: "load", id: lCur, slot: 4, ...s },
+      { kind: "constant", id: cOne, value: 1, ...s },
+      { kind: "binary", id: inc, operator: "+", left: lCur, right: cOne, ...s },
+      { kind: "store", slot: 4, value: inc, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  // b34: exit
+  const retV = nextId++;
+  blocks.push({
+    id: exitId,
+    instructions: [{ kind: "load", id: retV, slot: 0, ...s }],
+    terminator: { kind: "return", value: retV, ...s },
+  });
+
+  const fn: FunctionIR = {
+    id: 0,
+    name: "dirtyPropsColdVsWarm",
+    exported: true,
+    // 0:obj(general), 1:siteA(ref), 2:siteB(ref), 3:epochRef(ref),
+    // 4:i(number), 5:warmFlag(boolean), 6:outA(general), 7:outB(general)
+    parameters: [0, 1, 2, 3, 5],
+    slots: [
+      "general",
+      "reference",
+      "reference",
+      "reference",
+      "number",
+      "boolean",
+      "general",
+      "general",
+    ],
+    returnType: "general",
+    entry: 0,
+    blocks,
+  };
+  const module: ModuleIR = { records, functions: [fn, invalidator] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const result = cacheLoopProperties(fn, module, 100000);
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 2);
+  const outModule: ModuleIR = { records, functions: [result.fn, invalidator] };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  // Total property-loads: 1 preheader absent-init + 2 preheader probes +
+  // 2 warm-call eager refreshes + 2 latch refreshes = 7 (NOT 1 + 2 + 15*2 = 33!).
+  let propLoads = 0;
+  for (const blk of result.fn.blocks) {
+    if (blk === undefined) continue;
+    for (const op of blk.instructions) {
+      if (op?.kind === "property-load") propLoads++;
+    }
+  }
+  assert.equal(propLoads, 7);
+  // Warm call block b32 kept its 2 eager property-load refreshes in-place.
+  const warmLoads = result.fn.blocks[warmCallId]!.instructions.filter(
+    (op) => op?.kind === "property-load",
+  ).length;
+  assert.equal(warmLoads, 2);
 });
