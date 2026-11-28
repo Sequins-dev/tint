@@ -37,3 +37,7 @@ timer and console globals.
 `runtime-os.d.ts`, `runtime-ffi.d.ts`, `runtime-crypto.d.ts`, and
 `runtime-worker-threads.d.ts` describe the platform, foreign-call, crypto,
 and worker exports, including the standard `structuredClone` global.
+
+`runtime-test.d.ts` describes the ESM test runner, lifecycle hooks, test
+assertions, and mock trackers. Mock signatures and call records retain the
+types of the functions or methods under test.

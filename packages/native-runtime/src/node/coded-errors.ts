@@ -21,7 +21,8 @@ export type NodeErrorCode =
   | "ERR_STREAM_PREMATURE_CLOSE"
   | "ERR_STREAM_PUSH_AFTER_EOF"
   | "ERR_STREAM_WRITE_AFTER_END"
-  | "ERR_UNHANDLED_ERROR";
+  | "ERR_UNHANDLED_ERROR"
+  | "ERR_TEST_FAILURE";
 
 export function codedError<Failure extends Error, Code extends NodeErrorCode>(
   error: Failure,

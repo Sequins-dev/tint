@@ -70,6 +70,13 @@ compilation, `node:perf_hooks`, `node:diagnostics_channel`,
 `node:async_hooks` starting with AsyncLocalStorage, and `node:module`
 with ESM-only utilities and hooks.
 
+M2.P1 provides an in-process `node:test` runner. Test bodies and hooks use
+the isolate's Promise, next-tick and timer scheduling. The runner executes
+tests serially and reports individual results through console. Node's CLI
+runner, file discovery, reporters, process isolation, snapshots and advanced
+mock helpers are outside this phase. Suite registration uses synchronous
+callback scope. Root teardown hooks run when the runner drains its queue.
+
 ## Milestone 3 · File and streaming I/O
 
 Widen `node:fs` sync operations first through `tint:c/*`, then async
