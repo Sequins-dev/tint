@@ -2702,3 +2702,194 @@ test("CFG expansion spills typed-array reference-value results with their concre
   assert.deepEqual(verify(result.module), { ok: true });
   assert.ok(result.module.functions[0]!.slots.includes("Uint8Array"));
 });
+
+test("inlines single-fallback packed array append helpers into hot scriptEntry blocks but not cold blocks", () => {
+  const module: ModuleIR = {
+    records: [
+      {
+        byteLength: 24,
+        fields: [{ offset: 16, type: "Float64Array", mutable: false }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "scriptLoop",
+        exported: false,
+        scriptEntry: true,
+        parameters: [0, 1, 2, 3],
+        slots: [
+          "general",
+          "general",
+          "general",
+          "optional-reference",
+          "reference",
+        ],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "general-is", id: 1, value: 0, type: "number", ...span },
+              { kind: "constant", id: 2, value: 4, ...span },
+              {
+                kind: "array-new",
+                id: 3,
+                type: "Float64Array",
+                length: 2,
+                ...span,
+              },
+              { kind: "record-new", id: 4, record: 0, arguments: [3], ...span },
+              { kind: "store", slot: 4, value: 4, ...span },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 1,
+              consequent: 1,
+              alternate: 2,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [
+              { kind: "load", id: 5, slot: 3, ...span },
+              { kind: "load", id: 6, slot: 1, ...span },
+              { kind: "load", id: 7, slot: 4, ...span },
+              { kind: "call", id: 8, target: 1, arguments: [5, 6, 7], ...span },
+              { kind: "general-wrap", id: 9, value: 8, ...span },
+            ],
+            terminator: { kind: "return", value: 9, ...span },
+          },
+          {
+            id: 2,
+            instructions: [
+              { kind: "load", id: 10, slot: 3, ...span },
+              { kind: "load", id: 11, slot: 1, ...span },
+              { kind: "load", id: 12, slot: 4, ...span },
+              {
+                kind: "call",
+                id: 13,
+                target: 1,
+                arguments: [10, 11, 12],
+                ...span,
+              },
+            ],
+            terminator: {
+              kind: "throw-literal",
+              value: "cold",
+              ...span,
+            },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "scriptArrayPushFastLike",
+        exported: false,
+        parameters: [0, 1, 2],
+        slots: ["optional-reference", "general", "reference", "Float64Array"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 1, ...span },
+              { kind: "general-is", id: 1, value: 0, type: "number", ...span },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 1,
+              consequent: 1,
+              alternate: 2,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "load", id: 2, slot: 2, ...span }],
+            terminator: {
+              kind: "record",
+              object: 2,
+              record: 0,
+              field: 0,
+              operation: "read",
+              slot: 3,
+              consequent: 3,
+              alternate: 2,
+              ...span,
+            },
+          },
+          {
+            id: 2,
+            instructions: [
+              { kind: "load", id: 8, slot: 2, ...span },
+              { kind: "load", id: 9, slot: 1, ...span },
+              { kind: "call", id: 10, target: 2, arguments: [8, 9], ...span },
+            ],
+            terminator: { kind: "return", value: 10, ...span },
+          },
+          {
+            id: 3,
+            instructions: [
+              { kind: "load", id: 3, slot: 1, ...span },
+              {
+                kind: "general-value",
+                id: 4,
+                value: 3,
+                type: "number",
+                ...span,
+              },
+              { kind: "constant", id: 5, value: 0, ...span },
+              { kind: "load", id: 6, slot: 3, ...span },
+              {
+                kind: "array-write",
+                array: 6,
+                index: 5,
+                value: 4,
+                ...span,
+              },
+              { kind: "constant", id: 7, value: 1, ...span },
+            ],
+            terminator: { kind: "return", value: 7, ...span },
+          },
+        ],
+      },
+      {
+        id: 2,
+        name: "slowFallback",
+        exported: false,
+        import: true,
+        parameters: [0, 1],
+        slots: ["reference", "general"],
+        returnType: "number",
+        entry: 0,
+        blocks: [],
+      },
+    ],
+  };
+  assert.deepEqual(verify(module), { ok: true });
+  const result = inlineSmallFunctions(module, 100000)!;
+  assert.equal(result.inlined, 1);
+  assert.deepEqual(verify(result.module), { ok: true });
+  const caller = result.module.functions[0]!;
+  // Hot path inlined the array-write directly and retained only the slow fallback call (2);
+  // cold throw block kept its direct call to helper (1).
+  assert.ok(
+    caller.blocks.some((b) =>
+      b.instructions.some((op) => op.kind === "array-write"),
+    ),
+  );
+  const coldBlock = caller.blocks.find(
+    (b) => b.terminator.kind === "throw-literal",
+  )!;
+  assert.deepEqual(
+    coldBlock.instructions
+      .filter((op) => op.kind === "call")
+      .map((op) => op.target),
+    [1],
+  );
+});

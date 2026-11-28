@@ -370,6 +370,46 @@ function isScriptObjectAllocator(fn: FunctionIR, module: ModuleIR): boolean {
   }
   return wideRecordNew === 1 && otherRecordNew === 0 && calls <= 1;
 }
+/** Steady-state packed array append fast path (`scriptArrayPushFast`):
+ * returns `number`, takes `(optional-reference, general, reference)`, performs
+ * no heap allocations, writes to a typed array, and has a single cold fallback
+ * `call` (`scriptArrayPushGeneralFast`). Exempt from the `scriptEntry`
+ * `effectful` filter on hot blocks so steady-state `Array.prototype.push` stays
+ * inline in JS loops. */
+function isScriptArrayFastHelper(fn: FunctionIR): boolean {
+  if (fn.returnType !== "number" || fn.parameters.length !== 3) return false;
+  const p0 = fn.parameters[0],
+    p1 = fn.parameters[1],
+    p2 = fn.parameters[2];
+  if (p0 === undefined || p1 === undefined || p2 === undefined) return false;
+  if (
+    fn.slots[p0] !== "optional-reference" ||
+    fn.slots[p1] !== "general" ||
+    fn.slots[p2] !== "reference"
+  )
+    return false;
+  let calls = 0,
+    writesArray = false;
+  for (const block of fn.blocks) {
+    if (block === undefined) return false;
+    for (const op of block.instructions) {
+      if (op === undefined) return false;
+      if (
+        op.kind === "record-new" ||
+        op.kind === "reference-vector-new" ||
+        op.kind === "call-indirect"
+      )
+        return false;
+      if (op.kind === "call") {
+        if (op.target === fn.id) return false;
+        calls++;
+        if (calls > 1) return false;
+      } else if (op.kind === "array-write" || op.kind === "array-store")
+        writesArray = true;
+    }
+  }
+  return calls === 1 && writesArray;
+}
 /** Most non-trap blocks of an inlined scalar or void callee. */
 function maxCalleeBlocks(guarded: boolean): number {
   return guarded ? 32 : 24;
@@ -497,6 +537,7 @@ export function inlineSmallFunctions(
     directCallers = new Uint32Array(module.functions.length),
     intrinsic = new Uint8Array(module.functions.length),
     allocator = new Uint8Array(module.functions.length),
+    arrayFast = new Uint8Array(module.functions.length),
     costs: number[] = [];
   let hasScriptEntries = false;
   for (const fn of module.functions) {
@@ -684,6 +725,12 @@ export function inlineSmallFunctions(
     if (eligible[fn.id] !== 0) {
       if (isAllocator) allocator[fn.id] = 1;
       else if (isScriptInlineIntrinsic(fn)) intrinsic[fn.id] = 1;
+      else if (
+        hasScriptEntries &&
+        fn.scriptEntry !== true &&
+        isScriptArrayFastHelper(fn)
+      )
+        arrayFast[fn.id] = 1;
     }
     costs[fn.id] = expansion;
   }
@@ -769,6 +816,7 @@ export function inlineSmallFunctions(
             : originalCount + 128,
       referenceAllowance = 384,
       allocatorInlines = 0,
+      arrayFastInlines = 0,
       changed = false;
     // For JS script entries, identify blocks that can reach a return terminator.
     // Blocks that only terminate in throw/trap (guard failure paths) stay cold
@@ -857,6 +905,8 @@ export function inlineSmallFunctions(
           cost = callee === undefined ? 0 : (costs[callee.id] ?? 0),
           isAllocatorCallee =
             callee !== undefined && allocator[callee.id] === 1,
+          isArrayFastCallee =
+            callee !== undefined && arrayFast[callee.id] === 1,
           isScriptIntrinsic =
             callee !== undefined && intrinsic[callee.id] === 1,
           allowAllocator =
@@ -865,7 +915,13 @@ export function inlineSmallFunctions(
             !coldScriptBlock &&
             fn.blocks.length <= 8000 &&
             allocatorInlines < 48,
-          isIntrinsic = isScriptIntrinsic || allowAllocator;
+          allowArrayFast =
+            isArrayFastCallee &&
+            fn.scriptEntry === true &&
+            !coldScriptBlock &&
+            fn.blocks.length <= 4000 &&
+            arrayFastInlines < 16,
+          isIntrinsic = isScriptIntrinsic || allowAllocator || allowArrayFast;
         if (
           op.kind !== "call" ||
           callee === undefined ||
@@ -2074,6 +2130,7 @@ export function inlineSmallFunctions(
             inline: callInline,
           });
         if (allowAllocator) allocatorInlines++;
+        if (allowArrayFast) arrayFastInlines++;
         if (!isIntrinsic) {
           allowance -= cost;
           if (eligible[callee.id] === 2) referenceAllowance -= cost;
