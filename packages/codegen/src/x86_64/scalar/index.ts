@@ -5650,6 +5650,45 @@ export function emitModule(
           define(op.id, "optional-reference");
           return;
         }
+        case "global-chain": {
+          const epochRef = recordField(op.siteRecord, op.epochRefField),
+            epochValue = recordField(op.epochBoxRecord, op.epochValueField),
+            epoch = recordField(op.siteRecord, op.epochField),
+            cell = recordField(op.siteRecord, op.cellField),
+            cellValue = recordField(op.cellRecord, op.cellValueField),
+            root = recordField(op.siteRecord, op.rootField),
+            valueField = recordField(op.siteRecord, op.valueField);
+          const site = fnLabel + ":global-chain:" + String(op.id);
+          const missed = site + ":miss",
+            done = site + ":done";
+          emit({ op: "mov", dst: gpr(10), src: frame(home(op.site)) });
+          emit({ op: "mov", dst: r9, src: mem(10, epochRef.offset) });
+          emit({ op: "mov", dst: scratch, src: mem(9, epochValue.offset) });
+          emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
+          branch(emit, "ne", missed);
+          emit({ op: "mov", dst: r9, src: mem(10, cell.offset) });
+          emit({ op: "test", dst: r9, src: r9 });
+          branch(emit, "e", missed);
+          emit({ op: "cmp", dst: mem(9, cellValue.offset), src: imm(5) });
+          branch(emit, "ne", missed);
+          emit({ op: "mov", dst: scratch, src: mem(9, cellValue.offset + 8) });
+          emit({ op: "cmp", dst: scratch, src: mem(10, root.offset) });
+          branch(emit, "ne", missed);
+          emit({
+            op: "mov",
+            dst: scratch,
+            src: mem(10, valueField.offset + 8),
+          });
+          emit({ op: "mov", dst: frame(home(op.id) + 8), src: scratch });
+          emit({ op: "mov", dst: rax, src: mem(10, valueField.offset) });
+          emit({ op: "jmp", target: label(done) });
+          emit({ op: "label", name: missed });
+          emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
+          emit({ op: "xor", dst: eax, src: eax });
+          emit({ op: "label", name: done });
+          define(op.id, "general");
+          return;
+        }
         case "element-load":
         case "element-store": {
           // See the AArch64 emission: the object's record descriptor, its

@@ -695,6 +695,9 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "warmOrdinaryDataProperty",
     "packedGeneralElement",
     "storePackedGeneralElement",
+    "createGlobalChainCache",
+    "cachedGlobalChain",
+    "absentGlobalChainValue",
   ];
   const old = {
     ...snapshot,
@@ -712,7 +715,8 @@ test("historical captures keep their managed vocabulary and adapter", async () =
       if (input.id === "packages/js-runtime/src/environments/global/index.ts") {
         const source = new TextDecoder()
           .decode(input.bytes)
-          .replace("  cachedGlobalIdentifierCell,\n", "");
+          .replace("  cachedGlobalIdentifierCell,\n", "")
+          .replace("  resolveGlobalChain,\n", "");
         return { ...input, bytes: new TextEncoder().encode(source) };
       }
       if (input.id !== "packages/js-engine/src/lowering/index.ts") return input;
@@ -748,8 +752,10 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // scriptAtomicsStoreFast and scriptAtomicsInt32View; M2 adds
   // markForwardingConstructor, createConstructSite, warmConstructSite,
   // createConstructedObject1..8, warmOrdinaryDataProperty and numberPower;
-  // M3 adds packedGeneralElement and storePackedGeneralElement.
-  assert.equal(current.values.length, 211);
+  // M3 adds packedGeneralElement and storePackedGeneralElement;
+  // global-chain caches add createGlobalChainCache, cachedGlobalChain,
+  // absentGlobalChainValue and resolveGlobalChain.
+  assert.equal(current.values.length, 215);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

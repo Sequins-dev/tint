@@ -110,6 +110,12 @@ export function traceModuleReferences(
           includeRecord(op.globalRecord);
           includeRecord(op.globalObjectRecord);
           includeRecord(op.cacheRecord);
+          const cellRecord = op.cellRecord;
+          if (cellRecord !== undefined) includeRecord(cellRecord);
+        } else if (op.kind === "global-chain") {
+          includeRecord(op.siteRecord);
+          includeRecord(op.epochBoxRecord);
+          includeRecord(op.cellRecord);
         } else if (
           op.kind === "element-load" ||
           op.kind === "element-store" ||

@@ -92,7 +92,24 @@ export type RecordOperation =
   | "script-construct-entry"
   /** `(start: EnvironmentScope, cache: GlobalIdentifierCache):
    * Descriptor | undefined`: read a cached global data cell (IR global-cell). */
-  | "global-cell";
+  | "global-cell"
+  /** `(site: GlobalChainCache): unknown`: read a cached static global-root
+   * member chain (IR global-chain). */
+  | "global-chain";
+
+/** The record fields a global-chain binding reads (IR global-chain). */
+export interface GlobalChainLayout {
+  readonly siteRecord: number;
+  readonly epochRefField: number;
+  readonly epochBoxRecord: number;
+  readonly epochValueField: number;
+  readonly epochField: number;
+  readonly cellField: number;
+  readonly cellRecord: number;
+  readonly cellValueField: number;
+  readonly rootField: number;
+  readonly valueField: number;
+}
 
 /** The record fields a global-cell binding reads (IR global-cell). */
 export interface GlobalCellLayout {
@@ -110,6 +127,7 @@ export interface GlobalCellLayout {
   readonly cacheLexicalEpochField: number;
   readonly cacheObjectEpochField: number;
   readonly cacheCellField: number;
+  readonly cellRecord?: number;
 }
 
 /** The record fields a script-entry binding reads (IR script-entry). */
@@ -832,6 +850,7 @@ export function bindGlobalCell(
   layout: GlobalCellLayout,
   span: Span,
 ): FunctionIR {
+  const cellRecord = layout.cellRecord;
   return boundBody(
     fn,
     [scope, cache],
@@ -856,6 +875,37 @@ export function bindGlobalCell(
       cacheLexicalEpochField: layout.cacheLexicalEpochField,
       cacheObjectEpochField: layout.cacheObjectEpochField,
       cacheCellField: layout.cacheCellField,
+      ...(cellRecord === undefined ? {} : { cellRecord }),
+    }),
+    span,
+  );
+}
+/** The body of a global-chain binding: one global-chain instruction. */
+export function bindGlobalChain(
+  fn: FunctionIR,
+  site: number,
+  layout: GlobalChainLayout,
+  span: Span,
+): FunctionIR {
+  return boundBody(
+    fn,
+    [site],
+    (loaded): Instruction => ({
+      start: span.start,
+      end: span.end,
+      kind: "global-chain",
+      id: loaded.length,
+      site: loaded[0] ?? -1,
+      siteRecord: layout.siteRecord,
+      epochRefField: layout.epochRefField,
+      epochBoxRecord: layout.epochBoxRecord,
+      epochValueField: layout.epochValueField,
+      epochField: layout.epochField,
+      cellField: layout.cellField,
+      cellRecord: layout.cellRecord,
+      cellValueField: layout.cellValueField,
+      rootField: layout.rootField,
+      valueField: layout.valueField,
     }),
     span,
   );

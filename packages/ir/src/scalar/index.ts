@@ -1117,7 +1117,8 @@ export function verify(
                 cacheGlobal = cacheFields?.[op.cacheGlobalField],
                 cacheLexicalEpoch = cacheFields?.[op.cacheLexicalEpochField],
                 cacheObjectEpoch = cacheFields?.[op.cacheObjectEpochField],
-                cacheCell = cacheFields?.[op.cacheCellField];
+                cacheCell = cacheFields?.[op.cacheCellField],
+                cellRecord = op.cellRecord;
               if (
                 !natural(op.scopeRecord) ||
                 !natural(op.declarativeField) ||
@@ -1142,13 +1143,55 @@ export function verify(
                 !plainRecordField(cacheGlobal, "optional-reference") ||
                 !plainRecordField(cacheLexicalEpoch, "number") ||
                 !plainRecordField(cacheObjectEpoch, "number") ||
-                !plainRecordField(cacheCell, "optional-reference")
+                !plainRecordField(cacheCell, "optional-reference") ||
+                (cellRecord !== undefined &&
+                  (!natural(cellRecord) ||
+                    module.records?.[cellRecord] === undefined))
               )
                 fail(
                   "TYPE",
                   "global cell resolution requires scope, global, global-object and cache fields",
                 );
               define(op.id, "optional-reference");
+              break;
+            }
+            case "global-chain": {
+              hasRecordReads = true;
+              equal(use(op.site), "reference");
+              const siteFields = module.records?.[op.siteRecord]?.fields,
+                epochBoxFields = module.records?.[op.epochBoxRecord]?.fields,
+                cellFields = module.records?.[op.cellRecord]?.fields;
+              const epochRef = siteFields?.[op.epochRefField],
+                epochValue = epochBoxFields?.[op.epochValueField],
+                epoch = siteFields?.[op.epochField],
+                cell = siteFields?.[op.cellField],
+                cellValue = cellFields?.[op.cellValueField],
+                root = siteFields?.[op.rootField],
+                value = siteFields?.[op.valueField];
+              if (
+                !natural(op.siteRecord) ||
+                !natural(op.epochRefField) ||
+                !natural(op.epochBoxRecord) ||
+                !natural(op.epochValueField) ||
+                !natural(op.epochField) ||
+                !natural(op.cellField) ||
+                !natural(op.cellRecord) ||
+                !natural(op.cellValueField) ||
+                !natural(op.rootField) ||
+                !natural(op.valueField) ||
+                !plainRecordField(epochRef, "reference") ||
+                !plainRecordField(epochValue, "number") ||
+                !plainRecordField(epoch, "number") ||
+                !plainRecordField(cell, "optional-reference") ||
+                !plainRecordField(cellValue, "general") ||
+                !plainRecordField(root, "optional-reference") ||
+                !plainRecordField(value, "general")
+              )
+                fail(
+                  "TYPE",
+                  "global chain lookup requires site, epoch-box and cell fields",
+                );
+              define(op.id, "general");
               break;
             }
             case "element-load":

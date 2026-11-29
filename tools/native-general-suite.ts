@@ -2209,7 +2209,104 @@ export function sections() {
     milestone3PolymorphicStoreAndForwarding(),
     milestone4DirectTargetsAndCaches(),
     milestone5InlineMethodsAndCaches(),
+    globalChainCaches(),
   ];
+}
+function globalChainCaches() {
+  const out = [];
+  // 1. Steady-state 1-hop, 2-hop, 3-hop namespace chains + inlined method reading global chain.
+  function Vec(x, y) { this.x = x; this.y = y; }
+  Vec.prototype = {
+    add(a, b) { return new __gcNs.sub.Vec(a.x + b.x, a.y + b.y); },
+    sum() { return this.x + this.y; },
+  };
+  globalThis.__gcNs = {
+    tag: 7,
+    sub: { Vec: Vec },
+  };
+  function readOneHop() { return __gcNs.tag; }
+  function readTwoHop() { return __gcNs.sub.Vec; }
+  function readThreeHop() { return __gcNs.sub.Vec.prototype; }
+  function addViaChain(a, b) {
+    return __gcNs.sub.Vec.prototype.add(a, b);
+  }
+  const v1 = new Vec(1, 2);
+  const v2 = new Vec(3, 4);
+  let sum = 0;
+  for (let i = 0; i < 16; i++) {
+    sum += readOneHop() + addViaChain(v1, v2).sum();
+  }
+  out.push(sum, readTwoHop() === Vec, readThreeHop() === Vec.prototype);
+
+  // 2. Leaf and intermediate mutations invalidate immediately.
+  function AltVec(x, y) { this.x = x * 10; this.y = y * 10; }
+  AltVec.prototype = { sum() { return this.x + this.y; } };
+  __gcNs.tag = 99;
+  __gcNs.sub.Vec = AltVec;
+  out.push(readOneHop(), readTwoHop() === AltVec, readThreeHop() === AltVec.prototype);
+  __gcNs.sub = { Vec: Vec };
+  out.push(readTwoHop() === Vec);
+
+  // 3. Root global reassignment invalidates immediately.
+  globalThis.__gcNs = { tag: 123, sub: { Vec: AltVec } };
+  out.push(readOneHop(), readTwoHop() === AltVec);
+
+  // 4. Redefining leaf or root as a getter runs getter on every read.
+  let leafGets = 0;
+  Object.defineProperty(__gcNs, "tag", {
+    configurable: true,
+    get() { leafGets++; return 500 + leafGets; },
+  });
+  out.push(readOneHop(), readOneHop(), leafGets);
+  let rootGets = 0;
+  const getterObj = { tag: 77, sub: { Vec: Vec } };
+  Object.defineProperty(globalThis, "__gcNs", {
+    configurable: true,
+    get() { rootGets++; return getterObj; },
+  });
+  out.push(readOneHop(), readTwoHop() === Vec, rootGets);
+  delete globalThis.__gcNs;
+
+  // 5. Proxy intermediate trap runs on every read.
+  let proxyGets = 0;
+  globalThis.__gcNs = new Proxy({ tag: 11, sub: { Vec: Vec } }, {
+    get(target, prop, receiver) {
+      proxyGets++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  out.push(readOneHop(), readTwoHop() === Vec, proxyGets);
+
+  // 6. Inherited leaf property invalidated by prototype mutation.
+  const baseProto = { val: 41 };
+  const inheritedRoot = Object.create(baseProto);
+  globalThis.__gcInherited = inheritedRoot;
+  function readInherited() { return __gcInherited.val; }
+  out.push(readInherited(), readInherited());
+  baseProto.val = 42;
+  out.push(readInherited());
+  Object.setPrototypeOf(inheritedRoot, { val: 43 });
+  out.push(readInherited());
+  delete globalThis.__gcInherited;
+
+  // 7. Delete on root throws ReferenceError; null intermediate throws TypeError.
+  globalThis.__gcNs = { tag: 1, sub: null };
+  let typeErr = "none";
+  try { readTwoHop(); } catch (e) { typeErr = e.constructor.name; }
+  delete globalThis.__gcNs;
+  let refErr = "none";
+  try { readOneHop(); } catch (e) { refErr = e.constructor.name; }
+  out.push(typeErr, refErr);
+
+  // 8. User-class instance global stays accurate when mutated.
+  function Box(n) { this.n = n; }
+  globalThis.__gcBox = new Box(5);
+  function readBox() { return __gcBox.n; }
+  out.push(readBox());
+  __gcBox.n = 6;
+  out.push(readBox());
+  delete globalThis.__gcBox;
+  return out.join("|");
 }
 `;
 
@@ -2306,7 +2403,7 @@ async function allNodeExpectations() {
   assert.equal(elements.length, 14);
   assert.equal(intrinsics.length, 6);
   assert.equal(numbers.length, 12);
-  assert.equal(propertyCaches.length, 20);
+  assert.equal(propertyCaches.length, 21);
   cachedExpected = { elements, intrinsics, numbers, propertyCaches };
   return cachedExpected;
 }

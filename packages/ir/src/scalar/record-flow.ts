@@ -305,6 +305,9 @@ export function provenRecordFacts(
             case "global-cell":
               edge(field(op.cacheRecord, op.cacheCellField), result);
               break;
+            case "global-chain":
+              edge(field(op.siteRecord, op.valueField), result);
+              break;
             case "element-load":
             case "element-store":
             case "element-length":

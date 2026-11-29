@@ -92,6 +92,7 @@ export function planDirectGeneralTargets(
       }
       if (
         (mid.kind === "property-load" ||
+          mid.kind === "global-chain" ||
           mid.kind === "general-element-load" ||
           mid.kind === "general-slot-load" ||
           mid.kind === "general-wrap" ||

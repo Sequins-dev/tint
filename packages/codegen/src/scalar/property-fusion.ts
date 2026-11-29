@@ -107,7 +107,8 @@ function missingLoad(op: Instruction | undefined): boolean {
     op?.kind === "script-entry" ||
     op?.kind === "element-load" ||
     op?.kind === "general-element-load" ||
-    op?.kind === "element-length"
+    op?.kind === "element-length" ||
+    op?.kind === "global-chain"
   );
 }
 /** Predecessor counts over normal and exceptional edges. */
@@ -196,7 +197,8 @@ export function fusedPropertyAccesses(
         load.kind !== "script-entry" &&
         load.kind !== "element-load" &&
         load.kind !== "general-element-load" &&
-        load.kind !== "element-length")
+        load.kind !== "element-length" &&
+        load.kind !== "global-chain")
     )
       continue;
     const isScriptEntry = load.kind === "script-entry";

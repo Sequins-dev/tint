@@ -210,6 +210,7 @@ function supported(
     case "property-store":
     case "script-entry":
     case "global-cell":
+    case "global-chain":
     // Element loads, stores, and length reads are inline, nonallocating and nonthrowing.
     case "element-load":
     case "element-store":
@@ -329,6 +330,7 @@ function isScriptInlineIntrinsic(fn: FunctionIR): boolean {
     last.kind === "element-length" ||
     last.kind === "script-entry" ||
     last.kind === "global-cell" ||
+    last.kind === "global-chain" ||
     last.kind === "general-record-is"
   );
 }
@@ -1488,6 +1490,16 @@ export function inlineSmallFunctions(
                   id: value(instruction.id),
                   scope: value(instruction.scope),
                   cache: value(instruction.cache),
+                  start: at.start,
+                  end: at.end,
+                  inline: at.inline,
+                });
+                break;
+              case "global-chain":
+                cloned.push({
+                  ...instruction,
+                  id: value(instruction.id),
+                  site: value(instruction.site),
                   start: at.start,
                   end: at.end,
                   inline: at.inline,

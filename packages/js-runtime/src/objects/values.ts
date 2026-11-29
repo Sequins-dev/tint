@@ -29,6 +29,7 @@ import {
   shapeKeyIndex,
   storedValue,
   type ConstructSite,
+  type GlobalChainCache,
   type PropertySpill,
   type ScriptPropertyCache,
   type ObjectHooks,
@@ -37,6 +38,7 @@ import {
   objectFlagArrayData,
   objectFlagDictionary,
   objectFlagExtensible,
+  objectFlagGlobalStructure,
   objectFlagUsedAsPrototype,
   propertyAccessor,
 } from "./operations.ts";
@@ -284,6 +286,130 @@ export function warmConstructSite(
   site.constructRoot = proto.internalRareSlots?.internalChildShape;
   site.constructShape = reached;
   site.constructEpoch = propertyEpoch.value;
+  return true;
+}
+
+/** Verify and cache a static global-root member chain `root[keys[0]]...`.
+ * Verifies every hop is an ordinary, non-exotic, non-array, non-aliased
+ * namespace/function/prototype object whose resolved property is an ordinary
+ * data property, BEFORE marking every visited object on every traversed
+ * prototype chain with `markPrototype`. Never marks the global object itself
+ * or user-class instances (objects whose prototype is neither `undefined`,
+ * `Object.prototype`, `Function.prototype`, nor already a prototype). Caps
+ * re-warms per site to prevent `propertyEpoch` thrashing on dynamic globals. */
+/** Fast inline probe for a `GlobalChainCache`. Native code binds this to IR
+ * `global-chain`; on miss it returns `site` (or the IR absent sentinel). */
+export function cachedGlobalChain(site: GlobalChainCache): unknown {
+  const cell = site.chainCell;
+  const root = site.chainRoot;
+  if (
+    cell !== undefined &&
+    root !== undefined &&
+    site.chainEpoch === site.chainEpochRef.value &&
+    cell.value === root
+  )
+    return site.chainValue;
+  return site;
+}
+
+/** Whether `cachedGlobalChain` missed. Native code binds this to IR `absent-test`. */
+export function absentGlobalChainValue(
+  value: unknown,
+  site: GlobalChainCache,
+): boolean {
+  return value === site;
+}
+
+/** Warm a `GlobalChainCache` for a static global-root member chain
+ * (`A.B` .. `A.B.C.D`). Verifies every traversed object is an ordinary
+ * non-exotic, non-array, non-aliased object and every property is a data
+ * property BEFORE marking `globalObject` with `objectFlagGlobalStructure` and
+ * each traversed namespace hop with `markPrototype`. Never marks `globalObject`
+ * with `objectFlagUsedAsPrototype` or marks user-class instances. */
+export function warmGlobalChain(
+  globalObject: OrdinaryObject<ScriptPropertyKey, unknown>,
+  cell: Descriptor<unknown>,
+  rootValue: unknown,
+  keys: readonly ScriptPropertyKey[],
+  realm: ErrorRealm,
+  site: GlobalChainCache,
+): boolean {
+  if (site.chainEpoch === -2) return false;
+  const wasWarmed = site.chainEpoch >= 0;
+  const keyCount = keys.length;
+  if (keyCount === 0 || keyCount > 4) return false;
+  const root = viewObjectValue(rootValue, realm.objectPrototype);
+  if (root === undefined) return false;
+  const visited: OrdinaryObject<ScriptPropertyKey, unknown>[] = [];
+  let current: unknown = rootValue;
+  for (let i = 0; i < keyCount; i++) {
+    const key = keys[i];
+    if (key === undefined) return false;
+    const obj = viewObjectValue(current, realm.objectPrototype);
+    if (obj === undefined) return false;
+    const objProto = obj.prototype;
+    if (
+      (obj.internalFlags & objectFlagUsedAsPrototype) === 0 &&
+      objProto !== undefined &&
+      objProto !== realm.objectPrototype &&
+      objProto !== realm.functionPrototype
+    )
+      return false;
+    let cursor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = obj;
+    let found = false;
+    let nextValue: unknown = undefined;
+    while (cursor !== undefined) {
+      if (
+        cursor.internalMethods !== undefined ||
+        cursor.internalArrayElements !== undefined ||
+        cursor.internalRareSlots?.internalDataAliases !== undefined
+      )
+        return false;
+      visited.push(cursor);
+      const desc = ordinaryGetOwnProperty<ScriptPropertyKey, unknown>(
+        cursor,
+        key,
+      );
+      if (desc !== undefined) {
+        if (desc.accessor) return false;
+        found = true;
+        nextValue = desc.value;
+        break;
+      }
+      cursor = cursor.prototype;
+    }
+    if (!found) return false;
+    current = nextValue;
+  }
+  if (
+    wasWarmed &&
+    (site.chainCell !== cell ||
+      site.chainRoot !== root ||
+      site.chainValue !== current)
+  ) {
+    site.chainInvalidations++;
+    if (site.chainInvalidations > 4) {
+      site.chainEpoch = -2;
+      site.chainCell = undefined;
+      site.chainRoot = undefined;
+      site.chainValue = undefined;
+      return false;
+    }
+  }
+  if ((globalObject.internalFlags & objectFlagGlobalStructure) === 0)
+    globalObject.internalFlags |= objectFlagGlobalStructure;
+  for (let i = 0; i < visited.length; i++) {
+    const hop = visited[i];
+    if (
+      hop !== undefined &&
+      (hop.internalFlags & objectFlagUsedAsPrototype) === 0
+    )
+      markPrototype<ScriptPropertyKey, unknown>(hop);
+  }
+  site.chainCell = cell;
+  site.chainRoot = root;
+  site.chainValue = current;
+  site.chainEpoch = propertyEpoch.value;
   return true;
 }
 

@@ -341,6 +341,10 @@ export function analyzeRecordAccesses(
         return -op.record - 1;
       if (instructionResult(op) !== value) continue;
       if (op.kind === "record-new") return -op.record - 1;
+      if (op.kind === "global-cell") {
+        const cellRecord = op.cellRecord;
+        if (cellRecord !== undefined) return -cellRecord - 1;
+      }
       if (
         op.kind === "closure-environment" &&
         !fn.exported &&
@@ -868,7 +872,10 @@ export function dataflowRecordGuards(
           set(index, layoutOf(op.value));
         }
       } else if (op.kind === "record-new") define(op.id, op.record + 1, 0, 0);
-      else if (op.kind === "record-has") {
+      else if (op.kind === "global-cell") {
+        const cellRecord = op.cellRecord;
+        if (cellRecord !== undefined) define(op.id, cellRecord + 1, 0, 0);
+      } else if (op.kind === "record-has") {
         if (recordPresence && layoutOf(op.object) === op.record + 1) {
           const proven: Instruction = op;
           presence.add(proven);

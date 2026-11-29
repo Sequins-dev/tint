@@ -19,6 +19,7 @@ import {
   setProperty,
   defineOwnProperty,
   deleteProperty,
+  bumpPropertyEpoch,
   type OrdinaryObject,
   type ObjectHooks,
 } from "../../objects/index.ts";
@@ -136,7 +137,10 @@ export function deleteGlobalBinding<Key, Value>(
 ): boolean {
   if (hasBinding<Value>(record.lexical, name)) {
     const deleted = deleteBinding<Value>(record.lexical, name);
-    if (deleted) record.lexicalEpoch++;
+    if (deleted) {
+      record.lexicalEpoch++;
+      bumpPropertyEpoch();
+    }
     return deleted;
   }
   return deleteProperty<Key, Value>(record.object, record.keyForName(name));

@@ -171,12 +171,16 @@ function pruneTracedModule(
           const scopeRecord = recordId(op.scopeRecord),
             globalRecord = recordId(op.globalRecord),
             globalObjectRecord = recordId(op.globalObjectRecord),
-            cacheRecord = recordId(op.cacheRecord);
+            cacheRecord = recordId(op.cacheRecord),
+            rawCellRecord = op.cellRecord,
+            cellRecord =
+              rawCellRecord === undefined ? undefined : recordId(rawCellRecord);
           if (
             scopeRecord !== op.scopeRecord ||
             globalRecord !== op.globalRecord ||
             globalObjectRecord !== op.globalObjectRecord ||
-            cacheRecord !== op.cacheRecord
+            cacheRecord !== op.cacheRecord ||
+            cellRecord !== op.cellRecord
           )
             rewritten = {
               ...op,
@@ -184,6 +188,22 @@ function pruneTracedModule(
               globalRecord,
               globalObjectRecord,
               cacheRecord,
+              ...(cellRecord === undefined ? {} : { cellRecord }),
+            };
+        } else if (op.kind === "global-chain") {
+          const siteRecord = recordId(op.siteRecord),
+            epochBoxRecord = recordId(op.epochBoxRecord),
+            cellRecord = recordId(op.cellRecord);
+          if (
+            siteRecord !== op.siteRecord ||
+            epochBoxRecord !== op.epochBoxRecord ||
+            cellRecord !== op.cellRecord
+          )
+            rewritten = {
+              ...op,
+              siteRecord,
+              epochBoxRecord,
+              cellRecord,
             };
         } else if (
           op.kind === "element-load" ||

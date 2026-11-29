@@ -2954,6 +2954,7 @@ function removable(op: Instruction): boolean {
     case "activation-read":
     case "script-entry":
     case "global-cell":
+    case "global-chain":
     case "general-null":
     case "general-wrap":
     case "load":
