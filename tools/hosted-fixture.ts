@@ -493,6 +493,7 @@ export function workspaceGeneralLowering(
             globals: "packages/native-runtime/src/node/event-loop-globals.ts",
             driver: "packages/native-runtime/src/event-loop-reactor.ts",
             clock: eventLoopClockModule,
+            performance: "packages/native-runtime/src/node/perf-hooks.ts",
             reactor:
               "packages/platform/src/" + fixtureTarget.os + "/reactor.ts",
           },

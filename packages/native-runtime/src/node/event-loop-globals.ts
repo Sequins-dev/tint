@@ -94,6 +94,7 @@ export function installNodeEventLoopGlobals(
 
   function timer(kind: TimerKind, args: readonly unknown[]): unknown {
     const fn = checkedCallback(args[0]);
+    const context = realm.agent.asyncContext;
     const immediate = kind === "immediate";
     const delay = immediate ? 0 : delayOf(args[1]);
     const parameters = args.slice(immediate ? 1 : 2);
@@ -116,9 +117,12 @@ export function installNodeEventLoopGlobals(
       task?.close();
       const callback = (): void => {
         const scheduled = task;
+        const previous = realm.agent.asyncContext;
+        realm.agent.asyncContext = context;
         try {
           invoke(fn, handle, parameters);
         } finally {
+          realm.agent.asyncContext = previous;
           if (kind !== "interval" && task === scheduled) {
             active.delete(id);
             task = undefined;
@@ -188,10 +192,30 @@ export function installNodeEventLoopGlobals(
   }
 
   installNodeScheduling({
+    getAsyncContext: callable(
+      (_receiver, _args): unknown => realm.agent.asyncContext.value,
+    ),
+    setAsyncContext: callable((_receiver, args): unknown => {
+      realm.agent.asyncContext = { value: args[0] };
+      return undefined;
+    }),
+    monotonicTime: callable((_receiver, _args): unknown =>
+      loop.monotonicTime(),
+    ),
+    idleTime: callable((_receiver, _args): unknown => loop.idleTime()),
     nextTick: callable((_receiver, args): unknown => {
       const fn = checkedCallback(args[0]);
       const parameters = args.slice(1);
-      loop.nextTick((): void => invoke(fn, undefined, parameters));
+      const context = realm.agent.asyncContext;
+      loop.nextTick((): void => {
+        const previous = realm.agent.asyncContext;
+        realm.agent.asyncContext = context;
+        try {
+          invoke(fn, undefined, parameters);
+        } finally {
+          realm.agent.asyncContext = previous;
+        }
+      });
       return undefined;
     }),
     setImmediate: callable((_receiver, args): unknown =>

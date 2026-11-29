@@ -24,6 +24,7 @@ import {
   parseModule,
   typeOnlyDeclarations,
 } from "@tint/typescript/syntax";
+import { bindJavaScriptModule } from "@tint/typescript/binding";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
   lowerSourceTextModule,
@@ -41,6 +42,30 @@ import {
   type FunctionFallbackPlan,
 } from "./function-fallback.ts";
 import { planNestedCompanions } from "./nested-fallback.ts";
+
+const performanceGlobals = [
+  "performance",
+  "Performance",
+  "PerformanceEntry",
+  "PerformanceMark",
+  "PerformanceMeasure",
+  "PerformanceObserver",
+];
+
+function usesPerformanceGlobals(source: SourceModule): boolean {
+  const bound = bindJavaScriptModule(source.module);
+  if (!bound.ok) return true;
+  return bound.value.references.some((reference) => {
+    const name = reference.global;
+    return (
+      name !== undefined &&
+      (performanceGlobals.includes(name) ||
+        name === "globalThis" ||
+        name === "eval" ||
+        name === "Function")
+    );
+  });
+}
 
 /** Module IDs of the JavaScript runtime the general lowering targets. */
 export interface GeneralRuntimeModules {
@@ -71,6 +96,8 @@ export interface GeneralLoweringOptions {
     readonly driver: string;
     readonly clock: string;
     readonly reactor: string;
+    /** Realm-owned implementation shared by the Web globals and Node module. */
+    readonly performance?: string;
   };
   readonly nodeWorkers?: GeneralNodeWorkers;
   readonly nodeCrypto?: {
@@ -199,6 +226,8 @@ export function createGeneralLowering(
       options.dateTime.files,
       options.dateTime.tzif,
     );
+  const perfModule = eventLoop?.performance;
+  if (perfModule !== undefined) runtimeModules.push(perfModule);
   const syntheticModules: string[] = [];
   if (workers !== undefined)
     syntheticModules.push(nodeBuiltins.workers.specifier);
@@ -237,6 +266,14 @@ export function createGeneralLowering(
       recordBindings.push({ module: crypto.module, name, operation: "view" });
   return {
     runtimeModules,
+    ...(perfModule === undefined
+      ? {}
+      : {
+          globalPrelude: {
+            module: perfModule,
+            neededBy: usesPerformanceGlobals,
+          },
+        }),
     recordBindings,
     ...(syntheticModules.length === 0 ? {} : { syntheticModules }),
     ...(workers?.typedBindings === undefined
@@ -961,12 +998,19 @@ function lowerGeneralProgram(
   }
   const useWeakStorage =
     options.weakStorage !== undefined &&
-    selectedInstallers.includes("installWeakCollectionIntrinsics");
+    (selectedInstallers.includes("installWeakCollectionIntrinsics") ||
+      selectedInstallers.includes("installWeakRefIntrinsics") ||
+      selectedInstallers.includes("installFinalizationRegistryIntrinsics"));
   const useSharedMemory =
     workers === undefined &&
     options.sharedMemory !== undefined &&
     selectedInstallers.includes("installSharedArrayBufferIntrinsics");
   const useDateTime = options.dateTime !== undefined && installers.usesDate();
+  const perfModule = eventLoop?.performance;
+  const perfIndex =
+    perfModule === undefined
+      ? -1
+      : request.modules.findIndex((module) => module?.id === perfModule);
   const text = generalHostSource(
     imports,
     creates,
@@ -994,6 +1038,7 @@ function lowerGeneralProgram(
     useSharedMemory,
     useDateTime ? options.dateTime?.timeZonePath : undefined,
     options.nodeVm === undefined ? undefined : vmIndex,
+    perfIndex,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1035,6 +1080,16 @@ function lowerGeneralProgram(
   const capabilityHostBindings: NativeHostBinding[] = [];
   const capabilityWeakBindings: NativeWeakBinding[] = [];
   const capabilityForeignMemoryBindings: NativeForeignMemoryBinding[] = [];
+  if (
+    selectedInstallers.includes("installFinalizationRegistryIntrinsics") &&
+    useWeakStorage
+  ) {
+    capabilityRuntimes.push({
+      module: runtime.objects,
+      namespace: "general-finalization",
+      retainedExports: ["viewWeakRegistryOwner"],
+    });
+  }
   if (useWeakStorage && options.weakStorage !== undefined) {
     const weak = options.weakStorage;
     hostDependencies.set("weak-storage", weak);
@@ -1276,6 +1331,15 @@ function lowerGeneralProgram(
   }
   const retainedExports = viewSlots.map((binding) => binding.name);
   if (errors.stubs !== "") retainedExports.push("nativeErrorReceiver");
+  if (
+    selectedInstallers.includes("installFinalizationRegistryIntrinsics") &&
+    useWeakStorage
+  )
+    viewSlots.push({
+      module: runtime.objects,
+      name: "viewWeakRegistryOwner",
+      operation: "view",
+    });
   return {
     ok: true,
     value: {
@@ -1693,8 +1757,10 @@ function generalHostSource(
   useSharedMemory = false,
   dateTimeZonePath?: string,
   vmIndex?: number,
+  perfIndex = -1,
 ): string {
   let installs = "";
+  let installedWeakStorage = false;
   const programInstallers: string[] = [];
   for (const installer of installers) {
     if (installer === undefined) throw "general installer invariant";
@@ -1739,7 +1805,14 @@ function generalHostSource(
         ' installAtomicsIntrinsics(object,realm,hooks,{lockFree1:true,lockFree2:true,lockFree8:true});\n core.installed.add("installAtomicsIntrinsics");\n';
       continue;
     }
-    if (installer === "installWeakCollectionIntrinsics" && useWeakStorage) {
+    if (
+      useWeakStorage &&
+      !installedWeakStorage &&
+      (installer === "installWeakCollectionIntrinsics" ||
+        installer === "installWeakRefIntrinsics" ||
+        installer === "installFinalizationRegistryIntrinsics")
+    ) {
+      installedWeakStorage = true;
       installs +=
         " if(realm.agent.weakStorage===undefined)realm.agent.weakStorage={create:(key:unknown,value:unknown,ephemeron:boolean):unknown=>createWeakSlot(key,value,ephemeron),key:(cell:unknown):unknown=>weakSlotKey(cell),value:(cell:unknown):unknown=>weakSlotValue(cell),setValue:(cell:unknown,value:unknown):void=>{setWeakSlotValue(cell,value);},clear:(cell:unknown):void=>{clearWeakSlot(cell);}};\n";
     }
@@ -1854,6 +1927,11 @@ import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-
       ? ""
       : `if(request.specifier===${JSON.stringify(nodeBuiltins.vm.specifier)}){
    finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${vmIndex})});return;
+  }`) +
+    (perfIndex < 0
+      ? ""
+      : `if(request.specifier===${JSON.stringify(nodeBuiltins.perfHooks.specifier)}){
+   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${perfIndex})});return;
   }`);
   const entryWrapper =
     workers === undefined
@@ -2001,7 +2079,7 @@ export function $tintCallUnit(${signature}):number {
       : "");
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createDataProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
+import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${workerImports}
@@ -2052,6 +2130,26 @@ ${edges} realm.moduleLoader=(referrer:ModuleReferrer,request:ModuleRequest,hostD
   if(target===undefined){finishLoadingImportedModule(referrer,request,payload,{ok:false,error:createRuntimeError(realm,"type")});return;}
   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(target)});
  };
+ ${
+   perfIndex < 0
+     ? ""
+     : `{const prelude=record(${perfIndex});
+   const loaded=settledModulePromise(loadRequestedModules(prelude,hooks,undefined),realm);
+   if(loaded.kind==="rejected"){report(loaded.error);return 1;}
+   if(loaded.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_LOAD";
+   const linked=linkModule(prelude);
+   if(!linked.ok){report(linked.error);return 1;}
+   const evaluated=settledModulePromise(evaluateModule(prelude,hooks),realm);
+   if(evaluated.kind==="rejected"){report(evaluated.error);return 1;}
+   if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";
+   const namespace=getModuleNamespace(prelude);
+   for(const name of ${JSON.stringify(performanceGlobals)}) {
+     const value=getProperty<ScriptPropertyKey,unknown>(namespace,name,namespace,hooks);
+     if(name==="performance")createDataProperty<ScriptPropertyKey,unknown>(object,name,value,hooks);
+     else builtinProperty(object,name,value,true,true,hooks);
+   }
+ }`
+ }
  const root=record(${workers === undefined ? entry : "moduleId"});
  const loaded=settledModulePromise(loadRequestedModules(root,hooks,undefined),realm);
  if(loaded.kind==="rejected"){report(loaded.error);return 1;}

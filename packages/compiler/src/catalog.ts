@@ -3147,6 +3147,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/async-hooks.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/buffer-codecs.ts",
       packageId: "native-runtime",
     },
@@ -3180,6 +3184,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/crypto.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/diagnostics-channel.ts",
       packageId: "native-runtime",
     },
     {
@@ -3260,6 +3268,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/path.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/perf-hooks.ts",
       packageId: "native-runtime",
     },
     {

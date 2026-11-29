@@ -990,6 +990,7 @@
     "tools/node-process-timers-console.test.ts",
     "tools/node-streams.test.ts",
     "tools/node-test-runtime.test.ts",
+    "tools/node-observability.test.ts",
     "tools/node-vm-runtime.test.ts",
     "tools/node-util-assert-codecs.test.ts",
     "tools/node-ffi.test.ts",

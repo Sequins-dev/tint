@@ -22,7 +22,11 @@ export type NodeErrorCode =
   | "ERR_STREAM_PUSH_AFTER_EOF"
   | "ERR_STREAM_WRITE_AFTER_END"
   | "ERR_UNHANDLED_ERROR"
-  | "ERR_TEST_FAILURE";
+  | "ERR_TEST_FAILURE"
+  | "ERR_INVALID_ASYNC_ID"
+  | "ERR_ILLEGAL_CONSTRUCTOR"
+  | "ERR_PERFORMANCE_INVALID_TIMESTAMP"
+  | "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS";
 
 export function codedError<Failure extends Error, Code extends NodeErrorCode>(
   error: Failure,

@@ -21,7 +21,10 @@ import {
 import { builtinFunction } from "./intrinsics.ts";
 import { callObject, isCallableObject } from "./call.ts";
 import { viewObjectValue } from "./values.ts";
-import { createSourceExecutionContext, enqueueScriptJob } from "./jobs.ts";
+import {
+  createSourceExecutionContext,
+  enqueueScriptJobWithContext,
+} from "./jobs.ts";
 import { getFunctionRealm } from "./function-realms.ts";
 
 export interface ScriptResolvingFunctions {
@@ -156,14 +159,16 @@ export function createScriptPromiseHooks(
     callHandler: (handler, value): PromiseCompletion<unknown> =>
       invoke(handler, undefined, [value]),
     typeError,
-    enqueue: (job, callback): void => {
+    captureAsyncContext: () => realm.agent.asyncContext,
+    enqueue: (job, callback, asyncContext): void => {
       const object = viewObjectValue(callback, realm.objectPrototype);
-      enqueueScriptJob(
+      enqueueScriptJobWithContext(
         realm.agent,
         job,
         object === undefined
           ? undefined
           : createSourceExecutionContext(jobRealm(object)),
+        asyncContext ?? realm.agent.asyncContext,
       );
     },
     rejectionTracker,

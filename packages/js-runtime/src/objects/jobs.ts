@@ -1,3 +1,4 @@
+import type { AsyncContextSnapshot } from "../promises/index.ts";
 import type { SourceTailCallFrame } from "./functions.ts";
 import type { LoadedModuleRequest } from "../modules/records.ts";
 import type { TemplateSite } from "./templates.ts";
@@ -80,6 +81,7 @@ export interface StackGuard {
   readonly isOverflow: (value: unknown) => boolean;
 }
 interface QueuedScriptJob {
+  readonly asyncContext: AsyncContextSnapshot;
   readonly execution: ObjectExecutionContext<unknown> | undefined;
   readonly scriptOrModule: unknown;
 }
@@ -98,6 +100,8 @@ export interface ScriptAgent {
   readonly keptAlive: unknown[];
   readonly registries: WeakRegistryEntry[];
   activeContext: ScriptExecutionContext | undefined;
+  /** Isolate-local host context, independent of the executing Script realm. */
+  asyncContext: AsyncContextSnapshot;
   /** Trace names of the active source execution contexts, innermost at the
    * top of a chain of reusable frames (see SourceCallFrame). Native
    * activation records interleave with them (see activations.ts). */
@@ -174,6 +178,7 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     keptAlive: [],
     registries: [],
     activeContext: undefined,
+    asyncContext: { value: undefined },
     executionNameBase,
     executionNameTop: executionNameBase,
     executionContextDepth: 0,
@@ -469,8 +474,18 @@ export function enqueueScriptJob(
   job: () => void,
   execution: ObjectExecutionContext<unknown> | undefined,
 ): void {
+  enqueueScriptJobWithContext(agent, job, execution, agent.asyncContext);
+}
+
+export function enqueueScriptJobWithContext(
+  agent: ScriptAgent,
+  job: () => void,
+  execution: ObjectExecutionContext<unknown> | undefined,
+  asyncContext: AsyncContextSnapshot,
+): void {
   const active = agent.activeContext;
   enqueueJob<QueuedScriptJob>(agent.jobs, job, {
+    asyncContext,
     execution,
     scriptOrModule: active === undefined ? undefined : active.scriptOrModule,
   });
@@ -510,6 +525,8 @@ export function drainScriptJobs(
         },
       );
     };
+    const previous = agent.asyncContext;
+    agent.asyncContext = queued.asyncContext;
     try {
       const execution = queued.execution;
       if (execution === undefined) invoke();
@@ -531,6 +548,7 @@ export function drainScriptJobs(
         }
       if (!aborted) reportError(reported);
     } finally {
+      agent.asyncContext = previous;
       clearKeptObjects(agent);
       // Hosts may publish owner-local event completions between jobs, even
       // when a running job keeps the FIFO queue nonempty. Never inside Script.

@@ -34,6 +34,10 @@
     "types/runtime-test.d.ts",
     "types/runtime-test-typecheck.ts",
     "types/runtime-vm.d.ts",
-    "types/runtime-vm-typecheck.ts"
+    "types/runtime-vm-typecheck.ts",
+    "types/runtime-perf-hooks.d.ts",
+    "types/runtime-diagnostics-channel.d.ts",
+    "types/runtime-async-hooks.d.ts",
+    "types/runtime-observability-typecheck.ts"
   ]
 }
