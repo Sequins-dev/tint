@@ -228,14 +228,18 @@ export function createScriptRuntimeRequest(
       "warmOrdinaryDataProperty",
       "packedGeneralElement",
       "storePackedGeneralElement",
+      "createGlobalChainCache",
+      "cachedGlobalChain",
+      "absentGlobalChainValue",
     ]) {
       if (!objects?.has(name)) missingFastPaths.add(name);
     }
     const global = capturedModuleExports(modules).get(
       "packages/js-runtime/src/environments/global/index.ts",
     );
-    if (!global?.has("cachedGlobalIdentifierCell"))
-      missingFastPaths.add("cachedGlobalIdentifierCell");
+    for (const name of ["cachedGlobalIdentifierCell", "resolveGlobalChain"]) {
+      if (!global?.has(name)) missingFastPaths.add(name);
+    }
   }
   const imports = scriptRuntimeImports(
       { start: 0, end: 0 },
