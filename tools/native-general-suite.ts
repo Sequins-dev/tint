@@ -2187,6 +2187,165 @@ function milestone5InlineMethodsAndCaches() {
   );
   return out.join("|");
 }
+function scalarObjectReplacement() {
+  const out = [];
+  // 1. Non-escaping plain object literal reads & mutations in a loop.
+  let litSum = 0;
+  for (let i = 1; i <= 8; i++) {
+    const pt = { x: i, y: i * 2, z: i + 3 };
+    pt.x = pt.x + pt.y;
+    litSum += pt.x * pt.z - pt.y;
+  }
+  out.push(litSum);
+
+  // 2. RayTrace-style forwarding Class.create constructors (Vec & Col),
+  //    chained factories, self-aliased dst.dot(dst), setupStatements + limit(),
+  //    and dead-overwrite blend().
+  const MakeClass = {
+    create() {
+      return function () {
+        this.initialize.apply(this, arguments);
+      };
+    },
+  };
+  const Vec = MakeClass.create();
+  Vec.prototype = {
+    initialize(x, y, z) {
+      this.x = x ? x : 0;
+      this.y = y ? y : 0;
+      this.z = z ? z : 0;
+    },
+    mag() {
+      return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z);
+    },
+    norm() {
+      const m = this.mag();
+      return new Vec(this.x / m, this.y / m, this.z / m);
+    },
+    dot(w) {
+      return this.x * w.x + this.y * w.y + this.z * w.z;
+    },
+    cross(w) {
+      return new Vec(
+        this.y * w.z - this.z * w.y,
+        this.z * w.x - this.x * w.z,
+        this.x * w.y - this.y * w.x,
+      );
+    },
+    add(v, w) {
+      return new Vec(v.x + w.x, v.y + w.y, v.z + w.z);
+    },
+    sub(v, w) {
+      return new Vec(v.x - w.x, v.y - w.y, v.z - w.z);
+    },
+    scale(v, s) {
+      return new Vec(v.x * s, v.y * s, v.z * s);
+    },
+  };
+  const Col = MakeClass.create();
+  Col.prototype = {
+    initialize(r, g, b) {
+      if (!r) r = 0.0;
+      if (!g) g = 0.0;
+      if (!b) b = 0.0;
+      this.red = r;
+      this.green = g;
+      this.blue = b;
+    },
+    limit() {
+      this.red = this.red > 0 ? (this.red > 1 ? 1 : this.red) : 0;
+      this.green = this.green > 0 ? (this.green > 1 ? 1 : this.green) : 0;
+      this.blue = this.blue > 0 ? (this.blue > 1 ? 1 : this.blue) : 0;
+    },
+    add(c1, c2) {
+      const result = new Col(0, 0, 0);
+      result.red = c1.red + c2.red;
+      result.green = c1.green + c2.green;
+      result.blue = c1.blue + c2.blue;
+      return result;
+    },
+    addScalar(c1, s) {
+      const result = new Col(0, 0, 0);
+      result.red = c1.red + s;
+      result.green = c1.green + s;
+      result.blue = c1.blue + s;
+      result.limit();
+      return result;
+    },
+    scale(c1, f) {
+      const result = new Col(0, 0, 0);
+      result.red = c1.red * f;
+      result.green = c1.green * f;
+      result.blue = c1.blue * f;
+      return result;
+    },
+    blend(c1, c2, w) {
+      let result = new Col(0, 0, 0);
+      result = Col.prototype.add(
+        Col.prototype.scale(c1, 1 - w),
+        Col.prototype.scale(c2, w),
+      );
+      return result;
+    },
+  };
+
+  function runKernel(a, b, c1, c2, k) {
+    var dst = Vec.prototype.sub(a, b);
+    var d1 = dst.dot(b);
+    var d2 = dst.dot(dst);
+    var vU = new Vec(a.y, a.z, -a.x);
+    var vV = vU.cross(b);
+    var n = Vec.prototype.sub(a, Vec.prototype.scale(b, k)).norm();
+    var c = Col.prototype.blend(c1, Col.prototype.addScalar(c2, 0.25), 0.5);
+    return (
+      Math.round((d1 + d2 + vU.dot(vV) + n.x + n.y + n.z + c.red + c.green + c.blue) * 1000) /
+      1000
+    );
+  }
+  const va = new Vec(3, 4, 5);
+  const vb = new Vec(1, 2, 1);
+  const ca = new Col(0.2, 0.4, 0.9);
+  const cb = new Col(0.6, 0.9, 0.3);
+  let kSum = 0;
+  for (let i = 0; i < 6; i++) kSum += runKernel(va, vb, ca, cb, 0.5);
+  out.push(Math.round(kSum * 1000) / 1000);
+
+  // 3. Runtime prototype invalidation: method overwrite + getter on prototype.
+  const origDot = Vec.prototype.dot;
+  Vec.prototype.dot = function (w) {
+    return this.x * 10 + w.x;
+  };
+  out.push(runKernel(va, vb, ca, cb, 0.5));
+  Vec.prototype.dot = origDot;
+
+  const origNorm = Vec.prototype.norm;
+  let getterObservedX = 0;
+  Object.defineProperty(Vec.prototype, "norm", {
+    configurable: true,
+    get() {
+      getterObservedX += this.x;
+      return origNorm;
+    },
+  });
+  out.push(runKernel(va, vb, ca, cb, 0.5), Math.round(getterObservedX * 1000) / 1000);
+  Object.defineProperty(Vec.prototype, "norm", {
+    configurable: true,
+    writable: true,
+    enumerable: true,
+    value: origNorm,
+  });
+
+  // 4. Escaping objects retain distinct identity, typeof, and instanceof.
+  function makeEscaping(v) {
+    const a = new Vec(v, v + 1, v + 2);
+    const b = Vec.prototype.sub(a, vb);
+    return [a, b, a === b, typeof a, a instanceof Vec, b instanceof Vec];
+  }
+  const esc = makeEscaping(7);
+  out.push(esc[0].x, esc[1].x, esc[2], esc[3], esc[4], esc[5]);
+
+  return out.join("|");
+}
 export function sections() {
   return [
     String(sharedShapes()),
@@ -2210,6 +2369,7 @@ export function sections() {
     milestone4DirectTargetsAndCaches(),
     milestone5InlineMethodsAndCaches(),
     globalChainCaches(),
+    scalarObjectReplacement(),
   ];
 }
 function globalChainCaches() {
@@ -2403,7 +2563,7 @@ async function allNodeExpectations() {
   assert.equal(elements.length, 14);
   assert.equal(intrinsics.length, 6);
   assert.equal(numbers.length, 12);
-  assert.equal(propertyCaches.length, 21);
+  assert.equal(propertyCaches.length, 22);
   cachedExpected = { elements, intrinsics, numbers, propertyCaches };
   return cachedExpected;
 }
