@@ -66,6 +66,36 @@ export interface InlineCandidatePlan {
   readonly slotCount: number;
 }
 
+export interface ScalarObjectBinding {
+  /** Own property keys (1..6 unique non-index keys) in exact creation order. */
+  readonly keys: readonly string[];
+  /** Mutable `unknown` local variable names holding each key's current value. */
+  readonly fieldVars: readonly string[];
+  /** ConstructSite expression when created via `new Ctor(...)` or a factory;
+   * undefined for plain object literals `{ k0: e0, ... }`. */
+  readonly constructSite?: Expression | undefined;
+  /** Optional runtime boolean variable indicating the scalar representation is
+   * live (undefined means statically live inside the current guard). */
+  readonly liveVar?: string | undefined;
+  /** Local slot variable holding the materialized object when `liveVar` is false. */
+  readonly materializedVar?: string | undefined;
+  /** True when owned locally inside the current inlined candidate (mutations
+   * have zero observable side effects on bailout). */
+  readonly localOwned?: boolean | undefined;
+}
+
+export interface ScalarObjectSink {
+  readonly keys: readonly string[];
+  readonly fieldVars: readonly string[];
+  readonly constructSite: Expression;
+}
+
+export interface ResolvedScalarCtor {
+  readonly ctor: ConstructorCandidate;
+  readonly isForwarding: boolean;
+  readonly keys: readonly string[];
+}
+
 export interface InlineEmitterContext {
   readonly htmlDDAObjects: boolean;
   readonly freshName: (prefix: string) => string;
@@ -1979,6 +2009,695 @@ function isPureOverrideExpr(expr: Expression, forbiddenIdent: string): boolean {
   }
 }
 
+function exprMentionsIdent(
+  expr: Expression | undefined,
+  name: string,
+): boolean {
+  if (expr === undefined) return false;
+  const raw = unwrapGroup(expr);
+  switch (raw.kind) {
+    case "identifier":
+      return raw.name === name;
+    case "number":
+    case "string":
+    case "boolean":
+    case "null":
+    case "this":
+      return false;
+    case "unary":
+      return exprMentionsIdent(raw.operand, name);
+    case "binary":
+      return (
+        exprMentionsIdent(raw.left, name) || exprMentionsIdent(raw.right, name)
+      );
+    case "conditional":
+      return (
+        exprMentionsIdent(raw.test, name) ||
+        exprMentionsIdent(raw.consequent, name) ||
+        exprMentionsIdent(raw.alternate, name)
+      );
+    case "member":
+      return exprMentionsIdent(raw.object, name);
+    case "index":
+      return (
+        exprMentionsIdent(raw.object, name) ||
+        exprMentionsIdent(raw.index, name)
+      );
+    case "call":
+    case "new":
+      if (exprMentionsIdent(raw.callee, name)) return true;
+      for (const arg of raw.arguments) {
+        if (arg === undefined) continue;
+        if (exprMentionsIdent(arg.kind === "spread" ? arg.value : arg, name))
+          return true;
+      }
+      return false;
+    default:
+      return true;
+  }
+}
+
+function isPureParamExpr(
+  expr: Expression | undefined,
+  params: ReadonlySet<string>,
+): boolean {
+  if (expr === undefined) return false;
+  const raw = unwrapGroup(expr);
+  switch (raw.kind) {
+    case "number":
+    case "string":
+    case "boolean":
+    case "null":
+      return true;
+    case "identifier":
+      return raw.name === "undefined" || params.has(raw.name);
+    case "unary":
+      return (
+        (raw.operator === "!" ||
+          raw.operator === "+" ||
+          raw.operator === "-" ||
+          raw.operator === "~" ||
+          raw.operator === "typeof" ||
+          raw.operator === "void") &&
+        isPureParamExpr(raw.operand, params)
+      );
+    case "conditional":
+      return (
+        isPureParamExpr(raw.test, params) &&
+        isPureParamExpr(raw.consequent, params) &&
+        isPureParamExpr(raw.alternate, params)
+      );
+    case "binary":
+      return (
+        (raw.operator === "&&" ||
+          raw.operator === "||" ||
+          raw.operator === "??" ||
+          raw.operator === "===" ||
+          raw.operator === "!==") &&
+        isPureParamExpr(raw.left, params) &&
+        isPureParamExpr(raw.right, params)
+      );
+    default:
+      return false;
+  }
+}
+
+function isPureParamStmt(
+  stmt: Statement,
+  params: ReadonlySet<string>,
+): boolean {
+  switch (stmt.kind) {
+    case "empty":
+      return true;
+    case "block":
+      for (const s of stmt.statements) {
+        if (s !== undefined && !isPureParamStmt(s, params)) return false;
+      }
+      return true;
+    case "expression": {
+      const e = unwrapGroup(stmt.expression);
+      if (e.kind === "assignment") {
+        const t = unwrapGroup(e.target);
+        return (
+          t.kind === "identifier" &&
+          params.has(t.name) &&
+          isPureParamExpr(e.value, params)
+        );
+      }
+      return isPureParamExpr(e, params);
+    }
+    case "if":
+      return (
+        isPureParamExpr(stmt.test, params) &&
+        isPureParamStmt(stmt.consequent, params) &&
+        (stmt.alternate === undefined ||
+          isPureParamStmt(stmt.alternate, params))
+      );
+    default:
+      return false;
+  }
+}
+
+function isPureCtorBodyForOverride(ctor: ConstructorCandidate): boolean {
+  const params = new Set<string>();
+  for (const p of ctor.parameters) {
+    if (p !== undefined) params.add(p);
+  }
+  for (const s of ctor.setupStatements) {
+    if (s !== undefined && !isPureParamStmt(s, params)) return false;
+  }
+  for (const f of ctor.fields) {
+    if (!isPureParamExpr(f.value, params)) return false;
+  }
+  return true;
+}
+
+function keysMatch(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i: number = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function ctorFieldKeys(ctor: ConstructorCandidate): readonly string[] {
+  const keys: string[] = [];
+  for (const f of ctor.fields) {
+    if (f !== undefined) keys.push(f.key);
+  }
+  return keys;
+}
+
+/** Resolve a `new` expression to a single unique constructor candidate (1..6
+ * own fields, no spread arguments) suitable for scalar object replacement. */
+export function resolveUniqueNewConstructor(
+  plan: InlineCandidatePlan,
+  expr: Expression,
+  activeSpans?: ReadonlySet<number>,
+): ResolvedScalarCtor | undefined {
+  const raw = unwrapGroup(expr);
+  if (raw.kind !== "new") return undefined;
+  for (const arg of raw.arguments) {
+    if (arg === undefined || arg.kind === "spread") return undefined;
+  }
+  const callee = unwrapGroup(raw.callee);
+  const directList =
+    callee.kind === "identifier"
+      ? plan.ctorByIdentifier.get(callee.name)
+      : undefined;
+  const fwKey =
+    callee.kind === "member" && !callee.optional && !callee.private
+      ? callee.property
+      : callee.kind === "identifier"
+        ? callee.name
+        : undefined;
+  const fwList =
+    fwKey !== undefined ? plan.forwardingInitsByName.get(fwKey) : undefined;
+  let found: ConstructorCandidate | undefined = undefined;
+  let foundForwarding = false;
+  if (directList !== undefined) {
+    for (const c of directList) {
+      if (
+        c === undefined ||
+        c.slotIndex < 0 ||
+        (activeSpans !== undefined && activeSpans.has(c.spanStart))
+      )
+        continue;
+      if (found !== undefined) return undefined;
+      found = c;
+      foundForwarding = false;
+    }
+  }
+  if (fwList !== undefined) {
+    for (const c of fwList) {
+      if (
+        c === undefined ||
+        c.slotIndex < 0 ||
+        (activeSpans !== undefined && activeSpans.has(c.spanStart))
+      )
+        continue;
+      if (found !== undefined) return undefined;
+      found = c;
+      foundForwarding = true;
+    }
+  }
+  if (found === undefined || found.fields.length < 1 || found.fields.length > 6)
+    return undefined;
+  return {
+    ctor: found,
+    isForwarding: foundForwarding,
+    keys: ctorFieldKeys(found),
+  };
+}
+
+/** Determine whether an inlined method candidate ALWAYS returns a fresh
+ * instance of one unique `ConstructorCandidate` (1..6 fields), either directly
+ * (`return new Ctor(...)`), via coalesced field initialization (`var r = new
+ * Ctor(...); r.k = ...; [r.m();] return r;`), or by forwarding to another
+ * scalar-returning factory (`Color.blend`). */
+export function analyzeScalarReturnConstructor(
+  plan: InlineCandidatePlan,
+  cand: InlineCandidate,
+  activeSpans?: ReadonlySet<number>,
+  depth: number = 0,
+): ResolvedScalarCtor | undefined {
+  if (depth > 2) return undefined;
+  const stmts = cand.body.statements;
+  if (stmts.length === 0) return undefined;
+
+  // Track a single freshly-constructed local variable `var r = new Ctor(...)`
+  // whose fields are updated before `return r;` (e.g. Color.add/multiply/addScalar/blend).
+  let freshLocalName: string | undefined = undefined;
+  let freshLocalCtor: ResolvedScalarCtor | undefined = undefined;
+
+  function resolveCallReturnCtor(
+    callExpr: Expression,
+  ): ResolvedScalarCtor | undefined {
+    const raw = unwrapGroup(callExpr);
+    if (raw.kind !== "call" || raw.optional) return undefined;
+    for (const arg of raw.arguments) {
+      if (arg === undefined || arg.kind === "spread") return undefined;
+    }
+    const callee = unwrapGroup(raw.callee);
+    let list: readonly InlineCandidate[] | undefined = undefined;
+    if (callee.kind === "member" && !callee.optional && !callee.private) {
+      list = selectMethodCandidates(plan, callee, -1, raw.arguments.length);
+    } else if (callee.kind === "identifier") {
+      list = plan.byIdentifier.get(callee.name);
+    }
+    if (list === undefined || list.length !== 1) return undefined;
+    const sub = list[0];
+    if (
+      sub === undefined ||
+      sub.slotIndex < 0 ||
+      sub.spanStart === cand.spanStart ||
+      (activeSpans !== undefined && activeSpans.has(sub.spanStart))
+    )
+      return undefined;
+    return analyzeScalarReturnConstructor(plan, sub, activeSpans, depth + 1);
+  }
+
+  for (let i: number = 0; i < stmts.length; i++) {
+    const st = stmts[i];
+    if (st === undefined || st.kind === "empty") continue;
+    if (st.kind === "return") {
+      const ret = st.expression;
+      if (ret === undefined) return undefined;
+      const rawRet = unwrapGroup(ret);
+      let cur: ResolvedScalarCtor | undefined = undefined;
+      if (rawRet.kind === "new") {
+        cur = resolveUniqueNewConstructor(plan, rawRet, activeSpans);
+      } else if (rawRet.kind === "call") {
+        cur = resolveCallReturnCtor(rawRet);
+      } else if (
+        rawRet.kind === "identifier" &&
+        freshLocalName !== undefined &&
+        rawRet.name === freshLocalName &&
+        freshLocalCtor !== undefined
+      ) {
+        cur = freshLocalCtor;
+      }
+      if (cur === undefined) return undefined;
+      return cur;
+    }
+    if (st.kind === "variable") {
+      if (st.declarations.length === 1) {
+        const d = st.declarations[0];
+        if (
+          d !== undefined &&
+          d.kind !== "object-binding" &&
+          d.kind !== "array-binding" &&
+          d.initializer !== undefined
+        ) {
+          const rawInit = unwrapGroup(d.initializer);
+          if (rawInit.kind === "new") {
+            const resolved = resolveUniqueNewConstructor(
+              plan,
+              rawInit,
+              activeSpans,
+            );
+            if (resolved !== undefined) {
+              freshLocalName = d.name;
+              freshLocalCtor = resolved;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (st.kind === "expression" && freshLocalName !== undefined) {
+      const e = unwrapGroup(st.expression);
+      if (e.kind === "assignment") {
+        const t = unwrapGroup(e.target);
+        if (t.kind === "identifier" && t.name === freshLocalName) {
+          const resolved = resolveCallReturnCtor(e.value);
+          if (resolved !== undefined) {
+            freshLocalCtor = resolved;
+            continue;
+          }
+          freshLocalName = undefined;
+          freshLocalCtor = undefined;
+          continue;
+        }
+        if (t.kind === "member" && !t.optional && !t.private) {
+          const tObj = unwrapGroup(t.object);
+          if (
+            tObj.kind === "identifier" &&
+            tObj.name === freshLocalName &&
+            freshLocalCtor !== undefined &&
+            freshLocalCtor.keys.includes(t.property) &&
+            isPureOverrideExpr(e.value, freshLocalName)
+          ) {
+            continue;
+          }
+        }
+      }
+      if (e.kind === "call" && !e.optional) {
+        const c = unwrapGroup(e.callee);
+        if (c.kind === "member" && !c.optional && !c.private) {
+          const cObj = unwrapGroup(c.object);
+          if (
+            cObj.kind === "identifier" &&
+            cObj.name === freshLocalName &&
+            freshLocalCtor !== undefined &&
+            !freshLocalCtor.keys.includes(c.property) &&
+            e.arguments.length === 0
+          ) {
+            const subCands = selectMethodCandidates(plan, c, -1, 0);
+            const subCand =
+              subCands !== undefined && subCands.length === 1
+                ? subCands[0]
+                : undefined;
+            if (
+              subCand !== undefined &&
+              !candidateEscapesReceiver(plan, subCand, true)
+            ) {
+              continue;
+            }
+          }
+        }
+      }
+      // Any other expression statement may escape or mutate freshLocalName.
+      freshLocalName = undefined;
+      freshLocalCtor = undefined;
+      continue;
+    }
+    if (st.kind === "if") {
+      // Allow guard statements like `if (!w || !v) throw ...;` that never return.
+      const cons = st.consequent;
+      if (cons.kind === "throw" && st.alternate === undefined) continue;
+      if (
+        cons.kind === "block" &&
+        cons.statements.length === 1 &&
+        st.alternate === undefined
+      ) {
+        const only = cons.statements[0];
+        if (only !== undefined && only.kind === "throw") continue;
+      }
+      return undefined;
+    }
+    // Any other statement kind (switch, etc.) is conservatively declined.
+    return undefined;
+  }
+  return undefined;
+}
+
+/** True when `cand` may escape `this` (or mutate `this` when `!allowMutation`).
+ * Returns false only when every occurrence of `this` in `cand.body` is a safe
+ * own-property read (or own-property write when `allowMutation`), nullish/truthy
+ * check, or receiver of a non-escaping nested inlined method (e.g. `this.magnitude()`). */
+export function candidateEscapesReceiver(
+  plan: InlineCandidatePlan,
+  cand: InlineCandidate,
+  allowMutation: boolean = false,
+  depth: number = 0,
+): boolean {
+  if (!cand.usesThis) return false;
+  if (depth > 2) return true;
+  return bodyEscapesTarget(plan, cand.body, undefined, allowMutation, depth);
+}
+
+/** True when `cand` may escape or mutate parameter `paramIndex`. */
+export function candidateEscapesParam(
+  plan: InlineCandidatePlan,
+  cand: InlineCandidate,
+  paramIndex: number,
+  depth: number = 0,
+): boolean {
+  const paramName = cand.parameters[paramIndex];
+  if (paramName === undefined) return false;
+  if (depth > 2) return true;
+  return bodyEscapesTarget(plan, cand.body, paramName, false, depth);
+}
+
+function bodyEscapesTarget(
+  plan: InlineCandidatePlan,
+  body: BlockStatement,
+  targetName: string | undefined, // undefined means `this`
+  allowPropMutation: boolean,
+  depth: number,
+): boolean {
+  let escaped = false;
+
+  function isTarget(expr: Expression): boolean {
+    const raw = unwrapGroup(expr);
+    if (targetName === undefined) return raw.kind === "this";
+    return raw.kind === "identifier" && raw.name === targetName;
+  }
+
+  function isNullishLiteral(expr: Expression): boolean {
+    const raw = unwrapGroup(expr);
+    return (
+      raw.kind === "null" ||
+      (raw.kind === "identifier" && raw.name === "undefined")
+    );
+  }
+
+  function checkExpr(
+    expr: Expression | undefined,
+    booleanContext: boolean,
+  ): void {
+    if (escaped || expr === undefined) return;
+    const raw = unwrapGroup(expr);
+    if (isTarget(raw)) {
+      if (!booleanContext) escaped = true;
+      return;
+    }
+    switch (raw.kind) {
+      case "number":
+      case "string":
+      case "boolean":
+      case "null":
+      case "this":
+      case "identifier":
+        return;
+      case "member":
+        if (!raw.optional && !raw.private && isTarget(raw.object)) {
+          // Own-property read is safe.
+          return;
+        }
+        checkExpr(raw.object, false);
+        return;
+      case "index":
+        checkExpr(raw.object, false);
+        checkExpr(raw.index, false);
+        return;
+      case "unary":
+        if (raw.operator === "!" && isTarget(raw.operand)) return;
+        if (raw.operator === "typeof" && isTarget(raw.operand)) return;
+        checkExpr(raw.operand, false);
+        return;
+      case "binary":
+        if (
+          (raw.operator === "==" ||
+            raw.operator === "!=" ||
+            raw.operator === "===" ||
+            raw.operator === "!==") &&
+          ((isTarget(raw.left) && isNullishLiteral(raw.right)) ||
+            (isTarget(raw.right) && isNullishLiteral(raw.left)))
+        ) {
+          return;
+        }
+        if (raw.operator === "||" || raw.operator === "&&") {
+          checkExpr(raw.left, booleanContext);
+          checkExpr(raw.right, booleanContext);
+          return;
+        }
+        checkExpr(raw.left, false);
+        checkExpr(raw.right, false);
+        return;
+      case "conditional":
+        checkExpr(raw.test, true);
+        checkExpr(raw.consequent, booleanContext);
+        checkExpr(raw.alternate, booleanContext);
+        return;
+      case "assignment": {
+        const t = unwrapGroup(raw.target);
+        if (isTarget(t)) {
+          escaped = true;
+          return;
+        }
+        if (
+          t.kind === "member" &&
+          !t.optional &&
+          !t.private &&
+          isTarget(t.object)
+        ) {
+          if (!allowPropMutation) {
+            escaped = true;
+            return;
+          }
+          checkExpr(raw.value, false);
+          return;
+        }
+        if (t.kind === "member") checkExpr(t.object, false);
+        else if (t.kind === "index") {
+          checkExpr(t.object, false);
+          checkExpr(t.index, false);
+        }
+        checkExpr(raw.value, false);
+        return;
+      }
+      case "update": {
+        const t = unwrapGroup(raw.target);
+        if (isTarget(t)) {
+          escaped = true;
+          return;
+        }
+        if (
+          t.kind === "member" &&
+          !t.optional &&
+          !t.private &&
+          isTarget(t.object)
+        ) {
+          if (!allowPropMutation) escaped = true;
+          return;
+        }
+        if (t.kind === "member") checkExpr(t.object, false);
+        else if (t.kind === "index") {
+          checkExpr(t.object, false);
+          checkExpr(t.index, false);
+        }
+        return;
+      }
+      case "call": {
+        const c = unwrapGroup(raw.callee);
+        let subCands: readonly InlineCandidate[] | undefined = undefined;
+        if (!raw.optional && c.kind === "member" && !c.optional && !c.private) {
+          subCands = selectMethodCandidates(plan, c, -1, raw.arguments.length);
+          if (isTarget(c.object)) {
+            if (subCands === undefined || subCands.length === 0) {
+              escaped = true;
+              return;
+            }
+            for (const sc of subCands) {
+              if (
+                sc === undefined ||
+                candidateEscapesReceiver(plan, sc, allowPropMutation, depth + 1)
+              ) {
+                escaped = true;
+                return;
+              }
+            }
+          } else {
+            checkExpr(c.object, false);
+          }
+        } else if (!raw.optional && c.kind === "identifier") {
+          subCands = plan.byIdentifier.get(c.name);
+        } else {
+          checkExpr(c, false);
+        }
+        for (let ai: number = 0; ai < raw.arguments.length; ai++) {
+          const arg = raw.arguments[ai];
+          if (arg === undefined) continue;
+          if (arg.kind === "spread") {
+            checkExpr(arg.value, false);
+            continue;
+          }
+          if (isTarget(arg)) {
+            if (subCands === undefined || subCands.length === 0) {
+              escaped = true;
+              return;
+            }
+            for (const sc of subCands) {
+              if (
+                sc === undefined ||
+                candidateEscapesParam(plan, sc, ai, depth + 1)
+              ) {
+                escaped = true;
+                return;
+              }
+            }
+          } else {
+            checkExpr(arg, false);
+          }
+        }
+        return;
+      }
+      case "new":
+        checkExpr(raw.callee, false);
+        for (const arg of raw.arguments) {
+          if (arg === undefined) continue;
+          checkExpr(arg.kind === "spread" ? arg.value : arg, false);
+        }
+        return;
+      case "array":
+        for (const el of raw.elements) {
+          if (el === undefined || el.kind === "elision") continue;
+          checkExpr(el.kind === "spread" ? el.value : el, false);
+        }
+        return;
+      case "object":
+        for (const prop of raw.properties) {
+          if (prop === undefined) continue;
+          if (prop.kind === "spread") checkExpr(prop.value, false);
+          else {
+            if (prop.keyExpression !== undefined)
+              checkExpr(prop.keyExpression, false);
+            checkExpr(prop.value, false);
+          }
+        }
+        return;
+      default:
+        escaped = true;
+        return;
+    }
+  }
+
+  function checkStmt(stmt: Statement | undefined): void {
+    if (escaped || stmt === undefined) return;
+    switch (stmt.kind) {
+      case "empty":
+        return;
+      case "block":
+        for (const child of stmt.statements) checkStmt(child);
+        return;
+      case "variable":
+        for (const decl of stmt.declarations) {
+          if (decl === undefined) continue;
+          if (
+            decl.kind !== "object-binding" &&
+            decl.kind !== "array-binding" &&
+            decl.initializer !== undefined
+          ) {
+            checkExpr(decl.initializer, false);
+          }
+        }
+        return;
+      case "expression":
+        checkExpr(stmt.expression, false);
+        return;
+      case "if":
+        checkExpr(stmt.test, true);
+        checkStmt(stmt.consequent);
+        checkStmt(stmt.alternate);
+        return;
+      case "return":
+        checkExpr(stmt.expression, false);
+        return;
+      case "throw":
+        // Throw always bails out of the inlined body to the slow path before
+        // throwing, so referencing `target` inside a throw message cannot
+        // observe an unmaterialized scalar object.
+        return;
+      case "switch":
+        checkExpr(stmt.expression, false);
+        for (const clause of stmt.clauses) {
+          if (clause === undefined) continue;
+          checkExpr(clause.test, false);
+          for (const child of clause.statements) checkStmt(child);
+        }
+        return;
+      default:
+        escaped = true;
+        return;
+    }
+  }
+
+  checkStmt(body);
+  return escaped;
+}
+
 export function emitInlineCandidates(
   plan: InlineCandidatePlan,
   candidates: readonly InlineCandidate[],
@@ -1996,6 +2715,10 @@ export function emitInlineCandidates(
   outerWrittenProps: ReadonlySet<string> | undefined = undefined,
   mergedWrittenOut: Set<string> | undefined = undefined,
   receiverIsOrdinaryObject: boolean = false,
+  receiverScalar: ScalarObjectBinding | undefined = undefined,
+  argScalars:
+    readonly (ScalarObjectBinding | undefined)[] | undefined = undefined,
+  scalarOut: ScalarObjectSink | undefined = undefined,
 ): Statement[] | undefined {
   if (depth > maxInlineDepth || candidates.length === 0) return undefined;
 
@@ -2044,6 +2767,9 @@ export function emitInlineCandidates(
       outerWrittenProps,
       candWritten,
       receiverIsOrdinaryObject,
+      receiverScalar,
+      argScalars,
+      scalarOut,
     );
     activeSpans.delete(cand.spanStart);
     if (bodyStmts === undefined) {
@@ -2094,6 +2820,9 @@ export function emitInlineConstructCandidates(
   depth: number,
   activeSpans: Set<number>,
   ctx: InlineEmitterContext,
+  argScalars:
+    readonly (ScalarObjectBinding | undefined)[] | undefined = undefined,
+  scalarOut: ScalarObjectSink | undefined = undefined,
 ): Statement[] | undefined {
   if (depth > maxInlineDepth) return undefined;
 
@@ -2142,7 +2871,12 @@ export function emitInlineConstructCandidates(
     const ctor = entry.ctor;
     const fieldKeys: string[] = [];
     for (const field of ctor.fields) fieldKeys.push(field.key);
-    const siteExpr = ctx.sharedConstructSite(fieldKeys, span, ctor.slotIndex);
+    if (scalarOut !== undefined && !keysMatch(fieldKeys, scalarOut.keys))
+      continue;
+    const siteExpr =
+      scalarOut !== undefined
+        ? scalarOut.constructSite
+        : ctx.sharedConstructSite(fieldKeys, span, ctor.slotIndex);
     activeSpans.add(ctor.spanStart);
     const synthetic: InlineCandidate = {
       spanStart: ctor.spanStart,
@@ -2170,6 +2904,13 @@ export function emitInlineConstructCandidates(
         siteExpr,
         fields: ctor.fields,
       },
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      argScalars,
+      scalarOut,
     );
     activeSpans.delete(ctor.spanStart);
     if (bodyStmts === undefined) continue;
@@ -2232,6 +2973,10 @@ function emitSingleCandidate(
   outerWrittenProps: ReadonlySet<string> | undefined = undefined,
   writtenPropsOut: Set<string> | undefined = undefined,
   receiverIsOrdinaryObject: boolean = false,
+  receiverScalar: ScalarObjectBinding | undefined = undefined,
+  argScalars:
+    readonly (ScalarObjectBinding | undefined)[] | undefined = undefined,
+  scalarOut: ScalarObjectSink | undefined = undefined,
 ): Statement[] | undefined {
   const isRootTransaction = outerTx === undefined;
   const returnLabel = ctx.freshName("$inl");
@@ -2247,11 +2992,29 @@ function emitSingleCandidate(
   const bailLabel = tx.rootBailLabel;
   const stmts: Statement[] = [];
   const locals = new Map<string, string>();
+  const scalarBindings = new Map<string, ScalarObjectBinding>();
   const writtenProps =
     outerWrittenProps !== undefined
       ? cloneStringSet(outerWrittenProps)
       : new Set<string>();
   const forwarded = new Map<string, ForwardedEntry>();
+
+  function lookupScalarBinding(
+    expr: Expression,
+  ): ScalarObjectBinding | undefined {
+    const raw = unwrapGroup(expr);
+    if (raw.kind === "this") return scalarBindings.get("$this");
+    if (raw.kind === "identifier") return scalarBindings.get(raw.name);
+    return undefined;
+  }
+
+  function isNullishLiteralExpr(expr: Expression): boolean {
+    const raw = unwrapGroup(expr);
+    return (
+      raw.kind === "null" ||
+      (raw.kind === "identifier" && raw.name === "undefined")
+    );
+  }
 
   function exprBaseKey(expr: Expression): string | undefined {
     const raw = unwrapGroup(expr);
@@ -2473,10 +3236,40 @@ function emitSingleCandidate(
     recordTransactionWrite(targetObjExpr, prop, rhsTemp);
   }
 
+  // Bind receiver and parameter scalar object views (guarding live flags once
+  // up front so every property access inside the candidate body is branchless).
+  if (receiverScalar !== undefined) {
+    if (receiverScalar.liveVar !== undefined) {
+      stmts.push(
+        ifStmt(
+          un("!", ident(receiverScalar.liveVar, callSpan), callSpan),
+          breakTo(bailLabel, callSpan),
+          undefined,
+          callSpan,
+        ),
+      );
+    }
+    scalarBindings.set("$this", receiverScalar);
+  }
   // Bind parameters to local mutable variables so parameter reassignment stays local.
   for (let i: number = 0; i < cand.parameters.length; i++) {
     const pName = cand.parameters[i];
     if (pName === undefined) continue;
+    const argScalar = argScalars !== undefined ? argScalars[i] : undefined;
+    if (argScalar !== undefined) {
+      if (argScalar.liveVar !== undefined) {
+        stmts.push(
+          ifStmt(
+            un("!", ident(argScalar.liveVar, callSpan), callSpan),
+            breakTo(bailLabel, callSpan),
+            undefined,
+            callSpan,
+          ),
+        );
+      }
+      scalarBindings.set(pName, argScalar);
+      continue;
+    }
     const varName = ctx.freshName("$ip");
     locals.set(pName, varName);
     const actual = actuals[i];
@@ -2493,10 +3286,12 @@ function emitSingleCandidate(
   // Sloppy functions using `this` require an OrdinaryObject receiver to skip boxing.
   const thisIsOrdinaryObject: boolean =
     constructSpec !== undefined ||
+    receiverScalar !== undefined ||
     (!cand.strict && cand.usesThis) ||
     receiverIsOrdinaryObject;
   if (
     constructSpec === undefined &&
+    receiverScalar === undefined &&
     !cand.strict &&
     cand.usesThis &&
     !receiverIsOrdinaryObject
@@ -2763,6 +3558,7 @@ function emitSingleCandidate(
     expr: Expression,
     span: Span,
   ): Expression {
+    if (lookupScalarBinding(expr) !== undefined) return bool(true, span);
     const rawVal = emitExpr(out, expr);
     if (rawVal === undefined) return bool(false, span);
     if (isBooleanResultExpr(expr)) return rawVal;
@@ -2864,6 +3660,66 @@ function emitSingleCandidate(
       ),
     );
     return ident(valName, span);
+  }
+
+  function emitScalarMethodLookup(
+    out: Statement[],
+    site: Expression,
+    propName: string,
+    span: Span,
+  ): Expression {
+    const cache = ctx.sharedPropertyCache(propName, span, true, false);
+    const shapeName = ctx.freshName("$ish");
+    out.push(
+      constVar(shapeName, propAccess(site, "constructShape", span), span),
+    );
+    out.push(
+      ifStmt(
+        un(
+          "!",
+          bin(
+            "&&",
+            bin("!==", ident(shapeName, span), ident("undefined", span), span),
+            bin(
+              "&&",
+              bin(
+                "===",
+                ident(shapeName, span),
+                propAccess(cache, "inheritedShape", span),
+                span,
+              ),
+              bin(
+                "&&",
+                bin(
+                  "===",
+                  propAccess(
+                    propAccess(cache, "inheritedEpochs", span),
+                    "value",
+                    span,
+                  ),
+                  propAccess(cache, "inheritedEpoch", span),
+                  span,
+                ),
+                bin(
+                  "===",
+                  propAccess(cache, "inheritedSlot", span),
+                  num(0, span),
+                  span,
+                ),
+                span,
+              ),
+              span,
+            ),
+            span,
+          ),
+          span,
+        ),
+        breakTo(bailLabel, span),
+        undefined,
+        span,
+      ),
+    );
+    return emitIntoTemp(out, propAccess(cache, "inheritedValue", span), span);
   }
 
   function emitIndexRead(
@@ -2968,11 +3824,19 @@ function emitSingleCandidate(
       case "null":
         return { ...atSpan(expr), kind: "null" };
       case "this":
+        if (scalarBindings.has("$this")) {
+          emitFailed = true;
+          return undefined;
+        }
         return receiver;
       case "group":
         return emitExpr(out, expr.expression);
       case "identifier": {
         if (expr.name === "undefined") return ident("undefined", expr);
+        if (scalarBindings.has(expr.name)) {
+          emitFailed = true;
+          return undefined;
+        }
         const local = locals.get(expr.name);
         if (local !== undefined) return ident(local, expr);
         const resolved = ctx.emitFreeIdentifier(
@@ -2988,6 +3852,56 @@ function emitSingleCandidate(
         return resolved;
       }
       case "member": {
+        const scalarObj = lookupScalarBinding(expr.object);
+        if (scalarObj !== undefined && !expr.optional && !expr.private) {
+          const fieldIdx = scalarObj.keys.indexOf(expr.property);
+          if (fieldIdx >= 0) {
+            const fv = scalarObj.fieldVars[fieldIdx];
+            if (fv !== undefined) return ident(fv, expr);
+          }
+          const site = scalarObj.constructSite;
+          if (site !== undefined) {
+            out.push(
+              ifStmt(
+                un(
+                  "!",
+                  bin(
+                    "&&",
+                    bin(
+                      "!==",
+                      propAccess(site, "constructCtor", expr),
+                      ident("undefined", expr),
+                      expr,
+                    ),
+                    bin(
+                      "===",
+                      propAccess(site, "constructEpoch", expr),
+                      propAccess(
+                        propAccess(site, "constructEpochRef", expr),
+                        "value",
+                        expr,
+                      ),
+                      expr,
+                    ),
+                    expr,
+                  ),
+                  expr,
+                ),
+                breakTo(bailLabel, expr),
+                undefined,
+                expr,
+              ),
+            );
+            const protoTemp = emitIntoTemp(
+              out,
+              propAccess(site, "constructProto", expr),
+              expr,
+            );
+            return emitPropertyRead(out, protoTemp, expr.property, expr, false);
+          }
+          emitFailed = true;
+          return undefined;
+        }
         if (writtenProps.has(expr.property)) {
           const bKey = exprBaseKey(expr.object);
           const fwd = forwarded.get(expr.property);
@@ -3052,10 +3966,14 @@ function emitSingleCandidate(
       }
       case "unary": {
         if (expr.operator === "!") {
+          if (lookupScalarBinding(expr.operand) !== undefined)
+            return bool(false, expr);
           const b = emitBoolean(out, expr.operand, expr);
           return un("!", b, expr);
         }
         if (expr.operator === "typeof") {
+          if (lookupScalarBinding(expr.operand) !== undefined)
+            return str("object", expr);
           const operand = emitExpr(out, expr.operand);
           if (operand === undefined) return undefined;
           const t = emitIntoTemp(out, operand, expr.operand);
@@ -3146,6 +4064,14 @@ function emitSingleCandidate(
           return ident(resName, expr);
         }
         if (expr.operator === "===" || expr.operator === "!==") {
+          if (
+            (lookupScalarBinding(expr.left) !== undefined &&
+              isNullishLiteralExpr(expr.right)) ||
+            (lookupScalarBinding(expr.right) !== undefined &&
+              isNullishLiteralExpr(expr.left))
+          ) {
+            return bool(expr.operator === "!==", expr);
+          }
           const rawL = unwrapGroup(expr.left);
           const rawR = unwrapGroup(expr.right);
           if (
@@ -3169,6 +4095,16 @@ function emitSingleCandidate(
           const rt = emitIntoTemp(out, right, expr.right);
           const eq = emitStrictEqual(lt, rt, expr.left, expr.right, expr);
           return expr.operator === "===" ? eq : un("!", eq, expr);
+        }
+        if (expr.operator === "==" || expr.operator === "!=") {
+          if (
+            (lookupScalarBinding(expr.left) !== undefined &&
+              isNullishLiteralExpr(expr.right)) ||
+            (lookupScalarBinding(expr.right) !== undefined &&
+              isNullishLiteralExpr(expr.left))
+          ) {
+            return bool(expr.operator === "!=", expr);
+          }
         }
         const left = emitExpr(out, expr.left);
         const right = emitExpr(out, expr.right);
@@ -3413,6 +4349,27 @@ function emitSingleCandidate(
           !target.private &&
           !isCanonicalIndexKey(target.property)
         ) {
+          const scalarObj = lookupScalarBinding(target.object);
+          if (scalarObj !== undefined) {
+            const fieldIdx = scalarObj.keys.indexOf(target.property);
+            const fv =
+              fieldIdx >= 0 ? scalarObj.fieldVars[fieldIdx] : undefined;
+            if (
+              fv !== undefined &&
+              (scalarObj.localOwned === true ||
+                (allowNestedMutation &&
+                  isRootTransaction &&
+                  tx.pendingStores.length === 0))
+            ) {
+              const rhs = emitExpr(out, expr.value);
+              if (rhs === undefined) return undefined;
+              const rhsTemp = emitIntoTemp(out, rhs, expr.value);
+              out.push(assignStmt(fv, rhsTemp, expr));
+              return rhsTemp;
+            }
+            emitFailed = true;
+            return undefined;
+          }
           const obj = emitExpr(out, target.object);
           if (obj === undefined) return undefined;
           const objTemp = emitIntoTemp(out, obj, target.object);
@@ -3635,25 +4592,144 @@ function emitSingleCandidate(
       case "call": {
         const callee = unwrapGroup(expr.callee);
         if (callee.kind === "member" && !callee.optional && !callee.private) {
-          const obj = emitExpr(out, callee.object);
-          if (obj === undefined) return undefined;
-          const objTemp = emitIntoTemp(out, obj, callee.object);
-          const fnVal = emitPropertyRead(
-            out,
-            objTemp,
-            callee.property,
+          // Pre-check candidate list so scalar receiver/arguments can be passed
+          // without materialization when all selected candidates are non-escaping.
+          const preCandidates = selectMethodCandidates(
+            plan,
             callee,
-            true,
+            -1,
+            expr.arguments.length,
           );
+          let preCanInline = false;
+          if (preCandidates !== undefined && depth < maxInlineDepth) {
+            let maxPreNodes = 0;
+            for (const sc of preCandidates) {
+              if (sc !== undefined && sc.nodeCount > maxPreNodes)
+                maxPreNodes = sc.nodeCount;
+            }
+            preCanInline =
+              depth === 0 ||
+              (depth === 1 && preCandidates.length <= 2 && maxPreNodes <= 48) ||
+              (depth === 2 && preCandidates.length === 1 && maxPreNodes <= 16);
+          }
+
+          let recvScalar: ScalarObjectBinding | undefined = lookupScalarBinding(
+            callee.object,
+          );
+          let objTemp: Expression;
+          let fnVal: Expression;
+          if (recvScalar !== undefined) {
+            const site = recvScalar.constructSite;
+            if (
+              !preCanInline ||
+              site === undefined ||
+              recvScalar.keys.includes(callee.property)
+            ) {
+              emitFailed = true;
+              return undefined;
+            }
+            objTemp = ident("undefined", callee.object);
+            fnVal = emitScalarMethodLookup(out, site, callee.property, callee);
+          } else {
+            const rawRecv = unwrapGroup(callee.object);
+            let chainedRecv: ScalarObjectBinding | undefined = undefined;
+            if (
+              preCanInline &&
+              preCandidates !== undefined &&
+              (rawRecv.kind === "call" || rawRecv.kind === "new")
+            ) {
+              let recvEscapes = false;
+              for (const sc of preCandidates) {
+                if (
+                  sc === undefined ||
+                  candidateEscapesReceiver(plan, sc, false)
+                ) {
+                  recvEscapes = true;
+                  break;
+                }
+              }
+              if (!recvEscapes) {
+                chainedRecv = tryEmitExprIntoScalar(
+                  out,
+                  rawRecv,
+                  callee.property,
+                );
+              }
+            }
+            const chainedSite =
+              chainedRecv !== undefined ? chainedRecv.constructSite : undefined;
+            if (chainedRecv !== undefined && chainedSite !== undefined) {
+              recvScalar = chainedRecv;
+              objTemp = ident("undefined", callee.object);
+              fnVal = emitScalarMethodLookup(
+                out,
+                chainedSite,
+                callee.property,
+                callee,
+              );
+            } else {
+              const obj = emitExpr(out, callee.object);
+              if (obj === undefined) return undefined;
+              objTemp = emitIntoTemp(out, obj, callee.object);
+              fnVal = emitPropertyRead(
+                out,
+                objTemp,
+                callee.property,
+                callee,
+                true,
+              );
+            }
+          }
+
           const evalArgs: Expression[] = [];
-          for (const arg of expr.arguments) {
+          const subArgScalars: (ScalarObjectBinding | undefined)[] = [];
+          let anySubArgScalar = false;
+          for (let ai: number = 0; ai < expr.arguments.length; ai++) {
+            const arg = expr.arguments[ai];
             if (arg === undefined) {
               emitFailed = true;
               return undefined;
             }
+            let paramSafe = preCanInline && preCandidates !== undefined;
+            if (paramSafe && preCandidates !== undefined) {
+              for (const sc of preCandidates) {
+                if (sc === undefined || candidateEscapesParam(plan, sc, ai)) {
+                  paramSafe = false;
+                  break;
+                }
+              }
+            }
+            const existingArgScalar = lookupScalarBinding(arg);
+            if (existingArgScalar !== undefined) {
+              if (!paramSafe) {
+                emitFailed = true;
+                return undefined;
+              }
+              subArgScalars.push(existingArgScalar);
+              evalArgs.push(ident("undefined", arg));
+              anySubArgScalar = true;
+              continue;
+            }
+            if (paramSafe) {
+              const rawArg = unwrapGroup(arg);
+              if (rawArg.kind === "call" || rawArg.kind === "new") {
+                const chainedArg = tryEmitExprIntoScalar(
+                  out,
+                  rawArg,
+                  undefined,
+                );
+                if (chainedArg !== undefined) {
+                  subArgScalars.push(chainedArg);
+                  evalArgs.push(ident("undefined", arg));
+                  anySubArgScalar = true;
+                  continue;
+                }
+              }
+            }
             const v = emitExpr(out, arg);
             if (v === undefined) return undefined;
             evalArgs.push(emitIntoTemp(out, v, arg));
+            subArgScalars.push(undefined);
           }
 
           // Pure Math intrinsics (`Math.sqrt`, `Math.floor`, `Math.abs`).
@@ -3929,8 +5005,12 @@ function emitSingleCandidate(
               tx,
               writtenProps,
               subWritten,
-              unwrapGroup(callee.object).kind === "this" &&
-                thisIsOrdinaryObject,
+              recvScalar !== undefined ||
+                (unwrapGroup(callee.object).kind === "this" &&
+                  thisIsOrdinaryObject),
+              recvScalar,
+              anySubArgScalar ? subArgScalars : undefined,
+              undefined,
             );
             if (subStmts !== undefined) {
               for (const p of subWritten) {
@@ -4135,6 +5215,316 @@ function emitSingleCandidate(
     return false;
   }
 
+  function emitNewIntoSink(
+    out: Statement[],
+    newExpr: Expression,
+    sink: ScalarObjectSink,
+  ): boolean {
+    if (newExpr.kind !== "new" || depth >= maxInlineDepth) return false;
+    const callee = unwrapGroup(newExpr.callee);
+    const targetExpr = emitExpr(out, newExpr.callee);
+    if (targetExpr === undefined) return false;
+    const targetTemp = emitIntoTemp(out, targetExpr, newExpr.callee);
+    const evalArgs: Expression[] = [];
+    for (const arg of newExpr.arguments) {
+      if (arg === undefined || arg.kind === "spread") return false;
+      const v = emitExpr(out, arg);
+      if (v === undefined) return false;
+      evalArgs.push(emitIntoTemp(out, v, arg));
+    }
+    const directCands =
+      callee.kind === "identifier"
+        ? plan.ctorByIdentifier.get(callee.name)
+        : undefined;
+    const fwKey =
+      callee.kind === "member" && !callee.optional && !callee.private
+        ? callee.property
+        : callee.kind === "identifier"
+          ? callee.name
+          : undefined;
+    const fwCands =
+      fwKey !== undefined ? plan.forwardingInitsByName.get(fwKey) : undefined;
+    const subRes = ctx.freshName("$inr");
+    const subDone = ctx.freshName("$ind");
+    const subStmts = emitInlineConstructCandidates(
+      plan,
+      directCands,
+      fwCands,
+      targetTemp,
+      evalArgs,
+      subRes,
+      subDone,
+      newExpr,
+      depth + 1,
+      activeSpans,
+      ctx,
+      undefined,
+      sink,
+    );
+    if (subStmts === undefined) return false;
+    out.push(
+      letVar(
+        subDone,
+        bool(false, newExpr),
+        newExpr,
+        namedType("boolean", newExpr),
+      ),
+    );
+    for (const s of subStmts) out.push(s);
+    out.push(
+      ifStmt(
+        un("!", ident(subDone, newExpr), newExpr),
+        breakTo(bailLabel, newExpr),
+        undefined,
+        newExpr,
+      ),
+    );
+    return true;
+  }
+
+  function emitCallIntoSink(
+    out: Statement[],
+    callExpr: Expression,
+    sink: ScalarObjectSink,
+  ): boolean {
+    if (
+      callExpr.kind !== "call" ||
+      depth >= maxInlineDepth ||
+      callExpr.optional
+    )
+      return false;
+    const callee = unwrapGroup(callExpr.callee);
+    if (callee.kind !== "member" || callee.optional || callee.private)
+      return false;
+    const subCandidates = selectMethodCandidates(
+      plan,
+      callee,
+      -1,
+      callExpr.arguments.length,
+    );
+    if (subCandidates === undefined || subCandidates.length !== 1) return false;
+    let recvScalar: ScalarObjectBinding | undefined = lookupScalarBinding(
+      callee.object,
+    );
+    let objTemp: Expression;
+    let fnVal: Expression;
+    if (recvScalar !== undefined) {
+      const site = recvScalar.constructSite;
+      if (site === undefined || recvScalar.keys.includes(callee.property))
+        return false;
+      objTemp = ident("undefined", callee.object);
+      fnVal = emitScalarMethodLookup(out, site, callee.property, callee);
+    } else {
+      const rawRecv = unwrapGroup(callee.object);
+      let chainedRecv: ScalarObjectBinding | undefined = undefined;
+      const singleSub = subCandidates[0];
+      if (
+        singleSub !== undefined &&
+        (rawRecv.kind === "call" || rawRecv.kind === "new") &&
+        !candidateEscapesReceiver(plan, singleSub, false)
+      ) {
+        chainedRecv = tryEmitExprIntoScalar(out, rawRecv, callee.property);
+      }
+      const chainedSite =
+        chainedRecv !== undefined ? chainedRecv.constructSite : undefined;
+      if (chainedRecv !== undefined && chainedSite !== undefined) {
+        recvScalar = chainedRecv;
+        objTemp = ident("undefined", callee.object);
+        fnVal = emitScalarMethodLookup(
+          out,
+          chainedSite,
+          callee.property,
+          callee,
+        );
+      } else {
+        const obj = emitExpr(out, callee.object);
+        if (obj === undefined) return false;
+        objTemp = emitIntoTemp(out, obj, callee.object);
+        fnVal = emitPropertyRead(out, objTemp, callee.property, callee, true);
+      }
+    }
+    const evalArgs: Expression[] = [];
+    const subArgScalars: (ScalarObjectBinding | undefined)[] = [];
+    let anySubArgScalar = false;
+    const singleSub = subCandidates[0];
+    for (let ai: number = 0; ai < callExpr.arguments.length; ai++) {
+      const arg = callExpr.arguments[ai];
+      if (arg === undefined || arg.kind === "spread") return false;
+      const paramSafe =
+        singleSub !== undefined && !candidateEscapesParam(plan, singleSub, ai);
+      const existing = lookupScalarBinding(arg);
+      if (existing !== undefined) {
+        if (!paramSafe) return false;
+        subArgScalars.push(existing);
+        evalArgs.push(ident("undefined", arg));
+        anySubArgScalar = true;
+        continue;
+      }
+      if (paramSafe) {
+        const rawArg = unwrapGroup(arg);
+        if (rawArg.kind === "call" || rawArg.kind === "new") {
+          const chainedArg = tryEmitExprIntoScalar(out, rawArg, undefined);
+          if (chainedArg !== undefined) {
+            subArgScalars.push(chainedArg);
+            evalArgs.push(ident("undefined", arg));
+            anySubArgScalar = true;
+            continue;
+          }
+        }
+      }
+      const v = emitExpr(out, arg);
+      if (v === undefined) return false;
+      evalArgs.push(emitIntoTemp(out, v, arg));
+      subArgScalars.push(undefined);
+    }
+    const subRes = ctx.freshName("$isr");
+    const subDone = ctx.freshName("$isd");
+    const subWritten = new Set<string>();
+    const subStmts = emitInlineCandidates(
+      plan,
+      subCandidates,
+      fnVal,
+      objTemp,
+      evalArgs,
+      subRes,
+      subDone,
+      callExpr,
+      depth + 1,
+      activeSpans,
+      ctx,
+      false,
+      tx,
+      writtenProps,
+      subWritten,
+      recvScalar !== undefined ||
+        (unwrapGroup(callee.object).kind === "this" && thisIsOrdinaryObject),
+      recvScalar,
+      anySubArgScalar ? subArgScalars : undefined,
+      sink,
+    );
+    if (subStmts === undefined) return false;
+    for (const p of subWritten) {
+      writtenProps.add(p);
+      if (writtenPropsOut !== undefined) writtenPropsOut.add(p);
+      forwarded.delete(p);
+      invalidateForwardedBase("this." + p);
+    }
+    out.push(
+      letVar(
+        subDone,
+        bool(false, callExpr),
+        callExpr,
+        namedType("boolean", callExpr),
+      ),
+    );
+    for (const s of subStmts) out.push(s);
+    out.push(
+      ifStmt(
+        un("!", ident(subDone, callExpr), callExpr),
+        breakTo(bailLabel, callExpr),
+        undefined,
+        callExpr,
+      ),
+    );
+    return true;
+  }
+
+  function tryEmitExprIntoScalar(
+    out: Statement[],
+    rawExpr: Expression,
+    forbiddenOwnKey: string | undefined,
+  ): ScalarObjectBinding | undefined {
+    if (depth >= maxInlineDepth) return undefined;
+    let resolved: ResolvedScalarCtor | undefined = undefined;
+    if (rawExpr.kind === "new") {
+      resolved = resolveUniqueNewConstructor(plan, rawExpr, activeSpans);
+    } else if (rawExpr.kind === "call" && !rawExpr.optional) {
+      const c = unwrapGroup(rawExpr.callee);
+      if (c.kind === "member" && !c.optional && !c.private) {
+        const list = selectMethodCandidates(
+          plan,
+          c,
+          -1,
+          rawExpr.arguments.length,
+        );
+        if (list !== undefined && list.length === 1) {
+          const single = list[0];
+          if (
+            single !== undefined &&
+            single.slotIndex >= 0 &&
+            !activeSpans.has(single.spanStart)
+          ) {
+            let shadowed = false;
+            for (const free of single.freeIdentifiers) {
+              if (ctx.isFreeIdentifierShadowed(free)) {
+                shadowed = true;
+                break;
+              }
+            }
+            if (!shadowed) {
+              resolved = analyzeScalarReturnConstructor(
+                plan,
+                single,
+                activeSpans,
+              );
+            }
+          }
+        }
+      }
+    }
+    if (resolved === undefined) return undefined;
+    if (
+      forbiddenOwnKey !== undefined &&
+      resolved.keys.includes(forbiddenOwnKey)
+    )
+      return undefined;
+    for (const free of resolved.ctor.freeIdentifiers) {
+      if (ctx.isFreeIdentifierShadowed(free)) return undefined;
+    }
+    const fieldVars: string[] = [];
+    const savedOutLen = out.length;
+    const savedEmitFailed = emitFailed;
+    for (let k: number = 0; k < resolved.keys.length; k++) {
+      const fv = ctx.freshName("$iso");
+      fieldVars.push(fv);
+      out.push(
+        letVar(
+          fv,
+          ident("undefined", rawExpr),
+          rawExpr,
+          namedType("unknown", rawExpr),
+        ),
+      );
+    }
+    const siteExpr = ctx.sharedConstructSite(
+      resolved.keys,
+      rawExpr,
+      resolved.ctor.slotIndex,
+    );
+    const sink: ScalarObjectSink = {
+      keys: resolved.keys,
+      fieldVars,
+      constructSite: siteExpr,
+    };
+    const ok =
+      rawExpr.kind === "new"
+        ? emitNewIntoSink(out, rawExpr, sink)
+        : rawExpr.kind === "call"
+          ? emitCallIntoSink(out, rawExpr, sink)
+          : false;
+    if (!ok || emitFailed) {
+      out.length = savedOutLen;
+      emitFailed = savedEmitFailed;
+      return undefined;
+    }
+    return {
+      keys: resolved.keys,
+      fieldVars,
+      constructSite: siteExpr,
+      localOwned: true,
+    };
+  }
+
   function tryEmitCoalescedConstruct(
     out: Statement[],
     blockStmts: readonly (Statement | undefined)[],
@@ -4194,7 +5584,6 @@ function emitSingleCandidate(
     const entry = matched[0];
     if (entry === undefined) return -1;
     const ctor = entry.ctor;
-    if (ctor.setupStatements.length !== 0) return -1;
     for (const free of ctor.freeIdentifiers) {
       if (ctx.isFreeIdentifierShadowed(free)) return -1;
     }
@@ -4224,7 +5613,79 @@ function emitSingleCandidate(
       overrides.push({ index: fi, expr: e.value });
       endIdx = j;
     }
-    if (overrides.length === 0) return -1;
+    // Check for dead initial construct immediately overwritten (`var r = new Color(0,0,0); r = expr;`)
+    // where `expr` does not reference `r` (e.g. Color.prototype.blend).
+    let deadOverwrite = false;
+    if (overrides.length === 0 && startIdx + 1 < blockStmts.length) {
+      const nextStmt = blockStmts[startIdx + 1];
+      if (nextStmt !== undefined && nextStmt.kind === "expression") {
+        const nextExpr = unwrapGroup(nextStmt.expression);
+        if (nextExpr.kind === "assignment") {
+          const nextTarget = unwrapGroup(nextExpr.target);
+          if (
+            nextTarget.kind === "identifier" &&
+            nextTarget.name === decl.name &&
+            !exprMentionsIdent(nextExpr.value, decl.name)
+          ) {
+            deadOverwrite = true;
+          }
+        }
+      }
+    }
+    if (overrides.length === 0 && !deadOverwrite) return -1;
+
+    // Determine whether the constructed local can stay purely scalar inside
+    // this candidate (followed only by optional `r.m()` on non-escaping method
+    // and `return r;`), avoiding allocation entirely when `scalarOut` is active
+    // or coalescing mutations like `result.limit()` before a single allocation!
+    let keepLocalScalar = false;
+    if (!deadOverwrite && ctor.fields.length >= 1 && ctor.fields.length <= 6) {
+      let allSafeTail = true;
+      let sawReturn = false;
+      for (let j: number = endIdx + 1; j < blockStmts.length; j++) {
+        const tail = blockStmts[j];
+        if (tail === undefined || tail.kind === "empty") continue;
+        if (tail.kind === "return") {
+          const re = tail.expression;
+          if (re !== undefined) {
+            const rawRe = unwrapGroup(re);
+            if (rawRe.kind === "identifier" && rawRe.name === decl.name) {
+              sawReturn = true;
+              break;
+            }
+          }
+          allSafeTail = false;
+          break;
+        }
+        if (tail.kind === "expression") {
+          const te = unwrapGroup(tail.expression);
+          if (te.kind === "call" && !te.optional && te.arguments.length === 0) {
+            const tc = unwrapGroup(te.callee);
+            if (tc.kind === "member" && !tc.optional && !tc.private) {
+              const tcObj = unwrapGroup(tc.object);
+              if (
+                tcObj.kind === "identifier" &&
+                tcObj.name === decl.name &&
+                !fieldKeys.includes(tc.property)
+              ) {
+                const mc = selectMethodCandidates(plan, tc, -1, 0);
+                const mc0 =
+                  mc !== undefined && mc.length === 1 ? mc[0] : undefined;
+                if (
+                  mc0 !== undefined &&
+                  !candidateEscapesReceiver(plan, mc0, true)
+                ) {
+                  continue;
+                }
+              }
+            }
+          }
+        }
+        allSafeTail = false;
+        break;
+      }
+      if (allSafeTail && sawReturn) keepLocalScalar = true;
+    }
 
     // Emit constructor callee, original arguments, and ConstructSite guard.
     const targetExpr = emitExpr(out, initExpr.callee);
@@ -4240,11 +5701,13 @@ function emitSingleCandidate(
       if (v === undefined) return -1;
       evalArgs.push(emitIntoTemp(out, v, arg));
     }
-    const siteExpr = ctx.sharedConstructSite(
-      fieldKeys,
-      initExpr,
-      ctor.slotIndex,
-    );
+    const outSink = scalarOut;
+    const siteExpr =
+      keepLocalScalar &&
+      outSink !== undefined &&
+      keysMatch(fieldKeys, outSink.keys)
+        ? outSink.constructSite
+        : ctx.sharedConstructSite(fieldKeys, initExpr, ctor.slotIndex);
     const slotRef = ctx.slotField(ctor.slotIndex, initExpr);
     const cachedCtor = propAccess(siteExpr, "constructCtor", initExpr);
     const fastHit = bin(
@@ -4287,38 +5750,68 @@ function emitSingleCandidate(
       ),
     );
 
-    // Evaluate original constructor field values (for any un-overridden fields
-    // and to preserve constructor bailout semantics) using temporary parameter bindings.
+    // Skip dead constructor setup & initial field evaluation when every field
+    // is overwritten (or the whole object is dead-overwritten, as in Color.blend)
+    // and the constructor body is pure over its local parameters.
+    const overriddenIndices = new Set<number>();
+    for (const ov of overrides) overriddenIndices.add(ov.index);
+    const skipDeadCtorBody =
+      (deadOverwrite || overriddenIndices.size === ctor.fields.length) &&
+      isPureCtorBodyForOverride(ctor);
+
     const fieldValues: Expression[] = [];
-    const savedLocals = new Map<string, string>();
-    for (const [k, v] of locals) savedLocals.set(k, v);
-    locals.clear();
-    for (let p: number = 0; p < ctor.parameters.length; p++) {
-      const pName = ctor.parameters[p];
-      if (pName === undefined) continue;
-      const pVar = ctx.freshName("$cp");
-      locals.set(pName, pVar);
-      const actual = evalArgs[p];
-      out.push(
-        constVar(
-          pVar,
-          actual === undefined ? ident("undefined", initExpr) : actual,
-          initExpr,
-          namedType("unknown", initExpr),
-        ),
-      );
-    }
-    for (const f of ctor.fields) {
-      const v = emitExpr(out, f.value, false);
-      if (v === undefined) {
-        locals.clear();
-        for (const [k, lv] of savedLocals) locals.set(k, lv);
-        return -1;
+    if (skipDeadCtorBody) {
+      for (let fi: number = 0; fi < ctor.fields.length; fi++) {
+        fieldValues.push(ident("undefined", initExpr));
       }
-      fieldValues.push(emitIntoTemp(out, v, f.value));
+    } else {
+      const savedLocals = new Map<string, string>();
+      for (const [k, v] of locals) savedLocals.set(k, v);
+      const savedScalars = new Map<string, ScalarObjectBinding>();
+      for (const [k, v] of scalarBindings) savedScalars.set(k, v);
+      locals.clear();
+      scalarBindings.clear();
+      for (let p: number = 0; p < ctor.parameters.length; p++) {
+        const pName = ctor.parameters[p];
+        if (pName === undefined) continue;
+        const pVar = ctx.freshName("$cp");
+        locals.set(pName, pVar);
+        const actual = evalArgs[p];
+        out.push(
+          letVar(
+            pVar,
+            actual === undefined ? ident("undefined", initExpr) : actual,
+            initExpr,
+            namedType("unknown", initExpr),
+          ),
+        );
+      }
+      if (ctor.setupStatements.length > 0) {
+        emitStmt(out, blockOf(ctor.setupStatements, initExpr), false);
+        if (emitFailed) {
+          locals.clear();
+          for (const [k, lv] of savedLocals) locals.set(k, lv);
+          scalarBindings.clear();
+          for (const [k, sv] of savedScalars) scalarBindings.set(k, sv);
+          return -1;
+        }
+      }
+      for (const f of ctor.fields) {
+        const v = emitExpr(out, f.value, false);
+        if (v === undefined) {
+          locals.clear();
+          for (const [k, lv] of savedLocals) locals.set(k, lv);
+          scalarBindings.clear();
+          for (const [k, sv] of savedScalars) scalarBindings.set(k, sv);
+          return -1;
+        }
+        fieldValues.push(emitIntoTemp(out, v, f.value));
+      }
+      locals.clear();
+      for (const [k, lv] of savedLocals) locals.set(k, lv);
+      scalarBindings.clear();
+      for (const [k, sv] of savedScalars) scalarBindings.set(k, sv);
     }
-    locals.clear();
-    for (const [k, lv] of savedLocals) locals.set(k, lv);
 
     // Now evaluate overriding RHS expressions in program order in caller scope.
     for (const ov of overrides) {
@@ -4327,11 +5820,16 @@ function emitSingleCandidate(
       fieldValues[ov.index] = emitIntoTemp(out, v, ov.expr);
     }
 
-    let recheckEpoch = false;
-    for (const f of ctor.fields) {
-      if (!isEpochPureExpr(f.value)) {
-        recheckEpoch = true;
-        break;
+    let recheckEpoch =
+      !skipDeadCtorBody &&
+      ctor.setupStatements.length > 0 &&
+      !isEpochPureStmt(blockOf(ctor.setupStatements, initExpr));
+    if (!recheckEpoch && !skipDeadCtorBody) {
+      for (const f of ctor.fields) {
+        if (!isEpochPureExpr(f.value)) {
+          recheckEpoch = true;
+          break;
+        }
       }
     }
     if (!recheckEpoch) {
@@ -4341,6 +5839,72 @@ function emitSingleCandidate(
           break;
         }
       }
+    }
+    if (deadOverwrite) {
+      if (recheckEpoch) {
+        out.push(
+          ifStmt(
+            bin(
+              "!==",
+              propAccess(siteExpr, "constructEpoch", initExpr),
+              propAccess(
+                propAccess(siteExpr, "constructEpochRef", initExpr),
+                "value",
+                initExpr,
+              ),
+              initExpr,
+            ),
+            breakTo(bailLabel, initExpr),
+            undefined,
+            initExpr,
+          ),
+        );
+      }
+      invalidateForwardedBase("local:" + decl.name);
+      return startIdx;
+    }
+    if (keepLocalScalar) {
+      if (recheckEpoch) {
+        out.push(
+          ifStmt(
+            bin(
+              "!==",
+              propAccess(siteExpr, "constructEpoch", initExpr),
+              propAccess(
+                propAccess(siteExpr, "constructEpochRef", initExpr),
+                "value",
+                initExpr,
+              ),
+              initExpr,
+            ),
+            breakTo(bailLabel, initExpr),
+            undefined,
+            initExpr,
+          ),
+        );
+      }
+      const localFieldVars: string[] = [];
+      for (let k: number = 0; k < fieldValues.length; k++) {
+        const fv = ctx.freshName("$csf");
+        localFieldVars.push(fv);
+        const initVal = fieldValues[k];
+        out.push(
+          letVar(
+            fv,
+            initVal === undefined ? ident("undefined", initExpr) : initVal,
+            initExpr,
+            namedType("unknown", initExpr),
+          ),
+        );
+      }
+      scalarBindings.set(decl.name, {
+        keys: fieldKeys,
+        fieldVars: localFieldVars,
+        constructSite: siteExpr,
+        localOwned: true,
+      });
+      invalidateForwardedBase("local:" + decl.name);
+      return endIdx;
     }
     const ctorHelper = "createConstructedObject" + String(ctor.fields.length);
     const ctorArgs: Expression[] = [siteExpr];
@@ -4461,7 +6025,92 @@ function emitSingleCandidate(
       }
       case "return": {
         const retExpr = stmt.expression;
+        const outSink = scalarOut;
+        if (outSink !== undefined) {
+          if (retExpr === undefined) {
+            emitFailed = true;
+            return;
+          }
+          const rawRet = unwrapGroup(retExpr);
+          const retScalar = lookupScalarBinding(rawRet);
+          if (
+            retScalar !== undefined &&
+            keysMatch(retScalar.keys, outSink.keys)
+          ) {
+            commitPendingStores(out, stmt);
+            for (let k: number = 0; k < outSink.fieldVars.length; k++) {
+              const dstVar = outSink.fieldVars[k];
+              const srcVar = retScalar.fieldVars[k];
+              if (dstVar !== undefined && srcVar !== undefined) {
+                out.push(assignStmt(dstVar, ident(srcVar, stmt), stmt));
+              }
+            }
+            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            out.push(breakTo(returnLabel, stmt));
+            return;
+          }
+          if (rawRet.kind === "new") {
+            if (!emitNewIntoSink(out, rawRet, outSink)) {
+              emitFailed = true;
+              return;
+            }
+            commitPendingStores(out, stmt);
+            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            out.push(breakTo(returnLabel, stmt));
+            return;
+          }
+          if (rawRet.kind === "call") {
+            if (!emitCallIntoSink(out, rawRet, outSink)) {
+              emitFailed = true;
+              return;
+            }
+            commitPendingStores(out, stmt);
+            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            out.push(breakTo(returnLabel, stmt));
+            return;
+          }
+          emitFailed = true;
+          return;
+        }
         if (retExpr !== undefined) {
+          const retScalar = lookupScalarBinding(retExpr);
+          if (
+            retScalar !== undefined &&
+            retScalar.constructSite !== undefined
+          ) {
+            const ctorHelper =
+              "createConstructedObject" + String(retScalar.fieldVars.length);
+            const ctorArgs: Expression[] = [retScalar.constructSite];
+            for (const fv of retScalar.fieldVars)
+              ctorArgs.push(ident(fv, retExpr));
+            ctorArgs.push(bool(false, retExpr));
+            const instName = ctx.freshName("$csm");
+            out.push(
+              constVar(
+                instName,
+                callHelper(ctorHelper, ctorArgs, retExpr),
+                retExpr,
+              ),
+            );
+            out.push(
+              ifStmt(
+                bin(
+                  "===",
+                  ident(instName, retExpr),
+                  ident("undefined", retExpr),
+                  retExpr,
+                ),
+                breakTo(bailLabel, retExpr),
+                undefined,
+                retExpr,
+              ),
+            );
+            commitPendingStores(out, stmt);
+            out.push(assignStmt(resultName, ident(instName, stmt), stmt));
+            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            out.push(breakTo(returnLabel, stmt));
+            return;
+          }
           const val = emitExpr(out, retExpr, true);
           if (val === undefined) return;
           const valTemp = emitIntoTemp(out, val, retExpr);
@@ -4605,6 +6254,48 @@ function emitSingleCandidate(
         }
       }
     }
+    const outSink = scalarOut;
+    if (outSink !== undefined) {
+      if (recheckEpoch) {
+        stmts.push(
+          ifStmt(
+            bin(
+              "!==",
+              propAccess(constructSpec.siteExpr, "constructEpoch", callSpan),
+              propAccess(
+                propAccess(
+                  constructSpec.siteExpr,
+                  "constructEpochRef",
+                  callSpan,
+                ),
+                "value",
+                callSpan,
+              ),
+              callSpan,
+            ),
+            breakTo(bailLabel, callSpan),
+            undefined,
+            callSpan,
+          ),
+        );
+      }
+      for (let k: number = 0; k < fieldValues.length; k++) {
+        const dstVar = outSink.fieldVars[k];
+        const fv = fieldValues[k];
+        if (dstVar !== undefined && fv !== undefined) {
+          stmts.push(assignStmt(dstVar, fv, callSpan));
+        }
+      }
+      stmts.push(assignStmt(doneName, bool(true, callSpan), callSpan));
+      return [
+        {
+          ...atSpan(callSpan),
+          kind: "label",
+          name: returnLabel,
+          body: blockOf(stmts, callSpan),
+        },
+      ];
+    }
     const ctorHelper =
       "createConstructedObject" + String(constructSpec.fields.length);
     const ctorArgs: Expression[] = [constructSpec.siteExpr];
@@ -4643,9 +6334,13 @@ function emitSingleCandidate(
   if (emitFailed) return undefined;
 
   // Implicit `return undefined;` if control falls off the end of the body.
-  commitPendingStores(stmts, callSpan);
-  stmts.push(assignStmt(resultName, ident("undefined", callSpan), callSpan));
-  stmts.push(assignStmt(doneName, bool(true, callSpan), callSpan));
+  if (scalarOut !== undefined) {
+    stmts.push(breakTo(bailLabel, callSpan));
+  } else {
+    commitPendingStores(stmts, callSpan);
+    stmts.push(assignStmt(resultName, ident("undefined", callSpan), callSpan));
+    stmts.push(assignStmt(doneName, bool(true, callSpan), callSpan));
+  }
 
   let finalBody: Statement[] = stmts;
   if (isRootTransaction && tx.hoistedDecls.length > 0) {

@@ -1,14 +1,22 @@
 import { forwardSingleUseTemporaries } from "./forward-temporaries.ts";
 import { specializeNumericForLoop } from "./numeric-loop-spec.ts";
 import {
+  analyzeScalarReturnConstructor,
+  candidateEscapesParam,
+  candidateEscapesReceiver,
   collectInlineCandidates,
   countInlineAstNodes,
   emitInlineCandidates,
   emitInlineConstructCandidates,
   isForwardingInitializeConstructor,
+  resolveUniqueNewConstructor,
   selectMethodCandidates,
+  type InlineCandidate,
   type InlineCandidatePlan,
   type InlineEmitterContext,
+  type ResolvedScalarCtor,
+  type ScalarObjectBinding,
+  type ScalarObjectSink,
 } from "./inline-methods.ts";
 import { collectTailCalls } from "./tail-position.ts";
 import { argumentsForwardingSites } from "./arguments-forwarding.ts";
@@ -77,6 +85,8 @@ import {
   type EvalBindingContext,
   collectScriptDeclarations,
   statementFunctionDeclaration,
+  type BindingAlias,
+  type Reference,
 } from "@tint/typescript/binding";
 
 export interface ScriptLoweringError extends Span {
@@ -758,6 +768,569 @@ export function lowerDirectEvalScript(
     true,
   );
 }
+interface ScalarObjectCandidateInfo {
+  readonly keys: readonly string[];
+  readonly ctor: ResolvedScalarCtor | undefined;
+  readonly isVar: boolean;
+}
+interface ScalarObjectSlot {
+  readonly keys: readonly string[];
+  readonly fieldVars: readonly string[];
+  readonly liveVar: string;
+  readonly materializedVar: string;
+  readonly constructSite: Expression | undefined;
+  readonly literalSite: Expression | undefined;
+}
+interface PendingObjCand {
+  readonly declEnd: number;
+  readonly info: ScalarObjectCandidateInfo;
+}
+interface AllowedObjRef {
+  readonly kind: "read" | "write" | "method" | "arg";
+  readonly prop: string;
+  readonly callExpr: Expression | undefined;
+  readonly argIndex: number;
+}
+function unwrapObjGroupExpr(expr: Expression): Expression {
+  let cur: Expression = expr;
+  while (cur.kind === "group") cur = cur.expression;
+  return cur;
+}
+function isNonIndexStaticObjKey(key: string): boolean {
+  if (key === "" || key === "__proto__") return false;
+  const c0 = key.charCodeAt(0);
+  if (c0 < 48 || c0 > 57) return true;
+  if (key.length > 1 && c0 === 48) return true;
+  if (key.length > 10) return true;
+  for (let i = 1; i < key.length; i++) {
+    const c = key.charCodeAt(i);
+    if (c < 48 || c > 57) return true;
+  }
+  const parsed = Number(key);
+  return !(parsed >= 0 && parsed < 4294967295 && String(parsed) === key);
+}
+function extractStaticLiteralObjKeys(
+  expr: Expression,
+): readonly string[] | undefined {
+  const raw = unwrapObjGroupExpr(expr);
+  if (
+    raw.kind !== "object" ||
+    raw.properties.length < 1 ||
+    raw.properties.length > 6
+  )
+    return undefined;
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const prop of raw.properties) {
+    if (
+      prop === undefined ||
+      prop.kind === "spread" ||
+      prop.keyExpression !== undefined ||
+      prop.computed === true ||
+      prop.accessor !== undefined ||
+      prop.prototypeSetter === true ||
+      prop.method === true ||
+      !isNonIndexStaticObjKey(prop.name) ||
+      seen.has(prop.name)
+    )
+      return undefined;
+    seen.add(prop.name);
+    keys.push(prop.name);
+  }
+  return keys;
+}
+function resolveScalarCallCtorTop(
+  plan: InlineCandidatePlan | undefined,
+  expr: Expression,
+): ResolvedScalarCtor | undefined {
+  if (plan === undefined) return undefined;
+  const raw = unwrapObjGroupExpr(expr);
+  if (raw.kind !== "call" || raw.optional) return undefined;
+  for (const arg of raw.arguments) {
+    if (arg === undefined || arg.kind === "spread") return undefined;
+  }
+  const callee = unwrapObjGroupExpr(raw.callee);
+  if (callee.kind !== "member" || callee.optional || callee.private)
+    return undefined;
+  const list = selectMethodCandidates(plan, callee, -1, raw.arguments.length);
+  if (list === undefined || list.length !== 1) return undefined;
+  const single = list[0];
+  if (single === undefined || single.slotIndex < 0) return undefined;
+  return analyzeScalarReturnConstructor(plan, single);
+}
+function analyzeScalarObjectCandidates(
+  script: Module,
+  varInitializerTargets: readonly BindingAlias[] | undefined,
+  references: readonly Reference[],
+  localBindingDeclarations: ReadonlyMap<number, number>,
+  capturedBindings: ReadonlySet<number>,
+  writtenSlots: ReadonlySet<number>,
+  bindingContracts: ReadonlyMap<number, number>,
+  bindingRecordContracts: ReadonlyMap<number, TypeNode>,
+  inlineCandidatePlan: InlineCandidatePlan | undefined,
+  scalarObjectCandidates: Map<number, ScalarObjectCandidateInfo>,
+): void {
+  const varInitCounts = new Map<number, number>();
+  for (const target of varInitializerTargets ?? []) {
+    if (target !== undefined)
+      varInitCounts.set(
+        target.binding,
+        (varInitCounts.get(target.binding) ?? 0) + 1,
+      );
+  }
+  const objCandidateDecls = new Map<number, PendingObjCand>();
+  const multiDeclBindings = new Set<number>();
+  const allowedObjRefs = new Map<number, AllowedObjRef>();
+  const pendingObjStmts: Statement[] = [];
+  const pendingObjExprs: Expression[] = [];
+  for (const stmt of script.statements) {
+    if (stmt !== undefined) pendingObjStmts.push(stmt);
+  }
+  while (pendingObjStmts.length > 0 || pendingObjExprs.length > 0) {
+    while (pendingObjExprs.length > 0) {
+      const expr = pendingObjExprs.pop();
+      if (expr === undefined) continue;
+      switch (expr.kind) {
+        case "group":
+        case "satisfies":
+        case "await":
+        case "yield": {
+          const inner = expr.expression;
+          if (inner !== undefined) pendingObjExprs.push(inner);
+          break;
+        }
+        case "unary":
+          if (expr.operator === "delete") {
+            const inner = expr.operand;
+            if (inner.kind === "member") {
+              pendingObjExprs.push(inner.object);
+              break;
+            }
+            if (inner.kind === "index") {
+              pendingObjExprs.push(inner.object);
+              pendingObjExprs.push(inner.index);
+              break;
+            }
+          }
+          pendingObjExprs.push(expr.operand);
+          break;
+        case "update": {
+          const inner = expr.target;
+          if (inner.kind === "member") pendingObjExprs.push(inner.object);
+          else if (inner.kind === "index") {
+            pendingObjExprs.push(inner.object);
+            pendingObjExprs.push(inner.index);
+          } else pendingObjExprs.push(inner);
+          break;
+        }
+        case "binary":
+          pendingObjExprs.push(expr.left);
+          pendingObjExprs.push(expr.right);
+          break;
+        case "conditional":
+          pendingObjExprs.push(expr.test);
+          pendingObjExprs.push(expr.consequent);
+          pendingObjExprs.push(expr.alternate);
+          break;
+        case "assignment": {
+          const t = expr.target;
+          if (
+            t.kind === "member" &&
+            !t.optional &&
+            !t.private &&
+            t.object.kind === "identifier"
+          ) {
+            allowedObjRefs.set(t.object.start, {
+              kind: "write",
+              prop: t.property,
+              callExpr: undefined,
+              argIndex: -1,
+            });
+          } else if (t.kind === "member") {
+            pendingObjExprs.push(t.object);
+          } else if (t.kind === "index") {
+            pendingObjExprs.push(t.object);
+            pendingObjExprs.push(t.index);
+          }
+          pendingObjExprs.push(expr.value);
+          break;
+        }
+        case "compound": {
+          const t = expr.target;
+          if (t.kind === "member") pendingObjExprs.push(t.object);
+          else if (t.kind === "index") {
+            pendingObjExprs.push(t.object);
+            pendingObjExprs.push(t.index);
+          }
+          pendingObjExprs.push(expr.value);
+          break;
+        }
+        case "member":
+          if (
+            !expr.optional &&
+            !expr.private &&
+            expr.object.kind === "identifier"
+          ) {
+            allowedObjRefs.set(expr.object.start, {
+              kind: "read",
+              prop: expr.property,
+              callExpr: undefined,
+              argIndex: -1,
+            });
+          } else {
+            pendingObjExprs.push(expr.object);
+          }
+          break;
+        case "index":
+          pendingObjExprs.push(expr.object);
+          pendingObjExprs.push(expr.index);
+          break;
+        case "call": {
+          const c = unwrapObjGroupExpr(expr.callee);
+          const hasSpread = expr.arguments.some(
+            (a) => a === undefined || a.kind === "spread",
+          );
+          const callCanInline =
+            inlineCandidatePlan !== undefined && !expr.optional && !hasSpread;
+          if (
+            callCanInline &&
+            c.kind === "member" &&
+            !c.optional &&
+            !c.private &&
+            c.object.kind === "identifier"
+          ) {
+            allowedObjRefs.set(c.object.start, {
+              kind: "method",
+              prop: c.property,
+              callExpr: expr,
+              argIndex: -1,
+            });
+          } else if (c.kind === "member") {
+            pendingObjExprs.push(c.object);
+          } else if (c.kind === "index") {
+            pendingObjExprs.push(c.object);
+            pendingObjExprs.push(c.index);
+          } else {
+            pendingObjExprs.push(c);
+          }
+          for (let ai = 0; ai < expr.arguments.length; ai++) {
+            const arg = expr.arguments[ai];
+            if (arg === undefined) continue;
+            if (arg.kind === "spread") {
+              pendingObjExprs.push(arg.value);
+            } else if (callCanInline && arg.kind === "identifier") {
+              allowedObjRefs.set(arg.start, {
+                kind: "arg",
+                prop: "",
+                callExpr: expr,
+                argIndex: ai,
+              });
+            } else {
+              pendingObjExprs.push(arg);
+            }
+          }
+          break;
+        }
+        case "new": {
+          const c = expr.callee;
+          if (c.kind === "member") pendingObjExprs.push(c.object);
+          else if (c.kind === "index") {
+            pendingObjExprs.push(c.object);
+            pendingObjExprs.push(c.index);
+          } else pendingObjExprs.push(c);
+          for (const arg of expr.arguments) {
+            if (arg === undefined) continue;
+            pendingObjExprs.push(arg.kind === "spread" ? arg.value : arg);
+          }
+          break;
+        }
+        case "array":
+          for (const el of expr.elements) {
+            if (el === undefined || el.kind === "elision") continue;
+            pendingObjExprs.push(el.kind === "spread" ? el.value : el);
+          }
+          break;
+        case "object":
+          for (const prop of expr.properties) {
+            if (prop === undefined) continue;
+            if (prop.kind === "spread") pendingObjExprs.push(prop.value);
+            else {
+              const keyExpr = prop.keyExpression;
+              if (keyExpr !== undefined) pendingObjExprs.push(keyExpr);
+              pendingObjExprs.push(prop.value);
+            }
+          }
+          break;
+        case "template-expression":
+          for (const item of expr.substitutions) {
+            if (item !== undefined) pendingObjExprs.push(item);
+          }
+          break;
+        case "tagged-template": {
+          const t = expr.tag;
+          if (t.kind === "member") pendingObjExprs.push(t.object);
+          else if (t.kind === "index") {
+            pendingObjExprs.push(t.object);
+            pendingObjExprs.push(t.index);
+          } else pendingObjExprs.push(t);
+          for (const item of expr.template.substitutions) {
+            if (item !== undefined) pendingObjExprs.push(item);
+          }
+          break;
+        }
+        case "private-in":
+          pendingObjExprs.push(expr.object);
+          break;
+        case "function-expression":
+          pendingObjStmts.push(expr.body);
+          break;
+        case "arrow": {
+          const arrowBody = expr.body;
+          if (arrowBody.kind === "block") pendingObjStmts.push(arrowBody);
+          else pendingObjExprs.push(arrowBody);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    if (pendingObjStmts.length === 0) break;
+    const stmt = pendingObjStmts.pop();
+    if (stmt === undefined) continue;
+    switch (stmt.kind) {
+      case "block":
+        for (const child of stmt.statements) {
+          if (child !== undefined) pendingObjStmts.push(child);
+        }
+        break;
+      case "expression":
+        pendingObjExprs.push(stmt.expression);
+        break;
+      case "variable":
+        for (const decl of stmt.declarations) {
+          if (decl === undefined) continue;
+          const declInit = decl.initializer;
+          if (decl.kind !== "object-binding" && decl.kind !== "array-binding") {
+            const binding = localBindingDeclarations.get(decl.start);
+            if (binding !== undefined) {
+              if (objCandidateDecls.has(binding)) {
+                multiDeclBindings.add(binding);
+              } else if (
+                stmt.disposal === undefined &&
+                decl.type === undefined &&
+                !bindingContracts.has(decl.start) &&
+                !bindingRecordContracts.has(decl.start) &&
+                declInit !== undefined &&
+                !capturedBindings.has(binding) &&
+                (stmt.mode === "var"
+                  ? (varInitCounts.get(binding) ?? 0) <= 1
+                  : !writtenSlots.has(binding))
+              ) {
+                const litKeys = extractStaticLiteralObjKeys(declInit);
+                if (litKeys !== undefined) {
+                  objCandidateDecls.set(binding, {
+                    declEnd: decl.end,
+                    info: {
+                      keys: litKeys,
+                      ctor: undefined,
+                      isVar: stmt.mode === "var",
+                    },
+                  });
+                } else if (inlineCandidatePlan !== undefined) {
+                  const resolvedCtor =
+                    resolveUniqueNewConstructor(
+                      inlineCandidatePlan,
+                      declInit,
+                    ) ??
+                    resolveScalarCallCtorTop(inlineCandidatePlan, declInit);
+                  if (resolvedCtor !== undefined) {
+                    objCandidateDecls.set(binding, {
+                      declEnd: decl.end,
+                      info: {
+                        keys: resolvedCtor.keys,
+                        ctor: resolvedCtor,
+                        isVar: stmt.mode === "var",
+                      },
+                    });
+                  }
+                }
+              }
+            }
+          }
+          if (declInit !== undefined) pendingObjExprs.push(declInit);
+        }
+        break;
+      case "function":
+        pendingObjStmts.push(stmt.body);
+        break;
+      case "if": {
+        pendingObjExprs.push(stmt.test);
+        pendingObjStmts.push(stmt.consequent);
+        const alt = stmt.alternate;
+        if (alt !== undefined) pendingObjStmts.push(alt);
+        break;
+      }
+      case "for": {
+        const forInit = stmt.initializer;
+        if (forInit !== undefined) {
+          if (forInit.kind === "variable") pendingObjStmts.push(forInit);
+          else if (forInit.kind === "expression")
+            pendingObjExprs.push(forInit.expression);
+        }
+        const forTest = stmt.test;
+        if (forTest !== undefined) pendingObjExprs.push(forTest);
+        const forUpdate = stmt.update;
+        if (forUpdate !== undefined) pendingObjExprs.push(forUpdate);
+        pendingObjStmts.push(stmt.body);
+        break;
+      }
+      case "while":
+      case "do-while":
+        pendingObjExprs.push(stmt.test);
+        pendingObjStmts.push(stmt.body);
+        break;
+      case "for-in":
+      case "for-of":
+      case "for-in-assignment":
+      case "for-of-assignment":
+        pendingObjExprs.push(stmt.iterable);
+        pendingObjStmts.push(stmt.body);
+        break;
+      case "switch":
+        pendingObjExprs.push(stmt.expression);
+        for (const clause of stmt.clauses) {
+          if (clause === undefined) continue;
+          const clauseTest = clause.test;
+          if (clauseTest !== undefined) pendingObjExprs.push(clauseTest);
+          for (const child of clause.statements) {
+            if (child !== undefined) pendingObjStmts.push(child);
+          }
+        }
+        break;
+      case "try": {
+        pendingObjStmts.push(stmt.body);
+        const handler = stmt.handler;
+        if (handler !== undefined) pendingObjStmts.push(handler.body);
+        const finalizer = stmt.finalizer;
+        if (finalizer !== undefined) pendingObjStmts.push(finalizer);
+        break;
+      }
+      case "label":
+        pendingObjStmts.push(stmt.body);
+        break;
+      case "with":
+        pendingObjExprs.push(stmt.object);
+        pendingObjStmts.push(stmt.body);
+        break;
+      case "return":
+      case "throw": {
+        const stmtExpr = stmt.expression;
+        if (stmtExpr !== undefined) pendingObjExprs.push(stmtExpr);
+        break;
+      }
+      case "export-default":
+        pendingObjExprs.push(stmt.value);
+        break;
+      default:
+        break;
+    }
+  }
+  if (objCandidateDecls.size === 0) return;
+  const refCounts = new Map<number, number>();
+  const rejected = new Set<number>(multiDeclBindings);
+  for (const reference of references) {
+    if (reference === undefined) continue;
+    const refBinding = reference.binding;
+    if (refBinding === undefined) continue;
+    const cand = objCandidateDecls.get(refBinding);
+    if (cand === undefined) continue;
+    if (rejected.has(refBinding)) continue;
+    const allowed = allowedObjRefs.get(reference.node.start);
+    if (
+      reference.access !== "read" ||
+      reference.node.start <= cand.declEnd ||
+      allowed === undefined
+    ) {
+      rejected.add(refBinding);
+      continue;
+    }
+    let ok = false;
+    const allowedCall = allowed.callExpr;
+    if (allowed.kind === "read" || allowed.kind === "write") {
+      ok = cand.info.keys.includes(allowed.prop);
+    } else if (
+      allowed.kind === "method" &&
+      inlineCandidatePlan !== undefined &&
+      cand.info.ctor !== undefined &&
+      !cand.info.keys.includes(allowed.prop) &&
+      allowedCall !== undefined &&
+      allowedCall.kind === "call"
+    ) {
+      const c = unwrapObjGroupExpr(allowedCall.callee);
+      if (c.kind === "member") {
+        const list = selectMethodCandidates(
+          inlineCandidatePlan,
+          c,
+          -1,
+          allowedCall.arguments.length,
+        );
+        if (list !== undefined && list.length > 0) {
+          ok = true;
+          for (const sc of list) {
+            if (
+              sc === undefined ||
+              candidateEscapesReceiver(inlineCandidatePlan, sc, false)
+            ) {
+              ok = false;
+              break;
+            }
+          }
+        }
+      }
+    } else if (
+      allowed.kind === "arg" &&
+      inlineCandidatePlan !== undefined &&
+      allowedCall !== undefined &&
+      allowedCall.kind === "call" &&
+      allowed.argIndex >= 0
+    ) {
+      const c = unwrapObjGroupExpr(allowedCall.callee);
+      const list =
+        c.kind === "member" && !c.optional && !c.private
+          ? selectMethodCandidates(
+              inlineCandidatePlan,
+              c,
+              -1,
+              allowedCall.arguments.length,
+            )
+          : c.kind === "identifier"
+            ? inlineCandidatePlan.byIdentifier.get(c.name)
+            : undefined;
+      if (list !== undefined && list.length > 0) {
+        ok = true;
+        for (const sc of list) {
+          if (
+            sc === undefined ||
+            candidateEscapesParam(inlineCandidatePlan, sc, allowed.argIndex)
+          ) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!ok) {
+      rejected.add(refBinding);
+    } else {
+      refCounts.set(refBinding, (refCounts.get(refBinding) ?? 0) + 1);
+    }
+  }
+  for (const [binding, cand] of objCandidateDecls) {
+    if (!rejected.has(binding) && (refCounts.get(binding) ?? 0) > 0) {
+      scalarObjectCandidates.set(binding, cand.info);
+    }
+  }
+}
 function lowerScriptEntry(
   script: Module,
   sourceText: string | undefined,
@@ -991,6 +1564,8 @@ function lowerScriptEntry(
     }
   const localSlots = new Map<number, Expression>();
   const scalarArraySlots = new Map<number, readonly Expression[]>();
+  const scalarObjectSlots = new Map<number, ScalarObjectSlot>();
+  const scalarObjectCandidates = new Map<number, ScalarObjectCandidateInfo>();
   const frameLexicals = new Set<number>();
   const sloppySelfBindings = new Set<number>();
 
@@ -1447,6 +2022,30 @@ function lowerScriptEntry(
   let currentInlineCount: number = 0;
   let currentInlineNodes: number = 0;
   let currentFunctionStart: number = -1;
+
+  // Non-escaping fresh constructed objects (`new Ctor(...)` / inlined factory
+  // calls returning a unique 1..6-field constructor) and plain object literals
+  // (`{ k0: e0, ..., kn: en }`, 1 <= n <= 6). Scalar-replacing their fields
+  // into local variables avoids 208-byte OrdinaryObject allocations and
+  // property-load/store ICs while lazily materializing on any cold bailout.
+  if (
+    !dynamicBindings &&
+    !compactResults &&
+    localBindingDeclarations.size > 0
+  ) {
+    analyzeScalarObjectCandidates(
+      script,
+      bound.value.varInitializerTargets,
+      bound.value.references,
+      localBindingDeclarations,
+      capturedBindings,
+      writtenSlots,
+      bindingContracts,
+      bindingRecordContracts,
+      inlineCandidatePlan,
+      scalarObjectCandidates,
+    );
+  }
   // Fixed record fields work in AOT and managed entries. Each closure
   // captures the groups it uses, and one large host harness cannot exceed a
   // native record's field limit. Give every slot entry a table-, structure-,
@@ -2630,6 +3229,7 @@ function lowerScriptEntry(
       if (binding === undefined) throw "SCRIPT_BINDING_INVARIANT";
       localSlots.delete(binding);
       scalarArraySlots.delete(binding);
+      scalarObjectSlots.delete(binding);
       frameLexicals.delete(binding);
       slotInitialization.delete(binding);
       numericLeaves.delete(binding);
@@ -4968,6 +5568,704 @@ function lowerScriptEntry(
     });
     return result;
   }
+  function allocateScalarObjectSlot(
+    info: ScalarObjectCandidateInfo,
+    materializedVar: string,
+    span: Span,
+  ): ScalarObjectSlot {
+    const fieldVars: string[] = [];
+    for (let k = 0; k < info.keys.length; k++) {
+      const fTemp = temporary(id("undefined", span), true, true);
+      if (fTemp.kind !== "identifier") throw "SCALAR_OBJECT_FIELD_INVARIANT";
+      fieldVars.push(fTemp.name);
+    }
+    const liveTemp = temporary(
+      { ...at(span), kind: "boolean", value: false },
+      false,
+      true,
+    );
+    if (liveTemp.kind !== "identifier") throw "SCALAR_OBJECT_LIVE_INVARIANT";
+    const cSite =
+      info.ctor !== undefined
+        ? constructSite(info.keys, span, info.ctor.ctor.slotIndex)
+        : undefined;
+    const lSite =
+      info.ctor === undefined ? objectLiteralSite(info.keys, span) : undefined;
+    return {
+      keys: info.keys,
+      fieldVars,
+      liveVar: liveTemp.name,
+      materializedVar,
+      constructSite: cSite,
+      literalSite: lSite,
+    };
+  }
+
+  function scalarBindingOf(so: ScalarObjectSlot): ScalarObjectBinding {
+    return {
+      keys: so.keys,
+      fieldVars: so.fieldVars,
+      constructSite: so.constructSite,
+      liveVar: so.liveVar,
+      materializedVar: so.materializedVar,
+    };
+  }
+
+  /** Lazily materialize a deferred scalar object into its `materializedVar`
+   * (called only on cold fallback paths) and flip `liveVar` to false so all
+   * subsequent accesses observe the materialized `OrdinaryObject`. */
+  function emitMaterializeScalarObject(so: ScalarObjectSlot, span: Span): void {
+    const matVar = so.materializedVar;
+    const liveVar = so.liveVar;
+    const cSite = so.constructSite;
+    const lSite = so.literalSite;
+    const fieldVars = so.fieldVars;
+    const matStmts = nestedStatements(() => {
+      if (cSite !== undefined) {
+        const args: Expression[] = [cSite];
+        for (const fv of fieldVars) args.push(id(fv, span));
+        args.push({ ...at(span), kind: "boolean", value: false });
+        const inst = temporary(
+          runtimeCall(`createConstructedObject${fieldVars.length}`, args, span),
+        );
+        statements.push(assignTo(matVar, inst, span));
+      } else if (lSite !== undefined) {
+        usesObjectLiterals = true;
+        if (fieldVars.length <= 4) {
+          const args: Expression[] = [
+            member(id("$errors"), "objectPrototype", span),
+            lSite,
+          ];
+          for (const fv of fieldVars) args.push(id(fv, span));
+          args.push(member(id("$global"), "hooks", span));
+          const inst = temporary(
+            runtimeCall(`createLiteralObject${fieldVars.length}`, args, span),
+          );
+          statements.push(assignTo(matVar, inst, span));
+        } else {
+          const elems: Expression[] = [];
+          for (const fv of fieldVars) elems.push(id(fv, span));
+          const inst = temporary(
+            runtimeCall(
+              "createLiteralObject",
+              [
+                member(id("$errors"), "objectPrototype", span),
+                lSite,
+                { ...at(span), kind: "array", elements: elems },
+                member(id("$global"), "hooks", span),
+              ],
+              span,
+            ),
+          );
+          statements.push(assignTo(matVar, inst, span));
+        }
+      }
+      statements.push(
+        assignTo(liveVar, { ...at(span), kind: "boolean", value: false }, span),
+      );
+    });
+    statements.push({
+      ...at(span),
+      kind: "if",
+      test: id(liveVar, span),
+      consequent: block(matStmts, span),
+      alternate: undefined,
+    });
+  }
+
+  function resolveScalarExprCtor(
+    expr: Expression,
+  ): ResolvedScalarCtor | undefined {
+    const plan = inlineCandidatePlan;
+    if (plan === undefined) return undefined;
+    let raw: Expression = expr;
+    while (raw.kind === "group") raw = raw.expression;
+    if (raw.kind === "new")
+      return resolveUniqueNewConstructor(plan, raw, activeInlineSpans);
+    if (raw.kind === "call" && !raw.optional) {
+      if (raw.arguments.some((a) => a === undefined || a.kind === "spread"))
+        return undefined;
+      let c: Expression = raw.callee;
+      while (c.kind === "group") c = c.expression;
+      if (c.kind !== "member" || c.optional || c.private) return undefined;
+      const list = selectMethodCandidates(
+        plan,
+        c,
+        currentFunctionStart,
+        raw.arguments.length,
+      );
+      if (list === undefined || list.length !== 1) return undefined;
+      const single = list[0];
+      if (
+        single === undefined ||
+        single.slotIndex < 0 ||
+        activeInlineSpans.has(single.spanStart)
+      )
+        return undefined;
+      return analyzeScalarReturnConstructor(plan, single, activeInlineSpans);
+    }
+    return undefined;
+  }
+
+  function emitScalarNewIntoSlot(
+    newNode: Expression,
+    so: ScalarObjectSlot,
+  ): boolean {
+    const newExpr = newNode;
+    const plan = inlineCandidatePlan;
+    const cSite = so.constructSite;
+    if (
+      newExpr.kind !== "new" ||
+      plan === undefined ||
+      cSite === undefined ||
+      currentInlineCount >= 32 ||
+      currentInlineNodes >= 3600 ||
+      newExpr.arguments.some((a) => a === undefined || a.kind === "spread")
+    )
+      return false;
+    let newCallee: Expression = newExpr.callee;
+    while (newCallee.kind === "group") newCallee = newCallee.expression;
+    const directCtors =
+      newCallee.kind === "identifier"
+        ? plan.ctorByIdentifier.get(newCallee.name)
+        : undefined;
+    const fwKey =
+      newCallee.kind === "member" && !newCallee.optional && !newCallee.private
+        ? newCallee.property
+        : newCallee.kind === "identifier"
+          ? newCallee.name
+          : undefined;
+    const fwCtors =
+      fwKey !== undefined ? plan.forwardingInitsByName.get(fwKey) : undefined;
+    if (
+      (directCtors === undefined || directCtors.length === 0) &&
+      (fwCtors === undefined || fwCtors.length === 0)
+    )
+      return false;
+    const target = temporary(value(newExpr.callee), true);
+    const actuals = newExpr.arguments.map((argument) => {
+      if (argument === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
+      return temporary(value(argument), true);
+    });
+    const inlResName = "$inlNew" + serial++;
+    const inlDoneName = "$inlNewDone" + serial++;
+    const sink: ScalarObjectSink = {
+      keys: so.keys,
+      fieldVars: so.fieldVars,
+      constructSite: cSite,
+    };
+    const inlStmts = emitInlineConstructCandidates(
+      plan,
+      directCtors,
+      fwCtors,
+      target,
+      actuals,
+      inlResName,
+      inlDoneName,
+      newExpr,
+      0,
+      activeInlineSpans,
+      makeInlineEmitterContext(),
+      undefined,
+      sink,
+    );
+    const emittedNodes =
+      inlStmts !== undefined && inlStmts.length > 0
+        ? countInlineAstNodes(inlStmts)
+        : 0;
+    if (
+      inlStmts === undefined ||
+      inlStmts.length === 0 ||
+      emittedNodes > 1500 ||
+      currentInlineNodes + emittedNodes > 4200
+    ) {
+      const slow = constructNative(target, newExpr.arguments, newExpr, actuals);
+      statements.push(assignTo(so.materializedVar, slow, newExpr));
+      statements.push(
+        assignTo(
+          so.liveVar,
+          { ...at(newExpr), kind: "boolean", value: false },
+          newExpr,
+        ),
+      );
+      return true;
+    }
+    currentInlineCount++;
+    currentInlineNodes += emittedNodes;
+    statements.push({
+      ...at(newExpr),
+      kind: "variable",
+      mode: "let",
+      exported: false,
+      declarations: [
+        {
+          ...at(newExpr),
+          name: inlDoneName,
+          type: named("boolean"),
+          initializer: { ...at(newExpr), kind: "boolean", value: false },
+        },
+      ],
+    });
+    for (const s of inlStmts) statements.push(s);
+    const fallbackStart = statements.length;
+    const slow = constructNative(target, newExpr.arguments, newExpr, actuals);
+    statements.push(assignTo(so.materializedVar, slow, newExpr));
+    statements.push(
+      assignTo(
+        so.liveVar,
+        { ...at(newExpr), kind: "boolean", value: false },
+        newExpr,
+      ),
+    );
+    const fallbackBlock: BlockStatement = {
+      ...at(newExpr),
+      kind: "block",
+      statements: statements.splice(fallbackStart),
+    };
+    statements.push({
+      ...at(newExpr),
+      kind: "if",
+      test: id(inlDoneName, newExpr),
+      consequent: assignTo(
+        so.liveVar,
+        { ...at(newExpr), kind: "boolean", value: true },
+        newExpr,
+      ),
+      alternate: fallbackBlock,
+    });
+    return true;
+  }
+
+  function trySinkScalarExpr(
+    rawExpr: Expression,
+    plan: InlineCandidatePlan,
+    forbiddenOwnKey: string | undefined,
+  ): ScalarObjectSlot | undefined {
+    if (rawExpr.kind !== "call" && rawExpr.kind !== "new") return undefined;
+    const resolved = resolveScalarExprCtor(rawExpr);
+    if (
+      resolved === undefined ||
+      (forbiddenOwnKey !== undefined && resolved.keys.includes(forbiddenOwnKey))
+    )
+      return undefined;
+    const matTemp = temporary(id("undefined", rawExpr), true, true);
+    if (matTemp.kind !== "identifier") return undefined;
+    const tempSlot = allocateScalarObjectSlot(
+      { keys: resolved.keys, ctor: resolved, isVar: false },
+      matTemp.name,
+      rawExpr,
+    );
+    let emitted = false;
+    if (rawExpr.kind === "new") {
+      emitted = emitScalarNewIntoSlot(rawExpr, tempSlot);
+    } else {
+      let subTarget: Expression = rawExpr.callee;
+      while (subTarget.kind === "group") subTarget = subTarget.expression;
+      const subCands =
+        subTarget.kind === "member" && !subTarget.optional && !subTarget.private
+          ? selectMethodCandidates(
+              plan,
+              subTarget,
+              currentFunctionStart,
+              rawExpr.arguments.length,
+            )
+          : undefined;
+      if (subCands !== undefined && subCands.length === 1) {
+        emitted =
+          emitScalarInlineCall(rawExpr, subTarget, subCands, tempSlot) !==
+          undefined;
+      }
+    }
+    return emitted ? tempSlot : undefined;
+  }
+
+  /** Lower a call expression when either its receiver, one or more arguments,
+   * or its destination (`targetSlot`) is a deferred scalar object. Preserves
+   * exact left-to-right ECMAScript evaluation order and lazily materializes
+   * any live scalar operands on cold fallback. */
+  function emitScalarInlineCall(
+    callNode: Expression,
+    target: Expression,
+    candidates: readonly InlineCandidate[],
+    targetSlot: ScalarObjectSlot | undefined,
+  ): Expression | undefined {
+    const callExpr = callNode;
+    const targetExpr = target;
+    const targetSpan: Span = target;
+    const plan = inlineCandidatePlan;
+    if (
+      callExpr.kind !== "call" ||
+      plan === undefined ||
+      currentInlineCount >= 32 ||
+      currentInlineNodes >= 3600
+    )
+      return undefined;
+
+    // 1. Evaluate receiver and callee in exact source order.
+    let recvScalarSlot: ScalarObjectSlot | undefined = undefined;
+    let receiverExpr: Expression;
+    let calleeExpr: Expression;
+    if (
+      targetExpr.kind === "member" &&
+      !targetExpr.optional &&
+      !targetExpr.private
+    ) {
+      let rawRecv: Expression = targetExpr.object;
+      while (rawRecv.kind === "group") rawRecv = rawRecv.expression;
+      const propName = targetExpr.property;
+      let recvEscapes = false;
+      for (const sc of candidates) {
+        if (sc === undefined || candidateEscapesReceiver(plan, sc, false)) {
+          recvEscapes = true;
+          break;
+        }
+      }
+      if (!recvEscapes && rawRecv.kind === "identifier") {
+        const rb = localBindingReferences.get(rawRecv.start);
+        const so = rb !== undefined ? scalarObjectSlots.get(rb) : undefined;
+        if (
+          so !== undefined &&
+          so.constructSite !== undefined &&
+          !so.keys.includes(propName)
+        ) {
+          recvScalarSlot = so;
+        }
+      } else if (!recvEscapes) {
+        recvScalarSlot = trySinkScalarExpr(rawRecv, plan, propName);
+      }
+
+      const recvSo = recvScalarSlot;
+      const recvSite = recvSo !== undefined ? recvSo.constructSite : undefined;
+      if (recvSo !== undefined && recvSite !== undefined) {
+        const so = recvSo;
+        const cSite = recvSite;
+        const fnTemp = temporary(id("undefined", targetSpan), true, true);
+        if (fnTemp.kind !== "identifier") throw "SCALAR_METHOD_FN_INVARIANT";
+        const cache = propertyCache(propName, targetSpan, true, false);
+        const cShape = temporary(member(cSite, "constructShape", targetSpan));
+        const fastOk = scalarBinary(
+          "&&",
+          id(so.liveVar, targetSpan),
+          scalarBinary(
+            "&&",
+            scalarBinary(
+              "!==",
+              cShape,
+              id("undefined", targetSpan),
+              targetSpan,
+            ),
+            scalarBinary(
+              "&&",
+              scalarBinary(
+                "===",
+                cShape,
+                member(cache, "inheritedShape", targetSpan),
+                targetSpan,
+              ),
+              scalarBinary(
+                "&&",
+                scalarBinary(
+                  "===",
+                  member(
+                    member(cache, "inheritedEpochs", targetSpan),
+                    "value",
+                    targetSpan,
+                  ),
+                  member(cache, "inheritedEpoch", targetSpan),
+                  targetSpan,
+                ),
+                scalarBinary(
+                  "===",
+                  member(cache, "inheritedSlot", targetSpan),
+                  scalarNumber(0, targetSpan),
+                  targetSpan,
+                ),
+                targetSpan,
+              ),
+              targetSpan,
+            ),
+            targetSpan,
+          ),
+          targetSpan,
+        );
+        const slowStmts = nestedStatements(() => {
+          emitMaterializeScalarObject(so, targetSpan);
+          statements.push(
+            assignTo(
+              fnTemp.name,
+              readProperty(
+                id(so.materializedVar, targetSpan),
+                text(propName, targetSpan),
+                targetSpan,
+                true,
+              ),
+              targetSpan,
+            ),
+          );
+        });
+        statements.push({
+          ...at(targetSpan),
+          kind: "if",
+          test: fastOk,
+          consequent: assignTo(
+            fnTemp.name,
+            member(cache, "inheritedValue", targetSpan),
+            targetSpan,
+          ),
+          alternate: block(slowStmts, targetSpan),
+        });
+        calleeExpr = id(fnTemp.name, targetSpan);
+        receiverExpr = id(so.materializedVar, targetSpan);
+      } else {
+        const evaluated = callTarget(callExpr.callee, checkMethodCalls);
+        calleeExpr = temporary(evaluated.value, true);
+        receiverExpr = evaluated.receiver;
+      }
+    } else {
+      const evaluated = callTarget(callExpr.callee, checkMethodCalls);
+      calleeExpr = temporary(evaluated.value, true);
+      receiverExpr = evaluated.receiver;
+    }
+
+    // 2. Evaluate arguments left-to-right, capturing scalar object slots and
+    // sinking nested scalar-returning calls/constructors into temporary slots.
+    const actuals: Expression[] = [];
+    const argSlots: (ScalarObjectSlot | undefined)[] = [];
+    const argBindings: (ScalarObjectBinding | undefined)[] = [];
+    let anyArgScalar = false;
+    for (let ai = 0; ai < callExpr.arguments.length; ai++) {
+      const argument = callExpr.arguments[ai];
+      if (argument === undefined || argument.kind === "spread")
+        throw "SCRIPT_ARGUMENT_INVARIANT";
+      let paramSafe = true;
+      for (const sc of candidates) {
+        if (sc === undefined || candidateEscapesParam(plan, sc, ai)) {
+          paramSafe = false;
+          break;
+        }
+      }
+      let rawArg: Expression = argument;
+      while (rawArg.kind === "group") rawArg = rawArg.expression;
+      if (paramSafe && rawArg.kind === "identifier") {
+        const ab = localBindingReferences.get(rawArg.start);
+        const so = ab !== undefined ? scalarObjectSlots.get(ab) : undefined;
+        if (so !== undefined) {
+          argSlots.push(so);
+          argBindings.push(scalarBindingOf(so));
+          actuals.push(id(so.materializedVar, argument));
+          anyArgScalar = true;
+          continue;
+        }
+      }
+      if (paramSafe) {
+        const sunkArg = trySinkScalarExpr(rawArg, plan, undefined);
+        if (sunkArg !== undefined) {
+          argSlots.push(sunkArg);
+          argBindings.push(scalarBindingOf(sunkArg));
+          actuals.push(id(sunkArg.materializedVar, argument));
+          anyArgScalar = true;
+          continue;
+        }
+      }
+      argSlots.push(undefined);
+      argBindings.push(undefined);
+      actuals.push(temporary(value(argument), true));
+    }
+
+    // 3. Emit inlined fast path (with optional scalarOut) and cold fallback.
+    const inlResName = "$inlRes" + serial++;
+    const inlDoneName = "$inlDone" + serial++;
+    const outSlot = targetSlot;
+    const outSite = outSlot !== undefined ? outSlot.constructSite : undefined;
+    const sink: ScalarObjectSink | undefined =
+      outSlot !== undefined && outSite !== undefined
+        ? {
+            keys: outSlot.keys,
+            fieldVars: outSlot.fieldVars,
+            constructSite: outSite,
+          }
+        : undefined;
+    const targetIsThisMember =
+      targetExpr.kind === "member" &&
+      !targetExpr.optional &&
+      targetExpr.object.kind === "this";
+    const inlStmts = emitInlineCandidates(
+      plan,
+      candidates,
+      calleeExpr,
+      receiverExpr,
+      actuals,
+      inlResName,
+      inlDoneName,
+      callExpr,
+      0,
+      activeInlineSpans,
+      makeInlineEmitterContext(),
+      false,
+      undefined,
+      undefined,
+      undefined,
+      recvScalarSlot !== undefined ||
+        (targetIsThisMember &&
+          receiverIsOrdinary &&
+          derivedContext === undefined),
+      recvScalarSlot !== undefined
+        ? scalarBindingOf(recvScalarSlot)
+        : undefined,
+      anyArgScalar ? argBindings : undefined,
+      sink,
+    );
+    const emittedNodes =
+      inlStmts !== undefined && inlStmts.length > 0
+        ? countInlineAstNodes(inlStmts)
+        : 0;
+    if (
+      inlStmts === undefined ||
+      inlStmts.length === 0 ||
+      emittedNodes > 1400 ||
+      currentInlineNodes + emittedNodes > 4400
+    ) {
+      if (recvScalarSlot !== undefined)
+        emitMaterializeScalarObject(recvScalarSlot, callExpr);
+      for (const aSlot of argSlots) {
+        if (aSlot !== undefined) emitMaterializeScalarObject(aSlot, callExpr);
+      }
+      const slowIntrinsic = invokeIntrinsic(
+        targetExpr,
+        calleeExpr,
+        receiverExpr,
+        callExpr.arguments,
+        callExpr,
+        actuals,
+      );
+      const slow =
+        slowIntrinsic !== undefined
+          ? slowIntrinsic
+          : invoke(
+              calleeExpr,
+              receiverExpr,
+              callExpr.arguments,
+              callExpr,
+              actuals,
+            );
+      if (outSlot !== undefined) {
+        statements.push(assignTo(outSlot.materializedVar, slow, callExpr));
+        statements.push(
+          assignTo(
+            outSlot.liveVar,
+            { ...at(callExpr), kind: "boolean", value: false },
+            callExpr,
+          ),
+        );
+        return id(outSlot.materializedVar, callExpr);
+      }
+      return slow;
+    }
+
+    currentInlineCount++;
+    currentInlineNodes += emittedNodes;
+    if (outSlot === undefined) {
+      statements.push({
+        ...at(callExpr),
+        kind: "variable",
+        mode: "let",
+        exported: false,
+        declarations: [
+          {
+            ...at(callExpr),
+            name: inlResName,
+            type: named("unknown"),
+            initializer: id("undefined", callExpr),
+          },
+        ],
+      });
+    }
+    statements.push({
+      ...at(callExpr),
+      kind: "variable",
+      mode: "let",
+      exported: false,
+      declarations: [
+        {
+          ...at(callExpr),
+          name: inlDoneName,
+          type: named("boolean"),
+          initializer: { ...at(callExpr), kind: "boolean", value: false },
+        },
+      ],
+    });
+    for (const s of inlStmts) statements.push(s);
+
+    const fallbackStart = statements.length;
+    if (recvScalarSlot !== undefined)
+      emitMaterializeScalarObject(recvScalarSlot, callExpr);
+    for (const aSlot of argSlots) {
+      if (aSlot !== undefined) emitMaterializeScalarObject(aSlot, callExpr);
+    }
+    const slowIntrinsic = invokeIntrinsic(
+      targetExpr,
+      calleeExpr,
+      receiverExpr,
+      callExpr.arguments,
+      callExpr,
+      actuals,
+    );
+    const slow =
+      slowIntrinsic !== undefined
+        ? slowIntrinsic
+        : invoke(
+            calleeExpr,
+            receiverExpr,
+            callExpr.arguments,
+            callExpr,
+            actuals,
+          );
+    if (outSlot !== undefined) {
+      statements.push(assignTo(outSlot.materializedVar, slow, callExpr));
+      statements.push(
+        assignTo(
+          outSlot.liveVar,
+          { ...at(callExpr), kind: "boolean", value: false },
+          callExpr,
+        ),
+      );
+    } else {
+      expression({
+        ...at(callExpr),
+        kind: "assignment",
+        target: id(inlResName, callExpr),
+        value: slow,
+      });
+    }
+    const fallbackBlock: BlockStatement = {
+      ...at(callExpr),
+      kind: "block",
+      statements: statements.splice(fallbackStart),
+    };
+    if (outSlot !== undefined) {
+      statements.push({
+        ...at(callExpr),
+        kind: "if",
+        test: id(inlDoneName, callExpr),
+        consequent: assignTo(
+          outSlot.liveVar,
+          { ...at(callExpr), kind: "boolean", value: true },
+          callExpr,
+        ),
+        alternate: fallbackBlock,
+      });
+      return id(outSlot.materializedVar, callExpr);
+    }
+    statements.push({
+      ...at(callExpr),
+      kind: "if",
+      test: negate(id(inlDoneName, callExpr), callExpr),
+      consequent: fallbackBlock,
+      alternate: undefined,
+    });
+    return id(inlResName, callExpr);
+  }
+
   /** Shared callbacks for inline method and constructor emitters. */
   function makeInlineEmitterContext(): InlineEmitterContext {
     return {
@@ -8315,10 +9613,23 @@ function lowerScriptEntry(
         if (variable === undefined) throw "SCRIPT_VARIABLE_SLOT_INVARIANT";
         hoistedSlots.push(binding);
         hoistedNames.add(variable.name);
-        localSlots.set(
-          binding,
-          temporary(id("undefined", variable.node), true, true),
+        const hoistedSlot = temporary(
+          id("undefined", variable.node),
+          true,
+          true,
         );
+        localSlots.set(binding, hoistedSlot);
+        const objCand = scalarObjectCandidates.get(binding);
+        if (
+          objCand !== undefined &&
+          objCand.isVar &&
+          hoistedSlot.kind === "identifier"
+        ) {
+          scalarObjectSlots.set(
+            binding,
+            allocateScalarObjectSlot(objCand, hoistedSlot.name, variable.node),
+          );
+        }
       }
     // Mapped arguments, dynamic lookup and var aliases need the shared
     // parameter record. Other formals have slots, including the bindings
@@ -10880,6 +12191,45 @@ function lowerScriptEntry(
           node.kind === "member" &&
           !node.optional &&
           !node.private &&
+          node.object.kind === "identifier"
+        ) {
+          const objBinding = localBindingReferences.get(node.object.start);
+          const so =
+            objBinding !== undefined
+              ? scalarObjectSlots.get(objBinding)
+              : undefined;
+          if (so !== undefined) {
+            const fieldIdx = so.keys.indexOf(node.property);
+            const fv = fieldIdx >= 0 ? so.fieldVars[fieldIdx] : undefined;
+            if (fv !== undefined) {
+              const resTemp = temporary(id("undefined", node), true, true);
+              if (resTemp.kind !== "identifier")
+                throw "SCALAR_OBJECT_READ_INVARIANT";
+              const readNode = node;
+              const slowStmts = nestedStatements(() => {
+                statements.push(
+                  assignTo(
+                    resTemp.name,
+                    readAssignment(captureAssignment(readNode)),
+                    readNode,
+                  ),
+                );
+              });
+              statements.push({
+                ...at(node),
+                kind: "if",
+                test: id(so.liveVar, node),
+                consequent: assignTo(resTemp.name, id(fv, node), node),
+                alternate: block(slowStmts, node),
+              });
+              return id(resTemp.name, node);
+            }
+          }
+        }
+        if (
+          node.kind === "member" &&
+          !node.optional &&
+          !node.private &&
           node.property === "length" &&
           node.object.kind === "identifier"
         ) {
@@ -11302,6 +12652,83 @@ function lowerScriptEntry(
           check(member(result, "error", node), node);
           return member(result, "value", node);
         }
+        if (
+          inlineCandidatePlan !== undefined &&
+          nativeScriptCalls &&
+          !compactResults &&
+          !checkMethodCalls &&
+          !isTailCall(node) &&
+          currentInlineCount < 32 &&
+          currentInlineNodes < 3600 &&
+          !node.arguments.some(
+            (argument) => argument === undefined || argument.kind === "spread",
+          )
+        ) {
+          const scalarCandidates = selectMethodCandidates(
+            inlineCandidatePlan,
+            target,
+            currentFunctionStart,
+            node.arguments.length,
+          );
+          if (scalarCandidates !== undefined && scalarCandidates.length > 0) {
+            let hasScalarOperand = false;
+            if (
+              target.kind === "member" &&
+              !target.optional &&
+              !target.private
+            ) {
+              let rawRecv: Expression = target.object;
+              while (rawRecv.kind === "group") rawRecv = rawRecv.expression;
+              if (rawRecv.kind === "identifier") {
+                const rb = localBindingReferences.get(rawRecv.start);
+                const so =
+                  rb !== undefined ? scalarObjectSlots.get(rb) : undefined;
+                if (
+                  so !== undefined &&
+                  so.constructSite !== undefined &&
+                  !so.keys.includes(target.property)
+                )
+                  hasScalarOperand = true;
+              } else if (rawRecv.kind === "call" || rawRecv.kind === "new") {
+                const resolvedRecv = resolveScalarExprCtor(rawRecv);
+                if (
+                  resolvedRecv !== undefined &&
+                  !resolvedRecv.keys.includes(target.property)
+                )
+                  hasScalarOperand = true;
+              }
+            }
+            if (!hasScalarOperand) {
+              for (let ai = 0; ai < node.arguments.length; ai++) {
+                const arg = node.arguments[ai];
+                if (arg === undefined || arg.kind === "spread") continue;
+                let rawArg: Expression = arg;
+                while (rawArg.kind === "group") rawArg = rawArg.expression;
+                if (rawArg.kind === "identifier") {
+                  const ab = localBindingReferences.get(rawArg.start);
+                  if (ab !== undefined && scalarObjectSlots.has(ab)) {
+                    hasScalarOperand = true;
+                    break;
+                  }
+                } else if (rawArg.kind === "call" || rawArg.kind === "new") {
+                  if (resolveScalarExprCtor(rawArg) !== undefined) {
+                    hasScalarOperand = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (hasScalarOperand) {
+              const scalarCallRes = emitScalarInlineCall(
+                node,
+                target,
+                scalarCandidates,
+                undefined,
+              );
+              if (scalarCallRes !== undefined) return scalarCallRes;
+            }
+          }
+        }
         const evaluated = callTarget(node.callee, checkMethodCalls);
         const callee = temporary(evaluated.value, true);
         const methodContract = evaluated.contract;
@@ -11709,6 +13136,42 @@ function lowerScriptEntry(
           const assigned = temporary(value(node.value), true);
           assignPattern(node.target, assigned);
           return assigned;
+        }
+        const assignTarget = node.target;
+        if (
+          assignTarget.kind === "member" &&
+          !assignTarget.optional &&
+          !assignTarget.private
+        ) {
+          const assignObj = assignTarget.object;
+          if (assignObj.kind === "identifier") {
+            const objBinding = localBindingReferences.get(assignObj.start);
+            const so =
+              objBinding !== undefined
+                ? scalarObjectSlots.get(objBinding)
+                : undefined;
+            if (so !== undefined) {
+              const fieldIdx = so.keys.indexOf(assignTarget.property);
+              const fv = fieldIdx >= 0 ? so.fieldVars[fieldIdx] : undefined;
+              if (fv !== undefined) {
+                const assigned = temporary(
+                  value(node.value, assignmentName(assignTarget)),
+                  true,
+                );
+                const slowStmts = nestedStatements(() => {
+                  writeAssignment(captureAssignment(assignTarget), assigned);
+                });
+                statements.push({
+                  ...at(node),
+                  kind: "if",
+                  test: id(so.liveVar, node),
+                  consequent: assignTo(fv, assigned, node),
+                  alternate: block(slowStmts, node),
+                });
+                return assigned;
+              }
+            }
+          }
         }
         const target = captureAssignment(node.target);
         const assigned = temporary(
@@ -14287,6 +15750,90 @@ function lowerScriptEntry(
         }
         if (node.mode === "var") {
           if (initializer !== undefined) {
+            const varBinding = localBindingDeclarations.get(declaration.start);
+            const so =
+              varBinding !== undefined &&
+              withDepth === 0 &&
+              !functionHasDirectEval
+                ? scalarObjectSlots.get(varBinding)
+                : undefined;
+            if (so !== undefined) {
+              let rawInit: Expression = initializer;
+              while (rawInit.kind === "group") rawInit = rawInit.expression;
+              let initializedScalar = false;
+              if (rawInit.kind === "object" && so.literalSite !== undefined) {
+                const evalVals: Expression[] = [];
+                for (const prop of rawInit.properties) {
+                  if (prop === undefined || prop.kind === "spread")
+                    throw "SCALAR_OBJECT_LITERAL_INVARIANT";
+                  evalVals.push(
+                    temporary(value(prop.value, text(prop.name, prop)), true),
+                  );
+                }
+                for (let k = 0; k < evalVals.length; k++) {
+                  const fv = so.fieldVars[k];
+                  const ev = evalVals[k];
+                  if (fv !== undefined && ev !== undefined)
+                    statements.push(assignTo(fv, ev, declaration));
+                }
+                statements.push(
+                  assignTo(
+                    so.liveVar,
+                    { ...at(declaration), kind: "boolean", value: true },
+                    declaration,
+                  ),
+                );
+                initializedScalar = true;
+              } else if (
+                rawInit.kind === "new" &&
+                so.constructSite !== undefined
+              ) {
+                initializedScalar = emitScalarNewIntoSlot(rawInit, so);
+              } else if (
+                rawInit.kind === "call" &&
+                !rawInit.optional &&
+                so.constructSite !== undefined &&
+                inlineCandidatePlan !== undefined &&
+                !rawInit.arguments.some(
+                  (a) => a === undefined || a.kind === "spread",
+                )
+              ) {
+                let cTarget: Expression = rawInit.callee;
+                while (cTarget.kind === "group") cTarget = cTarget.expression;
+                const cList =
+                  cTarget.kind === "member" &&
+                  !cTarget.optional &&
+                  !cTarget.private
+                    ? selectMethodCandidates(
+                        inlineCandidatePlan,
+                        cTarget,
+                        currentFunctionStart,
+                        rawInit.arguments.length,
+                      )
+                    : undefined;
+                if (cList !== undefined && cList.length === 1) {
+                  initializedScalar =
+                    emitScalarInlineCall(rawInit, cTarget, cList, so) !==
+                    undefined;
+                }
+              }
+              if (initializedScalar) continue;
+              const fallbackVal = value(
+                initializer,
+                text(declaration.name, declaration),
+              );
+              statements.push(
+                assignTo(so.materializedVar, fallbackVal, declaration),
+              );
+              statements.push(
+                assignTo(
+                  so.liveVar,
+                  { ...at(declaration), kind: "boolean", value: false },
+                  declaration,
+                ),
+              );
+              continue;
+            }
             const target = declareVariableTarget(declaration.name, declaration);
             writeAssignment(
               target,
@@ -14294,6 +15841,104 @@ function lowerScriptEntry(
             );
           }
         } else {
+          if (
+            node.disposal === undefined &&
+            withDepth === 0 &&
+            !functionHasDirectEval &&
+            initializer !== undefined
+          ) {
+            const objBinding = localBindingDeclarations.get(declaration.start);
+            const objCand =
+              objBinding !== undefined && frameLexicals.has(objBinding)
+                ? scalarObjectCandidates.get(objBinding)
+                : undefined;
+            const matExpr =
+              objBinding !== undefined ? localSlots.get(objBinding) : undefined;
+            if (
+              objBinding !== undefined &&
+              objCand !== undefined &&
+              !objCand.isVar &&
+              matExpr !== undefined &&
+              matExpr.kind === "identifier"
+            ) {
+              const so = allocateScalarObjectSlot(
+                objCand,
+                matExpr.name,
+                declaration,
+              );
+              let rawInit: Expression = initializer;
+              while (rawInit.kind === "group") rawInit = rawInit.expression;
+              let initializedScalar = false;
+              if (rawInit.kind === "object" && so.literalSite !== undefined) {
+                const evalVals: Expression[] = [];
+                for (const prop of rawInit.properties) {
+                  if (prop === undefined || prop.kind === "spread")
+                    throw "SCALAR_OBJECT_LITERAL_INVARIANT";
+                  evalVals.push(
+                    temporary(value(prop.value, text(prop.name, prop)), true),
+                  );
+                }
+                for (let k = 0; k < evalVals.length; k++) {
+                  const fv = so.fieldVars[k];
+                  const ev = evalVals[k];
+                  if (fv !== undefined && ev !== undefined)
+                    statements.push(assignTo(fv, ev, declaration));
+                }
+                statements.push(
+                  assignTo(
+                    so.liveVar,
+                    { ...at(declaration), kind: "boolean", value: true },
+                    declaration,
+                  ),
+                );
+                initializedScalar = true;
+              } else if (
+                rawInit.kind === "new" &&
+                so.constructSite !== undefined
+              ) {
+                initializedScalar = emitScalarNewIntoSlot(rawInit, so);
+              } else if (
+                rawInit.kind === "call" &&
+                !rawInit.optional &&
+                so.constructSite !== undefined &&
+                inlineCandidatePlan !== undefined &&
+                !rawInit.arguments.some(
+                  (a) => a === undefined || a.kind === "spread",
+                )
+              ) {
+                let cTarget: Expression = rawInit.callee;
+                while (cTarget.kind === "group") cTarget = cTarget.expression;
+                const cList =
+                  cTarget.kind === "member" &&
+                  !cTarget.optional &&
+                  !cTarget.private
+                    ? selectMethodCandidates(
+                        inlineCandidatePlan,
+                        cTarget,
+                        currentFunctionStart,
+                        rawInit.arguments.length,
+                      )
+                    : undefined;
+                if (cList !== undefined && cList.length === 1) {
+                  initializedScalar =
+                    emitScalarInlineCall(rawInit, cTarget, cList, so) !==
+                    undefined;
+                }
+              }
+              if (initializedScalar) {
+                scalarObjectSlots.set(objBinding, so);
+                const initFlag = slotInitialization.get(objBinding);
+                if (initFlag !== undefined)
+                  expression({
+                    ...at(declaration),
+                    kind: "assignment",
+                    target: initFlag,
+                    value: { ...at(declaration), kind: "boolean", value: true },
+                  });
+                continue;
+              }
+            }
+          }
           if (
             node.mode === "const" &&
             node.disposal === undefined &&
