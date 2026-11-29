@@ -294,7 +294,7 @@ function number(value: unknown): number {
 }
 
 /** Borrow a realm byte window for the duration of a pinned foreign call. */
-function bytes(value: unknown): Uint8Array {
+export function bytes(value: unknown): Uint8Array {
   const object = viewObjectValue(value, programRealmCore().object);
   if (object !== undefined) {
     const data = exoticSlots(object).internalTypedArrayData;

@@ -994,6 +994,10 @@
     "tools/node-module-runtime.test.ts",
     "tools/node-fs-async.test.ts",
     "tools/node-fs-sync.test.ts",
+    "tools/node-process-tty-runtime.test.ts",
+
+    "tools/node-readline-runtime.test.ts",
+
     "tools/node-vm-runtime.test.ts",
     "tools/node-util-assert-codecs.test.ts",
     "tools/node-ffi.test.ts",

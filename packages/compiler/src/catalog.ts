@@ -3023,6 +3023,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/c/posix-process.d.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/c/zlib.d.ts",
       packageId: "native-runtime",
     },
@@ -3168,6 +3172,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/buffer.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/child-process.ts",
       packageId: "native-runtime",
     },
     {
@@ -3331,6 +3339,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/posix-process.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/process-host.ts",
       packageId: "native-runtime",
     },
@@ -3340,6 +3352,18 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/querystring.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/readline-core.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/readline-promises.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/readline.ts",
       packageId: "native-runtime",
     },
     {
@@ -3384,6 +3408,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/timers.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/tty.ts",
       packageId: "native-runtime",
     },
     {

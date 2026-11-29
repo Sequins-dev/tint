@@ -253,9 +253,9 @@ export function parseForeignDeclarations(
         const argument = typeReference();
         if (argument === undefined) return undefined;
         args.push(argument);
-        if (eat(",")) continue;
         // `>>` closes two argument lists.
         if (pendingClose > 0) pendingClose--;
+        else if (eat(",")) continue;
         else if (at(">>")) {
           position++;
           pendingClose = 1;

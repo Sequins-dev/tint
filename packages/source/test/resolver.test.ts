@@ -230,7 +230,7 @@ test("node:fs subpaths resolve only exact consumer-scoped grants", () => {
     ok: true,
     value: { importer: "app/main.ts", target: "lib/index.ts", kind: "runtime" },
   });
-  for (const name of ["node:fs/other", "node:child_process", "node:"]) {
+  for (const name of ["node:fs/other", "node:net", "node:"]) {
     const result = configured.value.resolve(request(name));
     assert.equal(result.ok, false);
     if (!result.ok) assert.equal(result.error.code, "INVALID_SPECIFIER");
