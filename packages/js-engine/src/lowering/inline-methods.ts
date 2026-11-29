@@ -98,6 +98,7 @@ export interface ResolvedScalarCtor {
 
 export interface InlineEmitterContext {
   readonly htmlDDAObjects: boolean;
+  readonly markExcludesHTMLDDA: () => void;
   readonly freshName: (prefix: string) => string;
   readonly slotField: (index: number, span: Span) => Expression;
   readonly sharedPropertyCache: (
@@ -213,6 +214,15 @@ function typeofIs(operand: Expression, kind: string, span: Span): Expression {
       operand,
     },
     str(kind, span),
+    span,
+  );
+}
+
+function isNullishExpr(target: Expression, span: Span): Expression {
+  return bin(
+    "||",
+    bin("===", target, { ...atSpan(span), kind: "null" }, span),
+    bin("===", target, ident("undefined", span), span),
     span,
   );
 }
@@ -4121,13 +4131,8 @@ function emitSingleCandidate(
             rawR.kind === "null" ||
             (rawR.kind === "identifier" && rawR.name === "undefined");
           if ((nullishL || nullishR) && !ctx.htmlDDAObjects) {
-            const other = nullishL ? rt : lt;
-            const isNullish = bin(
-              "||",
-              bin("===", other, { ...atSpan(expr), kind: "null" }, expr),
-              bin("===", other, ident("undefined", expr), expr),
-              expr,
-            );
+            ctx.markExcludesHTMLDDA();
+            const isNullish = isNullishExpr(nullishL ? rt : lt, expr);
             return expr.operator === "=="
               ? isNullish
               : un("!", isNullish, expr);
@@ -4150,6 +4155,23 @@ function emitSingleCandidate(
           );
           const loName = ctx.freshName("$ilo");
           const roName = ctx.freshName("$iro");
+          let objFallback: Statement = breakTo(bailLabel, expr);
+          if (!ctx.htmlDDAObjects) {
+            ctx.markExcludesHTMLDDA();
+            objFallback = {
+              ...atSpan(expr),
+              kind: "if",
+              test: isNullishExpr(lt, expr),
+              consequent: assignStmt(eqName, isNullishExpr(rt, expr), expr),
+              alternate: {
+                ...atSpan(expr),
+                kind: "if",
+                test: isNullishExpr(rt, expr),
+                consequent: assignStmt(eqName, bool(false, expr), expr),
+                alternate: breakTo(bailLabel, expr),
+              },
+            };
+          }
           const objBranch = blockOf(
             [
               constVar(
@@ -4184,7 +4206,7 @@ function emitSingleCandidate(
                   bin("===", ident(loName, expr), ident(roName, expr), expr),
                   expr,
                 ),
-                breakTo(bailLabel, expr),
+                objFallback,
                 expr,
               ),
             ],

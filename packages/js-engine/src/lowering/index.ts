@@ -89,6 +89,20 @@ import {
   type Reference,
 } from "@tint/typescript/binding";
 
+const maxInlineSitesPerFunction = 32;
+const maxInlineNodesPreCheck = 3600;
+const maxInlineConstructNodesPerSite = 1500;
+const maxInlineCallNodesPerSite = 1400;
+const maxInlineConstructTotalNodes = 4200;
+const maxInlineCallTotalNodes = 4400;
+// Scalar-object-replaced sites (`new`/method calls whose returned object never
+// escapes the caller) eliminate heap allocations and let scalar replacement
+// fold entire vector/color chains, so they get a higher per-function budget
+// without expanding general (non-scalar-replaced) call/construct inlining.
+const maxScalarInlineSitesPerFunction = 48;
+const maxScalarInlineNodesPreCheck = 10800;
+const maxScalarInlineTotalNodes = 12000;
+
 export interface ScriptLoweringError extends Span {
   readonly code: "EARLY_ERROR" | "UNSUPPORTED" | "LIMIT";
   readonly message: string;
@@ -5718,8 +5732,8 @@ function lowerScriptEntry(
       newExpr.kind !== "new" ||
       plan === undefined ||
       cSite === undefined ||
-      currentInlineCount >= 32 ||
-      currentInlineNodes >= 3600 ||
+      currentInlineCount >= maxScalarInlineSitesPerFunction ||
+      currentInlineNodes >= maxScalarInlineNodesPreCheck ||
       newExpr.arguments.some((a) => a === undefined || a.kind === "spread")
     )
       return false;
@@ -5776,8 +5790,8 @@ function lowerScriptEntry(
     if (
       inlStmts === undefined ||
       inlStmts.length === 0 ||
-      emittedNodes > 1500 ||
-      currentInlineNodes + emittedNodes > 4200
+      emittedNodes > maxInlineConstructNodesPerSite ||
+      currentInlineNodes + emittedNodes > maxScalarInlineTotalNodes
     ) {
       const slow = constructNative(target, newExpr.arguments, newExpr, actuals);
       statements.push(assignTo(so.materializedVar, slow, newExpr));
@@ -5896,8 +5910,8 @@ function lowerScriptEntry(
     if (
       callExpr.kind !== "call" ||
       plan === undefined ||
-      currentInlineCount >= 32 ||
-      currentInlineNodes >= 3600
+      currentInlineCount >= maxScalarInlineSitesPerFunction ||
+      currentInlineNodes >= maxScalarInlineNodesPreCheck
     )
       return undefined;
 
@@ -6122,8 +6136,8 @@ function lowerScriptEntry(
     if (
       inlStmts === undefined ||
       inlStmts.length === 0 ||
-      emittedNodes > 1400 ||
-      currentInlineNodes + emittedNodes > 4400
+      emittedNodes > maxInlineCallNodesPerSite ||
+      currentInlineNodes + emittedNodes > maxScalarInlineTotalNodes
     ) {
       if (recvScalarSlot !== undefined)
         emitMaterializeScalarObject(recvScalarSlot, callExpr);
@@ -6270,6 +6284,9 @@ function lowerScriptEntry(
   function makeInlineEmitterContext(): InlineEmitterContext {
     return {
       htmlDDAObjects,
+      markExcludesHTMLDDA: (): void => {
+        excludesHTMLDDAObjects = true;
+      },
       freshName: (prefix: string): string => prefix + serial++,
       slotField: (index: number, s: Span): Expression =>
         slotField("$fc", index, s),
@@ -8119,27 +8136,40 @@ function lowerScriptEntry(
       (node.kind === "unary" && node.operator === "void")
     );
   }
-  function nullishEquality(subject: Expression, span: Span): Expression {
-    const nullish = scalarBinary(
+  function isNullishOperand(subject: Expression, span: Span): Expression {
+    return scalarBinary(
       "||",
       nullOperand(subject, span),
       undefinedOperand(subject, span),
       span,
     );
+  }
+  function nonNullishMatchesNullish(
+    subject: Expression,
+    span: Span,
+  ): Expression {
+    if (!htmlDDAObjects) {
+      excludesHTMLDDAObjects = true;
+      return { ...at(span), kind: "boolean", value: false };
+    }
+    usesNullishEquality = true;
+    return scalarBinary(
+      "&&",
+      categoryOperand(subject, "object", span),
+      objectRuntime("scriptIsHTMLDDA", [subject], span),
+      span,
+    );
+  }
+  function nullishEquality(subject: Expression, span: Span): Expression {
+    const nullish = isNullishOperand(subject, span);
     if (!htmlDDAObjects) {
       excludesHTMLDDAObjects = true;
       return nullish;
     }
-    usesNullishEquality = true;
     return scalarBranch(
       nullish,
       { ...at(span), kind: "boolean", value: true },
-      scalarBinary(
-        "&&",
-        categoryOperand(subject, "object", span),
-        objectRuntime("scriptIsHTMLDDA", [subject], span),
-        span,
-      ),
+      nonNullishMatchesNullish(subject, span),
       span,
     );
   }
@@ -12490,8 +12520,8 @@ function lowerScriptEntry(
           }
           if (
             inlineCandidatePlan !== undefined &&
-            currentInlineCount < 32 &&
-            currentInlineNodes < 3600
+            currentInlineCount < maxInlineSitesPerFunction &&
+            currentInlineNodes < maxInlineNodesPreCheck
           ) {
             const directCtors =
               newCallee.kind === "identifier"
@@ -12539,8 +12569,9 @@ function lowerScriptEntry(
               if (
                 inlStmts !== undefined &&
                 inlStmts.length > 0 &&
-                emittedNodes <= 1500 &&
-                currentInlineNodes + emittedNodes <= 4200
+                emittedNodes <= maxInlineConstructNodesPerSite &&
+                currentInlineNodes + emittedNodes <=
+                  maxInlineConstructTotalNodes
               ) {
                 currentInlineCount++;
                 currentInlineNodes += emittedNodes;
@@ -12658,8 +12689,8 @@ function lowerScriptEntry(
           !compactResults &&
           !checkMethodCalls &&
           !isTailCall(node) &&
-          currentInlineCount < 32 &&
-          currentInlineNodes < 3600 &&
+          currentInlineCount < maxScalarInlineSitesPerFunction &&
+          currentInlineNodes < maxScalarInlineNodesPreCheck &&
           !node.arguments.some(
             (argument) => argument === undefined || argument.kind === "spread",
           )
@@ -12801,8 +12832,8 @@ function lowerScriptEntry(
         if (
           inlineCandidatePlan !== undefined &&
           !isTailCall(node) &&
-          currentInlineCount < 32 &&
-          currentInlineNodes < 3600 &&
+          currentInlineCount < maxInlineSitesPerFunction &&
+          currentInlineNodes < maxInlineNodesPreCheck &&
           !node.arguments.some((argument) => argument?.kind === "spread")
         ) {
           const candidates = selectMethodCandidates(
@@ -12847,8 +12878,8 @@ function lowerScriptEntry(
             if (
               inlStmts !== undefined &&
               inlStmts.length > 0 &&
-              emittedNodes <= 1400 &&
-              currentInlineNodes + emittedNodes <= 4400
+              emittedNodes <= maxInlineCallNodesPerSite &&
+              currentInlineNodes + emittedNodes <= maxInlineCallTotalNodes
             ) {
               currentInlineCount++;
               currentInlineNodes += emittedNodes;
@@ -13078,7 +13109,17 @@ function lowerScriptEntry(
                   node,
                 ),
                 scalarBinary("===", left, right, node),
-                looseEquality(left, right, node),
+                scalarBranch(
+                  isNullishOperand(left, node),
+                  nullishEquality(right, node),
+                  scalarBranch(
+                    isNullishOperand(right, node),
+                    nonNullishMatchesNullish(left, node),
+                    looseEquality(left, right, node),
+                    node,
+                  ),
+                  node,
+                ),
                 node,
               ),
               node,

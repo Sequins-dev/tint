@@ -2370,7 +2370,94 @@ export function sections() {
     milestone5InlineMethodsAndCaches(),
     globalChainCaches(),
     scalarObjectReplacement(),
+    runtimeNullishEqualityAndScalarChain(),
   ];
+}
+function runtimeNullishEqualityAndScalarChain() {
+  const out = [];
+  // 1. Non-literal == / != with runtime nullish, objects, primitives, non-coercion, and order.
+  function eq(a, b) { return a == b; }
+  function neq(a, b) { return a != b; }
+  const o1 = { valueOf() { throw "must not coerce o1"; } };
+  const o2 = { valueOf() { throw "must not coerce o2"; } };
+  const pairs = [
+    [null, null], [null, undefined], [undefined, null], [undefined, undefined],
+    [null, o1], [o1, null], [undefined, o1], [o1, undefined],
+    [o1, o1], [o1, o2], [null, 0], [0, null], [null, ""], ["", undefined],
+    [NaN, NaN], [-0, 0], ["7", 7], [7, "7"], [false, 0],
+  ];
+  out.push(pairs.map((p) => (eq(p[0], p[1]) ? "1" : "0") + (neq(p[0], p[1]) ? "1" : "0")).join(","));
+
+  const order = [];
+  function mark(k, v) { order.push(k); return v; }
+  out.push(mark("a", null) == mark("b", o1), mark("c", o1) != mark("d", undefined));
+  try { mark("e", (() => { throw "el"; })()) == mark("f", null); } catch (e) { order.push(e); }
+  try { mark("g", undefined) != mark("h", (() => { throw "er"; })()); } catch (e) { order.push(e); }
+  out.push(order.join(""));
+
+  // 2. Inlined methods comparing against runtime nullish / objects / mixed primitives.
+  function Holder(v) { this.v = v; }
+  Holder.prototype = {
+    same(x) { return this.v == x; },
+    diff(x) { return this.v != x; },
+  };
+  const hNull = new Holder(null);
+  const hObj = new Holder(o1);
+  const hNum = new Holder(9);
+  const inlineOut = [];
+  for (let i = 0; i < 6; i++) {
+    inlineOut.push(
+      hNull.same(undefined),
+      hNull.diff(o1),
+      hObj.same(null),
+      hObj.diff(undefined),
+      hObj.same(o1),
+      hObj.diff(o2),
+      hNum.same(9),
+      hNum.same("9"),
+      hNum.diff(null),
+    );
+  }
+  out.push(inlineOut.slice(0, 9).map((b) => (b ? "1" : "0")).join(""));
+
+  // 3. Deep scalar-replaced vector/color chain (exceeds general inline node cap).
+  function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+  Vec.prototype = {
+    add(a, b) { return new Vec(a.x + b.x, a.y + b.y, a.z + b.z); },
+    sub(a, b) { return new Vec(a.x - b.x, a.y - b.y, a.z - b.z); },
+    scale(s) { return new Vec(this.x * s, this.y * s, this.z * s); },
+    dot(o) { return this.x * o.x + this.y * o.y + this.z * o.z; },
+  };
+  function Col(r, g, b) { this.r = r; this.g = g; this.b = b; }
+  Col.prototype = {
+    add(a, b) { return new Col(a.r + b.r, a.g + b.g, a.b + b.b); },
+    mulScalar(a, f) { return new Col(a.r * f, a.g * f, a.b * f); },
+  };
+  function shade(iter) {
+    let acc = 0;
+    const baseCol = new Col(0.2, 0.4, 0.6);
+    const lightCol = new Col(0.9, 0.8, 0.7);
+    const origin = new Vec(1, 2, 3);
+    const target = new Vec(4, 5, 6);
+    for (let i = 0; i < iter; i++) {
+      const p = new Vec(i * 0.1, i * 0.2 + 1, i * 0.3 + 2);
+      const lv = Vec.prototype.sub(target, p);
+      const e = Vec.prototype.sub(origin, p);
+      const h = Vec.prototype.sub(e, lv);
+      const s1 = h.scale(0.5);
+      const s2 = Vec.prototype.add(s1, lv);
+      const s3 = Vec.prototype.sub(s2, e);
+      const d = s3.dot(h) * 0.01;
+      const c1 = Col.prototype.mulScalar(lightCol, d);
+      const c2 = Col.prototype.add(baseCol, c1);
+      const c3 = Col.prototype.mulScalar(c2, 0.5);
+      const c4 = Col.prototype.add(c3, c1);
+      acc += c4.r + c4.g + c4.b;
+    }
+    return Math.round(acc * 1000);
+  }
+  out.push(shade(20));
+  return out.join("|");
 }
 function globalChainCaches() {
   const out = [];
@@ -2563,7 +2650,7 @@ async function allNodeExpectations() {
   assert.equal(elements.length, 14);
   assert.equal(intrinsics.length, 6);
   assert.equal(numbers.length, 12);
-  assert.equal(propertyCaches.length, 22);
+  assert.equal(propertyCaches.length, 23);
   cachedExpected = { elements, intrinsics, numbers, propertyCaches };
   return cachedExpected;
 }
