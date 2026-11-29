@@ -25,6 +25,7 @@ import { lowerModuleEntries } from "@tint/ts-native/closure/lowering";
 import { verify } from "@tint/ir/scalar";
 import {
   prepareCollectionRuntimes,
+  prepareObservedCollectionRuntimes,
   type RuntimeBindingContext,
   type RuntimeCollectionNames,
 } from "../src/runtime/index.ts";
@@ -1080,4 +1081,83 @@ test("Maps share an instantiation per key and value encoding class", () => {
   );
   assert.ok(lowered.ok, JSON.stringify(lowered));
   assert.ok(verify(lowered.value.module).ok);
+});
+
+test("context-free syntaxTransform releases observed graph before transform and matches context path", () => {
+  const f = fixture(`interface Item { value: number }
+ export function run(): number {
+   const items: Item[] = [{ value: 3 }, { value: 4 }];
+   const seen = new Map<string, Item>();
+   const first = items[0];
+   if (first !== undefined) seen.set("a", first);
+   const found = seen.get("a");
+   return found === undefined ? 0 : found.value + items.length;
+ }`);
+  const extra = parse(
+    `function extraHelper(): number { return 7; }`,
+  ).statements;
+  const appendExtra = (module: typeof f.linked.value.module) => ({
+    ok: true as const,
+    value: { ...module, statements: [...module.statements, ...extra] },
+  });
+  const withContext = prepareCollectionRuntimes(
+    f.linked.value.module,
+    f.checked.value,
+    f.helpers,
+    globals,
+    (module, _context) => appendExtra(module),
+    8192,
+    undefined,
+    undefined,
+    true,
+  );
+  assert.ok(withContext.ok, JSON.stringify(withContext));
+
+  const observation: { checked: typeof f.checked.value | undefined } = {
+    checked: f.checked.value,
+  };
+  let observationClearedBeforeTransform = false;
+  const contextFree = prepareObservedCollectionRuntimes(
+    f.linked.value.module,
+    observation,
+    f.helpers,
+    globals,
+    undefined,
+    8192,
+    undefined,
+    undefined,
+    true,
+    (module) => {
+      observationClearedBeforeTransform = observation.checked === undefined;
+      return appendExtra(module);
+    },
+  );
+  assert.ok(contextFree.ok, JSON.stringify(contextFree));
+  assert.equal(observationClearedBeforeTransform, true);
+  assert.equal(observation.checked, undefined);
+  assert.deepEqual(contextFree.value.plan, withContext.value.plan);
+  assert.deepEqual(contextFree.value.options, withContext.value.options);
+  assert.equal(
+    syntaxHash(contextFree.value.checked.module),
+    syntaxHash(withContext.value.checked.module),
+  );
+  assert.equal(contextFree.value.options.bigints, undefined);
+});
+
+test("prepareObservedCollectionRuntimes rejects both context and context-free transforms", () => {
+  const f = fixture(`export function run(): number { return 1; }`);
+  const both = prepareObservedCollectionRuntimes(
+    f.linked.value.module,
+    { checked: f.checked.value },
+    f.helpers,
+    globals,
+    (module, _context) => ({ ok: true, value: module }),
+    8192,
+    undefined,
+    undefined,
+    false,
+    (module) => ({ ok: true, value: module }),
+  );
+  assert.equal(both.ok, false);
+  assert.match(both.error, /context transform or a context-free transform/);
 });

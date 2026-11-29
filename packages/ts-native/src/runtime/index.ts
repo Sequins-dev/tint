@@ -101,12 +101,18 @@ export type RuntimePreparation =
       readonly value: PreparedCollectionRuntime;
     }
   | RuntimePreparationError;
+export type RuntimeModuleTransformResult =
+  | { readonly ok: true; readonly value: Module }
+  | { readonly ok: false; readonly error: string };
 export type RuntimeModuleTransform = (
   module: Module,
   context: RuntimeBindingContext,
-) =>
-  | { readonly ok: true; readonly value: Module }
-  | { readonly ok: false; readonly error: string };
+) => RuntimeModuleTransformResult;
+/** Transform that does not inspect the observed checked graph, allowing the
+ * collection pass to release that graph before specialization begins. */
+export type RuntimeSyntaxTransform = (
+  module: Module,
+) => RuntimeModuleTransformResult;
 /** Compiler-issued exact contract equality. Sharing never changes source type
  * identities or the per-type runtime bindings produced below. */
 export type RuntimeTypeEquivalenceFactory = (
@@ -154,6 +160,7 @@ export function prepareObservedCollectionRuntimes(
   equivalence: RuntimeTypeEquivalenceFactory | undefined,
   interfaceCache: InterfaceResolutionCache | undefined,
   eraseRecordLists: boolean,
+  syntaxTransform?: RuntimeSyntaxTransform,
 ): RuntimePreparation {
   const consulted: RuntimeBindingSubject[] = [];
   while (true) {
@@ -169,6 +176,7 @@ export function prepareObservedCollectionRuntimes(
       equivalence,
       interfaceCache,
       eraseRecordLists,
+      syntaxTransform,
     );
     if (result.ok || !result.retry) return result;
   }
@@ -182,6 +190,24 @@ export function prepareObservedCollectionRuntimes(
 type CollectionPass =
   | { readonly ok: true; readonly value: PreparedCollectionRuntime }
   | (RuntimePreparationError & { readonly retry: boolean });
+interface CollectionBindingContextInput {
+  readonly observed: CheckedClosures;
+  readonly types: readonly Type[];
+  readonly requests: readonly CheckedSpecializationRoot[];
+}
+interface CollectionPassPlan {
+  readonly plan: CollectionRuntimePlan;
+  readonly named: readonly {
+    readonly name: string;
+    readonly arguments: readonly TypeNode[];
+  }[];
+  readonly sharedCount: number;
+  readonly cViews: CViewRegistry | undefined;
+  readonly realmImports: ReadonlyMap<string, "callable" | "value"> | undefined;
+  readonly hasBigInt: boolean;
+  readonly demandCount: number;
+  readonly bindingInput: CollectionBindingContextInput | undefined;
+}
 interface CollectionPassInput {
   module: Module;
   readonly needsHashes: boolean;
@@ -244,6 +270,7 @@ function prepareCollectionPass(
   equivalence?: RuntimeTypeEquivalenceFactory,
   interfaceCache?: InterfaceResolutionCache,
   eraseRecordLists: boolean = false,
+  syntaxTransform?: RuntimeSyntaxTransform,
 ): CollectionPass {
   let retry = false;
   const abort = {};
@@ -258,14 +285,21 @@ function prepareCollectionPass(
       fail("missing runtime helper: " + namespace + ":" + name);
     return found;
   }
-  // Keep the observed checker indexes and the intermediate syntax in this
-  // frame. Only the finalized tree and binding facts go to the next checker.
-  function prepareInput(): CollectionPassInput {
+  // Keep demand extraction, equivalence/reification, and metadata capture in a
+  // short frame. Context-free passes return no checker or type-table copies, so
+  // the observed graph can die before helper specialization starts.
+  function planObservation(): CollectionPassPlan {
+    if (transform !== undefined && syntaxTransform !== undefined)
+      fail(
+        "collection preparation accepts either a context transform or a context-free transform",
+      );
     const checked = observation?.checked;
     if (observation !== undefined) observation.checked = undefined;
     if (
       checked === undefined &&
-      (seed === undefined || transform !== undefined)
+      (seed === undefined ||
+        transform !== undefined ||
+        syntaxTransform !== undefined)
     )
       fail("collection preparation requires an observed graph");
     const demand =
@@ -562,9 +596,31 @@ function prepareCollectionPass(
       if (linked === undefined) fail("missing runtime helper: " + root.helper);
       named.push({ name: linked, arguments: root.arguments });
     }
+    return {
+      plan,
+      named,
+      sharedCount: sharedRequests.length,
+      cViews: checked?.cViews,
+      realmImports: checked?.realmImports,
+      hasBigInt:
+        helpers.has("bigint:literal") &&
+        checked !== undefined &&
+        usesBigInt(checked),
+      demandCount: requirementCount(demand),
+      bindingInput:
+        transform === undefined || checked === undefined
+          ? undefined
+          : { observed: checked, types, requests },
+    };
+  }
+  // Keep any retained binding context and intermediate syntax in this frame.
+  // Only the finalized tree and binding facts go to the next checker.
+  function prepareInput(): CollectionPassInput {
+    const planned = planObservation();
+    const plan = planned.plan;
     const specialized = specializeReifiedRoots(
       module,
-      { declarations: plan.declarations, roots: named },
+      { declarations: plan.declarations, roots: planned.named },
       globals,
       maxSpecializations,
     );
@@ -580,53 +636,52 @@ function prepareCollectionPass(
           " maps, " +
           String(plan.roots.length) +
           " roots, " +
-          String(sharedRequests.length) +
+          String(planned.sharedCount) +
           " shared)",
       );
     const specializedValue = specialized.value;
+    const bindingInput = planned.bindingInput;
     const control =
-      transform === undefined || checked === undefined
+      transform === undefined || bindingInput === undefined
         ? undefined
         : createRuntimeBindingContext({
-            observed: checked,
-            types,
-            requests,
+            observed: bindingInput.observed,
+            types: bindingInput.types,
+            requests: bindingInput.requests,
             roots: specializedValue.roots,
-            listStarts,
-            setStarts,
-            mapStarts,
+            listStarts: plan.listStarts,
+            setStarts: plan.setStarts,
+            mapStarts: plan.mapStarts,
             helpers,
             helper,
             eraseRecordLists,
           });
-    const transformed = (():
-      | { readonly ok: true; readonly value: Module }
-      | { readonly ok: false; readonly error: string } => {
-      if (transform === undefined || control === undefined)
-        return { ok: true, value: specializedValue.module };
-      try {
-        return transform(specializedValue.module, control.context);
-      } finally {
-        control.close();
+    const transformed = ((): RuntimeModuleTransformResult => {
+      if (transform !== undefined && control !== undefined) {
+        try {
+          return transform(specializedValue.module, control.context);
+        } finally {
+          control.close();
+        }
       }
+      if (syntaxTransform !== undefined)
+        return syntaxTransform(specializedValue.module);
+      return { ok: true, value: specializedValue.module };
     })();
     if (!transformed.ok) fail(transformed.error);
 
-    // Return the unfinalized syntax so the observed checker graph in this
+    // Return the unfinalized syntax so any retained binding context in this
     // frame can die before the whole-tree hash pass and transformed recheck.
     return {
       module: transformed.value,
-      needsHashes: transform !== undefined,
+      needsHashes: transform !== undefined || syntaxTransform !== undefined,
       plan,
       roots: specializedValue.roots,
       records: control?.records,
-      cViews: checked?.cViews,
-      realmImports: checked?.realmImports,
-      hasBigInt:
-        helpers.has("bigint:literal") &&
-        checked !== undefined &&
-        usesBigInt(checked),
-      demandCount: requirementCount(demand),
+      cViews: planned.cViews,
+      realmImports: planned.realmImports,
+      hasBigInt: planned.hasBigInt,
+      demandCount: planned.demandCount,
     };
   }
   try {
