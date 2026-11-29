@@ -179,6 +179,8 @@ import {
   prepareObservedCollectionRuntimes,
   type CollectionRuntimeObservation,
   type RuntimeModuleTransform,
+  type RuntimeModuleTransformResult,
+  type RuntimeSyntaxTransform,
 } from "@tint/ts-native/runtime";
 import {
   lowerModuleEntries,
@@ -3358,35 +3360,11 @@ function checkTypedProgram(
   let surfaceFunctions: readonly (readonly string[])[] = [];
   let surfaceRuntimes: readonly ManagedSurfaceRuntimeExports[] = [];
   let instanceFallback: ModuleInstanceFallback | undefined;
-  const transform: RuntimeModuleTransform = (inputModule, context) => {
-    let generatedRetain: readonly string[] = [],
-      generatedExclude: readonly string[] = [];
-    let module = inputModule;
-    if (surfacePlans.length !== 0) {
-      const retainedValues = new Set<string>();
-      for (const name of retainedRuntimeExports) {
-        if (name === undefined) throw "retained surface value invariant";
-        retainedValues.add(name);
-      }
-      for (const statement of module.statements) {
-        if (statement === undefined || statement.kind !== "function") continue;
-        const origin = locateSourceRange(ranges, statement);
-        if (origin !== undefined && retainedRuntimeModules.has(origin.module))
-          retainedValues.add(statement.name);
-      }
-      const materialized = materializeManagedSurfaceExports(
-        module,
-        surfacePlans,
-        context,
-        retainedValues,
-      );
-      if (!materialized.ok) return materialized;
-      module = materialized.value.module;
-      surfaceFunctions = materialized.value.functions;
-      surfaceRuntimes = materialized.value.runtimes;
-      generatedRetain = materialized.value.generated.retain;
-      generatedExclude = materialized.value.generated.exclude;
-    }
+  function finalizeModuleInstance(
+    module: Module,
+    generatedRetain: readonly string[],
+    generatedExclude: readonly string[],
+  ): RuntimeModuleTransformResult {
     const retained: string[] = callsGeneral
         ? retainedRuntimeExports.slice()
         : retainedRuntimeExports.filter(
@@ -3556,7 +3534,41 @@ function checkTypedProgram(
       return { ok: true, value: invocation.value.module };
     }
     return { ok: true, value: instance.value.module };
-  };
+  }
+  const hasSurfacePlans = surfacePlans.length !== 0;
+  const transform: RuntimeModuleTransform | undefined = hasSurfacePlans
+    ? (inputModule, context) => {
+        const retainedValues = new Set<string>();
+        for (const name of retainedRuntimeExports) {
+          if (name === undefined) throw "retained surface value invariant";
+          retainedValues.add(name);
+        }
+        for (const statement of inputModule.statements) {
+          if (statement === undefined || statement.kind !== "function")
+            continue;
+          const origin = locateSourceRange(ranges, statement);
+          if (origin !== undefined && retainedRuntimeModules.has(origin.module))
+            retainedValues.add(statement.name);
+        }
+        const materialized = materializeManagedSurfaceExports(
+          inputModule,
+          surfacePlans,
+          context,
+          retainedValues,
+        );
+        if (!materialized.ok) return materialized;
+        surfaceFunctions = materialized.value.functions;
+        surfaceRuntimes = materialized.value.runtimes;
+        return finalizeModuleInstance(
+          materialized.value.module,
+          materialized.value.generated.retain,
+          materialized.value.generated.exclude,
+        );
+      }
+    : undefined;
+  const syntaxTransform: RuntimeSyntaxTransform | undefined = hasSurfacePlans
+    ? undefined
+    : (inputModule) => finalizeModuleInstance(inputModule, [], []);
   const prepared = prepareObservedCollectionRuntimes(
     checked.value.instanceSource,
     checked.value.observation,
@@ -3577,6 +3589,7 @@ function checkTypedProgram(
     undefined,
     (request.managedSurfaces?.length ?? 0) === 0 &&
       (request.serviceImports?.length ?? 0) === 0,
+    syntaxTransform,
   );
   if (!prepared.ok) {
     const diagnostic = prepared.diagnostic;
