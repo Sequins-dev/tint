@@ -95,6 +95,10 @@ export interface OptimizationObserver {
   /** After each pass, in pipeline order (passes may repeat). */
   readonly pass?: (event: PassEvent) => void;
   readonly remark?: RemarkSink;
+  /** When true, `pass` inspects only `event.statistics` and `event.budgetExhausted`
+   * (never intermediate `event.module` states), allowing AOT multi-pass cohorts
+   * to execute while still delivering every logical pass marker in order. */
+  readonly statisticsOnly?: boolean;
 }
 
 function padEnd(text: string, width: number): string {

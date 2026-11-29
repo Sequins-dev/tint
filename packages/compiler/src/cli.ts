@@ -151,7 +151,9 @@ export function runCompilerCli(
       }
     }
     const observer: ProgramOptimizationObserver = {
-      // The input module is not needed: begin only starts the clock.
+      // The input module is not needed: begin only starts the clock, and pass
+      // records only statistics/budgetExhausted (never intermediate modules).
+      statisticsOnly: true,
       begin: (input: ModuleIR): void => {
         passClock = clock();
       },

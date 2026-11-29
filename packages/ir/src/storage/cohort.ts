@@ -64,6 +64,14 @@ export interface CohortKernelResult {
   readonly rewritten: number;
 }
 
+export interface CohortBatchKernelResult {
+  readonly fn: FunctionIR;
+  readonly changed: boolean;
+  readonly flags: number;
+  readonly stageVisited: readonly number[];
+  readonly stageRewritten: readonly number[];
+}
+
 function checkedCount(reader: ByteReader): number {
   const length = readUnsigned(reader);
   if (length > reader.end - reader.offset) throw "truncated cohort record";
@@ -805,5 +813,124 @@ export function decodeCohortRangeEntries(
     onEntry(fnId, status, visited, rewritten, bodyStart, bodyEnd);
   }
   if (reader.offset !== reader.end) throw "trailing cohort reply bytes";
+  return count;
+}
+
+/** Run a multi-stage function-local batch `kernel` over every function in
+ * `range`, encoding per-stage counters and only changed final bodies against
+ * the sealed vocabulary so worker decoded scratch stays O(1 function). */
+export function encodeCohortBatchRangeReply(
+  range: CohortRange,
+  opened: OpenedFunctionCohort,
+  stageCount: number,
+  kernel: (
+    fn: FunctionIR,
+    selectedIndex: number,
+  ) => CohortBatchKernelResult | undefined,
+): Uint8Array {
+  const count = range.end - range.first;
+  const writer = createByteWriter(Math.max(256, count * (16 + stageCount * 4)));
+  const bodyScratch = createByteWriter(4096);
+  writeByte(writer, cohortFormatVersion);
+  writeUnsigned(writer, stageCount);
+  writeUnsigned(writer, count);
+  for (let index = range.first; index < range.end; index++) {
+    const fnId = opened.selectedIds[index] ?? 0;
+    const fn = opened.decode(index);
+    const result = kernel(fn, index);
+    if (
+      result === undefined ||
+      result.stageVisited.length !== stageCount ||
+      result.stageRewritten.length !== stageCount
+    ) {
+      writeUnsigned(writer, fnId);
+      writeByte(writer, cohortStatusFailed);
+      continue;
+    }
+    if (!result.changed) {
+      writeUnsigned(writer, fnId);
+      writeByte(writer, cohortStatusUnchanged);
+      writeByte(writer, result.flags & 0xff);
+      for (let s = 0; s < stageCount; s++) {
+        writeUnsigned(writer, result.stageVisited[s] ?? 0);
+        writeUnsigned(writer, result.stageRewritten[s] ?? 0);
+      }
+      continue;
+    }
+    bodyScratch.length = 0;
+    if (!opened.encodeChecked(bodyScratch, result.fn)) {
+      writeUnsigned(writer, fnId);
+      writeByte(writer, cohortStatusFailed);
+      continue;
+    }
+    writeUnsigned(writer, fnId);
+    writeByte(writer, cohortStatusChanged);
+    writeByte(writer, result.flags & 0xff);
+    for (let s = 0; s < stageCount; s++) {
+      writeUnsigned(writer, result.stageVisited[s] ?? 0);
+      writeUnsigned(writer, result.stageRewritten[s] ?? 0);
+    }
+    writeBytes(writer, bodyScratch.bytes.subarray(0, bodyScratch.length));
+  }
+  return writtenBytes(writer);
+}
+
+/** Stream multi-stage batch entries from one range reply without decoding
+ * function bodies. */
+export function decodeCohortBatchRangeEntries(
+  replyBytes: Uint8Array,
+  expectedStageCount: number,
+  onEntry: (
+    fnId: number,
+    status: number,
+    flags: number,
+    stageVisited: readonly number[],
+    stageRewritten: readonly number[],
+    bodyStart: number,
+    bodyEnd: number,
+  ) => void,
+): number {
+  const reader = createByteReader(replyBytes);
+  if (readByte(reader) !== cohortFormatVersion)
+    throw "unknown cohort batch reply version";
+  const stageCount = readUnsigned(reader);
+  if (stageCount !== expectedStageCount)
+    throw "unexpected cohort batch stage count";
+  const count = checkedCount(reader);
+  const visited: number[] = [];
+  const rewritten: number[] = [];
+  for (let s = 0; s < stageCount; s++) {
+    visited.push(0);
+    rewritten.push(0);
+  }
+  for (let i = 0; i < count; i++) {
+    const fnId = readUnsigned(reader);
+    const status = readByte(reader);
+    if (status === cohortStatusFailed) {
+      for (let s = 0; s < stageCount; s++) {
+        visited[s] = 0;
+        rewritten[s] = 0;
+      }
+      onEntry(fnId, status, 0, visited, rewritten, 0, 0);
+      continue;
+    }
+    if (status !== cohortStatusUnchanged && status !== cohortStatusChanged)
+      throw "invalid cohort batch entry status";
+    const flags = readByte(reader);
+    for (let s = 0; s < stageCount; s++) {
+      visited[s] = readUnsigned(reader);
+      rewritten[s] = readUnsigned(reader);
+    }
+    let bodyStart = 0,
+      bodyEnd = 0;
+    if (status === cohortStatusChanged) {
+      const length = checkedCount(reader);
+      bodyStart = reader.offset;
+      bodyEnd = bodyStart + length;
+      reader.offset = bodyEnd;
+    }
+    onEntry(fnId, status, flags, visited, rewritten, bodyStart, bodyEnd);
+  }
+  if (reader.offset !== reader.end) throw "trailing cohort batch reply bytes";
   return count;
 }

@@ -2,17 +2,24 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Block, FunctionIR, Instruction, ModuleIR } from "@tint/ir/scalar";
 import {
+  finalLocalBatchReselectedFlag,
+  finalLocalBatchStageCount,
+  finalLocalBatchStages,
   foldSSAConstants,
   optimizeModule,
   reuseUnionReads,
+  runFinalLocalBatch,
   unboundedWork,
   type FunctionCohortExecutor,
+  type FunctionCohortStageResult,
 } from "@tint/ir/optimization";
 import {
   cohortStatusChanged,
   cohortStatusFailed,
+  decodeCohortBatchRangeEntries,
   decodeCohortRangeEntries,
   decodeFunction,
+  encodeCohortBatchRangeReply,
   encodeCohortRangeReply,
   openFunctionCohort,
   packFunctionCohort,
@@ -33,6 +40,7 @@ import { expandForeignInputs } from "../src/native/foreign/index.ts";
 import type { ForeignLibrary } from "../src/native/index.ts";
 import {
   admitEmissionWorkers,
+  cohortPassFinalLocalBatch,
   cohortPassReuseUnionReads,
   cohortPassSSAConstants,
   cohortSerialOversizedBodyBytesForPass,
@@ -51,12 +59,13 @@ import {
   encodeErrorMessage,
   encodeInitMessage,
   encodeJobMessage,
-  estimateCohortRangeCreditBytes,
   encodeReplyHeader,
+  estimateCohortRangeCreditBytes,
   estimateRangeCreditBytes,
   minimumWorkerAdmissionBudgetBytes,
   planCohortRanges,
   planEmissionRanges,
+  replayCohortBatchBudget,
   replayCohortSSABudget,
 } from "../src/parallel-policy.ts";
 
@@ -912,4 +921,460 @@ test("reuse-union-reads cohort wire, pass-aware oversized threshold, explicit ch
   assert.equal(injectedFailure, true);
   assert.deepStrictEqual(recovered.module, serial.module);
   assert.deepStrictEqual(recovered.passes, serial.passes);
+});
+
+test("final-local-batch cohort wire codec, budget replay, observer gates, and exact 6-stage parity", () => {
+  // Init codec round-trips seedIndices for cohortPassFinalLocalBatch.
+  const initBytes = encodeCohortInitMessage({
+    wireBase: 4096,
+    headerBytes: 256,
+    bodyBytes: 8192,
+    passCode: cohortPassFinalLocalBatch,
+    ranges: [
+      { first: 0, end: 2 },
+      { first: 2, end: 5 },
+    ],
+    seedIndices: [1, 4],
+  });
+  const decodedInit = decodeCohortInitMessage(initBytes);
+  assert.equal(decodedInit.passCode, cohortPassFinalLocalBatch);
+  assert.deepStrictEqual(decodedInit.seedIndices, [1, 4]);
+  const batchLimit = cohortSerialOversizedBodyBytesForPass(
+    cohortPassFinalLocalBatch,
+    704 * MiB,
+  );
+  assert.equal(batchLimit, Math.floor((704 * MiB) / 512));
+
+  // Batch budget replay validates stage order, inactive stage omission, and invalid inputs.
+  const okReplay = replayCohortBatchBudget(
+    unboundedWork,
+    0,
+    finalLocalBatchStageCount,
+    [true, true, true, false, true, true],
+    [
+      [10, 20],
+      [30, 40],
+      [5, 5],
+      [999, 999],
+      [1, 2],
+      [3, 4],
+    ],
+    [
+      [0, 1],
+      [2, 0],
+      [0, 0],
+      [9, 9],
+      [0, 0],
+      [1, 1],
+    ],
+  );
+  assert.equal(okReplay.ok, true);
+  assert.deepStrictEqual(okReplay.stageVisited, [30, 70, 10, 0, 3, 7]);
+  assert.deepStrictEqual(okReplay.stageRewritten, [1, 2, 0, 0, 0, 2]);
+  assert.equal(okReplay.totalVisited, 120);
+  assert.equal(okReplay.totalRewritten, 5);
+  assert.equal(
+    replayCohortBatchBudget(
+      1000,
+      0,
+      finalLocalBatchStageCount,
+      [true, true, true, false, true, true],
+      [[1], [1], [1], [0], [1], [1]],
+      [[0], [0], [0], [0], [0], [0]],
+    ).ok,
+    false,
+  );
+  assert.equal(
+    replayCohortBatchBudget(
+      unboundedWork,
+      0,
+      finalLocalBatchStageCount,
+      [true, true, true, false, true, true],
+      [[-1], [0], [0], [0], [0], [0]],
+      [[0], [0], [0], [0], [0], [0]],
+    ).ok,
+    false,
+  );
+
+  const s = { start: 0, end: 0 };
+  // Function with a counted loop whose unknown bound triggers bound-counted-loops
+  // (stage 1) -> selected second select-array-access (stage 3) -> layout-blocks (stage 5).
+  function countedLoopFn(id: number): FunctionIR {
+    return {
+      id,
+      name: "counted_" + String(id),
+      exported: true,
+      parameters: [0],
+      slots: ["number", "number", "number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "constant", id: 0, value: 0, ...s },
+            { kind: "store", slot: 1, value: 0, ...s },
+            { kind: "store", slot: 2, value: 0, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 1,
+          instructions: [
+            { kind: "load", id: 1, slot: 1, ...s },
+            { kind: "load", id: 2, slot: 0, ...s },
+            {
+              kind: "binary",
+              id: 3,
+              operator: "<",
+              left: 1,
+              right: 2,
+              ...s,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 3,
+            consequent: 2,
+            alternate: 3,
+            ...s,
+          },
+        },
+        {
+          id: 2,
+          instructions: [
+            { kind: "load", id: 4, slot: 2, ...s },
+            { kind: "load", id: 5, slot: 1, ...s },
+            {
+              kind: "binary",
+              id: 6,
+              operator: "+",
+              left: 4,
+              right: 5,
+              ...s,
+            },
+            { kind: "store", slot: 2, value: 6, ...s },
+            { kind: "constant", id: 7, value: 1, ...s },
+            {
+              kind: "binary",
+              id: 8,
+              operator: "+",
+              left: 5,
+              right: 7,
+              ...s,
+            },
+            { kind: "store", slot: 1, value: 8, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 3,
+          instructions: [{ kind: "load", id: 9, slot: 2, ...s }],
+          terminator: { kind: "return", value: 9, ...s },
+        },
+      ],
+    };
+  }
+  // Function whose blocks are out of preferred layout order (triggers layout-blocks only).
+  function layoutOnlyFn(id: number): FunctionIR {
+    return {
+      id,
+      name: "layout_" + String(id),
+      exported: true,
+      parameters: [0],
+      slots: ["number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "load", id: 0, slot: 0, ...s },
+            { kind: "constant", id: 1, value: 0, ...s },
+            {
+              kind: "binary",
+              id: 2,
+              operator: ">",
+              left: 0,
+              right: 1,
+              ...s,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 2,
+            consequent: 2,
+            alternate: 1,
+            ...s,
+          },
+        },
+        {
+          id: 1,
+          instructions: [],
+          terminator: { kind: "trap", ...s },
+        },
+        {
+          id: 2,
+          instructions: [{ kind: "load", id: 3, slot: 0, ...s }],
+          terminator: { kind: "return", value: 3, ...s },
+        },
+      ],
+    };
+  }
+
+  function makeBatchExecutor(
+    failRange: boolean,
+    onCall: () => void,
+  ): FunctionCohortExecutor {
+    let failedOnce = false;
+    return (req) => {
+      if (req.pass !== "final-local-batch") return undefined;
+      onCall();
+      const retained: (FunctionIR | undefined)[] =
+        req.version.module.functions.slice();
+      req.version.module = { ...req.version.module, functions: [] };
+      const packed = packFunctionCohort(retained, req.selected, true);
+      const opened = openFunctionCohort(packed.header, packed.bodies);
+      const plan = planCohortRanges(packed.weights, packed.offsets, 2);
+      const replies = plan.ranges.map((range, rangeIdx) =>
+        encodeCohortBatchRangeReply(
+          range,
+          opened,
+          finalLocalBatchStageCount,
+          (fn, selIdx) => {
+            if (failRange && !failedOnce && rangeIdx === 0) {
+              failedOnce = true;
+              return undefined;
+            }
+            const fnId = opened.selectedIds[selIdx]!;
+            return runFinalLocalBatch(
+              fn,
+              req.seedFlags !== undefined && req.seedFlags[fnId] === 1,
+              unboundedWork,
+            );
+          },
+        ),
+      );
+      const entryStageVisited: number[][] = Array.from(
+        { length: finalLocalBatchStageCount },
+        () => new Array<number>(packed.selectedIds.length).fill(0),
+      );
+      const entryStageRewritten: number[][] = Array.from(
+        { length: finalLocalBatchStageCount },
+        () => new Array<number>(packed.selectedIds.length).fill(0),
+      );
+      let valid = true;
+      let anyReselected = false;
+      let anyChanged = false;
+      for (let r = 0; r < plan.ranges.length && valid; r++) {
+        const range = plan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortBatchRangeEntries(
+          replies[r]!,
+          finalLocalBatchStageCount,
+          (fnId, status, flags, sv, sr) => {
+            if (
+              cursor >= range.end ||
+              fnId !== packed.selectedIds[cursor] ||
+              status === cohortStatusFailed
+            ) {
+              valid = false;
+              return;
+            }
+            if ((flags & finalLocalBatchReselectedFlag) !== 0)
+              anyReselected = true;
+            if (status === cohortStatusChanged) anyChanged = true;
+            for (let stage = 0; stage < finalLocalBatchStageCount; stage++) {
+              entryStageVisited[stage]![cursor] = sv[stage]!;
+              entryStageRewritten[stage]![cursor] = sr[stage]!;
+            }
+            cursor++;
+          },
+        );
+        if (cursor !== range.end) valid = false;
+      }
+      const activeStages = [true, true, true, anyReselected, true, true];
+      const replay = valid
+        ? replayCohortBatchBudget(
+            req.maxInstructions,
+            req.spent,
+            finalLocalBatchStageCount,
+            activeStages,
+            entryStageVisited,
+            entryStageRewritten,
+          )
+        : {
+            ok: false,
+            stageVisited: [],
+            stageRewritten: [],
+            totalVisited: 0,
+            totalRewritten: 0,
+          };
+      if (!replay.ok) {
+        // Restore intact input module and return undefined so serial 6-pass group runs.
+        const restored: FunctionIR[] = [];
+        for (let idx = 0; idx < packed.selectedIds.length; idx++) {
+          const fnId = packed.selectedIds[idx]!;
+          restored[fnId] = decodeFunction(
+            packed.bodies,
+            packed.offsets[idx * 2]!,
+            packed.offsets[idx * 2 + 1]!,
+            packed.vocabulary,
+          );
+        }
+        req.version.module = { ...req.version.module, functions: restored };
+        return undefined;
+      }
+      for (let r = 0; r < plan.ranges.length; r++) {
+        const range = plan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortBatchRangeEntries(
+          replies[r]!,
+          finalLocalBatchStageCount,
+          (fnId, status, _flags, _sv, _sr, bStart, bEnd) => {
+            const idx = cursor++;
+            retained[fnId] =
+              status === cohortStatusChanged
+                ? decodeFunction(replies[r]!, bStart, bEnd, packed.vocabulary)
+                : decodeFunction(
+                    packed.bodies,
+                    packed.offsets[idx * 2]!,
+                    packed.offsets[idx * 2 + 1]!,
+                    packed.vocabulary,
+                  );
+          },
+        );
+      }
+      req.version.module = {
+        ...req.version.module,
+        functions: retained.map((f) => f!),
+      };
+      const stages: FunctionCohortStageResult[] = [];
+      for (let stage = 0; stage < finalLocalBatchStageCount; stage++) {
+        if (!activeStages[stage]) continue;
+        stages.push({
+          pass: finalLocalBatchStages[stage]!,
+          visited: replay.stageVisited[stage]!,
+          rewritten: replay.stageRewritten[stage]!,
+          replaced: replay.stageRewritten[stage]! > 0,
+        });
+      }
+      return {
+        visited: replay.totalVisited,
+        rewritten: replay.totalRewritten,
+        skipped: 0,
+        replaced: anyChanged,
+        stages,
+      };
+    };
+  }
+
+  // Case A: module with bound-counted-loops triggers second select-array-access (6 stages).
+  const modWithBounds: ModuleIR = {
+    functions: [countedLoopFn(0), layoutOnlyFn(1)],
+    records: [],
+  };
+  const serialBounds = optimizeModule(modWithBounds, unboundedWork);
+  let batchCalls = 0;
+  const parallelBounds = optimizeModule(modWithBounds, unboundedWork, {
+    functionCohort: makeBatchExecutor(false, () => {
+      batchCalls++;
+    }),
+  });
+  assert.equal(batchCalls, 1);
+  assert.deepStrictEqual(parallelBounds.module, serialBounds.module);
+  assert.deepStrictEqual(parallelBounds.passes, serialBounds.passes);
+  // Confirm second select-array-access appeared.
+  assert.equal(
+    parallelBounds.passes.filter((p) => p.pass === "select-array-access")
+      .length,
+    2,
+  );
+
+  // Case B: failure in batch worker restores intact module and replays all 6 stages serially.
+  let failCalls = 0;
+  const recoveredBounds = optimizeModule(modWithBounds, unboundedWork, {
+    functionCohort: makeBatchExecutor(true, () => {
+      failCalls++;
+    }),
+  });
+  assert.equal(failCalls, 1);
+  assert.deepStrictEqual(recoveredBounds.module, serialBounds.module);
+  assert.deepStrictEqual(recoveredBounds.passes, serialBounds.passes);
+
+  // Case C: module with no bound changes omits the second select-array-access (5 stages).
+  const modNoBounds: ModuleIR = {
+    functions: [layoutOnlyFn(0), layoutOnlyFn(1)],
+    records: [],
+  };
+  const serialNoBounds = optimizeModule(modNoBounds, unboundedWork);
+  let noBoundsCalls = 0;
+  const parallelNoBounds = optimizeModule(modNoBounds, unboundedWork, {
+    functionCohort: makeBatchExecutor(false, () => {
+      noBoundsCalls++;
+    }),
+  });
+  assert.equal(noBoundsCalls, 1);
+  assert.deepStrictEqual(parallelNoBounds.module, serialNoBounds.module);
+  assert.deepStrictEqual(parallelNoBounds.passes, serialNoBounds.passes);
+  assert.equal(
+    parallelNoBounds.passes.filter((p) => p.pass === "select-array-access")
+      .length,
+    1,
+  );
+
+  // Case D: statisticsOnly observer uses the batch; full observer, remarks, finite budget,
+  // and passLimit stay on the serial path.
+  let statsObserverCalls = 0;
+  const observedPasses: string[] = [];
+  const statsParallel = optimizeModule(modWithBounds, unboundedWork, {
+    observer: {
+      statisticsOnly: true,
+      pass: (e) => observedPasses.push(e.statistics.pass),
+    },
+    functionCohort: makeBatchExecutor(false, () => {
+      statsObserverCalls++;
+    }),
+  });
+  assert.equal(statsObserverCalls, 1);
+  assert.deepStrictEqual(
+    observedPasses,
+    serialBounds.passes.map((p) => p.pass),
+  );
+  assert.deepStrictEqual(statsParallel.module, serialBounds.module);
+
+  let fullObserverCalls = 0;
+  optimizeModule(modWithBounds, unboundedWork, {
+    observer: { pass: () => {} },
+    functionCohort: makeBatchExecutor(false, () => {
+      fullObserverCalls++;
+    }),
+  });
+  assert.equal(fullObserverCalls, 0);
+
+  let remarkCalls = 0;
+  optimizeModule(modWithBounds, unboundedWork, {
+    observer: { statisticsOnly: true, remark: () => {} },
+    functionCohort: makeBatchExecutor(false, () => {
+      remarkCalls++;
+    }),
+  });
+  assert.equal(remarkCalls, 0);
+
+  let finiteBudgetCalls = 0;
+  optimizeModule(modWithBounds, 1_000_000, {
+    functionCohort: makeBatchExecutor(false, () => {
+      finiteBudgetCalls++;
+    }),
+  });
+  assert.equal(finiteBudgetCalls, 0);
+
+  let passLimitCalls = 0;
+  optimizeModule(modWithBounds, unboundedWork, {
+    passLimit: 200,
+    functionCohort: makeBatchExecutor(false, () => {
+      passLimitCalls++;
+    }),
+  });
+  assert.equal(passLimitCalls, 0);
 });
