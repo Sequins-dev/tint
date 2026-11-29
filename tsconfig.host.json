@@ -38,6 +38,8 @@
     "types/runtime-perf-hooks.d.ts",
     "types/runtime-diagnostics-channel.d.ts",
     "types/runtime-async-hooks.d.ts",
-    "types/runtime-observability-typecheck.ts"
+    "types/runtime-observability-typecheck.ts",
+    "types/runtime-module.d.ts",
+    "types/runtime-module-typecheck.ts"
   ]
 }

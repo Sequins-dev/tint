@@ -17,7 +17,7 @@ import {
   type BoundaryRecordUse,
   type WorkerEvaluation,
 } from "@tint/compiler/native";
-import { nodeBuiltins } from "@tint/source/resolver";
+import { nodeBuiltins, registeredNodeBuiltins } from "@tint/source/resolver";
 import { createSourceTextView } from "@tint/source/text";
 import {
   eraseTypeSyntax,
@@ -1011,6 +1011,17 @@ function lowerGeneralProgram(
     perfModule === undefined
       ? -1
       : request.modules.findIndex((module) => module?.id === perfModule);
+  const moduleHooks = request.modules.some(
+    (source) => source?.id === nodeBuiltins.module.source,
+  );
+  const hookUrls = moduleHooks
+    ? moduleHookUrls(
+        request,
+        workers !== undefined,
+        crypto !== undefined,
+        options.nodeVm !== undefined,
+      )
+    : undefined;
   const text = generalHostSource(
     imports,
     creates,
@@ -1039,6 +1050,7 @@ function lowerGeneralProgram(
     useDateTime ? options.dateTime?.timeZonePath : undefined,
     options.nodeVm === undefined ? undefined : vmIndex,
     perfIndex,
+    hookUrls,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1060,6 +1072,11 @@ function lowerGeneralProgram(
     hostDependencies.set("node-crypto", crypto.module);
     hostDependencies.set("node-crypto-jobs", crypto.jobs);
   }
+  if (hookUrls !== undefined)
+    hostDependencies.set(
+      "node-module-host",
+      "packages/native-runtime/src/node/module-host.ts",
+    );
   if (options.nodeVm !== undefined) {
     hostDependencies.set("node-vm", options.nodeVm.module);
     hostDependencies.set("script-service", options.nodeVm.service);
@@ -1732,6 +1749,42 @@ function typedGuestDispatch(count: number): string {
     'default:throw "unknown typed Worker entry";}events.loop.run("callback");return failed?1:status;}'
   );
 }
+/** Hook URLs name captured records, including the same built-ins that the
+ * ordinary static and dynamic loader resolves. */
+function moduleHookUrls(
+  request: GeneralProgramRequest,
+  workers: boolean,
+  crypto: boolean,
+  vm: boolean,
+): string[] {
+  const builtinById = new Map<string, string>();
+  const canonical = new Set<string>();
+  for (const builtin of registeredNodeBuiltins) {
+    if (builtin === undefined) continue;
+    canonical.add(builtin.specifier);
+    if (builtin.source !== undefined)
+      builtinById.set(builtin.source, builtin.specifier);
+  }
+  for (const source of request.modules) {
+    if (source === undefined) continue;
+    for (const [specifier, id] of source.dependencies)
+      if (canonical.has(specifier)) builtinById.set(id, specifier);
+  }
+  const urls = [...request.modules, ...request.boundaries].map((source) => {
+    const id = source.id;
+    return (
+      builtinById.get(id) ??
+      "file://" +
+        (id.startsWith("/") ? "" : "/") +
+        encodeURI(id).replaceAll("#", "%23").replaceAll("?", "%3F")
+    );
+  });
+  if (workers) urls.push(nodeBuiltins.workers.specifier);
+  if (crypto) urls.push(nodeBuiltins.crypto.specifier);
+  if (vm) urls.push(nodeBuiltins.vm.specifier);
+  return urls;
+}
+
 function generalHostSource(
   imports: string,
   creates: string,
@@ -1758,6 +1811,7 @@ function generalHostSource(
   dateTimeZonePath?: string,
   vmIndex?: number,
   perfIndex = -1,
+  hookUrls?: readonly string[],
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -1917,6 +1971,47 @@ import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-
     crypto === undefined
       ? ""
       : `const nodeCrypto=createNodeCryptoModules(programRealmCore(),toRealmError);`;
+  const moduleHooksImport =
+    hookUrls === undefined
+      ? ""
+      : 'import {initializeModuleHooks,hasModuleHookDispatcher,runModuleHookDispatcher} from "node-module-host";';
+  const moduleHooksSetup =
+    hookUrls === undefined
+      ? ""
+      : `initializeModuleHooks(${JSON.stringify(
+          registeredNodeBuiltins
+            .map((builtin) => builtin.specifier)
+            .sort()
+            .join("\n"),
+        )});
+ const urls:readonly string[]=${JSON.stringify(hookUrls)};
+ const byUrl=new Map<string,number>();
+ for(let i=0;i<urls.length;i++){const url=urls[i];if(url!==undefined)byUrl.set(url,i);}
+ function resolveCaptured(specifier:string,parentURL:string|undefined):string|undefined{
+  const index=parentURL===undefined?undefined:byUrl.get(parentURL);
+  const target=index===undefined?undefined:edges.get(String(index)+"\\u0000"+specifier);
+  return target===undefined?(byUrl.has(specifier)?specifier:undefined):urls[target];
+ }
+ function isLoaded(url:string):boolean{
+  const index=byUrl.get(url);
+  return index!==undefined&&record(index).status!=="new";
+ }`;
+  const customizedImport =
+    hookUrls === undefined
+      ? ""
+      : `if(payload.kind==="dynamic"&&hasModuleHookDispatcher()){
+   const from=referrer.kind==="module"?referrer.hostDefined:undefined;
+   let target:number|undefined=undefined;
+   try {
+    const url=runModuleHookDispatcher(request,typeof from==="number"?urls[from]:undefined,resolveCaptured,isLoaded,object,realm,hooks);
+    if(typeof url==="string")target=byUrl.get(url);
+   }catch(error){
+    if(realm.unsupported)throw error;
+    finishCustomizedDynamicImport(referrer,payload,{ok:false,error});return;
+   }
+   if(target===undefined){finishCustomizedDynamicImport(referrer,payload,{ok:false,error:createRuntimeError(realm,"type")});return;}
+   finishCustomizedDynamicImport(referrer,payload,{ok:true,module:record(target)});return;
+  }`;
   const builtinResolution =
     (crypto === undefined
       ? ""
@@ -2078,10 +2173,11 @@ export function $tintCallUnit(${signature}):number {
       ? 'import {wallClockMilliseconds} from "date-clock";\nimport {createNativeFileHost} from "date-fs";\nimport {readFile} from "date-files";\nimport {createTzifZone} from "date-tzif";\n'
       : "");
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
-import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
+import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
 import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
+${moduleHooksImport}
 ${workerImports}
 ${nodeCryptoImport}
 ${vmIndex === undefined ? "" : 'import {createNodeVm} from "node-vm";\nimport {createProgramScriptService} from "script-service";'}
@@ -2123,7 +2219,10 @@ ${creates}  }
  }
  function record(index:number):ModuleRecord{const existing=records[index];if(existing!==undefined)return existing;const created=create(index);records[index]=created;return created;}
  const edges=new Map<string,number>();
-${edges} realm.moduleLoader=(referrer:ModuleReferrer,request:ModuleRequest,hostDefined:unknown,payload:ModuleLoadPayload):void=>{
+${edges}
+ ${moduleHooksSetup}
+ realm.moduleLoader=(referrer:ModuleReferrer,request:ModuleRequest,hostDefined:unknown,payload:ModuleLoadPayload):void=>{
+  ${customizedImport}
   ${builtinResolution}
   const from=referrer.kind==="module"?referrer.hostDefined:undefined;
   const target=typeof from==="number"?edges.get(String(from)+"\\u0000"+request.specifier):undefined;

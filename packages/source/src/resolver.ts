@@ -88,6 +88,7 @@ export const nodeBuiltins: {
   readonly ffi: SourceNodeBuiltin;
   readonly fs: NodeBuiltin;
   readonly os: NodeBuiltin;
+  readonly module: SourceNodeBuiltin;
   readonly path: SourceNodeBuiltin;
   readonly pathPosix: SourceNodeBuiltin;
   readonly pathWin32: SourceNodeBuiltin;
@@ -194,6 +195,10 @@ export const nodeBuiltins: {
   fs: { specifier: "node:fs" },
   vm: { specifier: "node:vm" },
   os: { specifier: "node:os" },
+  module: {
+    specifier: "node:module",
+    source: "packages/native-runtime/src/node/module.ts",
+  },
   path: {
     specifier: "node:path",
     source: "packages/native-runtime/src/node/path.ts",
@@ -265,6 +270,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.events,
   nodeBuiltins.ffi,
   nodeBuiltins.fs,
+  nodeBuiltins.module,
   nodeBuiltins.os,
   nodeBuiltins.path,
   nodeBuiltins.pathPosix,
