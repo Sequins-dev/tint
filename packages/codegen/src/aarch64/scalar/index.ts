@@ -10152,10 +10152,13 @@ function emitModuleForms(
         }
         function zeroScriptActualSlot(index: number): void {
           const off = scriptArgumentsOffset + index * 16;
-          if (!readsExtraActuals) {
-            // When the body never reads slots 3..6 directly, only GC scans
-            // them (skipping payload whenever tag === 0) and activation-read
-            // checks index < count before loading.
+          // Slots the body may read via `script-argument` need both words
+          // zeroed (tag=0, payload=0 = undefined). Slots never read directly
+          // only need their tag word cleared (GC skips payload when tag === 0
+          // and activation-read bounds-checks index < count first).
+          const needsFullZero =
+            scriptPlan.readsDynamicArg || index <= scriptPlan.maxConstArg;
+          if (!needsFullZero) {
             if (off <= 32760)
               emit({
                 op: "str",
@@ -10273,11 +10276,12 @@ function emitModuleForms(
           const needsListSlot =
             scriptPlan.readsParam3 ||
             (!elideActivation && safepointLiveness === undefined);
-          const needsCount =
+          const storesCount =
             needsActivationArguments ||
             scriptPlan.usesArgCount ||
             scriptPlan.readsDynamicArg ||
             scriptPlan.maxConstArg >= scriptGpActualRegisterPairs;
+          const needsCount = storesCount || scriptActualSlotsInFrame > 0;
           if (needsListSlot || needsCount) {
             emit({
               op: "ands-imm",
@@ -10310,21 +10314,12 @@ function emitModuleForms(
               rm: 17,
               condition: "eq",
             });
-            rawStore(17, scriptCountOffset);
+            if (storesCount) rawStore(17, scriptCountOffset);
           }
-          for (let i = 0; i < gpSpillCount; i++) {
-            const offset = scriptArgumentsOffset + i * 16;
-            const register = scriptFirstActualRegister + i * 2;
-            generalPair(register, offset, false);
-          }
-          if (needsExtraActualSlots) {
-            const emitSpillCascade = (): void => {
+          if (scriptActualSlotsInFrame > 0) {
+            const emitFullSpillCascade = (): void => {
               const zeroJumps: number[] = [];
-              for (
-                let i: number = scriptGpActualRegisterPairs;
-                i < scriptActualRegisterPairs;
-                i++
-              ) {
+              for (let i = 0; i < scriptActualSlotsInFrame; i++) {
                 emit({
                   op: "sub-imm",
                   width: 64,
@@ -10336,62 +10331,157 @@ function emitModuleForms(
                 });
                 zeroJumps.push(instructions.length);
                 emit({ op: "b.cond", condition: "cc", displacement: 0 });
-                scriptActualPair(i, scriptArgumentsOffset + i * 16, false, 16);
+                if (i < scriptGpActualRegisterPairs) {
+                  generalPair(
+                    scriptFirstActualRegister + i * 2,
+                    scriptArgumentsOffset + i * 16,
+                    false,
+                  );
+                } else {
+                  scriptActualPair(
+                    i,
+                    scriptArgumentsOffset + i * 16,
+                    false,
+                    16,
+                  );
+                }
               }
               const done = instructions.length;
               emit({ op: "b", displacement: 0 });
-              for (
-                let idx = 0;
-                idx < scriptActualRegisterPairs - scriptGpActualRegisterPairs;
-                idx++
-              ) {
-                const jumpAt = zeroJumps[idx];
-                if (jumpAt === undefined)
-                  throw "script extra actual jump invariant";
+              for (let i = 0; i < scriptActualSlotsInFrame; i++) {
+                const jumpAt = zeroJumps[i];
+                if (jumpAt === undefined) throw "script actual jump invariant";
                 patchInstruction(jumpAt, {
                   op: "b.cond",
                   condition: "cc",
                   displacement: (instructions.length - jumpAt) * 4,
                 });
-                zeroScriptActualSlot(scriptGpActualRegisterPairs + idx);
+                zeroScriptActualSlot(i);
               }
               patchInstruction(done, {
                 op: "b",
                 displacement: (instructions.length - done) * 4,
               });
             };
-            if (readsExtraActuals || !coldStubsAvailable()) {
-              emitSpillCascade();
-            } else {
-              emit({
-                op: "sub-imm",
-                width: 64,
-                rd: "zr",
-                rn: 17,
-                immediate: scriptGpActualRegisterPairs,
-                shift: 0,
-                setFlags: true,
-              });
-              const spillExtraBranch = instructions.length;
-              emit({ op: "b.cond", condition: "hi", displacement: 0 });
-              if (!deferExtraActualZeroing) {
-                for (
-                  let i: number = scriptGpActualRegisterPairs;
-                  i < scriptActualRegisterPairs;
-                  i++
-                )
-                  zeroScriptActualSlot(i);
+            if (
+              !coldStubsAvailable() ||
+              scriptPlan.readsDynamicArg ||
+              readsExtraActuals
+            ) {
+              emitFullSpillCascade();
+            } else if (!needsExtraActualSlots) {
+              // Frame only holds slots 0..scriptActualSlotsInFrame-1 (<= 3),
+              // and neither GC nor `arguments` observes higher actuals:
+              // fast path handles x17 >= scriptActualSlotsInFrame.
+              const coldBranch = instructions.length;
+              const useCbz = scriptActualSlotsInFrame === 1;
+              if (useCbz) {
+                emit({ op: "cbz", width: 64, rt: 17, displacement: 0 });
+              } else {
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: "zr",
+                  rn: 17,
+                  immediate: scriptActualSlotsInFrame,
+                  shift: 0,
+                  setFlags: true,
+                });
+                emit({ op: "b.cond", condition: "cc", displacement: 0 });
+              }
+              const branchIndex = useCbz ? coldBranch : coldBranch + 1;
+              for (let i = 0; i < scriptActualSlotsInFrame; i++) {
+                generalPair(
+                  scriptFirstActualRegister + i * 2,
+                  scriptArgumentsOffset + i * 16,
+                  false,
+                );
               }
               const resumeAt = instructions.length;
               stackWords.clear();
               coldStubs.push((): void => {
-                farBranch(spillExtraBranch, {
-                  op: "b.cond",
-                  condition: "hi",
-                  displacement: (instructions.length - spillExtraBranch) * 4,
-                });
+                farBranch(
+                  branchIndex,
+                  useCbz
+                    ? {
+                        op: "cbz",
+                        width: 64,
+                        rt: 17,
+                        displacement: (instructions.length - branchIndex) * 4,
+                      }
+                    : {
+                        op: "b.cond",
+                        condition: "cc",
+                        displacement: (instructions.length - branchIndex) * 4,
+                      },
+                );
                 stackWords.clear();
-                emitSpillCascade();
+                emitFullSpillCascade();
+                const back = instructions.length;
+                emit({ op: "b", displacement: 0 });
+                farBranch(back, {
+                  op: "b",
+                  displacement: (resumeAt - back) * 4,
+                });
+              });
+            } else {
+              // Frame holds all 7 register actual slots (for activation /
+              // `arguments`); fast path specializes for exact expected arity
+              // (0..3) and moves under/over-arity spilling to a cold stub.
+              const expected = Math.min(
+                scriptGpActualRegisterPairs,
+                Math.max(0, scriptPlan.maxConstArg + 1),
+              );
+              const zeroUpper = deferExtraActualZeroing
+                ? scriptGpActualRegisterPairs
+                : scriptActualSlotsInFrame;
+              const useCbnz = expected === 0;
+              const coldBranch = instructions.length;
+              if (useCbnz) {
+                emit({ op: "cbnz", width: 64, rt: 17, displacement: 0 });
+              } else {
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: "zr",
+                  rn: 17,
+                  immediate: expected,
+                  shift: 0,
+                  setFlags: true,
+                });
+                emit({ op: "b.cond", condition: "ne", displacement: 0 });
+              }
+              const branchIndex = useCbnz ? coldBranch : coldBranch + 1;
+              for (let i = 0; i < expected; i++) {
+                generalPair(
+                  scriptFirstActualRegister + i * 2,
+                  scriptArgumentsOffset + i * 16,
+                  false,
+                );
+              }
+              for (let i = expected; i < zeroUpper; i++) {
+                zeroScriptActualSlot(i);
+              }
+              const resumeAt = instructions.length;
+              stackWords.clear();
+              coldStubs.push((): void => {
+                farBranch(
+                  branchIndex,
+                  useCbnz
+                    ? {
+                        op: "cbnz",
+                        width: 64,
+                        rt: 17,
+                        displacement: (instructions.length - branchIndex) * 4,
+                      }
+                    : {
+                        op: "b.cond",
+                        condition: "ne",
+                        displacement: (instructions.length - branchIndex) * 4,
+                      },
+                );
+                stackWords.clear();
+                emitFullSpillCascade();
                 const back = instructions.length;
                 emit({ op: "b", displacement: 0 });
                 farBranch(back, {
@@ -15041,11 +15131,144 @@ function emitModuleForms(
         // Cached property misses use `fusedAccesses` computed before block ordering.
         const knownObjects = knownObjectFacts(fn, fusedAccesses);
         const knownObjectTag = knownObjects?.tagKnown;
+        const knownObjectRecord = knownObjects?.recordKnown;
         const knownBoolTrue = knownObjects?.boolKnownTrue;
         const knownBoolFalse = knownObjects?.boolKnownFalse;
         const knownTrueBool = new Set<number>();
         const knownFalseBool = new Set<number>();
         const scriptEntryCallees = scriptEntryCalleeValues(fn);
+        let deadRecordReadBlocks: Uint8Array | undefined;
+        let x6x7ReceiverOps: Set<number> | undefined;
+        if (fn.blocks.length > 0) {
+          let loadedSlots: Uint8Array | undefined;
+          for (const block of fn.blocks) {
+            if (block === undefined) continue;
+            const term = block.terminator;
+            if (term.kind !== "record" || term.operation !== "read") continue;
+            const slotType = fn.slots[term.slot];
+            let dead = false;
+            if (
+              safepointLiveness !== undefined &&
+              slotType !== undefined &&
+              (managed(slotType) || slotType === "general")
+            ) {
+              const liveConsequent = safepointLiveness.slots[term.consequent];
+              dead =
+                liveConsequent === undefined ||
+                !liveConsequent.includes(term.slot);
+            } else {
+              if (loadedSlots === undefined) {
+                loadedSlots = new Uint8Array(fn.slots.length);
+                for (const b of fn.blocks) {
+                  if (b === undefined) continue;
+                  for (const op of b.instructions) {
+                    if (op !== undefined && op.kind === "load")
+                      loadedSlots[op.slot] = 1;
+                  }
+                  const bTerm = b.terminator;
+                  if (bTerm.kind === "record" && bTerm.operation === "write")
+                    loadedSlots[bTerm.slot] = 1;
+                }
+              }
+              dead = loadedSlots[term.slot] === 0;
+            }
+            if (dead) {
+              if (deadRecordReadBlocks === undefined)
+                deadRecordReadBlocks = new Uint8Array(fn.blocks.length);
+              deadRecordReadBlocks[block.id] = 1;
+            }
+          }
+        }
+        const receiverParam =
+          fn.scriptEntry === true ? fn.parameters[1] : undefined;
+        let x6x7Untouched = receiverParam !== undefined;
+        const regs = scalarRegisters;
+        if (x6x7Untouched && regs !== undefined) {
+          for (let i = 0; i < regs.length; i++) {
+            const h = regs[i] ?? 0;
+            if (h === 38 || h === 39) {
+              x6x7Untouched = false;
+              break;
+            }
+          }
+        }
+        if (receiverParam !== undefined && x6x7Untouched) {
+          const predCount = new Uint32Array(fn.blocks.length);
+          for (const block of fn.blocks) {
+            if (block === undefined) continue;
+            for (const succ of blockSuccessors(block)) {
+              if (succ >= 0 && succ < predCount.length)
+                predCount[succ] = (predCount[succ] ?? 0) + 1;
+            }
+            const exc = block.exception;
+            if (
+              exc !== undefined &&
+              exc.target >= 0 &&
+              exc.target < predCount.length
+            ) {
+              predCount[exc.target] = (predCount[exc.target] ?? 0) + 2;
+            }
+          }
+          const receiverSlots = new Set<number>();
+          receiverSlots.add(receiverParam);
+          const receiverValues = new Set<number>();
+          const visited = new Uint8Array(fn.blocks.length);
+          let cur = fn.entry;
+          while (cur >= 0 && cur < fn.blocks.length && visited[cur] === 0) {
+            visited[cur] = 1;
+            const block = fn.blocks[cur];
+            if (block === undefined) break;
+            let safe = true;
+            for (const op of block.instructions) {
+              if (op === undefined) {
+                safe = false;
+                break;
+              }
+              if (op.kind === "load") {
+                if (receiverSlots.has(op.slot)) receiverValues.add(op.id);
+              } else if (op.kind === "store") {
+                if (receiverValues.has(op.value)) receiverSlots.add(op.slot);
+                else receiverSlots.delete(op.slot);
+              } else if (op.kind === "general-record-is") {
+                if (receiverValues.has(op.value)) {
+                  if (x6x7ReceiverOps === undefined)
+                    x6x7ReceiverOps = new Set<number>();
+                  x6x7ReceiverOps.add(op.id);
+                }
+              } else if (
+                op.kind !== "closure-environment" &&
+                op.kind !== "record-read" &&
+                op.kind !== "constant" &&
+                op.kind !== "undefined" &&
+                op.kind !== "general-none" &&
+                op.kind !== "general-null" &&
+                op.kind !== "reference-none" &&
+                op.kind !== "general-is" &&
+                op.kind !== "record-has" &&
+                op.kind !== "script-argument-count" &&
+                op.kind !== "script-argument" &&
+                !(op.kind === "unary" && op.operator === "!")
+              ) {
+                safe = false;
+                break;
+              }
+            }
+            if (!safe) break;
+            const term = block.terminator;
+            if (term.kind === "jump" && predCount[term.target] === 1) {
+              cur = term.target;
+            } else if (
+              term.kind === "record" &&
+              term.operation === "read" &&
+              predCount[term.consequent] === 1
+            ) {
+              receiverSlots.delete(term.slot);
+              cur = term.consequent;
+            } else {
+              break;
+            }
+          }
+        }
         const generalEqualTags = hasScriptOps
           ? knownGeneralEqualTags(
               fn,
@@ -15732,6 +15955,7 @@ function emitModuleForms(
             emittedDirectStore,
             foldedConstants,
             integerSlots,
+            knownObjectRecord,
             knownObjectTag,
             generalEqualTags,
             skippedCasts,
@@ -16041,7 +16265,10 @@ function emitModuleForms(
           scriptActualPair,
           scriptArgumentsOffset,
           scriptCountOffset,
+          deadRecordReadBlocks,
+          knownObjectTag,
           scriptEntryCallees,
+          x6x7ReceiverOps,
           seededEntries,
           selects,
           sharing,

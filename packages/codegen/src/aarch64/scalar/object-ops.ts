@@ -41,6 +41,7 @@ export interface ObjectOpsEmitContext {
   readonly foldedConstants: Uint8Array;
   readonly integerSlots: Uint8Array;
   readonly knownObjectTag: ReadonlySet<number> | undefined;
+  readonly knownObjectRecord: ReadonlySet<number> | undefined;
   readonly generalEqualTags: ReadonlyMap<number, number> | undefined;
   readonly skippedCasts: Uint8Array;
   readonly undefinedValues: Uint8Array;
@@ -1471,7 +1472,8 @@ export function emitScriptEntry(
         }
       }
       // x9 = callee.tag, x10 = callee.payload (tag 5 is always non-null).
-      if (knownObjectTag?.has(op.id) === true) {
+      const recordKnown = ctx.knownObjectRecord?.has(op.id) === true;
+      if (recordKnown || knownObjectTag?.has(op.id) === true) {
         rawLoad(10, value(op.callee).offset + 8);
       } else {
         generalPair(9, value(op.callee).offset, true);
@@ -1486,19 +1488,21 @@ export function emitScriptEntry(
         });
         missNe();
       }
-      emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
-      descriptorPointer(op.objectRecord);
-      emit({
-        op: "sub-reg",
-        width: 64,
-        rd: "zr",
-        rn: 9,
-        rm: 11,
-        shift: "lsl",
-        amount: 0,
-        setFlags: true,
-      });
-      missNe();
+      if (!recordKnown) {
+        emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
+        descriptorPointer(op.objectRecord);
+        emit({
+          op: "sub-reg",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          rm: 11,
+          shift: "lsl",
+          amount: 0,
+          setFlags: true,
+        });
+        missNe();
+      }
       emit({
         op: "ldr",
         width: 64,

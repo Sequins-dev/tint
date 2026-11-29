@@ -573,3 +573,146 @@ test("address-only exports invalidate direct-caller record parameter proofs", ()
   // function's input itself no longer inherits the direct caller's record.
   assert.deepEqual([...provenRecordFlows(module)![1]!], [0, 3, 0, 0]);
 });
+
+test("escape-aware record flow keeps private containers proven under executable-call-managed while tainting escaped records", () => {
+  const module: ModuleIR = {
+    records: [
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: false }],
+      },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: false }],
+      },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "main",
+        exported: true,
+        parameters: [],
+        slots: ["reference", "reference", "reference", "number", "reference"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "constant", id: 0, value: 7, ...span },
+              {
+                kind: "record-new",
+                id: 1,
+                record: 1,
+                arguments: [0],
+                ...span,
+              },
+              {
+                kind: "record-new",
+                id: 2,
+                record: 0,
+                arguments: [1],
+                ...span,
+              },
+              {
+                kind: "record-new",
+                id: 3,
+                record: 2,
+                arguments: [1],
+                ...span,
+              },
+              {
+                kind: "host-call",
+                id: 4,
+                operation: "executable-call-managed",
+                arguments: [0, 3],
+                ...span,
+              },
+              { kind: "store", slot: 0, value: 2, ...span },
+              { kind: "store", slot: 1, value: 3, ...span },
+              { kind: "load", id: 5, slot: 0, ...span },
+            ],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 5,
+              record: 0,
+              field: 0,
+              slot: 2,
+              consequent: 1,
+              alternate: 3,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "load", id: 6, slot: 2, ...span }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 6,
+              record: 1,
+              field: 0,
+              slot: 3,
+              consequent: 2,
+              alternate: 3,
+              ...span,
+            },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "load", id: 7, slot: 1, ...span }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 7,
+              record: 2,
+              field: 0,
+              slot: 4,
+              consequent: 4,
+              alternate: 3,
+              ...span,
+            },
+          },
+          {
+            id: 3,
+            instructions: [],
+            terminator: { kind: "trap", ...span },
+          },
+          {
+            id: 4,
+            instructions: [{ kind: "load", id: 8, slot: 4, ...span }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 8,
+              record: 1,
+              field: 0,
+              slot: 3,
+              consequent: 5,
+              alternate: 3,
+              ...span,
+            },
+          },
+          {
+            id: 5,
+            instructions: [{ kind: "load", id: 9, slot: 3, ...span }],
+            terminator: { kind: "return", value: 9, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const flows = provenRecordFlows(module);
+  assert.ok(flows !== undefined);
+  // Private container (record 0) and its inner field (record 1) remain proven
+  // non-null with exact descriptors (3); the escaped container (record 2)
+  // retains its own descriptor from record-new (3), while its field read at
+  // block 4 is tainted (0) because external code may have mutated record 2.
+  assert.deepEqual([...flows[0]!], [3, 3, 3, 0, 0, 0]);
+});

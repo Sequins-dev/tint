@@ -5337,3 +5337,94 @@ test("AArch64 emits all unboxed word64 instructions and GP slot homes cleanly", 
   assert.ok(noJsConvert.ok, JSON.stringify(noJsConvert));
   assert.equal(frameRoots(noJsConvert.value)[0]?.offsets.length ?? 0, 0);
 });
+
+test("fused general-record-is uses live x6/x7 in scriptEntry and script-argument targets destination slot directly", () => {
+  const result = emitModule({
+    records: [
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "sloppyMethod",
+        exported: false,
+        scriptEntry: true,
+        parameters: [0, 1, 2, 3],
+        slots: [
+          "general",
+          "general",
+          "general",
+          "optional-reference",
+          "general",
+        ],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 1, ...span },
+              {
+                kind: "general-record-is",
+                id: 1,
+                value: 0,
+                record: 0,
+                ...span,
+              },
+              { kind: "unary", id: 2, operator: "!", operand: 1, ...span },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 2,
+              consequent: 1,
+              alternate: 2,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "general-none", id: 3, ...span }],
+            terminator: { kind: "return", value: 3, ...span },
+          },
+          {
+            id: 2,
+            instructions: [
+              { kind: "constant", id: 4, value: 0, ...span },
+              { kind: "script-argument", id: 5, index: 4, ...span },
+              { kind: "store", slot: 4, value: 5, ...span },
+              { kind: "load", id: 6, slot: 4, ...span },
+            ],
+            terminator: { kind: "return", value: 6, ...span },
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  const words: number[] = [];
+  const view = new DataView(
+    result.value.code.buffer,
+    result.value.code.byteOffset,
+    result.value.code.byteLength,
+  );
+  for (let off = 0; off < result.value.code.byteLength; off += 4)
+    words.push(view.getUint32(off, true));
+  // Live x6 tag check (`cmp x6, #5` = 0xf10014df) and `ldr x10, [x7]`
+  // (0xf94000ea) avoid reloading rawReceiver from stack right after spilling.
+  assert.ok(
+    words.includes(0xf10014df),
+    "expected fused cmp x6, #5 on live script receiver",
+  );
+  assert.ok(
+    words.includes(0xf94000ea),
+    "expected descriptor load from live x7 on script receiver",
+  );
+  // No `cset` (0x9a9f...) materialized for the fused !general-record-is branch.
+  assert.equal(
+    words.filter((w) => (w & 0xffe0fc00) >>> 0 === 0x9a9f0000).length,
+    0,
+  );
+});

@@ -6383,6 +6383,11 @@ function lowerEntries(
       const witness = body.parameters[identity ? 0 : 1];
       const resultView =
         binding.operation === "view" && fn.parameters.length === 1;
+      const optionalWitness =
+        (binding.operation === "test" || binding.operation === "view") &&
+        !resultView &&
+        second !== undefined &&
+        fn.slots[second] === "optional-reference";
       if (
         first === undefined ||
         (identity
@@ -6393,7 +6398,7 @@ function lowerEntries(
               (second === undefined ||
                 witness === undefined ||
                 fn.parameters.length !== 2 ||
-                fn.slots[second] !== "reference"))) ||
+                (fn.slots[second] !== "reference" && !optionalWitness)))) ||
         (binding.operation === "test"
           ? fn.returnType !== "boolean"
           : binding.operation === "descriptor" || identity
@@ -6412,7 +6417,7 @@ function lowerEntries(
         witness === undefined
           ? undefined
           : checked.bindingTypes[bindingId(witness)];
-      if (identity) {
+      if (identity || optionalWitness) {
         const optional =
           selectedType === undefined ? undefined : checked.types[selectedType];
         if (

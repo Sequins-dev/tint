@@ -1082,7 +1082,11 @@ export function emitCallOp(
               generalPair(location.index, offset, true);
             else rawLoad(location.index, offset);
           }
-          for (let i = 0; i < scriptGpActualRegisterPairs; i++) {
+          const gpActuals = Math.min(
+            actuals.length,
+            scriptGpActualRegisterPairs,
+          );
+          for (let i = 0; i < gpActuals; i++) {
             const register = scriptFirstActualRegister + i * 2;
             const argument = actuals[i];
             if (

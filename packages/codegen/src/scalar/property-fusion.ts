@@ -471,6 +471,7 @@ export function scriptEntryCalleeValues(
  *   IDs whose boolean result is statically proven on every reaching path. */
 export interface KnownObjectFacts {
   readonly tagKnown: ReadonlySet<number>;
+  readonly recordKnown: ReadonlySet<number>;
   readonly boolKnownTrue: ReadonlySet<number>;
   readonly boolKnownFalse: ReadonlySet<number>;
 }
@@ -788,6 +789,7 @@ export function knownObjectFacts(
     }
   }
   const tagKnown = new Set<number>();
+  const recordKnown = new Set<number>();
   const boolKnownTrue = new Set<number>();
   const boolKnownFalse = new Set<number>();
   for (let blockId = 0; blockId < blockCount; blockId++) {
@@ -839,6 +841,7 @@ export function knownObjectFacts(
         const st = valueState.get(op.value) ?? objectUnknown;
         if (st === op.record) boolKnownTrue.add(op.id);
         else if (st === objectNotObject) boolKnownFalse.add(op.id);
+        else if (st >= objectTagOnly) tagKnown.add(op.id);
       } else if (op.kind === "general-is") {
         const st = valueState.get(op.value) ?? objectUnknown;
         if (op.type === "object") {
@@ -876,6 +879,7 @@ export function knownObjectFacts(
       } else if (op.kind === "script-entry") {
         const prior = valueState.get(op.callee) ?? objectUnknown;
         if (prior >= objectTagOnly) tagKnown.add(op.id);
+        if (prior === op.objectRecord) recordKnown.add(op.id);
         if (fusion !== undefined && fusion.access === op.id) {
           valueState.set(op.callee, op.objectRecord);
           const idx = valueSlot.get(op.callee);
@@ -889,10 +893,11 @@ export function knownObjectFacts(
     }
   }
   return tagKnown.size === 0 &&
+    recordKnown.size === 0 &&
     boolKnownTrue.size === 0 &&
     boolKnownFalse.size === 0
     ? undefined
-    : { tagKnown, boolKnownTrue, boolKnownFalse };
+    : { tagKnown, recordKnown, boolKnownTrue, boolKnownFalse };
 }
 
 /** Forward dataflow analysis returning the set of `property-load` and

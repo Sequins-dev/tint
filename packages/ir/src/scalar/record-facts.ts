@@ -16,7 +16,7 @@ import type {
  * admit code the closed-world analyses cannot see. A forced collection is
  * the allocator's own slow path (it moves objects and preserves layouts, as
  * any allocation may), so it qualifies. */
-function closedWorldHostOperation(operation: string): boolean {
+export function closedWorldHostOperation(operation: string): boolean {
   switch (operation) {
     case "collect-garbage":
     case "cpu-pause":
