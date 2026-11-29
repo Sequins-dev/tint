@@ -717,6 +717,7 @@ export type FunctionCohortPass =
   | "ssa-constants"
   | "reuse-union-reads"
   | "array-selection-local-batch"
+  | "selected-local-cleanup"
   | "final-local-batch";
 export interface FunctionCohortStageResult {
   readonly pass: PassStatistics["pass"];
@@ -877,6 +878,60 @@ export function runArraySelectionLocalBatch(
     stageVisited: [v0, v1, v2, v3, v4],
     stageRewritten: [w0, w1, w2, w3, w4],
   };
+}
+
+/** Run the four-phase function-local scalar cleanup (`forwardLocalLoads`,
+ * `removeUnreadStores`, `removeDeadScalars`, `compactSlots`) over one
+ * non-import function using the precomputed transitive `effects` table.
+ * Returns `undefined` when any phase exhausts `budget` so the caller can
+ * fall back to serial `cleanupFunctionsPass` with exact partial-step and
+ * `skipped` semantics. */
+export function runFunctionLocalCleanup(
+  fn: FunctionIR,
+  budget: number,
+  effects: Uint32Array | undefined,
+):
+  | {
+      readonly fn: FunctionIR;
+      readonly visited: number;
+      readonly rewritten: number;
+    }
+  | undefined {
+  if (fn.import === true) return { fn, visited: 0, rewritten: 0 };
+  let current = fn,
+    spent = 0,
+    rewritten = 0;
+  for (let phase = 0; phase < 4; phase++) {
+    const remaining = budget - spent;
+    let next: FunctionIR | undefined,
+      work = 0,
+      changes = 0;
+    if (phase === 0) {
+      const result = forwardLocalLoads(current, remaining, effects);
+      if (result !== undefined) {
+        next = result.fn;
+        work = result.visited;
+        changes = result.forwarded;
+      }
+    } else {
+      const result =
+        phase === 1
+          ? removeUnreadStores(current, remaining)
+          : phase === 2
+            ? removeDeadScalars(current, remaining)
+            : compactSlots(current, remaining);
+      if (result !== undefined) {
+        next = result.fn;
+        work = result.visited;
+        changes = result.removed;
+      }
+    }
+    if (next === undefined) return undefined;
+    current = next;
+    spent += work;
+    rewritten += changes;
+  }
+  return { fn: current, visited: spent, rewritten };
 }
 
 export const finalLocalBatchStageCount: number = 6;
@@ -1330,12 +1385,42 @@ function rewriteModuleVersion(
     replaced,
   };
 }
-/** Function-local cleanup of the selected functions (see cleanupFunctionsPass). */
+/** Function-local cleanup of the selected functions (see cleanupFunctionsPass).
+ * When an AOT `functionCohort` executor is provided on an unbounded budget,
+ * dispatches the selected non-import bodies through the store-backed cohort;
+ * any decline or failure restores intact input and replays the serial driver
+ * with freshly computed transitive effects. */
 function cleanupSelectedFunctions(
   version: ModuleVersion,
   budget: number,
   selected: Uint8Array,
+  maxInstructions?: number,
+  spent?: number,
+  functionCohort?: FunctionCohortExecutor,
 ): PassStep {
+  if (
+    functionCohort !== undefined &&
+    maxInstructions !== undefined &&
+    spent !== undefined &&
+    unbounded(maxInstructions) &&
+    budget >= 1
+  ) {
+    const cohort = functionCohort({
+      pass: "selected-local-cleanup",
+      version,
+      selected,
+      maxInstructions,
+      spent,
+    });
+    if (cohort !== undefined)
+      return {
+        visited: cohort.visited,
+        rewritten: cohort.rewritten,
+        skipped: cohort.skipped,
+        exhausted: false,
+        replaced: cohort.replaced,
+      };
+  }
   const result = cleanupFunctionsPass(
     version.module,
     budget,
@@ -2967,6 +3052,9 @@ export function optimizeModuleVersion(
       version,
       maxInstructions - used - accessVisited,
       swept,
+      maxInstructions,
+      used + accessVisited,
+      functionCohort,
     );
     if (completed("function-local-cleanup", sweep, true)) return stop();
     used += sweep.visited;
@@ -3344,15 +3432,19 @@ function removeDeadScalars(
   fn: FunctionIR,
   budget: number,
 ): { fn: FunctionIR; removed: number; visited: number } | undefined {
-  const uses: number[] = [],
-    candidates: Instruction[] = [],
+  // Earlier passes (inlining, hoisting, bounds selection) can leave sparse SSA
+  // value IDs in the millions; keep per-value tables sparse so cleanup scales
+  // with instruction count rather than maximum ID (and stays within worker
+  // semispace bounds).
+  const uses = new Map<number, number>(),
+    candidates = new Map<number, Instruction>(),
     pending: number[] = [],
     candidateIds: number[] = [],
-    dead: number[] = [];
+    dead = new Set<number>();
   let visited = 0,
     removed = 0;
   function use(id: number): void {
-    uses[id] = (uses[id] ?? 0) + 1;
+    uses.set(id, (uses.get(id) ?? 0) + 1);
   }
   for (const block of fn.blocks) {
     if (block === undefined) throw "optimizer block invariant";
@@ -3362,7 +3454,7 @@ function removeDeadScalars(
       visited++;
       const id = instructionResult(op);
       if (id !== undefined && removable(op)) {
-        candidates[id] = op;
+        candidates.set(id, op);
         candidateIds.push(id);
       }
       visitInstructionOperands(op, use);
@@ -3371,22 +3463,22 @@ function removeDeadScalars(
   }
   for (const id of candidateIds) {
     if (id === undefined) throw "optimizer candidate invariant";
-    if ((uses[id] ?? 0) === 0) pending.push(id);
+    if ((uses.get(id) ?? 0) === 0) pending.push(id);
   }
   function release(id: number): void {
-    const count = uses[id];
+    const count = uses.get(id);
     if (count === undefined || count <= 0) throw "optimizer use invariant";
-    uses[id] = count - 1;
-    if (count === 1 && candidates[id] !== undefined) pending.push(id);
+    uses.set(id, count - 1);
+    if (count === 1 && candidates.has(id)) pending.push(id);
   }
   while (pending.length > 0) {
     if (visited >= budget) return undefined;
     visited++;
     const id = pending.pop();
     if (id === undefined) throw "optimizer queue invariant";
-    const op = candidates[id];
-    if (op === undefined || dead[id]) throw "optimizer candidate invariant";
-    dead[id] = 1;
+    const op = candidates.get(id);
+    if (op === undefined || dead.has(id)) throw "optimizer candidate invariant";
+    dead.add(id);
     removed++;
     visitInstructionOperands(op, release);
   }
@@ -3398,7 +3490,7 @@ function removeDeadScalars(
     for (const op of block.instructions) {
       if (op === undefined) throw "optimizer instruction invariant";
       const id = instructionResult(op);
-      if (id === undefined || !dead[id]) instructions.push(op);
+      if (id === undefined || !dead.has(id)) instructions.push(op);
     }
     blocks.push(
       instructions.length === block.instructions.length
@@ -3421,7 +3513,7 @@ function removeUnreadStores(
   fn: FunctionIR,
   budget: number,
 ): { fn: FunctionIR; removed: number; visited: number } | undefined {
-  const read: number[] = [];
+  const read = new Uint8Array(fn.slots.length);
   let visited = 0,
     removed = 0;
   for (const block of fn.blocks) {

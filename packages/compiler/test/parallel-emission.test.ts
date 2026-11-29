@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { Block, FunctionIR, Instruction, ModuleIR } from "@tint/ir/scalar";
+import {
+  functionHeader,
+  summarizeEffects,
+  type Block,
+  type FunctionIR,
+  type Instruction,
+  type ModuleIR,
+} from "@tint/ir/scalar";
 import {
   arraySelectionLocalBatchFactOnlyFlag,
   arraySelectionLocalBatchStage0Flag,
@@ -18,6 +25,7 @@ import {
   reuseUnionReads,
   runArraySelectionLocalBatch,
   runFinalLocalBatch,
+  runFunctionLocalCleanup,
   unboundedWork,
   type FunctionCohortExecutor,
   type FunctionCohortStageResult,
@@ -25,12 +33,14 @@ import {
 import {
   cohortStatusChanged,
   cohortStatusFailed,
+  createCohortGenerationBodySource,
   decodeCohortBatchRangeEntries,
   decodeCohortRangeEntries,
   decodeFunction,
   encodeCohortBatchRangeReply,
   encodeCohortRangeReply,
   openFunctionCohort,
+  packCohortGeneration,
   packFunctionCohort,
 } from "@tint/ir/storage";
 import {
@@ -52,6 +62,7 @@ import {
   cohortPassArraySelectionLocalBatch,
   cohortPassFinalLocalBatch,
   cohortPassReuseUnionReads,
+  cohortPassSelectedLocalCleanup,
   cohortPassSSAConstants,
   cohortSerialOversizedBodyBytesForPass,
   decodeCohortInitMessage,
@@ -75,8 +86,10 @@ import {
   minimumWorkerAdmissionBudgetBytes,
   planCohortRanges,
   planEmissionRanges,
+  readEffectTableBytes,
   replayCohortBatchBudget,
   replayCohortSSABudget,
+  writeEffectTableBytes,
 } from "../src/parallel-policy.ts";
 
 const MiB = 1048576;
@@ -1920,4 +1933,463 @@ test("array-selection-local-batch cohort policy, mixed rewrite/fact-only adoptio
     functionCohort: makeEarlyBatchExecutor(false, limitEvents),
   });
   assert.equal(limitEvents.calls, 0);
+});
+
+test("selected-local-cleanup store-backed effects, wire codec, import exclusion, fallback recovery, and exact IR parity", () => {
+  // Init codec round-trips effectsBytes for cohortPassSelectedLocalCleanup.
+  const initBytes = encodeCohortInitMessage({
+    wireBase: 16384,
+    headerBytes: 256,
+    bodyBytes: 4096,
+    passCode: cohortPassSelectedLocalCleanup,
+    ranges: [
+      { first: 0, end: 2 },
+      { first: 2, end: 4 },
+    ],
+    effectsBytes: 128,
+  });
+  const decodedInit = decodeCohortInitMessage(initBytes);
+  assert.equal(decodedInit.passCode, cohortPassSelectedLocalCleanup);
+  assert.equal(decodedInit.effectsBytes, 128);
+  assert.equal(
+    cohortSerialOversizedBodyBytesForPass(
+      cohortPassSelectedLocalCleanup,
+      704 * MiB,
+    ),
+    Math.floor((704 * MiB) / 512),
+  );
+
+  // Effect table bytes round-trip exact Uint32Array values.
+  const sampleEffects = new Uint32Array([0, 1, 255, 0x12345678, 0xffffffff]);
+  const wireBuf = new Uint8Array(sampleEffects.length * 4 + 8);
+  writeEffectTableBytes(wireBuf, 4, sampleEffects);
+  const decodedEffects = readEffectTableBytes(
+    wireBuf.subarray(4, 4 + sampleEffects.length * 4),
+  );
+  assert.deepStrictEqual(decodedEffects, sampleEffects);
+
+  const s = { start: 0, end: 0 };
+  // fn 0: import function (must be excluded from cleanup even if selected).
+  const importedFn: FunctionIR = {
+    id: 0,
+    name: "imported_stub",
+    exported: false,
+    import: true,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [],
+  };
+  // fn 1: unselected pure callee (summarizeEffects must read it via FunctionBodySource).
+  const pureCallee: FunctionIR = {
+    id: 1,
+    name: "pure_callee",
+    exported: true,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "constant", id: 1, value: 7, ...s },
+          { kind: "binary", id: 2, operator: "+", left: 0, right: 1, ...s },
+        ],
+        terminator: { kind: "return", value: 2, ...s },
+      },
+    ],
+  };
+  // fn 2: unselected effectful callee (writes typed-array element).
+  const effectfulCallee: FunctionIR = {
+    id: 2,
+    name: "effectful_callee",
+    exported: true,
+    parameters: [0],
+    slots: ["Float64Array"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "constant", id: 1, value: 0, ...s },
+          { kind: "constant", id: 2, value: 42, ...s },
+          {
+            kind: "array-write",
+            array: 0,
+            index: 1,
+            value: 2,
+            ...s,
+          },
+        ],
+        terminator: { kind: "return", value: 2, ...s },
+      },
+    ],
+  };
+  // fn 3 & fn 4: functions with in-bounds array reads (triggering sweepChanges)
+  // plus redundant stores/loads/dead scalars cleaned by selected-local-cleanup.
+  function sweepTargetFn(id: number, calleeId: number): FunctionIR {
+    return {
+      id,
+      name: "sweep_target_" + String(id),
+      exported: true,
+      parameters: [0],
+      slots: ["Float64Array", "number", "number", "number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "constant", id: 0, value: 0, ...s },
+            { kind: "store", slot: 1, value: 0, ...s },
+            { kind: "store", slot: 2, value: 0, ...s },
+            { kind: "store", slot: 3, value: 0, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 1,
+          instructions: [
+            { kind: "load", id: 1, slot: 1, ...s },
+            { kind: "load", id: 2, slot: 0, ...s },
+            { kind: "array-length", id: 3, array: 2, ...s },
+            {
+              kind: "binary",
+              id: 4,
+              operator: "<",
+              left: 1,
+              right: 3,
+              ...s,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 4,
+            consequent: 2,
+            alternate: 3,
+            ...s,
+          },
+        },
+        {
+          id: 2,
+          instructions: [
+            { kind: "load", id: 5, slot: 0, ...s },
+            { kind: "load", id: 6, slot: 1, ...s },
+            { kind: "array-read", id: 7, array: 5, index: 6, ...s },
+            { kind: "constant", id: 8, value: 0, ...s },
+            {
+              kind: "optional-value-or",
+              id: 9,
+              value: 7,
+              fallback: 8,
+              ...s,
+            },
+            {
+              kind: "call",
+              id: 10,
+              target: calleeId,
+              arguments: [calleeId === 1 ? 9 : 5],
+              ...s,
+            },
+            { kind: "load", id: 11, slot: 2, ...s },
+            {
+              kind: "binary",
+              id: 12,
+              operator: "+",
+              left: 11,
+              right: 10,
+              ...s,
+            },
+            { kind: "store", slot: 2, value: 12, ...s },
+            { kind: "constant", id: 13, value: 1, ...s },
+            {
+              kind: "binary",
+              id: 14,
+              operator: "+",
+              left: 6,
+              right: 13,
+              ...s,
+            },
+            { kind: "store", slot: 1, value: 14, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 3,
+          instructions: [{ kind: "load", id: 15, slot: 2, ...s }],
+          terminator: { kind: "return", value: 15, ...s },
+        },
+      ],
+    };
+  }
+
+  const mod: ModuleIR = {
+    functions: [
+      importedFn,
+      pureCallee,
+      effectfulCallee,
+      sweepTargetFn(3, 1),
+      sweepTargetFn(4, 2),
+    ],
+    records: [],
+  };
+
+  // Verify packCohortGeneration + createCohortGenerationBodySource matches
+  // direct summarizeEffects while detaching all decoded bodies.
+  const directEffects = summarizeEffects(mod, unboundedWork);
+  assert.ok(directEffects !== undefined);
+  const retainedCheck: (FunctionIR | undefined)[] = mod.functions.slice();
+  const headersCheck = mod.functions.map((f) => functionHeader(f));
+  const maskCheck = new Uint8Array([0, 0, 0, 1, 1]);
+  const genCheck = packCohortGeneration(retainedCheck, maskCheck, true);
+  assert.equal(
+    retainedCheck.every((f) => f === undefined),
+    true,
+  );
+  const bodySourceCheck = createCohortGenerationBodySource(
+    mod.functions.length,
+    genCheck,
+  );
+  const packedEffects = summarizeEffects(
+    { ...mod, functions: headersCheck },
+    unboundedWork,
+    bodySourceCheck,
+  );
+  assert.deepStrictEqual(packedEffects, directEffects);
+
+  // Verify runFunctionLocalCleanup exhausts cleanly (returning undefined) on tiny budget.
+  assert.equal(
+    runFunctionLocalCleanup(sweepTargetFn(3, 1), 1, directEffects),
+    undefined,
+  );
+  // Verify import function is a zero-work no-op in runFunctionLocalCleanup.
+  const importRes = runFunctionLocalCleanup(
+    importedFn,
+    unboundedWork,
+    directEffects,
+  );
+  assert.ok(importRes !== undefined);
+  assert.equal(importRes.fn, importedFn);
+  assert.equal(importRes.visited, 0);
+  assert.equal(importRes.rewritten, 0);
+
+  function makeCleanupExecutor(
+    failRange: boolean,
+    events: { calls: number; committed: number; selectedIds: number[] },
+  ): FunctionCohortExecutor {
+    let failedOnce = false;
+    return (req) => {
+      if (req.pass !== "selected-local-cleanup") return undefined;
+      events.calls++;
+      const fns = req.version.module.functions;
+      const effectiveSelected = new Uint8Array(fns.length);
+      for (let id = 0; id < fns.length; id++) {
+        const fn = fns[id]!;
+        if (
+          (req.selected === undefined || req.selected[id] === 1) &&
+          fn.import !== true
+        )
+          effectiveSelected[id] = 1;
+      }
+      const retained: (FunctionIR | undefined)[] = fns.slice();
+      const headers = fns.map((f) => functionHeader(f));
+      req.version.module = { ...req.version.module, functions: [] };
+      const gen = packCohortGeneration(retained, effectiveSelected, true);
+      events.selectedIds = Array.from(gen.cohort.selectedIds);
+      const source = createCohortGenerationBodySource(fns.length, gen);
+      const effects = summarizeEffects(
+        { ...req.version.module, functions: headers },
+        req.maxInstructions - req.spent,
+        source,
+      );
+      const effectsWire =
+        effects !== undefined ? new Uint8Array(effects.length * 4) : undefined;
+      if (effects !== undefined && effectsWire !== undefined)
+        writeEffectTableBytes(effectsWire, 0, effects);
+      const workerEffects =
+        effectsWire !== undefined
+          ? readEffectTableBytes(effectsWire)
+          : undefined;
+
+      const opened = openFunctionCohort(gen.cohort.header, gen.cohort.bodies);
+      const plan = planCohortRanges(gen.cohort.weights, gen.cohort.offsets, 2);
+      const replies = plan.ranges.map((range, rangeIdx) =>
+        encodeCohortRangeReply(range, opened, (fn) => {
+          if (failRange && !failedOnce && rangeIdx === 0) {
+            failedOnce = true;
+            return undefined;
+          }
+          return runFunctionLocalCleanup(fn, unboundedWork, workerEffects);
+        }),
+      );
+      const entryVisited = new Array<number>(
+        gen.cohort.selectedIds.length,
+      ).fill(-1);
+      const entryRewritten = new Array<number>(
+        gen.cohort.selectedIds.length,
+      ).fill(0);
+      let valid = true;
+      for (let r = 0; r < plan.ranges.length && valid; r++) {
+        const range = plan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortRangeEntries(replies[r]!, (fnId, status, v, w) => {
+          if (
+            cursor >= range.end ||
+            fnId !== gen.cohort.selectedIds[cursor] ||
+            status === cohortStatusFailed
+          ) {
+            valid = false;
+            return;
+          }
+          entryVisited[cursor] = v;
+          entryRewritten[cursor] = w;
+          cursor++;
+        });
+        if (cursor !== range.end) valid = false;
+      }
+      const replay = valid
+        ? replayCohortSSABudget(
+            req.maxInstructions,
+            req.spent,
+            entryVisited,
+            entryRewritten,
+          )
+        : { ok: false, visited: 0, rewritten: 0, skipped: 0 };
+      if (!replay.ok) {
+        for (let idx = 0; idx < gen.cohort.selectedIds.length; idx++) {
+          const id = gen.cohort.selectedIds[idx]!;
+          retained[id] = decodeFunction(
+            gen.cohort.bodies,
+            gen.cohort.offsets[idx * 2]!,
+            gen.cohort.offsets[idx * 2 + 1]!,
+            gen.cohort.vocabulary,
+          );
+        }
+        for (let idx = 0; idx < gen.unselectedIds.length; idx++) {
+          const id = gen.unselectedIds[idx]!;
+          retained[id] = decodeFunction(
+            gen.unselectedBodies,
+            gen.unselectedOffsets[idx * 2]!,
+            gen.unselectedOffsets[idx * 2 + 1]!,
+            gen.cohort.vocabulary,
+          );
+        }
+        req.version.module = {
+          ...req.version.module,
+          functions: retained.map((f) => f!),
+        };
+        return undefined;
+      }
+      for (let r = 0; r < plan.ranges.length; r++) {
+        const range = plan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortRangeEntries(
+          replies[r]!,
+          (fnId, status, _v, _w, bStart, bEnd) => {
+            const idx = cursor++;
+            retained[fnId] =
+              status === cohortStatusChanged
+                ? decodeFunction(
+                    replies[r]!,
+                    bStart,
+                    bEnd,
+                    gen.cohort.vocabulary,
+                  )
+                : decodeFunction(
+                    gen.cohort.bodies,
+                    gen.cohort.offsets[idx * 2]!,
+                    gen.cohort.offsets[idx * 2 + 1]!,
+                    gen.cohort.vocabulary,
+                  );
+          },
+        );
+      }
+      for (let idx = 0; idx < gen.unselectedIds.length; idx++) {
+        const id = gen.unselectedIds[idx]!;
+        retained[id] = decodeFunction(
+          gen.unselectedBodies,
+          gen.unselectedOffsets[idx * 2]!,
+          gen.unselectedOffsets[idx * 2 + 1]!,
+          gen.cohort.vocabulary,
+        );
+      }
+      req.version.module = {
+        ...req.version.module,
+        functions: retained.map((f) => f!),
+      };
+      events.committed++;
+      return {
+        visited: replay.visited,
+        rewritten: replay.rewritten,
+        skipped: 0,
+        replaced: replay.rewritten > 0,
+      };
+    };
+  }
+
+  // Case A: Parallel store-backed selected cleanup matches serial IR and passes
+  // exactly (with inlining disabled so calls to unselected pure/effectful
+  // callees survive into selected-local-cleanup and exercise transitive effects).
+  const serial = optimizeModule(mod, unboundedWork, { inlining: "none" });
+  const okEvents = { calls: 0, committed: 0, selectedIds: [] as number[] };
+  const parallel = optimizeModule(mod, unboundedWork, {
+    inlining: "none",
+    functionCohort: makeCleanupExecutor(false, okEvents),
+  });
+  assert.equal(okEvents.calls, 1);
+  assert.equal(okEvents.committed, 1);
+  assert.equal(okEvents.selectedIds.includes(0), false); // import excluded
+  assert.deepStrictEqual(parallel.module, serial.module);
+  assert.deepStrictEqual(parallel.passes, serial.passes);
+
+  // Also verify exact parity with default inlining enabled.
+  const serialInlined = optimizeModule(mod, unboundedWork);
+  const inlinedEvents = { calls: 0, committed: 0, selectedIds: [] as number[] };
+  const parallelInlined = optimizeModule(mod, unboundedWork, {
+    functionCohort: makeCleanupExecutor(false, inlinedEvents),
+  });
+  assert.equal(inlinedEvents.calls, 1);
+  assert.equal(inlinedEvents.committed, 1);
+  assert.deepStrictEqual(
+    JSON.parse(JSON.stringify(parallelInlined.module)),
+    JSON.parse(JSON.stringify(serialInlined.module)),
+  );
+  assert.deepStrictEqual(parallelInlined.passes, serialInlined.passes);
+
+  // Case B: Worker/range failure restores intact input and replays serial cleanup with fresh effects.
+  const failEvents = { calls: 0, committed: 0, selectedIds: [] as number[] };
+  const recovered = optimizeModule(mod, unboundedWork, {
+    inlining: "none",
+    functionCohort: makeCleanupExecutor(true, failEvents),
+  });
+  assert.equal(failEvents.calls, 1);
+  assert.equal(failEvents.committed, 0);
+  assert.deepStrictEqual(recovered.module, serial.module);
+  assert.deepStrictEqual(recovered.passes, serial.passes);
+
+  // Case C: Finite budget, passLimit, and localOnly stay on serial path.
+  const finiteEvents = { calls: 0, committed: 0, selectedIds: [] as number[] };
+  optimizeModule(mod, 1_000_000, {
+    functionCohort: makeCleanupExecutor(false, finiteEvents),
+  });
+  assert.equal(finiteEvents.calls, 0);
+
+  const limitEvents = { calls: 0, committed: 0, selectedIds: [] as number[] };
+  optimizeModule(mod, unboundedWork, {
+    passLimit: 200,
+    functionCohort: makeCleanupExecutor(false, limitEvents),
+  });
+  assert.equal(limitEvents.calls, 0);
+
+  const localEvents = { calls: 0, committed: 0, selectedIds: [] as number[] };
+  optimizeModule(mod, unboundedWork, {
+    localOnly: true,
+    functionCohort: makeCleanupExecutor(false, localEvents),
+  });
+  assert.equal(localEvents.calls, 0);
 });
