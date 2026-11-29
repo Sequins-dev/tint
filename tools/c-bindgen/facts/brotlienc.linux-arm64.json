@@ -1,0 +1,278 @@
+{
+  "spec": "brotlienc",
+  "target": "linux-arm64",
+  "clang": "Debian clang version 19.1.7",
+  "aliases": [],
+  "types": [],
+  "records": [
+    {
+      "name": "TintBrotliWindow",
+      "c": "TintBrotliWindow",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "available",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t"]
+          },
+          "offset": 0
+        },
+        {
+          "name": "next",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          },
+          "offset": 8
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "BrotliEncoderCreateInstance",
+      "parameters": [
+        {
+          "name": "alloc_func",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                },
+                { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+              ],
+              "result": {
+                "kind": "pointer",
+                "pointee": { "kind": "void" },
+                "constPointee": false
+              },
+              "variadic": false,
+              "name": "brotli_alloc_func"
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "free_func",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "void" },
+              "variadic": false,
+              "name": "brotli_free_func"
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "opaque",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "BrotliEncoderStateStruct" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "BrotliEncoderDestroyInstance",
+      "parameters": [
+        {
+          "name": "state",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "BrotliEncoderStateStruct" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "BrotliEncoderSetParameter",
+      "parameters": [
+        {
+          "name": "state",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "BrotliEncoderStateStruct" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "param",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["BrotliEncoderParameter"]
+          }
+        },
+        {
+          "name": "value",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["uint32_t", "__uint32_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BrotliEncoderCompressStream",
+      "parameters": [
+        {
+          "name": "state",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "BrotliEncoderStateStruct" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "op",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["BrotliEncoderOperation"]
+          }
+        },
+        {
+          "name": "available_in",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "usize",
+              "aliases": ["size_t"]
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "next_in",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": {
+                "kind": "scalar",
+                "scalar": "u8",
+                "aliases": ["uint8_t", "__uint8_t"]
+              },
+              "constPointee": true
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "available_out",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "usize",
+              "aliases": ["size_t"]
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "next_out",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": {
+                "kind": "scalar",
+                "scalar": "u8",
+                "aliases": ["uint8_t", "__uint8_t"]
+              },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "total_out",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "usize",
+              "aliases": ["size_t"]
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BrotliEncoderHasMoreOutput",
+      "parameters": [
+        {
+          "name": "state",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "BrotliEncoderStateStruct" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BrotliEncoderIsFinished",
+      "parameters": [
+        {
+          "name": "state",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "BrotliEncoderStateStruct" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    }
+  ],
+  "constants": [],
+  "skipped": []
+}

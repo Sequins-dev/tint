@@ -368,6 +368,718 @@
       ],
       "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
       "variadic": false
+    },
+    {
+      "name": "EVP_get_cipherbyname",
+      "parameters": [
+        {
+          "name": "name",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "evp_cipher_st" },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CIPHER_CTX_new",
+      "parameters": [],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "evp_cipher_ctx_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CIPHER_CTX_free",
+      "parameters": [
+        {
+          "name": "c",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_ctx_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CIPHER_get_key_length",
+      "parameters": [
+        {
+          "name": "cipher",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CIPHER_get_iv_length",
+      "parameters": [
+        {
+          "name": "cipher",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CipherInit_ex2",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cipher",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "key",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "iv",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "enc",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "params",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ossl_param_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CipherUpdate",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "outl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "in",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "inl",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CipherFinal_ex",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "outm",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "outl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CIPHER_CTX_ctrl",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "type",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "ptr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_CIPHER_CTX_set_padding",
+      "parameters": [
+        {
+          "name": "c",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_cipher_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pad",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BIO_new_mem_buf",
+      "parameters": [
+        {
+          "name": "buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "len",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "bio_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "BIO_free",
+      "parameters": [
+        {
+          "name": "a",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "PEM_read_bio_PrivateKey",
+      "parameters": [
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "evp_pkey_st" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cb",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": false
+                },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false,
+              "name": "pem_password_cb"
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "u",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "evp_pkey_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "PEM_read_bio_PUBKEY",
+      "parameters": [
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "evp_pkey_st" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cb",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": false
+                },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false,
+              "name": "pem_password_cb"
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "u",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "evp_pkey_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "EVP_PKEY_free",
+      "parameters": [
+        {
+          "name": "pkey",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_pkey_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "EVP_PKEY_get_size",
+      "parameters": [
+        {
+          "name": "pkey",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_pkey_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_DigestSignInit",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_md_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "evp_pkey_ctx_st" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "type",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_md_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "e",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "engine_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pkey",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_pkey_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_DigestVerifyInit",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_md_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "evp_pkey_ctx_st" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "type",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_md_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "e",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "engine_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pkey",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_pkey_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_DigestSign",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_md_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "sigret",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "siglen",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "usize",
+              "aliases": ["size_t", "__darwin_size_t"]
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "tbs",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "tbslen",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t", "__darwin_size_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "EVP_DigestVerify",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_md_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "sigret",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "siglen",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t", "__darwin_size_t"]
+          }
+        },
+        {
+          "name": "tbs",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "tbslen",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t", "__darwin_size_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "PKCS5_PBKDF2_HMAC",
+      "parameters": [
+        {
+          "name": "pass",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "passlen",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "salt",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "saltlen",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "iter",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "digest",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_md_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "keylen",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
     }
   ],
   "constants": [{ "name": "EVP_MD_FLAG_XOF", "value": "2" }],

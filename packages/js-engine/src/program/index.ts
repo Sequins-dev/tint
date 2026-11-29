@@ -17,7 +17,11 @@ import {
   type BoundaryRecordUse,
   type WorkerEvaluation,
 } from "@tint/compiler/native";
-import { nodeBuiltins, registeredNodeBuiltins } from "@tint/source/resolver";
+import {
+  nodeBuiltins,
+  nodeProcessStateSource,
+  registeredNodeBuiltins,
+} from "@tint/source/resolver";
 import { createSourceTextView } from "@tint/source/text";
 import {
   eraseTypeSyntax,
@@ -843,7 +847,9 @@ function lowerGeneralProgram(
   const hostStart = request.start ?? "$tintStart";
   const processIndex = request.modules.findIndex(
     (module) =>
-      module !== undefined && module.id === nodeBuiltins.process.source,
+      module !== undefined &&
+      (module.id === nodeBuiltins.process.source ||
+        module.id === nodeProcessStateSource),
   );
   if (mixed !== undefined && request.start !== undefined)
     imports +=

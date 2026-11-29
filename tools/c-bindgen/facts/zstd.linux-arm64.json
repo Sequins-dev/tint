@@ -1,0 +1,395 @@
+{
+  "spec": "zstd",
+  "target": "linux-arm64",
+  "clang": "Debian clang version 19.1.7",
+  "aliases": [],
+  "types": [],
+  "records": [
+    {
+      "name": "ZSTD_inBuffer",
+      "c": "struct ZSTD_inBuffer_s",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {
+          "name": "src",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          },
+          "offset": 0
+        },
+        {
+          "name": "size",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t"]
+          },
+          "offset": 8
+        },
+        {
+          "name": "pos",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t"]
+          },
+          "offset": 16
+        }
+      ]
+    },
+    {
+      "name": "ZSTD_outBuffer",
+      "c": "struct ZSTD_outBuffer_s",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 24,
+      "align": 8,
+      "fields": [
+        {
+          "name": "dst",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          },
+          "offset": 0
+        },
+        {
+          "name": "size",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t"]
+          },
+          "offset": 8
+        },
+        {
+          "name": "pos",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t"]
+          },
+          "offset": 16
+        }
+      ]
+    },
+    {
+      "name": "TintZstdResult",
+      "c": "TintZstdResult",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 8,
+      "align": 4,
+      "fields": [
+        {
+          "name": "low",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["uint32_t", "__uint32_t"]
+          },
+          "offset": 0
+        },
+        {
+          "name": "high",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["uint32_t", "__uint32_t"]
+          },
+          "offset": 4
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "ZSTD_createCCtx",
+      "parameters": [],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "ZSTD_CCtx_s" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_createDCtx",
+      "parameters": [],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "ZSTD_DCtx_s" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_freeCCtx",
+      "parameters": [
+        {
+          "name": "cctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_CCtx_s" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_freeDCtx",
+      "parameters": [
+        {
+          "name": "dctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_DCtx_s" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_CCtx_setParameter",
+      "parameters": [
+        {
+          "name": "cctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_CCtx_s" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "param",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["ZSTD_cParameter"]
+          }
+        },
+        {
+          "name": "value",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_DCtx_setParameter",
+      "parameters": [
+        {
+          "name": "dctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_DCtx_s" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "param",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["ZSTD_dParameter"]
+          }
+        },
+        {
+          "name": "value",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_CCtx_setPledgedSrcSize",
+      "parameters": [
+        {
+          "name": "cctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_CCtx_s" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pledgedSrcSize",
+          "type": { "kind": "scalar", "scalar": "u64", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_CCtx_loadDictionary",
+      "parameters": [
+        {
+          "name": "cctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_CCtx_s" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "dict",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "dictSize",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_DCtx_loadDictionary",
+      "parameters": [
+        {
+          "name": "dctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_DCtx_s" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "dict",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "dictSize",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_compressStream2",
+      "parameters": [
+        {
+          "name": "cctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_CCtx_s" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "output",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_outBuffer" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "input",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_inBuffer" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "endOp",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["ZSTD_EndDirective"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_decompressStream",
+      "parameters": [
+        {
+          "name": "zds",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_DCtx_s" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "output",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_outBuffer" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "input",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ZSTD_inBuffer" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_getErrorCode",
+      "parameters": [
+        {
+          "name": "functionResult",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "u32",
+        "aliases": ["ZSTD_ErrorCode"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "ZSTD_getErrorName",
+      "parameters": [
+        {
+          "name": "result",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    }
+  ],
+  "constants": [],
+  "skipped": []
+}

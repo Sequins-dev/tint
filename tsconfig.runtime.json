@@ -35,6 +35,8 @@
     "types/runtime-process-timers-console-typecheck.ts",
     "types/runtime-os.d.ts",
     "types/runtime-crypto.d.ts",
+    "types/runtime-zlib.d.ts",
+    "types/runtime-compression-streams-typecheck.ts",
     "types/runtime-worker-threads.d.ts",
     "types/runtime-ffi.d.ts",
     "types/runtime-stream.d.ts",

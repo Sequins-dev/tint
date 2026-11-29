@@ -36,6 +36,19 @@ const glibc: CLibraryImage = {
   currentVersion: 0,
   compatibilityVersion: 0,
 };
+function compressionLibrary(name: string): CLibraryImage {
+  return {
+    name: "tint:system-" + name,
+    optional: true,
+    runtimeResolved: true,
+    currentVersion: 0,
+    compatibilityVersion: 0,
+  };
+}
+const compressionZlib = compressionLibrary("zlib");
+const brotliEncoder = compressionLibrary("brotlienc");
+const brotliDecoder = compressionLibrary("brotlidec");
+const zstd = compressionLibrary("zstd");
 const sqlite: CLibraryImage = {
   name: "tint:system-sqlite3",
   optional: true,
@@ -71,6 +84,14 @@ export const cLibraryManifest: readonly CLibraryManifestEntry[] = [
   { module: "tint:c/worker-thread-host", darwin: libSystem, linux: glibc },
   { module: "tint:c/dl", darwin: libSystem, linux: glibc },
   { module: "tint:c/ffi-callbacks", darwin: libSystem, linux: glibc },
+  {
+    module: "tint:c/compression-zlib",
+    darwin: compressionZlib,
+    linux: compressionZlib,
+  },
+  { module: "tint:c/brotlienc", darwin: brotliEncoder, linux: brotliEncoder },
+  { module: "tint:c/brotlidec", darwin: brotliDecoder, linux: brotliDecoder },
+  { module: "tint:c/zstd", darwin: zstd, linux: zstd },
   { module: "tint:c/sqlite3", darwin: sqlite, linux: sqlite },
   { module: "tint:c/openssl3", darwin: openSSL, linux: openSSL },
   { module: "tint:c/memory", darwin: libSystem, linux: glibc },

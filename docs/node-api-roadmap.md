@@ -132,8 +132,8 @@ File and directory watchers sample metadata on isolate timers on all three
 POSIX targets. They detect changes between samples, so transient changes can
 coalesce or disappear. Kernel notifications, exact rename pairs, raw
 non-UTF-8 names, and promise watcher queue options remain follow-ups. Async
-directory handles iterate the M3.P1 snapshot. FileHandle line iteration is
-deferred until `node:readline` is available.
+directory handles iterate the M3.P1 snapshot. FileHandle line iteration
+remains a follow-up.
 
 M3.P3 adds portable ESM front ends for child processes, terminals, and
 readline. Darwin and Linux use generated POSIX declarations for process
@@ -154,6 +154,31 @@ Column provenance depends on how the selected SQLite library was built.
 Extension loading returns a coded error. User-defined functions and
 aggregates, sessions and changesets, backup, asynchronous databases, and
 Windows library discovery remain follow-ups.
+
+M3.P5 adds the canonical ESM `node:zlib` module with persistent compression
+state for zlib, gzip, raw deflate, Brotli and Zstd. Each family loads its own
+versioned library on first use. Darwin uses system libz and installs Brotli
+and Zstd through Homebrew in native CI. Linux native CI installs
+`zlib1g-dev`, `libbrotli-dev`, and `libzstd-dev`, including the runtime sonames.
+Codec callbacks settle on the isolate. Moving compression off the isolate,
+Brotli shared dictionaries, and Windows library discovery remain follow-ups.
+
+The process stdio streams expose inherited POSIX descriptors and reuse the
+terminal stream classes for TTY descriptors. Reads wait for readiness before
+reading and pause releases the timer's event-loop reference. Writes to pipes
+currently use blocking POSIX writes, like file and terminal output. The
+stream does not own its descriptor. Reactor-driven pipe I/O and Windows
+stdio remain follow-ups.
+
+The OpenSSL 3 stream façade shares the digest contexts with synchronous crypto.
+Hash and Hmac emit their digest on flush. Cipheriv and Decipheriv stream EVP
+output and support authentication tags for GCM and ChaCha20-Poly1305. Sign and
+Verify accept unencrypted PEM keys and buffer the message until the key is
+supplied. Encrypted keys, KeyObject, RSA padding options, the remaining AEAD
+modes, and automatic reclamation of abandoned cipher and codec contexts remain
+follow-ups. The existing synthetic crypto conformance host retains its
+blocking-pool integration. The source-backed façade schedules PBKDF2 on the
+isolate until that pool is exposed to source-backed built-ins.
 
 ## Milestone 4 · Network I/O
 

@@ -2431,7 +2431,9 @@ function foreignImageLibraries(
   for (const library of libraries) {
     if (library === undefined) throw "foreign library invariant";
     const image = library.image;
-    if (cSystemLibrary(image)) continue;
+    // These bindings resolve via their own dynamic stubs. They cannot own
+    // a like-named static import even when both bindings are in the catalog.
+    if (cSystemLibrary(image) || image.runtimeResolved === true) continue;
     let index = names.indexOf(image.name);
     for (const fn of library.declaration.functions) {
       if (fn === undefined) throw "foreign library function invariant";

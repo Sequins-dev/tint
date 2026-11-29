@@ -1,21 +1,23 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter, addAbortListener } from "./events.ts";
-import { nextTick } from "./process.ts";
+import { schedulingFunction } from "./scheduling.ts";
 import { abortError, codedError, invalidArgument } from "./coded-errors.ts";
 import { StreamChange, waterMark } from "./stream-state.ts";
+import { StringDecoder } from "./string-decoder.ts";
 
 export type Completion = (error?: Error | null) => void;
 type Listener = (...args: unknown[]) => unknown;
 type Chunk = unknown;
 interface StreamOptions {
-  readonly objectMode?: boolean;
-  readonly highWaterMark?: number;
-  readonly emitClose?: boolean;
-  readonly autoDestroy?: boolean;
-  readonly signal?: AbortSignal;
+  readonly objectMode?: boolean | undefined;
+  readonly highWaterMark?: number | undefined;
+  readonly emitClose?: boolean | undefined;
+  readonly autoDestroy?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly destroy?: (error: Error | null, done: Completion) => void;
 }
 function turn(callback: () => void): void {
+  const nextTick = schedulingFunction("nextTick");
   if (typeof nextTick === "function") nextTick(callback);
   else void Promise.resolve().then(callback);
 }
@@ -96,7 +98,8 @@ export function addAbortSignal<S extends Stream>(
       if (stream instanceof Readable) cleanup();
     });
     stream.once("finish", () => {
-      if (stream instanceof Writable) cleanup();
+      if (stream instanceof Writable && !(stream instanceof Transform))
+        cleanup();
     });
   }
   return stream;
@@ -139,11 +142,12 @@ export class Writable extends Stream {
   readonly writableObjectMode: boolean;
   writableLength = 0;
   writableNeedDrain = false;
+  endOnPipe = true;
   writableEnded = false;
   writableFinished = false;
   readonly #writeHook: WritableOptions["write"];
   readonly #finalHook: WritableOptions["final"];
-  readonly #defaultEncoding: string;
+  #defaultEncoding: string;
   readonly #pending: WriteEntry[] = [];
   #active: WriteEntry | undefined = undefined;
   #finalizing = false;
@@ -158,6 +162,15 @@ export class Writable extends Stream {
     this.#writeHook = options.write;
     this.#finalHook = options.final;
     this.#defaultEncoding = options.defaultEncoding ?? "utf8";
+  }
+  setDefaultEncoding(encoding: string): Writable {
+    if (!Buffer.isEncoding(encoding))
+      throw codedError(
+        new TypeError("Unknown encoding: " + encoding),
+        "ERR_UNKNOWN_ENCODING",
+      );
+    this.#defaultEncoding = encoding;
+    return this;
   }
   get writable(): boolean {
     return !this.destroyed && !this.writableEnded && this.errored === null;
@@ -333,8 +346,9 @@ export interface ReadableOptions extends StreamOptions {
   readonly preserveStrings?: boolean;
   readonly read?: (size: number) => void;
 }
+type WritableStream = Writable | Transform;
 interface Pipe {
-  readonly destination: Writable;
+  readonly destination: WritableStream;
   readonly remove: () => void;
 }
 export class Readable<T = unknown> extends Stream {
@@ -352,7 +366,8 @@ export class Readable<T = unknown> extends Stream {
   #reading = false;
   #scheduled = false;
   readonly #pipes: Pipe[] = [];
-  readonly #blocked = new Set<Writable>();
+  readonly #blocked = new Set<WritableStream>();
+  #decoder: StringDecoder | undefined = undefined;
   constructor(options: ReadableOptions = {}) {
     super(options);
     this.readableObjectMode = options.objectMode === true;
@@ -385,10 +400,38 @@ export class Readable<T = unknown> extends Stream {
       this.destroy(failure(error));
     }
   }
+  setEncoding(encoding: string): Readable<T> {
+    const decoder = new StringDecoder(encoding);
+    this.#decoder = decoder;
+    const data: Buffered[] = [];
+    let length = 0;
+    for (const item of this.#buffer) {
+      if (item === undefined) continue;
+      const value = item.value;
+      const text =
+        value instanceof Uint8Array ? decoder.write(value) : String(value);
+      if (text.length > 0) data.push({ value: text, size: text.length });
+      length += text.length;
+    }
+    this.#buffer.splice(0, this.#buffer.length, ...data);
+    this.readableLength = length;
+    return this;
+  }
+  #enqueue(item: Buffered): void {
+    if (item.size === 0) return;
+    this.#buffer.push(item);
+    this.readableLength += item.size;
+    if (this.listenerCount("readable") > 0)
+      turn(() => {
+        if (!this.destroyed) this.emit("readable");
+      });
+  }
   push(chunk: T | null, encoding: string = "utf8"): boolean {
     if (this.destroyed) return false;
     this.#reading = false;
     if (chunk === null) {
+      const tail = this.#decoder?.end() ?? "";
+      this.#enqueue({ value: tail, size: tail.length });
       this.#ending = true;
       this.#endIfEmpty();
     } else if (this.#ending) {
@@ -404,14 +447,11 @@ export class Readable<T = unknown> extends Stream {
         this.#preserveStrings && typeof chunk === "string"
           ? { value: chunk, size: chunk.length }
           : normalize(chunk, this.readableObjectMode, encoding);
-      if (item.size !== 0) {
-        this.#buffer.push(item);
-        this.readableLength += item.size;
-        if (this.listenerCount("readable") > 0)
-          turn(() => {
-            if (!this.destroyed) this.emit("readable");
-          });
-      }
+      const decoder = this.#decoder;
+      if (decoder !== undefined && item.value instanceof Uint8Array) {
+        const text = decoder.write(item.value);
+        this.#enqueue({ value: text, size: text.length });
+      } else this.#enqueue(item);
     }
     this.#change.notify();
     if (this.readableFlowing === true) this.#scheduleFlow();
@@ -429,14 +469,23 @@ export class Readable<T = unknown> extends Stream {
       this.readableEnded = true;
       this.emit("end");
       this.#change.notify();
-      if (this.autoDestroy) this.destroy();
+      if (
+        this.autoDestroy &&
+        (!(this instanceof Transform) || this.writableFinished)
+      )
+        this.destroy();
     });
   }
   read(): unknown {
     if (this.destroyed) return null;
-    if (this.readableLength <= this.readableHighWaterMark) this.#request();
+    if (this.#buffer.length === 0) this.#request();
     const item = this.#buffer.shift();
     if (item !== undefined) this.readableLength -= item.size;
+    if (
+      this.readableLength < this.readableHighWaterMark ||
+      this.readableLength === 0
+    )
+      this.#request();
     this.#endIfEmpty();
     return item === undefined ? null : item.value;
   }
@@ -486,7 +535,7 @@ export class Readable<T = unknown> extends Stream {
   isPaused(): boolean {
     return this.readableFlowing === false;
   }
-  pipe<W extends Writable>(
+  pipe<W extends WritableStream>(
     destination: W,
     options?: { readonly end?: boolean },
   ): W {
@@ -504,7 +553,11 @@ export class Readable<T = unknown> extends Stream {
       if (this.#blocked.size === 0 && this.#pipes.length > 0) this.resume();
     };
     const end = (): void => {
-      if (options?.end !== false) destination.end();
+      if (
+        options?.end !== false &&
+        (!(destination instanceof Writable) || destination.endOnPipe)
+      )
+        destination.end();
       else this.unpipe(destination);
     };
     const remove = (): void => {
@@ -540,7 +593,7 @@ export class Readable<T = unknown> extends Stream {
     else this.resume();
     return destination;
   }
-  unpipe(destination?: Writable): Readable<T> {
+  unpipe(destination?: WritableStream): Readable<T> {
     for (const pipe of this.#pipes.slice()) {
       if (
         pipe === undefined ||
@@ -653,10 +706,155 @@ export class Readable<T = unknown> extends Stream {
   }
 }
 
+export type TransformCallback = (error?: Error | null, chunk?: unknown) => void;
+export interface TransformOptions extends StreamOptions {
+  readonly readableHighWaterMark?: number | undefined;
+  readonly writableHighWaterMark?: number | undefined;
+  readonly readableObjectMode?: boolean;
+  readonly writableObjectMode?: boolean;
+  readonly defaultEncoding?: string;
+  readonly transform?: (
+    chunk: unknown,
+    encoding: string,
+    done: TransformCallback,
+  ) => void;
+  readonly flush?: (done: TransformCallback) => void;
+}
+
+export class Transform extends Readable {
+  readonly #sink: Writable;
+  readonly #transformHook: TransformOptions["transform"];
+  readonly #flushHook: TransformOptions["flush"];
+  #waiting: Completion | undefined = undefined;
+  constructor(options: TransformOptions = {}) {
+    super({
+      ...options,
+      highWaterMark: options.readableHighWaterMark ?? options.highWaterMark,
+      objectMode: options.readableObjectMode ?? options.objectMode,
+    });
+    this.#transformHook = options.transform;
+    this.#flushHook = options.flush;
+    this.#sink = new Writable({
+      highWaterMark: options.writableHighWaterMark ?? options.highWaterMark,
+      objectMode: options.writableObjectMode ?? options.objectMode,
+      defaultEncoding: options.defaultEncoding,
+      autoDestroy: false,
+      emitClose: false,
+      write: (chunk, encoding, done): void => {
+        const before = this.readableLength;
+        this._transform(chunk, encoding, (error, item) => {
+          if (error !== undefined && error !== null) {
+            done(error);
+            return;
+          }
+          if (item !== undefined && item !== null) this.push(item);
+          if (
+            this.readableLength > before &&
+            this.readableLength >= this.readableHighWaterMark &&
+            !this.destroyed
+          )
+            this.#waiting = done;
+          else done();
+        });
+      },
+      final: (done): void => {
+        this._flush((error, item) => {
+          if (error !== undefined && error !== null) {
+            done(error);
+            return;
+          }
+          if (item !== undefined && item !== null) this.push(item);
+          this.push(null);
+          done();
+        });
+      },
+    });
+    this.#sink.on("drain", () => {
+      this.emit("drain");
+    });
+    this.#sink.on("prefinish", () => {
+      this.emit("prefinish");
+    });
+    this.#sink.on("finish", () => {
+      this.emit("finish");
+      if (this.autoDestroy && this.readableEnded) this.destroy();
+    });
+    this.#sink.on("error", (error) => {
+      this.destroy(failure(error));
+    });
+  }
+  override _read(_size: number): void {
+    const waiting = this.#waiting;
+    this.#waiting = undefined;
+    waiting?.();
+  }
+  _transform(chunk: unknown, encoding: string, done: TransformCallback): void {
+    if (this.#transformHook !== undefined)
+      this.#transformHook.call(this, chunk, encoding, done);
+    else
+      done(
+        codedError(
+          new Error("_transform() is not implemented"),
+          "ERR_METHOD_NOT_IMPLEMENTED",
+        ),
+      );
+  }
+  _flush(done: TransformCallback): void {
+    if (this.#flushHook !== undefined) this.#flushHook.call(this, done);
+    else done();
+  }
+  get writable(): boolean {
+    return this.#sink.writable;
+  }
+  get writableEnded(): boolean {
+    return this.#sink.writableEnded;
+  }
+  get writableFinished(): boolean {
+    return this.#sink.writableFinished;
+  }
+  get writableNeedDrain(): boolean {
+    return this.#sink.writableNeedDrain;
+  }
+  get writableLength(): number {
+    return this.#sink.writableLength;
+  }
+  get writableHighWaterMark(): number {
+    return this.#sink.writableHighWaterMark;
+  }
+  get writableObjectMode(): boolean {
+    return this.#sink.writableObjectMode;
+  }
+  write(
+    chunk: unknown,
+    encoding?: string | Completion,
+    callback?: Completion,
+  ): boolean {
+    return this.#sink.write(chunk, encoding, callback);
+  }
+  end(
+    chunk?: unknown,
+    encoding?: string | Completion,
+    callback?: Completion,
+  ): Transform {
+    this.#sink.end(chunk, encoding, callback);
+    return this;
+  }
+  setDefaultEncoding(encoding: string): Transform {
+    this.#sink.setDefaultEncoding(encoding);
+    return this;
+  }
+  override destroy(error?: Error | null): Transform {
+    this.#waiting = undefined;
+    super.destroy(error);
+    this.#sink.destroy(error);
+    return this;
+  }
+}
+
 export interface FinishedOptions {
   readonly readable?: boolean;
   readonly writable?: boolean;
-  readonly signal?: AbortSignal;
+  readonly signal?: AbortSignal | undefined;
   readonly cleanup?: boolean;
 }
 export function finished(
@@ -700,7 +898,7 @@ export function finished(
       options.readable === false ||
       stream.readableEnded;
     const written =
-      !(stream instanceof Writable) ||
+      (!(stream instanceof Writable) && !(stream instanceof Transform)) ||
       options.writable === false ||
       stream.writableFinished;
     if (
@@ -728,67 +926,118 @@ export function finished(
 }
 
 export interface PipelineOptions {
-  readonly signal?: AbortSignal;
+  readonly signal?: AbortSignal | undefined;
   readonly end?: boolean;
 }
 export function pump(
   source: Readable,
-  destination: Writable,
+  destination: WritableStream,
   options: PipelineOptions = {},
+  middle: readonly Transform[] = [],
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    const stages = [source, ...middle, destination];
+    const endDestination =
+      options.end !== false &&
+      (!(destination instanceof Writable) || destination.endOnPipe);
     let settled = false;
+    let remaining = stages.length;
     const signal = options.signal;
+    let abort: Record<symbol, () => void> | undefined;
+    const cleanup: (() => void)[] = [];
     function finishPipeline(error?: Error | null): void {
       if (settled) return;
+      if (error === undefined || error === null) {
+        remaining--;
+        if (remaining > 0) return;
+      }
       settled = true;
+      abort?.[Symbol.dispose]?.();
       if (error !== undefined && error !== null) {
-        source.destroy(error);
-        destination.destroy(error);
-        void Promise.all([source.waitClosed(), destination.waitClosed()]).then(
-          () => reject(error),
-        );
-      } else resolve();
+        for (const stage of stages) stage?.destroy(error);
+        void Promise.all(stages.map((stage) => stage.waitClosed())).then(() => {
+          for (const dispose of cleanup) dispose?.();
+          reject(error);
+        });
+      } else {
+        for (const dispose of cleanup) dispose?.();
+        resolve();
+      }
     }
-    // Attach both error observers before starting the producer.
-    finished(source, {}, (error): void => {
-      if (error !== undefined && error !== null) finishPipeline(error);
-      else if (options.end === false) finishPipeline();
-    });
-    finished(destination, {}, finishPipeline);
+    for (const stage of stages) {
+      if (stage === undefined) continue;
+      const monitored = endDestination || stage !== destination;
+      if (monitored) cleanup.push(finished(stage, {}, finishPipeline));
+      else {
+        remaining--;
+        const error = (cause: unknown): void => finishPipeline(failure(cause));
+        stage.on("error", error);
+        cleanup.push(() => {
+          stage.off("error", error);
+        });
+      }
+    }
     if (signal !== undefined) {
       if (signal.aborted) {
         finishPipeline(abortError(signal.reason));
         return;
       }
-      const abort = addAbortListener(signal, () =>
+      abort = addAbortListener(signal, () =>
         finishPipeline(abortError(signal.reason)),
       );
-      destination.once("close", () => abort[Symbol.dispose]?.());
-      source.once("end", () => {
-        if (options.end === false) abort[Symbol.dispose]?.();
-      });
     }
-    source.pipe(destination, options);
+    let sink = destination;
+    for (let index = middle.length - 1; index >= 0; index--) {
+      const stage = middle[index];
+      if (stage === undefined) continue;
+      stage.pipe(sink, sink === destination ? options : undefined);
+      sink = stage;
+    }
+    source.pipe(sink, sink === destination ? options : undefined);
   });
 }
-export function pipeline(
-  source: Readable | Iterable<unknown> | AsyncIterable<unknown>,
-  destination: Writable,
-  callback: Completion,
-): Writable {
+
+type PipelineSource = Readable | Iterable<unknown> | AsyncIterable<unknown>;
+export function pipelineStages(
+  source: PipelineSource,
+  stages: unknown[],
+  options?: PipelineOptions,
+): { stream: WritableStream; completion: Promise<void> } {
+  const destination = stages.pop();
+  if (!(destination instanceof Writable) && !(destination instanceof Transform))
+    throw invalidArgument("destination", "a writable stream", destination);
+  const middle: Transform[] = [];
+  for (const stage of stages) {
+    if (!(stage instanceof Transform))
+      throw invalidArgument("stream", "a transform stream", stage);
+    middle.push(stage);
+  }
   const input = source instanceof Readable ? source : Readable.from(source);
-  void pump(input, destination).then(
+  return {
+    stream: destination,
+    completion: pump(input, destination, options, middle),
+  };
+}
+export function pipeline(
+  source: PipelineSource,
+  ...stages: unknown[]
+): WritableStream {
+  const callback = stages.pop();
+  if (typeof callback !== "function")
+    throw invalidArgument("callback", "of type function", callback);
+  const result = pipelineStages(source, stages);
+  void result.completion.then(
     () => callback(),
     (error: unknown) => callback(failure(error)),
   );
-  return destination;
+  return result.stream;
 }
 
 const streams = Object.assign(Stream, {
   Stream,
   Readable,
   Writable,
+  Transform,
   finished,
   pipeline,
   addAbortSignal,

@@ -62,6 +62,7 @@ export const unsafeForeignMemoryModules: readonly string[] = [
   "packages/native-runtime/src/node/fs-syscalls.ts",
   "packages/native-runtime/src/node/posix-process.ts",
   "packages/native-runtime/src/node/sqlite-host.ts",
+  "packages/native-runtime/src/node/compression-host.ts",
 
   "packages/native-runtime/src/node/zlib.ts",
   "packages/native-runtime/src/node/crypto-jobs.ts",
@@ -89,6 +90,7 @@ export function checkBoundaries(
     "fs-streams.ts",
     "fs-watch.ts",
     "fs-turn.ts",
+    "descriptor-streams.ts",
   ])
     builtinFiles.add("packages/native-runtime/src/node/" + file);
   const byName = new Map(packages.map((p) => [p.name, p]));
