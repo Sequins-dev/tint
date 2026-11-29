@@ -81,6 +81,13 @@ export function checkBoundaries(
     if (builtin.source !== undefined)
       builtinSources.set(builtin.specifier, builtin.source);
   const builtinFiles = new Set(builtinSources.values());
+  for (const file of [
+    "fs-sync.ts",
+    "fs-streams.ts",
+    "fs-watch.ts",
+    "fs-turn.ts",
+  ])
+    builtinFiles.add("packages/native-runtime/src/node/" + file);
   const byName = new Map(packages.map((p) => [p.name, p]));
   if (byName.size !== packages.length) errors.push("duplicate package name");
   const exportsByName = new Map<string, readonly PublicPackageExport[]>();

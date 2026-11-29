@@ -126,6 +126,7 @@ function normalize(
 }
 
 export interface WritableOptions extends StreamOptions {
+  readonly defaultEncoding?: string | undefined;
   readonly write?: (chunk: Chunk, encoding: string, done: Completion) => void;
   readonly final?: (done: Completion) => void;
 }
@@ -142,6 +143,7 @@ export class Writable extends Stream {
   writableFinished = false;
   readonly #writeHook: WritableOptions["write"];
   readonly #finalHook: WritableOptions["final"];
+  readonly #defaultEncoding: string;
   readonly #pending: WriteEntry[] = [];
   #active: WriteEntry | undefined = undefined;
   #finalizing = false;
@@ -155,6 +157,7 @@ export class Writable extends Stream {
     );
     this.#writeHook = options.write;
     this.#finalHook = options.final;
+    this.#defaultEncoding = options.defaultEncoding ?? "utf8";
   }
   get writable(): boolean {
     return !this.destroyed && !this.writableEnded && this.errored === null;
@@ -199,7 +202,7 @@ export class Writable extends Stream {
     const value = normalize(
       chunk,
       this.writableObjectMode,
-      typeof encoding === "string" ? encoding : "utf8",
+      typeof encoding === "string" ? encoding : this.#defaultEncoding,
     );
     this.writableLength += value.size;
     const room = this.writableLength < this.writableHighWaterMark;
@@ -327,6 +330,7 @@ export class Writable extends Stream {
 }
 
 export interface ReadableOptions extends StreamOptions {
+  readonly preserveStrings?: boolean;
   readonly read?: (size: number) => void;
 }
 interface Pipe {
@@ -340,6 +344,7 @@ export class Readable<T = unknown> extends Stream {
   readableEnded = false;
   readableFlowing: boolean | null = null;
   readonly #readHook: ReadableOptions["read"];
+  readonly #preserveStrings: boolean;
   readonly #buffer: Buffered[] = [];
   readonly #change = new StreamChange();
   #ending = false;
@@ -356,6 +361,7 @@ export class Readable<T = unknown> extends Stream {
       this.readableObjectMode ? 16 : 65536,
     );
     this.#readHook = options.read;
+    this.#preserveStrings = options.preserveStrings === true;
   }
   get readable(): boolean {
     return !this.destroyed && !this.readableEnded;
@@ -394,7 +400,10 @@ export class Readable<T = unknown> extends Stream {
       );
       return false;
     } else {
-      const item = normalize(chunk, this.readableObjectMode, encoding);
+      const item =
+        this.#preserveStrings && typeof chunk === "string"
+          ? { value: chunk, size: chunk.length }
+          : normalize(chunk, this.readableObjectMode, encoding);
       if (item.size !== 0) {
         this.#buffer.push(item);
         this.readableLength += item.size;

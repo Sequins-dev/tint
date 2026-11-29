@@ -120,8 +120,20 @@ Directory reads preserve raw filename bytes for buffer encoding. Synchronous
 `Dir` iterates a directory snapshot, and the POSIX stat layout supplies
 birth times on Darwin. Linux birth times, forced file cloning, removal retry
 delays, and unusual non-UTF-8 names in recursive copy and canonicalization
-remain follow-ups. M3.P2 takes async callbacks, promises, FileHandle, file
-streams and watchers.
+remain follow-ups.
+
+M3.P2 schedules callbacks and promises on the owning isolate and reuses the
+POSIX bindings for descriptors and metadata. The current backend runs blocking
+syscalls on that isolate. File operations check abort signals before starting
+I/O. Moving blocking requests to an off-isolate executor and checking
+cancellation between chunks remain follow-ups.
+
+File and directory watchers sample metadata on isolate timers on all three
+POSIX targets. They detect changes between samples, so transient changes can
+coalesce or disappear. Kernel notifications, exact rename pairs, raw
+non-UTF-8 names, and promise watcher queue options remain follow-ups. Async
+directory handles iterate the M3.P1 snapshot. FileHandle line iteration is
+deferred until `node:readline` is available.
 
 ## Milestone 4 · Network I/O
 

@@ -7,6 +7,7 @@
   "include": [
     "types/runtime-events-typecheck.ts",
     "types/runtime-node-fs.d.ts",
+    "types/runtime-node-fs-promises.d.ts",
     "types/runtime-fs-typecheck.ts",
     "types/runtime-events.d.ts",
     "types/web-events.d.ts",

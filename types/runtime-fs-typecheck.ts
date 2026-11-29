@@ -1,5 +1,6 @@
 import fs, { type SystemError, BigIntStats, constants } from "node:fs";
 import { Buffer } from "node:buffer";
+import promises, { open, type FileHandle } from "node:fs/promises";
 
 const path = new URL("file:///tmp/tint");
 const fd = fs.openSync(path, constants.O_RDONLY);
@@ -25,5 +26,26 @@ try {
 void [inode, contents, text, bufferName, native, blocks];
 // @ts-expect-error paths exclude numbers except APIs that accept descriptors
 fs.statSync(3);
-// @ts-expect-error no async filesystem bindings in this phase
-fs.promises;
+
+export async function typedFilesystem(path: URL): Promise<void> {
+  const identical: typeof promises = fs.promises;
+  const handle: FileHandle = await open(path, "r");
+  try {
+    const bytes = new Uint8Array(32);
+    const result: { bytesRead: number; buffer: Uint8Array } = await handle.read(
+      bytes,
+      { position: 0n },
+    );
+    const text: string = await identical.readFile(path, "utf8");
+    const directory = await identical.opendir(path);
+    for await (const entry of directory) entry.isFile();
+    fs.readFile(path, "utf8", (error, value) => {
+      if (error === null) value.toUpperCase();
+    });
+    void [result, text, handle.createReadStream(), handle.readableWebStream()];
+  } finally {
+    await handle[Symbol.asyncDispose]();
+  }
+  // @ts-expect-error promises.open accepts paths, not descriptor numbers
+  await open(3);
+}
