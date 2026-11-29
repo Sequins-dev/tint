@@ -15,6 +15,7 @@ import {
   cohortStatusFailed,
   cohortStatusUnchanged,
   createByteWriter,
+  createCohortGenerationBodySource,
   createFunctionStore,
   createMemorySpillBackend,
   createPackedVocabulary,
@@ -23,7 +24,10 @@ import {
   encodeCohortRangeReply,
   encodeFunction,
   openFunctionCohort,
+  packCohortGeneration,
   packFunctionCohort,
+  writeByte,
+  writtenBytes,
   type FunctionStore,
   type SpillPolicy,
 } from "@tint/ir/storage";
@@ -1440,4 +1444,97 @@ test("function cohort packs with sealed vocabulary, preserves foreign/debug fide
     badStatus = status;
   });
   assert.equal(badStatus, cohortStatusFailed);
+});
+
+test("cohort packing returns zero-copy used-prefix views while writtenBytes keeps snapshot semantics", () => {
+  // writtenBytes must retain snapshot isolation for mutable ByteWriter callers.
+  const writer = createByteWriter(32);
+  writeByte(writer, 11);
+  writeByte(writer, 22);
+  const snapshot = writtenBytes(writer);
+  assert.equal(snapshot.byteLength, 2);
+  assert.equal(snapshot.buffer.byteLength, 2);
+  writer.bytes[0] = 99;
+  writeByte(writer, 33);
+  assert.deepEqual([...snapshot], [11, 22]);
+
+  // packFunctionCohort returns used-prefix views over the retired writer
+  // backing (byteOffset === 0, byteLength === length < buffer.byteLength when
+  // writer capacity has slack) and copies cleanly into exact-length wire views.
+  const fns: FunctionIR[] = [everyKind(0), minimal(1), minimal(2)];
+  const packed = packFunctionCohort(fns.slice(), undefined, true);
+  assert.equal(packed.bodies.byteOffset, 0);
+  assert.equal(packed.bodies.byteLength, packed.bodies.length);
+  assert.ok(packed.bodies.buffer.byteLength > packed.bodies.byteLength);
+  assert.equal(packed.header.byteOffset, 0);
+  assert.equal(packed.header.byteLength, packed.header.length);
+  assert.ok(packed.header.buffer.byteLength > packed.header.byteLength);
+
+  // Poison spare capacity beyond logical length to prove no consumer reads it.
+  const bodyBacking = new Uint8Array(packed.bodies.buffer);
+  bodyBacking.fill(0xff, packed.bodies.length);
+  const headerBacking = new Uint8Array(packed.header.buffer);
+  headerBacking.fill(0xff, packed.header.length);
+
+  // Copy into an exact-length wire buffer (matching coordinator mapMemory handoff).
+  const wire = new Uint8Array(packed.header.length + packed.bodies.length);
+  wire.set(packed.header, 0);
+  wire.set(packed.bodies, packed.header.length);
+  const openedFromView = openFunctionCohort(packed.header, packed.bodies);
+  const openedFromWire = openFunctionCohort(
+    wire.subarray(0, packed.header.length),
+    wire.subarray(packed.header.length),
+  );
+  for (let i = 0; i < fns.length; i++) {
+    assert.deepStrictEqual(
+      withoutUndefined(openedFromView.decode(i)),
+      withoutUndefined(fns[i]),
+    );
+    assert.deepStrictEqual(
+      withoutUndefined(openedFromWire.decode(i)),
+      withoutUndefined(fns[i]),
+    );
+  }
+
+  // Empty cohort releases its backing completely (length === 0, backing 0).
+  const emptyPacked = packFunctionCohort(
+    fns.slice(),
+    new Uint8Array([0, 0, 0]),
+    true,
+  );
+  assert.equal(emptyPacked.bodies.length, 0);
+  assert.equal(emptyPacked.bodies.buffer.byteLength, 0);
+
+  // packCohortGeneration also uses zero-copy views for selected and unselected
+  // bodies, respects logical length, and releases empty unselected backing.
+  const gen = packCohortGeneration(
+    fns.slice(),
+    new Uint8Array([1, 0, 1]),
+    true,
+  );
+  assert.equal(gen.cohort.bodies.byteOffset, 0);
+  assert.ok(gen.cohort.bodies.buffer.byteLength > gen.cohort.bodies.byteLength);
+  assert.equal(gen.unselectedBodies.byteOffset, 0);
+  assert.ok(
+    gen.unselectedBodies.buffer.byteLength > gen.unselectedBodies.byteLength,
+  );
+  new Uint8Array(gen.cohort.bodies.buffer).fill(0xee, gen.cohort.bodies.length);
+  new Uint8Array(gen.unselectedBodies.buffer).fill(
+    0xdd,
+    gen.unselectedBodies.length,
+  );
+  const source = createCohortGenerationBodySource(fns.length, gen);
+  for (let i = 0; i < fns.length; i++) {
+    assert.deepStrictEqual(
+      withoutUndefined(source.get(i)),
+      withoutUndefined(fns[i]),
+    );
+  }
+  const allSelectedGen = packCohortGeneration(
+    fns.slice(),
+    new Uint8Array([1, 1, 1]),
+    true,
+  );
+  assert.equal(allSelectedGen.unselectedBodies.length, 0);
+  assert.equal(allSelectedGen.unselectedBodies.buffer.byteLength, 0);
 });
