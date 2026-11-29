@@ -19,11 +19,13 @@ export {
   cohortStatusChanged,
   cohortStatusFailed,
   cohortStatusUnchanged,
+  createCohortGenerationBodySource,
   decodeCohortBatchRangeEntries,
   decodeCohortRangeEntries,
   encodeCohortBatchRangeReply,
   encodeCohortRangeReply,
   openFunctionCohort,
+  packCohortGeneration,
   packFunctionCohort,
   readPackedVocabulary,
   writePackedVocabulary,
@@ -31,6 +33,7 @@ export {
   type CohortKernelResult,
   type CohortRange,
   type OpenedFunctionCohort,
+  type PackedCohortGeneration,
   type PackedFunctionCohort,
 } from "./cohort.ts";
 export {

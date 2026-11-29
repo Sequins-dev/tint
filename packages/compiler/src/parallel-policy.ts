@@ -218,6 +218,7 @@ export const cohortPassSSAConstants: number = 1;
 export const cohortPassReuseUnionReads: number = 2;
 export const cohortPassFinalLocalBatch: number = 3;
 export const cohortPassArraySelectionLocalBatch: number = 4;
+export const cohortPassSelectedLocalCleanup: number = 5;
 /** Minimum selected IR weight to justify spawning cohort workers. */
 export const minCohortTotalWeight: number = 8192;
 /** Packed single-function size threshold isolated into its own 1-function job. */
@@ -260,7 +261,8 @@ export function cohortSerialOversizedBodyBytesForPass(
   }
   if (
     passCode === cohortPassFinalLocalBatch ||
-    passCode === cohortPassArraySelectionLocalBatch
+    passCode === cohortPassArraySelectionLocalBatch ||
+    passCode === cohortPassSelectedLocalCleanup
   ) {
     const scaled = Math.floor(workerHeapBytes / 512);
     if (scaled < defaultCohortSingleJobBodyBytes)
@@ -531,6 +533,9 @@ export interface WorkerCohortInitPayload {
   readonly ranges: readonly CohortRange[];
   /** Selected-array indices seeded with initial change flags for multi-pass batches. */
   readonly seedIndices?: readonly number[];
+  /** Byte length of the immutable transitive effect table appended to the
+   * cohort wire after `headerBytes + bodyBytes` (`selected-local-cleanup`). */
+  readonly effectsBytes?: number;
 }
 
 export interface WorkerCohortJobPayload {
@@ -815,6 +820,8 @@ export function encodeCohortInitMessage(
   }
   if (payload.passCode === cohortPassFinalLocalBatch)
     writeNumberList(writer, seedIndices ?? []);
+  else if (payload.passCode === cohortPassSelectedLocalCleanup)
+    writeUnsigned(writer, payload.effectsBytes ?? 0);
   return writtenBytes(writer);
 }
 
@@ -836,7 +843,51 @@ export function decodeCohortInitMessage(
     const seedIndices = readNumberList(reader);
     return { wireBase, headerBytes, bodyBytes, passCode, ranges, seedIndices };
   }
+  if (passCode === cohortPassSelectedLocalCleanup) {
+    const effectsBytes = readUnsigned(reader);
+    return {
+      wireBase,
+      headerBytes,
+      bodyBytes,
+      passCode,
+      ranges,
+      effectsBytes,
+    };
+  }
   return { wireBase, headerBytes, bodyBytes, passCode, ranges };
+}
+
+/** Write a readonly transitive effect table as little-endian uint32 bytes
+ * into `target` starting at `offset` (4 * effects.length bytes). */
+export function writeEffectTableBytes(
+  target: Uint8Array,
+  offset: number,
+  effects: Uint32Array,
+): void {
+  let cursor = offset;
+  for (let i = 0; i < effects.length; i++) {
+    const value = effects[i] ?? 0;
+    target[cursor++] = value & 0xff;
+    target[cursor++] = (value >>> 8) & 0xff;
+    target[cursor++] = (value >>> 16) & 0xff;
+    target[cursor++] = (value >>> 24) & 0xff;
+  }
+}
+
+/** Read a little-endian uint32 effect table from immutable shared wire bytes. */
+export function readEffectTableBytes(bytes: Uint8Array): Uint32Array {
+  if ((bytes.length & 3) !== 0) throw "invalid effect table byte length";
+  const count = bytes.length >>> 2;
+  const table = new Uint32Array(count);
+  let cursor = 0;
+  for (let i = 0; i < count; i++) {
+    const b0 = bytes[cursor++] ?? 0;
+    const b1 = bytes[cursor++] ?? 0;
+    const b2 = bytes[cursor++] ?? 0;
+    const b3 = bytes[cursor++] ?? 0;
+    table[i] = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+  }
+  return table;
 }
 
 export function encodeCohortJobMessage(

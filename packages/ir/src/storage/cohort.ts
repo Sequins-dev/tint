@@ -6,7 +6,7 @@ import type {
   ForeignResult,
 } from "../scalar/foreign.ts";
 import type { HostOperation } from "../scalar/host.ts";
-import type { FunctionIR } from "../scalar/model.ts";
+import type { FunctionBodySource, FunctionIR } from "../scalar/model.ts";
 import {
   createByteReader,
   createByteWriter,
@@ -48,6 +48,13 @@ export interface PackedFunctionCohort {
   readonly totalWeight: number;
   readonly maxBodyBytes: number;
   readonly vocabulary: PackedVocabulary;
+}
+
+export interface PackedCohortGeneration {
+  readonly cohort: PackedFunctionCohort;
+  readonly unselectedIds: Uint32Array;
+  readonly unselectedOffsets: Uint32Array;
+  readonly unselectedBodies: Uint8Array;
 }
 
 export interface OpenedFunctionCohort {
@@ -667,6 +674,151 @@ export function packFunctionCohort(
     totalWeight,
     maxBodyBytes,
     vocabulary,
+  };
+}
+
+/** Progressively pack an entire module generation against one shared sealed
+ * vocabulary, partitioning selected functions into a worker-ready
+ * `PackedFunctionCohort` and unselected functions into a separate contiguous
+ * buffer so whole-module analyses (such as `summarizeEffects`) can read all
+ * bodies through a `FunctionBodySource` without retaining decoded IR, and the
+ * unselected buffer can be spilled before worker admission. */
+export function packCohortGeneration(
+  functions: (FunctionIR | undefined)[],
+  selected: Uint8Array,
+  releaseAll: boolean,
+  weightOf?: (fn: FunctionIR) => number,
+): PackedCohortGeneration {
+  const selectedList: number[] = [];
+  const unselectedList: number[] = [];
+  for (let id = 0; id < functions.length; id++) {
+    if (selected[id] === 1) selectedList.push(id);
+    else unselectedList.push(id);
+  }
+  const selectedCount = selectedList.length;
+  const unselectedCount = unselectedList.length;
+  const selectedIds = new Uint32Array(selectedCount);
+  const offsets = new Uint32Array(selectedCount * 2);
+  const weights = new Uint32Array(selectedCount);
+  const unselectedIds = new Uint32Array(unselectedCount);
+  const unselectedOffsets = new Uint32Array(unselectedCount * 2);
+  const vocabulary = createPackedVocabulary();
+  const bodyWriter = createByteWriter(
+    Math.min(16 * 1048576, Math.max(4096, selectedCount * 256)),
+  );
+  const unselectedWriter = createByteWriter(
+    Math.min(16 * 1048576, Math.max(1024, unselectedCount * 256)),
+  );
+  let totalWeight = 0,
+    maxBodyBytes = 0,
+    selIndex = 0,
+    unselIndex = 0;
+  for (let id = 0; id < functions.length; id++) {
+    const fn = functions[id];
+    if (fn === undefined) throw "cohort generation function invariant";
+    if (selected[id] === 1) {
+      selectedIds[selIndex] = id;
+      const rawWeight =
+        weightOf !== undefined ? weightOf(fn) : functionWeight(fn);
+      const weight =
+        rawWeight < 1 ? 1 : rawWeight > 2147483647 ? 2147483647 : rawWeight;
+      weights[selIndex] = weight;
+      totalWeight += weight;
+      const start = bodyWriter.length;
+      encodeFunction(bodyWriter, vocabulary, fn);
+      const end = bodyWriter.length;
+      offsets[selIndex * 2] = start;
+      offsets[selIndex * 2 + 1] = end;
+      const size = end - start;
+      if (size > maxBodyBytes) maxBodyBytes = size;
+      selIndex++;
+    } else {
+      unselectedIds[unselIndex] = id;
+      const start = unselectedWriter.length;
+      encodeFunction(unselectedWriter, vocabulary, fn);
+      const end = unselectedWriter.length;
+      unselectedOffsets[unselIndex * 2] = start;
+      unselectedOffsets[unselIndex * 2 + 1] = end;
+      unselIndex++;
+    }
+    if (releaseAll) functions[id] = undefined;
+  }
+  const headerWriter = createByteWriter(
+    Math.max(1024, selectedCount * 12 + 256),
+  );
+  writeByte(headerWriter, cohortFormatVersion);
+  writeUnsigned(headerWriter, selectedCount);
+  for (let index = 0; index < selectedCount; index++) {
+    writeUnsigned(headerWriter, selectedIds[index] ?? 0);
+    writeUnsigned(headerWriter, offsets[index * 2] ?? 0);
+    writeUnsigned(headerWriter, offsets[index * 2 + 1] ?? 0);
+  }
+  writePackedVocabulary(headerWriter, vocabulary);
+  return {
+    cohort: {
+      header: writtenBytes(headerWriter),
+      bodies: writtenBytes(bodyWriter),
+      selectedIds,
+      offsets,
+      weights,
+      totalWeight,
+      maxBodyBytes,
+      vocabulary,
+    },
+    unselectedIds,
+    unselectedOffsets,
+    unselectedBodies: writtenBytes(unselectedWriter),
+  };
+}
+
+/** Indexed `FunctionBodySource` over a packed cohort generation's selected and
+ * unselected byte buffers, decoding on demand with zero body retention. */
+export function createCohortGenerationBodySource(
+  moduleFunctionCount: number,
+  generation: PackedCohortGeneration,
+): FunctionBodySource {
+  const selectedIds = generation.cohort.selectedIds;
+  const selectedOffsets = generation.cohort.offsets;
+  const selectedBodies = generation.cohort.bodies;
+  const unselectedIds = generation.unselectedIds;
+  const unselectedOffsets = generation.unselectedOffsets;
+  const unselectedBodies = generation.unselectedBodies;
+  const vocabulary = generation.cohort.vocabulary;
+  const selectedIndexById = new Int32Array(moduleFunctionCount).fill(-1);
+  for (let idx = 0; idx < selectedIds.length; idx++) {
+    const id = selectedIds[idx];
+    if (id !== undefined && id < moduleFunctionCount)
+      selectedIndexById[id] = idx;
+  }
+  const unselectedIndexById = new Int32Array(moduleFunctionCount).fill(-1);
+  for (let idx = 0; idx < unselectedIds.length; idx++) {
+    const id = unselectedIds[idx];
+    if (id !== undefined && id < moduleFunctionCount)
+      unselectedIndexById[id] = idx;
+  }
+  return {
+    get: (id: number): FunctionIR => {
+      if (!Number.isInteger(id) || id < 0 || id >= moduleFunctionCount)
+        throw "missing cohort generation body";
+      const selIdx = selectedIndexById[id] ?? -1;
+      if (selIdx >= 0) {
+        const first = selectedOffsets[selIdx * 2],
+          end = selectedOffsets[selIdx * 2 + 1];
+        if (first === undefined || end === undefined)
+          throw "missing selected cohort generation body";
+        return decodeFunction(selectedBodies, first, end, vocabulary);
+      }
+      const unselIdx = unselectedIndexById[id] ?? -1;
+      if (unselIdx >= 0) {
+        const first = unselectedOffsets[unselIdx * 2],
+          end = unselectedOffsets[unselIdx * 2 + 1];
+        if (first === undefined || end === undefined)
+          throw "missing unselected cohort generation body";
+        return decodeFunction(unselectedBodies, first, end, vocabulary);
+      }
+      throw "missing cohort generation body";
+    },
+    release: (_id: number): void => {},
   };
 }
 
