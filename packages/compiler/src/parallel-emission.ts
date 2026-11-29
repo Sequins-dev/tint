@@ -8,6 +8,7 @@ import {
 } from "@tint/codegen/aarch64/scalar";
 import {
   foldSSAConstants,
+  reuseUnionReads,
   unboundedWork,
   type FunctionCohortExecutor,
   type FunctionCohortRequest,
@@ -22,6 +23,7 @@ import {
   encodeCohortRangeReply,
   openFunctionCohort,
   packFunctionCohort,
+  type CohortKernelResult,
   type CohortRange,
   type OpenedFunctionCohort,
   type PackedFunctionCohort,
@@ -60,8 +62,9 @@ import {
 import { createFileSpillBackend } from "./spill-files.ts";
 import {
   admitEmissionWorkers,
+  cohortPassReuseUnionReads,
   cohortPassSSAConstants,
-  cohortSerialOversizedBodyBytes,
+  cohortSerialOversizedBodyBytesForPass,
   decodeCohortInitMessage,
   decodeCohortJobMessage,
   decodeCohortReplyHeader,
@@ -79,6 +82,7 @@ import {
   encodeInitMessage,
   encodeJobMessage,
   encodeReplyHeader,
+  estimateCohortRangeCreditBytes,
   estimateRangeCreditBytes,
   messageCohortInitTag,
   messageCohortJobTag,
@@ -267,7 +271,8 @@ export function runFragmentWorker(argument: number): number {
                 if (
                   opened === undefined ||
                   range === undefined ||
-                  cohortPass !== cohortPassSSAConstants
+                  (cohortPass !== cohortPassSSAConstants &&
+                    cohortPass !== cohortPassReuseUnionReads)
                 ) {
                   sendRaw(
                     endpoint,
@@ -280,12 +285,16 @@ export function runFragmentWorker(argument: number): number {
                   shutdown();
                   return;
                 }
+                const passCode = cohortPass;
                 let replyBytes: Uint8Array;
                 try {
                   replyBytes = encodeCohortRangeReply(
                     range,
                     opened,
-                    (fn: FunctionIR) => foldSSAConstants(fn, unboundedWork),
+                    (fn: FunctionIR): CohortKernelResult | undefined =>
+                      passCode === cohortPassReuseUnionReads
+                        ? reuseUnionReads(fn, unboundedWork)
+                        : foldSSAConstants(fn, unboundedWork),
                   );
                 } catch (error) {
                   const message =
@@ -407,6 +416,7 @@ interface WorkerLane {
   ready: boolean;
   assigned: number;
   credit: number;
+  startedAt: number;
   closed: boolean;
   exited: boolean;
 }
@@ -499,12 +509,34 @@ export function buildParallelMacOSProgram(
     packetSpill.release(segment);
   }
   const hostPlatform = platform;
-  let cohortOccurrence = 0;
+  let ssaCohortOccurrence = 0;
+  let unionReadsCohortOccurrence = 0;
   let cohortThreadBase = 1;
+  function unionReadsWeight(fn: FunctionIR): number {
+    let blocks = 0,
+      recordOps = 0;
+    for (const block of fn.blocks) {
+      if (block === undefined) continue;
+      blocks++;
+      const term = block.terminator;
+      if (
+        (term.kind === "record" || term.kind === "record-cell") &&
+        (term.operation === "read" || term.operation === "write")
+      )
+        recordOps++;
+    }
+    const raw = 1 + blocks + recordOps * (16 + Math.min(recordOps, 1024));
+    return raw > 2147483647 ? 2147483647 : raw;
+  }
   function functionCohort(
     cohortRequest: FunctionCohortRequest,
   ): FunctionCohortResult | undefined {
-    if (cohortRequest.pass !== "ssa-constants") return undefined;
+    const isUnionReads = cohortRequest.pass === "reuse-union-reads";
+    if (!isUnionReads && cohortRequest.pass !== "ssa-constants")
+      return undefined;
+    const passCode = isUnionReads
+      ? cohortPassReuseUnionReads
+      : cohortPassSSAConstants;
     let initialFunctions: readonly FunctionIR[] | undefined =
       cohortRequest.version.module.functions;
     const moduleFunctionCount = initialFunctions.length;
@@ -523,8 +555,10 @@ export function buildParallelMacOSProgram(
     if (selectedCount <= 1 || preWeight < minCohortTotalWeight)
       return undefined;
 
-    cohortOccurrence++;
-    const occurrenceId = cohortOccurrence;
+    const occurrenceId = isUnionReads
+      ? ++unionReadsCohortOccurrence
+      : ++ssaCohortOccurrence;
+    const passLabel = cohortRequest.pass + "#" + String(occurrenceId);
     const tStart = monotonicMilliseconds();
     const retained: (FunctionIR | undefined)[] = [];
     for (let id = 0; id < moduleFunctionCount; id++)
@@ -539,6 +573,7 @@ export function buildParallelMacOSProgram(
       retained,
       selected,
       true,
+      isUnionReads ? unionReadsWeight : undefined,
     );
     const headerLen = packed.header.length;
     const bodyLen = packed.bodies.length;
@@ -574,9 +609,10 @@ export function buildParallelMacOSProgram(
     }
     function runSerialFromBytes(bodyBytes: Uint8Array): FunctionCohortResult {
       const outFunctions: FunctionIR[] = [];
-      let ssaVisited = 0,
-        ssaRewritten = 0,
-        ssaSkipped = 0;
+      const changedIds: number[] = [];
+      let totalVisited = 0,
+        totalRewritten = 0,
+        totalSkipped = 0;
       for (let id = 0; id < moduleFunctionCount; id++) {
         const selIdx = selectedIndexById[id] ?? -1;
         if (selIdx < 0) {
@@ -589,24 +625,28 @@ export function buildParallelMacOSProgram(
         const first = offsets[selIdx * 2] ?? 0;
         const end = offsets[selIdx * 2 + 1] ?? 0;
         const fn = decodeFunction(bodyBytes, first, end, vocabulary);
-        if (ssaSkipped > 0) {
+        if (totalSkipped > 0) {
           outFunctions.push(fn);
           continue;
         }
         const remaining =
-          cohortRequest.maxInstructions - cohortRequest.spent - ssaVisited;
-        const result = foldSSAConstants(fn, remaining);
+          cohortRequest.maxInstructions - cohortRequest.spent - totalVisited;
+        const result: CohortKernelResult | undefined = isUnionReads
+          ? reuseUnionReads(fn, remaining)
+          : foldSSAConstants(fn, remaining);
         if (result === undefined) {
-          ssaSkipped++;
+          totalSkipped++;
           outFunctions.push(fn);
           continue;
         }
         outFunctions.push(result.fn);
-        ssaVisited += result.visited;
-        ssaRewritten += result.rewritten;
+        totalVisited += result.visited;
+        totalRewritten += result.rewritten;
+        if (result.rewritten > 0 && result.fn !== fn) changedIds.push(id);
       }
-      const replaced = ssaSkipped === 0 && ssaRewritten > 0;
-      if (ssaSkipped > 0) {
+      const exhausted = totalSkipped > 0;
+      const replaced = !exhausted && totalRewritten > 0;
+      if (exhausted) {
         // Restore every selected function from the intact input generation on exhaustion.
         for (let idx = 0; idx < selectedIds.length; idx++) {
           const id = selectedIds[idx] ?? 0;
@@ -620,10 +660,12 @@ export function buildParallelMacOSProgram(
         functions: outFunctions,
       };
       return {
-        visited: ssaVisited,
-        rewritten: ssaSkipped > 0 ? 0 : ssaRewritten,
-        skipped: ssaSkipped,
+        visited: totalVisited,
+        rewritten: exhausted ? 0 : totalRewritten,
+        skipped: isUnionReads ? 0 : totalSkipped,
+        exhausted: isUnionReads ? exhausted : false,
         replaced,
+        changedIds: replaced ? changedIds : undefined,
       };
     }
 
@@ -653,7 +695,8 @@ export function buildParallelMacOSProgram(
       const tGc = monotonicMilliseconds();
 
       const cohortTargetJobs = Math.min(32, Math.max(8, options.workers * 8));
-      const serialBodyLimit = cohortSerialOversizedBodyBytes(
+      const serialBodyLimit = cohortSerialOversizedBodyBytesForPass(
+        passCode,
         options.workerHeapBytes,
       );
       const rangePlan = planCohortRanges(
@@ -664,7 +707,6 @@ export function buildParallelMacOSProgram(
         defaultCohortSingleJobBodyBytes,
       );
       const cohortRanges = rangePlan.ranges;
-      const cohortRangeWeights = rangePlan.rangeWeights;
       const dispatchOrder = rangePlan.dispatchOrder;
       const serialIndices = rangePlan.serialIndices;
       const rangeCount = cohortRanges.length;
@@ -680,8 +722,8 @@ export function buildParallelMacOSProgram(
       });
       if (reportStats)
         report(
-          "parallel-cohort(ssa-constants#" +
-            String(occurrenceId) +
+          "parallel-cohort(" +
+            passLabel +
             "): selected=" +
             String(selectedCount) +
             " wire=" +
@@ -717,7 +759,7 @@ export function buildParallelMacOSProgram(
         wireBase: cohortWireBase,
         headerBytes: headerLen,
         bodyBytes: bodyLen,
-        passCode: cohortPassSSAConstants,
+        passCode,
         ranges: cohortRanges,
       });
       const workerCount = Math.min(admission.workers, rangeCount);
@@ -743,7 +785,10 @@ export function buildParallelMacOSProgram(
         inFlight = 0,
         usedCredits = 0,
         alive = 0,
-        dispatchPeakRss = afterGcRss;
+        dispatchPeakRss = afterGcRss,
+        totalReplyBytes = 0,
+        maxJobMs = 0,
+        maxJobRange = -1;
       let failureReason: string | undefined;
 
       function closeLane(lane: WorkerLane, stop: boolean): void {
@@ -774,12 +819,16 @@ export function buildParallelMacOSProgram(
             continue;
           }
           const jobIndex = dispatchOrder[nextDispatch] ?? 0;
-          const weight = cohortRangeWeights[jobIndex] ?? 1024;
-          const credit = estimateRangeCreditBytes(weight, totalCredits);
+          const jobRange = cohortRanges[jobIndex];
+          const credit =
+            jobRange !== undefined
+              ? estimateCohortRangeCreditBytes(jobRange, offsets, totalCredits)
+              : 65536;
           if (inFlight > 0 && usedCredits + credit > totalCredits) break;
           nextDispatch++;
           lane.assigned = jobIndex;
           lane.credit = credit;
+          lane.startedAt = monotonicMilliseconds();
           inFlight++;
           usedCredits += credit;
           const sent = sendRaw(
@@ -866,6 +915,7 @@ export function buildParallelMacOSProgram(
             ready: false,
             assigned: -1,
             credit: 0,
+            startedAt: 0,
             closed: false,
             exited: false,
           };
@@ -899,6 +949,7 @@ export function buildParallelMacOSProgram(
                   header.replyOffset,
                   header.replyOffset + header.replyByteLength,
                 );
+                totalReplyBytes += replyBytes.length;
                 try {
                   spilledReplies[header.rangeIndex] =
                     packetSpill.write(replyBytes);
@@ -912,6 +963,11 @@ export function buildParallelMacOSProgram(
                   return;
                 }
                 hostPort.release(entry.packet);
+                const jobMs = monotonicMilliseconds() - lane.startedAt;
+                if (jobMs > maxJobMs) {
+                  maxJobMs = jobMs;
+                  maxJobRange = header.rangeIndex;
+                }
                 completed++;
                 inFlight--;
                 usedCredits = Math.max(0, usedCredits - lane.credit);
@@ -966,8 +1022,8 @@ export function buildParallelMacOSProgram(
       ) {
         if (reportStats)
           report(
-            "parallel-cohort(ssa-constants#" +
-              String(occurrenceId) +
+            "parallel-cohort(" +
+              passLabel +
               "): fallback to serial (" +
               (failureReason ?? "incomplete ranges") +
               ")",
@@ -998,14 +1054,18 @@ export function buildParallelMacOSProgram(
         const first = offsets[selIdx * 2] ?? 0;
         const end = offsets[selIdx * 2 + 1] ?? 0;
         const fn = decodeFunction(bodyView, first, end, vocabulary);
-        const result = foldSSAConstants(fn, unboundedWork);
+        const result: CohortKernelResult | undefined = isUnionReads
+          ? reuseUnionReads(fn, unboundedWork)
+          : foldSSAConstants(fn, unboundedWork);
         if (result === undefined) {
           valid = false;
           break;
         }
         entryVisited[selIdx] = result.visited;
         entryRewritten[selIdx] = result.rewritten;
-        serialOutputs.push(result.rewritten > 0 ? result.fn : undefined);
+        serialOutputs.push(
+          result.rewritten > 0 && result.fn !== fn ? result.fn : undefined,
+        );
       }
       const tSerialDone = monotonicMilliseconds();
       for (let r = 0; r < rangeCount && valid; r++) {
@@ -1060,12 +1120,24 @@ export function buildParallelMacOSProgram(
       if (!replay.ok) {
         if (reportStats)
           report(
-            "parallel-cohort(ssa-constants#" +
-              String(occurrenceId) +
+            "parallel-cohort(" +
+              passLabel +
               "): fallback to serial (counter replay mismatch)",
           );
         releaseSpilledReplies();
         return runSerialFromBytes(bodyView);
+      }
+
+      // Collect changed function IDs in ascending function-ID order strictly
+      // from explicit kernel change counts (never decoded pointer inequality).
+      const changedIds: number[] = [];
+      if (replay.rewritten > 0) {
+        for (let idx = 0; idx < selectedIds.length; idx++) {
+          if ((entryRewritten[idx] ?? 0) > 0) {
+            const id = selectedIds[idx];
+            if (id !== undefined) changedIds.push(id);
+          }
+        }
       }
 
       // Pass 2: commit complete generation in function-ID order.
@@ -1145,15 +1217,28 @@ export function buildParallelMacOSProgram(
       };
       const tCommitted = monotonicMilliseconds();
       const afterCommitRss = hostPlatform.residentSetBytes();
+      const maxRange = maxJobRange >= 0 ? cohortRanges[maxJobRange] : undefined;
+      const maxRangeCount =
+        maxRange !== undefined ? maxRange.end - maxRange.first : 0;
       if (reportStats)
         report(
-          "parallel-cohort(ssa-constants#" +
-            String(occurrenceId) +
+          "parallel-cohort(" +
+            passLabel +
             "): done visited=" +
             String(replay.visited) +
             " rewritten=" +
             String(replay.rewritten) +
-            " dispatch-peak=" +
+            " changed=" +
+            String(changedIds.length) +
+            " reply=" +
+            formatMiB(totalReplyBytes) +
+            " max-job-ms=" +
+            String(Math.round(maxJobMs)) +
+            "(r=" +
+            String(maxJobRange) +
+            ",n=" +
+            String(maxRangeCount) +
+            ") dispatch-peak=" +
             formatMiB(dispatchPeakRss) +
             " after-join=" +
             formatMiB(afterJoinRss) +
@@ -1171,6 +1256,7 @@ export function buildParallelMacOSProgram(
         rewritten: replay.rewritten,
         skipped: replay.skipped,
         replaced: replay.rewritten > 0,
+        changedIds: replay.rewritten > 0 ? changedIds : undefined,
       };
     } finally {
       releaseSpilledReplies();
@@ -1443,6 +1529,7 @@ export function buildParallelMacOSProgram(
             ready: false,
             assigned: -1,
             credit: 0,
+            startedAt: 0,
             closed: false,
             exited: false,
           };

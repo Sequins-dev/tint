@@ -713,7 +713,7 @@ function foldedTextScalar(
   }
   return undefined;
 }
-export type FunctionCohortPass = "ssa-constants";
+export type FunctionCohortPass = "ssa-constants" | "reuse-union-reads";
 export interface FunctionCohortRequest {
   readonly pass: FunctionCohortPass;
   readonly version: ModuleVersion;
@@ -726,6 +726,11 @@ export interface FunctionCohortResult {
   readonly rewritten: number;
   readonly skipped: number;
   readonly replaced: boolean;
+  /** Set when a serial fallback exhausted its work budget. */
+  readonly exhausted?: boolean | undefined;
+  /** Function IDs whose bodies actually changed (from kernel change flags,
+   * in ascending function-ID order), populated when `replaced` is true. */
+  readonly changedIds?: readonly number[] | undefined;
 }
 export type FunctionCohortExecutor = (
   request: FunctionCohortRequest,
@@ -1187,6 +1192,71 @@ function foldModuleSSAConstants(
     exhausted: false,
     replaced,
   };
+}
+/** Post-IPO union field read reuse. AOT worker builds may execute this pass
+ * through the bounded function-cohort executor, publishing `changes` strictly
+ * from explicit kernel change flags rather than decoded pointer inequality. */
+function reuseModuleUnionReads(
+  version: ModuleVersion,
+  maxInstructions: number,
+  visited: number,
+  changes: number[] | undefined,
+  functionCohort?: FunctionCohortExecutor,
+): PassStep {
+  if (
+    functionCohort !== undefined &&
+    unbounded(maxInstructions) &&
+    maxInstructions - visited >= 1
+  ) {
+    const cohort = functionCohort({
+      pass: "reuse-union-reads",
+      version,
+      selected: undefined,
+      maxInstructions,
+      spent: visited,
+    });
+    if (cohort !== undefined) {
+      if (cohort.exhausted)
+        return {
+          visited: cohort.visited,
+          rewritten: 0,
+          skipped: cohort.skipped,
+          exhausted: true,
+          replaced: false,
+        };
+      if (
+        cohort.replaced &&
+        changes !== undefined &&
+        cohort.changedIds !== undefined
+      )
+        for (const id of cohort.changedIds)
+          if (id !== undefined) changes[id] = 1;
+      return {
+        visited: cohort.visited,
+        rewritten: cohort.rewritten,
+        skipped: cohort.skipped,
+        exhausted: false,
+        replaced: cohort.replaced,
+      };
+    }
+  }
+  return rewriteFunctions(
+    version,
+    maxInstructions - visited,
+    undefined,
+    changes,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = reuseUnionReads(fn, budget);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.rewritten,
+            refused: false,
+          };
+    },
+  );
 }
 /** Size measures that choose between the full pipeline and local cleanup. */
 function measureModule(module: ModuleIR): {
@@ -2142,22 +2212,12 @@ export function optimizeModuleVersion(
   used += loopRecords.visited;
   if (completed("scalarize-loop-records", loopRecords, false)) return stop();
   // Repeated reads of one field of an unchanged object reuse the first.
-  const reused = rewriteFunctions(
+  const reused = reuseModuleUnionReads(
     version,
-    maxInstructions - used,
-    undefined,
+    maxInstructions,
+    used,
     sweepChanges,
-    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = reuseUnionReads(fn, budget);
-      return result === undefined
-        ? undefined
-        : {
-            fn: result.fn,
-            visited: result.visited,
-            rewritten: result.rewritten,
-            refused: false,
-          };
-    },
+    functionCohort,
   );
   if (reused.exhausted)
     return exhausted("reuse-union-reads", maxInstructions - used);

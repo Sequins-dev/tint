@@ -185,6 +185,23 @@ export function estimateRangeCreditBytes(
   return raw > cap ? cap : raw;
 }
 
+/** Estimate byte credits for one cohort range from its actual packed input
+ * bytes (with a 2× margin for reply headers/rewrites), keeping all admitted
+ * lanes busy on large single-function jobs without exceeding `totalCreditBytes`. */
+export function estimateCohortRangeCreditBytes(
+  range: CohortRange,
+  offsets: Uint32Array,
+  totalCreditBytes: number,
+): number {
+  const cap = Math.max(65536, Math.floor(totalCreditBytes / 2));
+  if (range.end <= range.first) return 65536;
+  const start = offsets[range.first * 2] ?? 0;
+  const end = offsets[(range.end - 1) * 2 + 1] ?? start;
+  const inputBytes = end > start ? end - start : 0;
+  const raw = Math.max(65536, inputBytes * 2);
+  return raw > cap ? cap : raw;
+}
+
 /** Binary message tags exchanged over NativeMessagePort between coordinator and
  * fragment worker isolates. */
 export const messageInitTag: number = 1;
@@ -198,6 +215,7 @@ export const messageErrorTag: number = 3;
 export const messageCohortReplyTag: number = 4;
 
 export const cohortPassSSAConstants: number = 1;
+export const cohortPassReuseUnionReads: number = 2;
 /** Minimum selected IR weight to justify spawning cohort workers. */
 export const minCohortTotalWeight: number = 8192;
 /** Packed single-function size threshold isolated into its own 1-function job. */
@@ -220,6 +238,25 @@ export function cohortSerialOversizedBodyBytes(
   return scaled > defaultCohortOversizedBodyBytes
     ? defaultCohortOversizedBodyBytes
     : scaled;
+}
+
+/** Pass-aware packed-body byte ceiling for routing oversized functions to the
+ * coordinator's serial path. `reuse-union-reads` retains only compact per-block
+ * fact sets rather than SSA's dense blocks×slots lattice, so much larger bodies
+ * fit cleanly in default 704 MiB worker semispaces as isolated 1-function jobs. */
+export function cohortSerialOversizedBodyBytesForPass(
+  passCode: number,
+  workerHeapBytes: number,
+): number {
+  if (passCode === cohortPassReuseUnionReads) {
+    const scaled = Math.floor(workerHeapBytes / 256);
+    if (scaled < defaultCohortSingleJobBodyBytes)
+      return defaultCohortSingleJobBodyBytes;
+    return scaled > defaultCohortOversizedBodyBytes
+      ? defaultCohortOversizedBodyBytes
+      : scaled;
+  }
+  return cohortSerialOversizedBodyBytes(workerHeapBytes);
 }
 
 export interface CohortRangePlan {
@@ -302,7 +339,11 @@ export function planCohortRanges(
     let acc = 0;
     while (cursor < count && kind[cursor] === 0) {
       const w = weights[cursor] ?? 1;
-      if (cursor > start && acc + w > targetPerJob && acc >= targetPerJob * 0.5)
+      if (
+        cursor > start &&
+        (w >= targetPerJob ||
+          (acc + w > targetPerJob && acc >= targetPerJob * 0.5))
+      )
         break;
       acc += w;
       cursor++;
