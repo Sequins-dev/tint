@@ -1718,3 +1718,213 @@ test("round-scoped slot-fact reuse preserves multi-round propagation, exact budg
     );
   assert.equal(remainingIndirect.length, 1);
 });
+
+test("allocation-free bodies retain direct-call usage while mixed live and dead closure store chains stay exact", () => {
+  // fn 0: leaf target invoked via callback parameter.
+  const leaf: FunctionIR = {
+    id: 0,
+    name: "leaf",
+    exported: false,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "constant", id: 1, value: 3, ...span },
+          { kind: "binary", id: 2, operator: "+", left: 0, right: 1, ...span },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+    ],
+  };
+  // fn 1: internal helper that takes a closure parameter and invokes it.
+  // Devirtualizing fn 1's indirect call requires directCalledTarget[1] === 1
+  // (populated by allocation-free fn 3) and usedFnNewTarget[1] === 0
+  // (despite dead store chain of function-new 1 in fn 4).
+  const helperDirectOnly: FunctionIR = {
+    id: 1,
+    name: "helper_direct_only",
+    exported: false,
+    parameters: [0, 1],
+    slots: ["reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "load", id: 1, slot: 1, ...span },
+          {
+            kind: "call-indirect",
+            id: 2,
+            target: 0,
+            callee: 0,
+            arguments: [1],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+    ],
+  };
+  // fn 2: internal helper that is ALSO live-captured via a multi-hop store
+  // chain in fn 4 (usedFnNewTarget[2] === 1), so its indirect parameter call
+  // must stay indirect (an unknown external caller could invoke the closure).
+  const helperLiveCaptured: FunctionIR = {
+    id: 2,
+    name: "helper_live_captured",
+    exported: false,
+    parameters: [0, 1],
+    slots: ["reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "load", id: 1, slot: 1, ...span },
+          {
+            kind: "call-indirect",
+            id: 2,
+            target: 0,
+            callee: 0,
+            arguments: [1],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+    ],
+  };
+  // fn 3: allocation-free exported body (zero function-new) with multi-hop
+  // slot copies and direct calls to fn 1 and fn 2 passing the closure returned
+  // by fn 5. Skipping fn 3's closure liveness scan must still record its
+  // direct calls to fn 1 and fn 2.
+  const allocFreeCaller: FunctionIR = {
+    id: 3,
+    name: "alloc_free_caller",
+    exported: true,
+    parameters: [0],
+    slots: ["number", "reference", "reference", "number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "call", id: 0, target: 5, arguments: [], ...span },
+          { kind: "store", slot: 1, value: 0, ...span },
+          { kind: "load", id: 1, slot: 1, ...span },
+          { kind: "store", slot: 2, value: 1, ...span },
+          { kind: "load", id: 2, slot: 2, ...span },
+          { kind: "load", id: 3, slot: 0, ...span },
+          { kind: "call", id: 4, target: 1, arguments: [2, 3], ...span },
+          { kind: "store", slot: 3, value: 4, ...span },
+          { kind: "load", id: 5, slot: 2, ...span },
+          { kind: "call", id: 6, target: 2, arguments: [5, 3], ...span },
+          { kind: "store", slot: 4, value: 6, ...span },
+          { kind: "load", id: 7, slot: 3, ...span },
+          { kind: "load", id: 8, slot: 4, ...span },
+          { kind: "binary", id: 9, operator: "+", left: 7, right: 8, ...span },
+        ],
+        terminator: { kind: "return", value: 9, ...span },
+      },
+    ],
+  };
+  // fn 4: mixed body with BOTH a dead store chain for `function-new 1` (never
+  // read by any live use -> must NOT set usedFnNewTarget[1]) AND a live
+  // two-hop store chain for `function-new 2` (returned -> MUST set
+  // usedFnNewTarget[2]).
+  const mixedProducer: FunctionIR = {
+    id: 4,
+    name: "mixed_producer",
+    exported: true,
+    parameters: [],
+    slots: ["reference", "reference", "reference", "reference"],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          // Dead chain for fn 1: slot 0 -> load -> slot 1 (unread)
+          { kind: "function-new", id: 0, target: 1, ...span },
+          { kind: "store", slot: 0, value: 0, ...span },
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "store", slot: 1, value: 1, ...span },
+          // Live chain for fn 2: slot 2 -> load -> slot 3 -> load -> return
+          { kind: "function-new", id: 2, target: 2, ...span },
+          { kind: "store", slot: 2, value: 2, ...span },
+          { kind: "load", id: 3, slot: 2, ...span },
+          { kind: "store", slot: 3, value: 3, ...span },
+          { kind: "load", id: 4, slot: 3, ...span },
+        ],
+        terminator: { kind: "return", value: 4, ...span },
+      },
+    ],
+  };
+  // fn 5: closed factory returning `function-new 0` (leaf).
+  const leafFactory: FunctionIR = {
+    id: 5,
+    name: "leaf_factory",
+    exported: false,
+    parameters: [],
+    slots: [],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "function-new", id: 0, target: 0, ...span }],
+        terminator: { kind: "return", value: 0, ...span },
+      },
+    ],
+  };
+
+  const input: ModuleIR = {
+    records: [],
+    functions: [
+      leaf,
+      helperDirectOnly,
+      helperLiveCaptured,
+      allocFreeCaller,
+      mixedProducer,
+      leafFactory,
+    ],
+  };
+  assert.ok(verify(input).ok, JSON.stringify(verify(input)));
+
+  const full = devirtualizeClosureCalls(input, 100000, true);
+  assert.ok(full);
+  // fn 1 devirtualizes (direct-only internal despite dead closure chain in fn 4
+  // and direct call from allocation-free fn 3); fn 2 stays indirect because its
+  // closure escapes through the live store chain in fn 4.
+  assert.equal(full.rewritten, 1);
+  assert.ok(verify(full.module).ok, JSON.stringify(verify(full.module)));
+  const fn1DirectCalls =
+    full.module.functions[1]!.blocks[0]!.instructions.filter(
+      (op) => op.kind === "call" && op.target === 0,
+    );
+  const fn2IndirectCalls =
+    full.module.functions[2]!.blocks[0]!.instructions.filter(
+      (op) => op.kind === "call-indirect",
+    );
+  assert.equal(fn1DirectCalls.length, 1);
+  assert.equal(fn2IndirectCalls.length, 1);
+
+  // Exact budget accounting preserved.
+  assert.equal(
+    devirtualizeClosureCalls(input, full.visited - 1, true),
+    undefined,
+  );
+  const exact = devirtualizeClosureCalls(input, full.visited, true);
+  assert.ok(exact);
+  assert.equal(exact.visited, full.visited);
+  assert.deepEqual(exact.module, full.module);
+});

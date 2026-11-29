@@ -157,35 +157,38 @@ export function devirtualizeClosureCalls(
     }
     // Propagate live-read slots backwards through `store slot=B value=(load A)`
     // so dead stores of a devirtualized `function-new` into an unread slot do
-    // not keep the original closure target falsely live.
-    const liveIds = new Set<number>(nonStoreUsed);
-    let liveChanged = true;
-    while (liveChanged) {
-      liveChanged = false;
-      for (const block of fn.blocks) {
-        if (block === undefined) throw "closure block invariant";
-        for (const op of block.instructions) {
-          if (op === undefined) throw "closure instruction invariant";
-          if (
-            op.kind === "load" &&
-            liveIds.has(op.id) &&
-            slotNonDeadRead[op.slot] === 0
-          ) {
-            slotNonDeadRead[op.slot] = 1;
-            liveChanged = true;
-          } else if (
-            op.kind === "store" &&
-            slotNonDeadRead[op.slot] === 1 &&
-            !liveIds.has(op.value)
-          ) {
-            liveIds.add(op.value);
-            liveChanged = true;
+    // not keep the original closure target falsely live. Bodies with no local
+    // `function-new` have no consumer for `liveIds`, so skip the clone and scan.
+    if (fnNewResultTarget.size > 0) {
+      const liveIds = new Set<number>(nonStoreUsed);
+      let liveChanged = true;
+      while (liveChanged) {
+        liveChanged = false;
+        for (const block of fn.blocks) {
+          if (block === undefined) throw "closure block invariant";
+          for (const op of block.instructions) {
+            if (op === undefined) throw "closure instruction invariant";
+            if (
+              op.kind === "load" &&
+              liveIds.has(op.id) &&
+              slotNonDeadRead[op.slot] === 0
+            ) {
+              slotNonDeadRead[op.slot] = 1;
+              liveChanged = true;
+            } else if (
+              op.kind === "store" &&
+              slotNonDeadRead[op.slot] === 1 &&
+              !liveIds.has(op.value)
+            ) {
+              liveIds.add(op.value);
+              liveChanged = true;
+            }
           }
         }
       }
-    }
-    for (const [id, target] of fnNewResultTarget) {
-      if (liveIds.has(id)) usedFnNewTarget[target] = 1;
+      for (const [id, target] of fnNewResultTarget) {
+        if (liveIds.has(id)) usedFnNewTarget[target] = 1;
+      }
     }
     for (const block of fn.blocks) {
       if (block === undefined) throw "closure block invariant";
