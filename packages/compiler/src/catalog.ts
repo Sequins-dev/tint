@@ -3231,7 +3231,15 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/fs-callbacks.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/fs-common.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs-promises.ts",
       packageId: "native-runtime",
     },
     {
@@ -3239,7 +3247,23 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/fs-streams.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs-sync.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/fs-syscalls.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs-turn.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs-watch.ts",
       packageId: "native-runtime",
     },
     {

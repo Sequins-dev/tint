@@ -1,6 +1,8 @@
-/** Application-facing synchronous POSIX filesystem API. */
+/** Application-facing POSIX filesystem API. */
 declare module "node:fs" {
   import type { Buffer } from "node:buffer";
+  import { EventEmitter } from "node:events";
+  import { Readable, Writable } from "node:stream";
 
   export type PathLike = string | Buffer | Uint8Array | URL;
   export type FileMode = string | number;
@@ -91,6 +93,12 @@ declare module "node:fs" {
     readonly path: string;
     readSync(): Dirent<Name> | null;
     closeSync(): void;
+    read(): Promise<Dirent<Name> | null>;
+    read(callback: ResultCallback<Dirent<Name> | null>): void;
+    close(): Promise<void>;
+    close(callback: VoidCallback): void;
+    [Symbol.asyncIterator](): AsyncIterableIterator<Dirent<Name>>;
+    [Symbol.asyncDispose](): Promise<void>;
     [Symbol.iterator](): IterableIterator<Dirent<Name>>;
   }
   export const constants: Readonly<{
@@ -185,6 +193,9 @@ declare module "node:fs" {
     length?: number;
     position?: Position;
   }
+  export interface FileReadOptions extends ReadOptions {
+    buffer?: ArrayBufferView;
+  }
   export interface FileOptions {
     encoding?: string | null;
     flag?: string | number;
@@ -277,7 +288,7 @@ declare module "node:fs" {
   interface BufferEncodingOption {
     encoding: "buffer";
   }
-  interface EncodingOption {
+  export interface EncodingOption {
     encoding?: string | null;
   }
   export function mkdtempSync(
@@ -383,6 +394,474 @@ declare module "node:fs" {
     atime: TimeLike,
     mtime: TimeLike,
   ): void;
+
+  export interface AsyncFileOptions extends FileOptions {
+    signal?: AbortSignal;
+  }
+  export interface MkdirOptions {
+    recursive?: boolean;
+    mode?: FileMode;
+  }
+  export type VoidCallback = (error: SystemError | null) => void;
+  export type ResultCallback<Result> = (
+    error: SystemError | null,
+    result: Result,
+  ) => void;
+  export type CountCallback<T> = (
+    error: SystemError | null,
+    count: number,
+    value: T,
+  ) => void;
+  export function open(path: PathLike, callback: ResultCallback<number>): void;
+  export function open(
+    path: PathLike,
+    flags: FileMode,
+    callback: ResultCallback<number>,
+  ): void;
+  export function open(
+    path: PathLike,
+    flags: FileMode,
+    mode: FileMode,
+    callback: ResultCallback<number>,
+  ): void;
+  export function close(fd: number, callback: VoidCallback): void;
+  export function access(path: PathLike, callback: VoidCallback): void;
+  export function access(
+    path: PathLike,
+    mode: number,
+    callback: VoidCallback,
+  ): void;
+  export function mkdir(
+    path: PathLike,
+    callback: ResultCallback<string | undefined>,
+  ): void;
+  export function mkdir(
+    path: PathLike,
+    options: MkdirOptions | FileMode,
+    callback: ResultCallback<string | undefined>,
+  ): void;
+  export function mkdtemp(
+    prefix: PathLike,
+    callback: ResultCallback<string | Buffer>,
+  ): void;
+  export function mkdtemp(
+    prefix: PathLike,
+    options: EncodingOption | string,
+    callback: ResultCallback<string | Buffer>,
+  ): void;
+  export function opendir(
+    path: PathLike,
+    callback: ResultCallback<Dir<string | Buffer>>,
+  ): void;
+  export function opendir(
+    path: PathLike,
+    options: DirectoryOptions,
+    callback: ResultCallback<Dir<string | Buffer>>,
+  ): void;
+  export function readdir(
+    path: PathLike,
+    callback: ResultCallback<string[] | Buffer[] | Dirent<string | Buffer>[]>,
+  ): void;
+  export function readdir(
+    path: PathLike,
+    options: DirectoryOptions | string,
+    callback: ResultCallback<string[] | Buffer[] | Dirent<string | Buffer>[]>,
+  ): void;
+  export function rmdir(path: PathLike, callback: VoidCallback): void;
+  export function rm(path: PathLike, callback: VoidCallback): void;
+  export function rm(
+    path: PathLike,
+    options: RemoveOptions,
+    callback: VoidCallback,
+  ): void;
+  export function unlink(path: PathLike, callback: VoidCallback): void;
+  export function rename(
+    oldPath: PathLike,
+    newPath: PathLike,
+    callback: VoidCallback,
+  ): void;
+  export function copyFile(
+    source: PathLike,
+    destination: PathLike,
+    callback: VoidCallback,
+  ): void;
+  export function copyFile(
+    source: PathLike,
+    destination: PathLike,
+    mode: number,
+    callback: VoidCallback,
+  ): void;
+  export function cp(
+    source: PathLike,
+    destination: PathLike,
+    callback: VoidCallback,
+  ): void;
+  export function cp(
+    source: PathLike,
+    destination: PathLike,
+    options: CopyOptions,
+    callback: VoidCallback,
+  ): void;
+  export function link(
+    existingPath: PathLike,
+    newPath: PathLike,
+    callback: VoidCallback,
+  ): void;
+  export function symlink(
+    target: PathLike,
+    path: PathLike,
+    callback: VoidCallback,
+  ): void;
+  export function symlink(
+    target: PathLike,
+    path: PathLike,
+    type: "file" | "dir" | "junction",
+    callback: VoidCallback,
+  ): void;
+  export function truncate(
+    path: PathLike | number,
+    callback: VoidCallback,
+  ): void;
+  export function truncate(
+    path: PathLike | number,
+    length: number,
+    callback: VoidCallback,
+  ): void;
+  export function ftruncate(fd: number, callback: VoidCallback): void;
+  export function ftruncate(
+    fd: number,
+    length: number,
+    callback: VoidCallback,
+  ): void;
+  export function fsync(fd: number, callback: VoidCallback): void;
+  export function fdatasync(fd: number, callback: VoidCallback): void;
+  export function chmod(
+    path: PathLike,
+    mode: FileMode,
+    callback: VoidCallback,
+  ): void;
+  export function fchmod(
+    fd: number,
+    mode: FileMode,
+    callback: VoidCallback,
+  ): void;
+  export function chown(
+    path: PathLike,
+    uid: number,
+    gid: number,
+    callback: VoidCallback,
+  ): void;
+  export function lchown(
+    path: PathLike,
+    uid: number,
+    gid: number,
+    callback: VoidCallback,
+  ): void;
+  export function fchown(
+    fd: number,
+    uid: number,
+    gid: number,
+    callback: VoidCallback,
+  ): void;
+  export function utimes(
+    path: PathLike,
+    atime: TimeLike,
+    mtime: TimeLike,
+    callback: VoidCallback,
+  ): void;
+  export function lutimes(
+    path: PathLike,
+    atime: TimeLike,
+    mtime: TimeLike,
+    callback: VoidCallback,
+  ): void;
+  export function futimes(
+    fd: number,
+    atime: TimeLike,
+    mtime: TimeLike,
+    callback: VoidCallback,
+  ): void;
+  export function exists(
+    path: PathLike,
+    callback: (exists: boolean) => void,
+  ): void;
+  export function stat(path: PathLike, callback: ResultCallback<Stats>): void;
+  export function stat(
+    path: PathLike,
+    options: { bigint?: false },
+    callback: ResultCallback<Stats>,
+  ): void;
+  export function stat(
+    path: PathLike,
+    options: { bigint: true },
+    callback: ResultCallback<BigIntStats>,
+  ): void;
+  export function lstat(path: PathLike, callback: ResultCallback<Stats>): void;
+  export function lstat(
+    path: PathLike,
+    options: { bigint?: false },
+    callback: ResultCallback<Stats>,
+  ): void;
+  export function lstat(
+    path: PathLike,
+    options: { bigint: true },
+    callback: ResultCallback<BigIntStats>,
+  ): void;
+  export function fstat(path: number, callback: ResultCallback<Stats>): void;
+  export function fstat(
+    path: number,
+    options: { bigint?: false },
+    callback: ResultCallback<Stats>,
+  ): void;
+  export function fstat(
+    path: number,
+    options: { bigint: true },
+    callback: ResultCallback<BigIntStats>,
+  ): void;
+  export function statfs(
+    path: PathLike,
+    callback: ResultCallback<StatFs>,
+  ): void;
+  export function statfs(
+    path: PathLike,
+    options: { bigint?: false },
+    callback: ResultCallback<StatFs>,
+  ): void;
+  export function statfs(
+    path: PathLike,
+    options: { bigint: true },
+    callback: ResultCallback<StatFs<bigint>>,
+  ): void;
+
+  export function read(fd: number, callback: CountCallback<Buffer>): void;
+  export function read(
+    fd: number,
+    options: FileReadOptions,
+    callback: CountCallback<ArrayBufferView>,
+  ): void;
+  export function read<T extends ArrayBufferView>(
+    fd: number,
+    buffer: T,
+    callback: CountCallback<T>,
+  ): void;
+  export function read<T extends ArrayBufferView>(
+    fd: number,
+    buffer: T,
+    options: ReadOptions,
+    callback: CountCallback<T>,
+  ): void;
+  export function read<T extends ArrayBufferView>(
+    fd: number,
+    buffer: T,
+    offset: number,
+    length: number,
+    position: Position,
+    callback: CountCallback<T>,
+  ): void;
+  export function write<T extends FileData>(
+    fd: number,
+    buffer: T,
+    callback: CountCallback<T>,
+  ): void;
+  export function write<T extends ArrayBufferView>(
+    fd: number,
+    buffer: T,
+    offset: number,
+    length: number,
+    position: Position,
+    callback: CountCallback<T>,
+  ): void;
+  export function write(
+    fd: number,
+    data: string,
+    position: Position,
+    callback: CountCallback<string>,
+  ): void;
+  export function write(
+    fd: number,
+    data: string,
+    position: Position,
+    encoding: string,
+    callback: CountCallback<string>,
+  ): void;
+  export function readv<T extends readonly ArrayBufferView[]>(
+    fd: number,
+    buffers: T,
+    callback: CountCallback<T>,
+  ): void;
+  export function readv<T extends readonly ArrayBufferView[]>(
+    fd: number,
+    buffers: T,
+    position: Position,
+    callback: CountCallback<T>,
+  ): void;
+  export function writev<T extends readonly ArrayBufferView[]>(
+    fd: number,
+    buffers: T,
+    callback: CountCallback<T>,
+  ): void;
+  export function writev<T extends readonly ArrayBufferView[]>(
+    fd: number,
+    buffers: T,
+    position: Position,
+    callback: CountCallback<T>,
+  ): void;
+  export function readFile(
+    path: PathLike | number,
+    callback: ResultCallback<Buffer>,
+  ): void;
+  export function readFile(
+    path: PathLike | number,
+    options: AsyncFileOptions & { encoding?: null },
+    callback: ResultCallback<Buffer>,
+  ): void;
+  export function readFile(
+    path: PathLike | number,
+    options: string | (AsyncFileOptions & { encoding: string }),
+    callback: ResultCallback<string>,
+  ): void;
+  export function readFile(
+    path: PathLike | number,
+    options: AsyncFileOptions | null,
+    callback: ResultCallback<Buffer | string>,
+  ): void;
+  export function writeFile(
+    path: PathLike | number,
+    data: FileData,
+    callback: VoidCallback,
+  ): void;
+  export function writeFile(
+    path: PathLike | number,
+    data: FileData,
+    options: AsyncFileOptions | string | null,
+    callback: VoidCallback,
+  ): void;
+  export function appendFile(
+    path: PathLike | number,
+    data: FileData,
+    callback: VoidCallback,
+  ): void;
+  export function appendFile(
+    path: PathLike | number,
+    data: FileData,
+    options: AsyncFileOptions | string | null,
+    callback: VoidCallback,
+  ): void;
+  interface AsyncPathEncodingFunction {
+    (path: PathLike, callback: ResultCallback<string>): void;
+    (
+      path: PathLike,
+      options: "buffer" | BufferEncodingOption,
+      callback: ResultCallback<Buffer>,
+    ): void;
+    (
+      path: PathLike,
+      options: string | EncodingOption,
+      callback: ResultCallback<string>,
+    ): void;
+  }
+  export const readlink: AsyncPathEncodingFunction;
+  export const realpath: AsyncPathEncodingFunction & {
+    native: AsyncPathEncodingFunction;
+  };
+
+  export interface FileStreamOptions {
+    fd?: number;
+    flags?: FileMode;
+    mode?: FileMode;
+    start?: number;
+    end?: number;
+    encoding?: string | null;
+    highWaterMark?: number;
+    autoClose?: boolean;
+    emitClose?: boolean;
+    signal?: AbortSignal;
+    flush?: boolean;
+  }
+  export class ReadStream extends Readable<Buffer | string> {
+    constructor(path?: PathLike, options?: FileStreamOptions | string);
+    readonly fd: number | null;
+    readonly path: PathLike | undefined;
+    readonly pending: boolean;
+    readonly bytesRead: number;
+    close(callback?: VoidCallback): void;
+  }
+  export class WriteStream extends Writable {
+    constructor(path?: PathLike, options?: FileStreamOptions | string);
+    readonly fd: number | null;
+    readonly path: PathLike | undefined;
+    readonly pending: boolean;
+    readonly bytesWritten: number;
+    close(callback?: VoidCallback): void;
+  }
+  export function createReadStream(
+    path?: PathLike,
+    options?: FileStreamOptions | string,
+  ): ReadStream;
+  export function createWriteStream(
+    path?: PathLike,
+    options?: FileStreamOptions | string,
+  ): WriteStream;
+
+  export interface WatchOptions {
+    persistent?: boolean;
+    recursive?: boolean;
+    encoding?: string;
+    signal?: AbortSignal;
+  }
+  export interface WatchEvent<Name = string> {
+    eventType: "change" | "rename";
+    filename: Name | null;
+  }
+  export type WatchListener<Name = string> = (
+    eventType: WatchEvent["eventType"],
+    filename: Name | null,
+  ) => void;
+  export class FSWatcher<Name = string> extends EventEmitter<{
+    change: Parameters<WatchListener<Name>>;
+    error: [Error];
+    close: [];
+  }> {
+    private constructor();
+    close(): void;
+    ref(): this;
+    unref(): this;
+  }
+  export function watch(path: PathLike, listener?: WatchListener): FSWatcher;
+  export function watch(
+    path: PathLike,
+    options: "buffer" | (WatchOptions & { encoding: "buffer" }),
+    listener?: WatchListener<Buffer>,
+  ): FSWatcher<Buffer>;
+  export function watch(
+    path: PathLike,
+    options: string | WatchOptions,
+    listener?: WatchListener,
+  ): FSWatcher;
+  export interface StatWatchOptions {
+    persistent?: boolean;
+    interval?: number;
+  }
+  export type StatListener = (current: Stats, previous: Stats) => void;
+  export class StatWatcher extends EventEmitter<{
+    change: Parameters<StatListener>;
+    stop: [];
+  }> {
+    private constructor();
+    ref(): this;
+    unref(): this;
+  }
+  export function watchFile(
+    path: PathLike,
+    listener: StatListener,
+  ): StatWatcher;
+  export function watchFile(
+    path: PathLike,
+    options: StatWatchOptions,
+    listener: StatListener,
+  ): StatWatcher;
+  export function unwatchFile(path: PathLike, listener?: StatListener): void;
+  export const promises: typeof import("node:fs/promises").default;
   const fs: Omit<typeof import("node:fs"), "default">;
   export default fs;
 }

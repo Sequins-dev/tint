@@ -97,7 +97,7 @@ export interface PathArgument {
   readonly bytes: Uint8Array;
   readonly text: string;
 }
-export function pathArgument(value: PathLike, name = "path"): PathArgument {
+export function pathArgument(value: unknown, name = "path"): PathArgument {
   const path = value instanceof URL ? fileURLToPath(value) : value;
   if (typeof path !== "string" && !(path instanceof Uint8Array))
     throw invalidArgument(name, "a string, Buffer, or URL", value);
@@ -130,6 +130,14 @@ export function checked(
   dest?: PathArgument,
 ): number {
   if (status >= 0) return status;
+  throw systemError(status, syscall, path, dest);
+}
+export function systemError(
+  status: number,
+  syscall: string,
+  path?: PathArgument,
+  dest?: PathArgument,
+) {
   const code = errno.get(-status) ?? "UNKNOWN";
   const location = path === undefined ? "" : " '" + path.text + "'";
   const destination = dest === undefined ? "" : " -> '" + dest.text + "'";
@@ -151,10 +159,10 @@ export function checked(
   );
   if (path !== undefined) Object.assign(error, { path: path.text });
   if (dest !== undefined) Object.assign(error, { dest: dest.text });
-  throw error;
+  return error;
 }
 
-export function fd(value: number): number {
+export function fd(value: unknown): number {
   if (typeof value !== "number") throw invalidArgument("fd", "a number", value);
   if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647)
     throw outOfRange("fd", "a signed 32-bit integer", value);

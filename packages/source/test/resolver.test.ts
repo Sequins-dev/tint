@@ -211,19 +211,26 @@ test("resolver snapshots configuration and permits a mapped cycle without evalua
   assert.equal(target.value.target, "lib/index.ts");
 });
 
-test("node:fs is a finite explicitly granted host module", () => {
-  const absent = resolver().resolve(request("node:fs"));
-  assert.equal(absent.ok, false);
-  if (!absent.ok) assert.equal(absent.error.code, "UNDECLARED_IMPORT");
+test("node:fs subpaths resolve only exact consumer-scoped grants", () => {
+  for (const name of ["node:fs", "node:fs/promises"]) {
+    const absent = resolver().resolve(request(name));
+    assert.equal(absent.ok, false);
+    if (!absent.ok) assert.equal(absent.error.code, "UNDECLARED_IMPORT");
+  }
   const configured = setup([
     { packageId: "app", specifier: "node:fs", target: "lib/index.ts" },
+    { packageId: "app", specifier: "node:fs/promises", target: "lib/index.ts" },
   ]).result;
   assert.ok(configured.ok);
   assert.deepEqual(configured.value.resolve(request("node:fs")), {
     ok: true,
     value: { importer: "app/main.ts", target: "lib/index.ts", kind: "runtime" },
   });
-  for (const name of ["node:fs/promises", "node:child_process", "node:"]) {
+  assert.deepEqual(configured.value.resolve(request("node:fs/promises")), {
+    ok: true,
+    value: { importer: "app/main.ts", target: "lib/index.ts", kind: "runtime" },
+  });
+  for (const name of ["node:fs/other", "node:child_process", "node:"]) {
     const result = configured.value.resolve(request(name));
     assert.equal(result.ok, false);
     if (!result.ok) assert.equal(result.error.code, "INVALID_SPECIFIER");
