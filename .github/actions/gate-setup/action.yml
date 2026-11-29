@@ -9,7 +9,7 @@ inputs:
     description: Prepare LLDB (DevTools on macOS, the lldb package on Linux).
     default: "false"
   tools:
-    description: Prepare native test host tools on Linux (clang, gdb, llvm, time, zlib headers).
+    description: Prepare native test host tools on Linux (clang, gdb, llvm, time, SQLite and zlib headers).
     default: "false"
   test262:
     description: Restore the pinned Test262 checkout and export TINT_GATE_TEST262.
@@ -70,7 +70,7 @@ runs:
           packages+=(lldb)
         fi
         if [ "$NEED_TOOLS" = true ]; then
-          packages+=(binutils clang gdb llvm time zlib1g-dev)
+          packages+=(binutils clang gdb llvm time libsqlite3-dev zlib1g-dev)
         fi
         sudo apt-get update
         sudo apt-get install -y "${packages[@]}"

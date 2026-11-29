@@ -706,6 +706,7 @@ test("checked-in modules are emitted byte-identically from the checked-in facts"
     "posix-fs-errno",
     "posix-process",
 
+    "sqlite3",
     "zlib",
   ]);
   for (const loaded of specs) {

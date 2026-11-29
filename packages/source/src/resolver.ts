@@ -101,6 +101,7 @@ export const nodeBuiltins: {
   readonly readline: SourceNodeBuiltin;
   readonly readlinePromises: SourceNodeBuiltin;
 
+  readonly sqlite: SourceNodeBuiltin;
   readonly stream: SourceNodeBuiltin;
   readonly streamPromises: SourceNodeBuiltin;
   readonly streamWeb: SourceNodeBuiltin;
@@ -251,6 +252,10 @@ export const nodeBuiltins: {
     specifier: "node:querystring",
     source: "packages/native-runtime/src/node/querystring.ts",
   },
+  sqlite: {
+    specifier: "node:sqlite",
+    source: "packages/native-runtime/src/node/sqlite.ts",
+  },
   stream: {
     specifier: "node:stream",
     source: "packages/native-runtime/src/node/stream.ts",
@@ -316,6 +321,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.readline,
   nodeBuiltins.readlinePromises,
 
+  nodeBuiltins.sqlite,
   nodeBuiltins.stream,
   nodeBuiltins.streamPromises,
   nodeBuiltins.streamWeb,
