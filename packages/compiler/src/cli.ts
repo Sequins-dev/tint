@@ -49,6 +49,7 @@ export interface ParallelBuildOptions {
   readonly workerHeapBytes: number;
   readonly memoryBudgetBytes: number | undefined;
   readonly reportStats: boolean;
+  readonly parallelLowering?: boolean;
   readonly host: FileHost<number>;
   readonly report: (message: string) => void;
 }
@@ -194,6 +195,7 @@ export function runCompilerCli(
               ? undefined
               : parsed.memoryBudgetMiB * 1048576,
           reportStats: parsed.workerStatistics,
+          parallelLowering: parsed.parallelLowering,
           host,
           report,
         });

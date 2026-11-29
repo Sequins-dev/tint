@@ -191,6 +191,7 @@ import {
   type RecordOperation,
   type FunctionAddressBinding,
 } from "@tint/ts-native/closure/lowering";
+import type { PreparedLoweringExecutor } from "@tint/ts-native/scalar";
 import {
   emitModule,
   emitModuleFromStore,
@@ -331,6 +332,8 @@ export interface CompileRequest extends ModuleRequest {
    * after this many reported passes (see ProgramOptimizationObserver). */
   readonly optimizationPassLimit?: number;
   readonly functionCohort?: FunctionCohortExecutor;
+  /** Opt-in worker executor for compact prepared-`lowerFunction` batches. */
+  readonly preparedLowering?: PreparedLoweringExecutor | undefined;
   /** Starting branch and address forms for the program's emission. */
   readonly emissionFormHints?: EmissionFormHints;
   /** The emitted code will be placed at a 4 KiB aligned address (hosted
@@ -1323,6 +1326,7 @@ export interface PreparedEmissionPlan {
   readonly packets?: SpillBackend | undefined;
   readonly afterPreparation?: (() => void) | undefined;
   readonly functionCohort?: FunctionCohortExecutor | undefined;
+  readonly preparedLowering?: PreparedLoweringExecutor | undefined;
 }
 
 /** An opened AArch64 program emission whose preparation wire and spill store
@@ -1372,6 +1376,9 @@ export function openNativeProgramEmission(
     ...(plan.functionCohort === undefined
       ? {}
       : { functionCohort: plan.functionCohort }),
+    ...(plan.preparedLowering === undefined
+      ? {}
+      : { preparedLowering: plan.preparedLowering }),
   });
   const preparedRequest = withTypedNodeFfiRealm(request);
   const prepared = prepareTypedWithProgramRealm(
@@ -4076,6 +4083,9 @@ function lowerTypedProgram(
       functionAddressBindings,
       importedFunctions: serviceSources.map((source) => source.function),
       debug: request.debugSymbols ?? false,
+      ...(request.preparedLowering === undefined
+        ? {}
+        : { preparedLowering: request.preparedLowering }),
     },
   );
   if (!lowered.ok) {

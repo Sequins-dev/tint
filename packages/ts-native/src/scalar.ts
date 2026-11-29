@@ -18005,3 +18005,24 @@ export function lowerFunction(
     blocks: completed,
   };
 }
+export {
+  decodePreparedLoweringEntry,
+  decodePreparedLoweringRangeReply,
+  decodePreparedLoweringShared,
+  defaultMaxPreparedBodyBytes,
+  defaultMaxPreparedCohortBytes,
+  defaultMaxPreparedCohortEntries,
+  encodePreparedLoweringEntry,
+  encodePreparedLoweringRangeReply,
+  encodePreparedLoweringShared,
+  openPreparedLoweringCohort,
+  preparedLoweringFormatVersion,
+  preparedLoweringStatusFailed,
+  preparedLoweringStatusOk,
+  type OpenedPreparedLoweringCohort,
+  type PreparedLoweringEntryInput,
+  type PreparedLoweringExecutor,
+  type PreparedLoweringRequest,
+  type PreparedLoweringResult,
+  type PreparedLoweringShared,
+} from "./prepared-lowering.ts";

@@ -54,6 +54,14 @@ import {
   type PackedCohortGeneration,
   type PackedFunctionCohort,
 } from "@tint/ir/storage";
+import {
+  decodePreparedLoweringRangeReply,
+  encodePreparedLoweringRangeReply,
+  openPreparedLoweringCohort,
+  type OpenedPreparedLoweringCohort,
+  type PreparedLoweringRequest,
+  type PreparedLoweringResult,
+} from "@tint/ts-native/scalar";
 import { createReactorEventLoop } from "@tint/native-runtime/event-loop";
 import { monotonicMilliseconds } from "@tint/native-runtime/intrinsics/clock";
 import {
@@ -100,6 +108,9 @@ import {
   decodeErrorMessage,
   decodeInitMessage,
   decodeJobMessage,
+  decodeLowerInitMessage,
+  decodeLowerJobMessage,
+  decodeLowerReplyHeader,
   decodeReplyHeader,
   defaultCohortSingleJobBodyBytes,
   defaultResultCreditBytes,
@@ -110,6 +121,9 @@ import {
   encodeErrorMessage,
   encodeInitMessage,
   encodeJobMessage,
+  encodeLowerInitMessage,
+  encodeLowerJobMessage,
+  encodeLowerReplyHeader,
   encodeReplyHeader,
   estimateCohortRangeCreditBytes,
   estimateRangeCreditBytes,
@@ -119,6 +133,9 @@ import {
   messageErrorTag,
   messageInitTag,
   messageJobTag,
+  messageLowerInitTag,
+  messageLowerJobTag,
+  messageLowerReplyTag,
   messageReadyTag,
   messageReplyTag,
   messageShutdownTag,
@@ -233,6 +250,8 @@ export function runFragmentWorker(argument: number): number {
         let cohortRanges: readonly CohortRange[] = [];
         let cohortSeedFlags: Uint8Array | undefined;
         let cohortEffects: Uint32Array | undefined;
+        let lowerCohort: OpenedPreparedLoweringCohort | undefined;
+        let lowerRanges: readonly CohortRange[] = [];
         let shuttingDown = false;
         function shutdown(): void {
           if (shuttingDown) return;
@@ -244,6 +263,8 @@ export function runFragmentWorker(argument: number): number {
           cohortRanges = [];
           cohortSeedFlags = undefined;
           cohortEffects = undefined;
+          lowerCohort = undefined;
+          lowerRanges = [];
           endpoint.close();
         }
         endpoint.watch(
@@ -408,6 +429,77 @@ export function runFragmentWorker(argument: number): number {
                   return;
                 }
                 const header = encodeCohortReplyHeader(
+                  job.rangeIndex,
+                  replyBytes.length,
+                );
+                if (!sendTwoPart(endpoint, packetMem, header, replyBytes))
+                  shutdown();
+                return;
+              }
+              if (tag === messageLowerInitTag) {
+                const init = decodeLowerInitMessage(payload);
+                releaseEntry();
+                const sharedView = packetMem.view(
+                  init.wireBase,
+                  init.sharedBytes,
+                );
+                const bodyView = packetMem.view(
+                  init.wireBase + init.sharedBytes,
+                  init.bodyBytes,
+                );
+                const offsetsView = packetMem.view(
+                  init.wireBase + init.sharedBytes + init.bodyBytes,
+                  init.offsetsBytes,
+                );
+                const offsets = readEffectTableBytes(offsetsView);
+                lowerCohort = openPreparedLoweringCohort(
+                  sharedView,
+                  bodyView,
+                  offsets,
+                );
+                lowerRanges = init.ranges;
+                if (!sendSingleByte(endpoint, packetMem, messageReadyTag))
+                  shutdown();
+                return;
+              }
+              if (tag === messageLowerJobTag) {
+                const job = decodeLowerJobMessage(payload);
+                releaseEntry();
+                const openedLower = lowerCohort;
+                const range = lowerRanges[job.rangeIndex];
+                if (openedLower === undefined || range === undefined) {
+                  sendRaw(
+                    endpoint,
+                    packetMem,
+                    encodeErrorMessage(
+                      job.rangeIndex,
+                      "worker received lowering job before init",
+                    ),
+                  );
+                  shutdown();
+                  return;
+                }
+                let replyBytes: Uint8Array;
+                try {
+                  replyBytes = encodePreparedLoweringRangeReply(
+                    range.first,
+                    range.end,
+                    openedLower,
+                  );
+                } catch (error) {
+                  const message =
+                    typeof error === "string"
+                      ? error
+                      : "worker lowering kernel threw an exception";
+                  sendRaw(
+                    endpoint,
+                    packetMem,
+                    encodeErrorMessage(job.rangeIndex, message),
+                  );
+                  shutdown();
+                  return;
+                }
+                const header = encodeLowerReplyHeader(
                   job.rangeIndex,
                   replyBytes.length,
                 );
@@ -1964,6 +2056,447 @@ export function buildParallelMacOSProgram(
     }
   }
 
+  let lowerCohortOccurrence = 0;
+  function preparedLowering(
+    lowerReq: PreparedLoweringRequest,
+  ): PreparedLoweringResult | undefined {
+    const count = lowerReq.fnIds.length;
+    if (count < 2 || options.workers <= 0) return undefined;
+    lowerCohortOccurrence++;
+    const occurrenceLabel = "#" + String(lowerCohortOccurrence);
+    const tStart = monotonicMilliseconds();
+    const entryRss = hostPlatform.residentSetBytes();
+    const sharedLen = lowerReq.sharedBytes.length;
+    const bodyLen = lowerReq.bodyBytes.length;
+    const offsetsBytes = lowerReq.offsets.length * 4;
+    const lowerWireLen = sharedLen + bodyLen + offsetsBytes;
+    const lowerWireRes = Math.ceil(Math.max(1, lowerWireLen) / page) * page;
+    let lowerWireBase = 0;
+    const spilledReplies: (number | undefined)[] = [];
+    function unmapLowerWire(): void {
+      if (lowerWireBase === 0) return;
+      const base = lowerWireBase;
+      lowerWireBase = 0;
+      memory.unmapMemory(base, lowerWireRes);
+    }
+    function releaseSpilledReplies(): void {
+      for (let i = 0; i < spilledReplies.length; i++) {
+        const seg = spilledReplies[i];
+        if (seg !== undefined) {
+          spilledReplies[i] = undefined;
+          packetSpill.release(seg);
+        }
+      }
+    }
+    try {
+      const mapped = memory.mapMemory(lowerWireRes);
+      if (mapped <= 0) return undefined;
+      lowerWireBase = mapped;
+      const wireView = packetMem.view(lowerWireBase, lowerWireLen);
+      wireView.set(lowerReq.sharedBytes, 0);
+      wireView.set(lowerReq.bodyBytes, sharedLen);
+      writeEffectTableBytes(wireView, sharedLen + bodyLen, lowerReq.offsets);
+      const tMapped = monotonicMilliseconds();
+      const afterPackRss = hostPlatform.residentSetBytes();
+      const lowerTargetJobs = Math.min(32, Math.max(8, options.workers * 4));
+      const rangePlan = planCohortRanges(
+        lowerReq.weights,
+        lowerReq.offsets,
+        lowerTargetJobs,
+        524288,
+        65536,
+      );
+      const lowerRanges = rangePlan.ranges;
+      const dispatchOrder = rangePlan.dispatchOrder;
+      const rangeCount = lowerRanges.length;
+      const admission = admitEmissionWorkers({
+        requestedWorkers: options.workers,
+        rangeCount,
+        coordinatorRssBytes: afterPackRss,
+        wireBytes: lowerWireRes,
+        workerHeapBytes: options.workerHeapBytes,
+        workerStackBytes: defaultWorkerStackBytes,
+        resultCreditBytes: defaultResultCreditBytes,
+        memoryBudgetBytes,
+      });
+      if (admission.workers <= 0 || rangeCount === 0) {
+        if (reportStats)
+          report(
+            "parallel-lower(" +
+              occurrenceLabel +
+              "): entries=" +
+              String(count) +
+              " serial-skipped=" +
+              String(lowerReq.serialCount) +
+              " wire=" +
+              formatMiB(lowerWireLen) +
+              " admitted=0/" +
+              String(options.workers) +
+              " (" +
+              admission.reason +
+              ")",
+          );
+        return undefined;
+      }
+      const initPayload = encodeLowerInitMessage({
+        wireBase: lowerWireBase,
+        sharedBytes: sharedLen,
+        bodyBytes: bodyLen,
+        offsetsBytes,
+        ranges: lowerRanges,
+      });
+      const workerCount = Math.min(admission.workers, rangeCount);
+      const totalCredits = admission.resultCreditBytes;
+      for (let i = 0; i < rangeCount; i++) spilledReplies.push(undefined);
+
+      const loop = createReactorEventLoop({
+        createReactor: () => hostPlatform.createReactor(),
+        drainMicrotasks: (): void => {},
+        now: (): number => monotonicMilliseconds(),
+        onWake: (): void => {},
+      });
+      const ports = createNativeMessagePorts(
+        memory,
+        parking,
+        threads,
+        loop,
+        (_entry: NativeAgentPacketEntry): void => {},
+      );
+      const lanes: WorkerLane[] = [];
+      let nextDispatch = 0,
+        completed = 0,
+        inFlight = 0,
+        usedCredits = 0,
+        alive = 0,
+        dispatchPeakRss = afterPackRss,
+        totalReplyBytes = 0,
+        maxJobMs = 0,
+        maxJobRange = -1;
+      let failureReason: string | undefined;
+
+      function closeLane(lane: WorkerLane, stop: boolean): void {
+        if (!lane.closed) {
+          lane.closed = true;
+          sendSingleByte(lane.port, packetMem, messageShutdownTag);
+          lane.port.close();
+        }
+        if (stop && !lane.exited) lane.lifecycle.requestStop();
+      }
+      function failAll(reason: string): void {
+        if (failureReason === undefined) failureReason = reason;
+        for (const lane of lanes) if (lane !== undefined) closeLane(lane, true);
+      }
+      function dispatchIdle(): void {
+        if (failureReason !== undefined) return;
+        for (const lane of lanes) {
+          if (
+            lane === undefined ||
+            lane.closed ||
+            lane.exited ||
+            !lane.ready ||
+            lane.assigned >= 0
+          )
+            continue;
+          if (nextDispatch >= rangeCount) {
+            closeLane(lane, false);
+            continue;
+          }
+          const jobIndex = dispatchOrder[nextDispatch] ?? 0;
+          const jobRange = lowerRanges[jobIndex];
+          const credit =
+            jobRange !== undefined
+              ? estimateCohortRangeCreditBytes(
+                  jobRange,
+                  lowerReq.offsets,
+                  totalCredits,
+                )
+              : 65536;
+          if (inFlight > 0 && usedCredits + credit > totalCredits) break;
+          nextDispatch++;
+          lane.assigned = jobIndex;
+          lane.credit = credit;
+          lane.startedAt = monotonicMilliseconds();
+          inFlight++;
+          usedCredits += credit;
+          const sent = sendRaw(
+            lane.port,
+            packetMem,
+            encodeLowerJobMessage({ rangeIndex: jobIndex }),
+          );
+          if (!sent) {
+            failAll("failed to send lowering job to worker");
+            return;
+          }
+        }
+      }
+
+      try {
+        for (let slot = 0; slot < workerCount; slot++) {
+          const pair = ports.create();
+          const workerGrant = pair.second.transfer();
+          const threadId = cohortThreadBase++;
+          const hostPort = pair.first;
+          const laneIndex = lanes.length;
+          let lifecycle: NativeWorkerLifecycle;
+          try {
+            lifecycle = startNativeWorker(memory, parking, threads, loop, {
+              threadId,
+              moduleId: fragmentWorkerModuleId,
+              heapBytes: options.workerHeapBytes,
+              stackBytes: defaultWorkerStackBytes,
+              parentPort: workerGrant,
+              onUnclaimedParentPort: (grant: NativeMessagePortGrant): void =>
+                ports.discard(grant),
+              onError: (message: string, _code?: string): void => {
+                failAll(
+                  "lowering worker " + String(threadId) + " error: " + message,
+                );
+              },
+              onExit: (status: number): void => {
+                alive--;
+                const current = lanes[laneIndex];
+                if (current !== undefined) {
+                  current.exited = true;
+                  if (current.assigned >= 0) {
+                    inFlight--;
+                    usedCredits = Math.max(0, usedCredits - current.credit);
+                    current.assigned = -1;
+                    current.credit = 0;
+                    failAll(
+                      "lowering worker " +
+                        String(threadId) +
+                        " exited while range was in flight (status " +
+                        String(status) +
+                        ")",
+                    );
+                  } else if (status !== 0) {
+                    failAll(
+                      "lowering worker " +
+                        String(threadId) +
+                        " exited with status " +
+                        String(status),
+                    );
+                  }
+                  if (!current.closed) {
+                    current.closed = true;
+                    current.port.close();
+                  }
+                }
+              },
+            });
+          } catch (error) {
+            ports.discard(workerGrant);
+            hostPort.close();
+            failAll(
+              typeof error === "string"
+                ? error
+                : "failed to start lowering worker",
+            );
+            break;
+          }
+          alive++;
+          const lane: WorkerLane = {
+            id: threadId,
+            port: hostPort,
+            lifecycle,
+            ready: false,
+            assigned: -1,
+            credit: 0,
+            startedAt: 0,
+            closed: false,
+            exited: false,
+          };
+          lanes.push(lane);
+          hostPort.watch(
+            (entry: NativeAgentPacketEntry): void => {
+              const payload = packetMem.view(
+                entry.packet.base + nativeAgentPacketHeader,
+                entry.used,
+              );
+              const tag = payload[0] ?? 0;
+              if (tag === messageReadyTag) {
+                hostPort.release(entry.packet);
+                lane.ready = true;
+                dispatchIdle();
+                return;
+              }
+              if (tag === messageLowerReplyTag) {
+                const header = decodeLowerReplyHeader(payload);
+                const range = lowerRanges[header.rangeIndex];
+                if (
+                  range === undefined ||
+                  header.rangeIndex !== lane.assigned ||
+                  header.replyOffset + header.replyByteLength > entry.used
+                ) {
+                  hostPort.release(entry.packet);
+                  failAll("invalid lowering reply from worker");
+                  return;
+                }
+                const replyBytes = payload.subarray(
+                  header.replyOffset,
+                  header.replyOffset + header.replyByteLength,
+                );
+                totalReplyBytes += replyBytes.length;
+                try {
+                  spilledReplies[header.rangeIndex] =
+                    packetSpill.write(replyBytes);
+                } catch (error) {
+                  hostPort.release(entry.packet);
+                  failAll(
+                    typeof error === "string"
+                      ? error
+                      : "failed to spill lowering reply",
+                  );
+                  return;
+                }
+                hostPort.release(entry.packet);
+                const jobMs = monotonicMilliseconds() - lane.startedAt;
+                if (jobMs > maxJobMs) {
+                  maxJobMs = jobMs;
+                  maxJobRange = header.rangeIndex;
+                }
+                completed++;
+                inFlight--;
+                usedCredits = Math.max(0, usedCredits - lane.credit);
+                lane.assigned = -1;
+                lane.credit = 0;
+                const sample = hostPlatform.residentSetBytes();
+                if (sample > dispatchPeakRss) dispatchPeakRss = sample;
+                dispatchIdle();
+                return;
+              }
+              if (tag === messageErrorTag) {
+                const err = decodeErrorMessage(payload);
+                hostPort.release(entry.packet);
+                failAll("lowering worker error: " + err.message);
+                return;
+              }
+              hostPort.release(entry.packet);
+              failAll("unexpected lowering coordinator message tag");
+            },
+            (): void => {
+              if (!lane.closed) {
+                lane.closed = true;
+                lane.port.close();
+              }
+              if (lane.assigned >= 0)
+                failAll("lowering worker closed port with range in flight");
+            },
+          );
+          if (!sendRaw(hostPort, packetMem, initPayload)) {
+            failAll("failed to send lowering init to worker");
+            break;
+          }
+        }
+        loop.loop.run("callback");
+      } finally {
+        for (const lane of lanes)
+          if (lane !== undefined && !lane.closed) {
+            lane.closed = true;
+            lane.port.close();
+          }
+        loop.close();
+      }
+
+      const tJoined = monotonicMilliseconds();
+      if (
+        failureReason !== undefined ||
+        completed !== rangeCount ||
+        alive !== 0
+      ) {
+        if (reportStats)
+          report(
+            "parallel-lower(" +
+              occurrenceLabel +
+              "): fallback to serial (" +
+              (failureReason ?? "incomplete ranges") +
+              ")",
+          );
+        return undefined;
+      }
+
+      const outFunctions: (FunctionIR | undefined)[] = [];
+      for (let i = 0; i < count; i++) outFunctions.push(undefined);
+      let workerExecuted = 0,
+        fallbackCount = 0;
+      for (let rangeIndex = 0; rangeIndex < rangeCount; rangeIndex++) {
+        const range = lowerRanges[rangeIndex];
+        const seg = spilledReplies[rangeIndex];
+        if (range === undefined || seg === undefined) return undefined;
+        const replyBytes = packetSpill.read(seg);
+        spilledReplies[rangeIndex] = undefined;
+        packetSpill.release(seg);
+        const decoded = decodePreparedLoweringRangeReply(
+          replyBytes,
+          range.end - range.first,
+        );
+        if (decoded === undefined) return undefined;
+        for (let offset = 0; offset < decoded.length; offset++) {
+          const fn = decoded[offset];
+          outFunctions[range.first + offset] = fn;
+          if (fn !== undefined) workerExecuted++;
+          else fallbackCount++;
+        }
+      }
+      for (const serialIdx of rangePlan.serialIndices) {
+        if (serialIdx !== undefined) fallbackCount++;
+      }
+      const tDecoded = monotonicMilliseconds();
+      const afterCommitRss = hostPlatform.residentSetBytes();
+      if (reportStats)
+        report(
+          "parallel-lower(" +
+            occurrenceLabel +
+            "): entries=" +
+            String(count) +
+            " ok=" +
+            String(workerExecuted) +
+            " fallback=" +
+            String(fallbackCount) +
+            " serial-skipped=" +
+            String(lowerReq.serialCount) +
+            " wire=" +
+            formatMiB(lowerWireLen) +
+            " reply=" +
+            formatMiB(totalReplyBytes) +
+            " ranges=" +
+            String(rangeCount) +
+            " admitted=" +
+            String(admission.workers) +
+            "/" +
+            String(options.workers) +
+            " (" +
+            admission.reason +
+            ") map-ms=" +
+            String(Math.round(tMapped - tStart)) +
+            " dispatch-ms=" +
+            String(Math.round(tJoined - tMapped)) +
+            " decode-ms=" +
+            String(Math.round(tDecoded - tJoined)) +
+            " max-job-ms=" +
+            String(Math.round(maxJobMs)) +
+            "(r=" +
+            String(maxJobRange) +
+            ") entry=" +
+            formatMiB(entryRss) +
+            " after-map=" +
+            formatMiB(afterPackRss) +
+            " dispatch-peak=" +
+            formatMiB(dispatchPeakRss) +
+            " after-decode=" +
+            formatMiB(afterCommitRss),
+        );
+      return {
+        functions: outFunctions,
+        workerExecuted,
+        fallbackCount,
+      };
+    } finally {
+      releaseSpilledReplies();
+      unmapLowerWire();
+    }
+  }
+
   const targetJobs = Math.min(32, Math.max(8, options.workers * 8));
   const opened = openPreparedMacOSBuild(request, {
     planRanges: (module: ModuleIR): readonly EmissionRange[] =>
@@ -1973,6 +2506,7 @@ export function buildParallelMacOSProgram(
       afterSealRss = platform.residentSetBytes();
     },
     functionCohort,
+    ...(options.parallelLowering === true ? { preparedLowering } : {}),
   });
   if (!opened.ok) {
     packetSpill.close();

@@ -3771,6 +3771,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "ts-native",
     },
     {
+      id: "packages/ts-native/src/prepared-lowering.ts",
+      packageId: "ts-native",
+    },
+    {
       id: "packages/ts-native/src/runtime/bindings.ts",
       packageId: "ts-native",
     },

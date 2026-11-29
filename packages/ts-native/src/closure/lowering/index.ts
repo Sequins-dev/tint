@@ -1,3 +1,19 @@
+import { createByteWriter, type ByteWriter } from "@tint/ir/storage";
+import {
+  decodePreparedLoweringEntry,
+  defaultMaxPreparedBodyBytes,
+  defaultMaxPreparedCohortBytes,
+  defaultMaxPreparedCohortEntries,
+  encodePreparedLoweringEntry,
+  encodePreparedLoweringShared,
+  type PreparedLoweringExecutor,
+  type PreparedLoweringShared,
+} from "../../prepared-lowering.ts";
+export type {
+  PreparedLoweringExecutor,
+  PreparedLoweringRequest,
+  PreparedLoweringResult,
+} from "../../prepared-lowering.ts";
 export {
   insertDynamicObjectRuntime,
   usesDynamicObjectRuntime,
@@ -275,6 +291,8 @@ export interface ModuleEntryOptions {
   readonly debug?: boolean;
   /** Linked binding names to source names (runtime messages). */
   readonly sourceNames?: ReadonlyMap<string, string> | undefined;
+  /** Opt-in parallel executor for contiguous prepared ordinary typed entries. */
+  readonly preparedLowering?: PreparedLoweringExecutor | undefined;
 }
 export interface RecordBinding {
   readonly function: number;
@@ -407,6 +425,7 @@ export function lowerModuleEntries(
     functionAddressBindings: options?.functionAddressBindings,
     debug: options?.debug,
     sourceNames: options?.sourceNames,
+    preparedLowering: options?.preparedLowering,
     ...(numberToString === undefined ? {} : { numberToString }),
     ...(numberFromString === undefined ? {} : { numberFromString }),
     ...(sharedBlock === undefined ? {} : { sharedBlock }),
@@ -602,6 +621,26 @@ interface Initializer {
   readonly function: number;
   readonly body: BlockStatement;
 }
+interface IndexedOwnedConstruction {
+  readonly rank: number;
+  readonly target: number;
+  readonly record: number;
+  readonly bindings: readonly number[];
+}
+interface PendingDebugEntry {
+  readonly slot: number;
+  readonly variable: SourceVariable;
+}
+interface PendingPreparedEntry {
+  readonly fnId: number;
+  readonly scriptEntry: boolean;
+  readonly noLegacyArguments: boolean;
+  readonly debugCandidates: readonly PendingDebugEntry[] | undefined;
+  readonly environment: Environment | undefined;
+  readonly captureSlots: ReadonlyMap<number, number>;
+  readonly parameterCount: number;
+  readonly initialization: ReadonlyMap<number, Span | undefined> | undefined;
+}
 function lowerEntries(
   checked: CheckedClosures,
   entries: readonly number[],
@@ -645,6 +684,7 @@ function lowerEntries(
     functionAddressBindings?: readonly FunctionAddressBinding[] | undefined;
     debug?: boolean | undefined;
     sourceNames?: ReadonlyMap<string, string> | undefined;
+    preparedLowering?: PreparedLoweringExecutor | undefined;
   },
 ): Result {
   const recordTarget = recordOptions,
@@ -2186,6 +2226,43 @@ function lowerEntries(
         });
       }
     }
+    // Index owned construction plans by their first required binding so each
+    // entry inspects only buckets for bindings it owns/captures instead of
+    // scanning all ownedFunctions per entry, while preserving original plan
+    // order (plus an explicit empty-binding lane if ever present).
+    const ownedConstructorsByFirstBinding = new Map<
+      number,
+      IndexedOwnedConstruction[]
+    >();
+    const emptyOwnedConstructors: IndexedOwnedConstruction[] = [];
+    let ownedRank = 0;
+    for (const [source, construction] of ownedFunctions) {
+      const target = targetIds[source];
+      if (target === undefined) continue;
+      const indexed: IndexedOwnedConstruction = {
+        rank: ownedRank++,
+        target,
+        record: construction.record,
+        bindings: construction.bindings,
+      };
+      const first = construction.bindings[0];
+      if (first === undefined) {
+        emptyOwnedConstructors.push(indexed);
+      } else {
+        let bucket = ownedConstructorsByFirstBinding.get(first);
+        if (bucket === undefined) {
+          bucket = [];
+          ownedConstructorsByFirstBinding.set(first, bucket);
+        }
+        bucket.push(indexed);
+      }
+    }
+    // Map checked function nodes to their function IDs once so hoisted
+    // function lookup stays O(1) instead of scanning checked.bindings.functions.
+    const functionIdByNode = createKeyIndex<Span, number>(syntaxHash);
+    for (const boundFn of checked.bindings.functions) {
+      if (boundFn !== undefined) functionIdByNode.set(boundFn.node, boundFn.id);
+    }
     // Source node identity is shared by all function adaptations. Build this
     // once rather than allocating module-wide reference tables per function.
     const referenceBindings = createKeyIndex<Expression, number>(syntaxHash);
@@ -2194,6 +2271,141 @@ function lowerEntries(
       const binding = reference.binding;
       if (binding !== undefined) referenceBindings.set(reference.node, binding);
     }
+    const preparedLowering = recordTarget?.preparedLowering;
+    const functionSlots: (FunctionIR | undefined)[] = [];
+    const pendingEntries: PendingPreparedEntry[] = [];
+    const pendingOffsets: number[] = [];
+    const pendingWeights: number[] = [];
+    const pendingFnIds: number[] = [];
+    let pendingBodyWriter: ByteWriter = createByteWriter(
+      preparedLowering === undefined ? 16 : 65536,
+    );
+    let pendingTotalWeight = 0;
+    let serialFallbackCount = 0;
+
+    function finalizeLoweredEntry(
+      lowered: FunctionIR,
+      meta: PendingPreparedEntry,
+    ): void {
+      let original: FunctionIR =
+        meta.scriptEntry === true
+          ? meta.noLegacyArguments === true
+            ? {
+                ...lowered,
+                exported: false,
+                scriptEntry: true,
+                noLegacyArguments: true,
+              }
+            : { ...lowered, exported: false, scriptEntry: true }
+          : lowered;
+      if (meta.debugCandidates !== undefined) {
+        const variables: SourceVariable[] = [],
+          slots: SlotBinding[] = [];
+        for (const candidate of meta.debugCandidates) {
+          if (candidate === undefined || candidate.slot >= lowered.slots.length)
+            continue;
+          slots.push({ slot: candidate.slot, variable: variables.length });
+          variables.push(candidate.variable);
+        }
+        original = {
+          ...original,
+          debug: { variables, slots, values: [], inlineSites: [] },
+        };
+      }
+      functionSlots[meta.fnId] =
+        meta.environment === undefined
+          ? original
+          : cells(
+              original,
+              meta.captureSlots,
+              meta.environment,
+              meta.parameterCount,
+              meta.fnId,
+              signatures,
+              meta.initialization,
+            );
+    }
+
+    function flushPendingBatch(): void {
+      const count = pendingEntries.length;
+      if (count === 0) return;
+      const offsets = new Uint32Array(pendingOffsets);
+      const weights = new Uint32Array(pendingWeights);
+      const fnIds = new Uint32Array(pendingFnIds);
+      const bodyBytes = pendingBodyWriter.bytes.subarray(
+        0,
+        pendingBodyWriter.length,
+      );
+      const sharedCheck = sharedBlockChecker();
+      let workerFunctions: readonly (FunctionIR | undefined)[] | undefined;
+      if (count >= 2 && preparedLowering !== undefined) {
+        const shared: PreparedLoweringShared = {
+          signatures,
+          lists,
+          sets,
+          maps,
+          primitives,
+          bigints,
+          dynamicSignatures: [],
+          nodeErrors,
+          generalObjectViews,
+          sharedBlockCheck: sharedCheck,
+        };
+        const sharedBytes = encodePreparedLoweringShared(shared);
+        const result = preparedLowering({
+          sharedBytes,
+          bodyBytes,
+          offsets,
+          weights,
+          fnIds,
+          totalWeight: pendingTotalWeight,
+          serialCount: serialFallbackCount,
+        });
+        if (result !== undefined && result.functions.length === count) {
+          workerFunctions = result.functions;
+        }
+      }
+      for (let idx = 0; idx < count; idx++) {
+        const meta = pendingEntries[idx];
+        if (meta === undefined) throw "pending prepared entry invariant";
+        let lowered =
+          workerFunctions === undefined ? undefined : workerFunctions[idx];
+        if (lowered === undefined) {
+          const first = offsets[idx * 2] ?? 0;
+          const end = offsets[idx * 2 + 1] ?? 0;
+          const decoded = decodePreparedLoweringEntry(bodyBytes, first, end);
+          const sigs =
+            decoded.signatureCount === signatures.length
+              ? signatures
+              : signatures.slice(0, decoded.signatureCount);
+          lowered = lowerFunction(
+            decoded.fn,
+            sigs,
+            decoded.records,
+            lists,
+            sets,
+            maps,
+            decoded.owned,
+            primitives,
+            bigints,
+            undefined,
+            [],
+            undefined,
+            nodeErrors,
+            generalObjectViews,
+            sharedCheck,
+          );
+        }
+        finalizeLoweredEntry(lowered, meta);
+      }
+      pendingEntries.length = 0;
+      pendingOffsets.length = 0;
+      pendingWeights.length = 0;
+      pendingFnIds.length = 0;
+      pendingTotalWeight = 0;
+      pendingBodyWriter = createByteWriter(65536);
+    }
+
     for (const sourceId of entries) {
       if (sourceId === undefined) fail("sourceId array invariant");
       if (seen[sourceId] === 1) fail("duplicate entry");
@@ -2229,7 +2441,8 @@ function lowerEntries(
               ? "function address binding stub must be environment-free"
               : "imported functions cannot carry an environment or receiver",
           );
-        const signature = signatures[functions.length];
+        const stubId = functionSlots.length;
+        const signature = signatures[stubId];
         if (signature === undefined) throw "imported signature invariant";
         const binding = checked.bindings.bindings[bindingId(body.node)];
         const name =
@@ -2237,7 +2450,7 @@ function lowerEntries(
             ? binding.name
             : "import_" + String(sourceId);
         const declaration: FunctionIR = {
-          id: functions.length,
+          id: stubId,
           name: name + "$" + String(sourceId),
           exported: false,
           parameters: signature.parameters.map((_, index) => index),
@@ -2246,7 +2459,7 @@ function lowerEntries(
           entry: 0,
           blocks: [],
         };
-        functions.push(
+        functionSlots.push(
           imported.has(sourceId)
             ? { ...declaration, import: true }
             : {
@@ -2269,7 +2482,8 @@ function lowerEntries(
       const sourceBody = body.body;
       const explicitResult =
         body.explicitResult === true ? body.result : undefined;
-      const functionSignature = signatures[functions.length];
+      const currentFunctionId = functionSlots.length;
+      const functionSignature = signatures[currentFunctionId];
       if (functionSignature === undefined) throw "function signature invariant";
       const returnType = functionSignature.returnType,
         locals: Local[] = [],
@@ -4966,7 +5180,7 @@ function lowerEntries(
           ? { receiverReference: true }
           : {}),
         exhaustiveSwitches: checked.exhaustiveSwitches,
-        id: functions.length,
+        id: currentFunctionId,
         node: {
           kind: "function",
           name:
@@ -5003,10 +5217,9 @@ function lowerEntries(
             binding.kind !== "function"
           )
             continue;
-          const fn = checked.bindings.functions.find(
-            (f) => f !== undefined && f.node === binding.node,
-          );
-          const target = fn === undefined ? undefined : targetIds[fn.id];
+          const hoistedFnId = functionIdByNode.get(binding.node);
+          const target =
+            hoistedFnId === undefined ? undefined : targetIds[hoistedFnId];
           if (target === undefined) fail("hoisted function must be included");
           const scope = checked.bindings.scopes[binding.scope];
           const after = capturePlan.sinks.get(binding.node);
@@ -5047,12 +5260,25 @@ function lowerEntries(
             declaration: binding.node,
           });
         }
-        for (const [source, construction] of ownedFunctions) {
-          const target = targetIds[source];
-          if (target === undefined) continue;
+        const candidates: IndexedOwnedConstruction[] = [];
+        for (const item of emptyOwnedConstructors) {
+          if (item !== undefined) candidates.push(item);
+        }
+        for (const [bindingId] of localByBinding) {
+          const bucket = ownedConstructorsByFirstBinding.get(bindingId);
+          if (bucket === undefined) continue;
+          for (const item of bucket) {
+            if (item !== undefined) candidates.push(item);
+          }
+        }
+        if (candidates.length > 1) {
+          candidates.sort((left, right) => left.rank - right.rank);
+        }
+        for (const candidate of candidates) {
+          if (candidate === undefined) continue;
           const constructorLocals: number[] = [];
           let complete = true;
-          for (const binding of construction.bindings) {
+          for (const binding of candidate.bindings) {
             if (binding === undefined) fail("constructor binding invariant");
             const local = localByBinding.get(binding);
             if (local === undefined) {
@@ -5062,8 +5288,8 @@ function lowerEntries(
             constructorLocals.push(local.id);
           }
           if (complete)
-            constructors.set(target, {
-              record: construction.record,
+            constructors.set(candidate.target, {
+              record: candidate.record,
               locals: constructorLocals,
             });
         }
@@ -5081,48 +5307,16 @@ function lowerEntries(
           ...(constructorContext === undefined ? {} : { constructorContext }),
         };
       }
-      const lowered = lowerFunction(
-        adapted,
-        signatures,
-        recordContracts,
-        lists,
-        sets,
-        maps,
-        owned,
-        primitives,
-        bigints,
-        dynamicObjects,
-        dynamicSignatures,
-        realmErrors,
-        nodeErrors,
-        generalObjectViews,
-        sharedBlockChecker(),
-      );
-      recordContracts?.clearFunctionOperations();
-      // Debug builds name the slots holding this function's own parameters
-      // and locals. Captured and environment-owned bindings live in cells.
-      let original: FunctionIR =
-        body.scriptEntry === true
-          ? body.noLegacyArguments === true
-            ? {
-                ...lowered,
-                exported: false,
-                scriptEntry: true,
-                noLegacyArguments: true,
-              }
-            : { ...lowered, exported: false, scriptEntry: true }
-          : lowered;
+      let debugCandidates: PendingDebugEntry[] | undefined;
       if (recordTarget?.debug === true) {
-        const variables: SourceVariable[] = [],
-          slots: SlotBinding[] = [];
+        debugCandidates = [];
         for (const [bindingId, local] of localByBinding) {
           const binding = checked.bindings.bindings[bindingId];
           if (binding === undefined) throw "debug binding invariant";
           if (
             binding.owner !== sourceId ||
             captureSlots.has(local.id) ||
-            ownedCells[bindingId] !== undefined ||
-            local.id >= lowered.slots.length
+            ownedCells[bindingId] !== undefined
           )
             continue;
           const type = checked.bindingTypes[bindingId],
@@ -5130,19 +5324,17 @@ function lowerEntries(
               type === undefined || recordContracts === undefined
                 ? undefined
                 : recordContracts.plannedRecord(type);
-          slots.push({ slot: local.id, variable: variables.length });
-          variables.push({
-            name: local.name,
-            start: local.span.start,
-            end: local.span.end,
-            parameter: binding.kind === "parameter",
-            ...(record === undefined ? {} : { record }),
+          debugCandidates.push({
+            slot: local.id,
+            variable: {
+              name: local.name,
+              start: local.span.start,
+              end: local.span.end,
+              parameter: binding.kind === "parameter",
+              ...(record === undefined ? {} : { record }),
+            },
           });
         }
-        original = {
-          ...original,
-          debug: { variables, slots, values: [], inlineSites: [] },
-        };
       }
       let initialization: Map<number, Span | undefined> | undefined;
       if (environment !== undefined && initializing) {
@@ -5151,19 +5343,89 @@ function lowerEntries(
           initialized.set(slot, locals[slot]?.span);
         initialization = initialized;
       }
-      functions.push(
-        environment === undefined
-          ? original
-          : cells(
-              original,
-              captureSlots,
-              environment,
-              adapted.parameters.length,
-              functions.length,
-              signatures,
-              initialization,
-            ),
-      );
+      const entryMeta: PendingPreparedEntry = {
+        fnId: currentFunctionId,
+        scriptEntry: body.scriptEntry === true,
+        noLegacyArguments: body.noLegacyArguments === true,
+        debugCandidates,
+        environment,
+        captureSlots,
+        parameterCount: adapted.parameters.length,
+        initialization,
+      };
+      let queuedPrepared = false;
+      if (
+        preparedLowering !== undefined &&
+        dynamicObjects === undefined &&
+        dynamicSignatures.length === 0 &&
+        realmErrors === undefined
+      ) {
+        const startOffset = pendingBodyWriter.length;
+        if (
+          encodePreparedLoweringEntry(
+            pendingBodyWriter,
+            {
+              fn: adapted,
+              signatureCount: signatures.length,
+              records: recordContracts,
+              owned,
+            },
+            defaultMaxPreparedBodyBytes,
+          )
+        ) {
+          const endOffset = pendingBodyWriter.length;
+          const weight = Math.max(1, endOffset - startOffset);
+          functionSlots.push(undefined);
+          pendingOffsets.push(startOffset, endOffset);
+          pendingWeights.push(weight);
+          pendingFnIds.push(currentFunctionId);
+          pendingEntries.push(entryMeta);
+          pendingTotalWeight += weight;
+          recordContracts?.clearFunctionOperations();
+          queuedPrepared = true;
+          if (
+            pendingEntries.length >= defaultMaxPreparedCohortEntries ||
+            pendingBodyWriter.length >= defaultMaxPreparedCohortBytes
+          ) {
+            flushPendingBatch();
+          }
+        }
+      }
+      if (!queuedPrepared) {
+        if (preparedLowering !== undefined) serialFallbackCount++;
+        functionSlots.push(undefined);
+        let lowered: FunctionIR;
+        try {
+          lowered = lowerFunction(
+            adapted,
+            signatures,
+            recordContracts,
+            lists,
+            sets,
+            maps,
+            owned,
+            primitives,
+            bigints,
+            dynamicObjects,
+            dynamicSignatures,
+            realmErrors,
+            nodeErrors,
+            generalObjectViews,
+            sharedBlockChecker(),
+          );
+        } catch (error) {
+          recordContracts?.clearFunctionOperations();
+          flushPendingBatch();
+          throw error;
+        }
+        recordContracts?.clearFunctionOperations();
+        finalizeLoweredEntry(lowered, entryMeta);
+      }
+    }
+    flushPendingBatch();
+    for (const slotFn of functionSlots) {
+      if (slotFn === undefined) throw "lowered function slot invariant";
+      functions.push(slotFn);
     }
     const classFunctions: (FunctionIR | undefined)[] = [];
     for (const item of classEntries) {

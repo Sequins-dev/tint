@@ -24,6 +24,7 @@ test("the compiler targets its own host unless --target names another", () => {
       workerHeapMiB: 704,
       memoryBudgetMiB: undefined,
       workerStatistics: false,
+      parallelLowering: false,
     });
   }
   const parallel = parseCompilerArguments(
@@ -39,6 +40,7 @@ test("the compiler targets its own host unless --target names another", () => {
       "--memory-budget-mb",
       "2800",
       "--worker-stats",
+      "--parallel-lower-pilot",
     ],
     darwinAArch64Target,
   );
@@ -53,6 +55,7 @@ test("the compiler targets its own host unless --target names another", () => {
     workerHeapMiB: 512,
     memoryBudgetMiB: 2800,
     workerStatistics: true,
+    parallelLowering: true,
   });
   const cross = parseCompilerArguments(
     ["src", "out", "--target", "linux-aarch64", "--debug-symbols"],
@@ -95,6 +98,7 @@ test("compiler argument errors are usage errors", () => {
     ["src", "out", "--worker-heap-mb", "4096"],
     ["src", "out", "--memory-budget-mb", "64"],
     ["src", "out", "--worker-stats", "--worker-stats"],
+    ["src", "out", "--parallel-lower-pilot", "--parallel-lower-pilot"],
     ["src", "out", "extra"],
   ])
     assert.equal(parseCompilerArguments(args, host), undefined, args.join(" "));

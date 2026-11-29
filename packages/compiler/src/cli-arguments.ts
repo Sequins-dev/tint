@@ -5,7 +5,7 @@ import {
   minWorkerHeapMiB,
 } from "./parallel-policy.ts";
 
-export const compilerUsage = `usage: tint-compiler <project-root> <output> [--debug-symbols] [--pass-stats] [--target <target>] [--workers <n>] [--spill-dir <dir>] [--worker-heap-mb <n>] [--memory-budget-mb <n>] [--worker-stats]
+export const compilerUsage = `usage: tint-compiler <project-root> <output> [--debug-symbols] [--pass-stats] [--target <target>] [--workers <n>] [--spill-dir <dir>] [--worker-heap-mb <n>] [--memory-budget-mb <n>] [--worker-stats] [--parallel-lower-pilot]
 Build a native executable from a TypeScript project.
 --pass-stats prints the program's optimizer passes and writes <output>.pass-stats.json on arm64 targets.
 --target selects darwin-aarch64, linux-aarch64, or linux-x86_64 (default: the compiler's own host).
@@ -13,7 +13,8 @@ Build a native executable from a TypeScript project.
 --spill-dir selects the directory for temporary packed IR and fragment spill files (default: output directory).
 --worker-heap-mb caps each worker isolate's managed heap in MiB (default: 704).
 --memory-budget-mb caps admitted worker lanes from measured coordinator residency plus worker and credit reserves.
---worker-stats reports parallel emission residency and admission checkpoints to stderr.`;
+--worker-stats reports parallel emission residency and admission checkpoints to stderr.
+--parallel-lower-pilot enables opt-in prepared-lowerFunction worker batches when --workers > 0 (default: off).`;
 
 export interface CompilerArguments {
   readonly root: string;
@@ -26,6 +27,7 @@ export interface CompilerArguments {
   readonly workerHeapMiB: number;
   readonly memoryBudgetMiB: number | undefined;
   readonly workerStatistics: boolean;
+  readonly parallelLowering: boolean;
 }
 
 function parseNonNegativeInteger(text: string): number | undefined {
@@ -54,6 +56,7 @@ export function parseCompilerArguments(
   let debugSymbols = false,
     passStatistics = false,
     workerStatistics = false,
+    parallelLowering = false,
     target: NativeTarget | undefined,
     workers: number | undefined,
     spillDirectory: string | undefined,
@@ -65,6 +68,8 @@ export function parseCompilerArguments(
     else if (flag === "--pass-stats" && !passStatistics) passStatistics = true;
     else if (flag === "--worker-stats" && !workerStatistics)
       workerStatistics = true;
+    else if (flag === "--parallel-lower-pilot" && !parallelLowering)
+      parallelLowering = true;
     else if (flag === "--target" && target === undefined) {
       index++;
       const name = args[index];
@@ -116,5 +121,6 @@ export function parseCompilerArguments(
     workerHeapMiB: workerHeapMiB ?? defaultWorkerHeapMiB,
     memoryBudgetMiB,
     workerStatistics,
+    parallelLowering,
   };
 }

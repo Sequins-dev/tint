@@ -50,6 +50,7 @@ import {
   planScalarClosures,
   lowerClosureFactory,
 } from "@tint/ts-native/closure/lowering";
+import type { PreparedLoweringExecutor } from "@tint/ts-native/scalar";
 import {
   emitModule,
   type Emission,
@@ -233,6 +234,8 @@ export interface BuildRequest extends ModuleRequest {
   /** Diagnostics (miscompile bisection): stop the program's optimization
    * after this many reported passes. Changes the emitted program. */
   readonly optimizationPassLimit?: number;
+  /** Opt-in worker executor for compact prepared-`lowerFunction` batches. */
+  readonly preparedLowering?: PreparedLoweringExecutor | undefined;
   /** Analysis tooling: the program's scalar IR before and after optimization. */
   readonly onScalarIR?: (
     stage: "lowered" | "optimized",
@@ -1352,6 +1355,7 @@ export function openPreparedMacOSBuild(
       stackTraces: request.stackTraces === true,
       symbols: request.symbols === true,
       operationRanges: request.onOperationRanges !== undefined,
+      preparedLowering: request.preparedLowering,
       ...(request.onScalarIR === undefined
         ? {}
         : { onScalarIR: request.onScalarIR }),
@@ -1516,6 +1520,7 @@ export function compileMacOSProgram(
       stackTraces: request.stackTraces === true,
       symbols: request.symbols === true,
       operationRanges: request.onOperationRanges !== undefined,
+      preparedLowering: request.preparedLowering,
       ...(request.onScalarIR === undefined
         ? {}
         : { onScalarIR: request.onScalarIR }),
