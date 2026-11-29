@@ -276,3 +276,172 @@ test("reuses union field reads through reference-value unwraps", () => {
   check(result.fn);
   assert.equal(result.fn.blocks[2]?.terminator.kind, "jump");
 });
+
+test("large joins with colliding transfer slots preserve exact must-availability", () => {
+  // Build a diamond whose arms each carry >8 live facts (including multiple
+  // facts sharing the same transfer slot via slot aliases) so the dense
+  // transfer-slot join table exercises both direct hits and overflow chains.
+  const fields = Array.from({ length: 10 }, (_, i) => ({
+    offset: 8 + i * 8,
+    type: "number" as const,
+    mutable: false,
+  }));
+  const wideRecords = [
+    { byteLength: 88, fields },
+    { byteLength: 88, fields },
+  ];
+  // Slots: 0 = objA (param), 1 = objB (param), 2 = cond (param),
+  // 3..12 = transfer slots for fields 0..9, 13 = alias of objA, 14 = out.
+  const slots: FunctionIR["slots"] = [
+    "reference",
+    "reference",
+    "boolean",
+    "number",
+    "number",
+    "number",
+    "number",
+    "number",
+    "number",
+    "number",
+    "number",
+    "number",
+    "number",
+    "reference",
+    "number",
+  ];
+  let nextId = 1;
+  const blocks: Block[] = [];
+  const trapId = 1;
+  blocks[trapId] = {
+    id: trapId,
+    instructions: [],
+    terminator: { kind: "trap", ...s },
+  };
+  // Entry: branch into arm A (blocks 2..12) and arm B (blocks 13..22),
+  // joining at block 23 -> 24 -> 25.
+  const loadCond = nextId++;
+  blocks[0] = {
+    id: 0,
+    instructions: [{ kind: "load", id: loadCond, slot: 2, ...s }],
+    terminator: {
+      kind: "branch",
+      condition: loadCond,
+      consequent: 2,
+      alternate: 13,
+      ...s,
+    },
+  };
+  function emitReadSequence(
+    startBlock: number,
+    joinBlock: number,
+    includeField9: boolean,
+  ): void {
+    const count = includeField9 ? 10 : 9;
+    const aliasBlock = startBlock + count;
+    for (let f = 0; f < count; f++) {
+      const objId = nextId++;
+      blocks[startBlock + f] = {
+        id: startBlock + f,
+        instructions: [{ kind: "load", id: objId, slot: 0, ...s }],
+        terminator: {
+          kind: "record",
+          object: objId,
+          record: 0,
+          field: f,
+          operation: "read",
+          slot: 3 + f,
+          consequent: f + 1 < count ? startBlock + f + 1 : aliasBlock,
+          alternate: trapId,
+          ...s,
+        },
+      };
+    }
+    // Copy slot 0 -> slot 13 AFTER reading fields 0..count-1 so every transfer
+    // slot 3..3+count-1 holds TWO colliding facts (for object 0 and object 13).
+    const copyId = nextId++;
+    blocks[aliasBlock] = {
+      id: aliasBlock,
+      instructions: [
+        { kind: "load", id: copyId, slot: 0, ...s },
+        { kind: "store", slot: 13, value: copyId, ...s },
+      ],
+      terminator: { kind: "jump", target: joinBlock, ...s },
+    };
+  }
+  const joinBlock = 23;
+  emitReadSequence(2, joinBlock, true);
+  emitReadSequence(13, joinBlock, false);
+  // Read field 0 via slot 13 (shared across both arms via colliding overflow
+  // bucket at transfer slot 3!) and field 9 via slot 0 (only in arm A, must NOT rewrite).
+  const loadAlias = nextId++;
+  blocks[joinBlock] = {
+    id: joinBlock,
+    instructions: [{ kind: "load", id: loadAlias, slot: 13, ...s }],
+    terminator: {
+      kind: "record",
+      object: loadAlias,
+      record: 0,
+      field: 0,
+      operation: "read",
+      slot: 14,
+      consequent: 24,
+      alternate: trapId,
+      ...s,
+    },
+  };
+  const loadObj9 = nextId++;
+  blocks[24] = {
+    id: 24,
+    instructions: [{ kind: "load", id: loadObj9, slot: 0, ...s }],
+    terminator: {
+      kind: "record",
+      object: loadObj9,
+      record: 0,
+      field: 9,
+      operation: "read",
+      slot: 12,
+      consequent: 25,
+      alternate: trapId,
+      ...s,
+    },
+  };
+  const loadRetA = nextId++;
+  const loadRetB = nextId++;
+  const addRet = nextId++;
+  blocks[25] = {
+    id: 25,
+    instructions: [
+      { kind: "load", id: loadRetA, slot: 14, ...s },
+      { kind: "load", id: loadRetB, slot: 12, ...s },
+      {
+        kind: "binary",
+        id: addRet,
+        operator: "+",
+        left: loadRetA,
+        right: loadRetB,
+        ...s,
+      },
+    ],
+    terminator: { kind: "return", value: addRet, ...s },
+  };
+  const fn: FunctionIR = {
+    id: 0,
+    name: "largeJoin",
+    exported: true,
+    parameters: [0, 1, 2],
+    slots,
+    returnType: "number",
+    entry: 0,
+    blocks,
+  };
+  const mod: ModuleIR = { records: wideRecords, functions: [fn] };
+  assert.deepEqual(verify(mod), { ok: true });
+  const result = reuseUnionReads(fn, 100000);
+  assert.ok(result);
+  // Field 0 is available on both arms and must be reused; field 9 is only on
+  // one arm and must remain a record read.
+  assert.equal(result.rewritten, 1);
+  assert.deepEqual(verify({ records: wideRecords, functions: [result.fn] }), {
+    ok: true,
+  });
+});
