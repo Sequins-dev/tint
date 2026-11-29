@@ -1331,6 +1331,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "ir",
     },
     {
+      id: "packages/ir/src/storage/cohort.ts",
+      packageId: "ir",
+    },
+    {
       id: "packages/ir/src/storage/index.ts",
       packageId: "ir",
     },

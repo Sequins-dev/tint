@@ -16,6 +16,7 @@ import {
   writtenBytes,
   type ByteReader,
   type ByteWriter,
+  type CohortRange,
 } from "@tint/ir/storage";
 import { darwinAArch64Target, linuxAArch64Target } from "@tint/platform/target";
 
@@ -189,9 +190,212 @@ export function estimateRangeCreditBytes(
 export const messageInitTag: number = 1;
 export const messageJobTag: number = 2;
 export const messageShutdownTag: number = 3;
+export const messageCohortInitTag: number = 4;
+export const messageCohortJobTag: number = 5;
 export const messageReadyTag: number = 1;
 export const messageReplyTag: number = 2;
 export const messageErrorTag: number = 3;
+export const messageCohortReplyTag: number = 4;
+
+export const cohortPassSSAConstants: number = 1;
+/** Minimum selected IR weight to justify spawning cohort workers. */
+export const minCohortTotalWeight: number = 8192;
+/** Packed single-function size threshold isolated into its own 1-function job. */
+export const defaultCohortSingleJobBodyBytes: number = 262144;
+/** Packed single-function size threshold above which a function always routes
+ * to the coordinator's serial oversized path regardless of worker heap size. */
+export const defaultCohortOversizedBodyBytes: number = 4 * MiB;
+/** Packed single-function size threshold routed directly to serial fallback. */
+export const maxCohortSingleBodyBytes: number = 32 * MiB;
+
+/** Conservative packed-body byte ceiling for executing SSA inside a worker
+ * isolate with `workerHeapBytes` (whose copying semispace is half that).
+ * Functions at or above this ceiling route to the coordinator's serial
+ * oversized path after workers join, keeping default 704 MiB lanes OOM-free. */
+export function cohortSerialOversizedBodyBytes(
+  workerHeapBytes: number,
+): number {
+  const scaled = Math.floor(workerHeapBytes / 1280);
+  if (scaled < 65536) return 65536;
+  return scaled > defaultCohortOversizedBodyBytes
+    ? defaultCohortOversizedBodyBytes
+    : scaled;
+}
+
+export interface CohortRangePlan {
+  readonly ranges: readonly CohortRange[];
+  readonly rangeWeights: readonly number[];
+  /** Range indices sorted heaviest-first (LPT) for dispatch while commit stays
+   * strictly in ascending range / function-ID order. */
+  readonly dispatchOrder: readonly number[];
+  /** Range indices holding an isolated 1-function large job. */
+  readonly oversizedRanges: readonly number[];
+  /** Selected indices routed to the coordinator's serial oversized path. */
+  readonly serialIndices: readonly number[];
+}
+
+/** Partition `[0, weights.length)` into contiguous, IR-weight-balanced ranges
+ * for worker lanes, routing functions at or above `serialOversizedBodyBytes`
+ * to the coordinator's serial path and isolating functions at or above
+ * `singleJobBodyBytes` into dedicated 1-function jobs dispatched heaviest-first. */
+export function planCohortRanges(
+  weights: Uint32Array,
+  offsets: Uint32Array,
+  targetJobs: number,
+  serialOversizedBodyBytes: number = defaultCohortOversizedBodyBytes,
+  singleJobBodyBytes: number = defaultCohortSingleJobBodyBytes,
+): CohortRangePlan {
+  const count = weights.length;
+  if (count === 0)
+    return {
+      ranges: [],
+      rangeWeights: [],
+      dispatchOrder: [],
+      oversizedRanges: [],
+      serialIndices: [],
+    };
+  const kind = new Uint8Array(count); // 0 = normal, 1 = single-job, 2 = serial
+  const serialIndices: number[] = [];
+  let normalWeight = 0,
+    singleJobCount = 0;
+  for (let i = 0; i < count; i++) {
+    const size = (offsets[i * 2 + 1] ?? 0) - (offsets[i * 2] ?? 0);
+    if (size >= serialOversizedBodyBytes) {
+      kind[i] = 2;
+      serialIndices.push(i);
+    } else if (size >= singleJobBodyBytes) {
+      kind[i] = 1;
+      singleJobCount++;
+    } else {
+      normalWeight += weights[i] ?? 1;
+    }
+  }
+  const workerItemCount = count - serialIndices.length;
+  if (workerItemCount === 0)
+    return {
+      ranges: [],
+      rangeWeights: [],
+      dispatchOrder: [],
+      oversizedRanges: [],
+      serialIndices,
+    };
+  const jobs = Math.min(workerItemCount, Math.max(1, targetJobs));
+  const ranges: CohortRange[] = [];
+  const rangeWeights: number[] = [];
+  const oversizedRanges: number[] = [];
+  const normalJobs = Math.max(1, jobs - singleJobCount);
+  const targetPerJob = Math.max(1, normalWeight / normalJobs);
+  let cursor = 0;
+  while (cursor < count) {
+    if (kind[cursor] === 2) {
+      cursor++;
+      continue;
+    }
+    if (kind[cursor] === 1) {
+      oversizedRanges.push(ranges.length);
+      ranges.push({ first: cursor, end: cursor + 1 });
+      rangeWeights.push(weights[cursor] ?? 1);
+      cursor++;
+      continue;
+    }
+    const start = cursor;
+    let acc = 0;
+    while (cursor < count && kind[cursor] === 0) {
+      const w = weights[cursor] ?? 1;
+      if (cursor > start && acc + w > targetPerJob && acc >= targetPerJob * 0.5)
+        break;
+      acc += w;
+      cursor++;
+      if (acc >= targetPerJob) break;
+    }
+    if (cursor === start) {
+      acc = weights[cursor] ?? 1;
+      cursor++;
+    }
+    ranges.push({ first: start, end: cursor });
+    rangeWeights.push(acc);
+  }
+  const dispatchOrder: number[] = [];
+  for (let i = 0; i < ranges.length; i++) dispatchOrder.push(i);
+  dispatchOrder.sort((a: number, b: number): number => {
+    const diff = (rangeWeights[b] ?? 0) - (rangeWeights[a] ?? 0);
+    return diff !== 0 ? diff : a - b;
+  });
+  return {
+    ranges,
+    rangeWeights,
+    dispatchOrder,
+    oversizedRanges,
+    serialIndices,
+  };
+}
+
+export interface CohortBudgetReplay {
+  readonly ok: boolean;
+  readonly visited: number;
+  readonly rewritten: number;
+  readonly skipped: number;
+}
+
+/** Replay serial `foldModuleSSAConstants` budget invariants in exact
+ * function-ID order before committing worker outputs. */
+export function replayCohortSSABudget(
+  maxInstructions: number,
+  spent: number,
+  entryVisited: readonly number[],
+  entryRewritten: readonly number[],
+): CohortBudgetReplay {
+  if (
+    !Number.isSafeInteger(maxInstructions) ||
+    maxInstructions < Number.MAX_SAFE_INTEGER / 2 ||
+    entryVisited.length !== entryRewritten.length
+  )
+    return { ok: false, visited: 0, rewritten: 0, skipped: 0 };
+  let totalVisited = 0,
+    totalRewritten = 0;
+  for (let i = 0; i < entryVisited.length; i++) {
+    const v = entryVisited[i],
+      r = entryRewritten[i];
+    if (
+      v === undefined ||
+      r === undefined ||
+      !Number.isSafeInteger(v) ||
+      !Number.isSafeInteger(r) ||
+      v < 0 ||
+      r < 0
+    )
+      return { ok: false, visited: 0, rewritten: 0, skipped: 0 };
+    const remaining = maxInstructions - spent - totalVisited;
+    if (remaining < 1 || v > remaining)
+      return { ok: false, visited: 0, rewritten: 0, skipped: 0 };
+    totalVisited += v;
+    totalRewritten += r;
+  }
+  return {
+    ok: true,
+    visited: totalVisited,
+    rewritten: totalRewritten,
+    skipped: 0,
+  };
+}
+
+export interface WorkerCohortInitPayload {
+  readonly wireBase: number;
+  readonly headerBytes: number;
+  readonly bodyBytes: number;
+  readonly passCode: number;
+  readonly ranges: readonly CohortRange[];
+}
+
+export interface WorkerCohortJobPayload {
+  readonly rangeIndex: number;
+}
+
+export interface WorkerCohortReplyHeader {
+  readonly rangeIndex: number;
+  readonly replyOffset: number;
+  readonly replyByteLength: number;
+}
 
 export interface WorkerInitPayload {
   readonly wireBase: number;
@@ -440,5 +644,84 @@ export function decodeErrorMessage(bytes: Uint8Array): {
   return {
     rangeIndex: encodedIndex === 0 ? -1 : encodedIndex - 1,
     message: new TextDecoder("utf-8").decode(slice),
+  };
+}
+
+export function encodeCohortInitMessage(
+  payload: WorkerCohortInitPayload,
+): Uint8Array {
+  const writer = createByteWriter(128 + payload.ranges.length * 8);
+  writeByte(writer, messageCohortInitTag);
+  writeUint64Number(writer, payload.wireBase);
+  writeUnsigned(writer, payload.headerBytes);
+  writeUnsigned(writer, payload.bodyBytes);
+  writeUnsigned(writer, payload.passCode);
+  writeUnsigned(writer, payload.ranges.length);
+  for (const range of payload.ranges) {
+    if (range === undefined) throw "cohort range invariant";
+    writeUnsigned(writer, range.first);
+    writeUnsigned(writer, range.end);
+  }
+  return writtenBytes(writer);
+}
+
+export function decodeCohortInitMessage(
+  bytes: Uint8Array,
+): WorkerCohortInitPayload {
+  const reader = createByteReader(bytes);
+  if (readByte(reader) !== messageCohortInitTag)
+    throw "unexpected worker cohort init message";
+  const wireBase = readUint64Number(reader);
+  const headerBytes = readUnsigned(reader);
+  const bodyBytes = readUnsigned(reader);
+  const passCode = readUnsigned(reader);
+  const rangeCount = readUnsigned(reader);
+  const ranges: CohortRange[] = [];
+  for (let i = 0; i < rangeCount; i++)
+    ranges.push({ first: readUnsigned(reader), end: readUnsigned(reader) });
+  return { wireBase, headerBytes, bodyBytes, passCode, ranges };
+}
+
+export function encodeCohortJobMessage(
+  payload: WorkerCohortJobPayload,
+): Uint8Array {
+  const writer = createByteWriter(16);
+  writeByte(writer, messageCohortJobTag);
+  writeUnsigned(writer, payload.rangeIndex);
+  return writtenBytes(writer);
+}
+
+export function decodeCohortJobMessage(
+  bytes: Uint8Array,
+): WorkerCohortJobPayload {
+  const reader = createByteReader(bytes);
+  if (readByte(reader) !== messageCohortJobTag)
+    throw "unexpected worker cohort job message";
+  return { rangeIndex: readUnsigned(reader) };
+}
+
+export function encodeCohortReplyHeader(
+  rangeIndex: number,
+  replyByteLength: number,
+): Uint8Array {
+  const writer = createByteWriter(24);
+  writeByte(writer, messageCohortReplyTag);
+  writeUnsigned(writer, rangeIndex);
+  writeUnsigned(writer, replyByteLength);
+  return writtenBytes(writer);
+}
+
+export function decodeCohortReplyHeader(
+  bytes: Uint8Array,
+): WorkerCohortReplyHeader {
+  const reader = createByteReader(bytes);
+  if (readByte(reader) !== messageCohortReplyTag)
+    throw "unexpected worker cohort reply message";
+  const rangeIndex = readUnsigned(reader);
+  const replyByteLength = readUnsigned(reader);
+  return {
+    rangeIndex,
+    replyOffset: reader.offset,
+    replyByteLength,
   };
 }
