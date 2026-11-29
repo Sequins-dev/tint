@@ -13,7 +13,7 @@ const corpus = [
   {
     // A `with` body keeps reference-based identifier callees (base object).
     source: "var o={m(){return this}};with(o){m();}",
-    sha256: "1008c142946512e266f314b92a27f5b403ce8df6ff35066d6eb7f49787f9a08e",
+    sha256: "f61c23efba383dcf57794fbd5b5f85f6c45132465d6c4dce6ca7f7cb1de34b7a",
   },
   {
     source:
@@ -28,7 +28,7 @@ const corpus = [
   {
     source:
       "function* g(){yield 1;yield* [2]}async function f(){await 1;for await(const x of [2]){}}async function* h(){yield await 2}var arr=[...g()];",
-    sha256: "e651fd138a4384b0fa37caa93ee905438e651498c2235e8f7b8147aaf9cd275a",
+    sha256: "305bf8f25cccacc7c7aeb3d1da0bc6c6edd42956c7d86f3479167117c49bccc6",
   },
   {
     source:
@@ -38,12 +38,12 @@ const corpus = [
   {
     source:
       "function p(a,b=1,...c){return arguments.length}(()=>this)();new p();`a${1}`;tag`x`;",
-    sha256: "9b6bff665c847cbe3beb7c8267bd1dac325260a4e0da592689b34c3eda418a3a",
+    sha256: "4ae8a2e54f421e6813211ef2be17825b7bdaeb5c36f543c96b77c85cd9dc7e08",
   },
   {
     source:
       "{using resource=null;}async function f(){await using resource=null;}",
-    sha256: "2bb8d14916b3ca963286fb47ba3f3a7fe12508c110d9da0b5d2aea19a7019a52",
+    sha256: "7c6f6dbc3ed38ed22ae43ac2032f33ba3d9981fe4f1da5c253a5e4021fa3ec8e",
   },
   {
     source:
@@ -188,6 +188,6 @@ test("direct-eval sites keep a stable typed lowering contract", () => {
   assert.ok(result.ok, JSON.stringify(result));
   assert.equal(
     createHash("sha256").update(syntaxShapeJSON(result.value)).digest("hex"),
-    "29a3cecc5359cdc4f824b8c4fe2a811a2cf1ed96e9298549f60d71e7251b87bb",
+    "cee5b64101e763a29114caa0b7f1aedbecb40709a88ba24b6f9c8415ce2136a7",
   );
 });

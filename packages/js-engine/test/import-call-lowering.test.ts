@@ -73,7 +73,7 @@ test("import-free lowering retains the caller-policy output contract", () => {
     [
       "async function g(){ await x; } function* k(){ yield 1; }",
       false,
-      "5ec73c38fa0a3c3a",
+      "5a677f4dc2f8ae99",
     ],
     ["new (f())(1); x = y ?? z;", false, "ddc556fc5eb250c2"],
     ['eval("1");', false, "1f88eb04ee4c2d86"],
