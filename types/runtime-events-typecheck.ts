@@ -1,6 +1,6 @@
 import { EventEmitter, on, once } from "node:events";
 
-// Checked by tsconfig.host.json with Node and DOM ambient types disabled.
+// Checked by tsconfig.runtime.json with Node and DOM ambient types disabled.
 const message = Symbol("message");
 interface Messages {
   [message]: [number, string];
