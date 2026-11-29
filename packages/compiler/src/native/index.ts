@@ -488,6 +488,11 @@ interface GeneralFallback {
 export interface GeneralLowering {
   /** Runtime modules the generated code imports; hosts load them. */
   readonly runtimeModules: readonly string[];
+  /** A host library that supplies globals when an application can reach them. */
+  readonly globalPrelude?: {
+    readonly module: string;
+    readonly neededBy: (module: SourceModule) => boolean;
+  };
   /** Representation views and runtime exports the generated code needs. */
   readonly recordBindings: readonly NativeRecordBinding[];
   readonly runtimes: readonly RuntimeSource[];
@@ -715,8 +720,9 @@ function withForeignRuntimes(
   let nodeFfi = false,
     nodeBuffer = false,
     nodeProcess = false,
-    nodeTimers = false,
+    nodeScheduling = false,
     nodePathCwd = false;
+  const scheduling = foreignRuntimeModules.nodeScheduling;
   const osDarwin = "packages/native-runtime/src/node/os-darwin-host.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux-host.ts";
   let nodeOs: string | undefined = undefined;
@@ -724,7 +730,7 @@ function withForeignRuntimes(
     ids.has(foreignRuntimeModules.nodeFfi) ||
     ids.has(foreignRuntimeModules.nodeBuffer) ||
     ids.has(foreignRuntimeModules.nodeProcess) ||
-    ids.has(foreignRuntimeModules.nodeTimers) ||
+    ids.has(scheduling) ||
     ids.has(foreignRuntimeModules.nodePathCwd) ||
     ids.has(osDarwin) ||
     ids.has(osLinux)
@@ -744,7 +750,10 @@ function withForeignRuntimes(
     nodeFfi = reachable.includes(foreignRuntimeModules.nodeFfi);
     nodeBuffer = reachable.includes(foreignRuntimeModules.nodeBuffer);
     nodeProcess = reachable.includes(foreignRuntimeModules.nodeProcess);
-    nodeTimers = reachable.includes(foreignRuntimeModules.nodeTimers);
+    nodeScheduling =
+      reachable.includes(scheduling) ||
+      (request.generalLowering?.globalPrelude !== undefined &&
+        ids.has(scheduling));
     nodePathCwd = reachable.includes(foreignRuntimeModules.nodePathCwd);
     if (reachable.includes(osDarwin)) nodeOs = osDarwin;
     else if (reachable.includes(osLinux)) nodeOs = osLinux;
@@ -754,7 +763,7 @@ function withForeignRuntimes(
     !nodeFfi &&
     !nodeBuffer &&
     !nodeProcess &&
-    !nodeTimers &&
+    !nodeScheduling &&
     nodeOs === undefined &&
     !nodePathCwd
   )
@@ -812,7 +821,7 @@ function withForeignRuntimes(
       retainedExports: retained,
     });
   }
-  if (!nodeFfi && !nodeBuffer && !nodeProcess && !nodeTimers)
+  if (!nodeFfi && !nodeBuffer && !nodeProcess && !nodeScheduling)
     return { ...request, runtimes };
   const included = withNodeRuntimes(
     request,
@@ -821,7 +830,7 @@ function withForeignRuntimes(
     nodeFfi,
     nodeBuffer,
     nodeProcess,
-    nodeTimers,
+    nodeScheduling,
   );
   return nodeFfi ? withStaticFfiRuntimes(included, signedChar) : included;
 }
@@ -961,16 +970,16 @@ function withNodeRuntimes(
   nodeFfi: boolean,
   nodeBuffer: boolean,
   nodeProcess: boolean,
-  nodeTimers: boolean,
+  nodeScheduling: boolean,
 ): CompileRequest {
   function retain(runtime: RuntimeSource): void {
     if (!runtimes.some((existing) => existing?.module === runtime.module))
       runtimes.push(runtime);
   }
   const hostBindings = (request.hostBindings ?? []).slice();
-  if (nodeProcess || nodeTimers)
+  if (nodeScheduling)
     retain({
-      module: "packages/native-runtime/src/node/scheduling.ts",
+      module: foreignRuntimeModules.nodeScheduling,
       namespace: "node-scheduling",
       retainedExports: [],
     });
@@ -2102,6 +2111,8 @@ function compileGeneralProgram<T>(
   const roots = [request.entry];
   for (const id of request.workerModules ?? [])
     if (id !== undefined) roots.push(id);
+  const prelude = lowering.globalPrelude;
+  if (prelude !== undefined) roots.push(prelude.module);
   const replayIds =
     sourceDependencies === undefined
       ? undefined
@@ -2123,6 +2134,7 @@ function compileGeneralProgram<T>(
   for (const module of application.value) {
     if (module === undefined) continue;
     applicationIds.add(module.id);
+    if (module.id === prelude?.module) seed.add(module.id);
     for (const [, dependency] of module.dependencies)
       if (lowering.syntheticModules?.includes(dependency) === true)
         seed.add(module.id);
@@ -2448,6 +2460,7 @@ function generalApplicationModules(
     imported: SourceModule[] = [],
     seen = new Set<string>();
   const queue = [request.entry];
+  const prelude = request.generalLowering?.globalPrelude;
   if (request.generalLowering?.syntheticModules !== undefined)
     for (const id of request.workerModules ?? []) queue.push(id);
   for (let index = 0; index < queue.length; index++) {
@@ -2465,6 +2478,12 @@ function generalApplicationModules(
       continue;
     }
     result.push(module);
+    if (
+      prelude !== undefined &&
+      !seen.has(prelude.module) &&
+      prelude.neededBy(module)
+    )
+      queue.push(prelude.module);
     for (const declaration of module.module.imports) {
       if (declaration === undefined) throw "general import invariant";
       if (declaration.typeOnly) continue;

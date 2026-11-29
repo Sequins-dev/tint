@@ -76,6 +76,9 @@ interface SourceNodeBuiltin extends NodeBuiltin {
 /** One canonical ESM specifier per application built-in. Source-backed
  * entries can be linked directly. Hosts supply the entries with no source. */
 export const nodeBuiltins: {
+  readonly asyncHooks: SourceNodeBuiltin;
+  readonly diagnosticsChannel: SourceNodeBuiltin;
+  readonly perfHooks: SourceNodeBuiltin;
   readonly assert: SourceNodeBuiltin;
   readonly assertStrict: SourceNodeBuiltin;
   readonly buffer: SourceNodeBuiltin;
@@ -102,6 +105,18 @@ export const nodeBuiltins: {
   readonly vm: NodeBuiltin;
   readonly workers: NodeBuiltin;
 } = {
+  asyncHooks: {
+    specifier: "node:async_hooks",
+    source: "packages/native-runtime/src/node/async-hooks.ts",
+  },
+  diagnosticsChannel: {
+    specifier: "node:diagnostics_channel",
+    source: "packages/native-runtime/src/node/diagnostics-channel.ts",
+  },
+  perfHooks: {
+    specifier: "node:perf_hooks",
+    source: "packages/native-runtime/src/node/perf-hooks.ts",
+  },
   assert: {
     specifier: "node:assert",
     source: "packages/native-runtime/src/node/assert.ts",
@@ -239,6 +254,9 @@ export const nodeBuiltins: {
 };
 
 export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
+  nodeBuiltins.asyncHooks,
+  nodeBuiltins.diagnosticsChannel,
+  nodeBuiltins.perfHooks,
   nodeBuiltins.assert,
   nodeBuiltins.assertStrict,
   nodeBuiltins.buffer,

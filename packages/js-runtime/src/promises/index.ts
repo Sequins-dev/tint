@@ -5,7 +5,11 @@ export interface PromiseResolvingFunctions<Value> {
   readonly resolve: (value: Value) => void;
   readonly reject: (reason: Value) => void;
 }
+export interface AsyncContextSnapshot {
+  readonly value: unknown;
+}
 interface PromiseReaction<Value> {
+  readonly asyncContext: AsyncContextSnapshot | undefined;
   readonly kind: "fulfill" | "reject";
   readonly handler: Value | undefined;
   readonly capability: PromiseResolvingFunctions<Value> | undefined;
@@ -35,7 +39,12 @@ export interface PromiseHooks<Value> {
   readonly typeError: () => Value;
   /** Capture the job realm from callback (or null for an absent handler), and
    * the active Script/module, before placing the job on the host's FIFO queue. */
-  readonly enqueue: (job: () => void, callback: Value | undefined) => void;
+  readonly captureAsyncContext?: () => AsyncContextSnapshot;
+  readonly enqueue: (
+    job: () => void,
+    callback: Value | undefined,
+    asyncContext?: AsyncContextSnapshot,
+  ) => void;
   readonly rejectionTracker: (
     promise: PromiseRecord<Value>,
     operation: "reject" | "handle",
@@ -96,15 +105,19 @@ export function createResolvingFunctions<Value>(
       fulfill(resolution);
       return;
     }
-    hooks.enqueue((): void => {
-      const functions = createResolvingFunctions<Value>(
-        promise,
-        hooks,
-        acceptsFulfillment,
-      );
-      const completion = hooks.callThen(method, resolution, functions);
-      if (completion.kind === "throw") functions.reject(completion.value);
-    }, method);
+    hooks.enqueue(
+      (): void => {
+        const functions = createResolvingFunctions<Value>(
+          promise,
+          hooks,
+          acceptsFulfillment,
+        );
+        const completion = hooks.callThen(method, resolution, functions);
+        if (completion.kind === "throw") functions.reject(completion.value);
+      },
+      method,
+      hooks.captureAsyncContext?.(),
+    );
   }
   return { resolve, reject };
 }
@@ -115,12 +128,15 @@ export function performPromiseThen<Value>(
   capability: PromiseResolvingFunctions<Value> | undefined,
   hooks: PromiseHooks<Value>,
 ): void {
+  const asyncContext = hooks.captureAsyncContext?.();
   const fulfill: PromiseReaction<Value> = {
+    asyncContext,
     kind: "fulfill",
     handler: hooks.isCallable(onFulfilled) ? onFulfilled : undefined,
     capability,
   };
   const reject: PromiseReaction<Value> = {
+    asyncContext,
     kind: "reject",
     handler: hooks.isCallable(onRejected) ? onRejected : undefined,
     capability,
@@ -173,18 +189,23 @@ function enqueueReaction<Value>(
   value: Value,
   hooks: PromiseHooks<Value>,
 ): void {
-  hooks.enqueue((): void => {
-    const handler = reaction.handler;
-    let completion: PromiseCompletion<Value>;
-    if (handler === undefined) {
-      if (reaction.kind === "fulfill") completion = { kind: "normal", value };
-      else completion = { kind: "throw", value };
-    } else completion = hooks.callHandler(handler, value);
-    const capability = reaction.capability;
-    if (capability === undefined) {
-      if (completion.kind === "throw")
-        throw "PROMISE_INTERNAL_REACTION_INVARIANT";
-    } else if (completion.kind === "throw") capability.reject(completion.value);
-    else capability.resolve(completion.value);
-  }, reaction.handler);
+  hooks.enqueue(
+    (): void => {
+      const handler = reaction.handler;
+      let completion: PromiseCompletion<Value>;
+      if (handler === undefined) {
+        if (reaction.kind === "fulfill") completion = { kind: "normal", value };
+        else completion = { kind: "throw", value };
+      } else completion = hooks.callHandler(handler, value);
+      const capability = reaction.capability;
+      if (capability === undefined) {
+        if (completion.kind === "throw")
+          throw "PROMISE_INTERNAL_REACTION_INVARIANT";
+      } else if (completion.kind === "throw")
+        capability.reject(completion.value);
+      else capability.resolve(completion.value);
+    },
+    reaction.handler,
+    reaction.asyncContext,
+  );
 }

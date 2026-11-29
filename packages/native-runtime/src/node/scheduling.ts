@@ -1,5 +1,9 @@
 /** Host-created callables, stored in isolate-local program state. */
 interface NodeScheduling {
+  readonly getAsyncContext: unknown;
+  readonly setAsyncContext: unknown;
+  readonly monotonicTime: unknown;
+  readonly idleTime: unknown;
   readonly nextTick: unknown;
   readonly setImmediate: unknown;
   readonly clearImmediate: unknown;
@@ -15,6 +19,14 @@ export function schedulingFunction(name: string): unknown {
   const current = scheduling;
   if (current === undefined) return undefined;
   switch (name) {
+    case "getAsyncContext":
+      return current.getAsyncContext;
+    case "setAsyncContext":
+      return current.setAsyncContext;
+    case "monotonicTime":
+      return current.monotonicTime;
+    case "idleTime":
+      return current.idleTime;
     case "nextTick":
       return current.nextTick;
     case "setImmediate":

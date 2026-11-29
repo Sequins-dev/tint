@@ -25,6 +25,8 @@ export interface EventLoopHandle {
 }
 
 export interface EventLoop {
+  monotonicTime(): number;
+  idleTime(): number;
   nextTick(callback: Callback): void;
   enqueuePending(callback: Callback): void;
   enqueueIO(callback: Callback): void;
@@ -88,6 +90,7 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
   let refs = 0;
   let running = false;
   let lastTime = 0;
+  let idleTime = 0;
 
   function stopped(): boolean {
     const requested = host.stopRequested;
@@ -309,7 +312,15 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
             : timer === undefined
               ? Infinity
               : Math.max(0, timer.deadline - now());
-        host.poll(timeout);
+        if (timeout === 0) host.poll(timeout);
+        else {
+          const before = now();
+          try {
+            host.poll(timeout);
+          } finally {
+            idleTime += now() - before;
+          }
+        }
         runPhase(io);
         runPhase(check);
         runPhase(close);
@@ -321,6 +332,8 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
   }
 
   return {
+    monotonicTime: now,
+    idleTime: (): number => idleTime,
     nextTick: (callback): void =>
       enqueueJob<undefined>(ticks, callback, undefined),
     enqueuePending: (callback): void => {
