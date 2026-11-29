@@ -2,12 +2,21 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Block, FunctionIR, Instruction, ModuleIR } from "@tint/ir/scalar";
 import {
+  arraySelectionLocalBatchFactOnlyFlag,
+  arraySelectionLocalBatchStage0Flag,
+  arraySelectionLocalBatchStage1Flag,
+  arraySelectionLocalBatchStage2Flag,
+  arraySelectionLocalBatchStage3Flag,
+  arraySelectionLocalBatchStage4Flag,
+  arraySelectionLocalBatchStageCount,
+  arraySelectionLocalBatchStages,
   finalLocalBatchReselectedFlag,
   finalLocalBatchStageCount,
   finalLocalBatchStages,
   foldSSAConstants,
   optimizeModule,
   reuseUnionReads,
+  runArraySelectionLocalBatch,
   runFinalLocalBatch,
   unboundedWork,
   type FunctionCohortExecutor,
@@ -40,6 +49,7 @@ import { expandForeignInputs } from "../src/native/foreign/index.ts";
 import type { ForeignLibrary } from "../src/native/index.ts";
 import {
   admitEmissionWorkers,
+  cohortPassArraySelectionLocalBatch,
   cohortPassFinalLocalBatch,
   cohortPassReuseUnionReads,
   cohortPassSSAConstants,
@@ -1377,4 +1387,537 @@ test("final-local-batch cohort wire codec, budget replay, observer gates, and ex
     }),
   });
   assert.equal(passLimitCalls, 0);
+});
+
+test("array-selection-local-batch cohort policy, mixed rewrite/fact-only adoption, all-facts-only discard, recovery, and observer gates", () => {
+  // Init codec round-trips cohortPassArraySelectionLocalBatch without seedIndices.
+  const initBytes = encodeCohortInitMessage({
+    wireBase: 8192,
+    headerBytes: 128,
+    bodyBytes: 4096,
+    passCode: cohortPassArraySelectionLocalBatch,
+    ranges: [
+      { first: 0, end: 1 },
+      { first: 1, end: 3 },
+    ],
+  });
+  const decodedInit = decodeCohortInitMessage(initBytes);
+  assert.equal(decodedInit.passCode, cohortPassArraySelectionLocalBatch);
+  assert.equal(decodedInit.seedIndices, undefined);
+  assert.equal(
+    cohortSerialOversizedBodyBytesForPass(
+      cohortPassArraySelectionLocalBatch,
+      704 * MiB,
+    ),
+    Math.floor((704 * MiB) / 512),
+  );
+
+  const s = { start: 0, end: 0 };
+  // Function with an in-bounds Float64Array read/write in a loop (triggers select-array-access rewrite).
+  function arrayRewriteFn(id: number): FunctionIR {
+    return {
+      id,
+      name: "arr_rw_" + String(id),
+      exported: true,
+      parameters: [0],
+      slots: ["Float64Array", "number", "number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "constant", id: 0, value: 0, ...s },
+            { kind: "store", slot: 1, value: 0, ...s },
+            { kind: "store", slot: 2, value: 0, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 1,
+          instructions: [
+            { kind: "load", id: 1, slot: 1, ...s },
+            { kind: "load", id: 2, slot: 0, ...s },
+            { kind: "array-length", id: 3, array: 2, ...s },
+            {
+              kind: "binary",
+              id: 4,
+              operator: "<",
+              left: 1,
+              right: 3,
+              ...s,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 4,
+            consequent: 2,
+            alternate: 3,
+            ...s,
+          },
+        },
+        {
+          id: 2,
+          instructions: [
+            { kind: "load", id: 5, slot: 0, ...s },
+            { kind: "load", id: 6, slot: 1, ...s },
+            { kind: "array-read", id: 7, array: 5, index: 6, ...s },
+            { kind: "constant", id: 8, value: 0, ...s },
+            {
+              kind: "optional-value-or",
+              id: 9,
+              value: 7,
+              fallback: 8,
+              ...s,
+            },
+            { kind: "load", id: 10, slot: 2, ...s },
+            {
+              kind: "binary",
+              id: 11,
+              operator: "+",
+              left: 10,
+              right: 9,
+              ...s,
+            },
+            { kind: "store", slot: 2, value: 11, ...s },
+            { kind: "constant", id: 12, value: 1, ...s },
+            {
+              kind: "binary",
+              id: 13,
+              operator: "+",
+              left: 6,
+              right: 12,
+              ...s,
+            },
+            { kind: "store", slot: 1, value: 13, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 3,
+          instructions: [{ kind: "load", id: 14, slot: 2, ...s }],
+          terminator: { kind: "return", value: 14, ...s },
+        },
+      ],
+    };
+  }
+
+  // Function with a bounded integer counter loop and NO typed-array accesses:
+  // select-array-access computes integerSlots metadata with rewritten === 0.
+  function factOnlyFn(id: number): FunctionIR {
+    return {
+      id,
+      name: "fact_only_" + String(id),
+      exported: true,
+      parameters: [0],
+      slots: ["number", "number", "number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "constant", id: 0, value: 0, ...s },
+            { kind: "store", slot: 1, value: 0, ...s },
+            { kind: "constant", id: 1, value: 10, ...s },
+            { kind: "store", slot: 2, value: 1, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 1,
+          instructions: [
+            { kind: "load", id: 2, slot: 1, ...s },
+            { kind: "load", id: 3, slot: 0, ...s },
+            {
+              kind: "binary",
+              id: 4,
+              operator: "<",
+              left: 2,
+              right: 3,
+              ...s,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 4,
+            consequent: 2,
+            alternate: 3,
+            ...s,
+          },
+        },
+        {
+          id: 2,
+          instructions: [
+            { kind: "load", id: 5, slot: 2, ...s },
+            { kind: "load", id: 6, slot: 0, ...s },
+            {
+              kind: "binary",
+              id: 7,
+              operator: "+",
+              left: 5,
+              right: 6,
+              ...s,
+            },
+            { kind: "store", slot: 2, value: 7, ...s },
+            { kind: "load", id: 8, slot: 1, ...s },
+            { kind: "constant", id: 9, value: 1, ...s },
+            {
+              kind: "binary",
+              id: 10,
+              operator: "+",
+              left: 8,
+              right: 9,
+              ...s,
+            },
+            { kind: "constant", id: 11, value: 15, ...s },
+            {
+              kind: "binary",
+              id: 12,
+              operator: "&",
+              left: 10,
+              right: 11,
+              ...s,
+            },
+            { kind: "store", slot: 1, value: 12, ...s },
+          ],
+          terminator: { kind: "jump", target: 1, ...s },
+        },
+        {
+          id: 3,
+          instructions: [{ kind: "load", id: 13, slot: 2, ...s }],
+          terminator: { kind: "return", value: 13, ...s },
+        },
+      ],
+    };
+  }
+
+  // Pure passthrough function with no tracked number slots: select-array-access
+  // preserves fn identity (rewritten === 0, no facts changed).
+  function identityFn(id: number): FunctionIR {
+    return {
+      id,
+      name: "ident_" + String(id),
+      exported: true,
+      parameters: [0],
+      slots: ["number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [{ kind: "load", id: 0, slot: 0, ...s }],
+          terminator: { kind: "return", value: 0, ...s },
+        },
+      ],
+    };
+  }
+
+  // Verify kernel directly on factOnlyFn: zero array rewrites, FactOnlyFlag set,
+  // and integerSlots populated on the speculative result.
+  const directFactOnly = runArraySelectionLocalBatch(
+    factOnlyFn(0),
+    unboundedWork,
+  );
+  assert.ok(directFactOnly !== undefined);
+  assert.equal(directFactOnly.stageRewritten[1], 0);
+  assert.equal(
+    (directFactOnly.flags & arraySelectionLocalBatchFactOnlyFlag) !== 0,
+    true,
+  );
+  assert.equal(
+    (directFactOnly.flags & arraySelectionLocalBatchStage1Flag) !== 0,
+    true,
+  );
+  assert.ok(
+    directFactOnly.fn.integerSlots !== undefined &&
+      directFactOnly.fn.integerSlots.length > 0,
+  );
+
+  // Verify kernel directly on identityFn: no change, no flags.
+  const directIdent = runArraySelectionLocalBatch(identityFn(0), unboundedWork);
+  assert.ok(directIdent !== undefined);
+  assert.equal(directIdent.changed, false);
+  assert.equal(directIdent.flags, 0);
+  assert.equal(directIdent.stageRewritten[1], 0);
+
+  function makeEarlyBatchExecutor(
+    failRange: boolean,
+    events: { calls: number; committed: number; discarded: number },
+  ): FunctionCohortExecutor {
+    let failedOnce = false;
+    return (req) => {
+      if (req.pass !== "array-selection-local-batch") return undefined;
+      events.calls++;
+      const retained: (FunctionIR | undefined)[] =
+        req.version.module.functions.slice();
+      req.version.module = { ...req.version.module, functions: [] };
+      const packed = packFunctionCohort(retained, req.selected, true);
+      const opened = openFunctionCohort(packed.header, packed.bodies);
+      const plan = planCohortRanges(packed.weights, packed.offsets, 2);
+      const replies = plan.ranges.map((range, rangeIdx) =>
+        encodeCohortBatchRangeReply(
+          range,
+          opened,
+          arraySelectionLocalBatchStageCount,
+          (fn) => {
+            if (failRange && !failedOnce && rangeIdx === 0) {
+              failedOnce = true;
+              return undefined;
+            }
+            return runArraySelectionLocalBatch(fn, unboundedWork);
+          },
+        ),
+      );
+      const entryFlags = new Uint8Array(packed.selectedIds.length);
+      const entryStageVisited: number[][] = Array.from(
+        { length: arraySelectionLocalBatchStageCount },
+        () => new Array<number>(packed.selectedIds.length).fill(0),
+      );
+      const entryStageRewritten: number[][] = Array.from(
+        { length: arraySelectionLocalBatchStageCount },
+        () => new Array<number>(packed.selectedIds.length).fill(0),
+      );
+      let valid = true;
+      let anyArrayFactOnly = false;
+      let anyChanged = false;
+      for (let r = 0; r < plan.ranges.length && valid; r++) {
+        const range = plan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortBatchRangeEntries(
+          replies[r]!,
+          arraySelectionLocalBatchStageCount,
+          (fnId, status, flags, sv, sr) => {
+            if (
+              cursor >= range.end ||
+              fnId !== packed.selectedIds[cursor] ||
+              status === cohortStatusFailed
+            ) {
+              valid = false;
+              return;
+            }
+            entryFlags[cursor] = flags;
+            if ((flags & arraySelectionLocalBatchFactOnlyFlag) !== 0)
+              anyArrayFactOnly = true;
+            if (status === cohortStatusChanged) anyChanged = true;
+            for (
+              let stage = 0;
+              stage < arraySelectionLocalBatchStageCount;
+              stage++
+            ) {
+              entryStageVisited[stage]![cursor] = sv[stage]!;
+              entryStageRewritten[stage]![cursor] = sr[stage]!;
+            }
+            cursor++;
+          },
+        );
+        if (cursor !== range.end) valid = false;
+      }
+      const activeStages = [true, true, true, true, true];
+      const replay = valid
+        ? replayCohortBatchBudget(
+            req.maxInstructions,
+            req.spent,
+            arraySelectionLocalBatchStageCount,
+            activeStages,
+            entryStageVisited,
+            entryStageRewritten,
+          )
+        : {
+            ok: false,
+            stageVisited: [],
+            stageRewritten: [],
+            totalVisited: 0,
+            totalRewritten: 0,
+          };
+      const discard =
+        replay.ok && (replay.stageRewritten[1] ?? 0) === 0 && anyArrayFactOnly;
+      if (!replay.ok || discard) {
+        if (discard) events.discarded++;
+        const restored: FunctionIR[] = [];
+        for (let idx = 0; idx < packed.selectedIds.length; idx++) {
+          const fnId = packed.selectedIds[idx]!;
+          restored[fnId] = decodeFunction(
+            packed.bodies,
+            packed.offsets[idx * 2]!,
+            packed.offsets[idx * 2 + 1]!,
+            packed.vocabulary,
+          );
+        }
+        req.version.module = { ...req.version.module, functions: restored };
+        return undefined;
+      }
+      for (let r = 0; r < plan.ranges.length; r++) {
+        const range = plan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortBatchRangeEntries(
+          replies[r]!,
+          arraySelectionLocalBatchStageCount,
+          (fnId, status, _flags, _sv, _sr, bStart, bEnd) => {
+            const idx = cursor++;
+            retained[fnId] =
+              status === cohortStatusChanged
+                ? decodeFunction(replies[r]!, bStart, bEnd, packed.vocabulary)
+                : decodeFunction(
+                    packed.bodies,
+                    packed.offsets[idx * 2]!,
+                    packed.offsets[idx * 2 + 1]!,
+                    packed.vocabulary,
+                  );
+          },
+        );
+      }
+      req.version.module = {
+        ...req.version.module,
+        functions: retained.map((f) => f!),
+      };
+      let adoptedMask = 0;
+      if ((replay.stageRewritten[0] ?? 0) > 0)
+        adoptedMask |= arraySelectionLocalBatchStage0Flag;
+      if ((replay.stageRewritten[1] ?? 0) > 0)
+        adoptedMask |= arraySelectionLocalBatchStage1Flag;
+      if ((replay.stageRewritten[2] ?? 0) > 0)
+        adoptedMask |= arraySelectionLocalBatchStage2Flag;
+      if ((replay.stageRewritten[3] ?? 0) > 0)
+        adoptedMask |= arraySelectionLocalBatchStage3Flag;
+      if ((replay.stageRewritten[4] ?? 0) > 0)
+        adoptedMask |= arraySelectionLocalBatchStage4Flag;
+      const changedIds: number[] = [];
+      if (adoptedMask !== 0) {
+        for (let idx = 0; idx < packed.selectedIds.length; idx++) {
+          if (((entryFlags[idx] ?? 0) & adoptedMask) !== 0)
+            changedIds.push(packed.selectedIds[idx]!);
+        }
+      }
+      const stages: FunctionCohortStageResult[] = [];
+      for (let stage = 0; stage < arraySelectionLocalBatchStageCount; stage++) {
+        stages.push({
+          pass: arraySelectionLocalBatchStages[stage]!,
+          visited: replay.stageVisited[stage]!,
+          rewritten: replay.stageRewritten[stage]!,
+          replaced: replay.stageRewritten[stage]! > 0,
+        });
+      }
+      events.committed++;
+      return {
+        visited: replay.totalVisited,
+        rewritten: replay.totalRewritten,
+        skipped: 0,
+        replaced: anyChanged,
+        changedIds: changedIds.length > 0 ? changedIds : undefined,
+        stages,
+      };
+    };
+  }
+
+  // Case A: Mixed rewrite + fact-only module commits directly; both the rewrite
+  // AND the fact-only integerSlots are adopted, without reporting fact-only as rewrites.
+  const mixedMod: ModuleIR = {
+    functions: [arrayRewriteFn(0), factOnlyFn(1), identityFn(2)],
+    records: [],
+  };
+  const serialMixed = optimizeModule(mixedMod, unboundedWork);
+  const mixedEvents = { calls: 0, committed: 0, discarded: 0 };
+  const parallelMixed = optimizeModule(mixedMod, unboundedWork, {
+    functionCohort: makeEarlyBatchExecutor(false, mixedEvents),
+  });
+  assert.equal(mixedEvents.calls, 1);
+  assert.equal(mixedEvents.committed, 1);
+  assert.equal(mixedEvents.discarded, 0);
+  assert.deepStrictEqual(parallelMixed.module, serialMixed.module);
+  assert.deepStrictEqual(parallelMixed.passes, serialMixed.passes);
+  assert.ok(
+    parallelMixed.module.functions[1]?.integerSlots !== undefined &&
+      parallelMixed.module.functions[1]!.integerSlots!.length > 0,
+  );
+
+  // Case B: All-facts-only module (zero array rewrites, fact-only metadata change):
+  // speculative batch is discarded and untouched input replays serially with exact parity.
+  const factOnlyMod: ModuleIR = {
+    functions: [factOnlyFn(0), identityFn(1)],
+    records: [],
+  };
+  const serialFactOnly = optimizeModule(factOnlyMod, unboundedWork);
+  const factOnlyEvents = { calls: 0, committed: 0, discarded: 0 };
+  const parallelFactOnly = optimizeModule(factOnlyMod, unboundedWork, {
+    functionCohort: makeEarlyBatchExecutor(false, factOnlyEvents),
+  });
+  assert.equal(factOnlyEvents.calls, 1);
+  assert.equal(factOnlyEvents.committed, 0);
+  assert.equal(factOnlyEvents.discarded, 1);
+  assert.deepStrictEqual(parallelFactOnly.module, serialFactOnly.module);
+  assert.deepStrictEqual(parallelFactOnly.passes, serialFactOnly.passes);
+
+  // Case C: No-global-rewrite module with body identity preserved commits safely
+  // without discarding.
+  const identMod: ModuleIR = {
+    functions: [identityFn(0), identityFn(1)],
+    records: [],
+  };
+  const serialIdent = optimizeModule(identMod, unboundedWork);
+  const identEvents = { calls: 0, committed: 0, discarded: 0 };
+  const parallelIdent = optimizeModule(identMod, unboundedWork, {
+    functionCohort: makeEarlyBatchExecutor(false, identEvents),
+  });
+  assert.equal(identEvents.calls, 1);
+  assert.equal(identEvents.committed, 1);
+  assert.equal(identEvents.discarded, 0);
+  assert.deepStrictEqual(parallelIdent.module, serialIdent.module);
+  assert.deepStrictEqual(parallelIdent.passes, serialIdent.passes);
+
+  // Case D: Worker failure restores intact input and falls back cleanly to serial.
+  const failEvents = { calls: 0, committed: 0, discarded: 0 };
+  const recoveredMixed = optimizeModule(mixedMod, unboundedWork, {
+    functionCohort: makeEarlyBatchExecutor(true, failEvents),
+  });
+  assert.equal(failEvents.calls, 1);
+  assert.equal(failEvents.committed, 0);
+  assert.deepStrictEqual(recoveredMixed.module, serialMixed.module);
+  assert.deepStrictEqual(recoveredMixed.passes, serialMixed.passes);
+
+  // Case E: statisticsOnly observer uses the batch; full observer, remarks,
+  // finite budget, and passLimit stay on the serial path.
+  const statsEvents = { calls: 0, committed: 0, discarded: 0 };
+  const observedPasses: string[] = [];
+  const statsParallel = optimizeModule(mixedMod, unboundedWork, {
+    observer: {
+      statisticsOnly: true,
+      pass: (e) => observedPasses.push(e.statistics.pass),
+    },
+    functionCohort: makeEarlyBatchExecutor(false, statsEvents),
+  });
+  assert.equal(statsEvents.calls, 1);
+  assert.equal(statsEvents.committed, 1);
+  assert.deepStrictEqual(
+    observedPasses,
+    serialMixed.passes.map((p) => p.pass),
+  );
+  assert.deepStrictEqual(statsParallel.module, serialMixed.module);
+
+  const fullObsEvents = { calls: 0, committed: 0, discarded: 0 };
+  optimizeModule(mixedMod, unboundedWork, {
+    observer: { pass: () => {} },
+    functionCohort: makeEarlyBatchExecutor(false, fullObsEvents),
+  });
+  assert.equal(fullObsEvents.calls, 0);
+
+  const remarkEvents = { calls: 0, committed: 0, discarded: 0 };
+  optimizeModule(mixedMod, unboundedWork, {
+    observer: { statisticsOnly: true, remark: () => {} },
+    functionCohort: makeEarlyBatchExecutor(false, remarkEvents),
+  });
+  assert.equal(remarkEvents.calls, 0);
+
+  const finiteEvents = { calls: 0, committed: 0, discarded: 0 };
+  optimizeModule(mixedMod, 1_000_000, {
+    functionCohort: makeEarlyBatchExecutor(false, finiteEvents),
+  });
+  assert.equal(finiteEvents.calls, 0);
+
+  const limitEvents = { calls: 0, committed: 0, discarded: 0 };
+  optimizeModule(mixedMod, unboundedWork, {
+    passLimit: 200,
+    functionCohort: makeEarlyBatchExecutor(false, limitEvents),
+  });
+  assert.equal(limitEvents.calls, 0);
 });

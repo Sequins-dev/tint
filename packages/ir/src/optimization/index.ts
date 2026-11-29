@@ -714,7 +714,10 @@ function foldedTextScalar(
   return undefined;
 }
 export type FunctionCohortPass =
-  "ssa-constants" | "reuse-union-reads" | "final-local-batch";
+  | "ssa-constants"
+  | "reuse-union-reads"
+  | "array-selection-local-batch"
+  | "final-local-batch";
 export interface FunctionCohortStageResult {
   readonly pass: PassStatistics["pass"];
   readonly visited: number;
@@ -747,6 +750,134 @@ export interface FunctionCohortResult {
 export type FunctionCohortExecutor = (
   request: FunctionCohortRequest,
 ) => FunctionCohortResult | undefined;
+
+export const arraySelectionLocalBatchStageCount: number = 5;
+export const arraySelectionLocalBatchStage0Flag: number = 1;
+export const arraySelectionLocalBatchStage1Flag: number = 2;
+export const arraySelectionLocalBatchStage2Flag: number = 4;
+export const arraySelectionLocalBatchStage3Flag: number = 8;
+export const arraySelectionLocalBatchStage4Flag: number = 16;
+export const arraySelectionLocalBatchFactOnlyFlag: number = 32;
+export const arraySelectionLocalBatchStages: readonly PassStatistics["pass"][] =
+  [
+    "build-loop-strings",
+    "select-array-access",
+    "scalarize-stencil-loops",
+    "split-optional-numbers",
+    "shadow-general-numbers",
+  ];
+
+function sameNumberList(
+  left: readonly number[] | undefined,
+  right: readonly number[] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+  return true;
+}
+
+function sameArrayFacts(before: FunctionIR, after: FunctionIR): boolean {
+  return (
+    sameNumberList(before.integerSlots, after.integerSlots) &&
+    sameNumberList(before.safeIntegerSlots, after.safeIntegerSlots) &&
+    sameNumberList(before.safeIntegerBounds, after.safeIntegerBounds) &&
+    sameNumberList(before.nonzeroSlots, after.nonzeroSlots)
+  );
+}
+
+/** Run the five body-local scalar passes between LICM and property-site
+ * analysis over one function in exact pipeline order (`build-loop-strings`,
+ * first `select-array-access`, `scalarize-stencil-loops`,
+ * `split-optional-numbers`, `shadow-general-numbers`).
+ *
+ * `select-array-access` may return a new `FunctionIR` with zero rewrites
+ * carrying metadata-only slot facts (`integerSlots`, `safeIntegerSlots`,
+ * `safeIntegerBounds`, `nonzeroSlots`). We speculatively carry those facts
+ * into the suffix and set `arraySelectionLocalBatchFactOnlyFlag` (without
+ * counting them in `stageRewritten[1]`) so the coordinator commits when
+ * module-wide array rewrites are positive and discards + replays serially
+ * when module-wide array rewrites are zero and any body had a fact-only
+ * change. `arraySelectionLocalBatchStage0Flag`..`Stage4Flag` record exact
+ * per-stage identity changes so `sweepChanges` matches serial `rewriteFunctions`. */
+export function runArraySelectionLocalBatch(
+  fn: FunctionIR,
+  budget: number,
+): FinalLocalBatchResult | undefined {
+  let current = fn;
+  let changed = false;
+  let flags = 0;
+  let spent = 0;
+
+  const r0 = buildLoopStrings(current, budget - spent);
+  if (r0 === undefined) return undefined;
+  spent += r0.visited;
+  const v0 = r0.visited,
+    w0 = r0.rewritten;
+  if (w0 > 0 && r0.fn !== current) {
+    current = r0.fn;
+    changed = true;
+    flags |= arraySelectionLocalBatchStage0Flag;
+  }
+
+  const r1 = selectArrayAccesses(current, budget - spent);
+  if (r1 === undefined) return undefined;
+  spent += r1.visited;
+  const v1 = r1.visited,
+    w1 = r1.rewritten;
+  if (r1.fn !== current) {
+    flags |= arraySelectionLocalBatchStage1Flag;
+    if (w1 > 0) {
+      current = r1.fn;
+      changed = true;
+    } else if (!sameArrayFacts(current, r1.fn)) {
+      current = r1.fn;
+      changed = true;
+      flags |= arraySelectionLocalBatchFactOnlyFlag;
+    }
+  }
+
+  const r2 = scalarizeStencilLoops(current, budget - spent);
+  if (r2 === undefined) return undefined;
+  spent += r2.visited;
+  const v2 = r2.visited,
+    w2 = r2.rewritten;
+  if (w2 > 0 && r2.fn !== current) {
+    current = r2.fn;
+    changed = true;
+    flags |= arraySelectionLocalBatchStage2Flag;
+  }
+
+  const r3 = splitOptionalNumbers(current, budget - spent);
+  if (r3 === undefined) return undefined;
+  spent += r3.visited;
+  const v3 = r3.visited,
+    w3 = r3.split;
+  if (w3 > 0 && r3.fn !== current) {
+    current = r3.fn;
+    changed = true;
+    flags |= arraySelectionLocalBatchStage3Flag;
+  }
+
+  const r4 = shadowGeneralNumbers(current, budget - spent);
+  if (r4 === undefined) return undefined;
+  const v4 = r4.visited,
+    w4 = r4.shadowed;
+  if (w4 > 0 && r4.fn !== current) {
+    current = r4.fn;
+    changed = true;
+    flags |= arraySelectionLocalBatchStage4Flag;
+  }
+
+  return {
+    fn: current,
+    changed,
+    flags,
+    stageVisited: [v0, v1, v2, v3, v4],
+    stageRewritten: [w0, w1, w2, w3, w4],
+  };
+}
 
 export const finalLocalBatchStageCount: number = 6;
 export const finalLocalBatchReselectedFlag: number = 1;
@@ -2516,138 +2647,186 @@ export function optimizeModuleVersion(
     );
   used += hoisted.visited;
   if (completed("hoist-loop-invariants", hoisted, false)) return stop();
-  // Loops appending to a string local build it in a buffer instead of
-  // copying the whole string at every append.
-  const built = rewriteFunctions(
-    version,
-    maxInstructions - used - accessVisited,
-    undefined,
-    sweepChanges,
-    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = buildLoopStrings(fn, budget, remarks);
-      return result === undefined
-        ? undefined
-        : {
-            fn: result.fn,
-            visited: result.visited,
-            rewritten: result.rewritten,
-            refused: false,
-          };
-    },
-  );
-  if (built.exhausted)
-    return exhausted(
-      "build-loop-strings",
+  const earlyBatchBudget = maxInstructions - used - accessVisited;
+  let earlyBatchDone = false;
+  if (
+    functionCohort !== undefined &&
+    unbounded(maxInstructions) &&
+    remarks === undefined &&
+    (observePass === undefined || observer?.statisticsOnly === true) &&
+    earlyBatchBudget >= 1
+  ) {
+    const batch = functionCohort({
+      pass: "array-selection-local-batch",
+      version,
+      selected: undefined,
+      maxInstructions,
+      spent: used + accessVisited,
+    });
+    if (batch !== undefined) {
+      const batchStages = batch.stages;
+      if (batchStages !== undefined) {
+        const batchChanged = batch.changedIds;
+        if (batchChanged !== undefined)
+          for (const id of batchChanged)
+            if (id !== undefined) sweepChanges[id] = 1;
+        for (const stage of batchStages) {
+          if (stage === undefined)
+            throw "array selection local batch stage invariant";
+          used += stage.visited;
+          if (
+            completed(
+              stage.pass,
+              {
+                visited: stage.visited,
+                rewritten: stage.rewritten,
+                skipped: 0,
+                exhausted: false,
+                replaced: stage.replaced,
+              },
+              false,
+            )
+          )
+            return stop();
+        }
+        earlyBatchDone = true;
+      }
+    }
+  }
+  if (!earlyBatchDone) {
+    // Loops appending to a string local build it in a buffer instead of
+    // copying the whole string at every append.
+    const built = rewriteFunctions(
+      version,
       maxInstructions - used - accessVisited,
+      undefined,
+      sweepChanges,
+      (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+        const result = buildLoopStrings(fn, budget, remarks);
+        return result === undefined
+          ? undefined
+          : {
+              fn: result.fn,
+              visited: result.visited,
+              rewritten: result.rewritten,
+              refused: false,
+            };
+      },
     );
-  used += built.visited;
-  if (completed("build-loop-strings", built, false)) return stop();
-  // Interval facts select unchecked typed-array accesses (and fold the
-  // defaults of reads that can no longer be absent).
-  const selected = rewriteFunctions(
-    version,
-    maxInstructions - used - accessVisited,
-    undefined,
-    sweepChanges,
-    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = selectArrayAccesses(fn, budget, remarks);
-      return result === undefined
-        ? undefined
-        : {
-            fn: result.fn,
-            visited: result.visited,
-            rewritten: result.rewritten,
-            refused: false,
-          };
-    },
-  );
-  if (selected.exhausted)
-    return exhausted(
-      "select-array-access",
+    if (built.exhausted)
+      return exhausted(
+        "build-loop-strings",
+        maxInstructions - used - accessVisited,
+      );
+    used += built.visited;
+    if (completed("build-loop-strings", built, false)) return stop();
+    // Interval facts select unchecked typed-array accesses (and fold the
+    // defaults of reads that can no longer be absent).
+    const selected = rewriteFunctions(
+      version,
       maxInstructions - used - accessVisited,
+      undefined,
+      sweepChanges,
+      (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+        const result = selectArrayAccesses(fn, budget, remarks);
+        return result === undefined
+          ? undefined
+          : {
+              fn: result.fn,
+              visited: result.visited,
+              rewritten: result.rewritten,
+              refused: false,
+            };
+      },
     );
-  used += selected.visited;
-  if (completed("select-array-access", selected, false)) return stop();
-  // Scalar-replace loop-carried typed-array stencil and prefix-recurrence
-  // loads (`A[i - 1]`, and `A[i]` from `A[i + 1]`) after bounds selection has
-  // lowered them to unchecked `array-element`/`array-store` operations.
-  const stenciled = rewriteFunctions(
-    version,
-    maxInstructions - used - accessVisited,
-    undefined,
-    sweepChanges,
-    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = scalarizeStencilLoops(fn, budget, remarks);
-      return result === undefined
-        ? undefined
-        : {
-            fn: result.fn,
-            visited: result.visited,
-            rewritten: result.rewritten,
-            refused: false,
-          };
-    },
-  );
-  if (stenciled.exhausted)
-    return exhausted(
-      "scalarize-stencil-loops",
+    if (selected.exhausted)
+      return exhausted(
+        "select-array-access",
+        maxInstructions - used - accessVisited,
+      );
+    used += selected.visited;
+    if (completed("select-array-access", selected, false)) return stop();
+    // Scalar-replace loop-carried typed-array stencil and prefix-recurrence
+    // loads (`A[i - 1]`, and `A[i]` from `A[i + 1]`) after bounds selection has
+    // lowered them to unchecked `array-element`/`array-store` operations.
+    const stenciled = rewriteFunctions(
+      version,
       maxInstructions - used - accessVisited,
+      undefined,
+      sweepChanges,
+      (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+        const result = scalarizeStencilLoops(fn, budget, remarks);
+        return result === undefined
+          ? undefined
+          : {
+              fn: result.fn,
+              visited: result.visited,
+              rewritten: result.rewritten,
+              refused: false,
+            };
+      },
     );
-  used += stenciled.visited;
-  if (completed("scalarize-stencil-loops", stenciled, false)) return stop();
-  // Optional numbers that are only stored and inspected become a presence
-  // and a value slot (registers rather than two frame words); threading
-  // then sees the presence tests as slot-carried booleans.
-  const split = rewriteFunctions(
-    version,
-    maxInstructions - used - accessVisited,
-    undefined,
-    sweepChanges,
-    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = splitOptionalNumbers(fn, budget, remarks);
-      return result === undefined
-        ? undefined
-        : {
-            fn: result.fn,
-            visited: result.visited,
-            rewritten: result.split,
-            refused: false,
-          };
-    },
-  );
-  if (split.exhausted)
-    return exhausted(
-      "split-optional-numbers",
+    if (stenciled.exhausted)
+      return exhausted(
+        "scalarize-stencil-loops",
+        maxInstructions - used - accessVisited,
+      );
+    used += stenciled.visited;
+    if (completed("scalarize-stencil-loops", stenciled, false)) return stop();
+    // Optional numbers that are only stored and inspected become a presence
+    // and a value slot (registers rather than two frame words); threading
+    // then sees the presence tests as slot-carried booleans.
+    const split = rewriteFunctions(
+      version,
       maxInstructions - used - accessVisited,
+      undefined,
+      sweepChanges,
+      (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+        const result = splitOptionalNumbers(fn, budget, remarks);
+        return result === undefined
+          ? undefined
+          : {
+              fn: result.fn,
+              visited: result.visited,
+              rewritten: result.split,
+              refused: false,
+            };
+      },
     );
-  used += split.visited;
-  if (completed("split-optional-numbers", split, false)) return stop();
-  // General slots tested as numbers keep a presence and a number shadow, so
-  // their tests read registers and proven reads skip the tag check.
-  const shadows = rewriteFunctions(
-    version,
-    maxInstructions - used - accessVisited,
-    undefined,
-    sweepChanges,
-    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = shadowGeneralNumbers(fn, budget, remarks);
-      return result === undefined
-        ? undefined
-        : {
-            fn: result.fn,
-            visited: result.visited,
-            rewritten: result.shadowed,
-            refused: false,
-          };
-    },
-  );
-  if (shadows.exhausted)
-    return exhausted(
-      "shadow-general-numbers",
+    if (split.exhausted)
+      return exhausted(
+        "split-optional-numbers",
+        maxInstructions - used - accessVisited,
+      );
+    used += split.visited;
+    if (completed("split-optional-numbers", split, false)) return stop();
+    // General slots tested as numbers keep a presence and a number shadow, so
+    // their tests read registers and proven reads skip the tag check.
+    const shadows = rewriteFunctions(
+      version,
       maxInstructions - used - accessVisited,
+      undefined,
+      sweepChanges,
+      (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+        const result = shadowGeneralNumbers(fn, budget, remarks);
+        return result === undefined
+          ? undefined
+          : {
+              fn: result.fn,
+              visited: result.visited,
+              rewritten: result.shadowed,
+              refused: false,
+            };
+      },
     );
-  used += shadows.visited;
-  if (completed("shadow-general-numbers", shadows, false)) return stop();
+    if (shadows.exhausted)
+      return exhausted(
+        "shadow-general-numbers",
+        maxInstructions - used - accessVisited,
+      );
+    used += shadows.visited;
+    if (completed("shadow-general-numbers", shadows, false)) return stop();
+  }
   // Loop-invariant global-cell and property-load accesses cache their results
   // in the loop preheader and refresh after cold invalidating calls/writes.
   // Running before thread-branches, cleanup, sink-environment-loads and
