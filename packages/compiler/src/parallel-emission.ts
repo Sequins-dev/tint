@@ -108,6 +108,7 @@ import {
   planEmissionRanges,
   replayCohortBatchBudget,
   replayCohortSSABudget,
+  type CohortBatchBudgetReplay,
 } from "./parallel-policy.ts";
 
 import type { ParallelBuildOptions } from "./cli.ts";
@@ -1269,7 +1270,7 @@ export function buildParallelMacOSProgram(
           true,
           true,
         ];
-        const replay = valid
+        const replay: CohortBatchBudgetReplay = valid
           ? replayCohortBatchBudget(
               cohortRequest.maxInstructions,
               cohortRequest.spent,
