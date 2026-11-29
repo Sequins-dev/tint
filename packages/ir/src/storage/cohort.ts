@@ -611,10 +611,25 @@ function functionWeight(fn: FunctionIR): number {
   return weight;
 }
 
+/** Return a used-prefix view over a retired `ByteWriter`'s backing buffer
+ * without materializing a second copy, detaching the writer so later writes
+ * cannot alias the returned view. Consumers must respect `.length` (never
+ * spare backing capacity) and release the view after transient handoff. */
+function retiredWrittenView(writer: ByteWriter): Uint8Array {
+  const length = writer.length;
+  const bytes = writer.bytes;
+  writer.bytes = new Uint8Array(0);
+  writer.length = 0;
+  return length === 0 ? writer.bytes : bytes.subarray(0, length);
+}
+
 /** Progressively pack selected function bodies into an immutable indexed
  * generation with a sealed vocabulary. When `releaseSelected` is true, each
  * selected entry in `functions` is cleared as soon as its packed bytes are
- * written so old decoded bodies become collectable before workers start. */
+ * written so old decoded bodies become collectable before workers start.
+ * Returned `header` and `bodies` are zero-copy used-prefix views over the
+ * retired writer buffers; callers should copy/map them using `.length` and
+ * drop references promptly so any capacity slack is collected. */
 export function packFunctionCohort(
   functions: (FunctionIR | undefined)[],
   selected: Uint8Array | undefined,
@@ -666,8 +681,8 @@ export function packFunctionCohort(
   }
   writePackedVocabulary(headerWriter, vocabulary);
   return {
-    header: writtenBytes(headerWriter),
-    bodies: writtenBytes(bodyWriter),
+    header: retiredWrittenView(headerWriter),
+    bodies: retiredWrittenView(bodyWriter),
     selectedIds,
     offsets,
     weights,
@@ -756,8 +771,8 @@ export function packCohortGeneration(
   writePackedVocabulary(headerWriter, vocabulary);
   return {
     cohort: {
-      header: writtenBytes(headerWriter),
-      bodies: writtenBytes(bodyWriter),
+      header: retiredWrittenView(headerWriter),
+      bodies: retiredWrittenView(bodyWriter),
       selectedIds,
       offsets,
       weights,
@@ -767,7 +782,7 @@ export function packCohortGeneration(
     },
     unselectedIds,
     unselectedOffsets,
-    unselectedBodies: writtenBytes(unselectedWriter),
+    unselectedBodies: retiredWrittenView(unselectedWriter),
   };
 }
 
