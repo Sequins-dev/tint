@@ -216,6 +216,7 @@ export const messageCohortReplyTag: number = 4;
 
 export const cohortPassSSAConstants: number = 1;
 export const cohortPassReuseUnionReads: number = 2;
+export const cohortPassFinalLocalBatch: number = 3;
 /** Minimum selected IR weight to justify spawning cohort workers. */
 export const minCohortTotalWeight: number = 8192;
 /** Packed single-function size threshold isolated into its own 1-function job. */
@@ -250,6 +251,14 @@ export function cohortSerialOversizedBodyBytesForPass(
 ): number {
   if (passCode === cohortPassReuseUnionReads) {
     const scaled = Math.floor(workerHeapBytes / 256);
+    if (scaled < defaultCohortSingleJobBodyBytes)
+      return defaultCohortSingleJobBodyBytes;
+    return scaled > defaultCohortOversizedBodyBytes
+      ? defaultCohortOversizedBodyBytes
+      : scaled;
+  }
+  if (passCode === cohortPassFinalLocalBatch) {
+    const scaled = Math.floor(workerHeapBytes / 512);
     if (scaled < defaultCohortSingleJobBodyBytes)
       return defaultCohortSingleJobBodyBytes;
     return scaled > defaultCohortOversizedBodyBytes
@@ -420,12 +429,104 @@ export function replayCohortSSABudget(
   };
 }
 
+export interface CohortBatchBudgetReplay {
+  readonly ok: boolean;
+  readonly stageVisited: readonly number[];
+  readonly stageRewritten: readonly number[];
+  readonly totalVisited: number;
+  readonly totalRewritten: number;
+}
+
+/** Replay serial stage-by-stage work accounting for a multi-pass function
+ * cohort in exact pass order and ascending function-ID order before committing
+ * any worker outputs. */
+export function replayCohortBatchBudget(
+  maxInstructions: number,
+  spent: number,
+  stageCount: number,
+  activeStages: readonly boolean[],
+  entryStageVisited: readonly (readonly number[])[],
+  entryStageRewritten: readonly (readonly number[])[],
+): CohortBatchBudgetReplay {
+  const empty: CohortBatchBudgetReplay = {
+    ok: false,
+    stageVisited: [],
+    stageRewritten: [],
+    totalVisited: 0,
+    totalRewritten: 0,
+  };
+  if (
+    !Number.isSafeInteger(maxInstructions) ||
+    maxInstructions < Number.MAX_SAFE_INTEGER / 2 ||
+    stageCount <= 0 ||
+    activeStages.length !== stageCount ||
+    entryStageVisited.length !== stageCount ||
+    entryStageRewritten.length !== stageCount
+  )
+    return empty;
+  const firstVisited = entryStageVisited[0];
+  if (firstVisited === undefined) return empty;
+  const count = firstVisited.length;
+  const stageVisited: number[] = [];
+  const stageRewritten: number[] = [];
+  let totalVisited = 0,
+    totalRewritten = 0;
+  for (let stage = 0; stage < stageCount; stage++) {
+    const visitedList = entryStageVisited[stage];
+    const rewrittenList = entryStageRewritten[stage];
+    if (
+      visitedList === undefined ||
+      rewrittenList === undefined ||
+      visitedList.length !== count ||
+      rewrittenList.length !== count
+    )
+      return empty;
+    if (activeStages[stage] !== true) {
+      stageVisited.push(0);
+      stageRewritten.push(0);
+      continue;
+    }
+    let sv = 0,
+      sr = 0;
+    for (let i = 0; i < count; i++) {
+      const v = visitedList[i],
+        r = rewrittenList[i];
+      if (
+        v === undefined ||
+        r === undefined ||
+        !Number.isSafeInteger(v) ||
+        !Number.isSafeInteger(r) ||
+        v < 0 ||
+        r < 0
+      )
+        return empty;
+      const remaining = maxInstructions - spent - totalVisited - sv;
+      if (remaining < 0 || v > remaining) return empty;
+      sv += v;
+      sr += r;
+    }
+    stageVisited.push(sv);
+    stageRewritten.push(sr);
+    totalVisited += sv;
+    totalRewritten += sr;
+  }
+  return {
+    ok: true,
+    stageVisited,
+    stageRewritten,
+    totalVisited,
+    totalRewritten,
+  };
+}
+
 export interface WorkerCohortInitPayload {
   readonly wireBase: number;
   readonly headerBytes: number;
   readonly bodyBytes: number;
   readonly passCode: number;
   readonly ranges: readonly CohortRange[];
+  /** Selected-array indices seeded with initial change flags for multi-pass batches. */
+  readonly seedIndices?: readonly number[];
 }
 
 export interface WorkerCohortJobPayload {
@@ -691,7 +792,12 @@ export function decodeErrorMessage(bytes: Uint8Array): {
 export function encodeCohortInitMessage(
   payload: WorkerCohortInitPayload,
 ): Uint8Array {
-  const writer = createByteWriter(128 + payload.ranges.length * 8);
+  const seedIndices = payload.seedIndices;
+  const writer = createByteWriter(
+    128 +
+      payload.ranges.length * 8 +
+      (seedIndices === undefined ? 0 : seedIndices.length * 4),
+  );
   writeByte(writer, messageCohortInitTag);
   writeUint64Number(writer, payload.wireBase);
   writeUnsigned(writer, payload.headerBytes);
@@ -703,6 +809,8 @@ export function encodeCohortInitMessage(
     writeUnsigned(writer, range.first);
     writeUnsigned(writer, range.end);
   }
+  if (payload.passCode === cohortPassFinalLocalBatch)
+    writeNumberList(writer, seedIndices ?? []);
   return writtenBytes(writer);
 }
 
@@ -720,6 +828,10 @@ export function decodeCohortInitMessage(
   const ranges: CohortRange[] = [];
   for (let i = 0; i < rangeCount; i++)
     ranges.push({ first: readUnsigned(reader), end: readUnsigned(reader) });
+  if (passCode === cohortPassFinalLocalBatch) {
+    const seedIndices = readNumberList(reader);
+    return { wireBase, headerBytes, bodyBytes, passCode, ranges, seedIndices };
+  }
   return { wireBase, headerBytes, bodyBytes, passCode, ranges };
 }
 

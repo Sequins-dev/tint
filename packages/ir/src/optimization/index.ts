@@ -713,11 +713,21 @@ function foldedTextScalar(
   }
   return undefined;
 }
-export type FunctionCohortPass = "ssa-constants" | "reuse-union-reads";
+export type FunctionCohortPass =
+  "ssa-constants" | "reuse-union-reads" | "final-local-batch";
+export interface FunctionCohortStageResult {
+  readonly pass: PassStatistics["pass"];
+  readonly visited: number;
+  readonly rewritten: number;
+  readonly replaced: boolean;
+}
 export interface FunctionCohortRequest {
   readonly pass: FunctionCohortPass;
   readonly version: ModuleVersion;
   readonly selected: Uint8Array | undefined;
+  /** Per-function seed flags for multi-pass batches (for `final-local-batch`,
+   * functions already changed by `cache-list-vectors`). */
+  readonly seedFlags?: Uint8Array | undefined;
   readonly maxInstructions: number;
   readonly spent: number;
 }
@@ -731,10 +741,124 @@ export interface FunctionCohortResult {
   /** Function IDs whose bodies actually changed (from kernel change flags,
    * in ascending function-ID order), populated when `replaced` is true. */
   readonly changedIds?: readonly number[] | undefined;
+  /** Per-stage pass statistics for multi-pass batches, in pass order. */
+  readonly stages?: readonly FunctionCohortStageResult[] | undefined;
 }
 export type FunctionCohortExecutor = (
   request: FunctionCohortRequest,
 ) => FunctionCohortResult | undefined;
+
+export const finalLocalBatchStageCount: number = 6;
+export const finalLocalBatchReselectedFlag: number = 1;
+export const finalLocalBatchStages: readonly PassStatistics["pass"][] = [
+  "cache-element-storage",
+  "bound-counted-loops",
+  "version-nonzero-divisors",
+  "select-array-access",
+  "version-string-loops",
+  "layout-blocks",
+];
+
+export interface FinalLocalBatchResult {
+  readonly fn: FunctionIR;
+  readonly changed: boolean;
+  readonly flags: number;
+  readonly stageVisited: readonly number[];
+  readonly stageRewritten: readonly number[];
+}
+
+/** Run the final six body-local scalar passes over one function in exact
+ * pipeline order (`cache-element-storage`, `bound-counted-loops`,
+ * `version-nonzero-divisors`, selected second `select-array-access`,
+ * `version-string-loops`, `layout-blocks`). Zero-rewrite stages preserve `fn`
+ * identity, and `select-array-access` counts metadata-only body changes via
+ * `result.fn === current ? 0 : 1`. */
+export function runFinalLocalBatch(
+  fn: FunctionIR,
+  seedBoundChanged: boolean,
+  budget: number,
+): FinalLocalBatchResult | undefined {
+  let current = fn;
+  let changed = false;
+  let boundChanged = seedBoundChanged;
+  let spent = 0;
+
+  const r0 = cacheElementStorage(current, budget - spent);
+  if (r0 === undefined) return undefined;
+  spent += r0.visited;
+  const v0 = r0.visited,
+    w0 = r0.rewritten;
+  if (w0 > 0 && r0.fn !== current) {
+    current = r0.fn;
+    changed = true;
+    boundChanged = true;
+  }
+
+  const r1 = boundCountedLoops(current, budget - spent);
+  if (r1 === undefined) return undefined;
+  spent += r1.visited;
+  const v1 = r1.visited,
+    w1 = r1.bounded;
+  if (w1 > 0 && r1.fn !== current) {
+    current = r1.fn;
+    changed = true;
+    boundChanged = true;
+  }
+
+  const r2 = versionNonzeroDivisors(current, budget - spent);
+  if (r2 === undefined) return undefined;
+  spent += r2.visited;
+  const v2 = r2.visited,
+    w2 = r2.versioned;
+  if (w2 > 0 && r2.fn !== current) {
+    current = r2.fn;
+    changed = true;
+    boundChanged = true;
+  }
+
+  let v3 = 0,
+    w3 = 0;
+  const reselected = boundChanged;
+  if (reselected) {
+    const r3 = selectArrayAccesses(current, budget - spent);
+    if (r3 === undefined) return undefined;
+    spent += r3.visited;
+    v3 = r3.visited;
+    const bodyChanged = r3.fn !== current;
+    w3 = r3.rewritten + (bodyChanged ? 1 : 0);
+    if (w3 > 0 && bodyChanged) {
+      current = r3.fn;
+      changed = true;
+    }
+  }
+
+  const r4 = versionStringLoops(current, budget - spent);
+  if (r4 === undefined) return undefined;
+  spent += r4.visited;
+  const v4 = r4.visited,
+    w4 = r4.versioned;
+  if (w4 > 0 && r4.fn !== current) {
+    current = r4.fn;
+    changed = true;
+  }
+
+  const r5 = layoutBlocks(current, budget - spent);
+  if (r5 === undefined) return undefined;
+  const v5 = r5.visited,
+    w5 = r5.moved;
+  if (w5 > 0 && r5.fn !== current) {
+    current = r5.fn;
+    changed = true;
+  }
+
+  return {
+    fn: current,
+    changed,
+    flags: reselected ? finalLocalBatchReselectedFlag : 0,
+    stageVisited: [v0, v1, v2, v3, v4, v5],
+    stageRewritten: [w0, w1, w2, w3, w4, w5],
+  };
+}
 export interface OptimizationOptions {
   /** Apply only the function-local cleanup pipeline. */
   readonly localOnly?: boolean;
@@ -2781,6 +2905,45 @@ export function optimizeModuleVersion(
   // Loop-invariant packed binary64 array accesses cache (storage, count) in
   // the loop preheader and invalidate count to 0 after cold calls/writes.
   const elementBudget = vectorBudget - vectors.visited;
+  if (
+    functionCohort !== undefined &&
+    unbounded(maxInstructions) &&
+    remarks === undefined &&
+    (observePass === undefined || observer?.statisticsOnly === true) &&
+    elementBudget >= 1
+  ) {
+    const seedFlags = new Uint8Array(version.module.functions.length);
+    for (let id = 0; id < boundChanges.length; id++)
+      if (boundChanges[id] === 1) seedFlags[id] = 1;
+    const batch = functionCohort({
+      pass: "final-local-batch",
+      version,
+      selected: undefined,
+      seedFlags,
+      maxInstructions,
+      spent: maxInstructions - elementBudget,
+    });
+    if (batch !== undefined && batch.stages !== undefined) {
+      for (const stage of batch.stages) {
+        if (stage === undefined) throw "final local batch stage invariant";
+        if (
+          completed(
+            stage.pass,
+            {
+              visited: stage.visited,
+              rewritten: stage.rewritten,
+              skipped: 0,
+              exhausted: false,
+              replaced: stage.replaced,
+            },
+            false,
+          )
+        )
+          return stop();
+      }
+      return { passes, budgetExhausted: false };
+    }
+  }
   const cachedElements = rewriteFunctions(
     version,
     elementBudget,

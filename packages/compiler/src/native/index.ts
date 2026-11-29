@@ -395,6 +395,9 @@ export interface ProgramOptimizationObserver {
   readonly begin?: (module: ModuleIR) => void;
   readonly pass?: (event: PassEvent) => void;
   readonly remark?: (remark: LocatedRemark) => void;
+  /** When true, `pass` inspects only statistics/budgetExhausted (never
+   * intermediate modules), enabling AOT multi-pass function cohorts. */
+  readonly statisticsOnly?: boolean;
 }
 /** Application modules to compile with general JavaScript semantics. */
 export interface GeneralProgramRequest {
@@ -5569,6 +5572,9 @@ function prepareTypedProgram(
         : {
             ...(observePass === undefined ? {} : { pass: observePass }),
             ...(programRemark === undefined ? {} : { remark: programRemark }),
+            ...(observer.statisticsOnly === true
+              ? { statisticsOnly: true }
+              : {}),
           };
   /** Reports a compiler-level pass; true when the pass limit is reached. */
   function recordPass(statistics: PassStatistics, after: ModuleIR): boolean {

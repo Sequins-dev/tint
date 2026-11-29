@@ -7,22 +7,30 @@ import {
   type PreparedEmissionAttempt,
 } from "@tint/codegen/aarch64/scalar";
 import {
+  finalLocalBatchReselectedFlag,
+  finalLocalBatchStageCount,
+  finalLocalBatchStages,
   foldSSAConstants,
   reuseUnionReads,
+  runFinalLocalBatch,
   unboundedWork,
   type FunctionCohortExecutor,
   type FunctionCohortRequest,
   type FunctionCohortResult,
+  type FunctionCohortStageResult,
 } from "@tint/ir/optimization";
 import type { FunctionIR, ModuleIR } from "@tint/ir/scalar";
 import {
   cohortStatusChanged,
   cohortStatusFailed,
+  decodeCohortBatchRangeEntries,
   decodeCohortRangeEntries,
   decodeFunction,
+  encodeCohortBatchRangeReply,
   encodeCohortRangeReply,
   openFunctionCohort,
   packFunctionCohort,
+  type CohortBatchKernelResult,
   type CohortKernelResult,
   type CohortRange,
   type OpenedFunctionCohort,
@@ -62,6 +70,7 @@ import {
 import { createFileSpillBackend } from "./spill-files.ts";
 import {
   admitEmissionWorkers,
+  cohortPassFinalLocalBatch,
   cohortPassReuseUnionReads,
   cohortPassSSAConstants,
   cohortSerialOversizedBodyBytesForPass,
@@ -97,6 +106,7 @@ import {
   minimumWorkerAdmissionBudgetBytes,
   planCohortRanges,
   planEmissionRanges,
+  replayCohortBatchBudget,
   replayCohortSSABudget,
 } from "./parallel-policy.ts";
 
@@ -198,6 +208,7 @@ export function runFragmentWorker(argument: number): number {
         let cohort: OpenedFunctionCohort | undefined;
         let cohortPass = 0;
         let cohortRanges: readonly CohortRange[] = [];
+        let cohortSeedFlags: Uint8Array | undefined;
         let shuttingDown = false;
         function shutdown(): void {
           if (shuttingDown) return;
@@ -207,6 +218,7 @@ export function runFragmentWorker(argument: number): number {
           cohort = undefined;
           cohortPass = 0;
           cohortRanges = [];
+          cohortSeedFlags = undefined;
           endpoint.close();
         }
         endpoint.watch(
@@ -256,9 +268,20 @@ export function runFragmentWorker(argument: number): number {
                   init.wireBase + init.headerBytes,
                   init.bodyBytes,
                 );
-                cohort = openFunctionCohort(header, bodies);
+                const openedCohort = openFunctionCohort(header, bodies);
+                cohort = openedCohort;
                 cohortPass = init.passCode;
                 cohortRanges = init.ranges;
+                if (init.passCode === cohortPassFinalLocalBatch) {
+                  const flags = new Uint8Array(openedCohort.selectedIds.length);
+                  const seeds = init.seedIndices;
+                  if (seeds !== undefined) {
+                    for (const idx of seeds)
+                      if (idx !== undefined && idx >= 0 && idx < flags.length)
+                        flags[idx] = 1;
+                  }
+                  cohortSeedFlags = flags;
+                } else cohortSeedFlags = undefined;
                 if (!sendSingleByte(endpoint, packetMem, messageReadyTag))
                   shutdown();
                 return;
@@ -272,7 +295,8 @@ export function runFragmentWorker(argument: number): number {
                   opened === undefined ||
                   range === undefined ||
                   (cohortPass !== cohortPassSSAConstants &&
-                    cohortPass !== cohortPassReuseUnionReads)
+                    cohortPass !== cohortPassReuseUnionReads &&
+                    cohortPass !== cohortPassFinalLocalBatch)
                 ) {
                   sendRaw(
                     endpoint,
@@ -286,16 +310,35 @@ export function runFragmentWorker(argument: number): number {
                   return;
                 }
                 const passCode = cohortPass;
+                const seedFlags = cohortSeedFlags;
                 let replyBytes: Uint8Array;
                 try {
-                  replyBytes = encodeCohortRangeReply(
-                    range,
-                    opened,
-                    (fn: FunctionIR): CohortKernelResult | undefined =>
-                      passCode === cohortPassReuseUnionReads
-                        ? reuseUnionReads(fn, unboundedWork)
-                        : foldSSAConstants(fn, unboundedWork),
-                  );
+                  if (passCode === cohortPassFinalLocalBatch) {
+                    replyBytes = encodeCohortBatchRangeReply(
+                      range,
+                      opened,
+                      finalLocalBatchStageCount,
+                      (
+                        fn: FunctionIR,
+                        selectedIndex: number,
+                      ): CohortBatchKernelResult | undefined =>
+                        runFinalLocalBatch(
+                          fn,
+                          seedFlags !== undefined &&
+                            seedFlags[selectedIndex] === 1,
+                          unboundedWork,
+                        ),
+                    );
+                  } else {
+                    replyBytes = encodeCohortRangeReply(
+                      range,
+                      opened,
+                      (fn: FunctionIR): CohortKernelResult | undefined =>
+                        passCode === cohortPassReuseUnionReads
+                          ? reuseUnionReads(fn, unboundedWork)
+                          : foldSSAConstants(fn, unboundedWork),
+                    );
+                  }
                 } catch (error) {
                   const message =
                     typeof error === "string"
@@ -511,6 +554,7 @@ export function buildParallelMacOSProgram(
   const hostPlatform = platform;
   let ssaCohortOccurrence = 0;
   let unionReadsCohortOccurrence = 0;
+  let finalBatchCohortOccurrence = 0;
   let cohortThreadBase = 1;
   function unionReadsWeight(fn: FunctionIR): number {
     let blocks = 0,
@@ -532,11 +576,18 @@ export function buildParallelMacOSProgram(
     cohortRequest: FunctionCohortRequest,
   ): FunctionCohortResult | undefined {
     const isUnionReads = cohortRequest.pass === "reuse-union-reads";
-    if (!isUnionReads && cohortRequest.pass !== "ssa-constants")
+    const isFinalBatch = cohortRequest.pass === "final-local-batch";
+    if (
+      !isUnionReads &&
+      !isFinalBatch &&
+      cohortRequest.pass !== "ssa-constants"
+    )
       return undefined;
-    const passCode = isUnionReads
-      ? cohortPassReuseUnionReads
-      : cohortPassSSAConstants;
+    const passCode = isFinalBatch
+      ? cohortPassFinalLocalBatch
+      : isUnionReads
+        ? cohortPassReuseUnionReads
+        : cohortPassSSAConstants;
     let initialFunctions: readonly FunctionIR[] | undefined =
       cohortRequest.version.module.functions;
     const moduleFunctionCount = initialFunctions.length;
@@ -555,9 +606,11 @@ export function buildParallelMacOSProgram(
     if (selectedCount <= 1 || preWeight < minCohortTotalWeight)
       return undefined;
 
-    const occurrenceId = isUnionReads
-      ? ++unionReadsCohortOccurrence
-      : ++ssaCohortOccurrence;
+    const occurrenceId = isFinalBatch
+      ? ++finalBatchCohortOccurrence
+      : isUnionReads
+        ? ++unionReadsCohortOccurrence
+        : ++ssaCohortOccurrence;
     const passLabel = cohortRequest.pass + "#" + String(occurrenceId);
     const tStart = monotonicMilliseconds();
     const retained: (FunctionIR | undefined)[] = [];
@@ -606,6 +659,26 @@ export function buildParallelMacOSProgram(
           packetSpill.release(seg);
         }
       }
+    }
+    function restoreModuleFromBytes(bodyBytes: Uint8Array): void {
+      const restored: FunctionIR[] = [];
+      for (let id = 0; id < moduleFunctionCount; id++) {
+        const selIdx = selectedIndexById[id] ?? -1;
+        if (selIdx < 0) {
+          const kept = retained[id];
+          if (kept === undefined) throw "cohort retained function invariant";
+          restored.push(kept);
+          retained[id] = undefined;
+          continue;
+        }
+        const first = offsets[selIdx * 2] ?? 0;
+        const end = offsets[selIdx * 2 + 1] ?? 0;
+        restored.push(decodeFunction(bodyBytes, first, end, vocabulary));
+      }
+      cohortRequest.version.module = {
+        ...cohortRequest.version.module,
+        functions: restored,
+      };
     }
     function runSerialFromBytes(bodyBytes: Uint8Array): FunctionCohortResult {
       const outFunctions: FunctionIR[] = [];
@@ -676,6 +749,10 @@ export function buildParallelMacOSProgram(
       if (mapped <= 0) {
         const fallbackBodies = currentPacked.bodies;
         packed = undefined;
+        if (isFinalBatch) {
+          restoreModuleFromBytes(fallbackBodies);
+          return undefined;
+        }
         return runSerialFromBytes(fallbackBodies);
       }
       cohortWireBase = mapped;
@@ -752,16 +829,42 @@ export function buildParallelMacOSProgram(
 
       if (admission.workers <= 0 || rangeCount === 0) {
         const bodyView = packetMem.view(cohortWireBase + headerLen, bodyLen);
+        if (isFinalBatch) {
+          restoreModuleFromBytes(bodyView);
+          return undefined;
+        }
         return runSerialFromBytes(bodyView);
       }
 
-      const initPayload = encodeCohortInitMessage({
-        wireBase: cohortWireBase,
-        headerBytes: headerLen,
-        bodyBytes: bodyLen,
-        passCode,
-        ranges: cohortRanges,
-      });
+      let seedIndices: number[] | undefined;
+      if (isFinalBatch) {
+        seedIndices = [];
+        const reqSeed = cohortRequest.seedFlags;
+        if (reqSeed !== undefined) {
+          for (let idx = 0; idx < selectedIds.length; idx++) {
+            const id = selectedIds[idx];
+            if (id !== undefined && reqSeed[id] === 1) seedIndices.push(idx);
+          }
+        }
+      }
+      const initPayload = encodeCohortInitMessage(
+        seedIndices === undefined
+          ? {
+              wireBase: cohortWireBase,
+              headerBytes: headerLen,
+              bodyBytes: bodyLen,
+              passCode,
+              ranges: cohortRanges,
+            }
+          : {
+              wireBase: cohortWireBase,
+              headerBytes: headerLen,
+              bodyBytes: bodyLen,
+              passCode,
+              ranges: cohortRanges,
+              seedIndices,
+            },
+      );
       const workerCount = Math.min(admission.workers, rangeCount);
       const totalCredits = admission.resultCreditBytes;
       for (let i = 0; i < rangeCount; i++) spilledReplies.push(undefined);
@@ -787,6 +890,7 @@ export function buildParallelMacOSProgram(
         alive = 0,
         dispatchPeakRss = afterGcRss,
         totalReplyBytes = 0,
+        totalJobMs = 0,
         maxJobMs = 0,
         maxJobRange = -1;
       let failureReason: string | undefined;
@@ -964,6 +1068,7 @@ export function buildParallelMacOSProgram(
                 }
                 hostPort.release(entry.packet);
                 const jobMs = monotonicMilliseconds() - lane.startedAt;
+                totalJobMs += jobMs;
                 if (jobMs > maxJobMs) {
                   maxJobMs = jobMs;
                   maxJobRange = header.rangeIndex;
@@ -1029,7 +1134,308 @@ export function buildParallelMacOSProgram(
               ")",
           );
         releaseSpilledReplies();
+        if (isFinalBatch) {
+          restoreModuleFromBytes(bodyView);
+          return undefined;
+        }
         return runSerialFromBytes(bodyView);
+      }
+
+      if (isFinalBatch) {
+        const tSerialStart = monotonicMilliseconds();
+        const serialOutputs: (FunctionIR | undefined)[] = [];
+        const entrySeen = new Uint8Array(selectedIds.length);
+        const entryStageVisited: number[][] = [];
+        const entryStageRewritten: number[][] = [];
+        for (let stage = 0; stage < finalLocalBatchStageCount; stage++) {
+          const vs: number[] = [];
+          const rs: number[] = [];
+          for (let i = 0; i < selectedIds.length; i++) {
+            vs.push(0);
+            rs.push(0);
+          }
+          entryStageVisited.push(vs);
+          entryStageRewritten.push(rs);
+        }
+        let valid = true;
+        let anyReselected = false;
+        let anyBodyChanged = false;
+        let changedCount = 0;
+        const reqSeed = cohortRequest.seedFlags;
+        for (let s = 0; s < serialIndices.length && valid; s++) {
+          const selIdx = serialIndices[s];
+          if (selIdx === undefined) {
+            valid = false;
+            break;
+          }
+          const fnId = selectedIds[selIdx] ?? 0;
+          const first = offsets[selIdx * 2] ?? 0;
+          const end = offsets[selIdx * 2 + 1] ?? 0;
+          const fn = decodeFunction(bodyView, first, end, vocabulary);
+          const result = runFinalLocalBatch(
+            fn,
+            reqSeed !== undefined && reqSeed[fnId] === 1,
+            unboundedWork,
+          );
+          if (result === undefined) {
+            valid = false;
+            break;
+          }
+          entrySeen[selIdx] = 1;
+          if ((result.flags & finalLocalBatchReselectedFlag) !== 0)
+            anyReselected = true;
+          if (result.changed) {
+            anyBodyChanged = true;
+            changedCount++;
+            serialOutputs.push(result.fn);
+          } else {
+            serialOutputs.push(undefined);
+          }
+          for (let stage = 0; stage < finalLocalBatchStageCount; stage++) {
+            const vs = entryStageVisited[stage];
+            const rs = entryStageRewritten[stage];
+            if (vs !== undefined && rs !== undefined) {
+              vs[selIdx] = result.stageVisited[stage] ?? 0;
+              rs[selIdx] = result.stageRewritten[stage] ?? 0;
+            }
+          }
+        }
+        const tSerialDone = monotonicMilliseconds();
+        for (let r = 0; r < rangeCount && valid; r++) {
+          const range = cohortRanges[r];
+          const seg = spilledReplies[r];
+          if (range === undefined || seg === undefined) {
+            valid = false;
+            break;
+          }
+          const replyBytes = packetSpill.read(seg);
+          let cursor = range.first;
+          try {
+            decodeCohortBatchRangeEntries(
+              replyBytes,
+              finalLocalBatchStageCount,
+              (
+                fnId: number,
+                status: number,
+                flags: number,
+                stageVisited: readonly number[],
+                stageRewritten: readonly number[],
+                _bodyStart: number,
+                _bodyEnd: number,
+              ): void => {
+                if (!valid) return;
+                if (
+                  cursor >= range.end ||
+                  fnId !== (selectedIds[cursor] ?? -1) ||
+                  status === cohortStatusFailed
+                ) {
+                  valid = false;
+                  return;
+                }
+                entrySeen[cursor] = 1;
+                if ((flags & finalLocalBatchReselectedFlag) !== 0)
+                  anyReselected = true;
+                if (status === cohortStatusChanged) {
+                  anyBodyChanged = true;
+                  changedCount++;
+                }
+                for (
+                  let stage = 0;
+                  stage < finalLocalBatchStageCount;
+                  stage++
+                ) {
+                  const vs = entryStageVisited[stage];
+                  const rs = entryStageRewritten[stage];
+                  if (vs !== undefined && rs !== undefined) {
+                    vs[cursor] = stageVisited[stage] ?? 0;
+                    rs[cursor] = stageRewritten[stage] ?? 0;
+                  }
+                }
+                cursor++;
+              },
+            );
+          } catch (_error) {
+            valid = false;
+          }
+          if (cursor !== range.end) valid = false;
+        }
+        for (let i = 0; i < selectedIds.length && valid; i++)
+          if (entrySeen[i] !== 1) valid = false;
+        const activeStages: boolean[] = [
+          true,
+          true,
+          true,
+          anyReselected,
+          true,
+          true,
+        ];
+        const replay = valid
+          ? replayCohortBatchBudget(
+              cohortRequest.maxInstructions,
+              cohortRequest.spent,
+              finalLocalBatchStageCount,
+              activeStages,
+              entryStageVisited,
+              entryStageRewritten,
+            )
+          : {
+              ok: false,
+              stageVisited: [],
+              stageRewritten: [],
+              totalVisited: 0,
+              totalRewritten: 0,
+            };
+        if (!replay.ok) {
+          if (reportStats)
+            report(
+              "parallel-cohort(" +
+                passLabel +
+                "): fallback to serial (batch counter replay mismatch)",
+            );
+          releaseSpilledReplies();
+          restoreModuleFromBytes(bodyView);
+          return undefined;
+        }
+
+        // Pass 2: commit complete generation in ascending function-ID order.
+        if (!anyBodyChanged) {
+          releaseSpilledReplies();
+          for (let idx = 0; idx < selectedIds.length; idx++) {
+            const id = selectedIds[idx] ?? 0;
+            const first = offsets[idx * 2] ?? 0;
+            const end = offsets[idx * 2 + 1] ?? 0;
+            retained[id] = decodeFunction(bodyView, first, end, vocabulary);
+          }
+        } else {
+          for (let s = 0; s < serialIndices.length; s++) {
+            const selIdx = serialIndices[s] ?? 0;
+            const fnId = selectedIds[selIdx] ?? 0;
+            const updated = serialOutputs[s];
+            if (updated !== undefined) {
+              retained[fnId] = updated;
+            } else {
+              const first = offsets[selIdx * 2] ?? 0;
+              const end = offsets[selIdx * 2 + 1] ?? 0;
+              retained[fnId] = decodeFunction(bodyView, first, end, vocabulary);
+            }
+          }
+          for (let r = 0; r < rangeCount; r++) {
+            const range = cohortRanges[r];
+            const seg = spilledReplies[r];
+            if (range === undefined || seg === undefined)
+              throw "cohort batch commit segment invariant";
+            const replyBytes = packetSpill.read(seg);
+            spilledReplies[r] = undefined;
+            packetSpill.release(seg);
+            let cursor = range.first;
+            decodeCohortBatchRangeEntries(
+              replyBytes,
+              finalLocalBatchStageCount,
+              (
+                fnId: number,
+                status: number,
+                _flags: number,
+                _stageVisited: readonly number[],
+                _stageRewritten: readonly number[],
+                bStart: number,
+                bEnd: number,
+              ): void => {
+                const selIdx = cursor++;
+                if (status === cohortStatusChanged) {
+                  retained[fnId] = decodeFunction(
+                    replyBytes,
+                    bStart,
+                    bEnd,
+                    vocabulary,
+                  );
+                } else {
+                  const first = offsets[selIdx * 2] ?? 0;
+                  const end = offsets[selIdx * 2 + 1] ?? 0;
+                  retained[fnId] = decodeFunction(
+                    bodyView,
+                    first,
+                    end,
+                    vocabulary,
+                  );
+                }
+              },
+            );
+          }
+        }
+
+        const committed: FunctionIR[] = [];
+        for (let id = 0; id < moduleFunctionCount; id++) {
+          const fn = retained[id];
+          if (fn === undefined) throw "cohort batch commit function invariant";
+          committed.push(fn);
+          retained[id] = undefined;
+        }
+        cohortRequest.version.module = {
+          ...cohortRequest.version.module,
+          functions: committed,
+        };
+        const stages: FunctionCohortStageResult[] = [];
+        for (let stage = 0; stage < finalLocalBatchStageCount; stage++) {
+          if (activeStages[stage] !== true) continue;
+          const passName = finalLocalBatchStages[stage];
+          if (passName === undefined) throw "final local batch pass invariant";
+          const sv = replay.stageVisited[stage] ?? 0;
+          const sr = replay.stageRewritten[stage] ?? 0;
+          stages.push({
+            pass: passName,
+            visited: sv,
+            rewritten: sr,
+            replaced: sr > 0,
+          });
+        }
+        const tCommitted = monotonicMilliseconds();
+        const afterCommitRss = hostPlatform.residentSetBytes();
+        const maxRange =
+          maxJobRange >= 0 ? cohortRanges[maxJobRange] : undefined;
+        const maxRangeCount =
+          maxRange !== undefined ? maxRange.end - maxRange.first : 0;
+        if (reportStats)
+          report(
+            "parallel-cohort(" +
+              passLabel +
+              "): done stages=" +
+              String(stages.length) +
+              " visited=" +
+              String(replay.totalVisited) +
+              " rewritten=" +
+              String(replay.totalRewritten) +
+              " changed=" +
+              String(changedCount) +
+              " reply=" +
+              formatMiB(totalReplyBytes) +
+              " worker-job-ms=" +
+              String(Math.round(totalJobMs)) +
+              " max-job-ms=" +
+              String(Math.round(maxJobMs)) +
+              "(r=" +
+              String(maxJobRange) +
+              ",n=" +
+              String(maxRangeCount) +
+              ") dispatch-peak=" +
+              formatMiB(dispatchPeakRss) +
+              " after-join=" +
+              formatMiB(afterJoinRss) +
+              " after-commit=" +
+              formatMiB(afterCommitRss) +
+              " dispatch-ms=" +
+              String(Math.round(tJoined - tGc)) +
+              " serial-ms=" +
+              String(Math.round(tSerialDone - tSerialStart)) +
+              " commit-ms=" +
+              String(Math.round(tCommitted - tSerialDone)),
+          );
+        return {
+          visited: replay.totalVisited,
+          rewritten: replay.totalRewritten,
+          skipped: 0,
+          replaced: anyBodyChanged,
+          stages,
+        };
       }
 
       // Pass 1: run any coordinator-routed oversized functions after workers
