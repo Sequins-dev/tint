@@ -15,6 +15,22 @@ export {
   type PackedVocabulary,
 } from "./codec.ts";
 export {
+  cohortFormatVersion,
+  cohortStatusChanged,
+  cohortStatusFailed,
+  cohortStatusUnchanged,
+  decodeCohortRangeEntries,
+  encodeCohortRangeReply,
+  openFunctionCohort,
+  packFunctionCohort,
+  readPackedVocabulary,
+  writePackedVocabulary,
+  type CohortKernelResult,
+  type CohortRange,
+  type OpenedFunctionCohort,
+  type PackedFunctionCohort,
+} from "./cohort.ts";
+export {
   createByteReader,
   createByteWriter,
   readByte,

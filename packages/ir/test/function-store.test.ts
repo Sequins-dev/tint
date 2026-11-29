@@ -11,12 +11,19 @@ import {
   type ForeignMemoryAccess,
 } from "../src/scalar/foreign.ts";
 import {
+  cohortStatusChanged,
+  cohortStatusFailed,
+  cohortStatusUnchanged,
   createByteWriter,
   createFunctionStore,
   createMemorySpillBackend,
   createPackedVocabulary,
+  decodeCohortRangeEntries,
   decodeFunction,
+  encodeCohortRangeReply,
   encodeFunction,
+  openFunctionCohort,
+  packFunctionCohort,
   type FunctionStore,
   type SpillPolicy,
 } from "@tint/ir/storage";
@@ -1303,4 +1310,115 @@ test("the store bounds packed memory under the budget policy", () => {
   for (let id = 0; id < 64; id++) store.get(id);
   assert.ok(store.statistics().peakResidentBytes <= 4096 + 40000);
   store.close();
+});
+
+test("function cohort packs with sealed vocabulary, preserves foreign/debug fidelity, releases selected bodies, and rejects unsealed vocab writes", () => {
+  const originals: FunctionIR[] = [
+    everyKind(0),
+    minimal(1),
+    everyKind(2),
+    minimal(3),
+  ];
+  const retained: (FunctionIR | undefined)[] = originals.slice();
+  // Select functions 0 and 2 (both have every foreign/host/debug construct).
+  const selected = new Uint8Array([1, 0, 1, 0]);
+  const packed = packFunctionCohort(retained, selected, true);
+  // Selected bodies are progressively released; unselected remain intact.
+  assert.equal(retained[0], undefined);
+  assert.equal(retained[1], originals[1]);
+  assert.equal(retained[2], undefined);
+  assert.equal(retained[3], originals[3]);
+  assert.deepEqual([...packed.selectedIds], [0, 2]);
+
+  const opened = openFunctionCohort(packed.header, packed.bodies);
+  // Decode both selected functions inside the worker and verify exact fidelity.
+  assert.deepStrictEqual(
+    withoutUndefined(opened.decode(0)),
+    withoutUndefined(originals[0]),
+  );
+  assert.deepStrictEqual(
+    withoutUndefined(opened.decode(1)),
+    withoutUndefined(originals[2]),
+  );
+
+  // Encode a range reply: index 0 changed (re-encoded through sealed vocab),
+  // index 1 unchanged (omits body bytes).
+  const reply = encodeCohortRangeReply({ first: 0, end: 2 }, opened, (fn) =>
+    fn.id === 0
+      ? { fn: { ...fn, name: "rewritten_0" }, visited: 11, rewritten: 1 }
+      : { fn, visited: 7, rewritten: 0 },
+  );
+  const entries: {
+    fnId: number;
+    status: number;
+    visited: number;
+    rewritten: number;
+    decoded?: FunctionIR;
+  }[] = [];
+  decodeCohortRangeEntries(
+    reply,
+    (fnId, status, visited, rewritten, bStart, bEnd) => {
+      entries.push({
+        fnId,
+        status,
+        visited,
+        rewritten,
+        ...(status === cohortStatusChanged
+          ? {
+              decoded: decodeFunction(reply, bStart, bEnd, packed.vocabulary),
+            }
+          : {}),
+      });
+    },
+  );
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0]?.fnId, 0);
+  assert.equal(entries[0]?.status, cohortStatusChanged);
+  assert.equal(entries[0]?.visited, 11);
+  assert.equal(entries[0]?.rewritten, 1);
+  assert.deepStrictEqual(withoutUndefined(entries[0]?.decoded), {
+    ...(withoutUndefined(originals[0]) as Record<string, unknown>),
+    name: "rewritten_0",
+  });
+  assert.equal(entries[1]?.fnId, 2);
+  assert.equal(entries[1]?.status, cohortStatusUnchanged);
+  assert.equal(entries[1]?.visited, 7);
+  assert.equal(entries[1]?.rewritten, 0);
+
+  // Sealed vocabulary must reject a worker output introducing a new operator.
+  const minOnly = packFunctionCohort([minimal(0)], undefined, false);
+  const minOpened = openFunctionCohort(minOnly.header, minOnly.bodies);
+  const badReply = encodeCohortRangeReply(
+    { first: 0, end: 1 },
+    minOpened,
+    (fn) => ({
+      fn: {
+        ...fn,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "constant", id: 0, value: 1, ...span },
+              {
+                kind: "binary",
+                id: 1,
+                operator: "+",
+                left: 0,
+                right: 0,
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: undefined, ...span },
+          },
+        ],
+      },
+      visited: 2,
+      rewritten: 1,
+    }),
+  );
+  let badStatus = -1;
+  decodeCohortRangeEntries(badReply, (_id, status) => {
+    badStatus = status;
+  });
+  assert.equal(badStatus, cohortStatusFailed);
 });

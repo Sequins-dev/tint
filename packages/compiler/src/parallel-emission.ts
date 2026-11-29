@@ -6,7 +6,26 @@ import {
   type FragmentReply,
   type PreparedEmissionAttempt,
 } from "@tint/codegen/aarch64/scalar";
-import type { ModuleIR } from "@tint/ir/scalar";
+import {
+  foldSSAConstants,
+  unboundedWork,
+  type FunctionCohortExecutor,
+  type FunctionCohortRequest,
+  type FunctionCohortResult,
+} from "@tint/ir/optimization";
+import type { FunctionIR, ModuleIR } from "@tint/ir/scalar";
+import {
+  cohortStatusChanged,
+  cohortStatusFailed,
+  decodeCohortRangeEntries,
+  decodeFunction,
+  encodeCohortRangeReply,
+  openFunctionCohort,
+  packFunctionCohort,
+  type CohortRange,
+  type OpenedFunctionCohort,
+  type PackedFunctionCohort,
+} from "@tint/ir/storage";
 import { createReactorEventLoop } from "@tint/native-runtime/event-loop";
 import { monotonicMilliseconds } from "@tint/native-runtime/intrinsics/clock";
 import {
@@ -41,25 +60,40 @@ import {
 import { createFileSpillBackend } from "./spill-files.ts";
 import {
   admitEmissionWorkers,
+  cohortPassSSAConstants,
+  cohortSerialOversizedBodyBytes,
+  decodeCohortInitMessage,
+  decodeCohortJobMessage,
+  decodeCohortReplyHeader,
   decodeErrorMessage,
   decodeInitMessage,
   decodeJobMessage,
   decodeReplyHeader,
+  defaultCohortSingleJobBodyBytes,
   defaultResultCreditBytes,
   defaultWorkerStackBytes,
+  encodeCohortInitMessage,
+  encodeCohortJobMessage,
+  encodeCohortReplyHeader,
   encodeErrorMessage,
   encodeInitMessage,
   encodeJobMessage,
   encodeReplyHeader,
   estimateRangeCreditBytes,
+  messageCohortInitTag,
+  messageCohortJobTag,
+  messageCohortReplyTag,
   messageErrorTag,
   messageInitTag,
   messageJobTag,
   messageReadyTag,
   messageReplyTag,
   messageShutdownTag,
+  minCohortTotalWeight,
   minimumWorkerAdmissionBudgetBytes,
+  planCohortRanges,
   planEmissionRanges,
+  replayCohortSSABudget,
 } from "./parallel-policy.ts";
 
 import type { ParallelBuildOptions } from "./cli.ts";
@@ -157,16 +191,28 @@ export function runFragmentWorker(argument: number): number {
             ) => FragmentReply | undefined)
           | undefined;
         let ranges: readonly EmissionRange[] = [];
+        let cohort: OpenedFunctionCohort | undefined;
+        let cohortPass = 0;
+        let cohortRanges: readonly CohortRange[] = [];
         let shuttingDown = false;
         function shutdown(): void {
           if (shuttingDown) return;
           shuttingDown = true;
           actor = undefined;
           ranges = [];
+          cohort = undefined;
+          cohortPass = 0;
+          cohortRanges = [];
           endpoint.close();
         }
         endpoint.watch(
           (entry: NativeAgentPacketEntry): void => {
+            let released = false;
+            function releaseEntry(): void {
+              if (released) return;
+              released = true;
+              endpoint.release(entry.packet);
+            }
             try {
               const payload = packetMem.view(
                 entry.packet.base + nativeAgentPacketHeader,
@@ -174,13 +220,13 @@ export function runFragmentWorker(argument: number): number {
               );
               const tag = payload[0] ?? 0;
               if (tag === messageShutdownTag) {
-                endpoint.release(entry.packet);
+                releaseEntry();
                 shutdown();
                 return;
               }
               if (tag === messageInitTag) {
                 const init = decodeInitMessage(payload);
-                endpoint.release(entry.packet);
+                releaseEntry();
                 const preparation = packetMem.view(
                   init.wireBase,
                   init.preparationBytes,
@@ -198,9 +244,73 @@ export function runFragmentWorker(argument: number): number {
                   shutdown();
                 return;
               }
+              if (tag === messageCohortInitTag) {
+                const init = decodeCohortInitMessage(payload);
+                releaseEntry();
+                const header = packetMem.view(init.wireBase, init.headerBytes);
+                const bodies = packetMem.view(
+                  init.wireBase + init.headerBytes,
+                  init.bodyBytes,
+                );
+                cohort = openFunctionCohort(header, bodies);
+                cohortPass = init.passCode;
+                cohortRanges = init.ranges;
+                if (!sendSingleByte(endpoint, packetMem, messageReadyTag))
+                  shutdown();
+                return;
+              }
+              if (tag === messageCohortJobTag) {
+                const job = decodeCohortJobMessage(payload);
+                releaseEntry();
+                const opened = cohort;
+                const range = cohortRanges[job.rangeIndex];
+                if (
+                  opened === undefined ||
+                  range === undefined ||
+                  cohortPass !== cohortPassSSAConstants
+                ) {
+                  sendRaw(
+                    endpoint,
+                    packetMem,
+                    encodeErrorMessage(
+                      job.rangeIndex,
+                      "worker received cohort job before init",
+                    ),
+                  );
+                  shutdown();
+                  return;
+                }
+                let replyBytes: Uint8Array;
+                try {
+                  replyBytes = encodeCohortRangeReply(
+                    range,
+                    opened,
+                    (fn: FunctionIR) => foldSSAConstants(fn, unboundedWork),
+                  );
+                } catch (error) {
+                  const message =
+                    typeof error === "string"
+                      ? error
+                      : "worker cohort kernel threw an exception";
+                  sendRaw(
+                    endpoint,
+                    packetMem,
+                    encodeErrorMessage(job.rangeIndex, message),
+                  );
+                  shutdown();
+                  return;
+                }
+                const header = encodeCohortReplyHeader(
+                  job.rangeIndex,
+                  replyBytes.length,
+                );
+                if (!sendTwoPart(endpoint, packetMem, header, replyBytes))
+                  shutdown();
+                return;
+              }
               if (tag === messageJobTag) {
                 const job = decodeJobMessage(payload);
-                endpoint.release(entry.packet);
+                releaseEntry();
                 const run = actor;
                 const range = ranges[job.rangeIndex];
                 if (run === undefined || range === undefined) {
@@ -252,7 +362,7 @@ export function runFragmentWorker(argument: number): number {
                   shutdown();
                 return;
               }
-              endpoint.release(entry.packet);
+              releaseEntry();
               sendRaw(
                 endpoint,
                 packetMem,
@@ -260,12 +370,16 @@ export function runFragmentWorker(argument: number): number {
               );
               shutdown();
             } catch (error) {
-              endpoint.release(entry.packet);
+              releaseEntry();
               const message =
                 typeof error === "string"
                   ? error
                   : "worker message dispatch failed";
-              sendRaw(endpoint, packetMem, encodeErrorMessage(-1, message));
+              try {
+                sendRaw(endpoint, packetMem, encodeErrorMessage(-1, message));
+              } catch (_sendErr) {
+                // Best-effort error report before shutting down the lane.
+              }
               shutdown();
             }
           },
@@ -384,6 +498,686 @@ export function buildParallelMacOSProgram(
     wireSegment = undefined;
     packetSpill.release(segment);
   }
+  const hostPlatform = platform;
+  let cohortOccurrence = 0;
+  let cohortThreadBase = 1;
+  function functionCohort(
+    cohortRequest: FunctionCohortRequest,
+  ): FunctionCohortResult | undefined {
+    if (cohortRequest.pass !== "ssa-constants") return undefined;
+    let initialFunctions: readonly FunctionIR[] | undefined =
+      cohortRequest.version.module.functions;
+    const moduleFunctionCount = initialFunctions.length;
+    const selected = cohortRequest.selected;
+    let selectedCount = 0,
+      preWeight = 0;
+    for (let id = 0; id < moduleFunctionCount; id++) {
+      if (selected !== undefined && selected[id] !== 1) continue;
+      const fn = initialFunctions[id];
+      if (fn === undefined) continue;
+      selectedCount++;
+      preWeight += 1;
+      for (const block of fn.blocks)
+        if (block !== undefined) preWeight += 1 + block.instructions.length;
+    }
+    if (selectedCount <= 1 || preWeight < minCohortTotalWeight)
+      return undefined;
+
+    cohortOccurrence++;
+    const occurrenceId = cohortOccurrence;
+    const tStart = monotonicMilliseconds();
+    const retained: (FunctionIR | undefined)[] = [];
+    for (let id = 0; id < moduleFunctionCount; id++)
+      retained.push(initialFunctions[id]);
+    initialFunctions = undefined;
+    // Detach the coordinator's decoded body array before progressive packing.
+    cohortRequest.version.module = {
+      ...cohortRequest.version.module,
+      functions: [],
+    };
+    let packed: PackedFunctionCohort | undefined = packFunctionCohort(
+      retained,
+      selected,
+      true,
+    );
+    const headerLen = packed.header.length;
+    const bodyLen = packed.bodies.length;
+    const cohortWireLen = headerLen + bodyLen;
+    const cohortWireRes = Math.ceil(Math.max(1, cohortWireLen) / page) * page;
+    const selectedIds = packed.selectedIds;
+    const offsets = packed.offsets;
+    const weights = packed.weights;
+    const vocabulary = packed.vocabulary;
+
+    const selectedIndexById = new Int32Array(moduleFunctionCount).fill(-1);
+    for (let idx = 0; idx < selectedIds.length; idx++) {
+      const id = selectedIds[idx];
+      if (id !== undefined) selectedIndexById[id] = idx;
+    }
+
+    let cohortWireBase = 0;
+    const spilledReplies: (number | undefined)[] = [];
+    function unmapCohortWire(): void {
+      if (cohortWireBase === 0) return;
+      const base = cohortWireBase;
+      cohortWireBase = 0;
+      memory.unmapMemory(base, cohortWireRes);
+    }
+    function releaseSpilledReplies(): void {
+      for (let i = 0; i < spilledReplies.length; i++) {
+        const seg = spilledReplies[i];
+        if (seg !== undefined) {
+          spilledReplies[i] = undefined;
+          packetSpill.release(seg);
+        }
+      }
+    }
+    function runSerialFromBytes(bodyBytes: Uint8Array): FunctionCohortResult {
+      const outFunctions: FunctionIR[] = [];
+      let ssaVisited = 0,
+        ssaRewritten = 0,
+        ssaSkipped = 0;
+      for (let id = 0; id < moduleFunctionCount; id++) {
+        const selIdx = selectedIndexById[id] ?? -1;
+        if (selIdx < 0) {
+          const kept = retained[id];
+          if (kept === undefined) throw "cohort retained function invariant";
+          outFunctions.push(kept);
+          retained[id] = undefined;
+          continue;
+        }
+        const first = offsets[selIdx * 2] ?? 0;
+        const end = offsets[selIdx * 2 + 1] ?? 0;
+        const fn = decodeFunction(bodyBytes, first, end, vocabulary);
+        if (ssaSkipped > 0) {
+          outFunctions.push(fn);
+          continue;
+        }
+        const remaining =
+          cohortRequest.maxInstructions - cohortRequest.spent - ssaVisited;
+        const result = foldSSAConstants(fn, remaining);
+        if (result === undefined) {
+          ssaSkipped++;
+          outFunctions.push(fn);
+          continue;
+        }
+        outFunctions.push(result.fn);
+        ssaVisited += result.visited;
+        ssaRewritten += result.rewritten;
+      }
+      const replaced = ssaSkipped === 0 && ssaRewritten > 0;
+      if (ssaSkipped > 0) {
+        // Restore every selected function from the intact input generation on exhaustion.
+        for (let idx = 0; idx < selectedIds.length; idx++) {
+          const id = selectedIds[idx] ?? 0;
+          const first = offsets[idx * 2] ?? 0;
+          const end = offsets[idx * 2 + 1] ?? 0;
+          outFunctions[id] = decodeFunction(bodyBytes, first, end, vocabulary);
+        }
+      }
+      cohortRequest.version.module = {
+        ...cohortRequest.version.module,
+        functions: outFunctions,
+      };
+      return {
+        visited: ssaVisited,
+        rewritten: ssaSkipped > 0 ? 0 : ssaRewritten,
+        skipped: ssaSkipped,
+        replaced,
+      };
+    }
+
+    try {
+      const currentPacked = packed;
+      if (currentPacked === undefined) throw "cohort packed invariant";
+      const mapped = memory.mapMemory(cohortWireRes);
+      if (mapped <= 0) {
+        const fallbackBodies = currentPacked.bodies;
+        packed = undefined;
+        return runSerialFromBytes(fallbackBodies);
+      }
+      cohortWireBase = mapped;
+      const wireView = packetMem.view(cohortWireBase, cohortWireLen);
+      wireView.set(currentPacked.header, 0);
+      wireView.set(currentPacked.bodies, headerLen);
+      // Drop managed wire copies before collecting garbage and admitting lanes.
+      packed = undefined;
+      const tPacked = monotonicMilliseconds();
+      const afterPackRss = hostPlatform.residentSetBytes();
+      const shouldGc =
+        selectedCount * 2 >= moduleFunctionCount ||
+        cohortWireLen >= 16 * 1024 * 1024 ||
+        memoryBudgetBytes !== undefined;
+      if (shouldGc) collectGarbage();
+      const afterGcRss = hostPlatform.residentSetBytes();
+      const tGc = monotonicMilliseconds();
+
+      const cohortTargetJobs = Math.min(32, Math.max(8, options.workers * 8));
+      const serialBodyLimit = cohortSerialOversizedBodyBytes(
+        options.workerHeapBytes,
+      );
+      const rangePlan = planCohortRanges(
+        weights,
+        offsets,
+        cohortTargetJobs,
+        serialBodyLimit,
+        defaultCohortSingleJobBodyBytes,
+      );
+      const cohortRanges = rangePlan.ranges;
+      const cohortRangeWeights = rangePlan.rangeWeights;
+      const dispatchOrder = rangePlan.dispatchOrder;
+      const serialIndices = rangePlan.serialIndices;
+      const rangeCount = cohortRanges.length;
+      const admission = admitEmissionWorkers({
+        requestedWorkers: options.workers,
+        rangeCount,
+        coordinatorRssBytes: afterGcRss,
+        wireBytes: cohortWireRes,
+        workerHeapBytes: options.workerHeapBytes,
+        workerStackBytes: defaultWorkerStackBytes,
+        resultCreditBytes: defaultResultCreditBytes,
+        memoryBudgetBytes,
+      });
+      if (reportStats)
+        report(
+          "parallel-cohort(ssa-constants#" +
+            String(occurrenceId) +
+            "): selected=" +
+            String(selectedCount) +
+            " wire=" +
+            formatMiB(cohortWireLen) +
+            " ranges=" +
+            String(rangeCount) +
+            " single-job=" +
+            String(rangePlan.oversizedRanges.length) +
+            " serial-oversized=" +
+            String(serialIndices.length) +
+            " after-pack=" +
+            formatMiB(afterPackRss) +
+            " after-gc=" +
+            formatMiB(afterGcRss) +
+            " admitted=" +
+            String(admission.workers) +
+            "/" +
+            String(options.workers) +
+            " (" +
+            admission.reason +
+            ") pack-ms=" +
+            String(Math.round(tPacked - tStart)) +
+            " gc-ms=" +
+            String(Math.round(tGc - tPacked)),
+        );
+
+      if (admission.workers <= 0 || rangeCount === 0) {
+        const bodyView = packetMem.view(cohortWireBase + headerLen, bodyLen);
+        return runSerialFromBytes(bodyView);
+      }
+
+      const initPayload = encodeCohortInitMessage({
+        wireBase: cohortWireBase,
+        headerBytes: headerLen,
+        bodyBytes: bodyLen,
+        passCode: cohortPassSSAConstants,
+        ranges: cohortRanges,
+      });
+      const workerCount = Math.min(admission.workers, rangeCount);
+      const totalCredits = admission.resultCreditBytes;
+      for (let i = 0; i < rangeCount; i++) spilledReplies.push(undefined);
+
+      const loop = createReactorEventLoop({
+        createReactor: () => hostPlatform.createReactor(),
+        drainMicrotasks: (): void => {},
+        now: (): number => monotonicMilliseconds(),
+        onWake: (): void => {},
+      });
+      const ports = createNativeMessagePorts(
+        memory,
+        parking,
+        threads,
+        loop,
+        (_entry: NativeAgentPacketEntry): void => {},
+      );
+      const lanes: WorkerLane[] = [];
+      let nextDispatch = 0,
+        completed = 0,
+        inFlight = 0,
+        usedCredits = 0,
+        alive = 0,
+        dispatchPeakRss = afterGcRss;
+      let failureReason: string | undefined;
+
+      function closeLane(lane: WorkerLane, stop: boolean): void {
+        if (!lane.closed) {
+          lane.closed = true;
+          sendSingleByte(lane.port, packetMem, messageShutdownTag);
+          lane.port.close();
+        }
+        if (stop && !lane.exited) lane.lifecycle.requestStop();
+      }
+      function failAll(reason: string): void {
+        if (failureReason === undefined) failureReason = reason;
+        for (const lane of lanes) if (lane !== undefined) closeLane(lane, true);
+      }
+      function dispatchIdle(): void {
+        if (failureReason !== undefined) return;
+        for (const lane of lanes) {
+          if (
+            lane === undefined ||
+            lane.closed ||
+            lane.exited ||
+            !lane.ready ||
+            lane.assigned >= 0
+          )
+            continue;
+          if (nextDispatch >= rangeCount) {
+            closeLane(lane, false);
+            continue;
+          }
+          const jobIndex = dispatchOrder[nextDispatch] ?? 0;
+          const weight = cohortRangeWeights[jobIndex] ?? 1024;
+          const credit = estimateRangeCreditBytes(weight, totalCredits);
+          if (inFlight > 0 && usedCredits + credit > totalCredits) break;
+          nextDispatch++;
+          lane.assigned = jobIndex;
+          lane.credit = credit;
+          inFlight++;
+          usedCredits += credit;
+          const sent = sendRaw(
+            lane.port,
+            packetMem,
+            encodeCohortJobMessage({ rangeIndex: jobIndex }),
+          );
+          if (!sent) {
+            failAll("failed to send cohort job to worker");
+            return;
+          }
+        }
+      }
+
+      try {
+        for (let slot = 0; slot < workerCount; slot++) {
+          const pair = ports.create();
+          const workerGrant = pair.second.transfer();
+          const threadId = cohortThreadBase++;
+          const hostPort = pair.first;
+          const laneIndex = lanes.length;
+          let lifecycle: NativeWorkerLifecycle;
+          try {
+            lifecycle = startNativeWorker(memory, parking, threads, loop, {
+              threadId,
+              moduleId: fragmentWorkerModuleId,
+              heapBytes: options.workerHeapBytes,
+              stackBytes: defaultWorkerStackBytes,
+              parentPort: workerGrant,
+              onUnclaimedParentPort: (grant: NativeMessagePortGrant): void =>
+                ports.discard(grant),
+              onError: (message: string, _code?: string): void => {
+                failAll(
+                  "cohort worker " + String(threadId) + " error: " + message,
+                );
+              },
+              onExit: (status: number): void => {
+                alive--;
+                const current = lanes[laneIndex];
+                if (current !== undefined) {
+                  current.exited = true;
+                  if (current.assigned >= 0) {
+                    inFlight--;
+                    usedCredits = Math.max(0, usedCredits - current.credit);
+                    current.assigned = -1;
+                    current.credit = 0;
+                    failAll(
+                      "cohort worker " +
+                        String(threadId) +
+                        " exited while range was in flight (status " +
+                        String(status) +
+                        ")",
+                    );
+                  } else if (status !== 0) {
+                    failAll(
+                      "cohort worker " +
+                        String(threadId) +
+                        " exited with status " +
+                        String(status),
+                    );
+                  }
+                  if (!current.closed) {
+                    current.closed = true;
+                    current.port.close();
+                  }
+                }
+              },
+            });
+          } catch (error) {
+            ports.discard(workerGrant);
+            hostPort.close();
+            failAll(
+              typeof error === "string"
+                ? error
+                : "failed to start cohort worker",
+            );
+            break;
+          }
+          alive++;
+          const lane: WorkerLane = {
+            id: threadId,
+            port: hostPort,
+            lifecycle,
+            ready: false,
+            assigned: -1,
+            credit: 0,
+            closed: false,
+            exited: false,
+          };
+          lanes.push(lane);
+          hostPort.watch(
+            (entry: NativeAgentPacketEntry): void => {
+              const payload = packetMem.view(
+                entry.packet.base + nativeAgentPacketHeader,
+                entry.used,
+              );
+              const tag = payload[0] ?? 0;
+              if (tag === messageReadyTag) {
+                hostPort.release(entry.packet);
+                lane.ready = true;
+                dispatchIdle();
+                return;
+              }
+              if (tag === messageCohortReplyTag) {
+                const header = decodeCohortReplyHeader(payload);
+                const range = cohortRanges[header.rangeIndex];
+                if (
+                  range === undefined ||
+                  header.rangeIndex !== lane.assigned ||
+                  header.replyOffset + header.replyByteLength > entry.used
+                ) {
+                  hostPort.release(entry.packet);
+                  failAll("invalid cohort reply from worker");
+                  return;
+                }
+                const replyBytes = payload.subarray(
+                  header.replyOffset,
+                  header.replyOffset + header.replyByteLength,
+                );
+                try {
+                  spilledReplies[header.rangeIndex] =
+                    packetSpill.write(replyBytes);
+                } catch (error) {
+                  hostPort.release(entry.packet);
+                  failAll(
+                    typeof error === "string"
+                      ? error
+                      : "failed to spill cohort reply",
+                  );
+                  return;
+                }
+                hostPort.release(entry.packet);
+                completed++;
+                inFlight--;
+                usedCredits = Math.max(0, usedCredits - lane.credit);
+                lane.assigned = -1;
+                lane.credit = 0;
+                const sample = hostPlatform.residentSetBytes();
+                if (sample > dispatchPeakRss) dispatchPeakRss = sample;
+                dispatchIdle();
+                return;
+              }
+              if (tag === messageErrorTag) {
+                const err = decodeErrorMessage(payload);
+                hostPort.release(entry.packet);
+                failAll("cohort worker error: " + err.message);
+                return;
+              }
+              hostPort.release(entry.packet);
+              failAll("unexpected cohort coordinator message tag");
+            },
+            (): void => {
+              if (!lane.closed) {
+                lane.closed = true;
+                lane.port.close();
+              }
+              if (lane.assigned >= 0)
+                failAll("cohort worker closed port with range in flight");
+            },
+          );
+          if (!sendRaw(hostPort, packetMem, initPayload)) {
+            failAll("failed to send cohort init to worker");
+            break;
+          }
+        }
+        loop.loop.run("callback");
+      } finally {
+        for (const lane of lanes)
+          if (lane !== undefined && !lane.closed) {
+            lane.closed = true;
+            lane.port.close();
+          }
+        loop.close();
+      }
+
+      const tJoined = monotonicMilliseconds();
+      const afterJoinRss = hostPlatform.residentSetBytes();
+      const bodyView = packetMem.view(cohortWireBase + headerLen, bodyLen);
+
+      if (
+        failureReason !== undefined ||
+        completed !== rangeCount ||
+        alive !== 0
+      ) {
+        if (reportStats)
+          report(
+            "parallel-cohort(ssa-constants#" +
+              String(occurrenceId) +
+              "): fallback to serial (" +
+              (failureReason ?? "incomplete ranges") +
+              ")",
+          );
+        releaseSpilledReplies();
+        return runSerialFromBytes(bodyView);
+      }
+
+      // Pass 1: run any coordinator-routed oversized functions after workers
+      // have exited (so their memory never overlaps worker lanes), then
+      // validate every entry ID/status and replay serial budget counters in
+      // exact ascending function-ID order before committing any output.
+      const tSerialStart = monotonicMilliseconds();
+      const serialOutputs: (FunctionIR | undefined)[] = [];
+      const entryVisited: number[] = [];
+      const entryRewritten: number[] = [];
+      for (let i = 0; i < selectedIds.length; i++) {
+        entryVisited.push(-1);
+        entryRewritten.push(0);
+      }
+      let valid = true;
+      for (let s = 0; s < serialIndices.length && valid; s++) {
+        const selIdx = serialIndices[s];
+        if (selIdx === undefined) {
+          valid = false;
+          break;
+        }
+        const first = offsets[selIdx * 2] ?? 0;
+        const end = offsets[selIdx * 2 + 1] ?? 0;
+        const fn = decodeFunction(bodyView, first, end, vocabulary);
+        const result = foldSSAConstants(fn, unboundedWork);
+        if (result === undefined) {
+          valid = false;
+          break;
+        }
+        entryVisited[selIdx] = result.visited;
+        entryRewritten[selIdx] = result.rewritten;
+        serialOutputs.push(result.rewritten > 0 ? result.fn : undefined);
+      }
+      const tSerialDone = monotonicMilliseconds();
+      for (let r = 0; r < rangeCount && valid; r++) {
+        const range = cohortRanges[r];
+        const seg = spilledReplies[r];
+        if (range === undefined || seg === undefined) {
+          valid = false;
+          break;
+        }
+        const replyBytes = packetSpill.read(seg);
+        let cursor = range.first;
+        try {
+          decodeCohortRangeEntries(
+            replyBytes,
+            (
+              fnId: number,
+              status: number,
+              fnVisited: number,
+              fnRewritten: number,
+              _bodyStart: number,
+              _bodyEnd: number,
+            ): void => {
+              if (!valid) return;
+              if (
+                cursor >= range.end ||
+                fnId !== (selectedIds[cursor] ?? -1) ||
+                status === cohortStatusFailed
+              ) {
+                valid = false;
+                return;
+              }
+              entryVisited[cursor] = fnVisited;
+              entryRewritten[cursor] = fnRewritten;
+              cursor++;
+            },
+          );
+        } catch (_error) {
+          valid = false;
+        }
+        if (cursor !== range.end) valid = false;
+      }
+      for (let i = 0; i < selectedIds.length && valid; i++)
+        if ((entryVisited[i] ?? -1) < 0) valid = false;
+      const replay = valid
+        ? replayCohortSSABudget(
+            cohortRequest.maxInstructions,
+            cohortRequest.spent,
+            entryVisited,
+            entryRewritten,
+          )
+        : { ok: false, visited: 0, rewritten: 0, skipped: 0 };
+      if (!replay.ok) {
+        if (reportStats)
+          report(
+            "parallel-cohort(ssa-constants#" +
+              String(occurrenceId) +
+              "): fallback to serial (counter replay mismatch)",
+          );
+        releaseSpilledReplies();
+        return runSerialFromBytes(bodyView);
+      }
+
+      // Pass 2: commit complete generation in function-ID order.
+      if (replay.rewritten === 0) {
+        releaseSpilledReplies();
+        for (let idx = 0; idx < selectedIds.length; idx++) {
+          const id = selectedIds[idx] ?? 0;
+          const first = offsets[idx * 2] ?? 0;
+          const end = offsets[idx * 2 + 1] ?? 0;
+          retained[id] = decodeFunction(bodyView, first, end, vocabulary);
+        }
+      } else {
+        for (let s = 0; s < serialIndices.length; s++) {
+          const selIdx = serialIndices[s] ?? 0;
+          const fnId = selectedIds[selIdx] ?? 0;
+          const updated = serialOutputs[s];
+          if (updated !== undefined) {
+            retained[fnId] = updated;
+          } else {
+            const first = offsets[selIdx * 2] ?? 0;
+            const end = offsets[selIdx * 2 + 1] ?? 0;
+            retained[fnId] = decodeFunction(bodyView, first, end, vocabulary);
+          }
+        }
+        for (let r = 0; r < rangeCount; r++) {
+          const range = cohortRanges[r];
+          const seg = spilledReplies[r];
+          if (range === undefined || seg === undefined)
+            throw "cohort commit segment invariant";
+          const replyBytes = packetSpill.read(seg);
+          spilledReplies[r] = undefined;
+          packetSpill.release(seg);
+          let cursor = range.first;
+          decodeCohortRangeEntries(
+            replyBytes,
+            (
+              fnId: number,
+              status: number,
+              _fnVisited: number,
+              _fnRewritten: number,
+              bStart: number,
+              bEnd: number,
+            ): void => {
+              const selIdx = cursor++;
+              if (status === cohortStatusChanged) {
+                retained[fnId] = decodeFunction(
+                  replyBytes,
+                  bStart,
+                  bEnd,
+                  vocabulary,
+                );
+              } else {
+                const first = offsets[selIdx * 2] ?? 0;
+                const end = offsets[selIdx * 2 + 1] ?? 0;
+                retained[fnId] = decodeFunction(
+                  bodyView,
+                  first,
+                  end,
+                  vocabulary,
+                );
+              }
+            },
+          );
+        }
+      }
+
+      const committed: FunctionIR[] = [];
+      for (let id = 0; id < moduleFunctionCount; id++) {
+        const fn = retained[id];
+        if (fn === undefined) throw "cohort commit function invariant";
+        committed.push(fn);
+        retained[id] = undefined;
+      }
+      cohortRequest.version.module = {
+        ...cohortRequest.version.module,
+        functions: committed,
+      };
+      const tCommitted = monotonicMilliseconds();
+      const afterCommitRss = hostPlatform.residentSetBytes();
+      if (reportStats)
+        report(
+          "parallel-cohort(ssa-constants#" +
+            String(occurrenceId) +
+            "): done visited=" +
+            String(replay.visited) +
+            " rewritten=" +
+            String(replay.rewritten) +
+            " dispatch-peak=" +
+            formatMiB(dispatchPeakRss) +
+            " after-join=" +
+            formatMiB(afterJoinRss) +
+            " after-commit=" +
+            formatMiB(afterCommitRss) +
+            " dispatch-ms=" +
+            String(Math.round(tJoined - tGc)) +
+            " serial-ms=" +
+            String(Math.round(tSerialDone - tSerialStart)) +
+            " commit-ms=" +
+            String(Math.round(tCommitted - tSerialDone)),
+        );
+      return {
+        visited: replay.visited,
+        rewritten: replay.rewritten,
+        skipped: replay.skipped,
+        replaced: replay.rewritten > 0,
+      };
+    } finally {
+      releaseSpilledReplies();
+      unmapCohortWire();
+    }
+  }
+
   const targetJobs = Math.min(32, Math.max(8, options.workers * 8));
   const opened = openPreparedMacOSBuild(request, {
     planRanges: (module: ModuleIR): readonly EmissionRange[] =>
@@ -392,6 +1186,7 @@ export function buildParallelMacOSProgram(
     afterPreparation: (): void => {
       afterSealRss = platform.residentSetBytes();
     },
+    functionCohort,
   });
   if (!opened.ok) {
     packetSpill.close();
@@ -509,7 +1304,7 @@ export function buildParallelMacOSProgram(
       const totalCredits = admission.resultCreditBytes;
 
       const loop = createReactorEventLoop({
-        createReactor: () => platform.createReactor(),
+        createReactor: () => hostPlatform.createReactor(),
         drainMicrotasks: (): void => {},
         now: (): number => monotonicMilliseconds(),
         onWake: (): void => {},
@@ -704,7 +1499,7 @@ export function buildParallelMacOSProgram(
                 usedCredits = Math.max(0, usedCredits - lane.credit);
                 lane.assigned = -1;
                 lane.credit = 0;
-                const sample = platform.residentSetBytes();
+                const sample = hostPlatform.residentSetBytes();
                 if (sample > dispatchPeakRss) dispatchPeakRss = sample;
                 dispatchIdle();
                 return;

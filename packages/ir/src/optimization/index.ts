@@ -713,6 +713,23 @@ function foldedTextScalar(
   }
   return undefined;
 }
+export type FunctionCohortPass = "ssa-constants";
+export interface FunctionCohortRequest {
+  readonly pass: FunctionCohortPass;
+  readonly version: ModuleVersion;
+  readonly selected: Uint8Array | undefined;
+  readonly maxInstructions: number;
+  readonly spent: number;
+}
+export interface FunctionCohortResult {
+  readonly visited: number;
+  readonly rewritten: number;
+  readonly skipped: number;
+  readonly replaced: boolean;
+}
+export type FunctionCohortExecutor = (
+  request: FunctionCohortRequest,
+) => FunctionCohortResult | undefined;
 export interface OptimizationOptions {
   /** Experimental wider candidates (two rounds). Full self-build profiling
    * currently favors the smaller default candidates (up to three rounds). */
@@ -749,6 +766,10 @@ export interface OptimizationOptions {
   /** Diagnostics (miscompile bisection): stop after this many reported
    * passes, keeping the module the last one produced. */
   readonly passLimit?: number;
+  /** Optional AOT parallel executor for pure function-local passes. Invoked
+   * only on unbounded (AOT) budgets without `passLimit`; serial execution
+   * remains the default whenever omitted or when the executor declines. */
+  readonly functionCohort?: FunctionCohortExecutor;
 }
 /** Reports a completed pass; true when the pass limit stops the pipeline. */
 type PassRecorder = (
@@ -1075,7 +1096,29 @@ function foldModuleSSAConstants(
   maxInstructions: number,
   visited: number,
   selected?: Uint8Array,
+  functionCohort?: FunctionCohortExecutor,
 ): PassStep {
+  if (
+    functionCohort !== undefined &&
+    unbounded(maxInstructions) &&
+    maxInstructions - visited >= 1
+  ) {
+    const cohort = functionCohort({
+      pass: "ssa-constants",
+      version,
+      selected,
+      maxInstructions,
+      spent: visited,
+    });
+    if (cohort !== undefined)
+      return {
+        visited: cohort.visited,
+        rewritten: cohort.rewritten,
+        skipped: cohort.skipped,
+        exhausted: false,
+        replaced: cohort.replaced,
+      };
+  }
   const ssaFunctions: FunctionIR[] = [],
     ssaLimit = unbounded(maxInstructions)
       ? maxInstructions
@@ -1321,6 +1364,8 @@ export function optimizeModuleVersion(
     observePass = observer === undefined ? undefined : observer.pass,
     sink = observer === undefined ? undefined : observer.remark,
     passLimit = options.passLimit,
+    functionCohort =
+      passLimit === undefined ? options.functionCohort : undefined,
     passes: PassStatistics[] = [];
   // A pass's remarks are delivered when it completes; an exhausted pass's
   // work (and so its remarks) is discarded.
@@ -1428,7 +1473,13 @@ export function optimizeModuleVersion(
   if (folded.exhausted) return exhausted("fold-constants", maxInstructions);
   if (completed("fold-constants", folded, false)) return stop();
   let visited = folded.visited;
-  const ssa = foldModuleSSAConstants(version, maxInstructions, visited);
+  const ssa = foldModuleSSAConstants(
+    version,
+    maxInstructions,
+    visited,
+    undefined,
+    functionCohort,
+  );
   if (ssa.exhausted)
     return exhausted("ssa-constants", maxInstructions - visited);
   if (completed("ssa-constants", ssa, true)) return stop();
@@ -1781,6 +1832,7 @@ export function optimizeModuleVersion(
             maxInstructions,
             spent,
             phaseTargets,
+            functionCohort,
           );
           if (ssaAfter.exhausted)
             return exhausted("ssa-constants", maxInstructions - spent);
@@ -1939,6 +1991,7 @@ export function optimizeModuleVersion(
           maxInstructions,
           used,
           prunedFunctions,
+          functionCohort,
         );
         if (ssaAfterPrune.exhausted)
           return exhausted("ssa-constants", maxInstructions - used);

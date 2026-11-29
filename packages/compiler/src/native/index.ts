@@ -90,6 +90,7 @@ import {
   unboundedWork,
   type ReferenceListRuntime,
   type ReferenceListAlias,
+  type FunctionCohortExecutor,
   type ModuleVersion,
   type OptimizationObserver,
   type OptimizationRemark,
@@ -326,6 +327,7 @@ export interface CompileRequest extends ModuleRequest {
   /** Diagnostics (miscompile bisection): stop the program's optimization
    * after this many reported passes (see ProgramOptimizationObserver). */
   readonly optimizationPassLimit?: number;
+  readonly functionCohort?: FunctionCohortExecutor;
   /** Starting branch and address forms for the program's emission. */
   readonly emissionFormHints?: EmissionFormHints;
   /** The emitted code will be placed at a 4 KiB aligned address (hosted
@@ -1258,6 +1260,7 @@ export interface PreparedEmissionPlan {
   readonly planRanges: (module: ModuleIR) => readonly EmissionRange[];
   readonly packets?: SpillBackend | undefined;
   readonly afterPreparation?: (() => void) | undefined;
+  readonly functionCohort?: FunctionCohortExecutor | undefined;
 }
 
 /** An opened AArch64 program emission whose preparation wire and spill store
@@ -1304,6 +1307,9 @@ export function openNativeProgramEmission(
     ...original,
     hostABI: backend.target.hostABI,
     jsConvert: backend.target.os === "darwin",
+    ...(plan.functionCohort === undefined
+      ? {}
+      : { functionCohort: plan.functionCohort }),
   });
   const preparedRequest = withTypedNodeFfiRealm(request);
   const prepared = prepareTypedWithProgramRealm(
@@ -5615,6 +5621,11 @@ function prepareTypedProgram(
       ...(passLimit === undefined
         ? {}
         : { passLimit: passLimit - passes.length }),
+      ...(request.functionCohort === undefined ||
+      passLimit !== undefined ||
+      reportIR !== undefined
+        ? {}
+        : { functionCohort: request.functionCohort }),
     });
     for (const pass of optimized.passes) {
       if (pass === undefined) throw "optimization pass invariant";
