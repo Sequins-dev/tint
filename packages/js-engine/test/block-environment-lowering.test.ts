@@ -1710,3 +1710,268 @@ test("sloppy receivers keep objects and convert nullish and primitive values", (
     "true true",
   ]);
 });
+
+test("non-literal loose equality emits runtime nullish fast paths and respects htmlDDAObjects", () => {
+  function inspect(
+    source: string,
+    htmlDDAObjects: boolean,
+    nativeScriptCalls = false,
+  ) {
+    const parsed = parseScript(createSourceTextView(source));
+    assert.ok(parsed.ok);
+    const result = lowerScript(parsed.value, source, {
+      htmlDDAObjects,
+      nativeScriptCalls,
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    const imported = new Set(
+      result.value.imports.flatMap((declaration) =>
+        declaration.bindings.map((binding) => binding.imported),
+      ),
+    );
+    let checks = 0,
+      exclusions = 0,
+      inlinedSites = 0;
+    const doneVars = new Set<string>();
+    rewriteModule(result.value, {
+      expression: (mapped) => {
+        if (mapped.kind === "call" && mapped.callee.kind === "identifier") {
+          if (mapped.callee.name === "scriptIsHTMLDDA") checks++;
+          if (mapped.callee.name === "excludeHTMLDDAObjects") exclusions++;
+        }
+        if (
+          mapped.kind === "identifier" &&
+          (mapped.name.startsWith("$inlDone") ||
+            mapped.name.startsWith("$inlNewDone"))
+        ) {
+          doneVars.add(mapped.name);
+        }
+        return mapped;
+      },
+    });
+    inlinedSites = doneVars.size;
+    return { imported, checks, exclusions, inlinedSites };
+  }
+
+  const nonLiteral = "function f(x, y) { return (x == y) || (x != y); }";
+  const hosted = inspect(nonLiteral, true);
+  assert.equal(hosted.checks, 4);
+  assert.equal(hosted.exclusions, 0);
+  assert.ok(!hosted.imported.has("excludeHTMLDDAObjects"));
+  const plain = inspect(nonLiteral, false);
+  assert.equal(plain.checks, 0);
+  assert.equal(plain.exclusions, 1);
+  assert.ok(plain.imported.has("excludeHTMLDDAObjects"));
+  assert.ok(!plain.imported.has("scriptIsHTMLDDA"));
+
+  // Inlined method with only a non-literal `!=` (and no caller `==`) must
+  // inline and still emit `excludeHTMLDDAObjects` when htmlDDAObjects is false.
+  const inlinedNonLiteral = `
+    function Box(v) { this.v = v; }
+    Box.prototype = {
+      diff(other) { return this.v != other; },
+    };
+    function run(b, x) { return b.diff(x); }
+  `;
+  const inlinedPlain = inspect(inlinedNonLiteral, false, true);
+  assert.ok(inlinedPlain.inlinedSites >= 1);
+  assert.equal(inlinedPlain.checks, 0);
+  assert.equal(inlinedPlain.exclusions, 1);
+  assert.ok(inlinedPlain.imported.has("excludeHTMLDDAObjects"));
+  assert.ok(!inlinedPlain.imported.has("scriptIsHTMLDDA"));
+
+  const inlinedHosted = inspect(inlinedNonLiteral, true, true);
+  assert.ok(inlinedHosted.inlinedSites >= 1);
+  assert.equal(inlinedHosted.exclusions, 0);
+  assert.ok(!inlinedHosted.imported.has("excludeHTMLDDAObjects"));
+});
+
+test("non-literal loose equality preserves nullish semantics, order, and inline-method bailouts", () => {
+  const script = `
+    function eq(a, b) { return a == b; }
+    function neq(a, b) { return a != b; }
+    const o1 = { valueOf() { throw "must not coerce o1"; } };
+    const o2 = { valueOf() { throw "must not coerce o2"; } };
+    const pairs = [
+      [null, null],
+      [null, undefined],
+      [undefined, null],
+      [undefined, undefined],
+      [null, o1],
+      [o1, null],
+      [undefined, o1],
+      [o1, undefined],
+      [o1, o1],
+      [o1, o2],
+      [null, 0],
+      [0, null],
+      [null, ""],
+      ["", undefined],
+      [null, false],
+      [false, undefined],
+      [NaN, NaN],
+      [-0, 0],
+      ["5", 5],
+      [5, "5"],
+      [true, 1],
+    ];
+    print(pairs.map((p) => (eq(p[0], p[1]) ? "1" : "0") + (neq(p[0], p[1]) ? "1" : "0")).join(","));
+
+    const order = [];
+    function tag(name, val) { order.push(name); return val; }
+    print(String(tag("L1", null) == tag("R1", o1)) + " " + String(tag("L2", o1) != tag("R2", undefined)));
+    try {
+      tag("L3", (() => { throw "Lerr"; })()) == tag("R3", null);
+    } catch (e) { order.push(e); }
+    try {
+      tag("L4", null) == tag("R4", (() => { throw "Rerr"; })());
+    } catch (e) { order.push(e); }
+    print(order.join(","));
+
+    function Cmp(v) { this.v = v; }
+    Cmp.prototype = {
+      same(x) { return this.v == x; },
+      diff(x) { return this.v != x; },
+    };
+    const cNull = new Cmp(null);
+    const cObj = new Cmp(o1);
+    const cNum = new Cmp(5);
+    const results = [];
+    for (let i = 0; i < 4; i++) {
+      results.push(
+        cNull.same(undefined),
+        cNull.diff(o1),
+        cObj.same(null),
+        cObj.diff(undefined),
+        cObj.same(o1),
+        cObj.diff(o2),
+        cNum.same(5),
+        cNum.same("5"),
+        cNum.diff(null),
+      );
+    }
+    print(results.slice(0, 9).map((b) => (b ? "1" : "0")).join(""));
+  `;
+  const expected = [
+    "10,10,10,10,01,01,01,01,10,01,01,01,01,01,01,01,01,10,10,10,10",
+    "false true",
+    "L1,R1,L2,R2,Lerr,L4,Rerr",
+    "110111111",
+  ];
+  for (const htmlDDAObjects of [true, false]) {
+    const realm = createLoweredRealm((parsed, text) =>
+      lowerScript(parsed, text, { htmlDDAObjects }),
+    );
+    assert.equal(realm.run(script), "none");
+    assert.deepEqual(realm.printed, expected);
+  }
+});
+
+test("scalar-replaced object chains stay inlined past the general inline node budget", () => {
+  const source = `
+    function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+    Vec.prototype = {
+      add(a, b) { return new Vec(a.x + b.x, a.y + b.y, a.z + b.z); },
+      sub(a, b) { return new Vec(a.x - b.x, a.y - b.y, a.z - b.z); },
+      scale(s) { return new Vec(this.x * s, this.y * s, this.z * s); },
+      dot(o) { return this.x * o.x + this.y * o.y + this.z * o.z; },
+    };
+    function chain(n) {
+      const a = new Vec(n, n + 1, n + 2);
+      const b = new Vec(1, 2, 3);
+      let acc = 0;
+      for (let i = 0; i < 4; i++) {
+        const p = new Vec(i, i + 1, i + 2);
+        const s1 = Vec.prototype.sub(p, b);
+        const s2 = Vec.prototype.add(s1, a);
+        const s3 = s2.scale(0.5);
+        const s4 = Vec.prototype.sub(s3, s1);
+        const s5 = Vec.prototype.add(s4, b);
+        const s6 = s5.scale(1.5);
+        const s7 = Vec.prototype.sub(s6, s2);
+        const s8 = Vec.prototype.add(s7, s3);
+        const s9 = s8.scale(0.25);
+        const s10 = Vec.prototype.add(s9, s4);
+        const s11 = Vec.prototype.sub(s10, s5);
+        const s12 = Vec.prototype.add(s11, s6);
+        acc += s12.dot(b);
+      }
+      return acc;
+    }
+  `;
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok);
+  const lowered = lowerScript(parsed.value, source, {
+    htmlDDAObjects: false,
+    nativeScriptCalls: true,
+  });
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  const inlinedDone = new Set<string>();
+  rewriteModule(lowered.value, {
+    expression: (mapped) => {
+      if (
+        mapped.kind === "identifier" &&
+        (mapped.name.startsWith("$inlDone") ||
+          mapped.name.startsWith("$inlNewDone"))
+      ) {
+        inlinedDone.add(mapped.name);
+      }
+      return mapped;
+    },
+  });
+  // Without the dedicated scalar inline budget (10800/12000), the general
+  // 3600/4400 ceiling stops inlining midway through the chain (< 12 sites).
+  assert.ok(
+    inlinedDone.size >= 15,
+    "expected scalar chain to inline >= 15 sites, got " + inlinedDone.size,
+  );
+  const realm = createLoweredRealm((s, t) =>
+    lowerScript(s, t, { htmlDDAObjects: false }),
+  );
+  assert.equal(realm.run(source + "print(chain(4).toFixed(6));"), "none");
+  const expected = (() => {
+    class Vec {
+      x: number;
+      y: number;
+      z: number;
+      constructor(x: number, y: number, z: number) {
+        this.x = x;
+        this.y = y;
+        this.z = z;
+      }
+      add(a: Vec, b: Vec) {
+        return new Vec(a.x + b.x, a.y + b.y, a.z + b.z);
+      }
+      sub(a: Vec, b: Vec) {
+        return new Vec(a.x - b.x, a.y - b.y, a.z - b.z);
+      }
+      scale(s: number) {
+        return new Vec(this.x * s, this.y * s, this.z * s);
+      }
+      dot(o: Vec) {
+        return this.x * o.x + this.y * o.y + this.z * o.z;
+      }
+    }
+    const a = new Vec(4, 5, 6);
+    const b = new Vec(1, 2, 3);
+    let acc = 0;
+    for (let i = 0; i < 4; i++) {
+      const p = new Vec(i, i + 1, i + 2);
+      const s1 = Vec.prototype.sub(p, b);
+      const s2 = Vec.prototype.add(s1, a);
+      const s3 = s2.scale(0.5);
+      const s4 = Vec.prototype.sub(s3, s1);
+      const s5 = Vec.prototype.add(s4, b);
+      const s6 = s5.scale(1.5);
+      const s7 = Vec.prototype.sub(s6, s2);
+      const s8 = Vec.prototype.add(s7, s3);
+      const s9 = s8.scale(0.25);
+      const s10 = Vec.prototype.add(s9, s4);
+      const s11 = Vec.prototype.sub(s10, s5);
+      const s12 = Vec.prototype.add(s11, s6);
+      acc += s12.dot(b);
+    }
+    return acc.toFixed(6);
+  })();
+  assert.deepEqual(realm.printed, [expected]);
+});
