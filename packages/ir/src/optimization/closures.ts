@@ -34,11 +34,21 @@ interface KnownClosure {
 /** A function's slots every write of which stores a closure of one target;
  * slots with any other write (or an entry value) are in `unknown`. */
 interface SlotFacts {
-  readonly targets: Map<number, KnownClosure>;
-  readonly unknown: Set<number>;
+  readonly targets: ReadonlyMap<number, KnownClosure>;
+  readonly unknown: ReadonlySet<number>;
   /** Whether the function makes indirect calls. */
   readonly candidates: boolean;
 }
+
+interface RoundSlotFactsEntry {
+  readonly facts: SlotFacts;
+  readonly work: number;
+  readonly size: number;
+  remaining: number;
+}
+
+const maxRoundMemoEntries = 4096;
+const maxRoundMemoSlots = 262144;
 
 /** Rewrites indirect calls whose callee provably holds a closure created by
  * `function-new F` in the same function (directly, or through a slot every
@@ -924,7 +934,68 @@ export function devirtualizeClosureCalls(
   // slots (whole-function facts) and earlier field facts, so a closure
   // copied from one environment into another (a function declaration
   // captured by value) stays known; facts only grow, to a fixpoint.
+  const consumerCount = new Uint8Array(module.functions.length);
+  function reachableRoundConsumer(fn: FunctionIR): boolean {
+    return (
+      fn.exported ||
+      fn.scriptEntry !== undefined ||
+      usedFnNewTarget[fn.id] !== 0 ||
+      directCalledTarget[fn.id] !== 0
+    );
+  }
+  if (closedRecords) {
+    for (const fn of directCallers)
+      if (fn !== undefined && reachableRoundConsumer(fn))
+        consumerCount[fn.id] = (consumerCount[fn.id] ?? 0) + 1;
+    for (const fn of activeRecordWriters)
+      if (fn !== undefined && reachableRoundConsumer(fn))
+        consumerCount[fn.id] = (consumerCount[fn.id] ?? 0) + 1;
+    for (const fn of closureReturners)
+      if (fn !== undefined)
+        consumerCount[fn.id] = (consumerCount[fn.id] ?? 0) + 1;
+  }
+  // Within one propagation round, directCallers, activeRecordWriters, and
+  // closureReturners read the same published epoch of field/param/return facts
+  // and write only to next-round maps. Memoize immutable slotFacts(fn) only
+  // for functions visited by >1 consumer, releasing after the final consumer
+  // and bounding live retention so RSS stays flat on large modules.
+  const roundMemo = new Map<number, RoundSlotFactsEntry>();
+  let roundMemoSlots = 0;
+  function roundSlotFacts(fn: FunctionIR): SlotFacts | undefined {
+    const uses = consumerCount[fn.id] ?? 0;
+    if (uses <= 1) return slotFacts(fn);
+    const cached = roundMemo.get(fn.id);
+    if (cached !== undefined) {
+      if (cached.work > 0 && cached.work > budget - visited) return undefined;
+      visited += cached.work;
+      cached.remaining--;
+      if (cached.remaining <= 0) {
+        roundMemo.delete(fn.id);
+        roundMemoSlots -= cached.size;
+      }
+      return cached.facts;
+    }
+    const before = visited;
+    const facts = slotFacts(fn);
+    if (facts === undefined) return undefined;
+    const size = facts.targets.size + facts.unknown.size + 1;
+    if (
+      roundMemo.size < maxRoundMemoEntries &&
+      roundMemoSlots + size <= maxRoundMemoSlots
+    ) {
+      roundMemo.set(fn.id, {
+        facts,
+        work: visited - before,
+        size,
+        remaining: uses - 1,
+      });
+      roundMemoSlots += size;
+    }
+    return facts;
+  }
   for (let round = 0; closedRecords && round < 8; round++) {
+    roundMemo.clear();
+    roundMemoSlots = 0;
     const nextParamTargets = new Map<number, KnownClosure>(),
       nextUnknownParams = new Set<number>();
     const writeParam = (key: number, known: KnownClosure | undefined): void => {
@@ -936,14 +1007,8 @@ export function devirtualizeClosureCalls(
     };
     for (const fn of directCallers) {
       if (fn === undefined) throw "closure function invariant";
-      if (
-        !fn.exported &&
-        fn.scriptEntry === undefined &&
-        usedFnNewTarget[fn.id] === 0 &&
-        directCalledTarget[fn.id] === 0
-      )
-        continue;
-      const own = slotFacts(fn);
+      if (!reachableRoundConsumer(fn)) continue;
+      const own = roundSlotFacts(fn);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
@@ -1024,14 +1089,8 @@ export function devirtualizeClosureCalls(
     };
     for (const fn of activeRecordWriters) {
       if (fn === undefined) throw "closure function invariant";
-      if (
-        !fn.exported &&
-        fn.scriptEntry === undefined &&
-        usedFnNewTarget[fn.id] === 0 &&
-        directCalledTarget[fn.id] === 0
-      )
-        continue;
-      const own = slotFacts(fn);
+      if (!reachableRoundConsumer(fn)) continue;
+      const own = roundSlotFacts(fn);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
@@ -1104,7 +1163,7 @@ export function devirtualizeClosureCalls(
     const nextReturnTargets = new Map<number, KnownClosure>();
     for (const fn of closureReturners) {
       if (fn === undefined) throw "closure function invariant";
-      const own = slotFacts(fn);
+      const own = roundSlotFacts(fn);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
@@ -1182,6 +1241,9 @@ export function devirtualizeClosureCalls(
     if (nextUnknownParams.size !== unknownParams.size) same = false;
     for (const [key, known] of nextReturnTargets)
       if (returnTargets.get(key)?.target !== known.target) same = false;
+    // Discard any cached slot facts before advancing to the next fact epoch.
+    roundMemo.clear();
+    roundMemoSlots = 0;
     fieldTargets = nextTargets;
     unknownFields = nextUnknown;
     paramTargets = nextParamTargets;

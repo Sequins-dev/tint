@@ -1530,3 +1530,191 @@ test("direct-only internal helper propagates closure parameters into closed reco
   );
   assert.ok(call?.kind === "call" && call.target === 0);
 });
+
+test("round-scoped slot-fact reuse preserves multi-round propagation, exact budget exhaustion, and open-record filtering", () => {
+  const input: ModuleIR = {
+    records: [
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: false }],
+      },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: false }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "leaf",
+        exported: false,
+        parameters: [0],
+        slots: ["number"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+            terminator: { kind: "return", value: 0, ...span },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "relay",
+        exported: false,
+        parameters: [0],
+        slots: ["reference"],
+        returnType: "reference",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+            terminator: { kind: "return", value: 0, ...span },
+          },
+        ],
+      },
+      {
+        // Participates in all three round consumers: directCallers,
+        // activeRecordWriters, and closureReturners.
+        id: 2,
+        name: "hub",
+        exported: true,
+        parameters: [],
+        slots: ["reference", "reference", "reference"],
+        returnType: "reference",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "function-new", id: 0, target: 0, ...span },
+              { kind: "call", id: 1, target: 1, arguments: [0], ...span },
+              { kind: "store", slot: 0, value: 1, ...span },
+              { kind: "load", id: 2, slot: 0, ...span },
+              { kind: "record-new", id: 3, record: 0, arguments: [2], ...span },
+              { kind: "store", slot: 1, value: 3, ...span },
+              { kind: "record-new", id: 4, record: 1, arguments: [2], ...span },
+              { kind: "store", slot: 2, value: 4, ...span },
+              { kind: "load", id: 5, slot: 0, ...span },
+            ],
+            terminator: { kind: "return", value: 5, ...span },
+          },
+        ],
+      },
+      {
+        id: 3,
+        name: "main",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["reference", "reference", "reference", "reference"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+            terminator: {
+              kind: "record",
+              object: 0,
+              record: 0,
+              field: 0,
+              operation: "read",
+              slot: 2,
+              consequent: 1,
+              alternate: 3,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "load", id: 1, slot: 1, ...span }],
+            terminator: {
+              kind: "record",
+              object: 1,
+              record: 1,
+              field: 0,
+              operation: "read",
+              slot: 3,
+              consequent: 2,
+              alternate: 3,
+              ...span,
+            },
+          },
+          {
+            id: 2,
+            instructions: [
+              { kind: "call", id: 2, target: 2, arguments: [], ...span },
+              { kind: "load", id: 3, slot: 2, ...span },
+              { kind: "load", id: 4, slot: 3, ...span },
+              { kind: "constant", id: 5, value: 10, ...span },
+              {
+                kind: "call-indirect",
+                id: 6,
+                target: 0,
+                callee: 2,
+                arguments: [5],
+                ...span,
+              },
+              {
+                kind: "call-indirect",
+                id: 7,
+                target: 0,
+                callee: 3,
+                arguments: [6],
+                ...span,
+              },
+              {
+                kind: "call-indirect",
+                id: 8,
+                target: 0,
+                callee: 4,
+                arguments: [7],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 8, ...span },
+          },
+          { id: 3, instructions: [], terminator: { kind: "trap", ...span } },
+        ],
+      },
+    ],
+  };
+  assert.ok(verify(input).ok, JSON.stringify(verify(input)));
+  const full = devirtualizeClosureCalls(input, 100000, true);
+  assert.ok(full);
+  assert.equal(full.rewritten, 3);
+  assert.ok(verify(full.module).ok, JSON.stringify(verify(full.module)));
+
+  // Every budget below full.visited must exhaust cleanly; exact full.visited succeeds identically.
+  for (let b = 0; b < full.visited; b++) {
+    assert.equal(
+      devirtualizeClosureCalls(input, b, true),
+      undefined,
+      `expected exhaustion at budget ${b} < ${full.visited}`,
+    );
+  }
+  const exact = devirtualizeClosureCalls(input, full.visited, true);
+  assert.ok(exact);
+  assert.equal(exact.visited, full.visited);
+  assert.equal(exact.rewritten, full.rewritten);
+  assert.deepEqual(exact.module, full.module);
+
+  // Marking record 1 open keeps its read indirect while closed record 0 and hub return still devirtualize.
+  const partial = devirtualizeClosureCalls(
+    input,
+    100000,
+    true,
+    undefined,
+    new Set([1]),
+  );
+  assert.ok(partial);
+  assert.equal(partial.rewritten, 2);
+  const remainingIndirect =
+    partial.module.functions[3]!.blocks[2]!.instructions.filter(
+      (op) => op.kind === "call-indirect",
+    );
+  assert.equal(remainingIndirect.length, 1);
+});
