@@ -99,6 +99,7 @@ export const foreignRuntimeModules = {
   nodeModuleHost: "packages/native-runtime/src/node/module-host.ts",
   nodeScheduling: "packages/native-runtime/src/node/scheduling.ts",
   nodeFsSyscalls: "packages/native-runtime/src/node/fs-syscalls.ts",
+  nodeSqlite: "packages/native-runtime/src/node/sqlite-host.ts",
   nodePosixProcess: "packages/native-runtime/src/node/posix-process.ts",
 
   nodePathCwd: "packages/native-runtime/src/node/path-cwd.ts",

@@ -116,6 +116,7 @@
   "tools/node-process-tty-runtime.test.ts": 200,
 
   "tools/node-readline-runtime.test.ts": 150,
+  "tools/node-sqlite-runtime.test.ts": 380,
 
   "tools/node-process-timers-console.test.ts": 145,
   "tools/node-streams.test.ts": 214,

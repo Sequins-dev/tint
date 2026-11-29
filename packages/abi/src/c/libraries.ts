@@ -36,6 +36,13 @@ const glibc: CLibraryImage = {
   currentVersion: 0,
   compatibilityVersion: 0,
 };
+const sqlite: CLibraryImage = {
+  name: "tint:system-sqlite3",
+  optional: true,
+  runtimeResolved: true,
+  currentVersion: 0,
+  compatibilityVersion: 0,
+};
 const openSSL: CLibraryImage = {
   name: "tint:system-openssl3",
   optional: true,
@@ -64,6 +71,7 @@ export const cLibraryManifest: readonly CLibraryManifestEntry[] = [
   { module: "tint:c/worker-thread-host", darwin: libSystem, linux: glibc },
   { module: "tint:c/dl", darwin: libSystem, linux: glibc },
   { module: "tint:c/ffi-callbacks", darwin: libSystem, linux: glibc },
+  { module: "tint:c/sqlite3", darwin: sqlite, linux: sqlite },
   { module: "tint:c/openssl3", darwin: openSSL, linux: openSSL },
   { module: "tint:c/memory", darwin: libSystem, linux: glibc },
   {

@@ -144,6 +144,17 @@ and terminal support remain follow-ups. Readline supports line input,
 questions and basic terminal editing. Full key-sequence decoding and
 asynchronous completion are follow-ups.
 
+M3.P4 exposes `DatabaseSync` and `StatementSync` through the canonical
+`node:sqlite` module. Opening the first database selects a system library
+from the Darwin system and Homebrew paths or the Linux loader's
+`libsqlite3.so.0` search. Linux native CI installs `libsqlite3-dev`,
+which supplies the headers and pulls in the runtime package.
+
+Column provenance depends on how the selected SQLite library was built.
+Extension loading returns a coded error. User-defined functions and
+aggregates, sessions and changesets, backup, asynchronous databases, and
+Windows library discovery remain follow-ups.
+
 ## Milestone 4 · Network I/O
 
 Generalize F2 kqueue/epoll readiness for read, write, EOF and hangup with

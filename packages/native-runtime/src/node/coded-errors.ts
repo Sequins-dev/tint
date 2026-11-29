@@ -28,6 +28,8 @@ export type NodeErrorCode =
   | "ERR_UNHANDLED_ERROR"
   | "ERR_DIR_CLOSED"
   | "ERR_USE_AFTER_CLOSE"
+  | "ERR_INVALID_STATE"
+  | "ERR_SQLITE_ERROR"
   | "ERR_FS_EISDIR"
   | "ERR_FS_CP_EINVAL"
   | "ERR_FS_CP_EEXIST"

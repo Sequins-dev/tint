@@ -13,6 +13,8 @@
     "types/runtime-child-process.d.ts",
     "types/runtime-tty.d.ts",
     "types/runtime-process-tty-typecheck.ts",
+    "types/runtime-sqlite.d.ts",
+    "types/runtime-sqlite-typecheck.ts",
 
     "types/runtime-fs-typecheck.ts",
     "types/runtime-events.d.ts",

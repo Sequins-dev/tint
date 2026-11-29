@@ -1,0 +1,865 @@
+{
+  "spec": "sqlite3",
+  "target": "linux-arm64",
+  "clang": "Debian clang version 19.1.7",
+  "aliases": [],
+  "types": [],
+  "records": [],
+  "functions": [
+    {
+      "name": "sqlite3_open_v2",
+      "parameters": [
+        {
+          "name": "filename",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "ppDb",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "sqlite3" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "flags",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "zVfs",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_close_v2",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_extended_errcode",
+      "parameters": [
+        {
+          "name": "db",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_errmsg",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_errstr",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_get_autocommit",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_busy_timeout",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "ms",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_exec",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "sql",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "callback",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "pointer",
+                    "pointee": {
+                      "kind": "scalar",
+                      "scalar": "char",
+                      "aliases": []
+                    },
+                    "constPointee": false
+                  },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "pointer",
+                    "pointee": {
+                      "kind": "scalar",
+                      "scalar": "char",
+                      "aliases": []
+                    },
+                    "constPointee": false
+                  },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg3",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "errmsg",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_prepare_v2",
+      "parameters": [
+        {
+          "name": "db",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "zSql",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "nByte",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "ppStmt",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pzTail",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+              "constPointee": true
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_finalize",
+      "parameters": [
+        {
+          "name": "pStmt",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_reset",
+      "parameters": [
+        {
+          "name": "pStmt",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_clear_bindings",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_step",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_bind_parameter_count",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_bind_parameter_name",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_bind_null",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_bind_double",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg2",
+          "type": { "kind": "scalar", "scalar": "f64", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_bind_text",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg2",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg3",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg4",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "void" },
+              "variadic": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_bind_blob",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg2",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "n",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg4",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "void" },
+              "variadic": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_bind_zeroblob",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "n",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_count",
+      "parameters": [
+        {
+          "name": "pStmt",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_name",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "N",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_type",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "iCol",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_double",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "iCol",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "f64", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_text",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "iCol",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_blob",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "iCol",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "void" },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_bytes",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "iCol",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_database_name",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_table_name",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_origin_name",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_column_decltype",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_db_filename",
+      "parameters": [
+        {
+          "name": "db",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "zDbName",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_sql",
+      "parameters": [
+        {
+          "name": "pStmt",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_expanded_sql",
+      "parameters": [
+        {
+          "name": "pStmt",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sqlite3_stmt" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "sqlite3_free",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    }
+  ],
+  "constants": [],
+  "skipped": []
+}

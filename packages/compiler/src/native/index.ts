@@ -731,7 +731,8 @@ function withForeignRuntimes(
     nodePathCwd = false,
     nodeModuleHost = false,
     nodeFsSyscalls = false,
-    nodePosixProcess = false;
+    nodePosixProcess = false,
+    nodeSqlite = false;
   const scheduling = foreignRuntimeModules.nodeScheduling;
   const osDarwin = "packages/native-runtime/src/node/os-darwin-host.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux-host.ts";
@@ -744,6 +745,7 @@ function withForeignRuntimes(
     ids.has(foreignRuntimeModules.nodeModuleHost) ||
     ids.has(foreignRuntimeModules.nodeFsSyscalls) ||
     ids.has(foreignRuntimeModules.nodePosixProcess) ||
+    ids.has(foreignRuntimeModules.nodeSqlite) ||
     ids.has(foreignRuntimeModules.nodePathCwd) ||
     ids.has(osDarwin) ||
     ids.has(osLinux)
@@ -770,6 +772,7 @@ function withForeignRuntimes(
     nodePathCwd = reachable.includes(foreignRuntimeModules.nodePathCwd);
     nodeModuleHost = reachable.includes(foreignRuntimeModules.nodeModuleHost);
     nodeFsSyscalls = reachable.includes(foreignRuntimeModules.nodeFsSyscalls);
+    nodeSqlite = reachable.includes(foreignRuntimeModules.nodeSqlite);
     nodePosixProcess = reachable.includes(
       foreignRuntimeModules.nodePosixProcess,
     );
@@ -785,6 +788,7 @@ function withForeignRuntimes(
     !nodeModuleHost &&
     !nodeFsSyscalls &&
     !nodePosixProcess &&
+    !nodeSqlite &&
     nodeOs === undefined &&
     !nodePathCwd
   )
@@ -821,6 +825,17 @@ function withForeignRuntimes(
     runtimes.push({
       module: foreignRuntimeModules.nodePosixProcess,
       namespace: "node-posix-process",
+      retainedExports: [],
+    });
+  if (
+    nodeSqlite &&
+    !runtimes.some(
+      (runtime) => runtime?.module === foreignRuntimeModules.nodeSqlite,
+    )
+  )
+    runtimes.push({
+      module: foreignRuntimeModules.nodeSqlite,
+      namespace: "node-sqlite-host",
       retainedExports: [],
     });
   if (nodeOs !== undefined) {
