@@ -724,7 +724,8 @@ function withForeignRuntimes(
     nodeProcess = false,
     nodeScheduling = false,
     nodePathCwd = false,
-    nodeModuleHost = false;
+    nodeModuleHost = false,
+    nodeFsSyscalls = false;
   const scheduling = foreignRuntimeModules.nodeScheduling;
   const osDarwin = "packages/native-runtime/src/node/os-darwin-host.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux-host.ts";
@@ -735,6 +736,7 @@ function withForeignRuntimes(
     ids.has(foreignRuntimeModules.nodeProcess) ||
     ids.has(scheduling) ||
     ids.has(foreignRuntimeModules.nodeModuleHost) ||
+    ids.has(foreignRuntimeModules.nodeFsSyscalls) ||
     ids.has(foreignRuntimeModules.nodePathCwd) ||
     ids.has(osDarwin) ||
     ids.has(osLinux)
@@ -760,6 +762,7 @@ function withForeignRuntimes(
         ids.has(scheduling));
     nodePathCwd = reachable.includes(foreignRuntimeModules.nodePathCwd);
     nodeModuleHost = reachable.includes(foreignRuntimeModules.nodeModuleHost);
+    nodeFsSyscalls = reachable.includes(foreignRuntimeModules.nodeFsSyscalls);
     if (reachable.includes(osDarwin)) nodeOs = osDarwin;
     else if (reachable.includes(osLinux)) nodeOs = osLinux;
   }
@@ -770,6 +773,7 @@ function withForeignRuntimes(
     !nodeProcess &&
     !nodeScheduling &&
     !nodeModuleHost &&
+    !nodeFsSyscalls &&
     nodeOs === undefined &&
     !nodePathCwd
   )
@@ -784,6 +788,17 @@ function withForeignRuntimes(
     runtimes.push({
       module: foreignRuntimeModules.nodeModuleHost,
       namespace: "node-module-host",
+      retainedExports: [],
+    });
+  if (
+    nodeFsSyscalls &&
+    !runtimes.some(
+      (runtime) => runtime?.module === foreignRuntimeModules.nodeFsSyscalls,
+    )
+  )
+    runtimes.push({
+      module: foreignRuntimeModules.nodeFsSyscalls,
+      namespace: "node-fs-syscalls",
       retainedExports: [],
     });
   if (nodeOs !== undefined) {

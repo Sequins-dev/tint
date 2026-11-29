@@ -692,20 +692,19 @@ test("call classes and optional libraries", async () => {
 const specs = await loadSpecs();
 
 test("checked-in modules are emitted byte-identically from the checked-in facts", async () => {
-  assert.deepEqual(
-    specs.map((item) => item.name),
-    [
-      "commoncrypto",
-      "darwin-os",
-      "dl",
-      "ffi-callbacks",
-      "libsystem",
-      "linux-os",
-      "memory",
-      "openssl3",
-      "zlib",
-    ],
-  );
+  assert.deepEqual(specs.map((item) => item.name).sort(), [
+    "commoncrypto",
+    "darwin-os",
+    "dl",
+    "ffi-callbacks",
+    "libsystem",
+    "linux-os",
+    "memory",
+    "openssl3",
+    "posix-fs",
+    "posix-fs-errno",
+    "zlib",
+  ]);
   for (const loaded of specs) {
     const emission = await emitBinding(loaded.spec, readFacts(loaded), {
       specPath: loaded.path,
@@ -750,10 +749,7 @@ test("every tint:c binding is generated from a spec", () => {
     )
     .map((file) => file.slice(0, -".d.ts".length))
     .sort();
-  assert.deepEqual(
-    modules,
-    specs.map((item) => item.name),
-  );
+  assert.deepEqual(modules, specs.map((item) => item.name).sort());
   for (const name of modules)
     assert.match(
       readFileSync(new URL(`${name}.d.ts`, bindings), "utf8"),

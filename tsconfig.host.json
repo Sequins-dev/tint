@@ -8,6 +8,7 @@
     "tools/node-file-host.ts",
     "types/runtime-events-typecheck.ts",
     "types/runtime-fs.d.ts",
+    "types/runtime-fs-typecheck.ts",
     "types/runtime-events.d.ts",
     "types/web-events.d.ts",
     "types/web-url.d.ts",

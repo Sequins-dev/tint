@@ -1,0 +1,32 @@
+{
+  "spec": "posix-fs-errno",
+  "target": "linux-arm64",
+  "clang": "Debian clang version 19.1.7",
+  "aliases": [],
+  "types": [],
+  "records": [],
+  "functions": [
+    {
+      "name": "__error",
+      "parameters": [],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "__errno_location",
+      "parameters": [],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+        "constPointee": false
+      },
+      "variadic": false
+    }
+  ],
+  "constants": [],
+  "skipped": []
+}

@@ -51,10 +51,11 @@ subpaths are supported, including nested entries. Ungranted deep imports remain
 `DEEP_IMPORT`; no wildcard, extension or internal-source fallback is inferred.
 
 Relative `.ts` requests normalize `.`/`..` but must remain within the importing
-package and resolve to an existing catalog member. The literal `node:fs` facade
-also needs an explicit grant; arbitrary Node modules are not supported by that
-exception. Resolution validates UTF-16 spans and returns precise diagnostics with
-positions and optional candidate IDs.
+package and resolve to an existing catalog member. Target preparation grants
+canonical `node:*` entries from the built-in registry when the source is in
+the image. An explicit grant can still select a host facade for a package.
+Resolution validates UTF-16 spans and returns diagnostics with positions and
+optional candidate IDs.
 
 Resolution does not evaluate modules, reject all cycles or implement Node package
 search. Source graph loading and parsing are composed by `@tint/typescript/modules`;

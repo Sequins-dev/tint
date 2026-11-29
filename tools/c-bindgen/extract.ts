@@ -51,6 +51,8 @@ interface AstNode {
 
 /** The target the host runs (extraction runs its probe there). */
 export function hostTarget(): TargetName | undefined {
+  if (process.platform === "linux" && process.arch === "x64")
+    return "linux-x86_64";
   if (process.arch !== "arm64") return undefined;
   return process.platform === "darwin"
     ? "darwin-arm64"

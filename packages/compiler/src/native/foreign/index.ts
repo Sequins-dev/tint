@@ -98,6 +98,7 @@ export const foreignRuntimeModules = {
   nodeProcess: nodeBuiltins.process.source,
   nodeModuleHost: "packages/native-runtime/src/node/module-host.ts",
   nodeScheduling: "packages/native-runtime/src/node/scheduling.ts",
+  nodeFsSyscalls: "packages/native-runtime/src/node/fs-syscalls.ts",
   nodePathCwd: "packages/native-runtime/src/node/path-cwd.ts",
   processIntrinsics: "packages/native-runtime/src/intrinsics/process.ts",
   /** `tint:ffi` itself (its `View<R>` type names C views). */
