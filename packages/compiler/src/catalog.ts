@@ -3223,6 +3223,14 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/module-host.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/module.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/openssl.ts",
       packageId: "native-runtime",
     },
@@ -3288,6 +3296,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/scheduling.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/source-map.ts",
       packageId: "native-runtime",
     },
     {

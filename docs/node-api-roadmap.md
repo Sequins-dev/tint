@@ -84,6 +84,24 @@ contextified sandbox keeps its object identity and reflects global property
 access through a distinct realm-global object. `DONT_CONTEXTIFY` exposes
 the realm-global object itself.
 
+M2.P4 exposes `builtinModules` and `isBuiltin()` over Tint's canonical
+registry. The list includes host-supplied entries, so registry membership
+does not guarantee a particular image supplies the module. Bare names and
+private host capabilities are outside the registry.
+
+Synchronous `registerHooks()` applies to future dynamic imports of
+captured ESM modules. Hooks can redirect to another captured module and
+inspect the load of a fresh target. Captured source is already compiled.
+Load hooks receive a null source and replacement source is unavailable.
+Static graph linking uses the image's existing edges. Async-worker
+registration and CommonJS formats report coded errors.
+
+`SourceMap` reads supplied mapping payloads, and source-map settings are
+stored per isolate. Captured images have no source-map discovery or stack
+remapping from these settings. Filesystem discovery, including
+`findPackageJSON()`, belongs with M3. Runtime TypeScript stripping is
+deferred so this API stays independent of the dynamic compiler service.
+
 ## Milestone 3 · File and streaming I/O
 
 Widen `node:fs` sync operations first through `tint:c/*`, then async

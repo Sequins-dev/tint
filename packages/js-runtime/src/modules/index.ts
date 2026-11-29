@@ -22,6 +22,7 @@ export { linkModule, type ModuleLinkResult } from "./linking.ts";
 export {
   loadRequestedModules,
   finishLoadingImportedModule,
+  finishCustomizedDynamicImport,
   type ModuleCapability,
   type ModuleCompletion,
   type ModuleLoader,

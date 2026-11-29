@@ -1,0 +1,119 @@
+declare module "node:module" {
+  /** Canonical Node-style specifiers in Tint's built-in registry. */
+  export const builtinModules: readonly string[];
+  export function isBuiltin(moduleName: string): boolean;
+
+  export interface ResolveContext {
+    conditions: readonly string[];
+    importAttributes: Readonly<Record<string, string>>;
+    parentURL?: string | undefined;
+  }
+  export type ModuleFormat = "builtin" | "module";
+  export interface ResolveResult {
+    url: string;
+    format?: ModuleFormat | undefined;
+    importAttributes?: Readonly<Record<string, string>> | undefined;
+    shortCircuit?: boolean;
+  }
+  export interface LoadContext {
+    conditions: readonly string[];
+    importAttributes: Readonly<Record<string, string>>;
+    format?: ModuleFormat | undefined;
+  }
+  export interface LoadResult {
+    format?: ModuleFormat | undefined;
+    source?: null | undefined;
+    shortCircuit?: boolean;
+  }
+  export type ResolveHook = (
+    specifier: string,
+    context: ResolveContext,
+    nextResolve: (
+      specifier: string,
+      context?: Partial<ResolveContext>,
+    ) => ResolveResult,
+  ) => ResolveResult;
+  export type LoadHook = (
+    url: string,
+    context: LoadContext,
+    nextLoad: (url: string, context?: Partial<LoadContext>) => LoadResult,
+  ) => LoadResult;
+  export interface ModuleHooks extends Disposable {
+    readonly resolve: ResolveHook | undefined;
+    readonly load: LoadHook | undefined;
+    deregister(): void;
+  }
+  export function registerHooks(hooks: {
+    resolve?: ResolveHook;
+    load?: LoadHook;
+  }): ModuleHooks;
+  /** Reserved async-worker loader entry point. Throws in Tint. */
+  export function register(specifier: unknown, options?: unknown): never;
+
+  export interface SourceMapPayload {
+    readonly version: number;
+    readonly file?: string;
+    readonly sourceRoot?: string;
+    readonly sources?: readonly string[];
+    readonly sourcesContent?: readonly (string | null)[];
+    readonly names?: readonly string[];
+    readonly mappings?: string;
+    readonly sections?: readonly {
+      readonly offset: { readonly line: number; readonly column: number };
+      readonly map: SourceMapPayload;
+    }[];
+  }
+  export interface SourceMapping {
+    readonly generatedLine: number;
+    readonly generatedColumn: number;
+    readonly originalSource: string | undefined;
+    readonly originalLine: number | undefined;
+    readonly originalColumn: number | undefined;
+    readonly name: string | undefined;
+  }
+  export interface SourceOrigin {
+    readonly name: string | undefined;
+    readonly fileName: string;
+    readonly lineNumber: number;
+    readonly columnNumber: number;
+  }
+  export class SourceMap {
+    constructor(
+      payload: SourceMapPayload,
+      options?: { lineLengths?: readonly number[] },
+    );
+    readonly payload: SourceMapPayload;
+    readonly lineLengths: number[] | undefined;
+    findEntry(lineOffset: number, columnOffset: number): Partial<SourceMapping>;
+    findOrigin(lineNumber: number, columnNumber: number): Partial<SourceOrigin>;
+  }
+  export interface SourceMapsSupport {
+    readonly enabled: boolean;
+    readonly nodeModules: boolean;
+    readonly generatedCode: boolean;
+  }
+  export function getSourceMapsSupport(): SourceMapsSupport;
+  export function setSourceMapsSupport(
+    enabled: boolean,
+    options?: { nodeModules?: boolean; generatedCode?: boolean },
+  ): void;
+  export const constants: Readonly<{
+    compileCacheStatus: Readonly<{
+      FAILED: 0;
+      ENABLED: 1;
+      ALREADY_ENABLED: 2;
+      DISABLED: 3;
+    }>;
+  }>;
+  const module: {
+    builtinModules: typeof builtinModules;
+    isBuiltin: typeof isBuiltin;
+    registerHooks: typeof registerHooks;
+    register: typeof register;
+    SourceMap: typeof SourceMap;
+    getSourceMapsSupport: typeof getSourceMapsSupport;
+    setSourceMapsSupport: typeof setSourceMapsSupport;
+    constants: typeof constants;
+  };
+  export default module;
+}

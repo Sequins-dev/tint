@@ -163,6 +163,19 @@ export function loadRequestedModules(
   innerLoading(module, state);
   return capability.promise;
 }
+/** A customized import is keyed by its resolved record. Its input specifier
+ * may resolve differently on the next call and must not mutate static edges. */
+export function finishCustomizedDynamicImport(
+  referrer: ModuleReferrer,
+  payload: ModuleLoadPayload,
+  completion: ModuleCompletion,
+): void {
+  if (payload.kind !== "dynamic") throw "MODULE_DYNAMIC_PAYLOAD_INVARIANT";
+  if (payload.finished) throw "MODULE_DYNAMIC_PAYLOAD_INVARIANT";
+  payload.finished = true;
+  continueDynamicImport(referrer.realm, payload, completion);
+}
+
 export function finishLoadingImportedModule(
   referrer: ModuleReferrer,
   request: ModuleRequest,
@@ -171,9 +184,8 @@ export function finishLoadingImportedModule(
 ): void {
   if (payload.kind === "dynamic") {
     if (payload.finished) throw "MODULE_DYNAMIC_PAYLOAD_INVARIANT";
-    payload.finished = true;
     if (completion.ok) recordLoadedModule(referrer, request, completion.module);
-    continueDynamicImport(referrer.realm, payload, completion);
+    finishCustomizedDynamicImport(referrer, payload, completion);
     return;
   }
   if (referrer.kind !== "module") throw "MODULE_REQUEST_INVARIANT";

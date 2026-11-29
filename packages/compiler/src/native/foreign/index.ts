@@ -96,6 +96,7 @@ export const foreignRuntimeModules = {
   nodeFfi: nodeBuiltins.ffi.source,
   nodeBuffer: nodeBuiltins.buffer.source,
   nodeProcess: nodeBuiltins.process.source,
+  nodeModuleHost: "packages/native-runtime/src/node/module-host.ts",
   nodeScheduling: "packages/native-runtime/src/node/scheduling.ts",
   nodePathCwd: "packages/native-runtime/src/node/path-cwd.ts",
   processIntrinsics: "packages/native-runtime/src/intrinsics/process.ts",
