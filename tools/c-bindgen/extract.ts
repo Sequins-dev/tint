@@ -412,6 +412,10 @@ function extractIn(
       if (!qualifierWords.has(token)) words.push(token);
       position++;
     }
+    // On SysV x86-64, clang presents a va_list parameter as a pointer
+    // after array-to-pointer decay. It still requires a C varargs context.
+    if (words[0] === "struct" && words[1] === "__va_list_tag")
+      return unsupported("va_list");
     let base = baseType(words, anonymous, text);
     // Pointer levels, each with the qualifiers written after its star.
     const levelConst: boolean[] = [baseConst];
