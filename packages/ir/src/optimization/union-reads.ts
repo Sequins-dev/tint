@@ -335,7 +335,18 @@ export function reuseUnionReads(
     if (usedLoaded) loadedSlot.clear();
     return current;
   }
-  const byTransfer = new Map<number, Fact[]>();
+  const slotCount = fn.slots.length;
+  // Dense epoch-stamped transfer-slot table for large joins when the function's
+  // slot space fits within a bounded scratch envelope; lazily allocated on the
+  // first large join so small functions pay zero scratch overhead.
+  const denseSlotLimit = 131072;
+  const canUseDense = slotCount > 0 && slotCount <= denseSlotLimit;
+  let transferStamp: Uint32Array | undefined;
+  let firstFact: (Fact | undefined)[] | undefined;
+  let overflow: (Fact[] | undefined)[] | undefined;
+  const overflowSlots: number[] = [];
+  let transferEpoch = 0;
+  let byTransfer: Map<number, Fact[]> | undefined;
   function meet(target: number, facts: Fact[]): boolean {
     const previous = entry[target];
     if (previous === undefined) {
@@ -349,25 +360,104 @@ export function reuseUnionReads(
     }
     const kept: Fact[] = [];
     if (previous.length > 8 && facts.length > 8) {
-      byTransfer.clear();
-      for (const f of facts) {
-        if (f === undefined) throw "union read fact invariant";
-        let bucket = byTransfer.get(f.transfer);
-        if (bucket === undefined) {
-          bucket = [f];
-          byTransfer.set(f.transfer, bucket);
-        } else bucket.push(f);
-      }
-      for (const p of previous) {
-        if (p === undefined) throw "union read fact invariant";
-        const bucket = byTransfer.get(p.transfer);
-        if (bucket === undefined) continue;
-        for (const f of bucket) {
-          if (f !== undefined && sameFact(p, f)) {
-            kept.push(p);
+      let useDense = canUseDense;
+      if (useDense) {
+        let stamp = transferStamp;
+        let firsts = firstFact;
+        let overflows = overflow;
+        if (
+          stamp === undefined ||
+          firsts === undefined ||
+          overflows === undefined
+        ) {
+          stamp = new Uint32Array(slotCount);
+          firsts = [];
+          overflows = [];
+          for (let slot = 0; slot < slotCount; slot++) {
+            firsts.push(undefined);
+            overflows.push(undefined);
+          }
+          transferStamp = stamp;
+          firstFact = firsts;
+          overflow = overflows;
+        }
+        if (transferEpoch === 0xffffffff) {
+          stamp.fill(0);
+          transferEpoch = 0;
+        }
+        transferEpoch++;
+        const epoch = transferEpoch;
+        for (const f of facts) {
+          if (f === undefined) throw "union read fact invariant";
+          const slot = f.transfer;
+          if (slot < 0 || slot >= slotCount) {
+            useDense = false;
             break;
           }
+          if (stamp[slot] !== epoch) {
+            stamp[slot] = epoch;
+            firsts[slot] = f;
+          } else {
+            const rest = overflows[slot];
+            if (rest === undefined) {
+              overflows[slot] = [f];
+              overflowSlots.push(slot);
+            } else rest.push(f);
+          }
         }
+        if (useDense) {
+          for (const p of previous) {
+            if (p === undefined) throw "union read fact invariant";
+            const slot = p.transfer;
+            if (slot < 0 || slot >= slotCount || stamp[slot] !== epoch)
+              continue;
+            const first = firsts[slot];
+            if (first !== undefined && sameFact(p, first)) {
+              kept.push(p);
+              continue;
+            }
+            const rest = overflows[slot];
+            if (rest === undefined) continue;
+            for (const f of rest) {
+              if (f !== undefined && sameFact(p, f)) {
+                kept.push(p);
+                break;
+              }
+            }
+          }
+        }
+        if (overflowSlots.length > 0) {
+          for (const slot of overflowSlots)
+            if (slot !== undefined) overflows[slot] = undefined;
+          overflowSlots.length = 0;
+        }
+      }
+      if (!useDense) {
+        let map = byTransfer;
+        if (map === undefined) {
+          map = new Map<number, Fact[]>();
+          byTransfer = map;
+        } else map.clear();
+        for (const f of facts) {
+          if (f === undefined) throw "union read fact invariant";
+          let bucket = map.get(f.transfer);
+          if (bucket === undefined) {
+            bucket = [f];
+            map.set(f.transfer, bucket);
+          } else bucket.push(f);
+        }
+        for (const p of previous) {
+          if (p === undefined) throw "union read fact invariant";
+          const bucket = map.get(p.transfer);
+          if (bucket === undefined) continue;
+          for (const f of bucket) {
+            if (f !== undefined && sameFact(p, f)) {
+              kept.push(p);
+              break;
+            }
+          }
+        }
+        map.clear();
       }
     } else {
       for (const p of previous) {
@@ -514,6 +604,8 @@ export function reuseUnionReads(
       flow(term.alternate, out);
     }
   }
+  if (firstFact !== undefined) firstFact.length = 0;
+  if (overflow !== undefined) overflow.length = 0;
   // Rewrite heads whose signature is available after their own instructions.
   const candidates: Block[] = fn.blocks.slice();
   let rewritten = 0,

@@ -1220,7 +1220,32 @@ export function buildParallelMacOSProgram(
       const maxRange = maxJobRange >= 0 ? cohortRanges[maxJobRange] : undefined;
       const maxRangeCount =
         maxRange !== undefined ? maxRange.end - maxRange.first : 0;
-      if (reportStats)
+      if (reportStats) {
+        let maxRangeDetail = "";
+        if (maxRange !== undefined && maxRangeCount > 0) {
+          if (maxRangeCount === 1) {
+            const fnId = selectedIds[maxRange.first] ?? -1;
+            const fn = fnId >= 0 ? committed[fnId] : undefined;
+            if (fn !== undefined) {
+              let liveBlocks = 0;
+              for (const b of fn.blocks) if (b !== undefined) liveBlocks++;
+              maxRangeDetail =
+                ",fn=" +
+                String(fnId) +
+                ":" +
+                fn.name +
+                ",b=" +
+                String(liveBlocks) +
+                ",s=" +
+                String(fn.slots.length);
+            }
+          } else {
+            const firstFnId = selectedIds[maxRange.first] ?? -1;
+            const lastFnId = selectedIds[maxRange.end - 1] ?? -1;
+            maxRangeDetail =
+              ",fns=" + String(firstFnId) + ".." + String(lastFnId);
+          }
+        }
         report(
           "parallel-cohort(" +
             passLabel +
@@ -1238,6 +1263,7 @@ export function buildParallelMacOSProgram(
             String(maxJobRange) +
             ",n=" +
             String(maxRangeCount) +
+            maxRangeDetail +
             ") dispatch-peak=" +
             formatMiB(dispatchPeakRss) +
             " after-join=" +
@@ -1251,6 +1277,7 @@ export function buildParallelMacOSProgram(
             " commit-ms=" +
             String(Math.round(tCommitted - tSerialDone)),
         );
+      }
       return {
         visited: replay.visited,
         rewritten: replay.rewritten,
