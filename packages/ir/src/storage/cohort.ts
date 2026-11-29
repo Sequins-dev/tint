@@ -604,6 +604,7 @@ export function packFunctionCohort(
   functions: (FunctionIR | undefined)[],
   selected: Uint8Array | undefined,
   releaseSelected: boolean,
+  weightOf?: (fn: FunctionIR) => number,
 ): PackedFunctionCohort {
   const selectedList: number[] = [];
   for (let id = 0; id < functions.length; id++) {
@@ -625,7 +626,10 @@ export function packFunctionCohort(
     const fn = functions[id];
     if (fn === undefined) throw "cohort function invariant";
     selectedIds[index] = id;
-    const weight = functionWeight(fn);
+    const rawWeight =
+      weightOf !== undefined ? weightOf(fn) : functionWeight(fn);
+    const weight =
+      rawWeight < 1 ? 1 : rawWeight > 2147483647 ? 2147483647 : rawWeight;
     weights[index] = weight;
     totalWeight += weight;
     const start = bodyWriter.length;

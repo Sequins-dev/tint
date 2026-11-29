@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { ModuleIR, FunctionIR } from "@tint/ir/scalar";
+import type { Block, FunctionIR, Instruction, ModuleIR } from "@tint/ir/scalar";
 import {
   foldSSAConstants,
   optimizeModule,
+  reuseUnionReads,
   unboundedWork,
   type FunctionCohortExecutor,
 } from "@tint/ir/optimization";
@@ -32,7 +33,9 @@ import { expandForeignInputs } from "../src/native/foreign/index.ts";
 import type { ForeignLibrary } from "../src/native/index.ts";
 import {
   admitEmissionWorkers,
+  cohortPassReuseUnionReads,
   cohortPassSSAConstants,
+  cohortSerialOversizedBodyBytesForPass,
   decodeCohortInitMessage,
   decodeCohortJobMessage,
   decodeCohortReplyHeader,
@@ -48,6 +51,7 @@ import {
   encodeErrorMessage,
   encodeInitMessage,
   encodeJobMessage,
+  estimateCohortRangeCreditBytes,
   encodeReplyHeader,
   estimateRangeCreditBytes,
   minimumWorkerAdmissionBudgetBytes,
@@ -502,6 +506,7 @@ test("optimizeModule SSA cohort matches serial output, honors selection/passLimi
   let injectedFailure = false;
   const makeSimulatedCohort = (failFirst: boolean): FunctionCohortExecutor => {
     return (req) => {
+      if (req.pass !== "ssa-constants") return undefined;
       calls++;
       const retained: (FunctionIR | undefined)[] =
         req.version.module.functions.slice();
@@ -636,4 +641,275 @@ test("optimizeModule SSA cohort matches serial output, honors selection/passLimi
   optimizeModule(mod, 20000000, { functionCohort: spy });
   optimizeModule(mod, unboundedWork, { passLimit: 3, functionCohort: spy });
   assert.equal(skippedCalls, 0);
+});
+
+test("reuse-union-reads cohort wire, pass-aware oversized threshold, explicit changedIds, and rollback", () => {
+  // Wire round-trip and pass-aware oversized ceiling.
+  const initBytes = encodeCohortInitMessage({
+    wireBase: 8192,
+    headerBytes: 512,
+    bodyBytes: 16384,
+    passCode: cohortPassReuseUnionReads,
+    ranges: [{ first: 0, end: 3 }],
+  });
+  const init = decodeCohortInitMessage(initBytes);
+  assert.equal(init.passCode, cohortPassReuseUnionReads);
+  const ssaLimit = cohortSerialOversizedBodyBytesForPass(
+    cohortPassSSAConstants,
+    704 * 1048576,
+  );
+  const unionLimit = cohortSerialOversizedBodyBytesForPass(
+    cohortPassReuseUnionReads,
+    704 * 1048576,
+  );
+  assert.ok(unionLimit > ssaLimit);
+  assert.equal(unionLimit, Math.floor((704 * 1048576) / 256));
+  const sampleOffsets = new Uint32Array([
+    0,
+    1024 * 1024,
+    1024 * 1024,
+    1536 * 1024,
+  ]);
+  assert.equal(
+    estimateCohortRangeCreditBytes(
+      { first: 0, end: 1 },
+      sampleOffsets,
+      defaultResultCreditBytes,
+    ),
+    2 * 1024 * 1024,
+  );
+
+  const s = { start: 0, end: 0 };
+  const records = [0, 1].map(() => ({
+    byteLength: 32,
+    fields: [{ offset: 16, type: "number" as const, mutable: false }],
+  }));
+  function repeatedUnionReadFn(fnId: number): FunctionIR {
+    const blocks: Block[] = [];
+    let vid = 100;
+    function addChain(
+      layouts: readonly number[],
+      copySlot: number,
+      transfer: number,
+      consequent: number,
+      firstBlock: number,
+    ): void {
+      layouts.forEach((record, index) => {
+        const obj = vid++;
+        const instructions: Instruction[] =
+          index === 0
+            ? [
+                { kind: "load", id: obj, slot: 0, ...s },
+                { kind: "store", slot: copySlot, value: obj, ...s },
+              ]
+            : [{ kind: "load", id: obj, slot: copySlot, ...s }];
+        blocks.push({
+          id: firstBlock + index,
+          instructions,
+          terminator: {
+            kind: "record",
+            object: obj,
+            record,
+            field: 0,
+            operation: "read",
+            slot: transfer,
+            consequent,
+            alternate: index + 1 < layouts.length ? firstBlock + index + 1 : 1,
+            ...s,
+          },
+        });
+      });
+    }
+    blocks.push({
+      id: 0,
+      instructions: [],
+      terminator: { kind: "jump", target: 4, ...s },
+    });
+    blocks.push({
+      id: 1,
+      instructions: [],
+      terminator: { kind: "trap", ...s },
+    });
+    blocks.push({
+      id: 2,
+      instructions: [],
+      terminator: { kind: "jump", target: 6, ...s },
+    });
+    blocks.push({
+      id: 3,
+      instructions: [{ kind: "load", id: vid++, slot: 4, ...s }],
+      terminator: { kind: "return", value: vid - 1, ...s },
+    });
+    addChain([0, 1], 1, 2, 2, 4);
+    addChain([0, 1], 3, 4, 3, 6);
+    const ordered: Block[] = [];
+    for (const block of blocks) ordered[block.id] = block;
+    return {
+      id: fnId,
+      name: "union_" + String(fnId),
+      exported: true,
+      parameters: [0],
+      slots: ["reference", "reference", "number", "reference", "number"],
+      returnType: "number",
+      entry: 0,
+      blocks: ordered,
+    };
+  }
+  const unchangedFn: FunctionIR = {
+    id: 1,
+    name: "unchanged",
+    exported: true,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...s }],
+        terminator: { kind: "return", value: 0, ...s },
+      },
+    ],
+  };
+  const mod: ModuleIR = {
+    functions: [repeatedUnionReadFn(0), unchangedFn, repeatedUnionReadFn(2)],
+    records,
+  };
+
+  const serial = optimizeModule(mod, unboundedWork);
+  let unionCalls = 0;
+  let injectedFailure = false;
+  let observedChangedIds: readonly number[] | undefined;
+  const makeExecutor = (failUnion: boolean): FunctionCohortExecutor => {
+    return (req) => {
+      if (req.pass !== "reuse-union-reads") return undefined;
+      unionCalls++;
+      const retained: (FunctionIR | undefined)[] =
+        req.version.module.functions.slice();
+      req.version.module = { ...req.version.module, functions: [] };
+      const packed = packFunctionCohort(retained, req.selected, true);
+      const opened = openFunctionCohort(packed.header, packed.bodies);
+      const rangePlan = planCohortRanges(packed.weights, packed.offsets, 2);
+      const replies = rangePlan.ranges.map((range, rangeIdx) =>
+        encodeCohortRangeReply(range, opened, (fn) => {
+          if (failUnion && !injectedFailure && rangeIdx === 0) {
+            injectedFailure = true;
+            return undefined;
+          }
+          return reuseUnionReads(fn, unboundedWork);
+        }),
+      );
+      const entryVisited: number[] = [];
+      const entryRewritten: number[] = [];
+      let valid = true;
+      for (let r = 0; r < rangePlan.ranges.length && valid; r++) {
+        const range = rangePlan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortRangeEntries(
+          replies[r]!,
+          (fnId, status, visited, rewritten) => {
+            if (
+              cursor >= range.end ||
+              fnId !== packed.selectedIds[cursor] ||
+              status === cohortStatusFailed
+            ) {
+              valid = false;
+              return;
+            }
+            entryVisited.push(visited);
+            entryRewritten.push(rewritten);
+            cursor++;
+          },
+        );
+      }
+      const replay = valid
+        ? replayCohortSSABudget(
+            req.maxInstructions,
+            req.spent,
+            entryVisited,
+            entryRewritten,
+          )
+        : { ok: false, visited: 0, rewritten: 0, skipped: 0 };
+      if (!replay.ok) {
+        const out: FunctionIR[] = [];
+        const changedIds: number[] = [];
+        let v = 0,
+          rw = 0;
+        for (let idx = 0; idx < packed.selectedIds.length; idx++) {
+          const fnId = packed.selectedIds[idx]!;
+          const fn = decodeFunction(
+            packed.bodies,
+            packed.offsets[idx * 2]!,
+            packed.offsets[idx * 2 + 1]!,
+            packed.vocabulary,
+          );
+          const res = reuseUnionReads(fn, req.maxInstructions - req.spent - v)!;
+          out[fnId] = res.fn;
+          v += res.visited;
+          rw += res.rewritten;
+          if (res.rewritten > 0 && res.fn !== fn) changedIds.push(fnId);
+        }
+        req.version.module = { ...req.version.module, functions: out };
+        return {
+          visited: v,
+          rewritten: rw,
+          skipped: 0,
+          replaced: rw > 0,
+          changedIds: rw > 0 ? changedIds : undefined,
+        };
+      }
+      const changedIds: number[] = [];
+      for (let idx = 0; idx < packed.selectedIds.length; idx++)
+        if ((entryRewritten[idx] ?? 0) > 0)
+          changedIds.push(packed.selectedIds[idx]!);
+      for (let r = 0; r < rangePlan.ranges.length; r++) {
+        const range = rangePlan.ranges[r]!;
+        let cursor = range.first;
+        decodeCohortRangeEntries(
+          replies[r]!,
+          (fnId, status, _v, _rw, bStart, bEnd) => {
+            const idx = cursor++;
+            retained[fnId] =
+              status === cohortStatusChanged
+                ? decodeFunction(replies[r]!, bStart, bEnd, packed.vocabulary)
+                : decodeFunction(
+                    packed.bodies,
+                    packed.offsets[idx * 2]!,
+                    packed.offsets[idx * 2 + 1]!,
+                    packed.vocabulary,
+                  );
+          },
+        );
+      }
+      req.version.module = {
+        ...req.version.module,
+        functions: retained.map((f) => f!),
+      };
+      observedChangedIds = replay.rewritten > 0 ? changedIds : undefined;
+      return {
+        visited: replay.visited,
+        rewritten: replay.rewritten,
+        skipped: replay.skipped,
+        replaced: replay.rewritten > 0,
+        changedIds: observedChangedIds,
+      };
+    };
+  };
+
+  const parallel = optimizeModule(mod, unboundedWork, {
+    functionCohort: makeExecutor(false),
+  });
+  assert.equal(unionCalls, 1);
+  // Explicit kernel change flags exclude unchanged fn 1 despite decoding.
+  assert.deepStrictEqual(observedChangedIds, [0, 2]);
+  assert.deepStrictEqual(parallel.module, serial.module);
+  assert.deepStrictEqual(parallel.passes, serial.passes);
+
+  // Worker failure rolls back cleanly from intact packed input.
+  const recovered = optimizeModule(mod, unboundedWork, {
+    functionCohort: makeExecutor(true),
+  });
+  assert.equal(injectedFailure, true);
+  assert.deepStrictEqual(recovered.module, serial.module);
+  assert.deepStrictEqual(recovered.passes, serial.passes);
 });
