@@ -77,6 +77,13 @@ runner, file discovery, reporters, process isolation, snapshots and advanced
 mock helpers are outside this phase. Suite registration uses synchronous
 callback scope. Root teardown hooks run when the runner drains its queue.
 
+M2.P2 adds `node:vm` to embeddings that enable managed native Script
+compilation. Contexts share the isolate's agent and compiled-code arena.
+Each context owns its global environment and intrinsic identities. A
+contextified sandbox keeps its object identity and reflects global property
+access through a distinct realm-global object. `DONT_CONTEXTIFY` exposes
+the realm-global object itself.
+
 ## Milestone 3 · File and streaming I/O
 
 Widen `node:fs` sync operations first through `tint:c/*`, then async

@@ -88,6 +88,10 @@ import {
 const fixtureTarget = nativeFixtureTarget();
 import type { CLibraryManifestEntry } from "@tint/abi/c";
 import type { WorkspaceSourceSnapshot } from "./workspace-sources.ts";
+import {
+  prepareProgramScriptService,
+  programScriptServiceModule,
+} from "./program-script-service.ts";
 
 const foreignSnapshots = new WeakMap<
   WorkspaceSourceSnapshot,
@@ -421,6 +425,7 @@ export function workspaceGeneralLowering(
     readonly nodeHosted: boolean;
   },
   nodeCrypto?: "esm",
+  nodeVm = false,
 ): GeneralLowering | undefined {
   if (process.env.TINT_GENERAL_FALLBACK === "0" && workerImage === undefined)
     return undefined;
@@ -433,12 +438,21 @@ export function workspaceGeneralLowering(
     !functionFallback &&
     workerImage === undefined &&
     nodeCrypto === undefined &&
+    !nodeVm &&
     cached !== undefined &&
     cachedTimeZone === timeZonePath
   )
     return cached;
   const lowering = createGeneralLowering({
     functionFallback,
+    ...(nodeVm
+      ? {
+          nodeVm: {
+            module: "packages/js-engine/src/node-vm.ts",
+            service: programScriptServiceModule,
+          },
+        }
+      : {}),
     nativeScriptCalls: nativeScriptCallsEnabled(),
     runtime: {
       objects: "packages/js-runtime/src/objects/index.ts",
@@ -503,7 +517,8 @@ export function workspaceGeneralLowering(
   if (
     !functionFallback &&
     workerImage === undefined &&
-    nodeCrypto === undefined
+    nodeCrypto === undefined &&
+    !nodeVm
   ) {
     if (nodeEventLoop) {
       nodeGeneralLowering = lowering;
@@ -620,6 +635,7 @@ function buildHostedFixture(
     readonly nodeEventLoop?: boolean;
     readonly nodeWorkers?: boolean;
     readonly nodeCrypto?: "esm";
+    readonly nodeVm?: boolean;
     readonly nodeWorkerLibrary?: boolean;
     /** Host validation over captured application sources, when supplied. */
     readonly validateSource?: GeneralLowering["validateSource"];
@@ -681,6 +697,7 @@ function buildHostedFixture(
     needsNodeLoop,
     workerImage,
     options.nodeCrypto,
+    options.nodeVm,
   );
   const eventLoop = needsNodeLoop && general !== undefined;
   /** The general fallback's reason, when the program took it. */
@@ -717,6 +734,11 @@ function buildHostedFixture(
       options.heapIntrospection ??
       (heapVariable === undefined ? undefined : heapVariable === "1");
   const { snapshot: captured, identity: sourceSnapshot } = captureWorkspace();
+  if (options.nodeVm && !options.allowJit)
+    throw Error("node:vm requires executable-code support");
+  const scriptService = options.nodeVm
+    ? prepareProgramScriptService(captured, fixtureTarget.arch)
+    : undefined;
   const foreign = expandForeignSnapshot(captured);
   const foreignLibraries: ForeignLibrary[] = [...foreign.libraries];
   const foreignModules: SourceModule[] = [];
@@ -778,7 +800,11 @@ function buildHostedFixture(
       },
     );
   }
-  const fixtureGenerated = [...generatedModules, ...foreignModules];
+  const fixtureGenerated = [
+    ...generatedModules,
+    ...foreignModules,
+    ...(scriptService?.modules ?? []),
+  ];
   if (replaySources !== undefined)
     assert.ok(
       fixtureGenerated.length === 0 && serviceImage === undefined,
@@ -789,6 +815,7 @@ function buildHostedFixture(
   );
   const allFixtureDependencies: string[] = [
     ...dependencies.map((dependency) => dependency[1]),
+    ...(scriptService?.dependencies ?? []),
   ];
   for (const module of generatedModules) {
     for (const target of module.dependencies.values()) {
@@ -945,6 +972,8 @@ function buildHostedFixture(
       : original === undefined || moduleExportsName(original.module, "run")
         ? "run"
         : undefined;
+  const maxSpecializations =
+    options.maxSpecializations ?? scriptService?.maxSpecializations;
   const buildRequest: BuildRequest = {
     ...observation.request,
     ...request,
@@ -983,10 +1012,12 @@ function buildHostedFixture(
           ]
         : []),
       ...(serviceImage?.runtimes ?? []),
+      ...(scriptService?.runtimes ?? []),
     ]),
     recordBindings: [
       ...recordBindings,
       ...(serviceImage?.recordBindings ?? []),
+      ...(scriptService === undefined ? [] : [scriptService.view]),
     ],
     weakBindings: [...(options.weakBindings ?? []), ...ffi.weakBindings],
     foreignMemoryBindings: [
@@ -996,6 +1027,7 @@ function buildHostedFixture(
     managedSurfaces: [
       ...(options.managedSurfaces ?? []),
       ...(serviceImage === undefined ? [] : [serviceImage.surface]),
+      ...(scriptService === undefined ? [] : [scriptService.surface]),
     ],
     nativeServices,
     hostBindings: [
@@ -1004,6 +1036,7 @@ function buildHostedFixture(
           options.omittedHostOperations?.includes(binding.operation) !== true,
       ),
       ...(options.hostBindings ?? []),
+      ...(scriptService?.hostBindings ?? []),
       ...ffi.hostBindings.filter(
         (binding) =>
           options.allowJit === true ||
@@ -1092,9 +1125,7 @@ function buildHostedFixture(
           ? 4194304
           : 1048576),
     identifier: "tint-hosted-" + name,
-    ...(options.maxSpecializations === undefined
-      ? {}
-      : { maxSpecializations: options.maxSpecializations }),
+    ...(maxSpecializations === undefined ? {} : { maxSpecializations }),
     debugSymbols: process.env.TINT_DEBUG_SYMBOLS === "1",
     // Runtime diagnostics (docs/runtime-diagnostics.md).
     stackTraces,

@@ -41,3 +41,7 @@ and worker exports, including the standard `structuredClone` global.
 `runtime-test.d.ts` describes the ESM test runner, lifecycle hooks, test
 assertions, and mock trackers. Mock signatures and call records retain the
 types of the functions or methods under test.
+
+`runtime-vm.d.ts` describes Script evaluation, isolated contexts, and
+function compilation. A typed sandbox retains its own property types after
+contextification.

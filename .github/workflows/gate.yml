@@ -155,8 +155,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
-    name: native (${{ matrix.shard }}/3)
+        shard: [1, 2, 3, 4]
+    name: native (${{ matrix.shard }}/4)
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -170,7 +170,7 @@ jobs:
         with:
           name: ${{ inputs.id }}-build
           path: ${{ runner.temp }}/tint-bundles
-      - run: tools/gate/ci.sh native "$SHARD/3"
+      - run: tools/gate/ci.sh native "$SHARD/4"
         env:
           SHARD: ${{ matrix.shard }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.build-bundle-sha256 }}

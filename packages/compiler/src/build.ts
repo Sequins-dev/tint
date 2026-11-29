@@ -192,7 +192,8 @@ export interface BuildRequest extends ModuleRequest {
   readonly inlineAllocation?: boolean;
   readonly requireParallelCollection?: boolean;
   readonly denseReferenceLists?: boolean;
-  readonly optimization?: "none" | "basic";
+  /** Compact images use function-local cleanup and retain entry pruning. */
+  readonly optimization?: "none" | "basic" | "compact";
   readonly debugSymbols?: boolean;
   /** Emit function names in the executable's symbol table without full DWARF
    * debug info or heap introspection. */

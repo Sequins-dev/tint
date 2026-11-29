@@ -642,6 +642,7 @@ export {
 } from "./class-decorators.ts";
 export {
   programRealmCore,
+  createProgramRealmCore,
   installProgramObjectIntrinsics,
   installProgramConstructorGroup,
   installProgramArrayBufferIntrinsics,

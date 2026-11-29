@@ -714,6 +714,8 @@ function foldedTextScalar(
   return undefined;
 }
 export interface OptimizationOptions {
+  /** Apply only the function-local cleanup pipeline. */
+  readonly localOnly?: boolean;
   /** Experimental wider candidates (two rounds). Full self-build profiling
    * currently favors the smaller default candidates (up to three rounds). */
   readonly inlining?: "none" | "small" | "guarded";
@@ -1397,6 +1399,18 @@ export function optimizeModuleVersion(
       true,
     );
     return { passes, budgetExhausted: true };
+  }
+  if (options.localOnly === true) {
+    const cleaned = cleanupFunctions(
+      version.module,
+      maxInstructions,
+      false,
+      passes,
+      record,
+      remarks,
+    );
+    version.module = cleaned.module;
+    return { passes, budgetExhausted: cleaned.budgetExhausted };
   }
   const size = measureModule(version.module);
   // Preserve the initial all-or-nothing contract when even one scan cannot fit.

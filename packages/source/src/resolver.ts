@@ -99,6 +99,7 @@ export const nodeBuiltins: {
   readonly timersPromises: SourceNodeBuiltin;
   readonly url: SourceNodeBuiltin;
   readonly util: SourceNodeBuiltin;
+  readonly vm: NodeBuiltin;
   readonly workers: NodeBuiltin;
 } = {
   assert: {
@@ -176,6 +177,7 @@ export const nodeBuiltins: {
     ],
   },
   fs: { specifier: "node:fs" },
+  vm: { specifier: "node:vm" },
   os: { specifier: "node:os" },
   path: {
     specifier: "node:path",
@@ -260,6 +262,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.timersPromises,
   nodeBuiltins.url,
   nodeBuiltins.util,
+  nodeBuiltins.vm,
   nodeBuiltins.workers,
 ];
 

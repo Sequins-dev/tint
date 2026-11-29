@@ -1,11 +1,13 @@
 import {
-  prepareManagedSurfaceEntry,
-  prepareX64ManagedSurfaceEntry,
   type ManagedSurfaceEntryRequest,
   type PreparedManagedSurfaceEntry,
-  type PreparedX64ManagedSurfaceEntry,
   type ManagedSurfaceEntryFailure,
 } from "./managed-jit-entry.ts";
+import { prepareManagedSurfaceEntry } from "./managed-jit-arm64.ts";
+import {
+  prepareX64ManagedSurfaceEntry,
+  type PreparedX64ManagedSurfaceEntry,
+} from "./managed-jit-x64.ts";
 interface ServiceFactory {
   readonly version: 1;
   readonly profile: "managed-factory-v1";

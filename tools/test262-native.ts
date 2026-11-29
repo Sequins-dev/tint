@@ -2472,11 +2472,13 @@ export function capturedScriptEvaluation(
 }
 export function nativeScriptServiceModules(
   snapshot: WorkspaceSourceSnapshot,
+  contracts = nativeCompilerModule,
 ): SourceModule[] {
-  return nativeScriptServiceInputs(snapshot).map(loadNativeModule);
+  return nativeScriptServiceInputs(snapshot, contracts).map(loadNativeModule);
 }
 function nativeScriptServiceInputs(
   snapshot: WorkspaceSourceSnapshot,
+  contracts = nativeCompilerModule,
 ): NativeModuleRecipe[] {
   const runtimes = runtimeSources();
   const texts = workspaceModules(
@@ -2502,7 +2504,7 @@ export function bindScript():ManagedSurfaceExport{throw "MANAGED_SURFACE_UNBOUND
 export function invoke(address:number,frame:ScriptEntryFrame):unknown{throw "UNBOUND_SCRIPT_INVOKE";}
 export function completion(value:unknown):ScriptCompletionRecord|undefined{throw "UNBOUND_COMPLETION_VIEW";}`,
       new Map([
-        ["contracts", nativeCompilerModule],
+        ["contracts", contracts],
         ["objects", objectModule],
         ["frame", scriptEntryFrameModule],
       ]),
@@ -2513,7 +2515,7 @@ export function completion(value:unknown):ScriptCompletionRecord|undefined{throw
 export const scriptRuntimeTexts:readonly {readonly id:string;readonly text:string;readonly dependencies:readonly (readonly string[])[]}[]=${JSON.stringify(texts)};
 export const scriptRuntimeSources:readonly RuntimeSource[]=${JSON.stringify(runtimes)};
 export const scriptRuntimeGlobalNames:readonly string[]=${JSON.stringify(scriptRuntimeGlobals)};`,
-      new Map([["contracts", nativeCompilerModule]]),
+      new Map([["contracts", contracts]]),
     ),
   ];
 }

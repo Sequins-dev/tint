@@ -32,6 +32,8 @@
     "types/runtime-web-streams.d.ts",
     "types/runtime-stream-typecheck.ts",
     "types/runtime-test.d.ts",
-    "types/runtime-test-typecheck.ts"
+    "types/runtime-test-typecheck.ts",
+    "types/runtime-vm.d.ts",
+    "types/runtime-vm-typecheck.ts"
   ]
 }

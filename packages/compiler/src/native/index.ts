@@ -83,6 +83,7 @@ import { bindingIdentifiers, rewriteModule } from "@tint/typescript/syntax";
 import {
   optimizeModuleVersion,
   pruneClosedModule,
+  type ClosedPruning,
   pruneModuleReferences,
   lowerReferenceLists,
   referenceListWorkBudget,
@@ -303,7 +304,7 @@ export interface CompileRequest extends ModuleRequest {
   /** Experimental: authorize bundled SparseList semantics for representation
    * rewriting. Requires closedProgram and a successful private-header proof. */
   readonly denseReferenceLists?: boolean;
-  readonly optimization?: "none" | "basic";
+  readonly optimization?: "none" | "basic" | "compact";
   readonly debugSymbols?: boolean;
   /** Diagnostics: throw origins call the hosted trace-capture routine, and
    * the result carries the function and line ranges (as with debugSymbols)
@@ -625,9 +626,9 @@ interface TypedProgram {
   invocation: number;
   /** Linker ranges, for locating spans in their source modules. */
   ranges: readonly SourceRange[];
-  readonly serviceImports: ManagedFunctionEntryBinding[];
+  serviceImports: ManagedFunctionEntryBinding[];
   readonly identityPlans: readonly IdentityPlan[];
-  readonly surfaceRecordWitnesses: readonly number[];
+  surfaceRecordWitnesses: readonly number[];
   readonly surfacePlans: readonly ManagedSurfaceAOTPlan[];
   readonly surfaceRuntimes: readonly ManagedSurfaceRuntimeExports[];
   /** Present when observers, debug information or symbols need them. */
@@ -4974,7 +4975,10 @@ export function compileX64HostedProgram(
     program.serviceImports.length === 0 && program.surfacePlans.length !== 0
       ? openSurfaceRecords(program.identityPlans)
       : undefined;
-  if (!managed) {
+  if (managed && request.closedProgram && request.optimization !== "none") {
+    const reachable = pruneProgramEntries(program, program.ir.module);
+    if (reachable !== undefined) program.ir.module = reachable.module;
+  } else if (!managed) {
     // Keep the remapped module and release the superseded version before
     // optimization. The native compiler's managed heap is bounded.
     const reachable = pruneModuleReferences(
@@ -4998,9 +5002,13 @@ export function compileX64HostedProgram(
       ...(openRecords === undefined ? {} : { openRecords }),
       closedCalls: !managed,
       devirtualizeClosures: true,
+      localOnly: request.optimization === "compact",
       ...interruptibleInlining(program.workerFunctions),
     });
-  if (!managed && program.workerFunctions === undefined) {
+  if (managed && request.closedProgram && request.optimization !== "none") {
+    const reachable = pruneProgramEntries(program, program.ir.module);
+    if (reachable !== undefined) program.ir.module = reachable.module;
+  } else if (!managed && program.workerFunctions === undefined) {
     // Prune functions that became unreachable after inlining and release the
     // superseded module before x86-64 emission (matching the arm64 pipeline).
     const reachable = pruneModuleReferences(
@@ -5381,6 +5389,70 @@ function openPreparedProgramEmission(
   }
 }
 
+/** Preserve all managed entry identities while removing unreachable code.
+ * Published entries and service units can call the witnessed functions. */
+function pruneProgramEntries(
+  program: TypedProgram,
+  module: ModuleIR,
+): ClosedPruning | undefined {
+  const foreign =
+    program.surfacePlans.length !== 0 || program.serviceImports.length !== 0;
+  const roots: number[] = [program.initializer, program.invocation];
+  if (foreign) {
+    for (const plan of program.identityPlans) {
+      if (plan === undefined) throw "service identity plan invariant";
+      const fn = plan.function;
+      if (fn !== undefined) roots.push(fn);
+    }
+    for (const witness of program.surfaceRecordWitnesses) {
+      if (witness === undefined) throw "surface record witness invariant";
+      roots.push(witness);
+    }
+    for (const binding of program.serviceImports) {
+      if (binding === undefined) throw "service import invariant";
+      roots.push(binding.function);
+    }
+  }
+  const result = pruneClosedModule(module, roots, unboundedWork, foreign);
+  if (result === undefined) return undefined;
+  for (const plan of program.identityPlans) {
+    if (plan === undefined) throw "service identity plan invariant";
+    const fn = plan.function,
+      record = plan.record;
+    if (
+      (fn !== undefined && (result.functionIds[fn] ?? 0) === 0) ||
+      (record !== undefined && (result.recordIds[record] ?? 0) === 0)
+    )
+      return undefined;
+  }
+  const init = result.functionIds[program.initializer],
+    entry = result.functionIds[program.invocation];
+  if (init === undefined || init === 0 || entry === undefined || entry === 0)
+    throw "closed root mapping invariant";
+  program.initializer = init - 1;
+  program.invocation = entry - 1;
+  program.surfaceRecordWitnesses = program.surfaceRecordWitnesses.map(
+    (witness): number => (result.functionIds[witness] ?? 0) - 1,
+  );
+  program.serviceImports = program.serviceImports.map(
+    (binding): ManagedFunctionEntryBinding => {
+      if (binding === undefined) throw "service import invariant";
+      return {
+        ...binding,
+        function: (result.functionIds[binding.function] ?? 0) - 1,
+      };
+    },
+  );
+  for (const plan of program.identityPlans) {
+    if (plan === undefined) throw "service identity plan invariant";
+    const fn = plan.function,
+      record = plan.record;
+    if (fn !== undefined) plan.function = (result.functionIds[fn] ?? 0) - 1;
+    if (record !== undefined) plan.record = (result.recordIds[record] ?? 0) - 1;
+  }
+  return result;
+}
+
 function prepareTypedProgram(
   request: CompileRequest,
   realmTypeofModules?: ReadonlySet<string>,
@@ -5395,9 +5467,7 @@ function prepareTypedProgram(
     surfacePlans = program.surfacePlans,
     surfaceRuntimes = program.surfaceRuntimes,
     identityPlans = program.identityPlans,
-    surfaceRecordWitnesses = program.surfaceRecordWitnesses,
     sourceNames = program.sourceNames;
-  let serviceImports = program.serviceImports;
   const passes: PassStatistics[] = [];
   const observer = request.optimizationObserver,
     observePass = observer === undefined ? undefined : observer.pass,
@@ -5494,31 +5564,8 @@ function prepareTypedProgram(
       !passesRemaining()
     )
       return module;
-    // Managed surfaces and native services let foreign code (published JIT
-    // entries, service callers) enter through their identity functions, so
-    // those are roots too; raw memory capabilities still decline.
-    const foreign = surfacePlans.length !== 0 || serviceImports.length !== 0;
-    const roots: number[] = [program.initializer, program.invocation];
-    if (foreign) {
-      for (const plan of identityPlans) {
-        if (plan === undefined) throw "service identity plan invariant";
-        const entry = plan.function;
-        if (entry !== undefined) roots.push(entry);
-      }
-      for (const witness of surfaceRecordWitnesses) {
-        if (witness === undefined) throw "surface record witness invariant";
-        roots.push(witness);
-      }
-      for (const binding of serviceImports) {
-        if (binding === undefined) throw "service import invariant";
-        roots.push(binding.function);
-      }
-    }
-    // Tracing and remapping are linear in the instructions of the module;
-    // a capped budget silently kept every function of large programs.
-    const result = pruneClosedModule(module, roots, unboundedWork, foreign);
+    const result = pruneProgramEntries(program, module);
     if (result === undefined) {
-      // Declined (raw memory capabilities or unstable record layouts).
       recordPass(
         {
           phase: "scalar",
@@ -5530,43 +5577,6 @@ function prepareTypedProgram(
         module,
       );
       return module;
-    }
-    // Every identity foreign code binds must survive; otherwise keep all.
-    for (const plan of identityPlans) {
-      if (plan === undefined) throw "service identity plan invariant";
-      const entry = plan.function,
-        record = plan.record;
-      if (
-        (entry !== undefined && (result.functionIds[entry] ?? 0) === 0) ||
-        (record !== undefined && (result.recordIds[record] ?? 0) === 0)
-      )
-        return module;
-    }
-    const init = result.functionIds[program.initializer],
-      entry = result.functionIds[program.invocation];
-    if (init === undefined || init === 0 || entry === undefined || entry === 0)
-      throw "closed root mapping invariant";
-    program.initializer = init - 1;
-    program.invocation = entry - 1;
-    const mapped: ManagedFunctionEntryBinding[] = [];
-    for (const binding of serviceImports) {
-      if (binding === undefined) throw "service import invariant";
-      const id = result.functionIds[binding.function] ?? 0;
-      if (id !== 0) mapped.push({ ...binding, function: id - 1 });
-    }
-    serviceImports = mapped;
-    for (const plan of identityPlans) {
-      if (plan === undefined) throw "service identity plan invariant";
-      const recordId = plan.record,
-        functionId = plan.function;
-      if (recordId !== undefined) {
-        const id = result.recordIds[recordId] ?? 0;
-        plan.record = id === 0 ? undefined : id - 1;
-      }
-      if (functionId !== undefined) {
-        const id = result.functionIds[functionId] ?? 0;
-        plan.function = id === 0 ? undefined : id - 1;
-      }
     }
     recordPass(
       {
@@ -5605,6 +5615,7 @@ function prepareTypedProgram(
   if (request.optimization !== "none" && passesRemaining()) {
     const optimized = optimizeModuleVersion(program.ir, unboundedWork, {
       devirtualizeClosures: request.closedProgram === true,
+      localOnly: request.optimization === "compact",
       closedRecords: closedWorld || openRecords !== undefined,
       ...(openRecords === undefined ? {} : { openRecords }),
       closedCalls: closedWorld,
@@ -5623,7 +5634,8 @@ function prepareTypedProgram(
   }
   program.ir.module = prune(program.ir.module);
   const initializer = program.initializer,
-    invocation = program.invocation;
+    invocation = program.invocation,
+    serviceImports = program.serviceImports;
   if (reportIR !== undefined && reachable !== undefined) {
     reportIR("lowered", reachable);
     reportIR("optimized", program.ir.module);
@@ -6041,9 +6053,10 @@ export {
   type InterfaceResolutionCache,
 } from "@tint/typescript/checker";
 export {
-  prepareManagedSurfaceEntry,
-  prepareX64ManagedSurfaceEntry,
   type ManagedSurfaceEntryRequest,
   type ManagedSurfaceEntryPreparation,
   type PreparedManagedSurfaceEntry,
 } from "./managed-jit-entry.ts";
+
+export { prepareManagedSurfaceEntry } from "./managed-jit-arm64.ts";
+export { prepareX64ManagedSurfaceEntry } from "./managed-jit-x64.ts";

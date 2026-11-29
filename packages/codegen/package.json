@@ -47,6 +47,10 @@
     "./x86_64/startup": {
       "types": "./dist/x86_64/startup.d.ts",
       "import": "./dist/x86_64/startup.js"
+    },
+    "./scalar/signature": {
+      "types": "./dist/scalar/signature.d.ts",
+      "import": "./dist/scalar/signature.js"
     }
   },
   "files": [
