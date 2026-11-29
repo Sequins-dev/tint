@@ -217,6 +217,7 @@ export const messageCohortReplyTag: number = 4;
 export const cohortPassSSAConstants: number = 1;
 export const cohortPassReuseUnionReads: number = 2;
 export const cohortPassFinalLocalBatch: number = 3;
+export const cohortPassArraySelectionLocalBatch: number = 4;
 /** Minimum selected IR weight to justify spawning cohort workers. */
 export const minCohortTotalWeight: number = 8192;
 /** Packed single-function size threshold isolated into its own 1-function job. */
@@ -257,7 +258,10 @@ export function cohortSerialOversizedBodyBytesForPass(
       ? defaultCohortOversizedBodyBytes
       : scaled;
   }
-  if (passCode === cohortPassFinalLocalBatch) {
+  if (
+    passCode === cohortPassFinalLocalBatch ||
+    passCode === cohortPassArraySelectionLocalBatch
+  ) {
     const scaled = Math.floor(workerHeapBytes / 512);
     if (scaled < defaultCohortSingleJobBodyBytes)
       return defaultCohortSingleJobBodyBytes;
