@@ -52,6 +52,34 @@ export function propagateSlotCopies(
 ): SlotCopyPropagation | undefined {
   if (!Number.isSafeInteger(budget) || budget < 0)
     throw "INVALID_OPTIMIZATION_BUDGET";
+  const full = runCopyPropagation(fn, budget, stableLayouts, false);
+  if (full === undefined || !full.refused) return full;
+  // A direct record read can only lose its layout proof through reference
+  // slot rewrites; retry non-reference slots so general and scalar copies
+  // still propagate in functions whose reference copies were refused.
+  const remaining = budget - full.visited;
+  if (remaining < 0)
+    return { fn, visited: full.visited, rewritten: 0, refused: true };
+  const fallback = runCopyPropagation(fn, remaining, stableLayouts, true);
+  if (fallback === undefined) return undefined;
+  return {
+    fn: fallback.fn,
+    visited: full.visited + fallback.visited,
+    rewritten: fallback.rewritten,
+    refused: fallback.rewritten === 0 ? true : fallback.refused,
+  };
+}
+
+function isReferenceSlot(type: string | undefined): boolean {
+  return type === "reference" || type === "optional-reference";
+}
+
+function runCopyPropagation(
+  fn: FunctionIR,
+  budget: number,
+  stableLayouts: boolean,
+  skipReferenceSlots: boolean,
+): SlotCopyPropagation | undefined {
   // A round rewrites loads of each copy to its immediate source. When that
   // source is itself a copy (nested inlining copies an argument that was a
   // parameter copy), later rounds continue down the chain, so every load
@@ -61,12 +89,25 @@ export function propagateSlotCopies(
     visited = 0,
     rewritten = 0;
   for (let round = 0; round < maximumRounds; round++) {
-    const step = propagationRound(current, budget - visited);
+    const step = propagationRound(
+      current,
+      budget - visited,
+      skipReferenceSlots,
+    );
     if (step === undefined) return undefined;
     visited += step.visited;
     rewritten += step.rewritten;
     current = step.fn;
-    if (!step.chained) break;
+    const bridge = forwardCopyBridges(
+      current,
+      budget - visited,
+      skipReferenceSlots,
+    );
+    if (bridge === undefined) return undefined;
+    visited += bridge.visited;
+    rewritten += bridge.rewritten;
+    current = bridge.fn;
+    if (!step.chained && bridge.rewritten === 0) break;
   }
   if (rewritten === 0) return { fn, visited, rewritten: 0, refused: false };
   // The verifier proves direct record reads by tracing their object through
@@ -107,6 +148,7 @@ interface PropagationRound {
 function propagationRound(
   fn: FunctionIR,
   budget: number,
+  skipReferenceSlots: boolean,
 ): PropagationRound | undefined {
   const slotCount = fn.slots.length,
     blockCount = fn.blocks.length;
@@ -151,58 +193,112 @@ function propagationRound(
     rejected = new Uint8Array(slotCount),
     loads = new Uint32Array(slotCount);
   /** The slot a store copies, or -1: the stored value is a load of another
-   * slot earlier in the same block with no store to that slot between, or
-   * (a refined copy) the unwrap of such a load of an optional reference
-   * stored to a reference slot. A refined copy's loads become an unwrap of
-   * a source load: a null test per load, which lets facts the copies'
-   * checks establish (descriptor checks) hold for the source and every
-   * copy of it. Only loads a checked field read takes as its object are
+   * slot earlier in the same block with no store to that slot between, an
+   * earlier store of the same SSA value to another same-typed slot in the
+   * same block with no intervening store to that slot (twin stores exposed by
+   * local load forwarding), or (a refined copy) the unwrap of such a load of
+   * an optional reference stored to a reference slot. A refined copy's loads
+   * become an unwrap of a source load: a null test per load, which lets facts
+   * the copies' checks establish (descriptor checks) hold for the source and
+   * every copy of it. Only loads a checked field read takes as its object are
    * rewritten (see `guarded`). */
-  function copyOf(block: Block, position: number, value: number): number {
-    let op = definitions[value];
+  function copyOf(
+    block: Block,
+    position: number,
+    value: number,
+    targetSlot: number,
+  ): number {
+    const valueDef = definitions[value];
+    let op = valueDef;
     if (op !== undefined && op.kind === "reference-value") {
       const at = positions[op.id] ?? -1;
-      if (block.instructions[at] !== op) return -1;
-      op = definitions[op.value];
-      if (
-        op === undefined ||
-        op.kind !== "load" ||
-        fn.slots[op.slot] !== "optional-reference"
-      )
-        return -1;
+      if (block.instructions[at] !== op) op = undefined;
+      else {
+        const inner = definitions[op.value];
+        op =
+          inner !== undefined &&
+          inner.kind === "load" &&
+          fn.slots[inner.slot] === "optional-reference"
+            ? inner
+            : undefined;
+      }
     } else if (op !== undefined && op.kind === "general-wrap") {
       const at = positions[op.id] ?? -1;
-      if (block.instructions[at] !== op) return -1;
-      op = definitions[op.value];
-      if (op === undefined || op.kind !== "load") return -1;
-      const srcType = fn.slots[op.slot];
-      if (
-        srcType !== "reference" &&
-        srcType !== "number" &&
-        srcType !== "boolean" &&
-        srcType !== "string"
-      )
-        return -1;
+      if (block.instructions[at] !== op) op = undefined;
+      else {
+        const inner = definitions[op.value];
+        const srcType =
+          inner !== undefined && inner.kind === "load"
+            ? fn.slots[inner.slot]
+            : undefined;
+        op =
+          inner !== undefined &&
+          inner.kind === "load" &&
+          (srcType === "reference" ||
+            srcType === "number" ||
+            srcType === "boolean" ||
+            srcType === "string")
+            ? inner
+            : undefined;
+      }
     } else if (op !== undefined && op.kind === "reference-wrap") {
       const at = positions[op.id] ?? -1;
-      if (block.instructions[at] !== op) return -1;
-      op = definitions[op.value];
-      if (
-        op === undefined ||
-        op.kind !== "load" ||
-        fn.slots[op.slot] !== "reference"
-      )
-        return -1;
+      if (block.instructions[at] !== op) op = undefined;
+      else {
+        const inner = definitions[op.value];
+        op =
+          inner !== undefined &&
+          inner.kind === "load" &&
+          fn.slots[inner.slot] === "reference"
+            ? inner
+            : undefined;
+      }
     }
-    if (op === undefined || op.kind !== "load") return -1;
-    const at = positions[op.id] ?? -1;
-    if (block.instructions[at] !== op) return -1;
-    for (let index = at + 1; index < position; index++) {
-      const between = block.instructions[index];
-      if (between === undefined) throw "copy instruction invariant";
-      if (between.kind === "store" && between.slot === op.slot) return -1;
+    if (op !== undefined && op.kind === "load") {
+      const at = positions[op.id] ?? -1;
+      if (block.instructions[at] === op) {
+        let clobbered = false;
+        for (let index = at + 1; index < position; index++) {
+          const between = block.instructions[index];
+          if (between === undefined) throw "copy instruction invariant";
+          if (between.kind === "store" && between.slot === op.slot) {
+            clobbered = true;
+            break;
+          }
+        }
+        if (!clobbered) return op.slot;
+      }
     }
-    return op.slot;
+    const targetType = fn.slots[targetSlot];
+    const defAt = valueDef === undefined ? -1 : (positions[value] ?? -1);
+    if (
+      targetType !== undefined &&
+      defAt >= 0 &&
+      block.instructions[defAt] === valueDef
+    ) {
+      for (let index = defAt + 1; index < position; index++) {
+        const earlier = block.instructions[index];
+        if (earlier === undefined) throw "copy instruction invariant";
+        if (
+          earlier.kind !== "store" ||
+          earlier.value !== value ||
+          earlier.slot === targetSlot ||
+          fn.slots[earlier.slot] !== targetType
+        )
+          continue;
+        let overwritten = false;
+        for (let k = index + 1; k < position; k++) {
+          const between = block.instructions[k];
+          if (between === undefined) throw "copy instruction invariant";
+          if (between.kind === "store" && between.slot === earlier.slot) {
+            overwritten = true;
+            break;
+          }
+        }
+        if (!overwritten) return earlier.slot;
+      }
+    }
+    return -1;
   }
   for (const block of fn.blocks) {
     if (block === undefined) throw "copy block invariant";
@@ -216,8 +312,8 @@ function propagationRound(
       if (op.kind !== "store" || rejected[op.slot] === 1) continue;
       visited += index;
       if (visited > budget) return undefined;
-      const source = copyOf(block, index, op.value),
-        slot = op.slot;
+      const slot = op.slot,
+        source = copyOf(block, index, op.value, slot);
       if (
         source < 0 ||
         source === slot ||
@@ -297,12 +393,18 @@ function propagationRound(
     )
       continue;
     const source = (sources[slot] ?? 0) - 1;
+    if (edgeWritten[source] === 1) continue;
+    if (skipReferenceSlots) {
+      const slotType = fn.slots[slot];
+      if (slotType === fn.slots[source] && !isReferenceSlot(slotType))
+        candidates.push(slot);
+      continue;
+    }
     if (
-      edgeWritten[source] !== 1 &&
-      (fn.slots[slot] === fn.slots[source] ||
-        refinedCopy(slot, source) ||
-        wrappedGeneralCopy(slot, source) ||
-        wrappedReferenceCopy(slot, source))
+      fn.slots[slot] === fn.slots[source] ||
+      refinedCopy(slot, source) ||
+      wrappedGeneralCopy(slot, source) ||
+      wrappedReferenceCopy(slot, source)
     )
       candidates.push(slot);
   }
@@ -475,7 +577,9 @@ function propagationRound(
       if (op.kind !== "store") continue;
       if (op.slot === source) return invalid;
       if (op.slot === slot)
-        return copyOf(block, index, op.value) === source ? valid : invalid;
+        return copyOf(block, index, op.value, op.slot) === source
+          ? valid
+          : invalid;
     }
     return transparent;
   }
@@ -822,5 +926,253 @@ function propagationRound(
     visited,
     rewritten,
     chained,
+  };
+}
+
+interface CopyBridgeRound {
+  readonly fn: FunctionIR;
+  readonly visited: number;
+  readonly rewritten: number;
+}
+
+/** Forward single-read bridge slots directly into their destination slot when
+ * every predecessor of the consuming join block jumps unconditionally to it,
+ * writes the bridge slot without reading or writing the destination afterward,
+ * and no other block writes the bridge slot. Eliminates join-merge copies such
+ * as `b1: st(T, v1); jmp b3 / b2: st(T, v2); jmp b3 / b3: st(D, ld(T))`. */
+function forwardCopyBridges(
+  fn: FunctionIR,
+  budget: number,
+  skipReferenceSlots: boolean,
+): CopyBridgeRound | undefined {
+  const slotCount = fn.slots.length,
+    blockCount = fn.blocks.length;
+  let visited = slotCount + blockCount;
+  if (visited > budget) return undefined;
+  const opaque = new Uint8Array(slotCount),
+    loads = new Uint32Array(slotCount),
+    exPred = new Uint8Array(blockCount),
+    preds: number[][] = [],
+    storeBlocks: number[][] = [];
+  for (let i = 0; i < blockCount; i++) preds.push([]);
+  for (let i = 0; i < slotCount; i++) storeBlocks.push([]);
+  for (const parameter of fn.parameters)
+    if (parameter !== undefined) opaque[parameter] = 1;
+  if (fn.receiverSlot !== undefined) opaque[fn.receiverSlot] = 1;
+  for (const block of fn.blocks) {
+    if (block === undefined) throw "copy bridge block invariant";
+    for (const op of block.instructions) {
+      if (op === undefined) throw "copy bridge instruction invariant";
+      if (++visited > budget) return undefined;
+      if (op.kind === "load") loads[op.slot] = (loads[op.slot] ?? 0) + 1;
+      else if (op.kind === "store") {
+        const list = storeBlocks[op.slot];
+        if (list !== undefined && list[list.length - 1] !== block.id)
+          list.push(block.id);
+      }
+    }
+    const term = block.terminator;
+    if (term.kind === "jump") {
+      const list = preds[term.target];
+      if (list !== undefined) list.push(block.id);
+    } else if (
+      term.kind === "branch" ||
+      term.kind === "record" ||
+      term.kind === "record-cell" ||
+      term.kind === "cell"
+    ) {
+      const cList = preds[term.consequent];
+      if (cList !== undefined) cList.push(block.id);
+      if (term.alternate !== term.consequent) {
+        const aList = preds[term.alternate];
+        if (aList !== undefined) aList.push(block.id);
+      }
+    }
+    if (
+      term.kind === "record" ||
+      term.kind === "record-cell" ||
+      term.kind === "cell"
+    )
+      opaque[term.slot] = 1;
+    const ex = block.exception;
+    if (ex !== undefined) {
+      opaque[ex.slot] = 1;
+      exPred[ex.target] = 1;
+    }
+  }
+  const tempToDest = new Int32Array(slotCount).fill(-1),
+    claimed = new Uint8Array(slotCount),
+    removedStores = new Map<number, Set<number>>();
+  let rewritten = 0;
+  for (const block of fn.blocks) {
+    if (block === undefined) throw "copy bridge block invariant";
+    if (
+      block.id === fn.entry ||
+      block.exception !== undefined ||
+      exPred[block.id] === 1
+    )
+      continue;
+    const blockPreds = preds[block.id];
+    if (blockPreds === undefined || blockPreds.length === 0) continue;
+    const loadSlotById = new Map<number, number>();
+    for (let si = 0; si < block.instructions.length; si++) {
+      const op = block.instructions[si];
+      if (op === undefined) throw "copy bridge instruction invariant";
+      if (op.kind === "load") {
+        loadSlotById.set(op.id, op.slot);
+        continue;
+      }
+      if (op.kind !== "store") continue;
+      const tempSlot = loadSlotById.get(op.value);
+      if (tempSlot === undefined) continue;
+      const destSlot = op.slot;
+      if (
+        tempSlot === destSlot ||
+        opaque[tempSlot] === 1 ||
+        claimed[tempSlot] === 1 ||
+        claimed[destSlot] === 1 ||
+        loads[tempSlot] !== 1
+      )
+        continue;
+      const slotType = fn.slots[tempSlot];
+      if (slotType === undefined || slotType !== fn.slots[destSlot]) continue;
+      if (skipReferenceSlots && isReferenceSlot(slotType)) continue;
+      const writers = storeBlocks[tempSlot];
+      if (writers === undefined || writers.length !== blockPreds.length)
+        continue;
+      // Ensure no load/store of destSlot and no store of tempSlot precede si.
+      let ok = true;
+      for (let k = 0; k < si; k++) {
+        if (++visited > budget) return undefined;
+        const prior = block.instructions[k];
+        if (prior === undefined) throw "copy bridge instruction invariant";
+        if (
+          (prior.kind === "load" || prior.kind === "store") &&
+          prior.slot === destSlot
+        ) {
+          ok = false;
+          break;
+        }
+        if (prior.kind === "store" && prior.slot === tempSlot) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      // Every predecessor must jump directly to block, write tempSlot, and not
+      // touch destSlot after its first write to tempSlot.
+      for (const pid of blockPreds) {
+        if (pid === undefined || pid === block.id) {
+          ok = false;
+          break;
+        }
+        if (writers.indexOf(pid) < 0) {
+          ok = false;
+          break;
+        }
+        const pred = fn.blocks[pid];
+        if (pred === undefined || pred.exception !== undefined) {
+          ok = false;
+          break;
+        }
+        const predTerm = pred.terminator;
+        if (predTerm.kind !== "jump" || predTerm.target !== block.id) {
+          ok = false;
+          break;
+        }
+        let seenTemp = false;
+        for (const pOp of pred.instructions) {
+          if (pOp === undefined) throw "copy bridge instruction invariant";
+          if (++visited > budget) return undefined;
+          if (pOp.kind === "store" && pOp.slot === tempSlot) {
+            seenTemp = true;
+            continue;
+          }
+          if (
+            seenTemp &&
+            (pOp.kind === "load" || pOp.kind === "store") &&
+            pOp.slot === destSlot
+          ) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok || !seenTemp) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      claimed[tempSlot] = 1;
+      claimed[destSlot] = 1;
+      tempToDest[tempSlot] = destSlot;
+      let removed = removedStores.get(block.id);
+      if (removed === undefined) {
+        removed = new Set<number>();
+        removedStores.set(block.id, removed);
+      }
+      removed.add(si);
+      rewritten++;
+    }
+  }
+  if (rewritten === 0) return { fn, visited, rewritten: 0 };
+  const blocks: Block[] = [];
+  for (const block of fn.blocks) {
+    if (block === undefined) throw "copy bridge block invariant";
+    const dropSet = removedStores.get(block.id);
+    let instructions: Instruction[] | undefined;
+    for (let index = 0; index < block.instructions.length; index++) {
+      const op = block.instructions[index];
+      if (op === undefined) throw "copy bridge instruction invariant";
+      if (dropSet !== undefined && dropSet.has(index)) {
+        if (instructions === undefined)
+          instructions = block.instructions.slice(0, index);
+        continue;
+      }
+      if (
+        (op.kind === "load" || op.kind === "store") &&
+        (tempToDest[op.slot] ?? -1) >= 0
+      ) {
+        const dest = tempToDest[op.slot] ?? -1;
+        if (instructions === undefined)
+          instructions = block.instructions.slice(0, index);
+        instructions.push({ ...op, slot: dest });
+        continue;
+      }
+      if (instructions !== undefined) instructions.push(op);
+    }
+    blocks.push(
+      instructions === undefined ? block : { ...block, instructions },
+    );
+  }
+  const debug = fn.debug;
+  let debugSlots: SlotBinding[] | undefined;
+  if (debug !== undefined && debug.slots.length > 0) {
+    for (const binding of debug.slots) {
+      if (binding === undefined) throw "copy debug slot invariant";
+      const destSlot = tempToDest[binding.slot] ?? -1;
+      if (destSlot < 0) continue;
+      if (debugSlots === undefined) debugSlots = debug.slots.slice();
+      let exists = false;
+      for (const entry of debugSlots)
+        if (
+          entry !== undefined &&
+          entry.slot === destSlot &&
+          entry.variable === binding.variable
+        ) {
+          exists = true;
+          break;
+        }
+      if (!exists)
+        debugSlots.push({ slot: destSlot, variable: binding.variable });
+    }
+  }
+  return {
+    fn:
+      debug === undefined || debugSlots === undefined
+        ? { ...fn, blocks }
+        : { ...fn, blocks, debug: { ...debug, slots: debugSlots } },
+    visited,
+    rewritten,
   };
 }

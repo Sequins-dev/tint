@@ -502,3 +502,219 @@ test("copy propagation preserves every loaded value on random graphs", () => {
   // The graphs exercise the rewrite, not only the refusals.
   assert.ok(rewritten > 100, String(rewritten));
 });
+
+test("twin stores of the same SSA value propagate across blocks unless overwritten", () => {
+  const input = fn(
+    ["general", "general", "general", "general"],
+    [
+      block(
+        0,
+        [
+          { kind: "general-none", id: 0, ...s },
+          { kind: "store", slot: 0, value: 0, ...s },
+          { kind: "store", slot: 1, value: 0, ...s },
+          { kind: "general-none", id: 1, ...s },
+          { kind: "store", slot: 2, value: 1, ...s },
+          { kind: "general-null", id: 2, ...s },
+          { kind: "store", slot: 2, value: 2, ...s },
+          { kind: "store", slot: 3, value: 1, ...s },
+        ],
+        { kind: "jump", target: 1, ...s },
+      ),
+      block(
+        1,
+        [
+          { kind: "load", id: 3, slot: 1, ...s },
+          { kind: "load", id: 4, slot: 3, ...s },
+        ],
+        ret,
+      ),
+    ],
+    [],
+  );
+  const result = propagateSlotCopies(input, 10000);
+  assert.ok(result);
+  assert.equal(result.refused, false);
+  // s1 is a twin store of s0 and rewrites to s0; s2 was overwritten before s3
+  // stored v1 so s3 stays.
+  assert.deepEqual(loadSlots(result.fn, 1), [0, 3]);
+});
+
+test("copy-bridge join slots forward directly into their destination", () => {
+  // b1 and b2 both jump unconditionally to b3 after writing bridge slot s2;
+  // b3 copies s2 -> s3. Predecessors should write s3 directly and drop b3's
+  // redundant store.
+  const input = fn(
+    ["general", "general", "general", "general"],
+    [
+      block(0, [{ kind: "constant", id: 0, value: true, ...s }], {
+        kind: "branch",
+        condition: 0,
+        consequent: 1,
+        alternate: 2,
+        ...s,
+      }),
+      block(
+        1,
+        [
+          { kind: "load", id: 1, slot: 0, ...s },
+          { kind: "store", slot: 2, value: 1, ...s },
+        ],
+        { kind: "jump", target: 3, ...s },
+      ),
+      block(
+        2,
+        [
+          { kind: "load", id: 2, slot: 1, ...s },
+          { kind: "store", slot: 2, value: 2, ...s },
+        ],
+        { kind: "jump", target: 3, ...s },
+      ),
+      block(
+        3,
+        [
+          { kind: "load", id: 3, slot: 2, ...s },
+          { kind: "store", slot: 3, value: 3, ...s },
+        ],
+        ret,
+      ),
+    ],
+    [0, 1],
+  );
+  const result = propagateSlotCopies(input, 10000);
+  assert.ok(result);
+  assert.equal(result.refused, false);
+  const b1Stores = result.fn.blocks[1]?.instructions.filter(
+    (op) => op.kind === "store",
+  );
+  const b2Stores = result.fn.blocks[2]?.instructions.filter(
+    (op) => op.kind === "store",
+  );
+  const b3Stores = result.fn.blocks[3]?.instructions.filter(
+    (op) => op.kind === "store",
+  );
+  assert.deepEqual(
+    b1Stores?.map((op) => op.slot),
+    [3],
+  );
+  assert.deepEqual(
+    b2Stores?.map((op) => op.slot),
+    [3],
+  );
+  assert.deepEqual(b3Stores, []);
+
+  // Conflict guard: if a predecessor reads destSlot after writing tempSlot,
+  // forwarding must be skipped.
+  const guarded = fn(
+    ["general", "general", "general", "general"],
+    [
+      block(0, [{ kind: "constant", id: 0, value: true, ...s }], {
+        kind: "branch",
+        condition: 0,
+        consequent: 1,
+        alternate: 2,
+        ...s,
+      }),
+      block(
+        1,
+        [
+          { kind: "load", id: 1, slot: 0, ...s },
+          { kind: "store", slot: 2, value: 1, ...s },
+          { kind: "load", id: 4, slot: 3, ...s },
+        ],
+        { kind: "jump", target: 3, ...s },
+      ),
+      block(
+        2,
+        [
+          { kind: "load", id: 2, slot: 1, ...s },
+          { kind: "store", slot: 2, value: 2, ...s },
+        ],
+        { kind: "jump", target: 3, ...s },
+      ),
+      block(
+        3,
+        [
+          { kind: "load", id: 3, slot: 2, ...s },
+          { kind: "store", slot: 3, value: 3, ...s },
+        ],
+        ret,
+      ),
+    ],
+    [0, 1],
+  );
+  const kept = propagateSlotCopies(guarded, 10000);
+  assert.ok(kept);
+  assert.equal(kept.rewritten, 0);
+});
+
+test("provenRecordReads refusal falls back to propagating non-reference copies", () => {
+  // Reference copy s1 = s0 would break the record-read proof in b2 because b1
+  // rewrites its record check from s1 to s0 while b2 overwrites s0 before its
+  // record-read on s1. The fallback must keep reference loads intact and still
+  // propagate the general copy s4 = s3.
+  const input = fn(
+    ["reference", "reference", "reference", "general", "general", "number"],
+    [
+      block(
+        0,
+        [
+          { kind: "load", id: 0, slot: 3, ...s },
+          { kind: "store", slot: 4, value: 0, ...s },
+          { kind: "load", id: 1, slot: 0, ...s },
+          { kind: "store", slot: 1, value: 1, ...s },
+        ],
+        { kind: "jump", target: 1, ...s },
+      ),
+      block(1, [{ kind: "load", id: 2, slot: 1, ...s }], {
+        kind: "record",
+        object: 2,
+        record: 0,
+        field: 0,
+        operation: "read",
+        slot: 5,
+        consequent: 2,
+        alternate: 3,
+        ...s,
+      }),
+      block(
+        2,
+        [
+          { kind: "load", id: 3, slot: 2, ...s },
+          { kind: "store", slot: 0, value: 3, ...s },
+          { kind: "load", id: 4, slot: 1, ...s },
+          {
+            kind: "record-read",
+            id: 5,
+            object: 4,
+            record: 0,
+            field: 0,
+            ...s,
+          },
+          { kind: "load", id: 6, slot: 4, ...s },
+        ],
+        ret,
+      ),
+      block(3, [], { kind: "trap", ...s }),
+    ],
+    [0, 2, 3],
+  );
+  const module = {
+    records: [
+      {
+        byteLength: 24,
+        fields: [{ offset: 8, type: "number" as const, mutable: false }],
+      },
+    ],
+    functions: [input],
+  };
+  assert.ok(verify(module).ok);
+  const result = propagateSlotCopies(input, 100000);
+  assert.ok(result);
+  assert.equal(result.refused, false);
+  // Reference loads stay on s1 so record-read stays verified, while general
+  // slot 4 rewrites to its source slot 3.
+  assert.deepEqual(loadSlots(result.fn, 1), [1]);
+  assert.deepEqual(loadSlots(result.fn, 2), [2, 1, 3]);
+  assert.ok(verify({ ...module, functions: [result.fn] }).ok);
+});

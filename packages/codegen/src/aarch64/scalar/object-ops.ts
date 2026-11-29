@@ -925,9 +925,10 @@ export function emitPropertyAccess(
           if (!bothHomed) {
             stackWords.clear();
             generalPair(9, offset, false);
+          } else {
+            stackWords.clear();
           }
           hitDoneAt = instructions.length;
-          stackWords.clear();
         } else {
           if (cold || op.entries === 1) {
             entryPair(siteShape.offset);
@@ -1095,6 +1096,12 @@ export function emitPropertyAccess(
             op: "b",
             displacement: (instructions.length - hit) * 4,
           });
+          // Both the hit path and the absent miss path end by storing x9/x10
+          // into `[sp, #offset]`, so those frame words remain resident in x9/x10.
+          if (tagHome === 0 && payloadHome === 0 && offset + 8 <= 32760) {
+            stackWords.set(offset, 9);
+            stackWords.set(offset + 8, 10);
+          }
         }
         const owner = fn.id;
         if (stringCold) {

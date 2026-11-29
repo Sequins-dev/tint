@@ -5274,16 +5274,9 @@ function emitModuleForms(
       (homes?.[target / 8] ?? 0) === 0 &&
       (homes?.[target / 8 + 1] ?? 0) === 0
     ) {
-      if (source <= 504 && target <= 504) {
+      if (currentHasScriptOps || (source <= 504 && target <= 504)) {
         generalPair(9, source, true);
         generalPair(9, target, false);
-        return;
-      }
-      if (currentHasScriptOps) {
-        rawLoad(9, source);
-        rawLoad(10, source + 8);
-        rawStore(9, target);
-        rawStore(10, target + 8);
         return;
       }
     }
