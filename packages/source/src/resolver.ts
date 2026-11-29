@@ -83,6 +83,9 @@ export const nodeBuiltins: {
   readonly assertStrict: SourceNodeBuiltin;
   readonly buffer: SourceNodeBuiltin;
   readonly console: SourceNodeBuiltin;
+  readonly childProcess: SourceNodeBuiltin;
+  readonly tty: SourceNodeBuiltin;
+
   readonly crypto: NodeBuiltin;
   readonly events: SourceNodeBuiltin;
   readonly ffi: SourceNodeBuiltin;
@@ -95,6 +98,9 @@ export const nodeBuiltins: {
   readonly pathWin32: SourceNodeBuiltin;
   readonly process: SourceNodeBuiltin;
   readonly querystring: SourceNodeBuiltin;
+  readonly readline: SourceNodeBuiltin;
+  readonly readlinePromises: SourceNodeBuiltin;
+
   readonly stream: SourceNodeBuiltin;
   readonly streamPromises: SourceNodeBuiltin;
   readonly streamWeb: SourceNodeBuiltin;
@@ -201,6 +207,24 @@ export const nodeBuiltins: {
     specifier: "node:fs/promises",
     source: "packages/native-runtime/src/node/fs-promises.ts",
   },
+  childProcess: {
+    specifier: "node:child_process",
+    source: "packages/native-runtime/src/node/child-process.ts",
+  },
+  tty: {
+    specifier: "node:tty",
+    source: "packages/native-runtime/src/node/tty.ts",
+  },
+
+  readline: {
+    specifier: "node:readline",
+    source: "packages/native-runtime/src/node/readline.ts",
+  },
+  readlinePromises: {
+    specifier: "node:readline/promises",
+    source: "packages/native-runtime/src/node/readline-promises.ts",
+  },
+
   vm: { specifier: "node:vm" },
   os: { specifier: "node:os" },
   module: {
@@ -286,6 +310,12 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.pathWin32,
   nodeBuiltins.process,
   nodeBuiltins.querystring,
+  nodeBuiltins.childProcess,
+  nodeBuiltins.tty,
+
+  nodeBuiltins.readline,
+  nodeBuiltins.readlinePromises,
+
   nodeBuiltins.stream,
   nodeBuiltins.streamPromises,
   nodeBuiltins.streamWeb,

@@ -730,7 +730,8 @@ function withForeignRuntimes(
     nodeScheduling = false,
     nodePathCwd = false,
     nodeModuleHost = false,
-    nodeFsSyscalls = false;
+    nodeFsSyscalls = false,
+    nodePosixProcess = false;
   const scheduling = foreignRuntimeModules.nodeScheduling;
   const osDarwin = "packages/native-runtime/src/node/os-darwin-host.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux-host.ts";
@@ -742,6 +743,7 @@ function withForeignRuntimes(
     ids.has(scheduling) ||
     ids.has(foreignRuntimeModules.nodeModuleHost) ||
     ids.has(foreignRuntimeModules.nodeFsSyscalls) ||
+    ids.has(foreignRuntimeModules.nodePosixProcess) ||
     ids.has(foreignRuntimeModules.nodePathCwd) ||
     ids.has(osDarwin) ||
     ids.has(osLinux)
@@ -768,6 +770,9 @@ function withForeignRuntimes(
     nodePathCwd = reachable.includes(foreignRuntimeModules.nodePathCwd);
     nodeModuleHost = reachable.includes(foreignRuntimeModules.nodeModuleHost);
     nodeFsSyscalls = reachable.includes(foreignRuntimeModules.nodeFsSyscalls);
+    nodePosixProcess = reachable.includes(
+      foreignRuntimeModules.nodePosixProcess,
+    );
     if (reachable.includes(osDarwin)) nodeOs = osDarwin;
     else if (reachable.includes(osLinux)) nodeOs = osLinux;
   }
@@ -779,6 +784,7 @@ function withForeignRuntimes(
     !nodeScheduling &&
     !nodeModuleHost &&
     !nodeFsSyscalls &&
+    !nodePosixProcess &&
     nodeOs === undefined &&
     !nodePathCwd
   )
@@ -804,6 +810,17 @@ function withForeignRuntimes(
     runtimes.push({
       module: foreignRuntimeModules.nodeFsSyscalls,
       namespace: "node-fs-syscalls",
+      retainedExports: [],
+    });
+  if (
+    nodePosixProcess &&
+    !runtimes.some(
+      (runtime) => runtime?.module === foreignRuntimeModules.nodePosixProcess,
+    )
+  )
+    runtimes.push({
+      module: foreignRuntimeModules.nodePosixProcess,
+      namespace: "node-posix-process",
       retainedExports: [],
     });
   if (nodeOs !== undefined) {

@@ -48,6 +48,8 @@ const openSSL: CLibraryImage = {
  * additions) is rejected. */
 export const cLibraryManifest: readonly CLibraryManifestEntry[] = [
   { module: "tint:c/posix-fs", darwin: libSystem, linux: glibc },
+  { module: "tint:c/posix-process", darwin: libSystem, linux: glibc },
+
   {
     module: "tint:c/posix-fs-errno",
     darwin: { ...libSystem, optional: true, runtimeResolved: true },

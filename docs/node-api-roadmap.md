@@ -135,6 +135,15 @@ non-UTF-8 names, and promise watcher queue options remain follow-ups. Async
 directory handles iterate the M3.P1 snapshot. FileHandle line iteration is
 deferred until `node:readline` is available.
 
+M3.P3 adds portable ESM front ends for child processes, terminals, and
+readline. Darwin and Linux use generated POSIX declarations for process
+launch, wait and signal operations and for terminal modes and dimensions.
+Child handles and terminal resize observations use isolate timers.
+Node IPC, descriptor arrays beyond standard I/O, and Windows process
+and terminal support remain follow-ups. Readline supports line input,
+questions and basic terminal editing. Full key-sequence decoding and
+asynchronous completion are follow-ups.
+
 ## Milestone 4 · Network I/O
 
 Generalize F2 kqueue/epoll readiness for read, write, EOF and hangup with

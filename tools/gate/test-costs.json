@@ -113,6 +113,10 @@
   "tools/node-module-runtime.test.ts": 180,
   "tools/node-observability.test.ts": 200,
   "tools/node-path-url.test.ts": 165,
+  "tools/node-process-tty-runtime.test.ts": 200,
+
+  "tools/node-readline-runtime.test.ts": 150,
+
   "tools/node-process-timers-console.test.ts": 145,
   "tools/node-streams.test.ts": 214,
   "tools/node-test-runtime.test.ts": 169,
