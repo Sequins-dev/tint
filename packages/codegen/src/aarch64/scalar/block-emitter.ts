@@ -124,6 +124,7 @@ import {
 import {
   emitElementAccess,
   emitGlobalCell,
+  emitGlobalChain,
   emitPropertyAccess,
   emitRecordNew,
   emitScriptEntry,
@@ -4444,6 +4445,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         }
         case "global-cell": {
           emitGlobalCell(objectOpsCtx(), op);
+          break;
+        }
+        case "global-chain": {
+          emitGlobalChain(objectOpsCtx(), op, directGeneralTarget, fusion);
           break;
         }
         case "element-load":

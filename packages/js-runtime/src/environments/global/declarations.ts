@@ -3,6 +3,7 @@ import {
   createMutableBinding,
   createImmutableBinding,
 } from "../records/index.ts";
+import { bumpPropertyEpoch } from "../../objects/index.ts";
 import {
   hasRestrictedGlobalProperty,
   canDeclareGlobalVar,
@@ -161,6 +162,7 @@ export function instantiateGlobalDeclarations<Key, Value>(
       createImmutableBinding<Value>(record.lexical, declaration.name, true);
     else createMutableBinding<Value>(record.lexical, declaration.name, false);
     record.lexicalEpoch++;
+    bumpPropertyEpoch();
   }
   for (let i = functions.length - 1; i >= 0; i--) {
     const declaration = functions[i];

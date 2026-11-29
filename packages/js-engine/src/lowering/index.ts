@@ -129,6 +129,8 @@ export const propertyCacheNames: readonly string[] = [
   "cachedInheritedPropertyValue",
   "absentPropertyValue",
   "cachedPropertyStore",
+  "cachedGlobalChain",
+  "absentGlobalChainValue",
   "propertySlotWord",
   "readPropertyValueSlot",
   "writePropertyValueSlot",
@@ -178,7 +180,8 @@ export interface PropertyCacheBinding {
     | "activation-argument"
     | "script-call-entry"
     | "script-construct-entry"
-    | "global-cell";
+    | "global-cell"
+    | "global-chain";
   readonly field?: string;
   readonly count?: number;
   readonly siteField?: string;
@@ -220,6 +223,8 @@ export function propertyCacheBindings(
       entries: propertyInheritedCacheEntries,
     },
     { module, name: "absentPropertyValue", operation: "absent-test" },
+    { module, name: "cachedGlobalChain", operation: "global-chain" },
+    { module, name: "absentGlobalChainValue", operation: "absent-test" },
     {
       module,
       name: "cachedPropertyStore",
@@ -1418,6 +1423,12 @@ function lowerScriptEntry(
   const sharedObjectLiteralSites = new Map<string, number>();
   const constructSiteInitializers: Expression[] = [];
   const sharedConstructSites = new Map<string, number>();
+  const globalChainInitializers: Expression[] = [];
+  const sharedGlobalChains = new Map<string, number>();
+  const mutatedGlobalChains =
+    !dynamicBindings && !compactResults
+      ? collectMutatedGlobalChains(script.statements)
+      : new Set<string>();
   const inlineCandidatePlan: InlineCandidatePlan | undefined =
     nativeScriptCalls &&
     !compactResults &&
@@ -1523,6 +1534,8 @@ function lowerScriptEntry(
     appendStatements(tables, slotTable("$oc", objectLiteralSiteInitializers));
     if (constructSiteInitializers.length > 0)
       appendStatements(tables, slotTable("$cs", constructSiteInitializers));
+    if (globalChainInitializers.length > 0)
+      appendStatements(tables, slotTable("$gch", globalChainInitializers));
     if (functionCandidateInitializers.length > 0)
       appendStatements(
         tables,
@@ -1575,6 +1588,43 @@ function lowerScriptEntry(
     );
     if (sharedKey !== undefined) sharedConstructSites.set(sharedKey, index);
     return slotField("$cs", index, span);
+  }
+  /** A shared epoch-guarded cache record for a static global-root member chain. */
+  function globalChainCache(chainKey: string, span: Span): Expression {
+    const existing = sharedGlobalChains.get(chainKey);
+    if (existing !== undefined) return slotField("$gch", existing, span);
+    const index = globalChainInitializers.length;
+    globalChainInitializers.push(
+      runtimeCall("createGlobalChainCache", [], generated),
+    );
+    sharedGlobalChains.set(chainKey, index);
+    return slotField("$gch", index, span);
+  }
+  function globalChainAllowed(
+    rootName: string,
+    rootSpan: Span,
+    props: readonly string[],
+  ): string | undefined {
+    if (
+      dynamicBindings ||
+      compactResults ||
+      (entryKind !== "script" && entryKind !== "module") ||
+      props.length === 0 ||
+      props.length > 4
+    )
+      return undefined;
+    if (localSlot(rootSpan) !== undefined) return undefined;
+    if (fixedCellReferences.has(rootSpan.start)) return undefined;
+    const gKey = String(rootSpan.start) + ":" + String(rootSpan.end);
+    if (!globalIdentifierSites.has(gKey)) return undefined;
+    let prefix = rootName;
+    for (let i = 0; i < props.length; i++) {
+      const prop = props[i];
+      if (prop === undefined) return undefined;
+      prefix = prefix + "." + prop;
+      if (mutatedGlobalChains.has(prefix)) return undefined;
+    }
+    return prefix;
   }
   /** A site record for an object literal of static-key data definitions. */
   function objectLiteralSite(keys: readonly string[], span: Span): Expression {
@@ -5070,6 +5120,63 @@ function lowerScriptEntry(
           return id(valName, s);
         }
         return undefined;
+      },
+      emitGlobalChain: (
+        out: Statement[],
+        rootName: string,
+        rootSpan: Span,
+        props: readonly string[],
+        s: Span,
+        bailLabel: string,
+      ): Expression | undefined => {
+        const chainKey = globalChainAllowed(rootName, rootSpan, props);
+        if (chainKey === undefined) return undefined;
+        const siteName = "$igcs" + serial++;
+        const valName = "$igcv" + serial++;
+        out.push({
+          ...at(s),
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              ...at(s),
+              name: siteName,
+              type: undefined,
+              initializer: globalChainCache(chainKey, s),
+            },
+          ],
+        });
+        out.push({
+          ...at(s),
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              ...at(s),
+              name: valName,
+              type: named("unknown"),
+              initializer: runtimeCall(
+                "cachedGlobalChain",
+                [id(siteName, s)],
+                s,
+              ),
+            },
+          ],
+        });
+        out.push({
+          ...at(s),
+          kind: "if",
+          test: runtimeCall(
+            "absentGlobalChainValue",
+            [id(valName, s), id(siteName, s)],
+            s,
+          ),
+          consequent: { ...at(s), kind: "break", label: bailLabel },
+          alternate: undefined,
+        });
+        return id(valName, s);
       },
       markElementAccess: (): void => {
         usesElementAccess = true;
@@ -10868,6 +10975,88 @@ function lowerScriptEntry(
             return id(res.name, node);
           }
         }
+        if (
+          node.kind === "member" &&
+          !node.optional &&
+          !node.private &&
+          functionDepth > 0 &&
+          !dynamicBindings &&
+          !compactResults &&
+          (entryKind === "script" || entryKind === "module")
+        ) {
+          const revProps: string[] = [node.property];
+          let baseExpr: Expression = node.object;
+          while (
+            baseExpr.kind === "member" &&
+            !baseExpr.optional &&
+            !baseExpr.private &&
+            revProps.length < 4
+          ) {
+            revProps.push(baseExpr.property);
+            baseExpr = baseExpr.object;
+          }
+          if (baseExpr.kind === "identifier" && baseExpr.name !== "undefined") {
+            const props: string[] = [];
+            for (let i = revProps.length - 1; i >= 0; i--) {
+              const p = revProps[i];
+              if (p !== undefined) props.push(p);
+            }
+            const chainKey = globalChainAllowed(baseExpr.name, baseExpr, props);
+            if (chainKey !== undefined) {
+              const site = temporary(globalChainCache(chainKey, node));
+              const resName = "$gcv" + serial++;
+              statements.push({
+                ...at(node),
+                kind: "variable",
+                mode: "let",
+                exported: false,
+                declarations: [
+                  {
+                    ...at(node),
+                    name: resName,
+                    type: named("unknown"),
+                    initializer: runtimeCall(
+                      "cachedGlobalChain",
+                      [copyIdentifier(site, node)],
+                      node,
+                    ),
+                  },
+                ],
+              });
+              const keyExprs: Expression[] = [];
+              for (const prop of props) keyExprs.push(text(prop, node));
+              const rootScope =
+                entryKind === "module" ? id("$globalScope") : id("$scope");
+              statements.push({
+                ...at(node),
+                kind: "if",
+                test: runtimeCall(
+                  "absentGlobalChainValue",
+                  [id(resName, node), copyIdentifier(site, node)],
+                  node,
+                ),
+                consequent: assignTo(
+                  resName,
+                  call(
+                    "resolveGlobalChain",
+                    [
+                      rootScope,
+                      text(baseExpr.name, node),
+                      { ...at(node), kind: "array", elements: keyExprs },
+                      { ...at(node), kind: "boolean", value: strict },
+                      id("$errors", node),
+                      copyIdentifier(site, node),
+                    ],
+                    node,
+                  ),
+                  node,
+                ),
+                alternate: undefined,
+              });
+              return id(resName, node);
+            }
+          }
+        }
         return readAssignment(captureAssignment(node));
       }
       case "new": {
@@ -14571,6 +14760,7 @@ function lowerScriptEntry(
     usesObjectLiterals,
     usesSmallArrays,
     usesUnaryFallback,
+    globalChainInitializers.length !== 0,
   );
   const output: Statement[] = imports.map((declaration): Statement => ({
     ...generated,
@@ -15143,4 +15333,247 @@ function lowerScriptEntry(
     body: contextualBody,
   });
   return finishOutput({ ...at(script), imports, statements: output }, "Script");
+}
+
+/** Collect static member-chain prefixes (`A.B`, `A.B.C`) mutated inside any
+ * function body or loop so `GlobalChainCache` avoids caching dynamically
+ * mutated globals (while still caching top-level initialized namespaces like
+ * `Flog.RayTracer.Vector`, `Direction.FORWARD`, and `Strength.REQUIRED`). */
+function collectMutatedGlobalChains(
+  statements: readonly Statement[],
+): Set<string> {
+  const mutated = new Set<string>();
+  const stmtStack: Statement[] = [];
+  const stmtActive: boolean[] = [];
+  const exprStack: Expression[] = [];
+  const exprActive: boolean[] = [];
+
+  function pushStmt(s: Statement | undefined, active: boolean): void {
+    if (s === undefined) return;
+    stmtStack.push(s);
+    stmtActive.push(active);
+  }
+  function pushExpr(e: Expression | undefined, active: boolean): void {
+    if (e === undefined) return;
+    exprStack.push(e);
+    exprActive.push(active);
+  }
+  function recordChainTarget(target: Expression): void {
+    let cur = target;
+    while (cur.kind === "group") cur = cur.expression;
+    if (cur.kind !== "member" || cur.optional || cur.private) return;
+    const revProps: string[] = [cur.property];
+    let base: Expression = cur.object;
+    while (
+      base.kind === "member" &&
+      !base.optional &&
+      !base.private &&
+      revProps.length < 4
+    ) {
+      revProps.push(base.property);
+      base = base.object;
+    }
+    if (base.kind !== "identifier") return;
+    let prefix = base.name;
+    for (let i = revProps.length - 1; i >= 0; i--) {
+      const p = revProps[i];
+      if (p === undefined) break;
+      prefix = prefix + "." + p;
+      mutated.add(prefix);
+    }
+  }
+
+  for (const s of statements) pushStmt(s, false);
+
+  while (stmtStack.length > 0 || exprStack.length > 0) {
+    while (stmtStack.length > 0) {
+      const stmt = stmtStack.pop();
+      const active = stmtActive.pop() === true;
+      if (stmt === undefined) continue;
+      switch (stmt.kind) {
+        case "block":
+          for (const inner of stmt.statements) pushStmt(inner, active);
+          break;
+        case "expression":
+          pushExpr(stmt.expression, active);
+          break;
+        case "return":
+          pushExpr(stmt.expression, active);
+          break;
+        case "throw":
+          pushExpr(stmt.expression, active);
+          break;
+        case "variable":
+          for (const d of stmt.declarations)
+            if (d !== undefined) pushExpr(d.initializer, active);
+          break;
+        case "if":
+          pushExpr(stmt.test, active);
+          pushStmt(stmt.consequent, active);
+          pushStmt(stmt.alternate, active);
+          break;
+        case "while":
+        case "do-while":
+          pushExpr(stmt.test, true);
+          pushStmt(stmt.body, true);
+          break;
+        case "for": {
+          const init = stmt.initializer;
+          if (init !== undefined) {
+            if (init.kind === "variable") {
+              for (const d of init.declarations)
+                if (d !== undefined) pushExpr(d.initializer, active);
+            } else if (init.kind === "expression")
+              pushExpr(init.expression, active);
+            else pushStmt(init, active);
+          }
+          pushExpr(stmt.test, true);
+          pushExpr(stmt.update, true);
+          pushStmt(stmt.body, true);
+          break;
+        }
+        case "for-of":
+        case "for-in":
+          pushExpr(stmt.iterable, active);
+          pushStmt(stmt.body, true);
+          break;
+        case "switch":
+          pushExpr(stmt.expression, active);
+          for (const c of stmt.clauses) {
+            if (c === undefined) continue;
+            pushExpr(c.test, active);
+            for (const inner of c.statements) pushStmt(inner, active);
+          }
+          break;
+        case "try": {
+          pushStmt(stmt.body, active);
+          const handler = stmt.handler;
+          if (handler !== undefined) pushStmt(handler.body, active);
+          pushStmt(stmt.finalizer, active);
+          break;
+        }
+        case "label":
+          pushStmt(stmt.body, active);
+          break;
+        case "with":
+          pushExpr(stmt.object, active);
+          pushStmt(stmt.body, active);
+          break;
+        case "function":
+          pushStmt(stmt.body, true);
+          break;
+        case "class":
+          pushExpr(stmt.definition.heritage, active);
+          for (const m of stmt.definition.elements) {
+            if (m === undefined) continue;
+            if (m.kind === "static-block") pushStmt(m.body, active);
+            else if (m.kind === "method") pushStmt(m.body, true);
+            else if (m.kind === "field") pushExpr(m.initializer, true);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+    while (exprStack.length > 0) {
+      const expr = exprStack.pop();
+      const active = exprActive.pop() === true;
+      if (expr === undefined) continue;
+      switch (expr.kind) {
+        case "group":
+          pushExpr(expr.expression, active);
+          break;
+        case "await":
+          pushExpr(expr.expression, active);
+          break;
+        case "yield":
+          pushExpr(expr.expression, active);
+          break;
+        case "unary":
+          if (active && expr.operator === "delete")
+            recordChainTarget(expr.operand);
+          pushExpr(expr.operand, active);
+          break;
+        case "update":
+          if (active) recordChainTarget(expr.target);
+          pushExpr(expr.target, active);
+          break;
+        case "assignment":
+        case "compound":
+          if (active) recordChainTarget(expr.target);
+          pushExpr(expr.target, active);
+          pushExpr(expr.value, active);
+          break;
+        case "binary":
+          pushExpr(expr.left, active);
+          pushExpr(expr.right, active);
+          break;
+        case "conditional":
+          pushExpr(expr.test, active);
+          pushExpr(expr.consequent, active);
+          pushExpr(expr.alternate, active);
+          break;
+        case "member":
+          pushExpr(expr.object, active);
+          break;
+        case "index":
+          pushExpr(expr.object, active);
+          pushExpr(expr.index, active);
+          break;
+        case "call":
+        case "new":
+          pushExpr(expr.callee, active);
+          for (const arg of expr.arguments)
+            if (arg !== undefined)
+              pushExpr(arg.kind === "spread" ? arg.value : arg, active);
+          break;
+        case "array":
+          for (const el of expr.elements)
+            if (el !== undefined && el.kind !== "elision")
+              pushExpr(el.kind === "spread" ? el.value : el, active);
+          break;
+        case "object":
+          for (const prop of expr.properties) {
+            if (prop === undefined) continue;
+            if (prop.kind === "spread") pushExpr(prop.value, active);
+            else {
+              pushExpr(prop.keyExpression, active);
+              pushExpr(prop.value, active);
+            }
+          }
+          break;
+        case "template-expression":
+          for (const sub of expr.substitutions) pushExpr(sub, active);
+          break;
+        case "tagged-template":
+          pushExpr(expr.tag, active);
+          for (const sub of expr.template.substitutions) pushExpr(sub, active);
+          break;
+        case "private-in":
+          pushExpr(expr.object, active);
+          break;
+        case "function-expression":
+          pushStmt(expr.body, true);
+          break;
+        case "arrow": {
+          const body = expr.body;
+          if (body.kind === "block") pushStmt(body, true);
+          else pushExpr(body, true);
+          break;
+        }
+        case "class-expression":
+          pushExpr(expr.definition.heritage, active);
+          for (const m of expr.definition.elements) {
+            if (m === undefined) continue;
+            if (m.kind === "static-block") pushStmt(m.body, active);
+            else if (m.kind === "method") pushStmt(m.body, true);
+            else if (m.kind === "field") pushExpr(m.initializer, true);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  return mutated;
 }

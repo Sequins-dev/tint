@@ -88,6 +88,7 @@ export function scriptRuntimeImports(
   usesObjectLiterals: boolean = false,
   usesSmallArrays: boolean = false,
   usesUnaryFallback: boolean = false,
+  usesGlobalChains: boolean = false,
 ): readonly ImportDeclaration[] {
   if (
     (usesImportMeta && declarations !== "module") ||
@@ -317,6 +318,13 @@ export function scriptRuntimeImports(
               "cachedPropertyStore",
             ]
           : []),
+        ...(usesGlobalChains || declarations === "all"
+          ? [
+              "createGlobalChainCache",
+              "cachedGlobalChain",
+              "absentGlobalChainValue",
+            ]
+          : []),
         "readObjectValuePropertyKey",
         ...(usesIndexedWrites ? ["writeObjectValuePropertyKey"] : []),
         ...(usesElementAccess || declarations === "all"
@@ -409,6 +417,9 @@ export function scriptRuntimeImports(
         "getIdentifierValue",
         "createGlobalIdentifierCache",
         "cachedGlobalIdentifierCell",
+        ...(usesGlobalChains || declarations === "all"
+          ? ["resolveGlobalChain"]
+          : []),
         "getBindingReference",
         "getBindingReferenceForTypeof",
         "putBindingReference",

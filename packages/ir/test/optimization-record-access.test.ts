@@ -524,3 +524,149 @@ test("general-record-is and record-has narrow subsequent reads and fold redundan
     ),
   );
 });
+
+test("global-cell with cellRecord proves Descriptor layout for direct record-read and dataflow guards", () => {
+  const s = { start: 0, end: 0 };
+  const module: ModuleIR = {
+    records: [
+      // 0: EnvironmentScope
+      {
+        byteLength: 32,
+        fields: [
+          { type: "optional-reference", offset: 8, mutable: true },
+          { type: "optional-reference", offset: 16, mutable: true },
+          { type: "reference", offset: 24, mutable: false },
+        ],
+      },
+      // 1: GlobalEnvironment
+      {
+        byteLength: 24,
+        fields: [
+          { type: "number", offset: 8, mutable: true },
+          { type: "reference", offset: 16, mutable: false },
+        ],
+      },
+      // 2: OrdinaryObject (global.object)
+      {
+        byteLength: 16,
+        fields: [{ type: "number", offset: 8, mutable: true }],
+      },
+      // 3: GlobalIdentifierCache
+      {
+        byteLength: 40,
+        fields: [
+          { type: "optional-reference", offset: 8, mutable: true },
+          { type: "number", offset: 16, mutable: true },
+          { type: "number", offset: 24, mutable: true },
+          { type: "optional-reference", offset: 32, mutable: true },
+        ],
+      },
+      // 4: Descriptor (cellRecord)
+      {
+        byteLength: 24,
+        fields: [{ type: "general", offset: 8, mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "readGlobalCell",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["reference", "reference", "optional-reference", "general"],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...s },
+              { kind: "load", id: 1, slot: 1, ...s },
+              {
+                kind: "global-cell",
+                id: 2,
+                scope: 0,
+                cache: 1,
+                scopeRecord: 0,
+                declarativeField: 0,
+                objectField: 1,
+                globalField: 2,
+                globalRecord: 1,
+                lexicalEpochField: 0,
+                globalObjectField: 1,
+                globalObjectRecord: 2,
+                propertyEpochField: 0,
+                cacheRecord: 3,
+                cacheGlobalField: 0,
+                cacheLexicalEpochField: 1,
+                cacheObjectEpochField: 2,
+                cacheCellField: 3,
+                cellRecord: 4,
+                ...s,
+              },
+              { kind: "store", slot: 2, value: 2, ...s },
+              { kind: "reference-none", id: 3, ...s },
+              {
+                kind: "binary",
+                id: 8,
+                operator: "!==",
+                left: 2,
+                right: 3,
+                ...s,
+              },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 8,
+              consequent: 1,
+              alternate: 3,
+              ...s,
+            },
+          },
+          {
+            id: 1,
+            instructions: [
+              { kind: "load", id: 4, slot: 2, ...s },
+              { kind: "reference-value", id: 5, value: 4, ...s },
+            ],
+            terminator: {
+              kind: "record",
+              object: 5,
+              record: 4,
+              field: 0,
+              operation: "read",
+              slot: 3,
+              consequent: 2,
+              alternate: 3,
+              ...s,
+            },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "load", id: 6, slot: 3, ...s }],
+            terminator: { kind: "return", value: 6, ...s },
+          },
+          {
+            id: 3,
+            instructions: [{ kind: "general-none", id: 7, ...s }],
+            terminator: { kind: "return", value: 7, ...s },
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(verify(module), { ok: true });
+  const lowered = lowerProvenRecordReads(module, 100000);
+  assert.ok(lowered);
+  assert.equal(lowered.rewritten, 1);
+  assert.deepEqual(verify(lowered.module), { ok: true });
+  const fn = lowered.module.functions[0]!;
+  assert.ok(
+    fn.blocks.some((b) =>
+      b.instructions.some(
+        (op) => op.kind === "record-read" && op.record === 4 && op.field === 0,
+      ),
+    ),
+  );
+  assert.ok(!fn.blocks.some((b) => b.terminator.kind === "record"));
+});

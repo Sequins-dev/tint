@@ -281,6 +281,27 @@ export type Instruction = Span &
         readonly cacheLexicalEpochField: number;
         readonly cacheObjectEpochField: number;
         readonly cacheCellField: number;
+        /** Proven record layout of a non-null `cache.cell` result, when known. */
+        readonly cellRecord?: number;
+      }
+    | {
+        /** Read a cached static global-root member chain (`A.B` .. `A.B.C.D`):
+         * checks `site.chainEpoch === site.chainEpochRef.value` and
+         * `site.chainCell.value === site.chainRoot` (object tag 5), then
+         * returns `site.chainValue`; returns the absent general value on miss. */
+        readonly kind: "global-chain";
+        readonly id: number;
+        readonly site: number;
+        readonly siteRecord: number;
+        readonly epochRefField: number;
+        readonly epochBoxRecord: number;
+        readonly epochValueField: number;
+        readonly epochField: number;
+        readonly cellField: number;
+        readonly cellRecord: number;
+        readonly cellValueField: number;
+        readonly rootField: number;
+        readonly valueField: number;
       }
     | {
         /** A packed binary64 element of a JavaScript array (js-runtime

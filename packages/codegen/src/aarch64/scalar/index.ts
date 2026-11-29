@@ -6867,7 +6867,8 @@ function emitModuleForms(
                   op.kind === "general-slot-load" ||
                   op.kind === "general-slot-store" ||
                   op.kind === "property-load" ||
-                  op.kind === "property-store")
+                  op.kind === "property-store" ||
+                  op.kind === "global-chain")
               ) {
                 hasScriptOps = true;
                 break;
@@ -8883,6 +8884,7 @@ function emitModuleForms(
                 break;
               }
               case "property-load":
+              case "global-chain":
                 id = op.id;
                 type = "general";
                 break;

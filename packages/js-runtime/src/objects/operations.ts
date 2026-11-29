@@ -107,6 +107,10 @@ export const objectFlagDictionary = 2;
 export const objectFlagUsedAsPrototype = 4;
 export const objectFlagArrayData = 8;
 export const objectFlagContracted = 16;
+/** Set on global objects whose own property cells are cached by `GlobalChainCache`:
+ * bumps `propertyEpoch` on structural changes (add/delete/accessor/prototype)
+ * without bumping on in-place writable data overwrites. */
+export const objectFlagGlobalStructure = 32;
 export const objectFlagsPackedArray =
   objectFlagExtensible | objectFlagDictionary | objectFlagArrayData;
 
@@ -1688,6 +1692,33 @@ export function createConstructSite(
     constructEpoch: -1,
   };
 }
+/** A site record for an epoch-guarded static global-root member chain
+ * (`A.B` .. `A.B.C.D`). Native code binds `cachedGlobalChain` to IR
+ * `global-chain`, which checks `chainEpoch === chainEpochRef.value` and
+ * `chainCell.value === chainRoot` before returning `chainValue`. */
+export interface GlobalChainCache {
+  readonly chainEpochRef: PropertyEpoch;
+  chainEpoch: number;
+  chainCell: Descriptor<unknown> | undefined;
+  chainRoot: ScriptObject | undefined;
+  chainValue: unknown;
+  chainInvalidations: number;
+}
+export function createGlobalChainCache(): GlobalChainCache {
+  return {
+    chainEpochRef: propertyEpoch,
+    chainEpoch: -1,
+    chainCell: undefined,
+    chainRoot: undefined,
+    chainValue: undefined,
+    chainInvalidations: 0,
+  };
+}
+/** Advance the shared prototype/global-structure epoch (called on global
+ * lexical declaration/deletion so `GlobalChainCache` invalidates immediately). */
+export function bumpPropertyEpoch(): void {
+  propertyEpoch.value++;
+}
 function createLiteralObject1Slow(
   prototype: ScriptObject,
   site: ObjectLiteralSite,
@@ -2194,7 +2225,11 @@ function noteStructureChange<Key, Value>(
   object.internalPropertyEpoch++;
   const rare = object.internalRareSlots;
   if (rare !== undefined) rare.internalIndexedProperties = undefined;
-  if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
+  if (
+    (object.internalFlags &
+      (objectFlagUsedAsPrototype | objectFlagGlobalStructure)) !==
+    0
+  )
     propertyEpoch.value++;
 }
 /** In-place value slots per object (internalValue0..7). storedValue and

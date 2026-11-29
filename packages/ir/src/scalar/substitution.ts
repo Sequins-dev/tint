@@ -147,6 +147,10 @@ export function substituteInstructionValues(
         ? op
         : { ...op, scope, cache };
     }
+    case "global-chain": {
+      const site = substitutedValue(values, op.site);
+      return site === op.site ? op : { ...op, site };
+    }
     case "element-load": {
       const object = substitutedValue(values, op.object),
         index = substitutedValue(values, op.index),

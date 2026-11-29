@@ -617,8 +617,9 @@ export function encodeInstruction(
       writeSigned(writer, op.realmField);
       writeSigned(writer, op.scriptOrModuleField);
       return true;
-    case "global-cell":
-      writePrefix(writer, 119, op, 0);
+    case "global-cell": {
+      const cellRecord = op.cellRecord;
+      writePrefix(writer, 119, op, cellRecord === undefined ? 0 : 2);
       writeSigned(writer, op.id);
       writeSigned(writer, op.scope);
       writeSigned(writer, op.cache);
@@ -636,7 +637,25 @@ export function encodeInstruction(
       writeSigned(writer, op.cacheLexicalEpochField);
       writeSigned(writer, op.cacheObjectEpochField);
       writeSigned(writer, op.cacheCellField);
+      if (cellRecord !== undefined) writeSigned(writer, cellRecord);
       return true;
+    }
+    case "global-chain": {
+      writePrefix(writer, 148, op, 0);
+      writeSigned(writer, op.id);
+      writeSigned(writer, op.site);
+      writeSigned(writer, op.siteRecord);
+      writeSigned(writer, op.epochRefField);
+      writeSigned(writer, op.epochBoxRecord);
+      writeSigned(writer, op.epochValueField);
+      writeSigned(writer, op.epochField);
+      writeSigned(writer, op.cellField);
+      writeSigned(writer, op.cellRecord);
+      writeSigned(writer, op.cellValueField);
+      writeSigned(writer, op.rootField);
+      writeSigned(writer, op.valueField);
+      return true;
+    }
     case "element-load":
     case "element-store": {
       const cachedStorage = op.cachedStorage,
@@ -2992,7 +3011,8 @@ export function decodeInstruction(
         cacheGlobalField = readSigned(reader),
         cacheLexicalEpochField = readSigned(reader),
         cacheObjectEpochField = readSigned(reader),
-        cacheCellField = readSigned(reader);
+        cacheCellField = readSigned(reader),
+        cellRecord = (flags & 2) !== 0 ? readSigned(reader) : undefined;
       return {
         kind: "global-cell",
         id,
@@ -3012,6 +3032,39 @@ export function decodeInstruction(
         cacheLexicalEpochField,
         cacheObjectEpochField,
         cacheCellField,
+        ...(cellRecord === undefined ? {} : { cellRecord }),
+        start,
+        end,
+        ...(inline === undefined ? {} : { inline }),
+      };
+    }
+    case 148: {
+      const id = readSigned(reader),
+        site = readSigned(reader),
+        siteRecord = readSigned(reader),
+        epochRefField = readSigned(reader),
+        epochBoxRecord = readSigned(reader),
+        epochValueField = readSigned(reader),
+        epochField = readSigned(reader),
+        cellField = readSigned(reader),
+        cellRecord = readSigned(reader),
+        cellValueField = readSigned(reader),
+        rootField = readSigned(reader),
+        valueField = readSigned(reader);
+      return {
+        kind: "global-chain",
+        id,
+        site,
+        siteRecord,
+        epochRefField,
+        epochBoxRecord,
+        epochValueField,
+        epochField,
+        cellField,
+        cellRecord,
+        cellValueField,
+        rootField,
+        valueField,
         start,
         end,
         ...(inline === undefined ? {} : { inline }),

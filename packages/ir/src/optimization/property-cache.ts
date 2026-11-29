@@ -822,6 +822,7 @@ interface GlobalCellOp {
   readonly cacheLexicalEpochField: number;
   readonly cacheObjectEpochField: number;
   readonly cacheCellField: number;
+  readonly cellRecord?: number;
   readonly start: number;
   readonly end: number;
 }
@@ -3707,6 +3708,7 @@ export function cacheLoopProperties(
       }
       const cell = nextValue++;
       const t = cg.template;
+      const tCellRecord = t.cellRecord;
       curOps.push(
         {
           kind: "global-cell",
@@ -3727,6 +3729,7 @@ export function cacheLoopProperties(
           cacheLexicalEpochField: t.cacheLexicalEpochField,
           cacheObjectEpochField: t.cacheObjectEpochField,
           cacheCellField: t.cacheCellField,
+          ...(tCellRecord === undefined ? {} : { cellRecord: tCellRecord }),
           start: 0,
           end: 0,
         },
@@ -4036,6 +4039,7 @@ export function cacheLoopProperties(
       case "activation-read":
         return activationFieldType(op.field);
       case "property-load":
+      case "global-chain":
       case "element-load":
       case "general-element-load":
       case "general-slot-load":
@@ -4205,6 +4209,7 @@ export function cacheLoopProperties(
       const cache = emitExprStraight(cg.cache, into);
       const cell = nextValue++;
       const t = cg.template;
+      const tCellRecord = t.cellRecord;
       into.push(
         {
           kind: "global-cell",
@@ -4225,6 +4230,7 @@ export function cacheLoopProperties(
           cacheLexicalEpochField: t.cacheLexicalEpochField,
           cacheObjectEpochField: t.cacheObjectEpochField,
           cacheCellField: t.cacheCellField,
+          ...(tCellRecord === undefined ? {} : { cellRecord: tCellRecord }),
           start: 0,
           end: 0,
         },
@@ -5023,221 +5029,14 @@ export function cacheLoopProperties(
   }
 
   let resultFn: FunctionIR = { ...fn, entry, slots, blocks };
-  let hasRecordRead = false;
-  for (const block of resultFn.blocks) {
-    if (block === undefined) continue;
-    for (const op of block.instructions) {
-      if (op !== undefined && op.kind === "record-read") {
-        hasRecordRead = true;
-        break;
-      }
-    }
-    if (hasRecordRead) break;
-  }
-  if (hasRecordRead) {
-    const stable = stableDescriptors(module);
-    const proofs = provenRecordReads(resultFn, verifierRecordWork, stable);
-    if (proofs === undefined) return { fn, visited, rewritten: 0 };
-    let needsRepair = false;
-    for (const block of resultFn.blocks) {
-      if (block === undefined) continue;
-      for (const op of block.instructions) {
-        if (
-          op !== undefined &&
-          op.kind === "record-read" &&
-          proofs[op.id] !== 1
-        ) {
-          needsRepair = true;
-          break;
-        }
-      }
-      if (needsRepair) break;
-    }
-    if (needsRepair) {
-      // Refresh diamonds inserted inside loops can sever unique-predecessor
-      // proof chains for pre-existing `record-read` instructions. Restore only
-      // the affected reads to checked `record` terminators (codegen's forward
-      // dataflow still eliminates their guards across joins).
-      const repaired: Block[] = resultFn.blocks.slice();
-      const extra: Block[] = [];
-      let nextRepairedBlock = repaired.length;
-      for (let bi = 0; bi < resultFn.blocks.length; bi++) {
-        const block = resultFn.blocks[bi];
-        if (block === undefined) continue;
-        const badIndices: number[] = [];
-        for (let ii = 0; ii < block.instructions.length; ii++) {
-          const op = block.instructions[ii];
-          if (
-            op !== undefined &&
-            op.kind === "record-read" &&
-            proofs[op.id] !== 1
-          )
-            badIndices.push(ii);
-        }
-        if (badIndices.length === 0) continue;
-        let segId = block.id;
-        let remaining = block.instructions.slice();
-        let carriedTerm = block.terminator;
-        const exc = block.exception;
-        let cutOffset = 0;
-        for (let k = 0; k < badIndices.length; k++) {
-          const origIdx = badIndices[k];
-          if (origIdx === undefined) continue;
-          const localCut = origIdx - cutOffset;
-          const badOp = remaining[localCut];
-          if (badOp === undefined || badOp.kind !== "record-read") continue;
-          const rec = module.records?.[badOp.record];
-          const field = rec?.fields[badOp.field];
-          if (field === undefined) return { fn, visited, rewritten: 0 };
-          const prefix = remaining.slice(0, localCut);
-          let suffix = remaining.slice(localCut + 1);
-          cutOffset = origIdx + 1;
-
-          const definedTypes = new Map<number, ScalarType>();
-          for (const pOp of prefix) {
-            if (pOp === undefined) continue;
-            const id = instructionResult(pOp);
-            if (id !== undefined) {
-              const t = opResultType(pOp, definedTypes);
-              if (t !== undefined) definedTypes.set(id, t);
-            }
-          }
-          const usedAfter = new Set<number>();
-          for (const sOp of suffix) {
-            if (sOp !== undefined)
-              visitInstructionOperands(sOp, (id) => {
-                if (definedTypes.has(id)) usedAfter.add(id);
-              });
-          }
-          visitTerminatorOperands(carriedTerm, (id) => {
-            if (definedTypes.has(id)) usedAfter.add(id);
-          });
-          const reloadMap = new Map<number, number>();
-          const reloadOps: Instruction[] = [];
-          for (const id of usedAfter) {
-            const type = definedTypes.get(id);
-            if (type === undefined) return { fn, visited, rewritten: 0 };
-            const spillSlot = slots.length;
-            slots.push(type);
-            prefix.push({
-              kind: "store",
-              slot: spillSlot,
-              value: id,
-              start: 0,
-              end: 0,
-            });
-            const reloaded = nextValue++;
-            reloadOps.push({
-              kind: "load",
-              id: reloaded,
-              slot: spillSlot,
-              start: 0,
-              end: 0,
-            });
-            reloadMap.set(id, reloaded);
-          }
-          const resSlot = slots.length;
-          slots.push(field.type);
-          const loadRes: Instruction = {
-            kind: "load",
-            id: badOp.id,
-            slot: resSlot,
-            start: badOp.start,
-            end: badOp.end,
-          };
-          if (reloadMap.size > 0) {
-            let maxOld = 0;
-            for (const [id, _v] of reloadMap) if (id > maxOld) maxOld = id;
-            const subs = new Uint32Array(maxOld + 1);
-            for (const [oldId, newId] of reloadMap) subs[oldId] = newId + 1;
-            const nextSuffix: Instruction[] = [loadRes];
-            for (const rOp of reloadOps) nextSuffix.push(rOp);
-            for (const sOp of suffix) {
-              if (sOp === undefined) continue;
-              nextSuffix.push(substituteInstructionValues(sOp, subs));
-            }
-            suffix = nextSuffix;
-            carriedTerm = substituteTerminatorValues(carriedTerm, subs);
-            for (let m = k + 1; m < badIndices.length; m++) {
-              const nextBad = badIndices[m];
-              if (nextBad !== undefined)
-                badIndices[m] = nextBad + reloadOps.length + 1;
-            }
-          } else {
-            const nextSuffix: Instruction[] = [loadRes];
-            for (const sOp of suffix) {
-              if (sOp !== undefined) nextSuffix.push(sOp);
-            }
-            suffix = nextSuffix;
-            for (let m = k + 1; m < badIndices.length; m++) {
-              const nextBad = badIndices[m];
-              if (nextBad !== undefined) badIndices[m] = nextBad + 1;
-            }
-          }
-          const trapId = nextRepairedBlock++;
-          const nextSegId = nextRepairedBlock++;
-          const segTerm: Block["terminator"] = {
-            kind: "record",
-            operation: "read",
-            object: badOp.object,
-            record: badOp.record,
-            field: badOp.field,
-            slot: resSlot,
-            consequent: nextSegId,
-            alternate: trapId,
-            start: badOp.start,
-            end: badOp.end,
-          };
-          const segBlock: Block =
-            exc !== undefined
-              ? {
-                  id: segId,
-                  instructions: prefix,
-                  terminator: segTerm,
-                  exception: exc,
-                }
-              : { id: segId, instructions: prefix, terminator: segTerm };
-          if (segId < repaired.length) repaired[segId] = segBlock;
-          else extra.push(segBlock);
-          extra.push({
-            id: trapId,
-            instructions: [],
-            terminator: { kind: "trap", start: badOp.start, end: badOp.end },
-          });
-          segId = nextSegId;
-          remaining = suffix;
-        }
-        extra.push(
-          exc !== undefined
-            ? {
-                id: segId,
-                instructions: remaining,
-                terminator: carriedTerm,
-                exception: exc,
-              }
-            : { id: segId, instructions: remaining, terminator: carriedTerm },
-        );
-      }
-      extra.sort((a, b) => a.id - b.id);
-      for (const b of extra) {
-        if (b !== undefined) repaired.push(b);
-      }
-      resultFn = { ...resultFn, slots, blocks: repaired };
-      const recheck = provenRecordReads(resultFn, verifierRecordWork, stable);
-      if (recheck === undefined) return { fn, visited, rewritten: 0 };
-      for (const block of resultFn.blocks) {
-        if (block === undefined) continue;
-        for (const op of block.instructions) {
-          if (
-            op !== undefined &&
-            op.kind === "record-read" &&
-            recheck[op.id] !== 1
-          )
-            return { fn, visited, rewritten: 0 };
-        }
-      }
-    }
-  }
+  const repairedLoop = repairUnprovenRecordReads(
+    resultFn,
+    module,
+    slots,
+    nextValue,
+  );
+  if (repairedLoop === undefined) return { fn, visited, rewritten: 0 };
+  resultFn = repairedLoop;
 
   const first = fn.blocks[fn.entry];
   remarks?.({
@@ -6443,6 +6242,7 @@ export function forwardDominatingProperties(
             end: blk.terminator.end,
           });
           const tpl = globalTpl;
+          const tplCellRecord = tpl.cellRecord;
           instructions.push({
             kind: "global-cell",
             id: cellVal,
@@ -6462,6 +6262,9 @@ export function forwardDominatingProperties(
             cacheLexicalEpochField: tpl.cacheLexicalEpochField,
             cacheObjectEpochField: tpl.cacheObjectEpochField,
             cacheCellField: tpl.cacheCellField,
+            ...(tplCellRecord === undefined
+              ? {}
+              : { cellRecord: tplCellRecord }),
             start: blk.terminator.start,
             end: blk.terminator.end,
           });
@@ -6478,6 +6281,14 @@ export function forwardDominatingProperties(
     newBlocks.push(blockChanged ? { ...blk, instructions } : blk);
   }
   if (rewritten === 0) return { fn, visited, rewritten: 0 };
+  const candidate: FunctionIR = { ...fn, slots, blocks: newBlocks };
+  const verified = repairUnprovenRecordReads(
+    candidate,
+    module,
+    slots,
+    nextValue,
+  );
+  if (verified === undefined) return { fn, visited, rewritten: 0 };
   const first = fn.blocks[fn.entry];
   remarks?.({
     pass: "forward-dominating-properties",
@@ -6487,5 +6298,315 @@ export function forwardDominatingProperties(
     end: first?.terminator.end ?? 0,
     message: String(rewritten) + " redundant property/global loads forwarded",
   });
-  return { fn: { ...fn, slots, blocks: newBlocks }, visited, rewritten };
+  return { fn: verified, visited, rewritten };
+}
+
+/** Restore any `record-read` whose unique-predecessor proof chain was severed
+ * by hoisting or forwarding (e.g. replacing a `global-cell` with a slot load
+ * across a join) back to a checked `record` terminator. Codegen's join-crossing
+ * `dataflowRecordGuards` still eliminates the guard across joins and loops. */
+function repairUnprovenRecordReads(
+  resultFn: FunctionIR,
+  module: ModuleIR,
+  slots: ScalarType[],
+  nextValueStart: number,
+): FunctionIR | undefined {
+  let hasRecordRead = false;
+  for (const block of resultFn.blocks) {
+    if (block === undefined) continue;
+    for (const op of block.instructions) {
+      if (op !== undefined && op.kind === "record-read") {
+        hasRecordRead = true;
+        break;
+      }
+    }
+    if (hasRecordRead) break;
+  }
+  if (!hasRecordRead) return resultFn;
+  const stable = stableDescriptors(module);
+  const proofs = provenRecordReads(resultFn, verifierRecordWork, stable);
+  if (proofs === undefined) return undefined;
+  let needsRepair = false;
+  for (const block of resultFn.blocks) {
+    if (block === undefined) continue;
+    for (const op of block.instructions) {
+      if (
+        op !== undefined &&
+        op.kind === "record-read" &&
+        proofs[op.id] !== 1
+      ) {
+        needsRepair = true;
+        break;
+      }
+    }
+    if (needsRepair) break;
+  }
+  if (!needsRepair) return resultFn;
+  function opResultType(
+    op: Instruction,
+    defined: Map<number, ScalarType>,
+  ): ScalarType | undefined {
+    switch (op.kind) {
+      case "load":
+        return slots[op.slot];
+      case "constant":
+        return typeof op.value === "number" ? "number" : "boolean";
+      case "string-literal":
+      case "string-concat":
+      case "string-slice":
+      case "string-value":
+      case "string-from-code-units":
+      case "string-allocate":
+      case "number-string-cached":
+        return "string";
+      case "string-none":
+      case "string-wrap":
+        return "optional-string";
+      case "reference-none":
+      case "reference-wrap":
+      case "global-cell":
+      case "script-entry":
+      case "element-storage":
+      case "function-environment":
+      case "string-split-cached":
+        return "optional-reference";
+      case "reference-value":
+        return op.type ?? "reference";
+      case "record-new":
+      case "function-new":
+      case "error-new":
+      case "closure-environment":
+      case "reference-vector-new":
+      case "array-new":
+      case "array-subarray":
+      case "array-buffer":
+        return "reference";
+      case "general-wrap":
+      case "general-none":
+      case "general-null":
+      case "property-load":
+      case "global-chain":
+      case "element-load":
+      case "general-element-load":
+      case "general-slot-load":
+        return "general";
+      case "general-value":
+        return op.type;
+      case "record-read":
+        return module.records?.[op.record]?.fields[op.field]?.type;
+      case "record-has":
+      case "general-is":
+      case "general-record-is":
+      case "error-is":
+      case "property-store":
+      case "element-store":
+      case "general-element-store":
+      case "general-slot-store":
+      case "string-two-byte":
+        return "boolean";
+      case "unary":
+        return op.operator === "!" ? "boolean" : "number";
+      case "binary":
+        return op.operator === "===" ||
+          op.operator === "!==" ||
+          op.operator === "<" ||
+          op.operator === "<=" ||
+          op.operator === ">" ||
+          op.operator === ">="
+          ? "boolean"
+          : "number";
+      case "element-length":
+      case "element-count":
+      case "string-length":
+      case "string-code-unit":
+      case "string-flat":
+      case "string-index-cached":
+      case "gc-epoch":
+      case "reference-hash":
+      case "array-length":
+      case "reference-vector-length":
+        return "number";
+      case "call":
+      case "call-indirect": {
+        const ret = module.functions[op.target]?.returnType;
+        return ret === undefined || ret === "void" ? undefined : ret;
+      }
+      default: {
+        const id = instructionResult(op);
+        return id === undefined ? undefined : defined.get(id);
+      }
+    }
+  }
+  let nextValue = nextValueStart;
+  const repaired: Block[] = resultFn.blocks.slice();
+  const extra: Block[] = [];
+  let nextRepairedBlock = repaired.length;
+  for (let bi = 0; bi < resultFn.blocks.length; bi++) {
+    const block = resultFn.blocks[bi];
+    if (block === undefined) continue;
+    const badIndices: number[] = [];
+    for (let ii = 0; ii < block.instructions.length; ii++) {
+      const op = block.instructions[ii];
+      if (op !== undefined && op.kind === "record-read" && proofs[op.id] !== 1)
+        badIndices.push(ii);
+    }
+    if (badIndices.length === 0) continue;
+    let segId = block.id;
+    let remaining = block.instructions.slice();
+    let carriedTerm = block.terminator;
+    const exc = block.exception;
+    let cutOffset = 0;
+    for (let k = 0; k < badIndices.length; k++) {
+      const origIdx = badIndices[k];
+      if (origIdx === undefined) continue;
+      const localCut = origIdx - cutOffset;
+      const badOp = remaining[localCut];
+      if (badOp === undefined || badOp.kind !== "record-read") continue;
+      const rec = module.records?.[badOp.record];
+      const field = rec?.fields[badOp.field];
+      if (field === undefined) return undefined;
+      const prefix = remaining.slice(0, localCut);
+      let suffix = remaining.slice(localCut + 1);
+      cutOffset = origIdx + 1;
+
+      const definedTypes = new Map<number, ScalarType>();
+      for (const pOp of prefix) {
+        if (pOp === undefined) continue;
+        const id = instructionResult(pOp);
+        if (id !== undefined) {
+          const t = opResultType(pOp, definedTypes);
+          if (t !== undefined) definedTypes.set(id, t);
+        }
+      }
+      const usedAfter = new Set<number>();
+      for (const sOp of suffix) {
+        if (sOp !== undefined)
+          visitInstructionOperands(sOp, (id) => {
+            if (definedTypes.has(id)) usedAfter.add(id);
+          });
+      }
+      visitTerminatorOperands(carriedTerm, (id) => {
+        if (definedTypes.has(id)) usedAfter.add(id);
+      });
+      const reloadMap = new Map<number, number>();
+      const reloadOps: Instruction[] = [];
+      for (const id of usedAfter) {
+        const type = definedTypes.get(id);
+        if (type === undefined) return undefined;
+        const spillSlot = slots.length;
+        slots.push(type);
+        prefix.push({
+          kind: "store",
+          slot: spillSlot,
+          value: id,
+          start: 0,
+          end: 0,
+        });
+        const reloaded = nextValue++;
+        reloadOps.push({
+          kind: "load",
+          id: reloaded,
+          slot: spillSlot,
+          start: 0,
+          end: 0,
+        });
+        reloadMap.set(id, reloaded);
+      }
+      const resSlot = slots.length;
+      slots.push(field.type);
+      const loadRes: Instruction = {
+        kind: "load",
+        id: badOp.id,
+        slot: resSlot,
+        start: badOp.start,
+        end: badOp.end,
+      };
+      if (reloadMap.size > 0) {
+        let maxOld = 0;
+        for (const [id, _v] of reloadMap) if (id > maxOld) maxOld = id;
+        const subs = new Uint32Array(maxOld + 1);
+        for (const [oldId, newId] of reloadMap) subs[oldId] = newId + 1;
+        const nextSuffix: Instruction[] = [loadRes];
+        for (const rOp of reloadOps) nextSuffix.push(rOp);
+        for (const sOp of suffix) {
+          if (sOp === undefined) continue;
+          nextSuffix.push(substituteInstructionValues(sOp, subs));
+        }
+        suffix = nextSuffix;
+        carriedTerm = substituteTerminatorValues(carriedTerm, subs);
+        for (let m = k + 1; m < badIndices.length; m++) {
+          const nextBad = badIndices[m];
+          if (nextBad !== undefined)
+            badIndices[m] = nextBad + reloadOps.length + 1;
+        }
+      } else {
+        const nextSuffix: Instruction[] = [loadRes];
+        for (const sOp of suffix) {
+          if (sOp !== undefined) nextSuffix.push(sOp);
+        }
+        suffix = nextSuffix;
+        for (let m = k + 1; m < badIndices.length; m++) {
+          const nextBad = badIndices[m];
+          if (nextBad !== undefined) badIndices[m] = nextBad + 1;
+        }
+      }
+      const trapId = nextRepairedBlock++;
+      const nextSegId = nextRepairedBlock++;
+      const segTerm: Block["terminator"] = {
+        kind: "record",
+        operation: "read",
+        object: badOp.object,
+        record: badOp.record,
+        field: badOp.field,
+        slot: resSlot,
+        consequent: nextSegId,
+        alternate: trapId,
+        start: badOp.start,
+        end: badOp.end,
+      };
+      const segBlock: Block =
+        exc !== undefined
+          ? {
+              id: segId,
+              instructions: prefix,
+              terminator: segTerm,
+              exception: exc,
+            }
+          : { id: segId, instructions: prefix, terminator: segTerm };
+      if (segId < repaired.length) repaired[segId] = segBlock;
+      else extra.push(segBlock);
+      extra.push({
+        id: trapId,
+        instructions: [],
+        terminator: { kind: "trap", start: badOp.start, end: badOp.end },
+      });
+      segId = nextSegId;
+      remaining = suffix;
+    }
+    extra.push(
+      exc !== undefined
+        ? {
+            id: segId,
+            instructions: remaining,
+            terminator: carriedTerm,
+            exception: exc,
+          }
+        : { id: segId, instructions: remaining, terminator: carriedTerm },
+    );
+  }
+  extra.sort((a, b) => a.id - b.id);
+  for (const b of extra) {
+    if (b !== undefined) repaired.push(b);
+  }
+  const updated: FunctionIR = { ...resultFn, slots, blocks: repaired };
+  const recheck = provenRecordReads(updated, verifierRecordWork, stable);
+  if (recheck === undefined) return undefined;
+  for (const block of updated.blocks) {
+    if (block === undefined) continue;
+    for (const op of block.instructions) {
+      if (op !== undefined && op.kind === "record-read" && recheck[op.id] !== 1)
+        return undefined;
+    }
+  }
+  return updated;
 }

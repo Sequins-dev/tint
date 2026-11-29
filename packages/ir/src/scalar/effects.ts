@@ -45,6 +45,7 @@ export function instructionEffects(op: Instruction): number {
     case "property-load":
     case "script-entry":
     case "global-cell":
+    case "global-chain":
     case "element-load":
     case "general-element-load":
     case "general-slot-load":

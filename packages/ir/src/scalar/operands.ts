@@ -88,6 +88,9 @@ export function visitInstructionOperands(
       visit(op.scope);
       visit(op.cache);
       return;
+    case "global-chain":
+      visit(op.site);
+      return;
     case "element-load": {
       visit(op.object);
       visit(op.index);

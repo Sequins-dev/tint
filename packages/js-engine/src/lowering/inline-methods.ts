@@ -92,6 +92,14 @@ export interface InlineEmitterContext {
     span: Span,
     bailLabel: string,
   ) => Expression | undefined;
+  readonly emitGlobalChain: (
+    out: Statement[],
+    rootName: string,
+    rootSpan: Span,
+    props: readonly string[],
+    span: Span,
+    bailLabel: string,
+  ) => Expression | undefined;
   readonly markElementAccess: () => void;
   readonly markObjectLiterals: () => void;
   readonly markSmallArrays: () => void;
@@ -2988,6 +2996,46 @@ function emitSingleCandidate(
           }
           emitFailed = true;
           return undefined;
+        }
+        if (!expr.optional && !expr.private) {
+          const revProps: string[] = [expr.property];
+          let baseExpr: Expression = expr.object;
+          let chainOk = !writtenProps.has(expr.property);
+          while (
+            chainOk &&
+            baseExpr.kind === "member" &&
+            !baseExpr.optional &&
+            !baseExpr.private &&
+            revProps.length < 4
+          ) {
+            if (writtenProps.has(baseExpr.property)) {
+              chainOk = false;
+              break;
+            }
+            revProps.push(baseExpr.property);
+            baseExpr = baseExpr.object;
+          }
+          if (
+            chainOk &&
+            baseExpr.kind === "identifier" &&
+            baseExpr.name !== "undefined" &&
+            !locals.has(baseExpr.name)
+          ) {
+            const props: string[] = [];
+            for (let i = revProps.length - 1; i >= 0; i--) {
+              const p = revProps[i];
+              if (p !== undefined) props.push(p);
+            }
+            const cached = ctx.emitGlobalChain(
+              out,
+              baseExpr.name,
+              baseExpr,
+              props,
+              expr,
+              bailLabel,
+            );
+            if (cached !== undefined) return cached;
+          }
         }
         const obj = emitExpr(out, expr.object);
         if (obj === undefined) return undefined;

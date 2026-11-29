@@ -29,8 +29,9 @@ function transparent(op: Instruction): boolean {
     op.kind === "element-length" ||
     op.kind === "element-storage" ||
     op.kind === "element-count" ||
-    // A cached global cell check uses x9..x13 only.
+    // A cached global cell or chain check uses x9..x14 only.
     op.kind === "global-cell" ||
+    op.kind === "global-chain" ||
     op.kind === "record-has" ||
     op.kind === "reference-vector-is" ||
     op.kind === "reference-vector-length" ||

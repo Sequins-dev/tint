@@ -10,6 +10,8 @@ import type { ScriptPropertyKey } from "./symbols.ts";
 import {
   getProperty,
   indexedPropertyCell,
+  objectFlagUsedAsPrototype,
+  propertyEpoch,
   type ObjectHooks,
 } from "./operations.ts";
 import { isCallableObject, callObject } from "./call.ts";
@@ -192,6 +194,8 @@ export function writeObjectValuePropertyKey(
           const count = arrayElementCount<ScriptPropertyKey, unknown>(elements);
           if (key < count) {
             writeArrayElement<ScriptPropertyKey, unknown>(elements, key, value);
+            if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
+              propertyEpoch.value++;
             return;
           }
           if (key === count && appendPackedElement(object, value, realm, true))
@@ -206,8 +210,11 @@ export function writeObjectValuePropertyKey(
             key,
           );
           if (cell !== undefined && !cell.accessor) {
-            if (cell.writable) cell.value = value;
-            else if (strict) throw createRuntimeError(realm, "type");
+            if (cell.writable) {
+              cell.value = value;
+              if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
+                propertyEpoch.value++;
+            } else if (strict) throw createRuntimeError(realm, "type");
             return;
           }
         }

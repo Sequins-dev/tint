@@ -70,6 +70,7 @@ import {
   bindRecordOperation,
   bindScriptEntry,
   bindGlobalCell,
+  bindGlobalChain,
 } from "./record-bindings.ts";
 import { incompatibleRepresentationView } from "./representation-views.ts";
 import {
@@ -5450,7 +5451,10 @@ function lowerEntries(
         );
         continue;
       }
-      if (binding.operation === "global-cell") {
+      if (
+        binding.operation === "global-cell" ||
+        binding.operation === "global-chain"
+      ) {
         const unwrapObjectType = (
           typeId: number | undefined,
         ): number | undefined => {
@@ -5481,6 +5485,95 @@ function lowerEntries(
           }
           return undefined;
         };
+        if (binding.operation === "global-chain") {
+          const siteType = unwrapObjectType(
+            checked.bindingTypes[bindingId(body.parameters[0])],
+          );
+          const siteRecord =
+            siteType === undefined
+              ? undefined
+              : recordContracts.forType(siteType);
+          const epochRefField =
+            siteRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(siteRecord, "chainEpochRef");
+          const epochBoxType = unwrapObjectType(
+            propertyType(siteType, "chainEpochRef"),
+          );
+          const epochBoxRecord =
+            epochBoxType === undefined
+              ? undefined
+              : recordContracts.forType(epochBoxType);
+          const epochValueField =
+            epochBoxRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(epochBoxRecord, "value");
+          const epochField =
+            siteRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(siteRecord, "chainEpoch");
+          const cellField =
+            siteRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(siteRecord, "chainCell");
+          const cellType = unwrapObjectType(
+            propertyType(siteType, "chainCell"),
+          );
+          const cellRecord =
+            cellType === undefined
+              ? undefined
+              : recordContracts.forType(cellType);
+          const cellValueField =
+            cellRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(cellRecord, "value");
+          const rootField =
+            siteRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(siteRecord, "chainRoot");
+          const valueField =
+            siteRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(siteRecord, "chainValue");
+          const first = fn.parameters[0];
+          if (
+            first === undefined ||
+            fn.parameters.length !== 1 ||
+            fn.slots[first] !== "reference" ||
+            fn.returnType !== "general" ||
+            siteRecord === undefined ||
+            epochRefField === undefined ||
+            epochBoxRecord === undefined ||
+            epochValueField === undefined ||
+            epochField === undefined ||
+            cellField === undefined ||
+            cellRecord === undefined ||
+            cellValueField === undefined ||
+            rootField === undefined ||
+            valueField === undefined ||
+            fn.environment !== undefined ||
+            fn.receiverSlot !== undefined
+          )
+            fail("global chain binding takes a global chain cache record");
+          functions[fn.id] = bindGlobalChain(
+            fn,
+            first,
+            {
+              siteRecord,
+              epochRefField,
+              epochBoxRecord,
+              epochValueField,
+              epochField,
+              cellField,
+              cellRecord,
+              cellValueField,
+              rootField,
+              valueField,
+            },
+            span,
+          );
+          continue;
+        }
         const scopeType = unwrapObjectType(
           checked.bindingTypes[bindingId(body.parameters[0])],
         );
@@ -5550,6 +5643,11 @@ function lowerEntries(
           cacheRecord === undefined
             ? undefined
             : recordContracts.fieldIndex(cacheRecord, "cell");
+        const cellType = unwrapObjectType(propertyType(cacheType, "cell"));
+        const cellRecord =
+          cellType === undefined
+            ? undefined
+            : recordContracts.forType(cellType);
         if (
           first === undefined ||
           second === undefined ||
@@ -5597,6 +5695,7 @@ function lowerEntries(
             cacheLexicalEpochField,
             cacheObjectEpochField,
             cacheCellField,
+            ...(cellRecord === undefined ? {} : { cellRecord }),
           },
           span,
         );

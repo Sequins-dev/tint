@@ -12,12 +12,16 @@ import {
   setProperty,
   isOrdinaryPrototypeChain,
   findOrdinaryProperty,
+  ordinaryGetOwnProperty,
+  getObjectValuePropertyOrThrow,
+  warmGlobalChain,
   writePropertyCell,
   propertyEpoch,
   objectFlagDictionary,
   objectFlagUsedAsPrototype,
   throwIfRuntimeError,
   type ErrorRealm,
+  type GlobalChainCache,
   type ScriptPropertyKey,
 } from "../../objects/index.ts";
 import type { Descriptor } from "../../descriptors/index.ts";
@@ -341,6 +345,55 @@ export function cachedGlobalIdentifierCell(
     cache.objectEpoch === global.object.internalPropertyEpoch
     ? cache.cell
     : undefined;
+}
+
+/** Cold miss handler for a `GlobalChainCache`: evaluates `rootName.k0...kn`
+ * with full ECMAScript identifier + property semantics, then warms `site` if
+ * the root is an unshadowed own data property of `global.object` and every
+ * traversed hop is a safe ordinary namespace object. */
+export function resolveGlobalChain(
+  start: EnvironmentScope<ScriptPropertyKey, unknown>,
+  rootName: string,
+  keys: readonly ScriptPropertyKey[],
+  strict: boolean,
+  realm: ErrorRealm,
+  site: GlobalChainCache,
+): unknown {
+  let current: unknown = getIdentifierValue<ScriptPropertyKey, unknown>(
+    start,
+    rootName,
+    strict,
+    realm,
+    false,
+    undefined,
+  );
+  const hooks = start.global.hooks;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (key === undefined) continue;
+    current = getObjectValuePropertyOrThrow(current, key, hooks, realm);
+  }
+  if (
+    site.chainEpoch !== -2 &&
+    start.declarative === undefined &&
+    start.object === undefined
+  ) {
+    const global = start.global;
+    const globalObj = global.object;
+    if (
+      findBinding<unknown>(global.lexical, rootName) === undefined &&
+      globalObj.internalMethods === undefined &&
+      globalObj.internalRareSlots?.internalDataAliases === undefined
+    ) {
+      const cell = ordinaryGetOwnProperty<ScriptPropertyKey, unknown>(
+        globalObj,
+        global.keyForName(rootName),
+      );
+      if (cell !== undefined && !cell.accessor)
+        warmGlobalChain(globalObj, cell, cell.value, keys, realm, site);
+    }
+  }
+  return current;
 }
 export function getIdentifierValue<Key, Value>(
   start: EnvironmentScope<Key, Value>,
