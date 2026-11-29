@@ -992,6 +992,7 @@
     "tools/node-test-runtime.test.ts",
     "tools/node-observability.test.ts",
     "tools/node-module-runtime.test.ts",
+    "tools/node-fs-sync.test.ts",
     "tools/node-vm-runtime.test.ts",
     "tools/node-util-assert-codecs.test.ts",
     "tools/node-ffi.test.ts",

@@ -7,6 +7,8 @@ declare module "node:buffer" {
     from(value: string, encoding?: string): Buffer;
     from(value: Uint8Array | readonly number[]): Buffer;
     from(value: ArrayBufferLike, byteOffset?: number, length?: number): Buffer;
+    concat(list: readonly Uint8Array[], totalLength?: number): Buffer;
+    isEncoding(encoding: unknown): boolean;
     isBuffer(value: unknown): value is Buffer;
   };
 }

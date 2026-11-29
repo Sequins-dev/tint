@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "pnpm build && tsc -p tsconfig.tests.json && tsc -p tsconfig.host.json",
+    "typecheck": "pnpm build && tsc -p tsconfig.tests.json && tsc -p tsconfig.host.json && tsc -p tsconfig.runtime.json",
     "test": "pnpm build && node --test packages/*/test/*.test.ts tools/*.test.ts",
     "boundaries": "node tools/check-boundaries.ts",
     "bindgen": "pnpm build && node tools/c-bindgen.ts",

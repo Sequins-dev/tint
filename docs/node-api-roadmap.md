@@ -114,6 +114,15 @@ callback and stream APIs, using M1.P8 streams and dynamically loaded system
 or Homebrew zlib, Brotli and Zstd. Add stream-bound process stdio and crypto
 stream widening.
 
+M3.P1 widens `node:fs` through generated POSIX bindings for the three
+native targets. The compiler's file host still uses its own narrow adapter.
+Directory reads preserve raw filename bytes for buffer encoding. Synchronous
+`Dir` iterates a directory snapshot, and the POSIX stat layout supplies
+birth times on Darwin. Linux birth times, forced file cloning, removal retry
+delays, and unusual non-UTF-8 names in recursive copy and canonicalization
+remain follow-ups. M3.P2 takes async callbacks, promises, FileHandle, file
+streams and watchers.
+
 ## Milestone 4 · Network I/O
 
 Generalize F2 kqueue/epoll readiness for read, write, EOF and hangup with

@@ -6,7 +6,11 @@ import { dirname, join } from "node:path";
 import { darwinSystemLibrary } from "@tint/abi/c";
 import { emitBinding } from "./c-bindgen/emit.ts";
 import { extractFacts, hostTarget } from "./c-bindgen/extract.ts";
-import type { BindingSpec } from "./c-bindgen/spec.ts";
+import {
+  targetNames,
+  type BindingSpec,
+  type TargetName,
+} from "./c-bindgen/spec.ts";
 import { stableScratchPath } from "./fixture-scratch.ts";
 import {
   verifyHostedFixture,
@@ -15,12 +19,12 @@ import {
 
 /** Records with nested records, fixed arrays and aliases (`struct stat`,
  * `struct utsname`), a variadic call shape (`open` with a mode), errno
- * results and constants. `struct stat` has different members on the two
- * targets, so the fixture binds the host's alone. */
+ * results and constants. `struct stat` differs by target, so the fixture
+ * binds the host's alone. */
 export const sampleSpec: BindingSpec = {
   library: "bindgen-sample",
   summary: ["libc calls bound fresh from this host's headers."],
-  targets: ["darwin-arm64", "linux-arm64"],
+  targets: targetNames,
   headers: ["sys/stat.h", "sys/utsname.h", "fcntl.h", "unistd.h", "errno.h"],
   aliases: ["mode_t", "off_t"],
   constants: ["O_WRONLY", "O_CREAT", "O_TRUNC", "S_IFMT", "S_IFREG", "ENOENT"],
@@ -41,10 +45,14 @@ export const sampleSpec: BindingSpec = {
   ],
 };
 
+const sampleMachines: Readonly<Record<TargetName, string>> = {
+  "darwin-arm64": "arm64",
+  "linux-arm64": "aarch64",
+  "linux-x86_64": "x86_64",
+};
+
 /** The fixture's binding for this host, generated now. */
-export async function sampleBinding(): Promise<string> {
-  const target = hostTarget();
-  if (target === undefined) throw new Error("no native target on this host");
+async function sampleBinding(target: TargetName): Promise<string> {
   const facts = extractFacts(sampleSpec, target);
   const emission = await emitBinding(sampleSpec, new Map([[target, facts]]), {
     specPath: "tools/c-bindgen-fixtures.ts",
@@ -110,8 +118,9 @@ export function run(): number {
 
 /** Builds the fixture against a fresh binding and runs it under LLDB. */
 export async function verifySampleFixture(): Promise<string> {
-  const text = await sampleBinding();
-  const machine = process.platform === "darwin" ? "arm64" : "aarch64";
+  const target = hostTarget();
+  if (target === undefined) throw new Error("no native target on this host");
+  const text = await sampleBinding(target);
   // The program creates and unlinks this file.
   const path = stableScratchPath("bindgen-sample-probe");
   mkdirSync(dirname(path), { recursive: true });
@@ -137,7 +146,7 @@ export async function verifySampleFixture(): Promise<string> {
     ],
   };
   return verifyHostedFixture(
-    sampleFixtureSource(path, machine),
+    sampleFixtureSource(path, sampleMachines[target]),
     "bindgen-sample",
     [["sample", declaration.id]],
     [],

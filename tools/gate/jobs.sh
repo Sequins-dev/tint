@@ -16,6 +16,7 @@ static_checks() {
   run_step typecheck unlocked sh -e -c '
     pnpm exec tsc -p tsconfig.tests.json
     pnpm exec tsc -p tsconfig.host.json
+    pnpm exec tsc -p tsconfig.runtime.json
   '
   run_step boundaries unlocked pnpm boundaries
   run_step format unlocked pnpm format:check

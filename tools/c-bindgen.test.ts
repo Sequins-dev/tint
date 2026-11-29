@@ -29,6 +29,7 @@ import { layoutOracle, prototypeOracle } from "./c-bindgen/oracle.ts";
 import { bindingDifferences } from "./c-bindgen/parity.ts";
 import {
   cTargetOf,
+  targetNames,
   type BindingSpec,
   type TargetName,
 } from "./c-bindgen/spec.ts";
@@ -42,7 +43,7 @@ const host = hostTarget();
 const clang =
   host === undefined
     ? {
-        skip: "clang facts and the oracle run on darwin-arm64 and linux-arm64 hosts",
+        skip: "clang facts and the oracle require a supported native host",
       }
     : spawnSync(clangCommand(), ["--version"]).status === 0
       ? {}
@@ -692,20 +693,19 @@ test("call classes and optional libraries", async () => {
 const specs = await loadSpecs();
 
 test("checked-in modules are emitted byte-identically from the checked-in facts", async () => {
-  assert.deepEqual(
-    specs.map((item) => item.name),
-    [
-      "commoncrypto",
-      "darwin-os",
-      "dl",
-      "ffi-callbacks",
-      "libsystem",
-      "linux-os",
-      "memory",
-      "openssl3",
-      "zlib",
-    ],
-  );
+  assert.deepEqual(specs.map((item) => item.name).sort(), [
+    "commoncrypto",
+    "darwin-os",
+    "dl",
+    "ffi-callbacks",
+    "libsystem",
+    "linux-os",
+    "memory",
+    "openssl3",
+    "posix-fs",
+    "posix-fs-errno",
+    "zlib",
+  ]);
   for (const loaded of specs) {
     const emission = await emitBinding(loaded.spec, readFacts(loaded), {
       specPath: loaded.path,
@@ -750,10 +750,7 @@ test("every tint:c binding is generated from a spec", () => {
     )
     .map((file) => file.slice(0, -".d.ts".length))
     .sort();
-  assert.deepEqual(
-    modules,
-    specs.map((item) => item.name),
-  );
+  assert.deepEqual(modules, specs.map((item) => item.name).sort());
   for (const name of modules)
     assert.match(
       readFileSync(new URL(`${name}.d.ts`, bindings), "utf8"),
@@ -892,10 +889,12 @@ test(
 test("the oracle catches wrong widths, offsets and pointees", clang, () => {
   const loaded = specs.find((item) => item.name === "zlib")!;
   const cTarget = cTargetOf(host!);
+  // The x86-64 oracle runs against the local headers too, even though zlib
+  // has no checked-in facts for that target.
+  const hostFacts =
+    readFacts(loaded).get(host!) ?? extractFacts(loaded.spec, host!);
   const spellings = new Map(
-    readFacts(loaded)
-      .get(host!)!
-      .records.map((item) => [item.name, item.c]),
+    hostFacts.records.map((item) => [item.name, item.c]),
   );
   const text = readFileSync(generatedFile("zlib"), "utf8")
     .replace("next_in: Address<u8>;", "next_in: u32;")
@@ -944,7 +943,7 @@ test("the oracle catches wrong widths, offsets and pointees", clang, () => {
 const syntheticSpec: BindingSpec = {
   library: "synthetic",
   summary: ["Every C shape the generator meets."],
-  targets: ["darwin-arm64", "linux-arm64"],
+  targets: targetNames,
   headers: ["stdarg.h"],
   prelude: `
 struct sample_bits { int a : 3; int b; };

@@ -47,6 +47,12 @@ const openSSL: CLibraryImage = {
  * nothing: a binding module outside this manifest (or the build request's
  * additions) is rejected. */
 export const cLibraryManifest: readonly CLibraryManifestEntry[] = [
+  { module: "tint:c/posix-fs", darwin: libSystem, linux: glibc },
+  {
+    module: "tint:c/posix-fs-errno",
+    darwin: { ...libSystem, optional: true, runtimeResolved: true },
+    linux: { ...glibc, optional: true },
+  },
   { module: "tint:c/libsystem", darwin: libSystem, linux: glibc },
   { module: "tint:c/commoncrypto", darwin: libSystem },
   { module: "tint:c/darwin-os", darwin: libSystem },

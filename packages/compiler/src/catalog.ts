@@ -3015,6 +3015,14 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/c/posix-fs-errno.d.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/c/posix-fs.d.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/c/zlib.d.ts",
       packageId: "native-runtime",
     },
@@ -3220,6 +3228,22 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/ffi.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs-common.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs-stats.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs-syscalls.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/fs.ts",
       packageId: "native-runtime",
     },
     {

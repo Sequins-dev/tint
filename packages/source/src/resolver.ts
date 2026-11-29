@@ -86,7 +86,7 @@ export const nodeBuiltins: {
   readonly crypto: NodeBuiltin;
   readonly events: SourceNodeBuiltin;
   readonly ffi: SourceNodeBuiltin;
-  readonly fs: NodeBuiltin;
+  readonly fs: SourceNodeBuiltin;
   readonly os: NodeBuiltin;
   readonly module: SourceNodeBuiltin;
   readonly path: SourceNodeBuiltin;
@@ -192,7 +192,10 @@ export const nodeBuiltins: {
       "default",
     ],
   },
-  fs: { specifier: "node:fs" },
+  fs: {
+    specifier: "node:fs",
+    source: "packages/native-runtime/src/node/fs.ts",
+  },
   vm: { specifier: "node:vm" },
   os: { specifier: "node:os" },
   module: {

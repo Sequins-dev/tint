@@ -1,0 +1,1111 @@
+{
+  "spec": "posix-fs",
+  "target": "darwin-arm64",
+  "clang": "Apple clang version 21.0.0",
+  "aliases": [
+    {
+      "name": "mode_t",
+      "type": {
+        "kind": "scalar",
+        "scalar": "u16",
+        "aliases": ["mode_t", "__darwin_mode_t", "__uint16_t"]
+      }
+    }
+  ],
+  "types": [
+    {
+      "name": "int",
+      "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+    }
+  ],
+  "records": [
+    {
+      "name": "ErrnoSlot",
+      "c": "struct ErrnoSlot",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 4,
+      "align": 4,
+      "fields": [
+        {
+          "name": "value",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+          "offset": 0
+        }
+      ]
+    },
+    {
+      "name": "PointerSlot",
+      "c": "struct PointerSlot",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 8,
+      "align": 8,
+      "fields": [
+        {
+          "name": "value",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          },
+          "offset": 0
+        }
+      ]
+    },
+    {
+      "name": "timespec",
+      "c": "struct timespec",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "tv_sec",
+          "type": {
+            "kind": "scalar",
+            "scalar": "i64",
+            "aliases": ["__darwin_time_t"]
+          },
+          "offset": 0
+        },
+        {
+          "name": "tv_nsec",
+          "type": { "kind": "scalar", "scalar": "i64", "aliases": [] },
+          "offset": 8
+        }
+      ]
+    },
+    {
+      "name": "TimePair",
+      "c": "struct TimePair",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {
+          "name": "first",
+          "type": { "kind": "record", "name": "timespec" },
+          "offset": 0
+        },
+        {
+          "name": "second",
+          "type": { "kind": "record", "name": "timespec" },
+          "offset": 16
+        }
+      ]
+    },
+    {
+      "name": "iovec",
+      "c": "struct iovec",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "iov_base",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          },
+          "offset": 0
+        },
+        {
+          "name": "iov_len",
+          "type": {
+            "kind": "scalar",
+            "scalar": "usize",
+            "aliases": ["size_t"]
+          },
+          "offset": 8
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "open",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": true
+    },
+    {
+      "name": "access",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "read",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__nbyte",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "write",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__nbyte",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "pread",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__nbyte",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        },
+        {
+          "name": "__offset",
+          "type": {
+            "kind": "scalar",
+            "scalar": "i64",
+            "aliases": ["off_t", "__darwin_off_t", "__int64_t"]
+          }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "pwrite",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__nbyte",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        },
+        {
+          "name": "__offset",
+          "type": {
+            "kind": "scalar",
+            "scalar": "i64",
+            "aliases": ["off_t", "__darwin_off_t", "__int64_t"]
+          }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "readv",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "iovec" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg2",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "writev",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "iovec" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg2",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "preadv",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "iovec" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg2",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg3",
+          "type": {
+            "kind": "scalar",
+            "scalar": "i64",
+            "aliases": ["off_t", "__darwin_off_t", "__int64_t"]
+          }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "pwritev",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "iovec" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg2",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg3",
+          "type": {
+            "kind": "scalar",
+            "scalar": "i64",
+            "aliases": ["off_t", "__darwin_off_t", "__int64_t"]
+          }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "stat",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "stat" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "lstat",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "stat" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "fstat",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "stat" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "statfs",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "statfs" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "fsync",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "fdatasync",
+      "parameters": [
+        {
+          "name": "fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "realpath",
+      "parameters": [
+        {
+          "name": "path",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "output",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "mkdtemp",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "truncate",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "scalar",
+            "scalar": "i64",
+            "aliases": ["off_t", "__darwin_off_t", "__int64_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "ftruncate",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "scalar",
+            "scalar": "i64",
+            "aliases": ["off_t", "__darwin_off_t", "__int64_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "mkdir",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u16",
+            "aliases": ["mode_t", "__darwin_mode_t", "__uint16_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "rmdir",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "link",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "symlink",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "readlink",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__bufsize",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__darwin_ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "chmod",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u16",
+            "aliases": ["mode_t", "__darwin_mode_t", "__uint16_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "chown",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["uid_t", "__darwin_uid_t", "__uint32_t"]
+          }
+        },
+        {
+          "name": "arg2",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["gid_t", "__darwin_gid_t", "__uint32_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "fchown",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["uid_t", "__darwin_uid_t", "__uint32_t"]
+          }
+        },
+        {
+          "name": "arg2",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["gid_t", "__darwin_gid_t", "__uint32_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "lchown",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["uid_t", "__darwin_uid_t", "__uint32_t"]
+          }
+        },
+        {
+          "name": "arg2",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["gid_t", "__darwin_gid_t", "__uint32_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "utimensat",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__path",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__times",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "timespec" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__flag",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "futimens",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__times",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "timespec" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "scandir",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": {
+                "kind": "pointer",
+                "pointee": { "kind": "record", "name": "dirent" },
+                "constPointee": false
+              },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg2",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "dirent" },
+                  "constPointee": true
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg3",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "pointer",
+                    "pointee": { "kind": "record", "name": "dirent" },
+                    "constPointee": true
+                  },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "pointer",
+                    "pointee": { "kind": "record", "name": "dirent" },
+                    "constPointee": true
+                  },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "free",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    }
+  ],
+  "constants": [
+    { "name": "F_OK", "value": "0" },
+    { "name": "R_OK", "value": "4" },
+    { "name": "W_OK", "value": "2" },
+    { "name": "X_OK", "value": "1" },
+    { "name": "O_RDONLY", "value": "0" },
+    { "name": "O_WRONLY", "value": "1" },
+    { "name": "O_RDWR", "value": "2" },
+    { "name": "O_CREAT", "value": "512" },
+    { "name": "O_EXCL", "value": "2048" },
+    { "name": "O_TRUNC", "value": "1024" },
+    { "name": "O_APPEND", "value": "8" },
+    { "name": "O_SYNC", "value": "128" },
+    { "name": "O_DSYNC", "value": "4194304" },
+    { "name": "O_NONBLOCK", "value": "4" },
+    { "name": "O_NOFOLLOW", "value": "256" },
+    { "name": "O_DIRECTORY", "value": "1048576" },
+    { "name": "O_NOCTTY", "value": "131072" },
+    { "name": "S_IFMT", "value": "61440" },
+    { "name": "S_IFREG", "value": "32768" },
+    { "name": "S_IFDIR", "value": "16384" },
+    { "name": "S_IFCHR", "value": "8192" },
+    { "name": "S_IFBLK", "value": "24576" },
+    { "name": "S_IFIFO", "value": "4096" },
+    { "name": "S_IFLNK", "value": "40960" },
+    { "name": "S_IFSOCK", "value": "49152" },
+    { "name": "S_IRUSR", "value": "256" },
+    { "name": "S_IWUSR", "value": "128" },
+    { "name": "S_IXUSR", "value": "64" },
+    { "name": "S_IRGRP", "value": "32" },
+    { "name": "S_IWGRP", "value": "16" },
+    { "name": "S_IXGRP", "value": "8" },
+    { "name": "S_IROTH", "value": "4" },
+    { "name": "S_IWOTH", "value": "2" },
+    { "name": "S_IXOTH", "value": "1" },
+    { "name": "PATH_MAX", "value": "1024" },
+    { "name": "TINT_CWD_FD", "value": "2" },
+    { "name": "AT_SYMLINK_NOFOLLOW", "value": "32" },
+    { "name": "EPERM", "value": "1" },
+    { "name": "ENOENT", "value": "2" },
+    { "name": "EINTR", "value": "4" },
+    { "name": "EIO", "value": "5" },
+    { "name": "EBADF", "value": "9" },
+    { "name": "ENOMEM", "value": "12" },
+    { "name": "EACCES", "value": "13" },
+    { "name": "EEXIST", "value": "17" },
+    { "name": "EXDEV", "value": "18" },
+    { "name": "ENOTDIR", "value": "20" },
+    { "name": "EISDIR", "value": "21" },
+    { "name": "EINVAL", "value": "22" },
+    { "name": "EFBIG", "value": "27" },
+    { "name": "ENOSPC", "value": "28" },
+    { "name": "EROFS", "value": "30" },
+    { "name": "ENAMETOOLONG", "value": "63" },
+    { "name": "ENOTEMPTY", "value": "66" },
+    { "name": "ELOOP", "value": "62" },
+    { "name": "EMFILE", "value": "24" },
+    { "name": "ENFILE", "value": "23" },
+    { "name": "ENOSYS", "value": "78" },
+    { "name": "ENOTSUP", "value": "45" },
+    { "name": "ENXIO", "value": "6" },
+    { "name": "EBUSY", "value": "16" },
+    { "name": "EAGAIN", "value": "35" },
+    { "name": "EFAULT", "value": "14" },
+    { "name": "EOVERFLOW", "value": "84" },
+    { "name": "DT_UNKNOWN", "value": "0" },
+    { "name": "DT_REG", "value": "8" },
+    { "name": "DT_DIR", "value": "4" },
+    { "name": "DT_BLK", "value": "6" },
+    { "name": "DT_CHR", "value": "2" },
+    { "name": "DT_FIFO", "value": "1" },
+    { "name": "DT_LNK", "value": "10" },
+    { "name": "DT_SOCK", "value": "12" },
+    { "name": "TINT_STAT_SIZEOF", "value": "144" },
+    { "name": "TINT_STATFS_SIZEOF", "value": "2168" },
+    { "name": "TINT_DIRENT_TYPE", "value": "20" },
+    { "name": "TINT_DIRENT_NAME", "value": "21" },
+    { "name": "TINT_STAT_ATIME", "value": "32" },
+    { "name": "TINT_STAT_MTIME", "value": "48" },
+    { "name": "TINT_STAT_CTIME", "value": "64" },
+    { "name": "TINT_STAT_BIRTHTIME", "value": "80" },
+    { "name": "TINT_STAT_DEV", "value": "0" },
+    { "name": "TINT_STAT_DEV_WIDTH", "value": "4" },
+    { "name": "TINT_STAT_MODE", "value": "4" },
+    { "name": "TINT_STAT_MODE_WIDTH", "value": "2" },
+    { "name": "TINT_STAT_NLINK", "value": "6" },
+    { "name": "TINT_STAT_NLINK_WIDTH", "value": "2" },
+    { "name": "TINT_STAT_INO", "value": "8" },
+    { "name": "TINT_STAT_INO_WIDTH", "value": "8" },
+    { "name": "TINT_STAT_UID", "value": "16" },
+    { "name": "TINT_STAT_UID_WIDTH", "value": "4" },
+    { "name": "TINT_STAT_GID", "value": "20" },
+    { "name": "TINT_STAT_GID_WIDTH", "value": "4" },
+    { "name": "TINT_STAT_RDEV", "value": "24" },
+    { "name": "TINT_STAT_RDEV_WIDTH", "value": "4" },
+    { "name": "TINT_STAT_SIZE", "value": "96" },
+    { "name": "TINT_STAT_SIZE_WIDTH", "value": "8" },
+    { "name": "TINT_STAT_BLKSIZE", "value": "112" },
+    { "name": "TINT_STAT_BLKSIZE_WIDTH", "value": "4" },
+    { "name": "TINT_STAT_BLOCKS", "value": "104" },
+    { "name": "TINT_STAT_BLOCKS_WIDTH", "value": "8" },
+    { "name": "TINT_STATFS_TYPE", "value": "60" },
+    { "name": "TINT_STATFS_TYPE_WIDTH", "value": "4" },
+    { "name": "TINT_STATFS_BSIZE", "value": "0" },
+    { "name": "TINT_STATFS_BSIZE_WIDTH", "value": "4" },
+    { "name": "TINT_STATFS_BLOCKS", "value": "8" },
+    { "name": "TINT_STATFS_BLOCKS_WIDTH", "value": "8" },
+    { "name": "TINT_STATFS_BFREE", "value": "16" },
+    { "name": "TINT_STATFS_BFREE_WIDTH", "value": "8" },
+    { "name": "TINT_STATFS_BAVAIL", "value": "24" },
+    { "name": "TINT_STATFS_BAVAIL_WIDTH", "value": "8" },
+    { "name": "TINT_STATFS_FILES", "value": "32" },
+    { "name": "TINT_STATFS_FILES_WIDTH", "value": "8" },
+    { "name": "TINT_STATFS_FFREE", "value": "40" },
+    { "name": "TINT_STATFS_FFREE_WIDTH", "value": "8" }
+  ],
+  "skipped": []
+}

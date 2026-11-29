@@ -11,11 +11,15 @@ corresponding standard globals in TypeScript before compiling their callers.
 This is the currently consumed subset of the standard typing surface, not a claim
 that a complete native Encoding API already exists. Tests use Node's normal types.
 
-`runtime-fs.d.ts` defines the seven synchronous `node:fs` exports consumed by the
-compiler file adapter. `tsconfig.host.json` checks that adapter with Node ambient
+`runtime-fs.d.ts` defines the compiler file adapter's finite `node:fs` contract.
+`tsconfig.host.json` checks that adapter with Node ambient
 types disabled, and `pnpm typecheck` runs this check. It does not implement native
 filesystem operations or make Node modules available to portable packages. The
 [host surface](../docs/runtime-host-surface.md) records the implementation boundary.
+
+`runtime-node-fs.d.ts` declares the public synchronous `node:fs` API.
+`tsconfig.runtime.json` checks the application declarations and typecheck
+fixtures together, with Node ambient types disabled.
 
 `runtime-events.d.ts` and `web-events.d.ts` describe Tint's ESM events export
 and Web event globals for TypeScript tooling. Event maps associate emitter event

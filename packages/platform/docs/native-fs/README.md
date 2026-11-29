@@ -6,8 +6,9 @@ functions match the supported `node:fs` call shapes: `openSync` (`r` and `wx`),
 `fchmodSync`, `renameSync`, `unlinkSync`, and UTF-8 `readlinkSync(path)`. `createNativeFileHost` exposes the
 same implementation through the structured `FileHost<number>` contract.
 
-The resolver permits `node:fs` only with an explicit package import mapping.
-The native compiler caller must also authorize each leaf in `src/host.ts` using
+An embedding can explicitly map `node:fs` to this narrow adapter. Application
+`node:fs` is provided by the generated POSIX bindings in the Node runtime.
+The native compiler caller authorizes each leaf in `src/host.ts` using
 `NativeHostBinding` and declare that module as a runtime. These leaves throw
 when executed in Node; the Node bootstrap uses Node's own filesystem instead.
 The compiler validates and replaces the leaf bodies with host-call IR. It does
