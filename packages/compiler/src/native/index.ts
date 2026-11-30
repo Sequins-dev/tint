@@ -332,6 +332,9 @@ export interface CompileRequest extends ModuleRequest {
    * after this many reported passes (see ProgramOptimizationObserver). */
   readonly optimizationPassLimit?: number;
   readonly functionCohort?: FunctionCohortExecutor;
+  /** Coordinator hook invoked after typed lowering returns, before the
+   * optimization observer or first optimizer pass runs. */
+  readonly afterLowering?: (() => void) | undefined;
   /** Opt-in worker executor for compact prepared-`lowerFunction` batches. */
   readonly preparedLowering?: PreparedLoweringExecutor | undefined;
   /** Starting branch and address forms for the program's emission. */
@@ -1390,6 +1393,7 @@ export function selectNativeBackend(
 export interface PreparedEmissionPlan {
   readonly planRanges: (module: ModuleIR) => readonly EmissionRange[];
   readonly packets?: SpillBackend | undefined;
+  readonly afterLowering?: (() => void) | undefined;
   readonly afterPreparation?: (() => void) | undefined;
   readonly functionCohort?: FunctionCohortExecutor | undefined;
   readonly preparedLowering?: PreparedLoweringExecutor | undefined;
@@ -1439,6 +1443,9 @@ export function openNativeProgramEmission(
     ...original,
     hostABI: backend.target.hostABI,
     jsConvert: backend.target.os === "darwin",
+    ...(plan.afterLowering === undefined
+      ? {}
+      : { afterLowering: plan.afterLowering }),
     ...(plan.functionCohort === undefined
       ? {}
       : { functionCohort: plan.functionCohort }),
@@ -5633,6 +5640,10 @@ function prepareTypedProgram(
     surfaceRuntimes = program.surfaceRuntimes,
     identityPlans = program.identityPlans,
     sourceNames = program.sourceNames;
+  // Front-end graphs and lowering scratch are now unreachable; let a native
+  // coordinator reclaim them before optimization starts.
+  const afterLowering = request.afterLowering;
+  if (afterLowering !== undefined) afterLowering();
   const passes: PassStatistics[] = [];
   const observer = request.optimizationObserver,
     observePass = observer === undefined ? undefined : observer.pass,

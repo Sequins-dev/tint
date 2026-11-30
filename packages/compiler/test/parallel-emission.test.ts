@@ -48,6 +48,8 @@ import {
   linuxAArch64Target,
   linuxX86_64Target,
 } from "@tint/platform/target";
+import { parseModule } from "@tint/typescript/syntax";
+import { createSourceTextView } from "@tint/source/text";
 import { readFileSync } from "node:fs";
 import { projectFiles, projectMappings } from "../src/catalog.ts";
 import {
@@ -57,7 +59,10 @@ import {
 } from "../src/project.ts";
 import { expandForeignInputs } from "../src/native/foreign/index.ts";
 import { parseCompilerArguments } from "../src/cli-arguments.ts";
-import type { ForeignLibrary } from "../src/native/index.ts";
+import {
+  openNativeProgramEmission,
+  type ForeignLibrary,
+} from "../src/native/index.ts";
 import {
   admitEmissionWorkers,
   cohortPassArraySelectionLocalBatch,
@@ -77,6 +82,7 @@ import {
   decodeLowerReplyHeader,
   decodeReplyHeader,
   defaultCohortPreMapGcRssBytes,
+  defaultLoweringHandoffGcRssBytes,
   defaultResultCreditBytes,
   defaultWorkerStackBytes,
   encodeCohortInitMessage,
@@ -98,6 +104,7 @@ import {
   readEffectTableBytes,
   replayCohortBatchBudget,
   replayCohortSSABudget,
+  shouldCollectAfterLowering,
   writeEffectTableBytes,
 } from "../src/parallel-policy.ts";
 
@@ -2547,5 +2554,135 @@ test("planCohortCollection triggers pre-map GC only when post-pack RSS plus wire
       memoryBudgetBytes: undefined,
     }),
     { preMapGc: false, postCopyGc: true },
+  );
+});
+
+test("shouldCollectAfterLowering guards lowering-handoff GC by RSS and budget", () => {
+  // Zero or unavailable RSS never triggers a collection.
+  assert.equal(shouldCollectAfterLowering(0, undefined), false);
+  assert.equal(shouldCollectAfterLowering(0, 1024 * MiB), false);
+
+  // Default threshold (1536 MiB): skips small/medium builds, triggers on large lowering checkpoints.
+  assert.equal(
+    shouldCollectAfterLowering(defaultLoweringHandoffGcRssBytes - 1, undefined),
+    false,
+  );
+  assert.equal(
+    shouldCollectAfterLowering(defaultLoweringHandoffGcRssBytes, undefined),
+    true,
+  );
+  assert.equal(shouldCollectAfterLowering(1871 * MiB, undefined), true);
+  assert.equal(shouldCollectAfterLowering(320 * MiB, undefined), false);
+
+  // Explicit memory budget lowers the effective threshold to half the budget (floored at 256 MiB,
+  // capped at defaultLoweringHandoffGcRssBytes).
+  assert.equal(shouldCollectAfterLowering(1024 * MiB - 1, 2048 * MiB), false);
+  assert.equal(shouldCollectAfterLowering(1024 * MiB, 2048 * MiB), true);
+  assert.equal(shouldCollectAfterLowering(256 * MiB - 1, 256 * MiB), false);
+  assert.equal(shouldCollectAfterLowering(256 * MiB, 256 * MiB), true);
+  assert.equal(
+    shouldCollectAfterLowering(
+      defaultLoweringHandoffGcRssBytes - 1,
+      4096 * MiB,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldCollectAfterLowering(defaultLoweringHandoffGcRssBytes, 4096 * MiB),
+    true,
+  );
+});
+
+test("openNativeProgramEmission invokes afterLowering before optimization observer and preserves identical output", () => {
+  const parsed = parseModule(
+    createSourceTextView(
+      "export function helper(x: number): number { return x + 2; }\n" +
+        "export function main(): number { return helper(40); }\n",
+    ),
+  );
+  assert.ok(parsed.ok);
+  const events: string[] = [];
+  const baseRequest = {
+    modules: [
+      {
+        id: "main.ts",
+        module: parsed.value,
+        dependencies: new Map<string, string>(),
+      },
+    ],
+    entry: "main.ts",
+    exports: ["main", "helper"],
+    runtimes: [],
+    closedProgram: true,
+    optimization: "basic" as const,
+  };
+  const openedWithHook = openNativeProgramEmission(
+    {
+      ...baseRequest,
+      optimizationObserver: {
+        functionNames: () => events.push("functionNames"),
+        begin: () => events.push("begin"),
+        pass: () => {
+          if (!events.includes("pass")) events.push("pass");
+        },
+      },
+    },
+    darwinAArch64Target,
+    {
+      planRanges: (module) => planEmissionRanges(module, 2),
+      afterLowering: () => events.push("afterLowering"),
+    },
+  );
+  assert.ok(
+    openedWithHook.ok,
+    JSON.stringify(!openedWithHook.ok && openedWithHook.error),
+  );
+  const withHookStart = openedWithHook.value.start;
+  const withHookEmission =
+    withHookStart.kind === "done"
+      ? withHookStart.emission
+      : withHookStart.kind === "ready"
+        ? (() => {
+            withHookStart.session.attempt.abort();
+            return withHookStart.session.emitSerialFallback(
+              withHookStart.session.input.bodies,
+            );
+          })()
+        : openedWithHook.value.emitSerial();
+  assert.ok(withHookEmission.ok);
+  const withHookFinished = openedWithHook.value.finish(withHookEmission);
+  assert.ok(withHookFinished.ok);
+
+  const openedBaseline = openNativeProgramEmission(
+    baseRequest,
+    darwinAArch64Target,
+    { planRanges: (module) => planEmissionRanges(module, 2) },
+  );
+  assert.ok(
+    openedBaseline.ok,
+    JSON.stringify(!openedBaseline.ok && openedBaseline.error),
+  );
+  const baselineStart = openedBaseline.value.start;
+  const baselineEmission =
+    baselineStart.kind === "done"
+      ? baselineStart.emission
+      : baselineStart.kind === "ready"
+        ? (() => {
+            baselineStart.session.attempt.abort();
+            return baselineStart.session.emitSerialFallback(
+              baselineStart.session.input.bodies,
+            );
+          })()
+        : openedBaseline.value.emitSerial();
+  assert.ok(baselineEmission.ok);
+  const baselineFinished = openedBaseline.value.finish(baselineEmission);
+  assert.ok(baselineFinished.ok);
+
+  assert.equal(events[0], "afterLowering");
+  assert.ok(events.indexOf("afterLowering") < events.indexOf("functionNames"));
+  assert.ok(events.indexOf("afterLowering") < events.indexOf("begin"));
+  assert.deepStrictEqual(
+    withHookEmission.value.code,
+    baselineEmission.value.code,
   );
 });
