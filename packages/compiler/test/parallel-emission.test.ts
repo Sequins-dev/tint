@@ -76,6 +76,7 @@ import {
   decodeLowerJobMessage,
   decodeLowerReplyHeader,
   decodeReplyHeader,
+  defaultCohortPreMapGcRssBytes,
   defaultResultCreditBytes,
   defaultWorkerStackBytes,
   encodeCohortInitMessage,
@@ -91,6 +92,7 @@ import {
   estimateCohortRangeCreditBytes,
   estimateRangeCreditBytes,
   minimumWorkerAdmissionBudgetBytes,
+  planCohortCollection,
   planCohortRanges,
   planEmissionRanges,
   readEffectTableBytes,
@@ -2448,5 +2450,102 @@ test("prepared-lowering worker wire messages and --parallel-lower-pilot CLI flag
       darwinAArch64Target,
     ),
     undefined,
+  );
+});
+
+test("planCohortCollection triggers pre-map GC only when post-pack RSS plus wire reaches the threshold", () => {
+  // Large first-SSA or array-batch cohort near the 2 GiB ceiling collects before mapping
+  // AND retains post-copy GC for admission parity.
+  assert.deepStrictEqual(
+    planCohortCollection({
+      isSelectedCleanup: false,
+      selectedCount: 8364,
+      moduleFunctionCount: 12400,
+      cohortWireLen: 55 * MiB,
+      cohortWireRes: 56 * MiB,
+      afterPackRssBytes: 2004 * MiB,
+      memoryBudgetBytes: undefined,
+    }),
+    { preMapGc: true, postCopyGc: true },
+  );
+
+  // Exact threshold boundary triggers pre-map GC; 1 byte below skips extra pre-map GC.
+  assert.deepStrictEqual(
+    planCohortCollection({
+      isSelectedCleanup: false,
+      selectedCount: 8364,
+      moduleFunctionCount: 12400,
+      cohortWireLen: 55 * MiB,
+      cohortWireRes: 56 * MiB,
+      afterPackRssBytes: defaultCohortPreMapGcRssBytes - 56 * MiB,
+      memoryBudgetBytes: undefined,
+    }),
+    { preMapGc: true, postCopyGc: true },
+  );
+  assert.deepStrictEqual(
+    planCohortCollection({
+      isSelectedCleanup: false,
+      selectedCount: 8364,
+      moduleFunctionCount: 12400,
+      cohortWireLen: 55 * MiB,
+      cohortWireRes: 56 * MiB,
+      afterPackRssBytes: defaultCohortPreMapGcRssBytes - 56 * MiB - 1,
+      memoryBudgetBytes: undefined,
+    }),
+    { preMapGc: false, postCopyGc: true },
+  );
+
+  // Moderate-residency cohort (e.g. ssa-constants#2 or final-local-batch#1) skips pre-map GC.
+  assert.deepStrictEqual(
+    planCohortCollection({
+      isSelectedCleanup: false,
+      selectedCount: 9771,
+      moduleFunctionCount: 12400,
+      cohortWireLen: 58 * MiB,
+      cohortWireRes: 59 * MiB,
+      afterPackRssBytes: 1480 * MiB,
+      memoryBudgetBytes: undefined,
+    }),
+    { preMapGc: false, postCopyGc: true },
+  );
+
+  // Small cohort (e.g. ssa-constants#3) skips both GCs unless a memory budget is set.
+  assert.deepStrictEqual(
+    planCohortCollection({
+      isSelectedCleanup: false,
+      selectedCount: 62,
+      moduleFunctionCount: 12400,
+      cohortWireLen: 3 * MiB,
+      cohortWireRes: 3 * MiB,
+      afterPackRssBytes: 1900 * MiB,
+      memoryBudgetBytes: undefined,
+    }),
+    { preMapGc: false, postCopyGc: false },
+  );
+  assert.deepStrictEqual(
+    planCohortCollection({
+      isSelectedCleanup: false,
+      selectedCount: 62,
+      moduleFunctionCount: 12400,
+      cohortWireLen: 3 * MiB,
+      cohortWireRes: 3 * MiB,
+      afterPackRssBytes: 1900 * MiB,
+      memoryBudgetBytes: 2400 * MiB,
+    }),
+    { preMapGc: true, postCopyGc: true },
+  );
+
+  // Selected-local-cleanup keeps its existing post-effects/post-copy GC schedule.
+  assert.deepStrictEqual(
+    planCohortCollection({
+      isSelectedCleanup: true,
+      selectedCount: 8052,
+      moduleFunctionCount: 12400,
+      cohortWireLen: 54 * MiB,
+      cohortWireRes: 54 * MiB,
+      afterPackRssBytes: 1950 * MiB,
+      memoryBudgetBytes: undefined,
+    }),
+    { preMapGc: false, postCopyGc: true },
   );
 });

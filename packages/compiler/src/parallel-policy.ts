@@ -29,6 +29,46 @@ export const defaultWorkerStackBytes: number = 16 * MiB;
 export const defaultResultCreditBytes: number = 64 * MiB;
 /** Per-worker non-heap overhead reserve (GC metadata, stack guard, ports). */
 export const workerOverheadReserveBytes: number = 32 * MiB;
+/** Post-pack coordinator RSS + mapped wire ceiling above which a cohort
+ * collects retired IR before mapping and faulting in the wire generation. */
+export const defaultCohortPreMapGcRssBytes: number = 1792 * MiB;
+
+export interface CohortCollectionPlanInput {
+  readonly isSelectedCleanup: boolean;
+  readonly selectedCount: number;
+  readonly moduleFunctionCount: number;
+  readonly cohortWireLen: number;
+  readonly cohortWireRes: number;
+  readonly afterPackRssBytes: number;
+  readonly memoryBudgetBytes: number | undefined;
+  readonly preMapGcThresholdBytes?: number;
+}
+
+export interface CohortCollectionPlan {
+  readonly preMapGc: boolean;
+  readonly postCopyGc: boolean;
+}
+
+/** Decide whether a packed cohort should collect garbage before mapping the
+ * Worker-visible wire generation (preventing wire pages from stacking on top
+ * of high retired-IR residency) and/or after copying and dropping the managed
+ * backing before lane admission. */
+export function planCohortCollection(
+  input: CohortCollectionPlanInput,
+): CohortCollectionPlan {
+  const shouldGc =
+    input.isSelectedCleanup ||
+    input.selectedCount * 2 >= input.moduleFunctionCount ||
+    input.cohortWireLen >= 16 * MiB ||
+    input.memoryBudgetBytes !== undefined;
+  const threshold =
+    input.preMapGcThresholdBytes ?? defaultCohortPreMapGcRssBytes;
+  const preMapGc =
+    !input.isSelectedCleanup &&
+    shouldGc &&
+    input.afterPackRssBytes + input.cohortWireRes >= threshold;
+  return { preMapGc, postCopyGc: shouldGc };
+}
 
 export interface WorkerAdmissionInput {
   readonly requestedWorkers: number;

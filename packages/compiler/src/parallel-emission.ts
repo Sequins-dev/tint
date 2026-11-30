@@ -141,6 +141,7 @@ import {
   messageShutdownTag,
   minCohortTotalWeight,
   minimumWorkerAdmissionBudgetBytes,
+  planCohortCollection,
   planCohortRanges,
   planEmissionRanges,
   readEffectTableBytes,
@@ -779,7 +780,7 @@ export function buildParallelMacOSProgram(
             ? ++unionReadsCohortOccurrence
             : ++ssaCohortOccurrence;
     const passLabel = cohortRequest.pass + "#" + String(occurrenceId);
-    const entryRss = isSelectedCleanup ? hostPlatform.residentSetBytes() : 0;
+    const entryRss = hostPlatform.residentSetBytes();
     const tStart = monotonicMilliseconds();
     const retained: (FunctionIR | undefined)[] = [];
     let headers: FunctionIR[] | undefined = isSelectedCleanup ? [] : undefined;
@@ -841,7 +842,11 @@ export function buildParallelMacOSProgram(
         true,
         isUnionReads ? unionReadsWeight : undefined,
       );
+      afterPackRss = hostPlatform.residentSetBytes();
     }
+    const tPackDone = isSelectedCleanup
+      ? tEffectsStart
+      : monotonicMilliseconds();
     const headerLen = packed.header.length;
     const bodyLen = packed.bodies.length;
     const effectsBytes =
@@ -989,11 +994,32 @@ export function buildParallelMacOSProgram(
     }
 
     try {
-      const currentPacked = packed;
+      let currentPacked: PackedFunctionCohort | undefined = packed;
       if (currentPacked === undefined) throw "cohort packed invariant";
+      const collectionPlan = planCohortCollection({
+        isSelectedCleanup,
+        selectedCount,
+        moduleFunctionCount,
+        cohortWireLen,
+        cohortWireRes,
+        afterPackRssBytes: afterPackRss,
+        memoryBudgetBytes,
+      });
+      // Reclaim retired decoded IR before mapping and faulting in the
+      // Worker-visible wire generation when post-pack residency + wire would
+      // exceed the pre-map ceiling, keeping `currentPacked`, `retained`, and
+      // recovery metadata rooted.
+      let gcMs = 0;
+      if (collectionPlan.preMapGc) {
+        const tPreGcStart = monotonicMilliseconds();
+        collectGarbage();
+        gcMs += monotonicMilliseconds() - tPreGcStart;
+      }
+      const beforeMapRss = hostPlatform.residentSetBytes();
       const mapped = memory.mapMemory(cohortWireRes);
       if (mapped <= 0) {
         const fallbackBodies = currentPacked.bodies;
+        currentPacked = undefined;
         packed = undefined;
         cleanupEffects = undefined;
         if (isBatch || isSelectedCleanup) {
@@ -1008,7 +1034,9 @@ export function buildParallelMacOSProgram(
       wireView.set(currentPacked.bodies, headerLen);
       if (isSelectedCleanup && cleanupEffects !== undefined)
         writeEffectTableBytes(wireView, headerLen + bodyLen, cleanupEffects);
-      // Drop managed wire copies before collecting garbage and admitting lanes.
+      // Drop managed wire copies before admitting lanes (and before any
+      // post-copy collection).
+      currentPacked = undefined;
       packed = undefined;
       cleanupEffects = undefined;
       if (
@@ -1025,17 +1053,12 @@ export function buildParallelMacOSProgram(
           return undefined;
         }
       }
-      const tPacked = isSelectedCleanup
-        ? tEffectsStart
-        : monotonicMilliseconds();
-      if (!isSelectedCleanup) afterPackRss = hostPlatform.residentSetBytes();
-      const shouldGc =
-        isSelectedCleanup ||
-        selectedCount * 2 >= moduleFunctionCount ||
-        cohortWireLen >= 16 * 1024 * 1024 ||
-        memoryBudgetBytes !== undefined;
-      const tGcStart = isSelectedCleanup ? tEffectsDone : tPacked;
-      if (shouldGc) collectGarbage();
+      const afterCopyRss = hostPlatform.residentSetBytes();
+      if (collectionPlan.postCopyGc) {
+        const tPostGcStart = monotonicMilliseconds();
+        collectGarbage();
+        gcMs += monotonicMilliseconds() - tPostGcStart;
+      }
       const afterGcRss = hostPlatform.residentSetBytes();
       const tGc = monotonicMilliseconds();
 
@@ -1085,12 +1108,17 @@ export function buildParallelMacOSProgram(
             String(rangePlan.oversizedRanges.length) +
             " serial-oversized=" +
             String(serialIndices.length) +
-            (isSelectedCleanup ? " entry=" + formatMiB(entryRss) : "") +
+            " entry=" +
+            formatMiB(entryRss) +
             " after-pack=" +
             formatMiB(afterPackRss) +
             (isSelectedCleanup
               ? " after-effects=" + formatMiB(afterEffectsRss)
               : "") +
+            " before-map=" +
+            formatMiB(beforeMapRss) +
+            " after-copy=" +
+            formatMiB(afterCopyRss) +
             " after-gc=" +
             formatMiB(afterGcRss) +
             " admitted=" +
@@ -1100,13 +1128,13 @@ export function buildParallelMacOSProgram(
             " (" +
             admission.reason +
             ") pack-ms=" +
-            String(Math.round(tPacked - tStart)) +
+            String(Math.round(tPackDone - tStart)) +
             (isSelectedCleanup
               ? " effects-ms=" +
                 String(Math.round(tEffectsDone - tEffectsStart))
               : "") +
             " gc-ms=" +
-            String(Math.round(tGc - tGcStart)),
+            String(Math.round(gcMs)),
         );
 
       if (admission.workers <= 0 || rangeCount === 0) {
