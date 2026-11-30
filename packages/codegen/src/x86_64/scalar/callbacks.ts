@@ -108,7 +108,9 @@ export function planTransition(call: ForeignCall): TransitionPlan {
       ? 0
       : dynamicCallFrame.callbackOperands
     : (call.callbacks ?? []).filter((item) => item !== undefined).length;
-  const end = call.operands.length - directCallbackExtras(call);
+  const targetOperands = call.indirect === true ? 1 : 0;
+  const end =
+    call.operands.length - directCallbackExtras(call) + targetOperands;
   let view = 0;
   if (call.directCallbacks !== undefined) {
     roots.push({ operand: end, offset: layout.onThrow });
@@ -124,7 +126,7 @@ export function planTransition(call: ForeignCall): TransitionPlan {
     const ordinal = thunks.length;
     const operand = dynamic
       ? 4 + dynamicCallFrame.byteOperands + parameter
-      : 2 + parameter;
+      : 2 + targetOperands + parameter;
     roots.push({ operand, offset: layout.callbacks + ordinal * 8 });
     const direct = call.directCallbacks?.[parameter];
     const views: CallbackView[] = [];

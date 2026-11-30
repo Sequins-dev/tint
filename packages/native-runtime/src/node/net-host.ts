@@ -11,6 +11,9 @@ import {
   shutdown,
   recv,
   send,
+  recvfrom,
+  sendto,
+  if_nametoindex,
   inet_pton,
   inet_ntop,
   getaddrinfo,
@@ -34,6 +37,25 @@ import {
   AF_UNIX,
   AF_UNSPEC,
   SOCK_STREAM,
+  SOCK_DGRAM,
+  SO_BROADCAST,
+  SO_RCVBUF,
+  SO_SNDBUF,
+  IPPROTO_IP,
+  IP_TTL,
+  IP_MULTICAST_TTL,
+  IP_MULTICAST_LOOP,
+  IP_ADD_MEMBERSHIP,
+  IP_DROP_MEMBERSHIP,
+  IPV6_UNICAST_HOPS,
+  IPV6_MULTICAST_HOPS,
+  IPV6_MULTICAST_LOOP,
+  IPV6_JOIN_GROUP,
+  IPV6_LEAVE_GROUP,
+  TINT_IP_MREQ_SIZE,
+  TINT_IP_MREQ_INTERFACE,
+  TINT_IPV6_MREQ_SIZE,
+  TINT_IPV6_MREQ_INTERFACE,
   IPPROTO_TCP,
   IPPROTO_IPV6,
   SOL_SOCKET,
@@ -54,6 +76,7 @@ import {
   EALREADY,
   EISCONN,
   EADDRINUSE,
+  EAFNOSUPPORT,
   ECONNREFUSED,
   ECONNRESET,
   EPIPE,
@@ -68,7 +91,7 @@ import {
   TINT_EAI_MEMORY,
 } from "tint:c/posix-network";
 import { close } from "tint:c/libsystem";
-import { O_NONBLOCK } from "tint:c/posix-fs";
+import { O_NONBLOCK, EINVAL } from "tint:c/posix-fs";
 import {
   F_GETFL,
   F_SETFL,
@@ -380,6 +403,182 @@ export function lookupAddressService(
     );
     if (status !== 0) dnsFailure(status, "getnameinfo", host);
     return cStringAt(base + 32) + "\n" + cStringAt(base + 1060);
+  } finally {
+    release(memory);
+  }
+}
+
+export function datagramOpen(ip: number): number {
+  return adopt(socket(family(ip), SOCK_DGRAM, 0));
+}
+export function datagramDisconnect(fd: number): number {
+  const memory = allocate(TINT_INET_SIZE);
+  try {
+    memory[TINT_SOCKET_LENGTH] = AF_UNSPEC;
+    const base: number = address(memory);
+    let status = -EINTR;
+    while (status === -EINTR) status = connect(fd, base, TINT_INET_SIZE);
+    // BSD disconnects first, then reports failure to connect to AF_UNSPEC.
+    if (
+      TINT_SOCKET_LENGTH !== 0 &&
+      (status === -EAFNOSUPPORT || status === -EINVAL) &&
+      socketName(fd, true) === ""
+    )
+      return 0;
+    return status;
+  } finally {
+    release(memory);
+  }
+}
+export function datagramRead(fd: number, value: unknown): string {
+  const output = bytes(value);
+  const memory = allocate(136);
+  try {
+    const base: number = address(memory);
+    const view = new DataView(memory.buffer);
+    view.setUint32(128, 128, true);
+    let size = -EINTR;
+    while (size === -EINTR)
+      size = recvfrom(fd, output, output.length, 0, base, base + 128);
+    if (size < 0) return String(size);
+    const ip = version(memory[TINT_SOCKET_LENGTH] ?? 0);
+    return (
+      String(size) +
+      "|" +
+      String(ip) +
+      "|" +
+      textAddress(base, ip) +
+      "|" +
+      String(view.getUint16(TINT_PORT, false))
+    );
+  } finally {
+    release(memory);
+  }
+}
+export function datagramSend(
+  fd: number,
+  value: unknown,
+  host: string,
+  port: number,
+  ip: number,
+): number {
+  if (host === "") return socketWrite(fd, value);
+  const data = bytes(value);
+  const memory = allocate(addressLength(ip));
+  try {
+    const length = writeAddress(memory, host, port, ip);
+    const base: number = address(memory);
+    let size = -EINTR;
+    while (size === -EINTR)
+      size = sendto(fd, data, data.length, TINT_NOSIGNAL, base, length);
+    return size;
+  } finally {
+    release(memory);
+  }
+}
+export function datagramOption(
+  fd: number,
+  ip: number,
+  name: string,
+  value: number,
+): number {
+  switch (name) {
+    case "broadcast":
+      return option(fd, SOL_SOCKET, SO_BROADCAST, value);
+    case "reuse":
+      return option(fd, SOL_SOCKET, SO_REUSEADDR, value);
+    case "ipv6Only":
+      return option(fd, IPPROTO_IPV6, IPV6_V6ONLY, value);
+    case "recv":
+      return option(fd, SOL_SOCKET, SO_RCVBUF, value);
+    case "send":
+      return option(fd, SOL_SOCKET, SO_SNDBUF, value);
+    case "ttl":
+      return ip === 4
+        ? option(fd, IPPROTO_IP, IP_TTL, value)
+        : option(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, value);
+    default:
+      if (ip === 6)
+        return option(
+          fd,
+          IPPROTO_IPV6,
+          name === "loop" ? IPV6_MULTICAST_LOOP : IPV6_MULTICAST_HOPS,
+          value,
+        );
+      return setsockopt(
+        fd,
+        IPPROTO_IP,
+        name === "loop" ? IP_MULTICAST_LOOP : IP_MULTICAST_TTL,
+        new Uint8Array([value]),
+        1,
+      );
+  }
+}
+export function datagramBufferSize(fd: number, receiving: boolean): number {
+  const memory = allocate(TintSocketOption.size);
+  try {
+    const slot = TintSocketOption.view(memory);
+    const base: number = address(memory);
+    slot.size = 4;
+    const result = getsockopt(
+      fd,
+      SOL_SOCKET,
+      receiving ? SO_RCVBUF : SO_SNDBUF,
+      base + 4,
+      base,
+    );
+    return result < 0 ? result : slot.value;
+  } finally {
+    release(memory);
+  }
+}
+export function datagramMembership(
+  fd: number,
+  ip: number,
+  group: string,
+  local: string,
+  add: boolean,
+): number {
+  const memory = allocate(ip === 4 ? TINT_IP_MREQ_SIZE : TINT_IPV6_MREQ_SIZE);
+  try {
+    const base: number = address(memory);
+    if (inet_pton(family(ip), group, base) !== 1)
+      throw new RangeError("Invalid multicast address");
+    if (ip === 4) {
+      if (
+        local !== "" &&
+        inet_pton(AF_INET, local, base + TINT_IP_MREQ_INTERFACE) !== 1
+      )
+        throw new RangeError("Invalid IPv4 multicast interface");
+      return setsockopt(
+        fd,
+        IPPROTO_IP,
+        add ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP,
+        memory,
+        memory.length,
+      );
+    }
+    if (local !== "") {
+      const interfaceName = local.slice(local.lastIndexOf("%") + 1);
+      const numeric = Number(interfaceName);
+      const index =
+        numeric > 0 && Number.isInteger(numeric)
+          ? numeric
+          : if_nametoindex(interfaceName);
+      if (index === 0) throw new RangeError("Invalid IPv6 multicast interface");
+      new DataView(memory.buffer).setUint32(
+        TINT_IPV6_MREQ_INTERFACE,
+        index,
+        true,
+      );
+    }
+    return setsockopt(
+      fd,
+      IPPROTO_IPV6,
+      add ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP,
+      memory,
+      memory.length,
+    );
   } finally {
     release(memory);
   }

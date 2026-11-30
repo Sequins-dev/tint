@@ -42,13 +42,15 @@ export interface RequestOptions {
   joinDuplicateHeaders?: boolean;
   setHost?: boolean;
   auth?: string;
+  _defaultAgent?: Agent;
 }
 type ResponseListener = (message: IncomingMessage) => void;
-interface Endpoint {
+export interface Endpoint {
   host: string;
   port: number;
   family: 0 | 4 | 6;
   path: string | undefined;
+  request: RequestOptions;
 }
 interface Ticket {
   request: ClientRequest;
@@ -71,7 +73,11 @@ export class Agent {
   readonly #idle = new Map<string, Idle[]>();
   readonly #waiting: Ticket[] = [];
   #pumping = false;
-  constructor(options: AgentOptions = {}) {
+  constructor(
+    options: AgentOptions = {},
+    readonly protocol = "http:",
+    readonly defaultPort = 80,
+  ) {
     this.options = options;
     this.keepAlive = options.keepAlive === true;
     this.keepAliveMsecs = options.keepAliveMsecs ?? 1000;
@@ -101,6 +107,9 @@ export class Agent {
     for (const ticket of this.#waiting)
       (result[ticket.name] ??= []).push(ticket.request);
     return result;
+  }
+  _oneShot(): Agent {
+    return new Agent();
   }
   getName(options: RequestOptions = {}): string {
     if (options.socketPath !== undefined) return "unix:" + options.socketPath;
@@ -132,6 +141,7 @@ export class Agent {
   }
   _enqueue(request: ClientRequest, endpoint: Endpoint): void {
     const name = this.getName({
+      ...endpoint.request,
       host: endpoint.host,
       port: endpoint.port,
       family: endpoint.family,
@@ -297,7 +307,7 @@ export class ClientRequest extends OutgoingMessage {
   readonly method: string;
   readonly path: string;
   readonly host: string;
-  readonly protocol = "http:";
+  readonly protocol: string;
   readonly agent: Agent | false;
   reusedSocket = false;
   aborted = false;
@@ -334,10 +344,20 @@ export class ClientRequest extends OutgoingMessage {
       typeof options === "function" ? {} : (options ?? {}),
     );
     this.#options = config;
-    if (config.protocol !== undefined && config.protocol !== "http:")
+    const defaultAgent = config._defaultAgent ?? globalAgent;
+    this.agent = config.agent ?? defaultAgent;
+    this.#pool = this.agent === false ? defaultAgent._oneShot() : this.agent;
+    this.protocol = config.protocol ?? defaultAgent.protocol;
+    if (
+      this.protocol !== this.#pool.protocol ||
+      this.protocol !== defaultAgent.protocol
+    )
       throw codedError(
         new TypeError(
-          "Protocol " + config.protocol + " not supported. Expected http:",
+          "Protocol " +
+            this.protocol +
+            " not supported. Expected " +
+            defaultAgent.protocol,
         ),
         "ERR_INVALID_PROTOCOL",
       );
@@ -350,16 +370,17 @@ export class ClientRequest extends OutgoingMessage {
         "ERR_UNESCAPED_CHARACTERS",
       );
     this.host = config.hostname ?? config.host ?? "localhost";
-    const port = Number(config.port ?? 80);
-    this.agent = config.agent ?? globalAgent;
-    this.#pool = this.agent === false ? new Agent() : this.agent;
+    const port = Number(config.port ?? this.#pool.defaultPort);
     this.shouldKeepAlive =
       this.agent !== false &&
       (this.#pool.keepAlive || Number.isFinite(this.#pool.maxSockets));
     if (config.headers !== undefined) this._applyHeaders(config.headers);
     if (config.setHost !== false && !this.hasHeader("host")) {
       const host = this.host.includes(":") ? "[" + this.host + "]" : this.host;
-      this.setHeader("Host", port === 80 ? host : host + ":" + port);
+      this.setHeader(
+        "Host",
+        port === this.#pool.defaultPort ? host : host + ":" + port,
+      );
     }
     if (config.auth !== undefined && !this.hasHeader("authorization"))
       this.setHeader(
@@ -395,6 +416,7 @@ export class ClientRequest extends OutgoingMessage {
           port,
           family: config.family ?? 0,
           path: config.socketPath,
+          request: config,
         });
       } catch (error) {
         this.destroy(error instanceof Error ? error : new Error(String(error)));

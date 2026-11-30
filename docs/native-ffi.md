@@ -1522,7 +1522,7 @@ convergence ([progressive lowering](progressive-lowering.md)), not design:
 ## Open items (FFI scope)
 
 - Callbacks: no records by value; at most 16 registered callbacks at once
-  and four per dynamic call; no callbacks for optional libraries; callbacks
+  and four per dynamic call; runtime-resolved declarations use the same callback transition; callbacks
   from other threads trap rather than queue (Phase 5).
 - A may-callback call with one trivial callback costs far more than a leaf
   call: 129.5 cycles and 648 instructions per call against 5.2 and 27

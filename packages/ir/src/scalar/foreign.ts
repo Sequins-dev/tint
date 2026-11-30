@@ -43,8 +43,9 @@ export interface ForeignCall {
    * same validated exact-word frame reaches it, without frame dispatch. */
   readonly staticScalar?: CSignature | undefined;
   /** The callee is an address, not an import: the first operand is that
-   * address (a nonzero number, else trap) and the remaining operands are
-   * the prototype's (docs/native-ffi.md, "Optional libraries"). `symbol`
+   * address (a nonzero number, else trap) after any callback state and
+   * dispatcher. The remaining operands are the prototype's (docs/native-ffi.md,
+   * "Optional libraries"). `symbol`
    * names the C function for diagnostics. */
   readonly indirect?: true | undefined;
   /** A may-callback call (docs/native-ffi.md, "Callbacks"): the signature's
@@ -327,7 +328,7 @@ export function foreignCallTypes(call: ForeignCall): ForeignCallTypesResult {
   if (!validSymbol(call.symbol))
     return { ok: false, error: "invalid foreign symbol" };
   if (call.mayCallback === true) {
-    if (call.indirect === true || signature.callClass !== "may-callback")
+    if (signature.callClass !== "may-callback")
       return { ok: false, error: "malformed may-callback call" };
     if (call.operands[0] !== "bytes" || call.operands[1] !== "callback")
       return {
@@ -376,6 +377,7 @@ export function foreignCallTypes(call: ForeignCall): ForeignCallTypesResult {
     });
     if (!direct.ok) return direct;
     const parameters: ScalarType[] = ["Uint8Array", "reference"];
+    if (call.indirect === true) parameters.push("number");
     for (let index = 0; index < direct.value.parameters.length; index++) {
       const parameter = direct.value.parameters[index];
       if (parameter === undefined) throw "foreign parameter invariant";

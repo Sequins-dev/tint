@@ -108,6 +108,9 @@ export const nodeBuiltins: {
 
   readonly net: SourceNodeBuiltin;
   readonly http: SourceNodeBuiltin;
+  readonly dgram: SourceNodeBuiltin;
+  readonly tls: SourceNodeBuiltin;
+  readonly https: SourceNodeBuiltin;
   readonly dns: SourceNodeBuiltin;
   readonly dnsPromises: SourceNodeBuiltin;
   readonly sqlite: SourceNodeBuiltin;
@@ -277,6 +280,18 @@ export const nodeBuiltins: {
     specifier: "node:http",
     source: "packages/native-runtime/src/node/http.ts",
   },
+  dgram: {
+    specifier: "node:dgram",
+    source: "packages/native-runtime/src/node/dgram.ts",
+  },
+  tls: {
+    specifier: "node:tls",
+    source: "packages/native-runtime/src/node/tls.ts",
+  },
+  https: {
+    specifier: "node:https",
+    source: "packages/native-runtime/src/node/https.ts",
+  },
   dns: {
     specifier: "node:dns",
     source: "packages/native-runtime/src/node/dns.ts",
@@ -356,6 +371,9 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
 
   nodeBuiltins.net,
   nodeBuiltins.http,
+  nodeBuiltins.dgram,
+  nodeBuiltins.tls,
+  nodeBuiltins.https,
   nodeBuiltins.dns,
   nodeBuiltins.dnsPromises,
   nodeBuiltins.sqlite,

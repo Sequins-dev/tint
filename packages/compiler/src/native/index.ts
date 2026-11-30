@@ -741,7 +741,8 @@ function withForeignRuntimes(
     nodeSqlite = false,
     nodeCompression = false,
     nodeCryptoStreamHost = false,
-    nodeNetHost = false;
+    nodeNetHost = false,
+    nodeTlsBindings = false;
   const scheduling = foreignRuntimeModules.nodeScheduling;
   const osDarwin = "packages/native-runtime/src/node/os-darwin-host.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux-host.ts";
@@ -759,6 +760,7 @@ function withForeignRuntimes(
     ids.has(foreignRuntimeModules.nodeCompression) ||
     ids.has(foreignRuntimeModules.nodeCryptoStreamHost) ||
     ids.has(foreignRuntimeModules.nodeNetHost) ||
+    ids.has(foreignRuntimeModules.nodeTlsBindings) ||
     ids.has(foreignRuntimeModules.nodePathCwd) ||
     ids.has(osDarwin) ||
     ids.has(osLinux)
@@ -789,6 +791,7 @@ function withForeignRuntimes(
     nodeFsSyscalls = reachable.includes(foreignRuntimeModules.nodeFsSyscalls);
     nodeSqlite = reachable.includes(foreignRuntimeModules.nodeSqlite);
     nodeNetHost = reachable.includes(foreignRuntimeModules.nodeNetHost);
+    nodeTlsBindings = reachable.includes(foreignRuntimeModules.nodeTlsBindings);
     nodeCompression = reachable.includes(foreignRuntimeModules.nodeCompression);
     nodeCryptoStreamHost = reachable.includes(
       foreignRuntimeModules.nodeCryptoStreamHost,
@@ -812,6 +815,7 @@ function withForeignRuntimes(
     !nodeCompression &&
     !nodeCryptoStreamHost &&
     !nodeNetHost &&
+    !nodeTlsBindings &&
     nodeOs === undefined &&
     !nodePathCwd
   )
@@ -893,6 +897,17 @@ function withForeignRuntimes(
     runtimes.push({
       module: foreignRuntimeModules.nodeNetHost,
       namespace: "node-net-host",
+      retainedExports: [],
+    });
+  if (
+    nodeTlsBindings &&
+    !runtimes.some(
+      (runtime) => runtime?.module === foreignRuntimeModules.nodeTlsBindings,
+    )
+  )
+    runtimes.push({
+      module: foreignRuntimeModules.nodeTlsBindings,
+      namespace: "node-tls-bindings",
       retainedExports: [],
     });
   if (nodeOs !== undefined) {

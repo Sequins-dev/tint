@@ -1,7 +1,7 @@
 {
   "spec": "posix-network",
   "target": "linux-arm64",
-  "clang": "Debian clang version 19.1.7",
+  "clang": "Ubuntu clang version 18.1.3",
   "aliases": [],
   "types": [],
   "records": [
@@ -385,6 +385,119 @@
       "variadic": false
     },
     {
+      "name": "sendto",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__n",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        },
+        {
+          "name": "__flags",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__addr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__addr_len",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "recvfrom",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__n",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        },
+        {
+          "name": "__flags",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__addr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__addr_len",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "u32",
+              "aliases": ["socklen_t", "__socklen_t"]
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "if_nametoindex",
+      "parameters": [
+        {
+          "name": "__ifname",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "u32", "aliases": [] },
+      "variadic": false
+    },
+    {
       "name": "inet_pton",
       "parameters": [
         {
@@ -589,6 +702,25 @@
     { "name": "AF_INET6", "value": "10" },
     { "name": "AF_UNIX", "value": "1" },
     { "name": "SOCK_STREAM", "value": "1" },
+    { "name": "SOCK_DGRAM", "value": "2" },
+    { "name": "SO_BROADCAST", "value": "6" },
+    { "name": "SO_RCVBUF", "value": "8" },
+    { "name": "SO_SNDBUF", "value": "7" },
+    { "name": "IPPROTO_IP", "value": "0" },
+    { "name": "IP_TTL", "value": "2" },
+    { "name": "IP_MULTICAST_TTL", "value": "33" },
+    { "name": "IP_MULTICAST_LOOP", "value": "34" },
+    { "name": "IP_ADD_MEMBERSHIP", "value": "35" },
+    { "name": "IP_DROP_MEMBERSHIP", "value": "36" },
+    { "name": "IPV6_UNICAST_HOPS", "value": "16" },
+    { "name": "IPV6_MULTICAST_HOPS", "value": "18" },
+    { "name": "IPV6_MULTICAST_LOOP", "value": "19" },
+    { "name": "IPV6_JOIN_GROUP", "value": "20" },
+    { "name": "IPV6_LEAVE_GROUP", "value": "21" },
+    { "name": "TINT_IP_MREQ_SIZE", "value": "8" },
+    { "name": "TINT_IP_MREQ_INTERFACE", "value": "4" },
+    { "name": "TINT_IPV6_MREQ_SIZE", "value": "20" },
+    { "name": "TINT_IPV6_MREQ_INTERFACE", "value": "16" },
     { "name": "IPPROTO_TCP", "value": "6" },
     { "name": "IPPROTO_IPV6", "value": "41" },
     { "name": "IPV6_V6ONLY", "value": "26" },
@@ -609,6 +741,7 @@
     { "name": "EALREADY", "value": "114" },
     { "name": "EISCONN", "value": "106" },
     { "name": "EADDRINUSE", "value": "98" },
+    { "name": "EAFNOSUPPORT", "value": "97" },
     { "name": "ECONNREFUSED", "value": "111" },
     { "name": "ECONNRESET", "value": "104" },
     { "name": "EPIPE", "value": "32" },

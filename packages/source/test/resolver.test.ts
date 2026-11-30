@@ -238,7 +238,15 @@ test("node:fs subpaths resolve only exact consumer-scoped grants", () => {
 });
 
 test("network built-ins require exact consumer-scoped grants", () => {
-  const names = ["node:net", "node:dns", "node:dns/promises", "node:http"];
+  const names = [
+    "node:net",
+    "node:dns",
+    "node:dns/promises",
+    "node:http",
+    "node:https",
+    "node:tls",
+    "node:dgram",
+  ];
   for (const specifier of names) {
     const configured = setup([
       { packageId: "app", specifier, target: "lib/index.ts" },

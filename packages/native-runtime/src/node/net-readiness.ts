@@ -1,0 +1,25 @@
+import { schedulingFunction } from "./scheduling.ts";
+
+export const readReady = 1;
+export const writeReady = 2;
+export const peerEOF = 4;
+export const failed = 8;
+export const hangup = 16;
+
+export interface Watch {
+  ref(): void;
+  unref(): void;
+  close(): void;
+  update(mask: number): void;
+}
+
+export function watch(
+  fd: number,
+  mask: number,
+  callback: (ready: number) => void,
+): Watch {
+  const register = schedulingFunction("watchFD");
+  if (typeof register !== "function")
+    throw new Error("Networking requires an active event loop");
+  return register(fd, mask, callback);
+}

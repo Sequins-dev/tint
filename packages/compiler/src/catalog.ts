@@ -3023,6 +3023,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/c/openssl-tls.d.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/c/openssl3.d.ts",
       packageId: "native-runtime",
     },
@@ -3243,6 +3247,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/dgram.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/diagnostics-channel.ts",
       packageId: "native-runtime",
     },
@@ -3351,6 +3359,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/https.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/module-host.ts",
       packageId: "native-runtime",
     },
@@ -3360,6 +3372,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/net-host.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/net-readiness.ts",
       packageId: "native-runtime",
     },
     {
@@ -3500,6 +3516,22 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/timers.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/tls-bindings.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/tls-host.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/tls-runtime.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/tls.ts",
       packageId: "native-runtime",
     },
     {

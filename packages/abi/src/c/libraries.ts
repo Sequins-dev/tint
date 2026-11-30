@@ -36,7 +36,7 @@ const glibc: CLibraryImage = {
   currentVersion: 0,
   compatibilityVersion: 0,
 };
-function compressionLibrary(name: string): CLibraryImage {
+function runtimeSharedLibrary(name: string): CLibraryImage {
   return {
     name: "tint:system-" + name,
     optional: true,
@@ -45,10 +45,10 @@ function compressionLibrary(name: string): CLibraryImage {
     compatibilityVersion: 0,
   };
 }
-const compressionZlib = compressionLibrary("zlib");
-const brotliEncoder = compressionLibrary("brotlienc");
-const brotliDecoder = compressionLibrary("brotlidec");
-const zstd = compressionLibrary("zstd");
+const compressionZlib = runtimeSharedLibrary("zlib");
+const brotliEncoder = runtimeSharedLibrary("brotlienc");
+const brotliDecoder = runtimeSharedLibrary("brotlidec");
+const zstd = runtimeSharedLibrary("zstd");
 const sqlite: CLibraryImage = {
   name: "tint:system-sqlite3",
   optional: true,
@@ -56,6 +56,7 @@ const sqlite: CLibraryImage = {
   currentVersion: 0,
   compatibilityVersion: 0,
 };
+const openTLS = runtimeSharedLibrary("openssl-tls");
 const openSSL: CLibraryImage = {
   name: "tint:system-openssl3",
   optional: true,
@@ -94,6 +95,7 @@ export const cLibraryManifest: readonly CLibraryManifestEntry[] = [
   { module: "tint:c/zstd", darwin: zstd, linux: zstd },
   { module: "tint:c/posix-network", darwin: libSystem, linux: glibc },
   { module: "tint:c/sqlite3", darwin: sqlite, linux: sqlite },
+  { module: "tint:c/openssl-tls", darwin: openTLS, linux: openTLS },
   { module: "tint:c/openssl3", darwin: openSSL, linux: openSSL },
   { module: "tint:c/memory", darwin: libSystem, linux: glibc },
   {

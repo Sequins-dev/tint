@@ -1,0 +1,1782 @@
+{
+  "spec": "openssl-tls",
+  "target": "linux-x86_64",
+  "clang": "Debian clang version 19.1.7",
+  "aliases": [],
+  "types": [],
+  "records": [
+    {
+      "name": "TintTlsCallbacks",
+      "c": "TintTlsCallbacks",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {
+          "name": "alpn",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "ssl_st" },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "pointer",
+                    "pointee": {
+                      "kind": "scalar",
+                      "scalar": "u8",
+                      "aliases": []
+                    },
+                    "constPointee": true
+                  },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "u8",
+                    "aliases": []
+                  },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "u8",
+                    "aliases": []
+                  },
+                  "constPointee": true
+                },
+                { "kind": "scalar", "scalar": "u32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          },
+          "offset": 0
+        },
+        {
+          "name": "sni",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "ssl_st" },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "i32",
+                    "aliases": []
+                  },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          },
+          "offset": 8
+        },
+        {
+          "name": "verify",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "x509_store_ctx_st" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          },
+          "offset": 16
+        },
+        {
+          "name": "session",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "ssl_st" },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "ssl_session_st" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          },
+          "offset": 24
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "TLS_method",
+      "parameters": [],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "ssl_method_st" },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_new",
+      "parameters": [
+        {
+          "name": "meth",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_method_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_free",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_ctrl",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cmd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "larg",
+          "type": { "kind": "scalar", "scalar": "i64", "aliases": [] }
+        },
+        {
+          "name": "parg",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i64", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_callback_ctrl",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "arg2",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [],
+              "result": { "kind": "void" },
+              "variadic": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i64", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_use_certificate",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_use_PrivateKey",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "pkey",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_pkey_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_check_private_key",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_get_cert_store",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "x509_store_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_set_default_verify_paths",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_set_alpn_select_cb",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cb",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "ssl_st" },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "pointer",
+                    "pointee": {
+                      "kind": "scalar",
+                      "scalar": "u8",
+                      "aliases": []
+                    },
+                    "constPointee": true
+                  },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "u8",
+                    "aliases": []
+                  },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "u8",
+                    "aliases": []
+                  },
+                  "constPointee": true
+                },
+                { "kind": "scalar", "scalar": "u32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false,
+              "name": "SSL_CTX_alpn_select_cb_func"
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "arg",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CTX_sess_set_new_cb",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "new_session_cb",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "ssl_st" },
+                  "constPointee": false
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "ssl_session_st" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_new",
+      "parameters": [
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "ssl_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_free",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_set_SSL_CTX",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "ctx",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "ssl_ctx_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_set_verify",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "mode",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "callback",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "record", "name": "x509_store_ctx_st" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false,
+              "name": "SSL_verify_cb"
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_set_accept_state",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_set_connect_state",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_set_bio",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "rbio",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "wbio",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_ctrl",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cmd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "larg",
+          "type": { "kind": "scalar", "scalar": "i64", "aliases": [] }
+        },
+        {
+          "name": "parg",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i64", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get_error",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "ret_code",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_do_handshake",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_read",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "num",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_write",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "num",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_shutdown",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get0_alpn_selected",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "data",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+              "constPointee": true
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "len",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u32", "aliases": [] },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "SSL_set_alpn_protos",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "protos",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "protos_len",
+          "type": { "kind": "scalar", "scalar": "u32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get_servername",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "type",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get_verify_result",
+      "parameters": [
+        {
+          "name": "ssl",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i64", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get1_peer_certificate",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "x509_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get_current_cipher",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "ssl_cipher_st" },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CIPHER_get_name",
+      "parameters": [
+        {
+          "name": "c",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_cipher_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CIPHER_standard_name",
+      "parameters": [
+        {
+          "name": "c",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_cipher_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_CIPHER_get_version",
+      "parameters": [
+        {
+          "name": "c",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_cipher_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get_version",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_get_ciphers",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "stack_st_SSL_CIPHER" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "OPENSSL_sk_num",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "stack_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "OPENSSL_sk_value",
+      "parameters": [
+        {
+          "name": "arg0",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "stack_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "arg1",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "void" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "SSL_SESSION_get_id",
+      "parameters": [
+        {
+          "name": "s",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_session_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "len",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "u32", "aliases": [] },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "i2d_SSL_SESSION",
+      "parameters": [
+        {
+          "name": "in",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "ssl_session_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "pp",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BIO_new",
+      "parameters": [
+        {
+          "name": "type",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_method_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "bio_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "BIO_s_mem",
+      "parameters": [],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "bio_method_st" },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "BIO_read",
+      "parameters": [
+        {
+          "name": "b",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "data",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "dlen",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BIO_write",
+      "parameters": [
+        {
+          "name": "b",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "data",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "dlen",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BIO_ctrl_pending",
+      "parameters": [
+        {
+          "name": "b",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] },
+      "variadic": false
+    },
+    {
+      "name": "BIO_free",
+      "parameters": [
+        {
+          "name": "a",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "BIO_new_mem_buf",
+      "parameters": [
+        {
+          "name": "buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "len",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "bio_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "PEM_read_bio_X509_AUX",
+      "parameters": [
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "x509_st" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cb",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": false
+                },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false,
+              "name": "pem_password_cb"
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "u",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "x509_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "PEM_read_bio_PrivateKey",
+      "parameters": [
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "evp_pkey_st" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "cb",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": false
+                },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false,
+              "name": "pem_password_cb"
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "u",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "evp_pkey_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "X509_STORE_add_cert",
+      "parameters": [
+        {
+          "name": "xs",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_store_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "X509_free",
+      "parameters": [
+        {
+          "name": "a",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "EVP_PKEY_free",
+      "parameters": [
+        {
+          "name": "pkey",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "evp_pkey_st" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "X509_check_host",
+      "parameters": [
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "chk",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "chklen",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        },
+        {
+          "name": "flags",
+          "type": { "kind": "scalar", "scalar": "u32", "aliases": [] }
+        },
+        {
+          "name": "peername",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "X509_check_ip_asc",
+      "parameters": [
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "ipasc",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "flags",
+          "type": { "kind": "scalar", "scalar": "u32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "X509_verify_cert_error_string",
+      "parameters": [
+        {
+          "name": "n",
+          "type": { "kind": "scalar", "scalar": "i64", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "X509_get_subject_name",
+      "parameters": [
+        {
+          "name": "a",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "X509_name_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "X509_get_issuer_name",
+      "parameters": [
+        {
+          "name": "a",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": true
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "X509_name_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "X509_NAME_get_text_by_NID",
+      "parameters": [
+        {
+          "name": "name",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "X509_name_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "nid",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "len",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "i2d_X509",
+      "parameters": [
+        {
+          "name": "a",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "d2i_X509",
+      "parameters": [
+        {
+          "name": "a",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "x509_st" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "in",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "scalar", "scalar": "u8", "aliases": [] },
+              "constPointee": true
+            },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "len",
+          "type": { "kind": "scalar", "scalar": "i64", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "x509_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "X509_get_ext_by_NID",
+      "parameters": [
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "nid",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "lastpos",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "X509_get_ext",
+      "parameters": [
+        {
+          "name": "x",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "x509_st" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "loc",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "record", "name": "X509_extension_st" },
+        "constPointee": false
+      },
+      "variadic": false
+    },
+    {
+      "name": "X509V3_EXT_print",
+      "parameters": [
+        {
+          "name": "out",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "bio_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "ext",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "X509_extension_st" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "flag",
+          "type": { "kind": "scalar", "scalar": "u64", "aliases": [] }
+        },
+        {
+          "name": "indent",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "ERR_clear_error",
+      "parameters": [],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "ERR_get_error",
+      "parameters": [],
+      "result": { "kind": "scalar", "scalar": "u64", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "ERR_reason_error_string",
+      "parameters": [
+        {
+          "name": "e",
+          "type": { "kind": "scalar", "scalar": "u64", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    }
+  ],
+  "constants": [
+    { "name": "TLS1_2_VERSION", "value": "771" },
+    { "name": "TLS1_3_VERSION", "value": "772" },
+    { "name": "TLS1_1_VERSION", "value": "770" },
+    { "name": "TLS1_VERSION", "value": "769" },
+    { "name": "SSL_VERIFY_NONE", "value": "0" },
+    { "name": "SSL_VERIFY_PEER", "value": "1" },
+    { "name": "SSL_VERIFY_FAIL_IF_NO_PEER_CERT", "value": "2" },
+    { "name": "SSL_ERROR_WANT_READ", "value": "2" },
+    { "name": "SSL_ERROR_WANT_WRITE", "value": "3" },
+    { "name": "SSL_ERROR_ZERO_RETURN", "value": "6" },
+    { "name": "SSL_CTRL_SET_MIN_PROTO_VERSION", "value": "123" },
+    { "name": "SSL_CTRL_SET_MAX_PROTO_VERSION", "value": "124" },
+    { "name": "SSL_CTRL_SET_TLSEXT_HOSTNAME", "value": "55" },
+    { "name": "SSL_CTRL_SET_TLSEXT_SERVERNAME_CB", "value": "53" },
+    { "name": "SSL_CTRL_EXTRA_CHAIN_CERT", "value": "14" },
+    { "name": "SSL_CTRL_SET_SESS_CACHE_MODE", "value": "44" },
+    { "name": "SSL_SESS_CACHE_BOTH", "value": "3" },
+    { "name": "SSL_TLSEXT_ERR_OK", "value": "0" },
+    { "name": "SSL_TLSEXT_ERR_NOACK", "value": "3" },
+    { "name": "SSL_TLSEXT_ERR_ALERT_FATAL", "value": "2" },
+    { "name": "TLSEXT_NAMETYPE_host_name", "value": "0" },
+    { "name": "X509_V_OK", "value": "0" },
+    { "name": "NID_commonName", "value": "13" },
+    { "name": "NID_subject_alt_name", "value": "85" },
+    { "name": "X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS", "value": "4" }
+  ],
+  "skipped": []
+}

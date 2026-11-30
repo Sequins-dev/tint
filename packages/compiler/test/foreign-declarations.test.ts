@@ -14,7 +14,7 @@ import {
   type CTarget,
 } from "@tint/abi/c";
 import { createSourceText, createSourceTextView } from "@tint/source/text";
-import { dynamicCallFrame } from "@tint/ir/scalar";
+import { dynamicCallFrame, foreignCallTypes } from "@tint/ir/scalar";
 import { parseModule, rewriteModule } from "@tint/typescript/syntax";
 import { loadSourceGraph } from "@tint/typescript/modules";
 import { linuxX86_64CTarget } from "@tint/abi/c/sysv";
@@ -1184,6 +1184,47 @@ test("optional libraries load lazily on linux-arm64 and weakly on darwin-arm64",
       ["q_sum$twice", undefined],
     ],
   );
+});
+
+test("runtime-resolved C calls retain the registered callback transition", () => {
+  const text = `declare module "tint:c/optional-step" {
+  import type { Address, i32, MayCallback } from "tint:ffi";
+  export function step(state: Address<void>): MayCallback<i32>;
+}`;
+  const image = {
+    name: "tint:system-step",
+    optional: true,
+    runtimeResolved: true,
+    currentVersion: 0,
+    compatibilityVersion: 0,
+  };
+  for (const target of [
+    darwinArm64CTarget,
+    linuxArm64CTarget,
+    linuxX86_64CTarget,
+  ]) {
+    const prepared = prepareForeignLibrary("step.d.ts", text, target, [
+      { module: "tint:c/optional-step", darwin: image, linux: image },
+    ]);
+    assert.ok(prepared.ok, JSON.stringify(prepared));
+    const stub = prepared.value.library.stubs.find(
+      (item) => item.name === "step$c",
+    );
+    assert.ok(stub?.call);
+    assert.equal(stub.call.indirect, true);
+    assert.equal(stub.call.mayCallback, true);
+    assert.deepEqual(foreignCallTypes(stub.call), {
+      ok: true,
+      value: {
+        parameters: ["Uint8Array", "reference", "number", "number"],
+        result: "number",
+      },
+    });
+    assert.match(
+      prepared.value.text,
+      /step\$c\(state\$, callbackDispatcher\$\(\), target\$, state\)/,
+    );
+  }
 });
 
 test("callback parameters make may-callback calls; callback types register functions", () => {
