@@ -1430,7 +1430,7 @@ function assignmentTargetObservesActivations(target: Expression): boolean {
 function scriptObservesActivations(script: Module): boolean {
   let observed = false;
   rewriteModule(script, {
-    statement(node) {
+    statement: (node, _original) => {
       if (observed) return node;
       if (node.kind === "variable") {
         for (const decl of node.declarations) {
@@ -1451,7 +1451,7 @@ function scriptObservesActivations(script: Module): boolean {
       }
       return node;
     },
-    expression(node) {
+    expression: (node, _original) => {
       if (observed) return node;
       if (
         (node.kind === "member" && isActivationReflectionName(node.property)) ||
