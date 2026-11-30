@@ -3178,6 +3178,15 @@ function createNativeImageRequest(
   const storage = functionStorageFromEnvironment();
   const target = nativeTestTarget;
   const x64 = target.arch === "x86_64";
+  const objectExports = capturedModuleExports(
+    workspaceModules([objectModule], snapshot),
+  ).get(objectModule);
+  const availablePropertyCacheNames = propertyCacheNames.filter(
+    (name) => objectExports?.has(name) === true,
+  );
+  const availablePropertyCacheBindings = propertyCacheBindings(
+    objectModule,
+  ).filter((binding) => objectExports?.has(binding.name) === true);
   const hasGlobalCell =
     capturedModuleExports(workspaceModules([globalModule], snapshot))
       .get(globalModule)
@@ -3565,7 +3574,7 @@ function createNativeImageRequest(
             "viewSymbolValue",
             "viewBigIntValue",
             "viewTypeofObject",
-            ...propertyCacheNames,
+            ...availablePropertyCacheNames,
             ...activationNames,
             ...intlFormatViewNames,
             ...(finalizationRegistry ? ["viewWeakRegistryOwner"] : []),
@@ -3623,7 +3632,7 @@ function createNativeImageRequest(
         { module: objectModule, name: "viewTypeofObject", operation: "view" },
         // Generated property caches compare shapes and load and store
         // values inline.
-        ...propertyCacheBindings(objectModule),
+        ...availablePropertyCacheBindings,
         // Native script entries keep activation records in their frames.
         ...activationBindings(objectModule),
         ...(hasGlobalCell ? globalCellBindings(globalModule) : []),

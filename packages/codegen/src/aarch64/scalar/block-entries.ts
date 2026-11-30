@@ -813,6 +813,7 @@ export function findSelectDiamonds(
   integerSlots: Uint8Array,
   dispatchFused: Uint8Array | undefined,
   armAllowed: (blockId: number) => boolean,
+  headExcluded?: (blockId: number) => boolean,
 ): SelectDiamondPlan {
   const blockCount = fn.blocks.length,
     predecessors = new Uint32Array(blockCount),
@@ -892,7 +893,12 @@ export function findSelectDiamonds(
 
   for (const block of fn.blocks) {
     if (block === undefined) throw "select diamond block invariant";
-    if (dispatchFused?.[block.id] === 1 || fused[block.id] === 1) continue;
+    if (
+      dispatchFused?.[block.id] === 1 ||
+      fused[block.id] === 1 ||
+      headExcluded?.(block.id) === true
+    )
+      continue;
     const t = block.terminator;
     if (
       t.kind !== "branch" ||
@@ -1111,7 +1117,8 @@ export function findSelectDiamonds(
     if (
       dispatchFused?.[block.id] === 1 ||
       fused[block.id] === 1 ||
-      diamonds.has(block.id)
+      diamonds.has(block.id) ||
+      headExcluded?.(block.id) === true
     )
       continue;
     const t = block.terminator;

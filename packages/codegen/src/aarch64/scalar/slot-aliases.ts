@@ -17,16 +17,25 @@ export function aliasedSlotLoads(
   fn: FunctionIR,
   budget: number,
   valueIds?: NumberIndex,
+  slotStorage?: Uint32Array,
 ): Uint8Array | undefined {
   let maximum = -1,
     work = fn.slots.length;
   if (work > budget) return undefined;
+  function storageKey(slot: number): number {
+    return slotStorage === undefined
+      ? slot + 1
+      : (slotStorage[slot] ?? slot + 1);
+  }
   const exposed = new Uint8Array(fn.slots.length);
+  const exposedKeys = new Set<number>();
   for (const block of fn.blocks) {
     if (block === undefined) throw "slot alias block invariant";
     const term = block.terminator;
-    if (term.kind === "cell" || term.kind === "record-cell")
+    if (term.kind === "cell" || term.kind === "record-cell") {
       exposed[term.slot] = 1;
+      exposedKeys.add(storageKey(term.slot));
+    }
     for (const op of block.instructions) {
       if (op === undefined) throw "slot alias instruction invariant";
       if (++work > budget) return undefined;
@@ -41,12 +50,13 @@ export function aliasedSlotLoads(
   if (maximum + 1 > budget) return undefined;
   work += maximum + 1;
   const aliases = new Uint8Array(maximum + 1),
-    // Slot + 1 of each open candidate load; zero when none.
+    // Storage key of each open candidate load; zero when none.
     pending = new Uint32Array(maximum + 1);
   for (const block of fn.blocks) {
     if (block === undefined) throw "slot alias block invariant";
-    // Candidate loads of this block: value key -> slot. A store to the slot
-    // while a candidate is still to be used cancels that candidate.
+    // Candidate loads of this block: value key -> storage key. A store to any
+    // slot sharing that storage while a candidate is still to be used cancels
+    // that candidate.
     const open: number[] = [];
     let index = 0;
     for (const op of block.instructions) {
@@ -61,13 +71,14 @@ export function aliasedSlotLoads(
           used.push(key);
       });
       if (op.kind === "store") {
+        const writtenKey = storageKey(op.slot);
         for (let i = 0; i < open.length; i++) {
           const candidate = open[i];
           if (candidate === undefined) continue;
           // Conflicted unless this was its last use (checked at block end).
           // A candidate already used after an earlier store (3) stays out.
           if (
-            pending[candidate] === op.slot + 1 &&
+            pending[candidate] === writtenKey &&
             aliases[candidate] === 1 &&
             !used.includes(candidate)
           )
@@ -79,9 +90,13 @@ export function aliasedSlotLoads(
         // A use after a conflicting store invalidates the alias for good.
         if (aliases[candidate] === 2) aliases[candidate] = 3;
       }
-      if (op.kind === "load" && exposed[op.slot] !== 1) {
+      if (
+        op.kind === "load" &&
+        exposed[op.slot] !== 1 &&
+        !exposedKeys.has(storageKey(op.slot))
+      ) {
         const key = valueIds === undefined ? op.id : valueIds.intern(op.id);
-        pending[key] = op.slot + 1;
+        pending[key] = storageKey(op.slot);
         aliases[key] = 1;
         open.push(key);
       }
@@ -95,10 +110,11 @@ export function aliasedSlotLoads(
         termUses.push(key);
     });
     const writes = term.kind === "record" ? term.slot : undefined;
+    const writtenTermKey = writes === undefined ? 0 : storageKey(writes);
     for (const candidate of termUses) {
       if (candidate === undefined) continue;
       if (aliases[candidate] === 2) aliases[candidate] = 3;
-      if (writes !== undefined && pending[candidate] === writes + 1)
+      if (writtenTermKey !== 0 && pending[candidate] === writtenTermKey)
         aliases[candidate] = 3;
     }
     for (const candidate of open) {

@@ -476,12 +476,34 @@ export interface KnownObjectFacts {
   readonly boolKnownFalse: ReadonlySet<number>;
 }
 
-// Per-slot lattice state: -3 = proven non-object (undefined/null), -2 = unknown,
-// -1 = object tag 5 (record unknown), >= 0 = proven non-null object with that
-// exact record descriptor ID.
+// Per-slot lattice state: <= -100 = proven either exact record `-(st + 100)` or
+// string primitive (tag 3), -3 = proven non-object (undefined/null), -2 =
+// unknown, -1 = object tag 5 (record unknown), >= 0 = proven non-null object
+// with that exact record descriptor ID.
 const objectNotObject = -3,
   objectUnknown = -2,
   objectTagOnly = -1;
+
+function encodeRecordOrString(record: number): number {
+  return -(record + 100);
+}
+
+function isRecordOrString(state: number): boolean {
+  return state <= -100;
+}
+
+function decodeRecordOrString(state: number): number {
+  return -state - 100;
+}
+
+function refineObjectState(current: number, incoming: number): number {
+  if (incoming === objectTagOnly && current >= 0) return current;
+  if (isRecordOrString(incoming)) {
+    if (current >= 0) return current;
+    if (current === objectTagOnly) return decodeRecordOrString(incoming);
+  }
+  return incoming;
+}
 
 export function knownObjectFacts(
   fn: FunctionIR,
@@ -495,6 +517,11 @@ export function knownObjectFacts(
         op !== undefined &&
         (op.kind === "property-load" ||
           op.kind === "property-store" ||
+          op.kind === "element-load" ||
+          op.kind === "element-store" ||
+          op.kind === "general-element-load" ||
+          op.kind === "general-element-store" ||
+          op.kind === "element-length" ||
           op.kind === "script-entry" ||
           op.kind === "general-record-is")
       ) {
@@ -535,10 +562,10 @@ export function knownObjectFacts(
       const a = existing[i] ?? objectUnknown,
         b = edgeOut[i] ?? objectUnknown;
       if (a === objectUnknown || a === b) continue;
-      const next =
-        a >= objectTagOnly && b >= objectTagOnly
-          ? objectTagOnly
-          : objectUnknown;
+      let next: number = objectUnknown;
+      if (a >= 0 && b === encodeRecordOrString(a)) next = b;
+      else if (b >= 0 && a === encodeRecordOrString(b)) next = a;
+      else if (a >= objectTagOnly && b >= objectTagOnly) next = objectTagOnly;
       if (next !== a) {
         existing[i] = next;
         changed = true;
@@ -576,19 +603,14 @@ export function knownObjectFacts(
     state: number,
   ): void {
     const cur = slots[target] ?? objectUnknown;
-    if (state === objectTagOnly && cur >= 0) return;
-    slots[target] = state;
+    slots[target] = refineObjectState(cur, state);
     const src = slotAliasOf[target] ?? -1;
-    if (
-      src >= 0 &&
-      !(state === objectTagOnly && (slots[src] ?? objectUnknown) >= 0)
-    )
-      slots[src] = state;
+    if (src >= 0)
+      slots[src] = refineObjectState(slots[src] ?? objectUnknown, state);
     for (let k = 0; k < slotCount; k++) {
       const alias = slotAliasOf[k] ?? -1;
       if (alias === target || (src >= 0 && alias === src)) {
-        if (!(state === objectTagOnly && (slots[k] ?? objectUnknown) >= 0))
-          slots[k] = state;
+        slots[k] = refineObjectState(slots[k] ?? objectUnknown, state);
       }
     }
   }
@@ -668,6 +690,22 @@ export function knownObjectFacts(
             recordIsState.set(op.id, objectTagOnly);
           }
         }
+      } else if (op.kind === "general-is" && op.type === "string") {
+        const idx = valueSlot.get(op.value);
+        if (idx !== undefined) {
+          const ver = valueSlotVersion.get(op.value);
+          const st = valueState.get(op.value) ?? objectUnknown;
+          if (
+            ver !== undefined &&
+            ver === (slotVersion[idx] ?? 0) &&
+            isRecordOrString(st)
+          ) {
+            recordIsSlot.set(op.id, idx);
+            recordIsVersion.set(op.id, ver);
+            recordIsState.set(op.id, decodeRecordOrString(st));
+            recordIsNegated.add(op.id);
+          }
+        }
       } else if (op.kind === "unary" && op.operator === "!") {
         const idx = recordIsSlot.get(op.operand);
         if (idx !== undefined) {
@@ -694,19 +732,36 @@ export function knownObjectFacts(
         // shape match (`op.record`). Inherited loads accept string primitives
         // (tag === 3) unless `op.object` is already proven to hold tag === 5.
         const prior = valueState.get(op.object) ?? objectUnknown;
-        if (
+        const nextState =
           op.kind === "property-store" ||
           !op.inherited ||
           prior >= objectTagOnly
-        ) {
-          valueState.set(op.object, op.record);
-          const idx = valueSlot.get(op.object);
-          if (
-            idx !== undefined &&
-            valueSlotVersion.get(op.object) === (slotVersion[idx] ?? 0)
-          )
-            markSlotAndAliases(knownSlots, idx, op.record);
-        }
+            ? op.record
+            : encodeRecordOrString(op.record);
+        valueState.set(op.object, refineObjectState(prior, nextState));
+        const idx = valueSlot.get(op.object);
+        if (
+          idx !== undefined &&
+          valueSlotVersion.get(op.object) === (slotVersion[idx] ?? 0)
+        )
+          markSlotAndAliases(knownSlots, idx, nextState);
+      } else if (
+        (op.kind === "element-load" ||
+          op.kind === "element-store" ||
+          op.kind === "general-element-load" ||
+          op.kind === "general-element-store" ||
+          op.kind === "element-length") &&
+        fusion !== undefined &&
+        fusion.access === op.id
+      ) {
+        missOut = knownSlots.slice();
+        valueState.set(op.object, op.record);
+        const idx = valueSlot.get(op.object);
+        if (
+          idx !== undefined &&
+          valueSlotVersion.get(op.object) === (slotVersion[idx] ?? 0)
+        )
+          markSlotAndAliases(knownSlots, idx, op.record);
       } else if (
         op.kind === "script-entry" &&
         fusion !== undefined &&
@@ -848,26 +903,51 @@ export function knownObjectFacts(
           if (st >= objectTagOnly) boolKnownTrue.add(op.id);
           else if (st === objectNotObject) boolKnownFalse.add(op.id);
         } else if (
-          st >= objectTagOnly &&
-          (op.type === "undefined" ||
-            op.type === "null" ||
-            op.type === "nullish" ||
-            op.type === "number" ||
-            op.type === "boolean" ||
-            op.type === "string")
+          (st >= objectTagOnly &&
+            (op.type === "undefined" ||
+              op.type === "null" ||
+              op.type === "nullish" ||
+              op.type === "number" ||
+              op.type === "boolean" ||
+              op.type === "string")) ||
+          (isRecordOrString(st) &&
+            (op.type === "undefined" ||
+              op.type === "null" ||
+              op.type === "nullish" ||
+              op.type === "number" ||
+              op.type === "boolean"))
         ) {
           boolKnownFalse.add(op.id);
         }
       } else if (op.kind === "property-load" || op.kind === "property-store") {
         const prior = valueState.get(op.object) ?? objectUnknown;
         if (prior >= objectTagOnly) tagKnown.add(op.id);
-        if (
-          fusion !== undefined &&
-          fusion.access === op.id &&
-          (op.kind === "property-store" ||
+        if (fusion !== undefined && fusion.access === op.id) {
+          const nextState =
+            op.kind === "property-store" ||
             !op.inherited ||
-            prior >= objectTagOnly)
-        ) {
+            prior >= objectTagOnly
+              ? op.record
+              : encodeRecordOrString(op.record);
+          valueState.set(op.object, refineObjectState(prior, nextState));
+          const idx = valueSlot.get(op.object);
+          if (
+            idx !== undefined &&
+            valueSlotVersion.get(op.object) === (slotVersion[idx] ?? 0)
+          )
+            markSlotAndAliases(knownSlots, idx, nextState);
+        }
+      } else if (
+        op.kind === "element-load" ||
+        op.kind === "element-store" ||
+        op.kind === "general-element-load" ||
+        op.kind === "general-element-store" ||
+        op.kind === "element-length"
+      ) {
+        const prior = valueState.get(op.object) ?? objectUnknown;
+        if (prior >= objectTagOnly) tagKnown.add(op.id);
+        if (prior === op.record) recordKnown.add(op.id);
+        if (fusion !== undefined && fusion.access === op.id) {
           valueState.set(op.object, op.record);
           const idx = valueSlot.get(op.object);
           if (

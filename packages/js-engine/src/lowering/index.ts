@@ -163,6 +163,7 @@ export const propertyCacheNames: readonly string[] = [
   "absentElementValue",
   "storePackedNumberElement",
   "packedGeneralElement",
+  "packedAnyElement",
   "storePackedGeneralElement",
   "allocGeneralRefs",
   "copyGeneralRefs",
@@ -186,6 +187,7 @@ export interface PropertyCacheBinding {
     | "element-load"
     | "element-store"
     | "general-element-load"
+    | "any-element-load"
     | "general-element-store"
     | "general-slot-load"
     | "general-slot-store"
@@ -279,6 +281,13 @@ export function propertyCacheBindings(
       module,
       name: "packedGeneralElement",
       operation: "general-element-load",
+      field: "internalArrayElements",
+      siteField: "generalCount",
+    },
+    {
+      module,
+      name: "packedAnyElement",
+      operation: "any-element-load",
       field: "internalArrayElements",
       siteField: "generalCount",
     },
@@ -16420,7 +16429,7 @@ function lowerScriptEntry(
     excludesHTMLDDAObjects,
     usesElementAccess,
     usesIntrinsicCalls,
-    usesObjectLiterals,
+    usesObjectLiterals || objectLiteralSiteInitializers.length !== 0,
     usesSmallArrays,
     usesUnaryFallback,
     globalChainInitializers.length !== 0,

@@ -768,3 +768,197 @@ test("folded string-present feeding a select diamond tests the source word inste
   // No cset ne should be emitted for the folded string-present.
   assert.equal(conditionSets(mod, "ne"), 0);
 });
+
+test("general-equal with a single-use reference general-wrap emits branch-fused ccmp-reg without cset", () => {
+  const s = { start: 0, end: 1 };
+  const mod: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "generalRefEqualBranch",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["general", "reference"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...s },
+              { kind: "load", id: 1, slot: 1, ...s },
+              { kind: "general-wrap", id: 2, value: 1, ...s },
+              { kind: "general-equal", id: 3, left: 0, right: 2, ...s },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 3,
+              consequent: 1,
+              alternate: 2,
+              ...s,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "constant", id: 4, value: 1, ...s }],
+            terminator: { kind: "return", value: 4, ...s },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "constant", id: 5, value: 0, ...s }],
+            terminator: { kind: "return", value: 5, ...s },
+          },
+        ],
+      },
+    ],
+  };
+  const emitted = emitModule(mod);
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const fn = emitted.value.functions[0]!;
+  const view = new DataView(
+    emitted.value.code.buffer,
+    emitted.value.code.byteOffset,
+  );
+  let ccmpRegCount = 0;
+  for (let i = fn.offset; i < fn.offset + fn.byteLength; i += 4) {
+    const insn = view.getUint32(i, true);
+    // 64-bit CCMP Xn, Xm, #nzcv, cond: (insn & 0xffe00c00) == 0xfa400000.
+    if ((insn & 0xffe00c00) >>> 0 === 0xfa400000) ccmpRegCount++;
+  }
+  assert.equal(ccmpRegCount, 1);
+  assert.equal(conditionSets(mod, "eq"), 0);
+});
+
+test("select diamond folding skips blocks whose branch terminator is consumed by a fused property-store", () => {
+  const s = { start: 0, end: 1 };
+  // Record 0: OrdinaryObject (shape at 8, properties at 16..144)
+  // Record 1: PropertyStoreSite (4 entries * 32 bytes at offset 8, epoch ptr at 136)
+  // Record 2: EpochBox (value at 8)
+  const mod: ModuleIR = {
+    records: [
+      {
+        byteLength: 144,
+        fields: [
+          { offset: 8, type: "optional-reference", mutable: true },
+          ...Array.from({ length: 8 }, (_, i) => ({
+            offset: 16 + i * 16,
+            type: "general" as const,
+            mutable: true,
+          })),
+        ],
+      },
+      {
+        byteLength: 144,
+        fields: [
+          ...Array.from({ length: 4 }, (_, entry) => [
+            {
+              offset: 8 + entry * 32,
+              type: "reference" as const,
+              mutable: true,
+            },
+            {
+              offset: 8 + entry * 32 + 8,
+              type: "number" as const,
+              mutable: true,
+            },
+            {
+              offset: 8 + entry * 32 + 16,
+              type: "optional-reference" as const,
+              mutable: true,
+            },
+            {
+              offset: 8 + entry * 32 + 24,
+              type: "number" as const,
+              mutable: true,
+            },
+          ]).flat(),
+          { offset: 136, type: "reference", mutable: false },
+        ],
+      },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "fusedPropertyStoreNotSelectDiamond",
+        exported: true,
+        parameters: [0, 1, 2],
+        slots: ["general", "general", "reference", "boolean"],
+        returnType: "boolean",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...s },
+              { kind: "load", id: 1, slot: 1, ...s },
+              { kind: "load", id: 2, slot: 2, ...s },
+              {
+                kind: "property-store",
+                id: 3,
+                object: 0,
+                value: 1,
+                site: 2,
+                record: 0,
+                field: 1,
+                count: 8,
+                siteRecord: 1,
+                siteField: 0,
+                entries: 4,
+                epochRecord: 2,
+                epochField: 0,
+                ...s,
+              },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 3,
+              consequent: 1,
+              alternate: 2,
+              ...s,
+            },
+          },
+          {
+            id: 1,
+            instructions: [
+              { kind: "constant", id: 4, value: true, ...s },
+              { kind: "store", slot: 3, value: 4, ...s },
+            ],
+            terminator: { kind: "jump", target: 3, ...s },
+          },
+          {
+            id: 2,
+            instructions: [
+              { kind: "constant", id: 5, value: false, ...s },
+              { kind: "store", slot: 3, value: 5, ...s },
+            ],
+            terminator: { kind: "jump", target: 3, ...s },
+          },
+          {
+            id: 3,
+            instructions: [{ kind: "load", id: 6, slot: 3, ...s }],
+            terminator: { kind: "return", value: 6, ...s },
+          },
+        ],
+      },
+    ],
+  };
+  const emitted = emitModule(mod);
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const fn = emitted.value.functions[0]!;
+  const view = new DataView(
+    emitted.value.code.buffer,
+    emitted.value.code.byteOffset,
+  );
+  // Both arm blocks must remain emitted (no CSEL instruction folded for the
+  // fused property-store branch, which already branches directly to miss).
+  let cselCount = 0;
+  for (let i = fn.offset; i < fn.offset + fn.byteLength; i += 4) {
+    const insn = view.getUint32(i, true);
+    if ((insn & 0xffe00c00) >>> 0 === 0x9a800000) cselCount++;
+  }
+  assert.equal(cselCount, 0);
+});

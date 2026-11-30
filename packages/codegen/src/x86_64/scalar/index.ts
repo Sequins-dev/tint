@@ -5815,6 +5815,27 @@ export function emitModule(
             emit({ op: "test", dst: gpr(10), src: gpr(10) });
             branch(emit, "e", missed);
             exactInteger(emit, frame(home(op.index)), r9, missed);
+            if (
+              op.kind === "general-element-load" &&
+              op.numberCountField !== undefined
+            ) {
+              const numCount = recordField(
+                op.elementsRecord,
+                op.numberCountField,
+              );
+              const tryGeneral = site + ":trygen";
+              emit({
+                op: "movsd",
+                dst: xmm(1),
+                src: mem(10, numCount.offset),
+              });
+              emit({ op: "cvttsd2si", dst: rax, src: xmm(1) });
+              emit({ op: "cmp", dst: r9, src: rax });
+              branch(emit, "ae", tryGeneral);
+              emit({ op: "mov", dst: eax, src: imm(1) });
+              emit({ op: "jmp", target: label(site + ":num") });
+              emit({ op: "label", name: tryGeneral });
+            }
             emit({ op: "movsd", dst: xmm(1), src: mem(10, count.offset) });
             emit({ op: "cvttsd2si", dst: rax, src: xmm(1) });
             emit({ op: "cmp", dst: r9, src: rax });

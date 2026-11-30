@@ -323,3 +323,28 @@ test("compact valueIds handles sparse SSA IDs without sizing arrays by raw exten
   // Budget exhaustion still triggers cleanly when compact count exceeds budget.
   assert.equal(aliasedSlotLoads(sparse, 4, createNumberIndex()), undefined);
 });
+
+test("loads from distinct IR slots sharing a physical storage home conflict as aliases", () => {
+  // v0 loads s0; s1 is stored before v0 is used. When s0 and s1 share the
+  // same physical register/frame storage (slotStorage = [60, 60]), v0 cannot
+  // alias s0's storage across the store to s1.
+  const ir = fn(
+    ["number", "number"],
+    [
+      {
+        ops: [load(0, 0), constant(1), store(1, 1), add(2, 0, 1)],
+        term: ret(2),
+      },
+    ],
+  );
+  // Disjoint physical storage: v0 safely aliases s0.
+  assert.equal(
+    aliasedSlotLoads(ir, 1_000_000, undefined, new Uint32Array([60, 59]))![0],
+    1,
+  );
+  // Shared physical storage: store to s1 overwrites s0's home, so v0 must not alias.
+  assert.equal(
+    aliasedSlotLoads(ir, 1_000_000, undefined, new Uint32Array([60, 60]))![0],
+    0,
+  );
+});

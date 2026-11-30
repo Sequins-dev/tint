@@ -38,7 +38,7 @@ const corpus = [
   {
     source:
       "function p(a,b=1,...c){return arguments.length}(()=>this)();new p();`a${1}`;tag`x`;",
-    sha256: "4ae8a2e54f421e6813211ef2be17825b7bdaeb5c36f543c96b77c85cd9dc7e08",
+    sha256: "894fe0daa12ff43418a785a5279b8fc4c4e5e0c083a3ce2e3e4be1c9c6d8fe5e",
   },
   {
     source:
@@ -57,9 +57,9 @@ const corpus = [
 ];
 test("managed Script surface declares fixed instantiations and preserves lowered output", () => {
   const surface = lowering.scriptRuntimeSurface();
-  assert.equal(surface.length, 242);
+  assert.equal(surface.length, 243);
   const names = new Map(surface.map((entry) => [entry.name, entry]));
-  assert.equal(names.size, 242);
+  assert.equal(names.size, 243);
   assert.equal(
     surface.filter((entry) => entry.typeArguments.length > 0).length,
     46,

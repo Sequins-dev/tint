@@ -6268,9 +6268,11 @@ function lowerEntries(
       }
       if (
         binding.operation === "general-element-load" ||
+        binding.operation === "any-element-load" ||
         binding.operation === "general-element-store"
       ) {
         const store = binding.operation === "general-element-store";
+        const unified = binding.operation === "any-element-load";
         let witnessType = checked.bindingTypes[bindingId(body.parameters[0])];
         const elementsName = binding.field,
           countName = binding.siteField;
@@ -6335,6 +6337,10 @@ function lowerEntries(
           elementsRecord === undefined
             ? undefined
             : recordContracts.fieldIndex(elementsRecord, "numbers");
+        const numberCountField =
+          !unified || elementsRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(elementsRecord, "numberCount");
         const third = fn.parameters[2],
           fourth = fn.parameters[3];
         if (
@@ -6355,6 +6361,7 @@ function lowerEntries(
           tagsField === undefined ||
           refsField === undefined ||
           numbersField === undefined ||
+          (unified && numberCountField === undefined) ||
           fn.closureEnvironment !== undefined ||
           fn.environment !== undefined ||
           fn.receiverSlot !== undefined
@@ -6374,7 +6381,14 @@ function lowerEntries(
         functions[fn.id] =
           store && fourth !== undefined
             ? bindGeneralElementStore(fn, second, third, fourth, layout, span)
-            : bindGeneralElementLoad(fn, second, third, layout, span);
+            : bindGeneralElementLoad(
+                fn,
+                second,
+                third,
+                layout,
+                span,
+                numberCountField,
+              );
         continue;
       }
       if (

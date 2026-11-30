@@ -32,6 +32,7 @@ export {
   absentElementValue,
   storePackedNumberElement,
   packedGeneralElement,
+  packedAnyElement,
   storePackedGeneralElement,
   packedArrayLength,
   readCachedLengthValue,

@@ -75,6 +75,14 @@ export type Instruction =
       readonly nzcv: number;
     }
   | {
+      readonly op: "ccmp-reg";
+      readonly width: RegisterWidth;
+      readonly rn: DataRegister;
+      readonly rm: DataRegister;
+      readonly condition: Condition;
+      readonly nzcv: number;
+    }
+  | {
       readonly op: "ldrb" | "strb" | "ldrh" | "strh";
       readonly rt: DataRegister;
       readonly rn: BaseRegister;
@@ -571,6 +579,20 @@ export function encode(instruction: Instruction): EncodingResult<number> {
       return word(
         (i.width === 64 ? 0xfa400800 : 0x7a400800) +
           i.immediate * 65536 +
+          condition(i.condition) * 4096 +
+          rn * 32 +
+          i.nzcv,
+      );
+    }
+    case "ccmp-reg": {
+      const rn = register(i.rn, "zr"),
+        rm = register(i.rm, "zr");
+      if (rn < 0 || rm < 0) return fail("INVALID_REGISTER");
+      if (i.width !== 32 && i.width !== 64) return fail("INVALID_WIDTH");
+      if (!integer(i.nzcv, 0, 15)) return fail("INVALID_IMMEDIATE");
+      return word(
+        (i.width === 64 ? 0xfa400000 : 0x7a400000) +
+          rm * 65536 +
           condition(i.condition) * 4096 +
           rn * 32 +
           i.nzcv,

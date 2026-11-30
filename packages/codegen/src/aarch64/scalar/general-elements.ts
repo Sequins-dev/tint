@@ -100,7 +100,8 @@ export function planDirectGeneralTargets(
           mid.kind === "general-null" ||
           mid.kind === "script-argument" ||
           mid.kind === "call" ||
-          mid.kind === "call-indirect") &&
+          mid.kind === "call-indirect" ||
+          (mid.kind === "load" && slots[mid.slot] === "general")) &&
         mid.id === valId
       ) {
         defIdx = k;
@@ -157,6 +158,7 @@ export type GeneralElementOp =
       readonly tagsField: number;
       readonly refsField: number;
       readonly numbersField: number;
+      readonly numberCountField?: number;
     }
   | {
       readonly kind: "general-element-store";
@@ -203,6 +205,8 @@ export interface GeneralElementEmitContext {
   readonly contextOffset: number;
   readonly fusedMiss: number | undefined;
   readonly directTargetOffset?: number;
+  readonly tagKnown?: boolean;
+  readonly recordKnown?: boolean;
   readonly instructionCount: () => number;
   readonly emit: (instruction: MachineInstruction) => void;
   readonly patchInstruction: (
@@ -757,6 +761,8 @@ export function emitGeneralElementAccess(
     contextOffset,
     fusedMiss,
     directTargetOffset,
+    tagKnown,
+    recordKnown,
     instructionCount,
     emit,
     patchInstruction,
@@ -797,6 +803,7 @@ export function emitGeneralElementAccess(
     }
   }
   let index = 12;
+  let numHitJump = -1;
   if (
     op.kind === "general-element-load" ||
     op.kind === "general-element-store"
@@ -807,12 +814,19 @@ export function emitGeneralElementAccess(
       tagsField = elementFields?.[op.tagsField],
       refsField = elementFields?.[op.refsField],
       numbersField = elementFields?.[op.numbersField];
+    const numberCountField =
+      op.kind === "general-element-load" && op.numberCountField !== undefined
+        ? elementFields?.[op.numberCountField]
+        : undefined;
     if (
       elementsField === undefined ||
       countField === undefined ||
       tagsField === undefined ||
       refsField === undefined ||
-      numbersField === undefined
+      numbersField === undefined ||
+      (op.kind === "general-element-load" &&
+        op.numberCountField !== undefined &&
+        numberCountField === undefined)
     )
       throw "general element access layout invariant";
     tagsOffset = tagsField.offset;
@@ -820,30 +834,38 @@ export function emitGeneralElementAccess(
     numbersOffset = numbersField.offset;
     // Check object tag 5 (reference), OrdinaryObject descriptor,
     // non-null internalArrayElements -> x10.
-    generalPair(9, valueOffset(op.object), true);
-    emit({
-      op: "sub-imm",
-      width: 64,
-      rd: "zr",
-      rn: 9,
-      immediate: 5,
-      shift: 0,
-      setFlags: true,
-    });
-    emitMissCond("ne", misses);
-    emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
-    descriptorPointer(op.record);
-    emit({
-      op: "sub-reg",
-      width: 64,
-      rd: "zr",
-      rn: 9,
-      rm: 11,
-      shift: "lsl",
-      amount: 0,
-      setFlags: true,
-    });
-    emitMissCond("ne", misses);
+    if (recordKnown === true) {
+      rawLoad(10, valueOffset(op.object) + 8);
+    } else {
+      if (tagKnown === true) {
+        rawLoad(10, valueOffset(op.object) + 8);
+      } else {
+        generalPair(9, valueOffset(op.object), true);
+        emit({
+          op: "sub-imm",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          immediate: 5,
+          shift: 0,
+          setFlags: true,
+        });
+        emitMissCond("ne", misses);
+      }
+      emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
+      descriptorPointer(op.record);
+      emit({
+        op: "sub-reg",
+        width: 64,
+        rd: "zr",
+        rn: 9,
+        rm: 11,
+        shift: "lsl",
+        amount: 0,
+        setFlags: true,
+      });
+      emitMissCond("ne", misses);
+    }
     emit({
       op: "ldr",
       width: 64,
@@ -856,8 +878,11 @@ export function emitGeneralElementAccess(
       cbzMisses.push(instructionCount());
       emit({ op: "cbz", width: 64, rt: 10, displacement: 0 });
     }
-    // Unsigned integer index (x12 or intRegister) < generalCount.
-    if (exactInteger(op.index)) {
+    // Unsigned integer index (x12 or intRegister), then optional numberCount
+    // fast path (for unified packedAnyElement), then generalCount check.
+    const isExactInt = exactInteger(op.index);
+    let numberReg = 0;
+    if (isExactInt) {
       const reg = intRegister(op.index, 12);
       if (!isLoad && reg !== 12) {
         emit({
@@ -870,12 +895,90 @@ export function emitGeneralElementAccess(
       } else {
         index = reg;
       }
+    } else if (jsConvert) {
+      numberReg = floatOperand(op.index, 0);
+      emit({ op: "fjcvtzs", rd: 12, rn: numberReg });
+      emitMissCond("ne", misses);
+      emit({
+        op: "sub-imm",
+        width: 32,
+        rd: "zr",
+        rn: 12,
+        immediate: 0,
+        shift: 0,
+        setFlags: true,
+      });
+      emitMissCond("lt", ltMisses);
+    } else {
+      numberReg = floatOperand(op.index, 0);
+      emit({ op: "fcvtzu-x-d", rd: 12, rn: numberReg });
+      emit({ op: "ucvtf-d-x", rd: 1, rn: 12 });
+      emit({ op: "fcmp", rn: 1, rm: numberReg });
+      emitMissCond("ne", misses);
+    }
+    if (numberCountField !== undefined) {
       emit({
         op: "ldr-d",
         rt: 1,
         rn: 10,
-        offset: countField.offset,
+        offset: numberCountField.offset,
       });
+      if (isExactInt) {
+        emit({ op: "fcvtzu-x-d", rd: 11, rn: 1 });
+        emit({
+          op: "sub-reg",
+          width: 64,
+          rd: "zr",
+          rn: index,
+          rm: 11,
+          shift: "lsl",
+          amount: 0,
+          setFlags: true,
+        });
+      } else {
+        emit({ op: "fcmp", rn: numberReg, rm: 1 });
+      }
+      const tryGeneral = instructionCount();
+      emit({ op: "b.cond", condition: "cs", displacement: 0 });
+      imm(9, 1);
+      emit({
+        op: "ldr",
+        width: 64,
+        rt: 11,
+        rn: 10,
+        offset: numbersOffset,
+      });
+      emit({
+        op: "ldr",
+        width: 64,
+        rt: 11,
+        rn: 11,
+        offset: nativeArrayDataOffset,
+      });
+      emit({
+        op: "ldr-indexed",
+        size: 3,
+        fp: false,
+        rt: 10,
+        rn: 11,
+        rm: index,
+        scaled: true,
+      });
+      numHitJump = instructionCount();
+      emit({ op: "b", displacement: 0 });
+      patchInstruction(tryGeneral, {
+        op: "b.cond",
+        condition: "cs",
+        displacement: (instructionCount() - tryGeneral) * 4,
+      });
+    }
+    emit({
+      op: "ldr-d",
+      rt: 1,
+      rn: 10,
+      offset: countField.offset,
+    });
+    if (isExactInt) {
       emit({ op: "fcvtzu-x-d", rd: 11, rn: 1 });
       emit({
         op: "sub-reg",
@@ -888,41 +991,8 @@ export function emitGeneralElementAccess(
         setFlags: true,
       });
       emitMissCond("cs", boundMisses);
-    } else if (jsConvert) {
-      const number = floatOperand(op.index, 0);
-      emit({ op: "fjcvtzs", rd: 12, rn: number });
-      emitMissCond("ne", misses);
-      emit({
-        op: "sub-imm",
-        width: 32,
-        rd: "zr",
-        rn: 12,
-        immediate: 0,
-        shift: 0,
-        setFlags: true,
-      });
-      emitMissCond("lt", ltMisses);
-      emit({
-        op: "ldr-d",
-        rt: 1,
-        rn: 10,
-        offset: countField.offset,
-      });
-      emit({ op: "fcmp", rn: number, rm: 1 });
-      emitMissCond("cs", boundMisses);
     } else {
-      const number = floatOperand(op.index, 0);
-      emit({ op: "fcvtzu-x-d", rd: 12, rn: number });
-      emit({ op: "ucvtf-d-x", rd: 1, rn: 12 });
-      emit({ op: "fcmp", rn: 1, rm: number });
-      emitMissCond("ne", misses);
-      emit({
-        op: "ldr-d",
-        rt: 1,
-        rn: 10,
-        offset: countField.offset,
-      });
-      emit({ op: "fcmp", rn: number, rm: 1 });
+      emit({ op: "fcmp", rn: numberReg, rm: 1 });
       emitMissCond("cs", boundMisses);
     }
   } else {
@@ -1014,6 +1084,11 @@ export function emitGeneralElementAccess(
       scaled: true,
     });
     const storeResult = instructionCount();
+    if (numHitJump >= 0)
+      patchInstruction(numHitJump, {
+        op: "b",
+        displacement: (storeResult - numHitJump) * 4,
+      });
     const offset = directTargetOffset ?? valueOffset(op.id);
     generalPair(9, offset, false);
     const doneFromHit = instructionCount();
@@ -1453,6 +1528,7 @@ export interface GeneralEqualSpecializedContext {
   readonly generalPair: (first: number, offset: number, load: boolean) => void;
   readonly valueOffset: (id: number) => number;
   readonly rawValue: (target: number, id: number) => void;
+  readonly rawRegister: (id: number, scratch: number) => number;
   readonly rawLoad: (target: number, offset: number) => void;
   readonly floatLoad: (target: number, id: number, delta: number) => void;
   readonly stringEqual: () => void;
@@ -1471,7 +1547,9 @@ export function emitSpecializedGeneralEqual(
   rightId: number,
   leftTag: number | undefined,
   rightTag: number | undefined,
-): void {
+  knownPayloadId?: number,
+  compareForBranch?: boolean,
+): boolean {
   const {
     instructionCount,
     emit,
@@ -1480,6 +1558,7 @@ export function emitSpecializedGeneralEqual(
     generalPair,
     valueOffset,
     rawValue,
+    rawRegister,
     rawLoad,
     floatLoad,
     stringEqual,
@@ -1490,12 +1569,12 @@ export function emitSpecializedGeneralEqual(
     if (leftTag !== rightTag) {
       imm(9, 0);
       saveRaw(9, opId);
-      return;
+      return false;
     }
     if (leftTag === 0 || leftTag === 4) {
       imm(9, 1);
       saveRaw(9, opId);
-      return;
+      return false;
     }
     if (leftTag === 1) {
       floatLoad(0, leftId, 8);
@@ -1503,14 +1582,14 @@ export function emitSpecializedGeneralEqual(
       emit({ op: "fcmp", rn: 0, rm: 1 });
       emit({ op: "cset", rd: 9, condition: "eq" });
       saveRaw(9, opId);
-      return;
+      return false;
     }
     rawLoad(9, valueOffset(leftId) + 8);
     rawLoad(10, valueOffset(rightId) + 8);
     if (leftTag === 3) {
       stringEqual();
       saveRaw(9, opId);
-      return;
+      return false;
     }
     emit({
       op: "sub-reg",
@@ -1524,7 +1603,7 @@ export function emitSpecializedGeneralEqual(
     });
     emit({ op: "cset", rd: 9, condition: "eq" });
     saveRaw(9, opId);
-    return;
+    return false;
   }
   const knownLeft = leftTag !== undefined;
   const knownTag = knownLeft ? leftTag : rightTag;
@@ -1542,13 +1621,17 @@ export function emitSpecializedGeneralEqual(
       shift: 0,
       setFlags: true,
     });
+    if (compareForBranch === true) return true;
     emit({ op: "cset", rd: 9, condition: "eq" });
     saveRaw(9, opId);
-    return;
+    return false;
   }
   if (knownTag === 2 || knownTag === 5) {
     generalPair(9, valueOffset(otherId), true);
-    rawLoad(11, valueOffset(knownId) + 8);
+    let payloadReg = 11;
+    if (knownPayloadId !== undefined)
+      payloadReg = rawRegister(knownPayloadId, 11);
+    else rawLoad(11, valueOffset(knownId) + 8);
     emit({
       op: "sub-imm",
       width: 64,
@@ -1558,33 +1641,18 @@ export function emitSpecializedGeneralEqual(
       shift: 0,
       setFlags: true,
     });
-    const mismatch = instructionCount();
-    emit({ op: "b.cond", condition: "ne", displacement: 0 });
     emit({
-      op: "sub-reg",
+      op: "ccmp-reg",
       width: 64,
-      rd: "zr",
       rn: 10,
-      rm: 11,
-      shift: "lsl",
-      amount: 0,
-      setFlags: true,
+      rm: payloadReg,
+      condition: "eq",
+      nzcv: 0,
     });
+    if (compareForBranch === true) return true;
     emit({ op: "cset", rd: 9, condition: "eq" });
-    const done = instructionCount();
-    emit({ op: "b", displacement: 0 });
-    patchInstruction(mismatch, {
-      op: "b.cond",
-      condition: "ne",
-      displacement: (instructionCount() - mismatch) * 4,
-    });
-    imm(9, 0);
-    patchInstruction(done, {
-      op: "b",
-      displacement: (instructionCount() - done) * 4,
-    });
     saveRaw(9, opId);
-    return;
+    return false;
   }
   rawValue(9, otherId);
   emit({
@@ -1622,4 +1690,5 @@ export function emitSpecializedGeneralEqual(
   });
   clearStackWords();
   saveRaw(9, opId);
+  return false;
 }

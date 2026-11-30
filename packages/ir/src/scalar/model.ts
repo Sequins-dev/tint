@@ -396,6 +396,11 @@ export type Instruction = Span &
         readonly tagsField: number;
         readonly refsField: number;
         readonly numbersField: number;
+        /** Optional `numberCount` field on `elementsRecord` for unified
+         * single-probe reads (`packedAnyElement`): checks `index < numberCount`
+         * first (returning `numbers[index]` with tag 1), else falls back to
+         * general storage (`index < countField`). */
+        readonly numberCountField?: number;
       }
     | {
         /** Overwrite the packed general element `index` (located as for

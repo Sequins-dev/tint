@@ -452,6 +452,7 @@ export interface BlockEmitContext {
   readonly scriptCountOffset: number;
   readonly deadRecordReadBlocks: Uint8Array | undefined;
   readonly knownObjectTag: ReadonlySet<number> | undefined;
+  readonly knownObjectRecord: ReadonlySet<number> | undefined;
   readonly scriptEntryCallees: ReadonlySet<number> | undefined;
   readonly x6x7ReceiverOps: ReadonlySet<number> | undefined;
   readonly seededEntries: Map<number, number>;
@@ -761,6 +762,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     scriptCountOffset,
     deadRecordReadBlocks,
     knownObjectTag,
+    knownObjectRecord,
     scriptEntryCallees,
     x6x7ReceiverOps,
     seededEntries,
@@ -1103,6 +1105,22 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       ) {
         comparisonValue = candidate.id;
         comparisonIndex = scan;
+      } else if (
+        candidate !== undefined &&
+        candidate.kind === "general-equal" &&
+        candidate.id === condId &&
+        blockDiamond === undefined &&
+        (useCounts[valueIds.intern(candidate.id)] ?? 0) === 1
+      ) {
+        const lt = generalEqualTags?.get(candidate.left),
+          rt = generalEqualTags?.get(candidate.right);
+        if ((lt !== undefined) !== (rt !== undefined)) {
+          const kt = lt ?? rt;
+          if (kt === 0 || kt === 2 || kt === 4 || kt === 5) {
+            comparisonValue = candidate.id;
+            comparisonIndex = scan;
+          }
+        }
       }
     }
     let comparisonBranch: Condition | "emitted" | undefined = undefined;
@@ -2281,6 +2299,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     let fusedNumberElement = -1;
     let fusedRecordIsNotId = -1;
     const wrappedNumberValues = new Map<number, number>();
+    const elidedGeneralWrap = new Map<number, number>();
     for (
       let operationIndex = 0;
       operationIndex < b.instructions.length;
@@ -2783,7 +2802,12 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const leftTag = generalEqualTags?.get(op.left);
           const rightTag = generalEqualTags?.get(op.right);
           if (leftTag !== undefined || rightTag !== undefined) {
-            emitSpecializedGeneralEqual(
+            const knownId = leftTag !== undefined ? op.left : op.right;
+            const elidedPayload = elidedGeneralWrap.get(knownId);
+            const fusedCompare =
+              op.id === comparisonValue &&
+              (useCounts[valueIds.intern(op.id)] ?? 0) === 1;
+            const emittedFlags = emitSpecializedGeneralEqual(
               {
                 instructionCount: (): number => instructions.length,
                 emit,
@@ -2792,6 +2816,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                 generalPair,
                 valueOffset: (id: number): number => value(id).offset,
                 rawValue,
+                rawRegister,
                 rawLoad,
                 floatLoad: (
                   target: number,
@@ -2813,7 +2838,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               op.right,
               leftTag,
               rightTag,
+              elidedPayload,
+              fusedCompare,
             );
+            if (emittedFlags) comparisonBranch = "eq";
             break;
           }
           rawValue(9, op.left);
@@ -3460,6 +3488,24 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const tag =
             t === "number" ? 1 : t === "boolean" ? 2 : t === "string" ? 3 : 5;
           const directOffset = directGeneralTarget?.get(op.id);
+          if (
+            directOffset === undefined &&
+            (tag === 2 || tag === 5) &&
+            (useCounts[valueIds.intern(op.id)] ?? 0) === 1
+          ) {
+            const nextOp = b.instructions[operationIndex + 1];
+            if (
+              nextOp !== undefined &&
+              nextOp.kind === "general-equal" &&
+              (nextOp.left === op.id) !== (nextOp.right === op.id) &&
+              generalEqualTags !== undefined &&
+              (generalEqualTags.get(nextOp.left) !== undefined) !==
+                (generalEqualTags.get(nextOp.right) !== undefined)
+            ) {
+              elidedGeneralWrap.set(op.id, op.value);
+              break;
+            }
+          }
           if (directOffset !== undefined) {
             emittedDirectStore[valueIds.intern(op.id)] = 1;
             if (t === "number" && storedAsInteger(op.value)) {
@@ -4594,6 +4640,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               ...(directOffset === undefined
                 ? {}
                 : { directTargetOffset: directOffset }),
+              tagKnown: isElement && knownObjectTag?.has(op.id) === true,
+              recordKnown: isElement && knownObjectRecord?.has(op.id) === true,
               instructionCount: (): number => instructions.length,
               emit,
               patchInstruction,
@@ -5405,7 +5453,21 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             }
             break;
           }
-          if (
+          const directLoadOffset =
+            value(op.id).type === "general"
+              ? directGeneralTarget?.get(op.id)
+              : undefined;
+          if (directLoadOffset !== undefined) {
+            emittedDirectStore[valueIds.intern(op.id)] = 1;
+            const srcOff = slotOffset(op.slot);
+            if (srcOff !== directLoadOffset) {
+              if (hasScriptOps) copyGeneralPair(srcOff, directLoadOffset);
+              else {
+                copyRawWord(srcOff, directLoadOffset);
+                copyRawWord(srcOff + 8, directLoadOffset + 8);
+              }
+            }
+          } else if (
             hasScriptOps &&
             (value(op.id).type === "general" ||
               value(op.id).type === "optional-boolean")

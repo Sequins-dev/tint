@@ -227,6 +227,7 @@ export function createScriptRuntimeRequest(
       "createConstructedObject8",
       "warmOrdinaryDataProperty",
       "packedGeneralElement",
+      "packedAnyElement",
       "storePackedGeneralElement",
       "createGlobalChainCache",
       "cachedGlobalChain",

@@ -1978,6 +1978,11 @@ interface TransactionState {
   conditionalDepth: number;
 }
 
+interface ReadForwardState {
+  readonly thisProps: Map<string, string>;
+  readonly globalChains: Map<string, string>;
+}
+
 function isPureOverrideExpr(expr: Expression, forbiddenIdent: string): boolean {
   const raw = unwrapGroup(expr);
   switch (raw.kind) {
@@ -2715,7 +2720,7 @@ export function emitInlineCandidates(
   receiver: Expression,
   actuals: readonly Expression[],
   resultName: string,
-  doneName: string,
+  doneName: string | undefined,
   span: Span,
   depth: number,
   activeSpans: Set<number>,
@@ -2729,6 +2734,9 @@ export function emitInlineCandidates(
   argScalars:
     readonly (ScalarObjectBinding | undefined)[] | undefined = undefined,
   scalarOut: ScalarObjectSink | undefined = undefined,
+  receiverFromMethodCache: boolean = false,
+  outerReads: ReadForwardState | undefined = undefined,
+  exportedReadsOut: ReadForwardState | undefined = undefined,
 ): Statement[] | undefined {
   if (depth > maxInlineDepth || candidates.length === 0) return undefined;
 
@@ -2750,7 +2758,16 @@ export function emitInlineCandidates(
   if (usable.length === 0) return undefined;
 
   if (outerTx !== undefined) outerTx.conditionalDepth++;
+  // When multiple candidates share a call site, view `callee` once as an
+  // OrdinaryObject so each candidate check is a single pointer comparison
+  // (3 insns, no null guard). For a single candidate, narrow `slotRef` to a
+  // non-null reference and compare directly with `callee === $icf` (elided
+  // wrap + branchless tag/pointer `ccmp`, zero heap descriptor load).
+  const multiCandidate: boolean = usable.length >= 2;
+  const calleeViewName = multiCandidate ? ctx.freshName("$icv") : "";
+  const calleeRefName = multiCandidate ? ctx.freshName("$icf") : "";
   let chain: Statement | undefined = undefined;
+  let emittedCount: number = 0;
   for (let idx: number = usable.length - 1; idx >= 0; idx--) {
     const cand = usable[idx];
     if (cand === undefined) continue;
@@ -2780,6 +2797,9 @@ export function emitInlineCandidates(
       receiverScalar,
       argScalars,
       scalarOut,
+      receiverFromMethodCache,
+      outerReads,
+      !multiCandidate ? exportedReadsOut : undefined,
     );
     activeSpans.delete(cand.spanStart);
     if (bodyStmts === undefined) {
@@ -2789,28 +2809,82 @@ export function emitInlineCandidates(
         while (outerTx.pendingStores.length > savedPendingLen)
           outerTx.pendingStores.pop();
       }
+      if (!multiCandidate && exportedReadsOut !== undefined) {
+        exportedReadsOut.thisProps.clear();
+        exportedReadsOut.globalChains.clear();
+      }
       continue;
     }
+    emittedCount++;
     if (mergedWrittenOut !== undefined && candWritten !== undefined) {
       for (const p of candWritten) mergedWrittenOut.add(p);
     }
     const slotRef = ctx.slotField(cand.slotIndex, span);
-    const guard = bin(
-      "&&",
-      bin("!==", slotRef, ident("undefined", span), span),
-      bin("===", callee, slotRef, span),
-      span,
-    );
-    chain = {
-      ...atSpan(span),
-      kind: "if",
-      test: guard,
-      consequent: blockOf(bodyStmts, span),
-      alternate: chain,
-    };
+    if (multiCandidate) {
+      const guard = bin("===", ident(calleeRefName, span), slotRef, span);
+      chain = {
+        ...atSpan(span),
+        kind: "if",
+        test: guard,
+        consequent: blockOf(bodyStmts, span),
+        alternate: chain,
+      };
+    } else {
+      const candSlotVar = ctx.freshName("$ics");
+      const candRefVar = ctx.freshName("$icf");
+      chain = blockOf(
+        [
+          constVar(candSlotVar, slotRef, span),
+          ifStmt(
+            bin(
+              "!==",
+              ident(candSlotVar, span),
+              ident("undefined", span),
+              span,
+            ),
+            blockOf(
+              [
+                constVar(candRefVar, ident(candSlotVar, span), span),
+                ifStmt(
+                  bin("===", callee, ident(candRefVar, span), span),
+                  blockOf(bodyStmts, span),
+                  undefined,
+                  span,
+                ),
+              ],
+              span,
+            ),
+            undefined,
+            span,
+          ),
+        ],
+        span,
+      );
+    }
   }
   if (outerTx !== undefined) outerTx.conditionalDepth--;
-  return chain === undefined ? undefined : [chain];
+  if (emittedCount === 0 || chain === undefined) return undefined;
+  if (!multiCandidate) return [chain];
+  return [
+    constVar(
+      calleeViewName,
+      callHelper(
+        "viewObjectValue",
+        [callee, propAccess(ident("$errors", span), "objectPrototype", span)],
+        span,
+      ),
+      span,
+    ),
+    ifStmt(
+      bin("!==", ident(calleeViewName, span), ident("undefined", span), span),
+      blockOf(
+        [constVar(calleeRefName, ident(calleeViewName, span), span), chain],
+        span,
+      ),
+      undefined,
+      span,
+    ),
+  ];
 }
 
 interface ConstructEmitSpec {
@@ -2825,7 +2899,7 @@ export function emitInlineConstructCandidates(
   target: Expression,
   actuals: readonly Expression[],
   resultName: string,
-  doneName: string,
+  doneName: string | undefined,
   span: Span,
   depth: number,
   activeSpans: Set<number>,
@@ -2973,7 +3047,7 @@ function emitSingleCandidate(
   receiver: Expression,
   actuals: readonly Expression[],
   resultName: string,
-  doneName: string,
+  doneName: string | undefined,
   callSpan: Span,
   depth: number,
   activeSpans: Set<number>,
@@ -2987,6 +3061,9 @@ function emitSingleCandidate(
   argScalars:
     readonly (ScalarObjectBinding | undefined)[] | undefined = undefined,
   scalarOut: ScalarObjectSink | undefined = undefined,
+  receiverFromMethodCache: boolean = false,
+  outerReads: ReadForwardState | undefined = undefined,
+  exportedReadsOut: ReadForwardState | undefined = undefined,
 ): Statement[] | undefined {
   const isRootTransaction = outerTx === undefined;
   const returnLabel = ctx.freshName("$inl");
@@ -3000,6 +3077,10 @@ function emitSingleCandidate(
           conditionalDepth: 0,
         };
   const bailLabel = tx.rootBailLabel;
+  function markDone(out: Statement[], span: Span): void {
+    if (doneName !== undefined)
+      out.push(assignStmt(doneName, bool(true, span), span));
+  }
   const stmts: Statement[] = [];
   const locals = new Map<string, string>();
   const scalarBindings = new Map<string, ScalarObjectBinding>();
@@ -3008,6 +3089,61 @@ function emitSingleCandidate(
       ? cloneStringSet(outerWrittenProps)
       : new Set<string>();
   const forwarded = new Map<string, ForwardedEntry>();
+  const thisReads = new Map<string, string>();
+  const globalChainReads = new Map<string, string>();
+  if (outerReads !== undefined) {
+    for (const [k, v] of outerReads.thisProps) {
+      if (!writtenProps.has(k)) thisReads.set(k, v);
+    }
+    for (const [k, v] of outerReads.globalChains) globalChainReads.set(k, v);
+  }
+  let localCondDepth: number = 0;
+  let sawConditionalReturn: boolean = false;
+
+  function cloneStringMap(
+    source: ReadonlyMap<string, string>,
+  ): Map<string, string> {
+    const copy = new Map<string, string>();
+    for (const [k, v] of source) copy.set(k, v);
+    return copy;
+  }
+
+  function hoistReadVar(
+    out: Statement[],
+    prefix: string,
+    val: Expression,
+    span: Span,
+  ): string {
+    const name = ctx.freshName(prefix);
+    tx.hoistedDecls.push(
+      letVar(name, ident("undefined", span), span, namedType("unknown", span)),
+    );
+    out.push(assignStmt(name, val, span));
+    return name;
+  }
+
+  function mergeSubReads(
+    subExported: ReadForwardState,
+    includeThis: boolean,
+  ): void {
+    if (localCondDepth !== 0 || sawConditionalReturn) return;
+    const exported = exportedReadsOut;
+    for (const [k, v] of subExported.globalChains) {
+      if (!globalChainReads.has(k)) globalChainReads.set(k, v);
+      if (exported !== undefined) {
+        if (!exported.globalChains.has(k)) exported.globalChains.set(k, v);
+      }
+    }
+    if (!includeThis) return;
+    for (const [k, v] of subExported.thisProps) {
+      if (!writtenProps.has(k) && !thisReads.has(k)) {
+        thisReads.set(k, v);
+        if (exported !== undefined) {
+          if (!exported.thisProps.has(k)) exported.thisProps.set(k, v);
+        }
+      }
+    }
+  }
 
   function lookupScalarBinding(
     expr: Expression,
@@ -3064,6 +3200,8 @@ function emitSingleCandidate(
   ): void {
     writtenProps.add(prop);
     if (writtenPropsOut !== undefined) writtenPropsOut.add(prop);
+    thisReads.delete(prop);
+    if (exportedReadsOut !== undefined) exportedReadsOut.thisProps.delete(prop);
     invalidateForwardedBase("this." + prop);
     const bKey = exprBaseKey(targetObj);
     if (bKey !== undefined)
@@ -3306,17 +3444,12 @@ function emitSingleCandidate(
     cand.usesThis &&
     !receiverIsOrdinaryObject
   ) {
-    stmts.push({
-      ...atSpan(callSpan),
-      kind: "if",
-      test: un(
-        "!",
-        callHelper("isOrdinaryObject", [receiver], callSpan),
-        callSpan,
-      ),
-      consequent: breakTo(bailLabel, callSpan),
-      alternate: undefined,
-    });
+    const guardTest: Expression = receiverFromMethodCache
+      ? typeofIs(receiver, "string", callSpan)
+      : un("!", callHelper("isOrdinaryObject", [receiver], callSpan), callSpan);
+    stmts.push(
+      ifStmt(guardTest, breakTo(bailLabel, callSpan), undefined, callSpan),
+    );
   }
 
   // Declare body local variables up front (var hoisting & block locals).
@@ -3749,7 +3882,7 @@ function emitSingleCandidate(
       assignStmt(
         valName,
         callHelper(
-          "packedNumberElement",
+          "packedAnyElement",
           [ident("$errors", span), obj, ident(idxName, span)],
           span,
         ),
@@ -3763,30 +3896,7 @@ function emitSingleCandidate(
           [ident(valName, span), ident("$errors", span)],
           span,
         ),
-        blockOf(
-          [
-            assignStmt(
-              valName,
-              callHelper(
-                "packedGeneralElement",
-                [ident("$errors", span), obj, ident(idxName, span)],
-                span,
-              ),
-              span,
-            ),
-            ifStmt(
-              callHelper(
-                "absentElementValue",
-                [ident(valName, span), ident("$errors", span)],
-                span,
-              ),
-              breakTo(bailLabel, span),
-              undefined,
-              span,
-            ),
-          ],
-          span,
-        ),
+        breakTo(bailLabel, span),
         undefined,
         span,
       ),
@@ -3928,6 +4038,9 @@ function emitSingleCandidate(
               const p = revProps[i];
               if (p !== undefined) props.push(p);
             }
+            const chainKey = baseExpr.name + "." + props.join(".");
+            const existingChain = globalChainReads.get(chainKey);
+            if (existingChain !== undefined) return ident(existingChain, expr);
             const cached = ctx.emitGlobalChain(
               out,
               baseExpr.name,
@@ -3936,13 +4049,49 @@ function emitSingleCandidate(
               expr,
               bailLabel,
             );
-            if (cached !== undefined) return cached;
+            if (cached !== undefined) {
+              if (localCondDepth === 0 && !sawConditionalReturn) {
+                const name = hoistReadVar(out, "$igc", cached, expr);
+                globalChainReads.set(chainKey, name);
+                if (exportedReadsOut !== undefined)
+                  exportedReadsOut.globalChains.set(chainKey, name);
+                return ident(name, expr);
+              }
+              return cached;
+            }
           }
+        }
+        const isUnwrittenThisProp: boolean =
+          !expr.optional &&
+          !expr.private &&
+          unwrapGroup(expr.object).kind === "this" &&
+          !writtenProps.has(expr.property);
+        if (isUnwrittenThisProp) {
+          const existingProp = thisReads.get(expr.property);
+          if (existingProp !== undefined) return ident(existingProp, expr);
         }
         const obj = emitExpr(out, expr.object);
         if (obj === undefined) return undefined;
         const objTemp = emitIntoTemp(out, obj, expr.object);
-        return emitPropertyRead(out, objTemp, expr.property, expr, false);
+        const readVal = emitPropertyRead(
+          out,
+          objTemp,
+          expr.property,
+          expr,
+          false,
+        );
+        if (
+          isUnwrittenThisProp &&
+          localCondDepth === 0 &&
+          !sawConditionalReturn
+        ) {
+          const name = hoistReadVar(out, "$ifw", readVal, expr);
+          thisReads.set(expr.property, name);
+          if (exportedReadsOut !== undefined)
+            exportedReadsOut.thisProps.set(expr.property, name);
+          return ident(name, expr);
+        }
+        return readVal;
       }
       case "index": {
         const obj = emitExpr(out, expr.object);
@@ -4029,16 +4178,25 @@ function emitSingleCandidate(
             : emitBooleanFromTemp(out, ident(resName, expr), expr);
           const savedWritten = cloneStringSet(writtenProps);
           const savedFwd = cloneForwardedMap(forwarded);
+          const savedThisReads = cloneStringMap(thisReads);
           tx.conditionalDepth++;
+          localCondDepth++;
           const rhsStmts: Statement[] = [];
           const right = emitExpr(rhsStmts, expr.right);
+          localCondDepth--;
           tx.conditionalDepth--;
           if (right === undefined) return undefined;
           rhsStmts.push(assignStmt(resName, right, expr));
+          thisReads.clear();
+          for (const [k, v] of savedThisReads) {
+            if (!writtenProps.has(k)) thisReads.set(k, v);
+          }
           for (const p of writtenProps) {
             if (!savedWritten.has(p)) {
               forwarded.delete(p);
               invalidateForwardedBase("this." + p);
+              if (exportedReadsOut !== undefined)
+                exportedReadsOut.thisProps.delete(p);
             }
           }
           for (const [k, v] of savedFwd) {
@@ -4272,10 +4430,13 @@ function emitSingleCandidate(
         );
         const savedWritten = cloneStringSet(writtenProps);
         const savedFwd = cloneForwardedMap(forwarded);
+        const savedThisReads = cloneStringMap(thisReads);
         tx.conditionalDepth++;
+        localCondDepth++;
         const consStmts: Statement[] = [];
         const consVal = emitExpr(consStmts, expr.consequent);
         if (consVal === undefined) {
+          localCondDepth--;
           tx.conditionalDepth--;
           return undefined;
         }
@@ -4285,16 +4446,25 @@ function emitSingleCandidate(
         for (const p of savedWritten) writtenProps.add(p);
         forwarded.clear();
         for (const [k, v] of savedFwd) forwarded.set(k, v);
+        thisReads.clear();
+        for (const [k, v] of savedThisReads) thisReads.set(k, v);
         const altStmts: Statement[] = [];
         const altVal = emitExpr(altStmts, expr.alternate);
+        localCondDepth--;
         tx.conditionalDepth--;
         if (altVal === undefined) return undefined;
         altStmts.push(assignStmt(resName, altVal, expr.alternate));
         for (const p of consWritten) writtenProps.add(p);
+        thisReads.clear();
+        for (const [k, v] of savedThisReads) {
+          if (!writtenProps.has(k)) thisReads.set(k, v);
+        }
         for (const p of writtenProps) {
           if (!savedWritten.has(p)) {
             forwarded.delete(p);
             invalidateForwardedBase("this." + p);
+            if (exportedReadsOut !== undefined)
+              exportedReadsOut.thisProps.delete(p);
           }
         }
         out.push({
@@ -4989,6 +5159,17 @@ function emitSingleCandidate(
             const subRes = ctx.freshName("$isr");
             const subDone = ctx.freshName("$isd");
             const subWritten = new Set<string>();
+            const sameThis: boolean =
+              recvScalar === undefined &&
+              unwrapGroup(callee.object).kind === "this";
+            const subOuterReads: ReadForwardState = {
+              thisProps: sameThis ? thisReads : new Map<string, string>(),
+              globalChains: globalChainReads,
+            };
+            const subExported: ReadForwardState = {
+              thisProps: new Map<string, string>(),
+              globalChains: new Map<string, string>(),
+            };
             const subStmts = emitInlineCandidates(
               plan,
               subCandidates,
@@ -5011,14 +5192,21 @@ function emitSingleCandidate(
               recvScalar,
               anySubArgScalar ? subArgScalars : undefined,
               undefined,
+              recvScalar === undefined,
+              subOuterReads,
+              subExported,
             );
             if (subStmts !== undefined) {
               for (const p of subWritten) {
                 writtenProps.add(p);
                 if (writtenPropsOut !== undefined) writtenPropsOut.add(p);
+                thisReads.delete(p);
+                if (exportedReadsOut !== undefined)
+                  exportedReadsOut.thisProps.delete(p);
                 forwarded.delete(p);
                 invalidateForwardedBase("this." + p);
               }
+              mergeSubReads(subExported, sameThis);
               out.push(
                 letVar(
                   subRes,
@@ -5091,6 +5279,14 @@ function emitSingleCandidate(
             const subRes = ctx.freshName("$isr");
             const subDone = ctx.freshName("$isd");
             const subWritten = new Set<string>();
+            const subOuterReads: ReadForwardState = {
+              thisProps: new Map<string, string>(),
+              globalChains: globalChainReads,
+            };
+            const subExported: ReadForwardState = {
+              thisProps: new Map<string, string>(),
+              globalChains: new Map<string, string>(),
+            };
             const subStmts = emitInlineCandidates(
               plan,
               subCandidates,
@@ -5107,14 +5303,25 @@ function emitSingleCandidate(
               tx,
               writtenProps,
               subWritten,
+              false,
+              undefined,
+              undefined,
+              undefined,
+              false,
+              subOuterReads,
+              subExported,
             );
             if (subStmts !== undefined) {
               for (const p of subWritten) {
                 writtenProps.add(p);
                 if (writtenPropsOut !== undefined) writtenPropsOut.add(p);
+                thisReads.delete(p);
+                if (exportedReadsOut !== undefined)
+                  exportedReadsOut.thisProps.delete(p);
                 forwarded.delete(p);
                 invalidateForwardedBase("this." + p);
               }
+              mergeSubReads(subExported, false);
               out.push(
                 letVar(
                   subRes,
@@ -5380,6 +5587,16 @@ function emitSingleCandidate(
     const subRes = ctx.freshName("$isr");
     const subDone = ctx.freshName("$isd");
     const subWritten = new Set<string>();
+    const sameThis: boolean =
+      recvScalar === undefined && unwrapGroup(callee.object).kind === "this";
+    const subOuterReads: ReadForwardState = {
+      thisProps: sameThis ? thisReads : new Map<string, string>(),
+      globalChains: globalChainReads,
+    };
+    const subExported: ReadForwardState = {
+      thisProps: new Map<string, string>(),
+      globalChains: new Map<string, string>(),
+    };
     const subStmts = emitInlineCandidates(
       plan,
       subCandidates,
@@ -5401,14 +5618,20 @@ function emitSingleCandidate(
       recvScalar,
       anySubArgScalar ? subArgScalars : undefined,
       sink,
+      recvScalar === undefined,
+      subOuterReads,
+      subExported,
     );
     if (subStmts === undefined) return false;
     for (const p of subWritten) {
       writtenProps.add(p);
       if (writtenPropsOut !== undefined) writtenPropsOut.add(p);
+      thisReads.delete(p);
+      if (exportedReadsOut !== undefined) exportedReadsOut.thisProps.delete(p);
       forwarded.delete(p);
       invalidateForwardedBase("this." + p);
     }
+    mergeSubReads(subExported, sameThis);
     out.push(
       letVar(
         subDone,
@@ -6024,6 +6247,7 @@ function emitSingleCandidate(
         return;
       }
       case "return": {
+        if (localCondDepth > 0) sawConditionalReturn = true;
         const retExpr = stmt.expression;
         const outSink = scalarOut;
         if (outSink !== undefined) {
@@ -6045,7 +6269,7 @@ function emitSingleCandidate(
                 out.push(assignStmt(dstVar, ident(srcVar, stmt), stmt));
               }
             }
-            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            markDone(out, stmt);
             out.push(breakTo(returnLabel, stmt));
             return;
           }
@@ -6055,7 +6279,7 @@ function emitSingleCandidate(
               return;
             }
             commitPendingStores(out, stmt);
-            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            markDone(out, stmt);
             out.push(breakTo(returnLabel, stmt));
             return;
           }
@@ -6065,7 +6289,7 @@ function emitSingleCandidate(
               return;
             }
             commitPendingStores(out, stmt);
-            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            markDone(out, stmt);
             out.push(breakTo(returnLabel, stmt));
             return;
           }
@@ -6107,7 +6331,7 @@ function emitSingleCandidate(
             );
             commitPendingStores(out, stmt);
             out.push(assignStmt(resultName, ident(instName, stmt), stmt));
-            out.push(assignStmt(doneName, bool(true, stmt), stmt));
+            markDone(out, stmt);
             out.push(breakTo(returnLabel, stmt));
             return;
           }
@@ -6120,7 +6344,7 @@ function emitSingleCandidate(
           commitPendingStores(out, stmt);
           out.push(assignStmt(resultName, ident("undefined", stmt), stmt));
         }
-        out.push(assignStmt(doneName, bool(true, stmt), stmt));
+        markDone(out, stmt);
         out.push(breakTo(returnLabel, stmt));
         return;
       }
@@ -6131,7 +6355,9 @@ function emitSingleCandidate(
         const test = emitBoolean(out, stmt.test, stmt);
         const savedWritten = cloneStringSet(writtenProps);
         const savedFwd = cloneForwardedMap(forwarded);
+        const savedThisReads = cloneStringMap(thisReads);
         tx.conditionalDepth++;
+        localCondDepth++;
         const cons: Statement[] = [];
         emitStmt(cons, stmt.consequent, isFinal);
         const consWritten = cloneStringSet(writtenProps);
@@ -6139,6 +6365,8 @@ function emitSingleCandidate(
         for (const p of savedWritten) writtenProps.add(p);
         forwarded.clear();
         for (const [k, v] of savedFwd) forwarded.set(k, v);
+        thisReads.clear();
+        for (const [k, v] of savedThisReads) thisReads.set(k, v);
         let alt: Statement | undefined = undefined;
         const alternate = stmt.alternate;
         if (alternate !== undefined) {
@@ -6146,12 +6374,19 @@ function emitSingleCandidate(
           emitStmt(altStmts, alternate, isFinal);
           alt = blockOf(altStmts, alternate);
         }
+        localCondDepth--;
         tx.conditionalDepth--;
         for (const p of consWritten) writtenProps.add(p);
+        thisReads.clear();
+        for (const [k, v] of savedThisReads) {
+          if (!writtenProps.has(k)) thisReads.set(k, v);
+        }
         for (const p of writtenProps) {
           if (!savedWritten.has(p)) {
             forwarded.delete(p);
             invalidateForwardedBase("this." + p);
+            if (exportedReadsOut !== undefined)
+              exportedReadsOut.thisProps.delete(p);
           }
         }
         out.push(ifStmt(test, blockOf(cons, stmt.consequent), alt, stmt));
@@ -6170,14 +6405,18 @@ function emitSingleCandidate(
         }
         const savedWritten = cloneStringSet(writtenProps);
         const savedFwd = cloneForwardedMap(forwarded);
+        const savedThisReads = cloneStringMap(thisReads);
         const allWritten = cloneStringSet(savedWritten);
         tx.conditionalDepth++;
+        localCondDepth++;
         let chain: Statement | undefined = undefined;
         if (defaultClause !== undefined) {
           writtenProps.clear();
           for (const p of savedWritten) writtenProps.add(p);
           forwarded.clear();
           for (const [k, v] of savedFwd) forwarded.set(k, v);
+          thisReads.clear();
+          for (const [k, v] of savedThisReads) thisReads.set(k, v);
           const defStmts: Statement[] = [];
           const ret = defaultClause.statements[0];
           if (ret !== undefined) emitStmt(defStmts, ret, isFinal);
@@ -6191,6 +6430,7 @@ function emitSingleCandidate(
           if (clauseTest === undefined) continue;
           const testVal = emitExpr(out, clauseTest, false);
           if (testVal === undefined) {
+            localCondDepth--;
             tx.conditionalDepth--;
             return;
           }
@@ -6203,6 +6443,8 @@ function emitSingleCandidate(
           for (const p of savedWritten) writtenProps.add(p);
           forwarded.clear();
           for (const [k, v] of savedFwd) forwarded.set(k, v);
+          thisReads.clear();
+          for (const [k, v] of savedThisReads) thisReads.set(k, v);
           const consStmts: Statement[] = [];
           const ret = clause.statements[0];
           if (ret !== undefined) emitStmt(consStmts, ret, isFinal);
@@ -6220,9 +6462,20 @@ function emitSingleCandidate(
             clause,
           );
         }
+        localCondDepth--;
         tx.conditionalDepth--;
         writtenProps.clear();
         for (const p of allWritten) writtenProps.add(p);
+        thisReads.clear();
+        for (const [k, v] of savedThisReads) {
+          if (!writtenProps.has(k)) thisReads.set(k, v);
+        }
+        if (exportedReadsOut !== undefined) {
+          const exportedThis = exportedReadsOut.thisProps;
+          for (const p of writtenProps) {
+            if (!savedWritten.has(p)) exportedThis.delete(p);
+          }
+        }
         forwarded.clear();
         for (const [k, v] of savedFwd) {
           if (!allWritten.has(k) || savedWritten.has(k)) forwarded.set(k, v);
@@ -6234,6 +6487,23 @@ function emitSingleCandidate(
         emitFailed = true;
         return;
     }
+  }
+
+  function finalizeBody(): Statement[] {
+    let finalBody: Statement[] = stmts;
+    if (isRootTransaction && tx.hoistedDecls.length > 0) {
+      finalBody = [];
+      for (const d of tx.hoistedDecls) finalBody.push(d);
+      for (const s of stmts) finalBody.push(s);
+    }
+    return [
+      {
+        ...atSpan(callSpan),
+        kind: "label",
+        name: returnLabel,
+        body: blockOf(finalBody, callSpan),
+      },
+    ];
   }
 
   if (constructSpec !== undefined) {
@@ -6286,15 +6556,8 @@ function emitSingleCandidate(
           stmts.push(assignStmt(dstVar, fv, callSpan));
         }
       }
-      stmts.push(assignStmt(doneName, bool(true, callSpan), callSpan));
-      return [
-        {
-          ...atSpan(callSpan),
-          kind: "label",
-          name: returnLabel,
-          body: blockOf(stmts, callSpan),
-        },
-      ];
+      markDone(stmts, callSpan);
+      return finalizeBody();
     }
     const ctorHelper =
       "createConstructedObject" + String(constructSpec.fields.length);
@@ -6319,15 +6582,8 @@ function emitSingleCandidate(
       ),
     );
     stmts.push(assignStmt(resultName, ident(instName, callSpan), callSpan));
-    stmts.push(assignStmt(doneName, bool(true, callSpan), callSpan));
-    return [
-      {
-        ...atSpan(callSpan),
-        kind: "label",
-        name: returnLabel,
-        body: blockOf(stmts, callSpan),
-      },
-    ];
+    markDone(stmts, callSpan);
+    return finalizeBody();
   }
 
   emitStmt(stmts, cand.body, true);
@@ -6339,24 +6595,10 @@ function emitSingleCandidate(
   } else {
     commitPendingStores(stmts, callSpan);
     stmts.push(assignStmt(resultName, ident("undefined", callSpan), callSpan));
-    stmts.push(assignStmt(doneName, bool(true, callSpan), callSpan));
+    markDone(stmts, callSpan);
   }
 
-  let finalBody: Statement[] = stmts;
-  if (isRootTransaction && tx.hoistedDecls.length > 0) {
-    finalBody = [];
-    for (const d of tx.hoistedDecls) finalBody.push(d);
-    for (const s of stmts) finalBody.push(s);
-  }
-
-  return [
-    {
-      ...atSpan(callSpan),
-      kind: "label",
-      name: returnLabel,
-      body: blockOf(finalBody, callSpan),
-    },
-  ];
+  return finalizeBody();
 }
 
 function countEmittedExpr(expr: Expression | undefined): number {

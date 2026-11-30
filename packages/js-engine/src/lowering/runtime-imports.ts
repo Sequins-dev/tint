@@ -333,6 +333,7 @@ export function scriptRuntimeImports(
               "absentElementValue",
               "storePackedNumberElement",
               "packedGeneralElement",
+              "packedAnyElement",
               "storePackedGeneralElement",
               "packedArrayLength",
               "readCachedLengthValue",

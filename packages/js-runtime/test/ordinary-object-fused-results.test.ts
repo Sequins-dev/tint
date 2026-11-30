@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { ObjectHooks, ScriptPropertyKey } from "../src/objects/index.ts";
+import type {
+  ArrayObjectHooks,
+  ObjectHooks,
+  ScriptPropertyKey,
+} from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 // Record views must be bound before the runtime modules load.
 bindHostRecordViews();
@@ -23,12 +27,27 @@ const {
   createRetainedSourceFunction,
   createSymbolValue,
   getOwnProperty,
+  createArrayObject,
+  scriptPropertyKeyOrder,
+  packedAnyElement,
+  absentElementValue,
 } = await import("../src/objects/index.ts");
 
 const hooks: ObjectHooks<unknown> = {
   undefinedValue: undefined,
   sameValue: Object.is,
   call: () => undefined,
+};
+const arrayHooks: ArrayObjectHooks<ScriptPropertyKey, unknown> = {
+  lengthKey: "length",
+  index: scriptPropertyKeyOrder,
+  indexKey: (index: number): ScriptPropertyKey => String(index),
+  numberPayload: (value: unknown): number | undefined =>
+    typeof value === "number" ? value : undefined,
+  toNumber: Number,
+  fromNumber: (value: number): unknown => value,
+  fromGeneral: (value: unknown): unknown => value,
+  rangeError: (): unknown => new RangeError(),
 };
 function realm() {
   const object = createObject<ScriptPropertyKey, unknown>(undefined);
@@ -145,4 +164,75 @@ test("createRetainedSourceFunction names from a property key and keeps its sourc
     "[s]() {}",
   );
   assert.equal(getOwnProperty(symbolic, "name")?.value, "[s]");
+});
+
+test("packedAnyElement reads packed number and general elements and misses on holes, bounds, and non-arrays", () => {
+  const { realm: errors } = realm();
+
+  const nums = createArrayObject<ScriptPropertyKey, unknown>(
+    0,
+    errors.arrayPrototype,
+    arrayHooks,
+    hooks,
+  );
+  assert.equal(createDataProperty(nums, "0", 10.5, hooks), true);
+  assert.equal(createDataProperty(nums, "1", -0, hooks), true);
+  assert.equal(packedAnyElement(errors, nums, 0), 10.5);
+  assert.ok(Object.is(packedAnyElement(errors, nums, 1), -0));
+  assert.equal(
+    absentElementValue(packedAnyElement(errors, nums, 2), errors),
+    true,
+  );
+  assert.equal(
+    absentElementValue(packedAnyElement(errors, nums, -1), errors),
+    true,
+  );
+
+  const mixed = createArrayObject<ScriptPropertyKey, unknown>(
+    0,
+    errors.arrayPrototype,
+    arrayHooks,
+    hooks,
+  );
+  const item = createObject<ScriptPropertyKey, unknown>(undefined);
+  assert.equal(createDataProperty(mixed, "0", item, hooks), true);
+  assert.equal(createDataProperty(mixed, "1", "ok", hooks), true);
+  assert.equal(createDataProperty(mixed, "2", true, hooks), true);
+  assert.equal(createDataProperty(mixed, "3", null, hooks), true);
+  assert.equal(createDataProperty(mixed, "4", undefined, hooks), true);
+  assert.equal(createDataProperty(mixed, "5", 7, hooks), true);
+  assert.equal(packedAnyElement(errors, mixed, 0), item);
+  assert.equal(packedAnyElement(errors, mixed, 1), "ok");
+  assert.equal(packedAnyElement(errors, mixed, 2), true);
+  assert.equal(packedAnyElement(errors, mixed, 3), null);
+  const undefVal = packedAnyElement(errors, mixed, 4);
+  assert.equal(absentElementValue(undefVal, errors), false);
+  assert.equal(undefVal, undefined);
+  assert.equal(packedAnyElement(errors, mixed, 5), 7);
+  assert.equal(
+    absentElementValue(packedAnyElement(errors, mixed, 6), errors),
+    true,
+  );
+
+  const sparse = createArrayObject<ScriptPropertyKey, unknown>(
+    0,
+    errors.arrayPrototype,
+    arrayHooks,
+    hooks,
+  );
+  assert.equal(createDataProperty(sparse, "0", "a", hooks), true);
+  assert.equal(createDataProperty(sparse, "2", "c", hooks), true);
+  assert.equal(
+    absentElementValue(packedAnyElement(errors, sparse, 1), errors),
+    true,
+  );
+
+  assert.equal(
+    absentElementValue(packedAnyElement(errors, item, 0), errors),
+    true,
+  );
+  assert.equal(
+    absentElementValue(packedAnyElement(errors, "abc", 0), errors),
+    true,
+  );
 });

@@ -2913,3 +2913,380 @@ test("cacheLoopProperties uses dirty-flag absentSlot on cold IC miss blocks whil
   ).length;
   assert.equal(warmLoads, 2);
 });
+
+test("cacheLoopProperties hoists global-chain across in-loop property-store with zero store refreshes", () => {
+  // Record 8: GlobalChainSite (cell at 8, root at 16, epoch at 24, epochRef at 32, value at 40)
+  // Record 9: PropertyStoreSite (4 entries * 32 bytes at 8..135, epochBox at 136)
+  // Record 10: ObjectWithInlineSlots (shape at 8, slots 0..7 at 16..143)
+  const gcRecords: readonly RecordLayout[] = [
+    ...records,
+    {
+      byteLength: 56,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        { offset: 16, type: "optional-reference", mutable: true },
+        { offset: 24, type: "number", mutable: true },
+        { offset: 32, type: "reference", mutable: true },
+        { offset: 40, type: "general", mutable: true },
+      ],
+    },
+    {
+      byteLength: 144,
+      fields: [
+        ...Array.from({ length: 4 }, (_, entry) => [
+          {
+            offset: 8 + entry * 32,
+            type: "reference" as const,
+            mutable: true,
+          },
+          {
+            offset: 8 + entry * 32 + 8,
+            type: "number" as const,
+            mutable: true,
+          },
+          {
+            offset: 8 + entry * 32 + 16,
+            type: "optional-reference" as const,
+            mutable: true,
+          },
+          {
+            offset: 8 + entry * 32 + 24,
+            type: "number" as const,
+            mutable: true,
+          },
+        ]).flat(),
+        { offset: 136, type: "reference", mutable: false },
+      ],
+    },
+    {
+      byteLength: 144,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        ...Array.from({ length: 8 }, (_, i) => ({
+          offset: 16 + i * 16,
+          type: "general" as const,
+          mutable: true,
+        })),
+      ],
+    },
+  ];
+  const fn: FunctionIR = {
+    id: 0,
+    name: "hoistGlobalChainAcrossPropertyStore",
+    exported: true,
+    // 0:obj(general), 1:chainSite(ref rec8), 2:storeSite(ref rec9), 3:i(number), 4:out(general)
+    parameters: [0, 1, 2],
+    slots: ["general", "reference", "reference", "number", "general"],
+    returnType: "general",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...s },
+          { kind: "store", slot: 3, value: 0, ...s },
+          { kind: "load", id: 14, slot: 0, ...s },
+          { kind: "store", slot: 4, value: 14, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 3, ...s },
+          { kind: "constant", id: 2, value: 10, ...s },
+          { kind: "binary", id: 3, operator: "<", left: 1, right: 2, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 2,
+          alternate: 5,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 4, slot: 1, ...s },
+          {
+            kind: "global-chain",
+            id: 5,
+            site: 4,
+            siteRecord: 8,
+            cellField: 0,
+            rootField: 1,
+            epochField: 2,
+            epochRefField: 3,
+            valueField: 4,
+            epochBoxRecord: 2,
+            epochValueField: 0,
+            cellRecord: 6,
+            cellValueField: 0,
+            ...s,
+          },
+          { kind: "store", slot: 4, value: 5, ...s },
+          { kind: "load", id: 6, slot: 0, ...s },
+          { kind: "load", id: 7, slot: 4, ...s },
+          { kind: "load", id: 8, slot: 2, ...s },
+          {
+            kind: "property-store",
+            id: 9,
+            object: 6,
+            value: 7,
+            site: 8,
+            record: 10,
+            field: 1,
+            count: 8,
+            siteRecord: 9,
+            siteField: 0,
+            entries: 4,
+            epochRecord: 2,
+            epochField: 0,
+            ...s,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 9,
+          consequent: 3,
+          alternate: 4,
+          ...s,
+        },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 10, slot: 3, ...s },
+          { kind: "constant", id: 11, value: 1, ...s },
+          { kind: "binary", id: 12, operator: "+", left: 10, right: 11, ...s },
+          { kind: "store", slot: 3, value: 12, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 4,
+        instructions: [],
+        terminator: { kind: "jump", target: 3, ...s },
+      },
+      {
+        id: 5,
+        instructions: [{ kind: "load", id: 13, slot: 4, ...s }],
+        terminator: { kind: "return", value: 13, ...s },
+      },
+    ],
+  };
+  const module: ModuleIR = { records: gcRecords, functions: [fn] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const result = cacheLoopProperties(fn, module, 100000);
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 1);
+  const outModule: ModuleIR = { records: gcRecords, functions: [result.fn] };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  // The hoisted global-chain lives only in the preheader; the loop body (b2)
+  // has zero global-chain instructions and zero store-triggered refreshes.
+  const bodyChains = result.fn.blocks[2]!.instructions.filter(
+    (op) => op?.kind === "global-chain",
+  ).length;
+  assert.equal(bodyChains, 0);
+  let totalChains = 0;
+  for (const blk of result.fn.blocks) {
+    if (blk === undefined) continue;
+    for (const op of blk.instructions) {
+      if (op?.kind === "global-chain") totalChains++;
+    }
+  }
+  assert.equal(totalChains, 1);
+});
+
+test("forwardDominatingProperties forwards dominating global-chain across property-store", () => {
+  // Record 8: GlobalChainSite
+  // Record 9: PropertyStoreSite
+  // Record 10: ObjectWithInlineSlots
+  // Record 11: SiteHolder (immutable chainSite at field 0, immutable storeSite at field 1)
+  const gcRecords: readonly RecordLayout[] = [
+    ...records,
+    {
+      byteLength: 56,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        { offset: 16, type: "optional-reference", mutable: true },
+        { offset: 24, type: "number", mutable: true },
+        { offset: 32, type: "reference", mutable: true },
+        { offset: 40, type: "general", mutable: true },
+      ],
+    },
+    {
+      byteLength: 144,
+      fields: [
+        ...Array.from({ length: 4 }, (_, entry) => [
+          {
+            offset: 8 + entry * 32,
+            type: "reference" as const,
+            mutable: true,
+          },
+          {
+            offset: 8 + entry * 32 + 8,
+            type: "number" as const,
+            mutable: true,
+          },
+          {
+            offset: 8 + entry * 32 + 16,
+            type: "optional-reference" as const,
+            mutable: true,
+          },
+          {
+            offset: 8 + entry * 32 + 24,
+            type: "number" as const,
+            mutable: true,
+          },
+        ]).flat(),
+        { offset: 136, type: "reference", mutable: false },
+      ],
+    },
+    {
+      byteLength: 144,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        ...Array.from({ length: 8 }, (_, i) => ({
+          offset: 16 + i * 16,
+          type: "general" as const,
+          mutable: true,
+        })),
+      ],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "reference", mutable: false },
+      ],
+    },
+  ];
+  const fn: FunctionIR = {
+    id: 0,
+    name: "forwardGlobalChainAcrossStore",
+    exported: true,
+    // 0:obj(general), 1:holder(ref rec11), 2:storeSite(ref rec9), 3:chainSite(ref rec8), 4:out1(general), 5:out2(general)
+    parameters: [0, 1, 2],
+    slots: [
+      "general",
+      "reference",
+      "reference",
+      "reference",
+      "general",
+      "general",
+    ],
+    returnType: "general",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 1, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 0,
+          record: 11,
+          field: 0,
+          slot: 3,
+          consequent: 1,
+          alternate: 4,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 3, ...s },
+          {
+            kind: "global-chain",
+            id: 2,
+            site: 1,
+            siteRecord: 8,
+            cellField: 0,
+            rootField: 1,
+            epochField: 2,
+            epochRefField: 3,
+            valueField: 4,
+            epochBoxRecord: 2,
+            epochValueField: 0,
+            cellRecord: 6,
+            cellValueField: 0,
+            ...s,
+          },
+          { kind: "store", slot: 4, value: 2, ...s },
+          { kind: "load", id: 3, slot: 0, ...s },
+          { kind: "load", id: 4, slot: 4, ...s },
+          { kind: "load", id: 5, slot: 2, ...s },
+          {
+            kind: "property-store",
+            id: 6,
+            object: 3,
+            value: 4,
+            site: 5,
+            record: 10,
+            field: 1,
+            count: 8,
+            siteRecord: 9,
+            siteField: 0,
+            entries: 4,
+            epochRecord: 2,
+            epochField: 0,
+            ...s,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 6,
+          consequent: 2,
+          alternate: 3,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 7, slot: 3, ...s },
+          {
+            kind: "global-chain",
+            id: 9,
+            site: 7,
+            siteRecord: 8,
+            cellField: 0,
+            rootField: 1,
+            epochField: 2,
+            epochRefField: 3,
+            valueField: 4,
+            epochBoxRecord: 2,
+            epochValueField: 0,
+            cellRecord: 6,
+            cellValueField: 0,
+            ...s,
+          },
+          { kind: "store", slot: 5, value: 9, ...s },
+          { kind: "load", id: 10, slot: 5, ...s },
+        ],
+        terminator: { kind: "return", value: 10, ...s },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 11, slot: 4, ...s }],
+        terminator: { kind: "return", value: 11, ...s },
+      },
+      { id: 4, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  };
+  const module: ModuleIR = { records: gcRecords, functions: [fn] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const result = forwardDominatingProperties(fn, module, 100000);
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 1);
+  const outModule: ModuleIR = { records: gcRecords, functions: [result.fn] };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  // The second global-chain in b2 was forwarded from b1 across the property-store.
+  const b2Chains = result.fn.blocks[2]!.instructions.filter(
+    (op) => op?.kind === "global-chain",
+  ).length;
+  assert.equal(b2Chains, 0);
+});

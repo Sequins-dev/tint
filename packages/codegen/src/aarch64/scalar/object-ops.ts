@@ -596,7 +596,9 @@ export function emitPropertyAccess(
           : 0;
       const useColdStubs =
         coldStubsAvailable() &&
-        (fusedMiss === undefined || offsets[fusedMiss * 2] === undefined);
+        (fusedMiss === undefined ||
+          offsets[fusedMiss * 2] === undefined ||
+          !forwardable.has(fusedMiss));
       const tagKnown = knownObjectTag?.has(op.id) === true;
       const stringCold =
         !tagKnown &&

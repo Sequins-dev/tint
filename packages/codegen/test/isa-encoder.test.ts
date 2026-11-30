@@ -101,8 +101,20 @@ test("checks exact signed branch ranges and instruction alignment", () => {
     [{ op: "fcsel", rd: 8, rn: 16, rm: 9, condition: "mi" }, 0x1e694e08],
     [{ op: "fcsel", rd: 31, rn: 30, rm: 29, condition: "eq" }, 0x1e7d0fdf],
     [{ op: "fcsel", rd: 3, rn: 4, rm: 5, condition: "le" }, 0x1e65dc83],
+    [
+      { op: "ccmp-reg", width: 64, rn: 10, rm: 11, condition: "eq", nzcv: 0 },
+      0xfa4b0140,
+    ],
+    [
+      { op: "ccmp-reg", width: 32, rn: 1, rm: 2, condition: "ne", nzcv: 4 },
+      0x7a421024,
+    ],
   ] as const)
     assert.deepEqual(encode(instruction), { ok: true, value: expected });
+  rejected(
+    { op: "ccmp-reg", width: 64, rn: 10, rm: 11, condition: "eq", nzcv: 16 },
+    "INVALID_IMMEDIATE",
+  );
   for (const op of ["b", "bl"] as const) {
     assert.equal(encode({ op, displacement: -134217728 }).ok, true);
     assert.equal(encode({ op, displacement: 134217724 }).ok, true);
