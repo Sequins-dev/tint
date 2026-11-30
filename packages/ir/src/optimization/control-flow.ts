@@ -27,6 +27,7 @@ export function hasScriptOperations(fn: FunctionIR): boolean {
         op.kind === "general-element-load" ||
         op.kind === "general-element-store" ||
         op.kind === "element-length" ||
+        op.kind === "global-cell" ||
         op.kind === "script-argument" ||
         op.kind === "script-argument-count"
       )

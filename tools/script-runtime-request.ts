@@ -237,7 +237,11 @@ export function createScriptRuntimeRequest(
     const global = capturedModuleExports(modules).get(
       "packages/js-runtime/src/environments/global/index.ts",
     );
-    for (const name of ["cachedGlobalIdentifierCell", "resolveGlobalChain"]) {
+    for (const name of [
+      "cachedGlobalIdentifierCell",
+      "cachedDirectGlobalIdentifierCell",
+      "resolveGlobalChain",
+    ]) {
       if (!global?.has(name)) missingFastPaths.add(name);
     }
   }

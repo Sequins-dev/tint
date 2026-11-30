@@ -5428,3 +5428,105 @@ test("fused general-record-is uses live x6/x7 in scriptEntry and script-argument
     0,
   );
 });
+
+test("direct-mode global-cell emits a compact single-epoch probe and fuses null branch", () => {
+  const result = emitModule({
+    records: [
+      // 0: PropertyEpoch { value: number }
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+      // 1: GlobalIdentifierCache { cell, epochRef, epoch }
+      {
+        byteLength: 32,
+        fields: [
+          { offset: 8, type: "optional-reference", mutable: true },
+          { offset: 16, type: "reference", mutable: false },
+          { offset: 24, type: "number", mutable: true },
+        ],
+      },
+      // 2: Descriptor { value: general }
+      {
+        byteLength: 24,
+        fields: [{ offset: 8, type: "general", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "directGlobalCell",
+        exported: true,
+        parameters: [0],
+        slots: ["reference", "optional-reference"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              {
+                kind: "global-cell",
+                id: 1,
+                scope: 0,
+                cache: 0,
+                scopeRecord: 0,
+                declarativeField: 0,
+                objectField: 0,
+                globalField: 0,
+                globalRecord: 0,
+                lexicalEpochField: 0,
+                globalObjectField: 0,
+                globalObjectRecord: 0,
+                propertyEpochField: 0,
+                cacheRecord: 1,
+                cacheGlobalField: 0,
+                cacheLexicalEpochField: 0,
+                cacheObjectEpochField: 0,
+                cacheCellField: 0,
+                cellRecord: 2,
+                epochBoxRecord: 0,
+                epochRefField: 1,
+                epochValueField: 0,
+                epochField: 2,
+                ...span,
+              },
+              { kind: "store", slot: 1, value: 1, ...span },
+              { kind: "reference-none", id: 2, ...span },
+              {
+                kind: "binary",
+                id: 3,
+                operator: "===",
+                left: 1,
+                right: 2,
+                ...span,
+              },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 3,
+              consequent: 1,
+              alternate: 2,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "constant", id: 4, value: 0, ...span }],
+            terminator: { kind: "return", value: 4, ...span },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "constant", id: 5, value: 1, ...span }],
+            terminator: { kind: "return", value: 5, ...span },
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  // Direct global-cell + fused null branch + prologue/epilogue stays compact.
+  const fnBytes = result.value.functions[0]!.byteLength;
+  assert.ok(fnBytes > 0 && fnBytes <= 220, "unexpected size: " + fnBytes);
+});

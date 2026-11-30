@@ -5600,6 +5600,24 @@ export function emitModule(
           return;
         }
         case "global-cell": {
+          const cacheCell = recordField(op.cacheRecord, op.cacheCellField);
+          const done = fnLabel + ":global-cell:" + String(op.id) + ":done";
+          emit({ op: "xor", dst: eax, src: eax });
+          const epochBoxRecord = op.epochBoxRecord;
+          if (epochBoxRecord !== undefined) {
+            const epochRef = recordField(op.cacheRecord, op.epochRefField ?? 0),
+              epochValue = recordField(epochBoxRecord, op.epochValueField ?? 0),
+              epoch = recordField(op.cacheRecord, op.epochField ?? 0);
+            emit({ op: "mov", dst: gpr(10), src: frame(home(op.cache)) });
+            emit({ op: "mov", dst: r9, src: mem(10, epochRef.offset) });
+            emit({ op: "mov", dst: scratch, src: mem(9, epochValue.offset) });
+            emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
+            branch(emit, "ne", done);
+            emit({ op: "mov", dst: rax, src: mem(10, cacheCell.offset) });
+            emit({ op: "label", name: done });
+            define(op.id, "optional-reference");
+            return;
+          }
           const declarative = recordField(op.scopeRecord, op.declarativeField),
             object = recordField(op.scopeRecord, op.objectField),
             global = recordField(op.scopeRecord, op.globalField),
@@ -5617,10 +5635,7 @@ export function emitModule(
             cacheObjectEpoch = recordField(
               op.cacheRecord,
               op.cacheObjectEpochField,
-            ),
-            cacheCell = recordField(op.cacheRecord, op.cacheCellField);
-          const done = fnLabel + ":global-cell:" + String(op.id) + ":done";
-          emit({ op: "xor", dst: eax, src: eax });
+            );
           emit({ op: "mov", dst: r9, src: frame(home(op.scope)) });
           emit({ op: "cmp", dst: mem(9, declarative.offset), src: imm(0) });
           branch(emit, "ne", done);

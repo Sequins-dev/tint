@@ -5836,6 +5836,88 @@ function lowerEntries(
           );
           continue;
         }
+        if (fn.parameters.length === 1) {
+          const cacheType = unwrapObjectType(
+            checked.bindingTypes[bindingId(body.parameters[0])],
+          );
+          const cacheRecord =
+            cacheType === undefined
+              ? undefined
+              : recordContracts.forType(cacheType);
+          const epochRefField =
+            cacheRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(cacheRecord, "epochRef");
+          const epochBoxType = unwrapObjectType(
+            propertyType(cacheType, "epochRef"),
+          );
+          const epochBoxRecord =
+            epochBoxType === undefined
+              ? undefined
+              : recordContracts.forType(epochBoxType);
+          const epochValueField =
+            epochBoxRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(epochBoxRecord, "value");
+          const epochField =
+            cacheRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(cacheRecord, "epoch");
+          const cacheCellField =
+            cacheRecord === undefined
+              ? undefined
+              : recordContracts.fieldIndex(cacheRecord, "cell");
+          const cellType = unwrapObjectType(propertyType(cacheType, "cell"));
+          const cellRecord =
+            cellType === undefined
+              ? undefined
+              : recordContracts.forType(cellType);
+          if (
+            first === undefined ||
+            fn.slots[first] !== "reference" ||
+            fn.returnType !== "optional-reference" ||
+            cacheRecord === undefined ||
+            epochRefField === undefined ||
+            epochBoxRecord === undefined ||
+            epochValueField === undefined ||
+            epochField === undefined ||
+            cacheCellField === undefined ||
+            fn.closureEnvironment !== undefined ||
+            fn.environment !== undefined ||
+            fn.receiverSlot !== undefined
+          )
+            fail(
+              "direct global cell binding takes a global identifier cache record",
+            );
+          functions[fn.id] = bindGlobalCell(
+            fn,
+            first,
+            first,
+            {
+              scopeRecord: 0,
+              declarativeField: 0,
+              objectField: 0,
+              globalField: 0,
+              globalRecord: 0,
+              lexicalEpochField: 0,
+              globalObjectField: 0,
+              globalObjectRecord: 0,
+              propertyEpochField: 0,
+              cacheRecord,
+              cacheGlobalField: 0,
+              cacheLexicalEpochField: 0,
+              cacheObjectEpochField: 0,
+              cacheCellField,
+              ...(cellRecord === undefined ? {} : { cellRecord }),
+              epochBoxRecord,
+              epochRefField,
+              epochValueField,
+              epochField,
+            },
+            span,
+          );
+          continue;
+        }
         const scopeType = unwrapObjectType(
           checked.bindingTypes[bindingId(body.parameters[0])],
         );
