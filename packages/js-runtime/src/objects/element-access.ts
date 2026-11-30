@@ -88,6 +88,31 @@ export function packedGeneralElement(
   );
 }
 
+/** The packed element `index` of an object value (number storage first, then
+ * general storage), or a miss: `realm` (natively IR general-element-load with
+ * `numberCountField`, returning the absent value). */
+export function packedAnyElement(
+  realm: ErrorRealm,
+  value: unknown,
+  index: number,
+): unknown {
+  const elements = viewObjectValue(
+    value,
+    realm.objectPrototype,
+  )?.internalArrayElements;
+  if (elements === undefined || !Number.isInteger(index) || index < 0)
+    return realm;
+  if (index < elements.numberCount) return elements.numbers[index];
+  if (index < elements.generalCount)
+    return readGeneralSlot(
+      elements.generalTags,
+      elements.generalRefs,
+      elements.numbers,
+      index,
+    );
+  return realm;
+}
+
 /** Overwrite the packed general element `index` of an object value; false,
  * with nothing written, when not a packed general element or when `value` is a
  * Number and `numbers` has not yet been allocated for `index` (natively IR

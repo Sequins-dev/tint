@@ -1334,6 +1334,10 @@ export function verify(
                 equal(use(op.value), "general");
               const elements = module.records?.[op.record]?.fields[op.field],
                 elementFields = module.records?.[op.elementsRecord]?.fields;
+              const numberCountField =
+                op.kind === "general-element-load"
+                  ? op.numberCountField
+                  : undefined;
               if (
                 !natural(op.record) ||
                 !natural(op.field) ||
@@ -1344,6 +1348,12 @@ export function verify(
                 !natural(op.numbersField) ||
                 !plainRecordField(elements, "optional-reference") ||
                 !plainRecordField(elementFields?.[op.countField], "number") ||
+                (numberCountField !== undefined &&
+                  (!natural(numberCountField) ||
+                    !plainRecordField(
+                      elementFields?.[numberCountField],
+                      "number",
+                    ))) ||
                 !plainRecordField(
                   elementFields?.[op.tagsField],
                   "Uint8Array",

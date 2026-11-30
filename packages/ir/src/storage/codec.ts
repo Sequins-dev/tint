@@ -713,12 +713,14 @@ export function encodeInstruction(
       writeSigned(writer, op.storageField);
       return true;
     case "general-element-load":
-    case "general-element-store":
+    case "general-element-store": {
+      const numberCountField =
+        op.kind === "general-element-load" ? op.numberCountField : undefined;
       writePrefix(
         writer,
         op.kind === "general-element-load" ? 125 : 126,
         op,
-        0,
+        numberCountField !== undefined ? 2 : 0,
       );
       writeSigned(writer, op.id);
       writeSigned(writer, op.object);
@@ -731,7 +733,9 @@ export function encodeInstruction(
       writeSigned(writer, op.tagsField);
       writeSigned(writer, op.refsField);
       writeSigned(writer, op.numbersField);
+      if (numberCountField !== undefined) writeSigned(writer, numberCountField);
       return true;
+    }
     case "general-slot-load":
     case "general-slot-store":
       writePrefix(writer, op.kind === "general-slot-load" ? 127 : 128, op, 0);
@@ -3571,6 +3575,61 @@ export function decodeInstruction(
         tagsField = readSigned(reader),
         refsField = readSigned(reader),
         numbersField = readSigned(reader);
+      const numberCountField =
+        (flags & 2) !== 0 ? readSigned(reader) : undefined;
+      if (numberCountField !== undefined) {
+        if (inline !== undefined)
+          return {
+            kind: "general-element-load",
+            id,
+            object,
+            index,
+            record,
+            field,
+            elementsRecord,
+            countField,
+            tagsField,
+            refsField,
+            numbersField,
+            numberCountField,
+            start,
+            end,
+            inline,
+          };
+        return {
+          kind: "general-element-load",
+          id,
+          object,
+          index,
+          record,
+          field,
+          elementsRecord,
+          countField,
+          tagsField,
+          refsField,
+          numbersField,
+          numberCountField,
+          start,
+          end,
+        };
+      }
+      if (inline !== undefined)
+        return {
+          kind: "general-element-load",
+          id,
+          object,
+          index,
+          record,
+          field,
+          elementsRecord,
+          countField,
+          tagsField,
+          refsField,
+          numbersField,
+          start,
+          end,
+          inline,
+        };
       return {
         kind: "general-element-load",
         id,
@@ -3585,7 +3644,6 @@ export function decodeInstruction(
         numbersField,
         start,
         end,
-        ...(inline === undefined ? {} : { inline }),
       };
     }
     case 126: {

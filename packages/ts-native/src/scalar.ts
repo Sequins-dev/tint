@@ -2700,105 +2700,93 @@ export function lowerFunction(
       const generalSlot = slots[left] === "general" ? left : right,
         otherSlot = slots[left] === "general" ? right : left,
         otherType = slots[otherSlot];
-      if (otherType === "reference" || otherType === "optional-reference") {
-        const result = temporary("boolean"),
-          checkTag = block(),
-          checkPointer = block(),
-          mismatch = block(),
-          done = block();
-        let targetRef: number | undefined = undefined;
-        if (otherType === "optional-reference") {
-          const isAbsent = block(),
-            noneRef = nextValue++,
-            present = nextValue++;
-          emit({
-            kind: "reference-none",
-            id: noneRef,
-            start: node.start,
-            end: node.end,
-          });
-          emit({
-            kind: "binary",
-            id: present,
-            operator: "!==",
-            left: load(otherSlot, node),
-            right: noneRef,
-            start: node.start,
-            end: node.end,
-          });
-          choose(present, checkTag, isAbsent, node);
-          current = isAbsent;
-          const isUndef = nextValue++;
-          emit({
-            kind: "general-is",
-            id: isUndef,
-            value: load(generalSlot, node),
-            type: "undefined",
-            start: node.start,
-            end: node.end,
-          });
-          store(result, isUndef, node);
-          jump(done.id, node);
-          current = checkTag;
-        } else {
-          jump(checkTag.id, node);
-          current = checkTag;
-        }
-        const isObj = nextValue++;
+      if (otherType === "reference") {
+        // Non-null reference: emit general-wrap + general-equal in the current
+        // block so codegen elides the wrap and emits a branchless tag+pointer ccmp.
+        const wrapped = nextValue++;
         emit({
-          kind: "general-is",
-          id: isObj,
-          value: load(generalSlot, node),
-          type: "object",
+          kind: "general-wrap",
+          id: wrapped,
+          value: load(otherSlot, node),
           start: node.start,
           end: node.end,
         });
-        choose(isObj, checkPointer, mismatch, node);
-        current = checkPointer;
-        const payload = nextValue++;
-        emit({
-          kind: "general-value",
-          id: payload,
-          value: load(generalSlot, node),
-          type: "reference",
-          unchecked: true,
-          start: node.start,
-          end: node.end,
-        });
-        if (otherType === "optional-reference") {
-          targetRef = nextValue++;
-          emit({
-            kind: "reference-value",
-            id: targetRef,
-            value: load(otherSlot, node),
-            start: node.start,
-            end: node.end,
-          });
-        } else {
-          targetRef = load(otherSlot, node);
-        }
         const eq = nextValue++;
         emit({
-          kind: "binary",
+          kind: "general-equal",
           id: eq,
-          operator: "===",
-          left: payload,
-          right: targetRef,
+          left: load(generalSlot, node),
+          right: wrapped,
+          start: node.start,
+          end: node.end,
+        });
+        const equal = save(eq, "boolean", node);
+        return operator === "==="
+          ? equal
+          : unarySlot("!", equal, "boolean", node);
+      }
+      if (otherType === "optional-reference") {
+        const result = temporary("boolean"),
+          checkTag = block(),
+          done = block();
+        const isAbsent = block(),
+          noneRef = nextValue++,
+          present = nextValue++;
+        emit({
+          kind: "reference-none",
+          id: noneRef,
+          start: node.start,
+          end: node.end,
+        });
+        emit({
+          kind: "binary",
+          id: present,
+          operator: "!==",
+          left: load(otherSlot, node),
+          right: noneRef,
+          start: node.start,
+          end: node.end,
+        });
+        choose(present, checkTag, isAbsent, node);
+        current = isAbsent;
+        const isUndef = nextValue++;
+        emit({
+          kind: "general-is",
+          id: isUndef,
+          value: load(generalSlot, node),
+          type: "undefined",
+          start: node.start,
+          end: node.end,
+        });
+        store(result, isUndef, node);
+        jump(done.id, node);
+        current = checkTag;
+        const targetRef = nextValue++;
+        emit({
+          kind: "reference-value",
+          id: targetRef,
+          value: load(otherSlot, node),
+          start: node.start,
+          end: node.end,
+        });
+        const wrapped = nextValue++;
+        emit({
+          kind: "general-wrap",
+          id: wrapped,
+          value: targetRef,
+          start: node.start,
+          end: node.end,
+        });
+        const eq = nextValue++;
+        emit({
+          kind: "general-equal",
+          id: eq,
+          left: load(generalSlot, node),
+          right: wrapped,
           start: node.start,
           end: node.end,
         });
         store(result, eq, node);
-        jump(done.id, node);
-        current = mismatch;
-        const no = nextValue++;
-        emit({
-          kind: "constant",
-          id: no,
-          value: false,
-          start: node.start,
-          end: node.end,
-        });
-        store(result, no, node);
         jump(done.id, node);
         current = done;
         return operator === "==="

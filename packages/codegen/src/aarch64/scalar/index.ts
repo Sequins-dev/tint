@@ -8557,10 +8557,17 @@ function emitModuleForms(
         }
         let maximumCursor = cursor;
         // Loads whose slot word can serve as their home (see slot-aliases.ts).
+        // Two IR slots that share a physical register home or frame word
+        // conflict as aliases even though their slot indices differ.
+        const slotStorage = new Uint32Array(fn.slots.length);
+        for (let slot = 0; slot < fn.slots.length; slot++) {
+          const reg = slotRegister(slot);
+          slotStorage[slot] = reg !== 0 ? reg : 256 + slotOffset(slot) / 8;
+        }
         const slotAliases =
           options.aliasSlotLoads === false
             ? undefined
-            : aliasedSlotLoads(fn, work(1000000), valueIds);
+            : aliasedSlotLoads(fn, work(1000000), valueIds, slotStorage);
         // A load aliasing a register-homed reference slot keeps the reference
         // in that register, which is refreshed after a safepoint only while
         // the slot itself is live: such a load needs its own home unless no
@@ -14964,6 +14971,13 @@ function emitModuleForms(
               poolClears !== undefined ||
               ((incomingReferences[block] ?? 0) === 0 &&
                 (incomingGenerals[block] ?? 0) === 0)),
+          // A fused property access already consumes the block's branch
+          // terminator and branches directly to its hit/miss successors, so
+          // its arms must stay emitted rather than folded into a select.
+          (block) => {
+            const f = fusedAccesses?.get(block);
+            return f !== undefined && f.test !== undefined;
+          },
         );
         for (const [head, diamond] of selects.diamonds) {
           if (head < 0) continue;
@@ -15269,12 +15283,10 @@ function emitModuleForms(
             }
           }
         }
-        const generalEqualTags = hasScriptOps
-          ? knownGeneralEqualTags(
-              fn,
-              (id: number): ScalarType => value(id).type,
-            )
-          : undefined;
+        const generalEqualTags = knownGeneralEqualTags(
+          fn,
+          (id: number): ScalarType => value(id).type,
+        );
         // For pure-leaf outlined numeric loop kernels (`__tint_spec_loop_*`),
         // hoist up to two immutable Float64Array parameter data pointers into
         // scratch registers x14 and x15 once at function entry so inner
@@ -16267,6 +16279,7 @@ function emitModuleForms(
           scriptCountOffset,
           deadRecordReadBlocks,
           knownObjectTag,
+          knownObjectRecord,
           scriptEntryCallees,
           x6x7ReceiverOps,
           seededEntries,

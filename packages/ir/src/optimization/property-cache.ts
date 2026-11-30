@@ -989,10 +989,11 @@ interface LoopStoreOp {
 
 interface CachedProperty {
   readonly key: string;
-  readonly template: PropertyLoadOp;
+  readonly template: PropertyLoadOp | undefined;
+  readonly chainTemplate: GlobalChainOp | undefined;
   /** Either a direct loop-invariant general slot, a cold-written general slot
-   * refreshed on every in-loop store, a cached global's valSlot, or a parent
-   * cached property's propSlot. */
+   * refreshed on every in-loop store, a cached global's valSlot, a parent
+   * cached property's propSlot, or `-1` for a hoisted `global-chain`. */
   readonly objectSlot: number;
   readonly fromGlobal: CachedGlobal | undefined;
   readonly fromProp: CachedProperty | undefined;
@@ -1043,7 +1044,8 @@ interface GlobalCountEntry {
 
 interface PropCountEntry {
   count: number;
-  template: PropertyLoadOp;
+  template: PropertyLoadOp | undefined;
+  chainTemplate: GlobalChainOp | undefined;
   objectSlot: number;
   fromGlobal: CachedGlobal | undefined;
   fromProp: CachedProperty | undefined;
@@ -1125,6 +1127,11 @@ export function cacheLoopProperties(
         watchedRecords.add(op.siteRecord);
         watchedRecords.add(op.epochRecord);
         if (op.spillRecord !== undefined) watchedRecords.add(op.spillRecord);
+      } else if (op.kind === "global-chain") {
+        candidates++;
+        watchedRecords.add(op.siteRecord);
+        watchedRecords.add(op.epochBoxRecord);
+        watchedRecords.add(op.cellRecord);
       }
     }
   }
@@ -1734,6 +1741,7 @@ export function cacheLoopProperties(
         if (op === undefined) continue;
         if (
           op.kind === "property-load" ||
+          op.kind === "global-chain" ||
           op.kind === "element-load" ||
           op.kind === "general-element-load" ||
           op.kind === "element-length"
@@ -2861,10 +2869,10 @@ export function cacheLoopProperties(
     return undefined;
   }
 
-  // Phase 2: Select loop-invariant property-load candidates per loop.
+  // Phase 2: Select loop-invariant property-load and global-chain candidates per loop.
   const propCounts = new Map<NaturalLoop, Map<string, PropCountEntry>>();
   const propOpTarget = new Map<
-    PropertyLoadOp,
+    PropertyLoadOp | GlobalChainOp,
     { readonly loop: NaturalLoop; readonly key: string }
   >();
 
@@ -2874,7 +2882,48 @@ export function cacheLoopProperties(
     if (loops === undefined) continue;
     const weight = loops.length <= 1 ? 1 : loops.length === 2 ? 4 : 16;
     for (const op of block.instructions) {
-      if (op === undefined || op.kind !== "property-load") continue;
+      if (op === undefined) continue;
+      if (op.kind === "global-chain") {
+        for (const loop of loops) {
+          if (loop === undefined) continue;
+          const info = inspectLoop(loop);
+          if (info === undefined) continue;
+          const site = traceInvariant(op.site, info, true);
+          if (site === undefined || !exprInitAtExit(info.preheader.id, site))
+            continue;
+          // A hitting inline `property-store` never targets dictionary
+          // `globalObject` or prototype-flagged namespace hops; any mutation
+          // to a warmed global chain takes `writeProperty` (already in
+          // `info.invalidatingBlocks`), so `global-chain` needs no per-store
+          // refreshes.
+          if (!hasCleanIteration(loop, info.invalidatingBlocks)) continue;
+          const key = "gc|" + exprKey(site) + "|" + String(op.siteRecord);
+          let map = propCounts.get(loop);
+          if (map === undefined) {
+            map = new Map<string, PropCountEntry>();
+            propCounts.set(loop, map);
+          }
+          const entry = map.get(key);
+          if (entry === undefined)
+            map.set(key, {
+              count: weight,
+              template: undefined,
+              chainTemplate: op,
+              objectSlot: -1,
+              fromGlobal: undefined,
+              fromProp: undefined,
+              objectWriteOps: undefined,
+              storeRefreshOps: [],
+              propKey: undefined,
+              site,
+            });
+          else entry.count += weight;
+          propOpTarget.set(op, { loop, key });
+          break;
+        }
+        continue;
+      }
+      if (op.kind !== "property-load") continue;
       const objDef = definitions.get(op.object);
       if (
         objDef === undefined ||
@@ -3037,6 +3086,7 @@ export function cacheLoopProperties(
           map.set(key, {
             count: weight,
             template: op,
+            chainTemplate: undefined,
             objectSlot: objSlot,
             fromGlobal,
             fromProp: undefined,
@@ -3071,6 +3121,7 @@ export function cacheLoopProperties(
       chosen.set(key, {
         key,
         template: item.template,
+        chainTemplate: item.chainTemplate,
         objectSlot: item.objectSlot,
         fromGlobal: item.fromGlobal,
         fromProp: item.fromProp,
@@ -3385,6 +3436,7 @@ export function cacheLoopProperties(
           chainedCounts.set(key, {
             count: 1,
             template: op,
+            chainTemplate: undefined,
             objectSlot: outerCp.propSlot,
             fromGlobal: undefined,
             fromProp: outerCp,
@@ -3412,6 +3464,7 @@ export function cacheLoopProperties(
         chosen.set(pair.key, {
           key: pair.key,
           template: pair.item.template,
+          chainTemplate: undefined,
           objectSlot: pair.item.objectSlot,
           fromGlobal: undefined,
           fromProp: pair.item.fromProp,
@@ -3484,7 +3537,16 @@ export function cacheLoopProperties(
       dirtyLoopSlots.set(loop, dirtySlot);
     }
     if (dirtyLoopSlots.has(loop)) {
-      if (pCount > 0 && coldInvalSites > 0) {
+      let hasPropTemplate = false;
+      if (pMap !== undefined) {
+        for (const [_k, cp] of pMap) {
+          if (cp.template !== undefined) {
+            hasPropTemplate = true;
+            break;
+          }
+        }
+      }
+      if (hasPropTemplate && coldInvalSites > 0) {
         const absentSlot = slots.length;
         slots.push("general");
         dirtyLoopAbsentSlots.set(loop, absentSlot);
@@ -3533,7 +3595,7 @@ export function cacheLoopProperties(
           rewritten++;
           continue;
         }
-      } else if (op.kind === "property-load") {
+      } else if (op.kind === "property-load" || op.kind === "global-chain") {
         const target = propOpTarget.get(op);
         const cp =
           target === undefined
@@ -3940,6 +4002,20 @@ export function cacheLoopProperties(
         if (cp === undefined) continue;
         if ((cp.fromProp !== undefined) !== (pass === 1)) continue;
         const site = emitChainExpr(cp.site);
+        const chainTpl = cp.chainTemplate;
+        if (chainTpl !== undefined) {
+          const prop = nextValue++;
+          curOps.push(buildGlobalChainOp(chainTpl, prop, site, 0, 0), {
+            kind: "store",
+            slot: cp.propSlot,
+            value: prop,
+            start: 0,
+            end: 0,
+          });
+          continue;
+        }
+        const t = cp.template;
+        if (t === undefined) continue;
         const obj = nextValue++;
         curOps.push({
           kind: "load",
@@ -3949,7 +4025,6 @@ export function cacheLoopProperties(
           end: 0,
         });
         const prop = nextValue++;
-        const t = cp.template;
         const spillRecord = t.spillRecord;
         const spillField = t.spillField;
         const loadOp: Instruction =
@@ -4338,6 +4413,21 @@ export function cacheLoopProperties(
       for (const cp of props) {
         if (cp === undefined) continue;
         if ((cp.fromProp !== undefined) !== (pass === 1)) continue;
+        const site = emitExprStraight(cp.site, into);
+        const chainTpl = cp.chainTemplate;
+        if (chainTpl !== undefined) {
+          const prop = nextValue++;
+          into.push(buildGlobalChainOp(chainTpl, prop, site, 0, 0), {
+            kind: "store",
+            slot: cp.propSlot,
+            value: prop,
+            start: 0,
+            end: 0,
+          });
+          continue;
+        }
+        const t = cp.template;
+        if (t === undefined) continue;
         const obj = nextValue++;
         into.push({
           kind: "load",
@@ -4346,9 +4436,7 @@ export function cacheLoopProperties(
           start: 0,
           end: 0,
         });
-        const site = emitExprStraight(cp.site, into);
         const prop = nextValue++;
-        const t = cp.template;
         into.push(
           {
             kind: "property-load",
@@ -4554,10 +4642,11 @@ export function cacheLoopProperties(
         }
       }
     }
+    const t = cp.template;
+    if (t === undefined) throw "property cache absent init invariant";
     const site = emitSiteExpr(cp.site);
     const noneObj = nextValue++;
     const absVal = nextValue++;
-    const t = cp.template;
     const spillRecord = t.spillRecord;
     const spillField = t.spillField;
     curOps.push(
@@ -4921,7 +5010,13 @@ export function cacheLoopProperties(
     const absentSlot = dirtyLoopAbsentSlots.get(loop);
     let refreshEntry = buildRefreshChain(gList, pList, entryTerm.target);
     if (dirtySlot !== undefined) {
-      const firstProp = pList[0];
+      let firstProp: CachedProperty | undefined;
+      for (const cp of pList) {
+        if (cp !== undefined && cp.template !== undefined) {
+          firstProp = cp;
+          break;
+        }
+      }
       if (absentSlot !== undefined && firstProp !== undefined) {
         refreshEntry = buildAbsentInit(firstProp, absentSlot, refreshEntry);
       }
@@ -5147,15 +5242,60 @@ export function cacheLoopProperties(
   return { fn: resultFn, visited, rewritten };
 }
 
+interface GlobalChainOp {
+  readonly kind: "global-chain";
+  readonly id: number;
+  readonly site: number;
+  readonly siteRecord: number;
+  readonly epochRefField: number;
+  readonly epochBoxRecord: number;
+  readonly epochValueField: number;
+  readonly epochField: number;
+  readonly cellField: number;
+  readonly cellRecord: number;
+  readonly cellValueField: number;
+  readonly rootField: number;
+  readonly valueField: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+function buildGlobalChainOp(
+  t: GlobalChainOp,
+  id: number,
+  site: number,
+  start: number,
+  end: number,
+): Instruction {
+  return {
+    kind: "global-chain",
+    id,
+    site,
+    siteRecord: t.siteRecord,
+    epochRefField: t.epochRefField,
+    epochBoxRecord: t.epochBoxRecord,
+    epochValueField: t.epochValueField,
+    epochField: t.epochField,
+    cellField: t.cellField,
+    cellRecord: t.cellRecord,
+    cellValueField: t.cellValueField,
+    rootField: t.rootField,
+    valueField: t.valueField,
+    start,
+    end,
+  };
+}
+
 interface PropDef {
   readonly id: number;
-  readonly kind: "property-load" | "global-cell";
+  readonly kind: "property-load" | "global-cell" | "global-chain";
   readonly blockId: number;
   readonly opIndex: number;
   readonly propOp: PropertyLoadOp | undefined;
   readonly globalOp: GlobalCellOp | undefined;
+  readonly chainOp: GlobalChainOp | undefined;
   /** Receiver slot for `property-load`, or scope slot (`-1` when from an
-   * immutable expression) for `global-cell`. */
+   * immutable expression) for `global-cell` / `global-chain`. */
   readonly objSlot: number;
   readonly propKey: string;
   readonly key: string;
@@ -5187,10 +5327,46 @@ export function forwardDominatingProperties(
   if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
   if (fn.import === true || fn.blocks.length === 0 || !hasScriptOperations(fn))
     return { fn, visited: 0, rewritten: 0 };
+  const sites =
+    shared ?? analyzeModulePropertySites(module, Math.max(1, budget));
+  if (sites === undefined) return undefined;
+  const remaining = budget - (shared === undefined ? sites.visited : 0);
+  if (remaining <= 0)
+    return {
+      fn,
+      visited: shared === undefined ? sites.visited : 0,
+      rewritten: 0,
+    };
+  const step = forwardDominatingPropertiesPass(
+    fn,
+    module,
+    remaining,
+    remarks,
+    sites,
+  );
+  if (step === undefined) return undefined;
+  return {
+    fn: step.fn,
+    visited: (shared === undefined ? sites.visited : 0) + step.visited,
+    rewritten: step.rewritten,
+  };
+}
+
+function forwardDominatingPropertiesPass(
+  fn: FunctionIR,
+  module: ModuleIR,
+  budget: number,
+  remarks: RemarkSink | undefined,
+  sites: ModulePropertySites,
+): LoopPropertyCaching | undefined {
+  if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
+  if (fn.import === true || fn.blocks.length === 0 || !hasScriptOperations(fn))
+    return { fn, visited: 0, rewritten: 0 };
 
   let visited = 0,
     propLoadCount = 0,
     globalCellCount = 0,
+    globalChainCount = 0,
     nextValue = 0;
   const watchedRecords = new Set<number>();
   for (const block of fn.blocks) {
@@ -5217,15 +5393,17 @@ export function forwardDominatingProperties(
           watchedRecords.add(op.globalObjectRecord);
         }
         watchedRecords.add(op.cacheRecord);
+      } else if (op.kind === "global-chain") {
+        globalChainCount++;
+        watchedRecords.add(op.siteRecord);
+        watchedRecords.add(op.epochBoxRecord);
+        watchedRecords.add(op.cellRecord);
       }
     }
   }
-  if (propLoadCount + globalCellCount < 2) return { fn, visited, rewritten: 0 };
+  if (propLoadCount + globalCellCount + globalChainCount < 2)
+    return { fn, visited, rewritten: 0 };
 
-  const sites =
-    shared ?? analyzeModulePropertySites(module, Math.max(1, budget - visited));
-  if (sites === undefined) return undefined;
-  if (shared === undefined) visited += sites.visited;
   const siteFieldName = sites.siteFieldName;
   const mutatedRecordFields = sites.mutatedRecordFields;
 
@@ -5564,6 +5742,8 @@ export function forwardDominatingProperties(
             killAliasSlot(op.slot, curAlias);
             if (srcRoot !== undefined && srcRoot !== op.slot)
               curAlias.set(op.slot, srcRoot);
+            else if (srcSlot === undefined && fn.slots[op.slot] === "general")
+              valGenSlot.set(op.value, op.slot);
           }
         }
         const term = blk.terminator;
@@ -5598,7 +5778,7 @@ export function forwardDominatingProperties(
   }
   if (metaChanged) return { fn, visited, rewritten: 0 };
 
-  // Identify dedicated cold miss edges from property/element/global-cell probes.
+  // Identify dedicated cold miss edges from property/element/global probes.
   const missEdges = new Set<string>();
   const loadSelfMiss = new Map<number, number>();
   for (const bid of rpo) {
@@ -5607,7 +5787,7 @@ export function forwardDominatingProperties(
     const term = blk.terminator;
     if (term.kind !== "branch") continue;
     let lastLoadId = -1;
-    let lastLoadIsProp = false;
+    let lastLoadIsSelfTracked = false;
     let lastStoreId = -1;
     let lastGlobalId = -1;
     const loadAliases = new Set<number>();
@@ -5626,12 +5806,14 @@ export function forwardDominatingProperties(
       if (op === undefined) continue;
       if (
         op.kind === "property-load" ||
+        op.kind === "global-chain" ||
         op.kind === "element-load" ||
         op.kind === "general-element-load" ||
         op.kind === "element-length"
       ) {
         lastLoadId = op.id;
-        lastLoadIsProp = op.kind === "property-load";
+        lastLoadIsSelfTracked =
+          op.kind === "property-load" || op.kind === "global-chain";
         loadAliases.clear();
         loadAliasSlots.clear();
         absentVals.clear();
@@ -5695,10 +5877,10 @@ export function forwardDominatingProperties(
     let selfProbeId = -1;
     if (lastLoadId >= 0 && absentVals.has(term.condition)) {
       missTarget = term.consequent;
-      if (lastLoadIsProp) selfProbeId = lastLoadId;
+      if (lastLoadIsSelfTracked) selfProbeId = lastLoadId;
     } else if (lastLoadId >= 0 && notAbsentVals.has(term.condition)) {
       missTarget = term.alternate;
-      if (lastLoadIsProp) selfProbeId = lastLoadId;
+      if (lastLoadIsSelfTracked) selfProbeId = lastLoadId;
     } else if (lastStoreId >= 0 && storeAliases.has(term.condition)) {
       missTarget = term.alternate;
     } else if (lastStoreId >= 0 && notStoreVals.has(term.condition)) {
@@ -5798,6 +5980,8 @@ export function forwardDominatingProperties(
         killAliasSlot(op.slot, curAlias);
         if (srcRoot !== undefined && srcRoot !== op.slot)
           curAlias.set(op.slot, srcRoot);
+        else if (srcSlot === undefined && fn.slots[op.slot] === "general")
+          valGenSlot.set(op.value, op.slot);
       } else if (op.kind === "property-load") {
         const rawSlot = valGenSlot.get(op.object);
         const fk = valRefField.get(op.site);
@@ -5817,6 +6001,7 @@ export function forwardDominatingProperties(
             opIndex: idx,
             propOp: op,
             globalOp: undefined,
+            chainOp: undefined,
             objSlot,
             propKey,
             key:
@@ -5859,6 +6044,7 @@ export function forwardDominatingProperties(
               opIndex: idx,
               propOp: undefined,
               globalOp: op,
+              chainOp: undefined,
               objSlot: trackedSlot,
               propKey: "",
               key: "g:" + scopeKey + ":" + cacheFk,
@@ -5869,6 +6055,29 @@ export function forwardDominatingProperties(
             });
             opToDef.set(op.id, defId);
           }
+        }
+      } else if (op.kind === "global-chain") {
+        const siteFk = valRefField.get(op.site);
+        if (siteFk !== undefined) {
+          const defId = defs.length;
+          const selfMiss = loadSelfMiss.get(op.id);
+          defs.push({
+            id: defId,
+            kind: "global-chain",
+            blockId: bid,
+            opIndex: idx,
+            propOp: undefined,
+            globalOp: undefined,
+            chainOp: op,
+            objSlot: -1,
+            propKey: "",
+            key: "gc:" + siteFk,
+            selfMissBlock:
+              selfMiss !== undefined && coldMissBlocks.has(selfMiss)
+                ? selfMiss
+                : undefined,
+          });
+          opToDef.set(op.id, defId);
         }
       } else if (op.kind === "property-store") {
         const fk = valRefField.get(op.site);
@@ -5914,7 +6123,11 @@ export function forwardDominatingProperties(
     for (const op of blk.instructions) {
       if (op === undefined) continue;
       if (++visited > budget) return undefined;
-      if (op.kind === "property-load" || op.kind === "global-cell") {
+      if (
+        op.kind === "property-load" ||
+        op.kind === "global-cell" ||
+        op.kind === "global-chain"
+      ) {
         const defId = opToDef.get(op.id);
         if (defId !== undefined) {
           const def = defs[defId];
@@ -6074,7 +6287,11 @@ export function forwardDominatingProperties(
     for (let idx = 0; idx < blk.instructions.length; idx++) {
       const op = blk.instructions[idx];
       if (op === undefined) continue;
-      if (op.kind === "property-load" || op.kind === "global-cell") {
+      if (
+        op.kind === "property-load" ||
+        op.kind === "global-cell" ||
+        op.kind === "global-chain"
+      ) {
         const defId = opToDef.get(op.id);
         if (defId !== undefined) {
           const def = defs[defId];
@@ -6192,7 +6409,11 @@ export function forwardDominatingProperties(
     for (let idx = 0; idx < blk.instructions.length; idx++) {
       const op = blk.instructions[idx];
       if (op === undefined) continue;
-      if (op.kind === "property-load" || op.kind === "global-cell") {
+      if (
+        op.kind === "property-load" ||
+        op.kind === "global-cell" ||
+        op.kind === "global-chain"
+      ) {
         const prodId = useToDef.get(op.id);
         const probe = prodId === undefined ? undefined : probeSlots.get(prodId);
         if (probe !== undefined) {
@@ -6217,6 +6438,7 @@ export function forwardDominatingProperties(
           if (probe === undefined) continue;
           const propOp = def.propOp;
           const globalOp = def.globalOp;
+          const chainOp = def.chainOp;
           if (def.kind === "property-load" && propOp !== undefined) {
             instructions.push({
               kind: "store",
@@ -6261,6 +6483,24 @@ export function forwardDominatingProperties(
                 end: globalOp.end,
               });
             }
+          } else if (def.kind === "global-chain" && chainOp !== undefined) {
+            instructions.push({
+              kind: "store",
+              slot: probe,
+              value: chainOp.id,
+              start: chainOp.start,
+              end: chainOp.end,
+            });
+            const siteSlot = siteSlots.get(def.id);
+            if (siteSlot !== undefined) {
+              instructions.push({
+                kind: "store",
+                slot: siteSlot,
+                value: chainOp.site,
+                start: chainOp.start,
+                end: chainOp.end,
+              });
+            }
           }
         }
       }
@@ -6274,6 +6514,7 @@ export function forwardDominatingProperties(
           continue;
         const propTpl = def.propOp;
         const globalTpl = def.globalOp;
+        const chainTpl = def.chainOp;
         if (def.kind === "property-load" && propTpl !== undefined) {
           const objVal = nextValue++;
           const siteVal = nextValue++;
@@ -6370,6 +6611,32 @@ export function forwardDominatingProperties(
             kind: "store",
             slot: probe,
             value: cellVal,
+            start: blk.terminator.start,
+            end: blk.terminator.end,
+          });
+        } else if (def.kind === "global-chain" && chainTpl !== undefined) {
+          const siteVal = nextValue++;
+          const chainVal = nextValue++;
+          instructions.push({
+            kind: "load",
+            id: siteVal,
+            slot: siteSlot,
+            start: blk.terminator.start,
+            end: blk.terminator.end,
+          });
+          instructions.push(
+            buildGlobalChainOp(
+              chainTpl,
+              chainVal,
+              siteVal,
+              blk.terminator.start,
+              blk.terminator.end,
+            ),
+          );
+          instructions.push({
+            kind: "store",
+            slot: probe,
+            value: chainVal,
             start: blk.terminator.start,
             end: blk.terminator.end,
           });

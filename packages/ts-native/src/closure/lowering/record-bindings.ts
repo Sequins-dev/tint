@@ -47,6 +47,9 @@ export type RecordOperation =
   /** `(witness: T, value: unknown, index: number): unknown`: the packed
    * general element of an object value, or a miss (IR general-element-load). */
   | "general-element-load"
+  /** `(witness: T, value: unknown, index: number): unknown`: unified single-probe
+   * packed number/general element read (IR general-element-load with numberCountField). */
+  | "any-element-load"
   /** `(witness: T, target: unknown, index: number, value: unknown):
    * boolean`: overwrite a packed general element (IR general-element-store). */
   | "general-element-store"
@@ -417,25 +420,46 @@ export function bindGeneralElementLoad(
   index: number,
   layout: GeneralElementLayout,
   span: Span,
+  numberCountField?: number,
 ): FunctionIR {
   return boundBody(
     fn,
     [value, index],
-    (loaded): Instruction => ({
-      start: span.start,
-      end: span.end,
-      kind: "general-element-load",
-      id: loaded.length,
-      object: loaded[0] ?? -1,
-      index: loaded[1] ?? -1,
-      record: layout.record,
-      field: layout.field,
-      elementsRecord: layout.elementsRecord,
-      countField: layout.countField,
-      tagsField: layout.tagsField,
-      refsField: layout.refsField,
-      numbersField: layout.numbersField,
-    }),
+    (loaded): Instruction => {
+      if (numberCountField !== undefined) {
+        return {
+          start: span.start,
+          end: span.end,
+          kind: "general-element-load",
+          id: loaded.length,
+          object: loaded[0] ?? -1,
+          index: loaded[1] ?? -1,
+          record: layout.record,
+          field: layout.field,
+          elementsRecord: layout.elementsRecord,
+          countField: layout.countField,
+          tagsField: layout.tagsField,
+          refsField: layout.refsField,
+          numbersField: layout.numbersField,
+          numberCountField,
+        };
+      }
+      return {
+        start: span.start,
+        end: span.end,
+        kind: "general-element-load",
+        id: loaded.length,
+        object: loaded[0] ?? -1,
+        index: loaded[1] ?? -1,
+        record: layout.record,
+        field: layout.field,
+        elementsRecord: layout.elementsRecord,
+        countField: layout.countField,
+        tagsField: layout.tagsField,
+        refsField: layout.refsField,
+        numbersField: layout.numbersField,
+      };
+    },
     span,
   );
 }
@@ -1123,7 +1147,14 @@ export function bindRecordOperation(
       id: 1,
       instructions: [
         { ...span, kind: "load", id: 2, slot: input },
-        { ...span, kind: "general-value", id: 3, value: 2, type: "reference" },
+        {
+          ...span,
+          kind: "general-value",
+          id: 3,
+          value: 2,
+          type: "reference",
+          unchecked: true,
+        },
         { ...span, kind: "reference-wrap", id: 4, value: 3 },
       ],
       terminator: { ...span, kind: "return", value: 4 },
