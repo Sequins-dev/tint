@@ -4504,7 +4504,42 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             });
           else if (bytes === 8 && home !== 0)
             emit({ op: "ldr-d", rt: home, rn: object, offset });
-          else
+          else if (bytes === 16) {
+            const valBase = value(op.id).offset,
+              home0 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[valBase / 8] ?? 0),
+              home1 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[valBase / 8 + 1] ?? 0),
+              dst0 = home0 >= 32 ? home0 - 32 : 10,
+              dst1 = home1 >= 32 ? home1 - 32 : 11;
+            if (offset <= 504)
+              emit({
+                op: "ldp",
+                width: 64,
+                rt: dst0,
+                rt2: dst1,
+                rn: object,
+                offset,
+                mode: "offset",
+              });
+            else {
+              emit({ op: "ldr", width: 64, rt: dst0, rn: object, offset });
+              emit({
+                op: "ldr",
+                width: 64,
+                rt: dst1,
+                rn: object,
+                offset: offset + 8,
+              });
+            }
+            if (home0 < 32 && home1 < 32) generalPair(10, valBase, false);
+            else if (home0 < 32) rawStore(10, valBase);
+            else if (home1 < 32) rawStore(11, valBase + 8);
+          } else
             for (let word = 0; word < bytes; word += 8) {
               emit({
                 op: "ldr",
@@ -6032,6 +6067,43 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             });
             object = 9;
             offset = 0;
+          }
+          if (t.operation === "read" && byteLength === 16) {
+            const slotBase = slotOffset(t.slot),
+              home0 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[slotBase / 8] ?? 0),
+              home1 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[slotBase / 8 + 1] ?? 0),
+              dst0 = home0 >= 32 ? home0 - 32 : 10,
+              dst1 = home1 >= 32 ? home1 - 32 : 11;
+            if (offset <= 504)
+              emit({
+                op: "ldp",
+                width: 64,
+                rt: dst0,
+                rt2: dst1,
+                rn: object,
+                offset,
+                mode: "offset",
+              });
+            else {
+              emit({ op: "ldr", width: 64, rt: dst0, rn: object, offset });
+              emit({
+                op: "ldr",
+                width: 64,
+                rt: dst1,
+                rn: object,
+                offset: offset + 8,
+              });
+            }
+            if (home0 < 32 && home1 < 32) generalPair(10, slotBase, false);
+            else if (home0 < 32) rawStore(10, slotBase);
+            else if (home1 < 32) rawStore(11, slotBase + 8);
+            return;
           }
           for (let word = 0; word < byteLength; word += 8) {
             const slotWord = slotOffset(t.slot) + word,

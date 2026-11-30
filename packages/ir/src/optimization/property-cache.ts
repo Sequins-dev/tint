@@ -1008,6 +1008,385 @@ interface CachedProperty {
   readonly propSlot: number;
 }
 
+interface LoopEpochSource {
+  readonly epochBoxRecord: number;
+  readonly epochValueField: number;
+  readonly sourceExpr: InvariantExpr;
+  readonly sourceRecord: number;
+  readonly epochRefField: number;
+}
+
+interface LoopEpochGuard extends LoopEpochSource {
+  readonly epochBoxSlot: number;
+  readonly savedEpochSlot: number;
+  readonly curEpochSlot: number;
+}
+
+function findLoopEpochSource(
+  gMap: ReadonlyMap<string, CachedGlobal> | undefined,
+): LoopEpochSource | undefined {
+  if (gMap === undefined) return undefined;
+  let source: LoopEpochSource | undefined;
+  for (const [_k, g] of gMap) {
+    const t = g.template;
+    if (
+      t.epochBoxRecord === undefined ||
+      t.epochRefField === undefined ||
+      t.epochValueField === undefined
+    )
+      return undefined;
+    if (source === undefined)
+      source = {
+        epochBoxRecord: t.epochBoxRecord,
+        epochValueField: t.epochValueField,
+        sourceExpr: g.cache,
+        sourceRecord: t.cacheRecord,
+        epochRefField: t.epochRefField,
+      };
+  }
+  return source;
+}
+
+function slotReadLaterInLoop(
+  fn: FunctionIR,
+  replaced: ReadonlyMap<number, Block>,
+  loop: NaturalLoop,
+  block: Block,
+  afterIndex: number,
+  slot: number,
+  laterCache: Map<string, Set<number>>,
+  loadedCache: Map<number, Set<number>>,
+): boolean {
+  for (let j = afterIndex + 1; j < block.instructions.length; j++) {
+    const inst = block.instructions[j];
+    if (inst !== undefined && inst.kind === "load" && inst.slot === slot)
+      return true;
+  }
+  const cacheKey = String(loop.header) + "|" + String(block.id);
+  let later = laterCache.get(cacheKey);
+  if (later === undefined) {
+    const set = new Set<number>();
+    const worklist: number[] = [];
+    const enqueueFrom = (bid: number): void => {
+      const blk = replaced.get(bid) ?? fn.blocks[bid];
+      if (blk === undefined) return;
+      for (const next of blockSuccessors(blk)) {
+        if (
+          next !== undefined &&
+          next !== loop.header &&
+          loop.body.has(next) &&
+          !set.has(next)
+        ) {
+          set.add(next);
+          worklist.push(next);
+        }
+      }
+      const handler = blk.exception?.target;
+      if (
+        handler !== undefined &&
+        handler !== loop.header &&
+        loop.body.has(handler) &&
+        !set.has(handler)
+      ) {
+        set.add(handler);
+        worklist.push(handler);
+      }
+    };
+    enqueueFrom(block.id);
+    for (let i = 0; i < worklist.length; i++) {
+      const cur = worklist[i];
+      if (cur !== undefined) enqueueFrom(cur);
+    }
+    later = set;
+    laterCache.set(cacheKey, set);
+  }
+  for (const bid of later) {
+    let loaded = loadedCache.get(bid);
+    if (loaded === undefined) {
+      loaded = new Set<number>();
+      const blk = replaced.get(bid) ?? fn.blocks[bid];
+      if (blk !== undefined)
+        for (const inst of blk.instructions)
+          if (inst !== undefined && inst.kind === "load") loaded.add(inst.slot);
+      loadedCache.set(bid, loaded);
+    }
+    if (loaded.has(slot)) return true;
+  }
+  return false;
+}
+
+function appendEpochReadBlock(
+  added: Block[],
+  allocBlock: () => number,
+  allocValue: () => number,
+  blockId: number,
+  prefix: Instruction[],
+  objectSlot: number,
+  record: number,
+  field: number,
+  destSlot: number,
+  consequent: number,
+): void {
+  const boxVal = allocValue();
+  const trapId = allocBlock();
+  prefix.push({ kind: "load", id: boxVal, slot: objectSlot, start: 0, end: 0 });
+  added.push({
+    id: blockId,
+    instructions: prefix,
+    terminator: {
+      kind: "record",
+      operation: "read",
+      object: boxVal,
+      record,
+      field,
+      slot: destSlot,
+      consequent,
+      alternate: trapId,
+      start: 0,
+      end: 0,
+    },
+  });
+  added.push({
+    id: trapId,
+    instructions: [],
+    terminator: { kind: "trap", start: 0, end: 0 },
+  });
+}
+
+function buildEpochPreheader(
+  guard: LoopEpochGuard,
+  continuation: number,
+  slots: ScalarType[],
+  added: Block[],
+  allocBlock: () => number,
+  allocValue: () => number,
+  directlyProven: (
+    expr: InvariantExpr & { readonly kind: "record-read" },
+  ) => boolean,
+): number {
+  const entryId = allocBlock();
+  let curId = entryId;
+  let curOps: Instruction[] = [];
+  function emitExpr(expr: InvariantExpr): number {
+    switch (expr.kind) {
+      case "slot": {
+        const id = allocValue();
+        curOps.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
+        return id;
+      }
+      case "constant": {
+        const id = allocValue();
+        curOps.push({
+          kind: "constant",
+          id,
+          value: expr.value,
+          start: 0,
+          end: 0,
+        });
+        return id;
+      }
+      case "closure-env": {
+        const id = allocValue();
+        curOps.push({ kind: "closure-environment", id, start: 0, end: 0 });
+        return id;
+      }
+      case "function-env": {
+        const callee = emitExpr(expr.callee);
+        const id = allocValue();
+        curOps.push({
+          kind: "function-environment",
+          id,
+          callee,
+          start: 0,
+          end: 0,
+        });
+        return id;
+      }
+      case "record-read": {
+        const object = emitExpr(expr.object);
+        if (directlyProven(expr)) {
+          const id = allocValue();
+          curOps.push({
+            kind: "record-read",
+            id,
+            object,
+            record: expr.record,
+            field: expr.field,
+            start: 0,
+            end: 0,
+          });
+          return id;
+        }
+        const tmpSlot = slots.length;
+        slots.push(expr.fieldType);
+        const nextId = allocBlock();
+        const trapId = allocBlock();
+        added.push({
+          id: curId,
+          instructions: curOps,
+          terminator: {
+            kind: "record",
+            operation: "read",
+            object,
+            record: expr.record,
+            field: expr.field,
+            slot: tmpSlot,
+            consequent: nextId,
+            alternate: trapId,
+            start: 0,
+            end: 0,
+          },
+        });
+        added.push({
+          id: trapId,
+          instructions: [],
+          terminator: { kind: "trap", start: 0, end: 0 },
+        });
+        curId = nextId;
+        curOps = [];
+        const loaded = allocValue();
+        curOps.push({
+          kind: "load",
+          id: loaded,
+          slot: tmpSlot,
+          start: 0,
+          end: 0,
+        });
+        return loaded;
+      }
+    }
+  }
+  const sourceObj = emitExpr(guard.sourceExpr);
+  const readEpochId = allocBlock();
+  const trap1 = allocBlock();
+  added.push({
+    id: curId,
+    instructions: curOps,
+    terminator: {
+      kind: "record",
+      operation: "read",
+      object: sourceObj,
+      record: guard.sourceRecord,
+      field: guard.epochRefField,
+      slot: guard.epochBoxSlot,
+      consequent: readEpochId,
+      alternate: trap1,
+      start: 0,
+      end: 0,
+    },
+  });
+  added.push({
+    id: trap1,
+    instructions: [],
+    terminator: { kind: "trap", start: 0, end: 0 },
+  });
+  appendEpochReadBlock(
+    added,
+    allocBlock,
+    allocValue,
+    readEpochId,
+    [],
+    guard.epochBoxSlot,
+    guard.epochBoxRecord,
+    guard.epochValueField,
+    guard.savedEpochSlot,
+    continuation,
+  );
+  return entryId;
+}
+
+function buildEpochLatchBlocks(
+  guard: LoopEpochGuard,
+  dirtySlot: number,
+  latchRefreshEntry: number,
+  loopHeader: number,
+  added: Block[],
+  allocBlock: () => number,
+  allocValue: () => number,
+): number {
+  const latchClearId = allocBlock();
+  const clearVal = allocValue();
+  appendEpochReadBlock(
+    added,
+    allocBlock,
+    allocValue,
+    latchClearId,
+    [
+      { kind: "constant", id: clearVal, value: false, start: 0, end: 0 },
+      { kind: "store", slot: dirtySlot, value: clearVal, start: 0, end: 0 },
+    ],
+    guard.epochBoxSlot,
+    guard.epochBoxRecord,
+    guard.epochValueField,
+    guard.savedEpochSlot,
+    latchRefreshEntry,
+  );
+  const latchCheckId = allocBlock();
+  const epochReadId = allocBlock();
+  const epochCmpId = allocBlock();
+  const isDirtyVal = allocValue();
+  added.push({
+    id: latchCheckId,
+    instructions: [
+      { kind: "load", id: isDirtyVal, slot: dirtySlot, start: 0, end: 0 },
+    ],
+    terminator: {
+      kind: "branch",
+      condition: isDirtyVal,
+      consequent: latchClearId,
+      alternate: epochReadId,
+      start: 0,
+      end: 0,
+    },
+  });
+  appendEpochReadBlock(
+    added,
+    allocBlock,
+    allocValue,
+    epochReadId,
+    [],
+    guard.epochBoxSlot,
+    guard.epochBoxRecord,
+    guard.epochValueField,
+    guard.curEpochSlot,
+    epochCmpId,
+  );
+  const curVal = allocValue();
+  const savedVal = allocValue();
+  const changedVal = allocValue();
+  added.push({
+    id: epochCmpId,
+    instructions: [
+      { kind: "load", id: curVal, slot: guard.curEpochSlot, start: 0, end: 0 },
+      {
+        kind: "load",
+        id: savedVal,
+        slot: guard.savedEpochSlot,
+        start: 0,
+        end: 0,
+      },
+      {
+        kind: "binary",
+        id: changedVal,
+        operator: "!==",
+        left: curVal,
+        right: savedVal,
+        start: 0,
+        end: 0,
+      },
+    ],
+    terminator: {
+      kind: "branch",
+      condition: changedVal,
+      consequent: latchClearId,
+      alternate: loopHeader,
+      start: 0,
+      end: 0,
+    },
+  });
+  return latchCheckId;
+}
+
 interface LoopInfo {
   readonly preheader: Block;
   readonly invalidatingOps: ReadonlySet<Instruction>;
@@ -4466,21 +4845,66 @@ export function cacheLoopProperties(
   }
 
   const dirtyGlobalSlot = new Map<CachedGlobal, number>();
+  const dirtyGlobalLoop = new Map<CachedGlobal, NaturalLoop>();
   const dirtyPropInfo = new Map<
     CachedProperty,
     { readonly dirtySlot: number; readonly absentSlot: number }
   >();
+  const chainPropLoop = new Map<CachedProperty, NaturalLoop>();
   for (const [loop, dirtySlot] of dirtyLoopSlots) {
     const gMap = selectedGlobals.get(loop);
     if (gMap !== undefined) {
-      for (const [_k, g] of gMap) dirtyGlobalSlot.set(g, dirtySlot);
+      for (const [_k, g] of gMap) {
+        dirtyGlobalSlot.set(g, dirtySlot);
+        dirtyGlobalLoop.set(g, loop);
+      }
     }
     const pMap = selectedProps.get(loop);
     const absentSlot = dirtyLoopAbsentSlots.get(loop);
-    if (pMap !== undefined && absentSlot !== undefined) {
-      for (const [_k, p] of pMap)
-        dirtyPropInfo.set(p, { dirtySlot, absentSlot });
+    if (pMap !== undefined) {
+      for (const [_k, p] of pMap) {
+        if (absentSlot !== undefined)
+          dirtyPropInfo.set(p, { dirtySlot, absentSlot });
+        if (p.chainTemplate !== undefined) chainPropLoop.set(p, loop);
+      }
     }
+  }
+
+  // For dirty loops whose hoisted globals are all direct-mode `global-cell`s,
+  // an epoch check at the shared latch (`epochBox.value !== savedEpoch`) proves
+  // those caches survived trailing hot calls when no read of any of that loop's
+  // cached globals follows that call before `loop.header`. Standalone
+  // `global-chain` loops (with no `global-cell`s) skip the guard because an
+  // inline `global-chain` reload is already a 6-insn epoch check with zero
+  // dirty-flag clearing or extra loop-live registers.
+  const dirtyLoopEpochSource = new Map<NaturalLoop, LoopEpochSource>();
+  for (const [loop] of dirtyLoopSlots) {
+    const found = findLoopEpochSource(selectedGlobals.get(loop));
+    if (found !== undefined) dirtyLoopEpochSource.set(loop, found);
+  }
+  const dirtyLoopEpoch = new Map<NaturalLoop, LoopEpochGuard>();
+  const laterBlocksCache = new Map<string, Set<number>>();
+  const blockLoadedSlotsCache = new Map<number, Set<number>>();
+  function ensureLoopEpochGuard(loop: NaturalLoop): void {
+    if (dirtyLoopEpoch.has(loop)) return;
+    const src = dirtyLoopEpochSource.get(loop);
+    if (src === undefined) return;
+    const epochBoxSlot = slots.length;
+    slots.push("reference");
+    const savedEpochSlot = slots.length;
+    slots.push("number");
+    const curEpochSlot = slots.length;
+    slots.push("number");
+    dirtyLoopEpoch.set(loop, {
+      epochBoxSlot,
+      savedEpochSlot,
+      curEpochSlot,
+      epochBoxRecord: src.epochBoxRecord,
+      epochValueField: src.epochValueField,
+      sourceExpr: src.sourceExpr,
+      sourceRecord: src.sourceRecord,
+      epochRefField: src.epochRefField,
+    });
   }
 
   function emitDirtyInvalidation(
@@ -4723,16 +5147,71 @@ export function cacheLoopProperties(
       if (refresh === undefined) continue;
       const invalG: CachedGlobal[] = [];
       const eagerG: CachedGlobal[] = [];
+      const exemptLoopsForOp = new Set<NaturalLoop>();
+      if (!isColdBlock && dirtyLoopEpochSource.size > 0) {
+        const blockedForOp = new Set<NaturalLoop>();
+        const candidateForOp = new Set<NaturalLoop>();
+        for (const cg of refresh.globals) {
+          if (cg === undefined || !dirtyGlobalSlot.has(cg)) continue;
+          const gLoop = dirtyGlobalLoop.get(cg);
+          if (gLoop === undefined || !dirtyLoopEpochSource.has(gLoop)) continue;
+          if (blockedForOp.has(gLoop)) continue;
+          if (
+            slotReadLaterInLoop(
+              fn,
+              replaced,
+              gLoop,
+              current,
+              at,
+              cg.cellSlot,
+              laterBlocksCache,
+              blockLoadedSlotsCache,
+            )
+          ) {
+            blockedForOp.add(gLoop);
+            candidateForOp.delete(gLoop);
+          } else {
+            candidateForOp.add(gLoop);
+          }
+        }
+        for (const gLoop of candidateForOp) {
+          ensureLoopEpochGuard(gLoop);
+          exemptLoopsForOp.add(gLoop);
+        }
+      }
       for (const cg of refresh.globals) {
         if (cg === undefined) continue;
-        if (dirtyGlobalSlot.has(cg)) invalG.push(cg);
-        else eagerG.push(cg);
+        if (dirtyGlobalSlot.has(cg)) {
+          const gLoop = dirtyGlobalLoop.get(cg);
+          if (gLoop !== undefined && exemptLoopsForOp.has(gLoop)) continue;
+          invalG.push(cg);
+        } else eagerG.push(cg);
       }
       const allowDirtyProps = isColdBlock && !eagerPropOps.has(op);
       const invalP: CachedProperty[] = [];
       const eagerP: CachedProperty[] = [];
       for (const cp of refresh.props) {
         if (cp === undefined) continue;
+        const cLoop = chainPropLoop.get(cp);
+        if (
+          !isColdBlock &&
+          !eagerPropOps.has(op) &&
+          cLoop !== undefined &&
+          cp.chainTemplate !== undefined &&
+          dirtyLoopEpoch.has(cLoop) &&
+          !slotReadLaterInLoop(
+            fn,
+            replaced,
+            cLoop,
+            current,
+            at,
+            cp.propSlot,
+            laterBlocksCache,
+            blockLoadedSlotsCache,
+          )
+        ) {
+          continue;
+        }
         if (allowDirtyProps && dirtyPropInfo.has(cp)) invalP.push(cp);
         else eagerP.push(cp);
       }
@@ -5008,6 +5487,7 @@ export function cacheLoopProperties(
     if (pMap !== undefined) for (const [_k, p] of pMap) pList.push(p);
     const dirtySlot = dirtyLoopSlots.get(loop);
     const absentSlot = dirtyLoopAbsentSlots.get(loop);
+    const epochGuard = dirtyLoopEpoch.get(loop);
     let refreshEntry = buildRefreshChain(gList, pList, entryTerm.target);
     if (dirtySlot !== undefined) {
       let firstProp: CachedProperty | undefined;
@@ -5019,6 +5499,17 @@ export function cacheLoopProperties(
       }
       if (absentSlot !== undefined && firstProp !== undefined) {
         refreshEntry = buildAbsentInit(firstProp, absentSlot, refreshEntry);
+      }
+      if (epochGuard !== undefined) {
+        refreshEntry = buildEpochPreheader(
+          epochGuard,
+          refreshEntry,
+          slots,
+          added,
+          () => nextBlock++,
+          () => nextValue++,
+          recordReadDirectlyProven,
+        );
       }
       const initCleanId = nextBlock++;
       const fVal = nextValue++;
@@ -5033,42 +5524,67 @@ export function cacheLoopProperties(
       refreshEntry = initCleanId;
 
       // Wire one shared dirty-check block across all latch back-edges to loop.header.
+      const latchProps =
+        absentSlot !== undefined
+          ? pList
+          : epochGuard !== undefined
+            ? pList.filter((cp) => cp.chainTemplate !== undefined)
+            : [];
       const latchRefreshEntry = buildRefreshChain(
         gList,
-        absentSlot !== undefined ? pList : [],
+        latchProps,
         loop.header,
       );
-      const latchClearId = nextBlock++;
-      const clearVal = nextValue++;
-      added.push({
-        id: latchClearId,
-        instructions: [
-          { kind: "constant", id: clearVal, value: false, start: 0, end: 0 },
-          { kind: "store", slot: dirtySlot, value: clearVal, start: 0, end: 0 },
-        ],
-        terminator: {
-          kind: "jump",
-          target: latchRefreshEntry,
-          start: 0,
-          end: 0,
-        },
-      });
-      const latchCheckId = nextBlock++;
-      const isDirtyVal = nextValue++;
-      added.push({
-        id: latchCheckId,
-        instructions: [
-          { kind: "load", id: isDirtyVal, slot: dirtySlot, start: 0, end: 0 },
-        ],
-        terminator: {
-          kind: "branch",
-          condition: isDirtyVal,
-          consequent: latchClearId,
-          alternate: loop.header,
-          start: 0,
-          end: 0,
-        },
-      });
+      let latchCheckId = -1;
+      if (epochGuard !== undefined) {
+        latchCheckId = buildEpochLatchBlocks(
+          epochGuard,
+          dirtySlot,
+          latchRefreshEntry,
+          loop.header,
+          added,
+          () => nextBlock++,
+          () => nextValue++,
+        );
+      } else {
+        const latchClearId = nextBlock++;
+        const clearVal = nextValue++;
+        added.push({
+          id: latchClearId,
+          instructions: [
+            { kind: "constant", id: clearVal, value: false, start: 0, end: 0 },
+            {
+              kind: "store",
+              slot: dirtySlot,
+              value: clearVal,
+              start: 0,
+              end: 0,
+            },
+          ],
+          terminator: {
+            kind: "jump",
+            target: latchRefreshEntry,
+            start: 0,
+            end: 0,
+          },
+        });
+        latchCheckId = nextBlock++;
+        const isDirtyVal = nextValue++;
+        added.push({
+          id: latchCheckId,
+          instructions: [
+            { kind: "load", id: isDirtyVal, slot: dirtySlot, start: 0, end: 0 },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: isDirtyVal,
+            consequent: latchClearId,
+            alternate: loop.header,
+            start: 0,
+            end: 0,
+          },
+        });
+      }
       const redirectToLatchCheck = (
         term: Block["terminator"],
       ): Block["terminator"] => {

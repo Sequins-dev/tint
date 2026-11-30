@@ -5669,9 +5669,6 @@ export function emitModule(
           const epochRef = recordField(op.siteRecord, op.epochRefField),
             epochValue = recordField(op.epochBoxRecord, op.epochValueField),
             epoch = recordField(op.siteRecord, op.epochField),
-            cell = recordField(op.siteRecord, op.cellField),
-            cellValue = recordField(op.cellRecord, op.cellValueField),
-            root = recordField(op.siteRecord, op.rootField),
             valueField = recordField(op.siteRecord, op.valueField);
           const site = fnLabel + ":global-chain:" + String(op.id);
           const missed = site + ":miss",
@@ -5680,14 +5677,6 @@ export function emitModule(
           emit({ op: "mov", dst: r9, src: mem(10, epochRef.offset) });
           emit({ op: "mov", dst: scratch, src: mem(9, epochValue.offset) });
           emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
-          branch(emit, "ne", missed);
-          emit({ op: "mov", dst: r9, src: mem(10, cell.offset) });
-          emit({ op: "test", dst: r9, src: r9 });
-          branch(emit, "e", missed);
-          emit({ op: "cmp", dst: mem(9, cellValue.offset), src: imm(5) });
-          branch(emit, "ne", missed);
-          emit({ op: "mov", dst: scratch, src: mem(9, cellValue.offset + 8) });
-          emit({ op: "cmp", dst: scratch, src: mem(10, root.offset) });
           branch(emit, "ne", missed);
           emit({
             op: "mov",

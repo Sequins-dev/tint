@@ -2186,59 +2186,31 @@ export function emitGlobalChain(
     emittedDirectStore,
   } = ctx;
   const siteFields = module.records?.[op.siteRecord]?.fields,
-    epochBoxFields = module.records?.[op.epochBoxRecord]?.fields,
-    cellFields = module.records?.[op.cellRecord]?.fields;
+    epochBoxFields = module.records?.[op.epochBoxRecord]?.fields;
   const epochRef = siteFields?.[op.epochRefField],
     epochValue = epochBoxFields?.[op.epochValueField],
     epoch = siteFields?.[op.epochField],
-    cell = siteFields?.[op.cellField],
-    cellValue = cellFields?.[op.cellValueField],
-    root = siteFields?.[op.rootField],
     valueField = siteFields?.[op.valueField];
   if (
     epochRef === undefined ||
     epochValue === undefined ||
     epoch === undefined ||
-    cell === undefined ||
-    cellValue === undefined ||
-    root === undefined ||
     valueField === undefined ||
     epochRef.offset > 32760 ||
     epochValue.offset > 32760 ||
     epoch.offset > 32760 ||
-    cell.offset > 32760 ||
-    cellValue.offset + 8 > 32760 ||
-    root.offset > 32760 ||
     valueField.offset + 8 > 32760
   )
     throw "global chain layout invariant";
   const fusedMiss =
     fusion !== undefined && fusion.access === op.id ? fusion.miss : undefined;
   const neMisses: number[] = [];
-  const cbzMisses: { readonly index: number; readonly rt: number }[] = [];
   function missNe(): void {
     if (fusedMiss !== undefined)
       branch({ op: "b.cond", condition: "ne" }, fn.id, fusedMiss);
     else {
       neMisses.push(instructions.length);
       emit({ op: "b.cond", condition: "ne", displacement: 0 });
-    }
-  }
-  function missZero(rt: number): void {
-    if (fusedMiss !== undefined) {
-      emit({
-        op: "sub-imm",
-        width: 64,
-        rd: "zr",
-        rn: rt,
-        immediate: 0,
-        shift: 0,
-        setFlags: true,
-      });
-      branch({ op: "b.cond", condition: "eq" }, fn.id, fusedMiss);
-    } else {
-      cbzMisses.push({ index: instructions.length, rt });
-      emit({ op: "cbz", width: 64, rt, displacement: 0 });
     }
   }
   const siteReg = rawRegister(op.site, 14);
@@ -2269,68 +2241,6 @@ export function emitGlobalChain(
     rd: "zr",
     rn: 12,
     rm: 13,
-    shift: "lsl",
-    amount: 0,
-    setFlags: true,
-  });
-  missNe();
-  emit({
-    op: "ldr",
-    width: 64,
-    rt: 11,
-    rn: siteReg,
-    offset: cell.offset,
-  });
-  missZero(11);
-  if (cellValue.offset <= 504)
-    emit({
-      op: "ldp",
-      width: 64,
-      rt: 12,
-      rt2: 13,
-      rn: 11,
-      offset: cellValue.offset,
-      mode: "offset",
-    });
-  else {
-    emit({
-      op: "ldr",
-      width: 64,
-      rt: 12,
-      rn: 11,
-      offset: cellValue.offset,
-    });
-    emit({
-      op: "ldr",
-      width: 64,
-      rt: 13,
-      rn: 11,
-      offset: cellValue.offset + 8,
-    });
-  }
-  emit({
-    op: "sub-imm",
-    width: 64,
-    rd: "zr",
-    rn: 12,
-    immediate: 5,
-    shift: 0,
-    setFlags: true,
-  });
-  missNe();
-  emit({
-    op: "ldr",
-    width: 64,
-    rt: 11,
-    rn: siteReg,
-    offset: root.offset,
-  });
-  emit({
-    op: "sub-reg",
-    width: 64,
-    rd: "zr",
-    rn: 13,
-    rm: 11,
     shift: "lsl",
     amount: 0,
     setFlags: true,
@@ -2381,13 +2291,6 @@ export function emitGlobalChain(
         op: "b.cond",
         condition: "ne",
         displacement: (missAt - site) * 4,
-      });
-    for (const site of cbzMisses)
-      patchInstruction(site.index, {
-        op: "cbz",
-        width: 64,
-        rt: site.rt,
-        displacement: (missAt - site.index) * 4,
       });
     emit({
       op: "orr-reg",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   verify,
+  dataflowRecordGuards,
   provenRecordFacts,
   provenRecordFlows,
   type ModuleIR,
@@ -715,4 +716,169 @@ test("escape-aware record flow keeps private containers proven under executable-
   // retains its own descriptor from record-new (3), while its field read at
   // block 4 is tainted (0) because external code may have mutated record 2.
   assert.deepEqual([...flows[0]!], [3, 3, 3, 0, 0, 0]);
+});
+
+test("global-cell with cellRecord preserves exact Descriptor proof across reference-none joins and escaped caches", () => {
+  // Record 0: PropertyEpoch { value: number }
+  // Record 1: Descriptor { value: general }
+  // Record 2: GlobalIdentifierCache { cell: optional-reference, epochRef: reference, epoch: number }
+  const module: ModuleIR = {
+    records: [
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+      {
+        byteLength: 32,
+        fields: [{ offset: 16, type: "general", mutable: true }],
+      },
+      {
+        byteLength: 32,
+        fields: [
+          { offset: 8, type: "optional-reference", mutable: true },
+          { offset: 16, type: "reference", mutable: false },
+          { offset: 24, type: "number", mutable: true },
+        ],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "hoisted_global_cell_loop",
+        exported: true,
+        parameters: [0, 1],
+        slots: [
+          "reference", // 0: cache (escaped parameter!)
+          "boolean", // 1: coldFlag
+          "optional-reference", // 2: hoisted cellSlot
+          "general", // 3: result
+        ],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          // b0: preheader probes global-cell into cellSlot
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              {
+                kind: "global-cell",
+                id: 1,
+                scope: 0,
+                cache: 0,
+                scopeRecord: 2,
+                declarativeField: 0,
+                objectField: 0,
+                globalField: 1,
+                globalRecord: 2,
+                lexicalEpochField: 2,
+                globalObjectField: 1,
+                globalObjectRecord: 2,
+                propertyEpochField: 2,
+                cacheRecord: 2,
+                cacheGlobalField: 0,
+                cacheLexicalEpochField: 2,
+                cacheObjectEpochField: 2,
+                cacheCellField: 0,
+                cellRecord: 1,
+                epochBoxRecord: 0,
+                epochRefField: 1,
+                epochValueField: 0,
+                epochField: 2,
+                ...span,
+              },
+              { kind: "store", slot: 2, value: 1, ...span },
+              { kind: "general-none", id: 2, ...span },
+              { kind: "store", slot: 3, value: 2, ...span },
+            ],
+            terminator: { kind: "jump", target: 1, ...span },
+          },
+          // b1: loop header checks cellSlot !== reference-none
+          {
+            id: 1,
+            instructions: [
+              { kind: "load", id: 3, slot: 2, ...span },
+              { kind: "reference-none", id: 4, ...span },
+              {
+                kind: "binary",
+                id: 5,
+                operator: "!==",
+                left: 3,
+                right: 4,
+                ...span,
+              },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 5,
+              consequent: 2,
+              alternate: 3,
+              ...span,
+            },
+          },
+          // b2: non-null arm unwraps cellSlot via reference-value and reads Descriptor.value
+          {
+            id: 2,
+            instructions: [
+              { kind: "load", id: 6, slot: 2, ...span },
+              { kind: "reference-value", id: 7, value: 6, ...span },
+            ],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 7,
+              record: 1,
+              field: 0,
+              slot: 3,
+              consequent: 4,
+              alternate: 6,
+              ...span,
+            },
+          },
+          // b3: cold miss arm stores reference-none into cellSlot (like dirtyLoopSlots invalidation)
+          {
+            id: 3,
+            instructions: [
+              { kind: "reference-none", id: 8, ...span },
+              { kind: "store", slot: 2, value: 8, ...span },
+            ],
+            terminator: { kind: "jump", target: 4, ...span },
+          },
+          // b4: loop latch back to b1 or exit b5
+          {
+            id: 4,
+            instructions: [{ kind: "load", id: 9, slot: 1, ...span }],
+            terminator: {
+              kind: "branch",
+              condition: 9,
+              consequent: 1,
+              alternate: 5,
+              ...span,
+            },
+          },
+          // b5: exit
+          {
+            id: 5,
+            instructions: [{ kind: "load", id: 10, slot: 3, ...span }],
+            terminator: { kind: "return", value: 10, ...span },
+          },
+          { id: 6, instructions: [], terminator: { kind: "trap", ...span } },
+        ],
+      },
+    ],
+  };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const guards = dataflowRecordGuards(module.functions[0]!, 2000000, true);
+  assert.ok(guards !== undefined);
+  // Block 2's record read is proven exact & non-null despite the reference-none join in b3 -> b4 -> b1.
+  assert.equal(guards[2], 1);
+  // Sparse live lists prove the exact same guard.
+  assert.equal(
+    dataflowRecordGuards(module.functions[0]!, 2000000, true, 0)?.[2],
+    1,
+  );
+  // Whole-module record-flow also proves exact non-null (3) even when the cache escapes.
+  const flows = provenRecordFlows(module);
+  assert.ok(flows !== undefined);
+  assert.equal(flows[0]![2], 3);
 });

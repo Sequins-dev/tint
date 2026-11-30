@@ -12,6 +12,7 @@ import {
   indexedPropertyCell,
   objectFlagUsedAsPrototype,
   propertyEpoch,
+  writePropertyCell,
   type ObjectHooks,
 } from "./operations.ts";
 import { isCallableObject, callObject } from "./call.ts";
@@ -211,7 +212,7 @@ export function writeObjectValuePropertyKey(
           );
           if (cell !== undefined && !cell.accessor) {
             if (cell.writable) {
-              cell.value = value;
+              writePropertyCell<unknown>(cell, value);
               if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
                 propertyEpoch.value++;
             } else if (strict) throw createRuntimeError(realm, "type");

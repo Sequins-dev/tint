@@ -3436,3 +3436,451 @@ test("cacheLoopProperties hoists direct-mode global-cell without duplicating cac
   ).length;
   assert.equal(bodyProbes, 0);
 });
+
+test("cacheLoopProperties guards dirty-loop direct global-cell survival across trailing hot calls with a latch epoch check", () => {
+  // Record 8: direct GlobalIdentifierCache { cell (0), epochRef (1), epoch (2) }.
+  const directRecords: readonly RecordLayout[] = [
+    ...records,
+    {
+      byteLength: 32,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        { offset: 16, type: "reference", mutable: false },
+        { offset: 24, type: "number", mutable: true },
+      ],
+    },
+  ];
+  const invalidator: FunctionIR = {
+    id: 1,
+    name: "hotCall",
+    exported: false,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "constant", id: 1, value: 9, ...s },
+          { kind: "store", slot: 1, value: 1, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 2,
+          field: 0,
+          operation: "write",
+          slot: 1,
+          consequent: 1,
+          alternate: 1,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...s },
+      },
+    ],
+  };
+  const blocks: FunctionIR["blocks"][number][] = [];
+  let nextId = 0;
+  // b0: preheader with property-load so hasScriptOperations holds.
+  const b0Gen = nextId++;
+  const b0Site = nextId++;
+  const b0Prop = nextId++;
+  const b0Zero = nextId++;
+  blocks.push({
+    id: 0,
+    instructions: [
+      { kind: "general-none", id: b0Gen, ...s },
+      { kind: "load", id: b0Site, slot: 5, ...s },
+      {
+        kind: "property-load",
+        id: b0Prop,
+        object: b0Gen,
+        site: b0Site,
+        ...propLayout,
+        ...s,
+      },
+      { kind: "store", slot: 4, value: b0Prop, ...s },
+      { kind: "constant", id: b0Zero, value: 0, ...s },
+      { kind: "store", slot: 2, value: b0Zero, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  const latchId = 31;
+  const exitId = 32;
+  const loadC = nextId++;
+  const ten = nextId++;
+  const cmp = nextId++;
+  blocks.push({
+    id: 1,
+    instructions: [
+      { kind: "load", id: loadC, slot: 2, ...s },
+      { kind: "constant", id: ten, value: 10, ...s },
+      { kind: "binary", id: cmp, operator: "<", left: loadC, right: ten, ...s },
+    ],
+    terminator: {
+      kind: "branch",
+      condition: cmp,
+      consequent: 2,
+      alternate: exitId,
+      ...s,
+    },
+  });
+  // b2: direct global-cell read BEFORE all 14 trailing calls (no reads after calls!).
+  const lCache = nextId++;
+  const gc = nextId++;
+  blocks.push({
+    id: 2,
+    instructions: [
+      { kind: "load", id: lCache, slot: 0, ...s },
+      {
+        kind: "global-cell",
+        id: gc,
+        scope: lCache,
+        cache: lCache,
+        scopeRecord: 0,
+        declarativeField: 0,
+        objectField: 0,
+        globalField: 0,
+        globalRecord: 0,
+        lexicalEpochField: 0,
+        globalObjectField: 0,
+        globalObjectRecord: 0,
+        propertyEpochField: 0,
+        cacheRecord: 8,
+        cacheGlobalField: 0,
+        cacheLexicalEpochField: 0,
+        cacheObjectEpochField: 0,
+        cacheCellField: 0,
+        cellRecord: 6,
+        epochBoxRecord: 2,
+        epochRefField: 1,
+        epochValueField: 0,
+        epochField: 2,
+        ...s,
+      },
+      { kind: "store", slot: 3, value: gc, ...s },
+    ],
+    terminator: { kind: "jump", target: 3, ...s },
+  });
+  for (let k = 0; k < 14; k++) {
+    const testId = 3 + k * 2;
+    const callId = 4 + k * 2;
+    const nextTarget = k === 13 ? latchId : 5 + k * 2;
+    const lFlag = nextId++;
+    blocks.push({
+      id: testId,
+      instructions: [{ kind: "load", id: lFlag, slot: 6, ...s }],
+      terminator: {
+        kind: "branch",
+        condition: lFlag,
+        consequent: callId,
+        alternate: nextTarget,
+        ...s,
+      },
+    });
+    const lEpoch = nextId++;
+    blocks.push({
+      id: callId,
+      instructions: [
+        { kind: "load", id: lEpoch, slot: 1, ...s },
+        { kind: "call", id: undefined, target: 1, arguments: [lEpoch], ...s },
+      ],
+      terminator: { kind: "jump", target: nextTarget, ...s },
+    });
+  }
+  const lCur = nextId++;
+  const one = nextId++;
+  const inc = nextId++;
+  blocks.push({
+    id: latchId,
+    instructions: [
+      { kind: "load", id: lCur, slot: 2, ...s },
+      { kind: "constant", id: one, value: 1, ...s },
+      { kind: "binary", id: inc, operator: "+", left: lCur, right: one, ...s },
+      { kind: "store", slot: 2, value: inc, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  const retVal = nextId++;
+  blocks.push({
+    id: exitId,
+    instructions: [{ kind: "load", id: retVal, slot: 2, ...s }],
+    terminator: { kind: "return", value: retVal, ...s },
+  });
+  const fn: FunctionIR = {
+    id: 0,
+    name: "epoch_guarded_dirty_loop",
+    exported: true,
+    parameters: [0, 1, 5, 6],
+    slots: [
+      "reference", // 0: cache
+      "reference", // 1: epochBox
+      "number", // 2: counter
+      "optional-reference", // 3: cellOut
+      "general", // 4: scratch prop
+      "reference", // 5: site
+      "boolean", // 6: flag
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks,
+  };
+  const module: ModuleIR = {
+    records: directRecords,
+    functions: [fn, invalidator],
+  };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const shared = analyzeModulePropertySites(module, 100000);
+  assert.ok(shared !== undefined);
+  const result = cacheLoopProperties(fn, module, 100000, undefined, shared);
+  assert.ok(result !== undefined);
+  assert.ok(result.rewritten >= 1);
+  const outModule: ModuleIR = {
+    records: directRecords,
+    functions: [result.fn, invalidator],
+  };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  // The trailing non-cold call blocks must NOT emit reference-none clears; the
+  // latch compares epochBox.value !== savedEpoch instead.
+  let referenceNones = 0;
+  let epochReads = 0;
+  for (const blk of result.fn.blocks) {
+    if (blk === undefined) continue;
+    for (const op of blk.instructions) {
+      if (op?.kind === "reference-none") referenceNones++;
+    }
+    if (
+      blk.terminator.kind === "record" &&
+      blk.terminator.record === 2 &&
+      blk.terminator.field === 0
+    )
+      epochReads++;
+  }
+  assert.equal(referenceNones, 0);
+  // Preheader + latch check + latch clear = 3 epoch reads.
+  assert.equal(epochReads, 3);
+});
+
+test("cacheLoopProperties skips dirty-loop epoch guard when every hot call precedes a later global read", () => {
+  const directRecords: readonly RecordLayout[] = [
+    ...records,
+    {
+      byteLength: 32,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        { offset: 16, type: "reference", mutable: false },
+        { offset: 24, type: "number", mutable: true },
+      ],
+    },
+  ];
+  const invalidator: FunctionIR = {
+    id: 1,
+    name: "hotCall",
+    exported: false,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "constant", id: 1, value: 9, ...s },
+          { kind: "store", slot: 1, value: 1, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 2,
+          field: 0,
+          operation: "write",
+          slot: 1,
+          consequent: 1,
+          alternate: 1,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...s },
+      },
+    ],
+  };
+  const blocks: FunctionIR["blocks"][number][] = [];
+  let nextId = 0;
+  const b0Gen = nextId++;
+  const b0Site = nextId++;
+  const b0Prop = nextId++;
+  const b0Zero = nextId++;
+  blocks.push({
+    id: 0,
+    instructions: [
+      { kind: "general-none", id: b0Gen, ...s },
+      { kind: "load", id: b0Site, slot: 5, ...s },
+      {
+        kind: "property-load",
+        id: b0Prop,
+        object: b0Gen,
+        site: b0Site,
+        ...propLayout,
+        ...s,
+      },
+      { kind: "store", slot: 4, value: b0Prop, ...s },
+      { kind: "constant", id: b0Zero, value: 0, ...s },
+      { kind: "store", slot: 2, value: b0Zero, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  const latchId = 31;
+  const exitId = 32;
+  const loadC = nextId++;
+  const ten = nextId++;
+  const cmp = nextId++;
+  blocks.push({
+    id: 1,
+    instructions: [
+      { kind: "load", id: loadC, slot: 2, ...s },
+      { kind: "constant", id: ten, value: 10, ...s },
+      { kind: "binary", id: cmp, operator: "<", left: loadC, right: ten, ...s },
+    ],
+    terminator: {
+      kind: "branch",
+      condition: cmp,
+      consequent: 2,
+      alternate: exitId,
+      ...s,
+    },
+  });
+  // b2: jump directly to 14 hot calls that ALL precede the global-cell read at latchId.
+  blocks.push({
+    id: 2,
+    instructions: [],
+    terminator: { kind: "jump", target: 3, ...s },
+  });
+  for (let k = 0; k < 14; k++) {
+    const testId = 3 + k * 2;
+    const callId = 4 + k * 2;
+    const nextTarget = k === 13 ? latchId : 5 + k * 2;
+    const lFlag = nextId++;
+    blocks.push({
+      id: testId,
+      instructions: [{ kind: "load", id: lFlag, slot: 6, ...s }],
+      terminator: {
+        kind: "branch",
+        condition: lFlag,
+        consequent: callId,
+        alternate: nextTarget,
+        ...s,
+      },
+    });
+    const lEpoch = nextId++;
+    blocks.push({
+      id: callId,
+      instructions: [
+        { kind: "load", id: lEpoch, slot: 1, ...s },
+        { kind: "call", id: undefined, target: 1, arguments: [lEpoch], ...s },
+      ],
+      terminator: { kind: "jump", target: nextTarget, ...s },
+    });
+  }
+  const lCache = nextId++;
+  const gc = nextId++;
+  const lCur = nextId++;
+  const one = nextId++;
+  const inc = nextId++;
+  blocks.push({
+    id: latchId,
+    instructions: [
+      { kind: "load", id: lCache, slot: 0, ...s },
+      {
+        kind: "global-cell",
+        id: gc,
+        scope: lCache,
+        cache: lCache,
+        scopeRecord: 0,
+        declarativeField: 0,
+        objectField: 0,
+        globalField: 0,
+        globalRecord: 0,
+        lexicalEpochField: 0,
+        globalObjectField: 0,
+        globalObjectRecord: 0,
+        propertyEpochField: 0,
+        cacheRecord: 8,
+        cacheGlobalField: 0,
+        cacheLexicalEpochField: 0,
+        cacheObjectEpochField: 0,
+        cacheCellField: 0,
+        cellRecord: 6,
+        epochBoxRecord: 2,
+        epochRefField: 1,
+        epochValueField: 0,
+        epochField: 2,
+        ...s,
+      },
+      { kind: "store", slot: 3, value: gc, ...s },
+      { kind: "load", id: lCur, slot: 2, ...s },
+      { kind: "constant", id: one, value: 1, ...s },
+      { kind: "binary", id: inc, operator: "+", left: lCur, right: one, ...s },
+      { kind: "store", slot: 2, value: inc, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  const retVal = nextId++;
+  blocks.push({
+    id: exitId,
+    instructions: [{ kind: "load", id: retVal, slot: 2, ...s }],
+    terminator: { kind: "return", value: retVal, ...s },
+  });
+  const fn: FunctionIR = {
+    id: 0,
+    name: "non_trailing_dirty_loop",
+    exported: true,
+    parameters: [0, 1, 5, 6],
+    slots: [
+      "reference",
+      "reference",
+      "number",
+      "optional-reference",
+      "general",
+      "reference",
+      "boolean",
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks,
+  };
+  const module: ModuleIR = {
+    records: directRecords,
+    functions: [fn, invalidator],
+  };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const shared = analyzeModulePropertySites(module, 100000);
+  assert.ok(shared !== undefined);
+  const result = cacheLoopProperties(fn, module, 100000, undefined, shared);
+  assert.ok(result !== undefined);
+  const outModule: ModuleIR = {
+    records: directRecords,
+    functions: [result.fn, invalidator],
+  };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  let epochReads = 0;
+  for (const blk of result.fn.blocks) {
+    if (
+      blk !== undefined &&
+      blk.terminator.kind === "record" &&
+      blk.terminator.record === 2 &&
+      blk.terminator.field === 0
+    )
+      epochReads++;
+  }
+  assert.equal(epochReads, 0);
+});
