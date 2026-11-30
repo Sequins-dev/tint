@@ -1352,6 +1352,123 @@ function analyzeScalarObjectCandidates(
     }
   }
 }
+function isActivationReflectionName(name: string): boolean {
+  return (
+    name === "stack" ||
+    name === "caller" ||
+    name === "arguments" ||
+    name === "captureStackTrace" ||
+    name === "prepareStackTrace"
+  );
+}
+
+function bindingObservesActivations(binding: VariableBinding): boolean {
+  if (binding.kind === "object-binding") {
+    for (const prop of binding.properties) {
+      if (
+        prop !== undefined &&
+        (isActivationReflectionName(prop.name) ||
+          bindingObservesActivations(prop.binding))
+      )
+        return true;
+    }
+  } else if (binding.kind === "array-binding") {
+    for (const element of binding.elements) {
+      if (element !== undefined && bindingObservesActivations(element))
+        return true;
+    }
+  }
+  return false;
+}
+
+function parametersObserveActivations(
+  parameters: readonly Parameter[],
+): boolean {
+  for (const param of parameters) {
+    if (
+      param !== undefined &&
+      param.kind === "pattern-parameter" &&
+      bindingObservesActivations(param.pattern)
+    )
+      return true;
+  }
+  return false;
+}
+
+function assignmentTargetObservesActivations(target: Expression): boolean {
+  if (target.kind === "group")
+    return assignmentTargetObservesActivations(target.expression);
+  if (target.kind === "object") {
+    for (const prop of target.properties) {
+      if (prop === undefined) continue;
+      if (prop.kind === "spread") {
+        if (assignmentTargetObservesActivations(prop.value)) return true;
+        continue;
+      }
+      if (
+        isActivationReflectionName(prop.name) ||
+        assignmentTargetObservesActivations(prop.value)
+      )
+        return true;
+    }
+  } else if (target.kind === "array") {
+    for (const element of target.elements) {
+      if (element === undefined) continue;
+      const expr = element.kind === "spread" ? element.value : element;
+      if (assignmentTargetObservesActivations(expr)) return true;
+    }
+  } else if (target.kind === "assignment") {
+    return assignmentTargetObservesActivations(target.target);
+  }
+  return false;
+}
+
+/** True when any syntax in `script` can inspect Error stack traces or legacy
+ * function caller/arguments activation chains, so committed inlining (which
+ * elides the inlined callee's activation record across calls/fallbacks) must
+ * stay disabled in favor of transactional inlining alone. */
+function scriptObservesActivations(script: Module): boolean {
+  let observed = false;
+  rewriteModule(script, {
+    statement(node) {
+      if (observed) return node;
+      if (node.kind === "variable") {
+        for (const decl of node.declarations) {
+          if (decl !== undefined && bindingObservesActivations(decl)) {
+            observed = true;
+            break;
+          }
+        }
+      } else if (node.kind === "function") {
+        if (parametersObserveActivations(node.parameters)) observed = true;
+      } else if (node.kind === "try") {
+        const catchBinding = node.handler?.binding;
+        if (
+          catchBinding !== undefined &&
+          bindingObservesActivations(catchBinding)
+        )
+          observed = true;
+      }
+      return node;
+    },
+    expression(node) {
+      if (observed) return node;
+      if (
+        (node.kind === "member" && isActivationReflectionName(node.property)) ||
+        (node.kind === "string" && isActivationReflectionName(node.value))
+      ) {
+        observed = true;
+      } else if (node.kind === "assignment") {
+        if (assignmentTargetObservesActivations(node.target)) observed = true;
+      } else if (node.kind === "function-expression" || node.kind === "arrow") {
+        if (parametersObserveActivations(node.parameters)) observed = true;
+      }
+      return node;
+    },
+  });
+  return observed;
+}
+
 function lowerScriptEntry(
   script: Module,
   sourceText: string | undefined,
@@ -2032,7 +2149,11 @@ function lowerScriptEntry(
     !checkContracts &&
     !checkMethodCalls &&
     (entryKind === "script" || entryKind === "module")
-      ? collectInlineCandidates(script.statements, script.strict ?? false)
+      ? collectInlineCandidates(
+          script.statements,
+          script.strict ?? false,
+          !scriptObservesActivations(script),
+        )
       : undefined;
   const functionCandidateInitializers: Expression[] = [];
   if (inlineCandidatePlan !== undefined) {

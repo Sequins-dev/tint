@@ -69,6 +69,7 @@ export interface InlineCandidatePlan {
     readonly ConstructorCandidate[]
   >;
   readonly hasForwardingConstructor: boolean;
+  readonly allowCommitted: boolean;
   readonly slotCount: number;
 }
 
@@ -1232,6 +1233,27 @@ function analyzeBody(
   };
 }
 
+function isErrorConstructorName(name: string): boolean {
+  return (
+    name === "Error" ||
+    name === "TypeError" ||
+    name === "RangeError" ||
+    name === "ReferenceError" ||
+    name === "SyntaxError" ||
+    name === "URIError" ||
+    name === "EvalError" ||
+    name === "AggregateError" ||
+    name === "SuppressedError"
+  );
+}
+
+function candidateUsesErrorConstructor(cand: InlineCandidate): boolean {
+  for (const free of cand.freeIdentifiers) {
+    if (isErrorConstructorName(free)) return true;
+  }
+  return false;
+}
+
 /** Non-transactional analysis for small methods that mutate before calls,
  * contain simple `while` loops, or make non-inlined calls. Once callee
  * identity and non-strict receiver checks pass at entry, the inlined body is
@@ -1337,7 +1359,7 @@ function analyzeCommittedBody(
           return;
         }
         if (name === "undefined" || localNames.has(name)) return;
-        if (enclosingLocals.has(name)) {
+        if (enclosingLocals.has(name) || isErrorConstructorName(name)) {
           ok = false;
           return;
         }
@@ -1792,6 +1814,7 @@ export function selectMethodCandidates(
 export function collectInlineCandidates(
   statements: readonly Statement[],
   moduleStrict: boolean,
+  allowCommitted: boolean = true,
 ): InlineCandidatePlan {
   const bySpan = new Map<number, InlineCandidate>();
   const byIdentifier = new Map<string, InlineCandidate[]>();
@@ -1891,6 +1914,7 @@ export function collectInlineCandidates(
     let committed: boolean = false;
     let analysis = analyzeBody(body, paramNames, enclosingLocals);
     if (!analysis.ok) {
+      if (!allowCommitted) return undefined;
       analysis = analyzeCommittedBody(body, paramNames, enclosingLocals);
       if (!analysis.ok) return undefined;
       committed = true;
@@ -2553,6 +2577,7 @@ export function collectInlineCandidates(
     ctorByIdentifier: activeCtorByIdentifier,
     forwardingInitsByName: activeForwardingInitsByName,
     hasForwardingConstructor,
+    allowCommitted,
     slotCount,
   };
 }
@@ -3432,6 +3457,7 @@ export function emitInlineCandidates(
   if (depth > maxInlineDepth || candidates.length === 0) return undefined;
 
   const allowCommitted: boolean =
+    plan.allowCommitted &&
     !requirePure &&
     (outerTx === undefined || outerCommitted) &&
     receiverScalar === undefined &&
@@ -3520,6 +3546,7 @@ export function emitInlineCandidates(
       !usedCommitted &&
       allowCommitted &&
       usable.length === 1 &&
+      !candidateUsesErrorConstructor(cand) &&
       cand.nodeCount <= maxCommittedInlineNodes &&
       cand.body.statements.length <= maxCommittedInlineStatements &&
       countBlockCalls(cand.body) <= maxCommittedInlineCalls

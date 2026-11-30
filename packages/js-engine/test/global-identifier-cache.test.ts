@@ -384,3 +384,46 @@ test("committed method inlining preserves mutation-before-call, while loops, nes
   assert.equal(inlineRealm.run(committedRunSource), "none");
   assert.deepEqual(inlineRealm.printed, ["6", "abrupt:6"]);
 });
+
+test("committed inlining stays disabled when scripts observe stack, caller, or arguments activations", () => {
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+  function countInlineLabels(source: string): number {
+    const parsed = parseScript(createSourceTextView(source));
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    const loweredResult = lowerWithInline(parsed.value, source);
+    assert.ok(loweredResult.ok, JSON.stringify(loweredResult));
+    let inlineLabels = 0;
+    rewriteModule(loweredResult.value, {
+      statement(node) {
+        if (node.kind === "label" && node.name.startsWith("$inl"))
+          inlineLabels++;
+        return node;
+      },
+    });
+    return inlineLabels;
+  }
+  const baseCommitted =
+    "function sum(head) { var s = 0; var cur = head; while (cur != null) { s = s + cur.v; cur = cur.next; } return s; } sum({ v: 1, next: null });";
+  assert.ok(
+    countInlineLabels(baseCommitted) > 0,
+    "expected control script without activation reflection to committed-inline",
+  );
+  const cases = [
+    "function c() { return new Error('x').stack; } function b() { return c(1, 2); } function a() { return b(); } a();",
+    baseCommitted + " function probe() { return probe.caller; }",
+    baseCommitted + " function probe() { return probe.arguments; }",
+    baseCommitted + " function probe(e) { var { stack } = e; return stack; }",
+    "function f() { return new Error('boom'); } f();",
+  ];
+  for (const source of cases) {
+    assert.equal(
+      countInlineLabels(source),
+      0,
+      "expected no committed inline labels for activation-observing script: " +
+        source,
+    );
+  }
+});
