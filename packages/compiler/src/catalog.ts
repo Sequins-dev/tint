@@ -3035,6 +3035,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/c/posix-network.d.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/c/posix-process.d.ts",
       packageId: "native-runtime",
     },
@@ -3243,6 +3247,18 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/dns-core.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/dns-promises.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/dns.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/errors.ts",
       packageId: "native-runtime",
     },
@@ -3320,6 +3336,14 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/module.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/net-host.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/net.ts",
       packageId: "native-runtime",
     },
     {

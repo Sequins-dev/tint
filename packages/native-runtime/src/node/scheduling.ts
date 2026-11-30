@@ -1,5 +1,6 @@
 /** Host-created callables, stored in isolate-local program state. */
 interface NodeScheduling {
+  readonly watchFD: unknown;
   readonly getAsyncContext: unknown;
   readonly setAsyncContext: unknown;
   readonly monotonicTime: unknown;
@@ -19,6 +20,8 @@ export function schedulingFunction(name: string): unknown {
   const current = scheduling;
   if (current === undefined) return undefined;
   switch (name) {
+    case "watchFD":
+      return current.watchFD;
     case "getAsyncContext":
       return current.getAsyncContext;
     case "setAsyncContext":

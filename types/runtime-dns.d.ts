@@ -1,0 +1,185 @@
+declare module "node:dns" {
+  export const ADDRCONFIG: number;
+  export const V4MAPPED: number;
+  export const ALL: number;
+  export type ResultOrder = "verbatim" | "ipv4first" | "ipv6first";
+  export interface LookupOptions {
+    family?: 0 | 4 | 6 | "IPv4" | "IPv6";
+    all?: boolean;
+    hints?: number;
+    verbatim?: boolean;
+    order?: ResultOrder;
+  }
+  export interface LookupAddress {
+    address: string;
+    family: number;
+  }
+  type Single = (
+    error: Error | null,
+    address: string | null,
+    family: number,
+  ) => void;
+  type Multiple = (error: Error | null, addresses: LookupAddress[]) => void;
+  type Records = (error: Error | null, addresses: string[]) => void;
+  export function lookup(hostname: string, callback: Single): void;
+  export function lookup(
+    hostname: string,
+    options: 0 | 4 | 6 | (LookupOptions & { all?: false }),
+    callback: Single,
+  ): void;
+  export function lookup(
+    hostname: string,
+    options: LookupOptions & { all: true },
+    callback: Multiple,
+  ): void;
+  export function lookupService(
+    address: string,
+    port: number,
+    callback: (error: Error | null, hostname: string, service: string) => void,
+  ): void;
+  export function setDefaultResultOrder(order: ResultOrder): void;
+  export function getDefaultResultOrder(): ResultOrder;
+  export function getServers(): string[];
+  export function setServers(servers: string[]): void;
+  export function resolve(hostname: string, callback: Records): void;
+  export function resolve(
+    hostname: string,
+    rrtype: string,
+    callback: Records,
+  ): void;
+  export function resolve4(hostname: string, callback: Records): void;
+  export function resolve6(hostname: string, callback: Records): void;
+  export function reverse(ip: string, callback: Records): void;
+  export function resolveAny(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveCaa(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveCname(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveMx(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveNaptr(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveNs(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolvePtr(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveSoa(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveSrv(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveTxt(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export function resolveTlsa(
+    hostname: string,
+    callback: (error: Error | null, records: unknown) => void,
+  ): void;
+  export class Resolver {
+    resolveAny: typeof resolveAny;
+    resolveCaa: typeof resolveCaa;
+    resolveCname: typeof resolveCname;
+    resolveMx: typeof resolveMx;
+    resolveNaptr: typeof resolveNaptr;
+    resolveNs: typeof resolveNs;
+    resolvePtr: typeof resolvePtr;
+    resolveSoa: typeof resolveSoa;
+    resolveSrv: typeof resolveSrv;
+    resolveTxt: typeof resolveTxt;
+    resolveTlsa: typeof resolveTlsa;
+    getServers(): string[];
+    setServers(servers: string[]): void;
+    cancel(): void;
+    resolve: typeof resolve;
+    resolve4: typeof resolve4;
+    resolve6: typeof resolve6;
+    reverse: typeof reverse;
+  }
+  export const promises: Omit<typeof import("node:dns/promises"), "default">;
+  const dns: Omit<typeof import("node:dns"), "default">;
+  export default dns;
+}
+declare module "node:dns/promises" {
+  import type { LookupOptions, LookupAddress } from "node:dns";
+  export {
+    ADDRCONFIG,
+    V4MAPPED,
+    ALL,
+    getDefaultResultOrder,
+    setDefaultResultOrder,
+    getServers,
+    setServers,
+  } from "node:dns";
+  export function lookup(
+    hostname: string,
+    options?: 0 | 4 | 6 | (LookupOptions & { all?: false }),
+  ): Promise<LookupAddress>;
+  export function lookup(
+    hostname: string,
+    options: LookupOptions & { all: true },
+  ): Promise<LookupAddress[]>;
+  export function lookup(
+    hostname: string,
+    options: LookupOptions,
+  ): Promise<LookupAddress | LookupAddress[]>;
+  export function lookupService(
+    address: string,
+    port: number,
+  ): Promise<{ hostname: string; service: string }>;
+  export function resolve(hostname: string, rrtype?: string): Promise<string[]>;
+  export function resolve4(hostname: string): Promise<string[]>;
+  export function resolve6(hostname: string): Promise<string[]>;
+  export function reverse(ip: string): Promise<string[]>;
+  export function resolveAny(hostname: string): Promise<unknown>;
+  export function resolveCaa(hostname: string): Promise<unknown>;
+  export function resolveCname(hostname: string): Promise<unknown>;
+  export function resolveMx(hostname: string): Promise<unknown>;
+  export function resolveNaptr(hostname: string): Promise<unknown>;
+  export function resolveNs(hostname: string): Promise<unknown>;
+  export function resolvePtr(hostname: string): Promise<unknown>;
+  export function resolveSoa(hostname: string): Promise<unknown>;
+  export function resolveSrv(hostname: string): Promise<unknown>;
+  export function resolveTxt(hostname: string): Promise<unknown>;
+  export function resolveTlsa(hostname: string): Promise<unknown>;
+  export class Resolver {
+    resolveAny: typeof resolveAny;
+    resolveCaa: typeof resolveCaa;
+    resolveCname: typeof resolveCname;
+    resolveMx: typeof resolveMx;
+    resolveNaptr: typeof resolveNaptr;
+    resolveNs: typeof resolveNs;
+    resolvePtr: typeof resolvePtr;
+    resolveSoa: typeof resolveSoa;
+    resolveSrv: typeof resolveSrv;
+    resolveTxt: typeof resolveTxt;
+    resolveTlsa: typeof resolveTlsa;
+    getServers(): string[];
+    setServers(servers: string[]): void;
+    cancel(): void;
+    resolve: typeof resolve;
+    resolve4: typeof resolve4;
+    resolve6: typeof resolve6;
+    reverse: typeof reverse;
+  }
+  const promises: Omit<typeof import("node:dns/promises"), "default">;
+  export default promises;
+}

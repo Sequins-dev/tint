@@ -2,7 +2,7 @@ import {
   Readable,
   Writable,
   finished as observe,
-  Transform,
+  Duplex,
   pipelineStages,
   type FinishedOptions,
   type PipelineOptions,
@@ -27,7 +27,7 @@ export function pipeline(
   const last = stages[stages.length - 1];
   try {
     let options: PipelineOptions | undefined;
-    if (!(last instanceof Writable) && !(last instanceof Transform)) {
+    if (!(last instanceof Writable) && !(last instanceof Duplex)) {
       stages.pop();
       if (last !== undefined) {
         if (typeof last !== "object" || last === null)

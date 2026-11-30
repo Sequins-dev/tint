@@ -1951,7 +1951,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
   onWake:():void=>{${crypto === undefined ? "" : "cryptoJobs?.receive();"}${workers === undefined ? "" : "events.loop.enqueueIO(noopWake);"}},${workers === undefined ? "" : "\n  stopRequested:():boolean=>control?.stopRequested()===true"}
  });
  try {
-  installNodeEventLoopGlobals(events.loop,object,realm,hooks);
+  installNodeEventLoopGlobals(events.loop,object,realm,hooks,events);
   ${crypto === undefined ? "" : "cryptoJobs=createCryptoJobHost(events);"}
   ${workerRegistry}`
     : "";

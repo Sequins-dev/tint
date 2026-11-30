@@ -707,6 +707,7 @@ test("checked-in modules are emitted byte-identically from the checked-in facts"
     "openssl3",
     "posix-fs",
     "posix-fs-errno",
+    "posix-network",
     "posix-process",
 
     "sqlite3",

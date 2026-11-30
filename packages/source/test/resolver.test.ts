@@ -230,10 +230,40 @@ test("node:fs subpaths resolve only exact consumer-scoped grants", () => {
     ok: true,
     value: { importer: "app/main.ts", target: "lib/index.ts", kind: "runtime" },
   });
-  for (const name of ["node:fs/other", "node:net", "node:"]) {
+  for (const name of ["node:fs/other", "node:unknown", "node:"]) {
     const result = configured.value.resolve(request(name));
     assert.equal(result.ok, false);
     if (!result.ok) assert.equal(result.error.code, "INVALID_SPECIFIER");
+  }
+});
+
+test("network built-ins require exact consumer-scoped grants", () => {
+  const names = ["node:net", "node:dns", "node:dns/promises"];
+  for (const specifier of names) {
+    const configured = setup([
+      { packageId: "app", specifier, target: "lib/index.ts" },
+    ]).result;
+    assert.ok(configured.ok);
+    assert.deepEqual(configured.value.resolve(request(specifier)), {
+      ok: true,
+      value: {
+        importer: "app/main.ts",
+        target: "lib/index.ts",
+        kind: "runtime",
+      },
+    });
+    for (const other of names) {
+      if (other === specifier) continue;
+      const result = configured.value.resolve(request(other));
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.error.code, "UNDECLARED_IMPORT");
+    }
+    const foreign = configured.value.resolve({
+      ...request(specifier),
+      importer: "lib/private.ts",
+    });
+    assert.equal(foreign.ok, false);
+    if (!foreign.ok) assert.equal(foreign.error.code, "UNDECLARED_IMPORT");
   }
 });
 

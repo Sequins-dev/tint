@@ -18,14 +18,14 @@ test("synchronous and immediate-only turns never allocate a reactor", () => {
 });
 
 test("closing an old registration discards stale readiness after fd reuse", () => {
-  let poll: (emit: (token: number) => void) => void;
+  let poll: (emit: (token: number, mask: number) => void) => void;
   const tokens = new Map<number, number>();
   const execution: string[] = [];
   const runtime = createReactorEventLoop({
     createReactor: () => ({
       control: 99,
-      watchReadable: (fd, token) => tokens.set(fd, token),
-      unwatchReadable: (fd) => tokens.delete(fd),
+      register: (fd, token) => tokens.set(fd, token),
+      unregister: (fd) => tokens.delete(fd),
       poll: (_ms, emit) => poll(emit),
       close: () => execution.push("close"),
     }),
@@ -42,10 +42,10 @@ test("closing an old registration discards stale readiness after fd reuse", () =
     current.close();
   });
   poll = (emit) => {
-    emit(stale);
-    emit(0);
-    emit(tokens.get(7)!);
-    emit(tokens.get(7)!);
+    emit(stale, 1);
+    emit(0, 1);
+    emit(tokens.get(7)!, 1);
+    emit(tokens.get(7)!, 1);
   };
   assert.equal(runtime.wakeTarget(), 99);
   runtime.loop.run("callback");
@@ -62,13 +62,13 @@ test("a stop request during a blocked poll prevents dispatching ready turns", ()
   const runtime = createReactorEventLoop({
     createReactor: () => ({
       control: 99,
-      watchReadable: (_fd, id) => (token = id),
-      unwatchReadable: () => {},
+      register: (_fd, id) => (token = id),
+      unregister: () => {},
       poll: (timeout, emit) => {
         assert.equal(timeout, Infinity);
         assert.equal(++polls, 1);
         stop = true;
-        emit(token);
+        emit(token, 1);
       },
       close: () => {},
     }),
@@ -89,8 +89,8 @@ function idleFixture(step: number) {
   const runtime = createReactorEventLoop({
     createReactor: () => ({
       control: 1,
-      watchReadable: () => {},
-      unwatchReadable: () => {},
+      register: () => {},
+      unregister: () => {},
       poll: (timeout) => {
         timeouts.push(timeout);
         if (timeout !== 0) watch.close();
@@ -211,8 +211,8 @@ test("an idle spin counts against the next timer's timeout", () => {
   const runtime = createReactorEventLoop({
     createReactor: () => ({
       control: 1,
-      watchReadable: () => {},
-      unwatchReadable: () => {},
+      register: () => {},
+      unregister: () => {},
       poll: (timeout) => {
         timeouts.push(timeout);
         clock += timeout;
@@ -244,4 +244,47 @@ test("an idle spin counts against the next timer's timeout", () => {
   assert.ok(spun >= 45 && spun <= 51, String(spun));
   assert.equal(timeouts.length, 1);
   assert.ok(Math.abs(timeouts[0]! - 0.95) < 0.003, String(timeouts[0]));
+});
+
+test("a changed descriptor interest discards queued events from the old generation", () => {
+  let token = 0;
+  let interest = 0;
+  let old = 0;
+  let polled = 0;
+  const events: number[] = [];
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 99,
+      register: (_fd, generation, mask = 1) => {
+        token = generation;
+        interest = mask;
+      },
+      unregister: () => {},
+      poll: (_wait, emit) => {
+        if (polled++ === 0) {
+          emit(token, 1);
+          emit(token, 1);
+        } else {
+          emit(old, 8);
+          emit(token, 2);
+        }
+      },
+      close: () => {},
+    }),
+    now: () => 0,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+  });
+  const watch = runtime.watchFD(7, 1, (mask) => {
+    events.push(mask);
+    if (mask === 1) {
+      old = token;
+      watch.update(2);
+      assert.notEqual(token, old);
+      assert.equal(interest, 2);
+    } else watch.close();
+  });
+  runtime.loop.run("callback");
+  assert.deepEqual(events, [1, 2]);
+  runtime.close();
 });

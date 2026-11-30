@@ -63,6 +63,7 @@ export const unsafeForeignMemoryModules: readonly string[] = [
   "packages/native-runtime/src/node/posix-process.ts",
   "packages/native-runtime/src/node/sqlite-host.ts",
   "packages/native-runtime/src/node/compression-host.ts",
+  "packages/native-runtime/src/node/net-host.ts",
 
   "packages/native-runtime/src/node/zlib.ts",
   "packages/native-runtime/src/node/crypto-jobs.ts",

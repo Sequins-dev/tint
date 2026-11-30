@@ -1,0 +1,229 @@
+import {
+  ADDRCONFIG,
+  V4MAPPED,
+  ALL,
+  checkedHostname,
+  lookupOptions,
+  resolveLookup,
+  checkedService,
+  findService,
+  getDefaultResultOrder,
+  setDefaultResultOrder,
+  getServers,
+  setServers,
+  validatedServers,
+  netTurn,
+  wireUnavailable,
+} from "./dns-core.ts";
+import promises from "./dns-promises.ts";
+import { invalidArgument } from "./coded-errors.ts";
+
+export {
+  ADDRCONFIG,
+  V4MAPPED,
+  ALL,
+  getDefaultResultOrder,
+  setDefaultResultOrder,
+  getServers,
+  setServers,
+  promises,
+};
+type Callback = (...args: unknown[]) => unknown;
+function callback(value: unknown): Callback {
+  if (typeof value !== "function")
+    throw invalidArgument("callback", "a function", value);
+  return (...args): unknown => value(...args);
+}
+export function lookup(
+  hostname: string,
+  options?: unknown,
+  done?: Callback,
+): void {
+  const host = checkedHostname(hostname);
+  const deliver = callback(typeof options === "function" ? options : done);
+  const config = lookupOptions(
+    typeof options === "function" ? undefined : options,
+  );
+  netTurn(() => {
+    let addresses;
+    try {
+      addresses = resolveLookup(host, config);
+    } catch (error) {
+      deliver(error);
+      return;
+    }
+    if (config.all) deliver(null, addresses);
+    else
+      deliver(
+        null,
+        addresses[0]?.address ?? null,
+        addresses[0]?.family ?? (config.family === 6 ? 6 : 4),
+      );
+  });
+}
+export function lookupService(
+  address: string,
+  port: number,
+  done: Callback,
+): void {
+  const number = checkedService(address, port);
+  const deliver = callback(done);
+  netTurn(() => {
+    let result;
+    try {
+      result = findService(address, number);
+    } catch (error) {
+      deliver(error);
+      return;
+    }
+    deliver(null, result.hostname, result.service);
+  });
+}
+function wire(operation: string, host: string, done: unknown): void {
+  const deliver = callback(done);
+  const name = checkedHostname(host);
+  netTurn(() => {
+    deliver(wireUnavailable(operation, name));
+  });
+}
+export class Resolver {
+  #servers: string[] = getServers();
+  getServers(): string[] {
+    return this.#servers.slice();
+  }
+  setServers(servers: string[]): void {
+    this.#servers = validatedServers(servers);
+  }
+  cancel(): void {}
+  resolve(host: string, rrtype: unknown, done?: Callback): void {
+    resolve(host, rrtype, done);
+  }
+  resolve4(host: string, options: unknown, done?: Callback): void {
+    resolve4(host, options, done);
+  }
+  resolve6(host: string, options: unknown, done?: Callback): void {
+    resolve6(host, options, done);
+  }
+  resolveAny(host: string, done: Callback): void {
+    resolveAny(host, done);
+  }
+  resolveCaa(host: string, done: Callback): void {
+    resolveCaa(host, done);
+  }
+  resolveCname(host: string, done: Callback): void {
+    resolveCname(host, done);
+  }
+  resolveMx(host: string, done: Callback): void {
+    resolveMx(host, done);
+  }
+  resolveNaptr(host: string, done: Callback): void {
+    resolveNaptr(host, done);
+  }
+  resolveNs(host: string, done: Callback): void {
+    resolveNs(host, done);
+  }
+  resolvePtr(host: string, done: Callback): void {
+    resolvePtr(host, done);
+  }
+  resolveSoa(host: string, done: Callback): void {
+    resolveSoa(host, done);
+  }
+  resolveSrv(host: string, done: Callback): void {
+    resolveSrv(host, done);
+  }
+  resolveTxt(host: string, done: Callback): void {
+    resolveTxt(host, done);
+  }
+  resolveTlsa(host: string, done: Callback): void {
+    resolveTlsa(host, done);
+  }
+  reverse(host: string, done: Callback): void {
+    wire("getHostByAddr", host, done);
+  }
+}
+export function resolve(host: string, rrtype: unknown, done?: Callback): void {
+  wire(
+    "query" + (typeof rrtype === "string" ? rrtype : "A"),
+    host,
+    done ?? rrtype,
+  );
+}
+export function resolve4(
+  host: string,
+  options: unknown,
+  done?: Callback,
+): void {
+  wire("queryA", host, done ?? options);
+}
+export function resolve6(
+  host: string,
+  options: unknown,
+  done?: Callback,
+): void {
+  wire("queryAAAA", host, done ?? options);
+}
+export function reverse(host: string, done: Callback): void {
+  wire("getHostByAddr", host, done);
+}
+export function resolveAny(host: string, done: Callback): void {
+  wire("queryANY", host, done);
+}
+export function resolveCaa(host: string, done: Callback): void {
+  wire("queryCAA", host, done);
+}
+export function resolveCname(host: string, done: Callback): void {
+  wire("queryCNAME", host, done);
+}
+export function resolveMx(host: string, done: Callback): void {
+  wire("queryMX", host, done);
+}
+export function resolveNaptr(host: string, done: Callback): void {
+  wire("queryNAPTR", host, done);
+}
+export function resolveNs(host: string, done: Callback): void {
+  wire("queryNS", host, done);
+}
+export function resolvePtr(host: string, done: Callback): void {
+  wire("queryPTR", host, done);
+}
+export function resolveSoa(host: string, done: Callback): void {
+  wire("querySOA", host, done);
+}
+export function resolveSrv(host: string, done: Callback): void {
+  wire("querySRV", host, done);
+}
+export function resolveTxt(host: string, done: Callback): void {
+  wire("queryTXT", host, done);
+}
+export function resolveTlsa(host: string, done: Callback): void {
+  wire("queryTLSA", host, done);
+}
+const dns = {
+  lookup,
+  lookupService,
+  promises,
+  ADDRCONFIG,
+  V4MAPPED,
+  ALL,
+  Resolver,
+  getServers,
+  setServers,
+  getDefaultResultOrder,
+  setDefaultResultOrder,
+  resolve,
+  resolve4,
+  resolve6,
+  reverse,
+  resolveAny,
+  resolveCaa,
+  resolveCname,
+  resolveMx,
+  resolveNaptr,
+  resolveNs,
+  resolvePtr,
+  resolveSoa,
+  resolveSrv,
+  resolveTxt,
+  resolveTlsa,
+};
+export { dns as default };

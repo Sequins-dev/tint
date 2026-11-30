@@ -15,6 +15,7 @@ const EVENT_BYTES = 48;
 const BATCH = 16;
 const USER = -10;
 const READ = -1;
+const WRITE = -2;
 const ADD = 1;
 const DELETE = 2;
 const CLEAR = 0x20;
@@ -123,14 +124,21 @@ export function createReactor(): NativeReactor {
   }
   return {
     control: queue,
-    watchReadable: (fd, token): void => {
+    register: (fd, token, mask): void => {
       ensureOpen();
       if (token === 0) throw new RangeError("reactor token zero is reserved");
-      change(queue, changes, fd, READ, ADD, 0, token);
+      if ((mask & 1) !== 0) change(queue, changes, fd, READ, ADD, 0, token);
+      try {
+        if ((mask & 2) !== 0) change(queue, changes, fd, WRITE, ADD, 0, token);
+      } catch (error) {
+        if ((mask & 1) !== 0) change(queue, changes, fd, READ, DELETE, 0, 0);
+        throw error;
+      }
     },
-    unwatchReadable: (fd): void => {
+    unregister: (fd, mask): void => {
       ensureOpen();
-      change(queue, changes, fd, READ, DELETE, 0, 0);
+      if ((mask & 1) !== 0) change(queue, changes, fd, READ, DELETE, 0, 0);
+      if ((mask & 2) !== 0) change(queue, changes, fd, WRITE, DELETE, 0, 0);
     },
     poll: (timeout, publish): void => {
       ensureOpen();
@@ -152,7 +160,20 @@ export function createReactor(): NativeReactor {
       if (received < 0)
         throw new Error("kevent poll failed: " + String(received));
       for (let i = 0; i < received; i++) {
-        publish(readU32LE(events, i * EVENT_BYTES + 24));
+        const base = i * EVENT_BYTES;
+        const filter = readU32LE(events, base + 8);
+        const lane = filter & 65535;
+        const flags = filter >>> 16;
+        const end = (flags & 32768) !== 0;
+        publish(
+          readU32LE(events, base + 24),
+          (lane === 65535 ? 1 : lane === 65534 ? 2 : 0) |
+            (end ? (lane === 65534 ? 16 : 4) : 0) |
+            ((flags & 16384) !== 0 ||
+            (end && readU32LE(events, base + 12) !== 0)
+              ? 8
+              : 0),
+        );
       }
     },
     close: (): void => {

@@ -49,9 +49,11 @@ export function createReactor(): NativeReactor {
   const events = new Uint8Array(eventBytes * BATCH);
   const wake = new Uint8Array(8);
 
-  function watch(fd: number, token: number): void {
+  function watch(fd: number, token: number, mask: number): void {
+    const flags =
+      ((mask & 1) !== 0 ? READ | 8192 : 0) | ((mask & 2) !== 0 ? 4 : 0);
     if (
-      !writeUnsigned(event, 0, 4, READ, "little").ok ||
+      !writeUnsigned(event, 0, 4, flags, "little").ok ||
       !writeUnsigned(event, offset, 4, token, "little").ok
     )
       throw new RangeError("invalid epoll registration");
@@ -59,7 +61,7 @@ export function createReactor(): NativeReactor {
     if (status < 0) throw new Error("epoll add failed: " + String(status));
   }
   try {
-    watch(control, 0);
+    watch(control, 0, 1);
   } catch (error) {
     close(control);
     close(queue);
@@ -72,12 +74,12 @@ export function createReactor(): NativeReactor {
   }
   return {
     control,
-    watchReadable: (fd, token): void => {
+    register: (fd, token, mask): void => {
       ensureOpen();
       if (token === 0) throw new RangeError("reactor token zero is reserved");
-      watch(fd, token);
+      watch(fd, token, mask);
     },
-    unwatchReadable: (fd): void => {
+    unregister: (fd, _interest): void => {
       ensureOpen();
       const status = epoll_ctl$delete(queue, DELETE, fd, 0);
       if (status < 0) throw new Error("epoll delete failed: " + String(status));
@@ -105,7 +107,17 @@ export function createReactor(): NativeReactor {
           if (status !== 8 && status !== WOULD_BLOCK)
             throw new Error("eventfd read failed: " + String(status));
         }
-        publish(token.value);
+        const flags = readUnsigned(events, i * eventBytes, 4, "little");
+        if (!flags.ok) throw "EPOLL_EVENT_LAYOUT";
+        const bits = flags.value;
+        publish(
+          token.value,
+          (bits & READ) |
+            ((bits & 4) !== 0 ? 2 : 0) |
+            ((bits & 8192) !== 0 ? 4 : 0) |
+            (bits & 8) |
+            ((bits & 16) !== 0 ? 20 : 0),
+        );
       }
     },
     close: (): void => {
