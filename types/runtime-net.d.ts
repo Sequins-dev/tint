@@ -88,7 +88,9 @@ declare module "node:net" {
     on(event: "close", listener: (hadError: boolean) => void): this;
     on(event: "close", listener: () => void): this;
   }
-  export class Server extends EventEmitter<ServerEvents> {
+  export class Server<
+    Events extends Record<keyof Events, unknown[]> = {},
+  > extends EventEmitter<ServerEvents & Events> {
     constructor(options?: ServerOpts, callback?: (socket: Socket) => void);
     readonly listening: boolean;
     maxConnections?: number;
