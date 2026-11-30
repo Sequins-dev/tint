@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { BindingSpec } from "../spec.ts";
 
-function includeDirectories(): string[] {
+export function opensslIncludeDirectories(): string[] {
   const override = process.env.TINT_OPENSSL_INCLUDE;
   if (override !== undefined) return [override];
   if (process.platform !== "darwin") return [];
@@ -27,7 +27,7 @@ export default {
   ],
   targets: ["darwin-arm64", "linux-arm64"],
   linuxX86_64: {},
-  includeDirectories: includeDirectories(),
+  includeDirectories: opensslIncludeDirectories(),
   headers: [
     "openssl/err.h",
     "openssl/evp.h",

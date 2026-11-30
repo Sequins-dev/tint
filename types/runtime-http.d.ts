@@ -121,7 +121,7 @@ declare module "node:http" {
     readonly method: string;
     readonly path: string;
     readonly host: string;
-    readonly protocol: "http:";
+    readonly protocol: string;
     readonly agent: Agent | false;
     readonly reusedSocket: boolean;
     readonly aborted: boolean;
@@ -157,6 +157,8 @@ declare module "node:http" {
   export class Agent {
     constructor(options?: AgentOptions);
     readonly options: AgentOptions;
+    readonly protocol: string;
+    readonly defaultPort: number;
     readonly keepAlive: boolean;
     readonly keepAliveMsecs: number;
     readonly totalSocketCount: number;
@@ -197,15 +199,19 @@ declare module "node:http" {
     request: IncomingMessage,
     response: ServerResponse,
   ) => void;
-  export class Server extends NetServer<{
-    request: [IncomingMessage, ServerResponse];
-    checkContinue: [IncomingMessage, ServerResponse];
-    checkExpectation: [IncomingMessage, ServerResponse];
-    upgrade: [IncomingMessage, Socket, Buffer];
-    connect: [IncomingMessage, Socket, Buffer];
-    clientError: [Error & { code?: string }, Socket];
-    timeout: [Socket];
-  }> {
+  export class Server<
+    Events extends Record<keyof Events, unknown[]> = {},
+  > extends NetServer<
+    Events & {
+      request: [IncomingMessage, ServerResponse];
+      checkContinue: [IncomingMessage, ServerResponse];
+      checkExpectation: [IncomingMessage, ServerResponse];
+      upgrade: [IncomingMessage, Socket, Buffer];
+      connect: [IncomingMessage, Socket, Buffer];
+      clientError: [Error & { code?: string }, Socket];
+      timeout: [Socket];
+    }
+  > {
     constructor(listener?: RequestListener);
     constructor(options: ServerOptions, listener?: RequestListener);
     headersTimeout: number;

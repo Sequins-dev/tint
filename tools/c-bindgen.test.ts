@@ -704,6 +704,7 @@ test("checked-in modules are emitted byte-identically from the checked-in facts"
     "libsystem",
     "linux-os",
     "memory",
+    "openssl-tls",
     "openssl3",
     "posix-fs",
     "posix-fs-errno",

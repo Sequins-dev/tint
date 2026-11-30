@@ -24,8 +24,13 @@ export default {
     "netinet/tcp.h",
     "arpa/inet.h",
     "netdb.h",
+    "net/if.h",
   ],
   prelude: `
+#define TINT_IP_MREQ_SIZE sizeof(struct ip_mreq)
+#define TINT_IP_MREQ_INTERFACE offsetof(struct ip_mreq, imr_interface)
+#define TINT_IPV6_MREQ_SIZE sizeof(struct ipv6_mreq)
+#define TINT_IPV6_MREQ_INTERFACE offsetof(struct ipv6_mreq, ipv6mr_interface)
 #define TINT_INET_SIZE sizeof(struct sockaddr_in)
 #define TINT_INET6_SIZE sizeof(struct sockaddr_in6)
 #define TINT_UNIX_ADDRESS_SIZE sizeof(struct sockaddr_un)
@@ -63,6 +68,25 @@ typedef struct { struct addrinfo *head; } TintAddressResult;
     "AF_INET6",
     "AF_UNIX",
     "SOCK_STREAM",
+    "SOCK_DGRAM",
+    "SO_BROADCAST",
+    "SO_RCVBUF",
+    "SO_SNDBUF",
+    "IPPROTO_IP",
+    "IP_TTL",
+    "IP_MULTICAST_TTL",
+    "IP_MULTICAST_LOOP",
+    "IP_ADD_MEMBERSHIP",
+    "IP_DROP_MEMBERSHIP",
+    "IPV6_UNICAST_HOPS",
+    "IPV6_MULTICAST_HOPS",
+    "IPV6_MULTICAST_LOOP",
+    "IPV6_JOIN_GROUP",
+    "IPV6_LEAVE_GROUP",
+    "TINT_IP_MREQ_SIZE",
+    "TINT_IP_MREQ_INTERFACE",
+    "TINT_IPV6_MREQ_SIZE",
+    "TINT_IPV6_MREQ_INTERFACE",
     "IPPROTO_TCP",
     "IPPROTO_IPV6",
     "IPV6_V6ONLY",
@@ -83,6 +107,7 @@ typedef struct { struct addrinfo *head; } TintAddressResult;
     "EALREADY",
     "EISCONN",
     "EADDRINUSE",
+    "EAFNOSUPPORT",
     "ECONNREFUSED",
     "ECONNRESET",
     "EPIPE",
@@ -119,6 +144,9 @@ typedef struct { struct addrinfo *head; } TintAddressResult;
     syscall("shutdown"),
     syscall("recv"),
     syscall("send"),
+    syscall("sendto", 4),
+    syscall("recvfrom", 4, 5),
+    "if_nametoindex",
     { name: "inet_pton", parameters: { 2: "Address" } },
     { name: "inet_ntop", parameters: { 1: "Address", 2: "Address" } },
     {

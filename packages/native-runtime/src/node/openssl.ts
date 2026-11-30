@@ -95,6 +95,8 @@ function resolveMacLibrary(path: string): string {
 }
 
 export interface OpenSSL {
+  readonly handle: LibraryHandle;
+  readonly path: string;
   readonly libraryContext: number;
   readonly digestFetch: ForeignFunction;
   readonly digestFree: ForeignFunction;
@@ -106,9 +108,8 @@ export interface OpenSSL {
 }
 
 function loadLibrary(path: string): OpenSSL {
-  const library = openLibrary(
-    TARGET_AAPCS64 === 0 ? resolveMacLibrary(path) : path,
-  );
+  const resolved = TARGET_AAPCS64 === 0 ? resolveMacLibrary(path) : path;
+  const library = openLibrary(resolved);
   try {
     const version = bind(library, "OPENSSL_version_major", major, []);
     invoke(version);
@@ -142,6 +143,8 @@ function loadLibrary(path: string): OpenSSL {
         throw new Error("OpenSSL symbol is unavailable");
     }
     const backend: OpenSSL = {
+      handle: library,
+      path: resolved,
       libraryContext: 0,
       digestFetch: bind(library, "EVP_MD_fetch", pointer, [
         pointer,

@@ -42,7 +42,9 @@ declare module "node:net" {
     close: [];
     drop: [];
   }
-  export class Socket extends Duplex<string | Uint8Array, Buffer> {
+  export class Socket<
+    Events extends Record<keyof Events, unknown[]> = {},
+  > extends Duplex<string | Uint8Array, Buffer, Events> {
     constructor(options?: SocketConstructorOpts);
     readonly connecting: boolean;
     readonly pending: boolean;

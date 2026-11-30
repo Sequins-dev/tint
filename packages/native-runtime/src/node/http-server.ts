@@ -245,11 +245,15 @@ export class Server extends NetServer {
           callback(req, res);
       });
     this.on("connection", (socket) => {
-      if (socket instanceof Socket) this.#accept(socket);
+      if (socket instanceof Socket)
+        this._acceptTransport(socket, (wrapped) => this.#accept(wrapped));
     });
     this.on("listening", () => {
       this.#closing = false;
     });
+  }
+  _acceptTransport(socket: Socket, accept: (socket: Socket) => void): void {
+    accept(socket);
   }
   #accept(socket: Socket): void {
     if (this.#options.noDelay !== false) socket.setNoDelay();

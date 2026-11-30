@@ -720,7 +720,7 @@ export interface DuplexOptions extends StreamOptions {
 
 export class Duplex extends Readable {
   readonly #sink: Writable;
-  readonly allowHalfOpen: boolean;
+  allowHalfOpen: boolean;
   constructor(options: DuplexOptions = {}) {
     super({
       ...options,
@@ -751,12 +751,13 @@ export class Duplex extends Readable {
     this.#sink.on("error", (error) => {
       this.destroy(failure(error));
     });
-    if (!this.allowHalfOpen)
-      this.once("end", () => {
-        turn(() => {
-          if (!this.writableEnded && !this.destroyed) this.end();
-        });
+    this.once("end", () => {
+      if (this.allowHalfOpen) return;
+      turn(() => {
+        if (!this.allowHalfOpen && !this.writableEnded && !this.destroyed)
+          this.end();
       });
+    });
   }
   _write(_chunk: unknown, _encoding: string, done: Completion): void {
     done(

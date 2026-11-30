@@ -64,6 +64,7 @@ export const unsafeForeignMemoryModules: readonly string[] = [
   "packages/native-runtime/src/node/sqlite-host.ts",
   "packages/native-runtime/src/node/compression-host.ts",
   "packages/native-runtime/src/node/net-host.ts",
+  "packages/native-runtime/src/node/tls-bindings.ts",
 
   "packages/native-runtime/src/node/zlib.ts",
   "packages/native-runtime/src/node/crypto-jobs.ts",
@@ -96,6 +97,8 @@ export function checkBoundaries(
     "http-message.ts",
     "http-parser.ts",
     "http-server.ts",
+    "tls-host.ts",
+    "tls-runtime.ts",
   ])
     builtinFiles.add("packages/native-runtime/src/node/" + file);
   const byName = new Map(packages.map((p) => [p.name, p]));

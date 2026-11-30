@@ -767,7 +767,7 @@ export function emitCCall(
     plan = foreignPlan(call),
     layout = plan.layout,
     target = cTarget();
-  // An indirect call's callee address comes first: convert
+  // An indirect call's callee address precedes the C arguments: convert
   // it into x15 (untouched by the helpers below) before any
   // argument register is loaded.
   const indirect = call.indirect === true,
@@ -793,7 +793,7 @@ export function emitCCall(
     if (state === undefined || dispatcher === undefined)
       throw "c-call state invariant";
     stateOperand = state;
-    operands = operands.slice(2);
+    operands = operands.slice(indirect ? 3 : 2);
     // Direct callbacks (no adapter): the failure notes and
     // their views follow the prototype's operands.
     const prototypeEnd = call.signature.parameters.length,
@@ -843,11 +843,11 @@ export function emitCCall(
     );
   }
   if (indirect) {
-    const callee = operands[0];
+    const callee = op.arguments[mayCallback ? 2 : 0];
     if (callee === undefined) throw "c-call callee invariant";
     numberToInteger(callee, 15, "usize");
     trapIf({ op: "cbz", width: 64, rt: 15 });
-    operands = operands.slice(1);
+    if (!mayCallback) operands = operands.slice(1);
   }
   function operand(index: number): number {
     const id = operands[index];

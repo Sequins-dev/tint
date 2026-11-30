@@ -549,11 +549,6 @@ export function expandForeignLibrary(
   for (const declaration of library.functions) {
     if (declaration === undefined) throw "foreign function invariant";
     if (declaration.signature.callClass !== "may-callback") continue;
-    if (lazy)
-      return {
-        ok: false,
-        error: declaration.name + ": optional libraries take no callbacks yet",
-      };
     importsCallbacks = true;
     for (const callback of declaration.callbacks ?? [])
       if (callback !== undefined && viewsRecords(callback)) importsViews = true;
@@ -678,28 +673,28 @@ export function expandForeignLibrary(
     if (directCount > 0)
       for (let extra = 0; extra < 2 + directViewCount; extra++)
         stateFirst.push("callback");
-    const call: ForeignCall = lazy
+    const targetCall: ForeignCall = lazy
       ? { ...direct, indirect: true }
-      : mayCallback
-        ? {
-            ...direct,
-            operands: stateFirst,
-            mayCallback: true,
-            callbacks: callbackPrototypes(declaration),
-            ...(directCount > 0 ? { directCallbacks: directs } : {}),
-          }
-        : direct;
+      : direct;
+    const call: ForeignCall = mayCallback
+      ? {
+          ...targetCall,
+          operands: stateFirst,
+          mayCallback: true,
+          callbacks: callbackPrototypes(declaration),
+          ...(directCount > 0 ? { directCallbacks: directs } : {}),
+        }
+      : targetCall;
     const wrapped = lazy || mayCallback || converts(declaration);
     const stubName = wrapped ? declaration.name + "$c" : declaration.name;
     const parameters = declaration.signature.parameters;
-    const rawParameters: string[] = lazy
-      ? ["target$: number"]
-      : mayCallback
-        ? [
-            "state$: Uint8Array",
-            "dispatcher$: (id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number) => number",
-          ]
-        : [];
+    const rawParameters: string[] = [];
+    if (mayCallback)
+      rawParameters.push(
+        "state$: Uint8Array",
+        "dispatcher$: (id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number) => number",
+      );
+    if (lazy) rawParameters.push("target$: number");
     for (let index = 0; index < parameters.length; index++) {
       const name = declaration.parameterNames[index],
         form = declaration.parameterForms[index],

@@ -103,6 +103,7 @@ export const foreignRuntimeModules = {
   nodeFsSyscalls: "packages/native-runtime/src/node/fs-syscalls.ts",
   nodeCryptoStreamHost:
     "packages/native-runtime/src/node/crypto-stream-host.ts",
+  nodeTlsBindings: "packages/native-runtime/src/node/tls-bindings.ts",
   nodeNetHost: "packages/native-runtime/src/node/net-host.ts",
   nodeCompression: "packages/native-runtime/src/node/compression-host.ts",
   nodeSqlite: "packages/native-runtime/src/node/sqlite-host.ts",

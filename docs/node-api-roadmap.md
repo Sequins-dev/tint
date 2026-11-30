@@ -219,6 +219,21 @@ The insecure parser, environment-driven proxy routing, alternate header
 serialization policies, and the wider set of Node HTTP tuning knobs are
 follow-ups. TLS and HTTPS are in M4.P3.
 
+M4.P3 adds ESM `node:tls`, `node:https`, and `node:dgram`. TLS uses
+OpenSSL memory BIOs over ordinary Tint sockets. It loads the versioned
+`libssl` beside the selected OpenSSL 3 `libcrypto` and rejects mixed
+providers. The default trust policy uses OpenSSL's system trust paths.
+Explicit CA lists replace that store. HTTPS reuses HTTP framing and Agent
+pooling, with connection keys scoped to TLS credentials and verification
+settings. UDP shares the descriptor reactor and uses generated POSIX
+socket bindings on all three targets.
+
+The initial TLS surface accepts PEM credentials and synchronous SNI
+context selection. PKCS#12, encrypted keys, asynchronous SNI selection,
+session resumption, and bundled root enumeration remain follow-ups.
+HTTP/2 negotiation belongs to M4.P4. Winsock and Windows trust-store
+integration remain platform follow-ups.
+
 ## Validation and delivery
 
 Rebase on current `origin/main` and open one focused PR per phase. Report

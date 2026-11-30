@@ -299,10 +299,10 @@ export function emitSysVCall(request: CallSite, layout: SysVCallLayout): void {
   const signature = prototype.signature;
   const transition = request.transition;
   const prefix = transition === undefined ? 0 : 2;
-  const extra = prototype.indirect === true ? 1 : prefix;
+  const extra = prefix + (prototype.indirect === true ? 1 : 0);
   if (transition !== undefined) transition.begin();
   if (prototype.indirect === true) {
-    toInteger(request, argument(0), 8, false, site + ":callee");
+    toInteger(request, argument(prefix), 8, false, site + ":callee");
     emit({ op: "test", dst: rax, src: rax });
     branch(emit, "e", trap);
     emit({ op: "mov", dst: staging(48), src: rax });

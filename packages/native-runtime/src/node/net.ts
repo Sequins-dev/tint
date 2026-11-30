@@ -1,7 +1,15 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "./events.ts";
 import { Duplex, type DuplexOptions, type Completion } from "./stream.ts";
-import { schedulingFunction } from "./scheduling.ts";
+import {
+  readReady,
+  writeReady,
+  peerEOF,
+  failed,
+  hangup,
+  watch,
+  type Watch,
+} from "./net-readiness.ts";
 import { invalidArgument } from "./coded-errors.ts";
 import { systemError } from "./fs-common.ts";
 import { unlinkSync } from "./fs-sync.ts";
@@ -22,12 +30,6 @@ import {
   socketError,
 } from "./net-host.ts";
 
-interface Watch {
-  ref(): void;
-  unref(): void;
-  close(): void;
-  update(mask: number): void;
-}
 type Listener = (...parameters: unknown[]) => unknown;
 type Address = { address: string; family: string; port: number };
 interface Endpoint {
@@ -49,26 +51,11 @@ interface ServerOptions {
   pauseOnConnect?: boolean;
   highWaterMark?: number;
 }
-const readReady = 1,
-  writeReady = 2,
-  peerEOF = 4,
-  failed = 8,
-  hangup = 16;
 const again = networkNumber("EAGAIN");
 const progress = networkNumber("EINPROGRESS");
 const already = networkNumber("EALREADY");
 const connected = networkNumber("EISCONN");
 
-function watch(
-  fd: number,
-  mask: number,
-  callback: (ready: number) => void,
-): Watch {
-  const register = schedulingFunction("watchFD");
-  if (typeof register !== "function")
-    throw new Error("Networking requires an active event loop");
-  return register(fd, mask, callback);
-}
 function property(object: unknown, name: string): unknown {
   return object !== null && typeof object === "object"
     ? Reflect.get(object, name)

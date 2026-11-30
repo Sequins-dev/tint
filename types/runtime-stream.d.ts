@@ -127,9 +127,13 @@ declare module "node:stream" {
     ): void;
     flush?(this: Transform<I, O>, callback: TransformCallback<O>): void;
   }
-  export class Duplex<I = unknown, O = unknown> extends Readable<O> {
+  export class Duplex<
+    I = unknown,
+    O = unknown,
+    Events extends Record<keyof Events, unknown[]> = {},
+  > extends Readable<O, Events> {
     constructor(options?: DuplexOptions);
-    readonly allowHalfOpen: boolean;
+    allowHalfOpen: boolean;
     readonly writable: boolean;
     readonly writableHighWaterMark: number;
     readonly writableObjectMode: boolean;
