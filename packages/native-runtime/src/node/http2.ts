@@ -1,0 +1,1071 @@
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "./events.ts";
+import { Duplex, type Completion } from "./stream.ts";
+import {
+  createServer as tcpServer,
+  connect as tcpConnect,
+  type Server as NetServer,
+  Socket,
+} from "./net.ts";
+import {
+  createServer as tlsServer,
+  connect as tlsConnect,
+  TLSSocket,
+  type ConnectionOptions,
+  type ServerOptions as TLSOptions,
+} from "./tls.ts";
+import { codedError } from "./coded-errors.ts";
+import { validateHeaderName, validateHeaderValue } from "./http-message.ts";
+import { HpackDecoder, encodeHpack } from "./http2-hpack.ts";
+
+export const constants = Object.freeze({
+  NGHTTP2_NO_ERROR: 0,
+  NGHTTP2_PROTOCOL_ERROR: 1,
+  NGHTTP2_INTERNAL_ERROR: 2,
+  NGHTTP2_FLOW_CONTROL_ERROR: 3,
+  NGHTTP2_SETTINGS_TIMEOUT: 4,
+  NGHTTP2_STREAM_CLOSED: 5,
+  NGHTTP2_FRAME_SIZE_ERROR: 6,
+  NGHTTP2_REFUSED_STREAM: 7,
+  NGHTTP2_CANCEL: 8,
+  NGHTTP2_COMPRESSION_ERROR: 9,
+  NGHTTP2_CONNECT_ERROR: 10,
+  NGHTTP2_ENHANCE_YOUR_CALM: 11,
+  NGHTTP2_INADEQUATE_SECURITY: 12,
+  NGHTTP2_HTTP_1_1_REQUIRED: 13,
+  HTTP2_HEADER_METHOD: ":method",
+  HTTP2_HEADER_PATH: ":path",
+  HTTP2_HEADER_STATUS: ":status",
+  HTTP2_HEADER_AUTHORITY: ":authority",
+  HTTP2_HEADER_SCHEME: ":scheme",
+  HTTP2_HEADER_CONTENT_TYPE: "content-type",
+  HTTP2_HEADER_CONTENT_LENGTH: "content-length",
+  HTTP_STATUS_OK: 200,
+  HTTP_STATUS_BAD_REQUEST: 400,
+  HTTP_STATUS_NOT_FOUND: 404,
+  HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
+});
+const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const maxFrame = 16384;
+const initialWindow = 65535;
+const maxWindow = 2147483647;
+const empty = Buffer.alloc(0);
+const banned = [
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "transfer-encoding",
+  "upgrade",
+  "http2-settings",
+];
+const pseudoHeaders = [
+  ":method",
+  ":scheme",
+  ":authority",
+  ":path",
+  ":status",
+  ":protocol",
+];
+
+function view(bytes: Uint8Array): DataView {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+function payload(...words: number[]): Buffer {
+  const data = Buffer.alloc(words.length * 4);
+  const fields = view(data);
+  for (let i = 0; i < words.length; i++) fields.setUint32(i * 4, words[i] ?? 0);
+  return data;
+}
+function frame(type: number, flags: number, id: number, data: Buffer): Buffer {
+  const out = Buffer.alloc(9 + data.length);
+  const wire = view(out);
+  wire.setUint32(0, data.length * 256 + type);
+  out[4] = flags;
+  wire.setUint32(5, id);
+  out.set(data, 9);
+  return out;
+}
+type HeaderValue = string | number | readonly string[];
+export type OutgoingHttpHeaders = Readonly<
+  Record<string, HeaderValue | undefined>
+>;
+export type IncomingHttpHeaders = Record<
+  string,
+  string | number | string[] | undefined
+>;
+type Field = readonly [string, string];
+function outgoing(headers: OutgoingHttpHeaders, trailers = false): Field[] {
+  const fields: Field[] = [];
+  const pseudo = new Set<string>();
+  for (const raw of Object.keys(headers)) {
+    const value = headers[raw];
+    if (value === undefined) continue;
+    const name = raw.toLowerCase();
+    if (name.startsWith(":")) {
+      if (
+        trailers ||
+        !pseudoHeaders.includes(name) ||
+        pseudo.has(name) ||
+        Array.isArray(value)
+      )
+        throw codedError(
+          new TypeError("Invalid pseudo-header " + name),
+          "ERR_HTTP2_INVALID_PSEUDOHEADER",
+        );
+      pseudo.add(name);
+    } else validateHeaderName(name);
+    const values: readonly string[] =
+      typeof value === "number" || typeof value === "string"
+        ? [String(value)]
+        : value;
+    for (const field of values) {
+      validateHeaderValue(name, field);
+      if (
+        banned.includes(name) ||
+        (name === "te" && field.toLowerCase() !== "trailers")
+      )
+        throw codedError(
+          new TypeError("Invalid HTTP/2 header " + name),
+          "ERR_HTTP2_INVALID_CONNECTION_HEADERS",
+        );
+      fields.push([name, field]);
+    }
+  }
+  return fields
+    .filter(([key]) => key.startsWith(":"))
+    .concat(fields.filter(([key]) => !key.startsWith(":")));
+}
+function incoming(
+  fields: Field[],
+  kind: "request" | "response" | "trailers",
+): IncomingHttpHeaders {
+  const result: IncomingHttpHeaders = Object.create(null);
+  let regular = false;
+  for (const [name, value] of fields) {
+    if (
+      banned.includes(name) ||
+      name.toLowerCase() !== name ||
+      (name === "te" && value !== "trailers")
+    )
+      throw new Error("Invalid HTTP/2 field");
+    validateHeaderValue(name, value);
+    if (name.startsWith(":")) {
+      if (
+        regular ||
+        result[name] !== undefined ||
+        !pseudoHeaders.includes(name) ||
+        kind === "trailers"
+      )
+        throw new Error("Invalid HTTP/2 pseudo-header");
+      if ((name === ":status") === (kind === "request"))
+        throw new Error("Unexpected HTTP/2 pseudo-header");
+      if (name === ":status" && !/^[1-5][0-9][0-9]$/.test(value))
+        throw new Error("Invalid HTTP/2 status");
+      result[name] = name === ":status" ? Number(value) : value;
+    } else {
+      validateHeaderName(name);
+      regular = true;
+      const previous = result[name];
+      if (name === "set-cookie")
+        result[name] = (Array.isArray(previous) ? previous : []).concat([
+          value,
+        ]);
+      else if (typeof previous === "string")
+        result[name] = previous + (name === "cookie" ? "; " : ", ") + value;
+      else result[name] = value;
+    }
+  }
+  if (
+    kind === "request" &&
+    (result[":method"] === undefined ||
+      (result[":method"] !== "CONNECT" &&
+        (result[":scheme"] === undefined || result[":path"] === undefined)))
+  )
+    throw new Error("Missing HTTP/2 request pseudo-header");
+  if (kind === "response" && result[":status"] === undefined)
+    throw new Error("Missing HTTP/2 response status");
+  return result;
+}
+
+export interface Settings {
+  headerTableSize?: number;
+  enablePush?: boolean;
+  maxConcurrentStreams?: number;
+  initialWindowSize?: number;
+  maxFrameSize?: number;
+  maxHeaderListSize?: number;
+  enableConnectProtocol?: boolean;
+}
+type Setting =
+  | "headerTableSize"
+  | "enablePush"
+  | "maxConcurrentStreams"
+  | "initialWindowSize"
+  | "maxFrameSize"
+  | "maxHeaderListSize"
+  | "enableConnectProtocol";
+const settingsKeys: readonly (Setting | null)[] = [
+  null,
+  "headerTableSize",
+  "enablePush",
+  "maxConcurrentStreams",
+  "initialWindowSize",
+  "maxFrameSize",
+  "maxHeaderListSize",
+  null,
+  "enableConnectProtocol",
+];
+function boolSetting(key: Setting): boolean {
+  return key === "enablePush" || key === "enableConnectProtocol";
+}
+function settingValue(key: Setting, value: number): void {
+  if (
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > 0xffffffff ||
+    (boolSetting(key) && value > 1) ||
+    (key === "initialWindowSize" && value > maxWindow) ||
+    (key === "maxFrameSize" && (value < maxFrame || value > 0xffffff))
+  )
+    throw new RangeError("Invalid HTTP/2 setting " + key);
+}
+export function getDefaultSettings(): Settings {
+  return {
+    headerTableSize: 4096,
+    enablePush: true,
+    initialWindowSize: initialWindow,
+    maxFrameSize: maxFrame,
+    maxHeaderListSize: 65535,
+    enableConnectProtocol: false,
+  };
+}
+export function getPackedSettings(settings: Settings): Buffer {
+  const entries: [number, number][] = [];
+  for (let id = 1; id < settingsKeys.length; id++) {
+    const key = settingsKeys[id];
+    if (key == null) continue;
+    const value = settings[key];
+    if (value === undefined) continue;
+    if (
+      boolSetting(key) ? typeof value !== "boolean" : typeof value !== "number"
+    )
+      throw new TypeError("Invalid HTTP/2 setting " + key);
+    settingValue(key, Number(value));
+    entries.push([id, Number(value)]);
+  }
+  const bytes = Buffer.alloc(entries.length * 6);
+  const values = view(bytes);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry === undefined) throw new Error("HTTP/2 settings invariant");
+    values.setUint16(i * 6, entry[0]);
+    values.setUint32(i * 6 + 2, entry[1]);
+  }
+  return bytes;
+}
+export function getUnpackedSettings(
+  bytes: Uint8Array,
+  options: { validate?: boolean } = {},
+): Settings {
+  if (bytes.length % 6 !== 0) throw new Error("Invalid SETTINGS frame size");
+  const values = view(bytes);
+  const result: Record<string, number | boolean> = {};
+  for (let i = 0; i < bytes.length; i += 6) {
+    const key = settingsKeys[values.getUint16(i)];
+    if (key == null) continue;
+    const value = values.getUint32(i + 2);
+    if (options.validate === true) settingValue(key, value);
+    result[key] = boolSetting(key) ? value === 1 : value;
+  }
+  return result;
+}
+
+type Listener = (...args: unknown[]) => void;
+export interface SessionOptions extends ConnectionOptions {
+  settings?: Settings;
+  createConnection?: (authority: URL, options: SessionOptions) => Socket;
+}
+export interface ServerOptions extends TLSOptions {
+  settings?: Settings;
+  allowHTTP1?: boolean;
+}
+interface PendingWrite {
+  data: Buffer;
+  offset: number;
+  done: Completion;
+}
+export class Http2Stream extends Duplex {
+  readonly session: Http2Session;
+  readonly id: number;
+  readonly #server: boolean;
+  #sentHeaders: false | OutgoingHttpHeaders = false;
+  #receivedHeaders = false;
+  #remoteClosed = false;
+  #localClosed = false;
+  #rstCode = 0;
+  #readWindow = initialWindow;
+  #credit = 0;
+  #write: PendingWrite | undefined;
+  _sendWindow: number;
+  constructor(session: Http2Session, id: number, server: boolean) {
+    super({ allowHalfOpen: true });
+    this.session = session;
+    this.id = id;
+    this.#server = server;
+    this._sendWindow =
+      session.remoteSettings.initialWindowSize ?? initialWindow;
+    this.#readWindow = session.localSettings.initialWindowSize ?? initialWindow;
+  }
+  get headersSent(): boolean {
+    return this.#sentHeaders !== false;
+  }
+  get sentHeaders(): OutgoingHttpHeaders | undefined {
+    return this.#sentHeaders || undefined;
+  }
+  get rstCode(): number {
+    return this.#rstCode;
+  }
+  get pending(): boolean {
+    return this.session.connecting;
+  }
+  respond(
+    headers: OutgoingHttpHeaders = {},
+    options: { endStream?: boolean } = {},
+  ): void {
+    if (!this.#server || this.headersSent)
+      throw codedError(
+        new Error("Response headers already sent"),
+        "ERR_HTTP2_HEADERS_SENT",
+      );
+    const fields = { ...headers, ":status": headers[":status"] ?? 200 };
+    const status = Number(fields[":status"]);
+    if (!Number.isInteger(status) || status < 200 || status > 599)
+      throw new RangeError("Invalid HTTP/2 status");
+    this._headers(
+      fields,
+      options.endStream === true || status === 204 || status === 304,
+    );
+    if (this.#localClosed) this.end();
+  }
+  additionalHeaders(headers: OutgoingHttpHeaders): void {
+    const status = Number(headers[":status"]);
+    if (
+      !this.#server ||
+      this.headersSent ||
+      !Number.isInteger(status) ||
+      status < 100 ||
+      status > 199 ||
+      status === 101
+    )
+      throw new Error("Invalid informational HTTP/2 headers");
+    this.session._headerFrame(this.id, outgoing(headers), false);
+  }
+  _headers(headers: OutgoingHttpHeaders, end: boolean): void {
+    this.session._headerFrame(this.id, outgoing(headers), end);
+    this.#sentHeaders = headers;
+    if (end) this.#localClosed = true;
+  }
+  _receiveHeaders(fields: Field[], flags: number): void {
+    const first = !this.#receivedHeaders;
+    const kind = !first ? "trailers" : this.#server ? "request" : "response";
+    const headers = incoming(fields, kind);
+    if (
+      first &&
+      !this.#server &&
+      typeof headers[":status"] === "number" &&
+      headers[":status"] < 200
+    ) {
+      this.emit("headers", headers, flags, fields.flat());
+      return;
+    }
+    this.#receivedHeaders = true;
+    if (!first) this.emit("trailers", headers, flags, fields.flat());
+    else if (this.#server)
+      this.session._incoming(this, headers, flags, fields.flat());
+    else this.emit("response", headers, flags, fields.flat());
+    if ((flags & 1) !== 0) this._receiveEnd();
+  }
+  _receiveData(data: Buffer, wireBytes: number): void {
+    if (!this.#receivedHeaders || this.#remoteClosed)
+      throw new Error("Unexpected HTTP/2 DATA");
+    this.#readWindow -= wireBytes;
+    if (this.#readWindow < 0) throw new Error("HTTP/2 stream window exceeded");
+    this.#credit += wireBytes;
+    if (data.length === 0 || this.push(data)) this._read(0);
+  }
+  _receiveEnd(): void {
+    if (this.#remoteClosed) throw new Error("HTTP/2 stream already ended");
+    this.#remoteClosed = true;
+    this.push(null);
+  }
+  override _read(_size: number): void {
+    if (this.#credit === 0) return;
+    const credit = this.#credit;
+    this.#credit = 0;
+    this.#readWindow += credit;
+    if (!this.#remoteClosed) this.session._send(8, 0, this.id, payload(credit));
+  }
+  override _write(chunk: unknown, _encoding: string, done: Completion): void {
+    if (this.#localClosed) {
+      done(new Error("HTTP/2 stream already ended"));
+      return;
+    }
+    if (this.#server && !this.headersSent) this.respond();
+    if (!(chunk instanceof Uint8Array)) {
+      done(new TypeError("Expected HTTP/2 stream bytes"));
+      return;
+    }
+    this.#write = { data: Buffer.from(chunk), offset: 0, done };
+    this._flushData();
+  }
+  _flushData(): void {
+    const job = this.#write;
+    if (job === undefined || this.destroyed) return;
+    const remaining = job.data.length - job.offset;
+    if (remaining === 0) {
+      this.#write = undefined;
+      job.done();
+      return;
+    }
+    const size = this.session._takeSendWindow(
+      Math.min(remaining, this._sendWindow),
+    );
+    if (size <= 0) return;
+    const at = job.offset;
+    job.offset += size;
+    this._sendWindow -= size;
+    this.session._send(
+      0,
+      0,
+      this.id,
+      job.data.subarray(at, at + size),
+      (error) => {
+        if (error) {
+          this.#write = undefined;
+          job.done(error);
+        } else this._flushData();
+      },
+    );
+  }
+  override _final(done: Completion): void {
+    if (this.#localClosed) {
+      done();
+      return;
+    }
+    if (this.#server && !this.headersSent) this.respond();
+    this.#localClosed = true;
+    this.session._send(0, 1, this.id, empty, done);
+  }
+  override _destroy(error: Error | null, done: Completion): void {
+    this.session._retire(
+      this,
+      !this.#remoteClosed || !this.#localClosed,
+      this.#rstCode || constants.NGHTTP2_CANCEL,
+    );
+    done(error);
+  }
+  _reset(code: number): void {
+    this.#rstCode = code;
+    this.#remoteClosed = true;
+    this.#localClosed = true;
+    if (code !== 0 && code !== constants.NGHTTP2_CANCEL)
+      this.destroy(
+        codedError(
+          new Error("HTTP/2 stream reset with code " + code),
+          "ERR_HTTP2_STREAM_ERROR",
+        ),
+      );
+    else this.destroy();
+  }
+  close(code = 0, callback?: Listener): void {
+    if (callback !== undefined) this.once("close", callback);
+    if (!this.destroyed) {
+      this.session._send(3, 0, this.id, payload(code));
+      this._reset(code);
+    }
+  }
+}
+
+interface HeaderBlock {
+  id: number;
+  flags: number;
+  fragments: Buffer[];
+  size: number;
+}
+export class Http2Session extends EventEmitter {
+  readonly socket: Socket;
+  readonly type: number;
+  readonly #authority: URL | null;
+  readonly #decoder: HpackDecoder;
+  readonly #streams = new Map<number, Http2Stream>();
+  readonly #settingsCallbacks: Array<
+    (error: Error | null, settings: Settings, duration: number) => void
+  > = [];
+  readonly #outgoing: Buffer[] = [];
+  #bytes = empty;
+  #header: HeaderBlock | null = null;
+  #prefaceOffset = 0;
+  #peerSettings = false;
+  #next = 1;
+  #last = 0;
+  #closed = false;
+  #destroyed = false;
+  #connecting: boolean;
+  #sendWindow = initialWindow;
+  #receiveWindow = initialWindow;
+  #shutdownStarted = false;
+  #localSettings: Settings;
+  #remoteSettings = getDefaultSettings();
+  #ping: {
+    data: Buffer;
+    start: number;
+    done: (error: Error | null, duration: number, data: Buffer) => void;
+  } | null = null;
+  constructor(
+    socket: Socket,
+    authority: URL | null,
+    options: { settings?: Settings },
+  ) {
+    super();
+    this.socket = socket;
+    this.#authority = authority;
+    this.type = authority === null ? 0 : 1;
+    this.#connecting = authority !== null;
+    this.#localSettings = { ...getDefaultSettings(), ...options.settings };
+    if (authority !== null) this.#localSettings.enablePush = false;
+    this.#decoder = new HpackDecoder(this.#localSettings.headerTableSize);
+    const settings = { ...options.settings };
+    if (authority !== null) settings.enablePush = false;
+    else delete settings.enablePush;
+    const initial = getPackedSettings(settings);
+    socket.on("data", (chunk) => {
+      if (chunk instanceof Uint8Array) this.#receive(Buffer.from(chunk));
+      else this.destroy(new TypeError("Expected HTTP/2 transport bytes"));
+    });
+    socket.on("error", (error) =>
+      this.destroy(error instanceof Error ? error : new Error(String(error))),
+    );
+    socket.on("end", () => socket.end());
+    socket.on("close", () => {
+      this.#destroyed = true;
+      for (const stream of this.#streams.values())
+        stream._reset(constants.NGHTTP2_CANCEL);
+      this.emit("close");
+    });
+    this.#settingsCallbacks.push(() => {});
+    const ready = (): void => {
+      this.#connecting = false;
+      if (authority !== null) socket.write(preface);
+      socket.write(frame(4, 0, 0, initial));
+      for (const data of this.#outgoing) socket.write(data);
+      this.#outgoing.length = 0;
+      this.emit("connect", this, socket);
+    };
+    if (authority === null) ready();
+    else if (authority.protocol === "https:")
+      socket.once("secureConnect", () => {
+        if (!(socket instanceof TLSSocket) || socket.alpnProtocol !== "h2") {
+          this.destroy(
+            codedError(
+              new Error("Peer did not negotiate h2"),
+              "ERR_HTTP2_ERROR",
+            ),
+          );
+          return;
+        }
+        ready();
+      });
+    else if (socket.connecting) socket.once("connect", ready);
+    else queueMicrotask(ready);
+  }
+  get connecting(): boolean {
+    return this.#connecting;
+  }
+  get destroyed(): boolean {
+    return this.#destroyed;
+  }
+  get closed(): boolean {
+    return this.#closed;
+  }
+  get localSettings(): Settings {
+    return { ...this.#localSettings };
+  }
+  get remoteSettings(): Settings {
+    return { ...this.#remoteSettings };
+  }
+  get pendingSettingsAck(): boolean {
+    return this.#settingsCallbacks.length > 0;
+  }
+  get encrypted(): boolean {
+    return this.#authority?.protocol === "https:" || "encrypted" in this.socket;
+  }
+  get alpnProtocol(): string {
+    return this.encrypted ? "h2" : "h2c";
+  }
+  request(
+    headers: OutgoingHttpHeaders = {},
+    options: { endStream?: boolean; signal?: AbortSignal } = {},
+  ): Http2Stream {
+    const authority = this.#authority;
+    if (
+      authority === null ||
+      this.#closed ||
+      this.#destroyed ||
+      this.#next > maxWindow
+    )
+      throw codedError(
+        new Error("HTTP/2 session is closed"),
+        "ERR_HTTP2_INVALID_SESSION",
+      );
+    const method = headers[":method"] ?? "GET";
+    const fields: OutgoingHttpHeaders =
+      method === "CONNECT"
+        ? {
+            ":method": method,
+            ":authority": authority.host,
+            ...headers,
+          }
+        : {
+            ":method": method,
+            ":path": "/",
+            ":scheme": authority.protocol.slice(0, -1),
+            ":authority": authority.host,
+            ...headers,
+          };
+    outgoing(fields);
+    const id = this.#next;
+    this.#next += 2;
+    const stream = new Http2Stream(this, id, false);
+    this.#streams.set(id, stream);
+    const end =
+      options.endStream ??
+      (method === "GET" || method === "HEAD" || method === "DELETE");
+    stream._headers(fields, end);
+    if (end) stream.end();
+    if (options.signal !== undefined) {
+      const signal = options.signal;
+      const abort = (): void => stream.close(constants.NGHTTP2_CANCEL);
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) queueMicrotask(abort);
+      stream.once("close", () => signal.removeEventListener("abort", abort));
+    }
+    return stream;
+  }
+  _send(
+    type: number,
+    flags: number,
+    id: number,
+    bytes: Buffer,
+    done?: Completion,
+  ): void {
+    if (this.#destroyed) {
+      done?.(new Error("HTTP/2 session destroyed"));
+      return;
+    }
+    const data = frame(type, flags, id, bytes);
+    if (this.#connecting) {
+      this.#outgoing.push(data);
+      done?.();
+    } else if (done === undefined) this.socket.write(data);
+    else this.socket.write(data, done);
+  }
+  _headerFrame(id: number, fields: Field[], end: boolean): void {
+    const encoded = encodeHpack(fields);
+    const size = this.#remoteSettings.maxFrameSize ?? maxFrame;
+    this._send(
+      1,
+      (end ? 1 : 0) | (encoded.length <= size ? 4 : 0),
+      id,
+      encoded.subarray(0, size),
+    );
+    for (let offset = size; offset < encoded.length; offset += size)
+      this._send(
+        9,
+        offset + size >= encoded.length ? 4 : 0,
+        id,
+        encoded.subarray(offset, offset + size),
+      );
+  }
+  _takeSendWindow(available: number): number {
+    const size = Math.max(
+      0,
+      Math.min(
+        available,
+        this.#sendWindow,
+        this.#remoteSettings.maxFrameSize ?? maxFrame,
+      ),
+    );
+    this.#sendWindow -= size;
+    return size;
+  }
+  _incoming(
+    stream: Http2Stream,
+    headers: IncomingHttpHeaders,
+    flags: number,
+    raw: string[],
+  ): void {
+    this.emit("stream", stream, headers, flags, raw);
+  }
+  _retire(stream: Http2Stream, reset: boolean, code: number): void {
+    if (reset) this._send(3, 0, stream.id, payload(code));
+    this.#streams.delete(stream.id);
+    this.#maybeClose();
+  }
+  settings(
+    values: Settings,
+    callback?: (
+      error: Error | null,
+      settings: Settings,
+      duration: number,
+    ) => void,
+  ): void {
+    const data = getPackedSettings(values);
+    // Initial receive window and table limits are negotiated at construction.
+    if (
+      values.headerTableSize !== undefined ||
+      values.initialWindowSize !== undefined ||
+      values.maxFrameSize !== undefined
+    )
+      throw new Error(
+        "Changing HTTP/2 framing settings after connection is unsupported",
+      );
+    this.#localSettings = { ...this.#localSettings, ...values };
+    this.#settingsCallbacks.push(callback ?? (() => {}));
+    this._send(4, 0, 0, data);
+  }
+  ping(
+    payloadOrCallback:
+      | Uint8Array
+      | ((err: Error | null, duration: number, bytes: Buffer) => void),
+    callback?: (err: Error | null, duration: number, bytes: Buffer) => void,
+  ): boolean {
+    const bytes =
+      typeof payloadOrCallback === "function"
+        ? Buffer.alloc(8)
+        : Buffer.from(payloadOrCallback);
+    const done =
+      typeof payloadOrCallback === "function" ? payloadOrCallback : callback;
+    if (bytes.length !== 8 || done === undefined)
+      throw new TypeError("Invalid HTTP/2 ping");
+    if (this.#closed || this.#destroyed || this.#ping !== null) return false;
+    this.#ping = { data: bytes, start: Date.now(), done };
+    this._send(6, 0, 0, bytes);
+    return true;
+  }
+  goaway(code = 0, lastStreamID = this.#last, opaqueData?: Uint8Array): void {
+    this._send(
+      7,
+      0,
+      0,
+      opaqueData === undefined
+        ? payload(lastStreamID, code)
+        : Buffer.concat([payload(lastStreamID, code), opaqueData]),
+    );
+  }
+  close(callback?: Listener): void {
+    if (callback !== undefined) this.once("close", callback);
+    if (!this.#closed && !this.#destroyed) {
+      this.#closed = true;
+      this.goaway();
+      this.#maybeClose();
+    }
+  }
+  destroy(
+    error?: Error,
+    code = error === undefined ? 0 : constants.NGHTTP2_INTERNAL_ERROR,
+  ): void {
+    if (this.#destroyed) return;
+    this.#destroyed = true;
+    this.#closed = true;
+    for (const stream of this.#streams.values())
+      stream._reset(constants.NGHTTP2_CANCEL);
+    this.#streams.clear();
+    const ping = this.#ping;
+    this.#ping = null;
+    ping?.done(error ?? new Error("HTTP/2 session closed"), 0, ping.data);
+    if (error !== undefined) this.emit("error", error);
+    if (this.#connecting || code === 0) this.socket.destroy();
+    else this.socket.end(frame(7, 0, 0, payload(this.#last, code)));
+  }
+  ref(): void {
+    this.socket.ref();
+  }
+  unref(): void {
+    this.socket.unref();
+  }
+  setTimeout(milliseconds: number, callback?: Listener): Http2Session {
+    this.socket.setTimeout(milliseconds, () => {
+      if (callback !== undefined) callback();
+      this.emit("timeout");
+    });
+    return this;
+  }
+  #maybeClose(): void {
+    if (
+      this.#closed &&
+      !this.#destroyed &&
+      !this.#shutdownStarted &&
+      this.#streams.size === 0
+    ) {
+      this.#shutdownStarted = true;
+      this.socket.end();
+    }
+  }
+  #receive(chunk: Buffer): void {
+    try {
+      if (this.#destroyed) return;
+      this.#bytes = Buffer.concat([this.#bytes, chunk]);
+      if (this.#authority === null && this.#prefaceOffset < preface.length) {
+        const length = Math.min(
+          this.#bytes.length,
+          preface.length - this.#prefaceOffset,
+        );
+        if (
+          this.#bytes.toString("latin1", 0, length) !==
+          preface.slice(this.#prefaceOffset, this.#prefaceOffset + length)
+        )
+          throw new Error("Invalid HTTP/2 client preface");
+        this.#prefaceOffset += length;
+        this.#bytes = this.#bytes.subarray(length);
+        if (this.#prefaceOffset < preface.length) return;
+      }
+      while (this.#bytes.length >= 9 && !this.#destroyed) {
+        const wire = view(this.#bytes);
+        const length = wire.getUint32(0) >>> 8;
+        if (length > (this.#localSettings.maxFrameSize ?? maxFrame))
+          throw new Error("HTTP/2 frame exceeds maximum size");
+        if (this.#bytes.length < 9 + length) return;
+        const type = this.#bytes[3] ?? 0;
+        const flags = this.#bytes[4] ?? 0;
+        const id = wire.getUint32(5) & maxWindow;
+        const data = this.#bytes.subarray(9, 9 + length);
+        this.#bytes = this.#bytes.subarray(9 + length);
+        if (!this.#peerSettings && (type !== 4 || (flags & 1) !== 0))
+          throw new Error("Expected initial HTTP/2 SETTINGS");
+        if (this.#header !== null && (type !== 9 || id !== this.#header.id))
+          throw new Error("Interleaved HTTP/2 header block");
+        this.#frame(type, flags, id, data);
+      }
+    } catch (error) {
+      this.destroy(
+        codedError(
+          new Error(error instanceof Error ? error.message : String(error)),
+          "ERR_HTTP2_ERROR",
+        ),
+        constants.NGHTTP2_PROTOCOL_ERROR,
+      );
+    }
+  }
+  #frame(type: number, flags: number, id: number, data: Buffer): void {
+    const stream = this.#streams.get(id);
+    const wire = view(data);
+    if (type === 4) {
+      if (id !== 0) throw new Error("SETTINGS frame on a stream");
+      if ((flags & 1) !== 0) {
+        const done = this.#settingsCallbacks.shift();
+        if (data.length !== 0 || done === undefined)
+          throw new Error("Unexpected SETTINGS acknowledgement");
+        done(null, this.localSettings, 0);
+        this.emit("localSettings", this.localSettings);
+      } else {
+        this.#peerSettings = true;
+        const values = getUnpackedSettings(data, { validate: true });
+        if (this.#authority !== null && values.enablePush !== undefined)
+          throw new Error("A server cannot advertise ENABLE_PUSH");
+        if (values.initialWindowSize !== undefined) {
+          const delta =
+            values.initialWindowSize -
+            (this.#remoteSettings.initialWindowSize ?? initialWindow);
+          for (const item of this.#streams.values()) item._sendWindow += delta;
+        }
+        this.#remoteSettings = { ...this.#remoteSettings, ...values };
+        this._send(4, 1, 0, empty);
+        this.emit("remoteSettings", this.remoteSettings);
+        for (const item of this.#streams.values()) item._flushData();
+      }
+    } else if (type === 0) {
+      if (id === 0) throw new Error("DATA frame requires a stream");
+      this.#receiveWindow -= data.length;
+      if (this.#receiveWindow < 0)
+        throw new Error("HTTP/2 connection window exceeded");
+      const content = this.#unpadded(data, flags, false);
+      if (stream !== undefined) {
+        stream._receiveData(content, data.length);
+        if ((flags & 1) !== 0) stream._receiveEnd();
+      } else this._send(3, 0, id, payload(constants.NGHTTP2_STREAM_CLOSED));
+      if (data.length !== 0) {
+        this.#receiveWindow += data.length;
+        this._send(8, 0, 0, payload(data.length));
+      }
+    } else if (type === 1) {
+      if (id === 0) throw new Error("HEADERS frame requires a stream");
+      const fragment = this.#unpadded(data, flags, (flags & 32) !== 0);
+      this.#header = {
+        id,
+        flags,
+        fragments: [fragment],
+        size: fragment.length,
+      };
+      if ((flags & 4) !== 0) this.#deliver();
+    } else if (type === 9) {
+      const block = this.#header;
+      if (block === null) throw new Error("Unexpected CONTINUATION");
+      block.size += data.length;
+      if (block.size > 65536) throw new Error("HTTP/2 header block too large");
+      block.fragments.push(data);
+      if ((flags & 4) !== 0) this.#deliver();
+    } else if (type === 8) {
+      if (data.length !== 4)
+        throw new Error("Invalid WINDOW_UPDATE frame size");
+      const increment = wire.getUint32(0) & maxWindow;
+      if (increment === 0) throw new Error("Invalid WINDOW_UPDATE increment");
+      if (id === 0) {
+        this.#sendWindow += increment;
+        if (this.#sendWindow > maxWindow)
+          throw new Error("HTTP/2 connection window overflow");
+        for (const item of this.#streams.values()) item._flushData();
+      } else if (stream !== undefined) {
+        stream._sendWindow += increment;
+        if (stream._sendWindow > maxWindow)
+          throw new Error("HTTP/2 stream window overflow");
+        stream._flushData();
+      }
+    } else if (type === 3) {
+      if (id === 0 || data.length !== 4)
+        throw new Error("Invalid RST_STREAM frame");
+      stream?._reset(wire.getUint32(0));
+    } else if (type === 6) {
+      if (id !== 0 || data.length !== 8) throw new Error("Invalid PING frame");
+      if ((flags & 1) === 0) {
+        this._send(6, 1, 0, data);
+        this.emit("ping", data);
+      } else {
+        const ping = this.#ping;
+        if (
+          ping !== null &&
+          data.every((byte, index) => byte === ping.data[index])
+        ) {
+          this.#ping = null;
+          ping.done(null, Date.now() - ping.start, data);
+        }
+      }
+    } else if (type === 7) {
+      if (id !== 0 || data.length < 8) throw new Error("Invalid GOAWAY frame");
+      const last = wire.getUint32(0) & maxWindow;
+      const code = wire.getUint32(4);
+      this.#closed = true;
+      this.emit("goaway", code, last, data.subarray(8));
+      for (const item of this.#streams.values())
+        if (this.#authority !== null && item.id > last)
+          item._reset(constants.NGHTTP2_REFUSED_STREAM);
+      this.#maybeClose();
+    } else if (type === 5) throw new Error("HTTP/2 server push is disabled");
+  }
+  #unpadded(data: Buffer, flags: number, priority: boolean): Buffer {
+    const padded = (flags & 8) !== 0;
+    const padding = padded ? data[0] : 0;
+    const offset = (padded ? 1 : 0) + (priority ? 5 : 0);
+    if (padding === undefined || offset + padding > data.length)
+      throw new Error("Invalid HTTP/2 padding");
+    return data.subarray(offset, data.length - padding);
+  }
+  #deliver(): void {
+    const block = this.#header;
+    if (block === null) throw new Error("HTTP/2 header block invariant");
+    this.#header = null;
+    const fields = this.#decoder.decode(Buffer.concat(block.fragments));
+    let stream = this.#streams.get(block.id);
+    if (stream === undefined) {
+      if (
+        this.#authority !== null ||
+        block.id % 2 !== 1 ||
+        block.id <= this.#last
+      )
+        throw new Error("Unexpected HTTP/2 stream identifier");
+      this.#last = block.id;
+      if (
+        this.#closed ||
+        this.#streams.size >=
+          (this.#localSettings.maxConcurrentStreams ?? Infinity)
+      ) {
+        this._send(3, 0, block.id, payload(constants.NGHTTP2_REFUSED_STREAM));
+        return;
+      }
+      stream = new Http2Stream(this, block.id, true);
+      this.#streams.set(block.id, stream);
+    }
+    stream._receiveHeaders(fields, block.flags);
+  }
+}
+function attach(
+  server: NetServer,
+  secure: boolean,
+  options: ServerOptions,
+): NetServer {
+  server.on(secure ? "secureConnection" : "connection", (input: unknown) => {
+    if (!(input instanceof Socket))
+      throw new TypeError("Expected HTTP/2 transport socket");
+    const socket = input;
+    if (
+      secure &&
+      (!(socket instanceof TLSSocket) || socket.alpnProtocol !== "h2")
+    ) {
+      if (!server.emit("unknownProtocol", socket)) socket.destroy();
+      return;
+    }
+    const session = new Http2Session(socket, null, options);
+    session.on("stream", (...args) => {
+      server.emit("stream", ...args);
+    });
+    session.on("error", (error) => {
+      server.emit("sessionError", error, session);
+    });
+    server.emit("session", session);
+  });
+  return server;
+}
+export function createServer(options: ServerOptions = {}): NetServer {
+  return attach(tcpServer(), false, options);
+}
+export function createSecureServer(options: ServerOptions = {}): NetServer {
+  if (options.allowHTTP1 === true)
+    throw new Error("HTTP/1 fallback on HTTP/2 servers is unsupported");
+  return attach(
+    tlsServer({ ...options, ALPNProtocols: ["h2"] }),
+    true,
+    options,
+  );
+}
+export function connect(
+  authority: string | URL,
+  options?: SessionOptions | Listener,
+  listener?: Listener,
+): Http2Session {
+  const url = new URL(String(authority));
+  const select = typeof options === "function" ? options : listener;
+  const settings = typeof options === "object" ? options : {};
+  if (!["http:", "https:"].includes(url.protocol))
+    throw new TypeError("Invalid HTTP/2 authority");
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const port =
+    url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
+  const socket =
+    settings.createConnection?.(url, settings) ??
+    (url.protocol === "https:"
+      ? tlsConnect({ ...settings, host, port, ALPNProtocols: ["h2"] })
+      : tcpConnect({ host, port }));
+  const session = new Http2Session(socket, url, settings);
+  if (select !== undefined) session.once("connect", select);
+  return session;
+}
+export default {
+  constants,
+  getDefaultSettings,
+  getPackedSettings,
+  getUnpackedSettings,
+  connect,
+  createServer,
+  createSecureServer,
+  Http2Session,
+  Http2Stream,
+};

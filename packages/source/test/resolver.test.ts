@@ -243,6 +243,7 @@ test("network built-ins require exact consumer-scoped grants", () => {
     "node:dns",
     "node:dns/promises",
     "node:http",
+    "node:http2",
     "node:https",
     "node:tls",
     "node:dgram",
