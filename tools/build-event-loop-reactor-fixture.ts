@@ -42,14 +42,14 @@ export function run(argument:number):number {
   try {
     let wakes=0;
     signalReactor(reactor.control);
-    reactor.poll(1000,(token:number):void=>{if(token===0)wakes++;});
+    reactor.poll(1000,(token:number,_mask:number):void=>{if(token===0)wakes++;});
     if(wakes!==1)return 1;
 
     const thread=startNativeThread(hostedThreadEntry(),reactor.control+1);
     if(thread<=0)return 2;
-    reactor.poll(1000,(token:number):void=>{if(token===0)wakes++;});
+    reactor.poll(1000,(token:number,_mask:number):void=>{if(token===0)wakes++;});
     if(joinNativeThread(thread)!==0||wakes!==2)return 3;
-    reactor.poll(0,(token:number):void=>{if(token===0)wakes++;});
+    reactor.poll(0,(token:number,_mask:number):void=>{if(token===0)wakes++;});
     if(wakes!==2)return 4;
 
     const pair=new Uint8Array(8);

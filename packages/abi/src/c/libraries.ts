@@ -92,6 +92,7 @@ export const cLibraryManifest: readonly CLibraryManifestEntry[] = [
   { module: "tint:c/brotlienc", darwin: brotliEncoder, linux: brotliEncoder },
   { module: "tint:c/brotlidec", darwin: brotliDecoder, linux: brotliDecoder },
   { module: "tint:c/zstd", darwin: zstd, linux: zstd },
+  { module: "tint:c/posix-network", darwin: libSystem, linux: glibc },
   { module: "tint:c/sqlite3", darwin: sqlite, linux: sqlite },
   { module: "tint:c/openssl3", darwin: openSSL, linux: openSSL },
   { module: "tint:c/memory", darwin: libSystem, linux: glibc },

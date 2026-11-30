@@ -60,11 +60,11 @@ declare module "node:stream" {
     pause(): this;
     resume(): this;
     isPaused(): boolean;
-    pipe<W extends Writable<T> | Transform<T, unknown>>(
+    pipe<W extends Writable<T> | Duplex<T, unknown>>(
       destination: W,
       options?: { end?: boolean },
     ): W;
-    unpipe(destination?: Writable<T> | Transform<T, unknown>): this;
+    unpipe(destination?: Writable<T> | Duplex<T, unknown>): this;
     [Symbol.asyncIterator](): AsyncIterableIterator<T>;
   }
   export interface WritableOptions<T> extends StreamOptions {
@@ -101,15 +101,18 @@ declare module "node:stream" {
     error?: Error | null,
     chunk?: T,
   ) => void;
-  export interface TransformOptions<
-    I = unknown,
-    O = unknown,
-  > extends StreamOptions {
+  export interface DuplexOptions extends StreamOptions {
     readableHighWaterMark?: number;
     writableHighWaterMark?: number;
     readableObjectMode?: boolean;
     writableObjectMode?: boolean;
     defaultEncoding?: string;
+    allowHalfOpen?: boolean;
+  }
+  export interface TransformOptions<
+    I = unknown,
+    O = unknown,
+  > extends DuplexOptions {
     transform?(
       this: Transform<I, O>,
       chunk: I,
@@ -118,8 +121,9 @@ declare module "node:stream" {
     ): void;
     flush?(this: Transform<I, O>, callback: TransformCallback<O>): void;
   }
-  export class Transform<I = unknown, O = unknown> extends Readable<O> {
-    constructor(options?: TransformOptions<I, O>);
+  export class Duplex<I = unknown, O = unknown> extends Readable<O> {
+    constructor(options?: DuplexOptions);
+    readonly allowHalfOpen: boolean;
     readonly writable: boolean;
     readonly writableHighWaterMark: number;
     readonly writableObjectMode: boolean;
@@ -138,6 +142,9 @@ declare module "node:stream" {
       callback?: Completion,
     ): this;
     setDefaultEncoding(encoding: string): this;
+  }
+  export class Transform<I = unknown, O = unknown> extends Duplex<I, O> {
+    constructor(options?: TransformOptions<I, O>);
   }
   export interface FinishedOptions {
     readable?: boolean;
@@ -164,20 +171,21 @@ declare module "node:stream" {
     destination: W,
     callback: Completion,
   ): W;
-  export function pipeline<T, W extends Transform<NoInfer<T>, unknown>>(
+  export function pipeline<T, W extends Duplex<NoInfer<T>, unknown>>(
     source: Readable<T> | Iterable<T> | AsyncIterable<T>,
     destination: W,
     callback: Completion,
   ): W;
-  export function pipeline<T, W extends Writable | Transform>(
+  export function pipeline<T, W extends Writable | Duplex>(
     source: Readable<T> | Iterable<T> | AsyncIterable<T>,
-    transform: Transform<NoInfer<T>, unknown>,
-    ...stages: [...Transform[], W, Completion]
+    transform: Duplex<NoInfer<T>, unknown>,
+    ...stages: [...Duplex[], W, Completion]
   ): W;
   const stream: typeof Stream & {
     Stream: typeof Stream;
     Readable: typeof Readable;
     Writable: typeof Writable;
+    Duplex: typeof Duplex;
     Transform: typeof Transform;
     addAbortSignal: typeof addAbortSignal;
     finished: typeof finished;
@@ -191,7 +199,7 @@ declare module "node:stream/promises" {
     FinishedOptions,
     PipelineOptions,
     Readable,
-    Transform,
+    Duplex,
     Writable,
   } from "node:stream";
   export function finished<T>(
@@ -205,15 +213,15 @@ declare module "node:stream/promises" {
   ): Promise<void>;
   export function pipeline<T>(
     source: Readable<T> | Iterable<T> | AsyncIterable<T>,
-    destination: Transform<NoInfer<T>, unknown>,
+    destination: Duplex<NoInfer<T>, unknown>,
     options?: PipelineOptions,
   ): Promise<void>;
   export function pipeline<T>(
     source: Readable<T> | Iterable<T> | AsyncIterable<T>,
-    transform: Transform<NoInfer<T>, unknown>,
+    transform: Duplex<NoInfer<T>, unknown>,
     ...stages:
-      | [...Transform[], Writable | Transform]
-      | [...Transform[], Writable | Transform, PipelineOptions]
+      | [...Duplex[], Writable | Duplex]
+      | [...Duplex[], Writable | Duplex, PipelineOptions]
   ): Promise<void>;
   const streamPromises: {
     finished: typeof finished;

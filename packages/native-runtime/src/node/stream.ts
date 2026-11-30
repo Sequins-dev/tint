@@ -48,6 +48,9 @@ export class Stream extends EventEmitter {
       this.#destroyHook.call(this, error, done);
     else done(error);
   }
+  _emitClose(): void {
+    this.emit("close");
+  }
   async waitClosed(): Promise<void> {
     while (!this.closed) await this.#closedChange.wait();
   }
@@ -64,7 +67,7 @@ export class Stream extends EventEmitter {
         this.closed = true;
         try {
           if (this.errored !== null) this.emit("error", this.errored);
-          if (this.emitClose) this.emit("close");
+          if (this.emitClose) this._emitClose();
         } finally {
           this.#closedChange.notify();
         }
@@ -98,8 +101,7 @@ export function addAbortSignal<S extends Stream>(
       if (stream instanceof Readable) cleanup();
     });
     stream.once("finish", () => {
-      if (stream instanceof Writable && !(stream instanceof Transform))
-        cleanup();
+      if (stream instanceof Writable && !(stream instanceof Duplex)) cleanup();
     });
   }
   return stream;
@@ -346,7 +348,7 @@ export interface ReadableOptions extends StreamOptions {
   readonly preserveStrings?: boolean;
   readonly read?: (size: number) => void;
 }
-type WritableStream = Writable | Transform;
+type WritableStream = Writable | Duplex;
 interface Pipe {
   readonly destination: WritableStream;
   readonly remove: () => void;
@@ -471,7 +473,7 @@ export class Readable<T = unknown> extends Stream {
       this.#change.notify();
       if (
         this.autoDestroy &&
-        (!(this instanceof Transform) || this.writableFinished)
+        (!(this instanceof Duplex) || this.writableFinished)
       )
         this.destroy();
     });
@@ -707,67 +709,34 @@ export class Readable<T = unknown> extends Stream {
 }
 
 export type TransformCallback = (error?: Error | null, chunk?: unknown) => void;
-export interface TransformOptions extends StreamOptions {
+export interface DuplexOptions extends StreamOptions {
   readonly readableHighWaterMark?: number | undefined;
   readonly writableHighWaterMark?: number | undefined;
   readonly readableObjectMode?: boolean;
   readonly writableObjectMode?: boolean;
   readonly defaultEncoding?: string;
-  readonly transform?: (
-    chunk: unknown,
-    encoding: string,
-    done: TransformCallback,
-  ) => void;
-  readonly flush?: (done: TransformCallback) => void;
+  readonly allowHalfOpen?: boolean;
 }
 
-export class Transform extends Readable {
+export class Duplex extends Readable {
   readonly #sink: Writable;
-  readonly #transformHook: TransformOptions["transform"];
-  readonly #flushHook: TransformOptions["flush"];
-  #waiting: Completion | undefined = undefined;
-  constructor(options: TransformOptions = {}) {
+  readonly allowHalfOpen: boolean;
+  constructor(options: DuplexOptions = {}) {
     super({
       ...options,
       highWaterMark: options.readableHighWaterMark ?? options.highWaterMark,
       objectMode: options.readableObjectMode ?? options.objectMode,
     });
-    this.#transformHook = options.transform;
-    this.#flushHook = options.flush;
+    this.allowHalfOpen = options.allowHalfOpen !== false;
     this.#sink = new Writable({
       highWaterMark: options.writableHighWaterMark ?? options.highWaterMark,
       objectMode: options.writableObjectMode ?? options.objectMode,
       defaultEncoding: options.defaultEncoding,
       autoDestroy: false,
       emitClose: false,
-      write: (chunk, encoding, done): void => {
-        const before = this.readableLength;
-        this._transform(chunk, encoding, (error, item) => {
-          if (error !== undefined && error !== null) {
-            done(error);
-            return;
-          }
-          if (item !== undefined && item !== null) this.push(item);
-          if (
-            this.readableLength > before &&
-            this.readableLength >= this.readableHighWaterMark &&
-            !this.destroyed
-          )
-            this.#waiting = done;
-          else done();
-        });
-      },
-      final: (done): void => {
-        this._flush((error, item) => {
-          if (error !== undefined && error !== null) {
-            done(error);
-            return;
-          }
-          if (item !== undefined && item !== null) this.push(item);
-          this.push(null);
-          done();
-        });
-      },
+      write: (chunk, encoding, done): void =>
+        this._write(chunk, encoding, done),
+      final: (done): void => this._final(done),
     });
     this.#sink.on("drain", () => {
       this.emit("drain");
@@ -782,26 +751,23 @@ export class Transform extends Readable {
     this.#sink.on("error", (error) => {
       this.destroy(failure(error));
     });
+    if (!this.allowHalfOpen)
+      this.once("end", () => {
+        turn(() => {
+          if (!this.writableEnded && !this.destroyed) this.end();
+        });
+      });
   }
-  override _read(_size: number): void {
-    const waiting = this.#waiting;
-    this.#waiting = undefined;
-    waiting?.();
+  _write(_chunk: unknown, _encoding: string, done: Completion): void {
+    done(
+      codedError(
+        new Error("_write() is not implemented"),
+        "ERR_METHOD_NOT_IMPLEMENTED",
+      ),
+    );
   }
-  _transform(chunk: unknown, encoding: string, done: TransformCallback): void {
-    if (this.#transformHook !== undefined)
-      this.#transformHook.call(this, chunk, encoding, done);
-    else
-      done(
-        codedError(
-          new Error("_transform() is not implemented"),
-          "ERR_METHOD_NOT_IMPLEMENTED",
-        ),
-      );
-  }
-  _flush(done: TransformCallback): void {
-    if (this.#flushHook !== undefined) this.#flushHook.call(this, done);
-    else done();
+  _final(done: Completion): void {
+    done();
   }
   get writable(): boolean {
     return this.#sink.writable;
@@ -835,22 +801,93 @@ export class Transform extends Readable {
     chunk?: unknown,
     encoding?: string | Completion,
     callback?: Completion,
-  ): Transform {
+  ): Duplex {
     this.#sink.end(chunk, encoding, callback);
     return this;
   }
-  setDefaultEncoding(encoding: string): Transform {
+  setDefaultEncoding(encoding: string): Duplex {
     this.#sink.setDefaultEncoding(encoding);
     return this;
   }
-  override destroy(error?: Error | null): Transform {
-    this.#waiting = undefined;
+  override destroy(error?: Error | null): Duplex {
     super.destroy(error);
     this.#sink.destroy(error);
     return this;
   }
 }
 
+export interface TransformOptions extends DuplexOptions {
+  readonly transform?: (
+    chunk: unknown,
+    encoding: string,
+    done: TransformCallback,
+  ) => void;
+  readonly flush?: (done: TransformCallback) => void;
+}
+
+export class Transform extends Duplex {
+  readonly #transformHook: TransformOptions["transform"];
+  readonly #flushHook: TransformOptions["flush"];
+  #waiting: Completion | undefined = undefined;
+  constructor(options: TransformOptions = {}) {
+    super(options);
+    this.#transformHook = options.transform;
+    this.#flushHook = options.flush;
+  }
+  override _write(chunk: unknown, encoding: string, done: Completion): void {
+    const before = this.readableLength;
+    this._transform(chunk, encoding, (error, item) => {
+      if (error !== undefined && error !== null) {
+        done(error);
+        return;
+      }
+      if (item !== undefined && item !== null) this.push(item);
+      if (
+        this.readableLength > before &&
+        this.readableLength >= this.readableHighWaterMark &&
+        !this.destroyed
+      )
+        this.#waiting = done;
+      else done();
+    });
+  }
+  override _final(done: Completion): void {
+    this._flush((error, item) => {
+      if (error !== undefined && error !== null) {
+        done(error);
+        return;
+      }
+      if (item !== undefined && item !== null) this.push(item);
+      this.push(null);
+      done();
+    });
+  }
+  override _read(_size: number): void {
+    const waiting = this.#waiting;
+    this.#waiting = undefined;
+    waiting?.();
+  }
+  _transform(chunk: unknown, encoding: string, done: TransformCallback): void {
+    if (this.#transformHook !== undefined)
+      this.#transformHook.call(this, chunk, encoding, done);
+    else
+      done(
+        codedError(
+          new Error("_transform() is not implemented"),
+          "ERR_METHOD_NOT_IMPLEMENTED",
+        ),
+      );
+  }
+  _flush(done: TransformCallback): void {
+    if (this.#flushHook !== undefined) this.#flushHook.call(this, done);
+    else done();
+  }
+  override destroy(error?: Error | null): Transform {
+    this.#waiting = undefined;
+    super.destroy(error);
+    return this;
+  }
+}
 export interface FinishedOptions {
   readonly readable?: boolean;
   readonly writable?: boolean;
@@ -898,7 +935,7 @@ export function finished(
       options.readable === false ||
       stream.readableEnded;
     const written =
-      (!(stream instanceof Writable) && !(stream instanceof Transform)) ||
+      (!(stream instanceof Writable) && !(stream instanceof Duplex)) ||
       options.writable === false ||
       stream.writableFinished;
     if (
@@ -933,7 +970,7 @@ export function pump(
   source: Readable,
   destination: WritableStream,
   options: PipelineOptions = {},
-  middle: readonly Transform[] = [],
+  middle: readonly Duplex[] = [],
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const stages = [source, ...middle, destination];
@@ -1004,11 +1041,11 @@ export function pipelineStages(
   options?: PipelineOptions,
 ): { stream: WritableStream; completion: Promise<void> } {
   const destination = stages.pop();
-  if (!(destination instanceof Writable) && !(destination instanceof Transform))
+  if (!(destination instanceof Writable) && !(destination instanceof Duplex))
     throw invalidArgument("destination", "a writable stream", destination);
-  const middle: Transform[] = [];
+  const middle: Duplex[] = [];
   for (const stage of stages) {
-    if (!(stage instanceof Transform))
+    if (!(stage instanceof Duplex))
       throw invalidArgument("stream", "a transform stream", stage);
     middle.push(stage);
   }
@@ -1037,6 +1074,7 @@ const streams = Object.assign(Stream, {
   Stream,
   Readable,
   Writable,
+  Duplex,
   Transform,
   finished,
   pipeline,

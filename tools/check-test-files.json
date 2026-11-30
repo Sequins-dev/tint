@@ -1000,6 +1000,7 @@
     "tools/node-readline-runtime.test.ts",
     "tools/node-sqlite-runtime.test.ts",
     "tools/node-compression-streams.test.ts",
+    "tools/node-network.test.ts",
 
     "tools/node-vm-runtime.test.ts",
     "tools/node-util-assert-codecs.test.ts",

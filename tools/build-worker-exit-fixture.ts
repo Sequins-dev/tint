@@ -58,9 +58,9 @@ export function run(argument:number):number {
           const reactor=createReactor();
           return {
             control:reactor.control,
-            watchReadable:(fd:number,token:number):void=>reactor.watchReadable(fd,token),
-            unwatchReadable:(fd:number):void=>reactor.unwatchReadable(fd),
-            poll:(timeout:number,publish:(token:number)=>void):void=>{
+            register:(fd:number,token:number,interest:number):void=>reactor.register(fd,token,interest),
+            unregister:(fd:number,interest:number):void=>reactor.unregister(fd,interest),
+            poll:(timeout:number,publish:(token:number,mask:number)=>void):void=>{
               if(timeout!==Infinity)throw "worker reactor did not block";
               if(memory.writeSharedWord64(moduleId,16384,0,1,1,0)!==0)throw "worker ready signal failed";
               reactor.poll(timeout,publish);
@@ -182,27 +182,27 @@ export function run(argument:number):number {
     let first=0,second=0,third=0,fourth=0,fifth=0,events="";
     const worker=startNativeWorker(memory,parking,threads,runtime,{
       threadId:1,moduleId:19,
-      onError:(message:string):void=>{throw message;},
+      onError:(message:string,_code?:string):void=>{throw message;},
       onExit:(status:number):void=>{first=status;},
     });
     const failure=startNativeWorker(memory,parking,threads,runtime,{
       threadId:2,moduleId:23,
-      onError:(message:string):void=>{events+=message;},
+      onError:(message:string,_code?:string):void=>{events+=message;},
       onExit:(status:number):void=>{events+="=exit";second=status;},
     });
     const blocked=startNativeWorker(memory,parking,threads,runtime,{
       threadId:3,moduleId:ready,
-      onError:(message:string):void=>{throw message;},
+      onError:(message:string,_code?:string):void=>{throw message;},
       onExit:(status:number):void=>{third=status;},
     });
     const atomic=startNativeWorker(memory,parking,threads,runtime,{
       threadId:4,moduleId:ready,waiters,
-      onError:(message:string):void=>{throw message;},
+      onError:(message:string,_code?:string):void=>{throw message;},
       onExit:(status:number):void=>{fourth=status;},
     });
     const guest=startNativeWorker(memory,parking,threads,runtime,{
       threadId:5,moduleId:ready,waiters:guestWaiters,
-      onError:(message:string):void=>{throw message;},
+      onError:(message:string,_code?:string):void=>{throw message;},
       onExit:(status:number):void=>{fifth=status;},
     });
     const scratch=new Uint32Array(2);

@@ -10,11 +10,12 @@ import { createKeyIndex } from "@tint/foundation/collections/key-index";
 export interface NativeReactor {
   /** Scalar control grant for producers. Stop all producers before close. */
   readonly control: number;
-  /** The caller owns the fd and makes it nonblocking before registration. */
-  watchReadable(fd: number, token: number): void;
-  unwatchReadable(fd: number): void;
+  /** The caller owns the nonblocking descriptor. Interest bits are read (1)
+   * and write (2). Poll also reports EOF (4), error (8), and hangup (16). */
+  register(fd: number, token: number, interest: number): void;
+  unregister(fd: number, interest: number): void;
   /** Relative milliseconds, or Infinity. publish only enqueues owner work. */
-  poll(timeout: number, publish: (token: number) => void): void;
+  poll(timeout: number, publish: (token: number, mask: number) => void): void;
   close(): void;
 }
 
@@ -42,11 +43,20 @@ export interface ReactorIdleSource {
   settle(): boolean;
 }
 
+export interface DescriptorWatch extends EventLoopHandle {
+  update(mask: number): void;
+}
+
 export interface ReactorEventLoop {
   readonly loop: EventLoop;
   /** The owner grants the wake descriptor only while its reactor is live. */
   wakeTarget(): number;
   watchReadable(fd: number, callback: () => void): EventLoopHandle;
+  watchFD(
+    fd: number,
+    mask: number,
+    callback: (mask: number) => void,
+  ): DescriptorWatch;
   /** Poll `source` before blocking until the returned function runs. */
   pollWhileIdle(source: ReactorIdleSource): () => void;
   close(): void;
@@ -60,8 +70,7 @@ const idleSpinMilliseconds = 0.05;
 const readinessMilliseconds = 1;
 
 interface ReadWatch {
-  readonly callback: () => void;
-  readonly dispatch: () => void;
+  readonly callback: (mask: number) => void;
   readonly reference: EventLoopHandle;
 }
 
@@ -118,13 +127,16 @@ export function createReactorEventLoop(
     reactor = created;
     return created;
   }
-  const onToken = (token: number): void => {
+  const onToken = (token: number, mask: number): void => {
     if (token === 0) {
       options.onWake();
       return;
     }
     const watch = reads.get(token);
-    if (watch !== undefined) loop.enqueueIO(watch.dispatch);
+    if (watch !== undefined)
+      loop.enqueueIO((): void => {
+        if (reads.has(token)) watch.callback(mask);
+      });
   };
   const loop: EventLoop = createEventLoop({
     now: (): number => options.now(),
@@ -147,6 +159,59 @@ export function createReactorEventLoop(
   const closeReadWatch = (watch: ReadWatch, _token: number): void => {
     watch.reference.close();
   };
+  function generation(): number {
+    if (nextToken > 4294967295)
+      throw new RangeError("readiness token space exhausted");
+    return nextToken++;
+  }
+  function watchFD(
+    fd: number,
+    mask: number,
+    callback: (mask: number) => void,
+  ): DescriptorWatch {
+    if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647)
+      throw new RangeError("invalid file descriptor");
+    if (descriptors.has(fd))
+      throw new Error("file descriptor is already watched");
+    const active = activeReactor();
+    let token = generation();
+    let interest = mask;
+    if (interest !== 0) active.register(fd, token, interest);
+    descriptors.set(fd, true);
+    const reference = loop.retain();
+    reads.set(token, { callback, reference });
+    const watch: DescriptorWatch = {
+      kind: "handle",
+      ref: (): EventLoopHandle => {
+        reference.ref();
+        return watch;
+      },
+      unref: (): EventLoopHandle => {
+        reference.unref();
+        return watch;
+      },
+      hasRef: (): boolean => reference.hasRef(),
+      update: (next): void => {
+        if (!reads.has(token) || next === interest) return;
+        const replacement = generation();
+        if (interest !== 0) active.unregister(fd, interest);
+        reads.delete(token);
+        interest = 0;
+        token = replacement;
+        reads.set(token, { callback, reference });
+        if (next !== 0) active.register(fd, token, next);
+        interest = next;
+      },
+      close: (): void => {
+        if (!reads.has(token)) return;
+        reads.delete(token);
+        descriptors.delete(fd);
+        reference.close();
+        if (interest !== 0) active.unregister(fd, interest);
+      },
+    };
+    return watch;
+  }
   return {
     loop,
     wakeTarget: (): number => activeReactor().control,
@@ -162,44 +227,9 @@ export function createReactorEventLoop(
         idleSources.pop();
       };
     },
-    watchReadable: (fd, callback): EventLoopHandle => {
-      if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647)
-        throw new RangeError("invalid file descriptor");
-      if (descriptors.has(fd))
-        throw new Error("file descriptor is already watched");
-      if (nextToken > 4294967295)
-        throw new RangeError("readiness token space exhausted");
-      const active = activeReactor();
-      const token = nextToken++;
-      active.watchReadable(fd, token);
-      descriptors.set(fd, true);
-      const reference = loop.retain();
-      const dispatch = (): void => {
-        const current = reads.get(token);
-        if (current !== undefined) current.callback();
-      };
-      reads.set(token, { callback, dispatch, reference });
-      const watch: EventLoopHandle = {
-        kind: "handle",
-        ref: (): EventLoopHandle => {
-          reference.ref();
-          return watch;
-        },
-        unref: (): EventLoopHandle => {
-          reference.unref();
-          return watch;
-        },
-        hasRef: (): boolean => reference.hasRef(),
-        close: (): void => {
-          if (!reads.has(token)) return;
-          active.unwatchReadable(fd);
-          reads.delete(token);
-          descriptors.delete(fd);
-          reference.close();
-        },
-      };
-      return watch;
-    },
+    watchReadable: (fd, callback): EventLoopHandle =>
+      watchFD(fd, 1, (_mask): void => callback()),
+    watchFD,
     close: (): void => {
       if (closed) return;
       closed = true;

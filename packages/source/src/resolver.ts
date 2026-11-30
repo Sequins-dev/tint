@@ -106,6 +106,9 @@ export const nodeBuiltins: {
   readonly readline: SourceNodeBuiltin;
   readonly readlinePromises: SourceNodeBuiltin;
 
+  readonly net: SourceNodeBuiltin;
+  readonly dns: SourceNodeBuiltin;
+  readonly dnsPromises: SourceNodeBuiltin;
   readonly sqlite: SourceNodeBuiltin;
   readonly zlib: SourceNodeBuiltin;
   readonly stream: SourceNodeBuiltin;
@@ -265,6 +268,18 @@ export const nodeBuiltins: {
     specifier: "node:zlib",
     source: "packages/native-runtime/src/node/zlib-public.ts",
   },
+  net: {
+    specifier: "node:net",
+    source: "packages/native-runtime/src/node/net.ts",
+  },
+  dns: {
+    specifier: "node:dns",
+    source: "packages/native-runtime/src/node/dns.ts",
+  },
+  dnsPromises: {
+    specifier: "node:dns/promises",
+    source: "packages/native-runtime/src/node/dns-promises.ts",
+  },
   sqlite: {
     specifier: "node:sqlite",
     source: "packages/native-runtime/src/node/sqlite.ts",
@@ -334,6 +349,9 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.readline,
   nodeBuiltins.readlinePromises,
 
+  nodeBuiltins.net,
+  nodeBuiltins.dns,
+  nodeBuiltins.dnsPromises,
   nodeBuiltins.sqlite,
   nodeBuiltins.zlib,
   nodeBuiltins.stream,

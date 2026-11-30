@@ -182,11 +182,30 @@ isolate until that pool is exposed to source-backed built-ins.
 
 ## Milestone 4 · Network I/O
 
-Generalize F2 kqueue/epoll readiness for read, write, EOF and hangup with
-generation-guarded fd reuse. Add `node:net` for TCP and Unix sockets,
-`node:dns` and `node:dns/promises`, `node:http`, `node:tls` over
-dynamically loaded OpenSSL 3, `node:https`, `node:dgram`, `node:http2`,
-and Web networking with fetch, WebSocket and EventSource.
+| Phase | Scope                                                                               |
+| ----- | ----------------------------------------------------------------------------------- |
+| M4.P1 | F2 descriptor readiness, TCP and Unix-domain `node:net`, and `node:dns[/promises]`. |
+| M4.P2 | `node:http`.                                                                        |
+| M4.P3 | `node:tls` over dynamically loaded OpenSSL 3, `node:https`, and `node:dgram`.       |
+| M4.P4 | `node:http2`, fetch, Headers, Request, Response, WebSocket and EventSource.         |
+
+M4.P1 extends kqueue and epoll with read, write, EOF and hangup/error
+readiness. Changing interests advances the registration generation, so
+queued notifications cannot cross descriptor reuse. Handles retain the
+isolate independently of their current interests.
+
+The initial TCP and Unix socket implementation shares the stream
+Duplex lifecycle and uses readiness to resume partial writes. Windows
+networking, descriptor adoption, BlockList, clustered servers, IPv6
+zone IDs, and address racing for hostnames are follow-ups.
+
+DNS lookup and lookupService call the POSIX system resolver on the owning
+isolate. The callback and Promise APIs settle asynchronously, but the
+system call can block. Resolver server configuration is stored per
+instance. DNS wire queries, configured-server routing, and off-isolate
+name resolution remain follow-ups. The exposed wire methods report
+`ENOTIMP` until a wire resolver is available. Native conformance fixtures
+use loopback, numeric addresses and the system hosts configuration.
 
 ## Validation and delivery
 

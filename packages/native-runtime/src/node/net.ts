@@ -1,0 +1,866 @@
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "./events.ts";
+import { Duplex, type DuplexOptions, type Completion } from "./stream.ts";
+import { schedulingFunction } from "./scheduling.ts";
+import { invalidArgument } from "./coded-errors.ts";
+import { systemError } from "./fs-common.ts";
+import { unlinkSync } from "./fs-sync.ts";
+import { netTurn, findAddresses, getDefaultResultOrder } from "./dns-core.ts";
+import {
+  ipVersion,
+  networkNumber,
+  socketOpen,
+  socketAccept,
+  socketAddressAction,
+  socketListen,
+  socketName,
+  socketClose,
+  socketShutdown,
+  socketRead,
+  socketWrite,
+  socketOption,
+  socketError,
+} from "./net-host.ts";
+
+interface Watch {
+  ref(): void;
+  unref(): void;
+  close(): void;
+  update(mask: number): void;
+}
+type Listener = (...parameters: unknown[]) => unknown;
+type Address = { address: string; family: string; port: number };
+interface Endpoint {
+  path: string | undefined;
+  host: string | undefined;
+  port: number;
+  family: number;
+  backlog: number;
+  ipv6Only: boolean;
+}
+interface SocketOptions extends DuplexOptions {
+  noDelay?: boolean;
+  keepAlive?: boolean;
+  keepAliveInitialDelay?: number;
+  timeout?: number;
+}
+interface ServerOptions {
+  allowHalfOpen?: boolean;
+  pauseOnConnect?: boolean;
+  highWaterMark?: number;
+}
+const readReady = 1,
+  writeReady = 2,
+  peerEOF = 4,
+  failed = 8,
+  hangup = 16;
+const again = networkNumber("EAGAIN");
+const progress = networkNumber("EINPROGRESS");
+const already = networkNumber("EALREADY");
+const connected = networkNumber("EISCONN");
+
+function watch(
+  fd: number,
+  mask: number,
+  callback: (ready: number) => void,
+): Watch {
+  const register = schedulingFunction("watchFD");
+  if (typeof register !== "function")
+    throw new Error("Networking requires an active event loop");
+  return register(fd, mask, callback);
+}
+function property(object: unknown, name: string): unknown {
+  return object !== null && typeof object === "object"
+    ? Reflect.get(object, name)
+    : undefined;
+}
+function invalidPort(value: unknown): never {
+  throw Object.assign(new RangeError("Invalid port: " + String(value)), {
+    code: "ERR_SOCKET_BAD_PORT",
+  });
+}
+function portNumber(value: unknown): number {
+  if (
+    typeof value !== "number" &&
+    (typeof value !== "string" || value.trim() === "")
+  )
+    return invalidPort(value);
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 0 || port > 65535)
+    return invalidPort(value);
+  return port;
+}
+function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
+  if (first !== null && typeof first === "object") {
+    const path = property(first, "path");
+    const host = property(first, "host");
+    const port = property(first, "port");
+    const family = property(first, "family") ?? 0;
+    const backlog = property(first, "backlog") ?? 511;
+    if (path !== undefined && typeof path !== "string")
+      throw invalidArgument("path", "a string", path);
+    if (host !== undefined && typeof host !== "string")
+      throw invalidArgument("host", "a string", host);
+    if (family !== 0 && family !== 4 && family !== 6)
+      throw invalidArgument("family", "0, 4, or 6", family);
+    if (typeof backlog !== "number" || !Number.isInteger(backlog))
+      throw invalidArgument("backlog", "an integer", backlog);
+    return {
+      path,
+      host,
+      port: path === undefined ? portNumber(port) : 0,
+      family,
+      backlog,
+      ipv6Only: property(first, "ipv6Only") === true,
+    };
+  }
+  if (
+    typeof first === "string" &&
+    (first.trim() === "" || Number.isNaN(Number(first)))
+  )
+    return {
+      path: first,
+      host: undefined,
+      port: 0,
+      family: 0,
+      backlog: typeof second === "number" ? second : 511,
+      ipv6Only: false,
+    };
+  if (first === undefined || typeof first === "function") first = 0;
+  return {
+    path: undefined,
+    host: typeof second === "string" ? second : undefined,
+    port: portNumber(first),
+    family: 0,
+    backlog:
+      typeof third === "number"
+        ? third
+        : typeof second === "number"
+          ? second
+          : 511,
+    ipv6Only: false,
+  };
+}
+function listener(value: unknown): Listener | undefined {
+  return typeof value === "function"
+    ? (...args): unknown => value(...args)
+    : undefined;
+}
+function resolved(
+  config: Endpoint,
+  server: boolean,
+): { address: string; family: number } {
+  const path = config.path;
+  if (path !== undefined) return { address: path, family: 0 };
+  if (server && config.host === undefined)
+    return {
+      address: config.family === 4 ? "0.0.0.0" : "::",
+      family: config.family === 4 ? 4 : 6,
+    };
+  const host = config.host ?? "localhost";
+  const entries = findAddresses(
+    host,
+    config.family,
+    0,
+    getDefaultResultOrder(),
+  );
+  const address = entries[0];
+  if (address === undefined)
+    throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
+      code: "ENOTFOUND",
+      hostname: host,
+    });
+  return address;
+}
+function addressOf(fd: number, peer: boolean): Address | undefined {
+  if (fd < 0) return undefined;
+  const result = socketName(fd, peer);
+  if (result === "") return undefined;
+  const [version, address, port] = result.split("|");
+  if (address === undefined) return undefined;
+  return {
+    address,
+    port: Number(port),
+    family: version === "4" ? "IPv4" : "IPv6",
+  };
+}
+function errorValue(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+function netError(
+  status: number,
+  syscall: string,
+  address?: string,
+  port?: number,
+): Error {
+  let code = "";
+  for (const name of ["EADDRINUSE", "ECONNREFUSED", "ECONNRESET", "EPIPE"]) {
+    if (status === networkNumber(name)) {
+      code = name;
+      break;
+    }
+  }
+  const error =
+    code === ""
+      ? systemError(status, syscall)
+      : Object.assign(
+          new Error(
+            syscall +
+              " " +
+              code +
+              (address === undefined ? "" : " " + address) +
+              (port === undefined ? "" : ":" + String(port)),
+          ),
+          { code, errno: status, syscall },
+        );
+  if (address !== undefined) Object.assign(error, { address });
+  if (port !== undefined) Object.assign(error, { port });
+  return error;
+}
+function requireStatus(
+  status: number,
+  syscall: string,
+  address?: string,
+  port?: number,
+): number {
+  if (status < 0) throw netError(status, syscall, address, port);
+  return status;
+}
+export function isIP(value: unknown): number {
+  if (typeof value !== "string") return 0;
+  return ipVersion(value);
+}
+export function isIPv4(value: unknown): boolean {
+  return isIP(value) === 4;
+}
+export function isIPv6(value: unknown): boolean {
+  return isIP(value) === 6;
+}
+
+interface PendingWrite {
+  bytes: Uint8Array;
+  offset: number;
+  done: Completion;
+}
+export class Socket extends Duplex {
+  #fd = -1;
+  #watch: Watch | undefined = undefined;
+  #reference = true;
+  #readWanted = false;
+  #readSize = 65536;
+  #peerEnded = false;
+  #ready = false;
+  #write: PendingWrite | undefined = undefined;
+  #final: Completion | undefined = undefined;
+  #destination: { address: string; family: number } | undefined = undefined;
+  #port = 0;
+  #local: Address | undefined = undefined;
+  #remote: Address | undefined = undefined;
+  #noDelay: boolean;
+  #keepAlive: boolean;
+  #keepAliveDelay: number;
+  #timer: TintTimerHandle | undefined = undefined;
+  timeout = 0;
+  connecting = false;
+  pending = true;
+  bytesRead = 0;
+  bytesWritten = 0;
+  constructor(options: SocketOptions = {}) {
+    super({ ...options, allowHalfOpen: options.allowHalfOpen === true });
+    this.#noDelay = options.noDelay === true;
+    this.#keepAlive = options.keepAlive === true;
+    this.#keepAliveDelay = options.keepAliveInitialDelay ?? 0;
+    if (options.timeout !== undefined) this.setTimeout(options.timeout);
+  }
+  get readyState(): string {
+    if (this.connecting) return "opening";
+    if (
+      !this.#ready ||
+      this.destroyed ||
+      (this.#peerEnded && this.writableEnded)
+    )
+      return "closed";
+    if (!this.#peerEnded && !this.writableEnded) return "open";
+    return this.#peerEnded ? "writeOnly" : "readOnly";
+  }
+  get localAddress(): string | undefined {
+    return this.#local?.address;
+  }
+  get localPort(): number | undefined {
+    return this.#local?.port;
+  }
+  get localFamily(): string | undefined {
+    return this.#local?.family;
+  }
+  get remoteAddress(): string | undefined {
+    return this.#remote?.address;
+  }
+  get remotePort(): number | undefined {
+    return this.#remote?.port;
+  }
+  get remoteFamily(): string | undefined {
+    return this.#remote?.family;
+  }
+  address(): Address | Record<string, never> {
+    return this.#local ?? {};
+  }
+
+  connect(first: unknown, second?: unknown, third?: unknown): Socket {
+    if (this.connecting || this.#fd >= 0 || this.destroyed)
+      throw Object.assign(new Error("Socket is already in use"), {
+        code: "ERR_SOCKET_ALREADY_BOUND",
+      });
+    const config = endpoint(first, second, third);
+    const callback = listener(third) ?? listener(second);
+    if (callback !== undefined) this.once("connect", callback);
+    this.connecting = true;
+    netTurn(() => {
+      if (this.destroyed) return;
+      try {
+        let destination: { address: string; family: number };
+        const host = config.host ?? "localhost";
+        const needsLookup = config.path === undefined && isIP(host) === 0;
+        try {
+          destination = resolved(config, false);
+        } catch (error) {
+          if (needsLookup)
+            this.emit("lookup", error, undefined, undefined, host);
+          throw error;
+        }
+        if (needsLookup)
+          this.emit(
+            "lookup",
+            null,
+            destination.address,
+            destination.family,
+            host,
+          );
+        if (this.destroyed) return;
+        this.#destination = destination;
+        this.#port = config.port;
+        this.#fd = requireStatus(socketOpen(destination.family), "socket");
+        const result = socketAddressAction(
+          this.#fd,
+          destination.address,
+          config.port,
+          destination.family,
+          false,
+        );
+        if (result !== progress && result !== already && result !== connected)
+          requireStatus(
+            result,
+            "connect",
+            destination.address,
+            config.path === undefined ? config.port : undefined,
+          );
+        this.#register();
+        if (result === 0 || result === connected) this.#established(true);
+      } catch (error) {
+        this.destroy(errorValue(error));
+      }
+    });
+    return this;
+  }
+  /** Takes ownership of an accepted descriptor before publishing the socket. */
+  _accept(fd: number): void {
+    this.#fd = fd;
+    this.#register();
+    this.#established(false);
+  }
+  #register(): void {
+    this.#watch = watch(this.#fd, this.connecting ? writeReady : 0, (ready) =>
+      this.#readyEvent(ready),
+    );
+    if (!this.#reference) this.#watch.unref();
+  }
+  #established(emit: boolean): void {
+    this.connecting = false;
+    this.pending = false;
+    this.#ready = true;
+    if (!this.isPaused()) this.#readWanted = true;
+    this.#local = addressOf(this.#fd, false);
+    this.#remote = addressOf(this.#fd, true);
+    if (this.#local !== undefined) {
+      if (this.#noDelay) this.setNoDelay(true);
+      if (this.#keepAlive) this.setKeepAlive(true, this.#keepAliveDelay);
+    }
+    this.#touch();
+    this.#interest();
+    if (emit) {
+      this.emit("connect");
+      if (!this.destroyed) this.emit("ready");
+    }
+    if (!this.destroyed) {
+      this.#send();
+      const final = this.#final;
+      this.#final = undefined;
+      if (final !== undefined) this._final(final);
+    }
+  }
+  #interest(): void {
+    const mask = this.connecting
+      ? writeReady
+      : (this.#readWanted && !this.#peerEnded ? readReady : 0) |
+        (this.#write !== undefined ? writeReady : 0);
+    this.#watch?.update(mask);
+  }
+  #readyEvent(mask: number): void {
+    if (this.destroyed) return;
+    try {
+      if (this.connecting) {
+        const result = socketError(this.#fd);
+        if (result === progress || result === already) return;
+        requireStatus(
+          result,
+          "connect",
+          this.#destination?.address,
+          this.#destination?.family === 0 ? undefined : this.#port,
+        );
+        this.#established(true);
+        return;
+      }
+      if ((mask & failed) !== 0) requireStatus(socketError(this.#fd), "read");
+      if ((mask & (readReady | peerEOF | hangup)) !== 0 && this.#readWanted)
+        this.#receive();
+      if ((mask & (writeReady | hangup)) !== 0) this.#send();
+    } catch (error) {
+      this.destroy(errorValue(error));
+    }
+  }
+  override _read(size: number): void {
+    this.#readSize = Math.min(65536, Math.max(1, size));
+    this.#readWanted = true;
+    this.#interest();
+  }
+  #receive(): void {
+    for (
+      let attempt = 0;
+      attempt < 16 && this.#readWanted && !this.destroyed;
+      attempt++
+    ) {
+      const output = Buffer.alloc(this.#readSize);
+      const received = socketRead(this.#fd, output);
+      if (received === again) break;
+      requireStatus(received, "read");
+      if (received === 0) {
+        this.#peerEnded = true;
+        this.#readWanted = false;
+        this.push(null);
+        break;
+      }
+      this.bytesRead += received;
+      this.#touch();
+      this.#readWanted = this.push(output.subarray(0, received));
+    }
+    this.#interest();
+  }
+  override _write(chunk: unknown, _encoding: string, done: Completion): void {
+    if (!(chunk instanceof Uint8Array)) {
+      done(invalidArgument("chunk", "a byte buffer", chunk));
+      return;
+    }
+    this.#write = { bytes: chunk, offset: 0, done };
+    try {
+      this.#send();
+    } catch (error) {
+      this.#write = undefined;
+      done(errorValue(error));
+    }
+  }
+  #send(): void {
+    const write = this.#write;
+    if (write === undefined || !this.#ready || this.destroyed) return;
+    while (write.offset < write.bytes.length) {
+      const result = socketWrite(this.#fd, write.bytes.subarray(write.offset));
+      if (result === again || result === 0) {
+        this.#interest();
+        return;
+      }
+      requireStatus(result, "write");
+      this.bytesWritten += result;
+      write.offset += result;
+      this.#touch();
+    }
+    this.#write = undefined;
+    this.#interest();
+    write.done();
+  }
+  override _final(done: Completion): void {
+    if (!this.#ready) {
+      this.#final = done;
+      return;
+    }
+    const status = socketShutdown(this.#fd);
+    if (status < 0) done(netError(status, "shutdown"));
+    else done();
+  }
+  override _emitClose(): void {
+    this.emit("close", this.errored !== null);
+  }
+  override _destroy(error: Error | null, done: Completion): void {
+    const fd = this.#fd;
+    this.#fd = -1;
+    this.connecting = false;
+    this.#ready = false;
+    this.#write = undefined;
+    this.#final = undefined;
+    if (this.#timer !== undefined) clearTimeout(this.#timer);
+    try {
+      this.#watch?.close();
+    } finally {
+      this.#watch = undefined;
+      if (fd >= 0) socketClose(fd);
+    }
+    done(error);
+  }
+  #touch(): void {
+    if (this.#timer !== undefined) clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (this.timeout === 0 || this.destroyed) return;
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.emit("timeout");
+    }, this.timeout);
+    this.#timer.unref();
+  }
+  setTimeout(milliseconds: number, callback?: Listener): Socket {
+    if (
+      typeof milliseconds !== "number" ||
+      !Number.isFinite(milliseconds) ||
+      milliseconds < 0
+    )
+      throw invalidArgument(
+        "timeout",
+        "a non-negative finite number",
+        milliseconds,
+      );
+    this.timeout = milliseconds;
+    if (callback !== undefined) {
+      if (milliseconds === 0) this.off("timeout", callback);
+      else this.once("timeout", callback);
+    }
+    this.#touch();
+    return this;
+  }
+  setNoDelay(enable: boolean = true): Socket {
+    this.#noDelay = enable;
+    if (this.#fd >= 0 && this.#local !== undefined)
+      requireStatus(socketOption(this.#fd, 1, enable ? 1 : 0), "setsockopt");
+    return this;
+  }
+  setKeepAlive(enable: boolean = false, delay: number = 0): Socket {
+    this.#keepAlive = enable;
+    this.#keepAliveDelay = delay;
+    if (this.#fd >= 0 && this.#local !== undefined) {
+      requireStatus(socketOption(this.#fd, 2, enable ? 1 : 0), "setsockopt");
+      if (enable && delay >= 1000)
+        requireStatus(
+          socketOption(this.#fd, 3, Math.floor(delay / 1000)),
+          "setsockopt",
+        );
+    }
+    return this;
+  }
+  ref(): Socket {
+    this.#reference = true;
+    this.#watch?.ref();
+    return this;
+  }
+  unref(): Socket {
+    this.#reference = false;
+    this.#watch?.unref();
+    return this;
+  }
+}
+
+export class Server extends EventEmitter {
+  readonly #options: ServerOptions;
+  #fd = -1;
+  #watch: Watch | undefined = undefined;
+  #reference = true;
+  #starting = false;
+  #closing = false;
+  #path: string | undefined = undefined;
+  #address: Address | undefined = undefined;
+  readonly #connections = new Set<Socket>();
+  maxConnections: number | undefined = undefined;
+  constructor(options: ServerOptions = {}, callback?: Listener) {
+    super();
+    this.#options = options;
+    if (callback !== undefined) this.on("connection", callback);
+  }
+  get listening(): boolean {
+    return this.#fd >= 0;
+  }
+  listen(
+    first?: unknown,
+    second?: unknown,
+    third?: unknown,
+    fourth?: unknown,
+  ): Server {
+    if (this.listening || this.#starting || this.#closing)
+      throw Object.assign(new Error("Listen called more than once"), {
+        code: "ERR_SERVER_ALREADY_LISTEN",
+      });
+    const config = endpoint(first, second, third);
+    const callback =
+      listener(fourth) ??
+      listener(third) ??
+      listener(second) ??
+      listener(first);
+    if (callback !== undefined) this.once("listening", callback);
+    this.#starting = true;
+    netTurn(() => {
+      if (!this.#starting) return;
+      this.#starting = false;
+      let fd = -1;
+      let bound = false;
+      try {
+        let target = resolved(config, true);
+        fd = socketOpen(target.family);
+        if (
+          fd < 0 &&
+          config.host === undefined &&
+          config.path === undefined &&
+          config.family === 0
+        ) {
+          target = { address: "0.0.0.0", family: 4 };
+          fd = socketOpen(4);
+        }
+        requireStatus(fd, "socket");
+        if (target.family !== 0)
+          requireStatus(socketOption(fd, 0, 1), "setsockopt");
+        if (target.family === 6 && config.ipv6Only)
+          requireStatus(socketOption(fd, 4, 1), "setsockopt");
+        const port = target.family === 0 ? undefined : config.port;
+        requireStatus(
+          socketAddressAction(
+            fd,
+            target.address,
+            config.port,
+            target.family,
+            true,
+          ),
+          "listen",
+          target.address,
+          port,
+        );
+        bound = true;
+        requireStatus(
+          socketListen(fd, config.backlog),
+          "listen",
+          target.address,
+          port,
+        );
+        this.#watch = watch(fd, readReady, (_ready) => this.#accept());
+        if (!this.#reference) this.#watch.unref();
+        this.#address = addressOf(fd, false);
+        this.#path = config.path;
+        this.#fd = fd;
+      } catch (error) {
+        this.#watch?.close();
+        this.#watch = undefined;
+        if (fd >= 0) socketClose(fd);
+        if (bound) removeSocketPath(config.path);
+        if (callback !== undefined) this.off("listening", callback);
+        this.emit("error", error);
+        return;
+      }
+      this.emit("listening");
+    });
+    return this;
+  }
+  #accept(): void {
+    for (let attempt = 0; attempt < 32 && this.listening; attempt++) {
+      const fd = socketAccept(this.#fd);
+      if (fd === again) return;
+      if (fd < 0) {
+        this.emit("error", netError(fd, "accept"));
+        return;
+      }
+      if (
+        this.maxConnections !== undefined &&
+        this.#connections.size >= this.maxConnections
+      ) {
+        socketClose(fd);
+        this.emit("drop");
+        continue;
+      }
+      const socket = new Socket({
+        allowHalfOpen: this.#options.allowHalfOpen === true,
+        highWaterMark: this.#options.highWaterMark,
+      });
+      if (this.#options.pauseOnConnect === true) socket.pause();
+      try {
+        socket._accept(fd);
+      } catch (error) {
+        socket.destroy();
+        this.emit("error", error);
+        continue;
+      }
+      this.#connections.add(socket);
+      socket.once("close", () => {
+        this.#connections.delete(socket);
+        this.#finishClose();
+      });
+      this.emit("connection", socket);
+    }
+  }
+  address(): Address | string | null {
+    return this.listening ? (this.#path ?? this.#address ?? null) : null;
+  }
+  getConnections(callback: Listener): void {
+    if (typeof callback !== "function")
+      throw invalidArgument("callback", "a function", callback);
+    netTurn(() => {
+      callback(null, this.#connections.size);
+    });
+  }
+  close(callback?: Listener): Server {
+    if (!this.listening && !this.#starting && !this.#closing) {
+      if (callback !== undefined)
+        netTurn(() => {
+          callback(
+            Object.assign(new Error("Server is not running"), {
+              code: "ERR_SERVER_NOT_RUNNING",
+            }),
+          );
+        });
+      return this;
+    }
+    if (callback !== undefined) this.once("close", callback);
+    this.#starting = false;
+    this.#closing = true;
+    if (this.#fd >= 0) {
+      const fd = this.#fd;
+      this.#fd = -1;
+      try {
+        this.#watch?.close();
+      } finally {
+        this.#watch = undefined;
+        socketClose(fd);
+        removeSocketPath(this.#path);
+      }
+    }
+    this.#finishClose();
+    return this;
+  }
+  #finishClose(): void {
+    if (!this.#closing || this.#connections.size !== 0) return;
+    this.#closing = false;
+    netTurn(() => {
+      this.emit("close");
+    });
+  }
+  ref(): Server {
+    this.#reference = true;
+    this.#watch?.ref();
+    return this;
+  }
+  unref(): Server {
+    this.#reference = false;
+    this.#watch?.unref();
+    return this;
+  }
+}
+function removeSocketPath(path: string | undefined): void {
+  if (path === undefined) return;
+  try {
+    unlinkSync(path);
+  } catch {
+    /* It may already have been unlinked. */
+  }
+}
+export function createServer(
+  options?: ServerOptions | Listener,
+  callback?: Listener,
+): Server {
+  return typeof options === "function"
+    ? new Server({}, options)
+    : new Server(options, callback);
+}
+export function connect(
+  first: unknown,
+  second?: unknown,
+  third?: unknown,
+): Socket {
+  const delay = property(first, "keepAliveInitialDelay");
+  const timeout = property(first, "timeout");
+  const highWaterMark = property(first, "highWaterMark");
+  const options =
+    first !== null && typeof first === "object"
+      ? {
+          ...(typeof delay === "number"
+            ? { keepAliveInitialDelay: delay }
+            : {}),
+          ...(typeof timeout === "number" ? { timeout } : {}),
+          ...(typeof highWaterMark === "number" ? { highWaterMark } : {}),
+          allowHalfOpen: property(first, "allowHalfOpen") === true,
+          noDelay: property(first, "noDelay") === true,
+          keepAlive: property(first, "keepAlive") === true,
+        }
+      : {};
+  return new Socket(options).connect(first, second, third);
+}
+export { connect as createConnection };
+
+interface SocketAddressOptions {
+  address?: string;
+  port?: number;
+  family?: string;
+  flowlabel?: number;
+}
+export class SocketAddress {
+  readonly address: string;
+  readonly port: number;
+  readonly family: string;
+  readonly flowlabel: number;
+  constructor(options: SocketAddressOptions = {}) {
+    const family = options.family ?? "ipv4";
+    if (family !== "ipv4" && family !== "ipv6")
+      throw invalidArgument("family", "ipv4 or ipv6", family);
+    this.family = family;
+    this.address = options.address ?? (family === "ipv4" ? "127.0.0.1" : "::");
+    if (isIP(this.address) !== (family === "ipv4" ? 4 : 6))
+      throw invalidArgument(
+        "address",
+        "an IP address of the requested family",
+        this.address,
+      );
+    this.port = portNumber(options.port ?? 0);
+    this.flowlabel = options.flowlabel ?? 0;
+  }
+  static parse(input: string): SocketAddress | undefined {
+    if (typeof input !== "string")
+      throw invalidArgument("input", "a string", input);
+    const colon = input.lastIndexOf(":");
+    if (colon < 0) return undefined;
+    let address = input.slice(0, colon);
+    if (address.startsWith("[") && address.endsWith("]"))
+      address = address.slice(1, -1);
+    const version = isIP(address);
+    if (version === 0) return undefined;
+    try {
+      return new SocketAddress({
+        address,
+        family: version === 4 ? "ipv4" : "ipv6",
+        port: portNumber(input.slice(colon + 1)),
+      });
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+const net = {
+  Socket,
+  Server,
+  SocketAddress,
+  createServer,
+  connect,
+  createConnection: connect,
+  isIP,
+  isIPv4,
+  isIPv6,
+};
+export { net as default };

@@ -18,6 +18,7 @@ import {
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
 import type { EventLoop, EventLoopHandle } from "../event-loop.ts";
+import type { ReactorEventLoop } from "../event-loop-reactor.ts";
 import { installNodeScheduling } from "./scheduling.ts";
 
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -35,6 +36,7 @@ export function installNodeEventLoopGlobals(
   global: ScriptObject,
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
+  reactor?: ReactorEventLoop,
 ): void {
   const active = new Map<number, ScheduledTask>();
 
@@ -191,7 +193,54 @@ export function installNodeEventLoopGlobals(
     task.close();
   }
 
+  function descriptorRegistration(
+    activeReactor: ReactorEventLoop,
+  ): ScriptObject {
+    return callable((_receiver, args): unknown => {
+      const fd = args[0],
+        mask = args[1];
+      if (typeof fd !== "number" || typeof mask !== "number")
+        throw new TypeError("invalid descriptor registration");
+      const fn = checkedCallback(args[2]);
+      const context = realm.agent.asyncContext;
+      const watch = activeReactor.watchFD(fd, mask, (ready): void => {
+        const previous = realm.agent.asyncContext;
+        realm.agent.asyncContext = context;
+        try {
+          invoke(fn, undefined, [ready]);
+        } finally {
+          realm.agent.asyncContext = previous;
+        }
+      });
+      const wrapper = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      method(wrapper, "ref", (_receiver, _args): unknown => {
+        watch.ref();
+        return wrapper;
+      });
+      method(wrapper, "unref", (_receiver, _args): unknown => {
+        watch.unref();
+        return wrapper;
+      });
+      method(wrapper, "close", (_receiver, _args): unknown => {
+        watch.close();
+        return undefined;
+      });
+      method(wrapper, "update", (_receiver, args): unknown => {
+        const next = args[0];
+        if (typeof next !== "number")
+          throw new TypeError("invalid descriptor interest");
+        watch.update(next);
+        return undefined;
+      });
+      return wrapper;
+    });
+  }
+
   installNodeScheduling({
+    watchFD:
+      reactor === undefined ? undefined : descriptorRegistration(reactor),
     getAsyncContext: callable(
       (_receiver, _args): unknown => realm.agent.asyncContext.value,
     ),

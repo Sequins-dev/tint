@@ -1,0 +1,636 @@
+{
+  "spec": "posix-network",
+  "target": "linux-arm64",
+  "clang": "Debian clang version 19.1.7",
+  "aliases": [],
+  "types": [],
+  "records": [
+    {
+      "name": "TintSocketOption",
+      "c": "TintSocketOption",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 8,
+      "align": 4,
+      "fields": [
+        {
+          "name": "size",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          },
+          "offset": 0
+        },
+        {
+          "name": "value",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+          "offset": 4
+        }
+      ]
+    },
+    {
+      "name": "TintAddressResult",
+      "c": "TintAddressResult",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 8,
+      "align": 8,
+      "fields": [
+        {
+          "name": "head",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "addrinfo" },
+            "constPointee": false
+          },
+          "offset": 0
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "socket",
+      "parameters": [
+        {
+          "name": "__domain",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__type",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__protocol",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "bind",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__addr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__len",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "listen",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__n",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "accept",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__addr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__addr_len",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "u32",
+              "aliases": ["socklen_t", "__socklen_t"]
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "connect",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__addr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__len",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "getsockname",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__addr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__len",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "u32",
+              "aliases": ["socklen_t", "__socklen_t"]
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "getpeername",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__addr",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__len",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "u32",
+              "aliases": ["socklen_t", "__socklen_t"]
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "setsockopt",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__level",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__optname",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__optval",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__optlen",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "getsockopt",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__level",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__optname",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__optval",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__optlen",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "scalar",
+              "scalar": "u32",
+              "aliases": ["socklen_t", "__socklen_t"]
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "shutdown",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__how",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "recv",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__n",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        },
+        {
+          "name": "__flags",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "send",
+      "parameters": [
+        {
+          "name": "__fd",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__n",
+          "type": { "kind": "scalar", "scalar": "usize", "aliases": ["size_t"] }
+        },
+        {
+          "name": "__flags",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "scalar",
+        "scalar": "isize",
+        "aliases": ["ssize_t", "__ssize_t"]
+      },
+      "variadic": false
+    },
+    {
+      "name": "inet_pton",
+      "parameters": [
+        {
+          "name": "__af",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__cp",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "inet_ntop",
+      "parameters": [
+        {
+          "name": "__af",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        },
+        {
+          "name": "__cp",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "void" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__buf",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__len",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    },
+    {
+      "name": "getaddrinfo",
+      "parameters": [
+        {
+          "name": "__name",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__service",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__req",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "addrinfo" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__pai",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "pointer",
+              "pointee": { "kind": "record", "name": "addrinfo" },
+              "constPointee": false
+            },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "freeaddrinfo",
+      "parameters": [
+        {
+          "name": "__ai",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "addrinfo" },
+            "constPointee": false
+          }
+        }
+      ],
+      "result": { "kind": "void" },
+      "variadic": false
+    },
+    {
+      "name": "getnameinfo",
+      "parameters": [
+        {
+          "name": "__sa",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "record", "name": "sockaddr" },
+            "constPointee": true
+          }
+        },
+        {
+          "name": "__salen",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        },
+        {
+          "name": "__host",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__hostlen",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        },
+        {
+          "name": "__serv",
+          "type": {
+            "kind": "pointer",
+            "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+            "constPointee": false
+          }
+        },
+        {
+          "name": "__servlen",
+          "type": {
+            "kind": "scalar",
+            "scalar": "u32",
+            "aliases": ["socklen_t", "__socklen_t"]
+          }
+        },
+        {
+          "name": "__flags",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+      "variadic": false
+    },
+    {
+      "name": "gai_strerror",
+      "parameters": [
+        {
+          "name": "__ecode",
+          "type": { "kind": "scalar", "scalar": "i32", "aliases": [] }
+        }
+      ],
+      "result": {
+        "kind": "pointer",
+        "pointee": { "kind": "scalar", "scalar": "char", "aliases": [] },
+        "constPointee": true
+      },
+      "variadic": false
+    }
+  ],
+  "constants": [
+    { "name": "AF_UNSPEC", "value": "0" },
+    { "name": "AF_INET", "value": "2" },
+    { "name": "AF_INET6", "value": "10" },
+    { "name": "AF_UNIX", "value": "1" },
+    { "name": "SOCK_STREAM", "value": "1" },
+    { "name": "IPPROTO_TCP", "value": "6" },
+    { "name": "IPPROTO_IPV6", "value": "41" },
+    { "name": "IPV6_V6ONLY", "value": "26" },
+    { "name": "SOL_SOCKET", "value": "1" },
+    { "name": "SO_ERROR", "value": "4" },
+    { "name": "SO_REUSEADDR", "value": "2" },
+    { "name": "SO_KEEPALIVE", "value": "9" },
+    { "name": "TCP_NODELAY", "value": "1" },
+    { "name": "TINT_KEEPIDLE", "value": "4" },
+    { "name": "TINT_INET_ADDR", "value": "4" },
+    { "name": "TINT_INET6_ADDR", "value": "8" },
+    { "name": "TINT_UNIX_PATH", "value": "2" },
+    { "name": "TINT_UNIX_SIZE", "value": "108" },
+    { "name": "TINT_SOCKET_LENGTH", "value": "0" },
+    { "name": "EINTR", "value": "4" },
+    { "name": "EAGAIN", "value": "11" },
+    { "name": "EINPROGRESS", "value": "115" },
+    { "name": "EALREADY", "value": "114" },
+    { "name": "EISCONN", "value": "106" },
+    { "name": "EADDRINUSE", "value": "98" },
+    { "name": "ECONNREFUSED", "value": "111" },
+    { "name": "ECONNRESET", "value": "104" },
+    { "name": "EPIPE", "value": "32" },
+    { "name": "SHUT_WR", "value": "1" },
+    { "name": "AI_ADDRCONFIG", "value": "32" },
+    { "name": "AI_V4MAPPED", "value": "8" },
+    { "name": "AI_ALL", "value": "16" },
+    { "name": "TINT_EAI_AGAIN", "value": "3" },
+    { "name": "TINT_EAI_NONAME", "value": "2" },
+    { "name": "TINT_EAI_FAMILY", "value": "6" },
+    { "name": "TINT_EAI_SERVICE", "value": "8" },
+    { "name": "TINT_EAI_MEMORY", "value": "10" },
+    { "name": "TINT_INET_SIZE", "value": "16" },
+    { "name": "TINT_INET6_SIZE", "value": "28" },
+    { "name": "TINT_UNIX_ADDRESS_SIZE", "value": "110" },
+    { "name": "TINT_PORT", "value": "2" },
+    { "name": "TINT_AI_SIZE", "value": "48" },
+    { "name": "TINT_AI_FLAGS", "value": "0" },
+    { "name": "TINT_AI_FAMILY", "value": "4" },
+    { "name": "TINT_AI_SOCKTYPE", "value": "8" },
+    { "name": "TINT_AI_ADDR", "value": "24" },
+    { "name": "TINT_AI_NEXT", "value": "40" }
+  ],
+  "skipped": []
+}
