@@ -56,6 +56,7 @@ import {
   loadCompilerSourceGraph,
 } from "../src/project.ts";
 import { expandForeignInputs } from "../src/native/foreign/index.ts";
+import { parseCompilerArguments } from "../src/cli-arguments.ts";
 import type { ForeignLibrary } from "../src/native/index.ts";
 import {
   admitEmissionWorkers,
@@ -71,6 +72,9 @@ import {
   decodeErrorMessage,
   decodeInitMessage,
   decodeJobMessage,
+  decodeLowerInitMessage,
+  decodeLowerJobMessage,
+  decodeLowerReplyHeader,
   decodeReplyHeader,
   defaultResultCreditBytes,
   defaultWorkerStackBytes,
@@ -80,6 +84,9 @@ import {
   encodeErrorMessage,
   encodeInitMessage,
   encodeJobMessage,
+  encodeLowerInitMessage,
+  encodeLowerJobMessage,
+  encodeLowerReplyHeader,
   encodeReplyHeader,
   estimateCohortRangeCreditBytes,
   estimateRangeCreditBytes,
@@ -2392,4 +2399,54 @@ test("selected-local-cleanup store-backed effects, wire codec, import exclusion,
     functionCohort: makeCleanupExecutor(false, localEvents),
   });
   assert.equal(localEvents.calls, 0);
+});
+
+test("prepared-lowering worker wire messages and --parallel-lower-pilot CLI flag round-trip", () => {
+  const initPayload = {
+    wireBase: 0x1_2345_6780,
+    sharedBytes: 4096,
+    bodyBytes: 1_048_576,
+    offsetsBytes: 2048,
+    ranges: [
+      { first: 0, end: 128 },
+      { first: 128, end: 256 },
+    ],
+  };
+  assert.deepStrictEqual(
+    decodeLowerInitMessage(encodeLowerInitMessage(initPayload)),
+    initPayload,
+  );
+  assert.deepStrictEqual(
+    decodeLowerJobMessage(encodeLowerJobMessage({ rangeIndex: 7 })),
+    { rangeIndex: 7 },
+  );
+  const replyHeader = encodeLowerReplyHeader(7, 98765);
+  assert.deepStrictEqual(decodeLowerReplyHeader(replyHeader), {
+    rangeIndex: 7,
+    replyOffset: replyHeader.length,
+    replyByteLength: 98765,
+  });
+
+  const defaultArgs = parseCompilerArguments(
+    ["/root", "/out", "--workers", "4"],
+    darwinAArch64Target,
+  );
+  assert.ok(defaultArgs !== undefined);
+  assert.equal(defaultArgs.parallelLowering, false);
+
+  const pilotArgs = parseCompilerArguments(
+    ["/root", "/out", "--workers", "4", "--parallel-lower-pilot"],
+    darwinAArch64Target,
+  );
+  assert.ok(pilotArgs !== undefined);
+  assert.equal(pilotArgs.parallelLowering, true);
+
+  // Duplicate flag is rejected.
+  assert.equal(
+    parseCompilerArguments(
+      ["/root", "/out", "--parallel-lower-pilot", "--parallel-lower-pilot"],
+      darwinAArch64Target,
+    ),
+    undefined,
+  );
 });

@@ -640,6 +640,7 @@
     "packages/ts-native/test/modules-link.test.ts",
     "packages/ts-native/test/modules-native-globals.test.ts",
     "packages/ts-native/test/modules-specialization.test.ts",
+    "packages/ts-native/test/prepared-lowering.test.ts",
     "packages/ts-native/test/primitive-union-encoding.test.ts",
     "packages/ts-native/test/record-descriptor-binding.test.ts",
     "packages/ts-native/test/runtime-bindings.test.ts",

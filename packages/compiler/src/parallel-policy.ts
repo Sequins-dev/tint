@@ -209,10 +209,13 @@ export const messageJobTag: number = 2;
 export const messageShutdownTag: number = 3;
 export const messageCohortInitTag: number = 4;
 export const messageCohortJobTag: number = 5;
+export const messageLowerInitTag: number = 6;
+export const messageLowerJobTag: number = 7;
 export const messageReadyTag: number = 1;
 export const messageReplyTag: number = 2;
 export const messageErrorTag: number = 3;
 export const messageCohortReplyTag: number = 4;
+export const messageLowerReplyTag: number = 5;
 
 export const cohortPassSSAConstants: number = 1;
 export const cohortPassReuseUnionReads: number = 2;
@@ -925,6 +928,103 @@ export function decodeCohortReplyHeader(
   const reader = createByteReader(bytes);
   if (readByte(reader) !== messageCohortReplyTag)
     throw "unexpected worker cohort reply message";
+  const rangeIndex = readUnsigned(reader);
+  const replyByteLength = readUnsigned(reader);
+  return {
+    rangeIndex,
+    replyOffset: reader.offset,
+    replyByteLength,
+  };
+}
+
+export interface WorkerLowerInitPayload {
+  readonly wireBase: number;
+  readonly sharedBytes: number;
+  readonly bodyBytes: number;
+  readonly offsetsBytes: number;
+  readonly ranges: readonly CohortRange[];
+}
+
+export interface WorkerLowerJobPayload {
+  readonly rangeIndex: number;
+}
+
+export interface WorkerLowerReplyHeader {
+  readonly rangeIndex: number;
+  readonly replyOffset: number;
+  readonly replyByteLength: number;
+}
+
+export function encodeLowerInitMessage(
+  payload: WorkerLowerInitPayload,
+): Uint8Array {
+  const writer = createByteWriter(64 + payload.ranges.length * 8);
+  writeByte(writer, messageLowerInitTag);
+  writeUint64Number(writer, payload.wireBase);
+  writeUnsigned(writer, payload.sharedBytes);
+  writeUnsigned(writer, payload.bodyBytes);
+  writeUnsigned(writer, payload.offsetsBytes);
+  writeUnsigned(writer, payload.ranges.length);
+  for (const range of payload.ranges) {
+    if (range === undefined) throw "lower range invariant";
+    writeUnsigned(writer, range.first);
+    writeUnsigned(writer, range.end);
+  }
+  return writtenBytes(writer);
+}
+
+export function decodeLowerInitMessage(
+  bytes: Uint8Array,
+): WorkerLowerInitPayload {
+  const reader = createByteReader(bytes);
+  if (readByte(reader) !== messageLowerInitTag)
+    throw "unexpected worker lower init message";
+  const wireBase = readUint64Number(reader);
+  const sharedBytes = readUnsigned(reader);
+  const bodyBytes = readUnsigned(reader);
+  const offsetsBytes = readUnsigned(reader);
+  const rangeCount = readUnsigned(reader);
+  const ranges: CohortRange[] = [];
+  for (let i = 0; i < rangeCount; i++)
+    ranges.push({ first: readUnsigned(reader), end: readUnsigned(reader) });
+  return { wireBase, sharedBytes, bodyBytes, offsetsBytes, ranges };
+}
+
+export function encodeLowerJobMessage(
+  payload: WorkerLowerJobPayload,
+): Uint8Array {
+  const writer = createByteWriter(16);
+  writeByte(writer, messageLowerJobTag);
+  writeUnsigned(writer, payload.rangeIndex);
+  return writtenBytes(writer);
+}
+
+export function decodeLowerJobMessage(
+  bytes: Uint8Array,
+): WorkerLowerJobPayload {
+  const reader = createByteReader(bytes);
+  if (readByte(reader) !== messageLowerJobTag)
+    throw "unexpected worker lower job message";
+  return { rangeIndex: readUnsigned(reader) };
+}
+
+export function encodeLowerReplyHeader(
+  rangeIndex: number,
+  replyByteLength: number,
+): Uint8Array {
+  const writer = createByteWriter(24);
+  writeByte(writer, messageLowerReplyTag);
+  writeUnsigned(writer, rangeIndex);
+  writeUnsigned(writer, replyByteLength);
+  return writtenBytes(writer);
+}
+
+export function decodeLowerReplyHeader(
+  bytes: Uint8Array,
+): WorkerLowerReplyHeader {
+  const reader = createByteReader(bytes);
+  if (readByte(reader) !== messageLowerReplyTag)
+    throw "unexpected worker lower reply message";
   const rangeIndex = readUnsigned(reader);
   const replyByteLength = readUnsigned(reader);
   return {
