@@ -41,16 +41,23 @@ async function testAddress(options): Promise<boolean> {
   server.listen(options);
   await once(server, "listening");
   const addr = server.address();
-  const client = typeof addr === "string" ? connect(addr) : connect(addr.port, addr.address);
+  const part = Buffer.alloc(16384, 1);
+  const highWaterMark = part.length;
+  const client = typeof addr === "string"
+    ? connect({ path: addr, highWaterMark })
+    : connect({ port: addr.port, host: addr.address, highWaterMark });
   const done = once(client, "close");
   client.setEncoding("utf8");
   let response = "";
   client.on("data", chunk => { response += chunk; });
-  await once(client, "connect");
-  const part = Buffer.alloc(16384, 1);
-  let pressured = false;
-  for (let n = 0; n < 96; n++) {
-    if (!client.write(part)) { pressured = true; await once(client, "drain"); }
+  const connected = once(client, "connect");
+  // A write at the high water mark while connecting must stay queued.
+  // After connect, writes may complete synchronously within the OS send buffer.
+  const pressured = !client.write(part);
+  if (pressured) await Promise.all([connected, once(client, "drain")]);
+  else await connected;
+  for (let n = 1; n < 96; n++) {
+    if (!client.write(part)) await once(client, "drain");
   }
   client.end();
   await done;
