@@ -32,6 +32,28 @@ export const workerOverheadReserveBytes: number = 32 * MiB;
 /** Post-pack coordinator RSS + mapped wire ceiling above which a cohort
  * collects retired IR before mapping and faulting in the wire generation. */
 export const defaultCohortPreMapGcRssBytes: number = 1792 * MiB;
+/** Post-lowering coordinator RSS ceiling above which the parallel host
+ * collects dead front-end and lowering scratch before optimization begins. */
+export const defaultLoweringHandoffGcRssBytes: number = 1536 * MiB;
+
+/** Decide whether the parallel coordinator should reclaim dead front-end and
+ * lowering scratch immediately after typed lowering returns, before the first
+ * optimizer pass or observer runs. */
+export function shouldCollectAfterLowering(
+  rssBytes: number,
+  memoryBudgetBytes: number | undefined,
+  thresholdBytes: number = defaultLoweringHandoffGcRssBytes,
+): boolean {
+  if (rssBytes <= 0) return false;
+  const effectiveThreshold =
+    memoryBudgetBytes !== undefined
+      ? Math.min(
+          thresholdBytes,
+          Math.max(256 * MiB, Math.floor(memoryBudgetBytes / 2)),
+        )
+      : thresholdBytes;
+  return rssBytes >= effectiveThreshold;
+}
 
 export interface CohortCollectionPlanInput {
   readonly isSelectedCleanup: boolean;

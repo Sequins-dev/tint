@@ -147,6 +147,7 @@ import {
   readEffectTableBytes,
   replayCohortBatchBudget,
   replayCohortSSABudget,
+  shouldCollectAfterLowering,
   writeEffectTableBytes,
   type CohortBatchBudgetReplay,
 } from "./parallel-policy.ts";
@@ -2530,6 +2531,33 @@ export function buildParallelMacOSProgram(
     planRanges: (module: ModuleIR): readonly EmissionRange[] =>
       planEmissionRanges(module, targetJobs),
     packets: packetSpill,
+    afterLowering: (): void => {
+      const beforeGcRss = platform.residentSetBytes();
+      const collect = shouldCollectAfterLowering(
+        beforeGcRss,
+        memoryBudgetBytes,
+      );
+      let afterGcRss = beforeGcRss;
+      let gcMs = 0;
+      if (collect) {
+        const tGcStart = monotonicMilliseconds();
+        collectGarbage();
+        gcMs = monotonicMilliseconds() - tGcStart;
+        afterGcRss = platform.residentSetBytes();
+      }
+      if (reportStats)
+        report(
+          "parallel-lowering-handoff: before-gc=" +
+            formatMiB(beforeGcRss) +
+            " after-gc=" +
+            formatMiB(afterGcRss) +
+            " gc-ms=" +
+            String(Math.round(gcMs)) +
+            " (" +
+            (collect ? "collected" : "skipped") +
+            ")",
+        );
+    },
     afterPreparation: (): void => {
       afterSealRss = platform.residentSetBytes();
     },
