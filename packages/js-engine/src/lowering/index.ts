@@ -5557,14 +5557,7 @@ function lowerScriptEntry(
       value: {
         ...at(span),
         kind: "conditional",
-        test: negate(
-          runtimeCall(
-            "isOrdinaryObject",
-            [returned, member(id("$errors", span), "objectPrototype", span)],
-            span,
-          ),
-          span,
-        ),
+        test: negate(runtimeCall("isOrdinaryObject", [returned], span), span),
         consequent: instance,
         alternate: returned,
       },
@@ -8303,11 +8296,7 @@ function lowerScriptEntry(
     if (!htmlDDAObjects) {
       excludesHTMLDDAObjects = true;
       nonNullish = scalarBranch(
-        runtimeCall(
-          "isOrdinaryObject",
-          [value, member(id("$errors"), "objectPrototype", span)],
-          span,
-        ),
+        runtimeCall("isOrdinaryObject", [value], span),
         { ...at(span), kind: "boolean", value: true },
         fallback,
         span,
@@ -9714,14 +9703,14 @@ function lowerScriptEntry(
       } else {
         // An ordinary object receiver is its own ToObject; nullish receivers
         // bind to the realm's global thisValue; only primitives box via the
-        // cold sloppyCallReceiver helper.
-        const boundReceiver = temporary(id(receiverName, span), true, true);
+        // cold sloppyCallReceiver helper. Mutate receiverName directly on the
+        // slow branch so the fast path needs no extra copy or stack slot.
         const rawReceiver = id(receiverName, span);
         const slow = nestedStatements(() => {
           expression({
             ...at(span),
             kind: "assignment",
-            target: boundReceiver,
+            target: { ...rawReceiver },
             value: checkedRuntimeValue(
               "sloppyCallReceiver",
               [
@@ -9738,14 +9727,7 @@ function lowerScriptEntry(
           ...at(span),
           kind: "if",
           test: negate(
-            runtimeCall(
-              "isOrdinaryObject",
-              [
-                { ...rawReceiver },
-                member(id("$errors"), "objectPrototype", span),
-              ],
-              span,
-            ),
+            runtimeCall("isOrdinaryObject", [{ ...rawReceiver }], span),
             span,
           ),
           consequent: {
@@ -9763,7 +9745,7 @@ function lowerScriptEntry(
               expression: {
                 ...at(span),
                 kind: "assignment",
-                target: boundReceiver,
+                target: { ...rawReceiver },
                 value: member(id("$global"), "thisValue", span),
               },
             },
@@ -9771,7 +9753,7 @@ function lowerScriptEntry(
           },
           alternate: undefined,
         });
-        receiver = boundReceiver;
+        receiver = rawReceiver;
         receiverIsOrdinary = true;
       }
     }
@@ -13093,19 +13075,14 @@ function lowerScriptEntry(
             !compactResults &&
             (node.operator === "==" || node.operator === "!=")
           ) {
-            const witness = member(id("$errors"), "objectPrototype", node);
             const matches = scalarBranch(
               bothNumbers(left, right, node),
               scalarBinary("===", left, right, node),
               scalarBranch(
                 scalarBinary(
                   "&&",
-                  runtimeCall("isOrdinaryObject", [left, witness], node),
-                  runtimeCall(
-                    "isOrdinaryObject",
-                    [right, { ...witness }],
-                    node,
-                  ),
+                  runtimeCall("isOrdinaryObject", [left], node),
+                  runtimeCall("isOrdinaryObject", [right], node),
                   node,
                 ),
                 scalarBinary("===", left, right, node),

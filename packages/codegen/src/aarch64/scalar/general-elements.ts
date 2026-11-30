@@ -98,6 +98,7 @@ export function planDirectGeneralTargets(
           mid.kind === "general-wrap" ||
           mid.kind === "general-none" ||
           mid.kind === "general-null" ||
+          mid.kind === "script-argument" ||
           mid.kind === "call" ||
           mid.kind === "call-indirect") &&
         mid.id === valId
@@ -129,7 +130,8 @@ export function planDirectGeneralTargets(
         mid.kind !== "string-none" &&
         mid.kind !== "general-none" &&
         mid.kind !== "general-null" &&
-        mid.kind !== "general-is"
+        mid.kind !== "general-is" &&
+        mid.kind !== "script-argument"
       ) {
         safe = false;
         break;

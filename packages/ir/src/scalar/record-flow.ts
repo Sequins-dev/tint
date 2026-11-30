@@ -2,7 +2,11 @@ import { escapedFunction } from "./function-references.ts";
 import { createNumberIndex } from "@tint/foundation/collections/key-index";
 import { instructionResult } from "./operands.ts";
 import type { FunctionBodySource, ModuleIR, ScalarType } from "./model.ts";
-import { stableRecordLayouts } from "./record-facts.ts";
+import {
+  closedWorldHostOperation,
+  stableDescriptors,
+  stableRecordLayouts,
+} from "./record-facts.ts";
 const unknown = 0xffffffff;
 function recordBearing(type: ScalarType | "void"): boolean {
   return (
@@ -51,8 +55,9 @@ export function provenRecordFacts(
   if (!Number.isSafeInteger(maxWork) || maxWork < 0) return undefined;
   if (module.functions.some((fn) => fn !== undefined && fn.import === true))
     return undefined;
+  const closedWorld = stableRecordLayouts(module, bodies);
   if (
-    !stableRecordLayouts(module, bodies) ||
+    (!closedWorld && !stableDescriptors(module, bodies)) ||
     module.functions.length > 0x1fffff
   )
     return undefined;
@@ -158,10 +163,28 @@ export function provenRecordFacts(
     targets = new Uint32Array(edgeCapacity),
     links = new Uint32Array(edgeCapacity),
     checked = new Uint8Array(edgeCapacity),
-    pending = new Uint32Array(nodes * 4);
+    pending = new Uint32Array(nodes * 4),
+    revHeads = closedWorld ? undefined : new Uint32Array(nodes),
+    revTargets = closedWorld ? undefined : new Uint32Array(edgeCapacity),
+    revLinks = closedWorld ? undefined : new Uint32Array(edgeCapacity),
+    nodeRecord = closedWorld ? undefined : new Uint32Array(nodes),
+    escapedNodes = closedWorld ? undefined : new Uint8Array(nodes),
+    escapedRecords = closedWorld ? undefined : new Uint8Array(records.length),
+    escapeQueue = closedWorld ? undefined : new Uint32Array(nodes);
   let edgeCount = 0,
     nextValue = firstValue,
-    tail = 0;
+    tail = 0,
+    escapeTail = 0;
+  function markEscaped(node: number): void {
+    if (
+      escapedNodes === undefined ||
+      escapeQueue === undefined ||
+      escapedNodes[node] === 1
+    )
+      return;
+    escapedNodes[node] = 1;
+    escapeQueue[escapeTail++] = node;
+  }
   function merge(
     node: number,
     incoming: number,
@@ -190,7 +213,17 @@ export function provenRecordFacts(
     targets[edgeCount] = target;
     links[edgeCount] = heads[source] ?? 0;
     checked[edgeCount] = nonNull ? 1 : 0;
-    heads[source] = ++edgeCount;
+    const id = ++edgeCount;
+    heads[source] = id;
+    if (
+      revHeads !== undefined &&
+      revTargets !== undefined &&
+      revLinks !== undefined
+    ) {
+      revTargets[id - 1] = source;
+      revLinks[id - 1] = revHeads[target] ?? 0;
+      revHeads[target] = id;
+    }
   }
   function value(fn: number, id: number): number {
     const base = denseBases[fn] ?? 0,
@@ -221,11 +254,13 @@ export function provenRecordFacts(
         merge(functions.length + fn.id + 2, unknown);
       if (fn.receiverSlot !== undefined)
         merge(slot(fn.id, fn.receiverSlot), unknown);
-      if (roots === undefined ? fn.exported : roots.includes(fn.id))
+      if (roots === undefined ? fn.exported : roots.includes(fn.id)) {
+        markEscaped(fn.id + 2);
         for (const parameter of fn.parameters) {
           if (parameter === undefined) throw "record flow parameter invariant";
           merge(slot(fn.id, parameter), unknown);
         }
+      }
       for (const block of fn.blocks) {
         if (block === undefined) throw "record flow block invariant";
         const exception = block.exception;
@@ -239,6 +274,7 @@ export function provenRecordFacts(
             const target = functions[escaped];
             if (target === undefined)
               throw "record flow escaped function invariant";
+            markEscaped(target.id + 2);
             for (const parameter of target.parameters) {
               if (parameter === undefined)
                 throw "record flow parameter invariant";
@@ -257,6 +293,7 @@ export function provenRecordFacts(
           switch (op.kind) {
             case "record-new":
               merge(result, op.record + 1);
+              if (nodeRecord !== undefined) nodeRecord[result] = op.record + 1;
               for (let i = 0; i < op.arguments.length; i++) {
                 const argument = op.arguments[i];
                 if (argument !== undefined)
@@ -270,11 +307,15 @@ export function provenRecordFacts(
               break;
             case "reference-wrap":
             case "reference-value":
-            case "primitive-wrap":
             case "primitive-reference":
               edge(value(fn.id, op.value), result, true);
               break;
+            case "primitive-wrap":
+              markEscaped(value(fn.id, op.value));
+              edge(value(fn.id, op.value), result, true);
+              break;
             case "general-wrap":
+              markEscaped(value(fn.id, op.value));
               edge(value(fn.id, op.value), result);
               break;
             case "general-value":
@@ -352,11 +393,43 @@ export function provenRecordFacts(
             case "call-indirect": {
               const target = functions[op.target];
               if (target === undefined) throw "record flow indirect invariant";
+              if (!closedWorld) {
+                markEscaped(value(fn.id, op.callee));
+                if (op.receiver !== undefined)
+                  markEscaped(value(fn.id, op.receiver));
+                for (const arg of op.arguments)
+                  if (arg !== undefined) markEscaped(value(fn.id, arg));
+                const scriptArgs = op.scriptArguments;
+                if (scriptArgs !== undefined)
+                  for (const arg of scriptArgs)
+                    if (arg !== undefined) markEscaped(value(fn.id, arg));
+              }
               for (const parameter of target.parameters) {
                 if (parameter === undefined)
                   throw "record flow parameter invariant";
                 merge(slot(target.id, parameter), unknown);
               }
+              if (id !== undefined) merge(result, unknown);
+              break;
+            }
+            case "host-call": {
+              if (!closedWorld && !closedWorldHostOperation(op.operation))
+                for (const arg of op.arguments)
+                  if (arg !== undefined) markEscaped(value(fn.id, arg));
+              if (id !== undefined) merge(result, unknown);
+              break;
+            }
+            case "c-call": {
+              if (!closedWorld)
+                for (const arg of op.arguments)
+                  if (arg !== undefined) markEscaped(value(fn.id, arg));
+              if (id !== undefined) merge(result, unknown);
+              break;
+            }
+            case "general-element-store":
+            case "general-slot-store":
+            case "reference-vector-write": {
+              if (!closedWorld) markEscaped(value(fn.id, op.value));
               if (id !== undefined) merge(result, unknown);
               break;
             }
@@ -378,7 +451,9 @@ export function provenRecordFacts(
         const term = block.terminator;
         if (term.kind === "return" && term.value !== undefined)
           edge(value(fn.id, term.value), fn.id + 2);
-        else if (term.kind === "record" || term.kind === "record-cell") {
+        else if (term.kind === "throw") {
+          if (!closedWorld) markEscaped(value(fn.id, term.value));
+        } else if (term.kind === "record" || term.kind === "record-cell") {
           if (term.operation === "read")
             edge(field(term.record, term.field), slot(fn.id, term.slot));
           else edge(slot(fn.id, term.slot), field(term.record, term.field));
@@ -390,6 +465,42 @@ export function provenRecordFacts(
     }
   }
   if (nextValue !== nodes) throw "record flow node invariant";
+  if (
+    revHeads !== undefined &&
+    revTargets !== undefined &&
+    revLinks !== undefined &&
+    nodeRecord !== undefined &&
+    escapedRecords !== undefined &&
+    escapeQueue !== undefined
+  ) {
+    for (let cursor = 0; cursor < escapeTail; cursor++) {
+      const node = escapeQueue[cursor];
+      if (node === undefined) throw "record flow escape queue invariant";
+      const rec = nodeRecord[node] ?? 0;
+      if (rec > 0) {
+        const recordId = rec - 1;
+        if (escapedRecords[recordId] === 0) {
+          escapedRecords[recordId] = 1;
+          const layout = records[recordId];
+          if (layout !== undefined)
+            for (let f = 0; f < layout.fields.length; f++) {
+              const fNode = field(recordId, f);
+              merge(fNode, unknown);
+              markEscaped(fNode);
+            }
+        }
+      }
+      for (
+        let item = revHeads[node] ?? 0;
+        item !== 0;
+        item = revLinks[item - 1] ?? 0
+      ) {
+        if (++work > maxWork) return undefined;
+        const source = revTargets[item - 1];
+        if (source !== undefined) markEscaped(source);
+      }
+    }
+  }
   for (let cursor = 0; cursor < tail; cursor++) {
     const node = pending[cursor];
     if (node === undefined) throw "record flow queue invariant";

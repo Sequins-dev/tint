@@ -450,7 +450,10 @@ export interface BlockEmitContext {
   ) => void;
   readonly scriptArgumentsOffset: number;
   readonly scriptCountOffset: number;
+  readonly deadRecordReadBlocks: Uint8Array | undefined;
+  readonly knownObjectTag: ReadonlySet<number> | undefined;
   readonly scriptEntryCallees: ReadonlySet<number> | undefined;
+  readonly x6x7ReceiverOps: ReadonlySet<number> | undefined;
   readonly seededEntries: Map<number, number>;
   readonly selects: SelectDiamondPlan;
   readonly sharing: SlotSharing | undefined;
@@ -756,7 +759,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     scriptActualPair,
     scriptArgumentsOffset,
     scriptCountOffset,
+    deadRecordReadBlocks,
+    knownObjectTag,
     scriptEntryCallees,
+    x6x7ReceiverOps,
     seededEntries,
     selects,
     sharing,
@@ -2273,6 +2279,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       commitRun();
     }
     let fusedNumberElement = -1;
+    let fusedRecordIsNotId = -1;
     const wrappedNumberValues = new Map<number, number>();
     for (
       let operationIndex = 0;
@@ -2373,27 +2380,122 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             saveRaw(12, op.id);
             break;
           }
-          rawValue(9, op.value);
+          // Fuse `general-record-is` (or `!general-record-is`) directly into a
+          // branch terminator so `isOrdinaryObject(x)` skips boolean
+          // materialization, stack spill/reload, and dead tag-5 null checks.
+          if (
+            !reflection &&
+            blockTerm.kind === "branch" &&
+            blockDiamond === undefined &&
+            (valueUses[valueIds.intern(op.id)] ?? 0) === 1
+          ) {
+            const nextInst =
+              operationIndex + 1 < b.instructions.length
+                ? b.instructions[operationIndex + 1]
+                : undefined;
+            const directFuse =
+              operationIndex === b.instructions.length - 1 &&
+              blockTerm.condition === op.id;
+            const negatedFuse =
+              !directFuse &&
+              operationIndex === b.instructions.length - 2 &&
+              nextInst !== undefined &&
+              nextInst.kind === "unary" &&
+              nextInst.operator === "!" &&
+              nextInst.operand === op.id &&
+              blockTerm.condition === nextInst.id &&
+              (valueUses[valueIds.intern(nextInst.id)] ?? 0) === 1;
+            if (directFuse || negatedFuse) {
+              if (
+                negatedFuse &&
+                nextInst !== undefined &&
+                nextInst.kind === "unary"
+              )
+                fusedRecordIsNotId = nextInst.id;
+              const nonOrdinaryTarget = negatedFuse
+                ? blockTerm.consequent
+                : blockTerm.alternate;
+              const liveInX6X7 = x6x7ReceiverOps?.has(op.id) === true;
+              if (knownObjectTag?.has(op.id) === true) {
+                if (liveInX6X7) {
+                  emit({ op: "ldr", width: 64, rt: 10, rn: 7, offset: 0 });
+                } else {
+                  rawLoad(10, value(op.value).offset + 8);
+                  emit({ op: "ldr", width: 64, rt: 10, rn: 10, offset: 0 });
+                }
+              } else if (liveInX6X7) {
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: "zr",
+                  rn: 6,
+                  immediate: 5,
+                  shift: 0,
+                  setFlags: true,
+                });
+                branch(
+                  { op: "b.cond", condition: "ne" },
+                  fn.id,
+                  nonOrdinaryTarget,
+                );
+                emit({ op: "ldr", width: 64, rt: 10, rn: 7, offset: 0 });
+              } else {
+                generalPair(9, value(op.value).offset, true);
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: "zr",
+                  rn: 9,
+                  immediate: 5,
+                  shift: 0,
+                  setFlags: true,
+                });
+                branch(
+                  { op: "b.cond", condition: "ne" },
+                  fn.id,
+                  nonOrdinaryTarget,
+                );
+                emit({ op: "ldr", width: 64, rt: 10, rn: 10, offset: 0 });
+              }
+              descriptorPointer(op.record);
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: "zr",
+                rn: 10,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: true,
+              });
+              comparisonBranch = negatedFuse ? "ne" : "eq";
+              break;
+            }
+          }
           if (reflection) {
             imm(12, 1);
             emit({ op: "scvtf-d-x", rd: 0, rn: 12 });
             emit({ op: "fneg", rd: 0, rn: 0 });
           } else imm(12, 0);
-          emit({
-            op: "sub-imm",
-            width: 64,
-            rd: "zr",
-            rn: 9,
-            immediate: 5,
-            shift: 0,
-            setFlags: true,
-          });
-          const nonObject = instructions.length;
-          emit({ op: "b.cond", condition: "ne", displacement: 0 });
-          rawLoad(9, value(op.value).offset + 8);
-          const absent = instructions.length;
-          emit({ op: "cbz", width: 64, rt: 9, displacement: 0 });
-          emit({ op: "ldr", width: 64, rt: 10, rn: 9, offset: 0 });
+          let nonObject = -1;
+          if (!reflection && knownObjectTag?.has(op.id) === true) {
+            rawLoad(10, value(op.value).offset + 8);
+          } else {
+            generalPair(9, value(op.value).offset, true);
+            emit({
+              op: "sub-imm",
+              width: 64,
+              rd: "zr",
+              rn: 9,
+              immediate: 5,
+              shift: 0,
+              setFlags: true,
+            });
+            nonObject = instructions.length;
+            emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          }
+          // Tag 5 general values always carry a non-null managed pointer.
+          emit({ op: "ldr", width: 64, rt: 10, rn: 10, offset: 0 });
           descriptorPointer(op.record);
           emit({
             op: "sub-reg",
@@ -2436,17 +2538,12 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               condition: "hi",
               displacement: (instructions.length - tooLarge) * 4,
             });
-          patchInstruction(nonObject, {
-            op: "b.cond",
-            condition: "ne",
-            displacement: (instructions.length - nonObject) * 4,
-          });
-          patchInstruction(absent, {
-            op: "cbz",
-            width: 64,
-            rt: 9,
-            displacement: (instructions.length - absent) * 4,
-          });
+          if (nonObject >= 0)
+            patchInstruction(nonObject, {
+              op: "b.cond",
+              condition: "ne",
+              displacement: (instructions.length - nonObject) * 4,
+            });
           if (reflection) floatStore(0, op.id);
           else saveRaw(12, op.id);
           break;
@@ -3204,14 +3301,23 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           break;
         }
         case "script-argument": {
+          const directOffset = directGeneralTarget?.get(op.id);
+          const storeScriptArgument = (): void => {
+            if (directOffset !== undefined) {
+              emittedDirectStore[valueIds.intern(op.id)] = 1;
+              generalPair(9, directOffset, false);
+            } else {
+              saveRaw(9, op.id);
+              rawStore(10, value(op.id).offset + 8);
+            }
+          };
           const fact = valueIds.intern(op.index);
           const position =
             wordKinds[fact] === 3 ? wordConstants[fact] : undefined;
           if (position !== undefined && position < scriptActualRegisterPairs) {
             const offset = scriptArgumentsOffset + position * 16;
             generalPair(9, offset, true);
-            saveRaw(9, op.id);
-            rawStore(10, value(op.id).offset + 8);
+            storeScriptArgument();
             break;
           }
           if (position !== undefined && position < 2048) {
@@ -3249,8 +3355,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               op: "b",
               displacement: (instructions.length - loaded) * 4,
             });
-            saveRaw(9, op.id);
-            rawStore(10, value(op.id).offset + 8);
+            storeScriptArgument();
             break;
           }
           const input = floatOperand(op.index, 0);
@@ -3346,8 +3451,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             op: "b",
             displacement: (instructions.length - loaded) * 4,
           });
-          saveRaw(9, op.id);
-          rawStore(10, value(op.id).offset + 8);
+          storeScriptArgument();
           break;
         }
         case "general-wrap": {
@@ -5529,6 +5633,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               floatStore(0, op.id);
             }
           } else if (op.operator === "!" || op.operator === "truthy") {
+            if (op.id === fusedRecordIsNotId) break;
             if (
               knownTrueBool.has(op.operand) ||
               knownFalseBool.has(op.operand)
@@ -5812,183 +5917,199 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       if (layout === undefined || field === undefined)
         throw "verified record invariant";
       const chain = dispatch?.chains.get(b.id);
-      // A fused chain needs no test when the object's two known
-      // layouts share one placement group: read that placement.
-      const pair = chain === undefined ? undefined : layoutPairs.get(b.id);
-      let covering: RecordDispatchGroup | undefined;
-      if (chain !== undefined && pair !== undefined)
-        for (const group of chain.groups) {
-          if (group === undefined) throw "dispatch group invariant";
-          if (pair.every((record) => group.records.includes(record)))
-            covering = group;
-        }
-      const byteLength = scalarByteLength(field.type);
       const nonNull =
         nonNullValues[valueIds.intern(t.object)] === 1 ||
         (flowGuards !== undefined && ((flowGuards[b.id] ?? 0) & 2) !== 0);
-      /** Move field `index` of `placed` between the object in `object`
-       * and the transfer slot. */
-      function transfer(
-        placed: RecordLayout,
-        index: number,
-        object: number,
-      ): void {
-        if (t.kind !== "record") throw "record transfer invariant";
-        const moved = placed.fields[index];
-        if (moved === undefined) throw "verified record invariant";
-        let offset = moved.offset;
-        if (offset > 32768 - byteLength) {
-          imm(12, offset);
+      const guardProven =
+        (recordGuards !== undefined && recordGuards[b.id] === 1) ||
+        (flowGuards !== undefined && ((flowGuards[b.id] ?? 0) & 1) !== 0);
+      if (
+        t.operation === "read" &&
+        chain === undefined &&
+        nonNull &&
+        guardProven &&
+        deadRecordReadBlocks !== undefined &&
+        deadRecordReadBlocks[b.id] === 1
+      ) {
+        if (t.consequent !== nextBlock)
+          branch({ op: "b" }, fn.id, t.consequent);
+      } else {
+        // A fused chain needs no test when the object's two known
+        // layouts share one placement group: read that placement.
+        const pair = chain === undefined ? undefined : layoutPairs.get(b.id);
+        let covering: RecordDispatchGroup | undefined;
+        if (chain !== undefined && pair !== undefined)
+          for (const group of chain.groups) {
+            if (group === undefined) throw "dispatch group invariant";
+            if (pair.every((record) => group.records.includes(record)))
+              covering = group;
+          }
+        const byteLength = scalarByteLength(field.type);
+        /** Move field `index` of `placed` between the object in `object`
+         * and the transfer slot. */
+        function transfer(
+          placed: RecordLayout,
+          index: number,
+          object: number,
+        ): void {
+          if (t.kind !== "record") throw "record transfer invariant";
+          const moved = placed.fields[index];
+          if (moved === undefined) throw "verified record invariant";
+          let offset = moved.offset;
+          if (offset > 32768 - byteLength) {
+            imm(12, offset);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 9,
+              rn: object,
+              rm: 12,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            object = 9;
+            offset = 0;
+          }
+          for (let word = 0; word < byteLength; word += 8) {
+            const slotWord = slotOffset(t.slot) + word,
+              home =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[slotWord / 8] ?? 0);
+            if (t.operation === "read") {
+              // Straight into a single-word slot's register home.
+              if (byteLength === 8 && home >= 32)
+                emit({
+                  op: "ldr",
+                  width: 64,
+                  rt: home - 32,
+                  rn: object,
+                  offset,
+                });
+              else if (byteLength === 8 && home !== 0)
+                emit({ op: "ldr-d", rt: home, rn: object, offset });
+              else {
+                emit({
+                  op: "ldr",
+                  width: 64,
+                  rt: 10,
+                  rn: object,
+                  offset: offset + word,
+                });
+                rawStore(10, slotWord);
+              }
+            } else if (
+              byteLength === 8 &&
+              moved.type === "number" &&
+              integerSlots[t.slot] === 1
+            ) {
+              const intReg = home >= 32 ? home - 32 : 10;
+              if (home < 32) rawLoad(10, slotWord);
+              emit({ op: "scvtf-d-x", rd: 0, rn: intReg });
+              emit({ op: "str-d", rt: 0, rn: object, offset });
+            } else if (byteLength === 8 && home !== 0 && home < 32)
+              emit({ op: "str-d", rt: home, rn: object, offset });
+            else {
+              let source = 10;
+              if (byteLength === 8 && home >= 32) source = home - 32;
+              else rawLoad(10, slotWord);
+              emit({
+                op: "str",
+                width: 64,
+                rt: source,
+                rn: object,
+                offset: offset + word,
+              });
+            }
+          }
+        }
+        if (covering !== undefined) {
+          const placed = module.records?.[covering.record];
+          if (placed === undefined) throw "dispatch group invariant";
+          rawValue(9, t.object);
+          transfer(placed, covering.field, 9);
+        } else if (chain !== undefined && chain.groups.length > 1) {
+          // One membership test and read per placement group; a group's
+          // misses fall through to the next group's test.
+          let misses: LocalBranch[] = [];
+          for (let index = 0; index < chain.groups.length; index++) {
+            const group = chain.groups[index],
+              placed = module.records?.[group?.record ?? -1];
+            if (group === undefined || placed === undefined)
+              throw "dispatch group invariant";
+            const last = index === chain.groups.length - 1;
+            if (index > 0) {
+              patchLocalBranches(misses);
+              clearWordCaches();
+              misses = [];
+            }
+            rawValue(9, t.object);
+            dispatchDescriptor(
+              9,
+              { records: group.records, failure: chain.failure },
+              nonNull || index > 0,
+              last ? undefined : misses,
+            );
+            transfer(placed, group.field, 9);
+            if (!last) branch({ op: "b" }, fn.id, t.consequent);
+          }
+        } else {
+          // A single-word access may address through the object's own
+          // GP home; fused dispatch chains and multi-word reads (whose
+          // first word could overwrite that home) use a copy in x9.
+          let object = 9;
+          if (chain === undefined && byteLength === 8)
+            object = rawRegister(t.object, 9);
+          else rawValue(9, t.object);
+          if (chain !== undefined) dispatchDescriptor(9, chain, nonNull);
+          else if (recordGuards === undefined || recordGuards[b.id] !== 1)
+            guardDescriptor(
+              object,
+              t.record,
+              t.alternate,
+              flowGuards !== undefined && ((flowGuards[b.id] ?? 0) & 1) !== 0,
+              nonNull,
+            );
+          transfer(layout, t.field, object);
+        }
+        const presenceOffset = field.presenceOffset;
+        if (t.operation !== "read" && presenceOffset !== undefined) {
+          rawValue(9, t.object);
+          imm(10, t.operation === "delete" ? 0 : 1);
+          imm(12, presenceOffset);
           emit({
             op: "add-reg",
             width: 64,
-            rd: 9,
-            rn: object,
+            rd: 12,
+            rn: 9,
             rm: 12,
             shift: "lsl",
             amount: 0,
             setFlags: false,
           });
-          object = 9;
-          offset = 0;
+          emit({ op: "strb", rt: 10, rn: 12, offset: 0 });
         }
-        for (let word = 0; word < byteLength; word += 8) {
-          const slotWord = slotOffset(t.slot) + word,
-            home =
-              scalarRegisters === undefined
-                ? 0
-                : (scalarRegisters[slotWord / 8] ?? 0);
-          if (t.operation === "read") {
-            // Straight into a single-word slot's register home.
-            if (byteLength === 8 && home >= 32)
-              emit({
-                op: "ldr",
-                width: 64,
-                rt: home - 32,
-                rn: object,
-                offset,
-              });
-            else if (byteLength === 8 && home !== 0)
-              emit({ op: "ldr-d", rt: home, rn: object, offset });
-            else {
-              emit({
-                op: "ldr",
-                width: 64,
-                rt: 10,
-                rn: object,
-                offset: offset + word,
-              });
-              rawStore(10, slotWord);
-            }
-          } else if (
-            byteLength === 8 &&
-            moved.type === "number" &&
-            integerSlots[t.slot] === 1
-          ) {
-            const intReg = home >= 32 ? home - 32 : 10;
-            if (home < 32) rawLoad(10, slotWord);
-            emit({ op: "scvtf-d-x", rd: 0, rn: intReg });
-            emit({ op: "str-d", rt: 0, rn: object, offset });
-          } else if (byteLength === 8 && home !== 0 && home < 32)
-            emit({ op: "str-d", rt: home, rn: object, offset });
-          else {
-            let source = 10;
-            if (byteLength === 8 && home >= 32) source = home - 32;
-            else rawLoad(10, slotWord);
-            emit({
-              op: "str",
-              width: 64,
-              rt: source,
-              rn: object,
-              offset: offset + word,
-            });
-          }
-        }
-      }
-      if (covering !== undefined) {
-        const placed = module.records?.[covering.record];
-        if (placed === undefined) throw "dispatch group invariant";
-        rawValue(9, t.object);
-        transfer(placed, covering.field, 9);
-      } else if (chain !== undefined && chain.groups.length > 1) {
-        // One membership test and read per placement group; a group's
-        // misses fall through to the next group's test.
-        let misses: LocalBranch[] = [];
-        for (let index = 0; index < chain.groups.length; index++) {
-          const group = chain.groups[index],
-            placed = module.records?.[group?.record ?? -1];
-          if (group === undefined || placed === undefined)
-            throw "dispatch group invariant";
-          const last = index === chain.groups.length - 1;
-          if (index > 0) {
-            patchLocalBranches(misses);
-            clearWordCaches();
-            misses = [];
-          }
+        if (
+          generationalBarriers &&
+          t.operation === "write" &&
+          (managed(field.type) || field.type === "general")
+        ) {
           rawValue(9, t.object);
-          dispatchDescriptor(
+          rawLoad(10, contextOffset);
+          const written = slotOffset(t.slot);
+          rememberObject(
+            deferRememberSlow(),
             9,
-            { records: group.records, failure: chain.failure },
-            nonNull || index > 0,
-            last ? undefined : misses,
+            undefined,
+            field.type === "general"
+              ? (): readonly number[] => nonReferenceTag(written)
+              : undefined,
           );
-          transfer(placed, group.field, 9);
-          if (!last) branch({ op: "b" }, fn.id, t.consequent);
         }
-      } else {
-        // A single-word access may address through the object's own
-        // GP home; fused dispatch chains and multi-word reads (whose
-        // first word could overwrite that home) use a copy in x9.
-        let object = 9;
-        if (chain === undefined && byteLength === 8)
-          object = rawRegister(t.object, 9);
-        else rawValue(9, t.object);
-        if (chain !== undefined) dispatchDescriptor(9, chain, nonNull);
-        else if (recordGuards === undefined || recordGuards[b.id] !== 1)
-          guardDescriptor(
-            object,
-            t.record,
-            t.alternate,
-            flowGuards !== undefined && ((flowGuards[b.id] ?? 0) & 1) !== 0,
-            nonNull,
-          );
-        transfer(layout, t.field, object);
+        if (t.consequent !== nextBlock)
+          branch({ op: "b" }, fn.id, t.consequent);
       }
-      const presenceOffset = field.presenceOffset;
-      if (t.operation !== "read" && presenceOffset !== undefined) {
-        rawValue(9, t.object);
-        imm(10, t.operation === "delete" ? 0 : 1);
-        imm(12, presenceOffset);
-        emit({
-          op: "add-reg",
-          width: 64,
-          rd: 12,
-          rn: 9,
-          rm: 12,
-          shift: "lsl",
-          amount: 0,
-          setFlags: false,
-        });
-        emit({ op: "strb", rt: 10, rn: 12, offset: 0 });
-      }
-      if (
-        generationalBarriers &&
-        t.operation === "write" &&
-        (managed(field.type) || field.type === "general")
-      ) {
-        rawValue(9, t.object);
-        rawLoad(10, contextOffset);
-        const written = slotOffset(t.slot);
-        rememberObject(
-          deferRememberSlow(),
-          9,
-          undefined,
-          field.type === "general"
-            ? (): readonly number[] => nonReferenceTag(written)
-            : undefined,
-        );
-      }
-      if (t.consequent !== nextBlock) branch({ op: "b" }, fn.id, t.consequent);
     } else if (t.kind === "cell" || t.kind === "record-cell") {
       let access: CellAccess;
       if (t.kind === "record-cell") {

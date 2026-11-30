@@ -3311,14 +3311,7 @@ function emitSingleCandidate(
       kind: "if",
       test: un(
         "!",
-        callHelper(
-          "isOrdinaryObject",
-          [
-            receiver,
-            propAccess(ident("$errors", callSpan), "objectPrototype", callSpan),
-          ],
-          callSpan,
-        ),
+        callHelper("isOrdinaryObject", [receiver], callSpan),
         callSpan,
       ),
       consequent: breakTo(bailLabel, callSpan),
@@ -3493,11 +3486,7 @@ function emitSingleCandidate(
       out.push({
         ...atSpan(span),
         kind: "if",
-        test: callHelper(
-          "isOrdinaryObject",
-          [val, propAccess(ident("$errors", span), "objectPrototype", span)],
-          span,
-        ),
+        test: callHelper("isOrdinaryObject", [val], span),
         consequent: breakTo(bailLabel, span),
         alternate: undefined,
       });
@@ -3542,18 +3531,7 @@ function emitSingleCandidate(
           alternate: {
             ...atSpan(span),
             kind: "if",
-            test: un(
-              "!",
-              callHelper(
-                "isOrdinaryObject",
-                [
-                  val,
-                  propAccess(ident("$errors", span), "objectPrototype", span),
-                ],
-                span,
-              ),
-              span,
-            ),
+            test: un("!", callHelper("isOrdinaryObject", [val], span), span),
             consequent: breakTo(bailLabel, span),
             alternate: undefined,
           },

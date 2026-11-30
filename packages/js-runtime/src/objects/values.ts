@@ -744,7 +744,7 @@ export function warmOrdinaryDataProperty(
  * The Script surface uses shared property keys and general unknown values. */
 export function viewObjectValue(
   value: unknown,
-  witness: OrdinaryObject<ScriptPropertyKey, unknown>,
+  witness?: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> | undefined {
   throw "UNBOUND_OBJECT_VIEW";
 }
@@ -753,7 +753,7 @@ export function viewObjectValue(
  * Native code binds this to IR general-record-is (`operation: "test"`). */
 export function isOrdinaryObject(
   value: unknown,
-  witness: OrdinaryObject<ScriptPropertyKey, unknown>,
+  witness?: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): boolean {
   return viewObjectValue(value, witness) !== undefined;
 }
