@@ -717,6 +717,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
         const source = new TextDecoder()
           .decode(input.bytes)
           .replace("  cachedGlobalIdentifierCell,\n", "")
+          .replace("  cachedDirectGlobalIdentifierCell,\n", "")
           .replace("  resolveGlobalChain,\n", "");
         return { ...input, bytes: new TextEncoder().encode(source) };
       }
@@ -755,9 +756,10 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // createConstructedObject1..8, warmOrdinaryDataProperty and numberPower;
   // M3 adds packedGeneralElement and storePackedGeneralElement;
   // global-chain caches add createGlobalChainCache, cachedGlobalChain,
-  // absentGlobalChainValue and resolveGlobalChain; single-probe element reads
-  // add packedAnyElement.
-  assert.equal(current.values.length, 216);
+  // absentGlobalChainValue and resolveGlobalChain; direct global-cell
+  // fast paths add cachedDirectGlobalIdentifierCell; single-probe element
+  // reads add packedAnyElement.
+  assert.equal(current.values.length, 217);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

@@ -823,8 +823,129 @@ interface GlobalCellOp {
   readonly cacheObjectEpochField: number;
   readonly cacheCellField: number;
   readonly cellRecord?: number;
+  readonly epochBoxRecord?: number;
+  readonly epochRefField?: number;
+  readonly epochValueField?: number;
+  readonly epochField?: number;
   readonly start: number;
   readonly end: number;
+}
+
+function buildGlobalCellOp(
+  t: GlobalCellOp,
+  id: number,
+  scope: number,
+  cache: number,
+  start: number,
+  end: number,
+): Instruction {
+  const cellRecord = t.cellRecord;
+  const epochBoxRecord = t.epochBoxRecord;
+  if (epochBoxRecord !== undefined) {
+    const epochRefField = t.epochRefField ?? 0;
+    const epochValueField = t.epochValueField ?? 0;
+    const epochField = t.epochField ?? 0;
+    if (cellRecord !== undefined)
+      return {
+        kind: "global-cell",
+        id,
+        scope,
+        cache,
+        scopeRecord: t.scopeRecord,
+        declarativeField: t.declarativeField,
+        objectField: t.objectField,
+        globalField: t.globalField,
+        globalRecord: t.globalRecord,
+        lexicalEpochField: t.lexicalEpochField,
+        globalObjectField: t.globalObjectField,
+        globalObjectRecord: t.globalObjectRecord,
+        propertyEpochField: t.propertyEpochField,
+        cacheRecord: t.cacheRecord,
+        cacheGlobalField: t.cacheGlobalField,
+        cacheLexicalEpochField: t.cacheLexicalEpochField,
+        cacheObjectEpochField: t.cacheObjectEpochField,
+        cacheCellField: t.cacheCellField,
+        cellRecord,
+        epochBoxRecord,
+        epochRefField,
+        epochValueField,
+        epochField,
+        start,
+        end,
+      };
+    return {
+      kind: "global-cell",
+      id,
+      scope,
+      cache,
+      scopeRecord: t.scopeRecord,
+      declarativeField: t.declarativeField,
+      objectField: t.objectField,
+      globalField: t.globalField,
+      globalRecord: t.globalRecord,
+      lexicalEpochField: t.lexicalEpochField,
+      globalObjectField: t.globalObjectField,
+      globalObjectRecord: t.globalObjectRecord,
+      propertyEpochField: t.propertyEpochField,
+      cacheRecord: t.cacheRecord,
+      cacheGlobalField: t.cacheGlobalField,
+      cacheLexicalEpochField: t.cacheLexicalEpochField,
+      cacheObjectEpochField: t.cacheObjectEpochField,
+      cacheCellField: t.cacheCellField,
+      epochBoxRecord,
+      epochRefField,
+      epochValueField,
+      epochField,
+      start,
+      end,
+    };
+  }
+  if (cellRecord !== undefined)
+    return {
+      kind: "global-cell",
+      id,
+      scope,
+      cache,
+      scopeRecord: t.scopeRecord,
+      declarativeField: t.declarativeField,
+      objectField: t.objectField,
+      globalField: t.globalField,
+      globalRecord: t.globalRecord,
+      lexicalEpochField: t.lexicalEpochField,
+      globalObjectField: t.globalObjectField,
+      globalObjectRecord: t.globalObjectRecord,
+      propertyEpochField: t.propertyEpochField,
+      cacheRecord: t.cacheRecord,
+      cacheGlobalField: t.cacheGlobalField,
+      cacheLexicalEpochField: t.cacheLexicalEpochField,
+      cacheObjectEpochField: t.cacheObjectEpochField,
+      cacheCellField: t.cacheCellField,
+      cellRecord,
+      start,
+      end,
+    };
+  return {
+    kind: "global-cell",
+    id,
+    scope,
+    cache,
+    scopeRecord: t.scopeRecord,
+    declarativeField: t.declarativeField,
+    objectField: t.objectField,
+    globalField: t.globalField,
+    globalRecord: t.globalRecord,
+    lexicalEpochField: t.lexicalEpochField,
+    globalObjectField: t.globalObjectField,
+    globalObjectRecord: t.globalObjectRecord,
+    propertyEpochField: t.propertyEpochField,
+    cacheRecord: t.cacheRecord,
+    cacheGlobalField: t.cacheGlobalField,
+    cacheLexicalEpochField: t.cacheLexicalEpochField,
+    cacheObjectEpochField: t.cacheObjectEpochField,
+    cacheCellField: t.cacheCellField,
+    start,
+    end,
+  };
 }
 
 interface PropertyLoadOp {
@@ -991,9 +1112,14 @@ export function cacheLoopProperties(
       if (id !== undefined && id >= nextValue) nextValue = id + 1;
       if (op.kind === "global-cell") {
         candidates++;
-        watchedRecords.add(op.scopeRecord);
-        watchedRecords.add(op.globalRecord);
-        watchedRecords.add(op.globalObjectRecord);
+        const epochBoxRecord = op.epochBoxRecord;
+        if (epochBoxRecord !== undefined) {
+          watchedRecords.add(epochBoxRecord);
+        } else {
+          watchedRecords.add(op.scopeRecord);
+          watchedRecords.add(op.globalRecord);
+          watchedRecords.add(op.globalObjectRecord);
+        }
         watchedRecords.add(op.cacheRecord);
       } else if (op.kind === "property-load") {
         candidates++;
@@ -2134,6 +2260,7 @@ export function cacheLoopProperties(
           continue;
         }
         const key =
+          (op.epochBoxRecord !== undefined ? "D|" : "S|") +
           exprKey(scope) +
           "|" +
           exprKey(cache) +
@@ -3742,61 +3869,48 @@ export function cacheLoopProperties(
 
     for (const cg of globals) {
       if (cg === undefined) continue;
-      // If cache needs a checked record terminator, spill scope across blocks.
-      const scopeNeedsSpill = exprNeedsBranch(cg.cache);
-      let scope = emitChainExpr(cg.scope);
-      let scopeSpillSlot = -1;
-      if (scopeNeedsSpill) {
-        scopeSpillSlot = slots.length;
-        slots.push("reference");
-        curOps.push({
-          kind: "store",
-          slot: scopeSpillSlot,
-          value: scope,
-          start: 0,
-          end: 0,
-        });
-      }
-      const cache = emitChainExpr(cg.cache);
-      if (scopeSpillSlot >= 0) {
-        scope = nextValue++;
-        curOps.push({
-          kind: "load",
-          id: scope,
-          slot: scopeSpillSlot,
-          start: 0,
-          end: 0,
-        });
+      const t = cg.template;
+      let scope: number;
+      let cache: number;
+      if (t.epochBoxRecord !== undefined) {
+        cache = emitChainExpr(cg.cache);
+        scope = cache;
+      } else {
+        // If cache needs a checked record terminator, spill scope across blocks.
+        const scopeNeedsSpill = exprNeedsBranch(cg.cache);
+        scope = emitChainExpr(cg.scope);
+        let scopeSpillSlot = -1;
+        if (scopeNeedsSpill) {
+          scopeSpillSlot = slots.length;
+          slots.push("reference");
+          curOps.push({
+            kind: "store",
+            slot: scopeSpillSlot,
+            value: scope,
+            start: 0,
+            end: 0,
+          });
+        }
+        cache = emitChainExpr(cg.cache);
+        if (scopeSpillSlot >= 0) {
+          scope = nextValue++;
+          curOps.push({
+            kind: "load",
+            id: scope,
+            slot: scopeSpillSlot,
+            start: 0,
+            end: 0,
+          });
+        }
       }
       const cell = nextValue++;
-      const t = cg.template;
-      const tCellRecord = t.cellRecord;
-      curOps.push(
-        {
-          kind: "global-cell",
-          id: cell,
-          scope,
-          cache,
-          scopeRecord: t.scopeRecord,
-          declarativeField: t.declarativeField,
-          objectField: t.objectField,
-          globalField: t.globalField,
-          globalRecord: t.globalRecord,
-          lexicalEpochField: t.lexicalEpochField,
-          globalObjectField: t.globalObjectField,
-          globalObjectRecord: t.globalObjectRecord,
-          propertyEpochField: t.propertyEpochField,
-          cacheRecord: t.cacheRecord,
-          cacheGlobalField: t.cacheGlobalField,
-          cacheLexicalEpochField: t.cacheLexicalEpochField,
-          cacheObjectEpochField: t.cacheObjectEpochField,
-          cacheCellField: t.cacheCellField,
-          ...(tCellRecord === undefined ? {} : { cellRecord: tCellRecord }),
-          start: 0,
-          end: 0,
-        },
-        { kind: "store", slot: cg.cellSlot, value: cell, start: 0, end: 0 },
-      );
+      curOps.push(buildGlobalCellOp(t, cell, scope, cache, 0, 0), {
+        kind: "store",
+        slot: cg.cellSlot,
+        value: cell,
+        start: 0,
+        end: 0,
+      });
       const cgValSlot = cg.valSlot;
       const cgCellRecord = cg.cellRecord;
       const cgValueField = cg.valueField;
@@ -4280,37 +4394,20 @@ export function cacheLoopProperties(
   ): void {
     for (const cg of globals) {
       if (cg === undefined) continue;
-      const scope = emitExprStraight(cg.scope, into);
-      const cache = emitExprStraight(cg.cache, into);
-      const cell = nextValue++;
       const t = cg.template;
-      const tCellRecord = t.cellRecord;
-      into.push(
-        {
-          kind: "global-cell",
-          id: cell,
-          scope,
-          cache,
-          scopeRecord: t.scopeRecord,
-          declarativeField: t.declarativeField,
-          objectField: t.objectField,
-          globalField: t.globalField,
-          globalRecord: t.globalRecord,
-          lexicalEpochField: t.lexicalEpochField,
-          globalObjectField: t.globalObjectField,
-          globalObjectRecord: t.globalObjectRecord,
-          propertyEpochField: t.propertyEpochField,
-          cacheRecord: t.cacheRecord,
-          cacheGlobalField: t.cacheGlobalField,
-          cacheLexicalEpochField: t.cacheLexicalEpochField,
-          cacheObjectEpochField: t.cacheObjectEpochField,
-          cacheCellField: t.cacheCellField,
-          ...(tCellRecord === undefined ? {} : { cellRecord: tCellRecord }),
-          start: 0,
-          end: 0,
-        },
-        { kind: "store", slot: cg.cellSlot, value: cell, start: 0, end: 0 },
-      );
+      const cache = emitExprStraight(cg.cache, into);
+      const scope =
+        t.epochBoxRecord !== undefined
+          ? cache
+          : emitExprStraight(cg.scope, into);
+      const cell = nextValue++;
+      into.push(buildGlobalCellOp(t, cell, scope, cache, 0, 0), {
+        kind: "store",
+        slot: cg.cellSlot,
+        value: cell,
+        start: 0,
+        end: 0,
+      });
     }
     for (let pass = 0; pass < 2; pass++) {
       for (const cp of props) {
@@ -5287,9 +5384,14 @@ function forwardDominatingPropertiesPass(
         if (op.spillRecord !== undefined) watchedRecords.add(op.spillRecord);
       } else if (op.kind === "global-cell") {
         globalCellCount++;
-        watchedRecords.add(op.scopeRecord);
-        watchedRecords.add(op.globalRecord);
-        watchedRecords.add(op.globalObjectRecord);
+        const epochBoxRecord = op.epochBoxRecord;
+        if (epochBoxRecord !== undefined) {
+          watchedRecords.add(epochBoxRecord);
+        } else {
+          watchedRecords.add(op.scopeRecord);
+          watchedRecords.add(op.globalRecord);
+          watchedRecords.add(op.globalObjectRecord);
+        }
         watchedRecords.add(op.cacheRecord);
       } else if (op.kind === "global-chain") {
         globalChainCount++;
@@ -6463,52 +6565,48 @@ function forwardDominatingPropertiesPass(
             end: blk.terminator.end,
           });
         } else if (def.kind === "global-cell" && globalTpl !== undefined) {
-          const scopeSlot = scopeSlots.get(defId);
-          if (scopeSlot === undefined) continue;
-          const scopeVal = nextValue++;
-          const cacheVal = nextValue++;
-          const cellVal = nextValue++;
-          instructions.push({
-            kind: "load",
-            id: scopeVal,
-            slot: scopeSlot,
-            start: blk.terminator.start,
-            end: blk.terminator.end,
-          });
-          instructions.push({
-            kind: "load",
-            id: cacheVal,
-            slot: siteSlot,
-            start: blk.terminator.start,
-            end: blk.terminator.end,
-          });
           const tpl = globalTpl;
-          const tplCellRecord = tpl.cellRecord;
-          instructions.push({
-            kind: "global-cell",
-            id: cellVal,
-            scope: scopeVal,
-            cache: cacheVal,
-            scopeRecord: tpl.scopeRecord,
-            declarativeField: tpl.declarativeField,
-            objectField: tpl.objectField,
-            globalField: tpl.globalField,
-            globalRecord: tpl.globalRecord,
-            lexicalEpochField: tpl.lexicalEpochField,
-            globalObjectField: tpl.globalObjectField,
-            globalObjectRecord: tpl.globalObjectRecord,
-            propertyEpochField: tpl.propertyEpochField,
-            cacheRecord: tpl.cacheRecord,
-            cacheGlobalField: tpl.cacheGlobalField,
-            cacheLexicalEpochField: tpl.cacheLexicalEpochField,
-            cacheObjectEpochField: tpl.cacheObjectEpochField,
-            cacheCellField: tpl.cacheCellField,
-            ...(tplCellRecord === undefined
-              ? {}
-              : { cellRecord: tplCellRecord }),
-            start: blk.terminator.start,
-            end: blk.terminator.end,
-          });
+          const cacheVal = nextValue++;
+          let scopeVal: number;
+          if (tpl.epochBoxRecord !== undefined) {
+            instructions.push({
+              kind: "load",
+              id: cacheVal,
+              slot: siteSlot,
+              start: blk.terminator.start,
+              end: blk.terminator.end,
+            });
+            scopeVal = cacheVal;
+          } else {
+            const scopeSlot = scopeSlots.get(defId);
+            if (scopeSlot === undefined) continue;
+            scopeVal = nextValue++;
+            instructions.push({
+              kind: "load",
+              id: scopeVal,
+              slot: scopeSlot,
+              start: blk.terminator.start,
+              end: blk.terminator.end,
+            });
+            instructions.push({
+              kind: "load",
+              id: cacheVal,
+              slot: siteSlot,
+              start: blk.terminator.start,
+              end: blk.terminator.end,
+            });
+          }
+          const cellVal = nextValue++;
+          instructions.push(
+            buildGlobalCellOp(
+              tpl,
+              cellVal,
+              scopeVal,
+              cacheVal,
+              blk.terminator.start,
+              blk.terminator.end,
+            ),
+          );
           instructions.push({
             kind: "store",
             slot: probe,

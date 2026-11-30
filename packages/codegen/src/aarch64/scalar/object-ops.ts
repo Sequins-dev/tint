@@ -1851,43 +1851,138 @@ export function emitScriptEntry(
 export function emitGlobalCell(
   ctx: ObjectOpsEmitContext,
   instruction: IRInstruction,
+  fusion: FusedPropertyAccess | undefined,
 ): void {
   const op = instruction;
   const {
     module,
     fn,
     instructions,
-    stackWords,
-    coldStubs,
-    offsets,
-    forwardable,
-    contextOffset,
-    generationalBarriers,
-    deferRememberSlow,
-    value,
     branch,
-    coldStubsAvailable,
-    descriptorPointer,
     emit,
-    farBranch,
-    generalPair,
-    imm,
     patchInstruction,
-    rawLoad,
     rawRegister,
-    rawStore,
     rawTarget,
-    rawValue,
-    rememberObject,
     saveRaw,
-    trapIf,
   } = ctx;
   switch (op.kind) {
     case "global-cell": {
+      const cacheFields = module.records?.[op.cacheRecord]?.fields;
+      const cacheCell = cacheFields?.[op.cacheCellField];
+      const fusedMiss =
+        fusion !== undefined && fusion.access === op.id
+          ? fusion.miss
+          : undefined;
+      const cbnzMisses: {
+        readonly index: number;
+        readonly rt: number;
+      }[] = [];
+      const neMisses: number[] = [];
+      function missNonZero(rt: number): void {
+        if (fusedMiss !== undefined)
+          branch({ op: "cbnz", width: 64, rt }, fn.id, fusedMiss);
+        else {
+          cbnzMisses.push({ index: instructions.length, rt });
+          emit({ op: "cbnz", width: 64, rt, displacement: 0 });
+        }
+      }
+      function missNe(): void {
+        if (fusedMiss !== undefined)
+          branch({ op: "b.cond", condition: "ne" }, fn.id, fusedMiss);
+        else {
+          neMisses.push(instructions.length);
+          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+        }
+      }
+      const cacheReg = rawRegister(op.cache, 10);
+      const epochBoxRecord = op.epochBoxRecord;
+      if (epochBoxRecord !== undefined) {
+        const epochBoxFields = module.records?.[epochBoxRecord]?.fields;
+        const epochRef = cacheFields?.[op.epochRefField ?? 0],
+          epochValue = epochBoxFields?.[op.epochValueField ?? 0],
+          epoch = cacheFields?.[op.epochField ?? 0];
+        if (
+          cacheCell === undefined ||
+          epochRef === undefined ||
+          epochValue === undefined ||
+          epoch === undefined ||
+          cacheCell.offset > 32760 ||
+          epochRef.offset > 32760 ||
+          epochValue.offset > 32760 ||
+          epoch.offset > 32760
+        )
+          throw "direct global cell layout invariant";
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 11,
+          rn: cacheReg,
+          offset: epochRef.offset,
+        });
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 12,
+          rn: 11,
+          offset: epochValue.offset,
+        });
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 13,
+          rn: cacheReg,
+          offset: epoch.offset,
+        });
+        emit({
+          op: "sub-reg",
+          width: 64,
+          rd: "zr",
+          rn: 12,
+          rm: 13,
+          shift: "lsl",
+          amount: 0,
+          setFlags: true,
+        });
+        missNe();
+        const target = rawTarget(op.id, 11);
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: target,
+          rn: cacheReg,
+          offset: cacheCell.offset,
+        });
+        if (fusedMiss !== undefined) {
+          branch({ op: "cbz", width: 64, rt: target }, fn.id, fusedMiss);
+          saveRaw(target, op.id);
+          break;
+        }
+        const doneJump = instructions.length;
+        emit({ op: "b", displacement: 0 });
+        const missAt = instructions.length;
+        for (const site of neMisses)
+          patchInstruction(site, {
+            op: "b.cond",
+            condition: "ne",
+            displacement: (missAt - site) * 4,
+          });
+        emit({
+          op: "orr-reg",
+          width: 64,
+          rd: target,
+          rn: "zr",
+          rm: "zr",
+        });
+        patchInstruction(doneJump, {
+          op: "b",
+          displacement: (instructions.length - doneJump) * 4,
+        });
+        saveRaw(target, op.id);
+        break;
+      }
       const scopeFields = module.records?.[op.scopeRecord]?.fields,
         globalFields = module.records?.[op.globalRecord]?.fields,
-        globalObjectFields = module.records?.[op.globalObjectRecord]?.fields,
-        cacheFields = module.records?.[op.cacheRecord]?.fields;
+        globalObjectFields = module.records?.[op.globalObjectRecord]?.fields;
       const declarative = scopeFields?.[op.declarativeField],
         object = scopeFields?.[op.objectField],
         global = scopeFields?.[op.globalField],
@@ -1896,8 +1991,7 @@ export function emitGlobalCell(
         propertyEpoch = globalObjectFields?.[op.propertyEpochField],
         cacheGlobal = cacheFields?.[op.cacheGlobalField],
         cacheLexicalEpoch = cacheFields?.[op.cacheLexicalEpochField],
-        cacheObjectEpoch = cacheFields?.[op.cacheObjectEpochField],
-        cacheCell = cacheFields?.[op.cacheCellField];
+        cacheObjectEpoch = cacheFields?.[op.cacheObjectEpochField];
       if (
         declarative === undefined ||
         object === undefined ||
@@ -1921,21 +2015,7 @@ export function emitGlobalCell(
         cacheCell.offset > 32760
       )
         throw "global cell layout invariant";
-      const cbnzMisses: {
-        readonly index: number;
-        readonly rt: number;
-      }[] = [];
-      const neMisses: number[] = [];
-      function missNonZero(rt: number): void {
-        cbnzMisses.push({ index: instructions.length, rt });
-        emit({ op: "cbnz", width: 64, rt, displacement: 0 });
-      }
-      function missNe(): void {
-        neMisses.push(instructions.length);
-        emit({ op: "b.cond", condition: "ne", displacement: 0 });
-      }
       const scopeReg = rawRegister(op.scope, 9);
-      const cacheReg = rawRegister(op.cache, 10);
       emit({
         op: "ldr",
         width: 64,
@@ -2042,6 +2122,11 @@ export function emitGlobalCell(
         rn: cacheReg,
         offset: cacheCell.offset,
       });
+      if (fusedMiss !== undefined) {
+        branch({ op: "cbz", width: 64, rt: target }, fn.id, fusedMiss);
+        saveRaw(target, op.id);
+        break;
+      }
       const doneJump = instructions.length;
       emit({ op: "b", displacement: 0 });
       const missAt = instructions.length;

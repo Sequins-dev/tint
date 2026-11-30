@@ -39,8 +39,11 @@ declare module "node:stream" {
   export interface ReadableOptions<T> extends StreamOptions {
     read?(this: Readable<T>, size: number): void;
   }
-  export class Readable<T = unknown>
-    extends Stream<ReadableEvents<T>>
+  export class Readable<
+    T = unknown,
+    Events extends Record<keyof Events, unknown[]> = {},
+  >
+    extends Stream<ReadableEvents<T> & Events>
     implements AsyncIterable<T>
   {
     constructor(options?: ReadableOptions<T>);
@@ -76,7 +79,10 @@ declare module "node:stream" {
     ): void;
     final?(this: Writable<T>, done: Completion): void;
   }
-  export class Writable<T = unknown> extends Stream<WritableEvents> {
+  export class Writable<
+    T = unknown,
+    Events extends Record<keyof Events, unknown[]> = {},
+  > extends Stream<WritableEvents & Events> {
     constructor(options?: WritableOptions<T>);
     readonly writable: boolean;
     readonly writableHighWaterMark: number;

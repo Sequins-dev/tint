@@ -6,6 +6,10 @@ import {
   type ObjectHooks,
 } from "@tint/js-runtime/objects";
 import * as runtime from "../src/environments/global/index.ts";
+import {
+  bumpPropertyEpoch,
+  type ScriptPropertyKey,
+} from "../src/objects/index.ts";
 import { numberBinaryOperation } from "../src/objects/operators.ts";
 import { numberPower } from "../src/objects/number-power.ts";
 
@@ -46,6 +50,49 @@ test("a warm global identifier site reuses one immutable reference per write", (
   assert.equal(missing.scope, undefined);
   assert.notEqual(missing, warm);
   assert.equal(runtime.putBindingReference(missing, 1), "reference");
+});
+
+test("cachedDirectGlobalIdentifierCell re-arms after an unrelated propertyEpoch bump", () => {
+  const object = createObject<ScriptPropertyKey, unknown>(undefined);
+  const hooks: ObjectHooks<unknown> = {
+    undefinedValue: undefined,
+    sameValue: Object.is,
+    call: () => {
+      throw new Error("unexpected call");
+    },
+  };
+  const global = runtime.createGlobalEnvironment(
+    object,
+    object,
+    object,
+    (name: string): ScriptPropertyKey => name,
+    hooks,
+  );
+  const scope = runtime.createGlobalScope(global);
+  createDataProperty(object, "k", 99, hooks);
+  const cache = runtime.createGlobalIdentifierCache<
+    ScriptPropertyKey,
+    unknown
+  >();
+  assert.equal(runtime.cachedDirectGlobalIdentifierCell(cache), undefined);
+  const first = runtime.resolveBinding(scope, "k", false, cache);
+  assert.equal(runtime.getBindingReference(first).value, 99);
+  const warmed = runtime.cachedDirectGlobalIdentifierCell(cache);
+  assert.notEqual(warmed, undefined);
+  assert.equal(warmed?.value, 99);
+  // An unrelated prototype mutation bumps propertyEpoch without altering the
+  // global object or global lexical environment; the direct probe misses once
+  // and the slow path re-arms cache.epoch so subsequent direct probes hit.
+  bumpPropertyEpoch();
+  assert.equal(runtime.cachedDirectGlobalIdentifierCell(cache), undefined);
+  const rearmedRef = runtime.resolveBinding(scope, "k", false, cache);
+  assert.equal(runtime.getBindingReference(rearmedRef).value, 99);
+  const rearmed = runtime.cachedDirectGlobalIdentifierCell(cache);
+  assert.notEqual(rearmed, undefined);
+  assert.equal(rearmed?.value, 99);
+  // Deleting the global property still invalidates the direct probe permanently.
+  assert.equal(runtime.deleteBindingReference(rearmedRef), true);
+  assert.equal(runtime.cachedDirectGlobalIdentifierCell(cache), undefined);
 });
 
 test("Number operators dispatch by spelling with JavaScript results", () => {

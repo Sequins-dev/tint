@@ -418,6 +418,7 @@ export function scriptRuntimeImports(
         "getIdentifierValue",
         "createGlobalIdentifierCache",
         "cachedGlobalIdentifierCell",
+        "cachedDirectGlobalIdentifierCell",
         ...(usesGlobalChains || declarations === "all"
           ? ["resolveGlobalChain"]
           : []),

@@ -619,7 +619,11 @@ export function encodeInstruction(
       return true;
     case "global-cell": {
       const cellRecord = op.cellRecord;
-      writePrefix(writer, 119, op, cellRecord === undefined ? 0 : 2);
+      const epochBoxRecord = op.epochBoxRecord;
+      const extraFlags =
+        (cellRecord === undefined ? 0 : 2) |
+        (epochBoxRecord === undefined ? 0 : 4);
+      writePrefix(writer, 119, op, extraFlags);
       writeSigned(writer, op.id);
       writeSigned(writer, op.scope);
       writeSigned(writer, op.cache);
@@ -638,6 +642,12 @@ export function encodeInstruction(
       writeSigned(writer, op.cacheObjectEpochField);
       writeSigned(writer, op.cacheCellField);
       if (cellRecord !== undefined) writeSigned(writer, cellRecord);
+      if (epochBoxRecord !== undefined) {
+        writeSigned(writer, epochBoxRecord);
+        writeSigned(writer, op.epochRefField ?? 0);
+        writeSigned(writer, op.epochValueField ?? 0);
+        writeSigned(writer, op.epochField ?? 0);
+      }
       return true;
     }
     case "global-chain": {
@@ -3016,7 +3026,42 @@ export function decodeInstruction(
         cacheLexicalEpochField = readSigned(reader),
         cacheObjectEpochField = readSigned(reader),
         cacheCellField = readSigned(reader),
-        cellRecord = (flags & 2) !== 0 ? readSigned(reader) : undefined;
+        cellRecord = (flags & 2) !== 0 ? readSigned(reader) : undefined,
+        epochBoxRecord = (flags & 4) !== 0 ? readSigned(reader) : undefined,
+        epochRefField = (flags & 4) !== 0 ? readSigned(reader) : undefined,
+        epochValueField = (flags & 4) !== 0 ? readSigned(reader) : undefined,
+        epochField = (flags & 4) !== 0 ? readSigned(reader) : undefined;
+      if (epochBoxRecord !== undefined) {
+        const directOp: Instruction = {
+          kind: "global-cell",
+          id,
+          scope,
+          cache,
+          scopeRecord,
+          declarativeField,
+          objectField,
+          globalField,
+          globalRecord,
+          lexicalEpochField,
+          globalObjectField,
+          globalObjectRecord,
+          propertyEpochField,
+          cacheRecord,
+          cacheGlobalField,
+          cacheLexicalEpochField,
+          cacheObjectEpochField,
+          cacheCellField,
+          epochBoxRecord,
+          epochRefField: epochRefField ?? 0,
+          epochValueField: epochValueField ?? 0,
+          epochField: epochField ?? 0,
+          start,
+          end,
+          ...(cellRecord === undefined ? {} : { cellRecord }),
+          ...(inline === undefined ? {} : { inline }),
+        };
+        return directOp;
+      }
       return {
         kind: "global-cell",
         id,

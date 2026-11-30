@@ -1103,11 +1103,56 @@ export function verify(
               hasRecordReads = true;
               equal(use(op.scope), "reference");
               equal(use(op.cache), "reference");
+              const cacheFields = module.records?.[op.cacheRecord]?.fields,
+                cacheCell = cacheFields?.[op.cacheCellField],
+                cellRecord = op.cellRecord,
+                epochBoxRecord = op.epochBoxRecord;
+              if (epochBoxRecord !== undefined) {
+                const epochRefField = op.epochRefField,
+                  epochValueField = op.epochValueField,
+                  epochField = op.epochField,
+                  epochBoxFields = module.records?.[epochBoxRecord]?.fields,
+                  epochRef =
+                    epochRefField === undefined
+                      ? undefined
+                      : cacheFields?.[epochRefField],
+                  epochValue =
+                    epochValueField === undefined
+                      ? undefined
+                      : epochBoxFields?.[epochValueField],
+                  epoch =
+                    epochField === undefined
+                      ? undefined
+                      : cacheFields?.[epochField];
+                if (
+                  !natural(op.cacheRecord) ||
+                  !natural(op.cacheCellField) ||
+                  !natural(epochBoxRecord) ||
+                  epochRefField === undefined ||
+                  !natural(epochRefField) ||
+                  epochValueField === undefined ||
+                  !natural(epochValueField) ||
+                  epochField === undefined ||
+                  !natural(epochField) ||
+                  !plainRecordField(cacheCell, "optional-reference") ||
+                  !plainRecordField(epochRef, "reference") ||
+                  !plainRecordField(epochValue, "number") ||
+                  !plainRecordField(epoch, "number") ||
+                  (cellRecord !== undefined &&
+                    (!natural(cellRecord) ||
+                      module.records?.[cellRecord] === undefined))
+                )
+                  fail(
+                    "TYPE",
+                    "direct global cell probe requires cache, epoch box, epoch and cell fields",
+                  );
+                define(op.id, "optional-reference");
+                break;
+              }
               const scopeFields = module.records?.[op.scopeRecord]?.fields,
                 globalFields = module.records?.[op.globalRecord]?.fields,
                 globalObjectFields =
-                  module.records?.[op.globalObjectRecord]?.fields,
-                cacheFields = module.records?.[op.cacheRecord]?.fields;
+                  module.records?.[op.globalObjectRecord]?.fields;
               const declarative = scopeFields?.[op.declarativeField],
                 object = scopeFields?.[op.objectField],
                 global = scopeFields?.[op.globalField],
@@ -1116,9 +1161,7 @@ export function verify(
                 propertyEpoch = globalObjectFields?.[op.propertyEpochField],
                 cacheGlobal = cacheFields?.[op.cacheGlobalField],
                 cacheLexicalEpoch = cacheFields?.[op.cacheLexicalEpochField],
-                cacheObjectEpoch = cacheFields?.[op.cacheObjectEpochField],
-                cacheCell = cacheFields?.[op.cacheCellField],
-                cellRecord = op.cellRecord;
+                cacheObjectEpoch = cacheFields?.[op.cacheObjectEpochField];
               if (
                 !natural(op.scopeRecord) ||
                 !natural(op.declarativeField) ||

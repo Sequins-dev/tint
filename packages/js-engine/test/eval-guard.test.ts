@@ -91,7 +91,7 @@ test("indirect-only lowering keeps its caller-policy output contract", () => {
   );
   assert.equal(
     createHash("sha256").update(syntaxShapeJSON(module)).digest("hex"),
-    "29792823e396aa0a22c9b25b00e689c818857abfa8033d7a783a3f8ad8a70fe1",
+    "7559d6a70f4a56d02968744481817d85dc74a71a705be78a59c40178155192b9",
   );
   // No indirect form may reach the direct-eval guard.
   assert.doesNotMatch(JSON.stringify(module), /"name":"callEvalCandidate"/);

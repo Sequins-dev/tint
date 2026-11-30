@@ -3290,3 +3290,149 @@ test("forwardDominatingProperties forwards dominating global-chain across proper
   ).length;
   assert.equal(b2Chains, 0);
 });
+
+test("cacheLoopProperties hoists direct-mode global-cell without duplicating cache loads", () => {
+  const directRecords: readonly RecordLayout[] = [
+    ...records,
+    // 8: DirectGlobalCache { cell: optional-ref, epochRef: ref(2), epoch: number }
+    {
+      byteLength: 32,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        { offset: 16, type: "reference", mutable: false },
+        { offset: 24, type: "number", mutable: true },
+      ],
+    },
+  ];
+  // Loop reads a direct-mode global-cell on every iteration; preheader must
+  // hoist the probe and verify cleanly.
+  const fn: FunctionIR = {
+    id: 0,
+    name: "directGlobalLoop",
+    exported: true,
+    parameters: [0, 1],
+    slots: ["reference", "number", "optional-reference", "general"],
+    returnType: "general",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "general-none", id: 1, ...s },
+          { kind: "store", slot: 3, value: 1, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 2, slot: 1, ...s },
+          { kind: "constant", id: 3, value: 0, ...s },
+          { kind: "binary", id: 4, operator: ">", left: 2, right: 3, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 4,
+          consequent: 2,
+          alternate: 6,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 5, slot: 0, ...s },
+          {
+            kind: "global-cell",
+            id: 6,
+            scope: 5,
+            cache: 5,
+            scopeRecord: 0,
+            declarativeField: 0,
+            objectField: 0,
+            globalField: 0,
+            globalRecord: 0,
+            lexicalEpochField: 0,
+            globalObjectField: 0,
+            globalObjectRecord: 0,
+            propertyEpochField: 0,
+            cacheRecord: 8,
+            cacheGlobalField: 0,
+            cacheLexicalEpochField: 0,
+            cacheObjectEpochField: 0,
+            cacheCellField: 0,
+            cellRecord: 6,
+            epochBoxRecord: 2,
+            epochRefField: 1,
+            epochValueField: 0,
+            epochField: 2,
+            ...s,
+          },
+          { kind: "store", slot: 2, value: 6, ...s },
+          { kind: "reference-none", id: 7, ...s },
+          { kind: "binary", id: 8, operator: "!==", left: 6, right: 7, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 8,
+          consequent: 3,
+          alternate: 4,
+          ...s,
+        },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 9, slot: 2, ...s },
+          { kind: "reference-value", id: 14, value: 9, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 14,
+          record: 6,
+          field: 0,
+          slot: 3,
+          consequent: 5,
+          alternate: 4,
+          ...s,
+        },
+      },
+      {
+        id: 4,
+        instructions: [],
+        terminator: { kind: "jump", target: 5, ...s },
+      },
+      {
+        id: 5,
+        instructions: [
+          { kind: "load", id: 10, slot: 1, ...s },
+          { kind: "constant", id: 11, value: 1, ...s },
+          { kind: "binary", id: 12, operator: "-", left: 10, right: 11, ...s },
+          { kind: "store", slot: 1, value: 12, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 6,
+        instructions: [{ kind: "load", id: 13, slot: 3, ...s }],
+        terminator: { kind: "return", value: 13, ...s },
+      },
+    ],
+  };
+  const module: ModuleIR = { records: directRecords, functions: [fn] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const result = cacheLoopProperties(fn, module, 100000);
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 2);
+  const outModule: ModuleIR = {
+    records: directRecords,
+    functions: [result.fn],
+  };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  // Preheader holds the single hoisted direct global-cell; loop body block 2 has 0.
+  const bodyProbes = result.fn.blocks[2]!.instructions.filter(
+    (op) => op?.kind === "global-cell",
+  ).length;
+  assert.equal(bodyProbes, 0);
+});

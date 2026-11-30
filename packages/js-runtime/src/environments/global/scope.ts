@@ -18,10 +18,12 @@ import {
   writePropertyCell,
   propertyEpoch,
   objectFlagDictionary,
+  objectFlagGlobalStructure,
   objectFlagUsedAsPrototype,
   throwIfRuntimeError,
   type ErrorRealm,
   type GlobalChainCache,
+  type PropertyEpoch,
   type ScriptPropertyKey,
 } from "../../objects/index.ts";
 import type { Descriptor } from "../../descriptors/index.ts";
@@ -67,6 +69,13 @@ export interface GlobalIdentifierCache<Key, Value> {
   global: GlobalEnvironment<Key, Value> | undefined;
   lexicalEpoch: number;
   objectEpoch: number;
+  /** Shared global/prototype structure epoch box; initialized at creation so
+   * direct top-level global probes validate coldness, lexical shadowing, and
+   * global-object structural changes with one 64-bit comparison. */
+  readonly epochRef: PropertyEpoch;
+  /** `propertyEpoch.value` when `cell` was recorded for this cache's global
+   * object, or `-1` when cold or invalidated. */
+  epoch: number;
   cell: Descriptor<Value> | undefined;
   /** The site's reference to the global record, reused while it names the
    * same scope; a cache belongs to one site, so name and strictness agree. */
@@ -80,6 +89,8 @@ export function createGlobalIdentifierCache<
     global: undefined,
     lexicalEpoch: 0,
     objectEpoch: 0,
+    epochRef: propertyEpoch,
+    epoch: -1,
     cell: undefined,
     reference: undefined,
   };
@@ -91,11 +102,18 @@ function cachedGlobalCell<Key, Value>(
   global: GlobalEnvironment<Key, Value>,
   cache: GlobalIdentifierCache<Key, Value>,
 ): Descriptor<Value> | undefined {
-  return cache.global === global &&
+  if (
+    cache.global === global &&
     cache.lexicalEpoch === global.lexicalEpoch &&
     cache.objectEpoch === global.object.internalPropertyEpoch
-    ? cache.cell
-    : undefined;
+  ) {
+    const cell = cache.cell;
+    // Re-sync the direct-mode epoch when an unrelated prototype mutation
+    // bumped `propertyEpoch` while this global binding itself stayed valid.
+    if (cell !== undefined) cache.epoch = propertyEpoch.value;
+    return cell;
+  }
+  return undefined;
 }
 /** A reference to the global record for a cached site. References are
  * immutable, so one per site serves every resolution that reaches the same
@@ -132,8 +150,11 @@ function refreshGlobalCell<Key, Value>(
   name: string,
   cache: GlobalIdentifierCache<Key, Value>,
 ): void {
-  if (hasBinding<Value>(global.lexical, name)) cache.global = undefined;
-  else recordGlobalCell<Key, Value>(global, global.keyForName(name), cache);
+  if (hasBinding<Value>(global.lexical, name)) {
+    cache.global = undefined;
+    cache.cell = undefined;
+    cache.epoch = -1;
+  } else recordGlobalCell<Key, Value>(global, global.keyForName(name), cache);
 }
 /** Cache the global object's own data property for key; the caller has
  * established that no global lexical binding shadows it. */
@@ -153,6 +174,7 @@ function recordGlobalCell<Key, Value>(
   ) {
     cache.global = undefined;
     cache.cell = undefined;
+    cache.epoch = -1;
     return;
   }
   const properties = object.internalRareSlots?.properties;
@@ -160,11 +182,15 @@ function recordGlobalCell<Key, Value>(
   if (descriptor === undefined || descriptor.accessor) {
     cache.global = undefined;
     cache.cell = undefined;
+    cache.epoch = -1;
     return;
   }
+  if ((object.internalFlags & objectFlagGlobalStructure) === 0)
+    object.internalFlags |= objectFlagGlobalStructure;
   cache.global = global;
   cache.lexicalEpoch = global.lexicalEpoch;
   cache.objectEpoch = object.internalPropertyEpoch;
+  cache.epoch = propertyEpoch.value;
   cache.cell = descriptor;
 }
 export function createGlobalScope<Key, Value>(
@@ -345,6 +371,20 @@ export function cachedGlobalIdentifierCell(
     cache.objectEpoch === global.object.internalPropertyEpoch
     ? cache.cell
     : undefined;
+}
+
+/** Fast direct global data cell probe for sites statically guaranteed to
+ * resolve directly against a single script/module execution's top-level global
+ * scope (no `with` or direct `eval`). Because `recordGlobalCell` marks the
+ * global object with `objectFlagGlobalStructure`, any global lexical
+ * declaration/deletion or global-object structural change (delete,
+ * defineProperty, accessor conversion) increments `propertyEpoch.value`,
+ * making a single epoch comparison sufficient. Native code binds this to
+ * direct-mode IR `global-cell`. */
+export function cachedDirectGlobalIdentifierCell(
+  cache: GlobalIdentifierCache<ScriptPropertyKey, unknown>,
+): Descriptor<unknown> | undefined {
+  return cache.epoch === cache.epochRef.value ? cache.cell : undefined;
 }
 
 /** Cold miss handler for a `GlobalChainCache`: evaluates `rootName.k0...kn`

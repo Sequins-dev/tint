@@ -92,6 +92,10 @@ export function checkBoundaries(
     "fs-watch.ts",
     "fs-turn.ts",
     "descriptor-streams.ts",
+    "http-client.ts",
+    "http-message.ts",
+    "http-parser.ts",
+    "http-server.ts",
   ])
     builtinFiles.add("packages/native-runtime/src/node/" + file);
   const byName = new Map(packages.map((p) => [p.name, p]));

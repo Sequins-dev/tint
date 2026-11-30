@@ -283,6 +283,13 @@ export type Instruction = Span &
         readonly cacheCellField: number;
         /** Proven record layout of a non-null `cache.cell` result, when known. */
         readonly cellRecord?: number;
+        /** Present for direct-mode global probes (`!dynamicBindings`): skips
+         * scope/global/objectEpoch checks and validates `cache.epoch ===
+         * cache.epochRef.value` in one comparison. */
+        readonly epochBoxRecord?: number;
+        readonly epochRefField?: number;
+        readonly epochValueField?: number;
+        readonly epochField?: number;
       }
     | {
         /** Read a cached static global-root member chain (`A.B` .. `A.B.C.D`):

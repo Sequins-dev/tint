@@ -4594,7 +4594,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           break;
         }
         case "global-cell": {
-          emitGlobalCell(objectOpsCtx(), op);
+          emitGlobalCell(objectOpsCtx(), op, fusion);
           break;
         }
         case "global-chain": {

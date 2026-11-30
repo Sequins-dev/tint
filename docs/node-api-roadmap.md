@@ -207,6 +207,18 @@ name resolution remain follow-ups. The exposed wire methods report
 `ENOTIMP` until a wire resolver is available. Native conformance fixtures
 use loopback, numeric addresses and the system hosts configuration.
 
+M4.P2 adds canonical ESM `node:http` on the existing TCP and Unix socket
+and stream lifecycle. A shared incremental HTTP/1 parser bounds headers
+and trailers, drives body reads under stream backpressure, checks framing
+before dispatch, and hands off the socket and buffered bytes for upgrades and
+CONNECT. Persistent server exchanges run in response order. The Agent caps
+active sockets, queues requests, and expires or unreferences idle sockets.
+
+The initial slice uses strict HTTP/1 parsing and per-connection timers.
+The insecure parser, environment-driven proxy routing, alternate header
+serialization policies, and the wider set of Node HTTP tuning knobs are
+follow-ups. TLS and HTTPS are in M4.P3.
+
 ## Validation and delivery
 
 Rebase on current `origin/main` and open one focused PR per phase. Report
