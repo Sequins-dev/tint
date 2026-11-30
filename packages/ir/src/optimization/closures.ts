@@ -104,114 +104,139 @@ export function devirtualizeClosureCalls(
   const directCalledTarget = new Uint8Array(module.functions.length);
   for (const fn of module.functions) {
     if (fn === undefined) throw "closure function invariant";
-    const slotRec = new Int32Array(fn.slots.length);
-    slotRec.fill(-1);
-    for (const p of fn.parameters) if (p !== undefined) slotRec[p] = -2;
-    if (fn.receiverSlot !== undefined) slotRec[fn.receiverSlot] = -2;
-    const blockRec = new Map<number, number>();
+    // Classify once per body: record direct calls for every caller, skip
+    // detailed operand/slot scratch when no local `function-new` exists, and
+    // skip environment provenance when no allocation carries an environment.
+    let hasAllocation = false;
+    let hasEnvironment = false;
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "closure block invariant";
+      for (const op of block.instructions) {
+        if (op === undefined) throw "closure instruction invariant";
+        if (op.kind === "call") directCalledTarget[op.target] = 1;
+        else if (op.kind === "function-new") {
+          hasAllocation = true;
+          if (op.environment !== undefined) hasEnvironment = true;
+        }
+      }
+    }
+    if (!hasAllocation) continue;
+    const slotRec: Int32Array | undefined = hasEnvironment
+      ? new Int32Array(fn.slots.length)
+      : undefined;
+    if (slotRec !== undefined) {
+      slotRec.fill(-1);
+      for (const p of fn.parameters) if (p !== undefined) slotRec[p] = -2;
+      if (fn.receiverSlot !== undefined) slotRec[fn.receiverSlot] = -2;
+    }
+    const blockRec: Map<number, number> | undefined = hasEnvironment
+      ? new Map<number, number>()
+      : undefined;
     const fnNewResultTarget = new Map<number, number>();
-    const nonStoreUsed = new Set<number>();
+    const liveIds = new Set<number>();
     const markNonStore = (id: number): void => {
-      nonStoreUsed.add(id);
+      liveIds.add(id);
     };
     const slotNonDeadRead = new Uint8Array(fn.slots.length);
     for (const block of fn.blocks) {
       if (block === undefined) throw "closure block invariant";
-      if (block.exception !== undefined) slotRec[block.exception.slot] = -2;
+      if (slotRec !== undefined && block.exception !== undefined)
+        slotRec[block.exception.slot] = -2;
       const term = block.terminator;
       if (
         term.kind === "record" ||
         term.kind === "record-cell" ||
         term.kind === "cell"
       ) {
-        if (term.operation === "read") slotRec[term.slot] = -2;
-        else slotNonDeadRead[term.slot] = 1;
+        if (term.operation === "read") {
+          if (slotRec !== undefined) slotRec[term.slot] = -2;
+        } else slotNonDeadRead[term.slot] = 1;
       }
-      if (blockRec.size > 0) blockRec.clear();
+      if (blockRec !== undefined && blockRec.size > 0) blockRec.clear();
       for (const op of block.instructions) {
         if (op === undefined) throw "closure instruction invariant";
         // `function-environment` only extracts a closure's environment record
         // and never invokes the closure target.
         if (op.kind !== "store" && op.kind !== "function-environment")
           visitInstructionOperands(op, markNonStore);
-        if (op.kind === "call") directCalledTarget[op.target] = 1;
-        else if (op.kind === "record-new") {
-          blockRec.set(op.id, op.record);
-        } else if (
-          op.kind === "reference-wrap" ||
-          op.kind === "reference-value"
-        ) {
-          const rec = blockRec.get(op.value);
-          if (rec !== undefined) blockRec.set(op.id, rec);
-        } else if (op.kind === "store") {
-          const rec = blockRec.get(op.value);
-          const cur = slotRec[op.slot] ?? -2;
-          if (rec === undefined) slotRec[op.slot] = -2;
-          else if (cur === -1) slotRec[op.slot] = rec;
-          else if (cur !== rec) slotRec[op.slot] = -2;
-        } else if (op.kind === "function-new") {
+        if (op.kind === "function-new") {
           fnNewResultTarget.set(op.id, op.target);
+        } else if (slotRec !== undefined && blockRec !== undefined) {
+          if (op.kind === "record-new") {
+            blockRec.set(op.id, op.record);
+          } else if (
+            op.kind === "reference-wrap" ||
+            op.kind === "reference-value"
+          ) {
+            const rec = blockRec.get(op.value);
+            if (rec !== undefined) blockRec.set(op.id, rec);
+          } else if (op.kind === "store") {
+            const rec = blockRec.get(op.value);
+            const cur = slotRec[op.slot] ?? -2;
+            if (rec === undefined) slotRec[op.slot] = -2;
+            else if (cur === -1) slotRec[op.slot] = rec;
+            else if (cur !== rec) slotRec[op.slot] = -2;
+          }
         }
       }
       visitTerminatorOperands(term, markNonStore);
     }
     // Propagate live-read slots backwards through `store slot=B value=(load A)`
     // so dead stores of a devirtualized `function-new` into an unread slot do
-    // not keep the original closure target falsely live. Bodies with no local
-    // `function-new` have no consumer for `liveIds`, so skip the clone and scan.
-    if (fnNewResultTarget.size > 0) {
-      const liveIds = new Set<number>(nonStoreUsed);
-      let liveChanged = true;
-      while (liveChanged) {
-        liveChanged = false;
-        for (const block of fn.blocks) {
-          if (block === undefined) throw "closure block invariant";
-          for (const op of block.instructions) {
-            if (op === undefined) throw "closure instruction invariant";
-            if (
-              op.kind === "load" &&
-              liveIds.has(op.id) &&
-              slotNonDeadRead[op.slot] === 0
-            ) {
-              slotNonDeadRead[op.slot] = 1;
-              liveChanged = true;
-            } else if (
-              op.kind === "store" &&
-              slotNonDeadRead[op.slot] === 1 &&
-              !liveIds.has(op.value)
-            ) {
-              liveIds.add(op.value);
-              liveChanged = true;
-            }
+    // not keep the original closure target falsely live.
+    let liveChanged = true;
+    while (liveChanged) {
+      liveChanged = false;
+      for (const block of fn.blocks) {
+        if (block === undefined) throw "closure block invariant";
+        for (const op of block.instructions) {
+          if (op === undefined) throw "closure instruction invariant";
+          if (
+            op.kind === "load" &&
+            liveIds.has(op.id) &&
+            slotNonDeadRead[op.slot] === 0
+          ) {
+            slotNonDeadRead[op.slot] = 1;
+            liveChanged = true;
+          } else if (
+            op.kind === "store" &&
+            slotNonDeadRead[op.slot] === 1 &&
+            !liveIds.has(op.value)
+          ) {
+            liveIds.add(op.value);
+            liveChanged = true;
           }
         }
       }
-      for (const [id, target] of fnNewResultTarget) {
-        if (liveIds.has(id)) usedFnNewTarget[target] = 1;
-      }
     }
+    for (const [id, target] of fnNewResultTarget) {
+      if (liveIds.has(id)) usedFnNewTarget[target] = 1;
+    }
+    if (slotRec === undefined || blockRec === undefined) continue;
+    const envSlotRec = slotRec;
+    const envBlockRec = blockRec;
     for (const block of fn.blocks) {
       if (block === undefined) throw "closure block invariant";
-      if (blockRec.size > 0) blockRec.clear();
+      if (envBlockRec.size > 0) envBlockRec.clear();
       for (const op of block.instructions) {
         if (op === undefined) throw "closure instruction invariant";
         if (op.kind === "record-new") {
-          blockRec.set(op.id, op.record);
+          envBlockRec.set(op.id, op.record);
         } else if (op.kind === "load") {
-          const rec = slotRec[op.slot] ?? -2;
-          if (rec >= 0) blockRec.set(op.id, rec);
+          const rec = envSlotRec[op.slot] ?? -2;
+          if (rec >= 0) envBlockRec.set(op.id, rec);
         } else if (
           op.kind === "reference-wrap" ||
           op.kind === "reference-value"
         ) {
-          const rec = blockRec.get(op.value);
-          if (rec !== undefined) blockRec.set(op.id, rec);
+          const rec = envBlockRec.get(op.value);
+          if (rec !== undefined) envBlockRec.set(op.id, rec);
         } else if (op.kind === "function-new" && op.environment !== undefined) {
           seenFnNew[op.target] = 1;
           const targetEnv = module.functions[op.target]?.closureEnvironment;
           if (
             targetEnv === undefined ||
-            blockRec.get(op.environment) !== targetEnv
+            envBlockRec.get(op.environment) !== targetEnv
           )
             badEnvLayout[op.target] = 1;
         }
