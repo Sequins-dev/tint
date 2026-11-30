@@ -378,6 +378,106 @@ export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
     return answer;
   }
   const discriminants = createDiscriminantIndex(types);
+  // Lazily index wide flat string-literal target unions (widths 8..4096) into
+  // compact immutable open-addressed Uint32Array slot tables referencing each
+  // union's member array (memberIndex + 1). Bounded per type system; empty
+  // sentinel caches proven mixed/nested unions so they fall back immediately.
+  const literalUnionMinWidth = 8,
+    literalUnionMaxWidth = 4096,
+    literalUnionMaxEntries = 8192,
+    literalUnionMaxMembers = 131072,
+    unindexableStringUnion = new Uint32Array(0),
+    stringLiteralUnionIds = createNumberIndex(),
+    stringLiteralUnions: Uint32Array[] = [];
+  let indexedStringLiteralMembers = 0;
+  function stringLiteralValue(id: number): string | undefined {
+    const type = types[id];
+    if (type === undefined || type.kind !== "literal") return undefined;
+    const value = type.value;
+    return typeof value === "string" ? value : undefined;
+  }
+  function mixStringHash(value: string): number {
+    const hash = hashString(value),
+      mixed = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b);
+    return (mixed ^ (mixed >>> 13)) >>> 0;
+  }
+  function stringLiteralUnionSlots(
+    expected: number,
+    members: readonly number[],
+  ): Uint32Array | undefined {
+    const count = members.length;
+    if (count < literalUnionMinWidth || count > literalUnionMaxWidth)
+      return undefined;
+    const cachedIndex = stringLiteralUnionIds.lookup(expected);
+    if (cachedIndex >= 0) {
+      const cached = stringLiteralUnions[cachedIndex];
+      return cached !== undefined && cached.length > 0 ? cached : undefined;
+    }
+    if (
+      stringLiteralUnions.length >= literalUnionMaxEntries ||
+      indexedStringLiteralMembers + count > literalUnionMaxMembers
+    )
+      return undefined;
+    for (let index = 0; index < count; index++) {
+      const memberId = members[index];
+      if (memberId === undefined) throw "relation member invariant";
+      if (stringLiteralValue(memberId) === undefined) {
+        const entry = stringLiteralUnionIds.intern(expected);
+        stringLiteralUnions[entry] = unindexableStringUnion;
+        return undefined;
+      }
+    }
+    let capacity = 16;
+    while (capacity < count * 2) capacity *= 2;
+    const slots = new Uint32Array(capacity),
+      mask = capacity - 1;
+    let unique = 0;
+    for (let index = 0; index < count; index++) {
+      const memberId = members[index];
+      if (memberId === undefined) throw "relation member invariant";
+      const spelling = stringLiteralValue(memberId);
+      if (spelling === undefined) throw "proved string literal union invariant";
+      let at = mixStringHash(spelling) & mask,
+        duplicate = false;
+      while (true) {
+        const existing = slots[at] ?? 0;
+        if (existing === 0) break;
+        const existingId = members[existing - 1];
+        if (existingId === undefined) throw "relation member invariant";
+        if (stringLiteralValue(existingId) === spelling) {
+          duplicate = true;
+          break;
+        }
+        at = (at + 1) & mask;
+      }
+      if (!duplicate) {
+        slots[at] = index + 1;
+        unique++;
+      }
+    }
+    const entry = stringLiteralUnionIds.intern(expected);
+    stringLiteralUnions[entry] = slots;
+    indexedStringLiteralMembers += unique;
+    return slots;
+  }
+  function stringLiteralInUnion(
+    expected: number,
+    members: readonly number[],
+    spelling: string,
+  ): boolean | undefined {
+    const slots = stringLiteralUnionSlots(expected, members);
+    if (slots === undefined) return undefined;
+    const mask = slots.length - 1;
+    let at = mixStringHash(spelling) & mask;
+    while (true) {
+      const slot = slots[at] ?? 0;
+      if (slot === 0) return false;
+      const memberId = members[slot - 1];
+      if (memberId === undefined) throw "relation member invariant";
+      if (stringLiteralValue(memberId) === spelling) return true;
+      at = (at + 1) & mask;
+    }
+  }
   function errorStringMember(id: number, optional: boolean): boolean {
     const type = types[id];
     if (type?.kind === "union")
@@ -466,6 +566,18 @@ export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
       if (targetType.kind === "unknown" || targetType.kind === "dynamic-result")
         return cacheRelation(cache, actual, expected, scalar.kind !== "void");
       if (targetType.kind === "union") {
+        if (scalar.kind === "literal") {
+          const spelling = scalar.value;
+          if (typeof spelling === "string") {
+            const indexed = stringLiteralInUnion(
+              expected,
+              targetType.members,
+              spelling,
+            );
+            if (indexed !== undefined)
+              return cacheRelation(cache, actual, expected, indexed);
+          }
+        }
         let answer = false;
         const candidates =
           discriminants.candidates(actual, expected) ?? targetType.members;
