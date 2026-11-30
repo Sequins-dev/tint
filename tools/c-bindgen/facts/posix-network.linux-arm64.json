@@ -741,6 +741,7 @@
     { "name": "EALREADY", "value": "114" },
     { "name": "EISCONN", "value": "106" },
     { "name": "EADDRINUSE", "value": "98" },
+    { "name": "EAFNOSUPPORT", "value": "97" },
     { "name": "ECONNREFUSED", "value": "111" },
     { "name": "ECONNRESET", "value": "104" },
     { "name": "EPIPE", "value": "32" },
@@ -762,8 +763,7 @@
     { "name": "TINT_AI_FAMILY", "value": "4" },
     { "name": "TINT_AI_SOCKTYPE", "value": "8" },
     { "name": "TINT_AI_ADDR", "value": "24" },
-    { "name": "TINT_AI_NEXT", "value": "40" },
-    { "name": "EAFNOSUPPORT", "value": "97" }
+    { "name": "TINT_AI_NEXT", "value": "40" }
   ],
   "skipped": []
 }
