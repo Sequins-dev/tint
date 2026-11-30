@@ -37,6 +37,8 @@
     "types/runtime-crypto.d.ts",
     "types/runtime-zlib.d.ts",
     "types/runtime-net.d.ts",
+    "types/runtime-http.d.ts",
+    "types/runtime-http-typecheck.ts",
     "types/runtime-dns.d.ts",
     "types/runtime-network-typecheck.ts",
     "types/runtime-compression-streams-typecheck.ts",

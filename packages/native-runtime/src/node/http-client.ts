@@ -1,0 +1,553 @@
+import { Buffer } from "node:buffer";
+import { connect, type Socket } from "./net.ts";
+import { abortError, codedError, invalidArgument } from "./coded-errors.ts";
+import { addAbortListener } from "./events.ts";
+import type { Completion } from "./stream.ts";
+import {
+  HttpParser,
+  hasToken,
+  maxHeaderSize,
+  type Head,
+} from "./http-parser.ts";
+import {
+  IncomingMessage,
+  OutgoingMessage,
+  validateHeaderName,
+  type HeaderInput,
+} from "./http-message.ts";
+
+export interface AgentOptions {
+  keepAlive?: boolean;
+  keepAliveMsecs?: number;
+  maxSockets?: number;
+  maxTotalSockets?: number;
+  maxFreeSockets?: number;
+  scheduling?: "fifo" | "lifo";
+  timeout?: number;
+}
+export interface RequestOptions {
+  protocol?: string;
+  hostname?: string;
+  host?: string;
+  port?: number | string;
+  family?: 0 | 4 | 6;
+  socketPath?: string;
+  method?: string;
+  path?: string;
+  headers?: HeaderInput;
+  agent?: Agent | false;
+  signal?: AbortSignal;
+  timeout?: number;
+  maxHeaderSize?: number;
+  joinDuplicateHeaders?: boolean;
+  setHost?: boolean;
+  auth?: string;
+}
+type ResponseListener = (message: IncomingMessage) => void;
+interface Endpoint {
+  host: string;
+  port: number;
+  family: 0 | 4 | 6;
+  path: string | undefined;
+}
+interface Ticket {
+  request: ClientRequest;
+  endpoint: Endpoint;
+  name: string;
+}
+interface Idle {
+  socket: Socket;
+  retire(): void;
+}
+export class Agent {
+  readonly keepAlive: boolean;
+  readonly keepAliveMsecs: number;
+  maxSockets: number;
+  maxTotalSockets: number;
+  maxFreeSockets: number;
+  scheduling: "fifo" | "lifo";
+  readonly options: AgentOptions;
+  readonly #active = new Map<Socket, string>();
+  readonly #idle = new Map<string, Idle[]>();
+  readonly #waiting: Ticket[] = [];
+  #pumping = false;
+  constructor(options: AgentOptions = {}) {
+    this.options = options;
+    this.keepAlive = options.keepAlive === true;
+    this.keepAliveMsecs = options.keepAliveMsecs ?? 1000;
+    this.maxSockets = options.maxSockets ?? Infinity;
+    this.maxTotalSockets = options.maxTotalSockets ?? Infinity;
+    this.maxFreeSockets = options.maxFreeSockets ?? 256;
+    this.scheduling = options.scheduling ?? "lifo";
+  }
+  get totalSocketCount(): number {
+    return this.#active.size;
+  }
+  get sockets(): Record<string, Socket[]> {
+    const result: Record<string, Socket[]> = Object.create(null);
+    for (const [socket, name] of this.#active)
+      if (!this.#idle.get(name)?.some((entry) => entry.socket === socket))
+        (result[name] ??= []).push(socket);
+    return result;
+  }
+  get freeSockets(): Record<string, Socket[]> {
+    const result: Record<string, Socket[]> = Object.create(null);
+    for (const [name, idle] of this.#idle)
+      result[name] = idle.map((entry) => entry.socket);
+    return result;
+  }
+  get requests(): Record<string, ClientRequest[]> {
+    const result: Record<string, ClientRequest[]> = Object.create(null);
+    for (const ticket of this.#waiting)
+      (result[ticket.name] ??= []).push(ticket.request);
+    return result;
+  }
+  getName(options: RequestOptions = {}): string {
+    if (options.socketPath !== undefined) return "unix:" + options.socketPath;
+    return (
+      (options.host ?? options.hostname ?? "localhost") +
+      ":" +
+      (options.port ?? "") +
+      ":" +
+      (options.family || "")
+    );
+  }
+  createConnection(options: Endpoint): Socket {
+    const keepAlive = this.keepAlive;
+    const keepAliveInitialDelay = this.keepAliveMsecs;
+    return connect(
+      options.path === undefined
+        ? { ...options, keepAlive, keepAliveInitialDelay }
+        : { path: options.path, keepAlive, keepAliveInitialDelay },
+    );
+  }
+  keepSocketAlive(socket: Socket): boolean {
+    socket.setKeepAlive(true, this.keepAliveMsecs);
+    socket.unref();
+    return true;
+  }
+  reuseSocket(socket: Socket, request: ClientRequest): void {
+    request.reusedSocket = true;
+    socket.ref();
+  }
+  _enqueue(request: ClientRequest, endpoint: Endpoint): void {
+    const name = this.getName({
+      host: endpoint.host,
+      port: endpoint.port,
+      family: endpoint.family,
+      ...(endpoint.path === undefined ? {} : { socketPath: endpoint.path }),
+    });
+    this.#waiting.push({ request, endpoint, name });
+    this.#pump();
+  }
+  _remove(request: ClientRequest): void {
+    const index = this.#waiting.findIndex(
+      (ticket) => ticket.request === request,
+    );
+    if (index >= 0) this.#waiting.splice(index, 1);
+  }
+  readonly #onError = (): void => {};
+  #pump(): void {
+    if (this.#pumping) return;
+    this.#pumping = true;
+    try {
+      for (let i = 0; i < this.#waiting.length;) {
+        const ticket = this.#waiting[i];
+        if (ticket === undefined) break;
+        const { request, endpoint, name } = ticket;
+        if (request.destroyed) {
+          this.#waiting.splice(i, 1);
+          continue;
+        }
+        const idle = this.#idle.get(name);
+        const entry =
+          this.scheduling === "fifo" ? idle?.[0] : idle?.[idle.length - 1];
+        if (entry !== undefined) {
+          entry.retire();
+          if (entry.socket.destroyed || entry.socket.readableEnded) continue;
+          this.#waiting.splice(i, 1);
+          this.reuseSocket(entry.socket, request);
+          request._attach(entry.socket);
+          continue;
+        }
+        let used = 0;
+        for (const key of this.#active.values()) if (key === name) used++;
+        if (
+          used >= this.maxSockets ||
+          this.#active.size >= this.maxTotalSockets
+        ) {
+          i++;
+          continue;
+        }
+        this.#waiting.splice(i, 1);
+        let socket: Socket;
+        try {
+          socket = this.createConnection(endpoint);
+        } catch (error) {
+          request.destroy(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+          continue;
+        }
+        this.#active.set(socket, name);
+        socket.on("error", this.#onError);
+        socket.once("close", () => {
+          this.#active.delete(socket);
+          this.#pump();
+        });
+        request._attach(socket);
+      }
+    } finally {
+      this.#pumping = false;
+    }
+  }
+  _detach(socket: Socket): void {
+    this.#active.delete(socket);
+    socket.off("error", this.#onError);
+    this.#pump();
+  }
+  _release(socket: Socket, reusable: boolean, hint: unknown): void {
+    const key = this.#active.get(socket);
+    if (key === undefined) return;
+    let timeout = this.options.timeout ?? 0;
+    const advertised = /(?:^|[,;])[ \t]*timeout=(\d+)/i.exec(
+      String(hint ?? ""),
+    );
+    if (advertised !== null) {
+      const budget = Number(advertised[1]) * 1000 - 1000;
+      if (budget <= 0) reusable = false;
+      else timeout = timeout === 0 ? budget : Math.min(timeout, budget);
+    }
+    const waiting = this.#waiting.some((ticket) => ticket.name === key);
+    const idle = this.#idle.get(key) ?? [];
+    if (
+      socket.destroyed ||
+      socket.readableEnded ||
+      !reusable ||
+      (!waiting && (!this.keepAlive || idle.length >= this.maxFreeSockets))
+    ) {
+      socket.destroy();
+      return;
+    }
+    if (!this.keepSocketAlive(socket)) {
+      socket.destroy();
+      return;
+    }
+    const expire = (): void => {
+      socket.destroy();
+    };
+    const retire = (): void => {
+      const index = idle.findIndex((entry) => entry.socket === socket);
+      if (index >= 0) idle.splice(index, 1);
+      if (idle.length === 0) this.#idle.delete(key);
+      socket.off("data", expire);
+      socket.off("end", expire);
+      socket.off("timeout", expire);
+      socket.off("close", retire);
+      socket.setTimeout(0);
+    };
+    idle.push({ socket, retire });
+    this.#idle.set(key, idle);
+    socket.once("close", retire);
+    socket.once("end", expire);
+    socket.on("data", expire);
+    socket.once("timeout", expire);
+    socket.setTimeout(timeout);
+    socket.resume();
+    this.#pump();
+  }
+  destroy(): void {
+    for (const socket of this.#active.keys()) socket.destroy();
+  }
+}
+export const globalAgent = new Agent({
+  keepAlive: true,
+  scheduling: "lifo",
+  timeout: 5000,
+});
+
+function optionsFor(
+  input: RequestOptions | URL | string | undefined,
+  options: RequestOptions,
+): RequestOptions {
+  if (typeof input === "string" || input instanceof URL) {
+    const url = typeof input === "string" ? new URL(input) : input;
+    return {
+      protocol: url.protocol,
+      hostname: url.hostname.replace(/^\[|\]$/g, ""),
+      ...(url.port === "" ? {} : { port: url.port }),
+      path: url.pathname + url.search,
+      ...(url.username || url.password
+        ? {
+            auth:
+              decodeURIComponent(url.username) +
+              ":" +
+              decodeURIComponent(url.password),
+          }
+        : {}),
+      ...options,
+    };
+  }
+  return { ...input, ...options };
+}
+function reset(message: string): Error {
+  return Object.assign(new Error(message), { code: "ECONNRESET" });
+}
+export class ClientRequest extends OutgoingMessage {
+  readonly method: string;
+  readonly path: string;
+  readonly host: string;
+  readonly protocol = "http:";
+  readonly agent: Agent | false;
+  reusedSocket = false;
+  aborted = false;
+  res: IncomingMessage | null = null;
+  #current: IncomingMessage | undefined = undefined;
+  #head: Head | undefined = undefined;
+  #parser: HttpParser | undefined = undefined;
+  #owned: Socket | undefined = undefined;
+  #handoff: "connect" | "upgrade" | undefined = undefined;
+  #settled = false;
+  readonly #pool: Agent;
+  readonly #options: RequestOptions;
+  readonly #onError = (value: unknown): void => {
+    const error = value instanceof Error ? value : new Error(String(value));
+    if (this.res === null) this.destroy(error);
+    else if (!this.res.complete) this.res.destroy(error);
+  };
+  readonly #onClose = (): void => {
+    if (this.#settled || this.destroyed) return;
+    if (this.res === null) this.destroy(reset("socket hang up"));
+    else {
+      if (!this.res.complete) this.res.destroy(reset("aborted"));
+      this.#settle(false);
+    }
+  };
+  constructor(
+    input?: RequestOptions | URL | string,
+    options?: RequestOptions | ResponseListener,
+    callback?: ResponseListener,
+  ) {
+    super();
+    const config = optionsFor(
+      input,
+      typeof options === "function" ? {} : (options ?? {}),
+    );
+    this.#options = config;
+    if (config.protocol !== undefined && config.protocol !== "http:")
+      throw codedError(
+        new TypeError(
+          "Protocol " + config.protocol + " not supported. Expected http:",
+        ),
+        "ERR_INVALID_PROTOCOL",
+      );
+    this.method = (config.method ?? "GET").toUpperCase();
+    validateHeaderName(this.method, "Method");
+    this.path = config.path || "/";
+    if (/[^\x21-\xff]/.test(this.path))
+      throw codedError(
+        new TypeError("Request path contains unescaped characters"),
+        "ERR_UNESCAPED_CHARACTERS",
+      );
+    this.host = config.hostname ?? config.host ?? "localhost";
+    const port = Number(config.port ?? 80);
+    this.agent = config.agent ?? globalAgent;
+    this.#pool = this.agent === false ? new Agent() : this.agent;
+    this.shouldKeepAlive =
+      this.agent !== false &&
+      (this.#pool.keepAlive || Number.isFinite(this.#pool.maxSockets));
+    if (config.headers !== undefined) this._applyHeaders(config.headers);
+    if (config.setHost !== false && !this.hasHeader("host")) {
+      const host = this.host.includes(":") ? "[" + this.host + "]" : this.host;
+      this.setHeader("Host", port === 80 ? host : host + ":" + port);
+    }
+    if (config.auth !== undefined && !this.hasHeader("authorization"))
+      this.setHeader(
+        "Authorization",
+        "Basic " + Buffer.from(config.auth).toString("base64"),
+      );
+    if (config.timeout !== undefined) this._socketTimeout(config.timeout);
+    const response = typeof options === "function" ? options : callback;
+    if (response !== undefined)
+      this.once("response", (value) => {
+        if (value instanceof IncomingMessage) response(value);
+      });
+    const signal = config.signal;
+    if (signal !== undefined) {
+      if (!(signal instanceof AbortSignal))
+        throw invalidArgument("signal", "an AbortSignal", signal);
+      const abort = (): void => {
+        this.destroy(abortError(signal.reason));
+      };
+      if (signal.aborted) queueMicrotask(abort);
+      else {
+        const subscription = addAbortListener(signal, abort);
+        this.once("close", () => {
+          subscription[Symbol.dispose]?.();
+        });
+      }
+    }
+    queueMicrotask(() => {
+      if (this.destroyed) return;
+      try {
+        this.#pool._enqueue(this, {
+          host: this.host,
+          port,
+          family: config.family ?? 0,
+          path: config.socketPath,
+        });
+      } catch (error) {
+        this.destroy(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+  override _startLine(): string {
+    return this.method + " " + this.path + " HTTP/1.1";
+  }
+  override _defaultsToChunked(): boolean {
+    return !["GET", "HEAD", "DELETE", "OPTIONS", "TRACE", "CONNECT"].includes(
+      this.method,
+    );
+  }
+  abort(): void {
+    if (this.aborted || this.#settled) return;
+    this.aborted = true;
+    queueMicrotask(() => {
+      this.emit("abort");
+    });
+    this.destroy();
+  }
+  _attach(socket: Socket): void {
+    this.#owned = socket;
+    socket.on("error", this.#onError);
+    socket.on("close", this.#onClose);
+    const join = this.#options.joinDuplicateHeaders === true;
+    const parser = new HttpParser(
+      socket,
+      false,
+      this.#options.maxHeaderSize ?? maxHeaderSize,
+      join,
+      {
+        head: (head) => {
+          const message = new IncomingMessage(socket);
+          message._initialize(head, join, () => parser.resume());
+          const status = head.statusCode;
+          if (
+            status === 101 ||
+            (this.method === "CONNECT" && status >= 200 && status < 300)
+          ) {
+            this.#current = message;
+            this.#handoff = status === 101 ? "upgrade" : "connect";
+            return "handoff";
+          }
+          if (status >= 100 && status < 200) {
+            if (status === 100) this.emit("continue");
+            this.emit("information", {
+              statusCode: status,
+              statusMessage: head.statusMessage,
+              httpVersion: head.version,
+              httpVersionMajor: 1,
+              httpVersionMinor: Number(head.version[2]),
+              headers: head.headers,
+              rawHeaders: head.raw,
+            });
+            return "interim";
+          }
+          this.#head = head;
+          this.#current = message;
+          this.res = message;
+          if (!this.emit("response", message)) message.resume();
+          return this.method === "HEAD" || status === 204 || status === 304
+            ? "empty"
+            : "body";
+        },
+        body: (chunk) => this.#current?.push(chunk) ?? false,
+        end: (trailers) => {
+          const incoming = this.#current;
+          const head = this.#head;
+          socket.pause();
+          const clean = !parser.hasBufferedBytes;
+          parser.stop();
+          if (incoming === undefined || head === undefined) return;
+          incoming.once("end", () => {
+            this.#settle(
+              clean &&
+                this.writableFinished &&
+                this.shouldKeepAlive &&
+                head.keepAlive &&
+                (this.method === "HEAD" ||
+                  head.statusCode === 204 ||
+                  head.statusCode === 304 ||
+                  head.headers["content-length"] !== undefined ||
+                  hasToken(head.headers["transfer-encoding"], "chunked")),
+            );
+          });
+          incoming._complete(trailers);
+        },
+        handoff: (bytes) => {
+          const message = this.#current;
+          const event = this.#handoff;
+          this.#settled = true;
+          this.#cleanup();
+          this.#pool._detach(socket);
+          if (
+            message === undefined ||
+            event === undefined ||
+            !this.emit(event, message, socket, bytes)
+          )
+            socket.destroy();
+          this.emit("close");
+        },
+        error: (error) => {
+          this.destroy(error);
+        },
+      },
+    );
+    this.#parser = parser;
+    socket.resume();
+    this._setSocket(socket);
+  }
+  #cleanup(): void {
+    this.#parser?.stop();
+    this.#parser = undefined;
+    this._detachTimeout();
+    this.#owned?.off("close", this.#onClose);
+    this.#owned?.off("error", this.#onError);
+    this.#owned = undefined;
+  }
+  #settle(reusable: boolean): void {
+    if (this.#settled) return;
+    const socket = this.#owned;
+    this.#settled = true;
+    this.#cleanup();
+    if (socket !== undefined)
+      this.#pool._release(socket, reusable, this.#head?.headers["keep-alive"]);
+    this.emit("close");
+  }
+  override _destroy(error: Error | null, done: Completion): void {
+    this.#pool._remove(this);
+    const socket = this.#owned;
+    this.#cleanup();
+    socket?.destroy();
+    if (this.res !== null && !this.res.complete && !this.res.destroyed)
+      this.res.destroy();
+    done(error);
+  }
+}
+
+export function request(
+  input?: RequestOptions | URL | string,
+  options?: RequestOptions | ResponseListener,
+  callback?: ResponseListener,
+): ClientRequest {
+  return new ClientRequest(input, options, callback);
+}
+export function get(
+  input?: RequestOptions | URL | string,
+  options?: RequestOptions | ResponseListener,
+  callback?: ResponseListener,
+): ClientRequest {
+  const result = request(input, options, callback);
+  result.end();
+  return result;
+}

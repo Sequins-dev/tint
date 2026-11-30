@@ -45,6 +45,7 @@ test("the application resolver grants canonical Node built-ins on supported targ
   const ffi = "packages/native-runtime/src/node/ffi.ts";
   const buffer = "packages/native-runtime/src/node/buffer.ts";
   const events = "packages/native-runtime/src/node/events.ts";
+  const http = "packages/native-runtime/src/node/http.ts";
   const nodeProcess = "packages/native-runtime/src/node/process-stdio.ts";
   const osDarwin = "packages/native-runtime/src/node/os-darwin.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux.ts";
@@ -54,7 +55,7 @@ test("the application resolver grants canonical Node built-ins on supported targ
       id: entry,
       packageId: "application",
       bytes: encoder.encode(
-        'import { dlopen } from "node:ffi"; import { Buffer } from "node:buffer"; import { argv } from "node:process"; import { EventEmitter } from "node:events"; import { arch } from "node:os";',
+        'import { dlopen } from "node:ffi"; import { Buffer } from "node:buffer"; import { argv } from "node:process"; import { EventEmitter } from "node:events"; import { arch } from "node:os"; import { request } from "node:http";',
       ),
     },
     {
@@ -76,6 +77,11 @@ test("the application resolver grants canonical Node built-ins on supported targ
       id: nodeProcess,
       packageId: "native-runtime",
       bytes: encoder.encode("export const argv: string[] = [];"),
+    },
+    {
+      id: http,
+      packageId: "native-runtime",
+      bytes: encoder.encode("export const request = 1;"),
     },
     ...[osDarwin, osLinux].map((id) => ({
       id,
@@ -103,6 +109,7 @@ test("the application resolver grants canonical Node built-ins on supported targ
         ["node:buffer", buffer],
         ["node:process", nodeProcess],
         ["node:events", events],
+        ["node:http", http],
         ["node:os", target === darwinArm64CTarget ? osDarwin : osLinux],
       ]),
     );

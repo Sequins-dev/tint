@@ -107,6 +107,7 @@ export const nodeBuiltins: {
   readonly readlinePromises: SourceNodeBuiltin;
 
   readonly net: SourceNodeBuiltin;
+  readonly http: SourceNodeBuiltin;
   readonly dns: SourceNodeBuiltin;
   readonly dnsPromises: SourceNodeBuiltin;
   readonly sqlite: SourceNodeBuiltin;
@@ -272,6 +273,10 @@ export const nodeBuiltins: {
     specifier: "node:net",
     source: "packages/native-runtime/src/node/net.ts",
   },
+  http: {
+    specifier: "node:http",
+    source: "packages/native-runtime/src/node/http.ts",
+  },
   dns: {
     specifier: "node:dns",
     source: "packages/native-runtime/src/node/dns.ts",
@@ -350,6 +355,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.readlinePromises,
 
   nodeBuiltins.net,
+  nodeBuiltins.http,
   nodeBuiltins.dns,
   nodeBuiltins.dnsPromises,
   nodeBuiltins.sqlite,

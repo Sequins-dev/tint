@@ -118,6 +118,7 @@
   "tools/node-readline-runtime.test.ts": 150,
   "tools/node-sqlite-runtime.test.ts": 380,
   "tools/node-compression-streams.test.ts": 400,
+  "tools/node-http.test.ts": 450,
   "tools/node-network.test.ts": 450,
 
   "tools/node-process-timers-console.test.ts": 145,
