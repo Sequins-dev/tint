@@ -12,6 +12,7 @@ import {
 } from "@tint/abi/c";
 import {
   nodeBuiltins,
+  nodeProcessStateSource,
   registeredNodeBuiltins,
   type ImportMapping,
 } from "@tint/source/resolver";
@@ -96,9 +97,13 @@ export const foreignRuntimeModules = {
   nodeFfi: nodeBuiltins.ffi.source,
   nodeBuffer: nodeBuiltins.buffer.source,
   nodeProcess: nodeBuiltins.process.source,
+  nodeProcessState: nodeProcessStateSource,
   nodeModuleHost: "packages/native-runtime/src/node/module-host.ts",
   nodeScheduling: "packages/native-runtime/src/node/scheduling.ts",
   nodeFsSyscalls: "packages/native-runtime/src/node/fs-syscalls.ts",
+  nodeCryptoStreamHost:
+    "packages/native-runtime/src/node/crypto-stream-host.ts",
+  nodeCompression: "packages/native-runtime/src/node/compression-host.ts",
   nodeSqlite: "packages/native-runtime/src/node/sqlite-host.ts",
   nodePosixProcess: "packages/native-runtime/src/node/posix-process.ts",
 

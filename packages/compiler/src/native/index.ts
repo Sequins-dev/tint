@@ -735,7 +735,9 @@ function withForeignRuntimes(
     nodeModuleHost = false,
     nodeFsSyscalls = false,
     nodePosixProcess = false,
-    nodeSqlite = false;
+    nodeSqlite = false,
+    nodeCompression = false,
+    nodeCryptoStreamHost = false;
   const scheduling = foreignRuntimeModules.nodeScheduling;
   const osDarwin = "packages/native-runtime/src/node/os-darwin-host.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux-host.ts";
@@ -744,11 +746,14 @@ function withForeignRuntimes(
     ids.has(foreignRuntimeModules.nodeFfi) ||
     ids.has(foreignRuntimeModules.nodeBuffer) ||
     ids.has(foreignRuntimeModules.nodeProcess) ||
+    ids.has(foreignRuntimeModules.nodeProcessState) ||
     ids.has(scheduling) ||
     ids.has(foreignRuntimeModules.nodeModuleHost) ||
     ids.has(foreignRuntimeModules.nodeFsSyscalls) ||
     ids.has(foreignRuntimeModules.nodePosixProcess) ||
     ids.has(foreignRuntimeModules.nodeSqlite) ||
+    ids.has(foreignRuntimeModules.nodeCompression) ||
+    ids.has(foreignRuntimeModules.nodeCryptoStreamHost) ||
     ids.has(foreignRuntimeModules.nodePathCwd) ||
     ids.has(osDarwin) ||
     ids.has(osLinux)
@@ -767,7 +772,9 @@ function withForeignRuntimes(
     const reachable = sourceDependencyClosure([request.entry], resolve);
     nodeFfi = reachable.includes(foreignRuntimeModules.nodeFfi);
     nodeBuffer = reachable.includes(foreignRuntimeModules.nodeBuffer);
-    nodeProcess = reachable.includes(foreignRuntimeModules.nodeProcess);
+    nodeProcess =
+      reachable.includes(foreignRuntimeModules.nodeProcess) ||
+      reachable.includes(foreignRuntimeModules.nodeProcessState);
     nodeScheduling =
       reachable.includes(scheduling) ||
       (request.generalLowering?.globalPrelude !== undefined &&
@@ -776,6 +783,10 @@ function withForeignRuntimes(
     nodeModuleHost = reachable.includes(foreignRuntimeModules.nodeModuleHost);
     nodeFsSyscalls = reachable.includes(foreignRuntimeModules.nodeFsSyscalls);
     nodeSqlite = reachable.includes(foreignRuntimeModules.nodeSqlite);
+    nodeCompression = reachable.includes(foreignRuntimeModules.nodeCompression);
+    nodeCryptoStreamHost = reachable.includes(
+      foreignRuntimeModules.nodeCryptoStreamHost,
+    );
     nodePosixProcess = reachable.includes(
       foreignRuntimeModules.nodePosixProcess,
     );
@@ -792,6 +803,8 @@ function withForeignRuntimes(
     !nodeFsSyscalls &&
     !nodePosixProcess &&
     !nodeSqlite &&
+    !nodeCompression &&
+    !nodeCryptoStreamHost &&
     nodeOs === undefined &&
     !nodePathCwd
   )
@@ -839,6 +852,29 @@ function withForeignRuntimes(
     runtimes.push({
       module: foreignRuntimeModules.nodeSqlite,
       namespace: "node-sqlite-host",
+      retainedExports: [],
+    });
+  if (
+    nodeCompression &&
+    !runtimes.some(
+      (runtime) => runtime?.module === foreignRuntimeModules.nodeCompression,
+    )
+  )
+    runtimes.push({
+      module: foreignRuntimeModules.nodeCompression,
+      namespace: "node-compression-host",
+      retainedExports: [],
+    });
+  if (
+    nodeCryptoStreamHost &&
+    !runtimes.some(
+      (runtime) =>
+        runtime?.module === foreignRuntimeModules.nodeCryptoStreamHost,
+    )
+  )
+    runtimes.push({
+      module: foreignRuntimeModules.nodeCryptoStreamHost,
+      namespace: "node-crypto-stream-host",
       retainedExports: [],
     });
   if (nodeOs !== undefined) {
@@ -3544,7 +3580,8 @@ function checkTypedProgram(
       const processExport = exports.find(
         (item) =>
           item !== undefined &&
-          item.module === foreignRuntimeModules.nodeProcess &&
+          (item.module === foreignRuntimeModules.nodeProcess ||
+            item.module === foreignRuntimeModules.nodeProcessState) &&
           item.namespace === "value" &&
           item.name === "default",
       );

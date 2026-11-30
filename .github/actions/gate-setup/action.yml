@@ -9,7 +9,7 @@ inputs:
     description: Prepare LLDB (DevTools on macOS, the lldb package on Linux).
     default: "false"
   tools:
-    description: Prepare native test host tools on Linux (clang, gdb, llvm, time, SQLite and zlib headers).
+    description: Prepare native test host tools on Linux (clang, gdb, llvm, time, SQLite and compression headers).
     default: "false"
   test262:
     description: Restore the pinned Test262 checkout and export TINT_GATE_TEST262.
@@ -58,6 +58,19 @@ runs:
         fi
         test -f "$(brew --prefix openssl@3)/lib/libcrypto.3.dylib"
 
+    - name: Ensure macOS compression libraries are installed
+      if: runner.os == 'macOS' && inputs.tools == 'true'
+      shell: bash
+      run: |
+        for formula in brotli zstd; do
+          if ! brew list --versions "$formula"; then
+            brew install "$formula"
+          fi
+        done
+        test -f "$(brew --prefix brotli)/lib/libbrotlienc.1.dylib"
+        test -f "$(brew --prefix brotli)/lib/libbrotlidec.1.dylib"
+        test -f "$(brew --prefix zstd)/lib/libzstd.1.dylib"
+
     - name: Install Linux host tools
       if: runner.os == 'Linux' && (inputs.debugger == 'true' || inputs.tools == 'true')
       shell: bash
@@ -70,7 +83,7 @@ runs:
           packages+=(lldb)
         fi
         if [ "$NEED_TOOLS" = true ]; then
-          packages+=(binutils clang gdb llvm time libsqlite3-dev zlib1g-dev)
+          packages+=(binutils clang gdb llvm time libsqlite3-dev zlib1g-dev libbrotli-dev libzstd-dev)
         fi
         sudo apt-get update
         sudo apt-get install -y "${packages[@]}"

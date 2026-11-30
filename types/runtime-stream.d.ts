@@ -56,11 +56,15 @@ declare module "node:stream" {
     readonly readableFlowing: boolean | null;
     push(chunk: T | null, encoding?: string): boolean;
     read(): T | null;
+    setEncoding(encoding: string): this;
     pause(): this;
     resume(): this;
     isPaused(): boolean;
-    pipe<W extends Writable<T>>(destination: W, options?: { end?: boolean }): W;
-    unpipe(destination?: Writable<T>): this;
+    pipe<W extends Writable<T> | Transform<T, unknown>>(
+      destination: W,
+      options?: { end?: boolean },
+    ): W;
+    unpipe(destination?: Writable<T> | Transform<T, unknown>): this;
     [Symbol.asyncIterator](): AsyncIterableIterator<T>;
   }
   export interface WritableOptions<T> extends StreamOptions {
@@ -81,6 +85,7 @@ declare module "node:stream" {
     readonly writableNeedDrain: boolean;
     readonly writableEnded: boolean;
     readonly writableFinished: boolean;
+    setDefaultEncoding(encoding: string): this;
     write(
       chunk: T,
       encoding?: string | Completion,
@@ -91,6 +96,48 @@ declare module "node:stream" {
       encoding?: string | Completion,
       callback?: Completion,
     ): this;
+  }
+  export type TransformCallback<T = unknown> = (
+    error?: Error | null,
+    chunk?: T,
+  ) => void;
+  export interface TransformOptions<
+    I = unknown,
+    O = unknown,
+  > extends StreamOptions {
+    readableHighWaterMark?: number;
+    writableHighWaterMark?: number;
+    readableObjectMode?: boolean;
+    writableObjectMode?: boolean;
+    defaultEncoding?: string;
+    transform?(
+      this: Transform<I, O>,
+      chunk: I,
+      encoding: string,
+      callback: TransformCallback<O>,
+    ): void;
+    flush?(this: Transform<I, O>, callback: TransformCallback<O>): void;
+  }
+  export class Transform<I = unknown, O = unknown> extends Readable<O> {
+    constructor(options?: TransformOptions<I, O>);
+    readonly writable: boolean;
+    readonly writableHighWaterMark: number;
+    readonly writableObjectMode: boolean;
+    readonly writableLength: number;
+    readonly writableNeedDrain: boolean;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    write(
+      chunk: I,
+      encoding?: string | Completion,
+      callback?: Completion,
+    ): boolean;
+    end(
+      chunk?: I | Completion,
+      encoding?: string | Completion,
+      callback?: Completion,
+    ): this;
+    setDefaultEncoding(encoding: string): this;
   }
   export interface FinishedOptions {
     readable?: boolean;
@@ -117,10 +164,21 @@ declare module "node:stream" {
     destination: W,
     callback: Completion,
   ): W;
+  export function pipeline<T, W extends Transform<NoInfer<T>, unknown>>(
+    source: Readable<T> | Iterable<T> | AsyncIterable<T>,
+    destination: W,
+    callback: Completion,
+  ): W;
+  export function pipeline<T, W extends Writable | Transform>(
+    source: Readable<T> | Iterable<T> | AsyncIterable<T>,
+    transform: Transform<NoInfer<T>, unknown>,
+    ...stages: [...Transform[], W, Completion]
+  ): W;
   const stream: typeof Stream & {
     Stream: typeof Stream;
     Readable: typeof Readable;
     Writable: typeof Writable;
+    Transform: typeof Transform;
     addAbortSignal: typeof addAbortSignal;
     finished: typeof finished;
     pipeline: typeof pipeline;
@@ -133,6 +191,7 @@ declare module "node:stream/promises" {
     FinishedOptions,
     PipelineOptions,
     Readable,
+    Transform,
     Writable,
   } from "node:stream";
   export function finished<T>(
@@ -143,6 +202,18 @@ declare module "node:stream/promises" {
     source: Readable<T> | Iterable<T> | AsyncIterable<T>,
     destination: Writable<NoInfer<T>>,
     options?: PipelineOptions,
+  ): Promise<void>;
+  export function pipeline<T>(
+    source: Readable<T> | Iterable<T> | AsyncIterable<T>,
+    destination: Transform<NoInfer<T>, unknown>,
+    options?: PipelineOptions,
+  ): Promise<void>;
+  export function pipeline<T>(
+    source: Readable<T> | Iterable<T> | AsyncIterable<T>,
+    transform: Transform<NoInfer<T>, unknown>,
+    ...stages:
+      | [...Transform[], Writable | Transform]
+      | [...Transform[], Writable | Transform, PipelineOptions]
   ): Promise<void>;
   const streamPromises: {
     finished: typeof finished;

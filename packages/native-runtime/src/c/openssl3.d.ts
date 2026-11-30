@@ -4,6 +4,7 @@ declare module "tint:c/openssl3" {
   // OpenSSL 3 libcrypto. Tint resolves the selected system library at runtime.
   // The adapter owns opaque contexts and borrows the byte windows only during each call.
   import type {
+    char,
     u8,
     i32,
     u32,
@@ -11,6 +12,7 @@ declare module "tint:c/openssl3" {
     usize,
     Ptr,
     Address,
+    CString,
     CStringBytes,
   } from "tint:ffi";
   export const EVP_MD_FLAG_XOF: 2;
@@ -61,5 +63,104 @@ declare module "tint:c/openssl3" {
     buf: Ptr<u8>,
     num: usize,
     strength: u32,
+  ): i32;
+  export function EVP_get_cipherbyname(name: CString): Address<void>;
+  export function EVP_CIPHER_CTX_new(): Address<void>;
+  export function EVP_CIPHER_CTX_free(c: Address<void>): void;
+  export function EVP_CIPHER_get_key_length(cipher: Address<void>): i32;
+  export function EVP_CIPHER_get_iv_length(cipher: Address<void>): i32;
+  export function EVP_CipherInit_ex2(
+    ctx: Address<void>,
+    cipher: Address<void>,
+    key: Address<u8>,
+    iv: Address<u8>,
+    enc: i32,
+    params: Address<void>,
+  ): i32;
+  export function EVP_CipherUpdate(
+    ctx: Address<void>,
+    out: Ptr<u8>,
+    outl: Ptr<i32>,
+    arg3: Ptr<u8>,
+    inl: i32,
+  ): i32;
+  export function EVP_CipherUpdate$aad(
+    ctx: Address<void>,
+    out: Address<u8>,
+    outl: Ptr<i32>,
+    arg3: Ptr<u8>,
+    inl: i32,
+  ): i32;
+  export function EVP_CipherFinal_ex(
+    ctx: Address<void>,
+    outm: Ptr<u8>,
+    outl: Ptr<i32>,
+  ): i32;
+  export function EVP_CIPHER_CTX_ctrl(
+    ctx: Address<void>,
+    type: i32,
+    arg: i32,
+    ptr: Ptr<void>,
+  ): i32;
+  export function EVP_CIPHER_CTX_ctrl$null(
+    ctx: Address<void>,
+    type: i32,
+    arg: i32,
+    ptr: Address<void>,
+  ): i32;
+  export function EVP_CIPHER_CTX_set_padding(c: Address<void>, pad: i32): i32;
+  export function BIO_new_mem_buf(buf: Address<void>, len: i32): Address<void>;
+  export function BIO_free(a: Address<void>): i32;
+  export function PEM_read_bio_PrivateKey(
+    out: Address<void>,
+    x: Address<void>,
+    cb: Address<void>,
+    u: Address<void>,
+  ): Address<void>;
+  export function PEM_read_bio_PUBKEY(
+    out: Address<void>,
+    x: Address<void>,
+    cb: Address<void>,
+    u: Address<void>,
+  ): Address<void>;
+  export function EVP_PKEY_free(pkey: Address<void>): void;
+  export function EVP_PKEY_get_size(pkey: Address<void>): i32;
+  export function EVP_DigestSignInit(
+    ctx: Address<void>,
+    pctx: Address<void>,
+    type: Address<void>,
+    e: Address<void>,
+    pkey: Address<void>,
+  ): i32;
+  export function EVP_DigestVerifyInit(
+    ctx: Address<void>,
+    pctx: Address<void>,
+    type: Address<void>,
+    e: Address<void>,
+    pkey: Address<void>,
+  ): i32;
+  export function EVP_DigestSign(
+    ctx: Address<void>,
+    sigret: Ptr<u8>,
+    siglen: Ptr<usize>,
+    tbs: Ptr<u8>,
+    tbslen: usize,
+  ): i32;
+  export function EVP_DigestVerify(
+    ctx: Address<void>,
+    sigret: Ptr<u8>,
+    siglen: usize,
+    tbs: Ptr<u8>,
+    tbslen: usize,
+  ): i32;
+  export function PKCS5_PBKDF2_HMAC(
+    pass: Ptr<char>,
+    passlen: i32,
+    salt: Ptr<u8>,
+    saltlen: i32,
+    iter: i32,
+    digest: Address<void>,
+    keylen: i32,
+    out: Ptr<u8>,
   ): i32;
 }

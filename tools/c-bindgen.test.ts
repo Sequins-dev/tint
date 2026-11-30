@@ -694,7 +694,10 @@ const specs = await loadSpecs();
 
 test("checked-in modules are emitted byte-identically from the checked-in facts", async () => {
   assert.deepEqual(specs.map((item) => item.name).sort(), [
+    "brotlidec",
+    "brotlienc",
     "commoncrypto",
+    "compression-zlib",
     "darwin-os",
     "dl",
     "ffi-callbacks",
@@ -708,6 +711,7 @@ test("checked-in modules are emitted byte-identically from the checked-in facts"
 
     "sqlite3",
     "zlib",
+    "zstd",
   ]);
   for (const loaded of specs) {
     const emission = await emitBinding(loaded.spec, readFacts(loaded), {

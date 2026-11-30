@@ -45,7 +45,7 @@ test("the application resolver grants canonical Node built-ins on supported targ
   const ffi = "packages/native-runtime/src/node/ffi.ts";
   const buffer = "packages/native-runtime/src/node/buffer.ts";
   const events = "packages/native-runtime/src/node/events.ts";
-  const nodeProcess = "packages/native-runtime/src/node/process.ts";
+  const nodeProcess = "packages/native-runtime/src/node/process-stdio.ts";
   const osDarwin = "packages/native-runtime/src/node/os-darwin.ts";
   const osLinux = "packages/native-runtime/src/node/os-linux.ts";
   const encoder = new TextEncoder();

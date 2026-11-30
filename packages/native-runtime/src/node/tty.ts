@@ -1,15 +1,16 @@
-import { Buffer } from "node:buffer";
 import {
   terminal,
   terminalRaw,
   terminalSize,
   terminalState,
   terminalWindow,
-  pollProcess,
 } from "./posix-process.ts";
-import { checked, fd } from "./fs-common.ts";
-import { readSync, writeSync } from "./fs-sync.ts";
-import { Readable, Writable, type Completion } from "./stream.ts";
+import { checked } from "./fs-common.ts";
+import { type Completion } from "./stream.ts";
+import {
+  DescriptorReadable,
+  DescriptorWritable,
+} from "./descriptor-streams.ts";
 import {
   clearLine,
   clearScreenDown,
@@ -27,14 +28,12 @@ export function isatty(value: unknown): boolean {
   );
 }
 
-export class ReadStream extends Readable<Buffer> {
-  readonly isTTY = true;
+export class ReadStream extends DescriptorReadable {
+  override readonly isTTY = true;
   isRaw = false;
-  readonly fd: number;
   #normal: Uint8Array | undefined;
   constructor(descriptor: number, options: { highWaterMark?: number } = {}) {
-    super(options);
-    this.fd = fd(descriptor);
+    super(descriptor, options);
     checked(
       terminalState(this.fd, new Uint8Array(terminalSize()), false),
       "uv_tty_init",
@@ -55,50 +54,30 @@ export class ReadStream extends Readable<Buffer> {
     this.isRaw = Boolean(mode);
     return this;
   }
-  override _read(size: number): void {
-    const attempt = (): void => {
-      if (this.destroyed) return;
-      try {
-        if (checked(pollProcess(this.fd, false, 0), "poll") === 0) {
-          setTimeout(attempt, 10);
-          return;
-        }
-        const bytes = Buffer.alloc(Math.max(size, 1));
-        const count = readSync(this.fd, bytes);
-        this.push(
-          count === 0
-            ? null
-            : Buffer.from(bytes.buffer, bytes.byteOffset, count),
-        );
-      } catch (error) {
-        this.destroy(error instanceof Error ? error : new Error(String(error)));
-      }
-    };
-    setTimeout(attempt, 0);
-  }
   override _destroy(error: Error | null, done: Completion): void {
     if (this.isRaw) {
       try {
         this.setRawMode(false);
       } catch (err) {
-        done(error ?? (err instanceof Error ? err : new Error(String(err))));
+        super._destroy(
+          error ?? (err instanceof Error ? err : new Error(String(err))),
+          done,
+        );
         return;
       }
     }
-    done(error);
+    super._destroy(error, done);
   }
 }
 
 type Environment = Record<string, string | undefined>;
-export class WriteStream extends Writable {
-  readonly isTTY = true;
-  readonly fd: number;
+export class WriteStream extends DescriptorWritable {
+  override readonly isTTY = true;
   columns: number | undefined;
   rows: number | undefined;
   #timer: TintTimerHandle | undefined;
-  constructor(descriptor: number) {
-    super();
-    this.fd = fd(descriptor);
+  constructor(descriptor: number, inherited: boolean = false) {
+    super(descriptor, inherited);
     checked(
       terminalState(this.fd, new Uint8Array(terminalSize()), false),
       "uv_tty_init",
@@ -117,22 +96,6 @@ export class WriteStream extends Writable {
     this.columns = columns;
     this.rows = rows;
     if (emit) this.emit("resize");
-  }
-  override _write(chunk: unknown, _encoding: string, done: Completion): void {
-    try {
-      if (!(chunk instanceof Uint8Array))
-        throw new TypeError("Expected a byte stream chunk");
-      let offset = 0;
-      while (offset < chunk.length) {
-        const count = writeSync(this.fd, chunk, offset);
-        if (count === 0) throw new Error("Terminal write made no progress");
-        offset += count;
-      }
-    } catch (error) {
-      done(error instanceof Error ? error : new Error(String(error)));
-      return;
-    }
-    done();
   }
   override _destroy(error: Error | null, done: Completion): void {
     if (this.#timer !== undefined) clearInterval(this.#timer);

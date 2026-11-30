@@ -2975,7 +2975,19 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/c/brotlidec.d.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/c/brotlienc.d.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/c/commoncrypto.d.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/c/compression-zlib.d.ts",
       packageId: "native-runtime",
     },
     {
@@ -3032,6 +3044,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/c/zlib.d.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/c/zstd.d.ts",
       packageId: "native-runtime",
     },
     {
@@ -3187,6 +3203,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/compression-host.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/console.ts",
       packageId: "native-runtime",
     },
@@ -3203,7 +3223,19 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/crypto-stream-host.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/crypto-streams.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/crypto.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/descriptor-streams.ts",
       packageId: "native-runtime",
     },
     {
@@ -3351,6 +3383,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/process-stdio.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/process.ts",
       packageId: "native-runtime",
     },
@@ -3468,6 +3504,18 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/worker-threads.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/zlib-constants.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/zlib-options.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/zlib-public.ts",
       packageId: "native-runtime",
     },
     {

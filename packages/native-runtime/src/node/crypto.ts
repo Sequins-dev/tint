@@ -599,6 +599,12 @@ function settlePendingDigest(): void {
 }
 
 /** digest() has run, or its context was released at isolate exit. */
+export function freeDigest(lifetime: DigestLifetime): void {
+  if (lifetime.address === 0) return;
+  disposeContext(lifetime.address, lifetime.hmac);
+  lifetime.address = 0;
+}
+
 export function digestFinished(lifetime: DigestLifetime): boolean {
   return lifetime.address === 0;
 }

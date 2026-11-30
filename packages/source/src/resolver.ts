@@ -73,6 +73,11 @@ interface SourceNodeBuiltin extends NodeBuiltin {
   readonly realmExports?: readonly string[];
 }
 
+/** The narrow process module shared by the application façade and native
+ * exit-status plumbing. The canonical application entry includes stdio. */
+export const nodeProcessStateSource =
+  "packages/native-runtime/src/node/process.ts";
+
 /** One canonical ESM specifier per application built-in. Source-backed
  * entries can be linked directly. Hosts supply the entries with no source. */
 export const nodeBuiltins: {
@@ -86,7 +91,7 @@ export const nodeBuiltins: {
   readonly childProcess: SourceNodeBuiltin;
   readonly tty: SourceNodeBuiltin;
 
-  readonly crypto: NodeBuiltin;
+  readonly crypto: SourceNodeBuiltin;
   readonly events: SourceNodeBuiltin;
   readonly ffi: SourceNodeBuiltin;
   readonly fs: SourceNodeBuiltin;
@@ -102,6 +107,7 @@ export const nodeBuiltins: {
   readonly readlinePromises: SourceNodeBuiltin;
 
   readonly sqlite: SourceNodeBuiltin;
+  readonly zlib: SourceNodeBuiltin;
   readonly stream: SourceNodeBuiltin;
   readonly streamPromises: SourceNodeBuiltin;
   readonly streamWeb: SourceNodeBuiltin;
@@ -153,7 +159,10 @@ export const nodeBuiltins: {
     specifier: "node:console",
     source: "packages/native-runtime/src/node/console.ts",
   },
-  crypto: { specifier: "node:crypto" },
+  crypto: {
+    specifier: "node:crypto",
+    source: "packages/native-runtime/src/node/crypto-streams.ts",
+  },
   events: {
     specifier: "node:events",
     source: "packages/native-runtime/src/node/events.ts",
@@ -246,11 +255,15 @@ export const nodeBuiltins: {
   },
   process: {
     specifier: "node:process",
-    source: "packages/native-runtime/src/node/process.ts",
+    source: "packages/native-runtime/src/node/process-stdio.ts",
   },
   querystring: {
     specifier: "node:querystring",
     source: "packages/native-runtime/src/node/querystring.ts",
+  },
+  zlib: {
+    specifier: "node:zlib",
+    source: "packages/native-runtime/src/node/zlib-public.ts",
   },
   sqlite: {
     specifier: "node:sqlite",
@@ -322,6 +335,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.readlinePromises,
 
   nodeBuiltins.sqlite,
+  nodeBuiltins.zlib,
   nodeBuiltins.stream,
   nodeBuiltins.streamPromises,
   nodeBuiltins.streamWeb,

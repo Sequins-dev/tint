@@ -16,6 +16,8 @@
     "../../types/runtime-timers.d.ts",
     "../../types/runtime-console.d.ts",
     "../../types/runtime-process.d.ts",
+    "../../types/runtime-stream.d.ts",
+    "../../types/runtime-events.d.ts",
     "../../types/runtime-util.d.ts",
     "../../types/runtime-worker-threads.d.ts"
   ],
