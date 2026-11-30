@@ -1752,3 +1752,206 @@ test("rest is part of function identity and void targets discard the result", ()
     error: "INVALID_TYPE",
   });
 });
+
+test("flat string-literal target unions preserve exact assignability across aliases, duplicates, fallbacks and append refinement", () => {
+  const graph: Type[] = [];
+  const tagIds: number[] = [];
+  // 12 distinct string literals: t0..t11 (ids 0..11)
+  for (let i = 0; i < 12; i++) {
+    tagIds.push(graph.length);
+    graph.push({ kind: "literal", value: `tag_${i}` });
+  }
+  // Absent string literals (ids 12..13)
+  const absentA = graph.length;
+  graph.push({ kind: "literal", value: "tag_absent_a" });
+  const absentB = graph.length;
+  graph.push({ kind: "literal", value: "tag_absent_b" });
+  // Alias IDs duplicating existing string literals
+  const aliasT0 = graph.length;
+  graph.push({ kind: "literal", value: "tag_0" });
+  const aliasT3 = graph.length;
+  graph.push({ kind: "literal", value: "tag_3" });
+  const aliasT5 = graph.length;
+  graph.push({ kind: "literal", value: "tag_5" });
+  const aliasT11 = graph.length;
+  graph.push({ kind: "literal", value: "tag_11" });
+  // Non-string types for mixed / nested union fallbacks
+  const stringId = graph.length;
+  graph.push({ kind: "string" });
+  const numberId = graph.length;
+  graph.push({ kind: "number" });
+  const numLitId = graph.length;
+  graph.push({ kind: "literal", value: 7 });
+  const boolLitId = graph.length;
+  graph.push({ kind: "literal", value: true });
+  const unknownId = graph.length;
+  graph.push({ kind: "unknown" });
+  const neverId = graph.length;
+  graph.push({ kind: "never" });
+
+  // Small union (width 7: below indexing threshold)
+  const smallUnion = graph.length;
+  graph.push({ kind: "union", members: tagIds.slice(0, 7) });
+  // Indexed flat union (width 8: exact minimum threshold)
+  const flat8 = graph.length;
+  graph.push({ kind: "union", members: tagIds.slice(0, 8) });
+  // Alias of flat8 (same member list, distinct type ID canonicalizing to flat8)
+  const flat8Alias = graph.length;
+  graph.push({ kind: "union", members: tagIds.slice(0, 8) });
+  // Flat union with duplicate spellings via distinct alias member IDs (width 14)
+  const flatWithDupes = graph.length;
+  graph.push({
+    kind: "union",
+    members: [...tagIds.slice(0, 10), aliasT0, aliasT3, aliasT11, aliasT5],
+  });
+  // Nested string-literal union (must fall back to ordinary solver and still match!)
+  const innerLiteralUnion = graph.length;
+  graph.push({ kind: "union", members: [tagIds[8]!, tagIds[9]!] });
+  const nestedUnion = graph.length;
+  graph.push({
+    kind: "union",
+    members: [...tagIds.slice(0, 8), innerLiteralUnion],
+  });
+  // Mixed union containing `string` (must fall back and accept ANY string literal!)
+  const mixedWithString = graph.length;
+  graph.push({
+    kind: "union",
+    members: [...tagIds.slice(0, 8), stringId],
+  });
+  // Mixed union containing `unknown` (must fall back and accept ANY string literal!)
+  const mixedWithUnknown = graph.length;
+  graph.push({
+    kind: "union",
+    members: [...tagIds.slice(0, 8), unknownId],
+  });
+  // Mixed union containing numeric/boolean literals (must fall back accurately!)
+  const mixedWithPrimitives = graph.length;
+  graph.push({
+    kind: "union",
+    members: [...tagIds.slice(0, 8), numLitId, boolLitId, numberId],
+  });
+  // Source union of string literals (subset and non-subset of flat8)
+  const sourceSubset = graph.length;
+  graph.push({ kind: "union", members: [aliasT0, tagIds[4]!, tagIds[7]!] });
+  const sourceNotSubset = graph.length;
+  graph.push({ kind: "union", members: [tagIds[0]!, tagIds[8]!] });
+  // Objects with string-literal `kind` fields to test property widening & refinement
+  const objA = graph.length;
+  graph.push({
+    kind: "object",
+    properties: [{ name: "kind", type: tagIds[0]!, readonly: true }],
+  });
+  const objB = graph.length;
+  graph.push({
+    kind: "object",
+    properties: [{ name: "kind", type: tagIds[5]!, readonly: true }],
+  });
+  const objUnion = graph.length;
+  graph.push({ kind: "union", members: [objA, objB] });
+
+  const created = createTypeSystem(graph);
+  assert.ok(created.ok, JSON.stringify(created));
+  const t = created.value;
+
+  // Present & absent tags on width-7, width-8, alias, and duplicate-spelling unions
+  for (let i = 0; i < 12; i++) {
+    assert.equal(t.assignable(tagIds[i]!, smallUnion), i < 7);
+    assert.equal(t.assignable(tagIds[i]!, flat8), i < 8);
+    assert.equal(t.assignable(tagIds[i]!, flat8Alias), i < 8);
+    assert.equal(t.assignable(tagIds[i]!, flatWithDupes), i < 10 || i === 11);
+  }
+  assert.equal(t.assignable(aliasT0, flat8), true);
+  assert.equal(t.assignable(aliasT0, flat8Alias), true);
+  assert.equal(t.assignable(aliasT11, flat8), false);
+  assert.equal(t.assignable(aliasT11, flatWithDupes), true);
+  assert.equal(t.assignable(absentA, flat8), false);
+  assert.equal(t.assignable(absentB, flat8Alias), false);
+  assert.equal(t.assignable(absentA, flatWithDupes), false);
+
+  // Non-string sources against flat string-literal union
+  assert.equal(t.assignable(neverId, flat8), true);
+  assert.equal(t.assignable(numLitId, flat8), false);
+  assert.equal(t.assignable(boolLitId, flat8), false);
+  assert.equal(t.assignable(stringId, flat8), false);
+
+  // Nested and mixed union fallbacks
+  assert.equal(t.assignable(tagIds[8]!, nestedUnion), true);
+  assert.equal(t.assignable(tagIds[9]!, nestedUnion), true);
+  assert.equal(t.assignable(tagIds[10]!, nestedUnion), false);
+  assert.equal(t.assignable(absentA, nestedUnion), false);
+  assert.equal(t.assignable(absentA, mixedWithString), true);
+  assert.equal(t.assignable(absentB, mixedWithUnknown), true);
+  assert.equal(t.assignable(tagIds[3]!, mixedWithPrimitives), true);
+  assert.equal(t.assignable(absentA, mixedWithPrimitives), false);
+  assert.equal(t.assignable(numLitId, mixedWithPrimitives), true);
+  assert.equal(t.assignable(boolLitId, mixedWithPrimitives), true);
+
+  // Union sources still recurse per member against indexed target union
+  assert.equal(t.assignable(sourceSubset, flat8), true);
+  assert.equal(t.assignable(sourceSubset, flat8Alias), true);
+  assert.equal(t.assignable(sourceNotSubset, flat8), false);
+  assert.equal(t.assignable(sourceNotSubset, flatWithDupes), true);
+
+  // Property widening before and after appending a narrower string-literal union
+  const beforeProp = t.property(objUnion, "kind");
+  assert.deepEqual(beforeProp, { ok: true, value: smallUnion });
+  const appendedNarrow = t.append({
+    kind: "union",
+    members: [tagIds[0]!, tagIds[5]!],
+  });
+  assert.ok(appendedNarrow.ok);
+  graph.push({ kind: "union", members: [tagIds[0]!, tagIds[5]!] });
+  const afterProp = t.property(objUnion, "kind");
+  assert.deepEqual(afterProp, { ok: true, value: appendedNarrow.value });
+
+  // Appending a new wide flat union and an alias of flat8 matches a freshly built system
+  const appendedWide = t.append({ kind: "union", members: tagIds });
+  assert.ok(appendedWide.ok);
+  graph.push({ kind: "union", members: tagIds });
+  const appendedAlias = t.append({
+    kind: "union",
+    members: tagIds.slice(0, 8),
+  });
+  assert.ok(appendedAlias.ok);
+  graph.push({ kind: "union", members: tagIds.slice(0, 8) });
+
+  const rebuilt = createTypeSystem(graph);
+  assert.ok(rebuilt.ok);
+  const checkSources = [
+    ...tagIds,
+    absentA,
+    absentB,
+    aliasT0,
+    aliasT11,
+    numLitId,
+    stringId,
+    sourceSubset,
+    sourceNotSubset,
+  ];
+  const checkTargets = [
+    smallUnion,
+    flat8,
+    flat8Alias,
+    flatWithDupes,
+    nestedUnion,
+    mixedWithString,
+    mixedWithUnknown,
+    mixedWithPrimitives,
+    appendedNarrow.value,
+    appendedWide.value,
+    appendedAlias.value,
+  ];
+  for (const s of checkSources) {
+    for (const u of checkTargets) {
+      assert.equal(
+        t.assignable(s, u),
+        rebuilt.value.assignable(s, u),
+        `parity mismatch for ${s} -> ${u}`,
+      );
+    }
+  }
+  assert.deepEqual(
+    t.property(objUnion, "kind"),
+    rebuilt.value.property(objUnion, "kind"),
+  );
+});
