@@ -71,6 +71,7 @@ import {
   bindPropertyLoad,
   bindPropertyStore,
   bindAbsentTest,
+  bindObjectTagView,
   bindArrayElement,
   bindArrayStore,
   bindElementLoad,
@@ -5561,6 +5562,22 @@ function lowerEntries(
         )
           fail("absent test bindings take an unknown value and a cache site");
         functions[fn.id] = bindAbsentTest(fn, first, span);
+        continue;
+      }
+      if (binding.operation === "object-tag-view") {
+        if (
+          first === undefined ||
+          fn.parameters.length !== 1 ||
+          fn.slots[first] !== "general" ||
+          fn.returnType !== "optional-reference" ||
+          fn.closureEnvironment !== undefined ||
+          fn.environment !== undefined ||
+          fn.receiverSlot !== undefined
+        )
+          fail(
+            "object tag view bindings take an unknown value and return an optional reference",
+          );
+        functions[fn.id] = bindObjectTagView(fn, first, span);
         continue;
       }
       if (

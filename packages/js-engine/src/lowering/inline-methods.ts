@@ -130,6 +130,7 @@ export interface InlineEmitterContext {
     span: Span,
     bailLabel: string | undefined,
     strictMode?: boolean,
+    dirtyFlagName?: string,
   ) => Expression | undefined;
   readonly emitGlobalChain: (
     out: Statement[],
@@ -139,6 +140,7 @@ export interface InlineEmitterContext {
     span: Span,
     bailLabel: string | undefined,
     strictMode?: boolean,
+    dirtyFlagName?: string,
   ) => Expression | undefined;
   readonly emitFallbackCall: (
     out: Statement[],
@@ -557,6 +559,107 @@ function isArithmeticBinary(op: string): boolean {
     op === "<=" ||
     op === ">="
   );
+}
+
+function isBooleanResultExpr(expr: Expression): boolean {
+  const raw = unwrapGroup(expr);
+  if (raw.kind === "boolean") return true;
+  if (raw.kind === "unary" && raw.operator === "!") return true;
+  if (raw.kind === "binary") {
+    if (
+      raw.operator === "===" ||
+      raw.operator === "!==" ||
+      raw.operator === "==" ||
+      raw.operator === "!=" ||
+      raw.operator === "<" ||
+      raw.operator === "<=" ||
+      raw.operator === ">" ||
+      raw.operator === ">="
+    )
+      return true;
+    if (raw.operator === "&&" || raw.operator === "||") {
+      return isBooleanResultExpr(raw.left) && isBooleanResultExpr(raw.right);
+    }
+  }
+  if (raw.kind === "conditional") {
+    return (
+      isBooleanResultExpr(raw.consequent) && isBooleanResultExpr(raw.alternate)
+    );
+  }
+  return false;
+}
+
+function stmtAlwaysReturnsBoolean(stmt: Statement | undefined): boolean {
+  if (stmt === undefined) return false;
+  switch (stmt.kind) {
+    case "return":
+      return (
+        stmt.expression !== undefined && isBooleanResultExpr(stmt.expression)
+      );
+    case "block": {
+      for (const s of stmt.statements) {
+        if (s === undefined) continue;
+        if (stmtAlwaysReturnsBoolean(s)) return true;
+        if (!stmtOnlyReturnsBoolean(s)) return false;
+      }
+      return false;
+    }
+    case "if":
+      return (
+        stmt.alternate !== undefined &&
+        stmtAlwaysReturnsBoolean(stmt.consequent) &&
+        stmtAlwaysReturnsBoolean(stmt.alternate)
+      );
+    case "throw":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function stmtOnlyReturnsBoolean(stmt: Statement | undefined): boolean {
+  if (stmt === undefined) return true;
+  switch (stmt.kind) {
+    case "return":
+      return (
+        stmt.expression !== undefined && isBooleanResultExpr(stmt.expression)
+      );
+    case "block":
+      for (const s of stmt.statements) {
+        if (!stmtOnlyReturnsBoolean(s)) return false;
+      }
+      return true;
+    case "if":
+      return (
+        stmtOnlyReturnsBoolean(stmt.consequent) &&
+        stmtOnlyReturnsBoolean(stmt.alternate)
+      );
+    case "while":
+      return stmtOnlyReturnsBoolean(stmt.body);
+    case "switch":
+      for (const c of stmt.clauses) {
+        if (c === undefined) continue;
+        for (const s of c.statements) {
+          if (!stmtOnlyReturnsBoolean(s)) return false;
+        }
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
+/** True when every candidate body unconditionally exits via `return` (or throw)
+ * and every returned expression statically evaluates to a JS boolean. */
+export function candidatesAlwaysReturnBoolean(
+  candidates: readonly InlineCandidate[],
+): boolean {
+  if (candidates.length === 0) return false;
+  for (const cand of candidates) {
+    if (cand === undefined || !stmtAlwaysReturnsBoolean(cand.body))
+      return false;
+  }
+  return true;
 }
 
 function collectBindingNames(
@@ -3461,6 +3564,7 @@ export function emitInlineCandidates(
   outerReads: ReadForwardState | undefined = undefined,
   exportedReadsOut: ReadForwardState | undefined = undefined,
   outerCommitted: boolean = false,
+  resultIsBoolean: boolean = false,
 ): Statement[] | undefined {
   if (depth > maxInlineDepth || candidates.length === 0) return undefined;
 
@@ -3559,6 +3663,7 @@ export function emitInlineCandidates(
       outerCommitted ? undefined : outerReads,
       outerCommitted || multiCandidate ? undefined : exportedReadsOut,
       outerCommitted,
+      resultIsBoolean,
     );
     let usedCommitted: boolean = cand.committed || outerCommitted;
     if (
@@ -3601,6 +3706,7 @@ export function emitInlineCandidates(
         undefined,
         undefined,
         true,
+        resultIsBoolean,
       );
       usedCommitted = true;
     }
@@ -3672,14 +3778,13 @@ export function emitInlineCandidates(
   if (outerTx !== undefined) outerTx.conditionalDepth--;
   if (emittedCount === 0 || chain === undefined) return undefined;
   if (!multiCandidate) return [chain];
+  // Extract raw tag-5 reference payload once (zero heap descriptor load):
+  // every populated `$fc.sK` is a non-null OrdinaryObject pointer, so pointer
+  // identity against `$icf` proves both tag and OrdinaryObject descriptor.
   return [
     constVar(
       calleeViewName,
-      callHelper(
-        "viewObjectValue",
-        [callee, propAccess(ident("$errors", span), "objectPrototype", span)],
-        span,
-      ),
+      callHelper("objectReferenceOrUndefined", [callee], span),
       span,
     ),
     ifStmt(
@@ -3873,6 +3978,7 @@ function emitSingleCandidate(
   outerReads: ReadForwardState | undefined = undefined,
   exportedReadsOut: ReadForwardState | undefined = undefined,
   outerCommitted: boolean = false,
+  resultIsBoolean: boolean = false,
 ): Statement[] | undefined {
   const committed: boolean =
     constructSpec === undefined && (cand.committed || outerCommitted);
@@ -3902,6 +4008,26 @@ function emitSingleCandidate(
   const forwarded = new Map<string, ForwardedEntry>();
   const thisReads = new Map<string, string>();
   const globalChainReads = new Map<string, string>();
+  const icCleanName = committed ? ctx.freshName("$icc") : "";
+  if (committed) {
+    tx.hoistedDecls.push(
+      letVar(
+        icCleanName,
+        bool(true, callSpan),
+        callSpan,
+        namedType("boolean", callSpan),
+      ),
+    );
+  }
+  let clearGeneration: number = 0;
+  function markCommittedDirty(out: Statement[], span: Span): void {
+    if (committed) out.push(assignStmt(icCleanName, bool(false, span), span));
+  }
+  function clearAllReads(): void {
+    thisReads.clear();
+    globalChainReads.clear();
+    clearGeneration++;
+  }
   if (!committed && outerReads !== undefined) {
     for (const [k, v] of outerReads.thisProps) {
       if (!writtenProps.has(k)) thisReads.set(k, v);
@@ -4316,20 +4442,28 @@ function emitSingleCandidate(
     return ident(name, span);
   }
 
-  function isBooleanResultExpr(expr: Expression): boolean {
+  function isKnownNumberExpr(expr: Expression): boolean {
     const raw = unwrapGroup(expr);
-    if (raw.kind === "boolean") return true;
-    if (raw.kind === "unary" && raw.operator === "!") return true;
+    if (raw.kind === "number") return true;
+    if (committed) return false;
+    if (
+      raw.kind === "unary" &&
+      (raw.operator === "+" || raw.operator === "-" || raw.operator === "~")
+    )
+      return true;
     if (
       raw.kind === "binary" &&
-      (raw.operator === "===" ||
-        raw.operator === "!==" ||
-        raw.operator === "==" ||
-        raw.operator === "!=" ||
-        raw.operator === "<" ||
-        raw.operator === "<=" ||
-        raw.operator === ">" ||
-        raw.operator === ">=")
+      (raw.operator === "+" ||
+        raw.operator === "-" ||
+        raw.operator === "*" ||
+        raw.operator === "/" ||
+        raw.operator === "%" ||
+        raw.operator === "&" ||
+        raw.operator === "|" ||
+        raw.operator === "^" ||
+        raw.operator === "<<" ||
+        raw.operator === ">>" ||
+        raw.operator === ">>>")
     )
       return true;
     return false;
@@ -4362,7 +4496,10 @@ function emitSingleCandidate(
           raw.operator === "~"
         );
       case "binary":
-        return isBooleanResultExpr(raw) || isArithmeticBinary(raw.operator);
+        return (
+          isBooleanResultExpr(raw) ||
+          (!committed && isArithmeticBinary(raw.operator))
+        );
       default:
         return false;
     }
@@ -4379,41 +4516,28 @@ function emitSingleCandidate(
     if (isKnownNonBigIntExpr(rawLeft) || isKnownNonBigIntExpr(rawRight))
       return fast;
     // Pointer/primitive equality matches JS `===` for every value except two
-    // distinct BigIntValue records with equal numeric value; skip the call for
-    // primitives and ordinary objects (including arrays, functions, proxies).
-    const nonBigIntLeft = bin(
+    // distinct BigIntValue records with equal numeric value. Short-circuit on
+    // non-tag-5 operands (zero heap dereference) or an OrdinaryObject left
+    // operand before falling back to `scriptStrictEqual`.
+    const nonBigInt = bin(
       "||",
       bin(
         "||",
         bin(
-          "||",
-          typeofIs(lt, "number", span),
-          typeofIs(lt, "string", span),
+          "===",
+          callHelper("objectReferenceOrUndefined", [lt], span),
+          ident("undefined", span),
           span,
         ),
         bin(
-          "||",
-          typeofIs(lt, "boolean", span),
-          bin("===", lt, { ...atSpan(span), kind: "null" }, span),
-          span,
-        ),
-        span,
-      ),
-      bin(
-        "||",
-        bin("===", lt, ident("undefined", span), span),
-        bin(
-          "!==",
-          callHelper(
-            "viewObjectValue",
-            [lt, propAccess(ident("$errors", span), "objectPrototype", span)],
-            span,
-          ),
+          "===",
+          callHelper("objectReferenceOrUndefined", [rt], span),
           ident("undefined", span),
           span,
         ),
         span,
       ),
+      callHelper("isOrdinaryObject", [lt], span),
       span,
     );
     return {
@@ -4424,7 +4548,7 @@ function emitSingleCandidate(
       alternate: {
         ...atSpan(span),
         kind: "conditional",
-        test: nonBigIntLeft,
+        test: nonBigInt,
         consequent: bool(false, span),
         alternate: callHelper("scriptStrictEqual", [lt, rt], span),
       },
@@ -4514,15 +4638,18 @@ function emitSingleCandidate(
     return ident(bName, span);
   }
 
+  let lastExprIsBoolean: boolean = false;
+
   function emitBoolean(
     out: Statement[],
     expr: Expression,
     span: Span,
   ): Expression {
     if (lookupScalarBinding(expr) !== undefined) return bool(true, span);
-    const rawVal = emitExpr(out, expr);
+    lastExprIsBoolean = false;
+    const rawVal = emitExpr(out, expr, false, true);
     if (rawVal === undefined) return bool(false, span);
-    if (isBooleanResultExpr(expr)) return rawVal;
+    if (lastExprIsBoolean || isBooleanResultExpr(expr)) return rawVal;
     const val = emitIntoTemp(out, rawVal, span);
     return emitBooleanFromTemp(out, val, span);
   }
@@ -4547,9 +4674,15 @@ function emitSingleCandidate(
       );
       const cache = ctx.sharedPropertyCache("length", span, false, false);
       const lengthMiss: Statement = committed
-        ? assignStmt(
-            lenName,
-            fallbackPropertyReadExpr(obj, "length", cache, span),
+        ? blockOf(
+            [
+              assignStmt(icCleanName, bool(false, span), span),
+              assignStmt(
+                lenName,
+                fallbackPropertyReadExpr(obj, "length", cache, span),
+                span,
+              ),
+            ],
             span,
           )
         : breakTo(bailLabel, span);
@@ -4620,9 +4753,15 @@ function emitSingleCandidate(
       ),
     );
     if (committed) {
-      const slowAssign = assignStmt(
-        valName,
-        fallbackPropertyReadExpr(obj, prop, cache, span),
+      const slowAssign = blockOf(
+        [
+          assignStmt(icCleanName, bool(false, span), span),
+          assignStmt(
+            valName,
+            fallbackPropertyReadExpr(obj, prop, cache, span),
+            span,
+          ),
+        ],
         span,
       );
       if (method) {
@@ -4639,6 +4778,9 @@ function emitSingleCandidate(
           ),
         );
       } else {
+        // Any own-cache miss (inherited property or getter) marks committed
+        // read caches dirty so a getter or prototype-mutated read is never
+        // served from stale `$ifw` values.
         out.push(
           ifStmt(
             callHelper(
@@ -4648,6 +4790,7 @@ function emitSingleCandidate(
             ),
             blockOf(
               [
+                assignStmt(icCleanName, bool(false, span), span),
                 assignStmt(
                   valName,
                   callHelper(
@@ -4663,7 +4806,11 @@ function emitSingleCandidate(
                     [ident(valName, span), cache],
                     span,
                   ),
-                  slowAssign,
+                  assignStmt(
+                    valName,
+                    fallbackPropertyReadExpr(obj, prop, cache, span),
+                    span,
+                  ),
                   undefined,
                   span,
                 ),
@@ -4694,8 +4841,13 @@ function emitSingleCandidate(
     prop: string,
     rhsTemp: Expression,
     targetSpan: Span,
+    targetObjExpr: Expression,
   ): void {
+    writtenProps.add(prop);
+    thisReads.delete(prop);
+    globalChainReads.clear();
     if (isCanonicalIndexKey(prop)) {
+      markCommittedDirty(out, targetSpan);
       out.push(
         fallbackIndexWriteStmt(
           ctx,
@@ -4720,18 +4872,33 @@ function emitSingleCandidate(
           ),
           targetSpan,
         ),
-        fallbackPropertyWriteStmt(
-          objTemp,
-          prop,
-          cache,
-          rhsTemp,
-          cand.strict,
+        blockOf(
+          [
+            assignStmt(icCleanName, bool(false, targetSpan), targetSpan),
+            fallbackPropertyWriteStmt(
+              objTemp,
+              prop,
+              cache,
+              rhsTemp,
+              cand.strict,
+              targetSpan,
+            ),
+          ],
           targetSpan,
         ),
         undefined,
         targetSpan,
       ),
     );
+    if (
+      unwrapGroup(targetObjExpr).kind === "this" &&
+      localCondDepth === 0 &&
+      !sawConditionalReturn &&
+      prop !== "length"
+    ) {
+      const fwdName = hoistReadVar(out, "$ifw", rhsTemp, targetSpan);
+      thisReads.set(prop, fwdName);
+    }
   }
 
   function emitCommittedIndexWrite(
@@ -4741,6 +4908,7 @@ function emitSingleCandidate(
     rhsTemp: Expression,
     span: Span,
   ): void {
+    clearAllReads();
     ctx.markElementAccess();
     ctx.markFallbackFlags(1);
     const hitName = ctx.freshName("$iwh");
@@ -4799,12 +4967,18 @@ function emitSingleCandidate(
     out.push(
       ifStmt(
         un("!", ident(hitName, span), span),
-        fallbackIndexWriteStmt(
-          ctx,
-          objTemp,
-          keyTemp,
-          rhsTemp,
-          cand.strict,
+        blockOf(
+          [
+            assignStmt(icCleanName, bool(false, span), span),
+            fallbackIndexWriteStmt(
+              ctx,
+              objTemp,
+              keyTemp,
+              rhsTemp,
+              cand.strict,
+              span,
+            ),
+          ],
           span,
         ),
         undefined,
@@ -4963,7 +5137,13 @@ function emitSingleCandidate(
       out.push(
         ifStmt(
           un("!", ident(hitName, span), span),
-          assignStmt(valName, fallbackIndexReadExpr(obj, key, span), span),
+          blockOf(
+            [
+              assignStmt(icCleanName, bool(false, span), span),
+              assignStmt(valName, fallbackIndexReadExpr(obj, key, span), span),
+            ],
+            span,
+          ),
           undefined,
           span,
         ),
@@ -5030,6 +5210,7 @@ function emitSingleCandidate(
     out: Statement[],
     expr: Expression,
     allowNestedMutation: boolean = false,
+    wantBoolean: boolean = false,
   ): Expression | undefined {
     if (emitFailed) return undefined;
     switch (expr.kind) {
@@ -5048,7 +5229,7 @@ function emitSingleCandidate(
         }
         return receiver;
       case "group":
-        return emitExpr(out, expr.expression);
+        return emitExpr(out, expr.expression, allowNestedMutation, wantBoolean);
       case "identifier": {
         if (expr.name === "undefined") return ident("undefined", expr);
         if (scalarBindings.has(expr.name)) {
@@ -5063,6 +5244,7 @@ function emitSingleCandidate(
           expr,
           committed ? undefined : bailLabel,
           cand.strict,
+          committed ? icCleanName : undefined,
         );
         if (resolved === undefined) {
           emitFailed = true;
@@ -5121,7 +5303,7 @@ function emitSingleCandidate(
           emitFailed = true;
           return undefined;
         }
-        if (writtenProps.has(expr.property)) {
+        if (!committed && writtenProps.has(expr.property)) {
           const bKey = exprBaseKey(expr.object);
           const fwd = forwarded.get(expr.property);
           if (bKey !== undefined && fwd !== undefined && fwd.baseKey === bKey) {
@@ -5161,7 +5343,41 @@ function emitSingleCandidate(
             }
             const chainKey = baseExpr.name + "." + props.join(".");
             const existingChain = globalChainReads.get(chainKey);
-            if (existingChain !== undefined) return ident(existingChain, expr);
+            if (existingChain !== undefined) {
+              if (!committed) return ident(existingChain, expr);
+              const valName = ctx.freshName("$igcv");
+              out.push(
+                letVar(
+                  valName,
+                  ident(existingChain, expr),
+                  expr,
+                  namedType("unknown", expr),
+                ),
+              );
+              const missOut: Statement[] = [];
+              const reRead = ctx.emitGlobalChain(
+                missOut,
+                baseExpr.name,
+                baseExpr,
+                props,
+                expr,
+                undefined,
+                cand.strict,
+                icCleanName,
+              );
+              if (reRead !== undefined) {
+                missOut.push(assignStmt(valName, reRead, expr));
+                out.push(
+                  ifStmt(
+                    un("!", ident(icCleanName, expr), expr),
+                    blockOf(missOut, expr),
+                    undefined,
+                    expr,
+                  ),
+                );
+                return ident(valName, expr);
+              }
+            }
             const cached = ctx.emitGlobalChain(
               out,
               baseExpr.name,
@@ -5170,12 +5386,13 @@ function emitSingleCandidate(
               expr,
               committed ? undefined : bailLabel,
               cand.strict,
+              committed ? icCleanName : undefined,
             );
             if (cached !== undefined) {
-              if (!committed && localCondDepth === 0 && !sawConditionalReturn) {
+              if (localCondDepth === 0 && !sawConditionalReturn) {
                 const name = hoistReadVar(out, "$igc", cached, expr);
                 globalChainReads.set(chainKey, name);
-                if (exportedReadsOut !== undefined)
+                if (!committed && exportedReadsOut !== undefined)
                   exportedReadsOut.globalChains.set(chainKey, name);
                 return ident(name, expr);
               }
@@ -5183,15 +5400,45 @@ function emitSingleCandidate(
             }
           }
         }
-        const isUnwrittenThisProp: boolean =
-          !committed &&
+        const isCacheableThisProp: boolean =
           !expr.optional &&
           !expr.private &&
           unwrapGroup(expr.object).kind === "this" &&
-          !writtenProps.has(expr.property);
-        if (isUnwrittenThisProp) {
+          (committed
+            ? expr.property !== "length" && !isCanonicalIndexKey(expr.property)
+            : !writtenProps.has(expr.property));
+        if (isCacheableThisProp) {
           const existingProp = thisReads.get(expr.property);
-          if (existingProp !== undefined) return ident(existingProp, expr);
+          if (existingProp !== undefined) {
+            if (!committed) return ident(existingProp, expr);
+            const valName = ctx.freshName("$ipr");
+            out.push(
+              letVar(
+                valName,
+                ident(existingProp, expr),
+                expr,
+                namedType("unknown", expr),
+              ),
+            );
+            const missOut: Statement[] = [];
+            const reRead = emitPropertyRead(
+              missOut,
+              receiver,
+              expr.property,
+              expr,
+              false,
+            );
+            missOut.push(assignStmt(valName, reRead, expr));
+            out.push(
+              ifStmt(
+                un("!", ident(icCleanName, expr), expr),
+                blockOf(missOut, expr),
+                undefined,
+                expr,
+              ),
+            );
+            return ident(valName, expr);
+          }
         }
         const obj = emitExpr(out, expr.object);
         if (obj === undefined) return undefined;
@@ -5204,13 +5451,13 @@ function emitSingleCandidate(
           false,
         );
         if (
-          isUnwrittenThisProp &&
+          isCacheableThisProp &&
           localCondDepth === 0 &&
           !sawConditionalReturn
         ) {
           const name = hoistReadVar(out, "$ifw", readVal, expr);
           thisReads.set(expr.property, name);
-          if (exportedReadsOut !== undefined)
+          if (!committed && exportedReadsOut !== undefined)
             exportedReadsOut.thisProps.set(expr.property, name);
           return ident(name, expr);
         }
@@ -5312,9 +5559,15 @@ function emitSingleCandidate(
             ifStmt(
               typeofIs(t, "number", expr),
               assignStmt(resName, fastVal, expr),
-              assignStmt(
-                resName,
-                fallbackUnaryExpr(ctx, expr.operator, t, expr),
+              blockOf(
+                [
+                  assignStmt(icCleanName, bool(false, expr), expr),
+                  assignStmt(
+                    resName,
+                    fallbackUnaryExpr(ctx, expr.operator, t, expr),
+                    expr,
+                  ),
+                ],
                 expr,
               ),
               expr,
@@ -5335,16 +5588,29 @@ function emitSingleCandidate(
       }
       case "binary": {
         if (expr.operator === "&&" || expr.operator === "||") {
+          const bothBool =
+            isBooleanResultExpr(expr.left) && isBooleanResultExpr(expr.right);
           const left = emitExpr(out, expr.left);
           if (left === undefined) return undefined;
           const resName = ctx.freshName("$ilg");
-          out.push(letVar(resName, left, expr, namedType("unknown", expr)));
-          const test = isBooleanResultExpr(expr.left)
-            ? bin("===", ident(resName, expr), bool(true, expr), expr)
-            : emitBooleanFromTemp(out, ident(resName, expr), expr);
+          out.push(
+            letVar(
+              resName,
+              left,
+              expr,
+              namedType(bothBool ? "boolean" : "unknown", expr),
+            ),
+          );
+          const test = bothBool
+            ? ident(resName, expr)
+            : isBooleanResultExpr(expr.left)
+              ? bin("===", ident(resName, expr), bool(true, expr), expr)
+              : emitBooleanFromTemp(out, ident(resName, expr), expr);
           const savedWritten = cloneStringSet(writtenProps);
           const savedFwd = cloneForwardedMap(forwarded);
           const savedThisReads = cloneStringMap(thisReads);
+          const savedGlobalChains = cloneStringMap(globalChainReads);
+          const savedClearGen = clearGeneration;
           tx.conditionalDepth++;
           localCondDepth++;
           const rhsStmts: Statement[] = [];
@@ -5354,8 +5620,15 @@ function emitSingleCandidate(
           if (right === undefined) return undefined;
           rhsStmts.push(assignStmt(resName, right, expr));
           thisReads.clear();
-          for (const [k, v] of savedThisReads) {
-            if (!writtenProps.has(k)) thisReads.set(k, v);
+          globalChainReads.clear();
+          if (clearGeneration === savedClearGen) {
+            for (const [k, v] of savedThisReads) {
+              if (!writtenProps.has(k)) thisReads.set(k, v);
+            }
+            if (writtenProps.size === savedWritten.size) {
+              for (const [k, v] of savedGlobalChains)
+                globalChainReads.set(k, v);
+            }
           }
           for (const p of writtenProps) {
             if (!savedWritten.has(p)) {
@@ -5403,8 +5676,36 @@ function emitSingleCandidate(
           const left = emitExpr(out, expr.left);
           const right = emitExpr(out, expr.right);
           if (left === undefined || right === undefined) return undefined;
+          if (isKnownNumberExpr(expr.left) && isKnownNumberExpr(expr.right)) {
+            const lnName = ctx.freshName("$iln");
+            const rnName = ctx.freshName("$irn");
+            out.push(
+              constVar(lnName, left, expr.left, namedType("number", expr.left)),
+            );
+            out.push(
+              constVar(
+                rnName,
+                right,
+                expr.right,
+                namedType("number", expr.right),
+              ),
+            );
+            return bin(
+              expr.operator,
+              ident(lnName, expr.left),
+              ident(rnName, expr.right),
+              expr,
+            );
+          }
           const lt = emitIntoTemp(out, left, expr.left);
           const rt = emitIntoTemp(out, right, expr.right);
+          if (
+            expr.operator === "!==" &&
+            (isKnownNonBigIntExpr(expr.left) ||
+              isKnownNonBigIntExpr(expr.right))
+          ) {
+            return bin("!==", lt, rt, expr);
+          }
           const eq = emitStrictEqual(lt, rt, expr.left, expr.right, expr);
           return expr.operator === "===" ? eq : un("!", eq, expr);
         }
@@ -5421,9 +5722,36 @@ function emitSingleCandidate(
         const left = emitExpr(out, expr.left);
         const right = emitExpr(out, expr.right);
         if (left === undefined || right === undefined) return undefined;
+        if (
+          (expr.operator === "==" || expr.operator === "!=") &&
+          isKnownNumberExpr(expr.left) &&
+          isKnownNumberExpr(expr.right)
+        ) {
+          const lnName = ctx.freshName("$iln");
+          const rnName = ctx.freshName("$irn");
+          out.push(
+            constVar(lnName, left, expr.left, namedType("number", expr.left)),
+          );
+          out.push(
+            constVar(
+              rnName,
+              right,
+              expr.right,
+              namedType("number", expr.right),
+            ),
+          );
+          return bin(
+            expr.operator === "==" ? "===" : "!==",
+            ident(lnName, expr.left),
+            ident(rnName, expr.right),
+            expr,
+          );
+        }
         const lt = emitIntoTemp(out, left, expr.left);
         const rt = emitIntoTemp(out, right, expr.right);
         if (expr.operator === "==" || expr.operator === "!=") {
+          const isNeq = expr.operator === "!=";
+          const cmpOp = isNeq ? "!==" : "===";
           const rawL = unwrapGroup(expr.left);
           const rawR = unwrapGroup(expr.right);
           const nullishL =
@@ -5435,9 +5763,7 @@ function emitSingleCandidate(
           if ((nullishL || nullishR) && !ctx.htmlDDAObjects) {
             ctx.markExcludesHTMLDDA();
             const isNullish = isNullishExpr(nullishL ? rt : lt, expr);
-            return expr.operator === "=="
-              ? isNullish
-              : un("!", isNullish, expr);
+            return isNeq ? un("!", isNullish, expr) : isNullish;
           }
           const eqName = ctx.freshName("$ieq");
           out.push(
@@ -5457,10 +5783,17 @@ function emitSingleCandidate(
           );
           const loName = ctx.freshName("$ilo");
           const roName = ctx.freshName("$iro");
+          const looseResExpr = fallbackLooseEqualExpr(ctx, lt, rt, expr);
           const looseFallback: Statement = committed
-            ? assignStmt(
-                eqName,
-                fallbackLooseEqualExpr(ctx, lt, rt, expr),
+            ? blockOf(
+                [
+                  assignStmt(icCleanName, bool(false, expr), expr),
+                  assignStmt(
+                    eqName,
+                    isNeq ? un("!", looseResExpr, expr) : looseResExpr,
+                    expr,
+                  ),
+                ],
                 expr,
               )
             : breakTo(bailLabel, expr);
@@ -5471,12 +5804,18 @@ function emitSingleCandidate(
               ...atSpan(expr),
               kind: "if",
               test: isNullishExpr(lt, expr),
-              consequent: assignStmt(eqName, isNullishExpr(rt, expr), expr),
+              consequent: assignStmt(
+                eqName,
+                isNeq
+                  ? un("!", isNullishExpr(rt, expr), expr)
+                  : isNullishExpr(rt, expr),
+                expr,
+              ),
               alternate: {
                 ...atSpan(expr),
                 kind: "if",
                 test: isNullishExpr(rt, expr),
-                consequent: assignStmt(eqName, bool(false, expr), expr),
+                consequent: assignStmt(eqName, bool(isNeq, expr), expr),
                 alternate: looseFallback,
               },
             };
@@ -5512,7 +5851,7 @@ function emitSingleCandidate(
                 ),
                 assignStmt(
                   eqName,
-                  bin("===", ident(loName, expr), ident(roName, expr), expr),
+                  bin(cmpOp, ident(loName, expr), ident(roName, expr), expr),
                   expr,
                 ),
                 objFallback,
@@ -5527,7 +5866,7 @@ function emitSingleCandidate(
             test: sameNum,
             consequent: assignStmt(
               eqName,
-              bin("===", asNumber(lt, expr), asNumber(rt, expr), expr),
+              bin(cmpOp, asNumber(lt, expr), asNumber(rt, expr), expr),
               expr,
             ),
             alternate: {
@@ -5537,7 +5876,7 @@ function emitSingleCandidate(
               consequent: assignStmt(
                 eqName,
                 bin(
-                  "===",
+                  cmpOp,
                   {
                     ...atSpan(expr),
                     kind: "satisfies",
@@ -5559,9 +5898,7 @@ function emitSingleCandidate(
               alternate: objBranch,
             },
           });
-          return expr.operator === "=="
-            ? ident(eqName, expr)
-            : un("!", ident(eqName, expr), expr);
+          return ident(eqName, expr);
         }
         if (isArithmeticBinary(expr.operator)) {
           if (committed) {
@@ -5604,9 +5941,17 @@ function emitSingleCandidate(
                   ),
                   expr,
                 ),
-                assignStmt(
-                  resName,
-                  isRel ? bin("===", slowVal, bool(true, expr), expr) : slowVal,
+                blockOf(
+                  [
+                    assignStmt(icCleanName, bool(false, expr), expr),
+                    assignStmt(
+                      resName,
+                      isRel
+                        ? bin("===", slowVal, bool(true, expr), expr)
+                        : slowVal,
+                      expr,
+                    ),
+                  ],
                   expr,
                 ),
                 expr,
@@ -5641,19 +5986,24 @@ function emitSingleCandidate(
         return undefined;
       }
       case "conditional": {
+        const bothBool =
+          isBooleanResultExpr(expr.consequent) &&
+          isBooleanResultExpr(expr.alternate);
         const test = emitBoolean(out, expr.test, expr);
         const resName = ctx.freshName("$icn");
         out.push(
           letVar(
             resName,
-            ident("undefined", expr),
+            bothBool ? bool(false, expr) : ident("undefined", expr),
             expr,
-            namedType("unknown", expr),
+            namedType(bothBool ? "boolean" : "unknown", expr),
           ),
         );
         const savedWritten = cloneStringSet(writtenProps);
         const savedFwd = cloneForwardedMap(forwarded);
         const savedThisReads = cloneStringMap(thisReads);
+        const savedGlobalChains = cloneStringMap(globalChainReads);
+        const savedClearGen = clearGeneration;
         tx.conditionalDepth++;
         localCondDepth++;
         const consStmts: Statement[] = [];
@@ -5670,7 +6020,9 @@ function emitSingleCandidate(
         forwarded.clear();
         for (const [k, v] of savedFwd) forwarded.set(k, v);
         thisReads.clear();
+        globalChainReads.clear();
         for (const [k, v] of savedThisReads) thisReads.set(k, v);
+        for (const [k, v] of savedGlobalChains) globalChainReads.set(k, v);
         const altStmts: Statement[] = [];
         const altVal = emitExpr(altStmts, expr.alternate);
         localCondDepth--;
@@ -5679,8 +6031,14 @@ function emitSingleCandidate(
         altStmts.push(assignStmt(resName, altVal, expr.alternate));
         for (const p of consWritten) writtenProps.add(p);
         thisReads.clear();
-        for (const [k, v] of savedThisReads) {
-          if (!writtenProps.has(k)) thisReads.set(k, v);
+        globalChainReads.clear();
+        if (clearGeneration === savedClearGen) {
+          for (const [k, v] of savedThisReads) {
+            if (!writtenProps.has(k)) thisReads.set(k, v);
+          }
+          if (writtenProps.size === savedWritten.size) {
+            for (const [k, v] of savedGlobalChains) globalChainReads.set(k, v);
+          }
         }
         for (const p of writtenProps) {
           if (!savedWritten.has(p)) {
@@ -5776,6 +6134,7 @@ function emitSingleCandidate(
               target.property,
               rhsTemp,
               target,
+              target.object,
             );
             return rhsTemp;
           }
@@ -5842,6 +6201,7 @@ function emitSingleCandidate(
               ),
             ];
             const missStmts: Statement[] = [];
+            markCommittedDirty(missStmts, expr);
             const slowUp = fallbackUpdateStmts(
               ctx,
               missStmts,
@@ -5935,6 +6295,7 @@ function emitSingleCandidate(
               ),
             );
             const missStmts: Statement[] = [];
+            markCommittedDirty(missStmts, expr);
             const slowUp = fallbackUpdateStmts(
               ctx,
               missStmts,
@@ -5978,6 +6339,7 @@ function emitSingleCandidate(
               target.property,
               ident(nextName, expr),
               target,
+              target.object,
             );
             return ident(retName, expr);
           }
@@ -6118,7 +6480,9 @@ function emitSingleCandidate(
             );
             for (const s of subStmts) out.push(s);
             if (committed) {
+              clearAllReads();
               const missStmts: Statement[] = [];
+              markCommittedDirty(missStmts, expr);
               const slowVal = ctx.emitFallbackConstruct(
                 missStmts,
                 targetTemp,
@@ -6148,6 +6512,8 @@ function emitSingleCandidate(
           }
         }
         if (committed) {
+          clearAllReads();
+          markCommittedDirty(out, expr);
           return ctx.emitFallbackConstruct(out, targetTemp, evalArgs, expr);
         }
         emitFailed = true;
@@ -6734,6 +7100,8 @@ function emitSingleCandidate(
             const subRes = ctx.freshName("$isr");
             const subDone = ctx.freshName("$isd");
             const subWritten = new Set<string>();
+            const subBoolResult: boolean =
+              wantBoolean && candidatesAlwaysReturnBoolean(subCandidates);
             const sameThis: boolean =
               recvScalar === undefined &&
               unwrapGroup(callee.object).kind === "this";
@@ -6771,6 +7139,7 @@ function emitSingleCandidate(
               committed ? undefined : subOuterReads,
               committed ? undefined : subExported,
               committed,
+              subBoolResult,
             );
             if (subStmts !== undefined) {
               if (!committed) {
@@ -6784,13 +7153,15 @@ function emitSingleCandidate(
                   invalidateForwardedBase("this." + p);
                 }
                 mergeSubReads(subExported, sameThis);
+              } else {
+                clearAllReads();
               }
               out.push(
                 letVar(
                   subRes,
-                  ident("undefined", expr),
+                  subBoolResult ? bool(false, expr) : ident("undefined", expr),
                   expr,
-                  namedType("unknown", expr),
+                  namedType(subBoolResult ? "boolean" : "unknown", expr),
                 ),
               );
               out.push(
@@ -6804,6 +7175,7 @@ function emitSingleCandidate(
               for (const s of subStmts) out.push(s);
               if (committed) {
                 const missStmts: Statement[] = [];
+                markCommittedDirty(missStmts, expr);
                 const slowVal = ctx.emitFallbackCall(
                   missStmts,
                   fnVal,
@@ -6811,7 +7183,17 @@ function emitSingleCandidate(
                   evalArgs,
                   expr,
                 );
-                missStmts.push(assignStmt(subRes, slowVal, expr));
+                if (subBoolResult) {
+                  const slowTemp = emitIntoTemp(missStmts, slowVal, expr);
+                  const slowBool = emitBooleanFromTemp(
+                    missStmts,
+                    slowTemp,
+                    expr,
+                  );
+                  missStmts.push(assignStmt(subRes, slowBool, expr));
+                } else {
+                  missStmts.push(assignStmt(subRes, slowVal, expr));
+                }
                 out.push(
                   ifStmt(
                     un("!", ident(subDone, expr), expr),
@@ -6820,6 +7202,7 @@ function emitSingleCandidate(
                     expr,
                   ),
                 );
+                if (subBoolResult) lastExprIsBoolean = true;
                 return ident(subRes, expr);
               }
               out.push({
@@ -6829,10 +7212,13 @@ function emitSingleCandidate(
                 consequent: breakTo(bailLabel, expr),
                 alternate: undefined,
               });
+              if (subBoolResult) lastExprIsBoolean = true;
               return ident(subRes, expr);
             }
           }
           if (committed) {
+            clearAllReads();
+            markCommittedDirty(out, expr);
             return ctx.emitFallbackCall(out, fnVal, objTemp, evalArgs, expr);
           }
           emitFailed = true;
@@ -6850,6 +7236,7 @@ function emitSingleCandidate(
                   callee,
                   committed ? undefined : bailLabel,
                   cand.strict,
+                  committed ? icCleanName : undefined,
                 );
           if (fnVal === undefined) {
             emitFailed = true;
@@ -6894,6 +7281,8 @@ function emitSingleCandidate(
             const subRes = ctx.freshName("$isr");
             const subDone = ctx.freshName("$isd");
             const subWritten = new Set<string>();
+            const subBoolResult: boolean =
+              wantBoolean && candidatesAlwaysReturnBoolean(subCandidates);
             const subOuterReads: ReadForwardState = {
               thisProps: new Map<string, string>(),
               globalChains: globalChainReads,
@@ -6926,6 +7315,7 @@ function emitSingleCandidate(
               committed ? undefined : subOuterReads,
               committed ? undefined : subExported,
               committed,
+              subBoolResult,
             );
             if (subStmts !== undefined) {
               if (!committed) {
@@ -6939,13 +7329,15 @@ function emitSingleCandidate(
                   invalidateForwardedBase("this." + p);
                 }
                 mergeSubReads(subExported, false);
+              } else {
+                clearAllReads();
               }
               out.push(
                 letVar(
                   subRes,
-                  ident("undefined", expr),
+                  subBoolResult ? bool(false, expr) : ident("undefined", expr),
                   expr,
-                  namedType("unknown", expr),
+                  namedType(subBoolResult ? "boolean" : "unknown", expr),
                 ),
               );
               out.push(
@@ -6959,6 +7351,7 @@ function emitSingleCandidate(
               for (const s of subStmts) out.push(s);
               if (committed) {
                 const missStmts: Statement[] = [];
+                markCommittedDirty(missStmts, expr);
                 const slowVal = ctx.emitFallbackCall(
                   missStmts,
                   fnVal,
@@ -6966,7 +7359,17 @@ function emitSingleCandidate(
                   evalArgs,
                   expr,
                 );
-                missStmts.push(assignStmt(subRes, slowVal, expr));
+                if (subBoolResult) {
+                  const slowTemp = emitIntoTemp(missStmts, slowVal, expr);
+                  const slowBool = emitBooleanFromTemp(
+                    missStmts,
+                    slowTemp,
+                    expr,
+                  );
+                  missStmts.push(assignStmt(subRes, slowBool, expr));
+                } else {
+                  missStmts.push(assignStmt(subRes, slowVal, expr));
+                }
                 out.push(
                   ifStmt(
                     un("!", ident(subDone, expr), expr),
@@ -6975,6 +7378,7 @@ function emitSingleCandidate(
                     expr,
                   ),
                 );
+                if (subBoolResult) lastExprIsBoolean = true;
                 return ident(subRes, expr);
               }
               out.push({
@@ -6984,10 +7388,13 @@ function emitSingleCandidate(
                 consequent: breakTo(bailLabel, expr),
                 alternate: undefined,
               });
+              if (subBoolResult) lastExprIsBoolean = true;
               return ident(subRes, expr);
             }
           }
           if (committed) {
+            clearAllReads();
+            markCommittedDirty(out, expr);
             return ctx.emitFallbackCall(
               out,
               fnVal,
@@ -7011,6 +7418,8 @@ function emitSingleCandidate(
             if (v === undefined) return undefined;
             evalArgs.push(emitIntoTemp(out, v, arg));
           }
+          clearAllReads();
+          markCommittedDirty(out, expr);
           return ctx.emitFallbackCall(
             out,
             fnTemp,
@@ -7965,6 +8374,23 @@ function emitSingleCandidate(
           emitFailed = true;
           return;
         }
+        if (resultIsBoolean) {
+          if (retExpr === undefined || !isBooleanResultExpr(retExpr)) {
+            emitFailed = true;
+            return;
+          }
+          const val = emitExpr(out, retExpr, true);
+          if (val === undefined) return;
+          const boolName = ctx.freshName("$irb");
+          out.push(
+            constVar(boolName, val, retExpr, namedType("boolean", retExpr)),
+          );
+          commitPendingStores(out, stmt);
+          out.push(assignStmt(resultName, ident(boolName, stmt), stmt));
+          markDone(out, stmt);
+          out.push(breakTo(returnLabel, stmt));
+          return;
+        }
         if (retExpr !== undefined) {
           const retScalar = lookupScalarBinding(retExpr);
           if (
@@ -8031,6 +8457,7 @@ function emitSingleCandidate(
           emitFailed = true;
           return;
         }
+        clearAllReads();
         const loopBody: Statement[] = [];
         const test = emitBoolean(loopBody, stmt.test, stmt.test);
         loopBody.push(
@@ -8042,6 +8469,7 @@ function emitSingleCandidate(
           ),
         );
         emitStmt(loopBody, stmt.body, false);
+        clearAllReads();
         out.push({
           ...atSpan(stmt),
           kind: "while",
@@ -8069,6 +8497,8 @@ function emitSingleCandidate(
         const savedWritten = cloneStringSet(writtenProps);
         const savedFwd = cloneForwardedMap(forwarded);
         const savedThisReads = cloneStringMap(thisReads);
+        const savedGlobalChains = cloneStringMap(globalChainReads);
+        const savedClearGen = clearGeneration;
         tx.conditionalDepth++;
         localCondDepth++;
         const cons: Statement[] = [];
@@ -8079,7 +8509,9 @@ function emitSingleCandidate(
         forwarded.clear();
         for (const [k, v] of savedFwd) forwarded.set(k, v);
         thisReads.clear();
+        globalChainReads.clear();
         for (const [k, v] of savedThisReads) thisReads.set(k, v);
+        for (const [k, v] of savedGlobalChains) globalChainReads.set(k, v);
         let alt: Statement | undefined = undefined;
         const alternate = stmt.alternate;
         if (alternate !== undefined) {
@@ -8091,8 +8523,14 @@ function emitSingleCandidate(
         tx.conditionalDepth--;
         for (const p of consWritten) writtenProps.add(p);
         thisReads.clear();
-        for (const [k, v] of savedThisReads) {
-          if (!writtenProps.has(k)) thisReads.set(k, v);
+        globalChainReads.clear();
+        if (clearGeneration === savedClearGen) {
+          for (const [k, v] of savedThisReads) {
+            if (!writtenProps.has(k)) thisReads.set(k, v);
+          }
+          if (writtenProps.size === savedWritten.size) {
+            for (const [k, v] of savedGlobalChains) globalChainReads.set(k, v);
+          }
         }
         for (const p of writtenProps) {
           if (!savedWritten.has(p)) {
@@ -8119,6 +8557,8 @@ function emitSingleCandidate(
         const savedWritten = cloneStringSet(writtenProps);
         const savedFwd = cloneForwardedMap(forwarded);
         const savedThisReads = cloneStringMap(thisReads);
+        const savedGlobalChains = cloneStringMap(globalChainReads);
+        const savedClearGen = clearGeneration;
         const allWritten = cloneStringSet(savedWritten);
         tx.conditionalDepth++;
         localCondDepth++;
@@ -8129,7 +8569,9 @@ function emitSingleCandidate(
           forwarded.clear();
           for (const [k, v] of savedFwd) forwarded.set(k, v);
           thisReads.clear();
+          globalChainReads.clear();
           for (const [k, v] of savedThisReads) thisReads.set(k, v);
+          for (const [k, v] of savedGlobalChains) globalChainReads.set(k, v);
           const defStmts: Statement[] = [];
           const ret = defaultClause.statements[0];
           if (ret !== undefined) emitStmt(defStmts, ret, isFinal);
@@ -8157,7 +8599,9 @@ function emitSingleCandidate(
           forwarded.clear();
           for (const [k, v] of savedFwd) forwarded.set(k, v);
           thisReads.clear();
+          globalChainReads.clear();
           for (const [k, v] of savedThisReads) thisReads.set(k, v);
+          for (const [k, v] of savedGlobalChains) globalChainReads.set(k, v);
           const consStmts: Statement[] = [];
           const ret = clause.statements[0];
           if (ret !== undefined) emitStmt(consStmts, ret, isFinal);
@@ -8180,8 +8624,14 @@ function emitSingleCandidate(
         writtenProps.clear();
         for (const p of allWritten) writtenProps.add(p);
         thisReads.clear();
-        for (const [k, v] of savedThisReads) {
-          if (!writtenProps.has(k)) thisReads.set(k, v);
+        globalChainReads.clear();
+        if (clearGeneration === savedClearGen) {
+          for (const [k, v] of savedThisReads) {
+            if (!writtenProps.has(k)) thisReads.set(k, v);
+          }
+          if (writtenProps.size === savedWritten.size) {
+            for (const [k, v] of savedGlobalChains) globalChainReads.set(k, v);
+          }
         }
         if (exportedReadsOut !== undefined) {
           const exportedThis = exportedReadsOut.thisProps;
@@ -8204,7 +8654,7 @@ function emitSingleCandidate(
 
   function finalizeBody(): Statement[] {
     let finalBody: Statement[] = stmts;
-    if (isRootTransaction && tx.hoistedDecls.length > 0) {
+    if ((isRootTransaction || committed) && tx.hoistedDecls.length > 0) {
       finalBody = [];
       for (const d of tx.hoistedDecls) finalBody.push(d);
       for (const s of stmts) finalBody.push(s);
@@ -8307,7 +8757,13 @@ function emitSingleCandidate(
     stmts.push(breakTo(bailLabel, callSpan));
   } else {
     commitPendingStores(stmts, callSpan);
-    stmts.push(assignStmt(resultName, ident("undefined", callSpan), callSpan));
+    stmts.push(
+      assignStmt(
+        resultName,
+        resultIsBoolean ? bool(false, callSpan) : ident("undefined", callSpan),
+        callSpan,
+      ),
+    );
     markDone(stmts, callSpan);
   }
 

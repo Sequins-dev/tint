@@ -200,6 +200,7 @@ export function scriptRuntimeImports(
         // against the surface it publishes.
         ...(usesNativeScriptCalls || declarations === "all"
           ? [
+              "objectReferenceOrUndefined",
               "createNativeSourceFunction",
               "markForwardingConstructor",
               "createSourceInstance",

@@ -309,6 +309,7 @@
     "packages/js-engine/test/global-identifier-cache.test.ts",
     "packages/js-engine/test/identifier-read.test.ts",
     "packages/js-engine/test/import-call-lowering.test.ts",
+    "packages/js-engine/test/inline-method-lowering.test.ts",
     "packages/js-engine/test/jit-debug.test.ts",
     "packages/js-engine/test/lowering.test.ts",
     "packages/js-engine/test/module-async-lowering.test.ts",

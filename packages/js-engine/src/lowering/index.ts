@@ -4,6 +4,7 @@ import {
   analyzeScalarReturnConstructor,
   candidateEscapesParam,
   candidateEscapesReceiver,
+  candidatesAlwaysReturnBoolean,
   collectInlineCandidates,
   countInlineAstNodes,
   emitInlineCandidates,
@@ -174,6 +175,7 @@ export const propertyCacheNames: readonly string[] = [
   "readFloat64Element",
   "writeFloat64Element",
   "isOrdinaryObject",
+  "objectReferenceOrUndefined",
   "packedArrayLength",
 ];
 export interface PropertyCacheBinding {
@@ -184,6 +186,7 @@ export interface PropertyCacheBinding {
     | "property-load"
     | "inherited-property-load"
     | "absent-test"
+    | "object-tag-view"
     | "property-store"
     | "element-load"
     | "element-store"
@@ -307,6 +310,11 @@ export function propertyCacheBindings(
     { module, name: "readFloat64Element", operation: "array-element" },
     { module, name: "writeFloat64Element", operation: "array-store" },
     { module, name: "isOrdinaryObject", operation: "test" },
+    {
+      module,
+      name: "objectReferenceOrUndefined",
+      operation: "object-tag-view",
+    },
     {
       module,
       name: "packedArrayLength",
@@ -6467,6 +6475,7 @@ function lowerScriptEntry(
         s: Span,
         bailLabel: string | undefined,
         strictMode: boolean = false,
+        dirtyFlagName?: string,
       ): Expression | undefined => {
         const fixedBinding = fixedCellReferences.get(s.start);
         if (fixedBinding !== undefined) {
@@ -6598,25 +6607,39 @@ function lowerScriptEntry(
               },
             ],
           });
+          const globalFallback = assignTo(
+            valName,
+            call(
+              "getIdentifierValue",
+              [
+                root,
+                text(name, s),
+                { ...at(s), kind: "boolean", value: strictMode },
+                id("$errors", s),
+                { ...at(s), kind: "boolean", value: false },
+                slotField("$gc", gIndex, s),
+              ],
+              s,
+            ),
+            s,
+          );
           const globalMiss: Statement =
             bailLabel !== undefined
               ? { ...at(s), kind: "break", label: bailLabel }
-              : assignTo(
-                  valName,
-                  call(
-                    "getIdentifierValue",
-                    [
-                      root,
-                      text(name, s),
-                      { ...at(s), kind: "boolean", value: strictMode },
-                      id("$errors", s),
-                      { ...at(s), kind: "boolean", value: false },
-                      slotField("$gc", gIndex, s),
+              : dirtyFlagName !== undefined
+                ? {
+                    ...at(s),
+                    kind: "block",
+                    statements: [
+                      assignTo(
+                        dirtyFlagName,
+                        { ...at(s), kind: "boolean", value: false },
+                        s,
+                      ),
+                      globalFallback,
                     ],
-                    s,
-                  ),
-                  s,
-                );
+                  }
+                : globalFallback;
           out.push({
             ...at(s),
             kind: "if",
@@ -6645,6 +6668,7 @@ function lowerScriptEntry(
         s: Span,
         bailLabel: string | undefined,
         strictMode: boolean = false,
+        dirtyFlagName?: string,
       ): Expression | undefined => {
         const chainKey = globalChainAllowed(rootName, rootSpan, props);
         if (chainKey === undefined) return undefined;
@@ -6690,7 +6714,7 @@ function lowerScriptEntry(
           for (const prop of props) keyExprs.push(text(prop, s));
           const rootScope =
             entryKind === "module" ? id("$globalScope") : id("$scope");
-          chainMiss = assignTo(
+          const chainFallback = assignTo(
             valName,
             call(
               "resolveGlobalChain",
@@ -6706,6 +6730,21 @@ function lowerScriptEntry(
             ),
             s,
           );
+          chainMiss =
+            dirtyFlagName !== undefined
+              ? {
+                  ...at(s),
+                  kind: "block",
+                  statements: [
+                    assignTo(
+                      dirtyFlagName,
+                      { ...at(s), kind: "boolean", value: false },
+                      s,
+                    ),
+                    chainFallback,
+                  ],
+                }
+              : chainFallback;
         }
         out.push({
           ...at(s),
@@ -8626,6 +8665,188 @@ function lowerScriptEntry(
           ].includes(node.operator)))
     )
       return value(node);
+    if (
+      !compactResults &&
+      node.kind === "call" &&
+      !node.optional &&
+      inlineCandidatePlan !== undefined &&
+      scalarObjectSlots.size === 0 &&
+      !checkMethodCalls &&
+      argumentsForwarding === undefined &&
+      !isTailCall(node) &&
+      currentInlineCount < maxInlineSitesPerFunction &&
+      currentInlineNodes < maxInlineNodesPreCheck &&
+      !node.arguments.some((argument) => argument?.kind === "spread")
+    ) {
+      const target = ungroup(node.callee);
+      const isCallForward =
+        nativeScriptCalls &&
+        target.kind === "member" &&
+        !target.private &&
+        !target.optional &&
+        target.property === "call";
+      const targetBinding =
+        target.kind === "identifier"
+          ? localBindingReferences.get(target.start)
+          : undefined;
+      const isNumericLeaf =
+        targetBinding !== undefined && numericLeaves.has(targetBinding);
+      if (!isCallForward && !isNumericLeaf && !isDirectEvalCandidate(node)) {
+        const candidates = selectMethodCandidates(
+          inlineCandidatePlan,
+          target,
+          currentFunctionStart,
+          node.arguments.length,
+        );
+        if (
+          candidates !== undefined &&
+          candidates.length > 0 &&
+          candidatesAlwaysReturnBoolean(candidates)
+        ) {
+          const evaluated = callTarget(node.callee, checkMethodCalls);
+          const callee = temporary(evaluated.value, true);
+          const actuals = node.arguments.map((argument) => {
+            if (argument === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
+            return temporary(value(argument), true);
+          });
+          const inlResName = "$inlRes" + serial++;
+          const inlDoneName = "$inlDone" + serial++;
+          const inlStmts = emitInlineCandidates(
+            inlineCandidatePlan,
+            candidates,
+            callee,
+            evaluated.receiver,
+            actuals,
+            inlResName,
+            inlDoneName,
+            node,
+            0,
+            activeInlineSpans,
+            makeInlineEmitterContext(),
+            false,
+            undefined,
+            undefined,
+            undefined,
+            target.kind === "member" &&
+              !target.optional &&
+              target.object.kind === "this" &&
+              receiverIsOrdinary &&
+              derivedContext === undefined,
+            undefined,
+            undefined,
+            undefined,
+            false,
+            undefined,
+            undefined,
+            false,
+            true,
+          );
+          const emittedNodes =
+            inlStmts !== undefined && inlStmts.length > 0
+              ? countInlineAstNodes(inlStmts)
+              : 0;
+          const siteNodeLimit =
+            candidates.length === 1
+              ? maxMonomorphicInlineCallNodesPerSite
+              : maxInlineCallNodesPerSite;
+          if (
+            inlStmts !== undefined &&
+            inlStmts.length > 0 &&
+            emittedNodes <= siteNodeLimit &&
+            currentInlineNodes + emittedNodes <= maxInlineCallTotalNodes
+          ) {
+            currentInlineCount++;
+            currentInlineNodes += emittedNodes;
+            statements.push({
+              ...at(node),
+              kind: "variable",
+              mode: "let",
+              exported: false,
+              declarations: [
+                {
+                  ...at(node),
+                  name: inlResName,
+                  type: named("boolean"),
+                  initializer: { ...at(node), kind: "boolean", value: false },
+                },
+              ],
+            });
+            statements.push({
+              ...at(node),
+              kind: "variable",
+              mode: "let",
+              exported: false,
+              declarations: [
+                {
+                  ...at(node),
+                  name: inlDoneName,
+                  type: named("boolean"),
+                  initializer: { ...at(node), kind: "boolean", value: false },
+                },
+              ],
+            });
+            for (const s of inlStmts) statements.push(s);
+            const fallbackStart = statements.length;
+            const slowIntrinsic = invokeIntrinsic(
+              target,
+              callee,
+              evaluated.receiver,
+              node.arguments,
+              node,
+              actuals,
+            );
+            const slow =
+              slowIntrinsic !== undefined
+                ? slowIntrinsic
+                : invoke(
+                    callee,
+                    evaluated.receiver,
+                    node.arguments,
+                    node,
+                    actuals,
+                  );
+            expression({
+              ...at(node),
+              kind: "assignment",
+              target: id(inlResName, node),
+              value: truthy(temporary(slow, true), span),
+            });
+            const fallbackBlock: BlockStatement = {
+              ...at(node),
+              kind: "block",
+              statements: statements.splice(fallbackStart),
+            };
+            statements.push({
+              ...at(node),
+              kind: "if",
+              test: negate(id(inlDoneName, node), node),
+              consequent: fallbackBlock,
+              alternate: undefined,
+            });
+            return id(inlResName, node);
+          }
+          const missedIntrinsic = invokeIntrinsic(
+            target,
+            callee,
+            evaluated.receiver,
+            node.arguments,
+            node,
+            actuals,
+          );
+          const missedVal =
+            missedIntrinsic !== undefined
+              ? missedIntrinsic
+              : invoke(
+                  callee,
+                  evaluated.receiver,
+                  node.arguments,
+                  node,
+                  actuals,
+                );
+          return truthy(temporary(missedVal, true), span);
+        }
+      }
+    }
     return truthy(temporary(value(input), true), span);
   }
   function strictEqual(
