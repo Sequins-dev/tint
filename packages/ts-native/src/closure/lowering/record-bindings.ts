@@ -128,6 +128,10 @@ export interface GlobalCellLayout {
   readonly cacheObjectEpochField: number;
   readonly cacheCellField: number;
   readonly cellRecord?: number;
+  readonly epochBoxRecord?: number;
+  readonly epochRefField?: number;
+  readonly epochValueField?: number;
+  readonly epochField?: number;
 }
 
 /** The record fields a script-entry binding reads (IR script-entry). */
@@ -851,32 +855,66 @@ export function bindGlobalCell(
   span: Span,
 ): FunctionIR {
   const cellRecord = layout.cellRecord;
+  const epochBoxRecord = layout.epochBoxRecord;
+  const params = epochBoxRecord !== undefined ? [cache] : [scope, cache];
   return boundBody(
     fn,
-    [scope, cache],
-    (loaded): Instruction => ({
-      start: span.start,
-      end: span.end,
-      kind: "global-cell",
-      id: loaded.length,
-      scope: loaded[0] ?? -1,
-      cache: loaded[1] ?? -1,
-      scopeRecord: layout.scopeRecord,
-      declarativeField: layout.declarativeField,
-      objectField: layout.objectField,
-      globalField: layout.globalField,
-      globalRecord: layout.globalRecord,
-      lexicalEpochField: layout.lexicalEpochField,
-      globalObjectField: layout.globalObjectField,
-      globalObjectRecord: layout.globalObjectRecord,
-      propertyEpochField: layout.propertyEpochField,
-      cacheRecord: layout.cacheRecord,
-      cacheGlobalField: layout.cacheGlobalField,
-      cacheLexicalEpochField: layout.cacheLexicalEpochField,
-      cacheObjectEpochField: layout.cacheObjectEpochField,
-      cacheCellField: layout.cacheCellField,
-      ...(cellRecord === undefined ? {} : { cellRecord }),
-    }),
+    params,
+    (loaded): Instruction => {
+      if (epochBoxRecord !== undefined) {
+        const cacheVal = loaded[0] ?? -1;
+        return {
+          start: span.start,
+          end: span.end,
+          kind: "global-cell",
+          id: loaded.length,
+          scope: cacheVal,
+          cache: cacheVal,
+          scopeRecord: layout.scopeRecord,
+          declarativeField: layout.declarativeField,
+          objectField: layout.objectField,
+          globalField: layout.globalField,
+          globalRecord: layout.globalRecord,
+          lexicalEpochField: layout.lexicalEpochField,
+          globalObjectField: layout.globalObjectField,
+          globalObjectRecord: layout.globalObjectRecord,
+          propertyEpochField: layout.propertyEpochField,
+          cacheRecord: layout.cacheRecord,
+          cacheGlobalField: layout.cacheGlobalField,
+          cacheLexicalEpochField: layout.cacheLexicalEpochField,
+          cacheObjectEpochField: layout.cacheObjectEpochField,
+          cacheCellField: layout.cacheCellField,
+          epochBoxRecord,
+          epochRefField: layout.epochRefField ?? 0,
+          epochValueField: layout.epochValueField ?? 0,
+          epochField: layout.epochField ?? 0,
+          ...(cellRecord === undefined ? {} : { cellRecord }),
+        };
+      }
+      return {
+        start: span.start,
+        end: span.end,
+        kind: "global-cell",
+        id: loaded.length,
+        scope: loaded[0] ?? -1,
+        cache: loaded[1] ?? -1,
+        scopeRecord: layout.scopeRecord,
+        declarativeField: layout.declarativeField,
+        objectField: layout.objectField,
+        globalField: layout.globalField,
+        globalRecord: layout.globalRecord,
+        lexicalEpochField: layout.lexicalEpochField,
+        globalObjectField: layout.globalObjectField,
+        globalObjectRecord: layout.globalObjectRecord,
+        propertyEpochField: layout.propertyEpochField,
+        cacheRecord: layout.cacheRecord,
+        cacheGlobalField: layout.cacheGlobalField,
+        cacheLexicalEpochField: layout.cacheLexicalEpochField,
+        cacheObjectEpochField: layout.cacheObjectEpochField,
+        cacheCellField: layout.cacheCellField,
+        ...(cellRecord === undefined ? {} : { cellRecord }),
+      };
+    },
     span,
   );
 }

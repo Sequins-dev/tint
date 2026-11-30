@@ -93,6 +93,7 @@ const maxInlineSitesPerFunction = 32;
 const maxInlineNodesPreCheck = 3600;
 const maxInlineConstructNodesPerSite = 1500;
 const maxInlineCallNodesPerSite = 1400;
+const maxMonomorphicInlineCallNodesPerSite = 1800;
 const maxInlineConstructTotalNodes = 4200;
 const maxInlineCallTotalNodes = 4400;
 // Scalar-object-replaced sites (`new`/method calls whose returned object never
@@ -351,13 +352,19 @@ export function activationBindings(
  * for its native binding (IR global-cell). */
 export const globalCellNames: readonly string[] = [
   "cachedGlobalIdentifierCell",
+  "cachedDirectGlobalIdentifierCell",
 ];
-/** Native binding of cachedGlobalIdentifierCell (IR global-cell). */
+/** Native binding of cachedGlobalIdentifierCell / cachedDirectGlobalIdentifierCell (IR global-cell). */
 export function globalCellBindings(
   module: string,
 ): readonly PropertyCacheBinding[] {
   return [
     { module, name: "cachedGlobalIdentifierCell", operation: "global-cell" },
+    {
+      module,
+      name: "cachedDirectGlobalIdentifierCell",
+      operation: "global-cell",
+    },
   ];
 }
 /** Immutable numeric imports proved by the hosted function planner. */
@@ -2924,7 +2931,12 @@ function lowerScriptEntry(
       return temporary(lookup);
     // A warm cached global binding reads its cell inline.
     const cell = temporary(
-      call("cachedGlobalIdentifierCell", [start, cache], span),
+      !dynamicBindings &&
+        (entryKind === "script" ||
+          entryKind === "indirect-eval" ||
+          entryKind === "module")
+        ? call("cachedDirectGlobalIdentifierCell", [cache], span)
+        : call("cachedGlobalIdentifierCell", [start, cache], span),
     );
     return temporary(
       scalarBranch(
@@ -4703,8 +4715,15 @@ function lowerScriptEntry(
         const start = args[0],
           cache = args[3];
         if (start !== undefined && cache !== undefined) {
+          const directGlobal =
+            !dynamicBindings &&
+            (entryKind === "script" ||
+              entryKind === "indirect-eval" ||
+              entryKind === "module");
           const cell = temporary(
-            call("cachedGlobalIdentifierCell", [start, cache], target),
+            directGlobal
+              ? call("cachedDirectGlobalIdentifierCell", [cache], target)
+              : call("cachedGlobalIdentifierCell", [start, cache], target),
           );
           const ref = temporary(
             scalarBranch(
@@ -5026,12 +5045,23 @@ function lowerScriptEntry(
         );
       });
       const hitBranch = nestedStatements(() => {
+        const directGlobal =
+          !dynamicBindings &&
+          (entryKind === "script" ||
+            entryKind === "indirect-eval" ||
+            entryKind === "module");
         const live = temporary(
-          call(
-            "cachedGlobalIdentifierCell",
-            [{ ...gc.start }, { ...gc.cache }],
-            target,
-          ),
+          directGlobal
+            ? call(
+                "cachedDirectGlobalIdentifierCell",
+                [{ ...gc.cache }],
+                target,
+              )
+            : call(
+                "cachedGlobalIdentifierCell",
+                [{ ...gc.start }, { ...gc.cache }],
+                target,
+              ),
         );
         statements.push({
           ...at(target),
@@ -6126,10 +6156,14 @@ function lowerScriptEntry(
       inlStmts !== undefined && inlStmts.length > 0
         ? countInlineAstNodes(inlStmts)
         : 0;
+    const siteNodeLimit =
+      candidates.length === 1
+        ? maxMonomorphicInlineCallNodesPerSite
+        : maxInlineCallNodesPerSite;
     if (
       inlStmts === undefined ||
       inlStmts.length === 0 ||
-      emittedNodes > maxInlineCallNodesPerSite ||
+      emittedNodes > siteNodeLimit ||
       currentInlineNodes + emittedNodes > maxScalarInlineTotalNodes
     ) {
       if (recvScalarSlot !== undefined)
@@ -6301,7 +6335,8 @@ function lowerScriptEntry(
         out: Statement[],
         name: string,
         s: Span,
-        bailLabel: string,
+        bailLabel: string | undefined,
+        strictMode: boolean = false,
       ): Expression | undefined => {
         const fixedBinding = fixedCellReferences.get(s.start);
         if (fixedBinding !== undefined) {
@@ -6338,6 +6373,20 @@ function lowerScriptEntry(
             ],
           });
           const cellId = id(cellName, s);
+          const fixedMiss: Statement =
+            bailLabel !== undefined
+              ? { ...at(s), kind: "break", label: bailLabel }
+              : {
+                  ...at(s),
+                  kind: "throw",
+                  expression: {
+                    ...at(s),
+                    kind: "call",
+                    callee: id("createRuntimeError", s),
+                    arguments: [id("$errors"), text("reference", s)],
+                    typeArguments: [],
+                  },
+                };
           out.push({
             ...at(s),
             kind: "if",
@@ -6358,7 +6407,7 @@ function lowerScriptEntry(
                 value: member(cellId, "value", s),
               },
             },
-            alternate: { ...at(s), kind: "break", label: bailLabel },
+            alternate: fixedMiss,
           });
           return id(valName, s);
         }
@@ -6373,6 +6422,10 @@ function lowerScriptEntry(
               call("createGlobalIdentifierCache", [], generated),
             );
           }
+          const directGlobal =
+            entryKind === "script" ||
+            entryKind === "indirect-eval" ||
+            entryKind === "module";
           const root =
             entryKind === "module" ? id("$globalScope") : id("$scope");
           const cellName = "$igc" + serial++;
@@ -6387,11 +6440,17 @@ function lowerScriptEntry(
                 ...at(s),
                 name: cellName,
                 type: undefined,
-                initializer: call(
-                  "cachedGlobalIdentifierCell",
-                  [root, slotField("$gc", gIndex, s)],
-                  s,
-                ),
+                initializer: directGlobal
+                  ? call(
+                      "cachedDirectGlobalIdentifierCell",
+                      [slotField("$gc", gIndex, s)],
+                      s,
+                    )
+                  : call(
+                      "cachedGlobalIdentifierCell",
+                      [root, slotField("$gc", gIndex, s)],
+                      s,
+                    ),
               },
             ],
           });
@@ -6409,6 +6468,25 @@ function lowerScriptEntry(
               },
             ],
           });
+          const globalMiss: Statement =
+            bailLabel !== undefined
+              ? { ...at(s), kind: "break", label: bailLabel }
+              : assignTo(
+                  valName,
+                  call(
+                    "getIdentifierValue",
+                    [
+                      root,
+                      text(name, s),
+                      { ...at(s), kind: "boolean", value: strictMode },
+                      id("$errors", s),
+                      { ...at(s), kind: "boolean", value: false },
+                      slotField("$gc", gIndex, s),
+                    ],
+                    s,
+                  ),
+                  s,
+                );
           out.push({
             ...at(s),
             kind: "if",
@@ -6423,7 +6501,7 @@ function lowerScriptEntry(
                 value: member(id(cellName, s), "value", s),
               },
             },
-            alternate: { ...at(s), kind: "break", label: bailLabel },
+            alternate: globalMiss,
           });
           return id(valName, s);
         }
@@ -6435,7 +6513,8 @@ function lowerScriptEntry(
         rootSpan: Span,
         props: readonly string[],
         s: Span,
-        bailLabel: string,
+        bailLabel: string | undefined,
+        strictMode: boolean = false,
       ): Expression | undefined => {
         const chainKey = globalChainAllowed(rootName, rootSpan, props);
         if (chainKey === undefined) return undefined;
@@ -6458,7 +6537,7 @@ function lowerScriptEntry(
         out.push({
           ...at(s),
           kind: "variable",
-          mode: "const",
+          mode: bailLabel === undefined ? "let" : "const",
           exported: false,
           declarations: [
             {
@@ -6473,6 +6552,31 @@ function lowerScriptEntry(
             },
           ],
         });
+        let chainMiss: Statement;
+        if (bailLabel !== undefined) {
+          chainMiss = { ...at(s), kind: "break", label: bailLabel };
+        } else {
+          const keyExprs: Expression[] = [];
+          for (const prop of props) keyExprs.push(text(prop, s));
+          const rootScope =
+            entryKind === "module" ? id("$globalScope") : id("$scope");
+          chainMiss = assignTo(
+            valName,
+            call(
+              "resolveGlobalChain",
+              [
+                rootScope,
+                text(rootName, s),
+                { ...at(s), kind: "array", elements: keyExprs },
+                { ...at(s), kind: "boolean", value: strictMode },
+                id("$errors", s),
+                id(siteName, s),
+              ],
+              s,
+            ),
+            s,
+          );
+        }
         out.push({
           ...at(s),
           kind: "if",
@@ -6481,10 +6585,44 @@ function lowerScriptEntry(
             [id(valName, s), id(siteName, s)],
             s,
           ),
-          consequent: { ...at(s), kind: "break", label: bailLabel },
+          consequent: chainMiss,
           alternate: undefined,
         });
         return id(valName, s);
+      },
+      emitFallbackCall: (
+        out: Statement[],
+        callee: Expression,
+        receiver: Expression,
+        evaluatedArgs: readonly Expression[],
+        s: Span,
+      ): Expression => {
+        let result: Expression = id("undefined", s);
+        const emitted = nestedStatements(() => {
+          result = invoke(
+            callee,
+            receiver,
+            evaluatedArgs,
+            s,
+            evaluatedArgs,
+            false,
+          );
+        });
+        for (const st of emitted) out.push(st);
+        return result;
+      },
+      emitFallbackConstruct: (
+        out: Statement[],
+        target: Expression,
+        evaluatedArgs: readonly Expression[],
+        s: Span,
+      ): Expression => {
+        let result: Expression = id("undefined", s);
+        const emitted = nestedStatements(() => {
+          result = constructNative(target, evaluatedArgs, s, evaluatedArgs);
+        });
+        for (const st of emitted) out.push(st);
+        return result;
       },
       markElementAccess: (): void => {
         usesElementAccess = true;
@@ -6497,6 +6635,12 @@ function lowerScriptEntry(
       },
       markIntrinsicField: (_field: string): void => {
         usesIntrinsicCalls = true;
+      },
+      markFallbackFlags: (flags: number): void => {
+        if ((flags & 1) !== 0) usesIndexedWrites = true;
+        if ((flags & 2) !== 0) usesRelationalFallback = true;
+        if ((flags & 4) !== 0) usesUnaryFallback = true;
+        if ((flags & 8) !== 0) usesLooseEqualityFallback = true;
       },
     };
   }
@@ -6780,6 +6924,7 @@ function lowerScriptEntry(
     args: readonly Expression[],
     span: Span,
     evaluated: readonly Expression[] | undefined = undefined,
+    allowTailCall: boolean = true,
   ): Expression {
     const argumentValue = (argument: Expression, index: number): Expression => {
       if (evaluated === undefined) return temporary(value(argument), true);
@@ -6787,12 +6932,13 @@ function lowerScriptEntry(
       if (known === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
       return known;
     };
+    const tail = allowTailCall && isTailCall(span);
     const listName = nativeListName;
     if (
       nativeScriptCalls &&
       !compactResults &&
       listName !== undefined &&
-      isTailCall(span) &&
+      tail &&
       args.length <= scriptRegisterActuals &&
       !args.some((argument) => argument?.kind === "spread")
     )
@@ -6807,7 +6953,7 @@ function lowerScriptEntry(
     if (
       nativeScriptCalls &&
       !compactResults &&
-      !isTailCall(span) &&
+      !tail &&
       !args.some((argument) => argument?.kind === "spread")
     ) {
       usesNativeScriptCalls = true;
@@ -12857,10 +13003,14 @@ function lowerScriptEntry(
               inlStmts !== undefined && inlStmts.length > 0
                 ? countInlineAstNodes(inlStmts)
                 : 0;
+            const siteNodeLimit =
+              candidates.length === 1
+                ? maxMonomorphicInlineCallNodesPerSite
+                : maxInlineCallNodesPerSite;
             if (
               inlStmts !== undefined &&
               inlStmts.length > 0 &&
-              emittedNodes <= maxInlineCallNodesPerSite &&
+              emittedNodes <= siteNodeLimit &&
               currentInlineNodes + emittedNodes <= maxInlineCallTotalNodes
             ) {
               currentInlineCount++;
@@ -16420,7 +16570,7 @@ function lowerScriptEntry(
     excludesHTMLDDAObjects,
     usesElementAccess,
     usesIntrinsicCalls,
-    usesObjectLiterals,
+    usesObjectLiterals || objectLiteralSiteInitializers.length !== 0,
     usesSmallArrays,
     usesUnaryFallback,
     globalChainInitializers.length !== 0,

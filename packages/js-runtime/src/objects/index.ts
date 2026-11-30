@@ -247,6 +247,7 @@ export {
   refreshPropertyCell,
   writePropertyCell,
   propertyEpoch,
+  type PropertyEpoch,
   type PropertyCellCache,
   hasPrototype,
   getProperty,

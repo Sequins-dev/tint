@@ -106,9 +106,14 @@ export function traceModuleReferences(
           includeRecord(op.entryRecord);
           includeRecord(op.contextRecord);
         } else if (op.kind === "global-cell") {
-          includeRecord(op.scopeRecord);
-          includeRecord(op.globalRecord);
-          includeRecord(op.globalObjectRecord);
+          const epochBoxRecord = op.epochBoxRecord;
+          if (epochBoxRecord !== undefined) {
+            includeRecord(epochBoxRecord);
+          } else {
+            includeRecord(op.scopeRecord);
+            includeRecord(op.globalRecord);
+            includeRecord(op.globalObjectRecord);
+          }
           includeRecord(op.cacheRecord);
           const cellRecord = op.cellRecord;
           if (cellRecord !== undefined) includeRecord(cellRecord);

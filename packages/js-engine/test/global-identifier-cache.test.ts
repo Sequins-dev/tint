@@ -218,14 +218,15 @@ test("AOT entries declare caches inside the context arrow, not as captures", () 
   assert.equal(lowered(source).caches > 0, true);
 });
 
-test("ES modules without dynamic bindings pass $globalScope to cachedGlobalIdentifierCell", () => {
+test("ES modules without dynamic bindings use cachedDirectGlobalIdentifierCell and pass $globalScope on miss", () => {
   const source = "export function f(x) { return Math.floor(x); }";
   const parsed = parseModule(createSourceTextView(source));
   assert.ok(parsed.ok, JSON.stringify(parsed));
   const result = lowerSourceTextModule(parsed.value, source);
   assert.ok(result.ok, JSON.stringify(result));
   let globalScopeDecls = 0,
-    cachedGlobalScopeCalls = 0;
+    directGlobalCalls = 0,
+    globalScopeMissCalls = 0;
   rewriteModule(result.value, {
     statement(node) {
       if (node.kind === "variable") {
@@ -244,14 +245,142 @@ test("ES modules without dynamic bindings pass $globalScope to cachedGlobalIdent
       if (
         node.kind === "call" &&
         node.callee.kind === "identifier" &&
-        node.callee.name === "cachedGlobalIdentifierCell" &&
+        node.callee.name === "cachedDirectGlobalIdentifierCell"
+      )
+        directGlobalCalls++;
+      if (
+        node.kind === "call" &&
+        node.callee.kind === "identifier" &&
+        node.callee.name === "getIdentifierValue" &&
         node.arguments[0]?.kind === "identifier" &&
         node.arguments[0].name === "$globalScope"
       )
-        cachedGlobalScopeCalls++;
+        globalScopeMissCalls++;
       return node;
     },
   });
   assert.equal(globalScopeDecls, 1);
-  assert.equal(cachedGlobalScopeCalls, 1);
+  assert.equal(directGlobalCalls, 1);
+  assert.equal(globalScopeMissCalls, 1);
+});
+
+test("non-dynamic Scripts use cachedDirectGlobalIdentifierCell while with/direct-eval keep cachedGlobalIdentifierCell", () => {
+  function countProbes(source: string): { direct: number; full: number } {
+    const parsed = parseScript(createSourceTextView(source));
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    const result = lowerScript(parsed.value, source);
+    assert.ok(result.ok, JSON.stringify(result));
+    let direct = 0,
+      full = 0;
+    rewriteModule(result.value, {
+      expression(node) {
+        if (node.kind === "call" && node.callee.kind === "identifier") {
+          if (node.callee.name === "cachedDirectGlobalIdentifierCell") direct++;
+          if (node.callee.name === "cachedGlobalIdentifierCell") full++;
+        }
+        return node;
+      },
+    });
+    return { direct, full };
+  }
+  const plain = countProbes("var K = 42; function f() { return K + 1; } f();");
+  assert.ok(plain.direct >= 1, JSON.stringify(plain));
+  assert.equal(plain.full, 0);
+  const withScope = countProbes(
+    "var K = 42; function f(o) { with (o) { return K; } } f({});",
+  );
+  assert.equal(withScope.direct, 0);
+  assert.ok(withScope.full >= 1, JSON.stringify(withScope));
+  const directEval = countProbes(
+    "var K = 42; function f(s) { eval(s); return K; } f('');",
+  );
+  assert.equal(directEval.direct, 0);
+  assert.ok(directEval.full >= 1, JSON.stringify(directEval));
+});
+
+test("committed method inlining preserves mutation-before-call, while loops, nested calls, throws and fallbacks", () => {
+  const source = [
+    "function Node(v, next) { this.v = v; this.next = next; }",
+    "Node.prototype.append = function(head) {",
+    "  this.next = null;",
+    "  if (head == null) return this;",
+    "  var cur = head;",
+    "  while (cur.next != null) {",
+    "    if (cur.v < 0) break;",
+    "    cur = cur.next;",
+    "  }",
+    "  cur.next = this;",
+    "  return head;",
+    "};",
+    "function Box(count, head) { this.count = count; this.head = head; }",
+    "Box.prototype.pushAndRun = function(node, cb) {",
+    "  this.count++;",
+    "  this.head = node.append(this.head);",
+    "  return cb(this.count);",
+    "};",
+    "Box.prototype.mutateThenThrow = function(flag) {",
+    "  this.count = this.count + 10;",
+    "  if (flag) throw 'boom';",
+    "  return this.count;",
+    "};",
+    "function drive(box, n1, n2) {",
+    "  var r1 = box.pushAndRun(n1, function(c) { return c * 2; });",
+    "  var r2 = box.pushAndRun(n2, function(c) { return c * 3; });",
+    "  return r1 + ':' + r2 + ':' + box.head.v + ':' + box.head.next.v;",
+    "}",
+    "var b = new Box(0, null);",
+    "print(drive(b, new Node(1, null), new Node(2, null)));",
+    "try { b.mutateThenThrow(true); } catch (e) { print(e + ':' + b.count); }",
+    "print(b.mutateThenThrow(false));",
+    // Non-ordinary receiver (Proxy) must fall back safely in sloppy mode.
+    "var pTarget = { count: 3, mutateThenThrow: Box.prototype.mutateThenThrow };",
+    "var p = new Proxy(pTarget, {});",
+    "print(p.mutateThenThrow(false));",
+  ].join("\n");
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const loweredResult = lowerWithInline(parsed.value, source);
+  assert.ok(loweredResult.ok, JSON.stringify(loweredResult));
+  let inlineLabels = 0;
+  rewriteModule(loweredResult.value, {
+    statement(node) {
+      if (node.kind === "label" && node.name.startsWith("$inl")) inlineLabels++;
+      return node;
+    },
+  });
+  assert.ok(
+    inlineLabels >= 3,
+    "expected committed methods to inline: " + String(inlineLabels),
+  );
+  const realm = createLoweredRealm();
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, ["2:6:1:2", "boom:12", "22", "13"]);
+  // Also execute the committed while-loop + mutation-before-throw inline paths
+  // directly through nativeScriptCalls lowering (zero-param fallback-free path).
+  const committedRunSource = [
+    "function Node(v, next) { this.v = v; this.next = next; }",
+    "Node.prototype.sum = function() {",
+    "  var total = 0;",
+    "  var cur = this;",
+    "  while (cur != null) {",
+    "    total = total + cur.v;",
+    "    cur = cur.next;",
+    "  }",
+    "  return total;",
+    "};",
+    "Node.prototype.bumpAndThrow = function() {",
+    "  this.v = this.v + 5;",
+    "  throw 'abrupt';",
+    "};",
+    "var n = new Node(1, new Node(2, new Node(3, null)));",
+    "print(n.sum());",
+    "try { n.bumpAndThrow(); } catch (e) { print(e + ':' + n.v); }",
+  ].join("\n");
+  const inlineRealm = createLoweredRealm(lowerWithInline);
+  assert.equal(inlineRealm.run(committedRunSource), "none");
+  assert.deepEqual(inlineRealm.printed, ["6", "abrupt:6"]);
 });

@@ -3178,10 +3178,16 @@ function createNativeImageRequest(
   const storage = functionStorageFromEnvironment();
   const target = nativeTestTarget;
   const x64 = target.arch === "x86_64";
-  const hasGlobalCell =
-    capturedModuleExports(workspaceModules([globalModule], snapshot))
-      .get(globalModule)
-      ?.has("cachedGlobalIdentifierCell") === true;
+  const globalExports = capturedModuleExports(
+    workspaceModules([globalModule], snapshot),
+  ).get(globalModule);
+  const availableGlobalCellNames = globalCellNames.filter(
+    (name) => globalExports?.has(name) === true,
+  );
+  const availableGlobalCellBindings = globalCellBindings(globalModule).filter(
+    (binding) => globalExports?.has(binding.name) === true,
+  );
+  const hasGlobalCell = availableGlobalCellNames.length > 0;
   let emissionForms: Parameters<
     typeof buildMacOSProgram
   >[0]["emissionFormHints"];
@@ -3484,7 +3490,7 @@ function createNativeImageRequest(
                 namespace: "global-environment",
                 retainedExports: [
                   "viewDirectEvalSite",
-                  ...(hasGlobalCell ? globalCellNames : []),
+                  ...availableGlobalCellNames,
                 ],
               },
             ]
@@ -3493,7 +3499,7 @@ function createNativeImageRequest(
                 {
                   module: globalModule,
                   namespace: "global-cell",
-                  retainedExports: [...globalCellNames],
+                  retainedExports: [...availableGlobalCellNames],
                 },
               ]
             : []),
@@ -3626,7 +3632,7 @@ function createNativeImageRequest(
         ...propertyCacheBindings(objectModule),
         // Native script entries keep activation records in their frames.
         ...activationBindings(objectModule),
-        ...(hasGlobalCell ? globalCellBindings(globalModule) : []),
+        ...availableGlobalCellBindings,
         ...intlFormatRecordBindings(objectModule),
         ...(finalizationRegistry
           ? [

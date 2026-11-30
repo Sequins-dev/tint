@@ -29,6 +29,7 @@ export {
   resolveBinding,
   getIdentifierValue,
   cachedGlobalIdentifierCell,
+  cachedDirectGlobalIdentifierCell,
   resolveGlobalChain,
   createGlobalIdentifierCache,
   getBindingReference,

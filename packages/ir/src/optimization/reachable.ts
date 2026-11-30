@@ -168,28 +168,44 @@ function pruneTracedModule(
               contextRecord,
             };
         } else if (op.kind === "global-cell") {
-          const scopeRecord = recordId(op.scopeRecord),
-            globalRecord = recordId(op.globalRecord),
-            globalObjectRecord = recordId(op.globalObjectRecord),
-            cacheRecord = recordId(op.cacheRecord),
+          const rawEpochBox = op.epochBoxRecord;
+          const cacheRecord = recordId(op.cacheRecord),
             rawCellRecord = op.cellRecord,
             cellRecord =
               rawCellRecord === undefined ? undefined : recordId(rawCellRecord);
-          if (
-            scopeRecord !== op.scopeRecord ||
-            globalRecord !== op.globalRecord ||
-            globalObjectRecord !== op.globalObjectRecord ||
-            cacheRecord !== op.cacheRecord ||
-            cellRecord !== op.cellRecord
-          )
-            rewritten = {
-              ...op,
-              scopeRecord,
-              globalRecord,
-              globalObjectRecord,
-              cacheRecord,
-              ...(cellRecord === undefined ? {} : { cellRecord }),
-            };
+          if (rawEpochBox !== undefined) {
+            const epochBoxRecord = recordId(rawEpochBox);
+            if (
+              epochBoxRecord !== rawEpochBox ||
+              cacheRecord !== op.cacheRecord ||
+              cellRecord !== op.cellRecord
+            )
+              rewritten = {
+                ...op,
+                epochBoxRecord,
+                cacheRecord,
+                ...(cellRecord === undefined ? {} : { cellRecord }),
+              };
+          } else {
+            const scopeRecord = recordId(op.scopeRecord),
+              globalRecord = recordId(op.globalRecord),
+              globalObjectRecord = recordId(op.globalObjectRecord);
+            if (
+              scopeRecord !== op.scopeRecord ||
+              globalRecord !== op.globalRecord ||
+              globalObjectRecord !== op.globalObjectRecord ||
+              cacheRecord !== op.cacheRecord ||
+              cellRecord !== op.cellRecord
+            )
+              rewritten = {
+                ...op,
+                scopeRecord,
+                globalRecord,
+                globalObjectRecord,
+                cacheRecord,
+                ...(cellRecord === undefined ? {} : { cellRecord }),
+              };
+          }
         } else if (op.kind === "global-chain") {
           const siteRecord = recordId(op.siteRecord),
             epochBoxRecord = recordId(op.epochBoxRecord),
