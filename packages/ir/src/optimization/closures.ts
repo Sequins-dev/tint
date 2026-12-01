@@ -47,6 +47,11 @@ interface RoundSlotFactsEntry {
   remaining: number;
 }
 
+interface CachedClosureWrites {
+  readonly targets: ReadonlyMap<number, KnownClosure>;
+  readonly unknown: ReadonlySet<number>;
+}
+
 const maxRoundMemoEntries = 4096;
 const maxRoundMemoSlots = 262144;
 
@@ -1148,14 +1153,9 @@ export function devirtualizeClosureCalls(
     }
     return facts;
   }
-  const cachedParamWrites = new Map<
-    number,
-    Map<number, KnownClosure | undefined>
-  >();
-  const cachedFieldWrites = new Map<
-    number,
-    Map<number, KnownClosure | undefined>
-  >();
+  const emptyKnownClosureMap = new Map<number, KnownClosure>();
+  const cachedParamWrites = new Map<number, CachedClosureWrites>();
+  const cachedFieldWrites = new Map<number, CachedClosureWrites>();
   const cachedReturnValues = new Map<number, KnownClosure>();
   let dirtyFn = new Uint8Array(fnCount);
   if (closedRecords) {
@@ -1164,7 +1164,7 @@ export function devirtualizeClosureCalls(
     // reference fields; seed those contributions without running `slotFacts`.
     for (const fn of directCallers) {
       if (fn === undefined || hasLocalFnNew[fn.id] === 1) continue;
-      const fnWrites = new Map<number, KnownClosure | undefined>();
+      const fnUnknown = new Set<number>();
       for (const block of fn.blocks) {
         if (block === undefined) throw "closure block invariant";
         for (const op of block.instructions) {
@@ -1176,15 +1176,19 @@ export function devirtualizeClosureCalls(
           for (let k = 0; k < op.arguments.length; k++) {
             const pSlot = callee.parameters[k];
             if (pSlot !== undefined && isClosureSlot(callee.slots[pSlot]))
-              fnWrites.set(op.target * 65536 + k, undefined);
+              fnUnknown.add(op.target * 65536 + k);
           }
         }
       }
-      cachedParamWrites.set(fn.id, fnWrites);
+      if (fnUnknown.size > 0)
+        cachedParamWrites.set(fn.id, {
+          targets: emptyKnownClosureMap,
+          unknown: fnUnknown,
+        });
     }
     for (const fn of activeRecordWriters) {
       if (fn === undefined || hasLocalFnNew[fn.id] === 1) continue;
-      const fnWrites = new Map<number, KnownClosure | undefined>();
+      const fnUnknown = new Set<number>();
       for (const block of fn.blocks) {
         if (block === undefined) throw "closure block invariant";
         for (const op of block.instructions) {
@@ -1199,7 +1203,7 @@ export function devirtualizeClosureCalls(
               meta.stateOffset !== undefined
             )
               continue;
-            fnWrites.set(op.record * 65536 + field, undefined);
+            fnUnknown.add(op.record * 65536 + field);
           }
         }
         const term = block.terminator;
@@ -1209,9 +1213,13 @@ export function devirtualizeClosureCalls(
           isClosedRecord(term.record) &&
           isReferenceField(term.record, term.field)
         )
-          fnWrites.set(term.record * 65536 + term.field, undefined);
+          fnUnknown.add(term.record * 65536 + term.field);
       }
-      cachedFieldWrites.set(fn.id, fnWrites);
+      if (fnUnknown.size > 0)
+        cachedFieldWrites.set(fn.id, {
+          targets: emptyKnownClosureMap,
+          unknown: fnUnknown,
+        });
     }
   }
   for (let round = 0; closedRecords && round < 8; round++) {
@@ -1247,20 +1255,23 @@ export function devirtualizeClosureCalls(
       const local = new Map<number, KnownClosure>(),
         stored = new Map<number, KnownClosure>(),
         storedStamp = new Uint32Array(fn.slots.length),
-        fnWrites = new Map<number, KnownClosure | undefined>();
+        fnTargets = new Map<number, KnownClosure>(),
+        fnUnknown = new Set<number>();
       const recordParam = (
         key: number,
         known: KnownClosure | undefined,
       ): void => {
-        if (fnWrites.has(key)) {
-          const previous = fnWrites.get(key);
-          if (
-            previous !== undefined &&
-            (known === undefined || previous.target !== known.target)
-          )
-            fnWrites.set(key, undefined);
-        } else {
-          fnWrites.set(key, known);
+        if (fnUnknown.has(key)) return;
+        if (known === undefined) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
+          return;
+        }
+        const previous = fnTargets.get(key);
+        if (previous === undefined) fnTargets.set(key, known);
+        else if (previous.target !== known.target) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
         }
       };
       let blockStamp = 0;
@@ -1323,7 +1334,7 @@ export function devirtualizeClosureCalls(
           }
         }
       }
-      cachedParamWrites.set(fn.id, fnWrites);
+      cachedParamWrites.set(fn.id, { targets: fnTargets, unknown: fnUnknown });
     }
     for (const fn of activeRecordWriters) {
       if (fn === undefined) throw "closure function invariant";
@@ -1336,20 +1347,23 @@ export function devirtualizeClosureCalls(
       const local = new Map<number, KnownClosure>(),
         stored = new Map<number, KnownClosure>(),
         storedStamp = new Uint32Array(fn.slots.length),
-        fnWrites = new Map<number, KnownClosure | undefined>();
+        fnTargets = new Map<number, KnownClosure>(),
+        fnUnknown = new Set<number>();
       const recordField = (
         key: number,
         known: KnownClosure | undefined,
       ): void => {
-        if (fnWrites.has(key)) {
-          const previous = fnWrites.get(key);
-          if (
-            previous !== undefined &&
-            (known === undefined || previous.target !== known.target)
-          )
-            fnWrites.set(key, undefined);
-        } else {
-          fnWrites.set(key, known);
+        if (fnUnknown.has(key)) return;
+        if (known === undefined) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
+          return;
+        }
+        const previous = fnTargets.get(key);
+        if (previous === undefined) fnTargets.set(key, known);
+        else if (previous.target !== known.target) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
         }
       };
       let blockStamp = 0;
@@ -1414,7 +1428,7 @@ export function devirtualizeClosureCalls(
               : slotTarget(term.slot),
           );
       }
-      cachedFieldWrites.set(fn.id, fnWrites);
+      cachedFieldWrites.set(fn.id, { targets: fnTargets, unknown: fnUnknown });
     }
     for (const fn of closureReturners) {
       if (fn === undefined) throw "closure function invariant";
@@ -1487,11 +1501,12 @@ export function devirtualizeClosureCalls(
       if (fn === undefined) throw "closure function invariant";
       const fnWrites = cachedParamWrites.get(fn.id);
       if (fnWrites === undefined) continue;
-      for (const [key, known] of fnWrites) {
+      for (const key of fnWrites.unknown)
+        if (key !== undefined) nextUnknownParams.add(key);
+      for (const [key, known] of fnWrites.targets) {
         if (nextUnknownParams.has(key)) continue;
         const previous = nextParamTargets.get(key);
-        if (known === undefined) nextUnknownParams.add(key);
-        else if (previous === undefined) nextParamTargets.set(key, known);
+        if (previous === undefined) nextParamTargets.set(key, known);
         else if (previous.target !== known.target) nextUnknownParams.add(key);
       }
     }
@@ -1503,11 +1518,12 @@ export function devirtualizeClosureCalls(
       if (fn === undefined) throw "closure function invariant";
       const fnWrites = cachedFieldWrites.get(fn.id);
       if (fnWrites === undefined) continue;
-      for (const [key, known] of fnWrites) {
+      for (const key of fnWrites.unknown)
+        if (key !== undefined) nextUnknown.add(key);
+      for (const [key, known] of fnWrites.targets) {
         if (nextUnknown.has(key)) continue;
         const previous = nextTargets.get(key);
-        if (known === undefined) nextUnknown.add(key);
-        else if (previous === undefined) nextTargets.set(key, known);
+        if (previous === undefined) nextTargets.set(key, known);
         else if (previous.target !== known.target) nextUnknown.add(key);
       }
     }
