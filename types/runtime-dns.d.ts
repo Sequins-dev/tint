@@ -14,6 +14,20 @@ declare module "node:dns" {
     address: string;
     family: number;
   }
+  export interface ResolveOptions {
+    ttl?: boolean;
+  }
+  export interface ResolveWithTtlOptions extends ResolveOptions {
+    ttl: true;
+  }
+  export interface RecordWithTtl {
+    address: string;
+    ttl: number;
+  }
+  export interface ResolverOptions {
+    timeout?: number;
+    tries?: number;
+  }
   type Single = (
     error: Error | null,
     address: string | null,
@@ -21,6 +35,11 @@ declare module "node:dns" {
   ) => void;
   type Multiple = (error: Error | null, addresses: LookupAddress[]) => void;
   type Records = (error: Error | null, addresses: string[]) => void;
+  type TtlRecords = (error: Error | null, addresses: RecordWithTtl[]) => void;
+  type AddressRecords = (
+    error: Error | null,
+    addresses: string[] | RecordWithTtl[],
+  ) => void;
   export function lookup(hostname: string, callback: Single): void;
   export function lookup(
     hostname: string,
@@ -44,11 +63,36 @@ declare module "node:dns" {
   export function resolve(hostname: string, callback: Records): void;
   export function resolve(
     hostname: string,
+    rrtype: "A" | "AAAA",
+    callback: Records,
+  ): void;
+  export function resolve(
+    hostname: string,
     rrtype: string,
     callback: Records,
   ): void;
   export function resolve4(hostname: string, callback: Records): void;
+  export function resolve4(
+    hostname: string,
+    options: ResolveWithTtlOptions,
+    callback: TtlRecords,
+  ): void;
+  export function resolve4(
+    hostname: string,
+    options: ResolveOptions,
+    callback: AddressRecords,
+  ): void;
   export function resolve6(hostname: string, callback: Records): void;
+  export function resolve6(
+    hostname: string,
+    options: ResolveWithTtlOptions,
+    callback: TtlRecords,
+  ): void;
+  export function resolve6(
+    hostname: string,
+    options: ResolveOptions,
+    callback: AddressRecords,
+  ): void;
   export function reverse(ip: string, callback: Records): void;
   export function resolveAny(
     hostname: string,
@@ -95,6 +139,7 @@ declare module "node:dns" {
     callback: (error: Error | null, records: unknown) => void,
   ): void;
   export class Resolver {
+    constructor(options?: ResolverOptions);
     resolveAny: typeof resolveAny;
     resolveCaa: typeof resolveCaa;
     resolveCname: typeof resolveCname;
@@ -119,7 +164,20 @@ declare module "node:dns" {
   export default dns;
 }
 declare module "node:dns/promises" {
-  import type { LookupOptions, LookupAddress } from "node:dns";
+  import type {
+    LookupOptions,
+    LookupAddress,
+    ResolveOptions,
+    ResolveWithTtlOptions,
+    RecordWithTtl,
+    ResolverOptions,
+  } from "node:dns";
+  export type {
+    ResolveOptions,
+    ResolveWithTtlOptions,
+    RecordWithTtl,
+    ResolverOptions,
+  };
   export {
     ADDRCONFIG,
     V4MAPPED,
@@ -145,9 +203,30 @@ declare module "node:dns/promises" {
     address: string,
     port: number,
   ): Promise<{ hostname: string; service: string }>;
+  export function resolve(hostname: string): Promise<string[]>;
+  export function resolve(
+    hostname: string,
+    rrtype: "A" | "AAAA",
+  ): Promise<string[]>;
   export function resolve(hostname: string, rrtype?: string): Promise<string[]>;
   export function resolve4(hostname: string): Promise<string[]>;
+  export function resolve4(
+    hostname: string,
+    options: ResolveWithTtlOptions,
+  ): Promise<RecordWithTtl[]>;
+  export function resolve4(
+    hostname: string,
+    options?: ResolveOptions,
+  ): Promise<string[] | RecordWithTtl[]>;
   export function resolve6(hostname: string): Promise<string[]>;
+  export function resolve6(
+    hostname: string,
+    options: ResolveWithTtlOptions,
+  ): Promise<RecordWithTtl[]>;
+  export function resolve6(
+    hostname: string,
+    options?: ResolveOptions,
+  ): Promise<string[] | RecordWithTtl[]>;
   export function reverse(ip: string): Promise<string[]>;
   export function resolveAny(hostname: string): Promise<unknown>;
   export function resolveCaa(hostname: string): Promise<unknown>;
@@ -161,6 +240,7 @@ declare module "node:dns/promises" {
   export function resolveTxt(hostname: string): Promise<unknown>;
   export function resolveTlsa(hostname: string): Promise<unknown>;
   export class Resolver {
+    constructor(options?: ResolverOptions);
     resolveAny: typeof resolveAny;
     resolveCaa: typeof resolveCaa;
     resolveCname: typeof resolveCname;

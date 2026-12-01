@@ -1,6 +1,15 @@
 import { createServer, connect, SocketAddress } from "node:net";
-import { lookup, promises } from "node:dns";
-import { lookup as lookupAsync } from "node:dns/promises";
+import {
+  lookup,
+  resolve4,
+  Resolver as CallbackResolver,
+  promises,
+} from "node:dns";
+import {
+  lookup as lookupAsync,
+  Resolver,
+  type RecordWithTtl,
+} from "node:dns/promises";
 
 const server = createServer({ allowHalfOpen: true }, (socket) => {
   socket.on("data", (chunk) => socket.end(chunk));
@@ -20,6 +29,35 @@ const endpoint: Promise<string> = lookupAsync("::1").then(
 );
 const service: Promise<{ hostname: string; service: string }> =
   promises.lookupService("127.0.0.1", 80);
-void [flowlabel, endpoint, service];
+const promiseResolver = new Resolver({ timeout: 250, tries: 1 });
+const v4Plain: Promise<string[]> = promiseResolver.resolve4("audit.test");
+const v4Ttl: Promise<RecordWithTtl[]> = promiseResolver.resolve4("audit.test", {
+  ttl: true,
+});
+const v6Ttl: Promise<RecordWithTtl[]> = promiseResolver.resolve6("audit.test", {
+  ttl: true,
+});
+const resolvedA: Promise<string[]> = promiseResolver.resolve("audit.test", "A");
+const resolvedAAAA: Promise<string[]> = promiseResolver.resolve(
+  "audit.test",
+  "AAAA",
+);
+const callbackResolver = new CallbackResolver({ timeout: 250, tries: 1 });
+callbackResolver.resolve4("audit.test", { ttl: true }, (error, records) => {
+  if (!error) records.map((record) => record.ttl);
+});
+resolve4("audit.test", (error, addresses) => {
+  if (!error) addresses.map((address) => address.length);
+});
+void [
+  flowlabel,
+  endpoint,
+  service,
+  v4Plain,
+  v4Ttl,
+  v6Ttl,
+  resolvedA,
+  resolvedAAAA,
+];
 // @ts-expect-error A client must specify either a path or a port.
 connect({ host: "::1" });
