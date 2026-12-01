@@ -2140,6 +2140,11 @@ export function writePropertyCell<Value>(
   value: Value,
 ): void {
   cell.value = value;
+  const state = cell.watchState;
+  if (state !== undefined && (state & 1) !== 0) {
+    cell.watchState = state + 1;
+    propertyEpoch.value++;
+  }
 }
 
 /** Attributes a shape records for a fast-mode key: an open bit set, and

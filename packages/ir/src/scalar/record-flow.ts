@@ -344,7 +344,9 @@ export function provenRecordFacts(
               }
               break;
             case "global-cell":
-              edge(field(op.cacheRecord, op.cacheCellField), result);
+              if (op.cellRecord !== undefined)
+                merge(result, op.cellRecord + 1, 2);
+              else edge(field(op.cacheRecord, op.cacheCellField), result);
               break;
             case "global-chain":
               edge(field(op.siteRecord, op.valueField), result);

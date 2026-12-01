@@ -1,17 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  createObject,
-  createDataProperty,
-  type ObjectHooks,
-} from "@tint/js-runtime/objects";
-import * as runtime from "../src/environments/global/index.ts";
-import {
+import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
+bindHostRecordViews();
+const { createObject, createDataProperty } =
+  await import("@tint/js-runtime/objects");
+import type { ObjectHooks } from "@tint/js-runtime/objects";
+const runtime = await import("../src/environments/global/index.ts");
+const {
   bumpPropertyEpoch,
-  type ScriptPropertyKey,
-} from "../src/objects/index.ts";
-import { numberBinaryOperation } from "../src/objects/operators.ts";
-import { numberPower } from "../src/objects/number-power.ts";
+  cachedGlobalChain,
+  createErrorRealm,
+  createGlobalChainCache,
+  propertyEpoch,
+  setProperty,
+} = await import("../src/objects/index.ts");
+import type { ScriptPropertyKey } from "../src/objects/index.ts";
+const { numberBinaryOperation } = await import("../src/objects/operators.ts");
+const { numberPower } = await import("../src/objects/number-power.ts");
 
 function setup() {
   const object = createObject<string, unknown>(undefined);
@@ -93,6 +98,73 @@ test("cachedDirectGlobalIdentifierCell re-arms after an unrelated propertyEpoch 
   // Deleting the global property still invalidates the direct probe permanently.
   assert.equal(runtime.deleteBindingReference(rearmedRef), true);
   assert.equal(runtime.cachedDirectGlobalIdentifierCell(cache), undefined);
+});
+
+test("GlobalChainCache invalidates on watched global root mutation via propertyEpoch and stops thrashing on mutable globals", () => {
+  const objectPrototype = createObject<ScriptPropertyKey, unknown>(undefined);
+  const hooks: ObjectHooks<unknown> = {
+    undefinedValue: undefined,
+    sameValue: Object.is,
+    call: () => {
+      throw new Error("unexpected call");
+    },
+  };
+  const realm = createErrorRealm(objectPrototype, hooks);
+  const object = createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  const global = runtime.createGlobalEnvironment(
+    object,
+    object,
+    object,
+    (name: string): ScriptPropertyKey => name,
+    realm.objectHooks,
+  );
+  const scope = runtime.createGlobalScope(global);
+  const ns1 = createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
+  createDataProperty(ns1, "X", 10, realm.objectHooks);
+  const ns2 = createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
+  createDataProperty(ns2, "X", 20, realm.objectHooks);
+  createDataProperty(object, "NS", ns1, realm.objectHooks);
+
+  const site = createGlobalChainCache();
+  assert.equal(cachedGlobalChain(site), site);
+  assert.equal(
+    runtime.resolveGlobalChain(scope, "NS", ["X"], false, realm, site),
+    10,
+  );
+  // Warmed site hits via epoch comparison alone.
+  assert.equal(cachedGlobalChain(site), 10);
+
+  // Overwriting the global root in place via putBindingReference bumps
+  // propertyEpoch through Descriptor.watchState and invalidates the chain cache.
+  const epochBefore = propertyEpoch.value;
+  const ref = runtime.resolveBinding(scope, "NS", false);
+  assert.equal(runtime.putBindingReference(ref, ns2), "none");
+  assert.ok(propertyEpoch.value > epochBefore);
+  assert.equal(cachedGlobalChain(site), site);
+  assert.equal(
+    runtime.resolveGlobalChain(scope, "NS", ["X"], false, realm, site),
+    20,
+  );
+  assert.equal(cachedGlobalChain(site), 20);
+
+  // Repeated root reassignments trip the thrash cap so further writes to a
+  // mutable global do not keep bumping propertyEpoch.
+  for (let i = 0; i < 6; i++) {
+    setProperty(
+      object,
+      "NS",
+      i % 2 === 0 ? ns1 : ns2,
+      { value: object, object },
+      realm.objectHooks,
+    );
+    runtime.resolveGlobalChain(scope, "NS", ["X"], false, realm, site);
+  }
+  assert.equal(site.chainEpoch, -2);
+  const stableEpoch = propertyEpoch.value;
+  setProperty(object, "NS", ns1, { value: object, object }, realm.objectHooks);
+  assert.equal(propertyEpoch.value, stableEpoch);
 });
 
 test("Number operators dispatch by spelling with JavaScript results", () => {

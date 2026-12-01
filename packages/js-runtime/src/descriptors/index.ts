@@ -15,6 +15,10 @@ export interface Descriptor<T> {
   readonly set: T;
   readonly enumerable: boolean;
   readonly configurable: boolean;
+  /** Watch state for global value caches: odd when watched, incremented to
+   * even on in-place mutation (`writePropertyCell`) so `propertyEpoch` bumps
+   * once per watched write and stops watching mutable globals after a cap. */
+  watchState?: number;
 }
 /** Presence is separate from payload: a supplied undefined getter differs from no getter update. */
 export interface DescriptorUpdate<T> {

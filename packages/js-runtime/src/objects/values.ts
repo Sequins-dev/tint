@@ -300,15 +300,7 @@ export function warmConstructSite(
 /** Fast inline probe for a `GlobalChainCache`. Native code binds this to IR
  * `global-chain`; on miss it returns `site` (or the IR absent sentinel). */
 export function cachedGlobalChain(site: GlobalChainCache): unknown {
-  const cell = site.chainCell;
-  const root = site.chainRoot;
-  if (
-    cell !== undefined &&
-    root !== undefined &&
-    site.chainEpoch === site.chainEpochRef.value &&
-    cell.value === root
-  )
-    return site.chainValue;
+  if (site.chainEpoch === site.chainEpochRef.value) return site.chainValue;
   return site;
 }
 
@@ -396,8 +388,17 @@ export function warmGlobalChain(
       return false;
     }
   }
+  const watchState = cell.watchState ?? 0;
+  if (watchState >= 8) {
+    site.chainEpoch = -2;
+    site.chainCell = undefined;
+    site.chainRoot = undefined;
+    site.chainValue = undefined;
+    return false;
+  }
   if ((globalObject.internalFlags & objectFlagGlobalStructure) === 0)
     globalObject.internalFlags |= objectFlagGlobalStructure;
+  if ((watchState & 1) === 0) cell.watchState = watchState | 1;
   for (let i = 0; i < visited.length; i++) {
     const hop = visited[i];
     if (

@@ -564,6 +564,9 @@ export function recordReadsKept(
 }
 /** Two-layout fact codes start here (record + 1 codes stay below). */
 const pairBit = 0x80000000;
+/** Nullable exact-layout bit: `nullBit` alone means `reference-none`, and
+ * `(record + 1) | nullBit` means either `record` or `reference-none`. */
+const nullBit = 0x40000000;
 /** Pairs need both codes below this bound to key their interning. */
 const pairKeyLimit = 0x200000;
 /** Codegen-only descriptor guard proofs for verified IR by forward must-dataflow.
@@ -677,8 +680,9 @@ export function dataflowRecordGuards(
     head = 0,
     tail = 0,
     pending = 0;
-  // Layout codes: 0 unknown, record + 1 for one exact layout, pairBit + i
-  // for one of the exact codes pairLow[i] < pairHigh[i].
+  // Layout codes: 0 unknown, record + 1 for one exact non-null layout,
+  // nullBit for `reference-none`, (record + 1) | nullBit for nullable exact
+  // layout, pairBit + i for one of the exact codes pairLow[i] < pairHigh[i].
   const pairLow: number[] = [],
     pairHigh: number[] = [],
     pairCodes = new Map<number, number>();
@@ -686,6 +690,16 @@ export function dataflowRecordGuards(
   function join(a: number, b: number): number {
     if (a === b) return a;
     if (a === 0 || b === 0) return 0;
+    const aNull = (a & nullBit) !== 0,
+      bNull = (b & nullBit) !== 0;
+    if (aNull || bNull) {
+      if (a >= pairBit || b >= pairBit) return 0;
+      const aExact = a & ~nullBit,
+        bExact = b & ~nullBit;
+      if (aExact === 0) return bExact | nullBit;
+      if (bExact === 0) return aExact | nullBit;
+      return aExact === bExact ? aExact | nullBit : 0;
+    }
     if (a >= pairBit || b >= pairBit) {
       // A pair absorbs either of its own layouts.
       const pairCode = a >= pairBit ? a : b,
@@ -844,11 +858,20 @@ export function dataflowRecordGuards(
     activeCount = 0;
     activeGeneration++;
   }
+  // Track the block's null-comparison condition (comparing a nullable-layout
+  // slot against `reference-none`) so `branch` narrows to non-null exact.
+  let branchNullCond = -1,
+    branchNullSlot = 0,
+    branchNullVersion = 0,
+    branchNullExact = 0,
+    branchNullInvert = false;
   // Leaves `current` and value facts as they stand before the terminator.
   function simulate(block: Block): void {
     generation++;
     valueIds.clear();
     clearFacts();
+    branchNullCond = -1;
+    branchNullSlot = 0;
     for (let position = 0; position < touchedCount; position++)
       versions[touched[position] ?? 0] = 0;
     touchedCount = 0;
@@ -872,9 +895,12 @@ export function dataflowRecordGuards(
           set(index, layoutOf(op.value));
         }
       } else if (op.kind === "record-new") define(op.id, op.record + 1, 0, 0);
+      else if (op.kind === "reference-none") define(op.id, nullBit, 0, 0);
       else if (op.kind === "global-cell") {
         const cellRecord = op.cellRecord;
-        if (cellRecord !== undefined) define(op.id, cellRecord + 1, 0, 0);
+        if (cellRecord !== undefined)
+          define(op.id, (cellRecord + 1) | nullBit, 0, 0);
+        else define(op.id, 0, 0, 0);
       } else if (op.kind === "record-has") {
         if (recordPresence && layoutOf(op.object) === op.record + 1) {
           const proven: Instruction = op;
@@ -902,14 +928,75 @@ export function dataflowRecordGuards(
         (op.kind === "general-value" && op.type === "reference")
       ) {
         const srcIdx = valueIds.lookup(op.value);
-        if (srcIdx >= 0 && stamps[srcIdx] === generation)
-          define(
-            op.id,
-            layouts[srcIdx] ?? 0,
-            sources[srcIdx] ?? 0,
-            loadedVersions[srcIdx] ?? 0,
-          );
-        else define(op.id, 0, 0, 0);
+        if (srcIdx >= 0 && stamps[srcIdx] === generation) {
+          let layout = layouts[srcIdx] ?? 0;
+          const srcSlot = sources[srcIdx] ?? 0,
+            srcVer = loadedVersions[srcIdx] ?? 0;
+          if (op.kind !== "general-wrap" && (layout & nullBit) !== 0) {
+            layout = layout & ~nullBit;
+            if (
+              layout > 0 &&
+              srcSlot !== 0 &&
+              (versions[srcSlot] ?? 0) === srcVer
+            )
+              set(srcSlot, layout);
+          }
+          define(op.id, layout, srcSlot, srcVer);
+        } else define(op.id, 0, 0, 0);
+      } else if (
+        op.kind === "binary" &&
+        (op.operator === "===" ||
+          op.operator === "!==" ||
+          op.operator === "==" ||
+          op.operator === "!=")
+      ) {
+        const leftLayout = layoutOf(op.left),
+          rightLayout = layoutOf(op.right);
+        const other =
+          leftLayout === nullBit
+            ? op.right
+            : rightLayout === nullBit
+              ? op.left
+              : -1;
+        if (other >= 0) {
+          const otherLayout = layoutOf(other),
+            srcSlot = holder(other);
+          if (
+            srcSlot !== 0 &&
+            (otherLayout & nullBit) !== 0 &&
+            (otherLayout & ~nullBit) > 0
+          ) {
+            branchNullCond = op.id;
+            branchNullSlot = srcSlot;
+            branchNullVersion = versions[srcSlot] ?? 0;
+            branchNullExact = otherLayout & ~nullBit;
+            branchNullInvert = op.operator === "===" || op.operator === "==";
+          }
+        }
+        define(op.id, 0, 0, 0);
+      } else if (
+        op.kind === "unary" &&
+        (op.operator === "truthy" || op.operator === "!")
+      ) {
+        if (op.operator === "!" && op.operand === branchNullCond) {
+          branchNullCond = op.id;
+          branchNullInvert = !branchNullInvert;
+        } else {
+          const opLayout = layoutOf(op.operand),
+            srcSlot = holder(op.operand);
+          if (
+            srcSlot !== 0 &&
+            (opLayout & nullBit) !== 0 &&
+            (opLayout & ~nullBit) > 0
+          ) {
+            branchNullCond = op.id;
+            branchNullSlot = srcSlot;
+            branchNullVersion = versions[srcSlot] ?? 0;
+            branchNullExact = opLayout & ~nullBit;
+            branchNullInvert = op.operator === "!";
+          }
+        }
+        define(op.id, 0, 0, 0);
       } else if (op.kind === "record-read") {
         // Verified IR: the verifier proved this receiver's layout.
         const object = op.object,
@@ -970,20 +1057,39 @@ export function dataflowRecordGuards(
       meet(term.consequent, false);
       meet(term.alternate, false);
     } else if (term.kind === "branch") {
-      const condSlot = holder(term.condition);
-      const condLayout = condSlot !== 0 ? layoutOf(term.condition) : 0;
-      if (condSlot !== 0 && condLayout > 0 && condLayout < pairBit) {
-        const saved = current[condSlot] ?? 0;
+      if (
+        term.condition === branchNullCond &&
+        branchNullSlot !== 0 &&
+        (versions[branchNullSlot] ?? 0) === branchNullVersion
+      ) {
+        const saved = current[branchNullSlot] ?? 0;
+        const nonNullTarget = branchNullInvert
+          ? term.alternate
+          : term.consequent;
+        const nullTarget = branchNullInvert ? term.consequent : term.alternate;
+        set(branchNullSlot, branchNullExact);
         collect();
-        meet(term.alternate, false);
-        set(condSlot, condLayout);
+        meet(nonNullTarget, false);
+        set(branchNullSlot, nullBit);
         collect();
-        meet(term.consequent, false);
-        set(condSlot, saved);
+        meet(nullTarget, false);
+        set(branchNullSlot, saved);
       } else {
-        collect();
-        meet(term.consequent, false);
-        meet(term.alternate, false);
+        const condSlot = holder(term.condition);
+        const condLayout = condSlot !== 0 ? layoutOf(term.condition) : 0;
+        if (condSlot !== 0 && condLayout > 0 && condLayout < nullBit) {
+          const saved = current[condSlot] ?? 0;
+          collect();
+          meet(term.alternate, false);
+          set(condSlot, condLayout);
+          collect();
+          meet(term.consequent, false);
+          set(condSlot, saved);
+        } else {
+          collect();
+          meet(term.consequent, false);
+          meet(term.alternate, false);
+        }
       }
     } else if (term.kind === "jump") {
       collect();
