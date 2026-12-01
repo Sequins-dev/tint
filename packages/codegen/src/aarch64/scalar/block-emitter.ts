@@ -288,7 +288,24 @@ export interface BlockEmitContext {
   ) => void;
   readonly edgeBranches: Map<number, number>;
   readonly edgeNurseryBase: Map<number, boolean>;
+  readonly edgeShapePayload: Map<number, number>;
   readonly edgeWords: Map<number, Map<number, number>>;
+  readonly joinEntryShape:
+    | Map<
+        number,
+        { readonly payloadOffset: number; readonly shapeOffset: number }
+      >
+    | undefined;
+  readonly missExitShape:
+    | Map<
+        number,
+        {
+          readonly payloadOffset: number;
+          readonly shapeOffset: number;
+          readonly tagKnown: boolean;
+        }
+      >
+    | undefined;
   readonly elementToDouble: (type: ScalarType, rd: number, rn: number) => void;
   readonly elidedStoreSource: Map<number, number>;
   readonly emit: (i: Instruction) => void;
@@ -430,6 +447,7 @@ export interface BlockEmitContext {
     objReg?: number,
     loadContext?: () => void,
     unneeded?: () => readonly number[],
+    afterCall?: () => void,
   ) => void;
   readonly resultOffset: number;
   readonly resultPointerOffset: number;
@@ -554,6 +572,7 @@ export interface BlockEmitContext {
   ) => void;
   readonly setBlockId: (id: number) => void;
   readonly setCachedNurseryBaseInX16: (v: boolean) => void;
+  readonly setCachedShapePayloadOffset: (offset: number) => void;
   readonly setBatch: (kind: number, total: number) => void;
   readonly setFrameStart: (v: number) => void;
   readonly setSiteIndex: (v: number) => void;
@@ -620,7 +639,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     dispatchDescriptor,
     edgeBranches,
     edgeNurseryBase,
+    edgeShapePayload,
     edgeWords,
+    joinEntryShape,
+    missExitShape,
     elementToDouble,
     elidedStoreSource,
     emit,
@@ -843,6 +865,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     branch,
     setBlockId,
     setCachedNurseryBaseInX16,
+    setCachedShapePayloadOffset,
     setBatch,
     setFrameStart,
     setSiteIndex,
@@ -960,6 +983,11 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       for (const [offset, held] of entry) stackWords.set(offset, held);
       if (!forms.farBranches.has(fn.id) && edgeNurseryBase.get(b.id) === true)
         setCachedNurseryBaseInX16(true);
+      if (!forms.farBranches.has(fn.id)) {
+        const edgeShape = edgeShapePayload.get(b.id);
+        if (edgeShape !== undefined && edgeShape >= 0)
+          setCachedShapePayloadOffset(edgeShape);
+      }
       joins.delete(instructions.length);
       seededEntries.set(b.id, edgeBranches.get(b.id) ?? 0);
       accountedLabels.add(b.id);
@@ -967,6 +995,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         for (const block of labelRun)
           if (block !== undefined) accountedLabels.add(block);
     }
+    const joinShape = joinEntryShape?.get(b.id);
+    if (joinShape !== undefined)
+      setCachedShapePayloadOffset(joinShape.payloadOffset);
     offsets[b.id * 2] = instructions.length * 4;
     joinLabelRun(b.id, false);
     if (tracker !== undefined)
@@ -5840,6 +5871,45 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             emit({ op: "fmov-d-x", rd: item.reg, rn: 17 });
           }
         }
+      }
+      const exitReload = missExitShape?.get(b.id);
+      if (exitReload !== undefined) {
+        if (exitReload.tagKnown) {
+          rawLoad(10, exitReload.payloadOffset);
+          emit({
+            op: "ldr",
+            width: 64,
+            rt: 17,
+            rn: 10,
+            offset: exitReload.shapeOffset,
+          });
+        } else {
+          generalPair(9, exitReload.payloadOffset - 8, true);
+          emit({
+            op: "sub-imm",
+            width: 64,
+            rd: "zr",
+            rn: 9,
+            immediate: 5,
+            shift: 0,
+            setFlags: true,
+          });
+          const notObj = instructions.length;
+          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          emit({
+            op: "ldr",
+            width: 64,
+            rt: 17,
+            rn: 10,
+            offset: exitReload.shapeOffset,
+          });
+          patchInstruction(notObj, {
+            op: "b.cond",
+            condition: "ne",
+            displacement: (instructions.length - notObj) * 4,
+          });
+        }
+        setCachedShapePayloadOffset(exitReload.payloadOffset);
       }
       if (t.target !== nextBlock) branch({ op: "b" }, fn.id, t.target);
     } else if (

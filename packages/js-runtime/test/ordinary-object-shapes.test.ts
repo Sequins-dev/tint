@@ -585,7 +585,8 @@ test("deep prototype chains, spilled own slots and string primitives cache inlin
   assert.equal(deepSite.inheritedShape, shape(leaf));
   assert.equal(deepSite.inheritedSlot, 0);
   assert.equal(deepSite.inheritedValue, "ok");
-  // Spilled own property encodes negative spill slot bits.
+  // Spilled own property encodes negative spill slot bits and reserves entry 0
+  // exclusively for non-spilled inline slots (`ownShape1..3` hold spills).
   const wide = point(
     object(undefined),
     Array.from({ length: 12 }, (_, i) => "k" + i),
@@ -595,8 +596,17 @@ test("deep prototype chains, spilled own slots and string primitives cache inlin
     lookupCachedScriptProperty(wide, "k10", spillSite, false, stubs, 10),
     wide,
   );
-  assert.equal(spillSite.ownShape, shape(wide));
-  assert.equal(spillSite.ownSlot, inlineSpillSlotBits(0, 6));
+  assert.notEqual(spillSite.ownShape, shape(wide));
+  assert.equal(spillSite.ownShape1, shape(wide));
+  assert.equal(spillSite.ownSlot1, inlineSpillSlotBits(0, 6));
+  // An inline own property still populates entry 0 even after a spill filled entry 1.
+  const narrow = point(object(undefined), ["k10"]);
+  assert.equal(
+    lookupCachedScriptProperty(narrow, "k10", spillSite, false, stubs, 10),
+    narrow,
+  );
+  assert.equal(spillSite.ownShape, shape(narrow));
+  assert.equal(spillSite.ownSlot, inlineSlotBits(10));
   // String primitive prototype method caches under stringPrimitiveShape.
   const strProto = object(undefined);
   createDataProperty<ScriptPropertyKey, unknown>(

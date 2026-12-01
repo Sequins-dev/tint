@@ -238,6 +238,7 @@ export interface GeneralElementEmitContext {
 
 export interface PropertyStoreEmitContext {
   readonly site: number;
+  readonly shapeReg: number;
   readonly siteShapeOffset: number;
   readonly shapeFieldOffset: number;
   readonly epochFieldOffset: number;
@@ -269,6 +270,7 @@ export interface PropertyStoreEmitContext {
     valueOffset: number,
     inline?: boolean,
   ) => void;
+  readonly preserveShapeInX17?: boolean;
   readonly clearStackWords: () => void;
   readonly deleteForwardable: (block: number) => void;
   readonly pushColdStub: (stub: () => void) => void;
@@ -283,6 +285,7 @@ export function emitPolymorphicPropertyStore(
 ): void {
   const {
     site,
+    shapeReg,
     siteShapeOffset,
     shapeFieldOffset,
     epochFieldOffset,
@@ -304,6 +307,7 @@ export function emitPolymorphicPropertyStore(
     rawTarget,
     saveRaw,
     rememberTransitionOrValue,
+    preserveShapeInX17,
     clearStackWords,
     deleteForwardable,
     pushColdStub,
@@ -321,7 +325,7 @@ export function emitPolymorphicPropertyStore(
       op: "sub-reg",
       width: 64,
       rd: "zr",
-      rn: 9,
+      rn: shapeReg,
       rm: 12,
       shift: "lsl",
       amount: 0,
@@ -350,7 +354,7 @@ export function emitPolymorphicPropertyStore(
       compareStoreShape();
       furtherStore = instructionCount();
       emit({ op: "b.cond", condition: "ne", displacement: 0 });
-    } else compare(9, 12);
+    } else compare(shapeReg, 12);
     emit({
       op: "ldr",
       width: 64,
@@ -404,7 +408,7 @@ export function emitPolymorphicPropertyStore(
   } else {
     if (storeEntries === 1) {
       entryPair(siteShapeOffset);
-      compare(9, 12);
+      compare(shapeReg, 12);
       emit({
         op: "ldp",
         width: 64,
@@ -419,7 +423,7 @@ export function emitPolymorphicPropertyStore(
         const at = siteShapeOffset + entry * storeStride;
         entryPair(at);
         if (entry === storeEntries - 1) {
-          compare(9, 12);
+          compare(shapeReg, 12);
           emit({
             op: "ldp",
             width: 64,
@@ -718,6 +722,14 @@ export function emitPolymorphicPropertyStore(
         rn: 10,
         offset: shapeFieldOffset,
       });
+      if (preserveShapeInX17 === true)
+        emit({
+          op: "orr-reg",
+          width: 64,
+          rd: 17,
+          rn: "zr",
+          rm: 14,
+        });
       emit({
         op: "add-reg",
         width: 64,

@@ -420,12 +420,12 @@ function propertyLoadWords(inherited: boolean, spill = false): number[] {
 
 test("a fused four-entry property load tests entries 1-3 in a cold stub", () => {
   const words = propertyLoadWords(false);
-  // CMP x9, x12 once per entry: entry 0 inline, entries 1-3 in the stub.
+  // CMP x17, x12 once per entry: entry 0 inline, entries 1-3 in the stub.
   const compare = encode({
     op: "sub-reg",
     width: 64,
     rd: "zr",
-    rn: 9,
+    rn: 17,
     rm: 12,
     shift: "lsl",
     amount: 0,
@@ -439,6 +439,434 @@ test("a fused four-entry property load tests entries 1-3 in a cold stub", () => 
   // Entry 0's mismatch branches forward past the hit and miss code to the
   // stub, so the stub's compares follow every other instruction of the body.
   assert.ok(at[1]! - at[0]! > 4);
+});
+
+test("own entry-0 fast path omits spill check on polymorphic cold-stub property loads", () => {
+  // Own 4-entry load with spill storage: entry 0 never emits `cmp x13, #0`
+  // on the hot path (spill walk runs only from entries 1..3 in the cold stub).
+  const ownSpill = propertyLoadWords(false, true);
+  const cmpX13Zero = encode({
+    op: "sub-imm",
+    width: 64,
+    rd: "zr",
+    rn: 13,
+    immediate: 0,
+    shift: 0,
+    setFlags: true,
+  });
+  assert.ok(cmpX13Zero.ok);
+  assert.equal(
+    ownSpill.filter((w) => w === cmpX13Zero.value).length,
+    0,
+    "own entry-0 hot path must not emit cmp x13, #0",
+  );
+});
+
+test("consecutive fused property loads on the same receiver reuse x17 internalShape across the join", () => {
+  const siteFields = [];
+  for (let entry = 0; entry < 4; entry++) {
+    const at = 8 + entry * 16;
+    siteFields.push(
+      { offset: at, type: "reference" as const, mutable: true },
+      { offset: at + 8, type: "number" as const, mutable: true },
+    );
+  }
+  const module: ModuleIR = {
+    records: [
+      { byteLength: 16, fields: [] },
+      {
+        byteLength: 48,
+        fields: [
+          { offset: 8, type: "optional-reference", mutable: true },
+          { offset: 16, type: "general", mutable: true },
+          { offset: 32, type: "general", mutable: true },
+        ],
+      },
+      { byteLength: 72, fields: siteFields },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "two_loads",
+        exported: true,
+        parameters: [0, 1, 2],
+        slots: ["general", "reference", "reference", "general"],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              {
+                kind: "property-load",
+                id: 2,
+                object: 0,
+                site: 1,
+                record: 1,
+                field: 1,
+                count: 2,
+                siteRecord: 2,
+                siteField: 0,
+                inherited: false,
+                entries: 4,
+                epochRecord: 3,
+                epochField: 0,
+                ...span,
+              },
+              { kind: "store", slot: 3, value: 2, ...span },
+              { kind: "general-is", id: 3, value: 2, type: "absent", ...span },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 3,
+              consequent: 2,
+              alternate: 1,
+              ...span,
+            },
+          },
+          {
+            // Join block: second load on the SAME receiver slot 0.
+            id: 1,
+            instructions: [
+              { kind: "load", id: 4, slot: 0, ...span },
+              { kind: "load", id: 5, slot: 2, ...span },
+              {
+                kind: "property-load",
+                id: 6,
+                object: 4,
+                site: 5,
+                record: 1,
+                field: 1,
+                count: 2,
+                siteRecord: 2,
+                siteField: 0,
+                inherited: false,
+                entries: 4,
+                epochRecord: 3,
+                epochField: 0,
+                ...span,
+              },
+              { kind: "store", slot: 3, value: 6, ...span },
+              { kind: "general-is", id: 7, value: 6, type: "absent", ...span },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 7,
+              consequent: 4,
+              alternate: 3,
+              ...span,
+            },
+          },
+          {
+            // Cold miss for first load -> jumps to join block 1.
+            id: 2,
+            instructions: [
+              { kind: "general-none", id: 8, ...span },
+              { kind: "store", slot: 3, value: 8, ...span },
+            ],
+            terminator: { kind: "jump", target: 1, ...span },
+          },
+          {
+            id: 3,
+            instructions: [{ kind: "load", id: 9, slot: 3, ...span }],
+            terminator: { kind: "return", value: 9, ...span },
+          },
+          {
+            id: 4,
+            instructions: [{ kind: "general-none", id: 10, ...span }],
+            terminator: { kind: "return", value: 10, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  const result = emitModule(module, {});
+  assert.ok(result.ok, JSON.stringify(result));
+  const view = new DataView(result.value.code.buffer),
+    fn = result.value.functions[0]!;
+  const words: number[] = [];
+  for (let offset = fn.offset; offset < fn.offset + fn.byteLength; offset += 4)
+    words.push(view.getUint32(offset, true));
+  const ldrShape = encode({ op: "ldr", width: 64, rt: 17, rn: 10, offset: 8 });
+  const cmpShape = encode({
+    op: "sub-reg",
+    width: 64,
+    rd: "zr",
+    rn: 17,
+    rm: 12,
+    shift: "lsl",
+    amount: 0,
+    setFlags: true,
+  });
+  assert.ok(ldrShape.ok && cmpShape.ok);
+  const shapeLoads = words.flatMap((w, i) => (w === ldrShape.value ? [i] : []));
+  const shapeCmps = words.flatMap((w, i) => (w === cmpShape.value ? [i] : []));
+  // Two hot entry-0 compares happen BEFORE the cold miss block reloads x17;
+  // there is only ONE `ldr x17, [x10, #8]` before the second hot compare!
+  assert.equal(shapeCmps.length, 8);
+  const hotShapeLoads = shapeLoads.filter((idx) => idx < shapeCmps[1]!);
+  assert.equal(hotShapeLoads.length, 1);
+  // And the cold miss block emits the second `ldr x17, [x10, #8]` after the hot path.
+  assert.equal(shapeLoads.length, 2);
+});
+
+test("consecutive fused property loads reuse x17 across a hit bridge and record:read join", () => {
+  const span = { start: 0, end: 0 };
+  const siteFields = [];
+  for (let i = 0; i < 4; i++) {
+    const at = 8 + i * 16;
+    siteFields.push(
+      { offset: at, type: "reference" as const, mutable: true },
+      { offset: at + 8, type: "number" as const, mutable: true },
+    );
+  }
+  const module: ModuleIR = {
+    records: [
+      { byteLength: 16, fields: [] },
+      {
+        byteLength: 48,
+        fields: [
+          { offset: 8, type: "optional-reference", mutable: true },
+          { offset: 16, type: "general", mutable: true },
+          { offset: 32, type: "general", mutable: true },
+        ],
+      },
+      { byteLength: 72, fields: siteFields },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "two_loads_bridge",
+        exported: true,
+        parameters: [0, 1, 2],
+        slots: ["general", "reference", "reference", "general", "reference"],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              {
+                kind: "property-load",
+                id: 2,
+                object: 0,
+                site: 1,
+                record: 1,
+                field: 1,
+                count: 2,
+                siteRecord: 2,
+                siteField: 0,
+                inherited: false,
+                entries: 4,
+                epochRecord: 3,
+                epochField: 0,
+                ...span,
+              },
+              { kind: "store", slot: 3, value: 2, ...span },
+              { kind: "general-is", id: 3, value: 2, type: "absent", ...span },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 3,
+              consequent: 2,
+              alternate: 1,
+              ...span,
+            },
+          },
+          {
+            // Single-pred hit bridge jumping to join block 3.
+            id: 1,
+            instructions: [],
+            terminator: { kind: "jump", target: 3, ...span },
+          },
+          {
+            // Cold miss for first load -> jumps to join block 3.
+            id: 2,
+            instructions: [
+              { kind: "general-none", id: 8, ...span },
+              { kind: "store", slot: 3, value: 8, ...span },
+            ],
+            terminator: { kind: "jump", target: 3, ...span },
+          },
+          {
+            // Join block: loads next IC site via record:read into slot 4.
+            id: 3,
+            instructions: [{ kind: "load", id: 4, slot: 2, ...span }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 4,
+              record: 4,
+              field: 0,
+              slot: 4,
+              consequent: 4,
+              alternate: 6,
+              ...span,
+            },
+          },
+          {
+            // Single-pred successor block: second load on the SAME receiver slot 0.
+            id: 4,
+            instructions: [
+              { kind: "load", id: 5, slot: 0, ...span },
+              { kind: "load", id: 6, slot: 4, ...span },
+              {
+                kind: "property-load",
+                id: 7,
+                object: 5,
+                site: 6,
+                record: 1,
+                field: 1,
+                count: 2,
+                siteRecord: 2,
+                siteField: 0,
+                inherited: false,
+                entries: 4,
+                epochRecord: 3,
+                epochField: 0,
+                ...span,
+              },
+              { kind: "store", slot: 3, value: 7, ...span },
+              { kind: "general-is", id: 9, value: 7, type: "absent", ...span },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 9,
+              consequent: 6,
+              alternate: 5,
+              ...span,
+            },
+          },
+          {
+            id: 5,
+            instructions: [{ kind: "load", id: 10, slot: 3, ...span }],
+            terminator: { kind: "return", value: 10, ...span },
+          },
+          {
+            id: 6,
+            instructions: [{ kind: "general-none", id: 11, ...span }],
+            terminator: { kind: "return", value: 11, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  const result = emitModule(module, {});
+  assert.ok(result.ok, JSON.stringify(result));
+  const view = new DataView(result.value.code.buffer),
+    fn = result.value.functions[0]!;
+  const words: number[] = [];
+  for (let offset = fn.offset; offset < fn.offset + fn.byteLength; offset += 4)
+    words.push(view.getUint32(offset, true));
+  const ldrShape = encode({ op: "ldr", width: 64, rt: 17, rn: 10, offset: 8 });
+  const cmpShape = encode({
+    op: "sub-reg",
+    width: 64,
+    rd: "zr",
+    rn: 17,
+    rm: 12,
+    shift: "lsl",
+    amount: 0,
+    setFlags: true,
+  });
+  assert.ok(ldrShape.ok && cmpShape.ok);
+  const shapeLoads = words.flatMap((w, i) => (w === ldrShape.value ? [i] : []));
+  const shapeCmps = words.flatMap((w, i) => (w === cmpShape.value ? [i] : []));
+  assert.equal(shapeCmps.length, 8);
+  const hotShapeLoads = shapeLoads.filter((idx) => idx < shapeCmps[1]!);
+  assert.equal(hotShapeLoads.length, 1);
+  assert.equal(shapeLoads.length, 2);
+});
+
+test("four-argument script entry uses a single fast-path arity guard instead of per-arg cascade", () => {
+  const module: ModuleIR = {
+    records: [],
+    functions: [
+      {
+        id: 0,
+        name: "four_args",
+        exported: false,
+        scriptEntry: true,
+        parameters: [0, 1, 2, 3],
+        slots: [
+          "general",
+          "general",
+          "general",
+          "optional-reference",
+          "general",
+        ],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "constant", id: 0, value: 0, ...span },
+              { kind: "script-argument", id: 1, index: 0, ...span },
+              { kind: "constant", id: 2, value: 1, ...span },
+              { kind: "script-argument", id: 3, index: 2, ...span },
+              { kind: "constant", id: 4, value: 2, ...span },
+              { kind: "script-argument", id: 5, index: 4, ...span },
+              { kind: "constant", id: 6, value: 3, ...span },
+              { kind: "script-argument", id: 7, index: 6, ...span },
+              { kind: "store", slot: 4, value: 7, ...span },
+              { kind: "load", id: 8, slot: 4, ...span },
+            ],
+            terminator: { kind: "return", value: 8, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  const result = emitModule(module, {});
+  assert.ok(result.ok, JSON.stringify(result));
+  const view = new DataView(result.value.code.buffer),
+    fn = result.value.functions[0]!;
+  const words: number[] = [];
+  for (let offset = fn.offset; offset < fn.offset + fn.byteLength; offset += 4)
+    words.push(view.getUint32(offset, true));
+  const cmpX17Eq4 = encode({
+    op: "sub-imm",
+    width: 64,
+    rd: "zr",
+    rn: 17,
+    immediate: 4,
+    shift: 0,
+    setFlags: true,
+  });
+  const cmpX17Eq1 = encode({
+    op: "sub-imm",
+    width: 64,
+    rd: "zr",
+    rn: 17,
+    immediate: 1,
+    shift: 0,
+    setFlags: true,
+  });
+  assert.ok(cmpX17Eq4.ok && cmpX17Eq1.ok);
+  const at4 = words.indexOf(cmpX17Eq4.value);
+  const at1 = words.indexOf(cmpX17Eq1.value);
+  assert.ok(at4 >= 0, "expected fast-path cmp x17, #4");
+  assert.ok(
+    at1 > at4,
+    "short-arg cascade (cmp x17, #1) must live in the cold stub after the fast-path cmp x17, #4",
+  );
 });
 
 test("an inherited entry with slot 0 selects its direct cached value", () => {

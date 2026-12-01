@@ -3153,6 +3153,7 @@ function emitModuleForms(
     objReg: number = 9,
     loadContext?: () => void,
     unneeded?: () => readonly number[],
+    afterCall?: () => void,
   ): void {
     if (cachedNurseryBaseInX16 && defer !== undefined) {
       emit({
@@ -3187,6 +3188,7 @@ function emitModuleForms(
           });
         if (loadContext !== undefined) loadContext();
         callHelper("remember-object");
+        if (afterCall !== undefined) afterCall();
         const back = instructions.length;
         for (const skip of skips)
           patchInstruction(skip, {
@@ -3241,6 +3243,7 @@ function emitModuleForms(
         });
         const skips = unneeded === undefined ? [] : unneeded();
         callHelper("remember-object");
+        if (afterCall !== undefined) afterCall();
         const back = instructions.length;
         for (const skip of skips)
           patchInstruction(skip, {
@@ -3256,6 +3259,7 @@ function emitModuleForms(
     emit({ op: "b.cond", condition: "cs", displacement: 0 });
     const skips = unneeded === undefined ? [] : unneeded();
     callHelper("remember-object");
+    if (afterCall !== undefined) afterCall();
     const done = instructions.length;
     for (const skip of skips)
       patchInstruction(skip, {
@@ -3738,6 +3742,7 @@ function emitModuleForms(
   // island veneers that only relay an already recorded edge.
   const edgeWords = new Map<number, Map<number, number>>(),
     edgeNurseryBase = new Map<number, boolean>(),
+    edgeShapePayload = new Map<number, number>(),
     edgeBranches = new Map<number, number>(),
     seededEntries = new Map<number, number>(),
     veneerFixups = new Set<number>();
@@ -3748,6 +3753,7 @@ function emitModuleForms(
       for (const [offset, held] of stackWords) words.set(offset, held);
       edgeWords.set(block, words);
       edgeNurseryBase.set(block, cachedNurseryBaseInX16);
+      edgeShapePayload.set(block, cachedShapePayloadOffset);
     } else {
       const disagreeing: number[] = [];
       for (const [offset, held] of known)
@@ -3755,6 +3761,8 @@ function emitModuleForms(
       for (const offset of disagreeing)
         if (offset !== undefined) known.delete(offset);
       if (!cachedNurseryBaseInX16) edgeNurseryBase.set(block, false);
+      if (edgeShapePayload.get(block) !== cachedShapePayloadOffset)
+        edgeShapePayload.set(block, -1);
     }
     if (isBranch) edgeBranches.set(block, (edgeBranches.get(block) ?? 0) + 1);
   }
@@ -3767,12 +3775,19 @@ function emitModuleForms(
   /** Whether x16 currently holds the generational nursery base address (or 0
    * when generational GC is unpublished). */
   let cachedNurseryBaseInX16: boolean = false;
+  /** Frame payload word offset (`slotOffset + 8`) whose ordinary object
+   * `internalShape` is currently cached in x17, or -1. */
+  let cachedShapePayloadOffset: number = -1;
+  /** Callee-saved GP register (>= 19) homing `cachedShapePayloadOffset`, or -1. */
+  let cachedShapeReg: number = -1;
   let lastFloatSpillOffset: number = -1;
   let lastFloatSpillReg: number = -1;
   function clearWordCaches(): void {
     cachedArrayDataReg = -1;
     cachedArrayDataVal = -1;
     cachedNurseryBaseInX16 = false;
+    cachedShapePayloadOffset = -1;
+    cachedShapeReg = -1;
     lastFloatSpillOffset = -1;
     lastFloatSpillReg = -1;
     if (stackWords.size > 0) stackWords.clear();
@@ -3782,6 +3797,10 @@ function emitModuleForms(
     if (register === 15 || register === cachedArrayDataReg)
       cachedArrayDataReg = -1;
     if (register === 16) cachedNurseryBaseInX16 = false;
+    if (register === 17 || register === cachedShapeReg) {
+      cachedShapePayloadOffset = -1;
+      cachedShapeReg = -1;
+    }
     for (const [offset, held] of stackWords)
       if (held === register) stackWords.delete(offset);
   }
@@ -3915,6 +3934,10 @@ function emitModuleForms(
           lastJoin < instructions.length
         )
           return;
+        if (offset === cachedShapePayloadOffset) {
+          cachedShapePayloadOffset = -1;
+          cachedShapeReg = -1;
+        }
         emitWord(i);
         if (typeof rt === "number") stackWords.set(offset, rt);
         else stackWords.delete(offset);
@@ -3954,6 +3977,13 @@ function emitModuleForms(
           lastJoin < instructions.length
         )
           return;
+        if (
+          offset === cachedShapePayloadOffset ||
+          offset + 8 === cachedShapePayloadOffset
+        ) {
+          cachedShapePayloadOffset = -1;
+          cachedShapeReg = -1;
+        }
         lastFloatSpillOffset = -1;
         lastFloatSpillReg = -1;
         emitWord(i);
@@ -3965,6 +3995,10 @@ function emitModuleForms(
       }
     }
     if (i.op === "str-d" && i.rn === "sp") {
+      if (i.offset === cachedShapePayloadOffset) {
+        cachedShapePayloadOffset = -1;
+        cachedShapeReg = -1;
+      }
       emitWord(i);
       stackWords.delete(i.offset);
       if (i.offset <= 32760) {
@@ -4000,6 +4034,10 @@ function emitModuleForms(
       i.op === "str-d" ||
       (i.op === "stp-d" && i.rn !== "sp" && i.rn !== 17)
     ) {
+      if (i.op === "str" || i.op === "stp") {
+        cachedShapePayloadOffset = -1;
+        cachedShapeReg = -1;
+      }
       emitWord(i);
       return;
     }
@@ -5406,9 +5444,12 @@ function emitModuleForms(
           });
       }
       // A conditional branch writes no register: the fallthrough keeps the
-      // words its edge was recorded with (and x16's cached nursery base).
+      // words its edge was recorded with (and x16's cached nursery base, plus
+      // x17's cached receiver shape).
       const kept = new Map<number, number>(),
-        keptNursery = cachedNurseryBaseInX16;
+        keptNursery = cachedNurseryBaseInX16,
+        keptShapePayload = cachedShapePayloadOffset,
+        keptShapeReg = cachedShapeReg;
       if (localBlock !== undefined)
         for (const [offset, held] of stackWords) kept.set(offset, held);
       if (branch.op === "b.cond")
@@ -5426,6 +5467,8 @@ function emitModuleForms(
       }
       for (const [offset, held] of kept) stackWords.set(offset, held);
       if (keptNursery) cachedNurseryBaseInX16 = true;
+      cachedShapePayloadOffset = keptShapePayload;
+      cachedShapeReg = keptShapeReg;
       return;
     }
     // Long form: conditional A64 branches reach only 1 MiB. Keep their
@@ -5527,10 +5570,12 @@ function emitModuleForms(
       return;
     }
     trapSites.push({ index: instructions.length, branch });
-    // A trap guard writes no register: its fallthrough keeps cached words and
-    // the nursery base in x16.
+    // A trap guard writes no register: its fallthrough keeps cached words,
+    // the nursery base in x16, and the cached receiver shape in x17.
     const kept = new Map<number, number>(),
-      keptNursery = cachedNurseryBaseInX16;
+      keptNursery = cachedNurseryBaseInX16,
+      keptShapePayload = cachedShapePayloadOffset,
+      keptShapeReg = cachedShapeReg;
     for (const [offset, held] of stackWords) kept.set(offset, held);
     if (branch.op === "b.cond")
       emit({ op: "b.cond", condition: branch.condition, displacement: 0 });
@@ -5544,6 +5589,8 @@ function emitModuleForms(
     else throw "trap branch invariant";
     for (const [offset, held] of kept) stackWords.set(offset, held);
     if (keptNursery) cachedNurseryBaseInX16 = true;
+    cachedShapePayloadOffset = keptShapePayload;
+    cachedShapeReg = keptShapeReg;
   }
   /** Between blocks, once the oldest pending trap site is half a conditional
    * range away, emit `b +8; brk #3` and point the pending sites there, so
@@ -8169,6 +8216,7 @@ function emitModuleForms(
           functionFixups = fixups.length;
         edgeWords.clear();
         edgeNurseryBase.clear();
+        edgeShapePayload.clear();
         edgeBranches.clear();
         seededEntries.clear();
         veneerFixups.clear();
@@ -8344,12 +8392,19 @@ function emitModuleForms(
         const needsExtraActualSlots =
           fn.scriptEntry === true &&
           (needsActivationArguments || readsExtraActuals);
+        const expectedActualCount =
+          fn.scriptEntry !== true
+            ? 0
+            : Math.min(
+                scriptActualRegisterPairs,
+                Math.max(0, scriptPlan.maxConstArg + 1),
+              );
         const scriptActualSlotsInFrame =
           fn.scriptEntry !== true
             ? 0
-            : needsExtraActualSlots
+            : needsActivationArguments || scriptPlan.readsDynamicArg
               ? scriptActualRegisterPairs
-              : gpSpillCount;
+              : expectedActualCount;
         // A script entry's activation record, then its actual count and
         // register actuals (abi.ts activationRecordBytes).
         const activationOffset =
@@ -8371,10 +8426,15 @@ function emitModuleForms(
           scriptPlan.callCount <= 64 &&
           (scriptActualSlotsInFrame === 0 ||
             scriptArgumentsOffset + (scriptActualSlotsInFrame - 1) * 16 <= 504);
+        const deferZeroFrom = Math.max(
+          scriptGpActualRegisterPairs,
+          expectedActualCount,
+        );
         const deferExtraActualZeroing =
           lazyActivation &&
           needsExtraActualSlots &&
-          !readsExtraActuals &&
+          !scriptPlan.readsDynamicArg &&
+          deferZeroFrom < scriptActualRegisterPairs &&
           !scriptPlan.hasNonCallSafepoint;
         let cursor = localsOffset;
         const slotOffsets: number[] = [];
@@ -10218,14 +10278,14 @@ function emitModuleForms(
               width: 64,
               rd: "zr",
               rn: 17,
-              immediate: scriptGpActualRegisterPairs,
+              immediate: deferZeroFrom,
               shift: 0,
               setFlags: true,
             });
             const alreadySpilled = instructions.length;
             emit({ op: "b.cond", condition: "hi", displacement: 0 });
             for (
-              let i: number = scriptGpActualRegisterPairs;
+              let i: number = deferZeroFrom;
               i < scriptActualRegisterPairs;
               i++
             )
@@ -10370,16 +10430,13 @@ function emitModuleForms(
                 displacement: (instructions.length - done) * 4,
               });
             };
-            if (
-              !coldStubsAvailable() ||
-              scriptPlan.readsDynamicArg ||
-              readsExtraActuals
-            ) {
+            if (!coldStubsAvailable() || scriptPlan.readsDynamicArg) {
               emitFullSpillCascade();
-            } else if (!needsExtraActualSlots) {
-              // Frame only holds slots 0..scriptActualSlotsInFrame-1 (<= 3),
-              // and neither GC nor `arguments` observes higher actuals:
-              // fast path handles x17 >= scriptActualSlotsInFrame.
+            } else if (!needsActivationArguments) {
+              // Frame only holds slots 0..scriptActualSlotsInFrame-1, and
+              // neither GC nor `arguments` observes higher actuals: a single
+              // fast-path guard handles `x17 >= scriptActualSlotsInFrame` with
+              // straight-line spills (short-arg cascade runs in a cold stub).
               const coldBranch = instructions.length;
               const useCbz = scriptActualSlotsInFrame === 1;
               if (useCbz) {
@@ -10398,11 +10455,20 @@ function emitModuleForms(
               }
               const branchIndex = useCbz ? coldBranch : coldBranch + 1;
               for (let i = 0; i < scriptActualSlotsInFrame; i++) {
-                generalPair(
-                  scriptFirstActualRegister + i * 2,
-                  scriptArgumentsOffset + i * 16,
-                  false,
-                );
+                if (i < scriptGpActualRegisterPairs) {
+                  generalPair(
+                    scriptFirstActualRegister + i * 2,
+                    scriptArgumentsOffset + i * 16,
+                    false,
+                  );
+                } else {
+                  scriptActualPair(
+                    i,
+                    scriptArgumentsOffset + i * 16,
+                    false,
+                    16,
+                  );
+                }
               }
               const resumeAt = instructions.length;
               stackWords.clear();
@@ -10434,15 +10500,13 @@ function emitModuleForms(
             } else {
               // Frame holds all 7 register actual slots (for activation /
               // `arguments`); fast path specializes for exact expected arity
-              // (0..3) and moves under/over-arity spilling to a cold stub.
-              const expected = Math.min(
-                scriptGpActualRegisterPairs,
-                Math.max(0, scriptPlan.maxConstArg + 1),
-              );
+              // (0..7) and moves under/over-arity spilling to a cold stub.
+              const expected = expectedActualCount;
               const zeroUpper = deferExtraActualZeroing
-                ? scriptGpActualRegisterPairs
+                ? deferZeroFrom
                 : scriptActualSlotsInFrame;
               const useCbnz = expected === 0;
+              const useCc = expected === scriptActualRegisterPairs;
               const coldBranch = instructions.length;
               if (useCbnz) {
                 emit({ op: "cbnz", width: 64, rt: 17, displacement: 0 });
@@ -10456,15 +10520,28 @@ function emitModuleForms(
                   shift: 0,
                   setFlags: true,
                 });
-                emit({ op: "b.cond", condition: "ne", displacement: 0 });
+                emit({
+                  op: "b.cond",
+                  condition: useCc ? "cc" : "ne",
+                  displacement: 0,
+                });
               }
               const branchIndex = useCbnz ? coldBranch : coldBranch + 1;
               for (let i = 0; i < expected; i++) {
-                generalPair(
-                  scriptFirstActualRegister + i * 2,
-                  scriptArgumentsOffset + i * 16,
-                  false,
-                );
+                if (i < scriptGpActualRegisterPairs) {
+                  generalPair(
+                    scriptFirstActualRegister + i * 2,
+                    scriptArgumentsOffset + i * 16,
+                    false,
+                  );
+                } else {
+                  scriptActualPair(
+                    i,
+                    scriptArgumentsOffset + i * 16,
+                    false,
+                    16,
+                  );
+                }
               }
               for (let i = expected; i < zeroUpper; i++) {
                 zeroScriptActualSlot(i);
@@ -10483,7 +10560,7 @@ function emitModuleForms(
                       }
                     : {
                         op: "b.cond",
-                        condition: "ne",
+                        condition: useCc ? "cc" : "ne",
                         displacement: (instructions.length - branchIndex) * 4,
                       },
                 );
@@ -15944,6 +16021,500 @@ function emitModuleForms(
           viewValueTokens.set(id, token);
           return token;
         }
+        const canCacheShape =
+          hasScriptOps && !forms.farBranches.has(fn.id) && frameBytes <= 32760;
+        const setCachedShape = (payloadOffset: number): void => {
+          if (payloadOffset < 0 || !canCacheShape) {
+            cachedShapePayloadOffset = -1;
+            cachedShapeReg = -1;
+            return;
+          }
+          cachedShapePayloadOffset = payloadOffset;
+          const home = scalarRegisters?.[payloadOffset / 8] ?? 0;
+          cachedShapeReg = home >= 32 ? home - 32 : -1;
+        };
+        let shapeProducerIds: Set<number> | undefined = undefined;
+        let joinEntryShape:
+          | Map<
+              number,
+              { readonly payloadOffset: number; readonly shapeOffset: number }
+            >
+          | undefined = undefined;
+        let missExitShape:
+          | Map<
+              number,
+              {
+                readonly payloadOffset: number;
+                readonly shapeOffset: number;
+                readonly tagKnown: boolean;
+              }
+            >
+          | undefined = undefined;
+        if (canCacheShape && allowColdStubs && functionIrInstructions <= 4096) {
+          const nBlocks = fn.blocks.length;
+          const generalLoadSlot = new Map<number, number>();
+          const prodIds = new Set<number>();
+          const isShapeSafeOp = (
+            inst: IRInstruction,
+            protectedOffset: number,
+          ): boolean => {
+            if (inst.kind === "store") {
+              const so = slotOffset(inst.slot);
+              return (
+                so !== protectedOffset &&
+                so + 8 !== protectedOffset &&
+                so !== protectedOffset + 8
+              );
+            }
+            return (
+              inst.kind === "load" ||
+              inst.kind === "constant" ||
+              inst.kind === "string-literal" ||
+              inst.kind === "reference-none" ||
+              inst.kind === "general-none" ||
+              inst.kind === "closure-environment" ||
+              inst.kind === "record-read" ||
+              inst.kind === "general-is" ||
+              inst.kind === "general-wrap" ||
+              (inst.kind === "general-value" && inst.unchecked === true)
+            );
+          };
+          const isForwardShapeSafeOp = (
+            inst: IRInstruction,
+            protectedOffset: number,
+          ): boolean =>
+            isShapeSafeOp(inst, protectedOffset) ||
+            inst.kind === "unary" ||
+            inst.kind === "binary";
+          for (const blk of fn.blocks) {
+            if (blk === undefined) continue;
+            for (const inst of blk.instructions) {
+              if (
+                inst !== undefined &&
+                inst.kind === "load" &&
+                fn.slots[inst.slot] === "general" &&
+                value(inst.id).offset === slotOffset(inst.slot)
+              ) {
+                generalLoadSlot.set(inst.id, inst.slot);
+              }
+            }
+          }
+          // Mark same-block property-store producers that directly precede
+          // another access on the same receiver.
+          for (const blk of fn.blocks) {
+            if (blk === undefined) continue;
+            let activeStoreId = -1;
+            let activeBaseOff = -1;
+            let activeSlot = -1;
+            let activeObj = -1;
+            let activeRecord = -1;
+            for (const inst of blk.instructions) {
+              if (inst === undefined) continue;
+              if (
+                inst.kind === "property-load" ||
+                inst.kind === "property-store"
+              ) {
+                const off = value(inst.object).offset;
+                const sl = generalLoadSlot.get(inst.object) ?? -1;
+                if (
+                  activeStoreId >= 0 &&
+                  inst.record === activeRecord &&
+                  off === activeBaseOff &&
+                  (activeSlot >= 0
+                    ? sl === activeSlot
+                    : inst.object === activeObj)
+                ) {
+                  prodIds.add(activeStoreId);
+                }
+                if (inst.kind === "property-store") {
+                  activeStoreId = inst.id;
+                  activeBaseOff = off;
+                  activeSlot = sl;
+                  activeObj = inst.object;
+                  activeRecord = inst.record;
+                } else {
+                  activeStoreId = -1;
+                }
+              } else if (
+                activeStoreId >= 0 &&
+                !isForwardShapeSafeOp(inst, activeBaseOff)
+              ) {
+                activeStoreId = -1;
+              }
+            }
+          }
+          if (fusedAccesses !== undefined && fusedAccesses.size > 0) {
+            const layoutPos = new Int32Array(nBlocks);
+            layoutPos.fill(-1);
+            for (let li = 0; li < layout.length; li++) {
+              const bid = layout[li];
+              if (bid !== undefined) layoutPos[bid] = li;
+            }
+            const predLists: number[][] = [];
+            for (let bi = 0; bi < nBlocks; bi++) predLists.push([]);
+            const excTargets = new Set<number>();
+            for (const blk of fn.blocks) {
+              if (blk === undefined) continue;
+              if (blk.exception !== undefined)
+                excTargets.add(blk.exception.target);
+              for (const succ of blockSuccessors(blk)) {
+                if (succ !== undefined) {
+                  const pl = predLists[succ];
+                  if (pl !== undefined && pl.indexOf(blk.id) < 0)
+                    pl.push(blk.id);
+                }
+              }
+            }
+            const jMap = new Map<
+              number,
+              { readonly payloadOffset: number; readonly shapeOffset: number }
+            >();
+            const mMap = new Map<
+              number,
+              {
+                readonly payloadOffset: number;
+                readonly shapeOffset: number;
+                readonly tagKnown: boolean;
+              }
+            >();
+            for (const jBlk of fn.blocks) {
+              if (
+                jBlk === undefined ||
+                jBlk.id === fn.entry ||
+                excTargets.has(jBlk.id)
+              )
+                continue;
+              const jPreds = predLists[jBlk.id];
+              if (jPreds === undefined || jPreds.length < 2) continue;
+              // Classify predecessors of J into hot fused producers sharing a
+              // single receiver and cold miss blocks that jump directly to J.
+              const hotMisses = new Set<number>();
+              const hotOpIds: number[] = [];
+              const coldPredIds: number[] = [];
+              let baseOff = -1;
+              let slotS = -1;
+              let objValId = -1;
+              let op1Record = -1;
+              let allHotTagKnown = true;
+              let ok = true;
+              for (const pId of jPreds) {
+                if (pId === undefined) continue;
+                const pBlk = fn.blocks[pId];
+                if (pBlk === undefined) {
+                  ok = false;
+                  break;
+                }
+                const pTerm = pBlk.terminator;
+                // Resolve a direct fused hit edge (`pId`) or a single-pred
+                // shape-safe bridge block (`gpId -> pId -> jBlk`).
+                let branchBlockId = -1;
+                let branchTargetId = -1;
+                let bridgeBlk: IRBlock | undefined = undefined;
+                const directPf = fusedAccesses.get(pId);
+                if (
+                  directPf !== undefined &&
+                  directPf.test !== undefined &&
+                  directPf.hit === jBlk.id &&
+                  pTerm.kind === "branch"
+                ) {
+                  branchBlockId = pId;
+                  branchTargetId = jBlk.id;
+                } else if (pTerm.kind === "jump" && pTerm.target === jBlk.id) {
+                  const pPreds = predLists[pId];
+                  if (pPreds !== undefined && pPreds.length === 1) {
+                    const gpId = pPreds[0];
+                    if (gpId !== undefined) {
+                      const gpBlk = fn.blocks[gpId];
+                      const gpPf = fusedAccesses.get(gpId);
+                      if (
+                        gpBlk !== undefined &&
+                        gpPf !== undefined &&
+                        gpPf.test !== undefined &&
+                        gpPf.hit === pId &&
+                        gpBlk.terminator.kind === "branch"
+                      ) {
+                        branchBlockId = gpId;
+                        branchTargetId = pId;
+                        bridgeBlk = pBlk;
+                      }
+                    }
+                  }
+                }
+                let accessBlk: IRBlock | undefined = undefined;
+                let accessBlockId = -1;
+                let accessId = -1;
+                let accessMiss = -1;
+                if (branchBlockId >= 0) {
+                  const pf = fusedAccesses.get(branchBlockId);
+                  const brBlk = fn.blocks[branchBlockId];
+                  if (pf !== undefined && brBlk !== undefined) {
+                    if (pf.access !== undefined) {
+                      accessBlk = brBlk;
+                      accessBlockId = branchBlockId;
+                      accessId = pf.access;
+                      accessMiss = pf.miss;
+                    } else {
+                      const bPreds = predLists[branchBlockId];
+                      if (bPreds !== undefined && bPreds.length === 1) {
+                        const srcId = bPreds[0];
+                        if (srcId !== undefined) {
+                          const srcPf = fusedAccesses.get(srcId);
+                          const srcBlk = fn.blocks[srcId];
+                          if (
+                            srcBlk !== undefined &&
+                            srcPf !== undefined &&
+                            srcPf.access !== undefined &&
+                            srcPf.hit === branchTargetId &&
+                            srcPf.miss === pf.miss
+                          ) {
+                            accessBlk = srcBlk;
+                            accessBlockId = srcId;
+                            accessId = srcPf.access;
+                            accessMiss = srcPf.miss;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                if (accessBlk !== undefined && accessId >= 0) {
+                  let foundOpId = -1;
+                  let foundBase = -1;
+                  let foundSlot = -1;
+                  let foundObj = -1;
+                  let foundRecord = -1;
+                  let foundTagKnown = false;
+                  let afterOp1 = false;
+                  for (const pOp of accessBlk.instructions) {
+                    if (pOp === undefined) continue;
+                    if (afterOp1) {
+                      if (!isShapeSafeOp(pOp, foundBase)) {
+                        foundOpId = -1;
+                        break;
+                      }
+                      continue;
+                    }
+                    if (
+                      (pOp.kind === "property-load" ||
+                        pOp.kind === "property-store") &&
+                      pOp.id === accessId
+                    ) {
+                      // A property-store producer needs its cold stub active
+                      // when accessBlk is emitted (true whenever miss follows).
+                      if (
+                        pOp.kind === "property-store" &&
+                        (layoutPos[accessMiss] ?? -1) <=
+                          (layoutPos[accessBlockId] ?? -1)
+                      ) {
+                        foundOpId = -1;
+                        break;
+                      }
+                      foundOpId = pOp.id;
+                      foundBase = value(pOp.object).offset;
+                      foundSlot = generalLoadSlot.get(pOp.object) ?? -1;
+                      foundObj = pOp.object;
+                      foundRecord = pOp.record;
+                      foundTagKnown = knownObjectTag?.has(pOp.id) === true;
+                      afterOp1 = true;
+                    }
+                  }
+                  if (foundOpId >= 0 && bridgeBlk !== undefined) {
+                    for (const brOp of bridgeBlk.instructions) {
+                      if (
+                        brOp !== undefined &&
+                        !isShapeSafeOp(brOp, foundBase)
+                      ) {
+                        foundOpId = -1;
+                        break;
+                      }
+                    }
+                  }
+                  if (foundOpId >= 0) {
+                    if (baseOff < 0) {
+                      baseOff = foundBase;
+                      slotS = foundSlot;
+                      objValId = foundObj;
+                      op1Record = foundRecord;
+                      allHotTagKnown = foundTagKnown;
+                    } else if (
+                      baseOff !== foundBase ||
+                      op1Record !== foundRecord ||
+                      (slotS >= 0 ? slotS !== foundSlot : objValId !== foundObj)
+                    ) {
+                      ok = false;
+                      break;
+                    } else {
+                      allHotTagKnown = allHotTagKnown && foundTagKnown;
+                    }
+                    hotOpIds.push(foundOpId);
+                    hotMisses.add(accessMiss);
+                    continue;
+                  }
+                }
+                if (pTerm.kind === "jump" && pTerm.target === jBlk.id) {
+                  coldPredIds.push(pId);
+                } else {
+                  ok = false;
+                  break;
+                }
+              }
+              if (
+                !ok ||
+                hotOpIds.length === 0 ||
+                coldPredIds.length === 0 ||
+                baseOff < 0
+              )
+                continue;
+              const shapeField = module.records?.[op1Record]?.fields[0];
+              if (shapeField === undefined || shapeField.offset > 32760)
+                continue;
+              const payloadOffset = baseOff + 8;
+              const shapeOffset = shapeField.offset;
+              // Check cold predecessors have no conflicting reload already.
+              for (const cid of coldPredIds) {
+                if (cid === undefined) continue;
+                const existing = mMap.get(cid);
+                if (
+                  existing !== undefined &&
+                  (existing.payloadOffset !== payloadOffset ||
+                    existing.shapeOffset !== shapeOffset ||
+                    existing.tagKnown !== allHotTagKnown)
+                ) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (!ok) continue;
+              // Verify every cold predecessor is reached only from the hot
+              // producers' cold miss edges (never a hot back-edge).
+              const coldReachable = new Set<number>(hotMisses);
+              const coldQueue: number[] = [];
+              for (const hm of hotMisses) coldQueue.push(hm);
+              for (
+                let qi = 0;
+                qi < coldQueue.length && coldReachable.size < 24;
+                qi++
+              ) {
+                const cur = coldQueue[qi];
+                if (cur === undefined) continue;
+                const curBlk = fn.blocks[cur];
+                if (curBlk === undefined) continue;
+                for (const succ of blockSuccessors(curBlk)) {
+                  if (
+                    succ === undefined ||
+                    succ === jBlk.id ||
+                    coldReachable.has(succ)
+                  )
+                    continue;
+                  const sp = predLists[succ];
+                  if (sp === undefined || sp.length === 0) continue;
+                  let allCold = true;
+                  for (const pp of sp) {
+                    if (pp === undefined || !coldReachable.has(pp)) {
+                      allCold = false;
+                      break;
+                    }
+                  }
+                  if (allCold) {
+                    coldReachable.add(succ);
+                    coldQueue.push(succ);
+                  }
+                }
+              }
+              let allColdValid = true;
+              for (const cid of coldPredIds) {
+                if (cid === undefined || !coldReachable.has(cid)) {
+                  allColdValid = false;
+                  break;
+                }
+              }
+              if (!allColdValid) continue;
+              // Walk forward from J through non-clobbering single-entry bridge
+              // blocks (e.g. `record:read` loading the next IC site, `jump`,
+              // or `branch`) to verify a same-receiver access consumes x17.
+              let foundConsumer = false;
+              const fwdVisited = new Set<number>();
+              fwdVisited.add(jBlk.id);
+              const fwdQueue: number[] = [jBlk.id];
+              for (
+                let fi = 0;
+                fi < fwdQueue.length && fwdVisited.size <= 8 && !foundConsumer;
+                fi++
+              ) {
+                const curId = fwdQueue[fi];
+                if (curId === undefined) continue;
+                const curBlk = fn.blocks[curId];
+                if (curBlk === undefined) continue;
+                let blockSafe = true;
+                for (const inst of curBlk.instructions) {
+                  if (inst === undefined) continue;
+                  if (
+                    inst.kind === "property-load" ||
+                    inst.kind === "property-store"
+                  ) {
+                    const off = value(inst.object).offset;
+                    const sl = generalLoadSlot.get(inst.object) ?? -1;
+                    if (
+                      inst.record === op1Record &&
+                      off === baseOff &&
+                      (slotS >= 0 ? sl === slotS : inst.object === objValId)
+                    ) {
+                      foundConsumer = true;
+                    }
+                    blockSafe = false;
+                    break;
+                  }
+                  if (!isForwardShapeSafeOp(inst, baseOff)) {
+                    blockSafe = false;
+                    break;
+                  }
+                }
+                if (foundConsumer || !blockSafe) continue;
+                const curTerm = curBlk.terminator;
+                const enqueueIfSingle = (target: number): void => {
+                  if (fwdVisited.has(target) || excTargets.has(target)) return;
+                  const tp = predLists[target];
+                  if (tp === undefined || tp.length !== 1) return;
+                  fwdVisited.add(target);
+                  fwdQueue.push(target);
+                };
+                if (curTerm.kind === "jump") {
+                  enqueueIfSingle(curTerm.target);
+                } else if (
+                  curTerm.kind === "record" &&
+                  curTerm.operation === "read"
+                ) {
+                  const ro = slotOffset(curTerm.slot);
+                  if (
+                    ro !== baseOff &&
+                    ro + 8 !== baseOff &&
+                    ro !== baseOff + 8
+                  )
+                    enqueueIfSingle(curTerm.consequent);
+                } else if (curTerm.kind === "branch") {
+                  enqueueIfSingle(curTerm.consequent);
+                  enqueueIfSingle(curTerm.alternate);
+                }
+              }
+              if (!foundConsumer) continue;
+              jMap.set(jBlk.id, { payloadOffset, shapeOffset });
+              const missInfo = {
+                payloadOffset,
+                shapeOffset,
+                tagKnown: allHotTagKnown,
+              };
+              for (const cid of coldPredIds) {
+                if (cid !== undefined) mMap.set(cid, missInfo);
+              }
+              for (const hid of hotOpIds) prodIds.add(hid);
+            }
+            if (jMap.size > 0) {
+              joinEntryShape = jMap;
+              missExitShape = mMap;
+            }
+          }
+          if (prodIds.size > 0) shapeProducerIds = prodIds;
+        }
         let cachedObjectOpsCtx: ObjectOpsEmitContext | undefined = undefined;
         function objectOpsCtx(): ObjectOpsEmitContext {
           if (cachedObjectOpsCtx !== undefined) return cachedObjectOpsCtx;
@@ -16006,6 +16577,10 @@ function emitModuleForms(
             storedAsInteger,
             trapIf,
             wantsInteger,
+            canCacheShape,
+            shapeProducerIds,
+            getCachedShapePayloadOffset: () => cachedShapePayloadOffset,
+            setCachedShapePayloadOffset: setCachedShape,
           };
           cachedObjectOpsCtx = created;
           return created;
@@ -16135,7 +16710,10 @@ function emitModuleForms(
           dispatchDescriptor,
           edgeBranches,
           edgeNurseryBase,
+          edgeShapePayload,
           edgeWords,
+          joinEntryShape,
+          missExitShape,
           elementToDouble,
           elidedStoreSource,
           emit,
@@ -16364,6 +16942,7 @@ function emitModuleForms(
           setCachedNurseryBaseInX16: (v) => {
             cachedNurseryBaseInX16 = v;
           },
+          setCachedShapePayloadOffset: setCachedShape,
           setBatch: (kind, total) => {
             currentBatchKind = kind;
             currentBatchTotal = total;

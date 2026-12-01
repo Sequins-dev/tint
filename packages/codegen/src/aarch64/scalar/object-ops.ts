@@ -92,12 +92,17 @@ export interface ObjectOpsEmitContext {
     objReg?: number,
     loadContext?: () => void,
     unneeded?: () => readonly number[],
+    afterCall?: () => void,
   ) => void;
   readonly saveRaw: (rt: number, id: number) => void;
   readonly slotOffset: (slot: number) => number;
   readonly storedAsInteger: (id: number) => boolean;
   readonly trapIf: (branch: Branch) => void;
   readonly wantsInteger: (id: number) => boolean;
+  readonly canCacheShape: boolean;
+  readonly shapeProducerIds: Set<number> | undefined;
+  readonly getCachedShapePayloadOffset: () => number;
+  readonly setCachedShapePayloadOffset: (offset: number) => void;
 }
 
 export function emitRecordNew(
@@ -541,6 +546,10 @@ export function emitPropertyAccess(
     rememberObject,
     saveRaw,
     trapIf,
+    canCacheShape,
+    shapeProducerIds,
+    getCachedShapePayloadOffset,
+    setCachedShapePayloadOffset,
   } = ctx;
   switch (op.kind) {
     case "property-load":
@@ -600,6 +609,10 @@ export function emitPropertyAccess(
           offsets[fusedMiss * 2] === undefined ||
           !forwardable.has(fusedMiss));
       const tagKnown = knownObjectTag?.has(op.id) === true;
+      const objPayloadOffset = value(op.object).offset + 8;
+      const shapeReg = canCacheShape ? 17 : 9;
+      const shapeHit =
+        canCacheShape && getCachedShapePayloadOffset() === objPayloadOffset;
       const stringCold =
         !tagKnown &&
         op.kind === "property-load" &&
@@ -612,14 +625,15 @@ export function emitPropertyAccess(
         if (op.kind === "property-load" && op.inherited && epochAt + 16 > 4088)
           throw "property cache layout invariant";
         site = rawRegister(op.site, 11);
-        rawLoad(10, value(op.object).offset + 8);
-        emit({
-          op: "ldr",
-          width: 64,
-          rt: 9,
-          rn: 10,
-          offset: shapeField.offset,
-        });
+        rawLoad(10, objPayloadOffset);
+        if (!shapeHit)
+          emit({
+            op: "ldr",
+            width: 64,
+            rt: shapeReg,
+            rn: 10,
+            offset: shapeField.offset,
+          });
       } else {
         site = rawRegister(op.site, 11);
         generalPair(9, value(op.object).offset, true);
@@ -638,13 +652,14 @@ export function emitPropertyAccess(
             if (fusedMiss !== undefined) forwardable.delete(fusedMiss);
             stringBranch = instructions.length;
             emit({ op: "b.cond", condition: "ne", displacement: 0 });
-            emit({
-              op: "ldr",
-              width: 64,
-              rt: 9,
-              rn: 10,
-              offset: shapeField.offset,
-            });
+            if (!shapeHit)
+              emit({
+                op: "ldr",
+                width: 64,
+                rt: shapeReg,
+                rn: 10,
+                offset: shapeField.offset,
+              });
             shapeReadyAt = instructions.length;
             stackWords.clear();
           } else {
@@ -663,7 +678,7 @@ export function emitPropertyAccess(
             emit({
               op: "ldr",
               width: 64,
-              rt: 9,
+              rt: shapeReg,
               rn: site,
               offset: epochAt + 16,
             });
@@ -674,13 +689,14 @@ export function emitPropertyAccess(
               condition: "eq",
               displacement: (instructions.length - isObj) * 4,
             });
-            emit({
-              op: "ldr",
-              width: 64,
-              rt: 9,
-              rn: 10,
-              offset: shapeField.offset,
-            });
+            if (!shapeHit)
+              emit({
+                op: "ldr",
+                width: 64,
+                rt: shapeReg,
+                rn: 10,
+                offset: shapeField.offset,
+              });
             patchInstruction(doneShape, {
               op: "b",
               displacement: (instructions.length - doneShape) * 4,
@@ -698,13 +714,14 @@ export function emitPropertyAccess(
             setFlags: true,
           });
           miss();
-          emit({
-            op: "ldr",
-            width: 64,
-            rt: 9,
-            rn: 10,
-            offset: shapeField.offset,
-          });
+          if (!shapeHit)
+            emit({
+              op: "ldr",
+              width: 64,
+              rt: shapeReg,
+              rn: 10,
+              offset: shapeField.offset,
+            });
         }
       }
       /** x12/x13 = the shape and word index of the entry at `at`. */
@@ -798,7 +815,7 @@ export function emitPropertyAccess(
             op: "sub-reg",
             width: 64,
             rd: "zr",
-            rn: 9,
+            rn: shapeReg,
             rm: 12,
             shift: "lsl",
             amount: 0,
@@ -813,6 +830,7 @@ export function emitPropertyAccess(
           op.inherited &&
           useColdStubs &&
           siteShape.offset + (op.entries - 1) * stride + 16 <= 496;
+        const directOwnCold = !op.inherited && cold && spillField !== undefined;
         const directOffset = directGeneralTarget?.get(op.id);
         if (directOffset !== undefined)
           emittedDirectStore[valueIds.intern(op.id)] = 1;
@@ -833,6 +851,7 @@ export function emitPropertyAccess(
           loadValueAt = -1;
         const spillCold =
           !directInheritedCold &&
+          !directOwnCold &&
           spillField !== undefined &&
           coldStubsAvailable();
         function emitSpillWalk(): void {
@@ -912,7 +931,7 @@ export function emitPropertyAccess(
             compareShape();
             further = instructions.length;
             emit({ op: "b.cond", condition: "ne", displacement: 0 });
-          } else compare(9, 12);
+          } else compare(shapeReg, 12);
           ownOrSpillBranches.push(instructions.length);
           emit({ op: "cbnz", width: 64, rt: 13, displacement: 0 });
           emit({
@@ -939,14 +958,14 @@ export function emitPropertyAccess(
               compareShape();
               further = instructions.length;
               emit({ op: "b.cond", condition: "ne", displacement: 0 });
-            } else compare(9, 12);
+            } else compare(shapeReg, 12);
             if (op.inherited) valueAddressOf(siteShape.offset);
           } else
             for (let entry = 0; entry < op.entries; entry++) {
               const at = siteShape.offset + entry * stride;
               entryPair(at);
               if (entry === op.entries - 1) {
-                compare(9, 12);
+                compare(shapeReg, 12);
                 if (op.inherited) valueAddressOf(at);
                 break;
               }
@@ -970,7 +989,7 @@ export function emitPropertyAccess(
           hitAt = instructions.length;
           // A join: the further entries branch here.
           if (cold) stackWords.clear();
-          if (spillField !== undefined) {
+          if (spillField !== undefined && !directOwnCold) {
             if (spillCold) {
               // Use `cmp x13, #0; b.mi` (±1 MiB) instead of `tbnz`
               // (±32 KiB) so large script functions keep cold stubs;
@@ -1144,7 +1163,7 @@ export function emitPropertyAccess(
             emit({
               op: "ldr",
               width: 64,
-              rt: 9,
+              rt: shapeReg,
               rn: siteReg,
               offset: stringShapeOffset,
             });
@@ -1172,6 +1191,7 @@ export function emitPropertyAccess(
               displacement: (instructions.length - further) * 4,
             });
             stackWords.clear();
+            const ownColdHits: number[] = [];
             for (let entry = 1; entry < entries; entry++) {
               const at = first + entry * stride;
               entryPair(at);
@@ -1199,31 +1219,66 @@ export function emitPropertyAccess(
                   displacement: (absentAt - missed) * 4,
                 });
               }
-              if (directInheritedCold) {
-                ownOrSpillBranches.push(instructions.length);
-                emit({ op: "cbnz", width: 64, rt: 13, displacement: 0 });
-                emit({
-                  op: "ldp",
-                  width: 64,
-                  rt: dst0,
-                  rt2: dst1,
-                  rn: site,
-                  offset: at + 16,
-                  mode: "offset",
+              if (directOwnCold) {
+                if (entry < entries - 1) {
+                  ownColdHits.push(instructions.length);
+                  emit({ op: "b", displacement: 0 });
+                }
+              } else {
+                if (directInheritedCold) {
+                  ownOrSpillBranches.push(instructions.length);
+                  emit({ op: "cbnz", width: 64, rt: 13, displacement: 0 });
+                  emit({
+                    op: "ldp",
+                    width: 64,
+                    rt: dst0,
+                    rt2: dst1,
+                    rn: site,
+                    offset: at + 16,
+                    mode: "offset",
+                  });
+                } else if (inherited) valueAddressOf(at);
+                const back = instructions.length;
+                emit({ op: "b", displacement: 0 });
+                farBranch(back, {
+                  op: "b",
+                  displacement: (returnAt - back) * 4,
                 });
-              } else if (inherited) valueAddressOf(at);
-              const back = instructions.length;
-              emit({ op: "b", displacement: 0 });
-              farBranch(back, {
-                op: "b",
-                displacement: (returnAt - back) * 4,
-              });
+              }
               if (next >= 0)
                 patchInstruction(next, {
                   op: "b.cond",
                   condition: "ne",
                   displacement: (instructions.length - next) * 4,
                 });
+            }
+            if (directOwnCold) {
+              for (const h of ownColdHits)
+                patchInstruction(h, {
+                  op: "b",
+                  displacement: (instructions.length - h) * 4,
+                });
+              const notSpill = instructions.length;
+              emit({ op: "tbz", rt: 13, bit: 63, displacement: 0 });
+              emitSpillWalk();
+              const spillBack = instructions.length;
+              emit({ op: "b", displacement: 0 });
+              farBranch(spillBack, {
+                op: "b",
+                displacement: (loadValueAt - spillBack) * 4,
+              });
+              patchInstruction(notSpill, {
+                op: "tbz",
+                rt: 13,
+                bit: 63,
+                displacement: (instructions.length - notSpill) * 4,
+              });
+              const inlineBack = instructions.length;
+              emit({ op: "b", displacement: 0 });
+              farBranch(inlineBack, {
+                op: "b",
+                displacement: (hitAt - inlineBack) * 4,
+              });
             }
           });
         }
@@ -1309,6 +1364,9 @@ export function emitPropertyAccess(
               displacement: (loadValueAt - back) * 4,
             });
           });
+        if (canCacheShape && (fusedMiss !== undefined || tagKnown))
+          setCachedShapePayloadOffset(objPayloadOffset);
+        else setCachedShapePayloadOffset(-1);
         break;
       }
       const epochField =
@@ -1321,9 +1379,22 @@ export function emitPropertyAccess(
         storeValTag === 1 ||
         storeValTag === 2 ||
         storeValTag === 4;
+      const preserveStoreShape =
+        canCacheShape && useColdStubs && shapeProducerIds?.has(op.id) === true;
+      const reloadStoreShape = (): void => {
+        rawLoad(10, objPayloadOffset);
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 17,
+          rn: 10,
+          offset: shapeField.offset,
+        });
+      };
       emitPolymorphicPropertyStore(
         {
           site,
+          shapeReg,
           siteShapeOffset: siteShape.offset,
           shapeFieldOffset: shapeField.offset,
           epochFieldOffset: epochField.offset,
@@ -1353,8 +1424,11 @@ export function emitPropertyAccess(
               inline === true ? undefined : deferRememberSlow(),
               10,
               (): void => rawLoad(10, contextOffset),
+              undefined,
+              preserveStoreShape ? reloadStoreShape : undefined,
             );
           },
+          preserveShapeInX17: preserveStoreShape,
           clearStackWords: (): void => {
             stackWords.clear();
           },
@@ -1367,6 +1441,8 @@ export function emitPropertyAccess(
         },
         op,
       );
+      if (preserveStoreShape) setCachedShapePayloadOffset(objPayloadOffset);
+      else setCachedShapePayloadOffset(-1);
       break;
     }
     default:
