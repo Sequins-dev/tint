@@ -623,6 +623,7 @@ function withForeignRuntimes(
   }
   let nodeFfi = false,
     nodeBuffer = false,
+    nodeUtilTypes = false,
     nodeProcess = false,
     nodeScheduling = false,
     nodePathCwd = false,
@@ -641,6 +642,7 @@ function withForeignRuntimes(
   if (
     ids.has(foreignRuntimeModules.nodeFfi) ||
     ids.has(foreignRuntimeModules.nodeBuffer) ||
+    ids.has(foreignRuntimeModules.nodeUtilTypes) ||
     ids.has(foreignRuntimeModules.nodeProcess) ||
     ids.has(foreignRuntimeModules.nodeProcessState) ||
     ids.has(scheduling) ||
@@ -673,6 +675,7 @@ function withForeignRuntimes(
     const reachable = sourceDependencyClosure(roots, resolve);
     nodeFfi = reachable.includes(foreignRuntimeModules.nodeFfi);
     nodeBuffer = reachable.includes(foreignRuntimeModules.nodeBuffer);
+    nodeUtilTypes = reachable.includes(foreignRuntimeModules.nodeUtilTypes);
     nodeProcess =
       reachable.includes(foreignRuntimeModules.nodeProcess) ||
       reachable.includes(foreignRuntimeModules.nodeProcessState);
@@ -700,6 +703,7 @@ function withForeignRuntimes(
     libraries.length === 0 &&
     !nodeFfi &&
     !nodeBuffer &&
+    !nodeUtilTypes &&
     !nodeProcess &&
     !nodeScheduling &&
     !nodeModuleHost &&
@@ -856,7 +860,13 @@ function withForeignRuntimes(
       retainedExports: retained,
     });
   }
-  if (!nodeFfi && !nodeBuffer && !nodeProcess && !nodeScheduling)
+  if (
+    !nodeFfi &&
+    !nodeBuffer &&
+    !nodeUtilTypes &&
+    !nodeProcess &&
+    !nodeScheduling
+  )
     return { ...request, runtimes };
   const included = withNodeRuntimes(
     request,
@@ -864,6 +874,7 @@ function withForeignRuntimes(
     runtimes,
     nodeFfi,
     nodeBuffer,
+    nodeUtilTypes,
     nodeProcess,
     nodeScheduling,
   );
@@ -1021,6 +1032,7 @@ function withNodeRuntimes(
   runtimes: RuntimeSource[],
   nodeFfi: boolean,
   nodeBuffer: boolean,
+  nodeUtilTypes: boolean,
   nodeProcess: boolean,
   nodeScheduling: boolean,
 ): CompileRequest {
@@ -1084,7 +1096,8 @@ function withNodeRuntimes(
         hostBindings.push(binding);
     }
   }
-  if (!nodeFfi && !nodeBuffer) return { ...request, runtimes, hostBindings };
+  if (!nodeFfi && !nodeBuffer && !nodeUtilTypes)
+    return { ...request, runtimes, hostBindings };
   if (nodeFfi)
     retain({
       module: foreignRuntimeModules.nodeFfi,
@@ -1095,6 +1108,12 @@ function withNodeRuntimes(
     retain({
       module: foreignRuntimeModules.nodeBuffer,
       namespace: "node-buffer",
+      retainedExports: [],
+    });
+  if (nodeUtilTypes)
+    retain({
+      module: foreignRuntimeModules.nodeUtilTypes,
+      namespace: "node-util-types",
       retainedExports: [],
     });
   const recordBindings = (request.recordBindings ?? []).slice();
@@ -3385,6 +3404,11 @@ function checkApplication(
           exported.linkedName,
           exported.name === "Buffer" ? "callable" : "value",
         );
+    } else if (exported.module === foreignRuntimeModules.nodeUtilTypes) {
+      realmImports.set(
+        exported.linkedName,
+        exported.name === "default" ? "value" : "callable",
+      );
     }
   }
   const checked = checkClosureModule(specialized.value, {

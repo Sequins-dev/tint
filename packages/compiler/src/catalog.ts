@@ -3631,6 +3631,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/util-types.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/util.ts",
       packageId: "native-runtime",
     },

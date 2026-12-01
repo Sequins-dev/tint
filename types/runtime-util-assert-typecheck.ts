@@ -7,6 +7,7 @@ import util, {
   promisify,
   TextEncoder as NodeEncoder,
 } from "node:util";
+import utilTypes, { isMap, isProxy, isUint8Array } from "node:util/types";
 
 declare const value: string | undefined;
 assert(value);
@@ -34,7 +35,28 @@ const decoded: string = new StringDecoder("base64").write(
 );
 const raw: Uint8Array = query.unescapeBuffer("%ff");
 const formatted: string = util.inspect(raw);
-void [code, count, quiet, pending, decoded, formatted, args.tokens];
+const sharedTypes: typeof util.types = utilTypes;
+declare const unknownValue: unknown;
+if (isMap(unknownValue)) {
+  const mapSize: number = unknownValue.size;
+  void mapSize;
+}
+if (isUint8Array(unknownValue)) {
+  const viewLength: number = unknownValue.byteLength;
+  void viewLength;
+}
+const proxied: boolean = isProxy(unknownValue);
+void [
+  code,
+  count,
+  quiet,
+  pending,
+  decoded,
+  formatted,
+  args.tokens,
+  sharedTypes,
+  proxied,
+];
 // @ts-expect-error Decoders accept byte views or strings.
 new StringDecoder().write(123);
 // @ts-expect-error Option kinds are literal types.

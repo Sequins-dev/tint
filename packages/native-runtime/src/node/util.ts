@@ -1,3 +1,4 @@
+import types from "node:util/types";
 import { codedError, invalidArgument } from "./coded-errors.ts";
 import { deepCompare } from "./value-comparison.ts";
 import { format, formatWithOptions, inspect } from "./util-inspect.ts";
@@ -22,6 +23,7 @@ export {
   parseArgs,
   parseEnv,
   promisify,
+  types,
 };
 const Encoder = TextEncoder;
 const Decoder = TextDecoder;
@@ -76,90 +78,6 @@ export function inherits(
   Object.setPrototypeOf(child, prototype);
 }
 
-const tag = Object.prototype.toString;
-function tagged(value: unknown, name: string): boolean {
-  return (
-    ((typeof value === "object" && value !== null) ||
-      typeof value === "function") &&
-    tag.call(value) === "[object " + name + "]"
-  );
-}
-const typedArrayNames = [
-  "Int8Array",
-  "Uint8Array",
-  "Uint8ClampedArray",
-  "Int16Array",
-  "Uint16Array",
-  "Int32Array",
-  "Uint32Array",
-  "Float16Array",
-  "Float32Array",
-  "Float64Array",
-  "BigInt64Array",
-  "BigUint64Array",
-];
-function isTypedArray(value: unknown): boolean {
-  return ArrayBuffer.isView(value) && !tagged(value, "DataView");
-}
-export const types = {
-  isAnyArrayBuffer: (value: unknown): boolean =>
-    tagged(value, "ArrayBuffer") || tagged(value, "SharedArrayBuffer"),
-  isArrayBuffer: (value: unknown): boolean => tagged(value, "ArrayBuffer"),
-  isSharedArrayBuffer: (value: unknown): boolean =>
-    tagged(value, "SharedArrayBuffer"),
-  isArrayBufferView: ArrayBuffer.isView,
-  isArgumentsObject: (value: unknown): boolean => tagged(value, "Arguments"),
-  isAsyncFunction: (value: unknown): boolean =>
-    typeof value === "function" && tagged(value, "AsyncFunction"),
-  isBigIntObject: (value: unknown): boolean => tagged(value, "BigInt"),
-  isBooleanObject: (value: unknown): boolean => tagged(value, "Boolean"),
-  isBoxedPrimitive(value: unknown): boolean {
-    return (
-      typeof value === "object" &&
-      value !== null &&
-      [
-        "[object BigInt]",
-        "[object Boolean]",
-        "[object Number]",
-        "[object String]",
-        "[object Symbol]",
-      ].includes(tag.call(value))
-    );
-  },
-  isDataView: (value: unknown): boolean =>
-    ArrayBuffer.isView(value) && tagged(value, "DataView"),
-  isDate: (value: unknown): boolean => tagged(value, "Date"),
-  isGeneratorFunction: (value: unknown): boolean =>
-    typeof value === "function" &&
-    (tagged(value, "GeneratorFunction") ||
-      tagged(value, "AsyncGeneratorFunction")),
-  isGeneratorObject: (value: unknown): boolean =>
-    tagged(value, "Generator") || tagged(value, "AsyncGenerator"),
-  isMap: (value: unknown): boolean => tagged(value, "Map"),
-  isMapIterator: (value: unknown): boolean => tagged(value, "Map Iterator"),
-  isModuleNamespaceObject: (value: unknown): boolean => tagged(value, "Module"),
-  isNativeError: (value: unknown): boolean => value instanceof Error,
-  isNumberObject: (value: unknown): boolean => tagged(value, "Number"),
-  isPromise: (value: unknown): boolean => tagged(value, "Promise"),
-  isRegExp: (value: unknown): boolean => tagged(value, "RegExp"),
-  isSet: (value: unknown): boolean => tagged(value, "Set"),
-  isSetIterator: (value: unknown): boolean => tagged(value, "Set Iterator"),
-  isStringObject: (value: unknown): boolean => tagged(value, "String"),
-  isSymbolObject: (value: unknown): boolean => tagged(value, "Symbol"),
-  isTypedArray,
-  isWeakMap: (value: unknown): boolean => tagged(value, "WeakMap"),
-  isWeakSet: (value: unknown): boolean => tagged(value, "WeakSet"),
-};
-for (const name of typedArrayNames) {
-  if (name === undefined) continue;
-  Object.defineProperty(types, "is" + name, {
-    value: (value: unknown): boolean =>
-      isTypedArray(value) && tagged(value, name),
-    enumerable: true,
-    configurable: true,
-    writable: true,
-  });
-}
 export const isArray = Array.isArray;
 
 export function stripVTControlCharacters(value: string): string {
