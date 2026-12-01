@@ -191,3 +191,51 @@ test("direct-eval sites keep a stable typed lowering contract", () => {
     "62e1d280d68e80e534f389822a3714ee558438c777f80c92f805685484178402",
   );
 });
+
+test("outer computed reads probe packedGeneralElement first for object-array patterns while keeping packedNumberElement first for numeric loops", () => {
+  const probeOrder = (source: string) => {
+    const parsed = parseScript(createSourceTextView(source));
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    const lowered = lowering.lowerScript(parsed.value, source, {
+      nativeScriptCalls: true,
+    });
+    assert.ok(lowered.ok, JSON.stringify(lowered));
+    const order: string[] = [];
+    rewriteModule(lowered.value, {
+      expression(expression) {
+        if (expression.kind === "call") {
+          const name =
+            expression.callee.kind === "identifier"
+              ? expression.callee.name
+              : expression.callee.kind === "member"
+                ? expression.callee.property
+                : undefined;
+          if (
+            name === "packedNumberElement" ||
+            name === "packedGeneralElement" ||
+            name === "packedAnyElement"
+          )
+            order.push(name);
+        }
+        return expression;
+      },
+    });
+    return order;
+  };
+  assert.deepEqual(probeOrder("function f(items, i) { return items[i].x; }"), [
+    "packedGeneralElement",
+    "packedNumberElement",
+  ]);
+  assert.deepEqual(
+    probeOrder("function f(list, i) { return list[i & 1].add(i); }"),
+    ["packedGeneralElement", "packedNumberElement"],
+  );
+  assert.deepEqual(
+    probeOrder("function f(scene, i) { return scene.shapes[i]; }"),
+    ["packedNumberElement", "packedGeneralElement"],
+  );
+  assert.deepEqual(probeOrder("function f(values, i) { return values[i]; }"), [
+    "packedNumberElement",
+    "packedGeneralElement",
+  ]);
+});

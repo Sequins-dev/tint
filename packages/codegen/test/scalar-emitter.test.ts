@@ -869,6 +869,74 @@ test("four-argument script entry uses a single fast-path arity guard instead of 
   );
 });
 
+test("five-argument leaf script entry pipelines FP-pair spills across x10..x13 without storing arg count", () => {
+  const module: ModuleIR = {
+    records: [],
+    functions: [
+      {
+        id: 0,
+        name: "five_args",
+        exported: false,
+        scriptEntry: true,
+        parameters: [0, 1, 2, 3],
+        slots: [
+          "general",
+          "general",
+          "general",
+          "optional-reference",
+          "general",
+        ],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "constant", id: 0, value: 0, ...span },
+              { kind: "script-argument", id: 1, index: 0, ...span },
+              { kind: "constant", id: 2, value: 1, ...span },
+              { kind: "script-argument", id: 3, index: 2, ...span },
+              { kind: "constant", id: 4, value: 2, ...span },
+              { kind: "script-argument", id: 5, index: 4, ...span },
+              { kind: "constant", id: 6, value: 3, ...span },
+              { kind: "script-argument", id: 7, index: 6, ...span },
+              { kind: "constant", id: 8, value: 4, ...span },
+              { kind: "script-argument", id: 9, index: 8, ...span },
+              { kind: "store", slot: 4, value: 9, ...span },
+              { kind: "load", id: 10, slot: 4, ...span },
+            ],
+            terminator: { kind: "return", value: 10, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  const result = emitModule(module, {});
+  assert.ok(result.ok, JSON.stringify(result));
+  const view = new DataView(result.value.code.buffer),
+    fn = result.value.functions[0]!;
+  const words: number[] = [];
+  for (let offset = fn.offset; offset < fn.offset + fn.byteLength; offset += 4)
+    words.push(view.getUint32(offset, true));
+  const fmovX10D0 = encode({ op: "fmov-x-d", rd: 10, rn: 0 });
+  const fmovX12D2 = encode({ op: "fmov-x-d", rd: 12, rn: 2 });
+  assert.ok(fmovX10D0.ok && fmovX12D2.ok);
+  const atD0 = words.indexOf(fmovX10D0.value);
+  const atD2 = words.indexOf(fmovX12D2.value);
+  assert.ok(
+    atD0 >= 0 && atD2 > atD0,
+    "expected pipelined fmov x10, d0 and fmov x12, d2",
+  );
+  // No `str x17, [sp, #imm]` should be emitted in the fast path (leaf 5-arg
+  // entry never reads scriptCountOffset).
+  const strX17SpMask = 0xffc003ff;
+  const strX17SpPat = 0xf90003f1; // STR x17, [sp, #uimm]
+  const hotStrX17 = words
+    .slice(0, atD2)
+    .filter((word) => (word & strX17SpMask) >>> 0 === strX17SpPat);
+  assert.equal(hotStrX17.length, 0);
+});
+
 test("an inherited entry with slot 0 selects its direct cached value", () => {
   // On cold-stub targets, inherited slot 0 falls straight through to a direct
   // ldp from `[site, #first+16]` after `cbnz x13, ownOrSpillColdStub`, removing

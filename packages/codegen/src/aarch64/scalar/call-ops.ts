@@ -1082,6 +1082,72 @@ export function emitCallOp(
               generalPair(location.index, offset, true);
             else rawLoad(location.index, offset);
           }
+          // Load FP-carried actuals (3..6 -> d0..d7) BEFORE GP actuals
+          // (0..2 -> x10..x15) so x10..x15 are free as GP pair scratch:
+          // each extra actual uses one `ldp` (staying in the GP domain to
+          // avoid Apple Silicon cross-domain forwarding stalls) and all
+          // `ldp`s issue before `fmov`s to maximize ILP.
+          const extraActuals = Math.min(
+            actuals.length,
+            scriptActualRegisterPairs,
+          );
+          if (extraActuals > scriptGpActualRegisterPairs) {
+            const firstBatchEnd = Math.min(
+              extraActuals,
+              scriptGpActualRegisterPairs + scriptGpActualRegisterPairs,
+            );
+            for (
+              let i: number = scriptGpActualRegisterPairs;
+              i < firstBatchEnd;
+              i++
+            ) {
+              const argument = actuals[i];
+              if (argument === undefined) throw "script operand invariant";
+              if (zeroValues[valueIds.intern(argument)] === 1) continue;
+              const gp =
+                scriptFirstActualRegister +
+                (i - scriptGpActualRegisterPairs) * 2;
+              generalPair(gp, value(argument).offset, true);
+            }
+            for (
+              let i: number = scriptGpActualRegisterPairs;
+              i < firstBatchEnd;
+              i++
+            ) {
+              const argument = actuals[i];
+              if (argument === undefined) throw "script operand invariant";
+              const d = (i - scriptGpActualRegisterPairs) * 2;
+              if (zeroValues[valueIds.intern(argument)] === 1) {
+                emit({ op: "fmov-d-x", rd: d, rn: "zr" });
+                emit({ op: "fmov-d-x", rd: d + 1, rn: "zr" });
+              } else {
+                const gp = scriptFirstActualRegister + d;
+                emit({ op: "fmov-d-x", rd: d, rn: gp });
+                emit({ op: "fmov-d-x", rd: d + 1, rn: gp + 1 });
+              }
+            }
+            for (let i: number = firstBatchEnd; i < extraActuals; i++) {
+              const argument = actuals[i];
+              if (argument === undefined) throw "script operand invariant";
+              const d = (i - scriptGpActualRegisterPairs) * 2;
+              if (zeroValues[valueIds.intern(argument)] === 1) {
+                emit({ op: "fmov-d-x", rd: d, rn: "zr" });
+                emit({ op: "fmov-d-x", rd: d + 1, rn: "zr" });
+              } else {
+                generalPair(
+                  scriptFirstActualRegister,
+                  value(argument).offset,
+                  true,
+                );
+                emit({ op: "fmov-d-x", rd: d, rn: scriptFirstActualRegister });
+                emit({
+                  op: "fmov-d-x",
+                  rd: d + 1,
+                  rn: scriptFirstActualRegister + 1,
+                });
+              }
+            }
+          }
           const gpActuals = Math.min(
             actuals.length,
             scriptGpActualRegisterPairs,
@@ -1098,25 +1164,6 @@ export function emitCallOp(
             } else {
               const offset = value(argument).offset;
               generalPair(register, offset, true);
-            }
-          }
-          const extraActuals = Math.min(
-            actuals.length,
-            scriptActualRegisterPairs,
-          );
-          for (
-            let i: number = scriptGpActualRegisterPairs;
-            i < extraActuals;
-            i++
-          ) {
-            const argument = actuals[i];
-            if (argument === undefined) throw "script operand invariant";
-            if (zeroValues[valueIds.intern(argument)] === 1) {
-              const d = (i - scriptGpActualRegisterPairs) * 2;
-              emit({ op: "fmov-d-x", rd: d, rn: "zr" });
-              emit({ op: "fmov-d-x", rd: d + 1, rn: "zr" });
-            } else {
-              scriptActualPair(i, value(argument).offset, true, 17);
             }
           }
           if (!listFolded) {

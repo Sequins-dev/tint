@@ -1499,6 +1499,11 @@ interface AssignmentReference extends Span {
    * it, so the key is converted once; reconverting a property key is
    * unobservable. */
   readonly retainedKey?: boolean;
+  /** Prefer probing packedGeneralElement before packedNumberElement when the
+   * computed read directly feeds a member access (`arr[i].prop`, `arr[i].m()`),
+   * so object-array reads skip a failing numeric probe while preserving
+   * packedNumberElement first for numeric array loops and `obj.arr[i]` reads. */
+  readonly preferGeneralElement?: boolean;
   readonly superReceiver?: Expression;
   readonly privateName?: Expression;
   readonly shapeGroup?: {
@@ -5532,6 +5537,42 @@ function lowerScriptEntry(
       alternate: undefined,
     });
   }
+  /** `name = ` the packed general element (IR general-element-load natively,
+   * without a numberCount pre-check), else `fallback()`. Used when the read is
+   * likely targeting an object array (`arr[i].prop`, `obj.arr[i]`) so hot
+   * object-element reads skip both `packedNumberElement` and `numberCount`
+   * probes completely. */
+  function readGeneralElement(
+    name: string,
+    base: Expression,
+    key: Expression,
+    fallback: () => void,
+    span: Span,
+  ): void {
+    usesElementAccess = true;
+    statements.push(
+      assignTo(
+        name,
+        runtimeCall(
+          "packedGeneralElement",
+          [id("$errors"), base, elementIndex(key, span)],
+          span,
+        ),
+        span,
+      ),
+    );
+    statements.push({
+      ...at(span),
+      kind: "if",
+      test: runtimeCall(
+        "absentElementValue",
+        [id(name, span), id("$errors")],
+        span,
+      ),
+      consequent: block(nestedStatements(fallback), span),
+      alternate: undefined,
+    });
+  }
   /** Overwrite the packed number element (IR element-store natively) or
    * packed general element (IR general-element-store natively), else PutValue
    * through the runtime (which also appends at the count in place when nothing
@@ -5593,6 +5634,7 @@ function lowerScriptEntry(
     base: Expression,
     key: Expression,
     span: Span,
+    preferGeneral: boolean = false,
   ): Expression {
     const slow = (): Expression =>
       runtimeCall(
@@ -5609,6 +5651,64 @@ function lowerScriptEntry(
     const result = temporary(id("undefined", span), true, true);
     if (result.kind !== "identifier") throw "element read temporary invariant";
     const name = result.name;
+    const emitNonPackedFallback = (index: Expression): void => {
+      const text = base.kind === "identifier" ? base : temporary(base, true);
+      const uint = temporary(
+        scalarBinary(">>>", { ...index }, scalarNumber(0, span), span),
+      );
+      const valid = scalarBinary(
+        "&&",
+        scalarBinary("===", { ...index }, uint, span),
+        scalarBinary("<", { ...uint }, member(text, "length", span), span),
+        span,
+      );
+      statements.push(
+        assignTo(
+          name,
+          scalarBranch(
+            scalarBinary(
+              "&&",
+              categoryOperand(text, "string", span),
+              valid,
+              span,
+            ),
+            {
+              ...at(span),
+              kind: "call",
+              callee: member({ ...text }, "charAt", span),
+              arguments: [{ ...uint }],
+            },
+            slow(),
+            span,
+          ),
+          span,
+        ),
+      );
+    };
+    if (preferGeneral) {
+      // Probe packed general element first (IR general-element-load without a
+      // numberCount check) when the element directly feeds a member access
+      // (`arr[i].prop`, `arr[i].m()`), falling back to packed number element ->
+      // String code unit -> ordinary runtime lookup on miss.
+      readGeneralElement(
+        name,
+        base,
+        key,
+        () => {
+          readNumberElement(
+            name,
+            { ...base },
+            key,
+            () => {
+              emitNonPackedFallback(temporary(elementIndex(key, span)));
+            },
+            span,
+          );
+        },
+        span,
+      );
+      return id(name, span);
+    }
     // Try packed binary64 element (IR element-load), then packed general
     // element (IR general-element-load), then a String's code unit, else the
     // ordinary runtime path (which observes holes and inherited properties).
@@ -5630,39 +5730,7 @@ function lowerScriptEntry(
           ),
         );
         const nonPackedFallback = nestedStatements(() => {
-          const text =
-            base.kind === "identifier" ? base : temporary(base, true);
-          const uint = temporary(
-            scalarBinary(">>>", { ...index }, scalarNumber(0, span), span),
-          );
-          const valid = scalarBinary(
-            "&&",
-            scalarBinary("===", { ...index }, uint, span),
-            scalarBinary("<", { ...uint }, member(text, "length", span), span),
-            span,
-          );
-          statements.push(
-            assignTo(
-              name,
-              scalarBranch(
-                scalarBinary(
-                  "&&",
-                  categoryOperand(text, "string", span),
-                  valid,
-                  span,
-                ),
-                {
-                  ...at(span),
-                  kind: "call",
-                  callee: member({ ...text }, "charAt", span),
-                  arguments: [{ ...uint }],
-                },
-                slow(),
-                span,
-              ),
-              span,
-            ),
-          );
+          emitNonPackedFallback(index);
         });
         statements.push({
           ...at(span),
@@ -5711,9 +5779,25 @@ function lowerScriptEntry(
     check(member(result, "error", span), span);
     return member(result, "value", span);
   }
+  function valueAsMemberBase(expr: Expression): Expression {
+    let raw: Expression = expr;
+    while (raw.kind === "group") raw = raw.expression;
+    if (
+      raw.kind === "index" &&
+      !raw.optional &&
+      raw.object.kind !== "super" &&
+      !(
+        raw.object.kind === "identifier" &&
+        scalarArraySlots.has(localBindingReferences.get(raw.object.start) ?? -1)
+      )
+    )
+      return readAssignment(captureAssignment(raw, false, true));
+    return value(expr);
+  }
   function captureAssignment(
     target: Expression,
     readModifyWrite: boolean = false,
+    preferGeneralElement: boolean = false,
   ): AssignmentReference {
     while (target.kind === "group") target = target.expression;
     if (target.kind === "identifier") {
@@ -5819,9 +5903,15 @@ function lowerScriptEntry(
         }
       }
       const ref = propertyReference(
-        temporary(value(target.object), true),
+        temporary(
+          target.kind === "member"
+            ? valueAsMemberBase(target.object)
+            : value(target.object),
+          true,
+        ),
         target,
         readModifyWrite,
+        preferGeneralElement,
       );
       return shapeGroup === undefined ? ref : { ...ref, shapeGroup };
     }
@@ -5852,6 +5942,7 @@ function lowerScriptEntry(
     base: Expression,
     node: Expression,
     readModifyWrite: boolean = false,
+    preferGeneralElement: boolean = false,
   ): AssignmentReference {
     if (node.kind === "member") {
       if (node.private)
@@ -5869,6 +5960,7 @@ function lowerScriptEntry(
         base,
         property: temporary(value(node.index), true, readModifyWrite),
         retainedKey: readModifyWrite,
+        preferGeneralElement,
       };
     throw "PROPERTY_REFERENCE_INVARIANT";
   }
@@ -6047,7 +6139,12 @@ function lowerScriptEntry(
       property.kind !== "string" &&
       target.retainedKey !== true
     )
-      return readComputedProperty(target.base, property, target);
+      return readComputedProperty(
+        target.base,
+        property,
+        target,
+        target.preferGeneralElement === true,
+      );
     if (
       superReceiver === undefined &&
       property.kind !== "string" &&
@@ -8487,7 +8584,7 @@ function lowerScriptEntry(
     if (candidates === undefined && rawRecv.kind === "this") return undefined;
 
     // 1. Evaluate receiver ONCE in exact ECMAScript order.
-    const recv = temporary(value(target.object), true);
+    const recv = temporary(valueAsMemberBase(target.object), true);
 
     // 2A. Try shape-keyed inlined method dispatch (`MethodDispatchSite`).
     if (candidates !== undefined && inlineCandidatePlan !== undefined) {

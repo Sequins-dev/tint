@@ -10419,9 +10419,10 @@ function emitModuleForms(
             (!elideActivation && safepointLiveness === undefined);
           const storesCount =
             needsActivationArguments ||
+            deferExtraActualZeroing ||
             scriptPlan.usesArgCount ||
             scriptPlan.readsDynamicArg ||
-            scriptPlan.maxConstArg >= scriptGpActualRegisterPairs;
+            scriptPlan.maxConstArg >= scriptActualRegisterPairs;
           const needsCount = storesCount || scriptActualSlotsInFrame > 0;
           if (needsListSlot || needsCount) {
             emit({
@@ -10533,6 +10534,56 @@ function emitModuleForms(
                 displacement: (instructions.length - done) * 4,
               });
             };
+            const emitFastActualSpills = (count: number): void => {
+              if (
+                count > 0 &&
+                scriptArgumentsOffset + (count - 1) * 16 + 8 > 32760
+              ) {
+                for (let i = 0; i < count; i++) {
+                  spillScriptActual(i);
+                }
+                return;
+              }
+              const gpCount = Math.min(count, scriptGpActualRegisterPairs);
+              for (let i = 0; i < gpCount; i++) {
+                generalPair(
+                  scriptFirstActualRegister + i * 2,
+                  scriptArgumentsOffset + i * 16,
+                  false,
+                );
+              }
+              if (count <= scriptGpActualRegisterPairs) return;
+              // x10..x15 are free once actuals 0..2 are spilled: pipeline
+              // fmov-x-d across distinct GP pairs before storing to avoid
+              // serial x10/x11 reuse and hide FP->GP transfer latency.
+              const firstBatchEnd = Math.min(
+                count,
+                scriptGpActualRegisterPairs + scriptGpActualRegisterPairs,
+              );
+              for (
+                let i: number = scriptGpActualRegisterPairs;
+                i < firstBatchEnd;
+                i++
+              ) {
+                const d = (i - scriptGpActualRegisterPairs) * 2;
+                const gp = scriptFirstActualRegister + d;
+                emit({ op: "fmov-x-d", rd: gp, rn: d });
+                emit({ op: "fmov-x-d", rd: gp + 1, rn: d + 1 });
+              }
+              for (
+                let i: number = scriptGpActualRegisterPairs;
+                i < firstBatchEnd;
+                i++
+              ) {
+                const gp =
+                  scriptFirstActualRegister +
+                  (i - scriptGpActualRegisterPairs) * 2;
+                generalPair(gp, scriptArgumentsOffset + i * 16, false);
+              }
+              for (let i: number = firstBatchEnd; i < count; i++) {
+                scriptActualPair(i, scriptArgumentsOffset + i * 16, false, 16);
+              }
+            };
             if (!coldStubsAvailable() || scriptPlan.readsDynamicArg) {
               emitFullSpillCascade();
             } else if (!needsActivationArguments) {
@@ -10557,9 +10608,7 @@ function emitModuleForms(
                 emit({ op: "b.cond", condition: "cc", displacement: 0 });
               }
               const branchIndex = useCbz ? coldBranch : coldBranch + 1;
-              for (let i = 0; i < scriptActualSlotsInFrame; i++) {
-                spillScriptActual(i);
-              }
+              emitFastActualSpills(scriptActualSlotsInFrame);
               const resumeAt = instructions.length;
               stackWords.clear();
               coldStubs.push((): void => {
@@ -10617,9 +10666,7 @@ function emitModuleForms(
                 });
               }
               const branchIndex = useCbnz ? coldBranch : coldBranch + 1;
-              for (let i = 0; i < expected; i++) {
-                spillScriptActual(i);
-              }
+              emitFastActualSpills(expected);
               for (let i = expected; i < zeroUpper; i++) {
                 zeroScriptActualSlot(i);
               }
