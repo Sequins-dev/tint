@@ -34,6 +34,45 @@ export function blockSuccessors(block: Block): number[] {
   return successors;
 }
 
+/** Indexed successor read matching `blockSuccessors` order: normal edges
+ * first (preserving duplicate targets), then the exception edge. */
+function blockSuccessorAt(block: Block, index: number): number | undefined {
+  const term = block.terminator;
+  let offset = index;
+  if (term.kind === "jump") {
+    if (offset === 0) return term.target;
+    offset -= 1;
+  } else if (
+    term.kind === "branch" ||
+    term.kind === "record" ||
+    term.kind === "record-cell" ||
+    term.kind === "cell"
+  ) {
+    if (offset === 0) return term.consequent;
+    if (offset === 1) return term.alternate;
+    offset -= 2;
+  }
+  return offset === 0 ? block.exception?.target : undefined;
+}
+
+function buildBlockIndex(blocks: readonly Block[]): Map<number, Block> {
+  const byId = new Map<number, Block>();
+  for (const block of blocks) {
+    if (block === undefined) throw "loop block invariant";
+    byId.set(block.id, block);
+  }
+  return byId;
+}
+
+function lookupBlock(
+  blocks: readonly Block[],
+  byId: Map<number, Block> | undefined,
+  id: number,
+): Block | undefined {
+  if (byId === undefined) return blocks[id];
+  return byId.get(id);
+}
+
 /** Natural loops from depth-first back edges (an edge to a block on the
  * search stack). Irreducible cycles still have such an edge, so every cycle
  * is covered by some loop's body. Undefined on budget exhaustion. */
@@ -44,11 +83,15 @@ export function naturalLoops(
   let visited = 0;
   if (fn.import === true || fn.blocks.length === 0)
     return { loops: [], visited };
-  const byId = new Map<number, Block>();
-  for (const block of fn.blocks) {
+  let dense = true;
+  for (let id = 0; id < fn.blocks.length; id++) {
+    const block = fn.blocks[id];
     if (block === undefined) throw "loop block invariant";
-    byId.set(block.id, block);
+    if (block.id !== id) dense = false;
   }
+  const byId: Map<number, Block> | undefined = dense
+    ? undefined
+    : buildBlockIndex(fn.blocks);
   const backEdges: { readonly source: number; readonly header: number }[] = [],
     onStack = new Set<number>(),
     finished = new Set<number>();
@@ -61,9 +104,9 @@ export function naturalLoops(
     visited++;
     const frame = stack[stack.length - 1];
     if (frame === undefined) throw "loop stack invariant";
-    const current = byId.get(frame.block);
+    const current = lookupBlock(fn.blocks, byId, frame.block);
     if (current === undefined) throw "loop block invariant";
-    const successor = blockSuccessors(current)[frame.next];
+    const successor = blockSuccessorAt(current, frame.next);
     if (successor === undefined) {
       stack.pop();
       onStack.delete(frame.block);
@@ -78,11 +121,13 @@ export function naturalLoops(
       stack.push({ block: successor, next: 0 });
     }
   }
+  if (backEdges.length === 0) return { loops: [], visited };
   const predecessors = new Map<number, number[]>();
   for (const block of fn.blocks) {
     if (block === undefined) throw "loop block invariant";
-    for (const successor of blockSuccessors(block)) {
-      if (successor === undefined) throw "loop successor invariant";
+    for (let edge = 0; ; edge++) {
+      const successor = blockSuccessorAt(block, edge);
+      if (successor === undefined) break;
       const list = predecessors.get(successor);
       if (list === undefined) predecessors.set(successor, [block.id]);
       else list.push(block.id);
@@ -120,7 +165,7 @@ export function naturalLoops(
     if (body === undefined) throw "loop body invariant";
     const writes = new Set<number>();
     for (const id of body) {
-      const block = byId.get(id);
+      const block = lookupBlock(fn.blocks, byId, id);
       if (block === undefined) throw "loop block invariant";
       if (visited >= budget) return undefined;
       visited++;
