@@ -81,6 +81,7 @@ import {
   decodeLowerJobMessage,
   decodeLowerReplyHeader,
   decodeReplyHeader,
+  defaultCohortPostCommitGcRssBytes,
   defaultCohortPreMapGcRssBytes,
   defaultLoweringHandoffGcRssBytes,
   defaultResultCreditBytes,
@@ -104,6 +105,7 @@ import {
   readEffectTableBytes,
   replayCohortBatchBudget,
   replayCohortSSABudget,
+  shouldCollectAfterCohortCommit,
   shouldCollectAfterLowering,
   writeEffectTableBytes,
 } from "../src/parallel-policy.ts";
@@ -2685,4 +2687,202 @@ test("openNativeProgramEmission invokes afterLowering before optimization observ
     withHookEmission.value.code,
     baselineEmission.value.code,
   );
+});
+
+test("shouldCollectAfterCohortCommit guards post-commit GC by intent, worker commit, RSS, and budget", () => {
+  // Unmarked cohorts, non-worker commits (serial/fallback), and unavailable RSS never trigger.
+  assert.equal(
+    shouldCollectAfterCohortCommit(false, true, 1900 * MiB, undefined),
+    false,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(true, false, 1900 * MiB, undefined),
+    false,
+  );
+  assert.equal(shouldCollectAfterCohortCommit(true, true, 0, undefined), false);
+  assert.equal(
+    shouldCollectAfterCohortCommit(true, true, 0, 1024 * MiB),
+    false,
+  );
+
+  // Default threshold (1536 MiB): skips small/medium builds, triggers on high post-commit RSS.
+  assert.equal(
+    shouldCollectAfterCohortCommit(
+      true,
+      true,
+      defaultCohortPostCommitGcRssBytes - 1,
+      undefined,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(
+      true,
+      true,
+      defaultCohortPostCommitGcRssBytes,
+      undefined,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(true, true, 1806 * MiB, undefined),
+    true,
+  );
+
+  // Explicit memory budget lowers the effective threshold to half the budget
+  // (floored at 256 MiB, capped at defaultCohortPostCommitGcRssBytes).
+  assert.equal(
+    shouldCollectAfterCohortCommit(true, true, 1024 * MiB - 1, 2048 * MiB),
+    false,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(true, true, 1024 * MiB, 2048 * MiB),
+    true,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(true, true, 256 * MiB - 1, 256 * MiB),
+    false,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(true, true, 256 * MiB, 256 * MiB),
+    true,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(
+      true,
+      true,
+      defaultCohortPostCommitGcRssBytes - 1,
+      4096 * MiB,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldCollectAfterCohortCommit(
+      true,
+      true,
+      defaultCohortPostCommitGcRssBytes,
+      4096 * MiB,
+    ),
+    true,
+  );
+});
+
+test("optimizeModule marks only the broad post-IPO ssa-constants cohort with reclaimAfterCommit", () => {
+  const s = { start: 0, end: 0 };
+  const mod: ModuleIR = {
+    records: [
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "callee",
+        exported: false,
+        parameters: [0],
+        slots: ["number"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...s },
+              { kind: "constant", id: 1, value: 1, ...s },
+              { kind: "binary", id: 2, operator: "+", left: 0, right: 1, ...s },
+            ],
+            terminator: { kind: "return", value: 2, ...s },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "caller",
+        exported: true,
+        parameters: [0],
+        slots: ["boolean", "number", "reference"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "constant", id: 0, value: 5, ...s },
+              { kind: "call", id: 1, target: 0, arguments: [0], ...s },
+              { kind: "record-new", id: 2, record: 0, arguments: [1], ...s },
+              { kind: "store", slot: 2, value: 2, ...s },
+              { kind: "load", id: 3, slot: 0, ...s },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 3,
+              consequent: 1,
+              alternate: 2,
+              ...s,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "load", id: 4, slot: 2, ...s }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 4,
+              record: 0,
+              field: 0,
+              slot: 1,
+              consequent: 3,
+              alternate: 4,
+              ...s,
+            },
+          },
+          {
+            id: 2,
+            instructions: [
+              { kind: "constant", id: 5, value: 6, ...s },
+              { kind: "store", slot: 1, value: 5, ...s },
+            ],
+            terminator: { kind: "jump", target: 3, ...s },
+          },
+          {
+            id: 3,
+            instructions: [{ kind: "load", id: 6, slot: 1, ...s }],
+            terminator: { kind: "return", value: 6, ...s },
+          },
+          {
+            id: 4,
+            instructions: [],
+            terminator: { kind: "trap", ...s },
+          },
+        ],
+      },
+    ],
+  };
+
+  const seen: { pass: string; reclaimAfterCommit: boolean | undefined }[] = [];
+  const serial = optimizeModule(mod, unboundedWork);
+  const observed = optimizeModule(mod, unboundedWork, {
+    functionCohort: (req) => {
+      seen.push({
+        pass: req.pass,
+        reclaimAfterCommit: req.reclaimAfterCommit,
+      });
+      return undefined;
+    },
+  });
+  assert.deepStrictEqual(observed.module, serial.module);
+  assert.deepStrictEqual(observed.passes, serial.passes);
+  const ssaCalls = seen.filter((entry) => entry.pass === "ssa-constants");
+  assert.ok(ssaCalls.length >= 2, JSON.stringify(seen));
+  // Early SSA (first call) is unmarked; broad post-IPO SSA (second call) is marked.
+  assert.equal(ssaCalls[0]!.reclaimAfterCommit, undefined);
+  assert.equal(ssaCalls[1]!.reclaimAfterCommit, true);
+  // Any subsequent narrow SSA pass or non-SSA cohort remains unmarked.
+  for (let i = 2; i < ssaCalls.length; i++)
+    assert.equal(ssaCalls[i]!.reclaimAfterCommit, undefined);
+  for (const entry of seen)
+    if (entry.pass !== "ssa-constants")
+      assert.equal(entry.reclaimAfterCommit, undefined);
 });

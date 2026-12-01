@@ -147,6 +147,7 @@ import {
   readEffectTableBytes,
   replayCohortBatchBudget,
   replayCohortSSABudget,
+  shouldCollectAfterCohortCommit,
   shouldCollectAfterLowering,
   writeEffectTableBytes,
   type CohortBatchBudgetReplay,
@@ -723,7 +724,9 @@ export function buildParallelMacOSProgram(
     const raw = 1 + blocks + recordOps * (16 + Math.min(recordOps, 1024));
     return raw > 2147483647 ? 2147483647 : raw;
   }
-  function functionCohort(
+  let lastCohortWorkerCommitted = false;
+  let lastCohortPassLabel = "";
+  function runFunctionCohortBody(
     cohortRequest: FunctionCohortRequest,
   ): FunctionCohortResult | undefined {
     const isUnionReads = cohortRequest.pass === "reuse-union-reads";
@@ -781,6 +784,7 @@ export function buildParallelMacOSProgram(
             ? ++unionReadsCohortOccurrence
             : ++ssaCohortOccurrence;
     const passLabel = cohortRequest.pass + "#" + String(occurrenceId);
+    lastCohortPassLabel = passLabel;
     const entryRss = hostPlatform.residentSetBytes();
     const tStart = monotonicMilliseconds();
     const retained: (FunctionIR | undefined)[] = [];
@@ -1799,6 +1803,7 @@ export function buildParallelMacOSProgram(
               " commit-ms=" +
               String(Math.round(tCommitted - tSerialDone)),
           );
+        lastCohortWorkerCommitted = true;
         return {
           visited: replay.totalVisited,
           rewritten: replay.totalRewritten,
@@ -2071,6 +2076,7 @@ export function buildParallelMacOSProgram(
             String(Math.round(tCommitted - tSerialDone)),
         );
       }
+      lastCohortWorkerCommitted = true;
       return {
         visited: replay.visited,
         rewritten: replay.rewritten,
@@ -2083,6 +2089,50 @@ export function buildParallelMacOSProgram(
       releaseSpilledReplies();
       unmapCohortWire();
     }
+  }
+  function functionCohort(
+    cohortRequest: FunctionCohortRequest,
+  ): FunctionCohortResult | undefined {
+    lastCohortWorkerCommitted = false;
+    lastCohortPassLabel = cohortRequest.pass;
+    const result = runFunctionCohortBody(cohortRequest);
+    if (
+      result !== undefined &&
+      lastCohortWorkerCommitted &&
+      cohortRequest.reclaimAfterCommit === true &&
+      result.exhausted !== true
+    ) {
+      const beforeGcRss = hostPlatform.residentSetBytes();
+      const collect = shouldCollectAfterCohortCommit(
+        true,
+        true,
+        beforeGcRss,
+        memoryBudgetBytes,
+      );
+      let afterGcRss = beforeGcRss;
+      let gcMs = 0;
+      if (collect) {
+        const tGcStart = monotonicMilliseconds();
+        collectGarbage();
+        gcMs = monotonicMilliseconds() - tGcStart;
+        afterGcRss = hostPlatform.residentSetBytes();
+      }
+      if (reportStats)
+        report(
+          "parallel-cohort(" +
+            lastCohortPassLabel +
+            "): post-commit-gc before-gc=" +
+            formatMiB(beforeGcRss) +
+            " after-gc=" +
+            formatMiB(afterGcRss) +
+            " gc-ms=" +
+            String(Math.round(gcMs)) +
+            " (" +
+            (collect ? "collected" : "skipped") +
+            ")",
+        );
+    }
+    return result;
   }
 
   let lowerCohortOccurrence = 0;

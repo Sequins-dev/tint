@@ -732,6 +732,11 @@ export interface FunctionCohortRequest {
   /** Per-function seed flags for multi-pass batches (for `final-local-batch`,
    * functions already changed by `cache-list-vectors`). */
   readonly seedFlags?: Uint8Array | undefined;
+  /** Hint to the parallel coordinator that a broad cohort (such as the
+   * post-IPO SSA pass before sequential local cleanup) may leave substantial
+   * retired-IR and decoding garbage worth reclaiming after a successful worker
+   * commit once wire and spill buffers are released. */
+  readonly reclaimAfterCommit?: boolean | undefined;
   readonly maxInstructions: number;
   readonly spent: number;
 }
@@ -1444,6 +1449,7 @@ function foldModuleSSAConstants(
   visited: number,
   selected?: Uint8Array,
   functionCohort?: FunctionCohortExecutor,
+  reclaimAfterCommit?: boolean,
 ): PassStep {
   if (
     functionCohort !== undefined &&
@@ -1454,6 +1460,7 @@ function foldModuleSSAConstants(
       pass: "ssa-constants",
       version,
       selected,
+      ...(reclaimAfterCommit === true ? { reclaimAfterCommit: true } : {}),
       maxInstructions,
       spent: visited,
     });
@@ -2257,6 +2264,7 @@ export function optimizeModuleVersion(
             spent,
             phaseTargets,
             functionCohort,
+            recordRound === 0,
           );
           if (ssaAfter.exhausted)
             return exhausted("ssa-constants", maxInstructions - spent);
