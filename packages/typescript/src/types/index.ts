@@ -230,8 +230,35 @@ export interface TypeSystem {
     operation: CellOperation,
   ) => Result<CheckedCellOperation>;
 }
+export interface LiteralUnionIndexBudget {
+  readonly minWidth?: number;
+  readonly maxWidth?: number;
+  readonly maxEntries?: number;
+  readonly maxMembers?: number;
+  readonly maxSlotBytes?: number;
+}
+export const defaultLiteralUnionIndexBudget: {
+  readonly minWidth: number;
+  readonly maxWidth: number;
+  readonly maxEntries: number;
+  readonly maxMembers: number;
+  readonly maxSlotBytes: number;
+} = {
+  minWidth: 8,
+  maxWidth: 4096,
+  maxEntries: 8192,
+  maxMembers: 262144,
+  maxSlotBytes: 4 * 1024 * 1024,
+};
 /** Finite structural type graphs; references may point forward or recurse through objects/functions. */
 export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
+  return createTypeSystemWithBudget(input);
+}
+/** Finite structural type graphs with configurable string-literal union index bounds. */
+export function createTypeSystemWithBudget(
+  input: readonly Type[],
+  budget?: LiteralUnionIndexBudget,
+): Result<TypeSystem> {
   const types: Type[] = [],
     edges: (readonly number[])[] = [],
     wideningCandidates: number[] = [];
@@ -378,18 +405,27 @@ export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
     return answer;
   }
   const discriminants = createDiscriminantIndex(types);
-  // Lazily index wide flat string-literal target unions (widths 8..4096) into
-  // compact immutable open-addressed Uint32Array slot tables referencing each
-  // union's member array (memberIndex + 1). Bounded per type system; empty
+  // Lazily index wide flat string-literal target unions (default widths
+  // 8..4096) into compact immutable open-addressed Uint32Array slot tables
+  // referencing each union's member array (memberIndex + 1). Bounded per type
+  // system by entry count, unique member count, and total allocated slot bytes
+  // (charged from actual power-of-two capacities before allocation); empty
   // sentinel caches proven mixed/nested unions so they fall back immediately.
-  const literalUnionMinWidth = 8,
-    literalUnionMaxWidth = 4096,
-    literalUnionMaxEntries = 8192,
-    literalUnionMaxMembers = 131072,
+  const literalUnionMinWidth =
+      budget?.minWidth ?? defaultLiteralUnionIndexBudget.minWidth,
+    literalUnionMaxWidth =
+      budget?.maxWidth ?? defaultLiteralUnionIndexBudget.maxWidth,
+    literalUnionMaxEntries =
+      budget?.maxEntries ?? defaultLiteralUnionIndexBudget.maxEntries,
+    literalUnionMaxMembers =
+      budget?.maxMembers ?? defaultLiteralUnionIndexBudget.maxMembers,
+    literalUnionMaxSlotBytes =
+      budget?.maxSlotBytes ?? defaultLiteralUnionIndexBudget.maxSlotBytes,
     unindexableStringUnion = new Uint32Array(0),
     stringLiteralUnionIds = createNumberIndex(),
     stringLiteralUnions: Uint32Array[] = [];
-  let indexedStringLiteralMembers = 0;
+  let indexedStringLiteralMembers = 0,
+    indexedStringLiteralSlotBytes = 0;
   function stringLiteralValue(id: number): string | undefined {
     const type = types[id];
     if (type === undefined || type.kind !== "literal") return undefined;
@@ -413,9 +449,13 @@ export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
       const cached = stringLiteralUnions[cachedIndex];
       return cached !== undefined && cached.length > 0 ? cached : undefined;
     }
+    let capacity = 16;
+    while (capacity < count * 2) capacity *= 2;
+    const slotBytes = capacity * 4;
     if (
       stringLiteralUnions.length >= literalUnionMaxEntries ||
-      indexedStringLiteralMembers + count > literalUnionMaxMembers
+      indexedStringLiteralMembers + count > literalUnionMaxMembers ||
+      indexedStringLiteralSlotBytes + slotBytes > literalUnionMaxSlotBytes
     )
       return undefined;
     for (let index = 0; index < count; index++) {
@@ -427,8 +467,6 @@ export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
         return undefined;
       }
     }
-    let capacity = 16;
-    while (capacity < count * 2) capacity *= 2;
     const slots = new Uint32Array(capacity),
       mask = capacity - 1;
     let unique = 0;
@@ -458,6 +496,7 @@ export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
     const entry = stringLiteralUnionIds.intern(expected);
     stringLiteralUnions[entry] = slots;
     indexedStringLiteralMembers += unique;
+    indexedStringLiteralSlotBytes += slotBytes;
     return slots;
   }
   function stringLiteralInUnion(
