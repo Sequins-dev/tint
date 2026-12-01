@@ -32,6 +32,8 @@ function transparent(op: Instruction): boolean {
     // A cached global cell or chain check uses x9..x14 only.
     op.kind === "global-cell" ||
     op.kind === "global-chain" ||
+    op.kind === "shape-match" ||
+    op.kind === "shape-dispatch" ||
     op.kind === "record-has" ||
     op.kind === "reference-vector-is" ||
     op.kind === "reference-vector-length" ||

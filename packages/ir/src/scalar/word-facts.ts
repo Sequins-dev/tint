@@ -240,9 +240,11 @@ export function provenWordFacts(
       else if (
         op.kind === "array-length" ||
         op.kind === "string-length" ||
+        op.kind === "element-count" ||
         (op.kind === "string-code-unit" && op.inBounds === true)
       )
         add(n, 1);
+      else if (op.kind === "shape-dispatch") add(n, 2);
       else if (
         op.kind === "unary" &&
         (op.operator === "~" ||

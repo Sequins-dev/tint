@@ -6592,8 +6592,27 @@ function emitModuleForms(
         // 6/7: a bounded safe integer, without/with possible NaN. Magnitudes
         // prove signed-64 conversion safe, but do not imply valid array indices.
         if (!integerFactsKnown) {
+          let hasShapeDispatch = false;
+          if (!stableSlots) {
+            for (const block of fn.blocks) {
+              if (block === undefined) continue;
+              for (const op of block.instructions) {
+                if (
+                  op !== undefined &&
+                  (op.kind === "shape-dispatch" ||
+                    op.kind === "record-slot-read" ||
+                    op.kind === "record-slot-write")
+                ) {
+                  hasShapeDispatch = true;
+                  break;
+                }
+              }
+              if (hasShapeDispatch) break;
+            }
+          }
           cachedIntegerFacts =
             stableSlots ||
+            hasShapeDispatch ||
             (fn.environment === undefined &&
               fn.name.includes("__tint_spec_loop_"))
               ? provenWordFacts(
@@ -6716,6 +6735,7 @@ function emitModuleForms(
               } else if (
                 op.kind === "array-length" ||
                 op.kind === "string-length" ||
+                op.kind === "shape-dispatch" ||
                 (op.kind === "unary" &&
                   (op.operator === "~" ||
                     op.operator === "uint32" ||
@@ -6991,6 +7011,8 @@ function emitModuleForms(
                 op.kind === "general-element-store" ||
                 op.kind === "general-slot-load" ||
                 op.kind === "general-slot-store" ||
+                op.kind === "record-slot-read" ||
+                op.kind === "record-slot-write" ||
                 // Inline code units index with an int64 (the helper path
                 // converts with floatLoad).
                 op.kind === "string-code-unit" ||
@@ -8970,10 +8992,12 @@ function emitModuleForms(
                 type = "general";
                 break;
               case "element-storage":
+              case "shape-match":
                 id = op.id;
                 type = "optional-reference";
                 break;
               case "element-count":
+              case "shape-dispatch":
                 id = op.id;
                 type = "number";
                 break;

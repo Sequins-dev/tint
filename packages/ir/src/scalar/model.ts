@@ -166,6 +166,45 @@ export type Instruction = Span &
         readonly index: number;
       }
     | {
+        /** Store `value` into mutable field `field + index` of a non-null
+         * record whose fields field..field+count-1 share one type (consecutive
+         * payload words). Traps unless `index` is an integer in [0, count). */
+        readonly kind: "record-slot-write";
+        readonly object: number;
+        readonly record: number;
+        readonly field: number;
+        readonly count: number;
+        readonly index: number;
+        readonly value: number;
+      }
+    | {
+        /** Return `value`'s reference payload as an optional-reference of layout
+         * `record` iff `shape` is non-null, `value` is object-tagged (tag 5),
+         * and its word-0 `internalShape` equals `shape`; otherwise `none`. */
+        readonly kind: "shape-match";
+        readonly id: number;
+        readonly value: number;
+        readonly shape: number;
+        readonly record: number;
+      }
+    | {
+        /** Epoch-guarded 4-entry shape-keyed dispatch (js-runtime method/call
+         * dispatch sites): returns `dispatchTarget0..3` (when `target0Field` is
+         * defined) or entry index `0..3` on hit, or `-1` on miss. */
+        readonly kind: "shape-dispatch";
+        readonly id: number;
+        readonly receiver: number;
+        readonly site: number;
+        readonly objectRecord: number;
+        readonly siteRecord: number;
+        readonly epochRefField: number;
+        readonly epochBoxRecord: number;
+        readonly epochValueField: number;
+        readonly epochField: number;
+        readonly shape0Field: number;
+        readonly target0Field?: number;
+      }
+    | {
         /** A cached property value of a JavaScript object (js-runtime
          * property caches), or the absent value (which general-is "absent"
          * recognizes and no property holds) unless the general value

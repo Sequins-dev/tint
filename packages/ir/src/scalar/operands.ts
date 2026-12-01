@@ -71,6 +71,19 @@ export function visitInstructionOperands(
       visit(op.object);
       visit(op.index);
       return;
+    case "record-slot-write":
+      visit(op.object);
+      visit(op.index);
+      visit(op.value);
+      return;
+    case "shape-match":
+      visit(op.value);
+      visit(op.shape);
+      return;
+    case "shape-dispatch":
+      visit(op.receiver);
+      visit(op.site);
+      return;
     case "property-load":
       visit(op.object);
       visit(op.site);
@@ -449,6 +462,7 @@ export function instructionResult(
   if (
     instruction.kind === "store" ||
     instruction.kind === "array-write" ||
+    instruction.kind === "record-slot-write" ||
     instruction.kind === "array-store" ||
     instruction.kind === "array-fill" ||
     instruction.kind === "array-word64-write" ||

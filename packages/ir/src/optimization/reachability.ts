@@ -88,10 +88,19 @@ export function traceModuleReferences(
           op.kind === "record-descriptor-address" ||
           op.kind === "record-has" ||
           op.kind === "record-read" ||
-          op.kind === "record-slot-read"
+          op.kind === "record-slot-read" ||
+          op.kind === "record-slot-write" ||
+          op.kind === "shape-match"
         )
           includeRecord(op.record);
-        else if (op.kind === "property-load" || op.kind === "property-store") {
+        else if (op.kind === "shape-dispatch") {
+          includeRecord(op.objectRecord);
+          includeRecord(op.siteRecord);
+          includeRecord(op.epochBoxRecord);
+        } else if (
+          op.kind === "property-load" ||
+          op.kind === "property-store"
+        ) {
           includeRecord(op.record);
           includeRecord(op.siteRecord);
           includeRecord(op.epochRecord);

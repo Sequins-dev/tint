@@ -874,6 +874,121 @@ export function verify(
               define(op.id, first.type);
               break;
             }
+            case "record-slot-write": {
+              const type = use(op.object);
+              if (type !== "reference" && type !== "optional-reference")
+                fail("TYPE", "record slot write requires a reference");
+              equal(use(op.index), "number");
+              const fields = module.records?.[op.record]?.fields;
+              const first = fields?.[op.field];
+              if (
+                !natural(op.record) ||
+                !natural(op.field) ||
+                !natural(op.count) ||
+                op.count < 1 ||
+                fields === undefined ||
+                first === undefined
+              )
+                fail("TYPE", "record slot write requires valid fields");
+              const stride = scalarByteLength(first.type);
+              for (let slot = 0; slot < op.count; slot++) {
+                const field = fields[op.field + slot];
+                if (
+                  field === undefined ||
+                  !field.mutable ||
+                  field.type !== first.type ||
+                  field.stateOffset !== undefined ||
+                  field.presenceOffset !== undefined ||
+                  field.offset !== first.offset + slot * stride
+                )
+                  fail(
+                    "TYPE",
+                    "record slot write requires consecutive mutable fields of one type",
+                  );
+              }
+              equal(use(op.value), first.type);
+              break;
+            }
+            case "shape-match": {
+              equal(use(op.value), "general");
+              const shapeType = use(op.shape);
+              if (
+                shapeType !== "reference" &&
+                shapeType !== "optional-reference"
+              )
+                fail("TYPE", "shape match requires a reference shape");
+              const fields = module.records?.[op.record]?.fields;
+              const shapeField = fields?.[0];
+              if (
+                !natural(op.record) ||
+                fields === undefined ||
+                shapeField === undefined ||
+                shapeField.type !== "optional-reference" ||
+                shapeField.offset !== 8 ||
+                shapeField.presenceOffset !== undefined ||
+                shapeField.stateOffset !== undefined
+              )
+                fail("TYPE", "shape match requires valid object shape layout");
+              define(op.id, "optional-reference");
+              break;
+            }
+            case "shape-dispatch": {
+              equal(use(op.receiver), "general");
+              equal(use(op.site), "reference");
+              const objFields = module.records?.[op.objectRecord]?.fields,
+                siteFields = module.records?.[op.siteRecord]?.fields,
+                epochFields = module.records?.[op.epochBoxRecord]?.fields;
+              const objShape = objFields?.[0],
+                epochRef = siteFields?.[op.epochRefField],
+                epochVal = epochFields?.[op.epochValueField],
+                savedEpoch = siteFields?.[op.epochField];
+              if (
+                !natural(op.objectRecord) ||
+                !natural(op.siteRecord) ||
+                !natural(op.epochBoxRecord) ||
+                !natural(op.epochRefField) ||
+                !natural(op.epochValueField) ||
+                !natural(op.epochField) ||
+                !natural(op.shape0Field) ||
+                objShape === undefined ||
+                objShape.type !== "optional-reference" ||
+                objShape.offset !== 8 ||
+                epochRef === undefined ||
+                epochRef.type !== "reference" ||
+                epochVal === undefined ||
+                epochVal.type !== "number" ||
+                savedEpoch === undefined ||
+                savedEpoch.type !== "number"
+              )
+                fail("TYPE", "shape dispatch requires valid dispatch layout");
+              for (let k = 0; k < 4; k++) {
+                const sf = siteFields?.[op.shape0Field + k];
+                if (
+                  sf === undefined ||
+                  sf.type !== "optional-reference" ||
+                  sf.presenceOffset !== undefined ||
+                  sf.stateOffset !== undefined
+                )
+                  fail("TYPE", "shape dispatch requires 4 shape fields");
+              }
+              const target0Field = op.target0Field;
+              if (target0Field !== undefined) {
+                if (!natural(target0Field))
+                  fail("TYPE", "shape dispatch requires valid target fields");
+                for (let k = 0; k < 4; k++) {
+                  const tf = siteFields?.[target0Field + k];
+                  if (
+                    tf === undefined ||
+                    tf.type !== "number" ||
+                    tf.presenceOffset !== undefined ||
+                    tf.stateOffset !== undefined
+                  )
+                    fail("TYPE", "shape dispatch requires 4 target fields");
+                }
+              }
+              define(op.id, "number");
+              break;
+            }
             case "property-load":
             case "property-store": {
               hasRecordReads = true;

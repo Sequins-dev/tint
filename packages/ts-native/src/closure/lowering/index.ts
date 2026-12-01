@@ -85,6 +85,9 @@ import {
   bindReferenceVectorClear,
   bindElementLength,
   bindRecordOperation,
+  bindSlotWrite,
+  bindShapeMatch,
+  bindShapeDispatch,
   bindScriptEntry,
   bindGlobalCell,
   bindGlobalChain,
@@ -6711,6 +6714,239 @@ function lowerEntries(
           field,
           count,
           second,
+        );
+        continue;
+      }
+      if (binding.operation === "slot-write") {
+        const witnessType = checked.bindingTypes[bindingId(body.parameters[0])];
+        const record =
+          witnessType === undefined
+            ? undefined
+            : recordContracts.forType(witnessType);
+        const name = binding.field,
+          count = binding.count;
+        const field =
+          record === undefined || name === undefined
+            ? undefined
+            : recordContracts.fieldIndex(record, name);
+        const third = fn.parameters[2];
+        if (
+          first === undefined ||
+          second === undefined ||
+          third === undefined ||
+          fn.parameters.length !== 3 ||
+          fn.slots[first] !== "reference" ||
+          fn.slots[second] !== "number" ||
+          fn.returnType !== "void" ||
+          record === undefined ||
+          field === undefined ||
+          count === undefined ||
+          !Number.isSafeInteger(count) ||
+          count < 1 ||
+          fn.closureEnvironment !== undefined ||
+          fn.environment !== undefined ||
+          fn.receiverSlot !== undefined
+        )
+          fail(
+            "slot write bindings take a record with named consecutive mutable slot fields, a number index, and a value",
+          );
+        functions[fn.id] = bindSlotWrite(
+          fn,
+          first,
+          record,
+          field,
+          count,
+          second,
+          third,
+          { start: body.node.start, end: body.node.end },
+        );
+        continue;
+      }
+      if (binding.operation === "shape-match") {
+        const resultType = checked.types[body.result];
+        let objectRecord: number | undefined = undefined;
+        if (resultType?.kind === "union") {
+          for (const member of resultType.members) {
+            if (
+              member !== undefined &&
+              checked.types[member]?.kind === "object"
+            ) {
+              objectRecord = recordContracts.forType(member);
+              break;
+            }
+          }
+        }
+        if (
+          first === undefined ||
+          second === undefined ||
+          fn.parameters.length !== 2 ||
+          fn.slots[first] !== "general" ||
+          fn.slots[second] !== "optional-reference" ||
+          fn.returnType !== "optional-reference" ||
+          objectRecord === undefined ||
+          fn.closureEnvironment !== undefined ||
+          fn.environment !== undefined ||
+          fn.receiverSlot !== undefined
+        )
+          fail(
+            "shape match bindings take an unknown value and optional shape and return an optional object record",
+          );
+        functions[fn.id] = bindShapeMatch(fn, first, second, objectRecord, {
+          start: body.node.start,
+          end: body.node.end,
+        });
+        continue;
+      }
+      if (
+        binding.operation === "method-dispatch" ||
+        binding.operation === "call-dispatch"
+      ) {
+        const unwrapObjectType = (
+          typeId: number | undefined,
+        ): number | undefined => {
+          if (typeId === undefined) return undefined;
+          const current = checked.types[typeId];
+          if (current?.kind === "object") return typeId;
+          if (current?.kind === "union") {
+            for (const member of current.members) {
+              if (
+                member !== undefined &&
+                checked.types[member]?.kind === "object"
+              )
+                return member;
+            }
+          }
+          return undefined;
+        };
+        const propertyType = (
+          objectTypeId: number | undefined,
+          name: string,
+        ): number | undefined => {
+          if (objectTypeId === undefined) return undefined;
+          const object = checked.types[objectTypeId];
+          if (object?.kind !== "object") return undefined;
+          for (const property of object.properties) {
+            if (property !== undefined && property.name === name)
+              return property.type;
+          }
+          return undefined;
+        };
+        const isMethod = binding.operation === "method-dispatch";
+        const siteType = unwrapObjectType(
+          checked.bindingTypes[bindingId(body.parameters[1])],
+        );
+        const siteRecord =
+          siteType === undefined
+            ? undefined
+            : recordContracts.forType(siteType);
+        const epochRefField =
+          siteRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(siteRecord, "dispatchEpochRef");
+        const epochBoxType = unwrapObjectType(
+          propertyType(siteType, "dispatchEpochRef"),
+        );
+        const epochBoxRecord =
+          epochBoxType === undefined
+            ? undefined
+            : recordContracts.forType(epochBoxType);
+        const epochValueField =
+          epochBoxRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(epochBoxRecord, "value");
+        const epochField =
+          siteRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(siteRecord, "dispatchEpoch");
+        const witnessType = unwrapObjectType(
+          propertyType(siteType, isMethod ? "dispatchWitness" : "callCallee0"),
+        );
+        const objectRecord =
+          witnessType === undefined
+            ? undefined
+            : recordContracts.forType(witnessType);
+        const shape0Field =
+          siteRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(siteRecord, "dispatchShape0");
+        const shape1Field =
+          siteRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(siteRecord, "dispatchShape1");
+        const shape2Field =
+          siteRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(siteRecord, "dispatchShape2");
+        const shape3Field =
+          siteRecord === undefined
+            ? undefined
+            : recordContracts.fieldIndex(siteRecord, "dispatchShape3");
+        const target0Field =
+          isMethod && siteRecord !== undefined
+            ? recordContracts.fieldIndex(siteRecord, "dispatchTarget0")
+            : undefined;
+        const target1Field =
+          isMethod && siteRecord !== undefined
+            ? recordContracts.fieldIndex(siteRecord, "dispatchTarget1")
+            : undefined;
+        const target2Field =
+          isMethod && siteRecord !== undefined
+            ? recordContracts.fieldIndex(siteRecord, "dispatchTarget2")
+            : undefined;
+        const target3Field =
+          isMethod && siteRecord !== undefined
+            ? recordContracts.fieldIndex(siteRecord, "dispatchTarget3")
+            : undefined;
+        if (
+          first === undefined ||
+          second === undefined ||
+          fn.parameters.length !== 2 ||
+          fn.slots[first] !== "general" ||
+          fn.slots[second] !== "reference" ||
+          fn.returnType !== "number" ||
+          siteRecord === undefined ||
+          epochRefField === undefined ||
+          epochBoxRecord === undefined ||
+          epochValueField === undefined ||
+          epochField === undefined ||
+          objectRecord === undefined ||
+          shape0Field === undefined ||
+          shape1Field === undefined ||
+          shape2Field === undefined ||
+          shape3Field === undefined ||
+          (isMethod &&
+            (target0Field === undefined ||
+              target1Field === undefined ||
+              target2Field === undefined ||
+              target3Field === undefined)) ||
+          fn.closureEnvironment !== undefined ||
+          fn.environment !== undefined ||
+          fn.receiverSlot !== undefined
+        )
+          fail(
+            "shape dispatch bindings take a receiver and a dispatch site record",
+          );
+        functions[fn.id] = bindShapeDispatch(
+          fn,
+          first,
+          second,
+          {
+            siteRecord,
+            epochRefField,
+            epochBoxRecord,
+            epochValueField,
+            epochField,
+            objectRecord,
+            shape0Field,
+            shape1Field,
+            shape2Field,
+            shape3Field,
+            ...(target0Field === undefined ? {} : { target0Field }),
+            ...(target1Field === undefined ? {} : { target1Field }),
+            ...(target2Field === undefined ? {} : { target2Field }),
+            ...(target3Field === undefined ? {} : { target3Field }),
+          },
+          { start: body.node.start, end: body.node.end },
         );
         continue;
       }

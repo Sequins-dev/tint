@@ -491,7 +491,7 @@ export interface OrdinaryPropertyShape<Key, Value> {
   contractedShape: OrdinaryPropertyShape<Key, Value> | undefined;
 }
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
-type ScriptShape = OrdinaryPropertyShape<ScriptPropertyKey, unknown>;
+export type ScriptShape = OrdinaryPropertyShape<ScriptPropertyKey, unknown>;
 interface IndexedPropertyLayout<Value> {
   readonly keys: Float64Array;
   readonly cells: readonly Descriptor<Value>[];
@@ -1718,6 +1718,100 @@ export function createGlobalChainCache(): GlobalChainCache {
  * lexical declaration/deletion so `GlobalChainCache` invalidates immediately). */
 export function bumpPropertyEpoch(): void {
   propertyEpoch.value++;
+}
+/** A 2-entry per-site cache mapping fast-mode `ScriptShape`s to packed 4-bit
+ * inline slot indices (`0..7`) for up to 8 own data properties of an object. */
+export interface ShapeGroupCache {
+  readonly groupKeys: readonly string[];
+  readonly groupWrittenMask: number;
+  groupShape0: ScriptShape | undefined;
+  groupSlots0: number;
+  groupShape1: ScriptShape | undefined;
+  groupSlots1: number;
+  groupMisses: number;
+}
+export function createShapeGroupCache(
+  keys: readonly string[],
+  writtenMask: number,
+): ShapeGroupCache {
+  return {
+    groupKeys: keys,
+    groupWrittenMask: writtenMask,
+    groupShape0: undefined,
+    groupSlots0: 0,
+    groupShape1: undefined,
+    groupSlots1: 0,
+    groupMisses: 0,
+  };
+}
+/** A 4-entry epoch-guarded shape-keyed dispatch site for inlined method calls. */
+export interface MethodDispatchSite {
+  readonly dispatchEpochRef: PropertyEpoch;
+  dispatchEpoch: number;
+  readonly dispatchWitness: ScriptObject | undefined;
+  dispatchShape0: ScriptShape | undefined;
+  dispatchShape1: ScriptShape | undefined;
+  dispatchShape2: ScriptShape | undefined;
+  dispatchShape3: ScriptShape | undefined;
+  dispatchTarget0: number;
+  dispatchTarget1: number;
+  dispatchTarget2: number;
+  dispatchTarget3: number;
+  dispatchMisses: number;
+}
+export function createMethodDispatchSite(): MethodDispatchSite {
+  return {
+    dispatchEpochRef: propertyEpoch,
+    dispatchEpoch: -1,
+    dispatchWitness: undefined,
+    dispatchShape0: undefined,
+    dispatchShape1: undefined,
+    dispatchShape2: undefined,
+    dispatchShape3: undefined,
+    dispatchTarget0: -1,
+    dispatchTarget1: -1,
+    dispatchTarget2: -1,
+    dispatchTarget3: -1,
+    dispatchMisses: 0,
+  };
+}
+/** A 4-entry epoch-guarded shape-keyed dispatch site for non-inlined script
+ * method calls, caching `(shape -> callee, ObjectScriptCall entry)`. */
+export interface CallDispatchSite {
+  readonly dispatchEpochRef: PropertyEpoch;
+  dispatchEpoch: number;
+  dispatchShape0: ScriptShape | undefined;
+  dispatchShape1: ScriptShape | undefined;
+  dispatchShape2: ScriptShape | undefined;
+  dispatchShape3: ScriptShape | undefined;
+  callCallee0: ScriptObject | undefined;
+  callCallee1: ScriptObject | undefined;
+  callCallee2: ScriptObject | undefined;
+  callCallee3: ScriptObject | undefined;
+  callEntry0: ObjectScriptCall<unknown> | undefined;
+  callEntry1: ObjectScriptCall<unknown> | undefined;
+  callEntry2: ObjectScriptCall<unknown> | undefined;
+  callEntry3: ObjectScriptCall<unknown> | undefined;
+  dispatchMisses: number;
+}
+export function createCallDispatchSite(): CallDispatchSite {
+  return {
+    dispatchEpochRef: propertyEpoch,
+    dispatchEpoch: -1,
+    dispatchShape0: undefined,
+    dispatchShape1: undefined,
+    dispatchShape2: undefined,
+    dispatchShape3: undefined,
+    callCallee0: undefined,
+    callCallee1: undefined,
+    callCallee2: undefined,
+    callCallee3: undefined,
+    callEntry0: undefined,
+    callEntry1: undefined,
+    callEntry2: undefined,
+    callEntry3: undefined,
+    dispatchMisses: 0,
+  };
 }
 function createLiteralObject1Slow(
   prototype: ScriptObject,
@@ -4035,4 +4129,111 @@ export function ordinarySetProperty<Key, Value>(
     if (!descriptor.writable) return false;
   }
   return writeReceiverProperty<Key, Value>(key, value, receiver, hooks);
+}
+/** Compute packed 4-bit inline slot indices (`0..7`) for `keys` on a fast-mode
+ * ordinary uncontracted object, or return -1 when any key is missing, spilled,
+ * non-inline-data, non-writable (when written), or the object is contracted,
+ * exotic, dictionary-mode, or (when writing) used as a prototype. */
+export function computeShapeGroupSlots(
+  object: ScriptObject,
+  keys: readonly string[],
+  writtenMask: number,
+): number {
+  const count = keys.length;
+  if (count === 0 || count > 8) return -1;
+  if (
+    (object.internalFlags & (objectFlagDictionary | objectFlagContracted)) !==
+      0 ||
+    object.internalMethods !== undefined ||
+    object.internalRareSlots?.internalPropertyContract !== undefined
+  )
+    return -1;
+  const shape = object.internalShape;
+  if (shape === undefined || shape.keys.length === 0) return -1;
+  const exactOrder = (writtenMask & 0x100) !== 0;
+  const writes = writtenMask & 0xff;
+  if (
+    writes !== 0 &&
+    ((object.internalFlags & objectFlagUsedAsPrototype) !== 0 || !shape.shared)
+  )
+    return -1;
+  let packed = 0;
+  for (let i = 0; i < count; i++) {
+    const key = keys[i];
+    if (key === undefined) return -1;
+    const slot = shapeKeyIndex<ScriptPropertyKey, unknown>(shape, key);
+    if (slot < 0 || slot >= propertySlots) return -1;
+    if (exactOrder && slot !== i) return -1;
+    const kind = shape.kinds[slot] ?? 0;
+    if ((kind & propertyNotInlineData) !== 0) return -1;
+    if (((writes >>> i) & 1) !== 0 && !inlineWritableData(kind)) return -1;
+    packed = (packed | (slot << (i * 4))) >>> 0;
+  }
+  return packed;
+}
+/** Verify that `object` has a cacheable shape with NO own property `key` and
+ * inherits `expectedValue` as an ordinary non-accessor data property from an
+ * ordinary prototype chain. Marks every traversed prototype with
+ * `markPrototype` only after verification succeeds, and returns `object`'s
+ * shape (or undefined when uncacheable). */
+export function verifyInheritedMethodShape(
+  object: ScriptObject,
+  key: string,
+  expectedValue: unknown,
+): ScriptShape | undefined {
+  if (hasCustomPropertyGet<ScriptPropertyKey, unknown>(object))
+    return undefined;
+  const shape = cacheableShape(object, key);
+  if (shape === undefined) return undefined;
+  if ((object.internalFlags & objectFlagDictionary) === 0) {
+    if (shapeKeyIndex<ScriptPropertyKey, unknown>(shape, key) >= 0)
+      return undefined;
+  }
+  const visited: ScriptObject[] = [];
+  let cursor = object.prototype;
+  let found = false;
+  for (let depth = 0; depth < maxCachedPrototypeDepth; depth++) {
+    if (cursor === undefined) return undefined;
+    if (hasCustomPropertyGet<ScriptPropertyKey, unknown>(cursor))
+      return undefined;
+    visited.push(cursor);
+    if ((cursor.internalFlags & objectFlagDictionary) === 0) {
+      const inherited = cursor.internalShape;
+      if (inherited !== undefined) {
+        const idx = shapeKeyIndex<ScriptPropertyKey, unknown>(inherited, key);
+        if (idx >= 0) {
+          if (((inherited.kinds[idx] ?? 0) & propertyNotInlineData) !== 0)
+            return undefined;
+          if (
+            fastValue<ScriptPropertyKey, unknown>(cursor, inherited, idx) !==
+            expectedValue
+          )
+            return undefined;
+          found = true;
+          break;
+        }
+      }
+    } else {
+      const desc = ordinaryGetOwnProperty<ScriptPropertyKey, unknown>(
+        cursor,
+        key,
+      );
+      if (desc !== undefined) {
+        if (desc.accessor || desc.value !== expectedValue) return undefined;
+        found = true;
+        break;
+      }
+    }
+    cursor = cursor.prototype;
+  }
+  if (!found) return undefined;
+  for (let i = 0; i < visited.length; i++) {
+    const proto = visited[i];
+    if (
+      proto !== undefined &&
+      (proto.internalFlags & objectFlagUsedAsPrototype) === 0
+    )
+      markPrototype<ScriptPropertyKey, unknown>(proto);
+  }
+  return object.internalShape;
 }

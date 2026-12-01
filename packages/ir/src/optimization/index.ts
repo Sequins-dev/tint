@@ -3385,6 +3385,8 @@ function removable(op: Instruction): boolean {
     case "script-entry":
     case "global-cell":
     case "global-chain":
+    case "shape-match":
+    case "shape-dispatch":
     case "general-null":
     case "general-wrap":
     case "load":

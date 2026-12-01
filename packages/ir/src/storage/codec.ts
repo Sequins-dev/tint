@@ -554,6 +554,38 @@ export function encodeInstruction(
       writeSigned(writer, op.count);
       writeSigned(writer, op.index);
       return true;
+    case "record-slot-write":
+      writePrefix(writer, 149, op, 0);
+      writeSigned(writer, op.object);
+      writeSigned(writer, op.record);
+      writeSigned(writer, op.field);
+      writeSigned(writer, op.count);
+      writeSigned(writer, op.index);
+      writeSigned(writer, op.value);
+      return true;
+    case "shape-match":
+      writePrefix(writer, 150, op, 0);
+      writeSigned(writer, op.id);
+      writeSigned(writer, op.value);
+      writeSigned(writer, op.shape);
+      writeSigned(writer, op.record);
+      return true;
+    case "shape-dispatch": {
+      const target0Field = op.target0Field;
+      writePrefix(writer, 151, op, bit(target0Field !== undefined, 2));
+      writeSigned(writer, op.id);
+      writeSigned(writer, op.receiver);
+      writeSigned(writer, op.site);
+      writeSigned(writer, op.objectRecord);
+      writeSigned(writer, op.siteRecord);
+      writeSigned(writer, op.epochRefField);
+      writeSigned(writer, op.epochBoxRecord);
+      writeSigned(writer, op.epochValueField);
+      writeSigned(writer, op.epochField);
+      writeSigned(writer, op.shape0Field);
+      if (target0Field !== undefined) writeSigned(writer, target0Field);
+      return true;
+    }
     case "property-load": {
       const spillRecord = op.spillRecord,
         spillField = op.spillField;
@@ -2893,6 +2925,72 @@ export function decodeInstruction(
         field,
         count,
         index,
+        start,
+        end,
+        ...(inline === undefined ? {} : { inline }),
+      };
+    }
+    case 149: {
+      const object = readSigned(reader),
+        record = readSigned(reader),
+        field = readSigned(reader),
+        count = readSigned(reader),
+        index = readSigned(reader),
+        value = readSigned(reader);
+      return {
+        kind: "record-slot-write",
+        object,
+        record,
+        field,
+        count,
+        index,
+        value,
+        start,
+        end,
+        ...(inline === undefined ? {} : { inline }),
+      };
+    }
+    case 150: {
+      const id = readSigned(reader),
+        value = readSigned(reader),
+        shape = readSigned(reader),
+        record = readSigned(reader);
+      return {
+        kind: "shape-match",
+        id,
+        value,
+        shape,
+        record,
+        start,
+        end,
+        ...(inline === undefined ? {} : { inline }),
+      };
+    }
+    case 151: {
+      const id = readSigned(reader),
+        receiver = readSigned(reader),
+        site = readSigned(reader),
+        objectRecord = readSigned(reader),
+        siteRecord = readSigned(reader),
+        epochRefField = readSigned(reader),
+        epochBoxRecord = readSigned(reader),
+        epochValueField = readSigned(reader),
+        epochField = readSigned(reader),
+        shape0Field = readSigned(reader),
+        target0Field = flagged(flags, 2) ? readSigned(reader) : undefined;
+      return {
+        kind: "shape-dispatch",
+        id,
+        receiver,
+        site,
+        objectRecord,
+        siteRecord,
+        epochRefField,
+        epochBoxRecord,
+        epochValueField,
+        epochField,
+        shape0Field,
+        ...(target0Field === undefined ? {} : { target0Field }),
         start,
         end,
         ...(inline === undefined ? {} : { inline }),

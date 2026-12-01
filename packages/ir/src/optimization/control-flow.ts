@@ -22,6 +22,8 @@ export function hasScriptOperations(fn: FunctionIR): boolean {
       if (
         op.kind === "property-load" ||
         op.kind === "property-store" ||
+        op.kind === "shape-match" ||
+        op.kind === "shape-dispatch" ||
         op.kind === "global-cell" ||
         op.kind === "global-chain" ||
         op.kind === "element-load" ||

@@ -359,6 +359,15 @@ export function provenRecordFacts(
               // Numbers (or the absent value) and booleans: binary64
               // elements hold no record, so nothing flows in or out.
               break;
+            case "record-slot-write":
+              for (let slot = 0; slot < op.count; slot++)
+                edge(value(fn.id, op.value), field(op.record, op.field + slot));
+              break;
+            case "shape-match":
+              merge(result, op.record + 1, 2);
+              break;
+            case "shape-dispatch":
+              break;
             case "property-store":
               for (let slot = 0; slot < op.count; slot++)
                 edge(value(fn.id, op.value), field(op.record, op.field + slot));

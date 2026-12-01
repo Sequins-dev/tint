@@ -700,6 +700,19 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "createGlobalChainCache",
     "cachedGlobalChain",
     "absentGlobalChainValue",
+    "matchObjectShape",
+    "readInlineSlot",
+    "writeInlineSlot",
+    "createShapeGroupCache",
+    "warmShapeGroup",
+    "createMethodDispatchSite",
+    "probeMethodDispatch",
+    "warmMethodDispatch",
+    "createCallDispatchSite",
+    "probeCallDispatch",
+    "warmCallDispatch",
+    "readCallCallee",
+    "readCallEntry",
   ];
   const old = {
     ...snapshot,
@@ -760,8 +773,12 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // absentGlobalChainValue and resolveGlobalChain; direct global-cell
   // fast paths add cachedDirectGlobalIdentifierCell; single-probe element
   // reads add packedAnyElement; tag-5 inline dispatch adds
-  // objectReferenceOrUndefined.
-  assert.equal(current.values.length, 218);
+  // objectReferenceOrUndefined; shape-guarded direct slots and shape-keyed
+  // polymorphic method dispatch add matchObjectShape, readInlineSlot,
+  // writeInlineSlot, createShapeGroupCache, warmShapeGroup,
+  // createMethodDispatchSite, probeMethodDispatch, warmMethodDispatch,
+  // createCallDispatchSite, probeCallDispatch and warmCallDispatch.
+  assert.equal(current.values.length, 231);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(
