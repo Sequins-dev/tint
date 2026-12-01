@@ -193,16 +193,27 @@ export function foldSSAConstants(
   );
   if (!solved.complete || exhausted || work + solved.work > budget)
     return undefined;
-  const blocks: SSABlock[] = [];
+  let rewrittenIds: number[] | undefined;
+  let rewrittenBlocks: SSABlock[] | undefined;
   let rewritten = 0;
   for (const block of ssa.blocks) {
     if (block === undefined) throw "SSA rewrite block invariant";
-    const parameters: SSAParameter[] = [],
-      instructions: Instruction[] = [];
-    for (const param of block.parameters) {
+    let parameters: SSAParameter[] | undefined;
+    let instructions: Instruction[] | undefined;
+    for (let at = 0; at < block.parameters.length; at++) {
+      const param = block.parameters[at];
       if (param === undefined) throw "SSA rewrite parameter invariant";
       const value = values[param.id];
       if (states[param.id] === 1 && value !== undefined) {
+        if (parameters === undefined) {
+          parameters = [];
+          for (let copy = 0; copy < at; copy++) {
+            const prior = block.parameters[copy];
+            if (prior === undefined) throw "SSA rewrite parameter invariant";
+            parameters.push(prior);
+          }
+        }
+        if (instructions === undefined) instructions = [];
         const entrySpan = block.instructions[0] ?? block.terminator;
         instructions.push({
           kind: "constant",
@@ -215,9 +226,10 @@ export function foldSSAConstants(
             : { inline: entrySpan.inline }),
         });
         rewritten++;
-      } else parameters.push(param);
+      } else if (parameters !== undefined) parameters.push(param);
     }
-    for (const op of block.instructions) {
+    for (let at = 0; at < block.instructions.length; at++) {
+      const op = block.instructions[at];
       if (op === undefined) throw "SSA rewrite instruction invariant";
       const id = instructionResult(op),
         value = id === undefined ? undefined : values[id];
@@ -227,6 +239,14 @@ export function foldSSAConstants(
         states[id] === 1 &&
         value !== undefined
       ) {
+        if (instructions === undefined) {
+          instructions = [];
+          for (let copy = 0; copy < at; copy++) {
+            const prior = block.instructions[copy];
+            if (prior === undefined) throw "SSA rewrite instruction invariant";
+            instructions.push(prior);
+          }
+        }
         instructions.push({
           kind: "constant",
           id,
@@ -236,14 +256,37 @@ export function foldSSAConstants(
           ...(op.inline === undefined ? {} : { inline: op.inline }),
         });
         rewritten++;
-      } else instructions.push(op);
+      } else if (instructions !== undefined) instructions.push(op);
     }
-    blocks.push({ ...block, parameters, instructions });
+    if (parameters !== undefined || instructions !== undefined) {
+      if (rewrittenIds === undefined || rewrittenBlocks === undefined) {
+        rewrittenIds = [];
+        rewrittenBlocks = [];
+      }
+      rewrittenIds.push(block.id);
+      rewrittenBlocks.push({
+        ...block,
+        parameters: parameters ?? block.parameters,
+        instructions: instructions ?? block.instructions,
+      });
+    }
   }
   if (rewritten === 0) return { fn, visited: work + solved.work, rewritten: 0 };
   const final: SSABlock[] = [];
-  for (const block of blocks) {
-    if (block === undefined) throw "SSA final block invariant";
+  let replacementIndex = 0;
+  for (const original of ssa.blocks) {
+    if (original === undefined) throw "SSA final block invariant";
+    let block = original;
+    if (
+      rewrittenIds !== undefined &&
+      rewrittenBlocks !== undefined &&
+      replacementIndex < rewrittenIds.length &&
+      rewrittenIds[replacementIndex] === original.id
+    ) {
+      const replaced = rewrittenBlocks[replacementIndex++];
+      if (replaced === undefined) throw "SSA final block invariant";
+      block = replaced;
+    }
     const edges: SSAEdge[] = [];
     for (const edge of block.edges) {
       if (edge === undefined) throw "SSA final edge invariant";
