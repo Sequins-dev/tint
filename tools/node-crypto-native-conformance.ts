@@ -21,6 +21,7 @@ function caseName({
 const harness = `
 import crypto from "node:crypto";
 import { Buffer, kMaxLength } from "node:buffer";
+import { argv } from "node:process";
 function equal(actual, expected, message) {
   if (!Object.is(actual, expected))
     throw new Error((message ?? 'strictEqual') + ': ' + String(actual) + ' != ' + String(expected));
@@ -95,28 +96,37 @@ const assert = {
   }
 };
 `;
-function fixtureSource(selected: Cases): string {
-  const declarations = selected
-    .map(({ source }, index) => {
+function suiteFixtureSource(casesByFile: ReadonlyMap<string, Cases>): string {
+  const declarations: string[] = [];
+  const branches: string[] = [];
+  let checkIndex = 0;
+  for (const [file, groups] of casesByFile) {
+    const entries: string[] = [];
+    for (const { name, ranges, source } of groups) {
+      const index = checkIndex++;
       // The pinned random cases include this setup line. Use the harness's
       // ESM binding and preserve the upstream assertions.
       const body = source.replace(
         /^const \{ kMaxLength \} = require\('buffer'\);\n/m,
         "",
       );
-      return `function check${index}() {\n${body}\n}\n`;
-    })
-    .join("");
-  const entries = selected
-    .map(({ file, name, ranges }, index) => {
+      declarations.push(`function check${index}() {\n${body}\n}\n`);
       const id = JSON.stringify(caseName({ file, ranges, name }));
-      return `currentCase=${id};
-  try { check${index}(); checked.push(currentCase); } catch(error) { failed++; console.error('FAIL ' + currentCase + ' ' + String(error)); }`;
-    })
-    .join("\n");
-  return `"use strict";\n${harness}\n${declarations}
+      entries.push(
+        `    currentCase=${id};\n    try { check${index}(); checked.push(currentCase); } catch(error) { failed++; console.error('FAIL ' + currentCase + ' ' + String(error)); }`,
+      );
+    }
+    branches.push(
+      `  case ${JSON.stringify(file)}:\n${entries.join("\n")}\n    break;`,
+    );
+  }
+  return `"use strict";\n${harness}\n${declarations.join("")}
 export async function run() { let failed=0; const checked=[];
-${entries}
+switch (argv[1]) {
+${branches.join("\n")}
+  default:
+    return 99;
+}
 for(let tries=0; tries<200 && counted.some(entry => entry.calls<entry.expected); tries++)
   await new Promise(resolve => setTimeout(resolve,5));
 for (const name of checked) {
@@ -141,13 +151,21 @@ const cases = new Map(
   files.map((file) => [file, selected.filter((item) => item.file === file)]),
 );
 const buildErrors: { file: string; error: string }[] = [];
-const jobs = [];
-for (const [file, groups] of cases) {
+const jobs: {
+  readonly file: string;
+  readonly artifact: ReturnType<typeof nativeArtifact>;
+  readonly args: readonly string[];
+  readonly timeoutMs: number;
+}[] = [];
+if (cases.size > 0) {
   try {
     const image = prepareHostedFixture(
-      fixtureSource(groups),
-      file.slice(0, -3),
-      [["node:buffer", "packages/native-runtime/src/node/buffer.ts"]],
+      suiteFixtureSource(cases),
+      "node-crypto-conformance-suite",
+      [
+        ["node:buffer", "packages/native-runtime/src/node/buffer.ts"],
+        ["node:process", "packages/native-runtime/src/node/process.ts"],
+      ],
       [],
       [],
       [],
@@ -157,13 +175,18 @@ for (const [file, groups] of cases) {
         allocationCapacity: 1048576,
       },
     );
-    jobs.push({
-      file,
-      artifact: nativeArtifact(target, image, image + ".manifest.json"),
-      timeoutMs: 30000,
-    });
+    const artifact = nativeArtifact(target, image, image + ".manifest.json");
+    for (const file of cases.keys()) {
+      jobs.push({
+        file,
+        artifact,
+        args: [file],
+        timeoutMs: 30000,
+      });
+    }
   } catch (error) {
-    buildErrors.push({ file, error: String(error) });
+    for (const file of cases.keys())
+      buildErrors.push({ file, error: String(error) });
   }
 }
 const observations = runNativeBatch(jobs, {
