@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
-import { verifyHostedFixture } from "./hosted-fixture.ts";
+import {
+  runNodeNetSuiteCase,
+  type NodeNetSuiteCaseName,
+} from "./node-net-suite.ts";
 
 export function registerNodeLoopbackFixture(
   name: string,
-  fixture: string,
+  fixture: NodeNetSuiteCaseName,
   source: string,
-  imports: readonly string[],
   nodeFlags: readonly string[] = [],
 ): void {
   test(name + " matches Node on loopback", () => {
@@ -27,23 +29,6 @@ export function registerNodeLoopbackFixture(
     assert.match(out.stdout, /^fixture=42$/m);
   });
   test(name + " runs natively on loopback", () => {
-    verifyHostedFixture(
-      source,
-      fixture,
-      imports.map((entry) => [
-        "node:" + entry,
-        "packages/native-runtime/src/node/" +
-          (entry === "crypto" ? "crypto-streams" : entry) +
-          ".ts",
-      ]),
-      [],
-      [],
-      [],
-      {
-        nodeEventLoop: true,
-        managedBytes: 134217728,
-        allocationCapacity: 1048576,
-      },
-    );
+    runNodeNetSuiteCase(fixture);
   });
 }

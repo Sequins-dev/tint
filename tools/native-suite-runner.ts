@@ -61,6 +61,32 @@ ${branches}
 `;
 }
 
+/** Build a top-level ESM `await import(...)` dispatcher for combined general
+ * binaries whose case modules export a sync or async `run()` returning the
+ * process exit code. Each case module loads lazily only when selected by
+ * `argv[1]`. */
+export function generalRunDispatcher(
+  cases: readonly {
+    readonly name: string;
+    readonly specifier: string;
+  }[],
+): string {
+  const branches = cases
+    .map(
+      ({ name, specifier }) =>
+        `  case ${JSON.stringify(name)}:\n    process.exitCode = await (await import(${JSON.stringify(specifier)})).run();\n    break;`,
+    )
+    .join("\n");
+  return `import process, { argv } from "node:process";
+switch (argv[1]) {
+${branches}
+  default:
+    process.exitCode = 99;
+    break;
+}
+`;
+}
+
 /** Build the static typed dispatcher source for typed combined binaries (typed
  * compilation does not implement dynamic `import()` or `async` lowering). */
 export function typedCaseDispatcher(

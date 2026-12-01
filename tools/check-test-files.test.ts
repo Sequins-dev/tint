@@ -87,25 +87,56 @@ test("shards balance measured costs, heaviest files first", () => {
   );
 });
 
-test("shards keep shared-image general realm suites on the same shard", () => {
+test("shards keep shared-image suites on the same shard", () => {
   const { native } = classifiedCheckTests();
-  const group = [
-    "tools/native-general-elements.test.ts",
-    "tools/native-general-intrinsics.test.ts",
-    "tools/native-general-numbers.test.ts",
-    "tools/native-general-property-caches.test.ts",
-    "tools/node-buffer-codecs.test.ts",
+  const groups = [
+    [
+      "tools/native-general-elements.test.ts",
+      "tools/native-general-intrinsics.test.ts",
+      "tools/native-general-numbers.test.ts",
+      "tools/native-general-property-caches.test.ts",
+      "tools/node-buffer-codecs.test.ts",
+    ],
+    [
+      "tools/node-events.test.ts",
+      "tools/node-module-runtime.test.ts",
+      "tools/node-observability.test.ts",
+      "tools/node-path-url.test.ts",
+      "tools/node-process-timers-console.test.ts",
+      "tools/node-streams.test.ts",
+      "tools/node-test-runtime.test.ts",
+      "tools/node-util-assert-codecs.test.ts",
+    ],
+    [
+      "tools/node-compression-streams.test.ts",
+      "tools/node-fs-async.test.ts",
+      "tools/node-fs-sync.test.ts",
+      "tools/node-process-tty-runtime.test.ts",
+      "tools/node-readline-runtime.test.ts",
+      "tools/node-sqlite-runtime.test.ts",
+    ],
+    [
+      "tools/node-http.test.ts",
+      "tools/node-network.test.ts",
+      "tools/node-secure-network.test.ts",
+    ],
+    [
+      "tools/node-http2.test.ts",
+      "tools/node-web-network.test.ts",
+      "tools/node-websocket.test.ts",
+    ],
   ];
-  for (let count = 1; count <= 4; count++) {
-    const shards = Array.from({ length: count }, (_, index) =>
-      shardCheckTests(native, { index: index + 1, count }),
-    );
-    const containing = shards.filter((shard) =>
-      group.some((file) => shard.includes(file)),
-    );
-    assert.equal(containing.length, 1);
-    for (const file of group) assert.ok(containing[0]!.includes(file));
-  }
+  for (const group of groups)
+    for (let count = 1; count <= 8; count++) {
+      const shards = Array.from({ length: count }, (_, index) =>
+        shardCheckTests(native, { index: index + 1, count }),
+      );
+      const containing = shards.filter((shard) =>
+        group.some((file) => shard.includes(file)),
+      );
+      assert.equal(containing.length, 1);
+      for (const file of group) assert.ok(containing[0]!.includes(file));
+    }
 });
 
 test("shard arguments are INDEX/COUNT with 1 <= INDEX <= COUNT", () => {
