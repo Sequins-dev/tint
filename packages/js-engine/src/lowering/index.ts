@@ -16147,9 +16147,12 @@ function lowerScriptEntry(
             ],
           });
           const fastStmts = nestedStatements(() => {
+            // `strictEqual` emits `left === right` across statically disjoint
+            // primitive categories, so non-number watched literals (especially
+            // strings) must retain an `unknown` general temporary.
             const eqExpr = isWatchedNum
               ? scalarBinary("===", left, litRight, s)
-              : strictEqual(left, litRight, s);
+              : strictEqual(left, temporary(litRight, true), s);
             statements.push(
               assignTo(
                 resName,

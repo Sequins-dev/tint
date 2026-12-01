@@ -594,3 +594,35 @@ test("watched global constant epoch survives unrelated prototypes and later scri
   );
   assert.deepEqual(realm.printed, ["5:7:123", "11"]);
 });
+
+test("watched string global constant strict equality widens literal to unknown for native lowering", () => {
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+  const source = [
+    'var TAG = "alpha";',
+    'var x = "alpha";',
+    "function check() { return (x === TAG ? 1 : 0) + (x !== TAG ? 2 : 0); }",
+    "print(check());",
+    'x = "beta"; print(check());',
+    "x = 42; print(check());",
+    'globalThis.TAG = "beta";',
+    'x = "beta"; print(check());',
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  // Ensure no binary === / !== directly compares an identifier with a raw
+  // string literal (ts-native string lowering requires string-typed operands).
+  const serialized = JSON.stringify(lowered.value);
+  assert.ok(
+    !serialized.includes('"operator":"===","left":{"kind":"identifier"') ||
+      !serialized.includes('"right":{"kind":"string","value":"alpha"'),
+    "watched string strict equality must widen the literal to an unknown temporary",
+  );
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, ["1", "2", "2", "1"]);
+});
