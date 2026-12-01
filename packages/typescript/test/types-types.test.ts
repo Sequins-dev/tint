@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   createTypeSystem,
+  createTypeSystemWithBudget,
+  defaultLiteralUnionIndexBudget,
   type Type,
   type Result,
 } from "@tint/typescript/types";
@@ -1954,4 +1956,157 @@ test("flat string-literal target unions preserve exact assignability across alia
     t.property(objUnion, "kind"),
     rebuilt.value.property(objUnion, "kind"),
   );
+});
+
+test("literal union index enforces physical slot-byte cap, zero-budget fallback, and retains immutable indexes across append", () => {
+  assert.equal(defaultLiteralUnionIndexBudget.maxMembers, 262144);
+  assert.equal(defaultLiteralUnionIndexBudget.maxSlotBytes, 4 * 1024 * 1024);
+
+  const graph: Type[] = [];
+  // Build 16 distinct type IDs all spelling "dup" plus 16 distinct literal tags.
+  const dupIds: number[] = [];
+  for (let i = 0; i < 16; i++) {
+    dupIds.push(graph.length);
+    graph.push({ kind: "literal", value: "dup" });
+  }
+  const tagIds: number[] = [];
+  for (let i = 0; i < 16; i++) {
+    tagIds.push(graph.length);
+    graph.push({ kind: "literal", value: "u" + String(i) });
+  }
+  const absentId = graph.length;
+  graph.push({ kind: "literal", value: "absent" });
+  const stringId = graph.length;
+  graph.push({ kind: "string" });
+  const innerId = graph.length;
+  graph.push({ kind: "union", members: [tagIds[12]!, tagIds[13]!] });
+
+  // Three distinct duplicate-spelling unions (width 16 => capacity 32 => 128 slot bytes each,
+  // while unique spellings = 2 each). With maxSlotBytes=256 and huge maxMembers, only the
+  // first two may allocate slot tables; the third must be denied BEFORE allocation and still
+  // answer accurately via relation fallback.
+  const dupUnion1 = graph.length;
+  graph.push({ kind: "union", members: [...dupIds.slice(0, 15), tagIds[0]!] });
+  const dupUnion2 = graph.length;
+  graph.push({ kind: "union", members: [...dupIds.slice(0, 15), tagIds[1]!] });
+  const dupUnion3 = graph.length;
+  graph.push({ kind: "union", members: [...dupIds.slice(0, 15), tagIds[2]!] });
+  const nestedUnion = graph.length;
+  graph.push({ kind: "union", members: [...tagIds.slice(0, 8), innerId] });
+  const mixedUnion = graph.length;
+  graph.push({ kind: "union", members: [...tagIds.slice(0, 8), stringId] });
+
+  const OriginalUint32Array = globalThis.Uint32Array;
+  let allocatedSlotTables = 0;
+  let allocatedSlotBytes = 0;
+  const TrackedUint32Array = new Proxy(OriginalUint32Array, {
+    construct(target, args, newTarget) {
+      const arr = Reflect.construct(target, args, newTarget) as Uint32Array;
+      // Track slot-table allocations of size 32 (128 bytes) during queries.
+      if (arr.length === 32) {
+        allocatedSlotTables++;
+        allocatedSlotBytes += arr.byteLength;
+      }
+      return arr;
+    },
+  });
+
+  // 1. Physical slot-byte cap denies allocation on the 3rd duplicate-spelling union.
+  const byteCappedRes = createTypeSystemWithBudget(graph, {
+    maxMembers: 100000,
+    maxSlotBytes: 256,
+  });
+  assert.ok(byteCappedRes.ok);
+  const byteCapped = byteCappedRes.value;
+
+  // 2. Zero-budget fallback allocates zero slot tables and matches every query.
+  const zeroBudgetRes = createTypeSystemWithBudget(graph, {
+    maxMembers: 0,
+    maxSlotBytes: 0,
+  });
+  assert.ok(zeroBudgetRes.ok);
+  const zeroBudget = zeroBudgetRes.value;
+
+  // 3. Default budget system for full parity comparison.
+  const defaultRes = createTypeSystem(graph);
+  assert.ok(defaultRes.ok);
+  const full = defaultRes.value;
+
+  const targets = [dupUnion1, dupUnion2, dupUnion3, nestedUnion, mixedUnion];
+  const sources = [
+    dupIds[0]!,
+    dupIds[14]!,
+    tagIds[0]!,
+    tagIds[1]!,
+    tagIds[2]!,
+    tagIds[12]!,
+    tagIds[15]!,
+    absentId,
+  ];
+
+  globalThis.Uint32Array = TrackedUint32Array;
+  try {
+    for (const u of targets) {
+      for (const s of sources) {
+        const expected = full.assignable(s, u);
+        assert.equal(byteCapped.assignable(s, u), expected);
+        assert.equal(zeroBudget.assignable(s, u), expected);
+      }
+    }
+    // byteCapped admitted dupUnion1 + dupUnion2 (2 tables = 256 bytes);
+    // full admitted dupUnion1 + dupUnion2 + dupUnion3 (3 tables = 384 bytes);
+    // zeroBudget admitted 0 tables. Total = 5 tables of 32 slots.
+    assert.equal(allocatedSlotTables, 5);
+    assert.equal(allocatedSlotBytes, 5 * 128);
+
+    // Appending a new union in byteCapped retains immutable indexes for dupUnion1/dupUnion2
+    // without rebuilding them, while still answering accurately for the appended union.
+    const beforeAppendTables = allocatedSlotTables;
+    const appended = byteCapped.append({
+      kind: "union",
+      members: [...dupIds.slice(0, 15), tagIds[3]!],
+    });
+    assert.ok(appended.ok);
+    assert.equal(byteCapped.assignable(tagIds[0]!, dupUnion1), true);
+    assert.equal(byteCapped.assignable(tagIds[3]!, dupUnion1), false);
+    assert.equal(byteCapped.assignable(tagIds[3]!, appended.value), true);
+    assert.equal(byteCapped.assignable(absentId, appended.value), false);
+    assert.equal(allocatedSlotTables, beforeAppendTables);
+  } finally {
+    globalThis.Uint32Array = OriginalUint32Array;
+  }
+
+  // 4. Cap stress: creating many wide unions beyond maxEntries/maxMembers/maxSlotBytes
+  // keeps exact parity with zero-budget fallback.
+  const stressGraph: Type[] = [];
+  const lits: number[] = [];
+  for (let i = 0; i < 40; i++) {
+    lits.push(stressGraph.length);
+    stressGraph.push({ kind: "literal", value: "k" + String(i) });
+  }
+  const stressUnions: number[] = [];
+  for (let start = 0; start <= 24; start++) {
+    stressUnions.push(stressGraph.length);
+    stressGraph.push({
+      kind: "union",
+      members: lits.slice(start, start + 12),
+    });
+  }
+  const stressLimited = createTypeSystemWithBudget(stressGraph, {
+    maxEntries: 4,
+    maxMembers: 60,
+    maxSlotBytes: 512,
+  });
+  const stressZero = createTypeSystemWithBudget(stressGraph, {
+    maxSlotBytes: 0,
+  });
+  assert.ok(stressLimited.ok && stressZero.ok);
+  for (const u of stressUnions) {
+    for (let i = 0; i < lits.length; i += 3) {
+      assert.equal(
+        stressLimited.value.assignable(lits[i]!, u),
+        stressZero.value.assignable(lits[i]!, u),
+      );
+    }
+  }
 });
