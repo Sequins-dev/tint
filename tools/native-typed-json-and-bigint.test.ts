@@ -6,11 +6,18 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
+import {
+  cleanupNativeBinary,
+  nodeProcessModule,
+  parseFixtureModule,
+  runNativeSuiteCase,
+  typedCaseDispatcher,
+} from "./native-suite-runner.ts";
 
 process.env.TINT_GENERAL_FALLBACK = "0";
-const { verifyHostedFixture } = await import("./hosted-fixture.ts");
+const { prepareHostedFixture } = await import("./hosted-fixture.ts");
 
 async function runInNode(source: string): Promise<number> {
   const dir = mkdtempSync(join(tmpdir(), "tint-json-bigint-node-"));
@@ -436,44 +443,16 @@ export function run(): number {
 
 test("typed JSON.stringify and JSON.parse match Node and execute natively", async () => {
   assert.equal(await runInNode(typedJsonSource), 42);
-  verifyHostedFixture(typedJsonSource, "typed-json", [], [], [], [], {
-    runtimeEntry: "initializeGenerationalRuntime",
-    managedBytes: 16777216,
-    allocationCapacity: 262144,
-  });
+  runNativeSuiteCase(typedJsonBigIntSuite(), ["typed-json"]);
 });
 
 test("typed JSON.parse as T enforces explicit contracts natively", () => {
-  verifyHostedFixture(
-    typedJsonContractSource,
-    "typed-json-contract",
-    [],
-    [],
-    [],
-    [],
-    {
-      runtimeEntry: "initializeGenerationalRuntime",
-      managedBytes: 16777216,
-      allocationCapacity: 262144,
-    },
-  );
+  runNativeSuiteCase(typedJsonBigIntSuite(), ["typed-json-contract"]);
 });
 
 test("typed BigInt(string) and Map/Set<bigint> match Node and execute natively", async () => {
   assert.equal(await runInNode(typedBigIntExtrasSource), 42);
-  verifyHostedFixture(
-    typedBigIntExtrasSource,
-    "typed-bigint-extras",
-    [],
-    [],
-    [],
-    [],
-    {
-      runtimeEntry: "initializeGenerationalRuntime",
-      managedBytes: 16777216,
-      allocationCapacity: 262144,
-    },
-  );
+  runNativeSuiteCase(typedJsonBigIntSuite(), ["typed-bigint-extras"]);
 });
 
 const unboxedWord64BigIntSource = `function catchesRangeError(fn: () => void): boolean {
@@ -579,13 +558,43 @@ export function run(): number {
 }
 `;
 
-test("unboxed word64 BigInt loops, edge cases, and arbitrary-precision boundaries match Node natively", async () => {
-  assert.equal(await runInNode(unboxedWord64BigIntSource), 42);
-  verifyHostedFixture(
-    unboxedWord64BigIntSource,
-    "typed-bigint-word64",
-    [],
-    [],
+let suiteBinary: string | undefined;
+function typedJsonBigIntSuite(): string {
+  if (suiteBinary !== undefined) return suiteBinary;
+  const cases = [
+    {
+      name: "typed-json",
+      specifier: "./typed-json.ts",
+      id: "fixture:typed-json",
+      text: typedJsonSource,
+    },
+    {
+      name: "typed-json-contract",
+      specifier: "./typed-json-contract.ts",
+      id: "fixture:typed-json-contract",
+      text: typedJsonContractSource,
+    },
+    {
+      name: "typed-bigint-extras",
+      specifier: "./typed-bigint-extras.ts",
+      id: "fixture:typed-bigint-extras",
+      text: typedBigIntExtrasSource,
+    },
+    {
+      name: "typed-bigint-word64",
+      specifier: "./typed-bigint-word64.ts",
+      id: "fixture:typed-bigint-word64",
+      text: unboxedWord64BigIntSource,
+    },
+  ];
+  suiteBinary = prepareHostedFixture(
+    typedCaseDispatcher(cases),
+    "typed-json-bigint-suite",
+    [
+      ["node:process", nodeProcessModule],
+      ...cases.map(({ specifier, id }): [string, string] => [specifier, id]),
+    ],
+    cases.map(({ id, text }) => parseFixtureModule(id, text)),
     [],
     [],
     {
@@ -595,4 +604,14 @@ test("unboxed word64 BigInt loops, edge cases, and arbitrary-precision boundarie
       allocationCapacity: 262144,
     },
   );
+  return suiteBinary;
+}
+
+after(() => {
+  cleanupNativeBinary(suiteBinary);
+});
+
+test("unboxed word64 BigInt loops, edge cases, and arbitrary-precision boundaries match Node natively", async () => {
+  assert.equal(await runInNode(unboxedWord64BigIntSource), 42);
+  runNativeSuiteCase(typedJsonBigIntSuite(), ["typed-bigint-word64"]);
 });
