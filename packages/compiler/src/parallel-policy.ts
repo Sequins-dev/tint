@@ -35,6 +35,10 @@ export const defaultCohortPreMapGcRssBytes: number = 1792 * MiB;
 /** Post-lowering coordinator RSS ceiling above which the parallel host
  * collects dead front-end and lowering scratch before optimization begins. */
 export const defaultLoweringHandoffGcRssBytes: number = 1536 * MiB;
+/** Post-commit coordinator RSS ceiling above which a cohort marked with
+ * `reclaimAfterCommit` collects retired prior-generation and decoding scratch
+ * after releasing its mapped wire and spilled reply buffers. */
+export const defaultCohortPostCommitGcRssBytes: number = 1536 * MiB;
 
 /** Decide whether the parallel coordinator should reclaim dead front-end and
  * lowering scratch immediately after typed lowering returns, before the first
@@ -45,6 +49,28 @@ export function shouldCollectAfterLowering(
   thresholdBytes: number = defaultLoweringHandoffGcRssBytes,
 ): boolean {
   if (rssBytes <= 0) return false;
+  const effectiveThreshold =
+    memoryBudgetBytes !== undefined
+      ? Math.min(
+          thresholdBytes,
+          Math.max(256 * MiB, Math.floor(memoryBudgetBytes / 2)),
+        )
+      : thresholdBytes;
+  return rssBytes >= effectiveThreshold;
+}
+
+/** Decide whether the parallel coordinator should reclaim retired-IR and
+ * decoding allocations immediately after a successful worker commit (once the
+ * mapped wire and spilled reply buffers have been released) when the optimizer
+ * marked the cohort with `reclaimAfterCommit`. */
+export function shouldCollectAfterCohortCommit(
+  reclaimAfterCommit: boolean,
+  workerCommitted: boolean,
+  rssBytes: number,
+  memoryBudgetBytes: number | undefined,
+  thresholdBytes: number = defaultCohortPostCommitGcRssBytes,
+): boolean {
+  if (!reclaimAfterCommit || !workerCommitted || rssBytes <= 0) return false;
   const effectiveThreshold =
     memoryBudgetBytes !== undefined
       ? Math.min(
