@@ -1,6 +1,11 @@
 import { createHash as referenceHash, createHmac } from "node:crypto";
 import { nativeFixtureTarget } from "./native-host-target.ts";
-import { verifyHostedFixture } from "./hosted-fixture.ts";
+import {
+  prepareHostedFixture,
+  sharedFixtureImage,
+  verifyHostedFixture,
+  verifyHostedFixtureImage,
+} from "./hosted-fixture.ts";
 
 const target = nativeFixtureTarget();
 const memory = "packages/native-runtime/src/intrinsics/memory.ts";
@@ -116,8 +121,7 @@ export function verifyCryptoPublicFixture(): string {
   const wide = sha256(new Uint8Array(new Uint16Array([0x6261, 0x63]).buffer));
   const window = sha256(Buffer.from("bcd"));
   const dss1 = createHmac("sha1", "key").update("abc").digest("hex");
-  return verifyHostedFixture(
-    `
+  const source = `
 import { createHash, pbkdf2 } from "node:crypto";
 import bufferDefault, { Buffer } from "node:buffer";
 import * as bufferNamespace from "node:buffer";
@@ -214,18 +218,23 @@ export async function run() {
   returned = true;
   return await completed ? 42 : 6;
 }
-`,
-    "node-crypto-public",
-    [["node:buffer", "packages/native-runtime/src/node/buffer.ts"]],
-    [],
-    [],
-    [],
-    {
-      nodeCrypto: "esm",
-      managedBytes: 33554432,
-      allocationCapacity: 524288,
-    },
+`;
+  const image = sharedFixtureImage("node-crypto-public", [source], () =>
+    prepareHostedFixture(
+      source,
+      "node-crypto-public",
+      [["node:buffer", "packages/native-runtime/src/node/buffer.ts"]],
+      [],
+      [],
+      [],
+      {
+        nodeCrypto: "esm",
+        managedBytes: 33554432,
+        allocationCapacity: 524288,
+      },
+    ),
   );
+  return verifyHostedFixtureImage(image, "node-crypto-public");
 }
 
 if (import.meta.main) {
