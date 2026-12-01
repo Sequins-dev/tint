@@ -3105,12 +3105,13 @@ function inlineEntryIndex(
   cache: ScriptPropertyCache,
   inherited: boolean,
   shape: ScriptShape,
+  startIndex: number = 0,
 ): number {
   const limit = inherited
     ? propertyInheritedCacheEntries
     : propertyCacheEntries;
   let empty = -1;
-  for (let index = 0; index < limit; index++) {
+  for (let index = startIndex; index < limit; index++) {
     const current = inlineEntryShape(cache, inherited, index);
     if (current === shape) return index;
     if (empty < 0 && current === unusedPropertyShape) empty = index;
@@ -3158,27 +3159,34 @@ function sampleEvictInlineEntry(
   if (holder === object) {
     const bits = ownSlotBits(offset, slotWord);
     if (!cache.method) {
-      if (inlineEntryIndex(cache, false, shape) >= 0) return;
-      const slotIndex = (tick >>> 6) & (propertyCacheEntries - 1);
+      // Entry 0 only caches non-spilled inline slots (`offset < propertySlots`).
+      const spilled = offset >= propertySlots;
+      const start = spilled ? 1 : 0;
+      if (inlineEntryIndex(cache, false, shape, start) >= 0) return;
+      const slotIndex = spilled
+        ? 1 + ((tick >>> 6) % (propertyCacheEntries - 1))
+        : (tick >>> 6) & (propertyCacheEntries - 1);
       setOwnEntry(cache, slotIndex, shape, bits);
     } else {
       if (cache.inheritedEpoch !== propertyEpoch.value) return;
-      if (inlineEntryIndex(cache, true, shape) >= 0) return;
+      if (inlineEntryIndex(cache, true, shape, 0) >= 0) return;
       const slotIndex = (tick >>> 6) & (propertyInheritedCacheEntries - 1);
       setInheritedEntry(cache, slotIndex, shape, bits, undefined);
     }
     return;
   }
   if (cache.inheritedEpoch !== propertyEpoch.value) return;
-  if (inlineEntryIndex(cache, true, shape) >= 0) return;
+  if (inlineEntryIndex(cache, true, shape, 0) >= 0) return;
   const slotIndex = (tick >>> 6) & (propertyInheritedCacheEntries - 1);
   setInheritedEntry(cache, slotIndex, shape, 0, directValue);
 }
 /** Make a found property an inline entry: own when the object holds it,
  * except at a method site, else inherited (direct value cached with slot = 0
  * for prototype hits, or non-zero slot for the receiver's own property).
- * Once all inline entries are occupied, keep them sticky with 1-in-64 sampled
- * eviction so hot shapes replace cold startup shapes without thrashing
+ * On own sites, entry 0 is reserved for non-spilled inline slots while spilled
+ * slots populate entries 1..3.
+ * Once all eligible inline entries are occupied, keep them sticky with 1-in-64
+ * sampled eviction so hot shapes replace cold startup shapes without thrashing
  * round-robin megamorphic sites. */
 function addInlineEntry(
   cache: ScriptPropertyCache,
@@ -3192,20 +3200,21 @@ function addInlineEntry(
   if (holder === object) {
     const bits = ownSlotBits(offset, slotWord);
     if (!cache.method) {
-      if (cache.ownShape3 !== unusedPropertyShape) {
-        sampleEvictInlineEntry(
-          cache,
-          object,
-          shape,
-          holder,
-          offset,
-          directValue,
-          slotWord,
-        );
+      const start = offset >= propertySlots ? 1 : 0;
+      const index = inlineEntryIndex(cache, false, shape, start);
+      if (index >= 0) {
+        setOwnEntry(cache, index, shape, bits);
         return;
       }
-      const index = inlineEntryIndex(cache, false, shape);
-      if (index >= 0) setOwnEntry(cache, index, shape, bits);
+      sampleEvictInlineEntry(
+        cache,
+        object,
+        shape,
+        holder,
+        offset,
+        directValue,
+        slotWord,
+      );
       return;
     }
     if (!prepareInheritedEpoch(cache)) {
@@ -3220,7 +3229,7 @@ function addInlineEntry(
       );
       return;
     }
-    const index = inlineEntryIndex(cache, true, shape);
+    const index = inlineEntryIndex(cache, true, shape, 0);
     if (index >= 0) setInheritedEntry(cache, index, shape, bits, undefined);
     return;
   }
@@ -3236,7 +3245,7 @@ function addInlineEntry(
     );
     return;
   }
-  const index = inlineEntryIndex(cache, true, shape);
+  const index = inlineEntryIndex(cache, true, shape, 0);
   if (index >= 0) setInheritedEntry(cache, index, shape, 0, directValue);
 }
 /** Maximum prototype hops cached in lookupCachedScriptProperty. */
@@ -3273,7 +3282,10 @@ export function lookupCachedScriptProperty(
       if (holder === object) {
         cache.foundIndex = stub.offset;
         if (
-          (!cache.method && cache.ownShape3 === unusedPropertyShape) ||
+          (!cache.method &&
+            (cache.ownShape3 === unusedPropertyShape ||
+              (stub.offset < propertySlots &&
+                cache.ownShape === unusedPropertyShape))) ||
           (cache.method &&
             (cache.inheritedEpoch !== propertyEpoch.value ||
               cache.inheritedShape7 === unusedPropertyShape))
@@ -3302,6 +3314,7 @@ export function lookupCachedScriptProperty(
         cache.foundValue = stub.directValue;
         if (
           cache.inheritedEpoch !== propertyEpoch.value ||
+          cache.inheritedShape === unusedPropertyShape ||
           cache.inheritedShape7 === unusedPropertyShape
         )
           addInlineEntry(

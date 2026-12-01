@@ -88,6 +88,7 @@ export interface ArrayOpsEmitContext {
     objReg?: number,
     loadContext?: () => void,
     unneeded?: () => readonly number[],
+    afterCall?: () => void,
   ) => void;
   readonly saveRaw: (rt: number, id: number) => void;
   readonly storedAsInteger: (id: number) => boolean;
