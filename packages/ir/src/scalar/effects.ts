@@ -43,6 +43,8 @@ export function instructionEffects(op: Instruction): number {
     case "record-read":
     case "record-slot-read":
     case "property-load":
+    case "shape-match":
+    case "shape-dispatch":
     case "script-entry":
     case "global-cell":
     case "global-chain":
@@ -83,6 +85,7 @@ export function instructionEffects(op: Instruction): number {
     case "general-element-store":
     case "general-slot-store":
       return effectReadHeap | effectWriteHeap | effectEscape;
+    case "record-slot-write":
     case "array-write":
     case "array-store":
     case "array-word64-store":

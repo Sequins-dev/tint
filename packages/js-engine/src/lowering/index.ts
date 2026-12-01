@@ -176,6 +176,13 @@ export const propertyCacheNames: readonly string[] = [
   "writeFloat64Element",
   "isOrdinaryObject",
   "objectReferenceOrUndefined",
+  "matchObjectShape",
+  "readInlineSlot",
+  "writeInlineSlot",
+  "probeMethodDispatch",
+  "probeCallDispatch",
+  "readCallCallee",
+  "readCallEntry",
   "packedArrayLength",
 ];
 export interface PropertyCacheBinding {
@@ -187,6 +194,11 @@ export interface PropertyCacheBinding {
     | "inherited-property-load"
     | "absent-test"
     | "object-tag-view"
+    | "slot-read"
+    | "slot-write"
+    | "shape-match"
+    | "method-dispatch"
+    | "call-dispatch"
     | "property-store"
     | "element-load"
     | "element-store"
@@ -314,6 +326,49 @@ export function propertyCacheBindings(
       module,
       name: "objectReferenceOrUndefined",
       operation: "object-tag-view",
+    },
+    {
+      module,
+      name: "matchObjectShape",
+      operation: "shape-match",
+    },
+    {
+      module,
+      name: "readInlineSlot",
+      operation: "slot-read",
+      field: "internalValue0",
+      count: propertySlots,
+    },
+    {
+      module,
+      name: "writeInlineSlot",
+      operation: "slot-write",
+      field: "internalValue0",
+      count: propertySlots,
+    },
+    {
+      module,
+      name: "probeMethodDispatch",
+      operation: "method-dispatch",
+    },
+    {
+      module,
+      name: "probeCallDispatch",
+      operation: "call-dispatch",
+    },
+    {
+      module,
+      name: "readCallCallee",
+      operation: "slot-read",
+      field: "callCallee0",
+      count: 4,
+    },
+    {
+      module,
+      name: "readCallEntry",
+      operation: "slot-read",
+      field: "callEntry0",
+      count: 4,
     },
     {
       module,
@@ -677,6 +732,756 @@ interface PrivateMethodDefinition extends Span {
   set: Expression;
 }
 
+interface ActiveShapeGroup {
+  readonly keys: readonly string[];
+  readonly writtenMask: number;
+  readonly targetExpr: Expression;
+  readonly siteExpr: Expression;
+  readonly objVar: string;
+  readonly slotsVar: string;
+  readonly shapeVar: string;
+  readonly isLocal: boolean;
+  readonly exactOrder: boolean;
+  readonly narrowed?: boolean;
+}
+
+interface WholeBodyExactThisPlan {
+  readonly writtenMask: number;
+  readonly numericKeyIndices: readonly number[];
+}
+
+function collectLoopAssignedBindings(
+  stmt: Statement,
+  localBindingReferences: ReadonlyMap<number, number>,
+  localBindingDeclarations: ReadonlyMap<number, number>,
+): Set<number> {
+  const assigned = new Set<number>();
+  function recTarget(e: Expression | undefined): void {
+    if (e === undefined) return;
+    const raw = unwrapShapeGroupExpr(e);
+    if (raw.kind === "identifier") {
+      const b = localBindingReferences.get(raw.start);
+      if (b !== undefined) assigned.add(b);
+    }
+  }
+  function walkExpr(e: Expression | undefined): void {
+    if (e === undefined) return;
+    switch (e.kind) {
+      case "group":
+        walkExpr(e.expression);
+        return;
+      case "assignment":
+      case "compound":
+        recTarget(e.target);
+        walkExpr(e.target);
+        walkExpr(e.value);
+        return;
+      case "update":
+        recTarget(e.target);
+        walkExpr(e.target);
+        return;
+      case "binary":
+        walkExpr(e.left);
+        walkExpr(e.right);
+        return;
+      case "unary":
+        walkExpr(e.operand);
+        return;
+      case "conditional":
+        walkExpr(e.test);
+        walkExpr(e.consequent);
+        walkExpr(e.alternate);
+        return;
+      case "member":
+        walkExpr(e.object);
+        return;
+      case "index":
+        walkExpr(e.object);
+        walkExpr(e.index);
+        return;
+      case "call":
+      case "new":
+        walkExpr(e.callee);
+        for (const a of e.arguments) walkExpr(a);
+        return;
+      case "array":
+        for (const el of e.elements) walkExpr(el);
+        return;
+      case "object":
+        for (const p of e.properties) if (p !== undefined) walkExpr(p.value);
+        return;
+      default:
+        return;
+    }
+  }
+  function walkStmt(s: Statement | undefined): void {
+    if (s === undefined) return;
+    switch (s.kind) {
+      case "block":
+        for (const c of s.statements) walkStmt(c);
+        return;
+      case "expression":
+        walkExpr(s.expression);
+        return;
+      case "variable":
+        for (const d of s.declarations) {
+          if (d === undefined) continue;
+          const b = localBindingDeclarations.get(d.start);
+          if (b !== undefined && d.initializer !== undefined) assigned.add(b);
+          walkExpr(d.initializer);
+        }
+        return;
+      case "if":
+        walkExpr(s.test);
+        walkStmt(s.consequent);
+        walkStmt(s.alternate);
+        return;
+      case "while":
+      case "do-while":
+        walkExpr(s.test);
+        walkStmt(s.body);
+        return;
+      case "for":
+        walkStmt(s.initializer);
+        walkExpr(s.test);
+        walkExpr(s.update);
+        walkStmt(s.body);
+        return;
+      case "return":
+      case "throw":
+        walkExpr(s.expression);
+        return;
+      case "switch":
+        walkExpr(s.expression);
+        for (const cl of s.clauses) {
+          if (cl === undefined) continue;
+          walkExpr(cl.test);
+          for (const c of cl.statements) walkStmt(c);
+        }
+        return;
+      case "try":
+        walkStmt(s.body);
+        if (s.handler !== undefined) walkStmt(s.handler.body);
+        if (s.finalizer !== undefined) walkStmt(s.finalizer);
+        return;
+      case "label":
+        walkStmt(s.body);
+        return;
+      default:
+        return;
+    }
+  }
+  walkStmt(stmt);
+  return assigned;
+}
+
+interface WholeBodyExactObjectSpec {
+  /** -1 for `this`, or local binding id for a non-reassigned simple parameter. */
+  readonly bindingId: number;
+  readonly keys: readonly string[];
+  readonly writtenMask: number;
+  readonly numericKeyIndices: readonly number[];
+}
+interface WholeBodyExactPlan {
+  readonly objects: readonly WholeBodyExactObjectSpec[];
+  readonly numericParamBindings: readonly number[];
+}
+interface WholeBodyCandObj {
+  readonly bindingId: number;
+  readonly keys: readonly string[];
+  readCount: number;
+  writeCount: number;
+  writtenMask: number;
+  readonly distinctKeys: Set<string>;
+  readonly numericIndices: Set<number>;
+}
+
+/** Check whether a compact function/method body can run under entry
+ * `matchObjectShape` guards (for `this` and/or up to 2 non-reassigned simple
+ * parameters matching unique flat constructor prefixes) with unconditional
+ * `readInlineSlot`/`writeInlineSlot` and ZERO per-access branches. Every
+ * non-tail call, unguarded property/index access, and unguarded `valueOf()`-
+ * capable op must either be absent or occur strictly after the final guarded
+ * access. */
+function analyzeWholeBodyExactObjects(
+  bodyStmts: readonly Statement[],
+  thisExactKeys: readonly string[] | undefined,
+  simpleParamBindings: ReadonlySet<number>,
+  localBindingRefs: ReadonlyMap<number, number>,
+  uniqueCtorKeysByKeySet: ReadonlyMap<string, readonly string[]>,
+  uniqueCtorKeysByKeySubset: ReadonlyMap<string, readonly string[]>,
+): WholeBodyExactPlan | undefined {
+  // Pass 1: discover which simple parameters are reassigned and which own
+  // properties each non-reassigned parameter accesses.
+  const reassigned = new Set<number>();
+  const paramKeys = new Map<number, Set<string>>();
+  const paramCounts = new Map<number, number>();
+  function scanTarget(e: Expression | undefined): void {
+    if (e === undefined) return;
+    const r = unwrapShapeGroupExpr(e);
+    if (r.kind === "identifier") {
+      const b = localBindingRefs.get(r.start);
+      if (b !== undefined) reassigned.add(b);
+    }
+  }
+  function noteParamKey(e: Expression, prop: string): void {
+    const r = unwrapShapeGroupExpr(e);
+    if (r.kind !== "identifier") return;
+    const b = localBindingRefs.get(r.start);
+    if (b === undefined || !simpleParamBindings.has(b)) return;
+    let ks = paramKeys.get(b);
+    if (ks === undefined) {
+      ks = new Set<string>();
+      paramKeys.set(b, ks);
+    }
+    ks.add(prop);
+    paramCounts.set(b, (paramCounts.get(b) ?? 0) + 1);
+  }
+  function scanExpr(e: Expression | undefined): void {
+    if (e === undefined) return;
+    switch (e.kind) {
+      case "group":
+        scanExpr(e.expression);
+        return;
+      case "member":
+        if (!e.optional && !e.private) noteParamKey(e.object, e.property);
+        scanExpr(e.object);
+        return;
+      case "index":
+        scanExpr(e.object);
+        scanExpr(e.index);
+        return;
+      case "assignment":
+      case "compound":
+        scanTarget(e.target);
+        scanExpr(e.target);
+        scanExpr(e.value);
+        return;
+      case "update":
+        scanTarget(e.target);
+        scanExpr(e.target);
+        return;
+      case "unary":
+        scanExpr(e.operand);
+        return;
+      case "binary":
+        scanExpr(e.left);
+        scanExpr(e.right);
+        return;
+      case "conditional":
+        scanExpr(e.test);
+        scanExpr(e.consequent);
+        scanExpr(e.alternate);
+        return;
+      case "call":
+      case "new":
+        scanExpr(e.callee);
+        for (const a of e.arguments) scanExpr(a);
+        return;
+      case "array":
+        for (const el of e.elements) scanExpr(el);
+        return;
+      case "object":
+        for (const p of e.properties) if (p !== undefined) scanExpr(p.value);
+        return;
+      default:
+        return;
+    }
+  }
+  function scanStmt(s: Statement | undefined): void {
+    if (s === undefined) return;
+    switch (s.kind) {
+      case "block":
+        for (const c of s.statements) scanStmt(c);
+        return;
+      case "expression":
+        scanExpr(s.expression);
+        return;
+      case "variable":
+        for (const d of s.declarations) {
+          if (d !== undefined) scanExpr(d.initializer);
+        }
+        return;
+      case "return":
+      case "throw":
+        scanExpr(s.expression);
+        return;
+      case "if":
+        scanExpr(s.test);
+        scanStmt(s.consequent);
+        scanStmt(s.alternate);
+        return;
+      case "while":
+      case "do-while":
+        scanExpr(s.test);
+        scanStmt(s.body);
+        return;
+      case "for":
+        scanStmt(s.initializer);
+        scanExpr(s.test);
+        scanExpr(s.update);
+        scanStmt(s.body);
+        return;
+      default:
+        return;
+    }
+  }
+  for (const s of bodyStmts) scanStmt(s);
+
+  // Build candidate guarded objects: `this` (id = -1) plus up to 2 matching params.
+  const byBinding = new Map<number, WholeBodyCandObj>();
+  if (thisExactKeys !== undefined) {
+    byBinding.set(-1, {
+      bindingId: -1,
+      keys: thisExactKeys,
+      readCount: 0,
+      writeCount: 0,
+      writtenMask: 0,
+      distinctKeys: new Set<string>(),
+      numericIndices: new Set<number>(),
+    });
+  }
+  let addedParams = 0;
+  for (const [b, ks] of paramKeys) {
+    if (addedParams >= 2) break;
+    if (reassigned.has(b)) continue;
+    if (ks.size < 2 || ks.size > 8 || (paramCounts.get(b) ?? 0) < 2) continue;
+    const pkList: string[] = [];
+    for (const k of ks) pkList.push(k);
+    for (let si = 1; si < pkList.length; si++) {
+      const cur = pkList[si];
+      if (cur === undefined) continue;
+      let sj = si - 1;
+      while (sj >= 0) {
+        const prev = pkList[sj];
+        if (prev === undefined || prev <= cur) break;
+        pkList[sj + 1] = prev;
+        sj--;
+      }
+      pkList[sj + 1] = cur;
+    }
+    const sorted = pkList.join("\0");
+    const matched =
+      uniqueCtorKeysByKeySet.get(sorted) ??
+      uniqueCtorKeysByKeySubset.get(sorted);
+    if (matched === undefined) continue;
+    byBinding.set(b, {
+      bindingId: b,
+      keys: matched,
+      readCount: 0,
+      writeCount: 0,
+      writtenMask: 0,
+      distinctKeys: new Set<string>(),
+      numericIndices: new Set<number>(),
+    });
+    addedParams++;
+  }
+  if (byBinding.size === 0) return undefined;
+
+  let nodes = 0;
+  let aborted = false;
+  let sawSideEffect = false;
+  const numericParams = new Set<number>();
+
+  function lookupObj(e: Expression): WholeBodyCandObj | undefined {
+    const r = unwrapShapeGroupExpr(e);
+    if (r.kind === "this") return byBinding.get(-1);
+    if (r.kind === "identifier") {
+      const b = localBindingRefs.get(r.start);
+      if (b !== undefined) return byBinding.get(b);
+    }
+    return undefined;
+  }
+  function isNullLit(e: Expression): boolean {
+    const r = unwrapShapeGroupExpr(e);
+    return (
+      r.kind === "null" || (r.kind === "identifier" && r.name === "undefined")
+    );
+  }
+  function isNumLit(e: Expression): boolean {
+    const r = unwrapShapeGroupExpr(e);
+    if (r.kind === "number") return true;
+    if (
+      r.kind === "unary" &&
+      (r.operator === "-" || r.operator === "+" || r.operator === "~")
+    )
+      return isNumLit(r.operand);
+    return false;
+  }
+  function isGuaranteedNumericExpr(e: Expression): boolean {
+    const r = unwrapShapeGroupExpr(e);
+    if (isNumLit(r)) return true;
+    if (r.kind === "identifier") {
+      const b = localBindingRefs.get(r.start);
+      if (
+        b !== undefined &&
+        simpleParamBindings.has(b) &&
+        !reassigned.has(b) &&
+        !byBinding.has(b)
+      ) {
+        numericParams.add(b);
+        return true;
+      }
+      return false;
+    }
+    if (r.kind === "member" && !r.optional && !r.private) {
+      const obj = lookupObj(r.object);
+      if (obj !== undefined) {
+        const ki = obj.keys.indexOf(r.property);
+        if (ki >= 0) {
+          obj.numericIndices.add(ki);
+          return true;
+        }
+      }
+      return false;
+    }
+    if (r.kind === "binary") {
+      const op = r.operator;
+      if (
+        op === "+" ||
+        op === "-" ||
+        op === "*" ||
+        op === "/" ||
+        op === "%" ||
+        op === "&" ||
+        op === "|" ||
+        op === "^" ||
+        op === "<<" ||
+        op === ">>" ||
+        op === ">>>"
+      ) {
+        return (
+          isGuaranteedNumericExpr(r.left) && isGuaranteedNumericExpr(r.right)
+        );
+      }
+    }
+    if (
+      r.kind === "unary" &&
+      (r.operator === "-" || r.operator === "+" || r.operator === "~")
+    ) {
+      return isGuaranteedNumericExpr(r.operand);
+    }
+    return false;
+  }
+  function noteAccess(
+    obj: WholeBodyCandObj,
+    prop: string,
+    isWrite: boolean,
+    isRead: boolean,
+  ): void {
+    const ki = obj.keys.indexOf(prop);
+    if (ki < 0) {
+      aborted = true;
+      return;
+    }
+    if (sawSideEffect) {
+      aborted = true;
+      return;
+    }
+    obj.distinctKeys.add(prop);
+    if (isRead) obj.readCount++;
+    if (isWrite) {
+      obj.writeCount++;
+      obj.writtenMask |= 1 << ki;
+    }
+  }
+  function walkExpr(e: Expression | undefined, allowTailCall: boolean): void {
+    if (e === undefined || aborted) return;
+    if (++nodes > 110) {
+      aborted = true;
+      return;
+    }
+    switch (e.kind) {
+      case "group":
+        walkExpr(e.expression, allowTailCall);
+        return;
+      case "number":
+      case "string":
+      case "boolean":
+      case "null":
+      case "this":
+        return;
+      case "identifier":
+        if (e.name === "arguments" || e.name === "eval") aborted = true;
+        return;
+      case "super":
+      case "function-expression":
+      case "arrow":
+      case "class-expression":
+      case "await":
+      case "yield":
+      case "import-call":
+      case "import-meta":
+        aborted = true;
+        return;
+      case "member": {
+        if (e.optional || e.private) {
+          aborted = true;
+          return;
+        }
+        const obj = lookupObj(e.object);
+        if (obj !== undefined) {
+          noteAccess(obj, e.property, false, true);
+          return;
+        }
+        walkExpr(e.object, false);
+        sawSideEffect = true;
+        return;
+      }
+      case "index":
+        walkExpr(e.object, false);
+        walkExpr(e.index, false);
+        sawSideEffect = true;
+        return;
+      case "assignment": {
+        const t = unwrapShapeGroupExpr(e.target);
+        if (t.kind === "member" && !t.optional && !t.private) {
+          const obj = lookupObj(t.object);
+          if (obj !== undefined) {
+            walkExpr(e.value, false);
+            noteAccess(obj, t.property, true, false);
+            return;
+          }
+          walkExpr(t.object, false);
+          walkExpr(e.value, false);
+          sawSideEffect = true;
+          return;
+        }
+        if (t.kind === "identifier") {
+          walkExpr(e.value, false);
+          return;
+        }
+        walkExpr(e.target, false);
+        walkExpr(e.value, false);
+        sawSideEffect = true;
+        return;
+      }
+      case "compound": {
+        const t = unwrapShapeGroupExpr(e.target);
+        if (t.kind === "member" && !t.optional && !t.private) {
+          const obj = lookupObj(t.object);
+          if (obj !== undefined) {
+            const ki = obj.keys.indexOf(t.property);
+            if (ki < 0 || !isGuaranteedNumericExpr(e.value)) {
+              aborted = true;
+              return;
+            }
+            obj.numericIndices.add(ki);
+            walkExpr(e.value, false);
+            noteAccess(obj, t.property, true, true);
+            return;
+          }
+        }
+        aborted = true;
+        return;
+      }
+      case "update": {
+        const t = unwrapShapeGroupExpr(e.target);
+        if (t.kind === "member" && !t.optional && !t.private) {
+          const obj = lookupObj(t.object);
+          if (obj !== undefined) {
+            const ki = obj.keys.indexOf(t.property);
+            if (ki < 0) {
+              aborted = true;
+              return;
+            }
+            obj.numericIndices.add(ki);
+            noteAccess(obj, t.property, true, true);
+            return;
+          }
+        }
+        walkExpr(e.target, false);
+        sawSideEffect = true;
+        return;
+      }
+      case "unary": {
+        if (e.operator === "delete") {
+          aborted = true;
+          return;
+        }
+        walkExpr(e.operand, false);
+        if (
+          e.operator !== "!" &&
+          e.operator !== "typeof" &&
+          e.operator !== "void"
+        ) {
+          if (!isGuaranteedNumericExpr(e.operand)) sawSideEffect = true;
+        }
+        return;
+      }
+      case "binary": {
+        walkExpr(e.left, false);
+        walkExpr(e.right, false);
+        const op = e.operator;
+        if (
+          op === "===" ||
+          op === "!==" ||
+          op === "&&" ||
+          op === "||" ||
+          op === "??"
+        ) {
+          return;
+        }
+        if (
+          (op === "==" || op === "!=") &&
+          (isNullLit(e.left) || isNullLit(e.right))
+        ) {
+          return;
+        }
+        if (
+          isGuaranteedNumericExpr(e.left) &&
+          isGuaranteedNumericExpr(e.right)
+        ) {
+          return;
+        }
+        sawSideEffect = true;
+        return;
+      }
+      case "conditional":
+        walkExpr(e.test, false);
+        walkExpr(e.consequent, allowTailCall);
+        walkExpr(e.alternate, allowTailCall);
+        return;
+      case "call": {
+        if (!allowTailCall) {
+          aborted = true;
+          return;
+        }
+        const c = unwrapShapeGroupExpr(e.callee);
+        if (c.kind === "member" && !c.optional && !c.private) {
+          walkExpr(c.object, false);
+        } else {
+          walkExpr(e.callee, false);
+        }
+        for (const a of e.arguments) walkExpr(a, false);
+        sawSideEffect = true;
+        return;
+      }
+      case "new":
+        walkExpr(e.callee, false);
+        for (const a of e.arguments) walkExpr(a, false);
+        sawSideEffect = true;
+        return;
+      default:
+        aborted = true;
+        return;
+    }
+  }
+  function walkStmt(s: Statement | undefined): boolean {
+    if (s === undefined || aborted) return false;
+    if (++nodes > 110) {
+      aborted = true;
+      return false;
+    }
+    switch (s.kind) {
+      case "empty":
+        return false;
+      case "block": {
+        let returned = false;
+        for (const c of s.statements) {
+          if (returned) break;
+          if (walkStmt(c)) returned = true;
+        }
+        return returned;
+      }
+      case "expression":
+        walkExpr(s.expression, false);
+        return false;
+      case "variable":
+        if (s.mode !== "var") {
+          aborted = true;
+          return false;
+        }
+        for (const d of s.declarations) {
+          if (d !== undefined) walkExpr(d.initializer, false);
+        }
+        return false;
+      case "return":
+        walkExpr(s.expression, true);
+        return true;
+      case "if": {
+        walkExpr(s.test, false);
+        const before = sawSideEffect;
+        const conseqRet = walkStmt(s.consequent);
+        const afterConseq = sawSideEffect;
+        sawSideEffect = before;
+        const altRet = walkStmt(s.alternate);
+        const afterAlt = sawSideEffect;
+        if (conseqRet && altRet) {
+          sawSideEffect = true;
+          return true;
+        }
+        if (conseqRet) {
+          sawSideEffect = afterAlt;
+          return false;
+        }
+        if (altRet) {
+          sawSideEffect = afterConseq;
+          return false;
+        }
+        sawSideEffect = afterConseq || afterAlt;
+        return false;
+      }
+      case "while": {
+        const before = sawSideEffect;
+        walkExpr(s.test, false);
+        walkStmt(s.body);
+        if (sawSideEffect && !before) {
+          walkExpr(s.test, false);
+          walkStmt(s.body);
+        }
+        return false;
+      }
+      case "for": {
+        walkStmt(s.initializer);
+        const before = sawSideEffect;
+        walkExpr(s.test, false);
+        walkStmt(s.body);
+        walkExpr(s.update, false);
+        if (sawSideEffect && !before) {
+          walkExpr(s.test, false);
+          walkStmt(s.body);
+          walkExpr(s.update, false);
+        }
+        return false;
+      }
+      default:
+        aborted = true;
+        return false;
+    }
+  }
+  for (const s of bodyStmts) {
+    if (walkStmt(s)) break;
+  }
+  if (aborted) return undefined;
+  const objects: WholeBodyExactObjectSpec[] = [];
+  let totalNumericGuards = numericParams.size;
+  for (const [, obj] of byBinding) {
+    if (obj.readCount + obj.writeCount < 2) continue;
+    if (obj.distinctKeys.size <= 1 && obj.writeCount === 0) continue;
+    totalNumericGuards += obj.numericIndices.size;
+    const niList: number[] = [];
+    for (const ni of obj.numericIndices) niList.push(ni);
+    objects.push({
+      bindingId: obj.bindingId,
+      keys: obj.keys,
+      writtenMask: obj.writtenMask,
+      numericKeyIndices: niList,
+    });
+  }
+  if (objects.length === 0 || totalNumericGuards > 6) return undefined;
+  const npList: number[] = [];
+  for (const np of numericParams) npList.push(np);
+  return {
+    objects,
+    numericParamBindings: npList,
+  };
+}
+function unwrapShapeGroupExpr(expr: Expression): Expression {
+  let cur: Expression = expr;
+  while (cur.kind === "group") cur = cur.expression;
+  return cur;
+}
 interface AssignmentReference extends Span {
   readonly invalid?: boolean;
   readonly local?: boolean;
@@ -696,6 +1501,11 @@ interface AssignmentReference extends Span {
   readonly retainedKey?: boolean;
   readonly superReceiver?: Expression;
   readonly privateName?: Expression;
+  readonly shapeGroup?: {
+    readonly group: ActiveShapeGroup;
+    readonly keyIndex: number;
+    readonly writable: boolean;
+  };
 }
 
 /** Lower a parsed strict Script to the shared typed native pipeline. Unsupported
@@ -2153,6 +2963,9 @@ function lowerScriptEntry(
   const sharedObjectLiteralSites = new Map<string, number>();
   const constructSiteInitializers: Expression[] = [];
   const sharedConstructSites = new Map<string, number>();
+  const shapeGroupInitializers: Expression[] = [];
+  const methodDispatchInitializers: Expression[] = [];
+  const callDispatchInitializers: Expression[] = [];
   const globalChainInitializers: Expression[] = [];
   const sharedGlobalChains = new Map<string, number>();
   const mutatedGlobalChains =
@@ -2292,6 +3105,12 @@ function lowerScriptEntry(
     appendStatements(tables, slotTable("$oc", objectLiteralSiteInitializers));
     if (constructSiteInitializers.length > 0)
       appendStatements(tables, slotTable("$cs", constructSiteInitializers));
+    if (shapeGroupInitializers.length > 0)
+      appendStatements(tables, slotTable("$sg", shapeGroupInitializers));
+    if (methodDispatchInitializers.length > 0)
+      appendStatements(tables, slotTable("$md", methodDispatchInitializers));
+    if (callDispatchInitializers.length > 0)
+      appendStatements(tables, slotTable("$cd", callDispatchInitializers));
     if (globalChainInitializers.length > 0)
       appendStatements(tables, slotTable("$gch", globalChainInitializers));
     if (functionCandidateInitializers.length > 0)
@@ -2346,6 +3165,46 @@ function lowerScriptEntry(
     );
     if (sharedKey !== undefined) sharedConstructSites.set(sharedKey, index);
     return slotField("$cs", index, span);
+  }
+  /** A 2-entry ShapeGroupCache site for grouped own inline slot reads/writes. */
+  function shapeGroupCache(
+    keys: readonly string[],
+    writtenMask: number,
+    span: Span,
+  ): Expression {
+    usesNativeScriptCalls = true;
+    const index = shapeGroupInitializers.length;
+    const names: Expression[] = [];
+    for (const key of keys) names.push(text(key, generated));
+    shapeGroupInitializers.push(
+      runtimeCall(
+        "createShapeGroupCache",
+        [
+          { ...generated, kind: "array", elements: names },
+          scalarNumber(writtenMask, generated),
+        ],
+        generated,
+      ),
+    );
+    return slotField("$sg", index, span);
+  }
+  /** A 4-entry epoch-guarded MethodDispatchSite for inlined method calls. */
+  function methodDispatchSite(span: Span): Expression {
+    usesNativeScriptCalls = true;
+    const index = methodDispatchInitializers.length;
+    methodDispatchInitializers.push(
+      runtimeCall("createMethodDispatchSite", [], generated),
+    );
+    return slotField("$md", index, span);
+  }
+  /** A 4-entry epoch-guarded CallDispatchSite for non-inlined method calls. */
+  function callDispatchSite(span: Span): Expression {
+    usesNativeScriptCalls = true;
+    const index = callDispatchInitializers.length;
+    callDispatchInitializers.push(
+      runtimeCall("createCallDispatchSite", [], generated),
+    );
+    return slotField("$cd", index, span);
   }
   /** A shared epoch-guarded cache record for a static global-root member chain. */
   function globalChainCache(chainKey: string, span: Span): Expression {
@@ -2571,6 +3430,10 @@ function lowerScriptEntry(
         ? member(id("$site"), "thisValue")
         : member(id("$global"), "thisValue");
   let receiverIsOrdinary: boolean = false;
+  let activeShapeGroups: ActiveShapeGroup[] = [];
+  let thisShapeGroup: ActiveShapeGroup | undefined = undefined;
+  let bindingShapeGroups = new Map<number, ActiveShapeGroup>();
+  let enclosingLoopAssigned: ReadonlySet<number> | undefined = undefined;
   const scriptStrict = entryKind === "module" || script.strict !== false;
   let strict: boolean = scriptStrict;
   let home: Expression | undefined =
@@ -3215,6 +4078,26 @@ function lowerScriptEntry(
       },
       alternate: undefined,
     });
+  }
+  function groupedSlotIndexExpr(
+    sg: ActiveShapeGroup,
+    keyIndex: number,
+    span: Span,
+  ): Expression {
+    if (sg.exactOrder) return scalarNumber(keyIndex, span);
+    return keyIndex === 0
+      ? scalarBinary("&", id(sg.slotsVar, span), scalarNumber(7, span), span)
+      : scalarBinary(
+          "&",
+          scalarBinary(
+            ">>>",
+            id(sg.slotsVar, span),
+            scalarNumber(keyIndex * 4, span),
+            span,
+          ),
+          scalarNumber(7, span),
+          span,
+        );
   }
   function storeSlot(target: Expression, value: Expression, span: Span): void {
     expression({ ...at(span), kind: "assignment", target, value });
@@ -4554,7 +5437,10 @@ function lowerScriptEntry(
       });
       return id(name, span);
     }
-    if (cache === undefined) return temporary(read, true);
+    if (cache === undefined) {
+      const r = temporary(read, true);
+      return r;
+    }
     // The site's inline value (IR property-load natively); a miss takes the
     // runtime read, which refills the site. A method call (`o.m()`) reads
     // the inherited entries, which hold the receiver's own methods too.
@@ -4906,11 +5792,37 @@ function lowerScriptEntry(
           retainedKey: readModifyWrite && target.kind === "index",
         };
       }
-      return propertyReference(
+      let shapeGroup: AssignmentReference["shapeGroup"] = undefined;
+      if (
+        target.kind === "member" &&
+        !target.private &&
+        activeShapeGroups.length > 0
+      ) {
+        const rawObj = ungroup(target.object);
+        let group: ActiveShapeGroup | undefined = undefined;
+        if (rawObj.kind === "this") {
+          group = thisShapeGroup;
+        } else if (rawObj.kind === "identifier") {
+          const b = localBindingReferences.get(rawObj.start);
+          if (b !== undefined) group = bindingShapeGroups.get(b);
+        }
+        if (group !== undefined) {
+          const keyIndex = group.keys.indexOf(target.property);
+          if (keyIndex >= 0) {
+            shapeGroup = {
+              group,
+              keyIndex,
+              writable: ((group.writtenMask >>> keyIndex) & 1) !== 0,
+            };
+          }
+        }
+      }
+      const ref = propertyReference(
         temporary(value(target.object), true),
         target,
         readModifyWrite,
       );
+      return shapeGroup === undefined ? ref : { ...ref, shapeGroup };
     }
     if (target.kind === "call") {
       // Annex B.3.9 evaluates the call, then throws before evaluating the RHS.
@@ -5051,6 +5963,83 @@ function lowerScriptEntry(
         target,
       );
     if (property === undefined) return read(target.base, target);
+    const sgRef = target.shapeGroup;
+    if (!method && superReceiver === undefined && sgRef !== undefined) {
+      const sg = sgRef.group;
+      if (sg.narrowed === true) {
+        return temporary(
+          runtimeCall(
+            "readInlineSlot",
+            [
+              id(sg.objVar, target),
+              groupedSlotIndexExpr(sg, sgRef.keyIndex, target),
+            ],
+            target,
+          ),
+          true,
+        );
+      }
+      const result = temporary(id("undefined", target), true, true);
+      if (result.kind !== "identifier")
+        throw "shape group read temporary invariant";
+      const slow = nestedStatements(() => {
+        const key = referenceKey(target, property, target, true);
+        const cache =
+          key.kind === "string"
+            ? propertyCache(key.value, target, false)
+            : undefined;
+        statements.push(
+          assignTo(
+            result.name,
+            runtimeCall(
+              cache !== undefined
+                ? "readCachedObjectValueProperty"
+                : "readObjectValueProperty",
+              cache !== undefined
+                ? [
+                    target.base,
+                    key,
+                    member(id("$global"), "hooks", target),
+                    id("$errors"),
+                    cache,
+                  ]
+                : [
+                    target.base,
+                    key,
+                    member(id("$global"), "hooks", target),
+                    id("$errors"),
+                  ],
+              target,
+            ),
+            target,
+          ),
+        );
+      });
+      statements.push({
+        ...at(target),
+        kind: "if",
+        test: scalarBinary(
+          "!==",
+          id(sg.objVar, target),
+          id("undefined", target),
+          target,
+        ),
+        consequent: assignTo(
+          result.name,
+          runtimeCall(
+            "readInlineSlot",
+            [
+              id(sg.objVar, target),
+              groupedSlotIndexExpr(sg, sgRef.keyIndex, target),
+            ],
+            target,
+          ),
+          target,
+        ),
+        alternate: block(slow, target),
+      });
+      return id(result.name, target);
+    }
     // A computed key that no later PutValue reuses converts inside the read.
     if (
       superReceiver === undefined &&
@@ -5325,6 +6314,72 @@ function lowerScriptEntry(
       key.kind === "string" &&
       !compactResults
     ) {
+      const sgRef = target.shapeGroup;
+      if (sgRef !== undefined && sgRef.writable) {
+        const sg = sgRef.group;
+        const val = temporary(assigned, true);
+        if (sg.narrowed === true) {
+          statements.push({
+            ...at(target),
+            kind: "expression",
+            expression: runtimeCall(
+              "writeInlineSlot",
+              [
+                id(sg.objVar, target),
+                groupedSlotIndexExpr(sg, sgRef.keyIndex, target),
+                val,
+              ],
+              target,
+            ),
+          });
+          return;
+        }
+        const cache = propertyCache(key.value, target, false, true);
+        const slow = nestedStatements(() => {
+          statements.push({
+            ...at(target),
+            kind: "expression",
+            expression: runtimeCall(
+              "writeCachedObjectValueProperty",
+              [
+                target.base,
+                key,
+                val,
+                { ...at(target), kind: "boolean", value: strict },
+                member(id("$global"), "hooks", target),
+                id("$errors"),
+                cache,
+              ],
+              target,
+            ),
+          });
+        });
+        statements.push({
+          ...at(target),
+          kind: "if",
+          test: scalarBinary(
+            "!==",
+            id(sg.objVar, target),
+            id("undefined", target),
+            target,
+          ),
+          consequent: {
+            ...at(target),
+            kind: "expression",
+            expression: runtimeCall(
+              "writeInlineSlot",
+              [
+                id(sg.objVar, target),
+                groupedSlotIndexExpr(sg, sgRef.keyIndex, target),
+                val,
+              ],
+              target,
+            ),
+          },
+          alternate: block(slow, target),
+        });
+        return;
+      }
       const cache = propertyCache(key.value, target, false, true);
       const value = temporary(assigned, true);
       args[2] = value;
@@ -6468,6 +7523,13 @@ function lowerScriptEntry(
         s: Span,
         candidateSlot: number,
       ): Expression => constructSite(keys, s, candidateSlot),
+      sharedShapeGroupCache: (
+        keys: readonly string[],
+        writtenMask: number,
+        s: Span,
+      ): Expression => shapeGroupCache(keys, writtenMask, s),
+      sharedMethodDispatchSite: (s: Span): Expression => methodDispatchSite(s),
+      sharedCallDispatchSite: (s: Span): Expression => callDispatchSite(s),
       isFreeIdentifierShadowed: (_name: string): boolean => false,
       emitFreeIdentifier: (
         out: Statement[],
@@ -7306,6 +8368,852 @@ function lowerScriptEntry(
    * operands. The callee's syntax only selects which builtin to compare with;
    * the identity compare decides. In tail position the ordinary call stays a
    * tail call (as for invokeNumericLeaf). */
+  function isIntrinsicMemberName(name: string, argCount: number): boolean {
+    if (
+      name === "abs" ||
+      name === "ceil" ||
+      name === "floor" ||
+      name === "trunc" ||
+      name === "round" ||
+      name === "sign" ||
+      name === "sqrt" ||
+      name === "clz32" ||
+      name === "imul" ||
+      name === "charCodeAt" ||
+      name === "charAt" ||
+      name === "get" ||
+      name === "set" ||
+      name === "has"
+    )
+      return true;
+    if ((name === "min" || name === "max") && argCount >= 1 && argCount <= 4)
+      return true;
+    if (name === "pow" && argCount === 2) return true;
+    if (name === "push" && argCount === 1) return true;
+    if (name === "pop" && argCount === 0) return true;
+    if (name === "add" && (argCount === 1 || argCount === 3)) return true;
+    if (name === "load" && argCount === 2) return true;
+    if (name === "store" && argCount === 3) return true;
+    return false;
+  }
+
+  /** Shape-keyed dispatch for a member call `recvExpr.prop(args...)`:
+   * Part 2A uses a 4-entry epoch-guarded `MethodDispatchSite` to dispatch
+   * inlined candidates directly by receiver shape without `PropertyCache` or
+   * closure identity checks; Part 2B uses a 4-entry `CallDispatchSite` for
+   * non-inlined script method calls to bypass both `cachedInheritedPropertyValue`
+   * and `resolveScriptCallEntry`. */
+  function emitShapeDispatchedMemberCall(
+    callNode: Expression & { readonly kind: "call" },
+    target: Expression & { readonly kind: "member" },
+    resultIsBoolean: boolean,
+  ): Expression | undefined {
+    const propName = target.property;
+    const rawRecv = ungroup(target.object);
+    if (rawRecv.kind === "super") return undefined;
+    // Skip static global-root member chains (`Flog.RayTracer.Vector.prototype.subtract`,
+    // `Strength.weakestOf`, `Math.pow`) because `callTarget` resolves them in one
+    // `GlobalChainCache` epoch check and `.prototype.m` is an own property on prototype.
+    {
+      let cur: Expression = target;
+      const props: string[] = [];
+      while (cur.kind === "member" && !cur.optional && !cur.private) {
+        props.push(cur.property);
+        cur = ungroup(cur.object);
+      }
+      if (
+        cur.kind === "identifier" &&
+        props.length > 0 &&
+        globalChainAllowed(cur.name, cur, props.slice().reverse()) !== undefined
+      )
+        return undefined;
+      if (
+        rawRecv.kind === "member" &&
+        !rawRecv.optional &&
+        !rawRecv.private &&
+        rawRecv.property === "prototype"
+      )
+        return undefined;
+    }
+    // Check if Part 2A (inlined MethodDispatchSite) applies.
+    // Only use MethodDispatchSite for polymorphic sites (`selected.length >= 2`)
+    // on non-`this` receivers: monomorphic sites and loop-invariant `this.m()`
+    // calls are already hoisted out of loops by IR `property-cache.ts`.
+    let candidates: readonly InlineCandidate[] | undefined = undefined;
+    if (
+      inlineCandidatePlan !== undefined &&
+      currentInlineCount < maxInlineSitesPerFunction &&
+      currentInlineNodes < maxInlineNodesPreCheck
+    ) {
+      const selected = selectMethodCandidates(
+        inlineCandidatePlan,
+        target,
+        currentFunctionStart,
+        callNode.arguments.length,
+      );
+      if (
+        selected !== undefined &&
+        selected.length >= 2 &&
+        rawRecv.kind === "identifier" &&
+        (enclosingLoopAssigned === undefined ||
+          enclosingLoopAssigned.has(
+            localBindingReferences.get(rawRecv.start) ?? -1,
+          ))
+      ) {
+        let totalSourceNodes = 0;
+        for (const sc of selected) {
+          if (sc !== undefined) totalSourceNodes += sc.nodeCount;
+        }
+        if (totalSourceNodes <= 200) {
+          candidates = selected;
+        }
+      } else if (selected !== undefined && selected.length > 0) {
+        let totalSourceNodes = 0;
+        for (const sc of selected) {
+          if (sc !== undefined) totalSourceNodes += sc.nodeCount;
+        }
+        // Only defer to inline method lowering when the candidates plausibly fit;
+        // oversized polymorphic calls (e.g. Sphere/Plane.intersect) fall through
+        // directly to CallDispatchSite.
+        if (totalSourceNodes <= 200) return undefined;
+      }
+    }
+    if (resultIsBoolean && candidates === undefined) return undefined;
+    // Monomorphic `this.m()` non-inlined calls (e.g. `this.testIntersection`,
+    // `this.rayTrace`) are faster on `cachedInheritedPropertyValue` +
+    // `resolveScriptCallEntry` (and loop-hoisted by IR `property-cache.ts`)
+    // than through a 4-entry `CallDispatchSite`.
+    if (candidates === undefined && rawRecv.kind === "this") return undefined;
+
+    // 1. Evaluate receiver ONCE in exact ECMAScript order.
+    const recv = temporary(value(target.object), true);
+
+    // 2A. Try shape-keyed inlined method dispatch (`MethodDispatchSite`).
+    if (candidates !== undefined && inlineCandidatePlan !== undefined) {
+      const mdiName = "$mdi" + serial++;
+      const calleeName = "$mdc" + serial++;
+      const argNames: string[] = [];
+      const argExprs: Expression[] = [];
+      for (const arg of callNode.arguments) {
+        if (arg === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
+        const aName = "$t" + serial++;
+        argNames.push(aName);
+        argExprs.push(id(aName, arg));
+      }
+      const inlResName = "$inlRes" + serial++;
+      const inlDoneName = "$inlDone" + serial++;
+      const emittedSlots: number[] = [];
+      const emittedExtraMethods: (readonly {
+        readonly prop: string;
+        readonly slotIndex: number;
+      }[])[] = [];
+      const emittedExactKeys: (
+        | { readonly keys: readonly string[]; readonly writtenMask: number }
+        | undefined
+      )[] = [];
+      const inlStmts = emitInlineCandidates(
+        inlineCandidatePlan,
+        candidates,
+        id(calleeName, callNode),
+        recv,
+        argExprs,
+        inlResName,
+        inlDoneName,
+        callNode,
+        0,
+        activeInlineSpans,
+        makeInlineEmitterContext(),
+        false,
+        undefined,
+        undefined,
+        undefined,
+        rawRecv.kind === "this" &&
+          receiverIsOrdinary &&
+          derivedContext === undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        false,
+        resultIsBoolean,
+        id(mdiName, callNode),
+        emittedSlots,
+        emittedExtraMethods,
+        emittedExactKeys,
+      );
+      const emittedNodes =
+        inlStmts !== undefined && inlStmts.length > 0
+          ? countInlineAstNodes(inlStmts)
+          : 0;
+      const siteNodeLimit =
+        candidates.length === 1
+          ? maxMonomorphicInlineCallNodesPerSite
+          : maxInlineCallNodesPerSite;
+      if (
+        inlStmts !== undefined &&
+        inlStmts.length > 0 &&
+        emittedSlots.length > 0 &&
+        emittedNodes <= siteNodeLimit &&
+        currentInlineNodes + emittedNodes <= maxInlineCallTotalNodes
+      ) {
+        currentInlineCount++;
+        currentInlineNodes += emittedNodes;
+        const mdSite = methodDispatchSite(callNode);
+        statements.push({
+          ...at(callNode),
+          kind: "variable",
+          mode: "let",
+          exported: false,
+          declarations: [
+            {
+              ...at(callNode),
+              name: mdiName,
+              type: named("number"),
+              initializer: runtimeCall(
+                "probeMethodDispatch",
+                [recv, mdSite],
+                callNode,
+              ),
+            },
+          ],
+        });
+        statements.push({
+          ...at(callNode),
+          kind: "variable",
+          mode: "let",
+          exported: false,
+          declarations: [
+            {
+              ...at(callNode),
+              name: calleeName,
+              type: named("unknown"),
+              initializer: id("undefined", callNode),
+            },
+          ],
+        });
+        const missStmts = nestedStatements(() => {
+          statements.push(
+            assignTo(
+              calleeName,
+              readProperty(recv, text(propName, target), target, true),
+              callNode,
+            ),
+          );
+          const cvName = "$mcv" + serial++;
+          statements.push({
+            ...at(callNode),
+            kind: "variable",
+            mode: "const",
+            exported: false,
+            declarations: [
+              {
+                ...at(callNode),
+                name: cvName,
+                type: undefined,
+                initializer: runtimeCall(
+                  "objectReferenceOrUndefined",
+                  [id(calleeName, callNode)],
+                  callNode,
+                ),
+              },
+            ],
+          });
+          let matchChain: Statement | undefined = undefined;
+          const canWarm = scalarBinary(
+            "&&",
+            scalarBinary(
+              "<",
+              member({ ...mdSite }, "dispatchMisses", callNode),
+              scalarNumber(16, callNode),
+              callNode,
+            ),
+            scalarBinary(
+              "||",
+              scalarBinary(
+                "===",
+                member({ ...mdSite }, "dispatchShape3", callNode),
+                id("undefined", callNode),
+                callNode,
+              ),
+              scalarBinary(
+                "!==",
+                member({ ...mdSite }, "dispatchEpoch", callNode),
+                member(
+                  member({ ...mdSite }, "dispatchEpochRef", callNode),
+                  "value",
+                  callNode,
+                ),
+                callNode,
+              ),
+              callNode,
+            ),
+            callNode,
+          );
+          for (let k = emittedSlots.length - 1; k >= 0; k--) {
+            const slotIdx = emittedSlots[k];
+            if (slotIdx === undefined) continue;
+            const extra = emittedExtraMethods[k] ?? [];
+            const exactSpec = emittedExactKeys[k];
+            const warmArgs: Expression[] = [
+              recv,
+              text(propName, callNode),
+              id(calleeName, callNode),
+              scalarNumber(k, callNode),
+              { ...mdSite },
+            ];
+            if (extra.length > 0 || exactSpec !== undefined) {
+              if (extra.length > 0) {
+                const propElems: Expression[] = [];
+                const calleeElems: Expression[] = [];
+                for (const ex of extra) {
+                  propElems.push(text(ex.prop, callNode));
+                  calleeElems.push(slotField("$fc", ex.slotIndex, callNode));
+                }
+                warmArgs.push({
+                  ...at(callNode),
+                  kind: "array",
+                  elements: propElems,
+                });
+                warmArgs.push({
+                  ...at(callNode),
+                  kind: "array",
+                  elements: calleeElems,
+                });
+              } else {
+                warmArgs.push(id("undefined", callNode));
+                warmArgs.push(id("undefined", callNode));
+              }
+              if (exactSpec !== undefined) {
+                const keyElems: Expression[] = [];
+                for (const ek of exactSpec.keys) {
+                  keyElems.push(text(ek, callNode));
+                }
+                warmArgs.push({
+                  ...at(callNode),
+                  kind: "array",
+                  elements: keyElems,
+                });
+                warmArgs.push(scalarNumber(exactSpec.writtenMask, callNode));
+              }
+            }
+            const warmCallExpr = runtimeCall(
+              "warmMethodDispatch",
+              warmArgs,
+              callNode,
+            );
+            // When the candidate relies on shape-verified nested `this.m()`
+            // calls (`extra.length > 0`) or exact inline slot layout
+            // (`exactSpec !== undefined`), only enter the inlined body on a
+            // miss when `warmMethodDispatch` verified every invariant.
+            const hitAction: Statement =
+              extra.length > 0 || exactSpec !== undefined
+                ? {
+                    ...at(callNode),
+                    kind: "if",
+                    test: scalarBinary(
+                      "&&",
+                      { ...canWarm },
+                      warmCallExpr,
+                      callNode,
+                    ),
+                    consequent: assignTo(
+                      mdiName,
+                      scalarNumber(k, callNode),
+                      callNode,
+                    ),
+                    alternate: undefined,
+                  }
+                : block(
+                    [
+                      {
+                        ...at(callNode),
+                        kind: "if",
+                        test: runtimeCall("isOrdinaryObject", [recv], callNode),
+                        consequent: block(
+                          [
+                            assignTo(
+                              mdiName,
+                              scalarNumber(k, callNode),
+                              callNode,
+                            ),
+                            {
+                              ...at(callNode),
+                              kind: "if",
+                              test: { ...canWarm },
+                              consequent: {
+                                ...at(callNode),
+                                kind: "expression",
+                                expression: warmCallExpr,
+                              },
+                              alternate: undefined,
+                            },
+                          ],
+                          callNode,
+                        ),
+                        alternate: undefined,
+                      },
+                    ],
+                    callNode,
+                  );
+            matchChain = {
+              ...at(callNode),
+              kind: "if",
+              test: scalarBinary(
+                "===",
+                id(cvName, callNode),
+                slotField("$fc", slotIdx, callNode),
+                callNode,
+              ),
+              consequent: hitAction,
+              alternate: matchChain,
+            };
+          }
+          if (matchChain !== undefined) {
+            statements.push({
+              ...at(callNode),
+              kind: "if",
+              test: scalarBinary(
+                "!==",
+                id(cvName, callNode),
+                id("undefined", callNode),
+                callNode,
+              ),
+              consequent: matchChain,
+              alternate: undefined,
+            });
+          }
+        });
+        statements.push({
+          ...at(callNode),
+          kind: "if",
+          test: scalarBinary(
+            ">=",
+            id(mdiName, callNode),
+            scalarNumber(0, callNode),
+            callNode,
+          ),
+          consequent: { ...at(callNode), kind: "block", statements: [] },
+          alternate: block(missStmts, callNode),
+        });
+        // Evaluate actuals left-to-right AFTER callee resolution.
+        for (let ai = 0; ai < callNode.arguments.length; ai++) {
+          const arg = callNode.arguments[ai];
+          const aName = argNames[ai];
+          if (arg === undefined || aName === undefined)
+            throw "SCRIPT_ARGUMENT_INVARIANT";
+          const evalVal = value(arg);
+          statements.push({
+            ...at(arg),
+            kind: "variable",
+            mode: "const",
+            exported: false,
+            declarations: [
+              {
+                ...at(arg),
+                name: aName,
+                type: named("unknown"),
+                initializer: evalVal,
+              },
+            ],
+          });
+        }
+        const inlResInit: Expression = resultIsBoolean
+          ? { ...at(callNode), kind: "boolean", value: false }
+          : id("undefined", callNode);
+        statements.push({
+          ...at(callNode),
+          kind: "variable",
+          mode: "let",
+          exported: false,
+          declarations: [
+            {
+              ...at(callNode),
+              name: inlResName,
+              type: resultIsBoolean ? named("boolean") : named("unknown"),
+              initializer: inlResInit,
+            },
+          ],
+        });
+        statements.push({
+          ...at(callNode),
+          kind: "variable",
+          mode: "let",
+          exported: false,
+          declarations: [
+            {
+              ...at(callNode),
+              name: inlDoneName,
+              type: named("boolean"),
+              initializer: { ...at(callNode), kind: "boolean", value: false },
+            },
+          ],
+        });
+        for (const s of inlStmts) statements.push(s);
+        const fallbackStart = statements.length;
+        // If the hot shape path matched ($mdi >= 0) and then a transactional
+        // candidate bailed out, reconstruct `$mdc` from `$fc.sK` before invoke.
+        let restoreCallee: Statement | undefined = undefined;
+        for (let k = emittedSlots.length - 1; k >= 0; k--) {
+          const slotIdx = emittedSlots[k];
+          if (slotIdx === undefined) continue;
+          restoreCallee = {
+            ...at(callNode),
+            kind: "if",
+            test: scalarBinary(
+              "===",
+              id(mdiName, callNode),
+              scalarNumber(k, callNode),
+              callNode,
+            ),
+            consequent: assignTo(
+              calleeName,
+              slotField("$fc", slotIdx, callNode),
+              callNode,
+            ),
+            alternate: restoreCallee,
+          };
+        }
+        if (restoreCallee !== undefined) {
+          statements.push({
+            ...at(callNode),
+            kind: "if",
+            test: scalarBinary(
+              "===",
+              id(calleeName, callNode),
+              id("undefined", callNode),
+              callNode,
+            ),
+            consequent: restoreCallee,
+            alternate: undefined,
+          });
+        }
+        const slowIntrinsic = invokeIntrinsic(
+          target,
+          id(calleeName, callNode),
+          recv,
+          callNode.arguments,
+          callNode,
+          argExprs,
+        );
+        const slow =
+          slowIntrinsic !== undefined
+            ? slowIntrinsic
+            : invoke(
+                id(calleeName, callNode),
+                recv,
+                callNode.arguments,
+                callNode,
+                argExprs,
+              );
+        const slowVal: Expression = resultIsBoolean
+          ? truthy(temporary(slow, true), callNode)
+          : slow;
+        expression({
+          ...at(callNode),
+          kind: "assignment",
+          target: id(inlResName, callNode),
+          value: slowVal,
+        });
+        const fallbackBlock: BlockStatement = {
+          ...at(callNode),
+          kind: "block",
+          statements: statements.splice(fallbackStart),
+        };
+        statements.push({
+          ...at(callNode),
+          kind: "if",
+          test: id(inlDoneName, callNode),
+          consequent: { ...at(callNode), kind: "block", statements: [] },
+          alternate: fallbackBlock,
+        });
+        return id(inlResName, callNode);
+      }
+      if (resultIsBoolean) {
+        // Inlined boolean call exceeded budget; run normal call on already-evaluated recv.
+        const callee = temporary(
+          readProperty(recv, text(propName, target), target, true),
+          true,
+        );
+        const actuals = callNode.arguments.map((argument) => {
+          if (argument === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
+          return temporary(value(argument), true);
+        });
+        const missedIntrinsic = invokeIntrinsic(
+          target,
+          callee,
+          recv,
+          callNode.arguments,
+          callNode,
+          actuals,
+        );
+        const slow =
+          missedIntrinsic !== undefined
+            ? missedIntrinsic
+            : invoke(callee, recv, callNode.arguments, callNode, actuals);
+        return truthy(temporary(slow, true), callNode);
+      }
+    }
+
+    // 2B. Non-inlined member call: use 4-entry `CallDispatchSite` unless it is
+    // a recognized builtin intrinsic name (`Math.*`, `arr.push`, `map.get`, ...).
+    if (isIntrinsicMemberName(propName, callNode.arguments.length)) {
+      const callee = temporary(
+        readProperty(recv, text(propName, target), target, true),
+        true,
+      );
+      const intrinsic = invokeIntrinsic(
+        target,
+        callee,
+        recv,
+        callNode.arguments,
+        callNode,
+      );
+      if (intrinsic !== undefined) return intrinsic;
+      return invoke(callee, recv, callNode.arguments, callNode);
+    }
+
+    const dispatched = emitCallDispatchCore(
+      recv,
+      propName,
+      (_argOut: Statement[]) =>
+        callNode.arguments.map((argument) => {
+          if (argument === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
+          return temporary(value(argument), true);
+        }),
+      callNode,
+    );
+    if (dispatched !== undefined) return dispatched;
+    const fallbackCallee = temporary(
+      readProperty(recv, text(propName, target), target, true),
+      true,
+    );
+    return invoke(fallbackCallee, recv, callNode.arguments, callNode);
+  }
+
+  function emitCallDispatchCore(
+    recv: Expression,
+    propName: string,
+    emitArgs: (argOut: Statement[]) => readonly Expression[] | undefined,
+    callSpan: Span,
+  ): Expression | undefined {
+    const cdSite = callDispatchSite(callSpan);
+    const cdiName = "$cdi" + serial++;
+    const cdcName = "$cdc" + serial++;
+    const cdeName = "$cde" + serial++;
+    statements.push({
+      ...at(callSpan),
+      kind: "variable",
+      mode: "const",
+      exported: false,
+      declarations: [
+        {
+          ...at(callSpan),
+          name: cdiName,
+          type: named("number"),
+          initializer: runtimeCall(
+            "probeCallDispatch",
+            [recv, cdSite],
+            callSpan,
+          ),
+        },
+      ],
+    });
+    statements.push({
+      ...at(callSpan),
+      kind: "variable",
+      mode: "let",
+      exported: false,
+      declarations: [
+        {
+          ...at(callSpan),
+          name: cdcName,
+          type: named("unknown"),
+          initializer: id("undefined", callSpan),
+        },
+      ],
+    });
+    statements.push({
+      ...at(callSpan),
+      kind: "variable",
+      mode: "let",
+      exported: false,
+      declarations: [
+        {
+          ...at(callSpan),
+          name: cdeName,
+          type: undefined,
+          initializer: member({ ...cdSite }, "callEntry0", callSpan),
+        },
+      ],
+    });
+    const cdMissStmts = nestedStatements(() => {
+      statements.push(
+        assignTo(
+          cdcName,
+          readProperty(recv, text(propName, callSpan), callSpan, true),
+          callSpan,
+        ),
+      );
+      const canWarm = scalarBinary(
+        "&&",
+        scalarBinary(
+          "<",
+          member({ ...cdSite }, "dispatchMisses", callSpan),
+          scalarNumber(16, callSpan),
+          callSpan,
+        ),
+        scalarBinary(
+          "||",
+          scalarBinary(
+            "===",
+            member({ ...cdSite }, "dispatchShape3", callSpan),
+            id("undefined", callSpan),
+            callSpan,
+          ),
+          scalarBinary(
+            "!==",
+            member({ ...cdSite }, "dispatchEpoch", callSpan),
+            member(
+              member({ ...cdSite }, "dispatchEpochRef", callSpan),
+              "value",
+              callSpan,
+            ),
+            callSpan,
+          ),
+          callSpan,
+        ),
+        callSpan,
+      );
+      statements.push({
+        ...at(callSpan),
+        kind: "if",
+        test: canWarm,
+        consequent: assignTo(
+          cdeName,
+          runtimeCall(
+            "warmCallDispatch",
+            [
+              recv,
+              text(propName, callSpan),
+              id(cdcName, callSpan),
+              id("$errors", callSpan),
+              { ...cdSite },
+            ],
+            callSpan,
+          ),
+          callSpan,
+        ),
+        alternate: assignTo(
+          cdeName,
+          runtimeCall(
+            "resolveScriptCallEntry",
+            [id(cdcName, callSpan), id("$errors", callSpan)],
+            callSpan,
+          ),
+          callSpan,
+        ),
+      });
+    });
+    statements.push({
+      ...at(callSpan),
+      kind: "if",
+      test: scalarBinary(
+        ">=",
+        id(cdiName, callSpan),
+        scalarNumber(0, callSpan),
+        callSpan,
+      ),
+      consequent: block(
+        [
+          assignTo(
+            cdcName,
+            runtimeCall(
+              "readCallCallee",
+              [{ ...cdSite }, id(cdiName, callSpan)],
+              callSpan,
+            ),
+            callSpan,
+          ),
+          assignTo(
+            cdeName,
+            runtimeCall(
+              "readCallEntry",
+              [{ ...cdSite }, id(cdiName, callSpan)],
+              callSpan,
+            ),
+            callSpan,
+          ),
+        ],
+        callSpan,
+      ),
+      alternate: block(cdMissStmts, callSpan),
+    });
+    // Evaluate actuals left-to-right AFTER callee resolution.
+    const argStmts: Statement[] = [];
+    const actuals = emitArgs(argStmts);
+    if (actuals === undefined) return undefined;
+    for (const st of argStmts) statements.push(st);
+    const result = uninitializedGeneralTemporary(callSpan);
+    const slowStart = statements.length;
+    const slowVal = invokeList(
+      id(cdcName, callSpan),
+      recv,
+      { ...at(callSpan), kind: "array", elements: actuals },
+      callSpan,
+    );
+    expression({
+      ...at(callSpan),
+      kind: "assignment",
+      target: result,
+      value: slowVal,
+    });
+    const alternate: BlockStatement = {
+      ...at(callSpan),
+      kind: "block",
+      statements: statements.splice(slowStart),
+    };
+    const operands: Expression[] = [
+      id(cdcName, callSpan),
+      recv,
+      id("undefined", callSpan),
+      id("undefined", callSpan),
+    ];
+    for (const actual of actuals) {
+      if (actual === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
+      operands.push(actual);
+    }
+    statements.push({
+      ...at(callSpan),
+      kind: "if",
+      test: scalarBinary(
+        "!==",
+        id(cdeName, callSpan),
+        id("undefined", callSpan),
+        callSpan,
+      ),
+      consequent: {
+        ...at(callSpan),
+        kind: "expression",
+        expression: {
+          ...at(callSpan),
+          kind: "assignment",
+          target: result,
+          value: {
+            ...at(callSpan),
+            kind: "call",
+            scriptCall: true,
+            callee: id(cdeName, callSpan),
+            arguments: operands,
+          },
+        },
+      },
+      alternate,
+    });
+    return result;
+  }
+
   function invokeIntrinsic(
     target: Expression,
     callee: Expression,
@@ -8345,7 +10253,10 @@ function lowerScriptEntry(
     span: Span,
   ): Expression {
     const fused = fusedResultCall(name, args, span);
-    if (fused !== undefined) return temporary(fused);
+    if (fused !== undefined) {
+      const r = temporary(fused);
+      return r;
+    }
     const result = temporary(runtimeCall(name, args, span));
     check(member(result, "error", span), span);
     return member(result, "value", span);
@@ -8692,6 +10603,21 @@ function lowerScriptEntry(
       const isNumericLeaf =
         targetBinding !== undefined && numericLeaves.has(targetBinding);
       if (!isCallForward && !isNumericLeaf && !isDirectEvalCandidate(node)) {
+        if (
+          nativeScriptCalls &&
+          !compactResults &&
+          target.kind === "member" &&
+          !target.optional &&
+          !target.private &&
+          ungroup(target.object).kind !== "super"
+        ) {
+          const dispatchedBool = emitShapeDispatchedMemberCall(
+            node,
+            target,
+            true,
+          );
+          if (dispatchedBool !== undefined) return dispatchedBool;
+        }
         const candidates = selectMethodCandidates(
           inlineCandidatePlan,
           target,
@@ -9547,7 +11473,15 @@ function lowerScriptEntry(
     const outerScope = scope,
       outerLexical = lexical,
       outerReceiver = receiver,
-      outerReceiverIsOrdinary = receiverIsOrdinary;
+      outerReceiverIsOrdinary = receiverIsOrdinary,
+      outerActiveShapeGroups = activeShapeGroups,
+      outerThisShapeGroup = thisShapeGroup,
+      outerBindingShapeGroups = bindingShapeGroups,
+      outerEnclosingLoopAssigned = enclosingLoopAssigned;
+    activeShapeGroups = [];
+    thisShapeGroup = undefined;
+    bindingShapeGroups = new Map<number, ActiveShapeGroup>();
+    enclosingLoopAssigned = undefined;
     const outerVariableScope = variableScope,
       outerCatchRecords = catchRecords,
       outerInheritedCatches = inheritedCatches;
@@ -10830,11 +12764,230 @@ function lowerScriptEntry(
       }
       executionStart = statements.length;
       const resources = beginResources(bodyStatements, body);
+      const canWholeBodyExact =
+        nativeScriptCalls &&
+        !compactResults &&
+        !dynamicBindings &&
+        !checkContracts &&
+        !checkMethodCalls &&
+        !suspending &&
+        !raw &&
+        !evalBody &&
+        derivedContext === undefined &&
+        resources === undefined &&
+        lexicalSlots.length === 0 &&
+        inlineCandidatePlan !== undefined;
+      let wholeBodyPlan: WholeBodyExactPlan | undefined = undefined;
+      if (canWholeBodyExact && inlineCandidatePlan !== undefined) {
+        const thisExactKeys = inlineCandidatePlan.methodOwnerKeysBySpan.get(
+          span.start,
+        );
+        if (thisExactKeys !== undefined) {
+          wholeBodyPlan = analyzeWholeBodyExactObjects(
+            bodyStatements,
+            thisExactKeys,
+            new Set<number>(),
+            localBindingReferences,
+            inlineCandidatePlan.uniqueCtorKeysByKeySet,
+            inlineCandidatePlan.uniqueCtorKeysByKeySubset,
+          );
+        }
+      }
+      if (wholeBodyPlan !== undefined) {
+        const planObjs = wholeBodyPlan.objects;
+        const planNumParams = wholeBodyPlan.numericParamBindings;
+        function emitGuardedObj(
+          idx: number,
+          built: {
+            readonly spec: WholeBodyExactObjectSpec;
+            readonly targetExpr: Expression;
+            readonly siteExpr: Expression;
+            readonly refObjVar: string;
+          }[],
+        ): void {
+          if (idx >= planObjs.length) {
+            let numericGuard: Expression | undefined = undefined;
+            for (const entry of built) {
+              for (const ni of entry.spec.numericKeyIndices) {
+                const checkExpr = categoryOperand(
+                  runtimeCall(
+                    "readInlineSlot",
+                    [id(entry.refObjVar, body), scalarNumber(ni, body)],
+                    body,
+                  ),
+                  "number",
+                  body,
+                );
+                numericGuard =
+                  numericGuard === undefined
+                    ? checkExpr
+                    : scalarBinary("&&", numericGuard, checkExpr, body);
+              }
+            }
+            for (const npb of planNumParams) {
+              const pSlot = localSlots.get(npb);
+              if (pSlot === undefined) continue;
+              const checkExpr = categoryOperand(
+                { ...pSlot, ...at(body) },
+                "number",
+                body,
+              );
+              numericGuard =
+                numericGuard === undefined
+                  ? checkExpr
+                  : scalarBinary("&&", numericGuard, checkExpr, body);
+            }
+            const runFast = (): void => {
+              const savedGroups = activeShapeGroups;
+              const savedThisGroup = thisShapeGroup;
+              const savedBindingGroups = bindingShapeGroups;
+              const nextGroups: ActiveShapeGroup[] = [];
+              let nextThisGroup: ActiveShapeGroup | undefined = undefined;
+              const nextBindingGroups = new Map<number, ActiveShapeGroup>();
+              for (const entry of built) {
+                const sg: ActiveShapeGroup = {
+                  keys: entry.spec.keys,
+                  writtenMask: entry.spec.writtenMask,
+                  targetExpr: entry.targetExpr,
+                  siteExpr: entry.siteExpr,
+                  objVar: entry.refObjVar,
+                  slotsVar: "",
+                  shapeVar: "",
+                  isLocal: false,
+                  exactOrder: true,
+                  narrowed: true,
+                };
+                nextGroups.push(sg);
+                if (entry.spec.bindingId < 0) nextThisGroup = sg;
+                else nextBindingGroups.set(entry.spec.bindingId, sg);
+              }
+              activeShapeGroups = nextGroups;
+              thisShapeGroup = nextThisGroup;
+              bindingShapeGroups = nextBindingGroups;
+              for (const child of bodyStatements) {
+                if (child === undefined) throw "SCRIPT_STATEMENT_INVARIANT";
+                statement(child);
+              }
+              statements.push({
+                ...at(body),
+                kind: "return",
+                expression: id("undefined"),
+              });
+              activeShapeGroups = savedGroups;
+              thisShapeGroup = savedThisGroup;
+              bindingShapeGroups = savedBindingGroups;
+            };
+            if (numericGuard !== undefined) {
+              statements.push({
+                ...at(body),
+                kind: "if",
+                test: numericGuard,
+                consequent: block(nestedStatements(runFast), body),
+                alternate: undefined,
+              });
+            } else {
+              runFast();
+            }
+            return;
+          }
+          const spec = planObjs[idx];
+          if (spec === undefined) return;
+          const targetExpr =
+            spec.bindingId < 0 ? receiver : localSlots.get(spec.bindingId);
+          if (targetExpr === undefined) return;
+          const siteExpr = shapeGroupCache(
+            spec.keys,
+            spec.writtenMask | 0x100,
+            body,
+          );
+          const rawObjVar = "$fgo" + serial++;
+          const refObjVar = "$fgr" + serial++;
+          statements.push({
+            ...at(body),
+            kind: "variable",
+            mode: "const",
+            exported: false,
+            declarations: [
+              {
+                ...at(body),
+                name: rawObjVar,
+                type: undefined,
+                initializer: runtimeCall(
+                  "matchObjectShape",
+                  [
+                    { ...targetExpr },
+                    member({ ...siteExpr }, "groupShape0", body),
+                  ],
+                  body,
+                ),
+              },
+            ],
+          });
+          const innerStmts = nestedStatements(() => {
+            statements.push({
+              ...at(body),
+              kind: "variable",
+              mode: "const",
+              exported: false,
+              declarations: [
+                {
+                  ...at(body),
+                  name: refObjVar,
+                  type: undefined,
+                  initializer: id(rawObjVar, body),
+                },
+              ],
+            });
+            const nextBuilt = built.slice();
+            nextBuilt.push({ spec, targetExpr, siteExpr, refObjVar });
+            emitGuardedObj(idx + 1, nextBuilt);
+          });
+          statements.push({
+            ...at(body),
+            kind: "if",
+            test: scalarBinary(
+              "!==",
+              id(rawObjVar, body),
+              id("undefined", body),
+              body,
+            ),
+            consequent: block(innerStmts, body),
+            alternate: {
+              ...at(body),
+              kind: "if",
+              test: scalarBinary(
+                "<",
+                member({ ...siteExpr }, "groupMisses", body),
+                scalarNumber(16, body),
+                body,
+              ),
+              consequent: {
+                ...at(body),
+                kind: "expression",
+                expression: runtimeCall(
+                  "warmShapeGroup",
+                  [{ ...targetExpr }, { ...siteExpr }],
+                  body,
+                ),
+              },
+              alternate: undefined,
+            },
+          });
+        }
+        emitGuardedObj(0, []);
+      }
+      const savedFallbackInlineCount = currentInlineCount;
+      if (wholeBodyPlan !== undefined) {
+        currentInlineCount = maxInlineSitesPerFunction;
+      }
       const initializedSlots: number[] = [];
       for (const child of bodyStatements) {
         if (child === undefined) throw "SCRIPT_STATEMENT_INVARIANT";
         statement(child);
         if (!raw && !suspending) localizeInitialized(child, initializedSlots);
+      }
+      if (wholeBodyPlan !== undefined) {
+        currentInlineCount = savedFallbackInlineCount;
       }
       releaseLocalSlots(initializedSlots);
       releaseLocalSlots(lexicalSlots);
@@ -10977,6 +13130,10 @@ function lowerScriptEntry(
     lexical = outerLexical;
     receiver = outerReceiver;
     receiverIsOrdinary = outerReceiverIsOrdinary;
+    activeShapeGroups = outerActiveShapeGroups;
+    thisShapeGroup = outerThisShapeGroup;
+    bindingShapeGroups = outerBindingShapeGroups;
+    enclosingLoopAssigned = outerEnclosingLoopAssigned;
     variableScope = outerVariableScope;
     catchRecords = outerCatchRecords;
     inheritedCatches = outerInheritedCatches;
@@ -13239,6 +15396,33 @@ function lowerScriptEntry(
             }
           }
         }
+        const secondMemberArg = node.arguments[1];
+        const forwardsArguments =
+          argumentsForwarding !== undefined &&
+          secondMemberArg !== undefined &&
+          secondMemberArg.kind === "identifier" &&
+          argumentsForwarding.sites.has(secondMemberArg.start);
+        const dispatchTarget: Expression = target;
+        if (
+          nativeScriptCalls &&
+          !compactResults &&
+          !checkMethodCalls &&
+          !isTailCall(node) &&
+          dispatchTarget.kind === "member" &&
+          !dispatchTarget.private &&
+          !dispatchTarget.optional &&
+          dispatchTarget.property !== "call" &&
+          ungroup(dispatchTarget.object).kind !== "super" &&
+          !node.arguments.some((argument) => argument?.kind === "spread") &&
+          !forwardsArguments
+        ) {
+          const dispatched = emitShapeDispatchedMemberCall(
+            node,
+            dispatchTarget,
+            false,
+          );
+          if (dispatched !== undefined) return dispatched;
+        }
         const evaluated = callTarget(node.callee, checkMethodCalls);
         const callee = temporary(evaluated.value, true);
         const methodContract = evaluated.contract;
@@ -14963,7 +17147,13 @@ function lowerScriptEntry(
       node.kind === "do-while"
     ) {
       const outerScope = scope,
-        outerLexical = lexical;
+        outerLexical = lexical,
+        outerLoopAssigned = enclosingLoopAssigned;
+      enclosingLoopAssigned = collectLoopAssignedBindings(
+        node,
+        localBindingReferences,
+        localBindingDeclarations,
+      );
       const initializer = node.kind === "for" ? node.initializer : undefined;
       const iterationNames: string[] = [];
       const initializedSlots: number[] = [];
@@ -15789,6 +17979,7 @@ function lowerScriptEntry(
       releaseLocalSlots(initializedSlots);
       scope = outerScope;
       lexical = outerLexical;
+      enclosingLoopAssigned = outerLoopAssigned;
       return;
     }
     if (node.kind === "block") {

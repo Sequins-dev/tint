@@ -2042,6 +2042,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         (op.kind === "string-code-unit" && op.inBounds === true)
       )
         wordKinds[valueIds.intern(op.id)] = 2;
+      else if (op.kind === "shape-dispatch")
+        wordKinds[valueIds.intern(op.id)] = 1;
       else if (
         op.kind === "array-read" &&
         typedArrayIntegerElements(typedArrayType(value(op.array).type))
@@ -4587,37 +4589,79 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const field = module.records?.[op.record]?.fields[op.field];
           if (field === undefined) throw "record slot field invariant";
           const bytes = scalarByteLength(field.type);
-          // The index must be an integer in [0, count).
-          if (storedAsInteger(op.index)) rawValue(10, op.index);
-          else {
-            const index = floatOperand(op.index, 0);
-            emit({ op: "fcvtzs-x-d", rd: 10, rn: index });
-            emit({ op: "scvtf-d-x", rd: 1, rn: 10 });
-            emit({ op: "fcmp", rn: index, rm: 1 });
-            trapIf({ op: "b.cond", condition: "ne" });
-          }
-          emit({
-            op: "sub-imm",
-            width: 64,
-            rd: "zr",
-            rn: 10,
-            immediate: op.count,
-            shift: 0,
-            setFlags: true,
-          });
-          trapIf({ op: "b.cond", condition: "cs" });
-          rawValue(9, op.object);
-          emit({
-            op: "add-reg",
-            width: 64,
-            rd: 9,
-            rn: 9,
-            rm: 10,
-            shift: "lsl",
-            amount: bytes === 16 ? 4 : 3,
-            setFlags: false,
-          });
+          const constIdx = numberConstant(op.index);
           let offset = field.offset;
+          if (
+            constIdx !== undefined &&
+            Number.isInteger(constIdx) &&
+            constIdx >= 0 &&
+            constIdx < op.count
+          ) {
+            rawValue(9, op.object);
+            offset = field.offset + constIdx * bytes;
+          } else {
+            // The index must be an integer in [0, count).
+            if (storedAsInteger(op.index)) rawValue(10, op.index);
+            else {
+              const index = floatOperand(op.index, 0);
+              emit({ op: "fcvtzs-x-d", rd: 10, rn: index });
+              emit({ op: "scvtf-d-x", rd: 1, rn: 10 });
+              emit({ op: "fcmp", rn: index, rm: 1 });
+              trapIf({ op: "b.cond", condition: "ne" });
+            }
+            const idxCompact = valueIds.intern(op.index);
+            let boundedByMask =
+              (wordKinds[idxCompact] === 2 || wordKinds[idxCompact] === 3) &&
+              (wordMagnitudes[idxCompact] ?? 0) > 0 &&
+              (wordMagnitudes[idxCompact] ?? 0) < op.count;
+            if (!boundedByMask) {
+              for (let pi = operationIndex - 1; pi >= 0; pi--) {
+                const prev = b.instructions[pi];
+                if (
+                  prev !== undefined &&
+                  "id" in prev &&
+                  prev.id === op.index
+                ) {
+                  if (prev.kind === "binary" && prev.operator === "&") {
+                    const lc = numberConstant(prev.left),
+                      rc = numberConstant(prev.right);
+                    const mask = lc !== undefined ? lc : rc;
+                    if (
+                      mask !== undefined &&
+                      Number.isInteger(mask) &&
+                      mask >= 0 &&
+                      mask < op.count
+                    )
+                      boundedByMask = true;
+                  }
+                  break;
+                }
+              }
+            }
+            if (!boundedByMask) {
+              emit({
+                op: "sub-imm",
+                width: 64,
+                rd: "zr",
+                rn: 10,
+                immediate: op.count,
+                shift: 0,
+                setFlags: true,
+              });
+              trapIf({ op: "b.cond", condition: "cs" });
+            }
+            rawValue(9, op.object);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 9,
+              rn: 9,
+              rm: 10,
+              shift: "lsl",
+              amount: bytes === 16 ? 4 : 3,
+              setFlags: false,
+            });
+          }
           if (offset > 32768 - bytes) {
             imm(12, offset);
             emit({
@@ -4637,7 +4681,42 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             emit({ op: "ldr", width: 64, rt: home - 32, rn: 9, offset });
           else if (bytes === 8 && home !== 0)
             emit({ op: "ldr-d", rt: home, rn: 9, offset });
-          else
+          else if (bytes === 16) {
+            const valBase = value(op.id).offset,
+              home0 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[valBase / 8] ?? 0),
+              home1 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[valBase / 8 + 1] ?? 0),
+              dst0 = home0 >= 32 ? home0 - 32 : 10,
+              dst1 = home1 >= 32 ? home1 - 32 : 11;
+            if (offset <= 504)
+              emit({
+                op: "ldp",
+                width: 64,
+                rt: dst0,
+                rt2: dst1,
+                rn: 9,
+                offset,
+                mode: "offset",
+              });
+            else {
+              emit({ op: "ldr", width: 64, rt: dst0, rn: 9, offset });
+              emit({
+                op: "ldr",
+                width: 64,
+                rt: dst1,
+                rn: 9,
+                offset: offset + 8,
+              });
+            }
+            if (home0 < 32 && home1 < 32) generalPair(10, valBase, false);
+            else if (home0 < 32) rawStore(10, valBase);
+            else if (home1 < 32) rawStore(11, valBase + 8);
+          } else
             for (let word = 0; word < bytes; word += 8) {
               emit({
                 op: "ldr",
@@ -4648,6 +4727,169 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               });
               rawStore(10, value(op.id).offset + word);
             }
+          break;
+        }
+        case "record-slot-write": {
+          const field = module.records?.[op.record]?.fields[op.field];
+          if (field === undefined) throw "record slot write field invariant";
+          const bytes = scalarByteLength(field.type);
+          const constIdx = numberConstant(op.index);
+          let offset = field.offset;
+          if (
+            constIdx !== undefined &&
+            Number.isInteger(constIdx) &&
+            constIdx >= 0 &&
+            constIdx < op.count
+          ) {
+            rawValue(9, op.object);
+            offset = field.offset + constIdx * bytes;
+          } else {
+            if (storedAsInteger(op.index)) rawValue(10, op.index);
+            else {
+              const index = floatOperand(op.index, 0);
+              emit({ op: "fcvtzs-x-d", rd: 10, rn: index });
+              emit({ op: "scvtf-d-x", rd: 1, rn: 10 });
+              emit({ op: "fcmp", rn: index, rm: 1 });
+              trapIf({ op: "b.cond", condition: "ne" });
+            }
+            const idxCompact = valueIds.intern(op.index);
+            let boundedByMask =
+              (wordKinds[idxCompact] === 2 || wordKinds[idxCompact] === 3) &&
+              (wordMagnitudes[idxCompact] ?? 0) > 0 &&
+              (wordMagnitudes[idxCompact] ?? 0) < op.count;
+            if (!boundedByMask) {
+              for (let pi = operationIndex - 1; pi >= 0; pi--) {
+                const prev = b.instructions[pi];
+                if (
+                  prev !== undefined &&
+                  "id" in prev &&
+                  prev.id === op.index
+                ) {
+                  if (prev.kind === "binary" && prev.operator === "&") {
+                    const lc = numberConstant(prev.left),
+                      rc = numberConstant(prev.right);
+                    const mask = lc !== undefined ? lc : rc;
+                    if (
+                      mask !== undefined &&
+                      Number.isInteger(mask) &&
+                      mask >= 0 &&
+                      mask < op.count
+                    )
+                      boundedByMask = true;
+                  }
+                  break;
+                }
+              }
+            }
+            if (!boundedByMask) {
+              emit({
+                op: "sub-imm",
+                width: 64,
+                rd: "zr",
+                rn: 10,
+                immediate: op.count,
+                shift: 0,
+                setFlags: true,
+              });
+              trapIf({ op: "b.cond", condition: "cs" });
+            }
+            rawValue(9, op.object);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 9,
+              rn: 9,
+              rm: 10,
+              shift: "lsl",
+              amount: bytes === 16 ? 4 : 3,
+              setFlags: false,
+            });
+          }
+          if (offset > 32768 - bytes) {
+            imm(12, offset);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 9,
+              rn: 9,
+              rm: 12,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            offset = 0;
+          }
+          const valBase = value(op.value).offset;
+          if (bytes === 16) {
+            const home0 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[valBase / 8] ?? 0),
+              home1 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[valBase / 8 + 1] ?? 0),
+              src0 = home0 >= 32 ? home0 - 32 : 10,
+              src1 = home1 >= 32 ? home1 - 32 : 11;
+            if (home0 < 32 && home1 < 32) generalPair(10, valBase, true);
+            else {
+              if (home0 < 32) rawLoad(10, valBase);
+              if (home1 < 32) rawLoad(11, valBase + 8);
+            }
+            if (offset <= 504)
+              emit({
+                op: "stp",
+                width: 64,
+                rt: src0,
+                rt2: src1,
+                rn: 9,
+                offset,
+                mode: "offset",
+              });
+            else {
+              emit({ op: "str", width: 64, rt: src0, rn: 9, offset });
+              emit({
+                op: "str",
+                width: 64,
+                rt: src1,
+                rn: 9,
+                offset: offset + 8,
+              });
+            }
+          } else if (
+            bytes === 8 &&
+            field.type === "number" &&
+            storedAsInteger(op.value)
+          ) {
+            floatLoad(0, op.value);
+            emit({ op: "str-d", rt: 0, rn: 9, offset });
+          } else {
+            for (let word = 0; word < bytes; word += 8) {
+              rawLoad(10, valBase + word);
+              emit({
+                op: "str",
+                width: 64,
+                rt: 10,
+                rn: 9,
+                offset: offset + word,
+              });
+            }
+          }
+          if (
+            generationalBarriers &&
+            (managed(field.type) || field.type === "general")
+          ) {
+            rawValue(9, op.object);
+            rawLoad(10, contextOffset);
+            rememberObject(
+              deferRememberSlow(),
+              9,
+              undefined,
+              field.type === "general"
+                ? (): readonly number[] => nonReferenceTag(valBase)
+                : undefined,
+            );
+          }
           break;
         }
         case "property-load":
@@ -4665,6 +4907,257 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         }
         case "global-chain": {
           emitGlobalChain(objectOpsCtx(), op, directGeneralTarget, fusion);
+          break;
+        }
+        case "shape-match": {
+          const target = intTarget(op.id, 12);
+          rawValue(11, op.shape);
+          const zeroShape = instructions.length;
+          emit({ op: "cbz", width: 64, rt: 11, displacement: 0 });
+          generalPair(9, value(op.value).offset, true);
+          emit({
+            op: "sub-imm",
+            width: 64,
+            rd: "zr",
+            rn: 9,
+            immediate: 5,
+            shift: 0,
+            setFlags: true,
+          });
+          const notObj = instructions.length;
+          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          emit({ op: "ldr", width: 64, rt: 12, rn: 10, offset: 8 });
+          emit({
+            op: "sub-reg",
+            width: 64,
+            rd: "zr",
+            rn: 12,
+            rm: 11,
+            shift: "lsl",
+            amount: 0,
+            setFlags: true,
+          });
+          const neShape = instructions.length;
+          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          emit({
+            op: "orr-reg",
+            width: 64,
+            rd: target,
+            rn: "zr",
+            rm: 10,
+          });
+          const hit = instructions.length;
+          emit({ op: "b", displacement: 0 });
+          const missAt = instructions.length;
+          patchInstruction(zeroShape, {
+            op: "cbz",
+            width: 64,
+            rt: 11,
+            displacement: (missAt - zeroShape) * 4,
+          });
+          patchInstruction(notObj, {
+            op: "b.cond",
+            condition: "ne",
+            displacement: (missAt - notObj) * 4,
+          });
+          patchInstruction(neShape, {
+            op: "b.cond",
+            condition: "ne",
+            displacement: (missAt - neShape) * 4,
+          });
+          emit({
+            op: "orr-reg",
+            width: 64,
+            rd: target,
+            rn: "zr",
+            rm: "zr",
+          });
+          patchInstruction(hit, {
+            op: "b",
+            displacement: (instructions.length - hit) * 4,
+          });
+          saveRaw(target, op.id);
+          break;
+        }
+        case "shape-dispatch": {
+          const siteFields = module.records?.[op.siteRecord]?.fields,
+            epochBoxFields = module.records?.[op.epochBoxRecord]?.fields;
+          const epochRef = siteFields?.[op.epochRefField],
+            epochValue = epochBoxFields?.[op.epochValueField],
+            epoch = siteFields?.[op.epochField];
+          if (
+            siteFields === undefined ||
+            epochRef === undefined ||
+            epochValue === undefined ||
+            epoch === undefined
+          )
+            throw "shape dispatch layout invariant";
+          const target0Field = op.target0Field;
+          const shapeOffsets: number[] = [];
+          const targetOffsets: number[] | undefined =
+            target0Field !== undefined ? [] : undefined;
+          for (let k = 0; k < 4; k++) {
+            const sf = siteFields[op.shape0Field + k];
+            if (sf === undefined || sf.offset > 32760)
+              throw "shape dispatch shape offset invariant";
+            shapeOffsets.push(sf.offset);
+            if (target0Field !== undefined && targetOffsets !== undefined) {
+              const tf = siteFields[target0Field + k];
+              if (tf === undefined || tf.offset > 32760)
+                throw "shape dispatch target offset invariant";
+              targetOffsets.push(tf.offset);
+            }
+          }
+          const useInt = wantsInteger(op.id);
+          const intRes = useInt ? intTarget(op.id, 12) : 0;
+          const floatRes = useInt ? 0 : floatTarget(op.id, 0);
+          rawValue(14, op.site);
+          emit({
+            op: "ldr",
+            width: 64,
+            rt: 11,
+            rn: 14,
+            offset: epochRef.offset,
+          });
+          emit({
+            op: "ldr",
+            width: 64,
+            rt: 12,
+            rn: 11,
+            offset: epochValue.offset,
+          });
+          emit({ op: "ldr", width: 64, rt: 13, rn: 14, offset: epoch.offset });
+          emit({
+            op: "sub-reg",
+            width: 64,
+            rd: "zr",
+            rn: 12,
+            rm: 13,
+            shift: "lsl",
+            amount: 0,
+            setFlags: true,
+          });
+          const epochMiss = instructions.length;
+          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          generalPair(9, value(op.receiver).offset, true);
+          emit({
+            op: "sub-imm",
+            width: 64,
+            rd: "zr",
+            rn: 9,
+            immediate: 5,
+            shift: 0,
+            setFlags: true,
+          });
+          const tagMiss = instructions.length;
+          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          emit({ op: "ldr", width: 64, rt: 11, rn: 10, offset: 8 });
+          const nullShapeMiss = instructions.length;
+          emit({ op: "cbz", width: 64, rt: 11, displacement: 0 });
+          const hitBranches: number[] = [];
+          for (let k = 0; k < 4; k++) {
+            const off = shapeOffsets[k];
+            if (off === undefined) throw "shape dispatch offset invariant";
+            emit({ op: "ldr", width: 64, rt: 12, rn: 14, offset: off });
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 11,
+              rm: 12,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            hitBranches.push(instructions.length);
+            emit({ op: "b.cond", condition: "eq", displacement: 0 });
+          }
+          const missAt = instructions.length;
+          patchInstruction(epochMiss, {
+            op: "b.cond",
+            condition: "ne",
+            displacement: (missAt - epochMiss) * 4,
+          });
+          patchInstruction(tagMiss, {
+            op: "b.cond",
+            condition: "ne",
+            displacement: (missAt - tagMiss) * 4,
+          });
+          patchInstruction(nullShapeMiss, {
+            op: "cbz",
+            width: 64,
+            rt: 11,
+            displacement: (missAt - nullShapeMiss) * 4,
+          });
+          if (useInt) {
+            imm64(intRes, 0xffffffff, 0xffffffff);
+          } else {
+            const negOneImm = float64Immediate(-1);
+            if (negOneImm === undefined)
+              throw "shape dispatch -1 imm invariant";
+            emit({ op: "fmov-d-imm", rd: floatRes, imm8: negOneImm });
+          }
+          const doneBranches: number[] = [instructions.length];
+          emit({ op: "b", displacement: 0 });
+          for (let k = 0; k < 4; k++) {
+            const hb = hitBranches[k];
+            if (hb === undefined) throw "shape dispatch branch invariant";
+            patchInstruction(hb, {
+              op: "b.cond",
+              condition: "eq",
+              displacement: (instructions.length - hb) * 4,
+            });
+            if (useInt) {
+              if (targetOffsets !== undefined) {
+                const tOff = targetOffsets[k];
+                if (tOff === undefined) throw "shape dispatch target invariant";
+                emit({ op: "ldr-d", rt: 0, rn: 14, offset: tOff });
+                emit({ op: "fcvtzs-x-d", rd: intRes, rn: 0 });
+              } else if (k === 0) {
+                emit({
+                  op: "orr-reg",
+                  width: 64,
+                  rd: intRes,
+                  rn: "zr",
+                  rm: "zr",
+                });
+              } else {
+                emit({
+                  op: "movz",
+                  width: 64,
+                  rd: intRes,
+                  immediate: k,
+                  shift: 0,
+                });
+              }
+            } else if (targetOffsets !== undefined) {
+              const tOff = targetOffsets[k];
+              if (tOff === undefined) throw "shape dispatch target invariant";
+              emit({ op: "ldr-d", rt: floatRes, rn: 14, offset: tOff });
+            } else if (k === 0) {
+              emit({ op: "fmov-d-x", rd: floatRes, rn: "zr" });
+            } else {
+              const kImm = float64Immediate(k);
+              if (kImm === undefined) throw "shape dispatch k imm invariant";
+              emit({ op: "fmov-d-imm", rd: floatRes, imm8: kImm });
+            }
+            if (k < 3) {
+              doneBranches.push(instructions.length);
+              emit({ op: "b", displacement: 0 });
+            }
+          }
+          const doneAt = instructions.length;
+          for (const db of doneBranches)
+            patchInstruction(db, {
+              op: "b",
+              displacement: (doneAt - db) * 4,
+            });
+          if (useInt) {
+            markInteger(op.id);
+            saveRaw(intRes, op.id);
+          } else {
+            floatStore(floatRes, op.id);
+          }
           break;
         }
         case "element-load":

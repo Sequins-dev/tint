@@ -1804,6 +1804,7 @@ export function cacheLoopProperties(
           op.kind === "call-indirect" ||
           op.kind === "host-call" ||
           op.kind === "property-store" ||
+          (op.kind === "record-slot-write" && watchedRecords.has(op.record)) ||
           (op.kind === "c-call" && op.call.mayCallback === true)
         ) {
           callState.set(targetId, 2);
@@ -1832,6 +1833,7 @@ export function cacheLoopProperties(
     if (
       op.kind === "call-indirect" ||
       op.kind === "host-call" ||
+      (op.kind === "record-slot-write" && watchedRecords.has(op.record)) ||
       (op.kind === "c-call" && op.call.mayCallback === true)
     )
       return true;
@@ -4611,7 +4613,6 @@ export function cacheLoopProperties(
       case "element-load":
       case "general-element-load":
       case "general-slot-load":
-      case "record-slot-read":
       case "general-none":
       case "general-null":
       case "general-wrap":
@@ -4620,6 +4621,10 @@ export function cacheLoopProperties(
       case "weak-slot-key":
       case "weak-slot-value":
         return "general";
+      case "record-slot-read":
+        return module.records?.[op.record]?.fields[op.field]?.type;
+      case "shape-dispatch":
+        return "number";
       case "property-store":
       case "element-store":
       case "general-element-store":
@@ -4641,6 +4646,7 @@ export function cacheLoopProperties(
       case "global-cell":
       case "script-entry":
       case "element-storage":
+      case "shape-match":
       case "string-split-cached":
       case "reference-none":
       case "reference-wrap":
@@ -5960,6 +5966,7 @@ function forwardDominatingPropertiesPass(
           op.kind === "call-indirect" ||
           op.kind === "host-call" ||
           op.kind === "property-store" ||
+          (op.kind === "record-slot-write" && watchedRecords.has(op.record)) ||
           (op.kind === "c-call" && op.call.mayCallback === true)
         ) {
           callState.set(targetId, 2);
@@ -5983,6 +5990,7 @@ function forwardDominatingPropertiesPass(
     if (
       op.kind === "call-indirect" ||
       op.kind === "host-call" ||
+      (op.kind === "record-slot-write" && watchedRecords.has(op.record)) ||
       (op.kind === "c-call" && op.call.mayCallback === true)
     )
       return true;
@@ -7248,6 +7256,7 @@ function repairUnprovenRecordReads(
       case "global-cell":
       case "script-entry":
       case "element-storage":
+      case "shape-match":
       case "function-environment":
       case "string-split-cached":
         return "optional-reference";
@@ -7274,7 +7283,12 @@ function repairUnprovenRecordReads(
       case "general-value":
         return op.type;
       case "record-read":
+      case "record-slot-read":
         return module.records?.[op.record]?.fields[op.field]?.type;
+      case "shape-match":
+        return "optional-reference";
+      case "shape-dispatch":
+        return "number";
       case "record-has":
       case "general-is":
       case "general-record-is":

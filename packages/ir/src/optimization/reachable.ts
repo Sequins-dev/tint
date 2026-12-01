@@ -121,10 +121,22 @@ function pruneTracedModule(
           op.kind === "record-descriptor-address" ||
           op.kind === "record-has" ||
           op.kind === "record-read" ||
-          op.kind === "record-slot-read"
+          op.kind === "record-slot-read" ||
+          op.kind === "record-slot-write" ||
+          op.kind === "shape-match"
         ) {
           const record = recordId(op.record);
           if (record !== op.record) rewritten = { ...op, record };
+        } else if (op.kind === "shape-dispatch") {
+          const objectRecord = recordId(op.objectRecord),
+            siteRecord = recordId(op.siteRecord),
+            epochBoxRecord = recordId(op.epochBoxRecord);
+          if (
+            objectRecord !== op.objectRecord ||
+            siteRecord !== op.siteRecord ||
+            epochBoxRecord !== op.epochBoxRecord
+          )
+            rewritten = { ...op, objectRecord, siteRecord, epochBoxRecord };
         } else if (
           op.kind === "property-load" ||
           op.kind === "property-store"

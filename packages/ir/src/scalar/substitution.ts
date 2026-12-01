@@ -118,6 +118,28 @@ export function substituteInstructionValues(
         ? op
         : { ...op, object, index };
     }
+    case "record-slot-write": {
+      const object = substitutedValue(values, op.object),
+        index = substitutedValue(values, op.index),
+        value = substitutedValue(values, op.value);
+      return object === op.object && index === op.index && value === op.value
+        ? op
+        : { ...op, object, index, value };
+    }
+    case "shape-match": {
+      const value = substitutedValue(values, op.value),
+        shape = substitutedValue(values, op.shape);
+      return value === op.value && shape === op.shape
+        ? op
+        : { ...op, value, shape };
+    }
+    case "shape-dispatch": {
+      const receiver = substitutedValue(values, op.receiver),
+        site = substitutedValue(values, op.site);
+      return receiver === op.receiver && site === op.site
+        ? op
+        : { ...op, receiver, site };
+    }
     case "property-load": {
       const object = substitutedValue(values, op.object),
         site = substitutedValue(values, op.site);
@@ -744,6 +766,7 @@ export function renumberInstructionResult(
   switch (op.kind) {
     case "store":
     case "array-write":
+    case "record-slot-write":
     case "array-store":
     case "array-fill":
     case "array-word64-write":

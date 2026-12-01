@@ -220,3 +220,234 @@ test("boolean-returning inlined methods unbox condition result and avoid double 
   assert.equal(realm.run(source), "none");
   assert.deepEqual(realm.printed, ["no", "yes", "yes", "yes", "yes", "no"]);
 });
+
+test("shape-keyed MethodDispatchSite with verified exactKeys and nested this.m() preserves full JS semantics", () => {
+  const source = [
+    "var gSuper = null, gV1 = null, gV2 = null, gK = 1, gList = null;",
+    "Function.prototype.inheritsFrom = function() {",
+    "  function Inheriter() {}",
+    "  Inheriter.prototype = gSuper.prototype;",
+    "  this.prototype = new Inheriter();",
+    "  this.superConstructor = gSuper;",
+    "};",
+    "function Base() { this.v1 = gV1; this.v2 = gV2; this.dir = 1; }",
+    "Base.prototype.output = function() { return this.dir === 1 ? this.v2 : this.v1; };",
+    "Base.prototype.input = function() { return this.dir === 1 ? this.v1 : this.v2; };",
+    "function Eq() { Eq.superConstructor.call(this); }",
+    "gSuper = Base; Eq.inheritsFrom();",
+    "Eq.prototype.exec = function() { this.output().val = this.input().val; };",
+    "function Scale() { this.k = gK; Scale.superConstructor.call(this); }",
+    "gSuper = Base; Scale.inheritsFrom();",
+    "Scale.prototype.exec = function() { this.output().val = this.input().val * this.k; };",
+    "function runPlan() {",
+    "  for (var i = 0; i < gList.length; i++) {",
+    "    var c = gList[i];",
+    "    c.exec();",
+    "  }",
+    "}",
+    "var a = { val: 3 }, b = { val: 0 }, d = { val: 0 };",
+    "gV1 = a; gV2 = b; var e1 = new Eq();",
+    "gV1 = b; gV2 = d; gK = 4; var s1 = new Scale();",
+    "gList = [e1, s1]; runPlan();",
+    "print(b.val + ',' + d.val);",
+    // Own-property override of nested `output` method
+    "var alt = { val: 99 };",
+    "e1.output = function() { return alt; };",
+    "a.val = 7;",
+    "gList = [e1, s1]; runPlan();",
+    "print(alt.val + ',' + b.val + ',' + d.val);",
+    // Restore and mutate prototype of `Base.prototype.output`
+    "delete e1.output;",
+    "var origOut = Base.prototype.output;",
+    "Base.prototype.output = function() { return alt; };",
+    "a.val = 11;",
+    "gList = [e1]; runPlan();",
+    "print(alt.val);",
+    "Base.prototype.output = origOut;",
+    // Accessor on instance field (`v1` getter)
+    "gV1 = a; gV2 = b; var e2 = new Eq();",
+    "Object.defineProperty(e2, 'v1', { get: function() { return { val: 42 }; } });",
+    "gList = [e2]; runPlan();",
+    "print(b.val);",
+    // Proxy receiver
+    "var proxyHits = 0;",
+    "gV1 = { val: 5 }; gV2 = b; var pTarget = new Eq();",
+    "var p = new Proxy(pTarget, { get: function(t, k) { proxyHits++; return t[k]; } });",
+    "gList = [p]; runPlan();",
+    "print(b.val + ':' + (proxyHits > 0));",
+    // Object.setPrototypeOf invalidation
+    "gV1 = { val: 6 }; gV2 = b; var e3 = new Eq();",
+    "Object.setPrototypeOf(e3, { exec: function() { b.val = 777; } });",
+    "gList = [e3]; runPlan();",
+    "print(b.val);",
+    // Megamorphic (>4 distinct shapes)
+    "gV1 = { val: 1 }; gV2 = b; var m1 = new Eq(); m1.z1 = 1;",
+    "gV1 = { val: 2 }; gV2 = b; var m2 = new Eq(); m2.z2 = 1;",
+    "gV1 = { val: 3 }; gV2 = b; var m3 = new Eq(); m3.z3 = 1;",
+    "gV1 = { val: 4 }; gV2 = b; var m4 = new Eq(); m4.z4 = 1;",
+    "gV1 = { val: 5 }; gV2 = b; var m5 = new Eq(); m5.z5 = 1;",
+    "gList = [m1, m2, m3, m4, m5]; runPlan();",
+    "print(b.val);",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let probeMD = 0;
+  let readSlot = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "probeMethodDispatch") probeMD++;
+        if (node.callee.name === "readInlineSlot") readSlot++;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    probeMD >= 1,
+    "expected probeMethodDispatch for polymorphic c.exec()",
+  );
+  assert.ok(
+    readSlot >= 4,
+    "expected direct readInlineSlot for exactOrder subclass fields",
+  );
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "3,12",
+    "7,3,12",
+    "11",
+    "42",
+    "5:true",
+    "777",
+    "5",
+  ]);
+});
+
+test("whole-body exactOrder fast path guards shape and numeric fields soundly", () => {
+  const source = [
+    "function Counter(seed, count) { this.seed = seed; this.count = count; }",
+    "Counter.prototype.step = function() {",
+    "  this.count--;",
+    "  if (this.count == 0) return -1;",
+    "  this.seed = (this.seed >> 1) ^ 3;",
+    "  return this.seed + this.count;",
+    "};",
+    "var c1 = new Counter(10, 3);",
+    "print(c1.step());",
+    "print(c1.step());",
+    "print(c1.step());",
+    // Non-numeric valueOf() object that deletes `seed` mid-operation must bail cleanly
+    "var c2 = new Counter(8, 2);",
+    "c2.count = { valueOf: function() { delete c2.seed; return 2; } };",
+    "var r2 = c2.step();",
+    "print(c2.count + ':' + r2);",
+    // Non-writable property via Object.defineProperty must miss shape guard
+    "var c3 = new Counter(10, 5);",
+    "Object.defineProperty(c3, 'count', { value: 5, writable: false });",
+    "c3.step();",
+    "print(c3.count);",
+    // Object-turned-prototype must invalidate cached shape for writes
+    "var c4 = new Counter(10, 4);",
+    "print(c4.step());",
+    "var child = Object.create(c4);",
+    "print(c4.step());",
+    "print(child.count);",
+    // Deleted property fallback
+    "var c5 = new Counter(10, 4);",
+    "delete c5.seed;",
+    "c5.step();",
+    "print(('seed' in c5) + ':' + c5.count);",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let matchShape = 0;
+  let writeSlot = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "matchObjectShape") matchShape++;
+        if (node.callee.name === "writeInlineSlot") writeSlot++;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    matchShape >= 1,
+    "expected entry matchObjectShape on Counter.prototype.step",
+  );
+  assert.ok(writeSlot >= 2, "expected direct writeInlineSlot in fast body");
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "8",
+    "1",
+    "-1",
+    "1:4",
+    "5",
+    "9",
+    "2",
+    "2",
+    "true:3",
+  ]);
+});
+
+test("CallDispatchSite handles polymorphic non-inlined methods, overrides, proxies, and non-callables", () => {
+  const source = [
+    "var gX = 3, gN = 4, gObj = null;",
+    "function S1() { this.x = gX; }",
+    "S1.prototype.compute = function() { var s = 0; try { for (var i = 0; i < gN; i++) s += this.x + i; } catch (e) {} return s; };",
+    "function S2() { this.x = gX; this.y = 2; }",
+    "S2.prototype.compute = function() { var s = 0; try { for (var i = 0; i < gN; i++) s += this.x * this.y + i; } catch (e) {} return s; };",
+    "function runCompute() { var o = gObj; var r = o.compute(); return r; }",
+    "var s1 = new S1();",
+    "var s2 = new S2();",
+    "gObj = s1; print(runCompute());",
+    "gObj = s2; print(runCompute());",
+    "gObj = s1; print(runCompute());",
+    // Own-property override
+    "s1.compute = function() { try { return gN * 100; } catch (e) { return -1; } };",
+    "gObj = s1; print(runCompute());",
+    "delete s1.compute;",
+    // Prototype mutation
+    "S1.prototype.compute = function() { try { return gN * 10; } catch (e) { return -1; } };",
+    "gObj = s1; print(runCompute());",
+    // Non-callable property throws TypeError
+    "var bad = { compute: 123 };",
+    "gObj = bad; try { runCompute(); print('no-throw'); } catch (e) { print(e.name); }",
+    // Proxy receiver
+    "var pr = new Proxy(s2, { get: function(t, k) { return k === 'compute' ? function() { try { return gN + 50; } catch (e) { return -1; } } : t[k]; } });",
+    "gObj = pr; print(runCompute());",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let probeCD = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "probeCallDispatch") probeCD++;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    probeCD >= 1,
+    "expected probeCallDispatch on non-inlined obj.compute(n)",
+  );
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "18",
+    "30",
+    "18",
+    "400",
+    "40",
+    "TypeError",
+    "54",
+  ]);
+});

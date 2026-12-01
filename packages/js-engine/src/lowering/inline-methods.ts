@@ -68,6 +68,20 @@ export interface InlineCandidatePlan {
     string,
     readonly ConstructorCandidate[]
   >;
+  /** Maps prototype method `spanStart` to its owning unique flat constructor's
+   * inline property keys (1..8 keys in exact slot order `0..k-1`). */
+  readonly methodOwnerKeysBySpan: ReadonlyMap<number, readonly string[]>;
+  /** Maps prototype method `spanStart` to its owning constructor name. */
+  readonly methodOwnerBySpan: ReadonlyMap<number, string>;
+  /** Maps subclass constructor name to parent constructor name (`Sub.inheritsFrom(Super)`). */
+  readonly inheritsParent: ReadonlyMap<string, string>;
+  /** Maps sorted 3..8-key set string (`"x,y,z"`) to its unique constructor's
+   * exact slot-order keys (`["x", "y", "z"]`), for zero-shift parameter reads. */
+  readonly uniqueCtorKeysByKeySet: ReadonlyMap<string, readonly string[]>;
+  /** Maps sorted 2..4-key subset string (`"id\0link"`, `"a1\0a2\0id"`) to the
+   * exact slot-order prefix keys (`["link", "id"]`) whenever all flat
+   * constructors containing those keys agree on the prefix `0..maxSlot`. */
+  readonly uniqueCtorKeysByKeySubset: ReadonlyMap<string, readonly string[]>;
   readonly hasForwardingConstructor: boolean;
   readonly allowCommitted: boolean;
   readonly slotCount: number;
@@ -123,6 +137,13 @@ export interface InlineEmitterContext {
     span: Span,
     candidateSlot: number,
   ) => Expression;
+  readonly sharedShapeGroupCache?: (
+    keys: readonly string[],
+    writtenMask: number,
+    span: Span,
+  ) => Expression;
+  readonly sharedMethodDispatchSite?: (span: Span) => Expression;
+  readonly sharedCallDispatchSite?: (span: Span) => Expression;
   readonly isFreeIdentifierShadowed: (name: string) => boolean;
   readonly emitFreeIdentifier: (
     out: Statement[],
@@ -1927,6 +1948,7 @@ export function collectInlineCandidates(
   const ctorBySpan = new Map<number, ConstructorCandidate>();
   const ctorByIdentifier = new Map<string, ConstructorCandidate[]>();
   const forwardingInitsByName = new Map<string, ConstructorCandidate[]>();
+  const methodOwnerBySpan = new Map<number, string>();
   const calledIdentifiers = new Set<string>();
   const calledProperties = new Set<string>();
   const calledQualifiedProperties = new Set<string>();
@@ -2134,6 +2156,8 @@ export function collectInlineCandidates(
           ) {
             const protoOwner = prototypeOwnerName(target.object);
             if (rhs.kind === "function-expression") {
+              if (protoOwner !== undefined)
+                methodOwnerBySpan.set(rhs.start, protoOwner);
               const cand = tryRegisterFunction(
                 rhs.start,
                 rhs.parameters,
@@ -2155,6 +2179,8 @@ export function collectInlineCandidates(
             } else if (rhs.kind === "identifier") {
               const decl = topDeclByName.get(rhs.name);
               if (decl !== undefined) {
+                if (protoOwner !== undefined)
+                  methodOwnerBySpan.set(decl.spanStart, protoOwner);
                 addUnique(byProperty, target.property, decl);
                 if (protoOwner !== undefined)
                   addUnique(
@@ -2201,6 +2227,7 @@ export function collectInlineCandidates(
                         if (ctor !== undefined)
                           addUniqueCtor(forwardingInitsByName, ownerName, ctor);
                       } else {
+                        methodOwnerBySpan.set(val.start, ownerName);
                         const cand = tryRegisterFunction(
                           val.start,
                           val.parameters,
@@ -2669,6 +2696,268 @@ export function collectInlineCandidates(
     );
   }
 
+  const topFuncBodies = new Map<string, BlockStatement>();
+  const inheritsParent = new Map<string, string>();
+  for (const stmt of statements) {
+    if (
+      stmt !== undefined &&
+      stmt.kind === "function" &&
+      topDeclCounts.get(stmt.name) === 1
+    ) {
+      const fnBody = stmt.body;
+      if (fnBody.kind === "block") topFuncBodies.set(stmt.name, fnBody);
+    } else if (stmt !== undefined && stmt.kind === "expression") {
+      const e = unwrapGroup(stmt.expression);
+      if (e.kind === "call" && e.arguments.length === 1) {
+        const rawArg0 = e.arguments[0];
+        if (rawArg0 !== undefined) {
+          const c = unwrapGroup(e.callee);
+          const arg0 = unwrapGroup(rawArg0);
+          if (
+            c.kind === "member" &&
+            !c.optional &&
+            !c.private &&
+            c.property === "inheritsFrom" &&
+            arg0.kind === "identifier"
+          ) {
+            const sub = unwrapGroup(c.object);
+            if (sub.kind === "identifier")
+              inheritsParent.set(sub.name, arg0.name);
+          }
+        }
+      }
+    }
+  }
+  const resolvedCtorKeys = new Map<string, readonly string[]>();
+  function resolveCtorKeys(
+    ctorName: string,
+    visiting: Set<string>,
+  ): readonly string[] | undefined {
+    const cached = resolvedCtorKeys.get(ctorName);
+    if (cached !== undefined) return cached;
+    if (visiting.has(ctorName)) return undefined;
+    const direct = ctorByIdentifier.get(ctorName);
+    const directFirst =
+      direct !== undefined && direct.length === 1 ? direct[0] : undefined;
+    if (directFirst !== undefined) {
+      const flds = directFirst.fields;
+      if (flds.length > 0 && flds.length <= 8) {
+        const ks: string[] = [];
+        for (const f of flds) if (f !== undefined) ks.push(f.key);
+        if (ks.length === flds.length) {
+          resolvedCtorKeys.set(ctorName, ks);
+          return ks;
+        }
+      }
+    }
+    const forwarding = forwardingInitsByName.get(ctorName);
+    const forwardingFirst =
+      forwarding !== undefined && forwarding.length === 1
+        ? forwarding[0]
+        : undefined;
+    if (forwardingFirst !== undefined) {
+      const flds = forwardingFirst.fields;
+      if (flds.length > 0 && flds.length <= 8) {
+        const ks: string[] = [];
+        for (const f of flds) if (f !== undefined) ks.push(f.key);
+        if (ks.length === flds.length) {
+          resolvedCtorKeys.set(ctorName, ks);
+          return ks;
+        }
+      }
+    }
+    const body = topFuncBodies.get(ctorName);
+    if (body === undefined) return undefined;
+    visiting.add(ctorName);
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    function addKey(k: string): void {
+      if (
+        k === "length" ||
+        k === "prototype" ||
+        k === "__proto__" ||
+        k === "constructor" ||
+        isCanonicalIndexKey(k) ||
+        seen.has(k)
+      )
+        return;
+      seen.add(k);
+      keys.push(k);
+    }
+    for (const s of body.statements) {
+      if (s === undefined || s.kind !== "expression") continue;
+      const e = unwrapGroup(s.expression);
+      if (e.kind === "assignment") {
+        const t = unwrapGroup(e.target);
+        if (
+          t.kind === "member" &&
+          !t.optional &&
+          !t.private &&
+          unwrapGroup(t.object).kind === "this"
+        ) {
+          addKey(t.property);
+        }
+      } else if (e.kind === "call" && e.arguments.length >= 1) {
+        const firstArg = e.arguments[0];
+        if (firstArg === undefined || unwrapGroup(firstArg).kind !== "this")
+          continue;
+        const c = unwrapGroup(e.callee);
+        if (
+          c.kind === "member" &&
+          !c.optional &&
+          !c.private &&
+          c.property === "call"
+        ) {
+          const recv = unwrapGroup(c.object);
+          let superName: string | undefined = undefined;
+          if (recv.kind === "identifier") {
+            superName = recv.name;
+          } else if (
+            recv.kind === "member" &&
+            !recv.optional &&
+            !recv.private &&
+            recv.property === "superConstructor"
+          ) {
+            const owner = unwrapGroup(recv.object);
+            if (owner.kind === "identifier" && owner.name === ctorName) {
+              superName = inheritsParent.get(ctorName);
+            }
+          }
+          if (superName !== undefined) {
+            const parentKeys = resolveCtorKeys(superName, visiting);
+            if (parentKeys === undefined) {
+              visiting.delete(ctorName);
+              return undefined;
+            }
+            for (const pk of parentKeys) if (pk !== undefined) addKey(pk);
+          }
+        }
+      }
+    }
+    visiting.delete(ctorName);
+    if (keys.length === 0 || keys.length > 8) return undefined;
+    resolvedCtorKeys.set(ctorName, keys);
+    return keys;
+  }
+  const inconsistentOwners = new Set<string>();
+  for (const [subName, parentName] of inheritsParent) {
+    const subKeys = resolveCtorKeys(subName, new Set<string>());
+    let cur: string | undefined = parentName;
+    const walked = new Set<string>();
+    while (cur !== undefined && !walked.has(cur)) {
+      walked.add(cur);
+      const pKeys = resolveCtorKeys(cur, new Set<string>());
+      if (subKeys === undefined || pKeys === undefined) {
+        inconsistentOwners.add(cur);
+      } else {
+        for (let i = 0; i < pKeys.length; i++) {
+          if (subKeys[i] !== pKeys[i]) {
+            inconsistentOwners.add(cur);
+            break;
+          }
+        }
+      }
+      cur = inheritsParent.get(cur);
+    }
+  }
+  const methodOwnerKeysBySpan = new Map<number, readonly string[]>();
+  for (const [fnStart, ownerName] of methodOwnerBySpan) {
+    if (inconsistentOwners.has(ownerName)) continue;
+    const keys = resolveCtorKeys(ownerName, new Set<string>());
+    if (keys !== undefined && keys.length > 0 && keys.length <= 8) {
+      methodOwnerKeysBySpan.set(fnStart, keys);
+    }
+  }
+  const uniqueCtorKeysByKeySet = new Map<string, readonly string[]>();
+  const keySetAmbiguous = new Set<string>();
+  const uniqueCtorKeysByKeySubset = new Map<string, readonly string[]>();
+  const keySubsetAmbiguous = new Set<string>();
+  function recordSubsetPrefix(
+    subsetKey: string,
+    prefix: readonly string[],
+  ): void {
+    if (keySubsetAmbiguous.has(subsetKey)) return;
+    const prev = uniqueCtorKeysByKeySubset.get(subsetKey);
+    if (prev !== undefined) {
+      let same = prev.length === prefix.length;
+      for (let i = 0; same && i < prefix.length; i++) {
+        if (prev[i] !== prefix[i]) same = false;
+      }
+      if (!same) {
+        uniqueCtorKeysByKeySubset.delete(subsetKey);
+        keySubsetAmbiguous.add(subsetKey);
+      }
+      return;
+    }
+    uniqueCtorKeysByKeySubset.set(subsetKey, prefix);
+  }
+  function sortKeyString(items: readonly string[]): string {
+    const copy: string[] = [];
+    for (const item of items) {
+      if (item !== undefined) copy.push(item);
+    }
+    for (let i = 1; i < copy.length; i++) {
+      const cur = copy[i];
+      if (cur === undefined) continue;
+      let j = i - 1;
+      while (j >= 0) {
+        const prev = copy[j];
+        if (prev === undefined || prev <= cur) break;
+        copy[j + 1] = prev;
+        j--;
+      }
+      copy[j + 1] = cur;
+    }
+    return copy.join("\0");
+  }
+  function recordKeySet(keys: readonly string[]): void {
+    if (keys.length < 2 || keys.length > 8) return;
+    if (keys.length >= 3) {
+      const sorted = sortKeyString(keys);
+      if (!keySetAmbiguous.has(sorted)) {
+        const prev = uniqueCtorKeysByKeySet.get(sorted);
+        if (prev !== undefined) {
+          let same = prev.length === keys.length;
+          for (let i = 0; same && i < keys.length; i++) {
+            if (prev[i] !== keys[i]) same = false;
+          }
+          if (!same) {
+            uniqueCtorKeysByKeySet.delete(sorted);
+            keySetAmbiguous.add(sorted);
+          }
+        } else {
+          uniqueCtorKeysByKeySet.set(sorted, keys);
+        }
+      }
+    }
+    // Record all 2-key and 3-key subsets with their exact slot prefix `0..maxIdx`.
+    for (let i = 0; i < keys.length; i++) {
+      const ki = keys[i];
+      if (ki === undefined) continue;
+      for (let j = i + 1; j < keys.length; j++) {
+        const kj = keys[j];
+        if (kj === undefined) continue;
+        const prefix2 = keys.slice(0, j + 1);
+        recordSubsetPrefix(ki < kj ? ki + "\0" + kj : kj + "\0" + ki, prefix2);
+        for (let l = j + 1; l < keys.length; l++) {
+          const kl = keys[l];
+          if (kl === undefined) continue;
+          const prefix3 = keys.slice(0, l + 1);
+          const tri = sortKeyString([ki, kj, kl]);
+          recordSubsetPrefix(tri, prefix3);
+        }
+      }
+    }
+  }
+  for (const [ctorName] of topFuncBodies) {
+    const ks = resolveCtorKeys(ctorName, new Set<string>());
+    if (ks !== undefined) recordKeySet(ks);
+  }
+  for (const [ctorName] of forwardingInitsByName) {
+    const ks = resolveCtorKeys(ctorName, new Set<string>());
+    if (ks !== undefined) recordKeySet(ks);
+  }
+
   return {
     bySpan: activeBySpan,
     byIdentifier: activeByIdentifier,
@@ -2679,6 +2968,11 @@ export function collectInlineCandidates(
     ctorBySpan: activeCtorBySpan,
     ctorByIdentifier: activeCtorByIdentifier,
     forwardingInitsByName: activeForwardingInitsByName,
+    methodOwnerKeysBySpan,
+    methodOwnerBySpan,
+    inheritsParent,
+    uniqueCtorKeysByKeySet,
+    uniqueCtorKeysByKeySubset,
     hasForwardingConstructor,
     allowCommitted,
     slotCount,
@@ -2696,6 +2990,340 @@ interface PendingStore {
   readonly valVar: string;
   readonly cache: Expression;
   readonly span: Span;
+  readonly directObjVar?: string;
+  readonly directSlotsVar?: string;
+  readonly directKeyIndex?: number;
+  readonly directExactOrder?: boolean;
+}
+
+interface InlineShapeGroup {
+  readonly keys: readonly string[];
+  readonly writtenMask: number;
+  readonly targetExpr: Expression;
+  readonly siteExpr: Expression;
+  readonly objVar: string;
+  readonly slotsVar: string;
+  readonly shapeVar: string;
+  readonly narrowed: boolean;
+  readonly exactOrder: boolean;
+}
+
+interface InlineShapeAccessAcc {
+  readonly keyCounts: Map<string, number>;
+  readonly writtenKeys: Set<string>;
+  readonly firstWriteKeys: Set<string>;
+  readCount: number;
+  writeCount: number;
+  totalAccesses: number;
+  readonly isThis: boolean;
+  readonly paramName: string;
+}
+
+function collectInlineShapeGroupCandidates(
+  body: Statement,
+  allowThis: boolean,
+  paramSet: ReadonlySet<string>,
+  committed: boolean,
+  thisExactKeys: readonly string[] | undefined,
+): InlineShapeAccessAcc[] {
+  const inlStats = new Map<string, InlineShapeAccessAcc>();
+  const reassignedParams = new Set<string>();
+  function getInlAcc(
+    key: string,
+    isThis: boolean,
+    paramName: string,
+  ): InlineShapeAccessAcc {
+    let a = inlStats.get(key);
+    if (a === undefined) {
+      a = {
+        keyCounts: new Map<string, number>(),
+        writtenKeys: new Set<string>(),
+        firstWriteKeys: new Set<string>(),
+        readCount: 0,
+        writeCount: 0,
+        totalAccesses: 0,
+        isThis,
+        paramName,
+      };
+      inlStats.set(key, a);
+    }
+    return a;
+  }
+  function recInlMember(
+    objExpr: Expression,
+    prop: string,
+    isWrite: boolean,
+    isRead: boolean,
+  ): void {
+    if (
+      prop === "length" ||
+      prop === "prototype" ||
+      prop === "__proto__" ||
+      prop === "constructor" ||
+      isCanonicalIndexKey(prop)
+    )
+      return;
+    const raw = unwrapGroup(objExpr);
+    let a: InlineShapeAccessAcc | undefined = undefined;
+    if (raw.kind === "this" && allowThis) {
+      a = getInlAcc("$this", true, "");
+    } else if (raw.kind === "identifier" && paramSet.has(raw.name)) {
+      a = getInlAcc("p:" + raw.name, false, raw.name);
+    }
+    if (a === undefined) return;
+    if (!a.keyCounts.has(prop) && isWrite && !isRead) {
+      a.firstWriteKeys.add(prop);
+    }
+    a.keyCounts.set(prop, (a.keyCounts.get(prop) ?? 0) + 1);
+    if (isWrite) {
+      a.writtenKeys.add(prop);
+      a.writeCount++;
+    }
+    if (isRead) a.readCount++;
+    a.totalAccesses++;
+  }
+  function scanInlExpr(e: Expression | undefined): void {
+    if (e === undefined) return;
+    switch (e.kind) {
+      case "group":
+        scanInlExpr(e.expression);
+        return;
+      case "member":
+        if (!e.optional && !e.private)
+          recInlMember(e.object, e.property, false, true);
+        scanInlExpr(e.object);
+        return;
+      case "index":
+        scanInlExpr(e.object);
+        scanInlExpr(e.index);
+        return;
+      case "call": {
+        const c = unwrapGroup(e.callee);
+        if (c.kind === "member" && !c.optional && !c.private)
+          scanInlExpr(c.object);
+        else scanInlExpr(e.callee);
+        for (const a of e.arguments) scanInlExpr(a);
+        return;
+      }
+      case "new":
+        scanInlExpr(e.callee);
+        for (const a of e.arguments) scanInlExpr(a);
+        return;
+      case "assignment":
+      case "compound": {
+        const t = unwrapGroup(e.target);
+        if (t.kind === "member" && !t.optional && !t.private) {
+          recInlMember(t.object, t.property, true, e.kind === "compound");
+          scanInlExpr(t.object);
+        } else if (t.kind === "identifier") {
+          reassignedParams.add(t.name);
+        } else if (t.kind === "index") {
+          scanInlExpr(t.object);
+          scanInlExpr(t.index);
+        }
+        scanInlExpr(e.value);
+        return;
+      }
+      case "update": {
+        const t = unwrapGroup(e.target);
+        if (t.kind === "member" && !t.optional && !t.private) {
+          recInlMember(t.object, t.property, true, true);
+          scanInlExpr(t.object);
+        } else if (t.kind === "identifier") {
+          reassignedParams.add(t.name);
+        } else {
+          scanInlExpr(e.target);
+        }
+        return;
+      }
+      case "unary":
+        scanInlExpr(e.operand);
+        return;
+      case "binary":
+        scanInlExpr(e.left);
+        scanInlExpr(e.right);
+        return;
+      case "conditional":
+        scanInlExpr(e.test);
+        scanInlExpr(e.consequent);
+        scanInlExpr(e.alternate);
+        return;
+      case "array":
+        for (const x of e.elements) scanInlExpr(x);
+        return;
+      case "object":
+        for (const p of e.properties) {
+          if (p === undefined) continue;
+          if (p.kind === "spread") {
+            scanInlExpr(p.value);
+          } else {
+            if (p.keyExpression !== undefined) scanInlExpr(p.keyExpression);
+            scanInlExpr(p.value);
+          }
+        }
+        return;
+      default:
+        return;
+    }
+  }
+  function scanInlStmt(s: Statement | undefined): void {
+    if (s === undefined) return;
+    switch (s.kind) {
+      case "block":
+        for (const c of s.statements) scanInlStmt(c);
+        return;
+      case "expression":
+        scanInlExpr(s.expression);
+        return;
+      case "variable":
+        for (const d of s.declarations)
+          if (d !== undefined) scanInlExpr(d.initializer);
+        return;
+      case "if":
+        scanInlExpr(s.test);
+        scanInlStmt(s.consequent);
+        scanInlStmt(s.alternate);
+        return;
+      case "while":
+      case "do-while":
+        scanInlExpr(s.test);
+        scanInlStmt(s.body);
+        return;
+      case "for":
+        scanInlStmt(s.initializer);
+        scanInlExpr(s.test);
+        scanInlExpr(s.update);
+        scanInlStmt(s.body);
+        return;
+      case "switch":
+        scanInlExpr(s.expression);
+        for (const cl of s.clauses) {
+          if (cl === undefined) continue;
+          scanInlExpr(cl.test);
+          for (const c of cl.statements) scanInlStmt(c);
+        }
+        return;
+      case "return":
+      case "throw":
+        scanInlExpr(s.expression);
+        return;
+      default:
+        return;
+    }
+  }
+  scanInlStmt(body);
+  const picked: InlineShapeAccessAcc[] = [];
+  for (const [, acc] of inlStats) {
+    if (acc.readCount === 0 || acc.totalAccesses < 2) continue;
+    const isExactThis = acc.isThis && thisExactKeys !== undefined;
+    if (!isExactThis) {
+      if (committed) continue;
+      if (acc.keyCounts.size < 3 || acc.totalAccesses < 3) continue;
+    } else if (!committed && acc.keyCounts.size < 2 && acc.totalAccesses < 3) {
+      continue;
+    }
+    if (!acc.isThis && reassignedParams.has(acc.paramName)) continue;
+    picked.push(acc);
+  }
+  for (let pi: number = 1; pi < picked.length; pi++) {
+    const cur = picked[pi];
+    if (cur === undefined) continue;
+    let pj = pi - 1;
+    while (pj >= 0) {
+      const prev = picked[pj];
+      if (prev === undefined) break;
+      const curBefore =
+        cur.isThis !== prev.isThis
+          ? cur.isThis
+          : cur.totalAccesses > prev.totalAccesses;
+      if (!curBefore) break;
+      picked[pj + 1] = prev;
+      pj--;
+    }
+    picked[pj + 1] = cur;
+  }
+  return picked;
+}
+
+function countNestedThisCalls(body: Statement): number {
+  let calls = 0;
+  function walkExpr(e: Expression | undefined): void {
+    if (e === undefined) return;
+    switch (e.kind) {
+      case "group":
+        walkExpr(e.expression);
+        return;
+      case "call": {
+        const c = unwrapGroup(e.callee);
+        if (
+          c.kind === "member" &&
+          !c.optional &&
+          !c.private &&
+          unwrapGroup(c.object).kind === "this"
+        )
+          calls++;
+        walkExpr(e.callee);
+        for (const a of e.arguments) walkExpr(a);
+        return;
+      }
+      case "member":
+        walkExpr(e.object);
+        return;
+      case "index":
+        walkExpr(e.object);
+        walkExpr(e.index);
+        return;
+      case "assignment":
+      case "compound":
+        walkExpr(e.target);
+        walkExpr(e.value);
+        return;
+      case "binary":
+        walkExpr(e.left);
+        walkExpr(e.right);
+        return;
+      case "unary":
+        walkExpr(e.operand);
+        return;
+      case "update":
+        walkExpr(e.target);
+        return;
+      case "conditional":
+        walkExpr(e.test);
+        walkExpr(e.consequent);
+        walkExpr(e.alternate);
+        return;
+      default:
+        return;
+    }
+  }
+  function walkStmt(s: Statement | undefined): void {
+    if (s === undefined) return;
+    switch (s.kind) {
+      case "block":
+        for (const c of s.statements) walkStmt(c);
+        return;
+      case "expression":
+        walkExpr(s.expression);
+        return;
+      case "return":
+        walkExpr(s.expression);
+        return;
+      case "variable":
+        for (const d of s.declarations)
+          if (d !== undefined) walkExpr(d.initializer);
+        return;
+      case "if":
+        walkExpr(s.test);
+        walkStmt(s.consequent);
+        walkStmt(s.alternate);
+        return;
+      default:
+        return;
+    }
+  }
+  walkStmt(body);
+  return calls;
 }
 
 interface TransactionState {
@@ -2708,6 +3336,7 @@ interface TransactionState {
 interface ReadForwardState {
   readonly thisProps: Map<string, string>;
   readonly globalChains: Map<string, string>;
+  readonly thisShapeGroup?: InlineShapeGroup | undefined;
 }
 
 function isPureOverrideExpr(expr: Expression, forbiddenIdent: string): boolean {
@@ -3565,6 +4194,17 @@ export function emitInlineCandidates(
   exportedReadsOut: ReadForwardState | undefined = undefined,
   outerCommitted: boolean = false,
   resultIsBoolean: boolean = false,
+  dispatchIndexExpr: Expression | undefined = undefined,
+  emittedSlotsOut: number[] | undefined = undefined,
+  emittedExtraMethodsOut:
+    | (readonly { readonly prop: string; readonly slotIndex: number }[])[]
+    | undefined = undefined,
+  emittedExactKeysOut:
+    | (
+        | { readonly keys: readonly string[]; readonly writtenMask: number }
+        | undefined
+      )[]
+    | undefined = undefined,
 ): Statement[] | undefined {
   if (depth > maxInlineDepth || candidates.length === 0) return undefined;
 
@@ -3628,7 +4268,10 @@ export function emitInlineCandidates(
   const multiCandidate: boolean = usable.length >= 2;
   const calleeViewName = multiCandidate ? ctx.freshName("$icv") : "";
   const calleeRefName = multiCandidate ? ctx.freshName("$icf") : "";
-  let chain: Statement | undefined = undefined;
+  let chain: Statement | undefined =
+    dispatchIndexExpr !== undefined && doneName !== undefined
+      ? assignStmt(doneName, bool(false, span), span)
+      : undefined;
   let emittedCount: number = 0;
   for (let idx: number = usable.length - 1; idx >= 0; idx--) {
     const cand = usable[idx];
@@ -3639,6 +4282,19 @@ export function emitInlineCandidates(
       outerTx !== undefined ? outerTx.pendingStores.length : 0;
     const candWritten =
       mergedWrittenOut !== undefined ? new Set<string>() : undefined;
+    const verifiedMethods:
+      { readonly prop: string; readonly slotIndex: number }[] | undefined =
+      dispatchIndexExpr !== undefined && !cand.committed && !outerCommitted
+        ? []
+        : undefined;
+    const verifiedExactOut:
+      { keys?: readonly string[]; writtenMask?: number } | undefined =
+      dispatchIndexExpr !== undefined &&
+      emittedExactKeysOut !== undefined &&
+      !cand.committed &&
+      !outerCommitted
+        ? {}
+        : undefined;
     activeSpans.add(cand.spanStart);
     let bodyStmts = emitSingleCandidate(
       plan,
@@ -3655,7 +4311,7 @@ export function emitInlineCandidates(
       outerTx,
       outerWrittenProps,
       candWritten,
-      receiverIsOrdinaryObject,
+      receiverIsOrdinaryObject || dispatchIndexExpr !== undefined,
       receiverScalar,
       argScalars,
       scalarOut,
@@ -3664,6 +4320,8 @@ export function emitInlineCandidates(
       outerCommitted || multiCandidate ? undefined : exportedReadsOut,
       outerCommitted,
       resultIsBoolean,
+      verifiedMethods,
+      verifiedExactOut,
     );
     let usedCommitted: boolean = cand.committed || outerCommitted;
     if (
@@ -3733,7 +4391,36 @@ export function emitInlineCandidates(
       for (const p of candWritten) mergedWrittenOut.add(p);
     }
     const slotRef = ctx.slotField(cand.slotIndex, span);
-    if (multiCandidate) {
+    if (dispatchIndexExpr !== undefined && emittedSlotsOut !== undefined) {
+      const targetIdx = emittedSlotsOut.length;
+      emittedSlotsOut.push(cand.slotIndex);
+      if (emittedExtraMethodsOut !== undefined) {
+        emittedExtraMethodsOut.push(verifiedMethods ?? []);
+      }
+      if (emittedExactKeysOut !== undefined) {
+        const veKeys =
+          verifiedExactOut !== undefined ? verifiedExactOut.keys : undefined;
+        emittedExactKeysOut.push(
+          veKeys !== undefined
+            ? {
+                keys: veKeys,
+                writtenMask:
+                  (verifiedExactOut !== undefined
+                    ? verifiedExactOut.writtenMask
+                    : undefined) ?? 0,
+              }
+            : undefined,
+        );
+      }
+      const guard = bin("===", dispatchIndexExpr, num(targetIdx, span), span);
+      chain = {
+        ...atSpan(span),
+        kind: "if",
+        test: guard,
+        consequent: blockOf(bodyStmts, span),
+        alternate: chain,
+      };
+    } else if (multiCandidate) {
       const guard = bin("===", ident(calleeRefName, span), slotRef, span);
       chain = {
         ...atSpan(span),
@@ -3777,7 +4464,7 @@ export function emitInlineCandidates(
   }
   if (outerTx !== undefined) outerTx.conditionalDepth--;
   if (emittedCount === 0 || chain === undefined) return undefined;
-  if (!multiCandidate) return [chain];
+  if (dispatchIndexExpr !== undefined || !multiCandidate) return [chain];
   // Extract raw tag-5 reference payload once (zero heap descriptor load):
   // every populated `$fc.sK` is a non-null OrdinaryObject pointer, so pointer
   // identity against `$icf` proves both tag and OrdinaryObject descriptor.
@@ -3979,6 +4666,11 @@ function emitSingleCandidate(
   exportedReadsOut: ReadForwardState | undefined = undefined,
   outerCommitted: boolean = false,
   resultIsBoolean: boolean = false,
+  verifiedThisMethodsOut:
+    | { readonly prop: string; readonly slotIndex: number }[]
+    | undefined = undefined,
+  verifiedThisExactOut:
+    { keys?: readonly string[]; writtenMask?: number } | undefined = undefined,
 ): Statement[] | undefined {
   const committed: boolean =
     constructSpec === undefined && (cand.committed || outerCommitted);
@@ -4020,8 +4712,86 @@ function emitSingleCandidate(
     );
   }
   let clearGeneration: number = 0;
+  const inlineShapeGroups: InlineShapeGroup[] = [];
+  let inlineThisShapeGroup: InlineShapeGroup | undefined = undefined;
+  const inlineParamShapeGroups = new Map<string, InlineShapeGroup>();
+  function inlineSlotIndexExpr(
+    sg: InlineShapeGroup,
+    keyIndex: number,
+    span: Span,
+  ): Expression {
+    if (sg.exactOrder) return num(keyIndex, span);
+    return keyIndex === 0
+      ? bin("&", ident(sg.slotsVar, span), num(7, span), span)
+      : bin(
+          "&",
+          bin(">>>", ident(sg.slotsVar, span), num(keyIndex * 4, span), span),
+          num(7, span),
+          span,
+        );
+  }
+  function lookupInlineShapeGroup(
+    objExpr: Expression,
+    prop: string,
+  ):
+    | {
+        readonly group: InlineShapeGroup;
+        readonly keyIndex: number;
+        readonly writable: boolean;
+      }
+    | undefined {
+    if (inlineShapeGroups.length === 0) return undefined;
+    const raw = unwrapGroup(objExpr);
+    let group: InlineShapeGroup | undefined = undefined;
+    if (raw.kind === "this") {
+      group = inlineThisShapeGroup;
+    } else if (raw.kind === "identifier") {
+      group = inlineParamShapeGroups.get(raw.name);
+    }
+    if (group === undefined) return undefined;
+    const keyIndex = group.keys.indexOf(prop);
+    if (keyIndex < 0) return undefined;
+    return {
+      group,
+      keyIndex,
+      writable: ((group.writtenMask >>> keyIndex) & 1) !== 0,
+    };
+  }
+  function revalidateInlineShapeGroups(out: Statement[], span: Span): void {
+    if (inlineShapeGroups.length === 0) return;
+    for (const sg of inlineShapeGroups) {
+      if (sg.narrowed && sg.shapeVar === "") {
+        out.push(breakTo(bailLabel, span));
+        return;
+      }
+      const shapeExpr =
+        sg.exactOrder && sg.shapeVar === ""
+          ? propAccess(sg.siteExpr, "groupShape0", span)
+          : ident(sg.shapeVar, span);
+      const probe = callHelper(
+        "matchObjectShape",
+        [sg.targetExpr, shapeExpr],
+        span,
+      );
+      if (sg.narrowed) {
+        out.push(
+          ifStmt(
+            bin("===", probe, ident("undefined", span), span),
+            breakTo(bailLabel, span),
+            undefined,
+            span,
+          ),
+        );
+      } else {
+        out.push(assignStmt(sg.objVar, probe, span));
+      }
+    }
+  }
   function markCommittedDirty(out: Statement[], span: Span): void {
-    if (committed) out.push(assignStmt(icCleanName, bool(false, span), span));
+    if (committed) {
+      out.push(assignStmt(icCleanName, bool(false, span), span));
+      revalidateInlineShapeGroups(out, span);
+    }
   }
   function clearAllReads(): void {
     thisReads.clear();
@@ -4149,19 +4919,59 @@ function emitSingleCandidate(
   function commitPendingStores(out: Statement[], span: Span): void {
     if (!isRootTransaction || tx.pendingStores.length === 0) return;
     for (const store of tx.pendingStores) {
-      const storeCall: Statement = {
-        ...atSpan(store.span),
-        kind: "expression",
-        expression: callHelper(
-          "cachedPropertyStore",
-          [
-            ident(store.objVar, store.span),
-            ident(store.valVar, store.span),
-            store.cache,
-          ],
-          store.span,
-        ),
-      };
+      const directObj = store.directObjVar;
+      const directSlots = store.directSlotsVar;
+      const directKey = store.directKeyIndex;
+      const directExact = store.directExactOrder === true;
+      const storeCall: Statement =
+        directObj !== undefined &&
+        (directExact || directSlots !== undefined) &&
+        directKey !== undefined
+          ? {
+              ...atSpan(store.span),
+              kind: "expression",
+              expression: callHelper(
+                "writeInlineSlot",
+                [
+                  ident(directObj, store.span),
+                  directExact
+                    ? num(directKey, store.span)
+                    : directKey === 0
+                      ? bin(
+                          "&",
+                          ident(directSlots ?? "", store.span),
+                          num(7, store.span),
+                          store.span,
+                        )
+                      : bin(
+                          "&",
+                          bin(
+                            ">>>",
+                            ident(directSlots ?? "", store.span),
+                            num(directKey * 4, store.span),
+                            store.span,
+                          ),
+                          num(7, store.span),
+                          store.span,
+                        ),
+                  ident(store.valVar, store.span),
+                ],
+                store.span,
+              ),
+            }
+          : {
+              ...atSpan(store.span),
+              kind: "expression",
+              expression: callHelper(
+                "cachedPropertyStore",
+                [
+                  ident(store.objVar, store.span),
+                  ident(store.valVar, store.span),
+                  store.cache,
+                ],
+                store.span,
+              ),
+            };
       if (store.guardVar === undefined) {
         out.push(storeCall);
       } else {
@@ -4181,6 +4991,72 @@ function emitSingleCandidate(
     targetSpan: Span,
     canDirectStore: boolean,
   ): void {
+    const sgMatch = lookupInlineShapeGroup(targetObjExpr, prop);
+    if (
+      isRootTransaction &&
+      sgMatch !== undefined &&
+      sgMatch.writable &&
+      sgMatch.group.narrowed
+    ) {
+      const sg = sgMatch.group;
+      if (
+        canDirectStore &&
+        isRootTransaction &&
+        tx.pendingStores.length === 0
+      ) {
+        out.push({
+          ...atSpan(targetSpan),
+          kind: "expression",
+          expression: callHelper(
+            "writeInlineSlot",
+            [
+              ident(sg.objVar, targetSpan),
+              inlineSlotIndexExpr(sg, sgMatch.keyIndex, targetSpan),
+              rhsTemp,
+            ],
+            targetSpan,
+          ),
+        });
+        recordTransactionWrite(targetObjExpr, prop, rhsTemp);
+        return;
+      }
+      const valVar = ctx.freshName("$isv");
+      tx.hoistedDecls.push(
+        letVar(
+          valVar,
+          ident("undefined", targetSpan),
+          targetSpan,
+          namedType("unknown", targetSpan),
+        ),
+      );
+      out.push(assignStmt(valVar, rhsTemp, targetSpan));
+      let guardVar: string | undefined = undefined;
+      if (tx.conditionalDepth > 0) {
+        guardVar = ctx.freshName("$isg");
+        tx.hoistedDecls.push(
+          letVar(
+            guardVar,
+            bool(false, targetSpan),
+            targetSpan,
+            namedType("boolean", targetSpan),
+          ),
+        );
+        out.push(assignStmt(guardVar, bool(true, targetSpan), targetSpan));
+      }
+      tx.pendingStores.push({
+        guardVar,
+        objVar: sg.objVar,
+        valVar,
+        cache: ident("undefined", targetSpan),
+        span: targetSpan,
+        directObjVar: sg.objVar,
+        directSlotsVar: sg.slotsVar,
+        directKeyIndex: sgMatch.keyIndex,
+        directExactOrder: sg.exactOrder,
+      });
+      recordTransactionWrite(targetObjExpr, prop, rhsTemp);
+      return;
+    }
     const cache = ctx.sharedPropertyCache(prop, targetSpan, false, true);
     // When this store is the final action of the root transaction (no later
     // statement can bail) and no earlier staged stores are pending, commit
@@ -4660,7 +5536,62 @@ function emitSingleCandidate(
     prop: string,
     span: Span,
     method: boolean,
+    objExpr: Expression | undefined = undefined,
   ): Expression {
+    if (!method && objExpr !== undefined) {
+      const sgMatch = lookupInlineShapeGroup(objExpr, prop);
+      if (sgMatch !== undefined) {
+        const sg = sgMatch.group;
+        const slotIdx = inlineSlotIndexExpr(sg, sgMatch.keyIndex, span);
+        if (sg.narrowed) {
+          return emitIntoTemp(
+            out,
+            callHelper(
+              "readInlineSlot",
+              [ident(sg.objVar, span), slotIdx],
+              span,
+            ),
+            span,
+          );
+        }
+        const valName = ctx.freshName("$ipr");
+        out.push(
+          letVar(
+            valName,
+            ident("undefined", span),
+            span,
+            namedType("unknown", span),
+          ),
+        );
+        const cache = ctx.sharedPropertyCache(prop, span, false, false);
+        const slowOut: Statement[] = [
+          assignStmt(icCleanName, bool(false, span), span),
+          assignStmt(
+            valName,
+            fallbackPropertyReadExpr(obj, prop, cache, span),
+            span,
+          ),
+        ];
+        revalidateInlineShapeGroups(slowOut, span);
+        out.push(
+          ifStmt(
+            bin("!==", ident(sg.objVar, span), ident("undefined", span), span),
+            assignStmt(
+              valName,
+              callHelper(
+                "readInlineSlot",
+                [ident(sg.objVar, span), slotIdx],
+                span,
+              ),
+              span,
+            ),
+            blockOf(slowOut, span),
+            span,
+          ),
+        );
+        return ident(valName, span);
+      }
+    }
     if (prop === "length" && !method) {
       ctx.markElementAccess();
       const lenName = ctx.freshName("$il");
@@ -4753,17 +5684,16 @@ function emitSingleCandidate(
       ),
     );
     if (committed) {
-      const slowAssign = blockOf(
-        [
-          assignStmt(icCleanName, bool(false, span), span),
-          assignStmt(
-            valName,
-            fallbackPropertyReadExpr(obj, prop, cache, span),
-            span,
-          ),
-        ],
-        span,
-      );
+      const slowStmts: Statement[] = [
+        assignStmt(icCleanName, bool(false, span), span),
+        assignStmt(
+          valName,
+          fallbackPropertyReadExpr(obj, prop, cache, span),
+          span,
+        ),
+      ];
+      revalidateInlineShapeGroups(slowStmts, span);
+      const slowAssign = blockOf(slowStmts, span);
       if (method) {
         out.push(
           ifStmt(
@@ -4781,6 +5711,14 @@ function emitSingleCandidate(
         // Any own-cache miss (inherited property or getter) marks committed
         // read caches dirty so a getter or prototype-mutated read is never
         // served from stale `$ifw` values.
+        const fallbackStmts: Statement[] = [
+          assignStmt(
+            valName,
+            fallbackPropertyReadExpr(obj, prop, cache, span),
+            span,
+          ),
+        ];
+        revalidateInlineShapeGroups(fallbackStmts, span);
         out.push(
           ifStmt(
             callHelper(
@@ -4806,11 +5744,7 @@ function emitSingleCandidate(
                     [ident(valName, span), cache],
                     span,
                   ),
-                  assignStmt(
-                    valName,
-                    fallbackPropertyReadExpr(obj, prop, cache, span),
-                    span,
-                  ),
+                  blockOf(fallbackStmts, span),
                   undefined,
                   span,
                 ),
@@ -4858,6 +5792,59 @@ function emitSingleCandidate(
           targetSpan,
         ),
       );
+      revalidateInlineShapeGroups(out, targetSpan);
+      return;
+    }
+    const sgMatch = lookupInlineShapeGroup(targetObjExpr, prop);
+    if (sgMatch !== undefined && sgMatch.writable) {
+      const sg = sgMatch.group;
+      const cache = ctx.sharedPropertyCache(prop, targetSpan, false, true);
+      const slowStmts: Statement[] = [
+        assignStmt(icCleanName, bool(false, targetSpan), targetSpan),
+        fallbackPropertyWriteStmt(
+          objTemp,
+          prop,
+          cache,
+          rhsTemp,
+          cand.strict,
+          targetSpan,
+        ),
+      ];
+      revalidateInlineShapeGroups(slowStmts, targetSpan);
+      out.push(
+        ifStmt(
+          bin(
+            "!==",
+            ident(sg.objVar, targetSpan),
+            ident("undefined", targetSpan),
+            targetSpan,
+          ),
+          {
+            ...atSpan(targetSpan),
+            kind: "expression",
+            expression: callHelper(
+              "writeInlineSlot",
+              [
+                ident(sg.objVar, targetSpan),
+                inlineSlotIndexExpr(sg, sgMatch.keyIndex, targetSpan),
+                rhsTemp,
+              ],
+              targetSpan,
+            ),
+          },
+          blockOf(slowStmts, targetSpan),
+          targetSpan,
+        ),
+      );
+      if (
+        unwrapGroup(targetObjExpr).kind === "this" &&
+        localCondDepth === 0 &&
+        !sawConditionalReturn &&
+        prop !== "length"
+      ) {
+        const fwdName = hoistReadVar(out, "$ifw", rhsTemp, targetSpan);
+        thisReads.set(prop, fwdName);
+      }
       return;
     }
     const cache = ctx.sharedPropertyCache(prop, targetSpan, false, true);
@@ -4890,6 +5877,7 @@ function emitSingleCandidate(
         targetSpan,
       ),
     );
+    revalidateInlineShapeGroups(out, targetSpan);
     if (
       unwrapGroup(targetObjExpr).kind === "this" &&
       localCondDepth === 0 &&
@@ -5449,6 +6437,7 @@ function emitSingleCandidate(
           expr.property,
           expr,
           false,
+          expr.object,
         );
         if (
           isCacheableThisProp &&
@@ -6273,6 +7262,7 @@ function emitSingleCandidate(
               target.property,
               target,
               false,
+              target.object,
             );
           }
           if (committed) {
@@ -6537,18 +7527,72 @@ function emitSingleCandidate(
               if (sc !== undefined && sc.nodeCount > maxPreNodes)
                 maxPreNodes = sc.nodeCount;
             }
-            preCanInline =
-              depth === 0 ||
-              (depth === 1 && preCandidates.length <= 2 && maxPreNodes <= 48) ||
-              (depth === 2 && preCandidates.length === 1 && maxPreNodes <= 16);
+            const preDepth2Cap = committed ? 40 : 16;
+            preCanInline = committed
+              ? preCandidates.length === 1 &&
+                depth < 3 &&
+                maxPreNodes <=
+                  (depth < 2 ? maxCommittedNestedNodes : preDepth2Cap)
+              : depth === 0 ||
+                (depth === 1 &&
+                  preCandidates.length <= 2 &&
+                  maxPreNodes <= 48) ||
+                (depth === 2 &&
+                  preCandidates.length === 1 &&
+                  maxPreNodes <= preDepth2Cap);
           }
 
           let recvScalar: ScalarObjectBinding | undefined = lookupScalarBinding(
             callee.object,
           );
+          let directThisTarget: InlineCandidate | undefined = undefined;
+          if (
+            recvScalar === undefined &&
+            !committed &&
+            verifiedThisMethodsOut !== undefined &&
+            preCandidates !== undefined &&
+            unwrapGroup(callee.object).kind === "this" &&
+            depth < maxInlineDepth
+          ) {
+            let curOwner = plan.methodOwnerBySpan.get(cand.spanStart);
+            const seenOwners = new Set<string>();
+            while (
+              curOwner !== undefined &&
+              !seenOwners.has(curOwner) &&
+              directThisTarget === undefined
+            ) {
+              seenOwners.add(curOwner);
+              for (const qCand of preCandidates) {
+                if (
+                  qCand !== undefined &&
+                  plan.methodOwnerBySpan.get(qCand.spanStart) === curOwner &&
+                  !qCand.committed &&
+                  qCand.slotIndex >= 0 &&
+                  !activeSpans.has(qCand.spanStart) &&
+                  qCand.nodeCount <= 48
+                ) {
+                  let shadowed = false;
+                  for (const free of qCand.freeIdentifiers) {
+                    if (ctx.isFreeIdentifierShadowed(free)) {
+                      shadowed = true;
+                      break;
+                    }
+                  }
+                  if (!shadowed) {
+                    directThisTarget = qCand;
+                    break;
+                  }
+                }
+              }
+              curOwner = plan.inheritsParent.get(curOwner);
+            }
+          }
           let objTemp: Expression;
           let fnVal: Expression;
-          if (recvScalar !== undefined) {
+          if (directThisTarget !== undefined) {
+            objTemp = receiver;
+            fnVal = ident("undefined", callee);
+          } else if (recvScalar !== undefined) {
             const site = recvScalar.constructSite;
             if (
               !preCanInline ||
@@ -7065,6 +8109,114 @@ function emitSingleCandidate(
             return ident(popName, expr);
           }
 
+          // Direct shape-verified nested `this.m()` call: caller's MethodDispatchSite
+          // verifies `receiver` inherits `directThisTarget` under the same propertyEpoch,
+          // so zero inherited IC / closure lookup / `$fc` compare is emitted here.
+          if (
+            directThisTarget !== undefined &&
+            verifiedThisMethodsOut !== undefined
+          ) {
+            const vtm = verifiedThisMethodsOut;
+            const subRes = ctx.freshName("$isr");
+            const subDone = ctx.freshName("$isd");
+            const subWritten = new Set<string>();
+            const subBoolResult: boolean =
+              wantBoolean && candidatesAlwaysReturnBoolean([directThisTarget]);
+            const subOuterReads: ReadForwardState = {
+              thisProps: thisReads,
+              globalChains: globalChainReads,
+              thisShapeGroup: inlineThisShapeGroup,
+            };
+            const subExported: ReadForwardState = {
+              thisProps: new Map<string, string>(),
+              globalChains: new Map<string, string>(),
+            };
+            activeSpans.add(directThisTarget.spanStart);
+            const directStmts = emitSingleCandidate(
+              plan,
+              directThisTarget,
+              objTemp,
+              evalArgs,
+              subRes,
+              subDone,
+              expr,
+              depth + 1,
+              activeSpans,
+              ctx,
+              undefined,
+              tx,
+              writtenProps,
+              subWritten,
+              true,
+              undefined,
+              anySubArgScalar ? subArgScalars : undefined,
+              undefined,
+              false,
+              subOuterReads,
+              subExported,
+              false,
+              subBoolResult,
+              verifiedThisMethodsOut,
+            );
+            activeSpans.delete(directThisTarget.spanStart);
+            if (directStmts === undefined) {
+              emitFailed = true;
+              return undefined;
+            }
+            let alreadyVerified = false;
+            for (const entry of vtm) {
+              if (entry !== undefined && entry.prop === callee.property) {
+                alreadyVerified = true;
+                break;
+              }
+            }
+            if (!alreadyVerified) {
+              vtm.push({
+                prop: callee.property,
+                slotIndex: directThisTarget.slotIndex,
+              });
+            }
+            for (const p of subWritten) {
+              writtenProps.add(p);
+              if (writtenPropsOut !== undefined) writtenPropsOut.add(p);
+              thisReads.delete(p);
+              if (exportedReadsOut !== undefined)
+                exportedReadsOut.thisProps.delete(p);
+              forwarded.delete(p);
+              invalidateForwardedBase("this." + p);
+            }
+            mergeSubReads(subExported, true);
+            out.push(
+              letVar(
+                subRes,
+                subBoolResult ? bool(false, expr) : ident("undefined", expr),
+                expr,
+                subBoolResult
+                  ? namedType("boolean", expr)
+                  : namedType("unknown", expr),
+              ),
+            );
+            out.push(
+              letVar(
+                subDone,
+                bool(false, expr),
+                expr,
+                namedType("boolean", expr),
+              ),
+            );
+            for (const ds of directStmts) out.push(ds);
+            out.push(
+              ifStmt(
+                un("!", ident(subDone, expr), expr),
+                breakTo(bailLabel, expr),
+                undefined,
+                expr,
+              ),
+            );
+            if (subBoolResult) lastExprIsBoolean = true;
+            return ident(subRes, expr);
+          }
+
           // Recursive nested candidate method call (up to maxInlineDepth;
           // cap polymorphic and deep nested expansion to tiny leaf methods).
           const subCandidates = selectMethodCandidates(
@@ -7108,6 +8260,8 @@ function emitSingleCandidate(
             const subOuterReads: ReadForwardState = {
               thisProps: sameThis ? thisReads : new Map<string, string>(),
               globalChains: globalChainReads,
+              thisShapeGroup:
+                sameThis && !committed ? inlineThisShapeGroup : undefined,
             };
             const subExported: ReadForwardState = {
               thisProps: new Map<string, string>(),
@@ -7670,6 +8824,7 @@ function emitSingleCandidate(
     const subOuterReads: ReadForwardState = {
       thisProps: sameThis ? thisReads : new Map<string, string>(),
       globalChains: globalChainReads,
+      thisShapeGroup: sameThis && !committed ? inlineThisShapeGroup : undefined,
     };
     const subExported: ReadForwardState = {
       thisProps: new Map<string, string>(),
@@ -8747,6 +9902,291 @@ function emitSingleCandidate(
     stmts.push(assignStmt(resultName, ident(instName, callSpan), callSpan));
     markDone(stmts, callSpan);
     return finalizeBody();
+  }
+
+  const sgFactory = ctx.sharedShapeGroupCache;
+  const outerThisSg =
+    outerReads !== undefined ? outerReads.thisShapeGroup : undefined;
+  if (!committed && receiverScalar === undefined && outerThisSg !== undefined) {
+    inlineThisShapeGroup = outerThisSg;
+    inlineShapeGroups.push(outerThisSg);
+  }
+  if (sgFactory !== undefined && !committed) {
+    const allowThisShapeGroup: boolean =
+      receiverScalar === undefined &&
+      cand.usesThis &&
+      inlineThisShapeGroup === undefined;
+    const thisExactKeys = allowThisShapeGroup
+      ? plan.methodOwnerKeysBySpan.get(cand.spanStart)
+      : undefined;
+    const paramSet = new Set<string>();
+    if (!committed) {
+      for (let pi: number = 0; pi < cand.parameters.length; pi++) {
+        const pn = cand.parameters[pi];
+        if (pn !== undefined && !scalarBindings.has(pn) && locals.has(pn)) {
+          paramSet.add(pn);
+        }
+      }
+    }
+    const picked = collectInlineShapeGroupCandidates(
+      cand.body,
+      allowThisShapeGroup,
+      paramSet,
+      committed,
+      thisExactKeys,
+    );
+    let pickedHasThis = false;
+    for (const p of picked) {
+      if (p !== undefined && p.isThis) {
+        pickedHasThis = true;
+        break;
+      }
+    }
+    if (
+      !committed &&
+      allowThisShapeGroup &&
+      thisExactKeys !== undefined &&
+      !pickedHasThis &&
+      countNestedThisCalls(cand.body) >= 2
+    ) {
+      const syntheticKeys = new Map<string, number>();
+      for (const k of thisExactKeys) syntheticKeys.set(k, 1);
+      picked.unshift({
+        keyCounts: syntheticKeys,
+        writtenKeys: new Set<string>(),
+        firstWriteKeys: new Set<string>(),
+        readCount: 1,
+        writeCount: 0,
+        totalAccesses: 2,
+        isThis: true,
+        paramName: "",
+      });
+    }
+    const maxGroups = picked.length < 3 ? picked.length : 3;
+    for (let gi: number = 0; gi < maxGroups; gi++) {
+      const acc = picked[gi];
+      if (acc === undefined) continue;
+      if (committed && !acc.isThis) continue;
+      let sortedParamKeys: string | undefined = undefined;
+      if (!acc.isThis && acc.keyCounts.size >= 2 && acc.keyCounts.size <= 8) {
+        const pkList: string[] = [];
+        for (const [k] of acc.keyCounts) pkList.push(k);
+        for (let si = 1; si < pkList.length; si++) {
+          const cur = pkList[si];
+          if (cur === undefined) continue;
+          let sj = si - 1;
+          while (sj >= 0) {
+            const prev = pkList[sj];
+            if (prev === undefined || prev <= cur) break;
+            pkList[sj + 1] = prev;
+            sj--;
+          }
+          pkList[sj + 1] = cur;
+        }
+        sortedParamKeys = pkList.join("\0");
+      }
+      const exactKeys =
+        acc.isThis && thisExactKeys !== undefined
+          ? thisExactKeys
+          : sortedParamKeys !== undefined
+            ? (plan.uniqueCtorKeysByKeySet.get(sortedParamKeys) ??
+              plan.uniqueCtorKeysByKeySubset.get(sortedParamKeys))
+            : undefined;
+      if (committed && exactKeys === undefined) continue;
+      const keys: string[] = [];
+      let writtenMask = 0;
+      let exactOrder = false;
+      if (exactKeys !== undefined) {
+        let matchedAny = false;
+        for (let k: number = 0; k < exactKeys.length; k++) {
+          const ek = exactKeys[k];
+          if (ek === undefined) continue;
+          keys.push(ek);
+          if (acc.keyCounts.has(ek)) matchedAny = true;
+          if (acc.writtenKeys.has(ek)) writtenMask |= 1 << k;
+        }
+        if (!matchedAny) continue;
+        exactOrder = true;
+      } else {
+        const sortedKeys: { readonly key: string; readonly count: number }[] =
+          [];
+        for (const [key, count] of acc.keyCounts) {
+          if (acc.firstWriteKeys.has(key)) continue;
+          sortedKeys.push({ key, count });
+        }
+        if (sortedKeys.length < 3) continue;
+        for (let ki: number = 1; ki < sortedKeys.length; ki++) {
+          const cur = sortedKeys[ki];
+          if (cur === undefined) continue;
+          let kj = ki - 1;
+          while (kj >= 0) {
+            const prev = sortedKeys[kj];
+            if (prev === undefined || prev.count >= cur.count) break;
+            sortedKeys[kj + 1] = prev;
+            kj--;
+          }
+          sortedKeys[kj + 1] = cur;
+        }
+        const keyLim = sortedKeys.length < 8 ? sortedKeys.length : 8;
+        for (let k: number = 0; k < keyLim; k++) {
+          const kv = sortedKeys[k];
+          if (kv === undefined) continue;
+          keys.push(kv.key);
+          if (acc.writtenKeys.has(kv.key)) writtenMask |= 1 << k;
+        }
+      }
+      if (keys.length === 0) continue;
+      const targetExpr = acc.isThis
+        ? receiver
+        : ident(locals.get(acc.paramName) ?? "", callSpan);
+      if (
+        acc.isThis &&
+        exactOrder &&
+        !committed &&
+        verifiedThisExactOut !== undefined
+      ) {
+        verifiedThisExactOut.keys = keys;
+        verifiedThisExactOut.writtenMask = writtenMask;
+        const rawObjVar = ctx.freshName("$isgo");
+        const narrowedVar = ctx.freshName("$isgr");
+        stmts.push(
+          constVar(
+            rawObjVar,
+            callHelper("viewTypeofObject", [targetExpr], callSpan),
+            callSpan,
+          ),
+        );
+        stmts.push(
+          ifStmt(
+            bin(
+              "===",
+              ident(rawObjVar, callSpan),
+              ident("undefined", callSpan),
+              callSpan,
+            ),
+            breakTo(bailLabel, callSpan),
+            undefined,
+            callSpan,
+          ),
+        );
+        stmts.push(constVar(narrowedVar, ident(rawObjVar, callSpan), callSpan));
+        const sg: InlineShapeGroup = {
+          keys,
+          writtenMask,
+          targetExpr,
+          siteExpr: ident("undefined", callSpan),
+          objVar: narrowedVar,
+          slotsVar: "",
+          shapeVar: "",
+          narrowed: true,
+          exactOrder: true,
+        };
+        inlineShapeGroups.push(sg);
+        inlineThisShapeGroup = sg;
+        continue;
+      }
+      const siteExpr = sgFactory(
+        keys,
+        exactOrder ? writtenMask | 0x100 : writtenMask,
+        callSpan,
+      );
+      const rawObjVar = ctx.freshName("$isgo");
+      const slotsVar = exactOrder ? "" : ctx.freshName("$isgs");
+      stmts.push(
+        letVar(
+          rawObjVar,
+          callHelper(
+            "matchObjectShape",
+            [targetExpr, propAccess(siteExpr, "groupShape0", callSpan)],
+            callSpan,
+          ),
+          callSpan,
+        ),
+      );
+      stmts.push(
+        ifStmt(
+          bin(
+            "===",
+            ident(rawObjVar, callSpan),
+            ident("undefined", callSpan),
+            callSpan,
+          ),
+          blockOf(
+            [
+              ifStmt(
+                bin(
+                  "<",
+                  propAccess(siteExpr, "groupMisses", callSpan),
+                  num(16, callSpan),
+                  callSpan,
+                ),
+                assignStmt(
+                  rawObjVar,
+                  callHelper(
+                    "warmShapeGroup",
+                    [targetExpr, siteExpr],
+                    callSpan,
+                  ),
+                  callSpan,
+                ),
+                undefined,
+                callSpan,
+              ),
+              ifStmt(
+                bin(
+                  "===",
+                  ident(rawObjVar, callSpan),
+                  ident("undefined", callSpan),
+                  callSpan,
+                ),
+                breakTo(bailLabel, callSpan),
+                undefined,
+                callSpan,
+              ),
+            ],
+            callSpan,
+          ),
+          undefined,
+          callSpan,
+        ),
+      );
+      let objVar = rawObjVar;
+      const narrowed = !committed;
+      if (narrowed) {
+        const narrowedVar = ctx.freshName("$isgr");
+        stmts.push(constVar(narrowedVar, ident(rawObjVar, callSpan), callSpan));
+        objVar = narrowedVar;
+      }
+      if (!exactOrder) {
+        stmts.push(
+          constVar(
+            slotsVar,
+            bin(
+              "|",
+              propAccess(siteExpr, "groupSlots0", callSpan),
+              num(0, callSpan),
+              callSpan,
+            ),
+            callSpan,
+            namedType("number", callSpan),
+          ),
+        );
+      }
+      const sg: InlineShapeGroup = {
+        keys,
+        writtenMask,
+        targetExpr,
+        siteExpr,
+        objVar,
+        slotsVar,
+        shapeVar: "",
+        narrowed,
+        exactOrder,
+      };
+      inlineShapeGroups.push(sg);
+      if (acc.isThis) inlineThisShapeGroup = sg;
+      else inlineParamShapeGroups.set(acc.paramName, sg);
+    }
   }
 
   emitStmt(stmts, cand.body, true);

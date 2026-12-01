@@ -66,7 +66,10 @@ function crossingType(
     case "reference-none":
     case "string-reference":
     case "function-environment":
+    case "shape-match":
       return "optional-reference";
+    case "shape-dispatch":
+      return "number";
     case "reference-string":
     case "string-none":
     case "string-wrap":
@@ -204,6 +207,9 @@ function supported(
     case "record-has":
     case "general-value":
     case "record-slot-read":
+    case "record-slot-write":
+    case "shape-match":
+    case "shape-dispatch":
     case "property-load":
     // A cached property store is a nonallocating, nonthrowing inline
     // sequence; its write keeps heap effects (see instructionEffects).
@@ -319,6 +325,10 @@ function isScriptInlineIntrinsic(fn: FunctionIR): boolean {
   return (
     last.kind === "property-load" ||
     last.kind === "property-store" ||
+    last.kind === "record-slot-read" ||
+    last.kind === "record-slot-write" ||
+    last.kind === "shape-match" ||
+    last.kind === "shape-dispatch" ||
     last.kind === "element-load" ||
     last.kind === "element-store" ||
     last.kind === "general-element-load" ||
@@ -1445,6 +1455,39 @@ export function inlineSmallFunctions(
                   id: value(instruction.id),
                   object: value(instruction.object),
                   index: value(instruction.index),
+                  start: at.start,
+                  end: at.end,
+                  inline: at.inline,
+                });
+                break;
+              case "record-slot-write":
+                cloned.push({
+                  ...instruction,
+                  object: value(instruction.object),
+                  index: value(instruction.index),
+                  value: value(instruction.value),
+                  start: at.start,
+                  end: at.end,
+                  inline: at.inline,
+                });
+                break;
+              case "shape-match":
+                cloned.push({
+                  ...instruction,
+                  id: value(instruction.id),
+                  value: value(instruction.value),
+                  shape: value(instruction.shape),
+                  start: at.start,
+                  end: at.end,
+                  inline: at.inline,
+                });
+                break;
+              case "shape-dispatch":
+                cloned.push({
+                  ...instruction,
+                  id: value(instruction.id),
+                  receiver: value(instruction.receiver),
+                  site: value(instruction.site),
                   start: at.start,
                   end: at.end,
                   inline: at.inline,

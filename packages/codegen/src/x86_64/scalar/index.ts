@@ -5272,6 +5272,24 @@ export function emitModule(
           types.set(op.id, field.type);
           return;
         }
+        case "record-slot-write": {
+          const field = recordField(op.record, op.field);
+          exactInteger(emit, frame(home(op.index)), r9, trapLabel);
+          emit({ op: "cmp", dst: r9, src: imm(op.count) });
+          branch(emit, "ae", trapLabel);
+          emit({
+            op: "shl",
+            dst: r9,
+            count: scalarByteLength(field.type) === 16 ? 4 : 3,
+          });
+          emit({ op: "add", dst: r9, src: frame(home(op.object)) });
+          transferField(field, home(op.value), false);
+          if (field.type !== "number" && field.type !== "boolean") {
+            emit({ op: "mov", dst: r9, src: frame(home(op.object)) });
+            remember();
+          }
+          return;
+        }
         case "property-load":
         case "property-store": {
           // See the AArch64 emission: the receiver's first word against the
@@ -5691,6 +5709,67 @@ export function emitModule(
           emit({ op: "xor", dst: eax, src: eax });
           emit({ op: "label", name: done });
           define(op.id, "general");
+          return;
+        }
+        case "shape-match": {
+          const site = fnLabel + ":shape-match:" + String(op.id);
+          const missed = site + ":miss",
+            done = site + ":done";
+          emit({ op: "mov", dst: scratch, src: frame(home(op.shape)) });
+          emit({ op: "test", dst: scratch, src: scratch });
+          branch(emit, "e", missed);
+          emit({ op: "cmp", dst: frame(home(op.value)), src: imm(5) });
+          branch(emit, "ne", missed);
+          emit({ op: "mov", dst: r9, src: frame(home(op.value) + 8) });
+          emit({ op: "cmp", dst: scratch, src: mem(9, 8) });
+          branch(emit, "ne", missed);
+          emit({ op: "mov", dst: rax, src: r9 });
+          emit({ op: "jmp", target: label(done) });
+          emit({ op: "label", name: missed });
+          emit({ op: "xor", dst: eax, src: eax });
+          emit({ op: "label", name: done });
+          define(op.id, "optional-reference");
+          return;
+        }
+        case "shape-dispatch": {
+          const epochRef = recordField(op.siteRecord, op.epochRefField),
+            epochValue = recordField(op.epochBoxRecord, op.epochValueField),
+            epoch = recordField(op.siteRecord, op.epochField);
+          const site = fnLabel + ":shape-dispatch:" + String(op.id);
+          const missed = site + ":miss",
+            done = site + ":done";
+          emit({ op: "mov", dst: gpr(10), src: frame(home(op.site)) });
+          emit({ op: "mov", dst: r9, src: mem(10, epochRef.offset) });
+          emit({ op: "mov", dst: scratch, src: mem(9, epochValue.offset) });
+          emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
+          branch(emit, "ne", missed);
+          emit({ op: "cmp", dst: frame(home(op.receiver)), src: imm(5) });
+          branch(emit, "ne", missed);
+          emit({ op: "mov", dst: r9, src: frame(home(op.receiver) + 8) });
+          emit({ op: "mov", dst: scratch, src: mem(9, 8) });
+          emit({ op: "test", dst: scratch, src: scratch });
+          branch(emit, "e", missed);
+          for (let k = 0; k < 4; k++) {
+            const sf = recordField(op.siteRecord, op.shape0Field + k);
+            emit({ op: "cmp", dst: scratch, src: mem(10, sf.offset) });
+            branch(emit, "e", site + ":hit" + String(k));
+          }
+          emit({ op: "label", name: missed });
+          emit({ op: "mov", dst: rax, src: constant(-1) });
+          emit({ op: "jmp", target: label(done) });
+          const target0Field = op.target0Field;
+          for (let k = 0; k < 4; k++) {
+            emit({ op: "label", name: site + ":hit" + String(k) });
+            if (target0Field !== undefined) {
+              const tf = recordField(op.siteRecord, target0Field + k);
+              emit({ op: "mov", dst: rax, src: mem(10, tf.offset) });
+            } else {
+              emit({ op: "mov", dst: rax, src: constant(k) });
+            }
+            if (k < 3) emit({ op: "jmp", target: label(done) });
+          }
+          emit({ op: "label", name: done });
+          define(op.id, "number");
           return;
         }
         case "element-load":

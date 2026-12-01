@@ -22,6 +22,19 @@ export type RecordOperation =
   /** `(record: T, index: number): F`: field `field + index` of the record's
    * `count` consecutive fields of type F (index checked). */
   | "slot-read"
+  /** `(record: T, index: number, value: F): void`: store `value` into mutable
+   * field `field + index` of the record's `count` consecutive fields of type F. */
+  | "slot-write"
+  /** `(value: unknown, shape: ScriptShape | undefined): OrdinaryObject | undefined`:
+   * returns `value` narrowed to `OrdinaryObject` iff `shape !== undefined`,
+   * `value` is tag-5, and its word-0 `internalShape` equals `shape`. */
+  | "shape-match"
+  /** `(receiver: unknown, site: MethodDispatchSite): number`: epoch-guarded
+   * 4-entry shape-keyed dispatch returning `dispatchTarget0..3` or -1 on miss. */
+  | "method-dispatch"
+  /** `(receiver: unknown, site: CallDispatchSite): number`: epoch-guarded
+   * 4-entry shape-keyed dispatch returning entry index 0..3 or -1 on miss. */
+  | "call-dispatch"
   /** `(record: T, view: unknown): void`: store the view (ignored for a
    * record of another layout). */
   | "set-view-slot"
@@ -1059,6 +1072,149 @@ export function bindFieldWord(
   };
 }
 
+/** The record fields a method-dispatch or call-dispatch binding reads. */
+export interface ShapeDispatchLayout {
+  readonly siteRecord: number;
+  readonly epochRefField: number;
+  readonly epochBoxRecord: number;
+  readonly epochValueField: number;
+  readonly epochField: number;
+  readonly objectRecord: number;
+  readonly shape0Field: number;
+  readonly shape1Field: number;
+  readonly shape2Field: number;
+  readonly shape3Field: number;
+  readonly target0Field?: number;
+  readonly target1Field?: number;
+  readonly target2Field?: number;
+  readonly target3Field?: number;
+}
+
+/** The body of a shape-match binding: one IR shape-match instruction checking
+ * `shape !== undefined`, tag-5, and word-0 (`internalShape`) equality. */
+export function bindShapeMatch(
+  fn: FunctionIR,
+  value: number,
+  shape: number,
+  objectRecord: number,
+  span: Span,
+): FunctionIR {
+  return boundBody(
+    fn,
+    [value, shape],
+    (loaded): Instruction => {
+      const valueId = loaded[0],
+        shapeId = loaded[1];
+      if (valueId === undefined || shapeId === undefined)
+        throw "shape match parameter invariant";
+      return {
+        ...span,
+        kind: "shape-match",
+        id: loaded.length,
+        value: valueId,
+        shape: shapeId,
+        record: objectRecord,
+      };
+    },
+    span,
+  );
+}
+
+/** The body of a method-dispatch or call-dispatch binding: one IR
+ * shape-dispatch instruction checking `propertyEpoch`, tag-5, non-null word-0
+ * `internalShape`, and 4 consecutive inline shape entries. */
+export function bindShapeDispatch(
+  fn: FunctionIR,
+  receiver: number,
+  site: number,
+  layout: ShapeDispatchLayout,
+  span: Span,
+): FunctionIR {
+  if (
+    layout.shape1Field !== layout.shape0Field + 1 ||
+    layout.shape2Field !== layout.shape0Field + 2 ||
+    layout.shape3Field !== layout.shape0Field + 3
+  )
+    throw "shape dispatch layout invariant";
+  const target0Field = layout.target0Field;
+  if (
+    target0Field !== undefined &&
+    (layout.target1Field !== target0Field + 1 ||
+      layout.target2Field !== target0Field + 2 ||
+      layout.target3Field !== target0Field + 3)
+  )
+    throw "shape dispatch target invariant";
+  return boundBody(
+    fn,
+    [receiver, site],
+    (loaded): Instruction => {
+      const receiverId = loaded[0],
+        siteId = loaded[1];
+      if (receiverId === undefined || siteId === undefined)
+        throw "shape dispatch parameter invariant";
+      return {
+        ...span,
+        kind: "shape-dispatch",
+        id: loaded.length,
+        receiver: receiverId,
+        site: siteId,
+        objectRecord: layout.objectRecord,
+        siteRecord: layout.siteRecord,
+        epochRefField: layout.epochRefField,
+        epochBoxRecord: layout.epochBoxRecord,
+        epochValueField: layout.epochValueField,
+        epochField: layout.epochField,
+        shape0Field: layout.shape0Field,
+        ...(target0Field === undefined ? {} : { target0Field }),
+      };
+    },
+    span,
+  );
+}
+
+/** The body of a slot-write binding: one IR record-slot-write over its object,
+ * index and value parameters. */
+export function bindSlotWrite(
+  fn: FunctionIR,
+  object: number,
+  record: number,
+  field: number,
+  count: number,
+  index: number,
+  value: number,
+  span: Span,
+): FunctionIR {
+  return {
+    ...fn,
+    slots: parameterSlots(fn),
+    ...(fn.debug === undefined
+      ? {}
+      : { debug: parameterDebug(fn.debug, fn.parameters.length) }),
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { ...span, kind: "load", id: 0, slot: object },
+          { ...span, kind: "load", id: 1, slot: index },
+          { ...span, kind: "load", id: 2, slot: value },
+          {
+            ...span,
+            kind: "record-slot-write",
+            object: 0,
+            record,
+            field,
+            count,
+            index: 1,
+            value: 2,
+          },
+        ],
+        terminator: { ...span, kind: "return", value: undefined },
+      },
+    ],
+  };
+}
+
 /** Signature and semantic result types are validated by the source adapter. */
 export function bindRecordOperation(
   fn: FunctionIR,
@@ -1078,6 +1234,10 @@ export function bindRecordOperation(
     if (field < 0 || count < 1 || index < 0) throw "record slot invariant";
     return {
       ...fn,
+      slots: parameterSlots(fn),
+      ...(fn.debug === undefined
+        ? {}
+        : { debug: parameterDebug(fn.debug, fn.parameters.length) }),
       entry: 0,
       blocks: [
         {

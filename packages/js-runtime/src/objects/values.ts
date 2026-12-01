@@ -28,10 +28,16 @@ import {
   storeCachedScriptProperty,
   shapeKeyIndex,
   storedValue,
+  computeShapeGroupSlots,
+  verifyInheritedMethodShape,
+  type CallDispatchSite,
   type ConstructSite,
   type GlobalChainCache,
+  type MethodDispatchSite,
   type PropertySpill,
   type ScriptPropertyCache,
+  type ScriptShape,
+  type ShapeGroupCache,
   type ObjectHooks,
   type ObjectScriptCall,
   type OrdinaryObject,
@@ -767,6 +773,383 @@ export function objectReferenceOrUndefined(
   if (viewBigIntValue(value) !== undefined) return {};
   if (viewSymbolValue(value) !== undefined) return {};
   return undefined;
+}
+
+/** Return `value` narrowed to `OrdinaryObject` iff `shape !== undefined`,
+ * `value` is a tag-5 reference, and its word-0 (`internalShape`) equals `shape`.
+ * Native code binds this to IR `shape-match` without a heap descriptor check. */
+export function matchObjectShape(
+  value: unknown,
+  shape: ScriptShape | undefined,
+): OrdinaryObject<ScriptPropertyKey, unknown> | undefined {
+  if (shape === undefined) return undefined;
+  const object = viewObjectValue(value);
+  if (object !== undefined && object.internalShape === shape) return object;
+  return undefined;
+}
+
+/** Read inline fast-mode property slot `index` (`0..7`) of a proven
+ * `OrdinaryObject`. Native code binds this to IR `record-slot-read`. */
+export function readInlineSlot(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  index: number,
+): unknown {
+  switch (index) {
+    case 0:
+      return object.internalValue0;
+    case 1:
+      return object.internalValue1;
+    case 2:
+      return object.internalValue2;
+    case 3:
+      return object.internalValue3;
+    case 4:
+      return object.internalValue4;
+    case 5:
+      return object.internalValue5;
+    case 6:
+      return object.internalValue6;
+    case 7:
+      return object.internalValue7;
+    default:
+      throw "INLINE_SLOT_INDEX_INVARIANT";
+  }
+}
+
+/** Write inline fast-mode property slot `index` (`0..7`) of a proven
+ * `OrdinaryObject`. Native code binds this to IR `record-slot-write`. */
+export function writeInlineSlot(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  index: number,
+  value: unknown,
+): void {
+  switch (index) {
+    case 0:
+      object.internalValue0 = value;
+      return;
+    case 1:
+      object.internalValue1 = value;
+      return;
+    case 2:
+      object.internalValue2 = value;
+      return;
+    case 3:
+      object.internalValue3 = value;
+      return;
+    case 4:
+      object.internalValue4 = value;
+      return;
+    case 5:
+      object.internalValue5 = value;
+      return;
+    case 6:
+      object.internalValue6 = value;
+      return;
+    case 7:
+      object.internalValue7 = value;
+      return;
+    default:
+      throw "INLINE_SLOT_INDEX_INVARIANT";
+  }
+}
+
+/** Warm a 2-entry `ShapeGroupCache` for `value`. Returns `value` narrowed to
+ * `OrdinaryObject` on success (with its packed slot map in `cache.groupSlots0`)
+ * or `undefined` when `value` cannot use direct inline slots. */
+export function warmShapeGroup(
+  value: unknown,
+  cache: ShapeGroupCache,
+): OrdinaryObject<ScriptPropertyKey, unknown> | undefined {
+  const object = viewObjectValue(value);
+  if (object === undefined) {
+    cache.groupMisses++;
+    return undefined;
+  }
+  const shape = object.internalShape;
+  if (shape === undefined) {
+    cache.groupMisses++;
+    return undefined;
+  }
+  if (cache.groupShape1 === shape) {
+    const prevShape = cache.groupShape0;
+    const prevSlots = cache.groupSlots0;
+    cache.groupShape0 = shape;
+    cache.groupSlots0 = cache.groupSlots1;
+    cache.groupShape1 = prevShape;
+    cache.groupSlots1 = prevSlots;
+    return object;
+  }
+  const packed = computeShapeGroupSlots(
+    object,
+    cache.groupKeys,
+    cache.groupWrittenMask,
+  );
+  if (packed < 0) {
+    cache.groupMisses++;
+    return undefined;
+  }
+  if (cache.groupShape0 !== shape) {
+    cache.groupShape1 = cache.groupShape0;
+    cache.groupSlots1 = cache.groupSlots0;
+    cache.groupShape0 = shape;
+    cache.groupSlots0 = packed;
+    if (cache.groupShape1 !== undefined) cache.groupMisses++;
+  } else {
+    cache.groupSlots0 = packed;
+  }
+  return object;
+}
+
+/** Probe a 4-entry epoch-guarded `MethodDispatchSite`. Returns the matched
+ * candidate index (`dispatchTarget0..3`) on hit or `-1` on miss. Native code
+ * binds this to IR `method-dispatch`. */
+export function probeMethodDispatch(
+  receiver: unknown,
+  site: MethodDispatchSite,
+): number {
+  if (site.dispatchEpoch !== site.dispatchEpochRef.value) return -1;
+  const object = viewObjectValue(receiver);
+  if (object === undefined) return -1;
+  const shape = object.internalShape;
+  if (shape === undefined) return -1;
+  if (shape === site.dispatchShape0) return site.dispatchTarget0;
+  if (shape === site.dispatchShape1) return site.dispatchTarget1;
+  if (shape === site.dispatchShape2) return site.dispatchTarget2;
+  if (shape === site.dispatchShape3) return site.dispatchTarget3;
+  return -1;
+}
+
+/** Warm a `MethodDispatchSite` entry mapping `receiver`'s shape to candidate
+ * `targetIndex` when `prop` (and any `extraProps` / `extraCallees` for direct
+ * nested `this.m()` calls) are verified inherited data properties. Returns true
+ * when every check succeeded and the shape is safe for direct dispatch. */
+export function warmMethodDispatch(
+  receiver: unknown,
+  prop: string,
+  callee: unknown,
+  targetIndex: number,
+  site: MethodDispatchSite,
+  extraProps?: readonly string[] | undefined,
+  extraCallees?: readonly unknown[] | undefined,
+  exactKeys?: readonly string[] | undefined,
+  writtenMask?: number | undefined,
+): boolean {
+  const object = viewObjectValue(receiver);
+  if (object === undefined) {
+    site.dispatchMisses++;
+    return false;
+  }
+  const shape = verifyInheritedMethodShape(object, prop, callee);
+  if (shape === undefined) {
+    site.dispatchMisses++;
+    return false;
+  }
+  if (
+    exactKeys !== undefined &&
+    computeShapeGroupSlots(object, exactKeys, (writtenMask ?? 0) | 0x100) < 0
+  ) {
+    site.dispatchMisses++;
+    return false;
+  }
+  if (extraProps !== undefined && extraCallees !== undefined) {
+    for (let i = 0; i < extraProps.length; i++) {
+      const ep = extraProps[i];
+      if (
+        ep === undefined ||
+        verifyInheritedMethodShape(object, ep, extraCallees[i]) === undefined
+      ) {
+        site.dispatchMisses++;
+        return false;
+      }
+    }
+  }
+  const epoch = propertyEpoch.value;
+  if (site.dispatchEpoch !== epoch) {
+    site.dispatchShape0 = shape;
+    site.dispatchTarget0 = targetIndex;
+    site.dispatchShape1 = undefined;
+    site.dispatchTarget1 = -1;
+    site.dispatchShape2 = undefined;
+    site.dispatchTarget2 = -1;
+    site.dispatchShape3 = undefined;
+    site.dispatchTarget3 = -1;
+    site.dispatchEpoch = epoch;
+    return true;
+  }
+  if (site.dispatchShape0 === shape) {
+    site.dispatchTarget0 = targetIndex;
+    return true;
+  }
+  if (site.dispatchShape1 === shape) {
+    site.dispatchTarget1 = targetIndex;
+    return true;
+  }
+  if (site.dispatchShape2 === shape) {
+    site.dispatchTarget2 = targetIndex;
+    return true;
+  }
+  if (site.dispatchShape3 === shape) {
+    site.dispatchTarget3 = targetIndex;
+    return true;
+  }
+  if (site.dispatchShape0 === undefined) {
+    site.dispatchShape0 = shape;
+    site.dispatchTarget0 = targetIndex;
+  } else if (site.dispatchShape1 === undefined) {
+    site.dispatchShape1 = shape;
+    site.dispatchTarget1 = targetIndex;
+  } else if (site.dispatchShape2 === undefined) {
+    site.dispatchShape2 = shape;
+    site.dispatchTarget2 = targetIndex;
+  } else if (site.dispatchShape3 === undefined) {
+    site.dispatchShape3 = shape;
+    site.dispatchTarget3 = targetIndex;
+  } else {
+    site.dispatchMisses++;
+  }
+  return true;
+}
+
+/** Probe a 4-entry epoch-guarded `CallDispatchSite`. Returns entry index `0..3`
+ * on hit or `-1` on miss. Native code binds this to IR `call-dispatch`. */
+export function probeCallDispatch(
+  receiver: unknown,
+  site: CallDispatchSite,
+): number {
+  if (site.dispatchEpoch !== site.dispatchEpochRef.value) return -1;
+  const object = viewObjectValue(receiver);
+  if (object === undefined) return -1;
+  const shape = object.internalShape;
+  if (shape === undefined) return -1;
+  if (shape === site.dispatchShape0) return 0;
+  if (shape === site.dispatchShape1) return 1;
+  if (shape === site.dispatchShape2) return 2;
+  if (shape === site.dispatchShape3) return 3;
+  return -1;
+}
+
+/** Read cached callee slot `index` (`0..3`) from a `CallDispatchSite`.
+ * Native code binds this to IR `record-slot-read`. */
+export function readCallCallee(
+  site: CallDispatchSite,
+  index: number,
+): OrdinaryObject<ScriptPropertyKey, unknown> | undefined {
+  switch (index) {
+    case 0:
+      return site.callCallee0;
+    case 1:
+      return site.callCallee1;
+    case 2:
+      return site.callCallee2;
+    case 3:
+      return site.callCallee3;
+    default:
+      throw "CALL_DISPATCH_INDEX_INVARIANT";
+  }
+}
+
+/** Read cached script call entry slot `index` (`0..3`) from a
+ * `CallDispatchSite`. Native code binds this to IR `record-slot-read`. */
+export function readCallEntry(
+  site: CallDispatchSite,
+  index: number,
+): ObjectScriptCall<unknown> | undefined {
+  switch (index) {
+    case 0:
+      return site.callEntry0;
+    case 1:
+      return site.callEntry1;
+    case 2:
+      return site.callEntry2;
+    case 3:
+      return site.callEntry3;
+    default:
+      throw "CALL_DISPATCH_INDEX_INVARIANT";
+  }
+}
+
+/** Resolve `callee`'s script call entry and warm `site` when `receiver`
+ * inherits `callee` as an ordinary non-accessor data property on `prop`. */
+export function warmCallDispatch(
+  receiver: unknown,
+  prop: string,
+  callee: unknown,
+  realm: ErrorRealm,
+  site: CallDispatchSite,
+): ObjectScriptCall<unknown> | undefined {
+  const entry = resolveScriptCallEntry(callee, realm);
+  if (entry === undefined) {
+    site.dispatchMisses++;
+    return undefined;
+  }
+  const calleeObj = viewObjectValue(callee);
+  const recvObj = viewObjectValue(receiver);
+  if (calleeObj === undefined || recvObj === undefined) {
+    site.dispatchMisses++;
+    return entry;
+  }
+  const shape = verifyInheritedMethodShape(recvObj, prop, callee);
+  if (shape === undefined) {
+    site.dispatchMisses++;
+    return entry;
+  }
+  const epoch = propertyEpoch.value;
+  if (site.dispatchEpoch !== epoch) {
+    site.dispatchShape0 = shape;
+    site.callCallee0 = calleeObj;
+    site.callEntry0 = entry;
+    site.dispatchShape1 = undefined;
+    site.callCallee1 = undefined;
+    site.callEntry1 = undefined;
+    site.dispatchShape2 = undefined;
+    site.callCallee2 = undefined;
+    site.callEntry2 = undefined;
+    site.dispatchShape3 = undefined;
+    site.callCallee3 = undefined;
+    site.callEntry3 = undefined;
+    site.dispatchEpoch = epoch;
+    return entry;
+  }
+  if (site.dispatchShape0 === shape) {
+    site.callCallee0 = calleeObj;
+    site.callEntry0 = entry;
+    return entry;
+  }
+  if (site.dispatchShape1 === shape) {
+    site.callCallee1 = calleeObj;
+    site.callEntry1 = entry;
+    return entry;
+  }
+  if (site.dispatchShape2 === shape) {
+    site.callCallee2 = calleeObj;
+    site.callEntry2 = entry;
+    return entry;
+  }
+  if (site.dispatchShape3 === shape) {
+    site.callCallee3 = calleeObj;
+    site.callEntry3 = entry;
+    return entry;
+  }
+  if (site.dispatchShape0 === undefined) {
+    site.dispatchShape0 = shape;
+    site.callCallee0 = calleeObj;
+    site.callEntry0 = entry;
+  } else if (site.dispatchShape1 === undefined) {
+    site.dispatchShape1 = shape;
+    site.callCallee1 = calleeObj;
+    site.callEntry1 = entry;
+  } else if (site.dispatchShape2 === undefined) {
+    site.dispatchShape2 = shape;
+    site.callCallee2 = calleeObj;
+    site.callEntry2 = entry;
+  } else if (site.dispatchShape3 === undefined) {
+    site.dispatchShape3 = shape;
+    site.callCallee3 = calleeObj;
+    site.callEntry3 = entry;
+  } else {
+    site.dispatchMisses++;
+  }
+  return entry;
 }
 
 /** True when `value` is an OrdinaryObject (ECMAScript Object/Function/Proxy).
