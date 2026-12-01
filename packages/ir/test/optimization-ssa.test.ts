@@ -253,16 +253,13 @@ test("lazy materialization folds parameters, unary and binary ops while adapting
     returnType: "number",
     entry: 0,
     debug: {
-      source: "mixed.ts",
-      start: 0,
-      end: 50,
       variables: [],
       slots: [],
       values: [],
       inlineSites: [
-        { callee: "p", source: "mixed.ts", start: 1, end: 2 },
-        { callee: "u", source: "mixed.ts", start: 3, end: 4 },
-        { callee: "b", source: "mixed.ts", start: 5, end: 6 },
+        { callee: "p", start: 1, end: 2 },
+        { callee: "u", start: 3, end: 4 },
+        { callee: "b", start: 5, end: 6 },
       ],
     },
     blocks: [
