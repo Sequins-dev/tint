@@ -166,6 +166,7 @@ export interface BlockBitTest {
   readonly n: 0 | 1;
   readonly immr: number;
   readonly imms: number;
+  readonly bit?: number | undefined;
 }
 
 export interface ActiveFusedAdd {
@@ -1150,7 +1151,13 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           rt = generalEqualTags?.get(candidate.right);
         if ((lt !== undefined) !== (rt !== undefined)) {
           const kt = lt ?? rt;
-          if (kt === 0 || kt === 2 || kt === 4 || kt === 5) {
+          if (
+            kt === 0 ||
+            (kt === 1 && scan === b.instructions.length - 1) ||
+            kt === 2 ||
+            kt === 4 ||
+            kt === 5
+          ) {
             comparisonValue = candidate.id;
             comparisonIndex = scan;
           }
@@ -1185,15 +1192,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         foldedPresentOp === undefined ? undefined : foldedPresentOp.id,
       foldedPresentSource =
         foldedPresentOp === undefined ? undefined : foldedPresentOp.value;
-    let blockBitTest:
-      | {
-          readonly andId: number;
-          readonly source: number;
-          readonly n: 0 | 1;
-          readonly immr: number;
-          readonly imms: number;
-        }
-      | undefined = undefined;
+    let blockBitTest: BlockBitTest | undefined = undefined;
     if (
       comparisonValue !== undefined &&
       comparisonIndex >= 1 &&
@@ -1233,8 +1232,16 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               const mask = rc ?? lc;
               const source = rc !== undefined ? bitOp.left : bitOp.right;
               if (mask !== undefined) {
-                const fields = logicalImmediate32(mask >>> 0);
+                const u32 = mask >>> 0;
+                const fields = logicalImmediate32(u32);
                 if (fields !== undefined) {
+                  const singleBit =
+                    blockDiamond === undefined &&
+                    comparisonIndex === b.instructions.length - 1 &&
+                    u32 !== 0 &&
+                    (u32 & (u32 - 1)) === 0
+                      ? 31 - Math.clz32(u32)
+                      : undefined;
                   fusedBitTests[valueIds.intern(bitOp.id)] = 1;
                   blockBitTest = {
                     andId: bitOp.id,
@@ -1242,6 +1249,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                     n: fields.n,
                     immr: fields.immr,
                     imms: fields.imms,
+                    bit: singleBit,
                   };
                 }
               }
@@ -2840,15 +2848,28 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           if (leftTag !== undefined || rightTag !== undefined) {
             const knownId = leftTag !== undefined ? op.left : op.right;
             const elidedPayload = elidedGeneralWrap.get(knownId);
+            const knownNumConst =
+              elidedPayload !== undefined
+                ? numberConstant(elidedPayload)
+                : undefined;
             const fusedCompare =
               op.id === comparisonValue &&
               (useCounts[valueIds.intern(op.id)] ?? 0) === 1;
+            const eqTerm = b.terminator;
+            let branchFalse: (() => void) | undefined = undefined;
+            if (fusedCompare && eqTerm.kind === "branch") {
+              const alt = eqTerm.alternate;
+              branchFalse = (): void => {
+                branch({ op: "b.cond", condition: "ne" }, fn.id, alt);
+              };
+            }
             const emittedFlags = emitSpecializedGeneralEqual(
               {
                 instructionCount: (): number => instructions.length,
                 emit,
                 patchInstruction,
                 imm,
+                imm64,
                 generalPair,
                 valueOffset: (id: number): number => value(id).offset,
                 rawValue,
@@ -2868,6 +2889,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                 clearStackWords: (): void => {
                   stackWords.clear();
                 },
+                branchFalse,
               },
               op.id,
               op.left,
@@ -2876,6 +2898,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               rightTag,
               elidedPayload,
               fusedCompare,
+              knownNumConst,
             );
             if (emittedFlags) comparisonBranch = "eq";
             break;
@@ -3526,7 +3549,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const directOffset = directGeneralTarget?.get(op.id);
           if (
             directOffset === undefined &&
-            (tag === 2 || tag === 5) &&
+            (tag === 1 || tag === 2 || tag === 5) &&
             (useCounts[valueIds.intern(op.id)] ?? 0) === 1
           ) {
             const nextOp = b.instructions[operationIndex + 1];

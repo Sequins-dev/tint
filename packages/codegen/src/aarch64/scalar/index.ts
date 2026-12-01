@@ -5469,6 +5469,13 @@ function emitModuleForms(
           rt: branch.rt,
           displacement: 0,
         });
+      else if (branch.op === "tbz" || branch.op === "tbnz")
+        emit({
+          op: branch.op,
+          rt: branch.rt,
+          bit: branch.bit,
+          displacement: 0,
+        });
       else {
         emit({ op: "b", displacement: 0 });
         return;
@@ -5498,6 +5505,13 @@ function emitModuleForms(
         rt: branch.rt,
         displacement: 8,
       });
+    } else if (branch.op === "tbz" || branch.op === "tbnz") {
+      emit({
+        op: branch.op === "tbz" ? "tbnz" : "tbz",
+        rt: branch.rt,
+        bit: branch.bit,
+        displacement: 8,
+      });
     }
     const op: "bl" | "b" = branch.op === "bl" ? "bl" : "b";
     if (op === "b" && forms.farBranches.has(targetFunction)) {
@@ -5509,7 +5523,11 @@ function emitModuleForms(
       const skip = instructions.length - 1;
       if (
         skip >= 0 &&
-        (branch.op === "b.cond" || branch.op === "cbz" || branch.op === "cbnz")
+        (branch.op === "b.cond" ||
+          branch.op === "cbz" ||
+          branch.op === "cbnz" ||
+          branch.op === "tbz" ||
+          branch.op === "tbnz")
       ) {
         const skipped = sequence.value.length + 1;
         if (
@@ -5527,6 +5545,13 @@ function emitModuleForms(
             op: branch.op === "cbz" ? "cbnz" : "cbz",
             width: branch.width,
             rt: branch.rt,
+            displacement: (skipped + 1) * 4,
+          });
+        else if (branch.op === "tbz" || branch.op === "tbnz")
+          patchInstruction(skip, {
+            op: branch.op === "tbz" ? "tbnz" : "tbz",
+            rt: branch.rt,
+            bit: branch.bit,
             displacement: (skipped + 1) * 4,
           });
       }

@@ -244,6 +244,7 @@ export function createScriptRuntimeRequest(
       "packedAnyElement",
       "storePackedGeneralElement",
       "createGlobalChainCache",
+      "createGlobalConstantEpoch",
       "cachedGlobalChain",
       "absentGlobalChainValue",
     ]) {
@@ -256,6 +257,7 @@ export function createScriptRuntimeRequest(
       "cachedGlobalIdentifierCell",
       "cachedDirectGlobalIdentifierCell",
       "resolveGlobalChain",
+      "watchGlobalConstant",
     ]) {
       if (!global?.has(name)) missingFastPaths.add(name);
     }

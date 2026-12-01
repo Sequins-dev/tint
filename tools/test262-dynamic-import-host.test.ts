@@ -698,6 +698,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "packedAnyElement",
     "storePackedGeneralElement",
     "createGlobalChainCache",
+    "createGlobalConstantEpoch",
     "cachedGlobalChain",
     "absentGlobalChainValue",
     "matchObjectShape",
@@ -732,7 +733,8 @@ test("historical captures keep their managed vocabulary and adapter", async () =
           .decode(input.bytes)
           .replace("  cachedGlobalIdentifierCell,\n", "")
           .replace("  cachedDirectGlobalIdentifierCell,\n", "")
-          .replace("  resolveGlobalChain,\n", "");
+          .replace("  resolveGlobalChain,\n", "")
+          .replace("  watchGlobalConstant,\n", "");
         return { ...input, bytes: new TextEncoder().encode(source) };
       }
       if (input.id !== "packages/js-engine/src/lowering/index.ts") return input;
@@ -777,8 +779,10 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // polymorphic method dispatch add matchObjectShape, readInlineSlot,
   // writeInlineSlot, createShapeGroupCache, warmShapeGroup,
   // createMethodDispatchSite, probeMethodDispatch, warmMethodDispatch,
-  // createCallDispatchSite, probeCallDispatch and warmCallDispatch.
-  assert.equal(current.values.length, 231);
+  // createCallDispatchSite, probeCallDispatch, warmCallDispatch,
+  // readCallCallee and readCallEntry; watched global constant folding adds
+  // createGlobalConstantEpoch and watchGlobalConstant.
+  assert.equal(current.values.length, 233);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

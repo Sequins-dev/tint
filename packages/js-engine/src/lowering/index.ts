@@ -2972,6 +2972,17 @@ function lowerScriptEntry(
     !dynamicBindings && !compactResults
       ? collectMutatedGlobalChains(script.statements)
       : new Set<string>();
+  const watchedGlobalConstants: WatchedGlobalConstantPlan | undefined =
+    nativeScriptCalls &&
+    entryKind === "script" &&
+    !compactResults &&
+    !dynamicBindings &&
+    !checkContracts &&
+    !checkMethodCalls
+      ? collectWatchedGlobalConstants(script.statements)
+      : undefined;
+  const usesWatchedGlobalConstants = watchedGlobalConstants !== undefined;
+  let suppressWatchedConstStart = -1;
   const inlineCandidatePlan: InlineCandidatePlan | undefined =
     nativeScriptCalls &&
     !compactResults &&
@@ -3113,6 +3124,26 @@ function lowerScriptEntry(
       appendStatements(tables, slotTable("$cd", callDispatchInitializers));
     if (globalChainInitializers.length > 0)
       appendStatements(tables, slotTable("$gch", globalChainInitializers));
+    if (usesWatchedGlobalConstants) {
+      tables.push({
+        ...generated,
+        kind: "variable",
+        mode: "const",
+        exported: false,
+        declarations: [
+          {
+            ...generated,
+            name: "$gce0",
+            type: undefined,
+            initializer: runtimeCall(
+              "createGlobalConstantEpoch",
+              [],
+              generated,
+            ),
+          },
+        ],
+      });
+    }
     if (functionCandidateInitializers.length > 0)
       appendStatements(
         tables,
@@ -3242,6 +3273,81 @@ function lowerScriptEntry(
       if (mutatedGlobalChains.has(prefix)) return undefined;
     }
     return prefix;
+  }
+  function watchedLiteralExpr(
+    val: WatchedConstantValue,
+    span: Span,
+  ): Expression {
+    if (val.kind === "number") return scalarNumber(val.value, span);
+    if (val.kind === "boolean")
+      return { ...at(span), kind: "boolean", value: val.value };
+    if (val.kind === "string") return text(val.value, span);
+    return { ...at(span), kind: "null" };
+  }
+  function watchedConstValid(span: Span): Expression {
+    return scalarBinary(
+      "===",
+      member(id("$gce0", span), "constEpoch", span),
+      member(member(id("$gce0", span), "constEpochRef", span), "value", span),
+      span,
+    );
+  }
+  function watchedConstInvalid(span: Span): Expression {
+    return scalarBinary(
+      "!==",
+      member(id("$gce0", span), "constEpoch", span),
+      member(member(id("$gce0", span), "constEpochRef", span), "value", span),
+      span,
+    );
+  }
+  function lookupWatchedVar(
+    name: string,
+    span: Span,
+  ): WatchedConstantValue | undefined {
+    if (
+      watchedGlobalConstants === undefined ||
+      span.start === suppressWatchedConstStart
+    )
+      return undefined;
+    if (localSlot(span) !== undefined || fixedCellReferences.has(span.start))
+      return undefined;
+    const gKey = String(span.start) + ":" + String(span.end);
+    if (!globalIdentifierSites.has(gKey)) return undefined;
+    return watchedGlobalConstants.vars.get(name)?.value;
+  }
+  function lookupWatchedExpr(
+    expr: Expression,
+  ): WatchedConstantValue | undefined {
+    if (watchedGlobalConstants === undefined) return undefined;
+    const inner = ungroup(expr);
+    if (inner.start === suppressWatchedConstStart) return undefined;
+    if (inner.kind === "identifier") {
+      return lookupWatchedVar(inner.name, inner);
+    }
+    return undefined;
+  }
+  function emitWatchGlobalConstants(plan: WatchedGlobalConstantPlan): void {
+    usesNativeScriptCalls = true;
+    const total = plan.entries.length;
+    for (let i = 0; i < total; i++) {
+      const entry = plan.entries[i];
+      if (entry === undefined) continue;
+      statements.push({
+        ...generated,
+        kind: "expression",
+        expression: call(
+          "watchGlobalConstant",
+          [
+            id("$global", generated),
+            text(entry.name, generated),
+            watchedLiteralExpr(entry.value, generated),
+            id("$gce0", generated),
+            scalarNumber(total, generated),
+          ],
+          generated,
+        ),
+      });
+    }
   }
   /** A site record for an object literal of static-key data definitions. */
   function objectLiteralSite(keys: readonly string[], span: Span): Expression {
@@ -7531,6 +7637,31 @@ function lowerScriptEntry(
       ): Expression => shapeGroupCache(keys, writtenMask, s),
       sharedMethodDispatchSite: (s: Span): Expression => methodDispatchSite(s),
       sharedCallDispatchSite: (s: Span): Expression => callDispatchSite(s),
+      lookupWatchedConstant:
+        watchedGlobalConstants === undefined
+          ? undefined
+          : (expr: Expression) => {
+              const inner = ungroup(expr);
+              if (inner.kind === "identifier") {
+                const v = lookupWatchedVar(inner.name, inner);
+                if (v !== undefined) {
+                  return {
+                    expr: watchedLiteralExpr(v, inner),
+                    isNumber: v.kind === "number",
+                    rootName: inner.name,
+                  };
+                }
+              }
+              return undefined;
+            },
+      watchedConstValid:
+        watchedGlobalConstants === undefined
+          ? undefined
+          : (s: Span): Expression => watchedConstValid(s),
+      watchedConstInvalid:
+        watchedGlobalConstants === undefined
+          ? undefined
+          : (s: Span): Expression => watchedConstInvalid(s),
       isFreeIdentifierShadowed: (_name: string): boolean => false,
       emitFreeIdentifier: (
         out: Statement[],
@@ -7615,6 +7746,17 @@ function lowerScriptEntry(
         }
         const gKey = String(s.start) + ":" + String(s.end);
         if (globalIdentifierSites.has(gKey) && !dynamicBindings) {
+          const watchedVar = watchedGlobalConstants?.vars.get(name);
+          if (watchedVar !== undefined && bailLabel !== undefined) {
+            out.push({
+              ...at(s),
+              kind: "if",
+              test: watchedConstInvalid(s),
+              consequent: { ...at(s), kind: "break", label: bailLabel },
+              alternate: undefined,
+            });
+            return watchedLiteralExpr(watchedVar.value, s);
+          }
           const cacheKey = "name:" + name;
           let gIndex = globalIdentifierCaches.get(cacheKey);
           if (gIndex === undefined) {
@@ -15763,6 +15905,100 @@ function lowerScriptEntry(
           node.operator === "==" ||
           node.operator === "!="
         ) {
+          const watchedRight =
+            !compactResults &&
+            (node.operator === "==" || node.operator === "!=")
+              ? lookupWatchedExpr(node.right)
+              : undefined;
+          if (watchedRight !== undefined && watchedRight.kind === "number") {
+            const binOp = node.operator;
+            const binRight = node.right;
+            const s: Span = node;
+            const left = temporary(value(node.left), true);
+            const litRight = watchedLiteralExpr(watchedRight, binRight);
+            const resName = "$wcb" + serial++;
+            statements.push({
+              ...at(node),
+              kind: "variable",
+              mode: "let",
+              exported: false,
+              declarations: [
+                {
+                  ...at(node),
+                  name: resName,
+                  type: named("boolean"),
+                  initializer: { ...at(node), kind: "boolean", value: false },
+                },
+              ],
+            });
+            const fastStmts = nestedStatements(() => {
+              const fastMatch = scalarBranch(
+                numberOperand(left, s),
+                scalarBinary("===", left, litRight, s),
+                scalarBranch(
+                  isNullishOperand(left, s),
+                  { ...at(s), kind: "boolean", value: false },
+                  looseEquality(left, litRight, s),
+                  s,
+                ),
+                s,
+              );
+              statements.push(
+                assignTo(
+                  resName,
+                  binOp === "==" ? fastMatch : negate(fastMatch, s),
+                  s,
+                ),
+              );
+            });
+            const slowStmts = nestedStatements(() => {
+              const prevSup = suppressWatchedConstStart;
+              suppressWatchedConstStart = ungroup(binRight).start;
+              const right = temporary(value(binRight), true);
+              suppressWatchedConstStart = prevSup;
+              const slowMatch = scalarBranch(
+                bothNumbers(left, right, s),
+                scalarBinary("===", left, right, s),
+                scalarBranch(
+                  scalarBinary(
+                    "&&",
+                    runtimeCall("isOrdinaryObject", [left], s),
+                    runtimeCall("isOrdinaryObject", [right], s),
+                    s,
+                  ),
+                  scalarBinary("===", left, right, s),
+                  scalarBranch(
+                    isNullishOperand(left, s),
+                    nullishEquality(right, s),
+                    scalarBranch(
+                      isNullishOperand(right, s),
+                      nonNullishMatchesNullish(left, s),
+                      looseEquality(left, right, s),
+                      s,
+                    ),
+                    s,
+                  ),
+                  s,
+                ),
+                s,
+              );
+              statements.push(
+                assignTo(
+                  resName,
+                  binOp === "==" ? slowMatch : negate(slowMatch, s),
+                  s,
+                ),
+              );
+            });
+            statements.push({
+              ...at(node),
+              kind: "if",
+              test: watchedConstValid(node),
+              consequent: block(fastStmts, node),
+              alternate: block(slowStmts, node),
+            });
+            return id(resName, node);
+          }
           const left = temporary(value(node.left), true);
           const right = temporary(value(node.right), true);
           if (
@@ -15822,6 +16058,60 @@ function lowerScriptEntry(
           arithmeticOperator(node.operator) ||
           ["<", ">", "<=", ">="].includes(node.operator)
         ) {
+          const watchedRight = !compactResults
+            ? lookupWatchedExpr(node.right)
+            : undefined;
+          if (watchedRight !== undefined && watchedRight.kind === "number") {
+            const binOp = node.operator;
+            const binRight = node.right;
+            const s: Span = node;
+            const left = temporary(value(node.left), true);
+            const litRight = watchedLiteralExpr(watchedRight, binRight);
+            const isRel =
+              binOp === "<" ||
+              binOp === "<=" ||
+              binOp === ">" ||
+              binOp === ">=";
+            const resName = "$wca" + serial++;
+            statements.push({
+              ...at(node),
+              kind: "variable",
+              mode: "let",
+              exported: false,
+              declarations: [
+                {
+                  ...at(node),
+                  name: resName,
+                  type: isRel ? named("boolean") : named("unknown"),
+                  initializer: isRel
+                    ? { ...at(node), kind: "boolean", value: false }
+                    : id("undefined", node),
+                },
+              ],
+            });
+            const fastStmts = nestedStatements(() => {
+              statements.push(
+                assignTo(resName, binaryOperation(binOp, left, litRight, s), s),
+              );
+            });
+            const slowStmts = nestedStatements(() => {
+              const prevSup = suppressWatchedConstStart;
+              suppressWatchedConstStart = ungroup(binRight).start;
+              const right = temporary(value(binRight), true);
+              suppressWatchedConstStart = prevSup;
+              statements.push(
+                assignTo(resName, binaryOperation(binOp, left, right, s), s),
+              );
+            });
+            statements.push({
+              ...at(node),
+              kind: "if",
+              test: watchedConstValid(node),
+              consequent: block(fastStmts, node),
+              alternate: block(slowStmts, node),
+            });
+            return id(resName, node);
+          }
           const left = temporary(value(node.left), true);
           const right = temporary(value(node.right), true);
           return binaryOperation(node.operator, left, right, node);
@@ -15831,6 +16121,66 @@ function lowerScriptEntry(
             node,
             "Script binary operator is not implemented: " + node.operator,
           );
+        const watchedStrictRight = !compactResults
+          ? lookupWatchedExpr(node.right)
+          : undefined;
+        if (watchedStrictRight !== undefined) {
+          const binOp = node.operator;
+          const binRight = node.right;
+          const s: Span = node;
+          const isWatchedNum = watchedStrictRight.kind === "number";
+          const left = temporary(value(node.left), true);
+          const litRight = watchedLiteralExpr(watchedStrictRight, binRight);
+          const resName = "$wcs" + serial++;
+          statements.push({
+            ...at(node),
+            kind: "variable",
+            mode: "let",
+            exported: false,
+            declarations: [
+              {
+                ...at(node),
+                name: resName,
+                type: named("boolean"),
+                initializer: { ...at(node), kind: "boolean", value: false },
+              },
+            ],
+          });
+          const fastStmts = nestedStatements(() => {
+            const eqExpr = isWatchedNum
+              ? scalarBinary("===", left, litRight, s)
+              : strictEqual(left, litRight, s);
+            statements.push(
+              assignTo(
+                resName,
+                binOp === "===" ? eqExpr : negate(eqExpr, s),
+                s,
+              ),
+            );
+          });
+          const slowStmts = nestedStatements(() => {
+            const prevSup = suppressWatchedConstStart;
+            suppressWatchedConstStart = ungroup(binRight).start;
+            const right = temporary(value(binRight), true);
+            suppressWatchedConstStart = prevSup;
+            const eqExpr = strictEqual(left, right, s);
+            statements.push(
+              assignTo(
+                resName,
+                binOp === "===" ? eqExpr : negate(eqExpr, s),
+                s,
+              ),
+            );
+          });
+          statements.push({
+            ...at(node),
+            kind: "if",
+            test: watchedConstValid(node),
+            consequent: block(fastStmts, node),
+            alternate: block(slowStmts, node),
+          });
+          return id(resName, node);
+        }
         // Capture operands before later effects and retain general encodings:
         // JavaScript permits comparisons of statically disjoint categories.
         const left = temporary(value(node.left), true);
@@ -15886,6 +16236,54 @@ function lowerScriptEntry(
           }
         }
         const target = captureAssignment(node.target);
+        const watchedAssign =
+          target.property !== undefined &&
+          target.superReceiver === undefined &&
+          target.privateName === undefined &&
+          !compactResults
+            ? lookupWatchedExpr(node.value)
+            : undefined;
+        if (watchedAssign !== undefined) {
+          const assignVal = node.value;
+          const assignName = assignmentName(assignTarget);
+          const s: Span = node;
+          const lit = watchedLiteralExpr(watchedAssign, assignVal);
+          const resName = "$wcw" + serial++;
+          statements.push({
+            ...at(node),
+            kind: "variable",
+            mode: "let",
+            exported: false,
+            declarations: [
+              {
+                ...at(node),
+                name: resName,
+                type: named("unknown"),
+                initializer: id("undefined", node),
+              },
+            ],
+          });
+          const fastStmts = nestedStatements(() => {
+            writeAssignment(target, lit);
+            statements.push(assignTo(resName, lit, s));
+          });
+          const slowStmts = nestedStatements(() => {
+            const prevSup = suppressWatchedConstStart;
+            suppressWatchedConstStart = ungroup(assignVal).start;
+            const dyn = temporary(value(assignVal, assignName), true);
+            suppressWatchedConstStart = prevSup;
+            writeAssignment(target, dyn);
+            statements.push(assignTo(resName, dyn, s));
+          });
+          statements.push({
+            ...at(node),
+            kind: "if",
+            test: watchedConstValid(node),
+            consequent: block(fastStmts, node),
+            alternate: block(slowStmts, node),
+          });
+          return id(resName, node);
+        }
         const assigned = temporary(
           value(node.value, assignmentName(node.target)),
           true,
@@ -18988,9 +19386,20 @@ function lowerScriptEntry(
         ],
       });
       const resources = beginResources(script.statements, script);
-      for (const node of script.statements) {
+      for (
+        let stmtIndex = 0;
+        stmtIndex < script.statements.length;
+        stmtIndex++
+      ) {
+        const node = script.statements[stmtIndex];
         if (node === undefined) throw "SCRIPT_STATEMENT_INVARIANT";
         statement(node);
+        if (
+          watchedGlobalConstants !== undefined &&
+          stmtIndex === watchedGlobalConstants.armAfterStatementIndex
+        ) {
+          emitWatchGlobalConstants(watchedGlobalConstants);
+        }
       }
       if (entryKind === "module") finishResources(resources, script);
       statements.push({
@@ -19944,4 +20353,466 @@ function collectMutatedGlobalChains(
     }
   }
   return mutated;
+}
+
+type WatchedConstantValue =
+  | { readonly kind: "number"; readonly value: number }
+  | { readonly kind: "boolean"; readonly value: boolean }
+  | { readonly kind: "string"; readonly value: string }
+  | { readonly kind: "null" };
+
+interface WatchedVarConstant {
+  readonly kind: "var";
+  readonly name: string;
+  readonly value: WatchedConstantValue;
+}
+
+interface WatchedGlobalConstantPlan {
+  readonly vars: ReadonlyMap<string, WatchedVarConstant>;
+  readonly entries: readonly WatchedVarConstant[];
+  readonly armAfterStatementIndex: number;
+}
+
+function unwrapWatchedGroup(expr: Expression): Expression {
+  let cur = expr;
+  while (cur.kind === "group") cur = cur.expression;
+  return cur;
+}
+
+function evalStaticWatchedPrimitive(
+  expr: Expression,
+  known: ReadonlyMap<string, WatchedConstantValue>,
+): WatchedConstantValue | undefined {
+  const inner = unwrapWatchedGroup(expr);
+  switch (inner.kind) {
+    case "number": {
+      const v = inner.value;
+      if (!Number.isFinite(v) || (v === 0 && 1 / v < 0)) return undefined;
+      return { kind: "number", value: v };
+    }
+    case "boolean":
+      return { kind: "boolean", value: inner.value };
+    case "string":
+      if (inner.value.length > 64) return undefined;
+      return { kind: "string", value: inner.value };
+    case "null":
+      return { kind: "null" };
+    case "identifier":
+      return known.get(inner.name);
+    case "unary": {
+      const arg = evalStaticWatchedPrimitive(inner.operand, known);
+      if (arg === undefined) return undefined;
+      if (inner.operator === "!") {
+        const truthy =
+          arg.kind === "boolean"
+            ? arg.value
+            : arg.kind === "number"
+              ? arg.value !== 0
+              : arg.kind === "string"
+                ? arg.value.length > 0
+                : false;
+        return { kind: "boolean", value: !truthy };
+      }
+      if (arg.kind !== "number") return undefined;
+      if (inner.operator === "-") {
+        const v = -arg.value;
+        if (!Number.isFinite(v) || (v === 0 && 1 / v < 0)) return undefined;
+        return { kind: "number", value: v };
+      }
+      if (inner.operator === "+") return arg;
+      if (inner.operator === "~") {
+        const v = ~arg.value;
+        if (v === 0 && 1 / v < 0) return undefined;
+        return { kind: "number", value: v };
+      }
+      return undefined;
+    }
+    case "binary": {
+      const left = evalStaticWatchedPrimitive(inner.left, known);
+      const right = evalStaticWatchedPrimitive(inner.right, known);
+      if (
+        left === undefined ||
+        right === undefined ||
+        left.kind !== "number" ||
+        right.kind !== "number"
+      )
+        return undefined;
+      const a = left.value;
+      const b = right.value;
+      let v: number;
+      switch (inner.operator) {
+        case "|":
+          v = a | b;
+          break;
+        case "&":
+          v = a & b;
+          break;
+        case "^":
+          v = a ^ b;
+          break;
+        case "<<":
+          v = a << b;
+          break;
+        case ">>":
+          v = a >> b;
+          break;
+        case ">>>":
+          v = a >>> b;
+          break;
+        case "+":
+          v = a + b;
+          break;
+        case "-":
+          v = a - b;
+          break;
+        case "*":
+          v = a * b;
+          break;
+        case "/":
+          if (b === 0) return undefined;
+          v = a / b;
+          break;
+        default:
+          return undefined;
+      }
+      if (!Number.isFinite(v) || (v === 0 && 1 / v < 0)) return undefined;
+      return { kind: "number", value: v };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function collectWatchedGlobalConstants(
+  statements: readonly Statement[],
+): WatchedGlobalConstantPlan | undefined {
+  const mutatedIdents = new Set<string>();
+  const topDeclCounts = new Map<string, number>();
+  let hasDynamicScope = false;
+
+  const stmtStack: Statement[] = [];
+  const stmtDepth: number[] = [];
+  const exprStack: Expression[] = [];
+  const exprDepth: number[] = [];
+
+  function pushStmt(s: Statement | undefined, depth: number): void {
+    if (s === undefined) return;
+    stmtStack.push(s);
+    stmtDepth.push(depth);
+  }
+  function pushExpr(e: Expression | undefined, depth: number): void {
+    if (e === undefined) return;
+    exprStack.push(e);
+    exprDepth.push(depth);
+  }
+  function markPatternTargets(target: Expression | undefined): void {
+    if (target === undefined) return;
+    const stack: Expression[] = [target];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === undefined) continue;
+      const inner = unwrapWatchedGroup(cur);
+      if (inner.kind === "identifier") {
+        mutatedIdents.add(inner.name);
+      } else if (inner.kind === "array") {
+        for (const el of inner.elements) {
+          if (el === undefined || el.kind === "elision") continue;
+          stack.push(el.kind === "spread" ? el.value : el);
+        }
+      } else if (inner.kind === "object") {
+        for (const p of inner.properties) {
+          if (p === undefined) continue;
+          stack.push(p.value);
+        }
+      } else if (inner.kind === "assignment") {
+        stack.push(inner.target);
+      }
+    }
+  }
+  function markBindingTargets(
+    binding: VariableBinding,
+    isTopLevelVar: boolean,
+  ): void {
+    if (binding.kind === "object-binding") {
+      for (const p of binding.properties) {
+        if (p !== undefined) markBindingTargets(p.binding, false);
+      }
+      if (binding.rest !== undefined) mutatedIdents.add(binding.rest.name);
+      return;
+    }
+    if (binding.kind === "array-binding") {
+      for (const el of binding.elements) {
+        if (el !== undefined) markBindingTargets(el, false);
+      }
+      if (binding.rest !== undefined) markBindingTargets(binding.rest, false);
+      return;
+    }
+    if (isTopLevelVar) {
+      topDeclCounts.set(
+        binding.name,
+        (topDeclCounts.get(binding.name) ?? 0) + 1,
+      );
+    } else {
+      mutatedIdents.add(binding.name);
+    }
+  }
+
+  for (let i = 0; i < statements.length; i++) {
+    const s = statements[i];
+    if (s !== undefined) pushStmt(s, 0);
+  }
+
+  while (stmtStack.length > 0 || exprStack.length > 0) {
+    while (stmtStack.length > 0) {
+      const stmt = stmtStack.pop();
+      const depth = stmtDepth.pop() ?? 1;
+      if (stmt === undefined) continue;
+      switch (stmt.kind) {
+        case "with":
+          hasDynamicScope = true;
+          return undefined;
+        case "block":
+          for (const inner of stmt.statements) pushStmt(inner, depth + 1);
+          break;
+        case "expression":
+          pushExpr(stmt.expression, depth);
+          break;
+        case "return":
+        case "throw":
+          pushExpr(stmt.expression, depth + 1);
+          break;
+        case "variable": {
+          const isTopVar = depth === 0 && stmt.mode === "var";
+          for (const d of stmt.declarations) {
+            if (d === undefined) continue;
+            markBindingTargets(d, isTopVar);
+            pushExpr(d.initializer, depth + 1);
+          }
+          break;
+        }
+        case "if":
+          pushExpr(stmt.test, depth + 1);
+          pushStmt(stmt.consequent, depth + 1);
+          pushStmt(stmt.alternate, depth + 1);
+          break;
+        case "while":
+        case "do-while":
+          pushExpr(stmt.test, depth + 1);
+          pushStmt(stmt.body, depth + 1);
+          break;
+        case "for":
+          pushStmt(stmt.initializer, depth + 1);
+          pushExpr(stmt.test, depth + 1);
+          pushExpr(stmt.update, depth + 1);
+          pushStmt(stmt.body, depth + 1);
+          break;
+        case "for-in":
+        case "for-of":
+          markBindingTargets(stmt.binding, false);
+          pushExpr(stmt.iterable, depth + 1);
+          pushStmt(stmt.body, depth + 1);
+          break;
+        case "for-in-assignment":
+        case "for-of-assignment":
+          markPatternTargets(stmt.target);
+          pushExpr(stmt.iterable, depth + 1);
+          pushStmt(stmt.body, depth + 1);
+          break;
+        case "switch":
+          pushExpr(stmt.expression, depth + 1);
+          for (const c of stmt.clauses) {
+            if (c === undefined) continue;
+            pushExpr(c.test, depth + 1);
+            for (const s of c.statements) pushStmt(s, depth + 1);
+          }
+          break;
+        case "try": {
+          pushStmt(stmt.body, depth + 1);
+          const handler = stmt.handler;
+          if (handler !== undefined) {
+            const catchBinding = handler.binding;
+            if (catchBinding !== undefined)
+              markBindingTargets(catchBinding, false);
+            pushStmt(handler.body, depth + 1);
+          }
+          pushStmt(stmt.finalizer, depth + 1);
+          break;
+        }
+        case "label":
+          pushStmt(stmt.body, depth + 1);
+          break;
+        case "function":
+          if (stmt.name !== undefined) mutatedIdents.add(stmt.name);
+          pushStmt(stmt.body, depth + 1);
+          break;
+        case "class":
+          if (stmt.name !== undefined) mutatedIdents.add(stmt.name);
+          pushExpr(stmt.definition.heritage, depth + 1);
+          for (const m of stmt.definition.elements) {
+            if (m === undefined) continue;
+            if (m.kind === "static-block") pushStmt(m.body, depth + 1);
+            else if (m.kind === "method") pushStmt(m.body, depth + 1);
+            else if (m.kind === "field") pushExpr(m.initializer, depth + 1);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+    while (exprStack.length > 0) {
+      const expr = exprStack.pop();
+      const depth = exprDepth.pop() ?? 1;
+      if (expr === undefined) continue;
+      switch (expr.kind) {
+        case "group":
+          pushExpr(expr.expression, depth);
+          break;
+        case "assignment":
+          markPatternTargets(expr.target);
+          pushExpr(expr.target, depth + 1);
+          pushExpr(expr.value, depth + 1);
+          break;
+        case "compound":
+          markPatternTargets(expr.target);
+          pushExpr(expr.target, depth + 1);
+          pushExpr(expr.value, depth + 1);
+          break;
+        case "update":
+          markPatternTargets(expr.target);
+          pushExpr(expr.target, depth + 1);
+          break;
+        case "unary":
+          if (expr.operator === "delete") {
+            const op = unwrapWatchedGroup(expr.operand);
+            if (op.kind === "identifier") mutatedIdents.add(op.name);
+          }
+          pushExpr(expr.operand, depth + 1);
+          break;
+        case "binary":
+          pushExpr(expr.left, depth + 1);
+          pushExpr(expr.right, depth + 1);
+          break;
+        case "conditional":
+          pushExpr(expr.test, depth + 1);
+          pushExpr(expr.consequent, depth + 1);
+          pushExpr(expr.alternate, depth + 1);
+          break;
+        case "member":
+          pushExpr(expr.object, depth + 1);
+          break;
+        case "index":
+          pushExpr(expr.object, depth + 1);
+          pushExpr(expr.index, depth + 1);
+          break;
+        case "call": {
+          const callee = unwrapWatchedGroup(expr.callee);
+          if (callee.kind === "identifier" && callee.name === "eval") {
+            hasDynamicScope = true;
+            return undefined;
+          }
+          pushExpr(expr.callee, depth + 1);
+          for (const arg of expr.arguments)
+            if (arg !== undefined)
+              pushExpr(arg.kind === "spread" ? arg.value : arg, depth + 1);
+          break;
+        }
+        case "new":
+          pushExpr(expr.callee, depth + 1);
+          for (const arg of expr.arguments)
+            if (arg !== undefined)
+              pushExpr(arg.kind === "spread" ? arg.value : arg, depth + 1);
+          break;
+        case "array":
+          for (const el of expr.elements)
+            if (el !== undefined && el.kind !== "elision")
+              pushExpr(el.kind === "spread" ? el.value : el, depth + 1);
+          break;
+        case "object":
+          for (const prop of expr.properties) {
+            if (prop === undefined) continue;
+            if (prop.kind === "spread") pushExpr(prop.value, depth + 1);
+            else {
+              pushExpr(prop.keyExpression, depth + 1);
+              pushExpr(prop.value, depth + 1);
+            }
+          }
+          break;
+        case "template-expression":
+          for (const sub of expr.substitutions) pushExpr(sub, depth + 1);
+          break;
+        case "tagged-template":
+          pushExpr(expr.tag, depth + 1);
+          for (const sub of expr.template.substitutions)
+            pushExpr(sub, depth + 1);
+          break;
+        case "private-in":
+          pushExpr(expr.object, depth + 1);
+          break;
+        case "function-expression":
+          pushStmt(expr.body, depth + 1);
+          break;
+        case "arrow": {
+          const body = expr.body;
+          if (body.kind === "block") pushStmt(body, depth + 1);
+          else pushExpr(body, depth + 1);
+          break;
+        }
+        case "class-expression":
+          pushExpr(expr.definition.heritage, depth + 1);
+          for (const m of expr.definition.elements) {
+            if (m === undefined) continue;
+            if (m.kind === "static-block") pushStmt(m.body, depth + 1);
+            else if (m.kind === "method") pushStmt(m.body, depth + 1);
+            else if (m.kind === "field") pushExpr(m.initializer, depth + 1);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  if (hasDynamicScope) return undefined;
+
+  const vars = new Map<string, WatchedVarConstant>();
+  const entries: WatchedVarConstant[] = [];
+  const knownPrimitives = new Map<string, WatchedConstantValue>();
+  let armAfterStatementIndex = -1;
+
+  for (let i = 0; i < statements.length; i++) {
+    const stmt = statements[i];
+    if (stmt === undefined) continue;
+    if (stmt.kind === "variable" && stmt.mode === "var") {
+      for (const decl of stmt.declarations) {
+        if (
+          decl === undefined ||
+          decl.kind === "object-binding" ||
+          decl.kind === "array-binding"
+        )
+          continue;
+        const name = decl.name;
+        const init = decl.initializer;
+        if (
+          init === undefined ||
+          (topDeclCounts.get(name) ?? 0) !== 1 ||
+          mutatedIdents.has(name) ||
+          name === "undefined" ||
+          name === "NaN" ||
+          name === "Infinity" ||
+          name === "eval" ||
+          name === "arguments"
+        )
+          continue;
+        const prim = evalStaticWatchedPrimitive(init, knownPrimitives);
+        if (prim !== undefined) {
+          const entry: WatchedVarConstant = { kind: "var", name, value: prim };
+          vars.set(name, entry);
+          knownPrimitives.set(name, prim);
+          entries.push(entry);
+          armAfterStatementIndex = i;
+        }
+      }
+    }
+  }
+  if (entries.length === 0 || armAfterStatementIndex < 0) return undefined;
+  return { vars, entries, armAfterStatementIndex };
 }

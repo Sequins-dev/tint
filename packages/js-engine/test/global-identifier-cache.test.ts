@@ -427,3 +427,170 @@ test("committed inlining stays disabled when scripts observe stack, caller, or a
     );
   }
 });
+
+test("watched global constant folding preserves pre-init reads, derived bitwise constants, and all invalidations", () => {
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+  const source = [
+    "function readBeforeInit() { return String(STATE_HELD) + ':' + String(STATE_NOT_HELD) + ':' + String(Direction && Direction.FORWARD); }",
+    // Pre-init read MUST observe undefined for hoisted var!
+    "print(readBeforeInit());",
+    "var STATE_RUNNING = 0;",
+    "var STATE_RUNNABLE = 1;",
+    "var STATE_SUSPENDED = 2;",
+    "var STATE_HELD = 4;",
+    "var STATE_SUSPENDED_RUNNABLE = STATE_SUSPENDED | STATE_RUNNABLE;",
+    "var STATE_NOT_HELD = ~STATE_HELD;",
+    "var Direction = new Object();",
+    "Direction.NONE = 0;",
+    "Direction.FORWARD = 1;",
+    "Direction.BACKWARD = -1;",
+    "function Box() { this.state = STATE_SUSPENDED_RUNNABLE; this.dir = Direction.FORWARD; }",
+    "Box.prototype.isHeldOrSuspended = function() { return (this.state & STATE_HELD) != 0 || (this.state == STATE_SUSPENDED); };",
+    "Box.prototype.step = function() {",
+    "  if (this.state == STATE_SUSPENDED_RUNNABLE) this.state = STATE_RUNNING;",
+    "  else this.state = this.state & STATE_NOT_HELD;",
+    "  return this.dir === Direction.FORWARD ? this.state : -99;",
+    "};",
+    "var cur = new Box();",
+    "function checkHeld() { return cur.isHeldOrSuspended(); }",
+    "function runStep() { return cur.step(); }",
+    // Armed fast path: derived constants + inline method + property store + Direction.FORWARD
+    "print(STATE_SUSPENDED_RUNNABLE + ':' + STATE_NOT_HELD + ':' + Direction.FORWARD + ':' + Direction.BACKWARD);",
+    "print(checkHeld());",
+    "print(runStep());",
+    "cur.state = STATE_HELD;",
+    "print(checkHeld());",
+    "print(runStep());",
+    // Post-init mutation via globalThis invalidates immediately
+    "globalThis.STATE_HELD = 8;",
+    "cur.state = 4;",
+    "print(checkHeld());",
+    "cur.state = 8;",
+    "print(checkHeld());",
+    // Direction.FORWARD mutation (via dynamic bracket write so Direction.FORWARD is statically watched) invalidates immediately
+    "Direction['FOR' + 'WARD'] = 99;",
+    "cur.state = STATE_SUSPENDED_RUNNABLE;",
+    "print(runStep());",
+    "cur.dir = 99;",
+    "print(runStep());",
+    // Object.defineProperty getter on watched Direction.FORWARD runs on every read
+    "var gHits = 0;",
+    "Object.defineProperty(Direction, 'FORWARD', { get: function() { gHits++; return 77; }, configurable: true });",
+    "cur.dir = 77;",
+    "print(runStep() + ':' + gHits);",
+    // delete on configurable watched chain property reads undefined
+    "delete Direction['BACK' + 'WARD'];",
+    "print(String(Direction.BACKWARD));",
+    // Reassigning globalThis.Direction invalidates immediately
+    "globalThis.Direction = { NONE: 0, FORWARD: 123, BACKWARD: -7 };",
+    "print(Direction.FORWARD + ':' + Direction.BACKWARD);",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const loweredResult = lowerWithInline(parsed.value, source);
+  assert.ok(loweredResult.ok, JSON.stringify(loweredResult));
+  let watchVarCount = 0;
+  let createEpochCount = 0;
+  rewriteModule(loweredResult.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "watchGlobalConstant") watchVarCount++;
+        if (node.callee.name === "createGlobalConstantEpoch")
+          createEpochCount++;
+      }
+      return node;
+    },
+  });
+  assert.equal(createEpochCount, 1);
+  assert.equal(watchVarCount, 6);
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "undefined:undefined:undefined",
+    "3:-5:1:-1",
+    "false",
+    "0",
+    "true",
+    "0",
+    "false",
+    "true",
+    "-99",
+    "0",
+    "0:1",
+    "undefined",
+    "123:-7",
+  ]);
+});
+
+test("watched global constant folding stays disarmed if an early constant is mutated before later constants initialize", () => {
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+  const source = [
+    "var A = 1;",
+    "globalThis.A = 42;",
+    "var B = 2;",
+    "function sum() { return A + B; }",
+    "print(sum());",
+  ].join("\n");
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, ["44"]);
+});
+
+test("watched global constant epoch survives unrelated prototypes and later scripts in the same realm", async () => {
+  const { globalConstantEpoch, propertyEpoch } =
+    await import("@tint/js-runtime/objects");
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+  const realm = createLoweredRealm(lowerWithInline);
+  const script1 = [
+    "var STATE_HELD = 4;",
+    "var Direction = new Object();",
+    "Direction.FORWARD = 1;",
+    "function readWatched() { return STATE_HELD + Direction.FORWARD; }",
+  ].join("\n");
+  assert.equal(realm.run(script1), "none");
+  const constEpochAfterScript1 = globalConstantEpoch.value;
+  const propEpochBeforeScript2 = propertyEpoch.value;
+  // A second script defining new constructors, prototypes, and unrelated vars
+  // bumps propertyEpoch (prototype mutations) but MUST NOT bump globalConstantEpoch.
+  const script2 = [
+    "var Unrelated = 123;",
+    "function LaterCtor(v) { this.v = v; }",
+    "LaterCtor.prototype.get = function() { return this.v; };",
+    "var laterInst = new LaterCtor(7);",
+    "LaterCtor.prototype.extra = function() { return Unrelated; };",
+    "print(readWatched() + ':' + laterInst.get() + ':' + laterInst.extra());",
+  ].join("\n");
+  assert.equal(realm.run(script2), "none");
+  assert.ok(
+    propertyEpoch.value > propEpochBeforeScript2,
+    "expected later script prototype edits to bump propertyEpoch",
+  );
+  assert.equal(
+    globalConstantEpoch.value,
+    constEpochAfterScript1,
+    "expected unrelated prototypes and new global vars to leave globalConstantEpoch untouched",
+  );
+  // Mutating a watched constant from a later script MUST bump globalConstantEpoch.
+  assert.equal(realm.run("STATE_HELD = 10; print(readWatched());"), "none");
+  assert.ok(
+    globalConstantEpoch.value > constEpochAfterScript1,
+    "expected mutating STATE_HELD to bump globalConstantEpoch",
+  );
+  // Global lexical shadowing in a later script MUST also bump globalConstantEpoch.
+  const epochBeforeLex = globalConstantEpoch.value;
+  assert.equal(realm.run("let UnrelatedLex = 1;"), "none");
+  assert.ok(
+    globalConstantEpoch.value > epochBeforeLex,
+    "expected global lexical declaration to bump globalConstantEpoch",
+  );
+  assert.deepEqual(realm.printed, ["5:7:123", "11"]);
+});

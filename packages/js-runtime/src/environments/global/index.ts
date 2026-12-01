@@ -31,6 +31,7 @@ export {
   cachedGlobalIdentifierCell,
   cachedDirectGlobalIdentifierCell,
   resolveGlobalChain,
+  watchGlobalConstant,
   createGlobalIdentifierCache,
   getBindingReference,
   getBindingReferenceForTypeof,

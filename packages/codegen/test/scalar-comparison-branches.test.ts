@@ -962,3 +962,146 @@ test("select diamond folding skips blocks whose branch terminator is consumed by
   }
   assert.equal(cselCount, 0);
 });
+
+test("(x & pow2) !== 0 and === 0 fuse directly into tbnz / tbz without ands-imm or cset", () => {
+  for (const operator of ["!==", "==="] as const) {
+    const mod: ModuleIR = {
+      functions: [
+        {
+          id: 0,
+          name: "bitTestBranch",
+          exported: true,
+          parameters: [0],
+          slots: ["number"],
+          returnType: "boolean",
+          entry: 0,
+          blocks: [
+            {
+              id: 0,
+              instructions: [
+                { kind: "load", id: 0, slot: 0, ...s },
+                { kind: "constant", id: 1, value: 4, ...s },
+                {
+                  kind: "binary",
+                  id: 2,
+                  operator: "&",
+                  left: 0,
+                  right: 1,
+                  ...s,
+                },
+                { kind: "constant", id: 3, value: 0, ...s },
+                { kind: "binary", id: 4, operator, left: 2, right: 3, ...s },
+              ],
+              terminator: {
+                kind: "branch",
+                condition: 4,
+                consequent: 1,
+                alternate: 2,
+                ...s,
+              },
+            },
+            {
+              id: 1,
+              instructions: [{ kind: "constant", id: 5, value: true, ...s }],
+              terminator: { kind: "return", value: 5, ...s },
+            },
+            {
+              id: 2,
+              instructions: [{ kind: "constant", id: 6, value: false, ...s }],
+              terminator: { kind: "return", value: 6, ...s },
+            },
+          ],
+        },
+      ],
+    };
+    const emitted = emitModule(mod);
+    assert.ok(emitted.ok, JSON.stringify(emitted));
+    const fn = emitted.value.functions[0]!;
+    const view = new DataView(
+      emitted.value.code.buffer,
+      emitted.value.code.byteOffset,
+    );
+    let tbzTbnzCount = 0;
+    let csetCount = 0;
+    for (let i = fn.offset; i < fn.offset + fn.byteLength; i += 4) {
+      const insn = view.getUint32(i, true);
+      // TBZ/TBNZ (32-bit b5=0): bits 31..24 = 0x36 (tbz) or 0x37 (tbnz)
+      const top = (insn >>> 24) & 0xff;
+      if (top === 0x36 || top === 0x37) tbzTbnzCount++;
+      if ((insn & 0xffe00c00) >>> 0 === 0x9a9f0400) csetCount++;
+    }
+    assert.ok(tbzTbnzCount >= 1, `expected tbz/tbnz for (x & 4) ${operator} 0`);
+    assert.equal(csetCount, 0);
+  }
+});
+
+test("general-equal with a single-use constant number general-wrap emits branch-fused fmov-d-imm and fcmp without cset", () => {
+  const mod: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "generalEqualNumberConst",
+        exported: true,
+        parameters: [0],
+        slots: ["general"],
+        returnType: "boolean",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...s },
+              { kind: "constant", id: 1, value: 2, ...s },
+              { kind: "general-wrap", id: 2, value: 1, ...s },
+              { kind: "general-equal", id: 3, left: 0, right: 2, ...s },
+            ],
+            terminator: {
+              kind: "branch",
+              condition: 3,
+              consequent: 1,
+              alternate: 2,
+              ...s,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "constant", id: 4, value: true, ...s }],
+            terminator: { kind: "return", value: 4, ...s },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "constant", id: 5, value: false, ...s }],
+            terminator: { kind: "return", value: 5, ...s },
+          },
+        ],
+      },
+    ],
+  };
+  const emitted = emitModule(mod);
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const fn = emitted.value.functions[0]!;
+  const view = new DataView(
+    emitted.value.code.buffer,
+    emitted.value.code.byteOffset,
+  );
+  const fmovImm2 = encode({ op: "fmov-d-imm", rd: 1, imm8: 0 });
+  assert.ok(fmovImm2.ok);
+  const fcmpD0D1 = encode({ op: "fcmp", rn: 0, rm: 1 });
+  assert.ok(fcmpD0D1.ok);
+  let hasFmovImm = false;
+  let hasFcmp = false;
+  let csetCount = 0;
+  for (let i = fn.offset; i < fn.offset + fn.byteLength; i += 4) {
+    const insn = view.getUint32(i, true);
+    if (insn === fmovImm2.value) hasFmovImm = true;
+    if (insn === fcmpD0D1.value) hasFcmp = true;
+    if ((insn & 0xffe00c00) >>> 0 === 0x9a9f0400) csetCount++;
+  }
+  assert.ok(hasFmovImm, "expected fmov d1, #2.0 immediate");
+  assert.ok(hasFcmp, "expected fcmp d0, d1");
+  assert.equal(
+    csetCount,
+    0,
+    "expected branch-fused general-equal without cset",
+  );
+});
