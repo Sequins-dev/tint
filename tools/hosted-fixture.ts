@@ -209,7 +209,8 @@ function restoreRuntimeUnits(
       readonly file: string;
       readonly units: Omit<CompiledRuntimeUnits, "allocatorSource">;
     };
-    if (entry.file !== file) return undefined;
+    const expected = basename(file);
+    if (entry.file !== expected && entry.file !== file) return undefined;
     return {
       ok: true,
       value: { ...entry.units, allocatorSource: inputs.allocator },
@@ -223,7 +224,7 @@ function storeRuntimeUnits(file: string, units: CompiledRuntimeUnits): void {
   mkdirSync(dirname(file), { recursive: true });
   const staging = file + "." + process.pid + ".tmp";
   const { allocatorSource: _source, ...stored } = units;
-  writeFileSync(staging, serialize({ file, units: stored }));
+  writeFileSync(staging, serialize({ file: basename(file), units: stored }));
   renameSync(staging, file);
 }
 let currentWorkspace:
@@ -414,18 +415,25 @@ export function sharedFixtureImage(
     .filter(
       ([variable]) =>
         variable.startsWith("TINT_") &&
+        !variable.startsWith("TINT_CI_") &&
         !variable.startsWith("TINT_GATE_") &&
         !variable.startsWith("TINT_FIXTURE_") &&
         variable !== "TINT_BUILD_ONLY" &&
-        variable !== "TINT_KEEP_NATIVE",
+        variable !== "TINT_KEEP_NATIVE" &&
+        variable !== "TINT_NATIVE_TARGET" &&
+        variable !== "TINT_NATIVE_RUNNER" &&
+        variable !== "TINT_X64_HOSTED_RUNNER" &&
+        variable !== "TINT_X64_RUNNER_TEST" &&
+        variable !== "TINT_X64_SCALAR_RUNNER",
     )
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const id = createHash("sha256")
     .update(
       JSON.stringify([
-        "tint-fixture-image-v1",
+        "tint-fixture-image-v2",
         captureWorkspace().identity.sha256,
         fixtureTarget.name,
+        nativeTimeZonePath(),
         name,
         key,
         environment,
@@ -1391,16 +1399,16 @@ export function prepareHostedFixture(
   return path;
 }
 
-export function verifyHostedFixture(
-  ...args: Parameters<typeof buildHostedFixture>
+export function verifyHostedFixtureImage(
+  path: string,
+  name: string,
+  nodeWorkerLibrary = false,
 ): string {
-  const name = args[1];
-  const path = prepareHostedFixture(...args);
   const mode = process.env.TINT_BUILD_ONLY;
   if (mode === "defer-admission") return path;
   if (mode === "1") {
     // Admit build-only Darwin images before callers launch their own LLDB.
-    if (fixtureTarget.os === "darwin" && args[6]?.nodeWorkerLibrary !== true)
+    if (fixtureTarget.os === "darwin" && !nodeWorkerLibrary)
       admitDarwinFixture(path);
   } else
     try {
@@ -1428,4 +1436,16 @@ export function verifyHostedFixture(
         rmSync(dirname(path), { recursive: true, force: true });
     }
   return path;
+}
+
+export function verifyHostedFixture(
+  ...args: Parameters<typeof buildHostedFixture>
+): string {
+  const name = args[1];
+  const path = prepareHostedFixture(...args);
+  return verifyHostedFixtureImage(
+    path,
+    name,
+    args[6]?.nodeWorkerLibrary === true,
+  );
 }

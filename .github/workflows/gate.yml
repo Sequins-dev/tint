@@ -33,6 +33,26 @@ on:
         description: The stage 1 target when the bootstrap runner is another host.
         default: ""
         type: string
+      memory-slots:
+        description: Concurrent heavy fixture builds allowed per target runner.
+        default: 1
+        type: number
+      node-max-old-space-size:
+        description: V8 heap cap in MiB for Node-hosted builds on the target runner.
+        default: 5120
+        type: number
+      native-shards:
+        description: JSON array of 1-based native shard indices.
+        default: "[1, 2, 3, 4]"
+        type: string
+      native-shard-count:
+        description: Total number of native test shards.
+        default: 4
+        type: number
+      native-prebuild-runner:
+        description: Optional 16 GiB x86-64 runner that cross-compiles heavy sharedFixtureImage suites before native shards run.
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -40,9 +60,9 @@ permissions:
 env:
   TEST262_SHA: 91c70759363c46557b694792bf34a2551a7af5ba
   # Node defaults to roughly 2 GiB; Linux runners have 16 GiB, macOS 7 GiB.
-  NODE_OPTIONS: --max-old-space-size=5120
+  NODE_OPTIONS: --max-old-space-size=${{ inputs.node-max-old-space-size }}
   TINT_GATE_STAGE_TIMEOUT: 2700
-  TINT_GATE_MEMORY_SLOTS: 1
+  TINT_GATE_MEMORY_SLOTS: ${{ inputs.memory-slots }}
   TINT_GATE_NATIVE_CONCURRENCY: 2
   TINT_GATE_NATIVE_TIMEOUT: 3600
 
@@ -148,15 +168,55 @@ jobs:
         with:
           name: ${{ inputs.id }}-tests-${{ matrix.shard }}
 
+  # Cross-compiles heavy host-independent sharedFixtureImage suites and shared
+  # runtime units on a fast 16 GiB Linux x86-64 runner (parallel with bootstrap)
+  # so scarce/slower target runners reuse them without swapping and run 100% of
+  # native tests natively under LLDB.
+  native-prebuild:
+    if: inputs.native-prebuild-runner != ''
+    runs-on: ${{ inputs.native-prebuild-runner || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    outputs:
+      fixture-cache-bundle-sha256: ${{ steps.gate.outputs.fixture-cache-bundle-sha256 }}
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      TINT_GATE_MEMORY_SLOTS: 2
+      TINT_GATE_NATIVE_CONCURRENCY: 2
+      TINT_NATIVE_TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: x64
+      - id: gate
+        run: tools/gate/ci.sh native-prebuild
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.id }}-fixture-cache
+          path: ${{ runner.temp }}/tint-bundles/fixture-cache.tar
+          compression-level: 1
+          retention-days: 3
+      - if: always()
+        uses: ./.github/actions/gate-evidence
+        with:
+          name: ${{ inputs.id }}-native-prebuild
+
   native:
-    needs: bootstrap
+    needs: [bootstrap, native-prebuild]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.bootstrap.result == 'success' &&
+      (needs.native-prebuild.result == 'success' ||
+        (inputs.native-prebuild-runner == '' && needs.native-prebuild.result == 'skipped'))
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    name: native (${{ matrix.shard }}/8)
+        shard: ${{ fromJSON(inputs.native-shards) }}
+    name: native (${{ matrix.shard }}/${{ inputs.native-shard-count }})
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -170,10 +230,17 @@ jobs:
         with:
           name: ${{ inputs.id }}-build
           path: ${{ runner.temp }}/tint-bundles
-      - run: tools/gate/ci.sh native "$SHARD/8"
+      - if: inputs.native-prebuild-runner != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.id }}-fixture-cache
+          path: ${{ runner.temp }}/tint-bundles
+      - run: tools/gate/ci.sh native "$SHARD/$SHARD_COUNT"
         env:
           SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.native-shard-count }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.build-bundle-sha256 }}
+          TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256: ${{ needs.native-prebuild.outputs.fixture-cache-bundle-sha256 }}
       - name: Run pinned Node crypto cases
         if: matrix.shard == 1
         env:
@@ -268,12 +335,24 @@ jobs:
   # One status for the target: every job above passed, with zero skips.
   result:
     if: always()
-    needs: [bootstrap, fixpoint, tests, native, test262-host, test262]
+    needs:
+      [
+        bootstrap,
+        native-prebuild,
+        fixpoint,
+        tests,
+        native,
+        test262-host,
+        test262,
+      ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
+          PREBUILD_ENABLED: ${{ inputs.native-prebuild-runner != '' }}
+          PREBUILD_RESULT: ${{ needs.native-prebuild.result }}
           RESULTS: ${{ needs.bootstrap.result }} ${{ needs.fixpoint.result }} ${{ needs.tests.result }} ${{ needs.native.result }} ${{ needs.test262-host.result }} ${{ needs.test262.result }}
         run: |
-          echo "bootstrap/fixpoint/tests/native/test262-host/test262=$RESULTS"
+          echo "bootstrap/fixpoint/tests/native/test262-host/test262=$RESULTS native-prebuild=$PREBUILD_RESULT"
           for result in $RESULTS; do test "$result" = success; done
+          if [ "$PREBUILD_ENABLED" = true ]; then test "$PREBUILD_RESULT" = success; else test "$PREBUILD_RESULT" = skipped; fi

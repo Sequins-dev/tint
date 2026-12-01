@@ -7,7 +7,7 @@
 // different runtime entry compiles its own. Nothing is executed.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -194,5 +194,98 @@ test("a fixed fixture is built once and every caller gets its own copy", () => {
     if (saved === undefined) delete process.env.TINT_FIXTURE_CACHE_DIRECTORY;
     else process.env.TINT_FIXTURE_CACHE_DIRECTORY = saved;
     rmSync(cache, { recursive: true, force: true });
+  }
+});
+
+test("relocated cache directory restores shared images and ignores non-build CI/target/runner env vars", () => {
+  const sourceCache = mkdtempSync(join(tmpdir(), "tint-fixture-portable-src-"));
+  const relocatedCache = mkdtempSync(
+    join(tmpdir(), "tint-fixture-portable-dst-"),
+  );
+  try {
+    const runChild = (
+      cacheDir: string,
+      extraEnv: Record<string, string | undefined>,
+    ) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        TINT_FIXTURE_CACHE: "1",
+        TINT_FIXTURE_CACHE_DIRECTORY: cacheDir,
+        TINT_FIXTURE_TMPDIR: cacheDir,
+        TINT_BUILD_ONLY: "defer-admission",
+        TINT_GENERAL_FALLBACK: "0",
+      };
+      delete env.TZ;
+      delete env.TINT_NATIVE_TARGET;
+      delete env.TINT_CI_BUILD_BUNDLE_SHA256;
+      delete env.TINT_NATIVE_RUNNER;
+      delete env.TINT_X64_HOSTED_RUNNER;
+      for (const [key, value] of Object.entries(extraEnv)) {
+        if (value === undefined) delete env[key];
+        else env[key] = value;
+      }
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const { fixtureCacheStatistics, sharedFixtureImage, verifyHostedFixture } = await import(${JSON.stringify(
+            new URL("./hosted-fixture.ts", import.meta.url).href,
+          )});
+const { readFileSync } = await import("node:fs");
+let builds = 0;
+const path = sharedFixtureImage("cache-portable", [process.argv[1]], () => {
+  builds++;
+  return verifyHostedFixture(process.argv[1], "cache-portable", [], [], [], [], {
+    runtimeEntry: "initializeGenerationalRuntime",
+    managedBytes: 16777216,
+    allocationCapacity: 262144,
+  });
+});
+const { imageSha256 } = JSON.parse(readFileSync(path + ".manifest.json", "utf8"));
+let secondBuilds = 0;
+const direct = verifyHostedFixture(process.argv[2], "cache-portable-direct", [], [], [], [], {
+  runtimeEntry: "initializeGenerationalRuntime",
+  managedBytes: 16777216,
+  allocationCapacity: 262144,
+});
+const directSha = JSON.parse(readFileSync(direct + ".manifest.json", "utf8")).imageSha256;
+console.log(JSON.stringify({ builds, imageSha256, directSha, ...fixtureCacheStatistics }));`,
+          sum,
+          product,
+        ],
+        { encoding: "utf8", env },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout.trimEnd().split("\n").pop() ?? "");
+    };
+
+    const built = runChild(sourceCache, {
+      TINT_NATIVE_TARGET: nativeFixtureTarget().name,
+      TINT_NATIVE_RUNNER: "x64-local",
+      TINT_X64_HOSTED_RUNNER: "x64-local",
+    });
+    assert.equal(built.builds, 1);
+
+    // Relocate the entire cache directory (as CI artifact unpack does on another runner).
+    cpSync(sourceCache, relocatedCache, { recursive: true });
+
+    const restored = runChild(relocatedCache, {
+      TINT_CI_BUILD_BUNDLE_SHA256: "deadbeef",
+    });
+    assert.equal(restored.builds, 0);
+    assert.equal(restored.imageSha256, built.imageSha256);
+    assert.equal(restored.directSha, built.directSha);
+    if (!runtimeUnitCacheSkip) {
+      assert.equal(restored.compiled, 0);
+      assert.ok(restored.restored >= 1, JSON.stringify(restored));
+    }
+
+    // Explicit TZ uses a distinct shared-image key from unset TZ (/etc/localtime).
+    const withTz = runChild(relocatedCache, { TZ: "UTC" });
+    assert.equal(withTz.builds, 1);
+  } finally {
+    rmSync(sourceCache, { recursive: true, force: true });
+    rmSync(relocatedCache, { recursive: true, force: true });
   }
 });
