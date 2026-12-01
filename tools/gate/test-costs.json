@@ -107,7 +107,7 @@
   "tools/node-api-m1-p7.test.ts": 172,
   "tools/node-buffer-codecs.test.ts": 486,
   "tools/node-events.test.ts": 5,
-  "tools/node-ffi.test.ts": 388,
+  "tools/node-ffi.test.ts": 270,
   "tools/node-fs-async.test.ts": 5,
   "tools/node-fs-sync.test.ts": 5,
   "tools/node-module-runtime.test.ts": 5,
