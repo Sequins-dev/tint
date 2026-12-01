@@ -81,6 +81,57 @@ export function shouldCollectAfterCohortCommit(
   return rssBytes >= effectiveThreshold;
 }
 
+export interface CohortPrePackCollectionInput {
+  readonly passCode: number;
+  readonly requestedWorkers: number;
+  readonly selectedCount: number;
+  readonly moduleFunctionCount: number;
+  readonly entryRssBytes: number;
+  readonly workerHeapBytes: number;
+  readonly workerStackBytes?: number;
+  readonly resultCreditBytes?: number;
+  readonly memoryBudgetBytes: number | undefined;
+  readonly thresholdBytes?: number;
+}
+
+/** Decide whether the parallel coordinator should reclaim retired prior-pass IR
+ * at cohort entry, after eligibility checks and before detaching the module or
+ * allocating the managed wire. Scoped to broad `array-selection-local-batch`
+ * cohorts whose entry RSS already crosses the pre-map residency ceiling (or a
+ * tighter explicit memory budget), preventing wire packing scratch from
+ * stacking on top of high retired-IR residency. */
+export function shouldCollectBeforeCohortPack(
+  input: CohortPrePackCollectionInput,
+): boolean {
+  if (input.passCode !== cohortPassArraySelectionLocalBatch) return false;
+  if (input.requestedWorkers <= 0) return false;
+  if (
+    input.selectedCount <= 1 ||
+    input.selectedCount * 2 < input.moduleFunctionCount
+  )
+    return false;
+  if (input.entryRssBytes <= 0) return false;
+  if (
+    input.memoryBudgetBytes !== undefined &&
+    input.memoryBudgetBytes <
+      minimumWorkerAdmissionBudgetBytes(
+        input.workerHeapBytes,
+        input.workerStackBytes ?? defaultWorkerStackBytes,
+        input.resultCreditBytes ?? defaultResultCreditBytes,
+      )
+  )
+    return false;
+  const baseThreshold = input.thresholdBytes ?? defaultCohortPreMapGcRssBytes;
+  const effectiveThreshold =
+    input.memoryBudgetBytes !== undefined
+      ? Math.min(
+          baseThreshold,
+          Math.max(256 * MiB, Math.floor(input.memoryBudgetBytes / 2)),
+        )
+      : baseThreshold;
+  return input.entryRssBytes >= effectiveThreshold;
+}
+
 export interface CohortCollectionPlanInput {
   readonly isSelectedCleanup: boolean;
   readonly selectedCount: number;
