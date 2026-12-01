@@ -178,6 +178,12 @@ test("native async filesystem preserves identity, context, and descriptor lifeti
     [],
     {
       nodeEventLoop: true,
+      onGeneralFallback(modules) {
+        assert.ok(
+          !modules.includes("packages/native-runtime/src/node/web-network.ts"),
+          "Web networking must stay out of an async filesystem program",
+        );
+      },
       managedBytes: 134217728,
       allocationCapacity: 1048576,
     },

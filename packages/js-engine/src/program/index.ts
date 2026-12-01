@@ -25,6 +25,9 @@ import {
 import { createSourceTextView } from "@tint/source/text";
 import {
   eraseTypeSyntax,
+  literalPropertyName,
+  rewriteModule,
+  type Expression,
   parseModule,
   typeOnlyDeclarations,
 } from "@tint/typescript/syntax";
@@ -86,6 +89,58 @@ function usesPreludeGlobals(
         name === "Function")
     );
   });
+}
+
+function usesNetworkGlobals(source: SourceModule): boolean {
+  const bound = bindJavaScriptModule(source.module);
+  if (!bound.ok) return true;
+  const realmReads = new Set<number>();
+  for (const reference of bound.value.references) {
+    if (reference === undefined) continue;
+    const name = reference.global;
+    if (name === undefined) continue;
+    if (networkGlobals.includes(name) || name === "eval" || name === "Function")
+      return true;
+    if (name === "globalThis") realmReads.add(reference.node.start);
+  }
+  if (realmReads.size === 0) return false;
+
+  let network = false;
+  function property(
+    object: Expression,
+    key: string | undefined,
+    lookup = true,
+  ): void {
+    while (object.kind === "group") object = object.expression;
+    if (key === undefined || !realmReads.has(object.start)) return;
+    if (lookup && key === "globalThis") return;
+    realmReads.delete(object.start);
+    if (
+      networkGlobals.includes(key) ||
+      (lookup && (key === "eval" || key === "Function"))
+    )
+      network = true;
+  }
+  rewriteModule(source.module, {
+    expression: (mapped, original) => {
+      if (original.kind === "member")
+        property(original.object, original.property);
+      else if (original.kind === "index")
+        property(original.object, literalPropertyName(original.index));
+      else if (original.kind === "binary" && original.operator === "in")
+        property(original.right, literalPropertyName(original.left), false);
+      return mapped;
+    },
+  });
+  // Runtime modules already own their realm registrations. A generic realm
+  // operation there (for example installing the Web Streams constructors)
+  // does not request another host library. Preserve conservative selection for
+  // application code that passes the realm object around or indexes it dynamically.
+  return (
+    network ||
+    (realmReads.size !== 0 &&
+      !source.id.startsWith("packages/native-runtime/src/"))
+  );
 }
 
 /** Module IDs of the JavaScript runtime the general lowering targets. */
@@ -263,8 +318,7 @@ export function createGeneralLowering(
     runtimeModules.push(networkModule);
     globalPreludes.push({
       module: networkModule,
-      neededBy: (source: SourceModule) =>
-        usesPreludeGlobals(source, networkGlobals),
+      neededBy: usesNetworkGlobals,
     });
   }
   const syntheticModules: string[] = [];

@@ -185,3 +185,58 @@ export function run(): number { return read(4); }`);
   if (leaf.parameters[0]?.type?.kind === "named")
     assert.equal(leaf.parameters[0].type.name, "unknown");
 });
+
+test("the Web networking prelude follows network access rather than unrelated realm access", () => {
+  const lowering = createGeneralLowering({
+    runtime: {
+      objects: "objects",
+      modules: "modules",
+      globalEnvironment: "global",
+      environmentRecords: "records",
+    },
+    nodeEventLoop: {
+      globals: "events",
+      driver: "driver",
+      clock: "clock",
+      reactor: "reactor",
+      webNetwork: "network",
+    },
+  });
+  const network = lowering.globalPreludes?.find(
+    ({ module }) => module === "network",
+  );
+  assert.ok(network);
+  function needsNetwork(text: string, id = "app/main.ts"): boolean {
+    const parsed = parseModule(createSourceTextView(text));
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    return network!.neededBy({
+      id,
+      module: parsed.value,
+      dependencies: new Map(),
+    });
+  }
+  assert.equal(
+    needsNetwork("globalThis.ReadableStream; 'process' in globalThis;"),
+    false,
+  );
+  assert.equal(
+    needsNetwork(
+      "Object.defineProperty(globalThis, name, descriptor);",
+      "packages/native-runtime/src/node/stream-web.ts",
+    ),
+    false,
+  );
+  assert.equal(needsNetwork("fetch(url);"), true);
+  assert.equal(needsNetwork('globalThis["fetch"];'), true);
+  assert.equal(needsNetwork("globalThis?.WebSocket;"), true);
+  assert.equal(needsNetwork("'EventSource' in (globalThis);"), true);
+  assert.equal(
+    needsNetwork("function f(globalThis) { return globalThis.fetch; }"),
+    false,
+  );
+  assert.equal(needsNetwork("globalThis[name];"), true);
+  assert.equal(needsNetwork("eval(source);"), true);
+  assert.equal(needsNetwork("globalThis.eval(source);"), true);
+  assert.equal(needsNetwork("globalThis.globalThis.fetch;"), true);
+  assert.equal(needsNetwork("'eval' in globalThis;"), false);
+});
