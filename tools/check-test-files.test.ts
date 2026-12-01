@@ -125,6 +125,10 @@ test("shards keep shared-image suites on the same shard", () => {
       "tools/node-web-network.test.ts",
       "tools/node-websocket.test.ts",
     ],
+    [
+      "tools/native-typed-classes.test.ts",
+      "tools/native-typed-classes-c3.test.ts",
+    ],
   ];
   for (const group of groups)
     for (let count = 1; count <= 8; count++) {

@@ -106,6 +106,10 @@ const sharedFixtureGroups: readonly (readonly string[])[] = [
     "tools/node-web-network.test.ts",
     "tools/node-websocket.test.ts",
   ],
+  [
+    "tools/native-typed-classes.test.ts",
+    "tools/native-typed-classes-c3.test.ts",
+  ],
 ];
 
 /**
