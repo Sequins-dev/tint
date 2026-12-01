@@ -3359,6 +3359,14 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/http2-hpack.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/http2.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/https.ts",
       packageId: "native-runtime",
     },
@@ -3491,6 +3499,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/stream-web-disturbance.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/stream-web.ts",
       packageId: "native-runtime",
     },
@@ -3568,6 +3580,26 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/value-comparison.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/web-event-source.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/web-fetch.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/web-network-events.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/web-network.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/web-socket.ts",
       packageId: "native-runtime",
     },
     {

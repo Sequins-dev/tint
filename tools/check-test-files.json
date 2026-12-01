@@ -1004,6 +1004,9 @@
     "tools/node-http.test.ts",
     "tools/node-network.test.ts",
     "tools/node-secure-network.test.ts",
+    "tools/node-http2.test.ts",
+    "tools/node-web-network.test.ts",
+    "tools/node-websocket.test.ts",
 
     "tools/node-vm-runtime.test.ts",
     "tools/node-util-assert-codecs.test.ts",

@@ -97,6 +97,9 @@ export function checkBoundaries(
     "http-message.ts",
     "http-parser.ts",
     "http-server.ts",
+    "http2-hpack.ts",
+    "web-fetch.ts",
+    "web-socket.ts",
     "tls-host.ts",
     "tls-runtime.ts",
   ])

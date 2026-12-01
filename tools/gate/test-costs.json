@@ -121,6 +121,9 @@
   "tools/node-http.test.ts": 450,
   "tools/node-network.test.ts": 450,
   "tools/node-secure-network.test.ts": 520,
+  "tools/node-http2.test.ts": 320,
+  "tools/node-web-network.test.ts": 380,
+  "tools/node-websocket.test.ts": 380,
 
   "tools/node-process-timers-console.test.ts": 145,
   "tools/node-streams.test.ts": 214,

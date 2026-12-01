@@ -231,8 +231,25 @@ socket bindings on all three targets.
 The initial TLS surface accepts PEM credentials and synchronous SNI
 context selection. PKCS#12, encrypted keys, asynchronous SNI selection,
 session resumption, and bundled root enumeration remain follow-ups.
-HTTP/2 negotiation belongs to M4.P4. Winsock and Windows trust-store
-integration remain platform follow-ups.
+Winsock and Windows trust-store integration remain platform follow-ups.
+
+M4.P4 adds the ESM `node:http2` stream API over TCP prior knowledge and
+TLS with `h2` ALPN. The implementation shares Tint sockets and Duplex
+streams, with connection and stream windows, multiplexing, HPACK decoding,
+and bounded header blocks. The Node application realm exposes `fetch`,
+`Headers`, `Request`, `Response`, `WebSocket`, and `EventSource`. Fetch
+uses the HTTP/HTTPS client and Web streams. WebSocket uses the HTTP
+upgrade handoff and EventSource reads UTF-8 event streams through fetch.
+Body handling accepts Blob, File, and FormData alongside byte and Web
+stream inputs.
+
+HTTP/2 server push, the HTTP/1 compatibility request and response API,
+HTTP/1 fallback negotiation, and the full session tuning API are follow-ups.
+The Web networking slice covers HTTP(S), WS(S), and server-sent events.
+WebSocket compression extensions, Fetch content decoding, multipart response
+parsing, and Undici dispatcher integration remain follow-ups. The pinned
+Node 26.13.1 peer enables `--experimental-eventsource` for the EventSource
+comparison.
 
 ## Validation and delivery
 

@@ -25,6 +25,9 @@ import {
 import { createSourceTextView } from "@tint/source/text";
 import {
   eraseTypeSyntax,
+  literalPropertyName,
+  rewriteModule,
+  type Expression,
   parseModule,
   typeOnlyDeclarations,
 } from "@tint/typescript/syntax";
@@ -56,19 +59,88 @@ const performanceGlobals = [
   "PerformanceObserver",
 ];
 
-function usesPerformanceGlobals(source: SourceModule): boolean {
+const networkGlobals = [
+  "fetch",
+  "Headers",
+  "Request",
+  "Response",
+  "WebSocket",
+  "EventSource",
+  "Blob",
+  "File",
+  "FormData",
+  "MessageEvent",
+  "CloseEvent",
+];
+
+function usesPreludeGlobals(
+  source: SourceModule,
+  names: readonly string[],
+): boolean {
   const bound = bindJavaScriptModule(source.module);
   if (!bound.ok) return true;
   return bound.value.references.some((reference) => {
     const name = reference.global;
     return (
       name !== undefined &&
-      (performanceGlobals.includes(name) ||
+      (names.includes(name) ||
         name === "globalThis" ||
         name === "eval" ||
         name === "Function")
     );
   });
+}
+
+function usesNetworkGlobals(source: SourceModule): boolean {
+  const bound = bindJavaScriptModule(source.module);
+  if (!bound.ok) return true;
+  const realmReads = new Set<number>();
+  for (const reference of bound.value.references) {
+    if (reference === undefined) continue;
+    const name = reference.global;
+    if (name === undefined) continue;
+    if (networkGlobals.includes(name) || name === "eval" || name === "Function")
+      return true;
+    if (name === "globalThis") realmReads.add(reference.node.start);
+  }
+  if (realmReads.size === 0) return false;
+
+  let network = false;
+  function property(
+    object: Expression,
+    key: string | undefined,
+    lookup = true,
+  ): void {
+    while (object.kind === "group") object = object.expression;
+    if (key === undefined || !realmReads.has(object.start)) return;
+    if (lookup && key === "globalThis") return;
+    realmReads.delete(object.start);
+    if (
+      networkGlobals.includes(key) ||
+      (lookup && (key === "eval" || key === "Function"))
+    )
+      network = true;
+  }
+  rewriteModule(source.module, {
+    expression: (mapped, original) => {
+      if (original.kind === "member")
+        property(original.object, original.property);
+      else if (original.kind === "index")
+        property(original.object, literalPropertyName(original.index));
+      else if (original.kind === "binary" && original.operator === "in")
+        property(original.right, literalPropertyName(original.left), false);
+      return mapped;
+    },
+  });
+  // Runtime modules already own their realm registrations. A generic realm
+  // operation there (for example installing the Web Streams constructors)
+  // does not request another host library. Preserve conservative selection for
+  // application code that passes the realm object around or indexes it dynamically.
+  return (
+    network ||
+    (realmReads.size !== 0 &&
+      !source.id.startsWith("packages/native-runtime/src/"))
+  );
 }
 
 /** Module IDs of the JavaScript runtime the general lowering targets. */
@@ -102,6 +174,7 @@ export interface GeneralLoweringOptions {
     readonly reactor: string;
     /** Realm-owned implementation shared by the Web globals and Node module. */
     readonly performance?: string;
+    readonly webNetwork?: string;
   };
   readonly nodeWorkers?: GeneralNodeWorkers;
   readonly nodeCrypto?: {
@@ -231,7 +304,23 @@ export function createGeneralLowering(
       options.dateTime.tzif,
     );
   const perfModule = eventLoop?.performance;
-  if (perfModule !== undefined) runtimeModules.push(perfModule);
+  const networkModule = eventLoop?.webNetwork;
+  const globalPreludes = [];
+  if (perfModule !== undefined) {
+    runtimeModules.push(perfModule);
+    globalPreludes.push({
+      module: perfModule,
+      neededBy: (source: SourceModule) =>
+        usesPreludeGlobals(source, performanceGlobals),
+    });
+  }
+  if (networkModule !== undefined) {
+    runtimeModules.push(networkModule);
+    globalPreludes.push({
+      module: networkModule,
+      neededBy: usesNetworkGlobals,
+    });
+  }
   const syntheticModules: string[] = [];
   if (workers !== undefined)
     syntheticModules.push(nodeBuiltins.workers.specifier);
@@ -270,14 +359,7 @@ export function createGeneralLowering(
       recordBindings.push({ module: crypto.module, name, operation: "view" });
   return {
     runtimeModules,
-    ...(perfModule === undefined
-      ? {}
-      : {
-          globalPrelude: {
-            module: perfModule,
-            neededBy: usesPerformanceGlobals,
-          },
-        }),
+    ...(globalPreludes.length === 0 ? {} : { globalPreludes }),
     recordBindings,
     ...(syntheticModules.length === 0 ? {} : { syntheticModules }),
     ...(workers?.typedBindings === undefined
@@ -1017,6 +1099,11 @@ function lowerGeneralProgram(
     perfModule === undefined
       ? -1
       : request.modules.findIndex((module) => module?.id === perfModule);
+  const networkModule = eventLoop?.webNetwork;
+  const networkIndex =
+    networkModule === undefined
+      ? -1
+      : request.modules.findIndex((module) => module?.id === networkModule);
   const moduleHooks = request.modules.some(
     (source) => source?.id === nodeBuiltins.module.source,
   );
@@ -1056,6 +1143,7 @@ function lowerGeneralProgram(
     useDateTime ? options.dateTime?.timeZonePath : undefined,
     options.nodeVm === undefined ? undefined : vmIndex,
     perfIndex,
+    networkIndex,
     hookUrls,
   );
   const parsed = parseModule(createSourceTextView(text));
@@ -1817,6 +1905,7 @@ function generalHostSource(
   dateTimeZonePath?: string,
   vmIndex?: number,
   perfIndex = -1,
+  networkIndex = -1,
   hookUrls?: readonly string[],
 ): string {
   let installs = "";
@@ -2235,26 +2324,8 @@ ${edges}
   if(target===undefined){finishLoadingImportedModule(referrer,request,payload,{ok:false,error:createRuntimeError(realm,"type")});return;}
   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(target)});
  };
- ${
-   perfIndex < 0
-     ? ""
-     : `{const prelude=record(${perfIndex});
-   const loaded=settledModulePromise(loadRequestedModules(prelude,hooks,undefined),realm);
-   if(loaded.kind==="rejected"){report(loaded.error);return 1;}
-   if(loaded.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_LOAD";
-   const linked=linkModule(prelude);
-   if(!linked.ok){report(linked.error);return 1;}
-   const evaluated=settledModulePromise(evaluateModule(prelude,hooks),realm);
-   if(evaluated.kind==="rejected"){report(evaluated.error);return 1;}
-   if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";
-   const namespace=getModuleNamespace(prelude);
-   for(const name of ${JSON.stringify(performanceGlobals)}) {
-     const value=getProperty<ScriptPropertyKey,unknown>(namespace,name,namespace,hooks);
-     if(name==="performance")createDataProperty<ScriptPropertyKey,unknown>(object,name,value,hooks);
-     else builtinProperty(object,name,value,true,true,hooks);
-   }
- }`
- }
+ ${globalPreludeSource(perfIndex, performanceGlobals)}
+ ${globalPreludeSource(networkIndex, networkGlobals)}
  const root=record(${workers === undefined ? entry : "moduleId"});
  const loaded=settledModulePromise(loadRequestedModules(root,hooks,undefined),realm);
  if(loaded.kind==="rejected"){report(loaded.error);return 1;}
@@ -2273,4 +2344,25 @@ ${edges}
  ${eventCleanup}
 }
 `;
+}
+
+function globalPreludeSource(index: number, names: readonly string[]): string {
+  return index < 0
+    ? ""
+    : `{const prelude=record(${index});
+   const loaded=settledModulePromise(loadRequestedModules(prelude,hooks,undefined),realm);
+   if(loaded.kind==="rejected"){report(loaded.error);return 1;}
+   if(loaded.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_LOAD";
+   const linked=linkModule(prelude);
+   if(!linked.ok){report(linked.error);return 1;}
+   const evaluated=settledModulePromise(evaluateModule(prelude,hooks),realm);
+   if(evaluated.kind==="rejected"){report(evaluated.error);return 1;}
+   if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";
+   const namespace=getModuleNamespace(prelude);
+   for(const name of ${JSON.stringify(names)}) {
+     const value=getProperty<ScriptPropertyKey,unknown>(namespace,name,namespace,hooks);
+     if(name==="performance")createDataProperty<ScriptPropertyKey,unknown>(object,name,value,hooks);
+     else builtinProperty(object,name,value,true,true,hooks);
+   }
+ }`;
 }

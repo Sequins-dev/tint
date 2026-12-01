@@ -1,5 +1,6 @@
 import { addAbortListener } from "./events.ts";
 import { StreamChange } from "./stream-state.ts";
+import { disturbReadableStream } from "./stream-web-disturbance.ts";
 
 interface Strategy<T> {
   readonly highWaterMark?: number;
@@ -198,6 +199,7 @@ export class ReadableStream<T = unknown> {
   async readFor(
     reader: ReadableStreamDefaultReader<T>,
   ): Promise<StreamRead<T>> {
+    disturbReadableStream(this);
     this.#pending++;
     try {
       for (;;) {
@@ -224,6 +226,7 @@ export class ReadableStream<T = unknown> {
     await this.cancelSource(reason);
   }
   async cancelSource(reason: unknown): Promise<void> {
+    disturbReadableStream(this);
     if (this.#state === "closed") return;
     if (this.#state === "errored") throw this.#reason;
     this.#closing = true;

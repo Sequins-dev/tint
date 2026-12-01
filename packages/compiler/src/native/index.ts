@@ -502,10 +502,10 @@ export interface GeneralLowering {
   /** Runtime modules the generated code imports; hosts load them. */
   readonly runtimeModules: readonly string[];
   /** A host library that supplies globals when an application can reach them. */
-  readonly globalPrelude?: {
+  readonly globalPreludes?: readonly {
     readonly module: string;
     readonly neededBy: (module: SourceModule) => boolean;
-  };
+  }[];
   /** Representation views and runtime exports the generated code needs. */
   readonly recordBindings: readonly NativeRecordBinding[];
   readonly runtimes: readonly RuntimeSource[];
@@ -720,6 +720,7 @@ type TypedLowering =
 function withForeignRuntimes(
   request: CompileRequest,
   signedChar: boolean = request.hostABI?.os !== "linux",
+  additionalRoots: readonly string[] = [],
 ): CompileRequest {
   const libraries = request.foreignLibraries ?? [];
   const loader = request.moduleLoader;
@@ -776,7 +777,10 @@ function withForeignRuntimes(
       loader?.sourceDependencies ??
       ((id: string): ReadonlyMap<string, string> | undefined =>
         dependencies.get(id));
-    const reachable = sourceDependencyClosure([request.entry], resolve);
+    const roots: string[] = [request.entry];
+    for (const root of additionalRoots)
+      if (root !== undefined) roots.push(root);
+    const reachable = sourceDependencyClosure(roots, resolve);
     nodeFfi = reachable.includes(foreignRuntimeModules.nodeFfi);
     nodeBuffer = reachable.includes(foreignRuntimeModules.nodeBuffer);
     nodeProcess =
@@ -784,7 +788,7 @@ function withForeignRuntimes(
       reachable.includes(foreignRuntimeModules.nodeProcessState);
     nodeScheduling =
       reachable.includes(scheduling) ||
-      (request.generalLowering?.globalPrelude !== undefined &&
+      (request.generalLowering?.globalPreludes !== undefined &&
         ids.has(scheduling));
     nodePathCwd = reachable.includes(foreignRuntimeModules.nodePathCwd);
     nodeModuleHost = reachable.includes(foreignRuntimeModules.nodeModuleHost);
@@ -2234,7 +2238,7 @@ type GeneralCompilation<T> =
   | CompilationFailure;
 
 function compileGeneralProgram<T>(
-  request: CompileRequest,
+  original: CompileRequest,
   lowering: GeneralLowering,
   typedError: CompilationError,
   compile: (
@@ -2242,7 +2246,7 @@ function compileGeneralProgram<T>(
     realmTypeofModules: ReadonlySet<string> | undefined,
   ) => { readonly ok: true; readonly value: T } | CompilationFailure,
 ): GeneralCompilation<T> {
-  if (request.requireTyped === true)
+  if (original.requireTyped === true)
     return stageFailure(
       typedError.stage,
       typedError.message + " (typed compilation required)",
@@ -2252,26 +2256,43 @@ function compileGeneralProgram<T>(
   if (validateSource !== undefined && typedError.fallback === undefined)
     return { ok: false, error: typedError };
   const reason = typedError.stage + ": " + typedError.message;
-  const start = request.start;
-  if (start === undefined && request.closedProgram !== true)
+  const start = original.start;
+  if (start === undefined && original.closedProgram !== true)
     return stageFailure(
       typedError.stage,
       typedError.message + " (general fallback requires a start export)",
     );
   const hostStart = start ?? "$tintStart";
-  const loader = request.moduleLoader;
+  const loader = original.moduleLoader;
   const sourceDependencies = loader?.sourceDependencies;
-  const roots = [request.entry];
-  for (const id of request.workerModules ?? [])
+  const roots = [original.entry];
+  for (const id of original.workerModules ?? [])
     if (id !== undefined) roots.push(id);
-  const prelude = lowering.globalPrelude;
-  if (prelude !== undefined) roots.push(prelude.module);
+  const preludes = lowering.globalPreludes ?? [];
+  for (const prelude of preludes) roots.push(prelude.module);
   const replayIds =
     sourceDependencies === undefined
       ? undefined
       : sourceDependencyClosure(roots, sourceDependencies);
-  const available = requestModules(request, replayIds);
-  const application = generalApplicationModules(request, available);
+  const available = requestModules(original, replayIds);
+  const candidate = generalApplicationModules(original, available);
+  if (!candidate.ok)
+    return stageFailure(
+      typedError.stage,
+      typedError.message + " (general fallback: " + candidate.error + ")",
+    );
+  const preludeRoots: string[] = [];
+  for (const prelude of preludes)
+    if (candidate.value.some((module) => module.id === prelude.module))
+      preludeRoots.push(prelude.module);
+  const request =
+    preludeRoots.length === 0
+      ? original
+      : withForeignRuntimes(original, undefined, preludeRoots);
+  const application =
+    request === original
+      ? candidate
+      : generalApplicationModules(request, available);
   if (!application.ok)
     return stageFailure(
       typedError.stage,
@@ -2287,7 +2308,8 @@ function compileGeneralProgram<T>(
   for (const module of application.value) {
     if (module === undefined) continue;
     applicationIds.add(module.id);
-    if (module.id === prelude?.module) seed.add(module.id);
+    if (preludes.some((prelude) => prelude.module === module.id))
+      seed.add(module.id);
     for (const [, dependency] of module.dependencies)
       if (lowering.syntheticModules?.includes(dependency) === true)
         seed.add(module.id);
@@ -2613,7 +2635,7 @@ function generalApplicationModules(
     imported: SourceModule[] = [],
     seen = new Set<string>();
   const queue = [request.entry];
-  const prelude = request.generalLowering?.globalPrelude;
+  const preludes = request.generalLowering?.globalPreludes ?? [];
   if (request.generalLowering?.syntheticModules !== undefined)
     for (const id of request.workerModules ?? []) queue.push(id);
   for (let index = 0; index < queue.length; index++) {
@@ -2631,12 +2653,9 @@ function generalApplicationModules(
       continue;
     }
     result.push(module);
-    if (
-      prelude !== undefined &&
-      !seen.has(prelude.module) &&
-      prelude.neededBy(module)
-    )
-      queue.push(prelude.module);
+    for (const prelude of preludes)
+      if (!seen.has(prelude.module) && prelude.neededBy(module))
+        queue.push(prelude.module);
     for (const declaration of module.module.imports) {
       if (declaration === undefined) throw "general import invariant";
       if (declaration.typeOnly) continue;
