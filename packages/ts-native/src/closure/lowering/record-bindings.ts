@@ -33,6 +33,9 @@ export type RecordOperation =
   /** `(value: unknown, site: S): boolean`: whether a property-load missed
    * (IR general-is "absent"). */
   | "absent-test"
+  /** `(value: unknown): ScriptObjectRef | undefined`: extract raw tag-5
+   * reference payload without reading the heap descriptor. */
+  | "object-tag-view"
   /** `(target: unknown, value: unknown, site: S): boolean`: a cached
    * property store (IR property-store). */
   | "property-store"
@@ -794,6 +797,67 @@ export function bindAbsentTest(
     }),
     span,
   );
+}
+/** The body of an object-tag-view binding: extracts the raw tag-5 reference
+ * payload without a heap descriptor load, or returns reference-none. */
+export function bindObjectTagView(
+  fn: FunctionIR,
+  value: number,
+  span: Span,
+): FunctionIR {
+  const blocks: Block[] = [
+    {
+      id: 0,
+      instructions: [
+        { ...span, kind: "load", id: 0, slot: value },
+        {
+          ...span,
+          kind: "general-is",
+          id: 1,
+          value: 0,
+          type: "object",
+          branch: true,
+        },
+      ],
+      terminator: {
+        ...span,
+        kind: "branch",
+        condition: 1,
+        consequent: 1,
+        alternate: 2,
+      },
+    },
+    {
+      id: 1,
+      instructions: [
+        { ...span, kind: "load", id: 2, slot: value },
+        {
+          ...span,
+          kind: "general-value",
+          id: 3,
+          value: 2,
+          type: "reference",
+          unchecked: true,
+        },
+        { ...span, kind: "reference-wrap", id: 4, value: 3 },
+      ],
+      terminator: { ...span, kind: "return", value: 4 },
+    },
+    {
+      id: 2,
+      instructions: [{ ...span, kind: "reference-none", id: 5 }],
+      terminator: { ...span, kind: "return", value: 5 },
+    },
+  ];
+  return {
+    ...fn,
+    slots: parameterSlots(fn),
+    ...(fn.debug === undefined
+      ? {}
+      : { debug: parameterDebug(fn.debug, fn.parameters.length) }),
+    entry: 0,
+    blocks,
+  };
 }
 /** The body of a property-store binding: its target, value and site
  * parameters, and the epoch record the site's transition entry names. */

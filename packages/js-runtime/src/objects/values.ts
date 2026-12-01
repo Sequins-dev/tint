@@ -749,6 +749,25 @@ export function viewObjectValue(
   throw "UNBOUND_OBJECT_VIEW";
 }
 
+/** Opaque reference brand for tag-5 identity comparisons against known
+ * OrdinaryObject slots without dereferencing the heap descriptor. */
+export interface ScriptObjectRef {
+  readonly internalFlags?: number;
+}
+
+/** Extract the raw reference payload of a tag-5 general value without reading
+ * its heap descriptor, or undefined for non-object tags. Only valid for
+ * pointer-identity (`===`) comparisons against known OrdinaryObject values. */
+export function objectReferenceOrUndefined(
+  value: unknown,
+): ScriptObjectRef | undefined {
+  const object = viewObjectValue(value);
+  if (object !== undefined) return object;
+  if (viewBigIntValue(value) !== undefined) return {};
+  if (viewSymbolValue(value) !== undefined) return {};
+  return undefined;
+}
+
 /** True when `value` is an OrdinaryObject (ECMAScript Object/Function/Proxy).
  * Native code binds this to IR general-record-is (`operation: "test"`). */
 export function isOrdinaryObject(

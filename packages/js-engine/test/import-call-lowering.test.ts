@@ -180,7 +180,7 @@ test("runtime vocabulary flags add only requested helpers and preserve the manag
     module = lowering.scriptRuntimeImports(span, false, false, false, "module");
   assert.equal(count(script), 122);
   assert.equal(count(module), 126);
-  assert.equal(lowering.scriptRuntimeSurface().length, 244);
+  assert.equal(lowering.scriptRuntimeSurface().length, 245);
   assert.ok(
     lowering
       .scriptRuntimeSurface()

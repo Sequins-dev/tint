@@ -654,6 +654,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "readFloat64Element",
     "writeFloat64Element",
     "isOrdinaryObject",
+    "objectReferenceOrUndefined",
     "scriptMapGet",
     "scriptMapGetFast",
     "scriptMapHas",
@@ -758,8 +759,9 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // global-chain caches add createGlobalChainCache, cachedGlobalChain,
   // absentGlobalChainValue and resolveGlobalChain; direct global-cell
   // fast paths add cachedDirectGlobalIdentifierCell; single-probe element
-  // reads add packedAnyElement.
-  assert.equal(current.values.length, 217);
+  // reads add packedAnyElement; tag-5 inline dispatch adds
+  // objectReferenceOrUndefined.
+  assert.equal(current.values.length, 218);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

@@ -187,6 +187,7 @@ export function createScriptRuntimeRequest(
       "readFloat64Element",
       "writeFloat64Element",
       "isOrdinaryObject",
+      "objectReferenceOrUndefined",
       "scriptMapGet",
       "scriptMapGetFast",
       "scriptMapHas",

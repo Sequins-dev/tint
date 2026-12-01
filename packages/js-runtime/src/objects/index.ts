@@ -303,6 +303,8 @@ export {
 } from "./intl-format-views.ts";
 export {
   viewObjectValue,
+  objectReferenceOrUndefined,
+  type ScriptObjectRef,
   isOrdinaryObject,
   resolveScriptCallEntry,
   resolveScriptConstructEntry,
