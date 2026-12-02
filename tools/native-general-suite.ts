@@ -2618,6 +2618,7 @@ function checkBufferWindowOperations() {
   if (new TextDecoder("latin1").decode(new Uint8Array([0x80])) !== "€") return 14;
   if (Buffer.from({ type: "Buffer", data: [1, 255] }).toString("hex") !== "01ff") return 15;
   if (Buffer.concat([Buffer.from("a"), Buffer.from("b")], 3).toString("hex") !== "616200") return 16;
+  if (Buffer.concat([Buffer.alloc(0), Buffer.from("ab"), Buffer.alloc(0), Buffer.from("cd")]).toString() !== "abcd") return 29;
   if (Buffer.alloc(5, "ab").toString() !== "ababa" || Buffer.allocUnsafeSlow(3).length !== 3) return 17;
   if (Buffer.copyBytesFrom(new Uint16Array([0, 0x1234]), 1).toString("hex") !== "3412") return 18;
   if (isAscii(encoder.encode("é")) || !isUtf8(encoder.encode("é")) || isUtf8(Buffer.from([0xff]))) return 19;

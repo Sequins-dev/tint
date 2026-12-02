@@ -846,8 +846,9 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       let i = 0;
       for (const range of ranges) {
         if (range === undefined) throw "BUFFER_CONCAT_INVARIANT";
+        if (i >= length) break;
         const copyLen = Math.min(range.byteLength, length - i);
-        if (copyLen <= 0) break;
+        if (copyLen === 0) continue;
         const src = range.bytes;
         if (src !== undefined) {
           bytes.set(
@@ -976,7 +977,7 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       );
       const dst = range.bytes;
       if (dst !== undefined) {
-        if (length === 0) return 0;
+        if (length === 0 || text.length === 0) return 0;
         if (!range.writable)
           return bufferError(
             core,
