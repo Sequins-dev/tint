@@ -89,6 +89,13 @@ test("emission packs automatically only above the IR size threshold", () => {
   );
   const budget = { policy: "budget" as const, byteBudget: 1024 };
   assert.equal(emissionStorage(budget, 1), budget);
+  const gated = {
+    policy: "budget" as const,
+    byteBudget: 1024,
+    minIRSize: 500,
+  };
+  assert.equal(emissionStorage(gated, 500), undefined);
+  assert.equal(emissionStorage(gated, 501), gated);
 });
 
 test("fragment compilation seals prepared bodies before the caller's collection hook", async () => {

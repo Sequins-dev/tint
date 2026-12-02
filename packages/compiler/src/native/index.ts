@@ -1807,6 +1807,8 @@ function expandOptionalRuntimes(
   if (needed.length !== 0) {
     const runtimes = nextRequest.runtimes.slice();
     const initialLoader = nextRequest.moduleLoader;
+    let activeLoader: CompileRequest["moduleLoader"] = initialLoader;
+    let usedLazyLoader = false;
     let expandedModules: readonly SourceModule[] | undefined = undefined;
     for (const namespace of needed) {
       if (namespace === undefined) throw "optional builtin namespace invariant";
@@ -1818,35 +1820,69 @@ function expandOptionalRuntimes(
       const present =
         expandedModules !== undefined
           ? expandedModules.some((source) => source?.id === runtime.module)
-          : initialLoader !== undefined
-            ? initialLoader.ids.includes(runtime.module)
+          : activeLoader !== undefined
+            ? activeLoader.ids.includes(runtime.module)
             : nextRequest.modules.some(
                 (source) => source?.id === runtime.module,
               );
       if (!present) {
-        const loadWithRoot = initialLoader?.loadWithRoot;
-        const expanded =
-          loadWithRoot === undefined ? undefined : loadWithRoot(runtime.module);
-        if (expanded === undefined)
-          return { ok: false, failure: { ok: false, error } };
-        if (!expanded.ok)
-          return {
-            ok: false,
-            failure: stageFailure(
-              expanded.error.stage,
-              expanded.error.message,
-              expanded.error.module,
-            ),
-          };
-        expandedModules =
+        const loadLoaderWithRoot =
           expandedModules === undefined
-            ? expanded.value
-            : mergeExpandedModules(expandedModules, expanded.value);
+            ? activeLoader?.loadLoaderWithRoot
+            : undefined;
+        if (loadLoaderWithRoot !== undefined) {
+          const extended = loadLoaderWithRoot(runtime.module);
+          if (extended === undefined)
+            return { ok: false, failure: { ok: false, error } };
+          if (!extended.ok)
+            return {
+              ok: false,
+              failure: stageFailure(
+                extended.error.stage,
+                extended.error.message,
+                extended.error.module,
+              ),
+            };
+          activeLoader = extended.value;
+          usedLazyLoader = true;
+        } else {
+          const loadWithRoot = initialLoader?.loadWithRoot;
+          const expanded =
+            loadWithRoot === undefined
+              ? undefined
+              : loadWithRoot(runtime.module);
+          if (expanded === undefined)
+            return { ok: false, failure: { ok: false, error } };
+          if (!expanded.ok)
+            return {
+              ok: false,
+              failure: stageFailure(
+                expanded.error.stage,
+                expanded.error.message,
+                expanded.error.module,
+              ),
+            };
+          expandedModules =
+            expandedModules === undefined
+              ? expanded.value
+              : mergeExpandedModules(expandedModules, expanded.value);
+        }
       }
       if (!runtimes.some((existing) => existing?.namespace === namespace))
         runtimes.push(runtime);
     }
-    if (expandedModules !== undefined) {
+    if (usedLazyLoader && expandedModules === undefined) {
+      nextRequest = {
+        ...nextRequest,
+        modules: [],
+        moduleLoader: activeLoader,
+      };
+      sourceRequest = {
+        ...sourceRequest,
+        modules: [],
+        moduleLoader: activeLoader,
+      };
+    } else if (expandedModules !== undefined) {
       const modules = expandedModules;
       const baseLoadWithRoot = initialLoader?.loadWithRoot;
       let nextLoader: CompileRequest["moduleLoader"] = undefined;
@@ -4931,15 +4967,19 @@ function lowerProgramReferenceLists(
   );
 }
 /** Replace the optimization owner's module so original bodies can be collected
- * before emission. Observability callers may keep their own IR snapshots. */
+ * before emission. Drop each decoded body as soon as it is packed so peak live
+ * memory shrinks monotonically while building the packed store. */
 function packEmissionIR(program: ModuleVersion, store: FunctionStore): void {
-  const functions: FunctionIR[] = [];
-  for (const fn of program.module.functions) {
+  const functions: FunctionIR[] = program.module.functions.slice();
+  program.module = { ...program.module, functions };
+  for (let index = 0; index < functions.length; index++) {
+    const fn = functions[index];
     if (fn === undefined) throw "emission function invariant";
     store.put(fn);
-    functions.push(functionHeader(fn));
+    store.release(fn.id);
+    functions[index] = functionHeader(fn);
   }
-  program.module = { ...program.module, functions };
+  store.seal();
 }
 
 /** Instructions plus blocks: the IR measure for automatic packing. */

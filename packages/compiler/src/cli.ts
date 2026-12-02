@@ -36,8 +36,10 @@ import { parseModule } from "@tint/typescript/syntax";
 import {
   createSourceGraphCache,
   loadSourceGraph,
+  loadSourceGraphLoader,
   type SourceGraphCache,
   type SourceInput,
+  type SourceModuleLoader,
 } from "@tint/typescript/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
@@ -619,9 +621,21 @@ function executeBuildRequest(
   },
 ): number {
   const passReports: PassReport[] = [];
-  const effectiveRequest: BuildRequest = parsed.passStatistics
+  let effectiveRequest: BuildRequest = parsed.passStatistics
     ? { ...request, optimizationObserver: createPassObserver(passReports) }
     : request;
+  if (parsed.workers === 0 && effectiveRequest.storage === undefined) {
+    effectiveRequest = {
+      ...effectiveRequest,
+      storage: {
+        policy: "budget",
+        byteBudget: 67108864,
+        minIRSize: 2500000,
+        directory: parsed.spillDirectory ?? parentDirectory(output),
+        files: host,
+      },
+    };
+  }
   let built: BuildResult;
   if (parsed.workers > 0) {
     if (buildParallel !== undefined) {
@@ -972,28 +986,11 @@ function buildProgramSpec(
   }
   if (sysvDynamic) pushRoot(foreignRuntimeModules.sysv);
 
-  let workspaceGraph = loadSourceGraph(
-    workspace.inputs,
-    workspace.mappings,
-    roots,
-    workspace.graphCache,
-  );
-  if (!workspaceGraph.ok) {
-    report("workspace graph: " + workspaceGraph.error.message);
-    return 1;
-  }
-  if (
-    buildTarget.arch === "x86_64" &&
-    !sysvDynamic &&
-    workspaceGraph.value.some(
-      (mod) => mod !== undefined && mod.id === foreignRuntimeModules.unsafe,
-    ) &&
-    !workspaceGraph.value.some(
-      (mod) => mod !== undefined && mod.id === foreignRuntimeModules.sysv,
-    )
-  ) {
-    pushRoot(foreignRuntimeModules.sysv);
-    workspaceGraph = loadSourceGraph(
+  let modules: SourceModule[] = [];
+  let moduleLoader: SourceModuleLoader | undefined;
+  let workspaceIds: readonly string[];
+  if (shareRuntimeUnits) {
+    let workspaceGraph = loadSourceGraph(
       workspace.inputs,
       workspace.mappings,
       roots,
@@ -1003,18 +1000,137 @@ function buildProgramSpec(
       report("workspace graph: " + workspaceGraph.error.message);
       return 1;
     }
+    if (
+      buildTarget.arch === "x86_64" &&
+      !sysvDynamic &&
+      workspaceGraph.value.some(
+        (mod) => mod !== undefined && mod.id === foreignRuntimeModules.unsafe,
+      ) &&
+      !workspaceGraph.value.some(
+        (mod) => mod !== undefined && mod.id === foreignRuntimeModules.sysv,
+      )
+    ) {
+      pushRoot(foreignRuntimeModules.sysv);
+      workspaceGraph = loadSourceGraph(
+        workspace.inputs,
+        workspace.mappings,
+        roots,
+        workspace.graphCache,
+      );
+      if (!workspaceGraph.ok) {
+        report("workspace graph: " + workspaceGraph.error.message);
+        return 1;
+      }
+    }
+    const ids: string[] = [];
+    for (const mod of workspaceGraph.value) {
+      if (mod !== undefined) {
+        modules.push(mod);
+        ids.push(mod.id);
+      }
+    }
+    for (const mod of localModules) modules.push(mod);
+    workspaceIds = ids;
+  } else {
+    let workspaceLoader = loadSourceGraphLoader(
+      workspace.inputs,
+      workspace.mappings,
+      roots,
+    );
+    if (!workspaceLoader.ok) {
+      report("workspace graph: " + workspaceLoader.error.message);
+      return 1;
+    }
+    if (
+      buildTarget.arch === "x86_64" &&
+      !sysvDynamic &&
+      workspaceLoader.value.ids.includes(foreignRuntimeModules.unsafe) &&
+      !workspaceLoader.value.ids.includes(foreignRuntimeModules.sysv)
+    ) {
+      pushRoot(foreignRuntimeModules.sysv);
+      workspaceLoader = loadSourceGraphLoader(
+        workspace.inputs,
+        workspace.mappings,
+        roots,
+      );
+      if (!workspaceLoader.ok) {
+        report("workspace graph: " + workspaceLoader.error.message);
+        return 1;
+      }
+    }
+    const baseLoader = workspaceLoader.value;
+    workspaceIds = baseLoader.ids;
+    const localMap = new Map<string, SourceModule>();
+    for (const mod of localModules) localMap.set(mod.id, mod);
+    function combineWithLocal(
+      inner: SourceModuleLoader,
+      activeRoots: readonly string[],
+    ): SourceModuleLoader {
+      const allIds: string[] = [];
+      for (const id of inner.ids) {
+        if (id !== undefined && !localMap.has(id)) allIds.push(id);
+      }
+      for (const mod of localModules) allIds.push(mod.id);
+      const innerSourceDeps = inner.sourceDependencies;
+      return {
+        ids: allIds,
+        sourceDependencies: (id: string) => {
+          const local = localMap.get(id);
+          if (local !== undefined) return local.dependencies;
+          return innerSourceDeps === undefined
+            ? undefined
+            : innerSourceDeps(id);
+        },
+        load: (selected?: readonly string[]) => {
+          if (selected === undefined) {
+            const loaded: SourceModule[] = [];
+            for (const mod of inner.load()) {
+              if (mod !== undefined && !localMap.has(mod.id)) loaded.push(mod);
+            }
+            for (const mod of localModules) loaded.push(mod);
+            return loaded;
+          }
+          const workspaceSelected: string[] = [];
+          const result: SourceModule[] = [];
+          for (const id of selected) {
+            if (id === undefined) continue;
+            const local = localMap.get(id);
+            if (local !== undefined) result.push(local);
+            else workspaceSelected.push(id);
+          }
+          if (workspaceSelected.length > 0) {
+            for (const mod of inner.load(workspaceSelected)) {
+              if (mod !== undefined) result.push(mod);
+            }
+          }
+          return result;
+        },
+        loadLoaderWithRoot: (root: string) => {
+          if (!workspace.inputs.some((input) => input?.id === root))
+            return undefined;
+          const nextRoots = activeRoots.slice();
+          if (!nextRoots.includes(root)) nextRoots.push(root);
+          const extended = loadSourceGraphLoader(
+            workspace.inputs,
+            workspace.mappings,
+            nextRoots,
+          );
+          if (!extended.ok) return extended;
+          return {
+            ok: true,
+            value: combineWithLocal(extended.value, nextRoots),
+          };
+        },
+      };
+    }
+    moduleLoader = combineWithLocal(baseLoader, roots);
   }
-
-  const modules: SourceModule[] = [];
-  for (const mod of workspaceGraph.value) {
-    if (mod !== undefined) modules.push(mod);
-  }
-  for (const mod of localModules) modules.push(mod);
 
   const base = projectBuildRequest(
     modules,
     (_stage: string): void => {},
     foreignLibraries,
+    moduleLoader,
   );
   const runtimeEntry: "initializeRuntime" | "initializeGenerationalRuntime" =
     spec.runtimeEntry ??
@@ -1034,24 +1150,38 @@ function buildProgramSpec(
   let ffiModuleIds: Set<string>;
   if (hasExplicitSharedBlocks) {
     ffiModuleIds = new Set<string>();
-    for (const mod of modules) ffiModuleIds.add(mod.id);
+    for (const id of workspaceIds) ffiModuleIds.add(id);
+    for (const id of localModuleIds) ffiModuleIds.add(id);
   } else {
     const filteredRoots: string[] = [];
     for (const id of roots)
       if (id !== sharedBlocksModule) filteredRoots.push(id);
-    const ffiGraph = loadSourceGraph(
-      workspace.inputs,
-      workspace.mappings,
-      filteredRoots,
-      workspace.graphCache,
-    );
     ffiModuleIds = new Set<string>();
-    if (ffiGraph.ok) {
-      for (const mod of ffiGraph.value)
-        if (mod !== undefined) ffiModuleIds.add(mod.id);
+    if (shareRuntimeUnits) {
+      const ffiGraph = loadSourceGraph(
+        workspace.inputs,
+        workspace.mappings,
+        filteredRoots,
+        workspace.graphCache,
+      );
+      if (ffiGraph.ok) {
+        for (const mod of ffiGraph.value)
+          if (mod !== undefined) ffiModuleIds.add(mod.id);
+      } else {
+        for (const id of workspaceIds) ffiModuleIds.add(id);
+      }
     } else {
-      for (const mod of workspaceGraph.value)
-        if (mod !== undefined) ffiModuleIds.add(mod.id);
+      const ffiGraph = loadSourceGraphLoader(
+        workspace.inputs,
+        workspace.mappings,
+        filteredRoots,
+      );
+      if (ffiGraph.ok) {
+        for (const id of ffiGraph.value.ids)
+          if (id !== undefined) ffiModuleIds.add(id);
+      } else {
+        for (const id of workspaceIds) ffiModuleIds.add(id);
+      }
     }
     for (const id of localModuleIds) ffiModuleIds.add(id);
   }
@@ -1309,6 +1439,9 @@ export function runCompilerCli(
   // selects the file host (errno names and values) and the default target.
   const hostTarget = nativeHostTarget();
   const host = targetFileHost(hostTarget);
+  const oomMessageBytes = new TextEncoder().encode(
+    "compiler ran out of managed heap\n",
+  );
   function report(message: string): void {
     const bytes = new TextEncoder().encode(message + "\n");
     writeAll((buffer) => host.write(2, buffer), bytes);
@@ -1645,13 +1778,15 @@ export function runCompilerCli(
     }
     return 0;
   } catch (error) {
-    if (typeof error === "string") report(error);
-    else if (typeof error === "function")
-      report("compiler ran out of managed heap");
-    else
+    if (typeof error === "function") {
+      writeAll((buffer) => host.write(2, buffer), oomMessageBytes);
+    } else if (typeof error === "string") {
+      report(error);
+    } else {
       report(
         "compiler threw an unexpected exception (typeof=" + typeof error + ")",
       );
+    }
     return 1;
   }
 }

@@ -328,6 +328,75 @@ export function selectX64ForeignRuntime(
   if (unsafe === undefined) return request;
   const sysv = foreignRuntimeModules.sysv;
   const loader = request.moduleLoader;
+  const dependencies = new Map<string, string>();
+  for (const [specifier, dependency] of unsafe.dependencies)
+    dependencies.set(specifier, dependency);
+  dependencies.set("./dynamic.ts", sysv);
+  const initialLoadLazy = loader?.loadLoaderWithRoot;
+  if (loader !== undefined && initialLoadLazy !== undefined) {
+    let base = loader;
+    if (!base.ids.includes(sysv)) {
+      const extended = initialLoadLazy(sysv);
+      if (extended === undefined)
+        return "linux-x86_64: the SysV dynamic FFI runtime source is missing";
+      if (!extended.ok) return extended.error.message;
+      base = extended.value;
+    }
+    function wrapLazy(inner: SourceModuleLoader): SourceModuleLoader {
+      const innerSourceDeps = inner.sourceDependencies;
+      const innerLoadWithRoot = inner.loadWithRoot;
+      const innerLoadLoaderWithRoot = inner.loadLoaderWithRoot;
+      let wrapped: SourceModuleLoader = {
+        ids: inner.ids,
+        sourceDependencies: (moduleId) =>
+          moduleId === id
+            ? dependencies
+            : innerSourceDeps === undefined
+              ? undefined
+              : innerSourceDeps(moduleId),
+        load: (selected) => {
+          const loaded = inner.load(selected);
+          const rewritten: SourceModule[] = [];
+          for (const source of loaded) {
+            if (source === undefined) throw "FFI source invariant";
+            rewritten.push(
+              source.id === id ? { ...source, dependencies } : source,
+            );
+          }
+          return rewritten;
+        },
+      };
+      if (innerLoadWithRoot !== undefined) {
+        wrapped = {
+          ...wrapped,
+          loadWithRoot: (root) => {
+            const expanded = innerLoadWithRoot(root);
+            if (expanded === undefined || !expanded.ok) return expanded;
+            const rewritten: SourceModule[] = [];
+            for (const source of expanded.value) {
+              if (source === undefined) throw "FFI source invariant";
+              rewritten.push(
+                source.id === id ? { ...source, dependencies } : source,
+              );
+            }
+            return { ok: true, value: rewritten };
+          },
+        };
+      }
+      if (innerLoadLoaderWithRoot !== undefined) {
+        wrapped = {
+          ...wrapped,
+          loadLoaderWithRoot: (root) => {
+            const extended = innerLoadLoaderWithRoot(root);
+            if (extended === undefined || !extended.ok) return extended;
+            return { ok: true, value: wrapLazy(extended.value) };
+          },
+        };
+      }
+      return wrapped;
+    }
+    return { modules: [], moduleLoader: wrapLazy(base) };
+  }
   let available = requestModules(request);
   if (!available.some((source) => source?.id === sysv)) {
     const load = loader?.loadWithRoot;
@@ -337,10 +406,6 @@ export function selectX64ForeignRuntime(
     if (!expanded.ok) return expanded.error.message;
     available = expanded.value;
   }
-  const dependencies = new Map<string, string>();
-  for (const [specifier, dependency] of unsafe.dependencies)
-    dependencies.set(specifier, dependency);
-  dependencies.set("./dynamic.ts", sysv);
   const modules: SourceModule[] = [];
   for (const source of available) {
     if (source === undefined) throw "FFI source invariant";

@@ -14,6 +14,9 @@ import { writeAll } from "@tint/platform/io/sync";
 export interface BuildStorage {
   readonly policy: SpillPolicy;
   readonly byteBudget?: number;
+  /** Optional minimum IR size (blocks + instructions) required before this
+   * storage policy activates; smaller programs stay decoded in memory. */
+  readonly minIRSize?: number;
   readonly directory?: string;
   readonly files?: FileHost<number>;
   /** Optional fragment scheduling after native backend preparation. */
@@ -37,8 +40,12 @@ export function emissionStorage(
   irSize: number,
   threshold: number = automaticPackingSize,
 ): BuildStorage | undefined {
-  if (storage !== undefined)
-    return storage.policy === "memory" ? undefined : storage;
+  if (storage !== undefined) {
+    if (storage.policy === "memory") return undefined;
+    if (storage.minIRSize !== undefined && irSize <= storage.minIRSize)
+      return undefined;
+    return storage;
+  }
   if (irSize <= threshold) return undefined;
   return { policy: "budget", byteBudget: automaticResidentBytes };
 }

@@ -200,11 +200,14 @@ export function loadCompilerSourceGraph(
   );
   if (!initial.ok) return initial;
   const loader = initial.value;
-  return {
-    ok: true,
-    value: {
-      ids: loader.ids,
-      load: loader.load,
+  function wrapLoader(
+    base: SourceModuleLoader,
+    activeRoots: readonly string[],
+  ): SourceModuleLoader {
+    const baseSourceDeps = base.sourceDependencies;
+    let wrapped: SourceModuleLoader = {
+      ids: base.ids,
+      load: base.load,
       loadWithRoot: (root) => {
         if (!inputs.some((input) => input?.id === root)) return undefined;
         if (
@@ -214,11 +217,43 @@ export function loadCompilerSourceGraph(
           return loadSourceGraph(inputs, mappings, roots);
         if (root !== foreignRuntimeModules.sysv) return undefined;
         if (!roots.includes(root)) roots.push(root);
-        const additional = loader.ids.slice();
+        const additional = base.ids.slice();
         additional.push(root);
         return loadSourceGraph(inputs, mappings, additional);
       },
-    },
+      loadLoaderWithRoot: (root) => {
+        if (!inputs.some((input) => input?.id === root)) return undefined;
+        let nextRoots: string[];
+        if (
+          root === dynamicObjectRuntimeModule ||
+          isOptionalBuiltinRuntimeModule(root)
+        ) {
+          nextRoots = activeRoots.slice();
+          if (!nextRoots.includes(root)) nextRoots.push(root);
+        } else if (root === foreignRuntimeModules.sysv) {
+          if (!roots.includes(root)) roots.push(root);
+          nextRoots = activeRoots.slice();
+          if (!nextRoots.includes(root)) nextRoots.push(root);
+        } else {
+          return undefined;
+        }
+        const extended = loadSourceGraphLoader(inputs, mappings, nextRoots);
+        if (!extended.ok) return extended;
+        return { ok: true, value: wrapLoader(extended.value, nextRoots) };
+      },
+    };
+    if (baseSourceDeps !== undefined)
+      wrapped = { ...wrapped, sourceDependencies: baseSourceDeps };
+    return wrapped;
+  }
+  const initialRoots = roots.filter(
+    (root) =>
+      root !== dynamicObjectRuntimeModule &&
+      !isOptionalBuiltinRuntimeModule(root),
+  );
+  return {
+    ok: true,
+    value: wrapLoader(loader, initialRoots),
   };
 }
 /** File operations whose leaf C calls `tint:c/libsystem` declares
