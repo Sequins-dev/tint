@@ -73,8 +73,12 @@ chain, so "instance of C or a subclass" is a bounded family test.
 - **Unannotated fields** take the general two-word representation, because an
   inferred type is not a contract. Typed reads add a guarded fast path for the
   inferred type, which falls back to the general value.
-- **`declare` fields** and fields without an initializer start `undefined`,
-  tracked by initialization state, as the storage planner already does.
+- **`declare` fields** contribute typed instance or static property contracts
+  without emitting a runtime initializer or defining the own property with
+  `undefined` at construction (matching tsc with `useDefineForClassFields`).
+  Initialization analysis treats them like fields without an initializer, so
+  reads before assignment follow the existing unproven-field rules and
+  explicit-annotation contracts still apply on writes from any path.
 
 **Prototypes** are records holding method closures. Each method has one
 closure, created once per class definition, so identity is shared across
@@ -589,6 +593,17 @@ the base's fields at the base's offsets. The steps:
    shape to each class's resolved method (direct, inlinable entries per
    arm), with the full lookup as the fallback arm; a closed family with one
    implementation devirtualizes.
+6. **Abstract and `declare` members.** `abstract` classes retain
+   `abstract` methods, fields, getters, and setters in the AST with
+   `ambient: "abstract"` and no body/initializer (erased by
+   `eraseTypeSyntax`), contributing to the instance type without adding
+   prototype properties. Direct `new` on an abstract class is rejected
+   (TS2511), concrete subclasses must implement every inherited abstract
+   member (TS2515), and abstract-base method dispatch orders concrete
+   subclass layouts ahead of the uninstantiable abstract base layout so
+   template-method hierarchies devirtualize identically to concrete bases.
+   `declare` fields retain `ambient: "declare"` for contract and
+   initialization checking without emitting runtime field initializers.
 
 Each phase fails explicitly for what it does not cover:
 

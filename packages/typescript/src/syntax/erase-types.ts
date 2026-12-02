@@ -1,4 +1,6 @@
 import type {
+  ClassDefinition,
+  ClassElement,
   ExportBinding,
   Expression,
   ImportBinding,
@@ -90,9 +92,37 @@ export function eraseTypeSyntax(
     }
   }
   for (const name of keptImports) elided.delete(name);
+  function eraseClass(definition: ClassDefinition): ClassDefinition {
+    const hasAmbient = definition.elements.some(
+      (element) =>
+        element !== undefined &&
+        element.kind !== "static-block" &&
+        element.ambient !== undefined,
+    );
+    if (!hasAmbient && definition.abstract !== true) return definition;
+    const kept: ClassElement[] = [];
+    for (const element of definition.elements) {
+      if (element === undefined) throw "type erasure class invariant";
+      if (element.kind === "static-block" || element.ambient === undefined)
+        kept.push(element);
+    }
+    return {
+      ...definition,
+      abstract: undefined,
+      elements: kept,
+    };
+  }
   return rewriteModule(module, {
-    expression: (mapped: Expression, original: Expression): Expression =>
-      mapped.kind === "satisfies" ? mapped.expression : mapped,
+    expression: (mapped: Expression, original: Expression): Expression => {
+      if (mapped.kind === "satisfies") return mapped.expression;
+      if (mapped.kind === "class-expression") {
+        const definition = eraseClass(mapped.definition);
+        return definition === mapped.definition
+          ? mapped
+          : { ...mapped, definition };
+      }
+      return mapped;
+    },
     statement: (mapped: Statement, original: Statement): Statement => {
       const empty: Statement = {
         kind: "empty",
@@ -100,6 +130,12 @@ export function eraseTypeSyntax(
         end: mapped.end,
       };
       switch (mapped.kind) {
+        case "class": {
+          const definition = eraseClass(mapped.definition);
+          return definition === mapped.definition
+            ? mapped
+            : { ...mapped, definition };
+        }
         case "interface":
         case "type-alias":
           return empty;

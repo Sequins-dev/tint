@@ -450,6 +450,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
     const decoratorsValue = node.decorators;
     if (decoratorsValue === undefined) sink.put("u");
     else expressions(decoratorsValue);
+    flag(node.abstract);
     optionalText(node.name);
     generics(node.typeParameters);
     optionalExpression(node.heritage);
@@ -478,6 +479,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
     flag(node.private);
     flag(node.computed);
     flag(node.static);
+    optionalText(node.ambient);
     if (node.kind === "field") {
       flag(node.accessor);
       flag(node.readonly);
@@ -493,7 +495,9 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
     generics(node.typeParameters);
     parameters(node.parameters);
     optionalType(node.returnType);
-    block(node.body);
+    const nodeBody = node.body;
+    if (nodeBody === undefined) sink.put("u");
+    else block(nodeBody);
   }
   function clauses(values: readonly SwitchClause[]): void {
     sink.put("[");

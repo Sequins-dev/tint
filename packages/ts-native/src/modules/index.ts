@@ -918,6 +918,7 @@ export function linkModules(
                 if (element.typeParameters !== undefined)
                   noParameters = parameterSet(element.typeParameters, previous);
                 try {
+                  const elementBody = element.body;
                   return mark<ClassElement>(
                     {
                       ...element,
@@ -935,7 +936,10 @@ export function linkModules(
                         element.returnType === undefined
                           ? undefined
                           : type(element.returnType, noParameters),
-                      body: block(element.body),
+                      body:
+                        elementBody === undefined
+                          ? undefined
+                          : block(elementBody),
                     },
                     element,
                   );

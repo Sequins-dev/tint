@@ -1412,6 +1412,7 @@ function parseSource(
     declaration: boolean,
     classDecorators: readonly Expression[] = [],
     sourceStart?: number,
+    isAbstract: boolean = false,
   ): ClassDefinition {
     const previousStrict = strict;
     strict = true;
@@ -1448,8 +1449,9 @@ function parseSource(
         const start = current().start;
         const elementDecorators = decorators();
         // TypeScript member modifiers have no runtime meaning, except that
-        // `declare` and `abstract` members do not exist at runtime.
-        let ambient = false,
+        // `declare` and `abstract` members contribute contracts without
+        // emitting runtime properties, initializers, or prototype slots.
+        let ambient: "abstract" | "declare" | undefined,
           readonlyField = false;
         const memberModifiers = (): void => {
           while (
@@ -1466,7 +1468,8 @@ function parseSource(
             ) &&
             !current(1).lineBreakBefore
           ) {
-            if (at("declare") || at("abstract")) ambient = true;
+            if (at("abstract")) ambient = "abstract";
+            else if (at("declare")) ambient = "declare";
             if (at("readonly")) readonlyField = true;
             take();
           }
@@ -1665,8 +1668,24 @@ function parseSource(
               ? parameterProperties
               : undefined,
           );
-          if (ambient) {
-            if (eat(":")) type();
+          if (ambient !== undefined) {
+            if (
+              (methodKind === "get" && params.length !== 0) ||
+              (methodKind === "set" &&
+                (params.length !== 1 || params.some((p) => p.rest)))
+            )
+              fail(
+                "invalid class accessor parameter count",
+                "SYNTAX_ERROR",
+                key,
+              );
+            const returnType = eat(":") ? type() : undefined;
+            if (at("{"))
+              fail(
+                "abstract or ambient member cannot have a body",
+                "SYNTAX_ERROR",
+                key,
+              );
             semi();
             awaitContext = previousAwaitContext;
             yieldContext = previousYieldContext;
@@ -1675,6 +1694,24 @@ function parseSource(
             superCall = previousSuperCall;
             newTargetAllowed = previousNewTarget;
             staticAwait = previousStaticAwait;
+            elements.push({
+              kind: methodKind,
+              sourceStart,
+              decorators: elementDecorators,
+              generator,
+              async,
+              key,
+              ...(privateName ? { private: true } : {}),
+              computed,
+              static: isStatic,
+              ambient,
+              ...genericSyntax(generics),
+              parameters: params,
+              returnType,
+              body: undefined,
+              start,
+              end: end(),
+            });
             continue;
           }
           if (
@@ -1801,7 +1838,12 @@ function parseSource(
           newTargetAllowed = previousNewTarget;
           staticAwait = previousStaticAwait;
           semi();
-          if (ambient) continue;
+          if (ambient !== undefined && initializer !== undefined)
+            fail(
+              "ambient or abstract field cannot have an initializer",
+              "SYNTAX_ERROR",
+              initializer,
+            );
           elements.push({
             kind: "field",
             decorators: elementDecorators,
@@ -1811,6 +1853,7 @@ function parseSource(
             ...(readonlyField ? { readonly: true } : {}),
             ...(optional ? { optional: true } : {}),
             ...(definite ? { definite: true } : {}),
+            ...(ambient === undefined ? {} : { ambient }),
             computed,
             static: isStatic,
             type: annotation,
@@ -1825,6 +1868,7 @@ function parseSource(
         name: className,
         sourceStart,
         decorators: classDecorators,
+        ...(isAbstract ? { abstract: true } : {}),
         typeParameters: generics,
         heritage,
         ...(heritageTypeArguments.length === 0
@@ -3607,10 +3651,19 @@ function parseSource(
             at("async") && at("function", 1) && !current(1).lineBreakBefore;
           let value: Expression;
           let declaration = true;
-          if (language !== "javascript" && at("abstract") && at("class", 1))
+          let isAbstract = false;
+          if (language !== "javascript" && at("abstract") && at("class", 1)) {
             take();
+            isAbstract = true;
+          }
           if (eat("class")) {
-            const definition = classDefinition(start, false);
+            const definition = classDefinition(
+              start,
+              false,
+              [],
+              undefined,
+              isAbstract,
+            );
             value = { kind: "class-expression", definition, start, end: end() };
           } else if (asynchronous || at("function")) {
             if (asynchronous) take();
@@ -3681,6 +3734,7 @@ function parseSource(
         if (!allowDeclaration) fail("enum declaration requires a block");
         return enumDeclaration(begin, exported);
       }
+      let isAbstract = false;
       if (
         language !== "javascript" &&
         at("abstract") &&
@@ -3689,6 +3743,7 @@ function parseSource(
       ) {
         typescriptSyntax();
         take();
+        isAbstract = true;
       }
       const classDecorators = at("@") ? decorators() : undefined;
       if (classDecorators !== undefined && !at("class"))
@@ -3701,6 +3756,8 @@ function parseSource(
           exported ? classStart : begin,
           true,
           classDecorators,
+          undefined,
+          isAbstract,
         );
         const className = definition.name;
         if (className === undefined) throw "CLASS_NAME_INVARIANT";

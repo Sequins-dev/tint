@@ -13575,7 +13575,12 @@ function lowerScriptEntry(
     const privateNames = new Map<string, Expression>();
     for (const element of node.elements) {
       if (element === undefined) throw "CLASS_ELEMENT_INVARIANT";
-      if (element.kind === "static-block" || !element.private) continue;
+      if (
+        element.kind === "static-block" ||
+        element.ambient !== undefined ||
+        !element.private
+      )
+        continue;
       const key = element.key;
       if (key.kind !== "string") throw "PRIVATE_NAME_INVARIANT";
       if (!privateNames.has(key.value))
@@ -13721,7 +13726,8 @@ function lowerScriptEntry(
     let constructor: ClassElement | undefined;
     for (const element of node.elements) {
       if (element === undefined) throw "CLASS_ELEMENT_INVARIANT";
-      if (element.kind === "static-block") continue;
+      if (element.kind === "static-block" || element.ambient !== undefined)
+        continue;
       const key = element.key;
       if (
         element.kind === "method" &&
@@ -13748,20 +13754,17 @@ function lowerScriptEntry(
     let body: Expression = id("undefined", node),
       length = 0;
     if (constructor !== undefined && constructor.kind === "method") {
-      body = callable(
-        constructor.parameters,
-        constructor.body,
-        false,
-        constructor,
-        {
+      const ctorBody = constructor.body;
+      if (ctorBody !== undefined) {
+        body = callable(constructor.parameters, ctorBody, false, constructor, {
           raw: true,
           codeStrict: true,
           homeObject: prototype,
           derived: heritage !== undefined,
           baseConstructor: heritage === undefined,
-        },
-      );
-      length = expectedArgumentCount(constructor.parameters);
+        });
+        length = expectedArgumentCount(constructor.parameters);
+      }
     }
     const constructorArgs: Expression[] = [
       className === undefined
@@ -13823,6 +13826,7 @@ function lowerScriptEntry(
         });
         continue;
       }
+      if (element.ambient !== undefined) continue;
       const elementDecorators = decorated
         ? decoratorList(element.decorators, element)
         : id("undefined");
@@ -13834,6 +13838,8 @@ function lowerScriptEntry(
         ),
       );
       if (decorated && element.kind !== "field") {
+        const elementBody = element.body;
+        if (elementBody === undefined) throw "CLASS_METHOD_BODY_INVARIANT";
         const home = element.static ? result : prototype;
         const methodSpan: Span = {
           start: element.sourceStart ?? element.start,
@@ -13842,7 +13848,7 @@ function lowerScriptEntry(
         let method: Expression;
         if (element.generator || element.async) {
           method = temporary(
-            callable(element.parameters, element.body, false, methodSpan, {
+            callable(element.parameters, elementBody, false, methodSpan, {
               generator: element.generator,
               resultType: element.returnType,
               async: element.async,
@@ -13855,7 +13861,7 @@ function lowerScriptEntry(
         } else {
           const implementation = callable(
             element.parameters,
-            element.body,
+            elementBody,
             false,
             element,
             {
@@ -13963,13 +13969,15 @@ function lowerScriptEntry(
         continue;
       }
       if (element.kind !== "field") {
+        const elementBody = element.body;
+        if (elementBody === undefined) throw "CLASS_METHOD_BODY_INVARIANT";
         const methodSpan: Span = {
           start: element.sourceStart ?? element.start,
           end: element.end,
         };
         if (element.generator || element.async) {
           const method = temporary(
-            callable(element.parameters, element.body, false, methodSpan, {
+            callable(element.parameters, elementBody, false, methodSpan, {
               generator: element.generator,
               resultType: element.returnType,
               async: element.async,
@@ -14010,7 +14018,7 @@ function lowerScriptEntry(
         }
         const implementation = callable(
           element.parameters,
-          element.body,
+          elementBody,
           false,
           element,
           {
@@ -19822,8 +19830,10 @@ function collectMutatedGlobalChains(
           for (const m of stmt.definition.elements) {
             if (m === undefined) continue;
             if (m.kind === "static-block") pushStmt(m.body, active);
-            else if (m.kind === "method") pushStmt(m.body, true);
-            else if (m.kind === "field") pushExpr(m.initializer, true);
+            else if (m.kind === "method") {
+              const mBody = m.body;
+              if (mBody !== undefined) pushStmt(mBody, true);
+            } else if (m.kind === "field") pushExpr(m.initializer, true);
           }
           break;
         default:
@@ -19921,8 +19931,10 @@ function collectMutatedGlobalChains(
           for (const m of expr.definition.elements) {
             if (m === undefined) continue;
             if (m.kind === "static-block") pushStmt(m.body, active);
-            else if (m.kind === "method") pushStmt(m.body, true);
-            else if (m.kind === "field") pushExpr(m.initializer, true);
+            else if (m.kind === "method") {
+              const mBody = m.body;
+              if (mBody !== undefined) pushStmt(mBody, true);
+            } else if (m.kind === "field") pushExpr(m.initializer, true);
           }
           break;
         default:

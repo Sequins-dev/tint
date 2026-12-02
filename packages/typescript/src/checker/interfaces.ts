@@ -110,6 +110,12 @@ export interface ClassPrivateMember {
   /** Declaring element (getter if present, else setter for accessors). */
   readonly node: ClassElement;
 }
+export interface ClassAbstractMember {
+  readonly name: string;
+  readonly kind: "field" | "method" | "get" | "set";
+  readonly owner: string;
+  readonly node: ClassElement;
+}
 export interface ClassContract {
   readonly definition: ClassDefinition;
   readonly arguments: readonly number[];
@@ -120,6 +126,10 @@ export interface ClassContract {
   /** Private members declared directly on this class (never part of the public
    * structural instance/prototype/constructor properties). */
   readonly privateMembers?: readonly ClassPrivateMember[];
+  /** True for `abstract class` declarations/expressions (TS2511 prevents direct `new`). */
+  readonly abstract?: boolean | undefined;
+  /** Unimplemented abstract members required of concrete subclasses (TS2515). */
+  readonly abstractMembers?: readonly ClassAbstractMember[] | undefined;
   /** The base class's instance type (C2: single inheritance from a typed
    * class). The instance type lists the base's properties first, so a
    * derived layout is a prefix extension; prototype and constructor types
@@ -311,11 +321,29 @@ export function resolveInterfaceTypes(
     code: InterfaceError["code"],
     message: string,
     fallback?: InterfaceFallback,
+    preventsFallback?: boolean,
   ): never {
     const diagnostic: InterfaceError =
-      fallback === undefined
-        ? { start: node.start, end: node.end, code, message }
-        : { start: node.start, end: node.end, code, message, fallback };
+      fallback !== undefined
+        ? preventsFallback === true
+          ? {
+              start: node.start,
+              end: node.end,
+              code,
+              message,
+              fallback,
+              preventsFallback: true,
+            }
+          : { start: node.start, end: node.end, code, message, fallback }
+        : preventsFallback === true
+          ? {
+              start: node.start,
+              end: node.end,
+              code,
+              message,
+              preventsFallback: true,
+            }
+          : { start: node.start, end: node.end, code, message };
     error = diagnostic;
     throw abort;
   }
@@ -436,7 +464,9 @@ export function resolveInterfaceTypes(
               for (const p of el.parameters)
                 if (p !== undefined)
                   collectClassExpressionsInExpression(p.initializer);
-              collectClassExpressionsInStatement(el.body);
+              const elBody = el.body;
+              if (elBody !== undefined)
+                collectClassExpressionsInStatement(elBody);
             }
           }
         }
@@ -630,7 +660,9 @@ export function resolveInterfaceTypes(
               for (const p of el.parameters)
                 if (p !== undefined)
                   collectClassExpressionsInExpression(p.initializer);
-              collectClassExpressionsInStatement(el.body);
+              const elBody = el.body;
+              if (elBody !== undefined)
+                collectClassExpressionsInStatement(elBody);
             }
           }
         }
@@ -1066,7 +1098,8 @@ export function resolveInterfaceTypes(
         { name: "prototype", type: prototype, readonly: true },
       ],
       members: ClassMemberContract[] = [],
-      privateMembers: ClassPrivateMember[] = [];
+      privateMembers: ClassPrivateMember[] = [],
+      abstractMembers: ClassAbstractMember[] = [];
     // Accessor names with an own getter/setter (prefixed "static "
     // for the constructor side).
     const getters = new Set<string>(),
@@ -1082,7 +1115,41 @@ export function resolveInterfaceTypes(
       baseStaticGetters = new Set<string>(),
       baseStaticSetters = new Set<string>(),
       baseStaticAccessors = new Set<string>();
+    const className = definition.name ?? "";
+    function fulfillAbstract(
+      memberName: string,
+      kind: "field" | "method" | "get" | "set",
+    ): void {
+      for (let i = abstractMembers.length - 1; i >= 0; i--) {
+        const entry = abstractMembers[i];
+        if (
+          entry !== undefined &&
+          entry.name === memberName &&
+          entry.kind === kind
+        ) {
+          abstractMembers.splice(i, 1);
+        }
+      }
+    }
+    function recordAbstract(
+      memberName: string,
+      kind: "field" | "method" | "get" | "set",
+      node: ClassElement,
+    ): void {
+      fulfillAbstract(memberName, kind);
+      abstractMembers.push({
+        name: memberName,
+        kind,
+        owner: className,
+        node,
+      });
+    }
     if (base !== undefined) {
+      if (base.abstractMembers !== undefined) {
+        for (const am of base.abstractMembers) {
+          if (am !== undefined) abstractMembers.push(am);
+        }
+      }
       const baseInstance = types[canonical(base.instance)],
         basePrototype = types[canonical(base.prototype)],
         baseConstructor = types[canonical(base.constructor)];
@@ -1096,6 +1163,19 @@ export function resolveInterfaceTypes(
       // (a middle base class only keeps its own slots on its prototype/constructor).
       let cursor: ClassContract | undefined = base;
       while (cursor !== undefined) {
+        if (cursor.abstractMembers !== undefined) {
+          for (const am of cursor.abstractMembers) {
+            if (am === undefined) continue;
+            if (am.kind === "method") baseMethods.add(am.name);
+            else if (am.kind === "get") {
+              baseGetters.add(am.name);
+              baseAccessors.add(am.name);
+            } else if (am.kind === "set") {
+              baseSetters.add(am.name);
+              baseAccessors.add(am.name);
+            }
+          }
+        }
         const cursorProto = types[canonical(cursor.prototype)],
           cursorCtor = types[canonical(cursor.constructor)];
         if (cursorProto?.kind === "object") {
@@ -1168,6 +1248,40 @@ export function resolveInterfaceTypes(
           receiver: constructor,
         });
         continue;
+      }
+      if (member.ambient === "abstract") {
+        if (definition.abstract !== true)
+          fail(
+            member,
+            "INVALID_TYPE",
+            "Abstract members can only appear within an abstract class.",
+            undefined,
+            true,
+          );
+        if (member.static)
+          fail(
+            member,
+            "INVALID_TYPE",
+            "Static modifier cannot be used with abstract modifier.",
+            undefined,
+            true,
+          );
+        if (member.private)
+          fail(
+            member,
+            "INVALID_TYPE",
+            "Private identifiers cannot be abstract.",
+            undefined,
+            true,
+          );
+      } else if (member.ambient === "declare" && member.kind !== "field") {
+        fail(
+          member,
+          "INVALID_TYPE",
+          "'declare' modifier is only allowed on class fields.",
+          undefined,
+          true,
+        );
       }
       if (member.private) {
         const key = member.key;
@@ -1370,6 +1484,14 @@ export function resolveInterfaceTypes(
           type = add({ kind: "union", members: [type, 2] }, member);
       } else if (member.kind === "method") {
         if (!isStatic && name === "constructor") {
+          if (member.ambient !== undefined)
+            fail(
+              member,
+              "INVALID_TYPE",
+              "Constructor cannot be abstract or ambient.",
+              undefined,
+              true,
+            );
           if (construct !== undefined)
             fail(member, "INVALID_TYPE", "duplicate class constructor");
           construct = signature(member.parameters, instance, undefined, member);
@@ -1428,6 +1550,7 @@ export function resolveInterfaceTypes(
                 );
               fields.push(fieldProp);
             }
+            fulfillAbstract(propName, "field");
           }
           members.push({ node: member, type: construct, receiver: instance });
           parameters = outer;
@@ -1501,14 +1624,19 @@ export function resolveInterfaceTypes(
           };
         } else properties.push({ name, type: value, readonly: getter });
         same.add(key);
-        const slot: Property = {
-          name: classAccessorSlot(getter ? "get" : "set", name),
-          type,
-          readonly: false,
-        };
-        if (isStatic) statics.push(slot);
-        else prototypeFields.push(slot);
-        members.push({ node: member, type, receiver });
+        if (member.ambient === "abstract") {
+          recordAbstract(name, member.kind, member);
+        } else {
+          const slot: Property = {
+            name: classAccessorSlot(getter ? "get" : "set", name),
+            type,
+            readonly: false,
+          };
+          if (isStatic) statics.push(slot);
+          else prototypeFields.push(slot);
+          members.push({ node: member, type, receiver });
+          if (!isStatic) fulfillAbstract(name, member.kind);
+        }
         continue;
       }
       parameters = outer;
@@ -1547,8 +1675,13 @@ export function resolveInterfaceTypes(
         inherited.delete(name);
         for (let index = 0; index < fields.length; index++)
           if (fields[index]?.name === name) fields[index] = property;
-        if (member.kind === "method") prototypeFields.push(property);
-        members.push({ node: member, type, receiver });
+        if (member.ambient === "abstract") {
+          recordAbstract(name, member.kind, member);
+        } else {
+          if (member.kind === "method") prototypeFields.push(property);
+          members.push({ node: member, type, receiver });
+          fulfillAbstract(name, member.kind);
+        }
         continue;
       }
       if (isStatic && inheritedStatics.has(name)) {
@@ -1568,8 +1701,31 @@ export function resolveInterfaceTypes(
       if (properties.some((property) => property.name === name))
         fail(member, "INVALID_TYPE", "duplicate class property: " + name);
       properties.push(property);
-      if (!isStatic && member.kind === "method") prototypeFields.push(property);
-      members.push({ node: member, type, receiver });
+      if (member.ambient === "abstract") {
+        recordAbstract(name, member.kind, member);
+      } else {
+        if (!isStatic && member.kind === "method")
+          prototypeFields.push(property);
+        members.push({ node: member, type, receiver });
+        if (!isStatic) fulfillAbstract(name, member.kind);
+      }
+    }
+    if (definition.abstract !== true && abstractMembers.length > 0) {
+      const missing = abstractMembers[0];
+      if (missing !== undefined)
+        fail(
+          definition,
+          "INVALID_TYPE",
+          "Non-abstract class '" +
+            className +
+            "' does not implement inherited abstract member '" +
+            missing.name +
+            "' from class '" +
+            missing.owner +
+            "'.",
+          undefined,
+          true,
+        );
     }
     // An own accessor descriptor in ECMAScript shadows the entire base
     // descriptor rather than merging get/set across prototypes: an own setter
@@ -1638,6 +1794,8 @@ export function resolveInterfaceTypes(
       prototype,
       members,
       ...(privateMembers.length === 0 ? {} : { privateMembers }),
+      ...(definition.abstract === true ? { abstract: true } : {}),
+      ...(abstractMembers.length === 0 ? {} : { abstractMembers }),
       base: base === undefined ? undefined : base.instance,
     });
     const id = add(

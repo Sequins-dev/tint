@@ -116,6 +116,9 @@ export interface PlannedClassRecords {
   readonly prototypeNames: readonly string[];
   /** Instance field index to prototype field index; -1 means an own data field. */
   readonly inherited: readonly number[];
+  /** Abstract method names declared on this class or unimplemented from bases
+   * (no prototype slot on this class, optional own-shadow slot on instance). */
+  readonly abstractMethods: ReadonlySet<string>;
   /** Instance fields stored `undefined`-capable because code may read them
    * before their first assignment. */
   readonly unproven: readonly number[];
@@ -173,7 +176,14 @@ export function planClassRecords(
   // Accessor names have no own field.
   const unproven = new Set<string>(),
     instanceAccessors = new Set<string>(),
-    staticAccessors = new Set<string>();
+    staticAccessors = new Set<string>(),
+    abstractMethods = new Set<string>();
+  for (const am of contract.abstractMembers ?? []) {
+    if (am === undefined) continue;
+    if (am.kind === "method") abstractMethods.add(am.name);
+    else if (am.kind === "get" || am.kind === "set")
+      instanceAccessors.add(am.name);
+  }
   for (const member of contract.members) {
     if (member === undefined) throw "class member invariant";
     const element = member.node;
@@ -256,7 +266,11 @@ export function planClassRecords(
       if (name === undefined || through === undefined)
         throw "base instance name invariant";
       instanceNames.push(name);
-      inherited.push(through < 0 ? -1 : prototypeNames.indexOf(name));
+      inherited.push(
+        through < 0 && !base.abstractMethods.has(name)
+          ? -1
+          : prototypeNames.indexOf(name),
+      );
     }
     // A root base's hidden prototype pointer follows its named fields.
     while (instanceNames.length < base.instance.fields.length) {
@@ -276,10 +290,18 @@ export function planClassRecords(
       property.name === "constructor"
         ? -1
         : prototypeNames.indexOf(property.name);
+    const isAbstractMethod =
+      inheritedField < 0 && abstractMethods.has(property.name);
     let type: ScalarType | undefined =
-      inheritedField >= 0 ? "optional-reference" : encoding(property.type);
+      inheritedField >= 0 || isAbstractMethod
+        ? "optional-reference"
+        : encoding(property.type);
     if (type === undefined) fail("unsupported class instance storage");
-    if (inheritedField < 0 && unproven.has(property.name)) {
+    if (
+      inheritedField < 0 &&
+      !isAbstractMethod &&
+      unproven.has(property.name)
+    ) {
       if (type === "number") type = "optional-number";
       else if (type === "string") type = "optional-string";
       else if (type === "boolean") type = "optional-boolean";
@@ -293,6 +315,7 @@ export function planClassRecords(
     // it is not defined yet.
     const deletable =
       inheritedField < 0 &&
+      !isAbstractMethod &&
       [
         "optional-number",
         "optional-boolean",
@@ -306,11 +329,11 @@ export function planClassRecords(
       // `readonly` is checked by TypeScript only: the property is writable
       // (untyped code and the constructor body assign it).
       mutable: true,
-      optional: inheritedField >= 0 || deletable,
+      optional: inheritedField >= 0 || isAbstractMethod || deletable,
       // Other own data fields are assigned during construction, and the
       // checker proves no read precedes the assignment
       // (class-initialization.ts), so they carry no state.
-      deferred: inheritedField < 0 && !deletable,
+      deferred: inheritedField < 0 && !isAbstractMethod && !deletable,
     });
   }
   function holdsUndefinedType(type: ScalarType): boolean {
@@ -668,6 +691,9 @@ export function planClassRecords(
       staticsFields++;
       continue;
     }
+    // Ambient (`declare` / `abstract`) members emit no runtime closure,
+    // prototype property, or field initializer.
+    if (element.ambient !== undefined) continue;
     if (element.private === true) {
       const key = element.key;
       if (key.kind !== "string") fail("private member key invariant");
@@ -931,6 +957,7 @@ export function planClassRecords(
     instanceNames,
     prototypeNames,
     inherited,
+    abstractMethods,
     unproven: unprovenFields,
     accessors,
     prototypeField,

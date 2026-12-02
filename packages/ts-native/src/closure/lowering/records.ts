@@ -1777,6 +1777,7 @@ export function createRecordContracts(
       base: number | undefined;
     }
   >();
+  const abstractClassInstances = new Set<number>();
   for (const contract of checked.classes) {
     if (contract === undefined) throw "class storage contract invariant";
     const baseType = contract.base,
@@ -1837,6 +1838,7 @@ export function createRecordContracts(
         setType: classAccessorType(contract, accessor.name, "set", false),
       });
     }
+    if (contract.abstract === true) abstractClassInstances.add(instance);
     for (const type of [contract.instance, contract.prototype]) {
       if (type === undefined) throw "class storage type invariant";
       let shapes = classShapes[type];
@@ -1846,12 +1848,24 @@ export function createRecordContracts(
       }
       shapes.push(type === contract.instance ? instance : prototype);
     }
-    // A base-typed value may hold any instance of its family.
+    // A base-typed value may hold any instance of its family. Keep abstract
+    // base layouts after concrete subclasses so polymorphic dispatch tests
+    // concrete implementations first.
     let ancestor = baseType;
     while (ancestor !== undefined) {
       const shapes = classShapes[ancestor];
       if (shapes === undefined) throw "base class shape invariant";
-      shapes.push(instance);
+      if (contract.abstract === true) {
+        shapes.push(instance);
+      } else {
+        let insertAt = shapes.length;
+        while (
+          insertAt > 0 &&
+          abstractClassInstances.has(shapes[insertAt - 1] ?? -1)
+        )
+          insertAt--;
+        shapes.splice(insertAt, 0, instance);
+      }
       ancestor = plannedClasses.get(ancestor)?.base;
     }
     const constructorState = records.length;

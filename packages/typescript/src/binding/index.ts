@@ -908,7 +908,12 @@ function bindProgram(
     const names = new Map<string, number>();
     for (const element of node.elements) {
       if (element === undefined) throw "CLASS_ELEMENT_INVARIANT";
-      if (element.kind === "static-block" || !element.private) continue;
+      if (
+        element.kind === "static-block" ||
+        element.ambient !== undefined ||
+        !element.private
+      )
+        continue;
       const key = element.key;
       if (key.kind !== "string") throw "PRIVATE_NAME_INVARIANT";
       const mask =
@@ -943,14 +948,17 @@ function bindProgram(
           fn(element, [], element.body, local, false, true);
           continue;
         }
+        if (element.ambient !== undefined) continue;
         for (const decorator of element.decorators ?? []) {
           if (decorator === undefined) throw "ELEMENT_DECORATOR_INVARIANT";
           expr(decorator, local);
         }
         if (element.computed) expr(element.key, local);
-        if (element.kind !== "field")
-          fn(element, element.parameters, element.body, local, false);
-        else if (element.initializer !== undefined)
+        if (element.kind !== "field") {
+          const elementBody = element.body;
+          if (elementBody !== undefined)
+            fn(element, element.parameters, elementBody, local, false);
+        } else if (element.initializer !== undefined)
           fn(element, [], element.initializer, local, false, true);
       }
     } finally {
