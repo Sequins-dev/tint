@@ -141,24 +141,46 @@ test("1-byte edit to tools/test262-native-run.ts invalidates only test262HostSha
   );
 });
 
-test("1-byte edit to tools/gate/prebuild-native.ts invalidates only fixtureCacheSha256", () => {
+test("1-byte edit to tools/gate/prebuild-native.ts, tools/node-crypto-conformance.ts, or nodeSourceSha256 invalidates only fixtureCacheSha256", () => {
   const singleTarget = [defaultCiTargets[0]!];
-  const updated = computeCiCacheKeys({
+  const id = singleTarget[0]!.id;
+  for (const file of [
+    "tools/gate/prebuild-native.ts",
+    "tools/node-crypto-conformance.ts",
+  ]) {
+    const updated = computeCiCacheKeys({
+      targets: singleTarget,
+      test262Sha: "test-pinned-sha",
+      fileOverrides: mutate(file),
+    });
+    assert.equal(
+      updated.targets[id]!.compilerSha256,
+      baseline.targets[id]!.compilerSha256,
+    );
+    assert.equal(
+      updated.targets[id]!.test262HostSha256,
+      baseline.targets[id]!.test262HostSha256,
+    );
+    assert.notEqual(
+      updated.targets[id]!.fixtureCacheSha256,
+      baseline.targets[id]!.fixtureCacheSha256,
+    );
+  }
+  const updatedTarball = computeCiCacheKeys({
     targets: singleTarget,
     test262Sha: "test-pinned-sha",
-    fileOverrides: mutate("tools/gate/prebuild-native.ts"),
+    nodeSourceSha256: "different-node-tarball-sha",
   });
-  const id = singleTarget[0]!.id;
   assert.equal(
-    updated.targets[id]!.compilerSha256,
+    updatedTarball.targets[id]!.compilerSha256,
     baseline.targets[id]!.compilerSha256,
   );
   assert.equal(
-    updated.targets[id]!.test262HostSha256,
+    updatedTarball.targets[id]!.test262HostSha256,
     baseline.targets[id]!.test262HostSha256,
   );
   assert.notEqual(
-    updated.targets[id]!.fixtureCacheSha256,
+    updatedTarball.targets[id]!.fixtureCacheSha256,
     baseline.targets[id]!.fixtureCacheSha256,
   );
 });

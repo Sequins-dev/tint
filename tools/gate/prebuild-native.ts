@@ -48,6 +48,14 @@ const allTasks: readonly PrebuildTask[] = [
     ],
   },
   {
+    name: "node-crypto-conformance-suite",
+    args: [
+      "--input-type=module",
+      "-e",
+      'import { rmSync } from "node:fs"; import { dirname } from "node:path"; import { prepareCryptoConformanceFixture } from "./tools/node-crypto-native-conformance.ts"; const root = process.env.TINT_CI_NODE_SOURCE_ROOT; if (root) { const prepared = prepareCryptoConformanceFixture(root); if (prepared) rmSync(dirname(prepared.image), { recursive: true, force: true }); }',
+    ],
+  },
+  {
     name: "general-realm-suite",
     args: ["--test", "tools/native-general-elements.test.ts"],
   },

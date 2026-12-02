@@ -36,6 +36,16 @@ bootstrap() {
   echo bootstrap=0
 }
 
+# bootstrap_js_lower RESOURCE [TARGET]: cross-compiles sibling tint-js-lower
+# with the Node-hosted compiler from the frozen stage-1 source snapshot so
+# native-prebuild and native shards can run in parallel with stage2 fixpoint.
+bootstrap_js_lower() {
+  run_step js-lower "$1" env TZ=UTC node tools/bootstrap-compiler.ts \
+    "$gate_output/tint-js-lower" --js-lower ${2:+--target "$2"}
+  test -s "$gate_output/tint-js-lower"
+  echo js-lower=0
+}
+
 # Stage 1 builds stage 2 from the same snapshot under LLDB. Stage 1 is the
 # Node-hosted pipeline's output, so stage1 == stage2 shows that the native
 # compiler reproduces the Node-hosted build of itself byte for byte.

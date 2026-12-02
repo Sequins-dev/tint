@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 20
     env:
       TEST262_SHA: 91c70759363c46557b694792bf34a2551a7af5ba
+      TINT_CI_NODE_SOURCE_SHA256: 60c6cdf11c3e9d5932fccd0eafae77f1152661584e129047684cb8646f228d3e
       TINT_CI_FULL: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     outputs:
       build-bundle-sha256: ${{ steps.gate.outputs.build-bundle-sha256 }}

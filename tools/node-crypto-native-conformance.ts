@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import { nativeArtifact, runNativeBatch } from "./native-target-runner.ts";
-import { prepareHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import { extractCryptoCases } from "./node-crypto-conformance.ts";
 
 type Cases = ReturnType<typeof extractCryptoCases>;
@@ -139,106 +140,157 @@ return failed === 0 ? 42 : failed; }
 `;
 }
 
-const [root, output] = process.argv.slice(2);
-assert.ok(
-  root && output,
-  "Usage: node tools/node-crypto-native-conformance.ts <node-source> <report-path>",
-);
-const target = nativeFixtureTarget().name;
-const selected = extractCryptoCases(root);
-const files = [...new Set(selected.map(({ file }) => file))];
-const cases = new Map(
-  files.map((file) => [file, selected.filter((item) => item.file === file)]),
-);
-const buildErrors: { file: string; error: string }[] = [];
-const jobs: {
-  readonly file: string;
-  readonly artifact: ReturnType<typeof nativeArtifact>;
-  readonly args: readonly string[];
-  readonly timeoutMs: number;
-}[] = [];
-if (cases.size > 0) {
-  try {
-    const image = prepareHostedFixture(
-      suiteFixtureSource(cases),
-      "node-crypto-conformance-suite",
-      [
-        ["node:buffer", "packages/native-runtime/src/node/buffer.ts"],
-        ["node:process", "packages/native-runtime/src/node/process.ts"],
-      ],
-      [],
-      [],
-      [],
-      {
-        nodeCrypto: "esm",
-        managedBytes: 67108864,
-        allocationCapacity: 1048576,
-      },
-    );
-    const artifact = nativeArtifact(target, image, image + ".manifest.json");
-    for (const file of cases.keys()) {
-      jobs.push({
-        file,
-        artifact,
-        args: [file],
-        timeoutMs: 30000,
-      });
+export function prepareCryptoConformanceFixture(root: string):
+  | {
+      readonly image: string;
+      readonly cases: ReadonlyMap<string, Cases>;
+      readonly selected: Cases;
     }
-  } catch (error) {
-    for (const file of cases.keys())
-      buildErrors.push({ file, error: String(error) });
+  | undefined {
+  const selected = extractCryptoCases(root);
+  const files = [...new Set(selected.map(({ file }) => file))];
+  const cases = new Map(
+    files.map((file) => [file, selected.filter((item) => item.file === file)]),
+  );
+  if (cases.size === 0) return undefined;
+  const source = suiteFixtureSource(cases);
+  const image = sharedFixtureImage(
+    "node-crypto-conformance-suite",
+    [source],
+    () =>
+      prepareHostedFixture(
+        source,
+        "node-crypto-conformance-suite",
+        [
+          ["node:buffer", "packages/native-runtime/src/node/buffer.ts"],
+          ["node:process", "packages/native-runtime/src/node/process.ts"],
+        ],
+        [],
+        [],
+        [],
+        {
+          nodeCrypto: "esm",
+          managedBytes: 67108864,
+          allocationCapacity: 1048576,
+        },
+      ),
+  );
+  return { image, cases, selected };
+}
+
+if (import.meta.main) {
+  const [root, output] = process.argv.slice(2);
+  assert.ok(
+    root && output,
+    "Usage: node tools/node-crypto-native-conformance.ts <node-source> <report-path>",
+  );
+  const target = nativeFixtureTarget().name;
+  const selected = extractCryptoCases(root);
+  const files = [...new Set(selected.map(({ file }) => file))];
+  const cases = new Map(
+    files.map((file) => [file, selected.filter((item) => item.file === file)]),
+  );
+  const buildErrors: { file: string; error: string }[] = [];
+  const jobs: {
+    readonly file: string;
+    readonly artifact: ReturnType<typeof nativeArtifact>;
+    readonly args: readonly string[];
+    readonly timeoutMs: number;
+  }[] = [];
+  let imageDirectory: string | undefined;
+  if (cases.size > 0) {
+    try {
+      const prepared = prepareCryptoConformanceFixture(root);
+      if (prepared !== undefined) {
+        imageDirectory = dirname(prepared.image);
+        const artifact = nativeArtifact(
+          target,
+          prepared.image,
+          prepared.image + ".manifest.json",
+        );
+        for (const file of cases.keys()) {
+          jobs.push({
+            file,
+            artifact,
+            args: [file],
+            timeoutMs: 30000,
+          });
+        }
+      }
+    } catch (error) {
+      for (const file of cases.keys())
+        buildErrors.push({ file, error: String(error) });
+    }
+  }
+  try {
+    const observations = runNativeBatch(jobs, {
+      ...process.env,
+      TINT_LINUX_DEBUGGER_LAUNCH: "lldb",
+      ...(process.platform === "linux" &&
+      process.arch === "x64" &&
+      process.env.TINT_NATIVE_RUNNER === undefined
+        ? { TINT_NATIVE_RUNNER: "x64-local" }
+        : {}),
+    });
+    const results = jobs.map(({ file }, index) => {
+      const observation = observations[index];
+      assert.ok(observation, file);
+      const groups = cases.get(file);
+      assert.ok(groups, file);
+      const expected = groups.map(caseName);
+      const seen = observation.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("PASS "))
+        .map((line) => line.slice(5));
+      const missing = expected.filter((name) => !seen.includes(name));
+      const unexpected = seen.filter((name) => !expected.includes(name));
+      const valid =
+        observation.kind === "exited" &&
+        observation.status === 42 &&
+        seen.length === expected.length &&
+        missing.length === 0 &&
+        unexpected.length === 0;
+      return {
+        file,
+        selected: expected.length,
+        passed: expected.length - missing.length,
+        missing,
+        unexpected,
+        valid,
+        observation,
+      };
+    });
+    const passed = results.reduce((total, result) => total + result.passed, 0);
+    const valid =
+      buildErrors.length === 0 && results.every((result) => result.valid);
+    writeFileSync(
+      output,
+      JSON.stringify(
+        {
+          target,
+          selected: selected.length,
+          passed,
+          valid,
+          buildErrors,
+          results,
+        },
+        null,
+        2,
+      ) + "\n",
+      { flag: "wx" },
+    );
+    console.error(
+      target +
+        " passed " +
+        passed +
+        "/" +
+        selected.length +
+        " crypto case groups",
+    );
+    process.exitCode = Number(!valid);
+  } finally {
+    if (imageDirectory !== undefined) {
+      rmSync(imageDirectory, { recursive: true, force: true });
+    }
   }
 }
-const observations = runNativeBatch(jobs, {
-  ...process.env,
-  TINT_LINUX_DEBUGGER_LAUNCH: "lldb",
-  ...(process.platform === "linux" &&
-  process.arch === "x64" &&
-  process.env.TINT_NATIVE_RUNNER === undefined
-    ? { TINT_NATIVE_RUNNER: "x64-local" }
-    : {}),
-});
-const results = jobs.map(({ file }, index) => {
-  const observation = observations[index];
-  assert.ok(observation, file);
-  const groups = cases.get(file);
-  assert.ok(groups, file);
-  const expected = groups.map(caseName);
-  const seen = observation.stdout
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("PASS "))
-    .map((line) => line.slice(5));
-  const missing = expected.filter((name) => !seen.includes(name));
-  const unexpected = seen.filter((name) => !expected.includes(name));
-  const valid =
-    observation.kind === "exited" &&
-    observation.status === 42 &&
-    seen.length === expected.length &&
-    missing.length === 0 &&
-    unexpected.length === 0;
-  return {
-    file,
-    selected: expected.length,
-    passed: expected.length - missing.length,
-    missing,
-    unexpected,
-    valid,
-    observation,
-  };
-});
-const passed = results.reduce((total, result) => total + result.passed, 0);
-const valid =
-  buildErrors.length === 0 && results.every((result) => result.valid);
-writeFileSync(
-  output,
-  JSON.stringify(
-    { target, selected: selected.length, passed, valid, buildErrors, results },
-    null,
-    2,
-  ) + "\n",
-  { flag: "wx" },
-);
-console.error(
-  target + " passed " + passed + "/" + selected.length + " crypto case groups",
-);
-process.exitCode = Number(!valid);

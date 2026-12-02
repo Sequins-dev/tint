@@ -72,6 +72,7 @@ export interface ComputeCiCacheKeysOptions {
   readonly targets?: readonly CiTargetSpec[];
   readonly nodeVersion?: string;
   readonly test262Sha?: string;
+  readonly nodeSourceSha256?: string;
   /** In-memory overrides keyed by POSIX repo-relative paths (for unit tests). */
   readonly fileOverrides?: ReadonlyMap<string, Uint8Array | string>;
 }
@@ -238,6 +239,7 @@ const fixturePrebuildToolEntries = [
   "tools/node-core-suite.ts",
   "tools/node-net-suite.ts",
   "tools/build-node-crypto-async-fixture.ts",
+  "tools/node-crypto-native-conformance.ts",
   "tools/devtools-fixture.ts",
   "tools/node-vm-runtime.test.ts",
   "tools/native-general-elements.test.ts",
@@ -251,6 +253,8 @@ export function computeCiCacheKeys(
   const targets = options.targets ?? defaultCiTargets;
   const nodeVersion = options.nodeVersion ?? process.version;
   const test262Sha = options.test262Sha ?? process.env.TEST262_SHA ?? "";
+  const nodeSourceSha256 =
+    options.nodeSourceSha256 ?? process.env.TINT_CI_NODE_SOURCE_SHA256 ?? "";
   const overrides = options.fileOverrides;
 
   const baseSnapshot = applyOverridesToSnapshot(
@@ -486,7 +490,7 @@ export function computeCiCacheKeys(
     );
     const test262HostSha256 = test262Hash.digest("hex");
 
-    // 3. Fixture prebuild cache key (exact workspace sources + compiler + prebuild suites).
+    // 3. Fixture prebuild cache key (exact workspace sources + compiler + prebuild suites + pinned Node source SHA).
     const fixtureHash = createHash("sha256");
     fixtureHash.update(
       JSON.stringify([
@@ -495,6 +499,7 @@ export function computeCiCacheKeys(
         target.name,
         compilerSha256,
         workspaceIdentity.sha256,
+        nodeSourceSha256,
       ]),
     );
     hashFileList(

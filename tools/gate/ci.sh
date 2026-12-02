@@ -5,7 +5,7 @@
 # See docs/validation-gate.md.
 set -eu
 usage() {
-  echo 'Usage: ci.sh static|bootstrap [TARGET]|fixpoint|tests SHARD|host-tests|native-prebuild|native SHARD|test262-host|test262' >&2
+  echo 'Usage: ci.sh static|bootstrap [TARGET]|js-lower [TARGET]|fixpoint|cache-compiler|tests SHARD|host-tests|native-prebuild|native SHARD|test262-host|test262' >&2
   exit 2
 }
 job=${1:-}
@@ -189,6 +189,26 @@ case "$job" in
       pack stage1 "$gate_output" stage1 source
     fi
     ;;
+  js-lower)
+    # Cross-compiles tint-js-lower from bootstrap's frozen source snapshot on
+    # the bootstrap runner in parallel with fixpoint, packing stage1 +
+    # tint-js-lower into native-compiler.tar (without writing a fixpoint cache
+    # attestation; cache-compiler writes and saves that only after fixpoint passes).
+    test "$#" -le 1 || usage
+    ensure_build
+    unpack stage1 "${TINT_CI_STAGE1_BUNDLE_SHA256:-}" "$gate_output"
+    stage1_actual=$(sha256 "$gate_output/stage1")
+    if [ "$stage1_actual" != "${TINT_CI_STAGE1_SHA256:-}" ]; then
+      printf 'stage1 has SHA-256 %s; the bootstrap job reported %s.\n' \
+        "$stage1_actual" "${TINT_CI_STAGE1_SHA256:-}" >&2
+      exit 1
+    fi
+    echo "stage1 sha256=$stage1_actual verified"
+    bootstrap_js_lower unlocked "${1:-}"
+    js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
+    output js-lower-sha256 "$js_lower_sha"
+    pack native-compiler "$gate_output" stage1 tint-js-lower
+    ;;
   fixpoint)
     test "$#" -eq 0 || usage
     unpack stage1 "${TINT_CI_STAGE1_BUNDLE_SHA256:-}" "$gate_output"
@@ -200,24 +220,32 @@ case "$job" in
     fi
     echo "stage1 sha256=$stage1_actual verified"
     fixpoint "$lldb_resource"
-    build_js_lower "$lldb_resource"
-    js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
-    output js-lower-sha256 "$js_lower_sha"
-    if [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ]; then
-      node tools/gate/ci-cache-keys.ts write-compiler-attestation \
-        "$gate_output" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" \
-        "$gate_output/stage1" "$gate_output/tint-js-lower"
-      if [ -n "${TINT_CI_COMPILER_CACHE_DIR:-}" ]; then
-        mkdir -p "$TINT_CI_COMPILER_CACHE_DIR"
-        cp "$gate_output/stage1" "$TINT_CI_COMPILER_CACHE_DIR/stage1"
-        cp "$gate_output/tint-js-lower" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
-        cp "$gate_output/attestation.json" "$TINT_CI_COMPILER_CACHE_DIR/attestation.json"
-        cache_log "cache native-compiler SAVE target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_actual js_lower_sha256=$js_lower_sha"
-      fi
-      pack native-compiler "$gate_output" stage1 tint-js-lower attestation.json
-    else
-      pack native-compiler "$gate_output" stage1 tint-js-lower
+    ;;
+  cache-compiler)
+    # Runs only after bootstrap, js-lower, AND fixpoint (stage1 == stage2) all
+    # succeed. Verifies both binary SHA-256s and stages the attested cache dir.
+    test "$#" -eq 0 || usage
+    unpack native-compiler "${TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256:-}" "$gate_output"
+    stage1_actual=$(sha256 "$gate_output/stage1")
+    if [ "$stage1_actual" != "${TINT_CI_STAGE1_SHA256:-}" ]; then
+      printf 'stage1 has SHA-256 %s; the bootstrap job reported %s.\n' \
+        "$stage1_actual" "${TINT_CI_STAGE1_SHA256:-}" >&2
+      exit 1
     fi
+    js_lower_actual=$(sha256 "$gate_output/tint-js-lower")
+    if [ "$js_lower_actual" != "${TINT_CI_JS_LOWER_SHA256:-}" ]; then
+      printf 'tint-js-lower has SHA-256 %s; the js-lower job reported %s.\n' \
+        "$js_lower_actual" "${TINT_CI_JS_LOWER_SHA256:-}" >&2
+      exit 1
+    fi
+    mkdir -p "$TINT_CI_COMPILER_CACHE_DIR"
+    cp "$gate_output/stage1" "$TINT_CI_COMPILER_CACHE_DIR/stage1"
+    cp "$gate_output/tint-js-lower" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
+    chmod +x "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
+    node tools/gate/ci-cache-keys.ts write-compiler-attestation \
+      "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" \
+      "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
+    cache_log "cache native-compiler SAVE target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_actual js_lower_sha256=$js_lower_actual fixpoint_verified=true"
     ;;
   tests)
     test "$#" -eq 1 || usage
