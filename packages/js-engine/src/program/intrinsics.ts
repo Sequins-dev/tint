@@ -178,6 +178,7 @@ export function createGeneralIntrinsicPlan(): {
         (element.kind === "method" ||
           element.kind === "get" ||
           element.kind === "set") &&
+        element.ambient === undefined &&
         element.async === true
       )
         add("installPromiseIntrinsics");

@@ -419,3 +419,88 @@ test("private fields track definite initialization separately from unproven earl
     ["#x"],
   );
 });
+
+test("abstract classes support template-method hierarchies and enforce TS2511 / TS2515", () => {
+  // Template-method pattern, abstract fields, abstract getters/setters, and
+  // multi-level abstract inheritance all check cleanly on the typed path.
+  for (const source of [
+    `abstract class Shape {
+      abstract area(): number;
+      scaled(k: number): number { return this.area() * k; }
+    }
+    class Circle extends Shape {
+      constructor(readonly r: number) { super(); }
+      area(): number { return 3 * this.r * this.r; }
+    }
+    function run(s: Shape): number { return s.scaled(2) + new Circle(4).area(); }`,
+    `abstract class Base {
+      abstract readonly x: number;
+      abstract get label(): string;
+      read(): number { return this.x + this.label.length; }
+    }
+    abstract class Mid extends Base {
+      get label(): string { return "mid"; }
+    }
+    class Leaf extends Mid {
+      constructor(readonly x: number) { super(); }
+    }
+    function run(): number { return new Leaf(5).read(); }`,
+  ]) {
+    const result = check(source);
+    assert.ok(result.ok, JSON.stringify({ source, result }));
+  }
+
+  // TS2511: cannot instantiate an abstract class directly or through an alias.
+  for (const source of [
+    "abstract class A { abstract m(): number; } const a = new A();",
+    "abstract class A {} const C = A; const a = new C();",
+  ]) {
+    const result = check(source);
+    assert.equal(result.ok, false, source);
+    if (!result.ok) {
+      assert.equal(result.error.code, "TS2511", source);
+      assert.equal(result.error.preventsFallback, true, source);
+    }
+  }
+
+  // TS2515: concrete subclass missing an inherited abstract member.
+  for (const source of [
+    "abstract class A { abstract m(): number; } class B extends A {}",
+    "abstract class A { abstract x: number; } class B extends A {}",
+    "abstract class A { abstract get g(): number; } class B extends A {}",
+    "abstract class A { abstract m(): number; } abstract class B extends A {} class C extends B {}",
+  ]) {
+    const result = check(source);
+    assert.equal(result.ok, false, source);
+    if (!result.ok) {
+      assert.equal(result.error.preventsFallback, true, source);
+      assert.match(
+        result.error.message,
+        /does not implement inherited abstract member/,
+      );
+    }
+  }
+
+  // Abstract members in a non-abstract class are rejected as type errors.
+  const badAbstract = check("class C { abstract m(): number; }");
+  assert.equal(badAbstract.ok, false);
+  if (!badAbstract.ok) {
+    assert.equal(badAbstract.error.preventsFallback, true);
+    assert.match(badAbstract.error.message, /Abstract members can only appear/);
+  }
+});
+
+test("declare fields contribute typed contracts and initialization analysis without runtime initializers", () => {
+  for (const source of [
+    "class Box { declare x: number; constructor(v: number) { this.x = v; } get(): number { return this.x; } }",
+    "class Opt { declare tag?: string; set(t: string): void { this.tag = t; } }",
+    "class Base { x: number = 10; } class Sub extends Base { declare x: number; read(): number { return this.x; } }",
+  ]) {
+    const result = check(source);
+    assert.ok(result.ok, JSON.stringify({ source, result }));
+  }
+  const badWrite = check(
+    "class Box { declare x: number; constructor() { this.x = 'bad'; } }",
+  );
+  assert.equal(badWrite.ok, false);
+});

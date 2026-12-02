@@ -2300,4 +2300,81 @@ export function run() {
   return accept(ps[9]);
 }`,
   },
+  {
+    name: "explicit-abstract-member",
+    typed: `abstract class Shape {
+  abstract area(): number;
+  abstract get weight(): number;
+  scaled(k: number): number { return this.area() * k + this.weight; }
+}
+class Rect extends Shape {
+  constructor(readonly w: number, readonly h: number) { super(); }
+  area(): number { return this.w * this.h; }
+  get weight(): number { return 2; }
+}
+class Tri extends Shape {
+  constructor(readonly b: number, readonly h: number) { super(); }
+  area(): number { return 0.5 * this.b * this.h; }
+  get weight(): number { return 4; }
+}
+export function run(): number {
+  const shapes: Shape[] = [new Rect(3, 4), new Tri(6, 4)];
+  const a = shapes[0], b = shapes[1];
+  if (a === undefined || b === undefined) return 1;
+  return a.scaled(1) + b.scaled(2) === 42 ? 42 : 2;
+}`,
+    untyped: `class Shape {
+  scaled(k) { return this.area() * k + this.weight; }
+}
+class Rect extends Shape {
+  constructor(w, h) { super(); this.w = w; this.h = h; }
+  area() { return this.w * this.h; }
+  get weight() { return 2; }
+}
+class Tri extends Shape {
+  constructor(b, h) { super(); this.b = b; this.h = h; }
+  area() { return 0.5 * this.b * this.h; }
+  get weight() { return 4; }
+}
+export function run() {
+  const shapes = [new Rect(3, 4), new Tri(6, 4)];
+  return shapes[0].scaled(1) + shapes[1].scaled(2) === 42 ? 42 : 2;
+}`,
+  },
+  {
+    name: "explicit-declare-field",
+    typed: `class Base {
+  baseVal: number = 10;
+}
+class Box extends Base {
+  declare baseVal: number;
+  declare value: number;
+  declare opt?: number;
+  constructor(v: number) {
+    super();
+    this.value = v;
+  }
+}
+export function run(): number {
+  const box = new Box(32);
+  const optBefore = box.opt;
+  box.opt = 5;
+  return box.baseVal + box.value === 42 && optBefore === undefined && box.opt === 5 ? 42 : 1;
+}`,
+    untyped: `class Base {
+  baseVal = 10;
+}
+class Box extends Base {
+  constructor(v) {
+    super();
+    this.value = v;
+  }
+}
+export function run() {
+  const box = new Box(32);
+  const optBefore = box.opt;
+  box.opt = 5;
+  return box.baseVal + box.value === 42 && optBefore === undefined && box.opt === 5 ? 42 : 1;
+}`,
+  },
 ];

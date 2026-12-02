@@ -353,6 +353,8 @@ export function checkClassInitialization(
   /** Analyze a method body in place, in the current assigned state. */
   function invoke(method: ClassElement, site: Span): void {
     if (method.kind !== "method") throw "class method invariant";
+    const methodBody = method.body;
+    if (methodBody === undefined) throw "class method invariant";
     const name = literalPropertyName(method.key);
     if (name === undefined) throw "class method name invariant";
     if (++depth > 256)
@@ -371,7 +373,7 @@ export function checkClassInitialization(
           ready = before;
         }
       }
-      const normal = statement(method.body);
+      const normal = statement(methodBody);
       let after: Set<string> | undefined = normal ? ready : undefined;
       for (const exit of returns) {
         if (exit === undefined) throw "method exit invariant";
@@ -555,7 +557,12 @@ export function checkClassInitialization(
         if (!statement(member.body)) return false;
         continue;
       }
-      if (member.kind !== "field" || member.static !== mode) continue;
+      if (
+        member.kind !== "field" ||
+        member.static !== mode ||
+        member.ambient !== undefined
+      )
+        continue;
       const initializer = member.initializer;
       if (initializer !== undefined) {
         expression(initializer);
@@ -609,16 +616,19 @@ export function checkClassInitialization(
       if (mode || !derived || constructorMember === undefined)
         normal = runFieldInitializers(mode);
       if (!mode && constructorMember?.kind === "method") {
-        for (const parameter of constructorMember.parameters) {
-          if (parameter === undefined) throw "parameter invariant";
-          const initializer = parameter.initializer;
-          if (initializer !== undefined) {
-            const before = copy(ready);
-            expression(initializer);
-            ready = before;
+        const ctorBody = constructorMember.body;
+        if (ctorBody !== undefined) {
+          for (const parameter of constructorMember.parameters) {
+            if (parameter === undefined) throw "parameter invariant";
+            const initializer = parameter.initializer;
+            if (initializer !== undefined) {
+              const before = copy(ready);
+              expression(initializer);
+              ready = before;
+            }
           }
+          normal = statement(ctorBody);
         }
-        normal = statement(constructorMember.body);
       }
       if (normal) requireComplete(definition);
     }
@@ -652,6 +662,7 @@ export function constructorReadBeforeAssignment(
     if (
       element.kind === "method" &&
       !element.static &&
+      element.body !== undefined &&
       literalPropertyName(element.key) === "constructor"
     )
       body = element.body;
@@ -1065,7 +1076,8 @@ export function initializerReadBeforeInitialization(
   const fields: (ClassElement & { readonly kind: "field" })[] = [];
   for (const element of definition.elements) {
     if (element === undefined) throw "class member invariant";
-    if (element.kind === "field") fields.push(element);
+    if (element.kind === "field" && element.ambient === undefined)
+      fields.push(element);
   }
   let found: (Span & { readonly name: string }) | undefined;
   let current: ClassElement | undefined;

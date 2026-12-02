@@ -1167,18 +1167,22 @@ export function insertDynamicObjectRuntime(
           ...node,
           definition: {
             ...node.definition,
-            elements: node.definition.elements.map((element) =>
-              element !== undefined &&
-              (element.kind === "method" ||
-                element.kind === "get" ||
-                element.kind === "set") &&
-              usesRuntime(element.body)
-                ? {
+            elements: node.definition.elements.map((element) => {
+              if (
+                element !== undefined &&
+                (element.kind === "method" ||
+                  element.kind === "get" ||
+                  element.kind === "set")
+              ) {
+                const elementBody = element.body;
+                if (elementBody !== undefined && usesRuntime(elementBody))
+                  return {
                     ...element,
-                    body: bodyWithRuntime(element.body, element.parameters),
-                  }
-                : element,
-            ),
+                    body: bodyWithRuntime(elementBody, element.parameters),
+                  };
+              }
+              return element;
+            }),
           },
         };
       return node;

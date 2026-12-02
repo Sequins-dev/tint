@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSourceTextView } from "@tint/source/text";
 import {
+  eraseTypeSyntax,
   parseModule,
   parseScript,
   type Expression,
@@ -53,18 +54,66 @@ test("JavaScript keeps rejecting TypeScript assertions", () => {
   assert.equal(parseScript(createSourceTextView("var a = x as y;")).ok, false);
 });
 
-test("member modifiers erase; declare and abstract members vanish", () => {
+test("member modifiers retain abstract/declare in the AST and vanish under type erasure", () => {
   const module = parse(
-    "abstract class A { private readonly x = 1; declare y: number; abstract m(): void; protected abstract z: string; static override readonly w = 2; n?: number; o!: string; }",
+    "abstract class A { private readonly x = 1; declare y: number; abstract m(): void; protected abstract z: string; abstract override n2(): number; abstract get g(): number; abstract set g(v: number); static declare s: string; static override readonly w = 2; n?: number; o!: string; }",
   );
   const statement = module.statements[0];
   assert.ok(statement?.kind === "class");
-  const names = statement.definition.elements.map((element) =>
+  assert.equal(statement.definition.abstract, true);
+  const parsedSummary = statement.definition.elements.map((element) =>
+    element.kind === "static-block" || element.key.kind !== "string"
+      ? "?"
+      : `${element.key.value}:${element.kind}:${element.ambient ?? "concrete"}`,
+  );
+  assert.deepEqual(parsedSummary, [
+    "x:field:concrete",
+    "y:field:declare",
+    "m:method:abstract",
+    "z:field:abstract",
+    "n2:method:abstract",
+    "g:get:abstract",
+    "g:set:abstract",
+    "s:field:declare",
+    "w:field:concrete",
+    "n:field:concrete",
+    "o:field:concrete",
+  ]);
+  for (const element of statement.definition.elements) {
+    if (element.kind === "static-block" || element.ambient === undefined)
+      continue;
+    if (element.kind === "field") assert.equal(element.initializer, undefined);
+    else assert.equal(element.body, undefined);
+  }
+  const erased = eraseTypeSyntax(module);
+  const erasedStmt = erased.statements[0];
+  assert.ok(erasedStmt?.kind === "class");
+  assert.equal(erasedStmt.definition.abstract, undefined);
+  const erasedNames = erasedStmt.definition.elements.map((element) =>
     element.kind === "static-block" || element.key.kind !== "string"
       ? "?"
       : element.key.value,
   );
-  assert.deepEqual(names, ["x", "w", "n", "o"]);
+  assert.deepEqual(erasedNames, ["x", "w", "n", "o"]);
+
+  // Invalid abstract/declare bodies and initializers fail at parse time.
+  assert.equal(
+    parseModule(
+      createSourceTextView("abstract class Bad { abstract m(): void {} }"),
+    ).ok,
+    false,
+  );
+  assert.equal(
+    parseModule(
+      createSourceTextView("abstract class Bad { abstract x: number = 1; }"),
+    ).ok,
+    false,
+  );
+  assert.equal(
+    parseModule(createSourceTextView("class Bad { declare x: number = 1; }"))
+      .ok,
+    false,
+  );
 });
 
 test("parameter properties assign after super in derived constructors", () => {
@@ -74,7 +123,11 @@ test("parameter properties assign after super in derived constructors", () => {
   const statement = module.statements[0];
   assert.ok(statement?.kind === "class");
   const constructor = statement.definition.elements[0];
-  assert.ok(constructor !== undefined && constructor.kind === "method");
+  assert.ok(
+    constructor !== undefined &&
+      constructor.kind === "method" &&
+      constructor.body !== undefined,
+  );
   const body = constructor.body.statements.map((s) =>
     s.kind === "expression"
       ? s.expression.kind === "assignment" &&

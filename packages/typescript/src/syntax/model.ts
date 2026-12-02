@@ -363,6 +363,7 @@ export interface ClassDefinition extends Span {
   /** Start of retained class source, excluding a surrounding export wrapper. */
   readonly sourceStart?: number | undefined;
   readonly decorators?: readonly Expression[] | undefined;
+  readonly abstract?: boolean | undefined;
   readonly name: string | undefined;
   readonly typeParameters: TypeParameters;
   readonly heritage: Expression | undefined;
@@ -383,6 +384,10 @@ export type ClassElement =
       readonly private?: boolean;
       readonly computed: boolean;
       readonly static: boolean;
+      /** TypeScript ambient/abstract member: contributes type/contract
+       * information without emitting a runtime property, initializer, or
+       * prototype slot. */
+      readonly ambient?: "abstract" | "declare" | undefined;
     } & (
         | {
             readonly kind: "field";
@@ -404,7 +409,7 @@ export type ClassElement =
             readonly generator?: boolean | undefined;
             readonly parameters: readonly Parameter[];
             readonly returnType: TypeNode | undefined;
-            readonly body: BlockStatement;
+            readonly body: BlockStatement | undefined;
           }
       ));
 export type Statement = Span &

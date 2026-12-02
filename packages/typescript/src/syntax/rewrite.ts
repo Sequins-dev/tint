@@ -229,29 +229,31 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
         if (element.kind === "static-block")
           return { ...element, body: block(element.body) };
         const key = expression(element.key);
-        return element.kind !== "field"
-          ? {
-              ...element,
-              decorators: element.decorators?.map(expression),
-              key,
-              ...generics(element),
-              parameters: element.parameters.map(parameter),
-              returnType:
-                element.returnType === undefined
-                  ? undefined
-                  : type(element.returnType),
-              body: block(element.body),
-            }
-          : {
-              ...element,
-              decorators: element.decorators?.map(expression),
-              key,
-              type: element.type === undefined ? undefined : type(element.type),
-              initializer:
-                element.initializer === undefined
-                  ? undefined
-                  : expression(element.initializer),
-            };
+        if (element.kind !== "field") {
+          const elementBody = element.body;
+          return {
+            ...element,
+            decorators: element.decorators?.map(expression),
+            key,
+            ...generics(element),
+            parameters: element.parameters.map(parameter),
+            returnType:
+              element.returnType === undefined
+                ? undefined
+                : type(element.returnType),
+            body: elementBody === undefined ? undefined : block(elementBody),
+          };
+        }
+        return {
+          ...element,
+          decorators: element.decorators?.map(expression),
+          key,
+          type: element.type === undefined ? undefined : type(element.type),
+          initializer:
+            element.initializer === undefined
+              ? undefined
+              : expression(element.initializer),
+        };
       }),
     };
   }

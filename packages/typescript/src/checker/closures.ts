@@ -936,6 +936,7 @@ function checkClosureModuleLayout(
               collect(member.body);
               continue;
             }
+            if (member.ambient !== undefined) continue;
             if (member.kind !== "field" && member.async)
               fail(
                 member,
@@ -972,14 +973,17 @@ function checkClosureModuleLayout(
             if (member.kind === "field") {
               annotation(member, member.type);
               if (member.initializer !== undefined) collect(member.initializer);
-            } else
-              collectFunction(
-                member,
-                member.parameters,
-                member.returnType,
-                member.body,
-                false,
-              );
+            } else {
+              const memberBody = member.body;
+              if (memberBody !== undefined)
+                collectFunction(
+                  member,
+                  member.parameters,
+                  member.returnType,
+                  memberBody,
+                  false,
+                );
+            }
           }
           break;
         case "function":
@@ -5228,8 +5232,19 @@ function checkClosureModuleLayout(
           : literalPropertyName(element.key);
       const constructor =
         element.kind === "method" && !element.static && name === "constructor";
+      const baseInstanceType =
+        contract.base === undefined ? undefined : types[contract.base];
+      const isInheritedDeclareField =
+        element.kind === "field" &&
+        element.ambient === "declare" &&
+        !element.static &&
+        name !== undefined &&
+        baseInstanceType?.kind === "object" &&
+        baseInstanceType.properties.some((p) => p?.name === name);
       if (
         element.kind === "field" &&
+        element.ambient !== "abstract" &&
+        !isInheritedDeclareField &&
         (!element.private || element.initializer === undefined) &&
         !system.assignable(undefinedType, member.type)
       )
@@ -5286,6 +5301,7 @@ function checkClosureModuleLayout(
       const element = member.node;
       if (
         element.kind !== "field" ||
+        element.ambient !== undefined ||
         element.static ||
         element.initializer !== undefined ||
         element.definite === true ||
@@ -5451,11 +5467,13 @@ function checkClosureModuleLayout(
           checkFunction(element, [], undefined, element.body, member.type);
           continue;
         }
+        const elementBody = element.body;
+        if (elementBody === undefined) continue;
         checkFunction(
           element,
           element.parameters,
           element.returnType,
-          element.body,
+          elementBody,
           signature,
         );
       }
@@ -7874,6 +7892,13 @@ function checkClosureModuleLayout(
               );
             const construct =
               contract?.kind === "object" ? contract.construct : undefined;
+            if (classByConstructor.get(callee)?.abstract === true)
+              fail(
+                node,
+                "TS2511",
+                "Cannot create an instance of an abstract class.",
+                true,
+              );
             const signature =
               construct === undefined ? undefined : types[construct];
             if (signature?.kind !== "function")

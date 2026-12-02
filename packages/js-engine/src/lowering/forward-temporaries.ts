@@ -74,6 +74,7 @@ export function forwardSingleUseTemporaries(
         countStatement(element.body);
         continue;
       }
+      if (element.ambient !== undefined) continue;
       countExpression(element.key);
       for (const decorator of element.decorators ?? []) {
         if (decorator === undefined) throw "FORWARD_CLASS_INVARIANT";
@@ -90,7 +91,8 @@ export function forwardSingleUseTemporaries(
           if (parameter.kind === "pattern-parameter")
             countBinding(parameter.pattern);
         }
-        countStatement(element.body);
+        const elementBody = element.body;
+        if (elementBody !== undefined) countStatement(elementBody);
       }
     }
     functionDepth--;
