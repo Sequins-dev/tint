@@ -22,14 +22,11 @@ function wrapper(tag: string): boolean {
   );
 }
 
-interface SeenPair {
-  readonly left: object;
-  readonly right: object;
-}
 interface Comparison {
   readonly mode: ComparisonMode;
   readonly skipPrototype: boolean;
-  readonly seen: SeenPair[];
+  seenLeft: Map<object, object> | undefined;
+  seenRight: Map<object, object> | undefined;
 }
 
 export function deepCompare(
@@ -38,7 +35,12 @@ export function deepCompare(
   mode: ComparisonMode,
   skipPrototype: boolean = false,
 ): boolean {
-  return compare(left, right, { mode, skipPrototype, seen: [] });
+  return compare(left, right, {
+    mode,
+    skipPrototype,
+    seenLeft: undefined,
+    seenRight: undefined,
+  });
 }
 
 function compare(left: unknown, right: unknown, state: Comparison): boolean {
@@ -71,22 +73,31 @@ function compare(left: unknown, right: unknown, state: Comparison): boolean {
     Object.getPrototypeOf(left) !== Object.getPrototypeOf(right)
   )
     return false;
-  for (const pair of state.seen) {
-    if (pair === undefined) continue;
-    if (pair.left === left || pair.right === right)
-      return pair.left === left && pair.right === right;
+  let seenLeft = state.seenLeft;
+  let seenRight = state.seenRight;
+  if (seenLeft === undefined || seenRight === undefined) {
+    seenLeft = new Map<object, object>();
+    seenRight = new Map<object, object>();
+    state.seenLeft = seenLeft;
+    state.seenRight = seenRight;
+  } else {
+    const mappedRight = seenLeft.get(left);
+    if (mappedRight !== undefined) return mappedRight === right;
+    if (seenRight.has(right)) return false;
   }
 
   const tag: string = objectTag.call(left);
   if (tag !== objectTag.call(right)) return false;
-  state.seen.push({ left, right });
+  seenLeft.set(left, right);
+  seenRight.set(right, left);
   try {
     if (!compareContents(left, right, tag, state)) return false;
     const skipIndices =
       (partial && Array.isArray(left)) || ArrayBuffer.isView(left);
     return compareProperties(left, right, state, skipIndices);
   } finally {
-    state.seen.pop();
+    seenLeft.delete(left);
+    seenRight.delete(right);
   }
 }
 
@@ -233,33 +244,119 @@ function compareBytes(
   return true;
 }
 
+function isObjectKey(value: unknown): boolean {
+  return typeof value === "object" && value !== null;
+}
+
 function compareMaps(
   left: Map<unknown, unknown>,
   right: Map<unknown, unknown>,
   state: Comparison,
 ): boolean {
-  if (
-    left.size < right.size ||
-    (state.mode !== "partial" && left.size !== right.size)
-  )
+  const partial = state.mode === "partial",
+    loose = state.mode === "loose";
+  if (left.size < right.size || (!partial && left.size !== right.size))
     return false;
-  const pending = Array.from(left);
-  for (const wanted of right) {
-    let matched = false;
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      if (item === undefined) continue;
-      if (
-        compare(item[0], wanted[0], state) &&
-        compare(item[1], wanted[1], state)
-      ) {
-        pending.splice(i, 1);
-        matched = true;
-        break;
-      }
+  if (right.size === 0) return true;
+
+  let rightObjects: [unknown, unknown][] | undefined;
+  let rightLoosePrimitives: [unknown, unknown][] | undefined;
+  let unmatchedRightPrimitiveKeys: Set<unknown> | undefined;
+
+  for (const entry of right) {
+    const key = entry[0],
+      rightValue = entry[1];
+    if (isObjectKey(key)) {
+      if (rightObjects === undefined) rightObjects = [];
+      rightObjects.push([key, rightValue]);
+      continue;
     }
-    if (!matched) return false;
+    if (left.has(key) && compare(left.get(key), rightValue, state)) continue;
+    if (!loose || typeof key === "function") return false;
+    if (rightLoosePrimitives === undefined) rightLoosePrimitives = [];
+    if (unmatchedRightPrimitiveKeys === undefined)
+      unmatchedRightPrimitiveKeys = new Set<unknown>();
+    rightLoosePrimitives.push([key, rightValue]);
+    unmatchedRightPrimitiveKeys.add(key);
   }
+
+  if (rightObjects === undefined && rightLoosePrimitives === undefined)
+    return true;
+
+  let leftObjects: Set<[unknown, unknown]> | undefined;
+  let leftLoosePrimitives: Set<[unknown, unknown]> | undefined;
+  for (const entry of left) {
+    const key = entry[0],
+      leftValue = entry[1];
+    if (isObjectKey(key)) {
+      if (rightObjects !== undefined) {
+        if (leftObjects === undefined)
+          leftObjects = new Set<[unknown, unknown]>();
+        leftObjects.add([key, leftValue]);
+      }
+      continue;
+    }
+    if (
+      rightLoosePrimitives !== undefined &&
+      unmatchedRightPrimitiveKeys !== undefined &&
+      typeof key !== "function" &&
+      !(right.has(key) && !unmatchedRightPrimitiveKeys.has(key))
+    ) {
+      if (leftLoosePrimitives === undefined)
+        leftLoosePrimitives = new Set<[unknown, unknown]>();
+      leftLoosePrimitives.add([key, leftValue]);
+    }
+  }
+
+  if (rightLoosePrimitives !== undefined) {
+    if (
+      leftLoosePrimitives === undefined ||
+      leftLoosePrimitives.size !== rightLoosePrimitives.length
+    )
+      return false;
+    for (const wanted of rightLoosePrimitives) {
+      if (wanted === undefined) continue;
+      let matched = false;
+      for (const candidate of leftLoosePrimitives) {
+        if (
+          candidate !== undefined &&
+          compare(candidate[0], wanted[0], state) &&
+          compare(candidate[1], wanted[1], state)
+        ) {
+          leftLoosePrimitives.delete(candidate);
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+  }
+
+  if (rightObjects !== undefined) {
+    if (
+      leftObjects === undefined ||
+      leftObjects.size < rightObjects.length ||
+      (!partial && leftObjects.size !== rightObjects.length)
+    )
+      return false;
+    for (const wanted of rightObjects) {
+      if (wanted === undefined) continue;
+      let matched = false;
+      for (const candidate of leftObjects) {
+        if (
+          candidate !== undefined &&
+          compare(candidate[0], wanted[0], state) &&
+          compare(candidate[1], wanted[1], state)
+        ) {
+          leftObjects.delete(candidate);
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+  }
+
   return true;
 }
 
@@ -268,21 +365,90 @@ function compareSets(
   right: Set<unknown>,
   state: Comparison,
 ): boolean {
-  if (
-    left.size < right.size ||
-    (state.mode !== "partial" && left.size !== right.size)
-  )
+  const partial = state.mode === "partial",
+    loose = state.mode === "loose";
+  if (left.size < right.size || (!partial && left.size !== right.size))
     return false;
-  const pending = Array.from(left);
+  if (right.size === 0) return true;
+
+  let rightObjects: unknown[] | undefined;
+  let rightLoosePrimitives: unknown[] | undefined;
+
   for (const wanted of right) {
-    let matched = false;
-    for (let i = 0; i < pending.length; i++) {
-      if (!compare(pending[i], wanted, state)) continue;
-      pending.splice(i, 1);
-      matched = true;
-      break;
+    if (isObjectKey(wanted)) {
+      if (rightObjects === undefined) rightObjects = [];
+      rightObjects.push(wanted);
+      continue;
     }
-    if (!matched) return false;
+    if (left.has(wanted)) continue;
+    if (!loose || typeof wanted === "function") return false;
+    if (rightLoosePrimitives === undefined) rightLoosePrimitives = [];
+    rightLoosePrimitives.push(wanted);
   }
+
+  if (rightObjects === undefined && rightLoosePrimitives === undefined)
+    return true;
+
+  let leftObjects: Set<unknown> | undefined;
+  let leftLoosePrimitives: Set<unknown> | undefined;
+  for (const item of left) {
+    if (isObjectKey(item)) {
+      if (rightObjects !== undefined) {
+        if (leftObjects === undefined) leftObjects = new Set<unknown>();
+        leftObjects.add(item);
+      }
+      continue;
+    }
+    if (
+      rightLoosePrimitives !== undefined &&
+      typeof item !== "function" &&
+      !right.has(item)
+    ) {
+      if (leftLoosePrimitives === undefined)
+        leftLoosePrimitives = new Set<unknown>();
+      leftLoosePrimitives.add(item);
+    }
+  }
+
+  if (rightLoosePrimitives !== undefined) {
+    if (
+      leftLoosePrimitives === undefined ||
+      leftLoosePrimitives.size !== rightLoosePrimitives.length
+    )
+      return false;
+    for (const wanted of rightLoosePrimitives) {
+      let matched = false;
+      for (const candidate of leftLoosePrimitives) {
+        if (compare(candidate, wanted, state)) {
+          leftLoosePrimitives.delete(candidate);
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+  }
+
+  if (rightObjects !== undefined) {
+    if (
+      leftObjects === undefined ||
+      leftObjects.size < rightObjects.length ||
+      (!partial && leftObjects.size !== rightObjects.length)
+    )
+      return false;
+    for (const wanted of rightObjects) {
+      if (wanted === undefined) continue;
+      let matched = false;
+      for (const candidate of leftObjects) {
+        if (candidate !== undefined && compare(candidate, wanted, state)) {
+          leftObjects.delete(candidate);
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+  }
+
   return true;
 }
