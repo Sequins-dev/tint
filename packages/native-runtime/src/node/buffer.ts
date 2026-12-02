@@ -52,7 +52,9 @@ import {
   projectArrayBufferViewRange,
   readNumericElement,
   rejectUnsupportedExecution,
+  stringValue,
   viewObjectValue,
+  viewSymbolValue,
   type BufferStorage,
   type ArrayBufferViewRange,
   type ObjectCall,
@@ -70,6 +72,33 @@ import {
 } from "./buffer-codecs.ts";
 type RealmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 const bufferBrand = "node:buffer";
+const managedUint8MaxBytes = 2147483616;
+
+function allocationFailed(core: ProgramRealmCore): never {
+  const err = createRuntimeError(core.realm, "range");
+  builtinProperty(
+    err,
+    "message",
+    "Array buffer allocation failed",
+    true,
+    true,
+    core.hooks,
+  );
+  throw err;
+}
+
+function allocateBufferBytes(
+  core: ProgramRealmCore,
+  count: number,
+): Uint8Array {
+  if (count > managedUint8MaxBytes) return allocationFailed(core);
+  try {
+    return new Uint8Array(count);
+  } catch (error) {
+    if (typeof error === "function") throw error;
+    return allocationFailed(core);
+  }
+}
 
 function bufferError(
   core: ProgramRealmCore,
@@ -88,6 +117,139 @@ function bufferError(
   );
 }
 
+function insertUnderscores(digits: string): string {
+  let out = "";
+  const len = digits.length;
+  for (let i = 0; i < len; i++) {
+    if (i > 0 && (len - i) % 3 === 0) out += "_";
+    out += digits.charAt(i);
+  }
+  return out;
+}
+
+function formatNumberReceived(value: number, addSeparators: boolean): string {
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Infinity) return "Infinity";
+  if (value === -Infinity) return "-Infinity";
+  if (addSeparators && Number.isInteger(value) && Math.abs(value) > 4294967295)
+    return (value < 0 ? "-" : "") + insertUnderscores(String(Math.abs(value)));
+  return String(value);
+}
+
+function formatBigIntReceived(core: ProgramRealmCore, value: unknown): string {
+  const converted = stringValue(value, core.hooks, core.realm);
+  if (converted.error !== "none") return "0n";
+  const text = converted.value;
+  const negative = text.startsWith("-");
+  const digits = negative ? text.slice(1) : text;
+  const formatted = digits.length >= 10 ? insertUnderscores(digits) : digits;
+  return (negative ? "-" : "") + formatted + "n";
+}
+
+function describeReceivedValue(
+  core: ProgramRealmCore,
+  value: unknown,
+  withTypePrefix: boolean,
+): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") {
+    const quoted = "'" + value + "'";
+    return withTypePrefix ? "type string (" + quoted + ")" : quoted;
+  }
+  if (typeof value === "number") {
+    const text = formatNumberReceived(value, true);
+    return withTypePrefix ? "type number (" + text + ")" : text;
+  }
+  if (typeof value === "boolean") {
+    const text = value ? "true" : "false";
+    return withTypePrefix ? "type boolean (" + text + ")" : text;
+  }
+  if (viewBigIntValue(value) !== undefined) {
+    const text = formatBigIntReceived(core, value);
+    return withTypePrefix ? "type bigint (" + text + ")" : text;
+  }
+  if (viewSymbolValue(value) !== undefined)
+    return withTypePrefix ? "type symbol" : "Symbol()";
+  const object = viewObjectValue(value, core.object);
+  if (object !== undefined) {
+    if (isCallableObject<ScriptPropertyKey, unknown>(object))
+      return withTypePrefix ? "function" : "[Function]";
+    if (isNodeBuffer(core, value)) {
+      const range = projectArrayBufferViewRange(object);
+      if (!withTypePrefix && range !== undefined && range.byteLength === 0)
+        return "<Buffer >";
+      return "an instance of Buffer";
+    }
+    const typed = exoticSlots(object).internalTypedArrayData;
+    if (typed !== undefined) {
+      const name = typed.kind + "Array";
+      const range = projectArrayBufferViewRange(object);
+      if (!withTypePrefix && range !== undefined && range.byteLength === 0)
+        return name + "(0) []";
+      return "an instance of " + name;
+    }
+    if (isArrayValue(object, core.realm))
+      return withTypePrefix ? "an instance of Array" : "[]";
+    return withTypePrefix ? "an instance of Object" : "[object Object]";
+  }
+  return "unknown";
+}
+
+function outOfRange(
+  core: ProgramRealmCore,
+  name: string,
+  rangeText: string,
+  received: string,
+): never {
+  return bufferError(
+    core,
+    "range",
+    'The value of "' +
+      name +
+      '" is out of range. It must be ' +
+      rangeText +
+      ". Received " +
+      received,
+    "ERR_OUT_OF_RANGE",
+  );
+}
+
+function invalidArgType(
+  core: ProgramRealmCore,
+  name: string,
+  expected: string,
+  value: unknown,
+): never {
+  return bufferError(
+    core,
+    "type",
+    'The "' +
+      name +
+      '" argument must be ' +
+      expected +
+      ". Received " +
+      describeReceivedValue(core, value, true),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+
+function invalidArgValue(
+  core: ProgramRealmCore,
+  name: string,
+  value: unknown,
+): never {
+  return bufferError(
+    core,
+    "type",
+    "The argument '" +
+      name +
+      "' is invalid. Received " +
+      describeReceivedValue(core, value, false),
+    "ERR_INVALID_ARG_VALUE",
+  );
+}
+
 function encodingName(
   core: ProgramRealmCore,
   value: unknown,
@@ -102,6 +264,33 @@ function encodingName(
       "ERR_UNKNOWN_ENCODING",
     );
   return encoding;
+}
+
+function strictEncodingName(
+  core: ProgramRealmCore,
+  value: unknown,
+): NodeBufferEncoding {
+  if (value === undefined) return "utf8";
+  if (typeof value === "string") {
+    const encoding = bufferEncoding(value);
+    if (encoding !== undefined) return encoding;
+    return bufferError(
+      core,
+      "type",
+      "Unknown encoding: " + value,
+      "ERR_UNKNOWN_ENCODING",
+    );
+  }
+  const converted = stringValue(value, core.hooks, core.realm);
+  if (converted.error === "unsupported")
+    return rejectUnsupportedExecution(core.realm);
+  if (converted.error !== "none") throw createRuntimeError(core.realm, "type");
+  return bufferError(
+    core,
+    "type",
+    "Unknown encoding: " + converted.value,
+    "ERR_UNKNOWN_ENCODING",
+  );
 }
 
 function number(core: ProgramRealmCore, value: unknown): number {
@@ -211,12 +400,12 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
   const prototype = createObject<ScriptPropertyKey, unknown>(parent);
 
   function backingLength(size: number): number {
-    if (size < 0 || size > realm.bufferMaxBytes || !Number.isFinite(size))
-      return bufferError(
+    if (size < 0 || size > kMaxLength || !Number.isFinite(size))
+      return outOfRange(
         core,
-        "range",
-        "The buffer size is out of range",
-        "ERR_OUT_OF_RANGE",
+        "size",
+        ">= 0 && <= " + String(kMaxLength),
+        formatNumberReceived(size, true),
       );
     return Math.floor(size);
   }
@@ -250,11 +439,18 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
           ? (total ?? 0) - offset
           : Math.max(0, integer(core, length));
       if (total === undefined) throw createRuntimeError(realm, "type");
-      if (offset < 0 || offset > total || count < 0 || count > total - offset)
+      if (offset < 0 || offset > total)
         return bufferError(
           core,
           "range",
-          "The buffer view is out of range",
+          '"offset" is outside of buffer bounds',
+          "ERR_BUFFER_OUT_OF_BOUNDS",
+        );
+      if (count < 0 || count > total - offset)
+        return bufferError(
+          core,
+          "range",
+          '"length" is outside of buffer bounds',
           "ERR_BUFFER_OUT_OF_BOUNDS",
         );
       return view(core, prototype, object, backing, offset, count);
@@ -356,7 +552,7 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
   function fromArrayLike(object: RealmObject, size: unknown): RealmObject {
     const count =
       typeof size === "number" && size > 0 ? backingLength(size) : 0;
-    const bytes = new Uint8Array(count);
+    const bytes = allocateBufferBytes(core, count);
     for (let position = 0; position < count; position++)
       bytes[position] =
         number(core, read(core, object, String(position))) & 255;
@@ -368,14 +564,9 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     encoding: unknown,
   ): RealmObject {
     if (typeof size !== "number")
-      return bufferError(
-        core,
-        "type",
-        "The size must be a number",
-        "ERR_INVALID_ARG_TYPE",
-      );
+      return invalidArgType(core, "size", "of type number", size);
     const count = backingLength(size);
-    const result = adoptNodeBuffer(core, new Uint8Array(count));
+    const result = adoptNodeBuffer(core, allocateBufferBytes(core, count));
     if (value !== undefined && count > 0) {
       const args: unknown[] = [value, 0, count, encoding];
       fill(result, args);
@@ -434,11 +625,11 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       const range = projectArrayBufferViewRange(object);
       if (range !== undefined) return range;
     }
-    return bufferError(
+    return invalidArgType(
       core,
-      "type",
-      'The "' + name + '" argument must be a Buffer or Uint8Array',
-      "ERR_INVALID_ARG_TYPE",
+      name,
+      "an instance of Buffer or Uint8Array",
+      value,
     );
   }
 
@@ -504,21 +695,17 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     name: string,
     defaultValue: number,
     max: number,
+    conjunction: "&&" | "and" = "&&",
   ): number {
     if (value === undefined) return defaultValue;
     if (typeof value !== "number")
-      return bufferError(
-        core,
-        "type",
-        'The "' + name + '" argument must be of type number',
-        "ERR_INVALID_ARG_TYPE",
-      );
+      return invalidArgType(core, name, "of type number", value);
     if (!Number.isInteger(value) || value < 0 || value > max)
-      return bufferError(
+      return outOfRange(
         core,
-        "range",
-        'The value of "' + name + '" is out of range',
-        "ERR_OUT_OF_RANGE",
+        name,
+        ">= 0 " + conjunction + " <= " + String(max),
+        formatNumberReceived(value, true),
       );
     return value;
   }
@@ -591,13 +778,7 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       pattern = new Uint8Array(1);
       pattern[0] = number(core, value);
     }
-    if (pattern.length === 0)
-      return bufferError(
-        core,
-        "type",
-        "The argument 'value' is invalid",
-        "ERR_INVALID_ARG_VALUE",
-      );
+    if (pattern.length === 0) return invalidArgValue(core, "value", value);
     // Coercion may have detached or resized the original backing.
     const current = byteView(receiver, "this");
     if (stop > current.byteLength)
@@ -653,9 +834,9 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     const encoding =
       typeof suppliedOffset === "string"
         ? suppliedOffset
-        : typeof suppliedEnd === "string"
-          ? suppliedEnd
-          : args[3];
+        : typeof suppliedEnd === "number"
+          ? args[3]
+          : suppliedEnd;
     const converted = number(core, offset);
     const range = byteView(receiver, "this");
     const end =
@@ -674,14 +855,7 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       pattern = new Uint8Array(1);
       pattern[0] = value;
     } else if (typeof value === "string") {
-      if (encoding === "")
-        return bufferError(
-          core,
-          "type",
-          "Unknown encoding: ",
-          "ERR_UNKNOWN_ENCODING",
-        );
-      const selected = encodingName(core, encoding);
+      const selected = strictEncodingName(core, encoding);
       pattern = bufferBytes(value, selected);
       if (selected === "utf16le") step = 2;
     } else {
@@ -755,7 +929,8 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
         "Buffer alignment must be a power of two",
         "ERR_INVALID_ARG_VALUE",
       );
-    if (boundary === 1) return adoptNodeBuffer(core, new Uint8Array(length));
+    if (boundary === 1)
+      return adoptNodeBuffer(core, allocateBufferBytes(core, length));
     // Store the base allocation as the ArrayBuffer's owner. The offset into
     // that owner stays aligned and its slices keep the mapping alive.
     const bytes = external(backingLength(length + boundary - 1));
@@ -835,14 +1010,17 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       const ranges: ArrayBufferViewRange[] = [];
       let total = 0;
       for (let i = 0; i < count; i++) {
-        const range = byteView(read(core, list, String(i)), "list");
+        const range = byteView(
+          read(core, list, String(i)),
+          "list[" + String(i) + "]",
+        );
         ranges.push(range);
         total += range.byteLength;
       }
       const length = backingLength(
         bounded(args[1], "length", total, kMaxLength),
       );
-      const bytes = new Uint8Array(length);
+      const bytes = allocateBufferBytes(core, length);
       let i = 0;
       for (const range of ranges) {
         if (range === undefined) throw "BUFFER_CONCAT_INVARIANT";
@@ -950,31 +1128,37 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     method(prototype, "write", 4, (receiver, args): unknown => {
       const text = args[0];
       if (typeof text !== "string")
-        return bufferError(
-          core,
-          "type",
-          'The "string" argument must be of type string',
-          "ERR_INVALID_ARG_TYPE",
-        );
+        return invalidArgType(core, "string", "of type string", text);
       const range = byteView(receiver, "this");
       const supplied = args[1];
-      const legacy = typeof supplied === "string" && args[2] === undefined;
-      const offset = legacy
-        ? 0
-        : bounded(supplied, "offset", 0, range.byteLength);
-      const requested = args[2];
-      const remaining = range.byteLength - offset;
-      const length =
-        typeof requested === "string"
-          ? remaining
-          : Math.min(
-              remaining,
-              bounded(requested, "length", remaining, range.byteLength),
-            );
-      const encoding = encodingName(
-        core,
-        legacy ? supplied : typeof requested === "string" ? requested : args[3],
-      );
+      let offset: number;
+      let length: number;
+      let encoding: NodeBufferEncoding;
+      if (supplied === undefined) {
+        // Node's offset === undefined fast path writes UTF-8 across the whole
+        // buffer and ignores any trailing length/encoding arguments.
+        offset = 0;
+        length = range.byteLength;
+        encoding = "utf8";
+      } else if (typeof supplied === "string" && args[2] === undefined) {
+        offset = 0;
+        length = range.byteLength;
+        encoding = encodingName(core, supplied);
+      } else {
+        offset = bounded(supplied, "offset", 0, range.byteLength);
+        const requested = args[2];
+        const remaining = range.byteLength - offset;
+        if (typeof requested === "string") {
+          length = remaining;
+          encoding = encodingName(core, requested);
+        } else {
+          length = Math.min(
+            remaining,
+            bounded(requested, "length", remaining, range.byteLength),
+          );
+          encoding = encodingName(core, args[3]);
+        }
+      }
       const dst = range.bytes;
       if (dst !== undefined) {
         if (length === 0 || text.length === 0) return 0;
@@ -1147,12 +1331,7 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
   ): number {
     if (value === undefined) {
       if (variable)
-        return bufferError(
-          core,
-          "type",
-          'The "offset" argument must be of type number. Received undefined',
-          "ERR_INVALID_ARG_TYPE",
-        );
+        return invalidArgType(core, "offset", "of type number", value);
       if (range.byteLength < width)
         return bufferError(
           core,
@@ -1163,19 +1342,14 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       return 0;
     }
     if (typeof value !== "number")
-      return bufferError(
-        core,
-        "type",
-        'The "offset" argument must be of type number',
-        "ERR_INVALID_ARG_TYPE",
-      );
+      return invalidArgType(core, "offset", "of type number", value);
     if (range.byteLength < width) {
       if (!Number.isInteger(value) || value < 0 || value > kMaxLength)
-        return bufferError(
+        return outOfRange(
           core,
-          "range",
-          'The value of "offset" is out of range',
-          "ERR_OUT_OF_RANGE",
+          "offset",
+          ">= 0 and <= " + String(kMaxLength),
+          formatNumberReceived(value, true),
         );
       return bufferError(
         core,
@@ -1186,36 +1360,32 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     }
     const max = range.byteLength - width;
     if (!Number.isInteger(value) || value < 0 || value > max)
-      return bufferError(
+      return outOfRange(
         core,
-        "range",
-        'The value of "offset" is out of range',
-        "ERR_OUT_OF_RANGE",
+        "offset",
+        ">= 0 and <= " + String(max),
+        formatNumberReceived(value, true),
       );
     return value;
   }
 
   function numericWidth(value: unknown): number {
     if (typeof value !== "number")
-      return bufferError(
-        core,
-        "type",
-        'The "byteLength" argument must be of type number',
-        "ERR_INVALID_ARG_TYPE",
-      );
+      return invalidArgType(core, "byteLength", "of type number", value);
     if (!Number.isInteger(value) || value < 1 || value > 6)
-      return bufferError(
+      return outOfRange(
         core,
-        "range",
-        'The value of "byteLength" is out of range',
-        "ERR_OUT_OF_RANGE",
+        "byteLength",
+        ">= 1 and <= 6",
+        formatNumberReceived(value, false),
       );
     return value;
   }
 
   function numericWord(value: unknown, signed: boolean): Word64 {
     const bigint = viewBigIntValue(value);
-    if (bigint === undefined) throw createRuntimeError(realm, "type");
+    if (bigint === undefined)
+      return invalidArgType(core, "value", "of type bigint", value);
     const { negative, len, d0, d1, d2 } = bigint;
     const low = d0 + (d1 % 64) * 67108864;
     const high = Math.floor(d1 / 64) + d2 * 1048576;
@@ -1227,11 +1397,11 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
         high >= 2147483648 &&
         (!negative || high !== 2147483648 || low !== 0))
     )
-      return bufferError(
+      return outOfRange(
         core,
-        "range",
-        'The value of "value" is out of range',
-        "ERR_OUT_OF_RANGE",
+        "value",
+        signed ? ">= -(2n ** 63n) and < 2n ** 63n" : ">= 0n and < 2n ** 64n",
+        formatBigIntReceived(core, value),
       );
     return {
       lo: negative ? (4294967296 - low) % 4294967296 : low,
@@ -1335,11 +1505,11 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       }
       if (fixedWidth > 0) {
         if (value < fixedLower || value > fixedUpper)
-          return bufferError(
+          return outOfRange(
             core,
-            "range",
-            'The value of "value" is out of range',
-            "ERR_OUT_OF_RANGE",
+            "value",
+            ">= " + String(fixedLower) + " and <= " + String(fixedUpper),
+            formatNumberReceived(value, fixedWidth >= 4),
           );
         const v = Number.isNaN(value) ? 0 : Math.trunc(value);
         if (fixedWidth === 1) {
@@ -1372,11 +1542,11 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       const lower = signed ? -total / 2 : 0;
       const upper = signed ? total / 2 - 1 : total - 1;
       if (value < lower || value > upper)
-        return bufferError(
+        return outOfRange(
           core,
-          "range",
-          'The value of "value" is out of range',
-          "ERR_OUT_OF_RANGE",
+          "value",
+          ">= " + String(lower) + " and <= " + String(upper),
+          formatNumberReceived(value, width >= 4),
         );
       let remaining = Number.isNaN(value) ? 0 : Math.trunc(value);
       if (remaining < 0) remaining += total;
@@ -1549,11 +1719,11 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
           const lower = signed ? -total / 2 : 0;
           const upper = signed ? total / 2 - 1 : total - 1;
           if (value < lower || value > upper)
-            return bufferError(
+            return outOfRange(
               core,
-              "range",
-              'The value of "value" is out of range',
-              "ERR_OUT_OF_RANGE",
+              "value",
+              ">= " + String(lower) + " and <= " + String(upper),
+              formatNumberReceived(value, width >= 4),
             );
           let remaining = Number.isNaN(value) ? 0 : Math.trunc(value);
           if (remaining < 0) remaining += total;
@@ -1622,6 +1792,12 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
   );
   builtinFunctionMetadata(constructor, "Buffer", 3, hooks);
   builtinProperty(constructor, "prototype", prototype, true, false, hooks);
+  createDataProperty<ScriptPropertyKey, unknown>(
+    constructor,
+    "poolSize",
+    65536,
+    hooks,
+  );
   builtinProperty(prototype, "constructor", constructor, true, true, hooks);
   method(constructor, "from", 3, (_receiver, args): unknown =>
     from(args[0], args[1], args[2]),
@@ -1649,11 +1825,11 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
         slots.internalArrayBufferData ?? slots.internalSharedArrayBufferData;
       if (backing !== undefined) return bufferStorageByteLength(backing);
     }
-    return bufferError(
+    return invalidArgType(
       core,
-      "type",
-      "The string must be a string, Buffer, or ArrayBuffer",
-      "ERR_INVALID_ARG_TYPE",
+      "string",
+      "of type string or an instance of Buffer or ArrayBuffer",
+      input,
     );
   });
   method(prototype, "subarray", 2, subarray);
@@ -1662,17 +1838,30 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     const object = viewObjectValue(receiver, core.object);
     if (object === undefined) throw createRuntimeError(realm, "type");
     const range = projectArrayBufferViewRange(object);
-    const bytes = range?.bytes;
-    if (range === undefined || bytes === undefined) return "";
+    if (range === undefined) return "";
     const total = range.byteLength;
     if (total === 0) return "";
-    const start = index(core, args[1], total);
-    const end = args[2] === undefined ? total : index(core, args[2], total);
+    let start = 0;
+    if (args[1] !== undefined) {
+      const converted = number(core, args[1]);
+      if (converted >= total) return "";
+      start =
+        Number.isNaN(converted) || converted <= 0 ? 0 : Math.trunc(converted);
+    }
+    let end = total;
+    if (args[2] !== undefined) {
+      const converted = number(core, args[2]);
+      if (Number.isNaN(converted) || converted <= 0) return "";
+      end = converted >= total ? total : Math.trunc(converted);
+    }
     if (end <= start) return "";
-    return bufferText(
-      bytes.subarray(range.byteOffset + start, range.byteOffset + end),
-      encodingName(core, args[0]),
-    );
+    const encoding = strictEncodingName(core, args[0]);
+    const bytes = range.bytes;
+    const slice =
+      bytes !== undefined
+        ? bytes.subarray(range.byteOffset + start, range.byteOffset + end)
+        : snapshot(range, start, end - start);
+    return bufferText(slice, encoding);
   });
   installByteMethods(constructor);
   installNumericMethods();
