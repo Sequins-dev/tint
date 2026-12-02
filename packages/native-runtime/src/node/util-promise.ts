@@ -1,6 +1,8 @@
 import { codedError, invalidArgument } from "./coded-errors.ts";
+import { schedulingFunction } from "./scheduling.ts";
 
 const promisifySymbol = Symbol.for("nodejs.util.promisify.custom");
+export const customPromisifyArgs = Symbol("customPromisifyArgs");
 
 function inheritFunction(wrapper: Function, original: Function): void {
   Object.setPrototypeOf(wrapper, Object.getPrototypeOf(original));
@@ -30,15 +32,29 @@ function promisifyFunction(original: Function): Function {
     });
     return custom;
   }
+  const argumentNames: unknown = Reflect.get(original, customPromisifyArgs);
   const wrapper = {
     promisified(...args: unknown[]): Promise<unknown> {
       const receiver = this;
       return new Promise<unknown>((resolve, reject) => {
         Reflect.apply(original, receiver, [
           ...args,
-          (error: unknown, value: unknown): void => {
-            if (error) reject(error);
-            else resolve(value);
+          (...values: unknown[]): void => {
+            const error = values[0];
+            if (error) {
+              reject(error);
+              return;
+            }
+            if (Array.isArray(argumentNames)) {
+              const result: Record<string, unknown> = {};
+              for (let i = 0; i < argumentNames.length; i++) {
+                const name = argumentNames[i];
+                if (typeof name === "string") result[name] = values[i + 1];
+              }
+              resolve(result);
+            } else {
+              resolve(values[1]);
+            }
           },
         ]);
       });
@@ -55,6 +71,23 @@ export const promisify = Object.assign(promisifyFunction, {
   custom: promisifySymbol,
 });
 
+function deliverCallback(
+  callback: Function,
+  receiver: unknown,
+  args: unknown[],
+): void {
+  const nextTick = schedulingFunction("nextTick");
+  if (typeof nextTick === "function") {
+    Reflect.apply(nextTick, undefined, [
+      (): void => {
+        Reflect.apply(callback, receiver, args);
+      },
+    ]);
+  } else {
+    Reflect.apply(callback, receiver, args);
+  }
+}
+
 export function callbackify(original: Function): Function {
   if (typeof original !== "function")
     throw invalidArgument("original", "of type function", original);
@@ -67,7 +100,7 @@ export function callbackify(original: Function): Function {
       const promise: unknown = Reflect.apply(original, receiver, args);
       Promise.resolve(promise).then(
         (value: unknown): void => {
-          Reflect.apply(callback, receiver, [null, value]);
+          deliverCallback(callback, receiver, [null, value]);
         },
         (reason: unknown): void => {
           const error =
@@ -79,7 +112,7 @@ export function callbackify(original: Function): Function {
               ),
               { reason },
             );
-          Reflect.apply(callback, receiver, [error]);
+          deliverCallback(callback, receiver, [error]);
         },
       );
     },

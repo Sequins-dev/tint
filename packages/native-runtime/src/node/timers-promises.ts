@@ -62,7 +62,7 @@ function wait<T>(
   });
 }
 
-export async function setTimeout<T = void>(
+async function setTimeoutFallback<T = void>(
   delay?: number,
   value?: T,
   options: TimerOptions = {},
@@ -75,7 +75,7 @@ export async function setTimeout<T = void>(
   });
 }
 
-export async function setImmediate<T = void>(
+async function setImmediateFallback<T = void>(
   value?: T,
   options: TimerOptions = {},
 ): Promise<T | undefined> {
@@ -98,6 +98,23 @@ export async function setImmediate<T = void>(
     };
   });
 }
+
+const promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+const installedTimeout: unknown = Reflect.get(startTimeout, promisifyCustom);
+const installedImmediate: unknown =
+  typeof startImmediate === "function"
+    ? Reflect.get(startImmediate, promisifyCustom)
+    : undefined;
+
+export const setTimeout =
+  typeof installedTimeout === "function"
+    ? installedTimeout
+    : setTimeoutFallback;
+
+export const setImmediate =
+  typeof installedImmediate === "function"
+    ? installedImmediate
+    : setImmediateFallback;
 
 export async function* setInterval<T = void>(
   delay?: number,
@@ -140,10 +157,10 @@ export async function* setInterval<T = void>(
 
 export const scheduler = {
   async wait(delay?: number, options?: TimerOptions): Promise<void> {
-    await setTimeout(delay, undefined, options);
+    await Reflect.apply(setTimeout, undefined, [delay, undefined, options]);
   },
   async yield(): Promise<void> {
-    await setImmediate();
+    await Reflect.apply(setImmediate, undefined, []);
   },
 };
 export default { setTimeout, setImmediate, setInterval, scheduler };

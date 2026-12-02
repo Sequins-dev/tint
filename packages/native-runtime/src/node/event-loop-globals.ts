@@ -14,9 +14,12 @@ import {
   ensureRareSlots,
   findPrivateElement,
   getProperty,
+  isArrayValue,
   isCallableObject,
   lengthOfArrayLike,
+  newPromiseCapability,
   numberValue,
+  registeredSymbol,
   rejectUnsupportedExecution,
   viewObjectValue,
   wellKnownSymbol,
@@ -30,6 +33,7 @@ import {
 } from "@tint/js-runtime/objects";
 import type {
   EventLoop,
+  EventLoopHandle,
   EventLoopImmediateRecord,
   EventLoopTimerRecord,
 } from "../event-loop.ts";
@@ -890,6 +894,282 @@ export function installNodeEventLoopGlobals(
     });
   }
 
+  const promisifyCustom = registeredSymbol(
+    realm.symbolRegistry,
+    "nodejs.util.promisify.custom",
+  );
+  const subscribeAbort = registeredSymbol(
+    realm.symbolRegistry,
+    "tint.web.subscribeAbort",
+  );
+
+  function invalidArg(
+    name: string,
+    expected: string,
+    value: unknown,
+  ): ScriptObject {
+    let received: string;
+    if (value === null || value === undefined) received = String(value);
+    else if (typeof value === "object") received = "an instance of Object";
+    else received = "type " + typeof value + " (" + String(value) + ")";
+    const error = createRuntimeError(realm, "type");
+    property(
+      error,
+      "message",
+      'The "' +
+        name +
+        '" argument must be ' +
+        expected +
+        ". Received " +
+        received,
+    );
+    property(error, "code", "ERR_INVALID_ARG_TYPE");
+    return error;
+  }
+
+  function createAbortError(reason: unknown): ScriptObject {
+    const error = createRuntimeError(realm, "error");
+    property(error, "message", "The operation was aborted");
+    property(error, "name", "AbortError");
+    property(error, "code", "ABORT_ERR");
+    builtinProperty(error, "cause", reason, true, true, hooks);
+    return error;
+  }
+
+  function abortSignalObject(value: unknown): ScriptObject | undefined {
+    const candidate = viewObjectValue(value, global);
+    if (candidate === undefined) return undefined;
+    const ctor = viewObjectValue(
+      getProperty<ScriptPropertyKey, unknown>(
+        global,
+        "AbortSignal",
+        global,
+        hooks,
+      ),
+      global,
+    );
+    if (ctor === undefined) return undefined;
+    const proto = viewObjectValue(
+      getProperty<ScriptPropertyKey, unknown>(ctor, "prototype", ctor, hooks),
+      global,
+    );
+    if (proto === undefined) return undefined;
+    let cursor = candidate.prototype;
+    while (cursor !== undefined) {
+      if (cursor === proto) return candidate;
+      cursor = cursor.prototype;
+    }
+    return undefined;
+  }
+
+  function promiseTimer(immediate: boolean, args: readonly unknown[]): unknown {
+    const promiseCtor = realm.promiseConstructor;
+    if (promiseCtor === undefined) throw createRuntimeError(realm, "type");
+    const capability = newPromiseCapability(promiseCtor, realm, hooks);
+    const delay = immediate ? undefined : args[0];
+    const value = immediate ? args[0] : args[1];
+    const rawOptions = immediate ? args[1] : args[2];
+
+    if (!immediate && delay !== undefined && typeof delay !== "number") {
+      capability.reject(invalidArg("delay", "of type number", delay));
+      return capability.promise;
+    }
+
+    let signalObj: ScriptObject | undefined = undefined;
+    let subscribeFn: ScriptObject | undefined = undefined;
+    let ref: boolean | undefined = undefined;
+    if (rawOptions !== undefined) {
+      const optObj = viewObjectValue(rawOptions, global);
+      if (
+        optObj === undefined ||
+        isCallableObject<ScriptPropertyKey, unknown>(optObj) ||
+        isArrayValue(rawOptions, realm)
+      ) {
+        capability.reject(invalidArg("options", "of type object", rawOptions));
+        return capability.promise;
+      }
+      const rawSignal = getProperty<ScriptPropertyKey, unknown>(
+        optObj,
+        "signal",
+        optObj,
+        hooks,
+      );
+      const rawRef = getProperty<ScriptPropertyKey, unknown>(
+        optObj,
+        "ref",
+        optObj,
+        hooks,
+      );
+      if (rawSignal !== undefined) {
+        const checkedSignal = abortSignalObject(rawSignal);
+        const sub =
+          checkedSignal === undefined
+            ? undefined
+            : viewObjectValue(
+                getProperty<ScriptPropertyKey, unknown>(
+                  checkedSignal,
+                  subscribeAbort,
+                  checkedSignal,
+                  hooks,
+                ),
+                global,
+              );
+        if (
+          checkedSignal === undefined ||
+          sub === undefined ||
+          !isCallableObject<ScriptPropertyKey, unknown>(sub)
+        ) {
+          capability.reject(
+            invalidArg(
+              "options.signal",
+              "an instance of AbortSignal",
+              rawSignal,
+            ),
+          );
+          return capability.promise;
+        }
+        signalObj = checkedSignal;
+        subscribeFn = sub;
+      }
+      if (typeof rawRef === "boolean") {
+        ref = rawRef;
+      } else if (rawRef !== undefined) {
+        capability.reject(invalidArg("options.ref", "of type boolean", rawRef));
+        return capability.promise;
+      }
+    }
+
+    if (
+      signalObj !== undefined &&
+      getProperty<ScriptPropertyKey, unknown>(
+        signalObj,
+        "aborted",
+        signalObj,
+        hooks,
+      ) === true
+    ) {
+      const reason = getProperty<ScriptPropertyKey, unknown>(
+        signalObj,
+        "reason",
+        signalObj,
+        hooks,
+      );
+      capability.reject(createAbortError(reason));
+      return capability.promise;
+    }
+
+    const context = realm.agent.asyncContext;
+    let settled = false;
+    let removeAbort: ScriptObject | undefined = undefined;
+    function cleanup(): void {
+      if (removeAbort !== undefined) {
+        const remove = removeAbort;
+        removeAbort = undefined;
+        invoke(remove, undefined, []);
+      }
+    }
+    const onReady = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const previous = realm.agent.asyncContext;
+      realm.agent.asyncContext = context;
+      try {
+        capability.resolve(value);
+      } finally {
+        realm.agent.asyncContext = previous;
+      }
+    };
+    const scheduled: EventLoopHandle = immediate
+      ? loop.setImmediate(onReady)
+      : loop.setTimeout(onReady, typeof delay === "number" ? delay : 0);
+    if (ref === false) scheduled.unref();
+    if (signalObj !== undefined && subscribeFn !== undefined) {
+      const activeSignal = signalObj;
+      const onAbort = callable((_receiver, _args): unknown => {
+        if (settled) return undefined;
+        settled = true;
+        scheduled.close();
+        cleanup();
+        const reason = getProperty<ScriptPropertyKey, unknown>(
+          activeSignal,
+          "reason",
+          activeSignal,
+          hooks,
+        );
+        capability.reject(createAbortError(reason));
+        return undefined;
+      });
+      const subResult = callObjectValue(
+        subscribeFn,
+        activeSignal,
+        [onAbort],
+        global,
+      );
+      if (subResult.error !== "none") {
+        settled = true;
+        scheduled.close();
+        capability.reject(subResult.value);
+        return capability.promise;
+      }
+      const removeObj = viewObjectValue(subResult.value, global);
+      if (
+        removeObj !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(removeObj)
+      ) {
+        if (settled) invoke(removeObj, undefined, []);
+        else removeAbort = removeObj;
+      }
+    }
+    return capability.promise;
+  }
+
+  function attachPromisifyCustom(
+    target: ScriptObject,
+    name: string,
+    immediate: boolean,
+  ): void {
+    const fn = callable((_receiver, args): unknown =>
+      promiseTimer(immediate, args),
+    );
+    builtinProperty(fn, "name", name, false, true, hooks);
+    builtinProperty(fn, "length", 0, false, true, hooks);
+    builtinProperty(target, promisifyCustom, fn, false, true, hooks);
+  }
+
+  const setImmediateFn = builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "setImmediate",
+    1,
+    (_receiver, args): unknown => timer("immediate", args),
+    (_callee, _receiver, _newTarget, count, first, second): unknown =>
+      scheduleTimer(
+        "immediate",
+        count >= 1 ? first : undefined,
+        undefined,
+        count >= 2 ? [second] : emptyArgs,
+      ),
+    hooks,
+  );
+  attachPromisifyCustom(setImmediateFn, "setImmediate", true);
+  const setTimeoutFn = builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "setTimeout",
+    1,
+    (_receiver, args): unknown => timer("timeout", args),
+    (_callee, _receiver, _newTarget, count, first, second): unknown =>
+      scheduleTimer(
+        "timeout",
+        count >= 1 ? first : undefined,
+        count >= 2 ? second : undefined,
+        emptyArgs,
+      ),
+    hooks,
+  );
+  attachPromisifyCustom(setTimeoutFn, "setTimeout", false);
+
   installNodeScheduling({
     watchFD:
       reactor === undefined ? undefined : descriptorRegistration(reactor),
@@ -919,21 +1199,7 @@ export function installNodeEventLoopGlobals(
       });
       return undefined;
     }),
-    setImmediate: builtinRegisterFunction(
-      realm.functionPrototype,
-      realm,
-      "setImmediate",
-      1,
-      (_receiver, args): unknown => timer("immediate", args),
-      (_callee, _receiver, _newTarget, count, first, second): unknown =>
-        scheduleTimer(
-          "immediate",
-          count >= 1 ? first : undefined,
-          undefined,
-          count >= 2 ? [second] : emptyArgs,
-        ),
-      hooks,
-    ),
+    setImmediate: setImmediateFn,
     clearImmediate: builtinRegisterFunction(
       realm.functionPrototype,
       realm,
@@ -951,18 +1217,7 @@ export function installNodeEventLoopGlobals(
     ),
   });
 
-  registerGlobal(
-    "setTimeout",
-    1,
-    (_receiver, args): unknown => timer("timeout", args),
-    (_callee, _receiver, _newTarget, count, first, second): unknown =>
-      scheduleTimer(
-        "timeout",
-        count >= 1 ? first : undefined,
-        count >= 2 ? second : undefined,
-        emptyArgs,
-      ),
-  );
+  property(global, "setTimeout", setTimeoutFn);
   registerGlobal(
     "clearTimeout",
     1,

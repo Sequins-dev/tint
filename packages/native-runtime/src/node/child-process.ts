@@ -838,6 +838,68 @@ export function exec(
     typeof options === "function" ? options : callback,
   );
 }
+
+const promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+
+interface ExecPromiseResult {
+  readonly stdout: string | Buffer;
+  readonly stderr: string | Buffer;
+}
+
+function promisifyExecTask(
+  run: (callback: ExecCallback) => ChildProcess,
+): Promise<ExecPromiseResult> {
+  let child: ChildProcess | undefined;
+  const promise = new Promise<ExecPromiseResult>((resolve, reject) => {
+    child = run((error, stdout, stderr) => {
+      if (error !== null) {
+        if (typeof error === "object") Object.assign(error, { stdout, stderr });
+        reject(error);
+      } else {
+        resolve({ stdout, stderr });
+      }
+    });
+  });
+  if (child !== undefined) {
+    Object.defineProperty(promise, "child", {
+      value: child,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return promise;
+}
+
+Object.defineProperty(exec, promisifyCustom, {
+  value: function exec(
+    command: string,
+    options?: SpawnOptions,
+  ): Promise<ExecPromiseResult> {
+    return promisifyExecTask((cb) =>
+      execute(request(command, undefined, options, true), cb),
+    );
+  },
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+
+Object.defineProperty(execFile, promisifyCustom, {
+  value: function execFile(
+    command: string,
+    args?: string[] | SpawnOptions,
+    options?: SpawnOptions,
+  ): Promise<ExecPromiseResult> {
+    return promisifyExecTask((cb) =>
+      execute(request(command, args, options), cb),
+    );
+  },
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+
 export default {
   ChildProcess,
   spawn,
