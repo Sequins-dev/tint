@@ -458,6 +458,7 @@ async function roundtrip(secure: boolean): Promise<boolean> {
 export const m4p4WebNetworkSource = `
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { Buffer } from "node:buffer";
 export async function run() {
   const values = new Headers([["X-A", " first "], ["x-a", "second"]]);
   values.append("set-cookie", "a=1");
@@ -470,6 +471,13 @@ export async function run() {
     } else if (req.url === "/events") {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end("id: 7\\r\\ndata: first\\r\\ndata: second\\r\\n\\r\\n");
+    } else if (req.url === "/echo-big") {
+      const parts = [];
+      req.on("data", chunk => parts.push(chunk));
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(Buffer.concat(parts));
+      });
     } else {
       res.end(req.method + " " + req.headers["x-a"]);
     }
@@ -492,6 +500,29 @@ export async function run() {
     stage = "response";
     const synthetic = Response.json({ answer: 42 });
     if ((await synthetic.json()).answer !== 42) return 4;
+    stage = "large-body";
+    async function checkEchoBig() {
+      const bigPayload = new Uint8Array(4 * 1024 * 1024);
+      bigPayload[0] = 17;
+      bigPayload[2 * 1024 * 1024] = 99;
+      bigPayload[bigPayload.length - 1] = 203;
+      const echoed = await fetch(base + "/echo-big", { method: "POST", body: bigPayload });
+      const echoedBytes = new Uint8Array(await echoed.arrayBuffer());
+      return echoedBytes.length === bigPayload.length && echoedBytes[0] === 17 && echoedBytes[2 * 1024 * 1024] === 99 && echoedBytes[echoedBytes.length - 1] === 203;
+    }
+    if (!(await checkEchoBig())) return 9;
+    async function checkResponse16() {
+      const response16 = new Response(new Uint8Array(16 * 1024 * 1024).fill(97));
+      const response16Buf = new Uint8Array(await response16.arrayBuffer());
+      return response16Buf.length === 16 * 1024 * 1024 && response16Buf[0] === 97 && response16Buf[response16Buf.length - 1] === 97;
+    }
+    if (!(await checkResponse16())) return 10;
+    async function checkBigJson() {
+      const bigText = JSON.stringify({ pad: "x".repeat(512 * 1024), ok: 42 });
+      const parsedBig = await new Response(bigText).json();
+      return parsedBig.ok === 42 && parsedBig.pad.length === 512 * 1024;
+    }
+    if (!(await checkBigJson())) return 11;
     const reason = new Error("cancel");
     try { await fetch(base, { signal: AbortSignal.abort(reason) }); return 5; }
     catch (error) { if (error !== reason) return 6; }
@@ -645,7 +676,7 @@ const netCases: readonly {
     specifier: "./m4p4-http.ts",
     id: "fixture:m4p4-http",
     text: m4p4WebNetworkSource,
-    deps: nodeBuiltinDeps(["http", "events"]),
+    deps: nodeBuiltinDeps(["http", "events", "buffer"]),
   },
   {
     name: "m4p4-http-ws",

@@ -108,7 +108,7 @@ function bytes(input: ArrayBuffer | ArrayBufferView): Uint8Array {
     : new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice();
 }
 function asBuffer(bytes: Uint8Array): ArrayBuffer {
-  return Uint8Array.from(bytes).buffer;
+  return new Uint8Array(bytes).buffer;
 }
 
 export class Blob {
@@ -248,8 +248,15 @@ function streamFromBytes(data: Uint8Array): ByteStream {
   });
 }
 function byteSource(data: Uint8Array, type: string | null): Source {
+  let consumed = false;
   return {
-    stream: () => streamFromBytes(data.slice()),
+    stream: () => {
+      if (!consumed) {
+        consumed = true;
+        return streamFromBytes(data);
+      }
+      return streamFromBytes(data.slice());
+    },
     type,
     length: data.length,
     replayable: true,
@@ -470,13 +477,24 @@ class Body {
     } finally {
       reader.releaseLock();
     }
-    return Uint8Array.from(Buffer.concat(chunks));
+    let total = 0;
+    for (const chunk of chunks) total += chunk.byteLength;
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      result.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return result;
   }
   async text(): Promise<string> {
     return new TextDecoder().decode(await this.bytes());
   }
   async arrayBuffer(): Promise<ArrayBuffer> {
-    return asBuffer(await this.bytes());
+    const data = await this.bytes();
+    return data.buffer instanceof ArrayBuffer
+      ? data.buffer
+      : new Uint8Array(data).buffer;
   }
   async json(): Promise<unknown> {
     return JSON.parse(await this.text());
@@ -731,7 +749,7 @@ function dispatch(
                     if (signal.aborted) throw signal.reason;
                     if (result.done) controller.close();
                     else if (result.value instanceof Uint8Array)
-                      controller.enqueue(Uint8Array.from(result.value));
+                      controller.enqueue(new Uint8Array(result.value));
                     else throw new TypeError("Expected HTTP response bytes");
                   } catch (error) {
                     controller.error(reason(error));

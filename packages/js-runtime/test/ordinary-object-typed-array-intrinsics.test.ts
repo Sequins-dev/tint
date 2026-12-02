@@ -1,22 +1,37 @@
-import { test } from "node:test";
+import type * as Objects from "../src/objects/index.ts";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import * as o from "../src/objects/index.ts";
+import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
+const views = bindHostRecordViews();
+after(() => views.deregister());
+const o = await import("../src/objects/index.ts");
 function installedRealm() {
-  const hooks: o.ObjectHooks<unknown> = {
+  let realm!: Objects.ErrorRealm;
+  const hooks: Objects.ObjectHooks<unknown> = {
     undefinedValue: undefined,
     sameValue: Object.is,
-    call: () => undefined,
+    call: (fn, receiver, args) => {
+      const result = o.callObjectValue(
+        fn,
+        receiver,
+        args,
+        realm.objectPrototype,
+      );
+      if (result.error !== "none") throw o.createRuntimeError(realm, "type");
+      return result.value;
+    },
   };
-  const global = o.createObject<o.ScriptPropertyKey, unknown>(undefined),
-    realm = o.createErrorRealm(global, hooks);
+  const global = o.createObject<Objects.ScriptPropertyKey, unknown>(undefined);
+  realm = o.createErrorRealm(global, hooks);
   o.installArrayIntrinsics(global, realm, hooks);
   o.installTypedArrayIntrinsics(global, realm, hooks, "little");
-  return { global, realm };
+  return { global, realm, hooks };
 }
 test("typed-array constructors share an abstract base and per-kind prototypes", () => {
   assert.equal(typeof o.installTypedArrayIntrinsics, "function");
   const { global, realm } = installedRealm();
-  let base: o.OrdinaryObject<o.ScriptPropertyKey, unknown> | undefined;
+  let base:
+    Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown> | undefined;
   for (const [name, width] of [
     ["Int8", 1],
     ["Uint8Clamped", 1],
@@ -27,9 +42,9 @@ test("typed-array constructors share an abstract base and per-kind prototypes", 
     ["BigInt64", 8],
   ] as const) {
     const constructor = o.getOwnProperty(global, name + "Array")!
-      .value as o.OrdinaryObject<o.ScriptPropertyKey, unknown>;
+      .value as Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
     const prototype = o.getOwnProperty(constructor, "prototype")!
-      .value as o.OrdinaryObject<o.ScriptPropertyKey, unknown>;
+      .value as Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
     assert.ok(constructor.internalRareSlots?.internalConstruct);
     assert.ok(constructor.internalRareSlots?.internalCall);
     assert.equal(o.getOwnProperty(constructor, "length")?.value, 3);
@@ -59,15 +74,15 @@ test("typed-array constructors share an abstract base and per-kind prototypes", 
 test("TypedArray.from and of are inherited nonconstructible builtins", () => {
   const { global } = installedRealm();
   const constructor = o.getOwnProperty(global, "Uint8Array")!
-    .value as o.OrdinaryObject<o.ScriptPropertyKey, unknown>;
+    .value as Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
   for (const [name, length] of [
     ["from", 1],
     ["of", 0],
   ] as const) {
     const descriptor = o.getOwnProperty(constructor.prototype!, name);
     assert.ok(descriptor, `${name} exists`);
-    const method = descriptor.value as o.OrdinaryObject<
-      o.ScriptPropertyKey,
+    const method = descriptor.value as Objects.OrdinaryObject<
+      Objects.ScriptPropertyKey,
       unknown
     >;
     assert.equal(o.getOwnProperty(method, "length")?.value, length);
@@ -111,8 +126,8 @@ for (const [name, length] of prototypeMethods) {
     assert.equal(descriptor.writable, true);
     assert.equal(descriptor.enumerable, false);
     assert.equal(descriptor.configurable, true);
-    const method = descriptor.value as o.OrdinaryObject<
-      o.ScriptPropertyKey,
+    const method = descriptor.value as Objects.OrdinaryObject<
+      Objects.ScriptPropertyKey,
       unknown
     >;
     assert.equal(o.getOwnProperty(method, "length")?.value, length);
@@ -131,7 +146,7 @@ test("typed-array toString shares the Array intrinsic", () => {
 test("hex codecs belong to the concrete Uint8Array with standard metadata", () => {
   const { global, realm } = installedRealm();
   const constructor = o.getOwnProperty(global, "Uint8Array")!
-    .value as o.OrdinaryObject<o.ScriptPropertyKey, unknown>;
+    .value as Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
   const prototype = realm.typedArrayPrototypes.get("Uint8")!;
   for (const [owner, name, length] of [
     [constructor, "fromHex", 1],
@@ -143,7 +158,10 @@ test("hex codecs belong to the concrete Uint8Array with standard metadata", () =
     assert.equal(property.writable, true);
     assert.equal(property.enumerable, false);
     assert.equal(property.configurable, true);
-    const fn = property.value as o.OrdinaryObject<o.ScriptPropertyKey, unknown>;
+    const fn = property.value as Objects.OrdinaryObject<
+      Objects.ScriptPropertyKey,
+      unknown
+    >;
     assert.equal(o.getOwnProperty(fn, "name")?.value, name);
     assert.equal(o.getOwnProperty(fn, "length")?.value, length);
     assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
@@ -155,7 +173,7 @@ test("hex codecs belong to the concrete Uint8Array with standard metadata", () =
 test("base64 codecs expose concrete Uint8Array metadata without shared inheritance", () => {
   const { global, realm } = installedRealm();
   const constructor = o.getOwnProperty(global, "Uint8Array")!
-    .value as o.OrdinaryObject<o.ScriptPropertyKey, unknown>;
+    .value as Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
   const prototype = realm.typedArrayPrototypes.get("Uint8")!;
   for (const [owner, name, length] of [
     [constructor, "fromBase64", 1],
@@ -167,10 +185,165 @@ test("base64 codecs expose concrete Uint8Array metadata without shared inheritan
     assert.equal(property.writable, true);
     assert.equal(property.enumerable, false);
     assert.equal(property.configurable, true);
-    const fn = property.value as o.OrdinaryObject<o.ScriptPropertyKey, unknown>;
+    const fn = property.value as Objects.OrdinaryObject<
+      Objects.ScriptPropertyKey,
+      unknown
+    >;
     assert.equal(o.getOwnProperty(fn, "length")?.value, length);
     assert.equal(o.getOwnProperty(fn, "name")?.value, name);
     assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
     assert.equal(o.getOwnProperty(realm.typedArrayPrototype, name), undefined);
   }
+});
+
+test("TypedArray.from fast path copies same-kind, cross-kind, BigInt, and respects patched iterators and snapshots", () => {
+  const { global, realm, hooks } = installedRealm();
+  const ctor = (name: string) =>
+    o.getOwnProperty(global, name)!.value as Objects.OrdinaryObject<
+      Objects.ScriptPropertyKey,
+      unknown
+    >;
+  const u8 = ctor("Uint8Array"),
+    f64 = ctor("Float64Array"),
+    bi64 = ctor("BigInt64Array"),
+    bu64 = ctor("BigUint64Array");
+  const fromFn = o.getOwnProperty(u8.prototype!, "from")!
+    .value as Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
+  const callFrom = (
+    receiver: Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>,
+    args: unknown[],
+  ) => {
+    const res = o.callObjectValue(
+      fromFn,
+      receiver,
+      args,
+      realm.objectPrototype,
+    );
+    assert.equal(res.error, "none");
+    return res.value as Objects.OrdinaryObject<
+      Objects.ScriptPropertyKey,
+      unknown
+    >;
+  };
+  const construct = (
+    c: Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>,
+    args: readonly unknown[],
+  ) => {
+    const res = o.constructObject(c, args, { object: c, value: c }, undefined);
+    assert.equal(res.error, "none");
+    return res.value as Objects.OrdinaryObject<
+      Objects.ScriptPropertyKey,
+      unknown
+    >;
+  };
+
+  // Same-kind and cross-kind numeric copies.
+  const src = construct(u8, [4]);
+  for (let i = 0; i < 4; i++)
+    o.setProperty(
+      src,
+      String(i),
+      i * 10 + 1,
+      { object: src, value: src },
+      hooks,
+    );
+  const copyU8 = callFrom(u8, [src]);
+  assert.notEqual(copyU8, src);
+  assert.deepEqual(
+    [0, 1, 2, 3].map((i) => o.getProperty(copyU8, String(i), copyU8, hooks)),
+    [1, 11, 21, 31],
+  );
+  const copyF64 = callFrom(f64, [src]);
+  assert.deepEqual(
+    [0, 1, 2, 3].map((i) => o.getProperty(copyF64, String(i), copyF64, hooks)),
+    [1, 11, 21, 31],
+  );
+
+  // BigInt <-> Number mismatch: empty succeeds, non-empty throws TypeError.
+  const emptyU8 = construct(u8, [0]);
+  const emptyBi = callFrom(bi64, [emptyU8]);
+  assert.equal(o.getProperty(emptyBi, "length", emptyBi, hooks), 0);
+  assert.throws(() => callFrom(bi64, [src]));
+
+  // BigInt64 <-> BigUint64 preserves 64-bit two's complement bits.
+  const srcBi = construct(bi64, [2]);
+  o.setProperty(
+    srcBi,
+    "0",
+    o.bigIntFromString("-1"),
+    { object: srcBi, value: srcBi },
+    hooks,
+  );
+  o.setProperty(
+    srcBi,
+    "1",
+    o.bigIntFromString("7"),
+    { object: srcBi, value: srcBi },
+    hooks,
+  );
+  const copyBu = callFrom(bu64, [srcBi]);
+  const backBi = callFrom(bi64, [copyBu]);
+  assert.equal(
+    o.stringValue(o.getProperty(backBi, "0", backBi, hooks), hooks, realm)
+      .value,
+    "-1",
+  );
+  assert.equal(
+    o.stringValue(o.getProperty(backBi, "1", backBi, hooks), hooks, realm)
+      .value,
+    "7",
+  );
+
+  // Custom constructor mutating source still receives pre-constructor snapshot.
+  const mutatingCtor = o.createConstructorObject<
+    Objects.ScriptPropertyKey,
+    unknown
+  >(
+    realm.functionPrototype,
+    () => undefined,
+    (args) => {
+      o.setProperty(src, "0", 99, { object: src, value: src }, hooks);
+      return construct(u8, args);
+    },
+  );
+  const snapCopy = callFrom(mutatingCtor, [src]);
+  assert.equal(o.getProperty(snapCopy, "0", snapCopy, hooks), 1);
+  assert.equal(o.getProperty(src, "0", src, hooks), 99);
+
+  // Patched %ArrayIteratorPrototype%.next falls back to observable slow path.
+  const origNext = o.getOwnProperty(realm.arrayIteratorPrototype, "next")!;
+  let nextCalls = 0;
+  o.builtinProperty(
+    realm.arrayIteratorPrototype,
+    "next",
+    o.builtinFunction(
+      realm.functionPrototype,
+      "next",
+      0,
+      (receiver, args) => {
+        nextCalls++;
+        return o.callObjectValue(
+          origNext.value,
+          receiver,
+          args,
+          realm.objectPrototype,
+        ).value;
+      },
+      hooks,
+    ),
+    true,
+    true,
+    hooks,
+  );
+  const slowCopy = callFrom(u8, [src]);
+  assert.equal(nextCalls, 5);
+  assert.equal(o.getProperty(slowCopy, "0", slowCopy, hooks), 99);
+  o.builtinProperty(
+    realm.arrayIteratorPrototype,
+    "next",
+    origNext.value,
+    true,
+    true,
+    hooks,
+  );
 });

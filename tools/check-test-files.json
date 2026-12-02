@@ -973,6 +973,7 @@
     "tools/native-truncated-sums.test.ts",
     "tools/native-typed-array-access.test.ts",
     "tools/native-typed-array-buffer.test.ts",
+    "tools/native-typed-array-from.test.ts",
     "tools/native-typed-array-kinds.test.ts",
     "tools/native-typed-atomics-wait.test.ts",
     "tools/native-typed-atomics.test.ts",
