@@ -2214,4 +2214,52 @@ export function run(): number { return area({ kind: "rect", w: 21, h: 2 }) === 4
     untyped: `function area(shape) { return shape.kind === "square" ? shape.size * shape.size : shape.w * shape.h; }
 export function run() { return area({ kind: "rect", w: 21, h: 2 }) === 42 ? 42 : 1; }`,
   },
+  {
+    name: "module-side-effect-imports",
+    helpers: {
+      "side-a.ts": `const g = globalThis as { __tintSideOrder?: string[] };
+(g.__tintSideOrder ??= []).push("a");
+export const marker: number = 1;`,
+      "side-b.ts": `const g = globalThis as { __tintSideOrder?: string[] };
+(g.__tintSideOrder ??= []).push("b");
+export const unusedNs: number = 2;`,
+      "side-c.ts": `const g = globalThis as { __tintSideOrder?: string[] };
+(g.__tintSideOrder ??= []).push("c");
+export default 3;`,
+      "side-d.ts": `const g = globalThis as { __tintSideOrder?: string[] };
+(g.__tintSideOrder ??= []).push("d");
+export type InlineType = number;`,
+      "side-skipped.ts": `const g = globalThis as { __tintSideOrder?: string[] };
+(g.__tintSideOrder ??= []).push("skipped");
+export type SkippedType = number;`,
+      "untyped-a.ts": `const log = Reflect.get(globalThis, "__tintUntypedSideOrder") ?? [];
+log.push("ua");
+Reflect.set(globalThis, "__tintUntypedSideOrder", log);
+export const marker = 1;`,
+      "untyped-b.ts": `const log = Reflect.get(globalThis, "__tintUntypedSideOrder") ?? [];
+log.push("ub");
+Reflect.set(globalThis, "__tintUntypedSideOrder", log);
+export const unusedNs = 2;`,
+      "untyped-c.ts": `const log = Reflect.get(globalThis, "__tintUntypedSideOrder") ?? [];
+log.push("uc");
+Reflect.set(globalThis, "__tintUntypedSideOrder", log);
+export default 3;`,
+    },
+    typed: `import { marker } from "./side-a.ts";
+import * as ns from "./side-b.ts";
+import def from "./side-c.ts";
+import { type InlineType } from "./side-d.ts";
+import type { SkippedType } from "./side-skipped.ts";
+export type UsedTypes = InlineType | SkippedType;
+export function run(): number {
+  const g = globalThis as { __tintSideOrder?: string[] };
+  return (g.__tintSideOrder ?? []).join(",") === "a,b,c,d" ? 42 : 1;
+}`,
+    untyped: `import { marker } from "./untyped-a.ts";
+import * as ns from "./untyped-b.ts";
+import def from "./untyped-c.ts";
+export function run() {
+  return (Reflect.get(globalThis, "__tintUntypedSideOrder") ?? []).join(",") === "ua,ub,uc" ? 42 : 1;
+}`,
+  },
 ];

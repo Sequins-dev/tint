@@ -55,6 +55,7 @@
   "tools/native-list-reads.test.ts": 15,
   "tools/native-loop-records.test.ts": 14,
   "tools/native-map-set.test.ts": 14,
+  "tools/native-module-side-effect-imports.test.ts": 90,
   "tools/native-negative-zero.test.ts": 13,
   "tools/native-node-os.test.ts": 125,
   "tools/native-node-process.test.ts": 156,

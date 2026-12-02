@@ -34,10 +34,21 @@ test("type declarations and satisfies erase to their runtime meaning", () => {
   assert.equal(declaration?.initializer?.kind, "object");
 });
 
-test("imports used only as types are elided, as TypeScript emits them", () => {
+test("imports follow verbatim module syntax and keep unused value imports", () => {
   const erased = eraseTypeSyntax(
     parse(
-      'import type { T } from "./t";\nimport { U, v } from "./u";\nimport { W } from "./w";\nimport "./effects";\nlet x: U = v; let y: W;',
+      [
+        'import type { T } from "./t";',
+        'import type * as TNs from "./tns";',
+        'import type TD from "./td";',
+        'import { type InlineT } from "./inline-t";',
+        'import { type U, v } from "./u";',
+        'import { unused } from "./unused";',
+        'import * as ns from "./ns";',
+        'import def, { type DT, kept } from "./def";',
+        'import "./effects";',
+        "let x: U = v;",
+      ].join("\n"),
     ),
   );
   const imports = erased.imports.map((declaration) => [
@@ -45,42 +56,71 @@ test("imports used only as types are elided, as TypeScript emits them", () => {
     declaration.bindings.map((binding) => binding.local),
   ]);
   assert.deepEqual(imports, [
+    ["./inline-t", []],
     ["./u", ["v"]],
+    ["./unused", ["unused"]],
+    ["./ns", ["ns"]],
+    ["./def", ["def", "kept"]],
     ["./effects", []],
   ]);
 });
 
-test("cross-module type exports are dropped from imports and re-exports", () => {
+test("cross-module type exports are dropped from bindings while keeping module requests", () => {
   const erased = eraseTypeSyntax(
     parse(
-      'import { Shape, area } from "./shapes";\nexport { Shape, area };\nexport { Kind } from "./shapes";\nconst s: Shape = area;',
+      [
+        'import { Shape, area } from "./shapes";',
+        'import { OnlyType } from "./only-type";',
+        "export { Shape, area };",
+        "export { OnlyType };",
+        'export { Kind } from "./shapes";',
+        'export { type InlineReExport } from "./inline-reexport";',
+        'export type { DroppedReExport } from "./dropped-reexport";',
+        "const s: Shape = area;",
+      ].join("\n"),
     ),
     {
       typeExport: (specifier, name) =>
-        specifier === "./shapes" && (name === "Shape" || name === "Kind"),
+        (specifier === "./shapes" && (name === "Shape" || name === "Kind")) ||
+        (specifier === "./only-type" && name === "OnlyType"),
     },
   );
   const exported = erased.statements
     .filter((statement) => statement.kind === "export")
     .map((statement) =>
       statement.kind === "export"
-        ? (statement.declaration.bindings ?? []).map(
-            (binding) => binding.exported,
-          )
+        ? [
+            statement.declaration.source?.specifier ?? null,
+            (statement.declaration.bindings ?? []).map(
+              (binding) => binding.exported,
+            ),
+          ]
         : [],
     );
-  assert.deepEqual(exported, [["area"]]);
+  assert.deepEqual(exported, [
+    [null, ["area"]],
+    ["./shapes", []],
+    ["./inline-reexport", []],
+  ]);
   assert.deepEqual(
-    erased.imports.map((declaration) =>
+    erased.imports.map((declaration) => [
+      declaration.specifier,
       declaration.bindings.map((binding) => binding.local),
-    ),
-    [["area"]],
+    ]),
+    [
+      ["./shapes", ["area"]],
+      ["./only-type", []],
+      ["./shapes", []],
+      ["./inline-reexport", []],
+    ],
   );
 });
 
 test("type-only declarations exclude names that also declare values", () => {
   const names = typeOnlyDeclarations(
-    parse("interface A {}\ntype B = number;\ninterface C {}\nconst C = 1;"),
+    parse(
+      'import type { D } from "./d";\ninterface A {}\ntype B = number;\ninterface C {}\nconst C = 1;\ninterface D {}',
+    ),
   );
-  assert.deepEqual([...names].sort(), ["A", "B"]);
+  assert.deepEqual([...names].sort(), ["A", "B", "D"]);
 });
