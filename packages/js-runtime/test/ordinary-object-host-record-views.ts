@@ -1,6 +1,16 @@
 import { registerHooks } from "node:module";
 
 export function bindHostRecordViews() {
+  // Under Tint native binaries, `generalLowering.recordBindings` binds all
+  // host record views natively; `node:module.registerHooks` is only needed
+  // when running these tests under Node.js.
+  if (
+    typeof process === "undefined" ||
+    typeof (process as { versions?: { node?: string } }).versions?.node !==
+      "string"
+  ) {
+    return { deregister() {}, [Symbol.dispose]() {} };
+  }
   // Each test file has its own Node process. Bind only the native record-view
   // capabilities for this host; production retains its compiler-bound intrinsics.
   return registerHooks({

@@ -91,6 +91,7 @@ import {
   formatCliErrorJSON,
   parseCliBatchSpec,
   parseCliBuildSpec,
+  type CliBatchItem,
   type CliBuildSpec,
 } from "./build-spec.ts";
 import {
@@ -507,6 +508,7 @@ interface WorkspaceSnapshot {
   readonly root: string;
   readonly target: NativeTarget;
   readonly inputs: readonly SourceInput[];
+  readonly fileIds: ReadonlySet<string>;
   readonly mappings: readonly ImportMapping[];
   readonly compilerMappings: readonly ImportMapping[];
   readonly foreignLibraries: readonly ForeignLibrary[];
@@ -557,10 +559,15 @@ function loadWorkspaceSnapshot(
   for (const mapping of foreign.value.mappings) {
     if (mapping !== undefined) compilerMappings.push(mapping);
   }
+  const fileIds = new Set<string>();
+  for (const input of foreign.value.inputs) {
+    if (input !== undefined) fileIds.add(input.id);
+  }
   return {
     root,
     target,
     inputs: foreign.value.inputs,
+    fileIds,
     mappings,
     compilerMappings,
     foreignLibraries: foreign.value.libraries,
@@ -1835,6 +1842,107 @@ export function prepareProgramSpecBuildRequest(
   return prepared.buildRequest;
 }
 
+function buildEntryFile(
+  workspace: WorkspaceSnapshot,
+  entryPath: string,
+  output: string,
+  metaOutput: string | undefined,
+  parsed: CompilerArguments,
+  host: FileHost<number>,
+  report: (message: string) => void,
+  buildParallel:
+    | ((request: BuildRequest, options: ParallelBuildOptions) => BuildResult)
+    | undefined,
+  createGeneral: CliGeneralLoweringFactory | undefined,
+  shareRuntimeUnits: boolean,
+  overrides?: CliBatchItem,
+): number {
+  const syntheticCrypto = parsed.nodeCrypto || overrides?.nodeCrypto === true;
+  const loaded = loadEntrySourceGraph(host, entryPath, {
+    target: workspace.target,
+    mappings: workspace.mappings,
+    syntheticCrypto,
+    workspaceRoot: workspace.root,
+    workspaceFileIds: workspace.fileIds,
+  });
+  if (!loaded.ok) {
+    report(loaded.error);
+    return 1;
+  }
+  const needsEventLoop =
+    parsed.nodeEventLoop ||
+    overrides?.nodeEventLoop === true ||
+    syntheticCrypto ||
+    parsed.nodeWorkers ||
+    overrides?.nodeWorkers === true ||
+    loaded.value.usesNodeEventLoop ||
+    loaded.value.usesNodeWorkers ||
+    loaded.value.usesNodeCrypto;
+  const needsWorkers =
+    parsed.nodeWorkers ||
+    overrides?.nodeWorkers === true ||
+    loaded.value.usesNodeWorkers;
+  const needsCrypto = syntheticCrypto || loaded.value.usesNodeCrypto;
+  const managedBytes =
+    parsed.managedBytes ?? overrides?.managedBytes ?? 67108864;
+  const stackBytes =
+    parsed.stackBytes ??
+    overrides?.stackBytes ??
+    (needsCrypto || needsWorkers ? nodeIsolateStackBytes : 4194304);
+  const generalOptions: CliGeneralOptions | null = parsed.requireTyped
+    ? null
+    : {
+        nodeEventLoop: needsEventLoop,
+        nodeCrypto: needsCrypto ? true : undefined,
+        nodeWorkers: needsWorkers
+          ? {
+              managedBytes,
+              stackBytes,
+              nodeHosted: false,
+            }
+          : undefined,
+      };
+  const entrySpec: CliBuildSpec = {
+    preset: "program",
+    entry: loaded.value.entryId,
+    start: parsed.start ?? null,
+    identifier: "tint-app",
+    extraModules: [],
+    foreignDeclarations: [],
+    runtimes: [],
+    hostBindings: [],
+    omittedHostOperations: [],
+    recordBindings: [],
+    weakBindings: [],
+    foreignBindings: [],
+    foreignMemoryBindings: [],
+    managedSurfaces: [],
+    serviceSlots: [],
+    managedBytes,
+    allocationCapacity:
+      parsed.allocationCapacity ?? overrides?.allocationCapacity ?? 1048576,
+    rootCapacity: parsed.rootCapacity ?? overrides?.rootCapacity ?? 65536,
+    stackBytes,
+    optimization: parsed.optimization ?? overrides?.optimization,
+    allowJit: parsed.allowJit || overrides?.allowJit === true,
+    general: generalOptions,
+  };
+  return buildProgramSpec(
+    workspace,
+    entrySpec,
+    dirnamePosixPath(entryPath),
+    loaded.value.modules,
+    output,
+    metaOutput,
+    parsed,
+    host,
+    report,
+    buildParallel,
+    createGeneral,
+    shareRuntimeUnits,
+  );
+}
+
 export function main(): number {
   return runCompilerCli(undefined);
 }
@@ -1925,72 +2033,9 @@ export function runCompilerCli(
       );
       if (workspace === undefined) return 1;
       report("parse");
-      const loaded = loadEntrySourceGraph(host, parsed.root, {
-        target: parsed.target,
-        mappings: workspace.mappings,
-        syntheticCrypto: parsed.nodeCrypto,
-      });
-      if (!loaded.ok) {
-        report(loaded.error);
-        return 1;
-      }
-      const needsEventLoop =
-        parsed.nodeEventLoop ||
-        parsed.nodeCrypto ||
-        parsed.nodeWorkers ||
-        loaded.value.usesNodeEventLoop ||
-        loaded.value.usesNodeWorkers ||
-        loaded.value.usesNodeCrypto;
-      const needsWorkers = parsed.nodeWorkers || loaded.value.usesNodeWorkers;
-      const needsCrypto = parsed.nodeCrypto || loaded.value.usesNodeCrypto;
-      const managedBytes = parsed.managedBytes ?? 67108864;
-      const stackBytes =
-        parsed.stackBytes ??
-        (needsCrypto || needsWorkers
-          ? nodeIsolateStackBytes
-          : parsed.target.arch === "x86_64"
-            ? 4194304
-            : 4194304);
-      const generalOptions: CliGeneralOptions | null = parsed.requireTyped
-        ? null
-        : {
-            nodeEventLoop: needsEventLoop,
-            nodeCrypto: needsCrypto ? true : undefined,
-            nodeWorkers: needsWorkers
-              ? {
-                  managedBytes,
-                  stackBytes,
-                  nodeHosted: false,
-                }
-              : undefined,
-          };
-      const entrySpec: CliBuildSpec = {
-        preset: "program",
-        entry: loaded.value.entryId,
-        start: parsed.start ?? null,
-        identifier: "tint-app",
-        extraModules: [],
-        foreignDeclarations: [],
-        runtimes: [],
-        hostBindings: [],
-        omittedHostOperations: [],
-        recordBindings: [],
-        weakBindings: [],
-        foreignBindings: [],
-        foreignMemoryBindings: [],
-        managedSurfaces: [],
-        serviceSlots: [],
-        managedBytes,
-        allocationCapacity: parsed.allocationCapacity ?? 1048576,
-        rootCapacity: parsed.rootCapacity ?? 65536,
-        stackBytes,
-        general: generalOptions,
-      };
-      return buildProgramSpec(
+      return buildEntryFile(
         workspace,
-        entrySpec,
-        dirnamePosixPath(parsed.root),
-        loaded.value.modules,
+        parsed.root,
         parsed.output,
         parsed.metaOutput,
         parsed,
@@ -2122,6 +2167,36 @@ export function runCompilerCli(
     for (let itemIndex = 0; itemIndex < batch.builds.length; itemIndex++) {
       const item = batch.builds[itemIndex];
       if (item === undefined) continue;
+      const itemEntry = item.entry;
+      if (itemEntry !== undefined) {
+        const entryPath =
+          itemEntry.startsWith("/") || batchDir === "."
+            ? itemEntry
+            : joinPosixPath(batchDir, itemEntry);
+        report(
+          "batch [" +
+            String(itemIndex + 1) +
+            "/" +
+            String(batch.builds.length) +
+            "] " +
+            item.output,
+        );
+        const status = buildEntryFile(
+          workspace,
+          entryPath,
+          item.output,
+          item.metaOutput,
+          parsed,
+          host,
+          report,
+          buildParallel,
+          effectiveCreateGeneral(item.output),
+          true,
+          item,
+        );
+        if (status !== 0) return status;
+        continue;
+      }
       let spec: CliBuildSpec;
       let specDir = batchDir;
       const itemSpec = item.spec;

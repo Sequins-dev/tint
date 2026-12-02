@@ -28,6 +28,7 @@ import {
   LoadAverages,
   getloadavg,
 } from "tint:c/darwin-os";
+import { dlsym } from "tint:c/dl";
 import { allocate, release, address, type View } from "tint:ffi";
 import { viewAt, bytesAt, cStringAt } from "tint:ffi/unsafe";
 import {
@@ -178,4 +179,49 @@ export function loadAveragesSnapshot(): LoadAveragesSnapshot {
 
 export function arch(): string {
   return "arm64";
+}
+
+function readPointer(at: number): number {
+  const b = bytesAt(at, 8);
+  const low =
+    (b[0] ?? 0) +
+    (b[1] ?? 0) * 256 +
+    (b[2] ?? 0) * 65536 +
+    (b[3] ?? 0) * 16777216;
+  const high =
+    (b[4] ?? 0) +
+    (b[5] ?? 0) * 256 +
+    (b[6] ?? 0) * 65536 +
+    (b[7] ?? 0) * 16777216;
+  return low + high * 4294967296;
+}
+
+export function tmpdir(): string {
+  const symbol = dlsym({ low: 4294967294, high: 4294967295 }, "environ");
+  const slot = symbol.low + symbol.high * 4294967296;
+  const envp = slot === 0 ? 0 : readPointer(slot);
+  let tmpdirEnv = "";
+  let tmpEnv = "";
+  let tempEnv = "";
+  if (envp !== 0) {
+    for (let offset = 0; ; offset += 8) {
+      const entryAddress = readPointer(envp + offset);
+      if (entryAddress === 0) break;
+      const entry = cStringAt(entryAddress);
+      if (entry.startsWith("TMPDIR=")) tmpdirEnv = entry.slice(7);
+      else if (entry.startsWith("TMP=")) tmpEnv = entry.slice(4);
+      else if (entry.startsWith("TEMP=")) tempEnv = entry.slice(5);
+    }
+  }
+  const raw =
+    tmpdirEnv.length > 0
+      ? tmpdirEnv
+      : tmpEnv.length > 0
+        ? tmpEnv
+        : tempEnv.length > 0
+          ? tempEnv
+          : "/tmp";
+  return raw.length > 1 && raw.endsWith("/")
+    ? raw.slice(0, raw.length - 1)
+    : raw;
 }

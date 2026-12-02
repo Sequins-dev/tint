@@ -1,16 +1,33 @@
 import type { ErrorRealm } from "../objects/errors.ts";
 import { viewModuleRecord } from "./referrer.ts";
-import { createObject, type OrdinaryObject } from "../objects/operations.ts";
+import {
+  createDataProperty,
+  createObject,
+  type OrdinaryObject,
+} from "../objects/operations.ts";
 import type { ScriptPropertyKey } from "../objects/symbols.ts";
 import type { ModuleRecord } from "./records.ts";
 
-/** Default host policy supplies no properties and performs no finalization. */
+/** Default host policy supplies no properties; a program host can set
+ * `realm.importMetaUrl` to populate `import.meta.url` from module identity. */
 export function getImportMeta(
   module: ModuleRecord,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const cached = module.importMeta;
   if (cached !== undefined) return cached;
   const meta = createObject<ScriptPropertyKey, unknown>(undefined);
+  const resolveUrl = module.realm.importMetaUrl;
+  if (resolveUrl !== undefined) {
+    const url = resolveUrl(module.hostDefined);
+    if (url !== undefined) {
+      createDataProperty<ScriptPropertyKey, unknown>(
+        meta,
+        "url",
+        url,
+        module.realm.objectHooks,
+      );
+    }
+  }
   module.importMeta = meta;
   return meta;
 }

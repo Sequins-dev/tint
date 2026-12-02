@@ -146,14 +146,23 @@ test("parseCliBatchSpec decodes inline and file-backed batch items", () => {
           output: "/tmp/b",
           specFile: "b.spec.json",
         },
+        {
+          output: "/tmp/c",
+          entry: "c.entry.ts",
+          managedBytes: 67108864,
+          nodeEventLoop: true,
+        },
       ],
     }),
   );
   assert.equal(batch.ok, true);
   if (!batch.ok) return;
-  assert.equal(batch.value.builds.length, 2);
+  assert.equal(batch.value.builds.length, 3);
   assert.equal(batch.value.builds[0]?.spec?.start, null);
   assert.equal(batch.value.builds[1]?.specFile, "b.spec.json");
+  assert.equal(batch.value.builds[2]?.entry, "c.entry.ts");
+  assert.equal(batch.value.builds[2]?.managedBytes, 67108864);
+  assert.equal(batch.value.builds[2]?.nodeEventLoop, true);
 });
 
 test("formatBuildMetaJSON emits valid JSON with escaped fallback details", () => {

@@ -3,9 +3,10 @@ import {
   networkInterfaces,
   userInfo,
   arch,
+  tmpdir,
 } from "./os-darwin-host.ts";
 
-export { networkInterfaces, userInfo, arch };
+export { networkInterfaces, userInfo, arch, tmpdir };
 export function loadavg(): number[] {
   const snapshot = loadAveragesSnapshot();
   return [snapshot.one, snapshot.five, snapshot.fifteen];
@@ -36,5 +37,6 @@ const os = {
   platform,
   type,
   endianness,
+  tmpdir,
 };
 export { os as default };
