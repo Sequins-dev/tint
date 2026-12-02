@@ -1,6 +1,7 @@
 name: CI
 
-# Fast static feedback on pull_request (deferring the full 3-platform gate to
+# Fast PR feedback on pull_request runs Static checks plus all portable Node
+# unit tests (deferring the full 3-platform native/fixpoint/test262 gate to
 # GitHub's Merge Queue on merge_group, unless the PR carries the `ci:full`
 # label). Manual workflow_dispatch always runs the full 3-platform gate.
 on:
@@ -17,10 +18,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Typecheck, boundaries, formatting, catalog, workspace build (packages/*/dist)
-  # and content-addressed cache keys do not depend on the host, so they run ONCE.
-  # On full runs (merge_group, workflow_dispatch, or ci:full), Static checks also
-  # uploads one shared workspace-build bundle and per-target cache hashes.
+  # Typecheck, boundaries, formatting, catalog, and workspace build
+  # (packages/*/dist) do not depend on the host, so they run ONCE and always
+  # upload one shared workspace-build bundle for downstream test jobs. On full
+  # runs (merge_group, workflow_dispatch, or ci:full), Static checks also
+  # computes per-target content-addressed cache hashes.
   static:
     name: Static checks
     runs-on: ubuntu-24.04

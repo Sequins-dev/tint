@@ -1,8 +1,12 @@
 name: Gate
 
 # One target's gate (see docs/validation-gate.md). The static job builds
-# packages/*/dist once and computes content-addressed cache keys; every job
-# verifies bundle SHA-256s and cache attestations before use.
+# packages/*/dist once for downstream test jobs and, on full runs, computes
+# content-addressed cache keys; every job verifies bundle SHA-256s and cache
+# attestations before use. On pull_request without ci:full (full: false),
+# portable Node unit tests still run when run-portable-tests is true while the
+# full 3-platform native/fixpoint/test262 gate defers to GitHub's Merge Queue
+# (merge_group).
 on:
   workflow_call:
     inputs:
@@ -58,7 +62,7 @@ on:
         default: false
         type: boolean
       full:
-        description: Run the full target gate (bootstrap, fixpoint, tests, native, test262). When false on pull_request, defers to GitHub Merge Queue (merge_group).
+        description: Run the full target gate (bootstrap, fixpoint, native, test262). When false on pull_request, portable tests still run if run-portable-tests is true while native/fixpoint/test262 defer to GitHub Merge Queue (merge_group).
         default: true
         type: boolean
       build-artifact:
@@ -267,10 +271,11 @@ jobs:
           key: native-compiler-verified-v1-${{ inputs.id }}-${{ inputs.compiler-sha256 }}
 
   # Portable Node v24 unit tests (concurrent + memory groups) run ONCE on Linux
-  # x86-64 and are enforced by Linux x86-64 / result. Host-dependent unit tests
-  # (tools/check-test-files.json "host") still run on every target inside test262.
+  # x86-64 on both pull_request and full runs, and are enforced by Linux x86-64
+  # / result. Host-dependent unit tests (tools/check-test-files.json "host")
+  # still run on every target inside test262 on full runs.
   portable-tests:
-    if: inputs.full && inputs.run-portable-tests
+    if: inputs.run-portable-tests
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     strategy:
@@ -574,8 +579,10 @@ jobs:
           name: ${{ inputs.id }}-test262
 
   # One status for the target: every job above passed, with zero unattested skips.
-  # When inputs.full is false (ordinary pull_request without ci:full), defers
-  # immediately so GitHub's Merge Queue runs the full 3-platform gate on merge_group.
+  # When inputs.full is false (ordinary pull_request without ci:full), portable
+  # tests are still enforced when run-portable-tests is true while the full
+  # 3-platform native/fixpoint/test262 gate defers to GitHub's Merge Queue
+  # (merge_group).
   result:
     if: always()
     needs:
@@ -606,8 +613,10 @@ jobs:
           CACHE_COMPILER_RESULT: ${{ needs.cache-compiler.result }}
           RESULTS: ${{ needs.bootstrap.result }} ${{ needs.native.result }} ${{ needs.test262-host.result }} ${{ needs.test262.result }}
         run: |
+          echo "portable-tests=$PORTABLE_TESTS_RESULT (enabled=$PORTABLE_TESTS_ENABLED)"
+          if [ "$PORTABLE_TESTS_ENABLED" = true ]; then test "$PORTABLE_TESTS_RESULT" = success; else test "$PORTABLE_TESTS_RESULT" = skipped; fi
           if [ "$FULL" != true ]; then
-            echo "Deferred full target gate to GitHub Merge Queue (merge_group); add label ci:full to run full gate on pull_request."
+            echo "Deferred full native/fixpoint/test262 gate to GitHub Merge Queue (merge_group); add label ci:full to run full gate on pull_request."
             exit 0
           fi
           echo "bootstrap/native/test262-host/test262=$RESULTS js-lower=$JS_LOWER_RESULT fixpoint=$FIXPOINT_RESULT cache-compiler=$CACHE_COMPILER_RESULT (cache-hit=$COMPILER_CACHE_HIT) portable-tests=$PORTABLE_TESTS_RESULT native-prebuild=$PREBUILD_RESULT"
@@ -621,5 +630,4 @@ jobs:
             test "$FIXPOINT_RESULT" = success
             if [ "$COMPILER_CACHE_ENABLED" = true ]; then test "$CACHE_COMPILER_RESULT" = success; else test "$CACHE_COMPILER_RESULT" = skipped; fi
           fi
-          if [ "$PORTABLE_TESTS_ENABLED" = true ]; then test "$PORTABLE_TESTS_RESULT" = success; else test "$PORTABLE_TESTS_RESULT" = skipped; fi
           if [ "$PREBUILD_ENABLED" = true ]; then test "$PREBUILD_RESULT" = success; else test "$PREBUILD_RESULT" = skipped; fi

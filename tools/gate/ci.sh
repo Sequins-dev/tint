@@ -149,8 +149,8 @@ case "$job" in
     test "$#" -eq 0 || usage
     static_checks
     storage_tests
+    pack build "$gate_root" packages/*/dist packages/*/tsconfig.tsbuildinfo
     if [ "${TINT_CI_FULL:-true}" = true ]; then
-      pack build "$gate_root" packages/*/dist packages/*/tsconfig.tsbuildinfo
       node tools/gate/ci-cache-keys.ts --emit-github-output | tee "$gate_output/cache-keys.txt"
     fi
     ;;
