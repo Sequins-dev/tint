@@ -8,12 +8,16 @@ import { isatty, ReadStream, WriteStream } from "./tty.ts";
 export {
   argv,
   argv0,
+  execPath,
   arch,
   platform,
   pid,
+  version,
+  versions,
   nextTick,
   cwd,
   uptime,
+  threadCpuUsage,
 } from "./process.ts";
 
 export const stdin: DescriptorReadable = isatty(0)

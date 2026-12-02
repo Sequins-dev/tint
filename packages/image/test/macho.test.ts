@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import type { AArch64ExecutableRequest } from "../../../tools/aarch64-executable.ts";
 import { buildAArch64Executable } from "../../../tools/aarch64-executable.ts";
 import { dylibProbeRequest } from "../../../tools/ffi-dylib-probe.ts";

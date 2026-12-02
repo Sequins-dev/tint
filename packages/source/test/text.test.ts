@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import ts from "typescript";
 import { createSourceText, createSourceTextView } from "@tint/source/text";
 const encoder = new TextEncoder();

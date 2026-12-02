@@ -2,6 +2,7 @@
  * stubs; the captured register file and stack must hold every value where
  * classifyCCall says. clang is never part of Tint's build or link. */
 import test from "node:test";
+import process from "node:process";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";

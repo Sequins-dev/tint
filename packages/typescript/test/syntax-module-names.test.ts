@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import process from "node:process";
 import { createSourceText } from "@tint/source/text";
 import { parseModule, rewriteModule } from "../src/syntax/index.ts";
 function parse(text: string) {

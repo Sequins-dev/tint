@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import process from "node:process";
 import * as api from "../src/collections/key-index.ts";
 
 test("numeric interning assigns stable dense IDs across collisions, growth, and reset", () => {
