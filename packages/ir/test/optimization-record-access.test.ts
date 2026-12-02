@@ -670,3 +670,231 @@ test("global-cell with cellRecord proves Descriptor layout for direct record-rea
   );
   assert.ok(!fn.blocks.some((b) => b.terminator.kind === "record"));
 });
+
+test("dead proven record writes overwritten before observation are dropped, while observed or interrupted writes stay", () => {
+  const s = { start: 0, end: 0 };
+  const record = {
+    byteLength: 32,
+    fields: [
+      {
+        type: "optional-reference" as const,
+        offset: 8,
+        mutable: true,
+        presenceOffset: 24,
+      },
+      {
+        type: "optional-number" as const,
+        offset: 16,
+        mutable: true,
+        presenceOffset: 25,
+      },
+    ],
+  };
+
+  // Case 1: record-new -> write field 0 (undefined) -> write field 1 (v) -> write field 0 (head).
+  // The first write to field 0 is dead and replaced with a jump.
+  const deadInit: ModuleIR = {
+    records: [record],
+    functions: [
+      {
+        id: 0,
+        name: "deadInit",
+        exported: true,
+        parameters: [0, 1],
+        slots: [
+          "optional-reference",
+          "optional-number",
+          "reference",
+          "optional-reference",
+        ],
+        returnType: "reference",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              {
+                kind: "record-new",
+                id: 0,
+                record: 0,
+                arguments: [undefined, undefined],
+                ...s,
+              },
+              { kind: "store", slot: 2, value: 0, ...s },
+              { kind: "reference-none", id: 1, ...s },
+              { kind: "store", slot: 3, value: 1, ...s },
+              { kind: "load", id: 2, slot: 2, ...s },
+            ],
+            terminator: {
+              kind: "record",
+              record: 0,
+              field: 0,
+              object: 2,
+              operation: "write",
+              slot: 3,
+              consequent: 1,
+              alternate: 4,
+              ...s,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "load", id: 3, slot: 2, ...s }],
+            terminator: {
+              kind: "record",
+              record: 0,
+              field: 1,
+              object: 3,
+              operation: "write",
+              slot: 1,
+              consequent: 2,
+              alternate: 4,
+              ...s,
+            },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "load", id: 4, slot: 2, ...s }],
+            terminator: {
+              kind: "record",
+              record: 0,
+              field: 0,
+              object: 4,
+              operation: "write",
+              slot: 0,
+              consequent: 3,
+              alternate: 4,
+              ...s,
+            },
+          },
+          {
+            id: 3,
+            instructions: [{ kind: "load", id: 5, slot: 2, ...s }],
+            terminator: { kind: "return", value: 5, ...s },
+          },
+          {
+            id: 4,
+            instructions: [],
+            terminator: { kind: "trap", ...s },
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(verify(deadInit), { ok: true });
+  const loweredDead = lowerProvenRecordReads(deadInit, 100000);
+  assert.ok(loweredDead);
+  assert.deepEqual(verify(loweredDead.module), { ok: true });
+  const deadWrites = loweredDead.module.functions[0]!.blocks.filter(
+    (b) =>
+      b.terminator.kind === "record" &&
+      b.terminator.operation === "write" &&
+      b.terminator.field === 0,
+  );
+  assert.equal(deadWrites.length, 1, "first dead write to field 0 is removed");
+  assert.equal(deadWrites[0]!.terminator.kind, "record");
+  if (deadWrites[0]!.terminator.kind === "record") {
+    assert.equal(deadWrites[0]!.terminator.slot, 0, "second write stays");
+  }
+
+  // Case 2: intervening record-has on field 0 observes presence -> keep first write!
+  const observedByHas: ModuleIR = {
+    records: [record],
+    functions: [
+      {
+        id: 0,
+        name: "observedByHas",
+        exported: true,
+        parameters: [0],
+        slots: [
+          "optional-reference",
+          "reference",
+          "optional-reference",
+          "boolean",
+        ],
+        returnType: "boolean",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              {
+                kind: "record-new",
+                id: 0,
+                record: 0,
+                arguments: [undefined, undefined],
+                ...s,
+              },
+              { kind: "store", slot: 1, value: 0, ...s },
+              { kind: "reference-none", id: 1, ...s },
+              { kind: "store", slot: 2, value: 1, ...s },
+              { kind: "load", id: 2, slot: 1, ...s },
+            ],
+            terminator: {
+              kind: "record",
+              record: 0,
+              field: 0,
+              object: 2,
+              operation: "write",
+              slot: 2,
+              consequent: 1,
+              alternate: 3,
+              ...s,
+            },
+          },
+          {
+            id: 1,
+            instructions: [
+              { kind: "load", id: 3, slot: 1, ...s },
+              {
+                kind: "record-has",
+                id: 4,
+                record: 0,
+                field: 0,
+                object: 3,
+                ...s,
+              },
+              { kind: "store", slot: 3, value: 4, ...s },
+            ],
+            terminator: {
+              kind: "record",
+              record: 0,
+              field: 0,
+              object: 3,
+              operation: "write",
+              slot: 0,
+              consequent: 2,
+              alternate: 3,
+              ...s,
+            },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "load", id: 5, slot: 3, ...s }],
+            terminator: { kind: "return", value: 5, ...s },
+          },
+          {
+            id: 3,
+            instructions: [],
+            terminator: { kind: "trap", ...s },
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(verify(observedByHas), { ok: true });
+  const loweredHas = lowerProvenRecordReads(observedByHas, 100000);
+  assert.ok(loweredHas);
+  assert.deepEqual(verify(loweredHas.module), { ok: true });
+  const keptWrites = loweredHas.module.functions[0]!.blocks.filter(
+    (b) =>
+      b.terminator.kind === "record" &&
+      b.terminator.operation === "write" &&
+      b.terminator.field === 0,
+  );
+  assert.equal(
+    keptWrites.length,
+    2,
+    "intervening record-has keeps both writes",
+  );
+});

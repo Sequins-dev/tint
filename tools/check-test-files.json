@@ -16,6 +16,7 @@
     "packages/codegen/test/isa-far-address.test.ts",
     "packages/codegen/test/isa-vector.test.ts",
     "packages/codegen/test/runtime-diagnostics.test.ts",
+    "packages/codegen/test/scalar-barrier-elision.test.ts",
     "packages/codegen/test/scalar-callee-registers.test.ts",
     "packages/codegen/test/scalar-collect-garbage.test.ts",
     "packages/codegen/test/scalar-comparison-branches.test.ts",
