@@ -154,9 +154,7 @@ export class InterfaceCore extends EventEmitter {
     this.output?.write(query);
   }
 
-  #line(): void {
-    const text = this.#pending;
-    this.#pending = "";
+  #emitLine(text: string): void {
     if (
       this.terminal &&
       this.#limit > 0 &&
@@ -174,6 +172,11 @@ export class InterfaceCore extends EventEmitter {
       answer(text);
     }
   }
+  #line(): void {
+    const text = this.#pending;
+    this.#pending = "";
+    this.#emitLine(text);
+  }
   write(
     data?: string | Uint8Array,
     key?: { name?: string; ctrl?: boolean },
@@ -190,6 +193,47 @@ export class InterfaceCore extends EventEmitter {
     }
     if (data === undefined) return;
     const text = typeof data === "string" ? data : this.#decoder.write(data);
+    if (!this.terminal) {
+      const len = text.length;
+      if (len === 0) return;
+      let pos = 0;
+      if (this.#carriageReturn !== undefined) {
+        const cr = this.#carriageReturn;
+        this.#carriageReturn = undefined;
+        if (text.charCodeAt(0) === 10 && Date.now() - cr <= this.#crlfDelay)
+          pos = 1;
+      }
+      let nextLF = text.indexOf("\n", pos);
+      let nextCR = text.indexOf("\r", pos);
+      while (nextLF !== -1 || nextCR !== -1) {
+        if (this.closed) return;
+        const isCR = nextCR !== -1 && (nextLF === -1 || nextCR < nextLF);
+        const end = isCR ? nextCR : nextLF;
+        const segment = text.slice(pos, end);
+        const line = this.#pending === "" ? segment : this.#pending + segment;
+        this.#pending = "";
+        if (isCR) {
+          if (end + 1 < len && text.charCodeAt(end + 1) === 10) {
+            pos = end + 2;
+            if (nextLF === end + 1) nextLF = text.indexOf("\n", pos);
+            nextCR = text.indexOf("\r", pos);
+          } else {
+            pos = end + 1;
+            if (pos === len) this.#carriageReturn = Date.now();
+            nextCR = text.indexOf("\r", pos);
+          }
+        } else {
+          pos = end + 1;
+          nextLF = text.indexOf("\n", pos);
+        }
+        this.#emitLine(line);
+      }
+      if (!this.closed && pos < len) {
+        const tail = text.slice(pos);
+        this.#pending = this.#pending === "" ? tail : this.#pending + tail;
+      }
+      return;
+    }
     for (const char of text) {
       if (this.closed) return;
       const cr = this.#carriageReturn;
@@ -203,11 +247,7 @@ export class InterfaceCore extends EventEmitter {
       if (char === "\r" || char === "\n") {
         if (char === "\r") this.#carriageReturn = Date.now();
         this.#line();
-      } else if (
-        this.terminal &&
-        char === "\t" &&
-        this.#completer !== undefined
-      ) {
+      } else if (char === "\t" && this.#completer !== undefined) {
         const result = this.#completer(this.#pending);
         if (
           Array.isArray(result) &&
@@ -219,11 +259,11 @@ export class InterfaceCore extends EventEmitter {
           if (typeof match === "string" && match.startsWith(result[1]))
             this.#pending += match.slice(result[1].length);
         }
-      } else if (this.terminal && (char === "\b" || char === "\x7f")) {
+      } else if (char === "\b" || char === "\x7f") {
         const units = [...this.#pending];
         units.pop();
         this.#pending = units.join("");
-      } else if (this.terminal && char === "\x03") {
+      } else if (char === "\x03") {
         if (this.listenerCount("SIGINT") > 0) this.emit("SIGINT");
         else this.close();
       } else this.#pending += char;
@@ -232,7 +272,10 @@ export class InterfaceCore extends EventEmitter {
   async *[Symbol.asyncIterator](): AsyncIterableIterator<string> {
     if (this.closed) return;
     try {
-      for await (const [line] of on(this, "line", { close: ["close"] }))
+      for await (const [line] of on(this, "line", {
+        close: ["close"],
+        highWaterMark: 1024,
+      }))
         if (typeof line === "string") yield line;
     } finally {
       this.close();

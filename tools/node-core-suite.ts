@@ -145,6 +145,24 @@ export async function run(): Promise<number> {
   if (AbortSignal.any([emptyComposite]).aborted) return 22;
   shared.abort("weak-ok");
   if (observedReason !== "weak-ok") return 23;
+  // O(n) drain of 200k events via events.on (4 x 50k pre-queued bursts to test both O(1) dequeue and GC reclamation)
+  const burst = new EventEmitter();
+  const burstIter = on(burst, "tick", { close: ["close"] });
+  let burstCount = 0;
+  let burstSum = 0;
+  for (let batch = 0; batch < 4; batch++) {
+    const base = batch * 50000;
+    for (let i = 0; i < 50000; i++) burst.emit("tick", base + i);
+    for (let i = 0; i < 50000; i++) {
+      const next = await burstIter.next();
+      if (next.done) return 24;
+      burstCount++;
+      burstSum += next.value[0];
+    }
+  }
+  burst.emit("close");
+  if (!(await burstIter.next()).done) return 25;
+  if (burstCount !== 200000 || burstSum !== 19999900000) return 26;
   return 42;
 }
 `;
@@ -1415,6 +1433,7 @@ export const m3p3ReadlineSource = String.raw`
 import readline, { createInterface } from "node:readline";
 import promises from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
+import { Buffer } from "node:buffer";
 
 export async function run(): Promise<number> {
   if (readline.createInterface !== createInterface || readline.promises !== promises) return 1;
@@ -1429,6 +1448,42 @@ export async function run(): Promise<number> {
   input.push(null);
   await consumed;
   if (collected.join("|") !== "one|two|three") return 2;
+
+  // Mixed CRLF/CR/LF/empty-line splitting
+  const crlfIn = new Readable({ read() {} });
+  const crlfRl = createInterface({ input: crlfIn, crlfDelay: Infinity });
+  const crlfOut = [];
+  const crlfDone = (async () => {
+    for await (const line of crlfRl) crlfOut.push(line);
+  })();
+  crlfIn.push("a\r\nb\rc\n\nd");
+  crlfIn.push(null);
+  await crlfDone;
+  if (JSON.stringify(crlfOut) !== JSON.stringify(["a", "b", "c", "", "d"])) return 6;
+
+  // Large 200k-line / 8.3 MB streaming input with backpressure
+  const parts = [];
+  for (let i = 0; i < 200000; i++) parts.push("line number " + i + " with some padding text");
+  const bytes = Buffer.from(parts.join("\n") + "\n");
+  const largeIn = new Readable({ read() {} });
+  const largeRl = createInterface({ input: largeIn, crlfDelay: Infinity });
+  let pauseCount = 0;
+  largeRl.on("pause", () => { pauseCount++; });
+  let count = 0;
+  let total = 0;
+  const largeDone = (async () => {
+    for await (const line of largeRl) {
+      count++;
+      total += line.length;
+    }
+  })();
+  for (let offset = 0; offset < bytes.length; offset += 65536) {
+    largeIn.push(bytes.subarray(offset, Math.min(offset + 65536, bytes.length)));
+  }
+  largeIn.push(null);
+  await largeDone;
+  if (count !== 200000 || total !== 8088890 || pauseCount === 0) return 7;
+
   const next = new Readable({ read() {} });
   const prompt = new Writable({ write(chunk, encoding, done) { done(); } });
   const questions = promises.createInterface({ input: next, output: prompt });
@@ -2126,6 +2181,7 @@ const coreCases: readonly {
       ["node:readline", runtime + "readline.ts"],
       ["node:readline/promises", runtime + "readline-promises.ts"],
       ["node:stream", runtime + "stream.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
     ],
   },
   {
