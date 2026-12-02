@@ -452,6 +452,14 @@ interface Entry {
   readonly name: Uint8Array;
   readonly mode: number;
 }
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const limit = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < limit; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return a.length - b.length;
+}
 function scan(path: PathLike): Entry[] {
   const source = pathArgument(path);
   let bytes: Uint8Array;
@@ -482,6 +490,8 @@ function scan(path: PathLike): Entry[] {
           : known,
     });
   }
+  // Match libuv's uv__fs_scandir_sort (strcmp byte order).
+  result.sort((a, b) => compareBytes(a.name, b.name));
   return result;
 }
 
@@ -567,30 +577,53 @@ export class Dir {
   }
 }
 type DirectoryResult = string | Buffer | Dirent;
+interface QueueItem {
+  readonly path: PathLike;
+  readonly relative: Uint8Array | undefined;
+}
 function list(
-  path: PathLike,
+  root: PathLike,
   options: DirectoryOptions,
   selected: string | undefined,
-  relative: Uint8Array | undefined,
-  items: DirectoryResult[],
-): void {
-  const source = pathArgument(path);
-  const bare = source.bytes.subarray(0, -1);
-  for (const entry of scan(path)) {
-    const complete =
-      relative === undefined ? entry.name : joinBytes(relative, entry.name);
-    if (options.withFileTypes === true)
-      items.push(
-        new Dirent(
-          encoded(entry.name, selected, "utf8"),
-          source.text,
-          entry.mode,
-        ),
-      );
-    else items.push(encoded(complete, selected, "utf8"));
-    if (options.recursive === true && entry.mode === constants.S_IFDIR)
-      list(joinBytes(bare, entry.name), options, selected, complete, items);
+  followSymlinks: boolean,
+): DirectoryResult[] {
+  const items: DirectoryResult[] = [];
+  const queue: QueueItem[] = [{ path: root, relative: undefined }];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    if (current === undefined) break;
+    const source = pathArgument(current.path);
+    const bare = source.bytes.subarray(0, -1);
+    for (const entry of scan(current.path)) {
+      const complete =
+        current.relative === undefined
+          ? entry.name
+          : joinBytes(current.relative, entry.name);
+      if (options.withFileTypes === true)
+        items.push(
+          new Dirent(
+            encoded(entry.name, selected, "utf8"),
+            source.text,
+            entry.mode,
+          ),
+        );
+      else items.push(encoded(complete, selected, "utf8"));
+      if (options.recursive === true) {
+        const child = joinBytes(bare, entry.name);
+        let recurse = entry.mode === constants.S_IFDIR;
+        if (!recurse && followSymlinks && entry.mode === constants.S_IFLNK) {
+          try {
+            const target = statSync(child, { throwIfNoEntry: false });
+            recurse = target !== undefined && target.isDirectory();
+          } catch {
+            recurse = false;
+          }
+        }
+        if (recurse) queue.push({ path: child, relative: complete });
+      }
+    }
   }
+  return items;
 }
 export function readdirSync(
   path: PathLike,
@@ -598,9 +631,7 @@ export function readdirSync(
 ): DirectoryResult[] {
   const settings =
     typeof options === "string" ? { encoding: options } : (options ?? {});
-  const result: DirectoryResult[] = [];
-  list(path, settings, encoding(settings.encoding, true), undefined, result);
-  return result;
+  return list(path, settings, encoding(settings.encoding, true), true);
 }
 export function opendirSync(
   path: PathLike,
@@ -610,11 +641,16 @@ export function opendirSync(
   if (options?.bufferSize !== undefined)
     integer(options.bufferSize, "bufferSize", 1, 0xffffffff);
   const selected = encoding(options?.encoding, true);
-  const entries = readdirSync(path, {
-    encoding: selected,
-    withFileTypes: true,
-    recursive: options?.recursive,
-  });
+  const entries = list(
+    path,
+    {
+      encoding: selected,
+      withFileTypes: true,
+      recursive: options?.recursive,
+    },
+    selected,
+    false,
+  );
   return new Dir(
     source.text,
     entries.filter((entry) => entry instanceof Dirent),

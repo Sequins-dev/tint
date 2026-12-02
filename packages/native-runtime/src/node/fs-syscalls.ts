@@ -54,6 +54,7 @@ import {
   O_NOFOLLOW,
   O_DIRECTORY,
   O_NOCTTY,
+  O_CLOEXEC,
   S_IFMT,
   S_IFREG,
   S_IFDIR,
@@ -111,6 +112,8 @@ import {
   DT_SOCK,
   TINT_STAT_SIZEOF,
   TINT_STATFS_SIZEOF,
+  TINT_DIRENT_RECLEN,
+  TINT_DIRENT_NAMLEN,
   TINT_DIRENT_TYPE,
   TINT_DIRENT_NAME,
   TINT_STAT_ATIME,
@@ -360,7 +363,8 @@ export function fsCall(
       return 0;
     }
     case "open":
-      return open(bytes(a), number(b), number(c));
+      // Match libuv's uv__fs_open: every fs descriptor is opened close-on-exec.
+      return open(bytes(a), number(b) | O_CLOEXEC, number(c));
     case "access":
       return access(bytes(a), number(b));
     case "close":
@@ -494,16 +498,26 @@ export function fsScan(path: unknown, output: unknown): number {
       const entry = viewAt(PointerSlot, table + i * PointerSlot.size).value;
       const kind = bytesAt(entry + TINT_DIRENT_TYPE, 1)[0] ?? 0;
       let length = 0;
-      while (
-        length < 256 &&
-        (bytesAt(entry + TINT_DIRENT_NAME + length, 1)[0] ?? 0) !== 0
-      )
-        length++;
+      let name: Uint8Array;
+      if (TINT_DIRENT_NAMLEN > 0) {
+        // Darwin struct dirent carries a uint16 d_namlen (up to 1023 bytes).
+        const lenBytes = bytesAt(entry + TINT_DIRENT_NAMLEN, 2);
+        length = (lenBytes[0] ?? 0) + (lenBytes[1] ?? 0) * 256;
+        name = bytesAt(entry + TINT_DIRENT_NAME, length);
+      } else {
+        // Linux struct dirent has no d_namlen; d_reclen bounds the record.
+        const recBytes = bytesAt(entry + TINT_DIRENT_RECLEN, 2);
+        const reclen = (recBytes[0] ?? 0) + (recBytes[1] ?? 0) * 256;
+        const cap = reclen > TINT_DIRENT_NAME ? reclen - TINT_DIRENT_NAME : 0;
+        const raw = bytesAt(entry + TINT_DIRENT_NAME, cap);
+        while (length < cap && (raw[length] ?? 0) !== 0) length++;
+        name = raw.subarray(0, length);
+      }
       if (offset + length + 3 <= destination.length) {
         destination[offset] = kind;
         destination[offset + 1] = length & 255;
         destination[offset + 2] = length >>> 8;
-        destination.set(bytesAt(entry + TINT_DIRENT_NAME, length), offset + 3);
+        destination.set(name, offset + 3);
       }
       offset += length + 3;
     }
