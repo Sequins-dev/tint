@@ -1,4 +1,6 @@
 import { Buffer } from "node:buffer";
+import { bufferEncoding } from "./buffer-encoding.ts";
+import { StringDecoder } from "./string-decoder.ts";
 import {
   Duplex,
   Transform,
@@ -572,6 +574,7 @@ class CipherStream extends LazyTransform {
   readonly #encrypt: boolean;
   readonly #tagSize: number;
   #authTag: Buffer | undefined = undefined;
+  #decoder: StringDecoder | undefined = undefined;
   constructor(
     algorithm: string,
     key: Bytes,
@@ -615,36 +618,55 @@ class CipherStream extends LazyTransform {
       closeCipherState(state);
     }
   }
+  #decoderFor(encoding: string | undefined): StringDecoder | undefined {
+    if (encoding === undefined || encoding === "buffer") return undefined;
+    const normalized =
+      typeof encoding === "string" ? bufferEncoding(encoding) : undefined;
+    if (normalized === undefined)
+      throw codedError(
+        new TypeError("Unknown encoding: " + String(encoding)),
+        "ERR_UNKNOWN_ENCODING",
+      );
+    let decoder = this.#decoder;
+    if (decoder === undefined) {
+      decoder = new StringDecoder(normalized);
+      this.#decoder = decoder;
+    } else if (decoder.encoding !== normalized) {
+      throw codedError(
+        new TypeError(
+          "The argument 'outputEncoding' cannot be changed from '" +
+            decoder.encoding +
+            "'. Received '" +
+            encoding +
+            "'",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    }
+    return decoder;
+  }
   update(
     data: Input,
     inputEncoding?: string,
     outputEncoding?: string,
   ): Buffer | string {
-    return asBufferOrString(
-      cipherData(
-        this.#active("update"),
-        data,
-        inputEncoding,
-        false,
-        this.#aead,
-        outputEncoding,
-      ),
+    const state = this.#active("update");
+    const decoder = this.#decoderFor(outputEncoding);
+    const output = asBuffer(
+      cipherData(state, data, inputEncoding, false, this.#aead, undefined),
     );
+    return decoder === undefined ? output : decoder.write(output);
   }
   final(outputEncoding?: string): Buffer | string {
     const state = this.#active("final");
     try {
-      const tail = cipherData(
-        state,
-        undefined,
-        undefined,
-        true,
-        this.#aead,
-        outputEncoding,
+      const decoder = this.#decoderFor(outputEncoding);
+      const tail = asBuffer(
+        cipherData(state, undefined, undefined, true, this.#aead, undefined),
       );
       if (this.#aead && this.#encrypt)
         this.#authTag = asBuffer(cipherGetTag(state, this.#tagSize));
-      return asBufferOrString(tail);
+      return decoder === undefined ? tail : decoder.end(tail);
     } finally {
       this.#dispose();
     }

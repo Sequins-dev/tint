@@ -14,6 +14,7 @@ for (const [name, caseName, source] of [
   ["compression", "m3p5-compression", m3p5CompressionSource],
   ["stdio", "m3p5-stdio", m3p5StdioSource],
   ["crypto", "m3p5-crypto", m3p5CryptoSource],
+  ["crypto (typed caller)", "m3p5-crypto-typed", m3p5CryptoSource],
 ] satisfies [string, NodeCoreSuiteCaseName, string][]) {
   test(name + " matches Node", () => {
     const result = spawnSync(
