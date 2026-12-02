@@ -105,8 +105,18 @@ import {
 import { allocate, address, release } from "tint:ffi";
 import { cStringAt, viewAt, bytesAt } from "tint:ffi/unsafe";
 import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
+import { programRealmCore } from "@tint/js-runtime/objects";
+import { adoptNodeBuffer } from "./buffer.ts";
 import { bytes } from "./fs-syscalls.ts";
 import { codedError } from "./errors.ts";
+
+const maxSocketReadSize = 65536;
+// Reusable native scratch buffers avoid zero-filling 64 KiB on every recv() /
+// recvfrom() (including EAGAIN/EOF) and prevent small chunks from pinning 64 KiB.
+let tcpReadScratch: Uint8Array | undefined = undefined;
+let udpReadScratch: Uint8Array | undefined = undefined;
+let udpAddrMemory: Uint8Array | undefined = undefined;
+let textAddrMemory: Uint8Array | undefined = undefined;
 
 function family(version: number): number {
   if (version === 4) return AF_INET;
@@ -221,6 +231,27 @@ export function socketRead(fd: number, output: unknown): number {
   while (result === -EINTR) result = recv(fd, view, view.length, 0);
   return result;
 }
+/** Read up to `maxLength` bytes into a reusable native scratch buffer,
+ * returning a negative errno or 0 (EOF) without allocating, or a right-sized
+ * Buffer whose backing store matches the received byte length. */
+export function socketReadChunk(fd: number, maxLength: number): unknown {
+  let scratch = tcpReadScratch;
+  if (scratch === undefined) {
+    scratch = new Uint8Array(maxSocketReadSize);
+    tcpReadScratch = scratch;
+  }
+  const limit = Math.min(maxSocketReadSize, Math.max(1, maxLength));
+  let received = -EINTR;
+  while (received === -EINTR) received = recv(fd, scratch, limit, 0);
+  if (received <= 0) return received;
+  if (received === maxSocketReadSize) {
+    tcpReadScratch = undefined;
+    return adoptNodeBuffer(programRealmCore(), scratch);
+  }
+  const chunk = new Uint8Array(received);
+  chunk.set(scratch.subarray(0, received));
+  return adoptNodeBuffer(programRealmCore(), chunk);
+}
 export function socketWrite(fd: number, input: unknown): number {
   const view = bytes(input);
   let result = -EINTR;
@@ -284,15 +315,15 @@ export function socketAddressAction(
   }
 }
 function textAddress(base: number, ip: number): string {
-  const output = allocate(64);
-  try {
-    const ptr: number = address(output);
-    return inet_ntop(family(ip), base + addressOffset(ip), ptr, 64) === 0
-      ? ""
-      : cStringAt(ptr);
-  } finally {
-    release(output);
+  let output = textAddrMemory;
+  if (output === undefined) {
+    output = allocate(64);
+    textAddrMemory = output;
   }
+  const ptr: number = address(output);
+  return inet_ntop(family(ip), base + addressOffset(ip), ptr, 64) === 0
+    ? ""
+    : cStringAt(ptr);
 }
 export function socketName(fd: number, peer: boolean): string {
   const memory = allocate(136);
@@ -454,6 +485,47 @@ export function datagramRead(fd: number, value: unknown): string {
   } finally {
     release(memory);
   }
+}
+/** Receive one UDP datagram into a reusable native scratch buffer; follow a
+ * non-negative size with `datagramTake(size)` before the next receive. */
+export function datagramRecv(fd: number): string {
+  let scratch = udpReadScratch;
+  if (scratch === undefined) {
+    scratch = new Uint8Array(maxSocketReadSize);
+    udpReadScratch = scratch;
+  }
+  let memory = udpAddrMemory;
+  if (memory === undefined) {
+    memory = allocate(136);
+    udpAddrMemory = memory;
+  }
+  const base: number = address(memory);
+  const view = new DataView(memory.buffer);
+  view.setUint32(128, 128, true);
+  let size = -EINTR;
+  while (size === -EINTR)
+    size = recvfrom(fd, scratch, maxSocketReadSize, 0, base, base + 128);
+  if (size < 0) return size === -EAGAIN ? "" : String(size);
+  const ip = version(memory[TINT_SOCKET_LENGTH] ?? 0);
+  return (
+    String(size) +
+    "|" +
+    String(ip) +
+    "|" +
+    textAddress(base, ip) +
+    "|" +
+    String(view.getUint16(TINT_PORT, false))
+  );
+}
+export function datagramTake(size: number): unknown {
+  const scratch = udpReadScratch;
+  if (size === maxSocketReadSize && scratch !== undefined) {
+    udpReadScratch = undefined;
+    return adoptNodeBuffer(programRealmCore(), scratch);
+  }
+  const chunk = new Uint8Array(size);
+  if (size > 0 && scratch !== undefined) chunk.set(scratch.subarray(0, size));
+  return adoptNodeBuffer(programRealmCore(), chunk);
 }
 export function datagramSend(
   fd: number,

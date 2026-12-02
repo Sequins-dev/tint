@@ -24,7 +24,7 @@ import {
   socketName,
   socketClose,
   socketShutdown,
-  socketRead,
+  socketReadChunk,
   socketWrite,
   socketOption,
   socketError,
@@ -55,6 +55,7 @@ const again = networkNumber("EAGAIN");
 const progress = networkNumber("EINPROGRESS");
 const already = networkNumber("EALREADY");
 const connected = networkNumber("EISCONN");
+const maxReadSize = 65536;
 
 function property(object: unknown, name: string): unknown {
   return object !== null && typeof object === "object"
@@ -247,6 +248,7 @@ export class Socket extends Duplex {
   #keepAlive: boolean;
   #keepAliveDelay: number;
   #timer: TintTimerHandle | undefined = undefined;
+  #timerTimeout = 0;
   timeout = 0;
   connecting = false;
   pending = true;
@@ -415,7 +417,7 @@ export class Socket extends Duplex {
     }
   }
   override _read(size: number): void {
-    this.#readSize = Math.min(65536, Math.max(1, size));
+    this.#readSize = Math.min(maxReadSize, Math.max(1, size));
     this.#readWanted = true;
     this.#interest();
   }
@@ -425,19 +427,19 @@ export class Socket extends Duplex {
       attempt < 16 && this.#readWanted && !this.destroyed;
       attempt++
     ) {
-      const output = Buffer.alloc(this.#readSize);
-      const received = socketRead(this.#fd, output);
-      if (received === again) break;
-      requireStatus(received, "read");
-      if (received === 0) {
+      const result = socketReadChunk(this.#fd, this.#readSize);
+      if (typeof result === "number") {
+        if (result === again) break;
+        requireStatus(result, "read");
         this.#peerEnded = true;
         this.#readWanted = false;
         this.push(null);
         break;
       }
-      this.bytesRead += received;
+      if (!Buffer.isBuffer(result)) throw new TypeError("Expected a Buffer");
+      this.bytesRead += result.length;
       this.#touch();
-      this.#readWanted = this.push(output.subarray(0, received));
+      this.#readWanted = this.push(result);
     }
     this.#interest();
   }
@@ -458,7 +460,9 @@ export class Socket extends Duplex {
     const write = this.#write;
     if (write === undefined || !this.#ready || this.destroyed) return;
     while (write.offset < write.bytes.length) {
-      const result = socketWrite(this.#fd, write.bytes.subarray(write.offset));
+      const slice =
+        write.offset === 0 ? write.bytes : write.bytes.subarray(write.offset);
+      const result = socketWrite(this.#fd, slice);
       if (result === again || result === 0) {
         this.#interest();
         return;
@@ -491,7 +495,11 @@ export class Socket extends Duplex {
     this.#ready = false;
     this.#write = undefined;
     this.#final = undefined;
-    if (this.#timer !== undefined) clearTimeout(this.#timer);
+    if (this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+      this.#timerTimeout = 0;
+    }
     try {
       this.#watch?.close();
     } finally {
@@ -501,11 +509,23 @@ export class Socket extends Duplex {
     done(error);
   }
   #touch(): void {
+    if (this.timeout === 0 || this.destroyed) {
+      if (this.#timer !== undefined) {
+        clearTimeout(this.#timer);
+        this.#timer = undefined;
+        this.#timerTimeout = 0;
+      }
+      return;
+    }
+    if (this.#timer !== undefined && this.#timerTimeout === this.timeout) {
+      this.#timer.refresh();
+      return;
+    }
     if (this.#timer !== undefined) clearTimeout(this.#timer);
-    this.#timer = undefined;
-    if (this.timeout === 0 || this.destroyed) return;
+    this.#timerTimeout = this.timeout;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
+      this.#timerTimeout = 0;
       this.emit("timeout");
     }, this.timeout);
     this.#timer.unref();
