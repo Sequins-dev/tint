@@ -71,9 +71,16 @@ import {
   compilerMappingsForTarget,
   loadCompilerSourceGraph,
   projectBuildRequest,
-  projectRoots,
+  runtimeSources,
   type CompilerEntryOverride,
 } from "./project.ts";
+import {
+  dynamicObjectRuntimeModule,
+  nativeArrayDetachModule,
+  nativeValueViewsModule,
+  nativeWeakModule,
+  optionalBuiltinRuntimes,
+} from "./native/runtime-contracts.ts";
 import {
   compilerUsage,
   parseCompilerArguments,
@@ -1049,8 +1056,26 @@ function buildProgramSpec(
   function pushRoot(id: string): void {
     if (!roots.includes(id)) roots.push(id);
   }
-  for (const id of projectRoots()) {
-    if (id !== undefined) pushRoot(id);
+  // Programs need only the runtime and allocator roots, never the compiler's
+  // own CLI graph. Single builds defer dynamic-object and optional stdlib
+  // runtimes to loadLoaderWithRoot so small typed programs parse ~66 modules
+  // instead of ~809.
+  pushRoot("packages/native-runtime/src/index.ts");
+  pushRoot("packages/native-runtime/src/allocators/region/index.ts");
+  pushRoot(nativeWeakModule);
+  pushRoot(nativeValueViewsModule);
+  pushRoot(nativeArrayDetachModule);
+  const specRuntimeModule = spec.runtimeModule;
+  if (specRuntimeModule !== undefined && !localModuleIds.has(specRuntimeModule))
+    pushRoot(specRuntimeModule);
+  for (const source of runtimeSources()) {
+    if (source !== undefined) pushRoot(source.module);
+  }
+  if (shareRuntimeUnits) {
+    pushRoot(dynamicObjectRuntimeModule);
+    for (const source of optionalBuiltinRuntimes) {
+      if (source !== undefined) pushRoot(source.module);
+    }
   }
   if (!localModuleIds.has(entry)) pushRoot(entry);
   if (general !== undefined) {
@@ -1058,9 +1083,31 @@ function buildProgramSpec(
       if (id !== undefined) pushRoot(id);
     }
   }
+  if (generalSpec?.nodeCrypto === true) pushRoot(cryptoSharedModule);
+  if (eventLoop) pushRoot(eventLoopClockModule);
   for (const runtime of spec.runtimes) {
     if (runtime !== undefined && !localModuleIds.has(runtime.module))
       pushRoot(runtime.module);
+  }
+  for (const binding of spec.hostBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.recordBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.weakBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.foreignBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.foreignMemoryBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
   }
   const syntheticModules = general?.syntheticModules ?? [];
   for (const depId of allLocalDependencies) {
@@ -1223,6 +1270,25 @@ function buildProgramSpec(
           }
           return result;
         },
+        loadWithRoot: (root: string) => {
+          if (!workspace.inputs.some((input) => input?.id === root))
+            return undefined;
+          const nextRoots = activeRoots.slice();
+          if (!nextRoots.includes(root)) nextRoots.push(root);
+          const extended = loadSourceGraph(
+            workspace.inputs,
+            workspace.mappings,
+            nextRoots,
+            workspace.graphCache,
+          );
+          if (!extended.ok) return extended;
+          const combined: SourceModule[] = [];
+          for (const mod of extended.value) {
+            if (mod !== undefined && !localMap.has(mod.id)) combined.push(mod);
+          }
+          for (const mod of localModules) combined.push(mod);
+          return { ok: true, value: combined };
+        },
         loadLoaderWithRoot: (root: string) => {
           if (!workspace.inputs.some((input) => input?.id === root))
             return undefined;
@@ -1266,7 +1332,7 @@ function buildProgramSpec(
       (rt) => rt !== undefined && rt.module === sharedBlocksModule,
     );
   let ffiModuleIds: Set<string>;
-  if (hasExplicitSharedBlocks) {
+  if (hasExplicitSharedBlocks || !roots.includes(sharedBlocksModule)) {
     ffiModuleIds = new Set<string>();
     for (const id of workspaceIds) ffiModuleIds.add(id);
     for (const id of localModuleIds) ffiModuleIds.add(id);

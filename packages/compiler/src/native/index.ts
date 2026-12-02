@@ -202,6 +202,7 @@ import {
   type SourcePosition,
   type SourceModuleLoader,
   type LoadResult,
+  type LoadSourceGraphLoaderResult,
 } from "@tint/typescript/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
@@ -912,22 +913,39 @@ function withStaticFfiRuntimes(
   }
   let moduleLoader: SourceModuleLoader | undefined;
   if (loader !== undefined) {
-    const loadWithRoot = loader.loadWithRoot;
-    moduleLoader = {
-      ids: loader.ids,
-      load: (ids): readonly SourceModule[] => replace(loader.load(ids)),
-      ...(edges === undefined ? {} : { sourceDependencies: edges }),
-      ...(loadWithRoot === undefined
-        ? {}
-        : {
-            loadWithRoot: (root: string): LoadResult | undefined => {
-              const loaded = loadWithRoot(root);
-              return loaded?.ok === true
-                ? { ok: true, value: replace(loaded.value) }
-                : loaded;
-            },
-          }),
-    };
+    function wrapFfiLoader(inner: SourceModuleLoader): SourceModuleLoader {
+      const innerEdges = inner.sourceDependencies;
+      const loadWithRoot = inner.loadWithRoot;
+      const loadLoaderWithRoot = inner.loadLoaderWithRoot;
+      return {
+        ids: inner.ids,
+        load: (ids): readonly SourceModule[] => replace(inner.load(ids)),
+        ...(innerEdges === undefined ? {} : { sourceDependencies: innerEdges }),
+        ...(loadWithRoot === undefined
+          ? {}
+          : {
+              loadWithRoot: (root: string): LoadResult | undefined => {
+                const loaded = loadWithRoot(root);
+                return loaded?.ok === true
+                  ? { ok: true, value: replace(loaded.value) }
+                  : loaded;
+              },
+            }),
+        ...(loadLoaderWithRoot === undefined
+          ? {}
+          : {
+              loadLoaderWithRoot: (
+                root: string,
+              ): LoadSourceGraphLoaderResult | undefined => {
+                const loaded = loadLoaderWithRoot(root);
+                return loaded?.ok === true
+                  ? { ok: true, value: wrapFfiLoader(loaded.value) }
+                  : loaded;
+              },
+            }),
+      };
+    }
+    moduleLoader = wrapFfiLoader(loader);
   }
   const entries: string[] = [];
   const bindings = request.foreignMemoryBindings?.slice() ?? [];
@@ -1519,25 +1537,46 @@ function expandDynamicObjectRealm(
     if (!request.modules.some((source) => source?.id === module))
       return { ok: false, failure: { ok: false, error } };
   } else if (!loader.ids.includes(module)) {
-    const loadWithRoot = loader.loadWithRoot;
-    const expanded =
-      loadWithRoot === undefined ? undefined : loadWithRoot(module);
-    if (expanded === undefined)
-      return { ok: false, failure: { ok: false, error } };
-    if (!expanded.ok)
-      return {
-        ok: false,
-        failure: stageFailure(
-          expanded.error.stage,
-          expanded.error.message,
-          expanded.error.module,
-        ),
+    const loadLoaderWithRoot = loader.loadLoaderWithRoot;
+    if (loadLoaderWithRoot !== undefined) {
+      const extended = loadLoaderWithRoot(module);
+      if (extended === undefined)
+        return { ok: false, failure: { ok: false, error } };
+      if (!extended.ok)
+        return {
+          ok: false,
+          failure: stageFailure(
+            extended.error.stage,
+            extended.error.message,
+            extended.error.module,
+          ),
+        };
+      expandedRequest = {
+        ...request,
+        modules: [],
+        moduleLoader: extended.value,
       };
-    expandedRequest = {
-      ...request,
-      modules: expanded.value,
-      moduleLoader: undefined,
-    };
+    } else {
+      const loadWithRoot = loader.loadWithRoot;
+      const expanded =
+        loadWithRoot === undefined ? undefined : loadWithRoot(module);
+      if (expanded === undefined)
+        return { ok: false, failure: { ok: false, error } };
+      if (!expanded.ok)
+        return {
+          ok: false,
+          failure: stageFailure(
+            expanded.error.stage,
+            expanded.error.message,
+            expanded.error.module,
+          ),
+        };
+      expandedRequest = {
+        ...request,
+        modules: expanded.value,
+        moduleLoader: undefined,
+      };
+    }
   }
   const objects = "packages/js-runtime/src/objects/index.ts";
   const names: string[] = [
