@@ -1,4 +1,3 @@
-import { Buffer } from "node:buffer";
 import { request as httpRequest } from "./http-client.ts";
 import { request as httpsRequest } from "./https.ts";
 import { addAbortListener } from "./events.ts";
@@ -107,48 +106,113 @@ function bytes(input: ArrayBuffer | ArrayBufferView): Uint8Array {
     ? new Uint8Array(input.slice(0))
     : new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice();
 }
-function asBuffer(bytes: Uint8Array): ArrayBuffer {
-  return new Uint8Array(bytes).buffer;
-}
+
+const blobChunkSize = 65536;
+let pendingBlobParts:
+  { readonly parts: readonly Uint8Array[]; readonly size: number } | undefined =
+  undefined;
 
 export class Blob {
-  readonly #bytes: Uint8Array;
+  readonly #parts: readonly Uint8Array[];
+  readonly #size: number;
   readonly type: string;
   constructor(
     parts: Iterable<Blob | ArrayBuffer | ArrayBufferView | string> = [],
     options: { type?: string } = {},
   ) {
-    const data: Uint8Array[] = [];
-    for (const value of parts) {
-      data.push(
-        value instanceof Blob
-          ? value.#bytes
-          : value instanceof ArrayBuffer || ArrayBuffer.isView(value)
-            ? bytes(value)
-            : new TextEncoder().encode(String(value)),
-      );
+    const adopted = pendingBlobParts;
+    if (adopted !== undefined) {
+      pendingBlobParts = undefined;
+      this.#parts = adopted.parts;
+      this.#size = adopted.size;
+    } else {
+      const data: Uint8Array[] = [];
+      let size = 0;
+      for (const value of parts) {
+        if (value instanceof Blob) {
+          for (const part of value.#parts) {
+            data.push(part);
+            size += part.byteLength;
+          }
+        } else {
+          const chunk =
+            value instanceof ArrayBuffer || ArrayBuffer.isView(value)
+              ? bytes(value)
+              : new TextEncoder().encode(String(value));
+          if (chunk.byteLength !== 0) {
+            data.push(chunk);
+            size += chunk.byteLength;
+          }
+        }
+      }
+      this.#parts = data;
+      this.#size = size;
     }
     const type = String(options.type ?? "");
     this.type = /^[\x20-\x7e]*$/.test(type) ? type.toLowerCase() : "";
-    this.#bytes = Buffer.concat(data);
+  }
+  static copyBytes(blob: Blob): Uint8Array {
+    const out = new Uint8Array(blob.#size);
+    let offset = 0;
+    for (const part of blob.#parts) {
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    return out;
   }
   get size(): number {
-    return this.#bytes.length;
+    return this.#size;
   }
   async text(): Promise<string> {
-    return new TextDecoder().decode(this.#bytes);
+    if (this.#size === 0) return "";
+    if (this.#parts.length === 1) {
+      const only = this.#parts[0];
+      if (only !== undefined) return new TextDecoder().decode(only);
+    }
+    return new TextDecoder().decode(Blob.copyBytes(this));
   }
   async arrayBuffer(): Promise<ArrayBuffer> {
-    return asBuffer(this.#bytes);
+    const data = Blob.copyBytes(this);
+    return data.buffer instanceof ArrayBuffer
+      ? data.buffer
+      : new Uint8Array(data).buffer;
   }
   async bytes(): Promise<Uint8Array> {
-    return this.#bytes.slice();
+    return Blob.copyBytes(this);
   }
-  slice(start = 0, end = this.size, type = ""): Blob {
-    return new Blob([this.#bytes.slice(start, end)], { type });
+  slice(start = 0, end = this.#size, type = ""): Blob {
+    const size = this.#size;
+    const from = start < 0 ? Math.max(size + start, 0) : Math.min(start, size);
+    const to = end < 0 ? Math.max(size + end, 0) : Math.min(end, size);
+    const span = Math.max(to - from, 0);
+    const sliced: Uint8Array[] = [];
+    if (span > 0) {
+      let cursor = 0;
+      const limit = from + span;
+      for (const part of this.#parts) {
+        const next = cursor + part.byteLength;
+        if (next > from) {
+          const takeStart = Math.max(from - cursor, 0);
+          const takeEnd = Math.min(limit - cursor, part.byteLength);
+          sliced.push(
+            takeStart === 0 && takeEnd === part.byteLength
+              ? part
+              : part.subarray(takeStart, takeEnd),
+          );
+          if (next >= limit) break;
+        }
+        cursor = next;
+      }
+    }
+    pendingBlobParts = { parts: sliced, size: span };
+    try {
+      return new Blob([], { type });
+    } finally {
+      pendingBlobParts = undefined;
+    }
   }
   stream(): ReadableStream<Uint8Array> {
-    return streamFromBytes(this.#bytes.slice());
+    return streamFromParts(this.#parts);
   }
 }
 export class File extends Blob {
@@ -235,6 +299,7 @@ export type BodyInit =
   | ByteStream;
 interface Source {
   readonly stream: () => ByteStream;
+  readonly readBytes?: () => Uint8Array;
   readonly type: string | null;
   readonly length: number | null;
   readonly replayable: boolean;
@@ -243,6 +308,33 @@ function streamFromBytes(data: Uint8Array): ByteStream {
   return new ReadableStream({
     start(controller) {
       if (data.length !== 0) controller.enqueue(data);
+      controller.close();
+    },
+  });
+}
+function streamFromParts(parts: readonly Uint8Array[]): ByteStream {
+  let partIndex = 0;
+  let partOffset = 0;
+  return new ReadableStream({
+    pull(controller) {
+      while (partIndex < parts.length) {
+        const part = parts[partIndex];
+        if (part === undefined || partOffset >= part.byteLength) {
+          partIndex++;
+          partOffset = 0;
+          continue;
+        }
+        const take = Math.min(part.byteLength - partOffset, blobChunkSize);
+        const chunk = new Uint8Array(take);
+        chunk.set(part.subarray(partOffset, partOffset + take));
+        partOffset += take;
+        if (partOffset >= part.byteLength) {
+          partIndex++;
+          partOffset = 0;
+        }
+        controller.enqueue(chunk);
+        return;
+      }
       controller.close();
     },
   });
@@ -256,6 +348,13 @@ function byteSource(data: Uint8Array, type: string | null): Source {
         return streamFromBytes(data);
       }
       return streamFromBytes(data.slice());
+    },
+    readBytes: () => {
+      if (!consumed) {
+        consumed = true;
+        return data;
+      }
+      return data.slice();
     },
     type,
     length: data.length,
@@ -334,6 +433,7 @@ function bodySource(value: BodyInit | null | undefined): Source | null {
   if (value instanceof Blob)
     return {
       stream: () => value.stream(),
+      readBytes: () => Blob.copyBytes(value),
       type: value.type || null,
       length: value.size,
       replayable: true,
@@ -380,7 +480,11 @@ function forward(stream: ByteStream): ByteStream {
 }
 function tee(stream: ByteStream): [ByteStream, ByteStream] {
   const reader = stream.getReader();
-  const pending: [Uint8Array[], Uint8Array[]] = [[], []];
+  const pending: [(Uint8Array | undefined)[], (Uint8Array | undefined)[]] = [
+    [],
+    [],
+  ];
+  const heads: [number, number] = [0, 0];
   const canceled = [false, false];
   let ended = false;
   let active: Promise<void> | null = null;
@@ -391,8 +495,12 @@ function tee(stream: ByteStream): [ByteStream, ByteStream] {
         ended = true;
         reader.releaseLock();
       } else {
-        if (!canceled[0]) pending[0].push(item.value.slice());
-        if (!canceled[1]) pending[1].push(item.value.slice());
+        const chunk = item.value;
+        if (!canceled[0] && !canceled[1]) {
+          pending[0].push(chunk);
+          pending[1].push(chunk.slice());
+        } else if (!canceled[0]) pending[0].push(chunk);
+        else if (!canceled[1]) pending[1].push(chunk);
       }
     } finally {
       active = null;
@@ -403,17 +511,29 @@ function tee(stream: ByteStream): [ByteStream, ByteStream] {
       {
         async pull(controller) {
           const queue = pending[index];
-          if (queue.length === 0 && !ended) {
+          if (heads[index] >= queue.length && !ended) {
             active ??= next();
             await active;
           }
-          const data = queue.shift();
-          if (data !== undefined) controller.enqueue(data);
-          else if (ended) controller.close();
+          const head = heads[index];
+          if (head < queue.length) {
+            const data = queue[head];
+            queue[head] = undefined;
+            const nextHead = head + 1;
+            if (nextHead === queue.length) {
+              queue.length = 0;
+              heads[index] = 0;
+            } else if (nextHead >= 64 && nextHead * 2 >= queue.length) {
+              pending[index] = queue.slice(nextHead);
+              heads[index] = 0;
+            } else heads[index] = nextHead;
+            if (data !== undefined) controller.enqueue(data);
+          } else if (ended) controller.close();
         },
         async cancel(reason) {
           canceled[index] = true;
           pending[index].length = 0;
+          heads[index] = 0;
           if (canceled[0] && canceled[1] && !ended) {
             await reader.cancel(reason);
             if (!ended) {
@@ -428,14 +548,34 @@ function tee(stream: ByteStream): [ByteStream, ByteStream] {
   }
   return [branch(0), branch(1)];
 }
+function closedLockedStream(): ByteStream {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.close();
+    },
+  });
+  stream.getReader();
+  return stream;
+}
 class Body {
   #body: ByteStream | null;
+  #direct: Source | null;
   #used = false;
-  constructor(stream: ByteStream | null) {
+  constructor(stream: ByteStream | null, direct: Source | null = null) {
     this.#body = stream;
+    this.#direct =
+      stream === null && direct?.readBytes !== undefined ? direct : null;
+  }
+  #materialize(): ByteStream | null {
+    if (this.#body === null && this.#direct !== null) {
+      const source = this.#direct;
+      this.#direct = null;
+      this.#body = this.#used ? closedLockedStream() : source.stream();
+    }
+    return this.#body;
   }
   get body(): ByteStream | null {
-    return this.#body;
+    return this.#materialize();
   }
   get bodyUsed(): boolean {
     return (
@@ -446,8 +586,9 @@ class Body {
   static take(owner: Body): ByteStream | null {
     if (owner.bodyUsed || owner.#body?.locked)
       throw new TypeError("Body is unusable");
-    if (owner.#body !== null) owner.#used = true;
-    return owner.#body;
+    const stream = owner.#materialize();
+    if (stream !== null) owner.#used = true;
+    return stream;
   }
   static transfer(owner: Body): ByteStream | null {
     const body = Body.take(owner);
@@ -456,12 +597,19 @@ class Body {
   static cloneStream(owner: Body): ByteStream | null {
     if (owner.bodyUsed || owner.#body?.locked)
       throw new TypeError("Body is unusable");
-    if (owner.#body === null) return null;
-    const [original, clone] = tee(owner.#body);
+    const stream = owner.#materialize();
+    if (stream === null) return null;
+    const [original, clone] = tee(stream);
     owner.#body = original;
     return clone;
   }
   async bytes(): Promise<Uint8Array> {
+    if (this.#direct !== null && this.#body === null) {
+      if (this.#used) throw new TypeError("Body is unusable");
+      this.#used = true;
+      const read = this.#direct.readBytes;
+      if (read !== undefined) return read();
+    }
     const stream = Body.take(this);
     if (stream === null) return new Uint8Array();
     const reader = stream.getReader();
@@ -476,6 +624,17 @@ class Body {
       }
     } finally {
       reader.releaseLock();
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) {
+      const only = chunks[0];
+      if (
+        only !== undefined &&
+        only.buffer instanceof ArrayBuffer &&
+        only.byteOffset === 0 &&
+        only.byteLength === only.buffer.byteLength
+      )
+        return only;
     }
     let total = 0;
     for (const chunk of chunks) total += chunk.byteLength;
@@ -492,7 +651,9 @@ class Body {
   }
   async arrayBuffer(): Promise<ArrayBuffer> {
     const data = await this.bytes();
-    return data.buffer instanceof ArrayBuffer
+    return data.buffer instanceof ArrayBuffer &&
+      data.byteOffset === 0 &&
+      data.byteLength === data.buffer.byteLength
       ? data.buffer
       : new Uint8Array(data).buffer;
   }
@@ -560,12 +721,21 @@ export class Request extends Body {
     const signal = init.signal ?? previous?.signal;
     const derived =
       signal == null ? new AbortController().signal : AbortSignal.any([signal]);
+    const lazyDirect =
+      clone === undefined &&
+      !(init.body == null && previous !== null) &&
+      source?.readBytes !== undefined
+        ? source
+        : null;
     super(
       clone !== undefined
         ? clone
         : init.body == null && previous !== null
           ? Body.transfer(previous)
-          : (source?.stream() ?? null),
+          : lazyDirect !== null
+            ? null
+            : (source?.stream() ?? null),
+      lazyDirect,
     );
     this.url = url.href;
     this.method = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(
@@ -618,7 +788,16 @@ export class Response extends Body {
     const source = state === undefined ? bodySource(body) : null;
     if (source !== null && [204, 205, 304].includes(status))
       throw new TypeError("Response status does not allow a body");
-    super(state === undefined ? (source?.stream() ?? null) : state.bytes);
+    const lazyDirect =
+      state === undefined && source?.readBytes !== undefined ? source : null;
+    super(
+      state === undefined
+        ? lazyDirect !== null
+          ? null
+          : (source?.stream() ?? null)
+        : state.bytes,
+      lazyDirect,
+    );
     const headers = new Headers(state?.headers ?? init.headers);
     if (source?.type != null && !headers.has("content-type"))
       headers.set("content-type", source.type);
@@ -748,9 +927,16 @@ function dispatch(
                     const result = await iterator.next();
                     if (signal.aborted) throw signal.reason;
                     if (result.done) controller.close();
-                    else if (result.value instanceof Uint8Array)
-                      controller.enqueue(new Uint8Array(result.value));
-                    else throw new TypeError("Expected HTTP response bytes");
+                    else if (result.value instanceof Uint8Array) {
+                      const chunk = result.value;
+                      controller.enqueue(
+                        new Uint8Array(
+                          chunk.buffer,
+                          chunk.byteOffset,
+                          chunk.byteLength,
+                        ),
+                      );
+                    } else throw new TypeError("Expected HTTP response bytes");
                   } catch (error) {
                     controller.error(reason(error));
                   }
