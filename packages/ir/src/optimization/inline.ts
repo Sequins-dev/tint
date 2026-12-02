@@ -500,6 +500,7 @@ export function inlineSmallFunctions(
   incremental: boolean = false,
   remarks?: RemarkSink,
   interruptible?: (fn: FunctionIR) => boolean,
+  targets?: Uint8Array,
 ): Inlining | undefined {
   if (!Number.isSafeInteger(budget) || budget < 0)
     throw "INVALID_OPTIMIZATION_BUDGET";
@@ -749,6 +750,10 @@ export function inlineSmallFunctions(
   const functions: FunctionIR[] = [];
   for (const fn of module.functions) {
     if (fn === undefined) throw "inline function invariant";
+    if (targets !== undefined && targets[fn.id] !== 1) {
+      functions.push(fn);
+      continue;
+    }
     let nextValue = 0,
       nextBlock = 0,
       originalCount = 0,

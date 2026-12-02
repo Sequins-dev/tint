@@ -121,6 +121,11 @@ test("derived class super errors, exceptions and GC survival work on the typed p
   await runTypedClassSuiteCase("inheritance-errors-gc");
 });
 
+test("fieldless base class hierarchy dispatch, overrides, super calls, prototype mutations, own overrides, and extracted methods work on the typed path", async () => {
+  await expectedForTypedClassCase("hierarchy-dispatch");
+  await runTypedClassSuiteCase("hierarchy-dispatch");
+});
+
 test("unsupported derived constructor return takes the general path", async () => {
   const expected = await expectedForTypedClassCase("inheritance-fallback");
   assert.equal(expected, "70:true:false");

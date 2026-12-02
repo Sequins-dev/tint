@@ -1928,3 +1928,374 @@ test("allocation-free bodies retain direct-call usage while mixed live and dead 
   assert.equal(exact.visited, full.visited);
   assert.deepEqual(exact.module, full.module);
 });
+
+test("post-prune devirtualization turns inherited calls direct after dead shadow arms drop", () => {
+  function buildModule(options: {
+    readonly writeShadow: boolean;
+    readonly mutatePrototype: boolean;
+  }): ModuleIR {
+    // record 0: prototype with method field 0
+    // record 1: instance with optional own shadow field 0 (presenceOffset=16) and prototype pointer field 1
+    const records: NonNullable<ModuleIR["records"]> = [
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: true }],
+      },
+      {
+        byteLength: 32,
+        fields: [
+          {
+            offset: 8,
+            type: "optional-reference",
+            mutable: true,
+            presenceOffset: 16,
+          },
+          { offset: 24, type: "reference", mutable: false },
+        ],
+      },
+    ];
+    // fn 0: inherited method body (x) => x + 7
+    const inheritedMethod: FunctionIR = {
+      id: 0,
+      name: "inherited_method",
+      exported: false,
+      parameters: [0],
+      slots: ["number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "load", id: 0, slot: 0, ...span },
+            { kind: "constant", id: 1, value: 7, ...span },
+            {
+              kind: "binary",
+              id: 2,
+              operator: "+",
+              left: 0,
+              right: 1,
+              ...span,
+            },
+          ],
+          terminator: { kind: "return", value: 2, ...span },
+        },
+      ],
+    };
+    // fn 1: alternative override body (x) => x + 99
+    const overrideMethod: FunctionIR = {
+      id: 1,
+      name: "override_method",
+      exported: false,
+      parameters: [0],
+      slots: ["number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "load", id: 0, slot: 0, ...span },
+            { kind: "constant", id: 1, value: 99, ...span },
+            {
+              kind: "binary",
+              id: 2,
+              operator: "+",
+              left: 0,
+              right: 1,
+              ...span,
+            },
+          ],
+          terminator: { kind: "return", value: 2, ...span },
+        },
+      ],
+    };
+    // fn 2: helper that receives an instance, checks own shadow field 0 via
+    // record-has, otherwise reads prototype field 0 into the same callee slot,
+    // and calls it via call-indirect.
+    const dispatch: FunctionIR = {
+      id: 2,
+      name: "dispatch",
+      exported: true,
+      parameters: [0, 1],
+      slots: [
+        "reference",
+        "number",
+        "reference",
+        "optional-reference",
+        "reference",
+      ],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+          terminator: {
+            kind: "record",
+            object: 0,
+            record: 1,
+            field: 1,
+            operation: "read",
+            slot: 2,
+            consequent: 1,
+            alternate: 6,
+            ...span,
+          },
+        },
+        {
+          id: 1,
+          instructions: [
+            { kind: "load", id: 1, slot: 0, ...span },
+            {
+              kind: "record-has",
+              id: 2,
+              object: 1,
+              record: 1,
+              field: 0,
+              ...span,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 2,
+            consequent: 2,
+            alternate: 3,
+            ...span,
+          },
+        },
+        {
+          id: 2,
+          instructions: [{ kind: "load", id: 3, slot: 0, ...span }],
+          terminator: {
+            kind: "record",
+            object: 3,
+            record: 1,
+            field: 0,
+            operation: "read",
+            slot: 3,
+            consequent: 4,
+            alternate: 6,
+            ...span,
+          },
+        },
+        {
+          id: 3,
+          instructions: [{ kind: "load", id: 4, slot: 2, ...span }],
+          terminator: {
+            kind: "record",
+            object: 4,
+            record: 0,
+            field: 0,
+            operation: "read",
+            slot: 4,
+            consequent: 5,
+            alternate: 6,
+            ...span,
+          },
+        },
+        {
+          id: 4,
+          instructions: [
+            { kind: "load", id: 5, slot: 3, ...span },
+            { kind: "reference-value", id: 6, value: 5, ...span },
+            { kind: "store", slot: 4, value: 6, ...span },
+          ],
+          terminator: { kind: "jump", target: 5, ...span },
+        },
+        {
+          id: 5,
+          instructions: [
+            { kind: "load", id: 7, slot: 4, ...span },
+            { kind: "load", id: 8, slot: 1, ...span },
+            {
+              kind: "call-indirect",
+              id: 9,
+              target: 0,
+              callee: 7,
+              arguments: [8],
+              ...span,
+            },
+          ],
+          terminator: { kind: "return", value: 9, ...span },
+        },
+        {
+          id: 6,
+          instructions: [],
+          terminator: { kind: "trap", ...span },
+        },
+      ],
+    };
+    // fn 3: allocates prototype (record 0) and instance (record 1), optionally
+    // writing the shadow field or mutating the prototype field, then calls dispatch.
+    const setupBlocks: FunctionIR["blocks"] = [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "record-new", id: 1, record: 0, arguments: [0], ...span },
+          { kind: "store", slot: 1, value: 1, ...span },
+          {
+            kind: "record-new",
+            id: 3,
+            record: 1,
+            arguments: [undefined, 1],
+            ...span,
+          },
+          { kind: "store", slot: 2, value: 3, ...span },
+          ...(options.writeShadow
+            ? [
+                { kind: "function-new" as const, id: 4, target: 1, ...span },
+                {
+                  kind: "reference-wrap" as const,
+                  id: 5,
+                  value: 4,
+                  ...span,
+                },
+                { kind: "store" as const, slot: 3, value: 5, ...span },
+              ]
+            : options.mutatePrototype
+              ? [
+                  { kind: "function-new" as const, id: 4, target: 1, ...span },
+                  { kind: "store" as const, slot: 4, value: 4, ...span },
+                ]
+              : []),
+        ],
+        terminator: options.writeShadow
+          ? {
+              kind: "record",
+              object: 3,
+              record: 1,
+              field: 0,
+              operation: "write",
+              slot: 3,
+              consequent: 1,
+              alternate: 2,
+              ...span,
+            }
+          : options.mutatePrototype
+            ? {
+                kind: "record",
+                object: 1,
+                record: 0,
+                field: 0,
+                operation: "write",
+                slot: 4,
+                consequent: 1,
+                alternate: 2,
+                ...span,
+              }
+            : { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 6, slot: 2, ...span },
+          { kind: "load", id: 7, slot: 0, ...span },
+          { kind: "call", id: 8, target: 2, arguments: [6, 7], ...span },
+        ],
+        terminator: { kind: "return", value: 8, ...span },
+      },
+      ...(options.writeShadow || options.mutatePrototype
+        ? [
+            {
+              id: 2,
+              instructions: [],
+              terminator: { kind: "trap" as const, ...span },
+            },
+          ]
+        : []),
+    ];
+    const setup: FunctionIR = {
+      id: 3,
+      name: "setup",
+      exported: true,
+      parameters: [0],
+      slots: [
+        "number",
+        "reference",
+        "reference",
+        "optional-reference",
+        "reference",
+      ],
+      returnType: "number",
+      entry: 0,
+      blocks: setupBlocks,
+    };
+    return {
+      records,
+      functions: [inheritedMethod, overrideMethod, dispatch, setup],
+    };
+  }
+
+  // Case 1: shadow field never written and prototype never mutated ->
+  // prune-unallocated-records removes the dead shadow arm, and post-prune
+  // devirtualization turns the call-indirect into a direct call (and inlines it).
+  const cleanInput = buildModule({
+    writeShadow: false,
+    mutatePrototype: false,
+  });
+  assert.ok(verify(cleanInput).ok, JSON.stringify(verify(cleanInput)));
+  const cleanOpt = optimizeModule(cleanInput, 100000, {
+    closedRecords: true,
+    devirtualizeClosures: true,
+  });
+  assert.ok(
+    verify(cleanOpt.module).ok,
+    JSON.stringify(verify(cleanOpt.module)),
+  );
+  const cleanDispatch = cleanOpt.module.functions.find(
+    (fn) => fn.name === "dispatch",
+  );
+  assert.ok(cleanDispatch);
+  const cleanIndirects = cleanDispatch.blocks.flatMap((b) =>
+    b.instructions.filter((op) => op.kind === "call-indirect"),
+  );
+  assert.equal(cleanIndirects.length, 0);
+
+  // Case 2: shadow field is written somewhere in the module -> call stays indirect.
+  const shadowInput = buildModule({
+    writeShadow: true,
+    mutatePrototype: false,
+  });
+  assert.ok(verify(shadowInput).ok, JSON.stringify(verify(shadowInput)));
+  const shadowOpt = optimizeModule(shadowInput, 100000, {
+    closedRecords: true,
+    devirtualizeClosures: true,
+  });
+  assert.ok(
+    verify(shadowOpt.module).ok,
+    JSON.stringify(verify(shadowOpt.module)),
+  );
+  const shadowDispatch = shadowOpt.module.functions.find(
+    (fn) => fn.name === "dispatch",
+  );
+  assert.ok(shadowDispatch);
+  const shadowIndirects = shadowDispatch.blocks.flatMap((b) =>
+    b.instructions.filter((op) => op.kind === "call-indirect"),
+  );
+  assert.equal(shadowIndirects.length, 1);
+
+  // Case 3: prototype method field is mutated -> call stays indirect.
+  const protoInput = buildModule({
+    writeShadow: false,
+    mutatePrototype: true,
+  });
+  assert.ok(verify(protoInput).ok, JSON.stringify(verify(protoInput)));
+  const protoOpt = optimizeModule(protoInput, 100000, {
+    closedRecords: true,
+    devirtualizeClosures: true,
+  });
+  assert.ok(
+    verify(protoOpt.module).ok,
+    JSON.stringify(verify(protoOpt.module)),
+  );
+  const protoDispatch = protoOpt.module.functions.find(
+    (fn) => fn.name === "dispatch",
+  );
+  assert.ok(protoDispatch);
+  const protoIndirects = protoDispatch.blocks.flatMap((b) =>
+    b.instructions.filter((op) => op.kind === "call-indirect"),
+  );
+  assert.equal(protoIndirects.length, 1);
+});

@@ -1769,6 +1769,135 @@ export async function expectedTranspiledTrace(text: string): Promise<string> {
   }
 }
 
+const hierarchyDispatch = `class Shape {
+  area(): number {
+    return 0;
+  }
+  scaled(k: number): number {
+    return this.area() * k;
+  }
+}
+class Circle extends Shape {
+  readonly r: number;
+  constructor(r: number) {
+    super();
+    this.r = r;
+  }
+  override area(): number {
+    return 3 * this.r * this.r;
+  }
+}
+class Rect extends Shape {
+  readonly w: number;
+  readonly h: number;
+  constructor(w: number, h: number) {
+    super();
+    this.w = w;
+    this.h = h;
+  }
+  override area(): number {
+    return this.w * this.h;
+  }
+}
+class Tri extends Shape {
+  readonly b: number;
+  readonly h: number;
+  constructor(b: number, h: number) {
+    super();
+    this.b = b;
+    this.h = h;
+  }
+  override area(): number {
+    return 0.5 * this.b * this.h;
+  }
+}
+class PaddedRect extends Rect {
+  readonly pad: number;
+  constructor(w: number, h: number, pad: number) {
+    super(w, h);
+    this.pad = pad;
+  }
+  override area(): number {
+    return super.area() + this.pad;
+  }
+}
+class MutableBase {
+  measure(): number {
+    return 1;
+  }
+  doubled(factor: number): number {
+    return this.measure() * factor;
+  }
+}
+class MutableSub extends MutableBase {
+  readonly v: number;
+  constructor(v: number) {
+    super();
+    this.v = v;
+  }
+  override measure(): number {
+    return this.v;
+  }
+}
+function sumScaled(list: Shape[], factor: number): number {
+  let total = 0;
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (s !== undefined) total += s.scaled(factor);
+  }
+  return total;
+}
+function sumDoubled(list: MutableBase[]): number {
+  let total = 0;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (item !== undefined) total += item.doubled(2);
+  }
+  return total;
+}
+export function trace(): string {
+  const base = new Shape();
+  const circle = new Circle(2);
+  const rect = new Rect(3, 4);
+  const tri = new Tri(5, 6);
+  const padded = new PaddedRect(3, 4, 5);
+  const shapes: Shape[] = [base, circle, rect, tri, padded];
+  let constSum = 0;
+  for (let i = 0; i < shapes.length; i++) {
+    const s = shapes[i];
+    if (s !== undefined) constSum += s.scaled(2);
+  }
+  const varSum = sumScaled(shapes, 3);
+  const extracted = base.scaled;
+  const extractedCall = extracted.call(rect, 4) + extracted.call(padded, 2);
+
+  const m1 = new MutableSub(5);
+  const m2 = new MutableSub(7);
+  const mBase = new MutableBase();
+  const ms: MutableBase[] = [mBase, m1, m2];
+  const beforeMut = sumDoubled(ms);
+  MutableSub.prototype.measure = function (this: MutableSub): number {
+    return this.v * 10;
+  };
+  const afterProtoMut = sumDoubled(ms);
+  m1.measure = (): number => 100;
+  const afterOwnMut = sumDoubled(ms);
+  return (
+    String(constSum) +
+    "|" +
+    String(varSum) +
+    "|" +
+    String(extractedCall) +
+    "|" +
+    String(beforeMut) +
+    "|" +
+    String(afterProtoMut) +
+    "|" +
+    String(afterOwnMut)
+  );
+}
+`;
+
 export const typedClassSources = {
   semantics,
   failuresAndCollection,
@@ -1792,6 +1921,7 @@ export const typedClassSources = {
   privateElementsGC,
   dynamicHeritageFallback,
   privateBrandAndSpreadEdgeCases,
+  hierarchyDispatch,
 } as const;
 
 export type TypedClassSuiteKind = "typed" | "gc" | "fallback";
@@ -1814,6 +1944,7 @@ export type TypedClassCaseName =
   | "inheritance-accessors-statics"
   | "inheritance-errors-gc"
   | "inheritance-fallback"
+  | "hierarchy-dispatch"
   | "c3-private"
   | "c3-static-expr"
   | "c3-gc"
@@ -1897,6 +2028,12 @@ const caseSpecs: readonly CaseSpec[] = [
     source: inheritanceAccessorsStaticsAndDiscriminants,
     expected: () =>
       expectedTranspiledTrace(inheritanceAccessorsStaticsAndDiscriminants),
+  },
+  {
+    name: "hierarchy-dispatch",
+    kind: "typed",
+    source: hierarchyDispatch,
+    expected: () => expectedTrace(hierarchyDispatch),
   },
   {
     name: "c3-private",

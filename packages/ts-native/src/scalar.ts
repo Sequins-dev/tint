@@ -7710,7 +7710,7 @@ export function lowerFunction(
     const access = records?.accesses.get(member);
     if (
       access === undefined ||
-      !access.choices.every(
+      !access.choices.some(
         (choice) => choice !== undefined && choice.prototype !== undefined,
       )
     )
