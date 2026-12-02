@@ -30,6 +30,13 @@ import {
   type ScriptPropertyKey,
 } from "./symbols.ts";
 import { scriptBoolean, viewObjectValue } from "./values.ts";
+import {
+  addWeakCell,
+  createWeakCollectionData,
+  deleteWeakCell,
+  findWeakCell,
+  type WeakCollectionData,
+} from "./weak-storage.ts";
 
 type RealmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 interface ListenerEntry {
@@ -43,7 +50,9 @@ interface ListenerEntry {
   removed: boolean;
 }
 interface TargetState {
+  readonly owner: RealmObject;
   readonly listeners: ListenerEntry[];
+  abortListeners: number;
 }
 interface EventState {
   type: string;
@@ -65,9 +74,14 @@ interface EventState {
 interface SignalState {
   aborted: boolean;
   reason: unknown;
+  readonly composite: boolean;
+  isPinned: boolean;
   readonly algorithms: Set<() => void>;
-  readonly dependents: Set<RealmObject>;
-  readonly sources: RealmObject[];
+  weakDependents: WeakCollectionData | undefined;
+  strongDependents: Set<RealmObject> | undefined;
+  pinned: Set<RealmObject> | undefined;
+  readonly weakSources: unknown[];
+  readonly strongSources: RealmObject[];
   onabort: RealmObject | undefined;
 }
 export interface WebEventSlots {
@@ -495,12 +509,62 @@ export function installWebEventIntrinsics(
     if (state === undefined) return typeError();
     return state;
   }
+  function liveSignalObject(value: unknown): RealmObject | undefined {
+    if (value === undefined) return undefined;
+    return viewObjectValue(value, global);
+  }
+  function setSourcePin(
+    sourceState: SignalState,
+    dependent: RealmObject,
+    pin: boolean,
+  ): void {
+    if (pin) {
+      let pinned = sourceState.pinned;
+      if (pinned === undefined) {
+        pinned = new Set<RealmObject>();
+        sourceState.pinned = pinned;
+      }
+      pinned.add(dependent);
+    } else {
+      const pinned = sourceState.pinned;
+      if (pinned !== undefined) pinned.delete(dependent);
+    }
+  }
+  function syncSignalPin(object: RealmObject, state: SignalState): void {
+    if (!state.composite) return;
+    const targetState = target(object);
+    const shouldPin =
+      !state.aborted &&
+      (state.algorithms.size > 0 || targetState.abortListeners > 0);
+    if (shouldPin === state.isPinned) return;
+    state.isPinned = shouldPin;
+    const storage = realm.agent.weakStorage;
+    if (storage !== undefined) {
+      for (const cell of state.weakSources) {
+        const source = liveSignalObject(storage.key(cell));
+        if (source === undefined) continue;
+        setSourcePin(signal(source), object, shouldPin);
+      }
+    }
+    for (const source of state.strongSources) {
+      if (source === undefined) continue;
+      setSourcePin(signal(source), object, shouldPin);
+    }
+  }
+  function syncTargetPin(state: TargetState): void {
+    const signalState = exoticSlots(state.owner).internalWebEvents?.signal;
+    if (signalState !== undefined) syncSignalPin(state.owner, signalState);
+  }
   function drop(state: TargetState, entry: ListenerEntry): void {
     if (entry.removed) return;
     entry.removed = true;
     entry.unsubscribe?.();
     const index = state.listeners.indexOf(entry);
     if (index >= 0) state.listeners.splice(index, 1);
+    if (entry.type === "abort") {
+      state.abortListeners -= 1;
+      syncTargetPin(state);
+    }
   }
   function find(
     state: TargetState,
@@ -526,6 +590,7 @@ export function installWebEventIntrinsics(
     capture: boolean,
     once: boolean,
     passive: boolean,
+    cancellationOwner: RealmObject | undefined,
     cancellation: SignalState | undefined,
     resistStop: boolean = false,
   ): ListenerEntry | undefined {
@@ -545,12 +610,20 @@ export function installWebEventIntrinsics(
       unsubscribe: undefined,
     };
     state.listeners.push(entry);
-    if (cancellation !== undefined) {
-      const algorithms = cancellation.algorithms;
+    if (type === "abort") {
+      state.abortListeners += 1;
+      syncTargetPin(state);
+    }
+    if (cancellationOwner !== undefined && cancellation !== undefined) {
+      const owner = cancellationOwner;
+      const signalState = cancellation;
+      const algorithms = signalState.algorithms;
       const remove = (): void => drop(state, entry);
       algorithms.add(remove);
+      syncSignalPin(owner, signalState);
       entry.unsubscribe = (): void => {
         algorithms.delete(remove);
+        syncSignalPin(owner, signalState);
       };
     }
     return entry;
@@ -629,7 +702,11 @@ export function installWebEventIntrinsics(
     return !state.canceled;
   }
   constructor("EventTarget", 0, targetPrototype, (object, _args): void => {
-    eventSlots(object).target = { listeners: [] };
+    eventSlots(object).target = {
+      owner: object,
+      listeners: [],
+      abortListeners: 0,
+    };
   });
   method(
     targetPrototype,
@@ -652,9 +729,21 @@ export function installWebEventIntrinsics(
           : truth(member(options, "passive"));
       const cancel =
         typeof options === "boolean" ? undefined : member(options, "signal");
-      const cancellation = cancel === undefined ? undefined : signal(cancel);
+      const cancellationOwner =
+        cancel === undefined ? undefined : objectOf(cancel);
+      const cancellation =
+        cancellationOwner === undefined ? undefined : signal(cancellationOwner);
       if (callback !== undefined)
-        add(state, type, callback, capture, once, passive, cancellation);
+        add(
+          state,
+          type,
+          callback,
+          capture,
+          once,
+          passive,
+          cancellationOwner,
+          cancellation,
+        );
       return undefined;
     },
   );
@@ -709,16 +798,21 @@ export function installWebEventIntrinsics(
     },
   );
 
-  function newSignal(): RealmObject {
+  function newSignal(composite: boolean): RealmObject {
     const object = createObject<ScriptPropertyKey, unknown>(signalPrototype);
     const slots = eventSlots(object);
-    slots.target = { listeners: [] };
+    slots.target = { owner: object, listeners: [], abortListeners: 0 };
     slots.signal = {
       aborted: false,
       reason: undefined,
+      composite,
+      isPinned: false,
       algorithms: new Set<() => void>(),
-      dependents: new Set<RealmObject>(),
-      sources: [],
+      weakDependents: undefined,
+      strongDependents: undefined,
+      pinned: undefined,
+      weakSources: [],
+      strongSources: [],
       onabort: undefined,
     };
     return object;
@@ -727,12 +821,89 @@ export function installWebEventIntrinsics(
     state.aborted = true;
     state.reason = reason;
   }
+  function removeDependent(
+    sourceState: SignalState,
+    dependent: RealmObject,
+  ): void {
+    const weakDependents = sourceState.weakDependents;
+    if (weakDependents !== undefined) {
+      const cell = findWeakCell(weakDependents, dependent, realm);
+      if (cell !== undefined)
+        deleteWeakCell(weakDependents, dependent, cell, realm);
+    }
+    const strongDependents = sourceState.strongDependents;
+    if (strongDependents !== undefined) strongDependents.delete(dependent);
+    const pinned = sourceState.pinned;
+    if (pinned !== undefined) pinned.delete(dependent);
+  }
+  function unlinkFromSources(object: RealmObject, state: SignalState): void {
+    const storage = realm.agent.weakStorage;
+    if (storage !== undefined) {
+      for (const cell of state.weakSources) {
+        const source = liveSignalObject(storage.key(cell));
+        storage.clear(cell);
+        if (source !== undefined) removeDependent(signal(source), object);
+      }
+      state.weakSources.length = 0;
+    }
+    for (const source of state.strongSources)
+      if (source !== undefined) removeDependent(signal(source), object);
+    state.strongSources.length = 0;
+    state.isPinned = false;
+  }
+  function collectLiveDependents(
+    state: SignalState,
+    value: unknown,
+  ): RealmObject[] {
+    const pending: RealmObject[] = [];
+    const weakDependents = state.weakDependents;
+    if (weakDependents !== undefined) {
+      const identities = weakDependents.identities;
+      const objects = weakDependents.objects;
+      const storage = weakDependents.storage;
+      for (let i = 0; i < identities.length; i++) {
+        const identity = identities[i];
+        if (identity === undefined) continue;
+        const cell = objects.get(identity);
+        if (cell === undefined) continue;
+        const dependent = liveSignalObject(storage.key(cell));
+        storage.clear(cell);
+        objects.delete(identity);
+        if (dependent === undefined) continue;
+        const linked = signal(dependent);
+        if (!linked.aborted) {
+          markAborted(linked, value);
+          pending.push(dependent);
+        }
+      }
+      weakDependents.identities = [];
+      weakDependents.purgeAt = 64;
+      state.weakDependents = undefined;
+    }
+    const strongDependents = state.strongDependents;
+    if (strongDependents !== undefined) {
+      for (const dependent of strongDependents) {
+        if (dependent === undefined) continue;
+        const linked = signal(dependent);
+        if (!linked.aborted) {
+          markAborted(linked, value);
+          pending.push(dependent);
+        }
+      }
+      strongDependents.clear();
+      state.strongDependents = undefined;
+    }
+    const pinned = state.pinned;
+    if (pinned !== undefined) {
+      pinned.clear();
+      state.pinned = undefined;
+    }
+    return pending;
+  }
   function runAbortSteps(object: RealmObject, state: SignalState): void {
     for (const algorithm of state.algorithms) algorithm();
     state.algorithms.clear();
-    for (const source of state.sources)
-      if (source !== undefined) signal(source).dependents.delete(object);
-    state.sources.length = 0;
+    unlinkFromSources(object, state);
     const abortEvent = createObject<ScriptPropertyKey, unknown>(eventPrototype);
     eventSlots(abortEvent).event = eventRecord("abort", undefined, false, true);
     dispatch(object, abortEvent);
@@ -750,16 +921,7 @@ export function installWebEventIntrinsics(
         : reason;
     markAborted(state, value);
     if (!dispatchEvent) return;
-    const pending: RealmObject[] = [];
-    for (const dependent of state.dependents) {
-      if (dependent === undefined) continue;
-      const linked = signal(dependent);
-      if (!linked.aborted) {
-        markAborted(linked, value);
-        pending.push(dependent);
-      }
-    }
-    state.dependents.clear();
+    const pending = collectLiveDependents(state, value);
     runAbortSteps(object, state);
     for (const dependent of pending)
       if (dependent !== undefined) runAbortSteps(dependent, signal(dependent));
@@ -794,6 +956,7 @@ export function installWebEventIntrinsics(
             false,
             true,
             false,
+            undefined,
             undefined,
             true,
           );
@@ -838,7 +1001,16 @@ export function installWebEventIntrinsics(
         isCallableObject<ScriptPropertyKey, unknown>(handler)
       ) {
         state.onabort = handler;
-        add(destination, "abort", handler, false, false, false, undefined);
+        add(
+          destination,
+          "abort",
+          handler,
+          false,
+          false,
+          false,
+          undefined,
+          undefined,
+        );
       }
       return undefined;
     },
@@ -855,7 +1027,7 @@ export function installWebEventIntrinsics(
     },
   );
   method(signalConstructor, "abort", "abort", 0, (_r, a): unknown => {
-    const object = newSignal();
+    const object = newSignal(false);
     abort(object, a[0], false);
     return object;
   });
@@ -874,7 +1046,7 @@ export function installWebEventIntrinsics(
       closeScriptIterator(iterator, true);
       throw error;
     }
-    const object = newSignal();
+    const object = newSignal(true);
     const state = signal(object);
     for (const input of inputs) {
       if (input === undefined) continue;
@@ -884,18 +1056,49 @@ export function installWebEventIntrinsics(
         return object;
       }
     }
+    const storage = realm.agent.weakStorage;
     function link(source: RealmObject): void {
       const data = signal(source);
-      if (data.dependents.has(object)) return;
-      data.dependents.add(object);
-      state.sources.push(source);
+      if (storage !== undefined) {
+        let dependents = data.weakDependents;
+        if (dependents === undefined) {
+          dependents = createWeakCollectionData("set", storage);
+          data.weakDependents = dependents;
+        }
+        if (findWeakCell(dependents, object, realm) !== undefined) return;
+        addWeakCell(
+          dependents,
+          object,
+          storage.create(object, undefined, false),
+          realm,
+        );
+        state.weakSources.push(storage.create(source, undefined, false));
+      } else {
+        let dependents = data.strongDependents;
+        if (dependents === undefined) {
+          dependents = new Set<RealmObject>();
+          data.strongDependents = dependents;
+        }
+        if (dependents.has(object)) return;
+        dependents.add(object);
+        state.strongSources.push(source);
+      }
     }
     for (const input of inputs) {
       if (input === undefined) continue;
       const source = signal(input);
-      for (const underlying of source.sources)
-        if (underlying !== undefined) link(underlying);
-      if (source.sources.length === 0) link(input);
+      if (source.composite) {
+        if (storage !== undefined) {
+          for (const cell of source.weakSources) {
+            const underlying = liveSignalObject(storage.key(cell));
+            if (underlying !== undefined) link(underlying);
+          }
+        }
+        for (const underlying of source.strongSources)
+          if (underlying !== undefined) link(underlying);
+      } else {
+        link(input);
+      }
     }
     return object;
   });
@@ -908,7 +1111,7 @@ export function installWebEventIntrinsics(
     0,
     controllerPrototype,
     (object, _args): void => {
-      eventSlots(object).controllerSignal = newSignal();
+      eventSlots(object).controllerSignal = newSignal(false);
     },
   );
   function controlled(receiver: unknown): RealmObject {
