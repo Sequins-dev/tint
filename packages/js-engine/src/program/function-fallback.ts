@@ -1,8 +1,9 @@
 import {
   boundaryNumber,
+  type BoundaryExport,
   type GeneralProgramRequest,
   type TypedBoundaryModule,
-} from "@tint/compiler/native";
+} from "@tint/compiler/native/boundary";
 import { createSourceTextView } from "@tint/source/text";
 import { bindJavaScriptModule } from "@tint/typescript/binding";
 import {
@@ -13,13 +14,40 @@ import {
   type Expression,
   type Module,
   type Parameter,
+  type Span,
   type Statement,
   type TypeNode,
+  type TypeParameters,
 } from "@tint/typescript/syntax";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import type { NumericCallSite } from "../lowering/index.ts";
+import {
+  concatImports,
+  concatStatements,
+  copyStringMap,
+  quoteString,
+  stringMap,
+} from "./format-literal.ts";
 
-type FunctionDeclaration = Extract<Statement, { kind: "function" }>;
+interface FunctionDeclaration extends Span {
+  readonly kind: "function";
+  readonly sourceStart?: number | undefined;
+  readonly async?: boolean | undefined;
+  readonly generator?: boolean | undefined;
+  readonly strict?: boolean;
+  readonly typeParameters?: TypeParameters;
+  readonly name: string;
+  readonly exported: boolean;
+  readonly receiver?: TypeNode;
+  readonly parameters: readonly Parameter[];
+  readonly returnType: TypeNode | undefined;
+  readonly body: Statement;
+}
+
+interface PrimitiveEntryPlan {
+  readonly entry: SourceModule;
+  readonly host: SourceModule;
+}
 
 export interface FunctionFallbackPlan {
   readonly general: SourceModule;
@@ -31,10 +59,7 @@ export interface FunctionFallbackPlan {
   readonly numericCalls: readonly NumericCallSite[];
   readonly numericImports: Module | undefined;
   /** A closed primitive body needs the general value ABI but no realm. */
-  readonly primitive?: {
-    readonly entry: SourceModule;
-    readonly host: SourceModule;
-  };
+  readonly primitive?: PrimitiveEntryPlan;
   /** Exact source argument count for ordinary entries with parameter effects. */
   readonly ordinaryEntries?: readonly OrdinaryFunctionEntry[];
 }
@@ -48,7 +73,8 @@ interface OrdinaryFunctionEntry {
 
 function numberType(type: TypeNode | undefined): boolean {
   return (
-    type?.kind === "named" &&
+    type !== undefined &&
+    type.kind === "named" &&
     type.name === "number" &&
     (type.arguments?.length ?? 0) === 0
   );
@@ -68,7 +94,11 @@ function ordinaryFunction(statement: FunctionDeclaration): boolean {
 }
 
 function ordinaryEntryType(type: TypeNode | undefined): string | undefined {
-  if (type?.kind !== "named" || (type.arguments?.length ?? 0) !== 0)
+  if (
+    type === undefined ||
+    type.kind !== "named" ||
+    (type.arguments?.length ?? 0) !== 0
+  )
     return undefined;
   const name = type.name;
   return name === "number" ||
@@ -136,7 +166,8 @@ function primitiveCompletion(
     }
   }
   return (
-    (statement?.kind === "return" || statement?.kind === "throw") &&
+    statement !== undefined &&
+    (statement.kind === "return" || statement.kind === "throw") &&
     statement.expression !== undefined &&
     numeric(statement.expression)
   );
@@ -156,11 +187,13 @@ export function planFunctionFallback(
     request.sourceValidated !== true ||
     request.start === undefined ||
     request.start === "$tintCallUnit" ||
-    (trigger?.capability !== "arguments-object" &&
-      trigger?.capability !== "regexp-literal") ||
+    trigger === undefined ||
+    (trigger.capability !== "arguments-object" &&
+      trigger.capability !== "regexp-literal") ||
     trigger.owner.kind !== "function" ||
     request.modules.length !== 1 ||
-    original?.id !== request.entry ||
+    original === undefined ||
+    original.id !== request.entry ||
     trigger.owner.module !== original.id ||
     request.boundaries.length !== 0 ||
     original.module.imports.length !== 0
@@ -172,7 +205,10 @@ export function planFunctionFallback(
     declarations.push(statement);
   }
   const selected = declarations.find(
-    (fn) => fn.start === trigger.owner.start && fn.end === trigger.owner.end,
+    (fn) =>
+      fn !== undefined &&
+      fn.start === trigger.owner.start &&
+      fn.end === trigger.owner.end,
   );
   if (
     selected === undefined ||
@@ -180,7 +216,9 @@ export function planFunctionFallback(
     !ordinaryFunction(selected)
   )
     return undefined;
-  const entry = declarations.find((fn) => fn.name === request.start);
+  const entry = declarations.find(
+    (fn) => fn !== undefined && fn.name === request.start,
+  );
   if (
     entry === undefined ||
     !entry.exported ||
@@ -227,11 +265,17 @@ function planFixedArgumentsFallback(
     const parameter = selected.parameters[0];
     if (
       selected.parameters.length !== 1 ||
-      parameter?.kind === "pattern-parameter" ||
-      parameter?.rest !== true ||
-      parameter.type?.kind !== "array" ||
-      parameter.type.readonly === true ||
-      !numberType(parameter.type.element)
+      parameter === undefined ||
+      parameter.kind === "pattern-parameter" ||
+      parameter.rest !== true
+    )
+      return undefined;
+    const paramType = parameter.type;
+    if (
+      paramType === undefined ||
+      paramType.kind !== "array" ||
+      paramType.readonly === true ||
+      !numberType(paramType.element)
     )
       return undefined;
   }
@@ -240,16 +284,21 @@ function planFixedArgumentsFallback(
   const statement = body.statements[0];
   if (
     body.statements.length !== 1 ||
-    statement?.kind !== "return" ||
-    statement.expression === undefined
+    statement === undefined ||
+    statement.kind !== "return"
   )
     return undefined;
+  const returnExpr = statement.expression;
+  if (returnExpr === undefined) return undefined;
 
   const bound = bindJavaScriptModule(eraseTypeSyntax(original.module));
   if (!bound.ok || (bound.value.directEvalOwners?.length ?? 0) !== 0)
     return undefined;
   const rootBinding = bound.value.bindings.find(
-    ({ scope, name }) => scope === 0 && name === selected.name,
+    (binding) =>
+      binding !== undefined &&
+      binding.scope === 0 &&
+      binding.name === selected.name,
   );
   if (rootBinding === undefined) return undefined;
   const directCalls = new Set<number>();
@@ -261,7 +310,10 @@ function planFixedArgumentsFallback(
         source.callee.kind === "identifier" &&
         (rest ||
           (source.arguments.length === arity &&
-            source.arguments.every((argument) => argument.kind !== "spread")))
+            source.arguments.every(
+              (argument) =>
+                argument !== undefined && argument.kind !== "spread",
+            )))
       )
         directCalls.add(source.callee.start);
       return mapped;
@@ -311,27 +363,29 @@ function planFixedArgumentsFallback(
           supported(expression.alternate)
         );
       }
-      case "member":
+      case "member": {
+        const obj = expression.object;
         if (
           expression.optional !== true &&
           expression.private !== true &&
           expression.property === "length" &&
-          expression.object.kind === "identifier" &&
-          expression.object.name === "arguments"
+          obj.kind === "identifier" &&
+          obj.name === "arguments"
         ) {
           observesArguments = true;
           return true;
         }
         return false;
+      }
       case "call": {
-        if (
-          expression.optional === true ||
-          expression.callee.kind !== "identifier"
-        )
+        const calleeExpr = expression.callee;
+        if (expression.optional === true || calleeExpr.kind !== "identifier")
           return false;
-        const name = expression.callee.name;
+        const name = calleeExpr.name;
         if (fixed?.includes(name) === true) return false;
-        const callee = declarations.find((fn) => fn.name === name);
+        const callee = declarations.find(
+          (fn) => fn !== undefined && fn.name === name,
+        );
         if (
           callee === undefined ||
           callee === selected ||
@@ -342,7 +396,9 @@ function planFixedArgumentsFallback(
         if (
           parameters === undefined ||
           parameters.length !== expression.arguments.length ||
-          !expression.arguments.every(supported)
+          !expression.arguments.every(
+            (argument) => argument !== undefined && supported(argument),
+          )
         )
           return false;
         const target =
@@ -360,14 +416,15 @@ function planFixedArgumentsFallback(
         return false;
     }
   }
-  if (!supported(statement.expression) || !observesArguments) return undefined;
+  if (!supported(returnExpr) || !observesArguments) return undefined;
   for (const reference of bound.value.references) {
     const declared =
       reference.binding === undefined
         ? undefined
         : bound.value.bindings[reference.binding];
     if (
-      declared?.scope === 0 &&
+      declared !== undefined &&
+      declared.scope === 0 &&
       callees.has(declared.name) &&
       reference.access !== "read"
     )
@@ -378,74 +435,81 @@ function planFixedArgumentsFallback(
     "import {$tintCallUnit as " +
       selected.name +
       "} from " +
-      JSON.stringify(hostId) +
+      quoteString(hostId) +
       ";",
   );
+  const calleeKeys: string[] = [];
+  const calleeAliases: string[] = [];
+  for (const [name, callee] of callees) {
+    calleeKeys.push(name);
+    calleeAliases.push(name + " as " + callee.target);
+  }
   const generalImport = parseImport(
     callees.size === 0 || !needsErrorViews
       ? ""
       : "import {" +
-          [...callees.keys()].join(",") +
+          calleeKeys.join(",") +
           "} from " +
-          JSON.stringify(typedId) +
+          quoteString(typedId) +
           ";",
   );
   const numericImports =
     callees.size !== 0 && !needsErrorViews
       ? parseImport(
           "import {" +
-            [...callees]
-              .map(([name, callee]) => name + " as " + callee.target)
-              .join(",") +
+            calleeAliases.join(",") +
             "} from " +
-            JSON.stringify(typedId) +
+            quoteString(typedId) +
             ";",
         )
       : undefined;
   // This path only admits reads of arguments.length. Bind the count before
   // executing code that could re-enter the host adapter.
   let countName = "$tintArgumentCount";
-  while (declarations.some((fn) => fn.name === countName)) countName += "$";
+  while (declarations.some((fn) => fn !== undefined && fn.name === countName))
+    countName += "$";
   const count: Parameter = {
     name: countName,
     type: undefined,
     start: selected.start,
     end: selected.start,
   };
+  const countParams: readonly Parameter[] = [count];
+  const generalStatements = concatStatements(generalImport.statements, [
+    {
+      ...selected,
+      exported: true,
+      parameters: rest ? countParams : selected.parameters,
+    },
+  ]);
   const general = rewriteModule(
     {
       ...original.module,
       imports: generalImport.imports,
-      statements: [
-        ...generalImport.statements,
-        {
-          ...selected,
-          exported: true,
-          parameters: rest ? [count] : selected.parameters,
-        },
-      ],
+      statements: generalStatements,
     },
     {
-      expression: (mapped) =>
-        mapped.kind === "member" &&
-        mapped.property === "length" &&
-        mapped.object.kind === "identifier" &&
-        mapped.object.name === "arguments"
-          ? rest
-            ? {
-                kind: "identifier",
-                name: countName,
-                start: mapped.start,
-                end: mapped.end,
-              }
-            : {
-                kind: "number",
-                value: arity,
-                raw: String(arity),
-                start: mapped.start,
-                end: mapped.end,
-              }
-          : mapped,
+      expression: (mapped, _original) => {
+        if (mapped.kind === "member" && mapped.property === "length") {
+          const obj = mapped.object;
+          if (obj.kind === "identifier" && obj.name === "arguments")
+            return rest
+              ? {
+                  kind: "identifier",
+                  name: countName,
+                  start: mapped.start,
+                  end: mapped.end,
+                }
+              : {
+                  kind: "number",
+                  value: arity,
+                  raw: String(arity),
+                  start: mapped.start,
+                  end: mapped.end,
+                };
+        }
+        return mapped;
+      },
     },
   );
   const primitive =
@@ -460,51 +524,58 @@ function planFixedArgumentsFallback(
           hostId,
           start,
         );
-  return {
+  const typedStatements: Statement[] = [];
+  for (const st of typedImport.statements)
+    if (st !== undefined) typedStatements.push(st);
+  for (const fn of declarations) {
+    if (fn === undefined || fn === selected) continue;
+    typedStatements.push(callees.has(fn.name) ? { ...fn, exported: true } : fn);
+  }
+  const boundaryExports: BoundaryExport[] = [];
+  if (numericImports === undefined) {
+    for (const [name, callee] of callees) {
+      const params: number[] = [];
+      for (let i = 0; i < callee.parameters.length; i++)
+        params.push(boundaryNumber);
+      boundaryExports.push({
+        name,
+        local: name,
+        kind: "function",
+        parameters: params,
+      });
+    }
+  }
+  let plan: FunctionFallbackPlan = {
     name: selected.name,
     rest,
     arity,
     numericCalls: numericImports === undefined ? [] : numericCalls,
     numericImports,
-    ...(primitive === undefined ? {} : { primitive }),
     general: {
       ...original,
       dependencies:
         generalImport.imports.length === 0
-          ? new Map()
-          : new Map([[typedId, typedId]]),
+          ? new Map<string, string>()
+          : stringMap([{ key: typedId, value: typedId }]),
       module: general,
     },
     typed: {
       ...original,
       id: typedId,
-      dependencies: new Map([[hostId, hostId]]),
+      dependencies: stringMap([{ key: hostId, value: hostId }]),
       module: {
         ...original.module,
         imports: typedImport.imports,
-        statements: [
-          ...typedImport.statements,
-          ...declarations
-            .filter((fn) => fn !== selected)
-            .map((fn) =>
-              callees.has(fn.name) ? { ...fn, exported: true } : fn,
-            ),
-        ],
+        statements: typedStatements,
       },
     },
     boundary: {
       id: typedId,
-      exports:
-        numericImports !== undefined
-          ? []
-          : [...callees].map(([name, callee]) => ({
-              name,
-              local: name,
-              kind: "function",
-              parameters: callee.parameters.map(() => boundaryNumber),
-            })),
+      exports: boundaryExports,
     },
   };
+  if (primitive !== undefined) plan = { ...plan, primitive };
+  return plan;
 }
 
 /** Lower the proved primitive subset without creating a realm closure or
@@ -518,26 +589,39 @@ function primitiveEntry(
   typedId: string,
   hostId: string,
   start: string,
-): NonNullable<FunctionFallbackPlan["primitive"]> {
-  const args = parameters.map((_, index) => "$arg" + index);
-  const generalParameters = args.map((arg) => arg + ":unknown").join(",");
-  const typedParameters = args.map((arg) => arg + ":number").join(",");
-  const guards = args
-    .map(
-      (arg) =>
-        "if(typeof " +
+): PrimitiveEntryPlan {
+  const args: string[] = [];
+  const generalParams: string[] = [];
+  const typedParams: string[] = [];
+  const guardLines: string[] = [];
+  for (let index = 0; index < parameters.length; index++) {
+    const arg = "$arg" + String(index);
+    args.push(arg);
+    generalParams.push(arg + ":unknown");
+    typedParams.push(arg + ":number");
+    guardLines.push(
+      "if(typeof " +
         arg +
         '!== "number") throw new TypeError("Invalid primitive argument");',
-    )
-    .join("\n");
-  const projected = new Map(
-    parameters.map((name, index) => [name, "$arg" + index]),
-  );
+    );
+  }
+  const generalParameters = generalParams.join(",");
+  const typedParameters = typedParams.join(",");
+  const guards = guardLines.join("\n");
+  const projected = new Map<string, string>();
+  for (let index = 0; index < parameters.length; index++) {
+    const name = parameters[index];
+    if (name !== undefined) projected.set(name, "$arg" + String(index));
+  }
   const selected = general.statements.find(
-    (statement) => statement.kind === "function",
+    (statement) => statement !== undefined && statement.kind === "function",
   );
-  if (selected?.kind !== "function" || selected.body.kind !== "block")
-    throw Error("primitive general body invariant");
+  if (
+    selected === undefined ||
+    selected.kind !== "function" ||
+    selected.body.kind !== "block"
+  )
+    throw "primitive general body invariant";
   const rewritten = rewriteModule(
     { ...general, statements: [selected] },
     {
@@ -546,32 +630,38 @@ function primitiveEntry(
           const name = projected.get(mapped.name);
           if (name !== undefined) return { ...mapped, name };
         }
-        if (
-          mapped.kind === "call" &&
-          original.kind === "call" &&
-          original.callee.kind === "identifier" &&
-          mapped.callee.kind === "identifier"
-        ) {
-          const target = callees.get(original.callee.name)?.target;
-          if (target !== undefined)
-            return { ...mapped, callee: { ...mapped.callee, name: target } };
+        if (mapped.kind === "call" && original.kind === "call") {
+          const origCallee = original.callee;
+          const mappedCallee = mapped.callee;
+          if (
+            origCallee.kind === "identifier" &&
+            mappedCallee.kind === "identifier"
+          ) {
+            const target = callees.get(origCallee.name)?.target;
+            if (target !== undefined)
+              return { ...mapped, callee: { ...mappedCallee, name: target } };
+          }
         }
         return mapped;
       },
     },
   ).statements[0];
-  if (rewritten?.kind !== "function" || rewritten.body.kind !== "block")
-    throw Error("primitive general rewrite invariant");
-  const body = rewritten.body.statements;
+  if (rewritten === undefined || rewritten.kind !== "function")
+    throw "primitive general rewrite invariant";
+  const rewrittenBody = rewritten.body;
+  if (rewrittenBody.kind !== "block")
+    throw "primitive general rewrite invariant";
+  const body = rewrittenBody.statements;
+  const calleeAliases: string[] = [];
+  for (const [name, callee] of callees)
+    calleeAliases.push(name + " as " + callee.target);
   const imports =
     callees.size === 0
       ? ""
       : "import {" +
-        [...callees]
-          .map(([name, callee]) => name + " as " + callee.target)
-          .join(",") +
+        calleeAliases.join(",") +
         "} from " +
-        JSON.stringify(typedId) +
+        quoteString(typedId) +
         ";";
   const declaration = parseImport(
     imports +
@@ -581,17 +671,28 @@ function primitiveEntry(
       guards +
       "\n}",
   );
-  const entry = declaration.statements.map((statement) => {
-    if (statement.kind !== "function" || statement.body.kind !== "block")
-      return statement;
-    return {
-      ...statement,
-      body: {
-        ...statement.body,
-        statements: [...statement.body.statements, ...body],
-      },
+  const entry: Statement[] = [];
+  for (const statement of declaration.statements) {
+    if (statement === undefined) continue;
+    if (statement.kind !== "function") {
+      entry.push(statement);
+      continue;
+    }
+    const stmtBody = statement.body;
+    if (stmtBody.kind !== "block") {
+      entry.push(statement);
+      continue;
+    }
+    const newBody: Statement = {
+      ...stmtBody,
+      statements: concatStatements(stmtBody.statements, body),
     };
-  });
+    const updated: Statement = {
+      ...statement,
+      body: newBody,
+    };
+    entry.push(updated);
+  }
   const typedStart =
     start === "$tintTypedStart" ? "$tintTypedStart$" : "$tintTypedStart";
   const generalStart =
@@ -605,13 +706,15 @@ function primitiveEntry(
         statements: entry,
       },
       dependencies:
-        callees.size === 0 ? new Map() : new Map([[typedId, typedId]]),
+        callees.size === 0
+          ? new Map<string, string>()
+          : stringMap([{ key: typedId, value: typedId }]),
     },
     host: {
       id: hostId,
       module: parseImport(`
-import {$tintPrimitive as ${generalStart}} from ${JSON.stringify(generalId)};
-import {${start} as ${typedStart}} from ${JSON.stringify(typedId)};
+import {$tintPrimitive as ${generalStart}} from ${quoteString(generalId)};
+import {${start} as ${typedStart}} from ${quoteString(typedId)};
 export function $tintCallUnit(${typedParameters}):number {
   const result = ${generalStart}(${args.join(",")});
   if (typeof result !== "number") throw new TypeError("Invalid primitive result");
@@ -619,9 +722,9 @@ export function $tintCallUnit(${typedParameters}):number {
 }
 export function ${start}():number { return ${typedStart}(); }
 `),
-      dependencies: new Map([
-        [generalId, generalId],
-        [typedId, typedId],
+      dependencies: stringMap([
+        { key: generalId, value: generalId },
+        { key: typedId, value: typedId },
       ]),
     },
   };
@@ -646,8 +749,10 @@ function planOrdinaryFunctionFallback(
   for (const parameter of sourceFunction.parameters) {
     if (parameter.kind === "pattern-parameter") return undefined;
     if (parameter.rest) {
-      if (parameter.type?.kind !== "array") return undefined;
-      rest = ordinaryEntryType(parameter.type.element);
+      const paramType = parameter.type;
+      if (paramType === undefined || paramType.kind !== "array")
+        return undefined;
+      rest = ordinaryEntryType(paramType.element);
       if (rest === undefined) return undefined;
       continue;
     }
@@ -675,14 +780,16 @@ function planOrdinaryFunctionFallback(
       ) {
         calls.set(source.callee.start, source.arguments.length);
         const spread = source.arguments.findIndex(
-          (argument) => argument.kind === "spread",
+          (argument) => argument !== undefined && argument.kind === "spread",
         );
         if (spread >= 0) spreads.set(source.callee.start, spread);
       }
       return mapped;
     },
   });
-  const names = new Set(bound.value.bindings.map((binding) => binding.name));
+  const names = new Set<string>();
+  for (const binding of bound.value.bindings)
+    if (binding !== undefined) names.add(binding.name);
   const usedCallees = new Map<string, readonly string[]>();
   const entryAt = new Map<number, string>();
   const entries = new Map<number, OrdinaryFunctionEntry>();
@@ -697,7 +804,7 @@ function planOrdinaryFunctionFallback(
       reference.binding === undefined
         ? undefined
         : bound.value.bindings[reference.binding];
-    if (binding?.scope !== 0) continue;
+    if (binding === undefined || binding.scope !== 0) continue;
     const inside = within(reference.node);
     if (binding.name === sourceFunction.name) {
       if (reference.access !== "read") return undefined;
@@ -757,37 +864,47 @@ function planOrdinaryFunctionFallback(
     if (reference.access === "read" || reference.binding === undefined)
       continue;
     const binding = bound.value.bindings[reference.binding];
-    if (binding?.scope === 0 && usedCallees.has(binding.name)) return undefined;
+    if (
+      binding !== undefined &&
+      binding.scope === 0 &&
+      usedCallees.has(binding.name)
+    )
+      return undefined;
   }
-  const ordinaryEntries = [...entries.values()];
+  const ordinaryEntries: OrdinaryFunctionEntry[] = [];
+  const adapterNames: string[] = [];
+  for (const [, entry] of entries) {
+    ordinaryEntries.push(entry);
+    adapterNames.push(entry.adapter);
+  }
   const imports = parseImport(
-    "import {" +
-      ordinaryEntries.map((entry) => entry.adapter).join(",") +
-      "} from " +
-      JSON.stringify(hostId) +
-      ";",
+    "import {" + adapterNames.join(",") + "} from " + quoteString(hostId) + ";",
   );
+  const usedCalleeNames: string[] = [];
+  for (const [name] of usedCallees) usedCalleeNames.push(name);
   const generalImports = parseImport(
     usedCallees.size === 0
       ? ""
       : "import {" +
-          [...usedCallees.keys()].join(",") +
+          usedCalleeNames.join(",") +
           "} from " +
-          JSON.stringify(typedId) +
+          quoteString(typedId) +
           ";",
   );
+  const typedBodyStatements: Statement[] = [];
+  for (const st of imports.statements)
+    if (st !== undefined) typedBodyStatements.push(st);
+  for (const [, fn] of declarations) {
+    if (fn === sourceFunction) continue;
+    typedBodyStatements.push(
+      usedCallees.has(fn.name) ? { ...fn, exported: true } : fn,
+    );
+  }
   const typed = rewriteModule(
     {
       ...original.module,
       imports: imports.imports,
-      statements: [
-        ...imports.statements,
-        ...[...declarations.values()]
-          .filter((fn) => fn !== sourceFunction)
-          .map((fn) =>
-            usedCallees.has(fn.name) ? { ...fn, exported: true } : fn,
-          ),
-      ],
+      statements: typedBodyStatements,
     },
     {
       expression: (mapped, source) => {
@@ -797,6 +914,17 @@ function planOrdinaryFunctionFallback(
       },
     },
   );
+  const ordinaryBoundaryExports: BoundaryExport[] = [];
+  for (const [name, parameters] of usedCallees) {
+    const params: number[] = [];
+    for (let i = 0; i < parameters.length; i++) params.push(boundaryNumber);
+    ordinaryBoundaryExports.push({
+      name,
+      local: name,
+      kind: "function",
+      parameters: params,
+    });
+  }
   return {
     name: sourceFunction.name,
     arity: 0,
@@ -808,29 +936,25 @@ function planOrdinaryFunctionFallback(
       ...original,
       id: typedId,
       module: typed,
-      dependencies: new Map([[hostId, hostId]]),
+      dependencies: stringMap([{ key: hostId, value: hostId }]),
     },
     general: {
       ...original,
       dependencies:
-        usedCallees.size === 0 ? new Map() : new Map([[typedId, typedId]]),
+        usedCallees.size === 0
+          ? new Map<string, string>()
+          : stringMap([{ key: typedId, value: typedId }]),
       module: {
         ...original.module,
         imports: generalImports.imports,
-        statements: [
-          ...generalImports.statements,
+        statements: concatStatements(generalImports.statements, [
           { ...sourceFunction, exported: true },
-        ],
+        ]),
       },
     },
     boundary: {
       id: typedId,
-      exports: [...usedCallees].map(([name, parameters]) => ({
-        name,
-        local: name,
-        kind: "function",
-        parameters: parameters.map(() => boundaryNumber),
-      })),
+      exports: ordinaryBoundaryExports,
     },
   };
 }
@@ -867,10 +991,13 @@ export function planTypedCompanions(
     trigger.capability !== "async-suspension"
   )
     return undefined;
-  const source = request.modules.find((item) => item.id === owner.module);
+  const source = request.modules.find(
+    (item) => item !== undefined && item.id === owner.module,
+  );
   if (source === undefined) return undefined;
   const selected = source.module.statements.find(
     (statement) =>
+      statement !== undefined &&
       (statement.kind === "class" || statement.kind === "function") &&
       statement.start === owner.start &&
       statement.end === owner.end,
@@ -902,27 +1029,27 @@ export function planTypedCompanions(
     )
       for (const binding of statement.declaration.bindings ?? [])
         candidates.delete(binding.local);
-    if (
-      statement.kind === "export-default" &&
-      statement.value.kind === "identifier"
-    )
-      candidates.delete(statement.value.name);
+    if (statement.kind === "export-default") {
+      const val = statement.value;
+      if (val.kind === "identifier") candidates.delete(val.name);
+    }
   }
   const direct = new Set<number>();
   rewriteModule(source.module, {
     expression: (mapped, original) => {
-      if (
-        original.kind === "call" &&
-        original.optional !== true &&
-        original.callee.kind === "identifier"
-      ) {
-        const candidate = candidates.get(original.callee.name);
-        if (
-          candidate !== undefined &&
-          candidate.parameters.length === original.arguments.length &&
-          original.arguments.every((arg) => arg.kind !== "spread")
-        )
-          direct.add(original.callee.start);
+      if (original.kind === "call" && original.optional !== true) {
+        const origCallee = original.callee;
+        if (origCallee.kind === "identifier") {
+          const candidate = candidates.get(origCallee.name);
+          if (
+            candidate !== undefined &&
+            candidate.parameters.length === original.arguments.length &&
+            original.arguments.every(
+              (arg) => arg !== undefined && arg.kind !== "spread",
+            )
+          )
+            direct.add(origCallee.start);
+        }
       }
       return mapped;
     },
@@ -931,23 +1058,53 @@ export function planTypedCompanions(
   for (const reference of graph.value.references) {
     if (reference.binding === undefined) continue;
     const binding = graph.value.bindings[reference.binding];
-    if (binding?.scope !== 0 || !candidates.has(binding.name)) continue;
+    if (
+      binding === undefined ||
+      binding.scope !== 0 ||
+      !candidates.has(binding.name)
+    )
+      continue;
     if (reference.access === "read" && direct.has(reference.node.start))
       called.add(binding.name);
     else candidates.delete(binding.name);
   }
-  const leaves = [...candidates.values()].filter((fn) => called.has(fn.name));
+  const leaves: FunctionDeclaration[] = [];
+  const leafNames: string[] = [];
+  const leavesByName = new Set<string>();
+  for (const [, fn] of candidates) {
+    if (called.has(fn.name)) {
+      leaves.push(fn);
+      leafNames.push(fn.name);
+      leavesByName.add(fn.name);
+    }
+  }
   if (leaves.length === 0) return undefined;
-  const leavesByName = new Set(leaves.map((fn) => fn.name));
   const imports = parseImport(
-    "import {" +
-      leaves.map((fn) => fn.name).join(",") +
-      "} from " +
-      JSON.stringify(typedId) +
-      ";",
+    "import {" + leafNames.join(",") + "} from " + quoteString(typedId) + ";",
   );
-  const dependencies = new Map(source.dependencies);
+  const dependencies = copyStringMap(source.dependencies);
   dependencies.set(typedId, typedId);
+  const generalStatements: Statement[] = [];
+  for (const st of imports.statements)
+    if (st !== undefined) generalStatements.push(st);
+  for (const statement of source.module.statements) {
+    if (statement === undefined) continue;
+    if (statement.kind !== "function" || !leavesByName.has(statement.name))
+      generalStatements.push(statement);
+  }
+  const typedStatements: Statement[] = [];
+  const boundaryExports: BoundaryExport[] = [];
+  for (const fn of leaves) {
+    typedStatements.push({ ...fn, exported: true });
+    const params: number[] = [];
+    for (let i = 0; i < fn.parameters.length; i++) params.push(boundaryNumber);
+    boundaryExports.push({
+      kind: "function",
+      name: fn.name,
+      local: fn.name,
+      parameters: params,
+    });
+  }
   return {
     name: selected.name,
     kind: selected.kind,
@@ -956,35 +1113,23 @@ export function planTypedCompanions(
       dependencies,
       module: {
         ...source.module,
-        imports: [...imports.imports, ...source.module.imports],
-        statements: [
-          ...imports.statements,
-          ...source.module.statements.filter(
-            (statement) =>
-              statement.kind !== "function" ||
-              !leavesByName.has(statement.name),
-          ),
-        ],
+        imports: concatImports(imports.imports, source.module.imports),
+        statements: generalStatements,
       },
     },
     typed: {
       ...source,
       id: typedId,
-      dependencies: new Map(),
+      dependencies: new Map<string, string>(),
       module: {
         ...source.module,
         imports: [],
-        statements: leaves.map((fn) => ({ ...fn, exported: true })),
+        statements: typedStatements,
       },
     },
     boundary: {
       id: typedId,
-      exports: leaves.map((fn) => ({
-        kind: "function",
-        name: fn.name,
-        local: fn.name,
-        parameters: fn.parameters.map(() => boundaryNumber),
-      })),
+      exports: boundaryExports,
     },
   };
 }

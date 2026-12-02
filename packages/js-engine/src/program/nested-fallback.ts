@@ -2,24 +2,50 @@ import {
   boundaryNumber,
   boundaryUnknown,
   type GeneralProgramRequest,
-} from "@tint/compiler/native";
+} from "@tint/compiler/native/boundary";
 import { createSourceTextView } from "@tint/source/text";
+import {
+  concatImports,
+  concatStatements,
+  copyStringMap,
+  quoteString,
+  stringMap,
+} from "./format-literal.ts";
 import { bindJavaScriptModule } from "@tint/typescript/binding";
 import {
   eraseTypeSyntax,
   parseModule,
   rewriteModule,
+  typeParameterCount,
   type Expression,
+  type Module,
+  type Parameter,
+  type Span,
   type Statement,
   type TypeNode,
+  type TypeParameters,
 } from "@tint/typescript/syntax";
 import type { TypedCompanions } from "./function-fallback.ts";
 
-type FunctionDeclaration = Extract<Statement, { kind: "function" }>;
+interface FunctionDeclaration extends Span {
+  readonly kind: "function";
+  readonly sourceStart?: number | undefined;
+  readonly async?: boolean | undefined;
+  readonly generator?: boolean | undefined;
+  readonly strict?: boolean;
+  readonly typeParameters?: TypeParameters;
+  readonly name: string;
+  readonly exported: boolean;
+  readonly receiver?: TypeNode;
+  readonly parameters: readonly Parameter[];
+  readonly returnType: TypeNode | undefined;
+  readonly body: Statement;
+}
 
 function numeric(type: TypeNode | undefined): boolean {
   return (
-    type?.kind === "named" &&
+    type !== undefined &&
+    type.kind === "named" &&
     type.name === "number" &&
     (type.arguments?.length ?? 0) === 0
   );
@@ -38,14 +64,22 @@ export function planNestedCompanions(
   runtimeObjects: string,
 ): TypedCompanions | undefined {
   const owner = request.trigger?.owner;
-  if (request.sourceValidated !== true || owner?.kind !== "function")
+  if (
+    request.sourceValidated !== true ||
+    owner === undefined ||
+    owner.kind !== "function"
+  )
     return undefined;
-  const source = request.modules.find((module) => module.id === owner.module);
+  const source = request.modules.find(
+    (module) => module !== undefined && module.id === owner.module,
+  );
   if (source === undefined) return undefined;
   if (
     source.module.statements.some(
       (statement) =>
-        statement.start === owner.start && statement.end === owner.end,
+        statement !== undefined &&
+        statement.start === owner.start &&
+        statement.end === owner.end,
     )
   )
     return undefined;
@@ -54,9 +88,12 @@ export function planNestedCompanions(
     return undefined;
   const graph = bound.value;
   const selected = graph.functions.find(
-    (frame) => frame.node.start === owner.start && frame.node.end === owner.end,
+    (frame) =>
+      frame !== undefined &&
+      frame.node.start === owner.start &&
+      frame.node.end === owner.end,
   );
-  if (selected?.parent === undefined) return undefined;
+  if (selected === undefined || selected.parent === undefined) return undefined;
   const annotated = new Set<number>();
   const functions = new Map<number, FunctionDeclaration>();
   rewriteModule(source.module, {
@@ -81,7 +118,9 @@ export function planNestedCompanions(
   });
   const fallback = functions.get(owner.start);
   if (fallback === undefined) return undefined;
-  const used = new Set(graph.bindings.map((binding) => binding.name));
+  const used = new Set<string>();
+  for (const binding of graph.bindings)
+    if (binding !== undefined) used.add(binding.name);
   function name(base: string): string {
     let candidate = "$" + base;
     while (used.has(candidate)) candidate += "$";
@@ -92,10 +131,9 @@ export function planNestedCompanions(
   const write = name("writeCapture");
   const call = name("callCapture");
   const adapter = name("nestedNative");
-  function parse(text: string) {
+  function parse(text: string): Module {
     const result = parseModule(createSourceTextView(text));
-    if (!result.ok)
-      throw Error("nested closure bridge: " + result.error.message);
+    if (!result.ok) throw "nested closure bridge: " + result.error.message;
     return result.value;
   }
 
@@ -108,17 +146,19 @@ export function planNestedCompanions(
     )
       continue;
     const fn = functions.get(frame.node.start);
+    if (fn === undefined) continue;
+    const fnBody = fn.body;
     if (
-      fn === undefined ||
-      fn.body.kind !== "block" ||
+      fnBody.kind !== "block" ||
       fn.end !== frame.node.end ||
       fn.async ||
       fn.generator ||
       fn.receiver !== undefined ||
-      (fn.typeParameters?.length ?? 0) !== 0 ||
+      typeParameterCount(fn.typeParameters) !== 0 ||
       !numeric(fn.returnType) ||
       !fn.parameters.every(
         (parameter) =>
+          parameter !== undefined &&
           parameter.kind !== "pattern-parameter" &&
           !parameter.rest &&
           !parameter.optional &&
@@ -176,7 +216,9 @@ export function planNestedCompanions(
         reference.node.end <= fn.body.end
       )
         references.set(reference.node.start, reference.binding);
-    function access(node: Expression) {
+    function access(
+      node: Expression,
+    ): { read?: string; write?: string } | undefined {
       if (node.kind !== "identifier") return undefined;
       return bridges.get(references.get(node.start) ?? -1);
     }
@@ -230,7 +272,7 @@ export function planNestedCompanions(
       return undefined;
     }
     const body: string[] = [];
-    for (const statement of fn.body.statements) {
+    for (const statement of fnBody.statements) {
       if (
         statement.kind !== "return" &&
         statement.kind !== "throw" &&
@@ -246,37 +288,47 @@ export function planNestedCompanions(
           ";",
       );
     }
-    const last = fn.body.statements.at(-1);
+    const last =
+      fnBody.statements.length === 0
+        ? undefined
+        : fnBody.statements[fnBody.statements.length - 1];
     if (
-      body.length !== fn.body.statements.length ||
-      (last?.kind !== "return" && last?.kind !== "throw")
+      body.length !== fnBody.statements.length ||
+      last === undefined ||
+      (last.kind !== "return" && last.kind !== "throw")
     )
       continue;
 
     const imports = parse(
-      "import {" + adapter + "} from " + JSON.stringify(typedId) + ";",
+      "import {" + adapter + "} from " + quoteString(typedId) + ";",
     );
+    const wrapperArgs: string[] = [];
+    for (const arg of callArguments)
+      if (arg !== undefined) wrapperArgs.push(arg);
+    for (const param of parameters)
+      if (param !== undefined) wrapperArgs.push(param);
     const wrapper = parse(
       " ".repeat(source.module.end + 1) +
         "function $wrapper() { return " +
         adapter +
         "(" +
-        [...callArguments, ...parameters].join(",") +
+        wrapperArgs.join(",") +
         "); }",
     ).statements[0];
-    if (wrapper?.kind !== "function")
-      throw Error("nested bridge wrapper invariant");
+    if (wrapper === undefined || wrapper.kind !== "function")
+      throw "nested bridge wrapper invariant";
     const general = rewriteModule(source.module, {
       statement: (mapped, original) =>
         original === fn && mapped.kind === "function"
           ? { ...mapped, body: wrapper.body }
           : mapped,
     });
-    const numericParameters = parameters.map(
-      (parameter) => parameter + ": number",
-    );
+    const adapterParams: string[] = [];
+    for (const fwd of forwarded) if (fwd !== undefined) adapterParams.push(fwd);
+    for (const param of parameters)
+      if (param !== undefined) adapterParams.push(param + ": number");
     const typed = parse(`
-import {callGeneralValue as ${call}} from ${JSON.stringify(runtimeObjects)};
+import {callGeneralValue as ${call}} from ${quoteString(runtimeObjects)};
 function ${read}(reader: unknown): number {
   const result = ${call}(reader, undefined, []);
   if (typeof result !== "number") throw new TypeError("Invalid numeric capture");
@@ -286,11 +338,16 @@ function ${write}(writer: unknown, value: number): number {
   ${call}(writer, undefined, [value]);
   return value;
 }
-export function ${adapter}(${[...forwarded, ...numericParameters].join(",")}): number {
+export function ${adapter}(${adapterParams.join(",")}): number {
   ${body.join("\n")}
 }`);
-    const dependencies = new Map(source.dependencies);
+    const dependencies = copyStringMap(source.dependencies);
     dependencies.set(typedId, typedId);
+    const boundaryParams: number[] = [];
+    for (let i = 0; i < forwarded.length; i++)
+      boundaryParams.push(boundaryUnknown);
+    for (let i = 0; i < parameters.length; i++)
+      boundaryParams.push(boundaryNumber);
     return {
       name: fallback.name,
       kind: "function",
@@ -299,13 +356,15 @@ export function ${adapter}(${[...forwarded, ...numericParameters].join(",")}): n
         dependencies,
         module: {
           ...general,
-          imports: [...imports.imports, ...general.imports],
-          statements: [...imports.statements, ...general.statements],
+          imports: concatImports(imports.imports, general.imports),
+          statements: concatStatements(imports.statements, general.statements),
         },
       },
       typed: {
         id: typedId,
-        dependencies: new Map([[runtimeObjects, runtimeObjects]]),
+        dependencies: stringMap([
+          { key: runtimeObjects, value: runtimeObjects },
+        ]),
         module: typed,
       },
       boundary: {
@@ -315,10 +374,7 @@ export function ${adapter}(${[...forwarded, ...numericParameters].join(",")}): n
             kind: "function",
             name: adapter,
             local: adapter,
-            parameters: [
-              ...forwarded.map(() => boundaryUnknown),
-              ...parameters.map(() => boundaryNumber),
-            ],
+            parameters: boundaryParams,
           },
         ],
       },

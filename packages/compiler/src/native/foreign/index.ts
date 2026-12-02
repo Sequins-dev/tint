@@ -21,6 +21,7 @@ import {
   requestModules,
   type ModuleRequest,
   type SourceInput,
+  type SourceModuleLoader,
 } from "@tint/typescript/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import type { CViewRegistry, CViewShape } from "@tint/typescript/checker";
@@ -66,31 +67,8 @@ export interface NativeForeignBinding {
   readonly library: string;
   readonly declaration: string;
 }
-/** Explicit binding of a declared runtime export to a `tint:ffi`
- * primitive (docs/native-ffi.md, "External storage", "Dynamic calls"): its
- * body becomes one c-memory `address`, `adopt` or `retarget` access, or
- * (`call`) the universal trampoline's dynamic c-call. */
-export interface NativeForeignMemoryBinding {
-  readonly module: string;
-  readonly name: string;
-  readonly operation:
-    | "address"
-    | "adopt"
-    | "adopt-words"
-    | "address-into"
-    | "retarget"
-    | "stable"
-    | "callback-key"
-    | "call"
-    | "call-callbacks"
-    | "call-scalar"
-    | "call-scalar-callbacks"
-    | "runtime-callback-address"
-    | "call-direct-bytes"
-    | "call-static-scalar"
-    | "call-direct-scalar";
-  readonly staticSignature?: CSignature;
-}
+import type { NativeForeignMemoryBinding } from "../boundary.ts";
+export type { NativeForeignMemoryBinding } from "../boundary.ts";
 /** The `tint:ffi` runtime: its trusted primitives and the weak-storage and
  * collection intrinsics its collector-registered storage uses. */
 export const foreignRuntimeModules = {
@@ -350,6 +328,75 @@ export function selectX64ForeignRuntime(
   if (unsafe === undefined) return request;
   const sysv = foreignRuntimeModules.sysv;
   const loader = request.moduleLoader;
+  const dependencies = new Map<string, string>();
+  for (const [specifier, dependency] of unsafe.dependencies)
+    dependencies.set(specifier, dependency);
+  dependencies.set("./dynamic.ts", sysv);
+  const initialLoadLazy = loader?.loadLoaderWithRoot;
+  if (loader !== undefined && initialLoadLazy !== undefined) {
+    let base = loader;
+    if (!base.ids.includes(sysv)) {
+      const extended = initialLoadLazy(sysv);
+      if (extended === undefined)
+        return "linux-x86_64: the SysV dynamic FFI runtime source is missing";
+      if (!extended.ok) return extended.error.message;
+      base = extended.value;
+    }
+    function wrapLazy(inner: SourceModuleLoader): SourceModuleLoader {
+      const innerSourceDeps = inner.sourceDependencies;
+      const innerLoadWithRoot = inner.loadWithRoot;
+      const innerLoadLoaderWithRoot = inner.loadLoaderWithRoot;
+      let wrapped: SourceModuleLoader = {
+        ids: inner.ids,
+        sourceDependencies: (moduleId) =>
+          moduleId === id
+            ? dependencies
+            : innerSourceDeps === undefined
+              ? undefined
+              : innerSourceDeps(moduleId),
+        load: (selected) => {
+          const loaded = inner.load(selected);
+          const rewritten: SourceModule[] = [];
+          for (const source of loaded) {
+            if (source === undefined) throw "FFI source invariant";
+            rewritten.push(
+              source.id === id ? { ...source, dependencies } : source,
+            );
+          }
+          return rewritten;
+        },
+      };
+      if (innerLoadWithRoot !== undefined) {
+        wrapped = {
+          ...wrapped,
+          loadWithRoot: (root) => {
+            const expanded = innerLoadWithRoot(root);
+            if (expanded === undefined || !expanded.ok) return expanded;
+            const rewritten: SourceModule[] = [];
+            for (const source of expanded.value) {
+              if (source === undefined) throw "FFI source invariant";
+              rewritten.push(
+                source.id === id ? { ...source, dependencies } : source,
+              );
+            }
+            return { ok: true, value: rewritten };
+          },
+        };
+      }
+      if (innerLoadLoaderWithRoot !== undefined) {
+        wrapped = {
+          ...wrapped,
+          loadLoaderWithRoot: (root) => {
+            const extended = innerLoadLoaderWithRoot(root);
+            if (extended === undefined || !extended.ok) return extended;
+            return { ok: true, value: wrapLazy(extended.value) };
+          },
+        };
+      }
+      return wrapped;
+    }
+    return { modules: [], moduleLoader: wrapLazy(base) };
+  }
   let available = requestModules(request);
   if (!available.some((source) => source?.id === sysv)) {
     const load = loader?.loadWithRoot;
@@ -359,16 +406,48 @@ export function selectX64ForeignRuntime(
     if (!expanded.ok) return expanded.error.message;
     available = expanded.value;
   }
-  const dependencies = new Map<string, string>();
-  for (const [specifier, dependency] of unsafe.dependencies)
-    dependencies.set(specifier, dependency);
-  dependencies.set("./dynamic.ts", sysv);
   const modules: SourceModule[] = [];
   for (const source of available) {
     if (source === undefined) throw "FFI source invariant";
     modules.push(source.id === id ? { ...source, dependencies } : source);
   }
-  return { modules };
+  const baseLoadWithRoot = loader?.loadWithRoot;
+  if (baseLoadWithRoot === undefined) return { modules };
+  const ids: string[] = [];
+  for (const source of modules) {
+    if (source !== undefined) ids.push(source.id);
+  }
+  const wrappedLoader: SourceModuleLoader = {
+    ids,
+    load: (selected) => {
+      if (selected === undefined) return modules;
+      const result: SourceModule[] = [];
+      for (const source of modules) {
+        if (source !== undefined && selected.includes(source.id))
+          result.push(source);
+      }
+      return result;
+    },
+    loadWithRoot: (root) => {
+      const expanded = baseLoadWithRoot(root);
+      if (expanded === undefined || !expanded.ok) return expanded;
+      const merged: SourceModule[] = [];
+      const seen = new Set<string>();
+      for (const source of expanded.value) {
+        if (source === undefined) throw "FFI source invariant";
+        seen.add(source.id);
+        merged.push(source.id === id ? { ...source, dependencies } : source);
+      }
+      for (const source of modules) {
+        if (source !== undefined && !seen.has(source.id)) {
+          seen.add(source.id);
+          merged.push(source);
+        }
+      }
+      return { ok: true, value: merged };
+    },
+  };
+  return { modules, moduleLoader: wrappedLoader };
 }
 
 /** Parse and expand one binding declaration module. */

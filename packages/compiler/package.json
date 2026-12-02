@@ -8,6 +8,10 @@
       "types": "./dist/native/index.d.ts",
       "import": "./dist/native/index.js"
     },
+    "./native/boundary": {
+      "types": "./dist/native/boundary.d.ts",
+      "import": "./dist/native/boundary.js"
+    },
     "./build": {
       "types": "./dist/build.d.ts",
       "import": "./dist/build.js"
@@ -23,6 +27,14 @@
     "./cli": {
       "types": "./dist/cli.d.ts",
       "import": "./dist/cli.js"
+    },
+    "./cli-threaded": {
+      "types": "./dist/cli-threaded.d.ts",
+      "import": "./dist/cli-threaded.js"
+    },
+    "./general-host": {
+      "types": "./dist/general-host.d.ts",
+      "import": "./dist/general-host.js"
     },
     "./spill-files": {
       "types": "./dist/spill-files.d.ts",

@@ -64,8 +64,37 @@ export {
   type BoundaryField,
   type BoundaryRecord,
   type BoundaryRecordUse,
+  type DynamicBoundaryType,
+  type FallbackTrigger,
+  type GeneralFallbackClass,
+  type GeneralFallbackFunction,
+  type GeneralLowering,
+  type GeneralProgram,
+  type GeneralProgramRequest,
+  type GeneralProgramValue,
+  type ModuleConstructorBinding,
+  type NativeHostBinding,
+  type NativeRecordBinding,
+  type NativeWeakBinding,
+  type SourceDiagnostic,
   type TypedBoundaryModule,
-} from "./general-partition.ts";
+  type WorkerEvaluation,
+} from "./boundary.ts";
+import type {
+  FallbackTrigger,
+  GeneralFallbackClass,
+  GeneralFallbackFunction,
+  GeneralLowering,
+  GeneralProgram,
+  GeneralProgramRequest,
+  GeneralProgramValue,
+  ModuleConstructorBinding,
+  NativeHostBinding,
+  NativeRecordBinding,
+  NativeWeakBinding,
+  SourceDiagnostic,
+  WorkerEvaluation,
+} from "./boundary.ts";
 import { pruneUnusedModules, reachableModules } from "./module-pruning.ts";
 import type { PosixHostABI } from "@tint/abi/host";
 import {
@@ -242,31 +271,6 @@ export {
   type ForeignStub,
 } from "./foreign/index.ts";
 
-export interface NativeHostBinding {
-  readonly module: string;
-  readonly name: string;
-  readonly operation: HostOperation;
-}
-/** Explicitly authorized export; names in source alone grant no capability. */
-export interface NativeRecordBinding {
-  readonly module: string;
-  readonly name: string;
-  readonly operation: RecordOperation;
-  /** slot-read and the property cache operations: the first slot field's
-   * name and the slot count; field-word: the field's name. */
-  readonly field?: string;
-  readonly count?: number;
-  /** Property cache operations: the site's first cache field. */
-  readonly siteField?: string;
-  /** Property cache reads: the site's consecutive entries (default 1). */
-  readonly entries?: number;
-}
-/** Opaque managed weak storage is available only to declared runtime exports. */
-export interface NativeWeakBinding {
-  readonly module: string;
-  readonly name: string;
-  readonly operation: WeakOperation;
-}
 /** Bodyless calls authorized by the compiler's native service composition. */
 export interface NativeServiceImport {
   readonly module: string;
@@ -371,18 +375,6 @@ export interface CompileRequest extends ModuleRequest {
    * specialization. */
   readonly requireTyped?: boolean;
 }
-export interface ModuleConstructorBinding {
-  readonly module: string;
-  readonly name: string;
-  readonly factory: string;
-}
-/** One deferred evaluation scope: the top-level statements of `modules` run
- * when `entry`'s `start` export is called, not during image initialization. */
-export interface WorkerEvaluation {
-  readonly entry: string;
-  readonly start: string;
-  readonly modules: readonly string[];
-}
 /** An optimization remark with its span resolved to an original source file
  * (UTF-16 offsets in that file; line and column when the module supplies
  * source positions, as for debug line tables). */
@@ -407,127 +399,11 @@ export interface ProgramOptimizationObserver {
    * intermediate modules), enabling AOT multi-pass function cohorts. */
   readonly statisticsOnly?: boolean;
 }
-/** Application modules to compile with general JavaScript semantics. */
-export interface GeneralProgramRequest {
-  /** The application modules, as parsed (TypeScript syntax retained). */
-  readonly modules: readonly SourceModule[];
-  /** Modules reachable from the application for resolving imports. With an
-   * owned-syntax request this may include all modules. */
-  readonly available: readonly SourceModule[];
-  /** All original IDs when syntax was selectively replayed. */
-  readonly availableIds?: readonly string[];
-  readonly entry: string;
-  /** Optional entry export the generated host calls; when omitted, the host
-   * evaluates the entry as a pure top-level ESM module (including top-level
-   * `await`) and exits with `process.exitCode ?? 0`. */
-  readonly start?: string | undefined;
-  /** Typed modules the general modules import, reached through checked
-   * entries: the host imports their exports and presents them to general
-   * code as synthetic modules. */
-  readonly boundaries: readonly TypedBoundaryModule[];
-  /** Configured guest entry modules when composing a checked worker program. */
-  readonly workerEntries?: readonly string[];
-  /** Record types the boundaries use; they cross as JavaScript views. */
-  readonly records?: readonly BoundaryRecord[];
-  /** Source capability that seeded this retry, where classified. */
-  readonly trigger?: FallbackTrigger;
-  /** The original graph passed the host checker before representation choice. */
-  readonly sourceValidated?: boolean;
-}
-export interface FallbackTrigger {
-  readonly phase: "link" | "check" | "specialize" | "runtime" | "lower";
-  readonly code: string;
-  readonly capability:
-    | ClosureFallback["capability"]
-    | LinkFallback["capability"]
-    | SpecializationCapability
-    | ModuleInstanceFallback["capability"]
-    | "native-callable-view";
-  readonly location: {
-    readonly module: string;
-    readonly start: number;
-    readonly end: number;
-  };
-  readonly owner: {
-    readonly kind: ClosureFallback["ownerKind"];
-    readonly module: string;
-    readonly start: number;
-    readonly end: number;
-  };
-}
-export type GeneralProgram =
-  | {
-      readonly ok: true;
-      readonly value: {
-        /** Generated typed modules (lowered application and its host). */
-        readonly modules: readonly SourceModule[];
-        /** Generated guest modules that may execute on a product worker. */
-        readonly workerModules?: readonly string[];
-        readonly moduleConstructors?: readonly ModuleConstructorBinding[];
-        readonly workerEvaluation?: readonly WorkerEvaluation[];
-        /** The generated host module; it exports `start(): number`. */
-        readonly entry: string;
-        /** A proved primitive entry uses the general value ABI without the program realm. */
-        readonly usesRealm?: boolean;
-        readonly functions?: readonly GeneralFallbackFunction[];
-        readonly classes?: readonly GeneralFallbackClass[];
-        /** Record bindings of generated runtime modules (record view
-         * slots), and those runtime modules. */
-        readonly recordBindings?: readonly NativeRecordBinding[];
-        readonly hostBindings?: readonly NativeHostBinding[];
-        readonly weakBindings?: readonly NativeWeakBinding[];
-        readonly foreignMemoryBindings?: readonly NativeForeignMemoryBinding[];
-        readonly runtimes?: readonly RuntimeSource[];
-      };
-    }
-  | { readonly ok: false; readonly error: string };
-export interface GeneralFallbackFunction extends Span {
-  readonly module: string;
-  readonly name: string;
-}
-export interface GeneralFallbackClass extends Span {
-  readonly module: string;
-  readonly name: string;
-}
 interface GeneralFallback {
   readonly modules: readonly string[];
   readonly reason: string;
   readonly functions?: readonly GeneralFallbackFunction[];
   readonly classes?: readonly GeneralFallbackClass[];
-}
-/** Lowers application modules to typed modules of runtime-helper calls that
- * implement JavaScript semantics, plus a typed host entry. Provided by the
- * JavaScript engine (it depends on this package). */
-export interface GeneralLowering {
-  /** Runtime modules the generated code imports; hosts load them. */
-  readonly runtimeModules: readonly string[];
-  /** A host library that supplies globals when an application can reach them. */
-  readonly globalPreludes?: readonly {
-    readonly module: string;
-    readonly neededBy: (module: SourceModule) => boolean;
-  }[];
-  /** Representation views and runtime exports the generated code needs. */
-  readonly recordBindings: readonly NativeRecordBinding[];
-  readonly runtimes: readonly RuntimeSource[];
-  /** Image-provided modules materialized by the generated host. */
-  readonly syntheticModules?: readonly string[];
-  /** Optional host oracle for the captured original source graph. The host
-   * supplies source goals, options and module resolution for this entry. */
-  readonly validateSource?: (entry: string) => readonly SourceDiagnostic[];
-  /** Compose a typed entry with its Worker entries before checking it. With
-   * `typedGuests`, the Worker entries are typed start functions in their own
-   * deferred scopes (docs/design-worker-runtime.md); otherwise they are guest
-   * modules with JavaScript semantics. */
-  readonly prepareTypedWorkers?: (
-    request: GeneralProgramRequest,
-    typedGuests: boolean,
-  ) => GeneralProgram;
-  readonly lower: (request: GeneralProgramRequest) => GeneralProgram;
-}
-export interface SourceDiagnostic extends Span {
-  readonly code: string;
-  readonly message: string;
-  readonly module: string;
 }
 export interface SourceLineRange {
   readonly offset: number;
@@ -1458,6 +1334,31 @@ export function openNativeProgramEmission(
 ): OpenedNativeProgramResult {
   const backend = selectNativeBackend(target);
   if (!backend.ok) return { ok: false, error: backend.error };
+  const validateSource = original.generalLowering?.validateSource;
+  if (validateSource !== undefined && original.requireTyped !== true) {
+    const diagnostics = validateSource(original.entry);
+    const first = diagnostics[0];
+    if (first !== undefined)
+      return {
+        ok: false,
+        error: {
+          stage: "source",
+          diagnostic: first.code,
+          module: first.module,
+          message:
+            first.module +
+            ":" +
+            String(first.start) +
+            ":" +
+            String(first.end) +
+            ": " +
+            first.code +
+            ": " +
+            first.message,
+          sourceDiagnostics: diagnostics,
+        },
+      };
+  }
   const request = withForeignRuntimes({
     ...original,
     hostABI: backend.target.hostABI,
@@ -1472,19 +1373,80 @@ export function openNativeProgramEmission(
       ? {}
       : { preparedLowering: plan.preparedLowering }),
   });
-  const preparedRequest = withTypedNodeFfiRealm(request);
-  const prepared = prepareTypedWithProgramRealm(
-    preparedRequest,
-    preparedRequest.nodeFfiRealmModules,
+  let guests: GeneralFallback | undefined = undefined;
+  const typed = compileWithTypedWorkerEntry<OpenedNativeProgramEmission>(
+    request,
+    (source): OpenedNativeProgramResult => {
+      const preparedRequest = withTypedNodeFfiRealm(source);
+      const prepared = prepareTypedWithProgramRealm(
+        preparedRequest,
+        preparedRequest.nodeFfiRealmModules,
+      );
+      if (!prepared.ok) return prepared;
+      return {
+        ok: true,
+        value: openPreparedProgramEmission(
+          prepared.value,
+          preparedRequest.storage,
+          plan,
+        ),
+      };
+    },
+    (fallback: GeneralFallback): void => {
+      guests = fallback;
+    },
   );
-  if (!prepared.ok) return prepared;
+  if (typed.ok) {
+    const fallback = guests;
+    if (fallback === undefined) return typed;
+    const inner = typed.value;
+    return {
+      ok: true,
+      value: {
+        ...inner,
+        finish: (emission: Emission): Compilation => {
+          const done = inner.finish(emission);
+          return done.ok
+            ? { ok: true, value: { ...done.value, general: fallback } }
+            : done;
+        },
+      },
+    };
+  }
+  const lowering = request.generalLowering;
+  if (lowering === undefined || typed.error.preventsFallback === true)
+    return typed;
+  const general = compileGeneralProgram<OpenedNativeProgramEmission>(
+    request,
+    lowering,
+    typed.error,
+    (source, realmTypeofModules): OpenedNativeProgramResult => {
+      const prepared = prepareTypedWithProgramRealm(source, realmTypeofModules);
+      if (!prepared.ok) return prepared;
+      return {
+        ok: true,
+        value: openPreparedProgramEmission(
+          prepared.value,
+          source.storage,
+          plan,
+        ),
+      };
+    },
+  );
+  if (!general.ok) return general;
+  const inner = general.value;
+  const generalFallback = general.fallback;
   return {
     ok: true,
-    value: openPreparedProgramEmission(
-      prepared.value,
-      preparedRequest.storage,
-      plan,
-    ),
+    value: {
+      ...inner,
+      finish: (emission: Emission): Compilation => {
+        const done = inner.finish(emission);
+        return done.ok
+          ? { ok: true, value: { ...done.value, general: generalFallback } }
+          : done;
+      },
+    },
   };
 }
 
@@ -1806,6 +1768,26 @@ function missingBuiltinRuntimes(
   return missing;
 }
 
+function mergeExpandedModules(
+  existing: readonly SourceModule[],
+  added: readonly SourceModule[],
+): readonly SourceModule[] {
+  if (existing.length === 0) return added;
+  const merged: SourceModule[] = [];
+  const seen = new Set<string>();
+  for (const source of existing) {
+    if (source === undefined) continue;
+    seen.add(source.id);
+    merged.push(source);
+  }
+  for (const source of added) {
+    if (source === undefined || seen.has(source.id)) continue;
+    seen.add(source.id);
+    merged.push(source);
+  }
+  return merged;
+}
+
 function expandOptionalRuntimes(
   request: CompileRequest,
   current: CompileRequest,
@@ -1824,6 +1806,10 @@ function expandOptionalRuntimes(
   const needed = error.needsBuiltins ?? [];
   if (needed.length !== 0) {
     const runtimes = nextRequest.runtimes.slice();
+    const initialLoader = nextRequest.moduleLoader;
+    let activeLoader: CompileRequest["moduleLoader"] = initialLoader;
+    let usedLazyLoader = false;
+    let expandedModules: readonly SourceModule[] | undefined = undefined;
     for (const namespace of needed) {
       if (namespace === undefined) throw "optional builtin namespace invariant";
       const runtime = optionalBuiltinRuntimes.find(
@@ -1831,40 +1817,111 @@ function expandOptionalRuntimes(
       );
       if (runtime === undefined)
         return { ok: false, failure: { ok: false, error } };
-      const loader = nextRequest.moduleLoader;
-      if (loader === undefined) {
-        if (
-          !nextRequest.modules.some((source) => source?.id === runtime.module)
-        )
-          return { ok: false, failure: { ok: false, error } };
-      } else if (!loader.ids.includes(runtime.module)) {
-        const loadWithRoot = loader.loadWithRoot;
-        const expanded =
-          loadWithRoot === undefined ? undefined : loadWithRoot(runtime.module);
-        if (expanded === undefined)
-          return { ok: false, failure: { ok: false, error } };
-        if (!expanded.ok)
-          return {
-            ok: false,
-            failure: stageFailure(
-              expanded.error.stage,
-              expanded.error.message,
-              expanded.error.module,
-            ),
-          };
-        nextRequest = {
-          ...nextRequest,
-          modules: expanded.value,
-          moduleLoader: undefined,
-        };
-        sourceRequest = {
-          ...sourceRequest,
-          modules: expanded.value,
-          moduleLoader: undefined,
-        };
+      const present =
+        expandedModules !== undefined
+          ? expandedModules.some((source) => source?.id === runtime.module)
+          : activeLoader !== undefined
+            ? activeLoader.ids.includes(runtime.module)
+            : nextRequest.modules.some(
+                (source) => source?.id === runtime.module,
+              );
+      if (!present) {
+        const loadLoaderWithRoot =
+          expandedModules === undefined
+            ? activeLoader?.loadLoaderWithRoot
+            : undefined;
+        if (loadLoaderWithRoot !== undefined) {
+          const extended = loadLoaderWithRoot(runtime.module);
+          if (extended === undefined)
+            return { ok: false, failure: { ok: false, error } };
+          if (!extended.ok)
+            return {
+              ok: false,
+              failure: stageFailure(
+                extended.error.stage,
+                extended.error.message,
+                extended.error.module,
+              ),
+            };
+          activeLoader = extended.value;
+          usedLazyLoader = true;
+        } else {
+          const loadWithRoot = initialLoader?.loadWithRoot;
+          const expanded =
+            loadWithRoot === undefined
+              ? undefined
+              : loadWithRoot(runtime.module);
+          if (expanded === undefined)
+            return { ok: false, failure: { ok: false, error } };
+          if (!expanded.ok)
+            return {
+              ok: false,
+              failure: stageFailure(
+                expanded.error.stage,
+                expanded.error.message,
+                expanded.error.module,
+              ),
+            };
+          expandedModules =
+            expandedModules === undefined
+              ? expanded.value
+              : mergeExpandedModules(expandedModules, expanded.value);
+        }
       }
       if (!runtimes.some((existing) => existing?.namespace === namespace))
         runtimes.push(runtime);
+    }
+    if (usedLazyLoader && expandedModules === undefined) {
+      nextRequest = {
+        ...nextRequest,
+        modules: [],
+        moduleLoader: activeLoader,
+      };
+      sourceRequest = {
+        ...sourceRequest,
+        modules: [],
+        moduleLoader: activeLoader,
+      };
+    } else if (expandedModules !== undefined) {
+      const modules = expandedModules;
+      const baseLoadWithRoot = initialLoader?.loadWithRoot;
+      let nextLoader: CompileRequest["moduleLoader"] = undefined;
+      if (baseLoadWithRoot !== undefined) {
+        const ids: string[] = [];
+        for (const source of modules) {
+          if (source !== undefined) ids.push(source.id);
+        }
+        nextLoader = {
+          ids,
+          load: (selected) => {
+            if (selected === undefined) return modules;
+            const result: SourceModule[] = [];
+            for (const source of modules) {
+              if (source !== undefined && selected.includes(source.id))
+                result.push(source);
+            }
+            return result;
+          },
+          loadWithRoot: (root) => {
+            const more = baseLoadWithRoot(root);
+            if (more === undefined || !more.ok) return more;
+            return {
+              ok: true,
+              value: mergeExpandedModules(modules, more.value),
+            };
+          },
+        };
+      }
+      nextRequest = {
+        ...nextRequest,
+        modules,
+        moduleLoader: nextLoader,
+      };
+      sourceRequest = {
+        ...sourceRequest,
+        modules,
+        moduleLoader: nextLoader,
+      };
     }
     nextRequest = { ...nextRequest, runtimes };
   }
@@ -4910,15 +4967,19 @@ function lowerProgramReferenceLists(
   );
 }
 /** Replace the optimization owner's module so original bodies can be collected
- * before emission. Observability callers may keep their own IR snapshots. */
+ * before emission. Drop each decoded body as soon as it is packed so peak live
+ * memory shrinks monotonically while building the packed store. */
 function packEmissionIR(program: ModuleVersion, store: FunctionStore): void {
-  const functions: FunctionIR[] = [];
-  for (const fn of program.module.functions) {
+  const functions: FunctionIR[] = program.module.functions.slice();
+  program.module = { ...program.module, functions };
+  for (let index = 0; index < functions.length; index++) {
+    const fn = functions[index];
     if (fn === undefined) throw "emission function invariant";
     store.put(fn);
-    functions.push(functionHeader(fn));
+    store.release(fn.id);
+    functions[index] = functionHeader(fn);
   }
-  program.module = { ...program.module, functions };
+  store.seal();
 }
 
 /** Instructions plus blocks: the IR measure for automatic packing. */

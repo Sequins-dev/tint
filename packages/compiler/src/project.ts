@@ -24,6 +24,7 @@ import {
 } from "./native/runtime-contracts.ts";
 import {
   foreignDeclaration,
+  foreignRuntimeBindings,
   foreignRuntimeModules,
 } from "./native/foreign/index.ts";
 /** Capability of the project request constructor for frozen bootstraps. */
@@ -150,22 +151,42 @@ export function projectRoots(): string[] {
   }
   return roots;
 }
+export interface CompilerEntryOverride {
+  readonly entry?: string | undefined;
+  readonly threadedEntry?: string | undefined;
+  readonly start?: string | undefined;
+  readonly threadedStart?: string | undefined;
+  readonly identifier?: string | undefined;
+}
+
 /** Ordinary imports can reach the realm. Otherwise the checker must demand it. */
 export function loadCompilerSourceGraph(
   inputs: readonly SourceInput[],
   mappings: readonly ImportMapping[],
+  extraRoots?: readonly string[],
+  entryOverride?: string,
+  includeThreaded: boolean = true,
 ): LoadSourceGraphLoaderResult {
   const roots = projectRoots();
+  if (entryOverride !== undefined) roots[0] = entryOverride;
+  if (extraRoots !== undefined) {
+    for (const extra of extraRoots) {
+      if (extra !== undefined && !roots.includes(extra)) roots.push(extra);
+    }
+  }
   const cliThreaded = "packages/compiler/src/cli-threaded.ts";
-  const workersEnabled = mappings.some(
-    (mapping) =>
-      mapping !== undefined &&
-      mapping.specifier === "@tint/platform/parallel-host" &&
-      mapping.target !== "packages/platform/src/parallel-host.ts",
-  );
+  const workersEnabled =
+    includeThreaded &&
+    mappings.some(
+      (mapping) =>
+        mapping !== undefined &&
+        mapping.specifier === "@tint/platform/parallel-host" &&
+        mapping.target !== "packages/platform/src/parallel-host.ts",
+    );
   if (
     workersEnabled &&
-    inputs.some((input) => input !== undefined && input.id === cliThreaded)
+    inputs.some((input) => input !== undefined && input.id === cliThreaded) &&
+    !roots.includes(cliThreaded)
   )
     roots.push(cliThreaded);
   const initial = loadSourceGraphLoader(
@@ -179,11 +200,14 @@ export function loadCompilerSourceGraph(
   );
   if (!initial.ok) return initial;
   const loader = initial.value;
-  return {
-    ok: true,
-    value: {
-      ids: loader.ids,
-      load: loader.load,
+  function wrapLoader(
+    base: SourceModuleLoader,
+    activeRoots: readonly string[],
+  ): SourceModuleLoader {
+    const baseSourceDeps = base.sourceDependencies;
+    let wrapped: SourceModuleLoader = {
+      ids: base.ids,
+      load: base.load,
       loadWithRoot: (root) => {
         if (!inputs.some((input) => input?.id === root)) return undefined;
         if (
@@ -192,11 +216,44 @@ export function loadCompilerSourceGraph(
         )
           return loadSourceGraph(inputs, mappings, roots);
         if (root !== foreignRuntimeModules.sysv) return undefined;
-        const additional = loader.ids.slice();
+        if (!roots.includes(root)) roots.push(root);
+        const additional = base.ids.slice();
         additional.push(root);
         return loadSourceGraph(inputs, mappings, additional);
       },
-    },
+      loadLoaderWithRoot: (root) => {
+        if (!inputs.some((input) => input?.id === root)) return undefined;
+        let nextRoots: string[];
+        if (
+          root === dynamicObjectRuntimeModule ||
+          isOptionalBuiltinRuntimeModule(root)
+        ) {
+          nextRoots = activeRoots.slice();
+          if (!nextRoots.includes(root)) nextRoots.push(root);
+        } else if (root === foreignRuntimeModules.sysv) {
+          if (!roots.includes(root)) roots.push(root);
+          nextRoots = activeRoots.slice();
+          if (!nextRoots.includes(root)) nextRoots.push(root);
+        } else {
+          return undefined;
+        }
+        const extended = loadSourceGraphLoader(inputs, mappings, nextRoots);
+        if (!extended.ok) return extended;
+        return { ok: true, value: wrapLoader(extended.value, nextRoots) };
+      },
+    };
+    if (baseSourceDeps !== undefined)
+      wrapped = { ...wrapped, sourceDependencies: baseSourceDeps };
+    return wrapped;
+  }
+  const initialRoots = roots.filter(
+    (root) =>
+      root !== dynamicObjectRuntimeModule &&
+      !isOptionalBuiltinRuntimeModule(root),
+  );
+  return {
+    ok: true,
+    value: wrapLoader(loader, initialRoots),
   };
 }
 /** File operations whose leaf C calls `tint:c/libsystem` declares
@@ -425,6 +482,19 @@ function hasParallelWorkerLibraries(
   );
 }
 
+function hasNativeSpawnLibraries(
+  foreignLibraries: readonly ForeignLibrary[],
+): boolean {
+  return (
+    foreignDeclaration(
+      foreignLibraries,
+      "tint:c/posix-process",
+      "posix_spawnp",
+    ) !== undefined &&
+    foreignDeclaration(foreignLibraries, "tint:c/dl", "dlsym") !== undefined
+  );
+}
+
 /** Specialize workspace import mappings for the target compiler executable so
  * AArch64 targets bind their OS-specific worker reactor and native worker
  * runner while x86-64/Node targets keep the portable stubs. */
@@ -435,6 +505,7 @@ export function compilerMappingsForTarget(
 ): ImportMapping[] {
   const enableWorkers =
     target.arch === "aarch64" && hasParallelWorkerLibraries(foreignLibraries);
+  const enableSpawn = hasNativeSpawnLibraries(foreignLibraries);
   const parallelHostTarget =
     target.os === "linux"
       ? "packages/platform/src/linux/parallel-host.ts"
@@ -447,6 +518,14 @@ export function compilerMappingsForTarget(
         packageId: mapping.packageId,
         specifier: mapping.specifier,
         target: parallelHostTarget,
+      });
+      continue;
+    }
+    if (enableSpawn && mapping.specifier === "@tint/platform/spawn") {
+      result.push({
+        packageId: mapping.packageId,
+        specifier: mapping.specifier,
+        target: "packages/platform/src/native-spawn.ts",
       });
       continue;
     }
@@ -464,10 +543,20 @@ export function compilerBuildRequest(
   report: (stage: string) => void,
   foreignLibraries: readonly ForeignLibrary[] = [],
   moduleLoader?: SourceModuleLoader,
+  override?: CompilerEntryOverride,
 ): BuildRequest {
   // The self-build's speed is the compiler benchmark: it must stay typed.
+  const base = projectBuildRequest(
+    modules,
+    report,
+    foreignLibraries,
+    moduleLoader,
+  );
   const request: BuildRequest = {
-    ...projectBuildRequest(modules, report, foreignLibraries, moduleLoader),
+    ...base,
+    entry: override?.entry ?? base.entry,
+    start: override?.start ?? base.start,
+    identifier: override?.identifier ?? base.identifier,
     requireTyped: true,
   };
   const clock = "packages/native-runtime/src/intrinsics/clock.ts";
@@ -475,15 +564,16 @@ export function compilerBuildRequest(
   const shared = "packages/native-runtime/src/intrinsics/shared-atomics.ts";
   const packet = "packages/native-runtime/src/intrinsics/packet-memory.ts";
   const primitives = "packages/native-runtime/src/ffi/primitives.ts";
-  const cliThreaded = "packages/compiler/src/cli-threaded.ts";
-  const selected = requestModules(request, [
-    clock,
-    cliThreaded,
-    shared,
-    packet,
-  ]);
+  const cliThreaded =
+    override?.threadedEntry ?? "packages/compiler/src/cli-threaded.ts";
+  const threadedStart = override?.threadedStart ?? "mainThreaded";
+  const nativeSpawnModule = "packages/platform/src/native-spawn.ts";
+  const selectedIds: string[] = [clock, shared, packet, nativeSpawnModule];
+  if (cliThreaded.length > 0) selectedIds.push(cliThreaded);
+  const selected = requestModules(request, selectedIds);
   const runtimes = request.runtimes.slice(),
     hostBindings = request.hostBindings.slice(),
+    weakBindings = (request.weakBindings ?? []).slice(),
     foreignMemoryBindings = (request.foreignMemoryBindings ?? []).slice();
   if (hasProjectFunction(selected, clock, "monotonicMilliseconds")) {
     runtimes.push({ module: clock, namespace: "native-clock" });
@@ -493,13 +583,75 @@ export function compilerBuildRequest(
       operation: "monotonic-time",
     });
   }
+  let hasFfiRuntime = false;
+  const memoryExports: string[] = [];
+  function pushMemoryExport(name: string): void {
+    if (!memoryExports.includes(name)) memoryExports.push(name);
+  }
+  if (hasProjectFunction(selected, nativeSpawnModule, "runNativeProcess")) {
+    const loadedIds = new Set<string>();
+    const loaderIds = request.moduleLoader?.ids;
+    if (loaderIds !== undefined) {
+      for (let i = 0; i < loaderIds.length; i++) {
+        const id = loaderIds[i];
+        if (id !== undefined) loadedIds.add(id);
+      }
+    }
+    for (let i = 0; i < request.modules.length; i++) {
+      const mod = request.modules[i];
+      if (mod !== undefined) loadedIds.add(mod.id);
+    }
+    const ffi = foreignRuntimeBindings(loadedIds);
+    if (ffi !== undefined) {
+      hasFfiRuntime = true;
+      for (const rt of ffi.runtimes) {
+        if (rt === undefined) continue;
+        if (rt.module === memory) {
+          pushMemoryExport("collectGarbage");
+          continue;
+        }
+        runtimes.push(rt);
+      }
+      for (const hb of ffi.hostBindings) {
+        if (hb !== undefined) hostBindings.push(hb);
+      }
+      for (const wb of ffi.weakBindings) {
+        if (wb !== undefined) weakBindings.push(wb);
+      }
+      for (const fmb of ffi.memoryBindings) {
+        if (fmb !== undefined) foreignMemoryBindings.push(fmb);
+      }
+    }
+    pushMemoryExport("readMemoryWord");
+    hostBindings.push({
+      module: memory,
+      name: "readMemoryWord",
+      operation: "memory-read-word",
+    });
+  }
   const hasParallelWorkers =
+    cliThreaded.length > 0 &&
     hasParallelWorkerLibraries(foreignLibraries) &&
-    hasProjectFunction(selected, cliThreaded, "mainThreaded") &&
+    hasProjectFunction(selected, cliThreaded, threadedStart) &&
     hasProjectFunction(selected, shared, "readSharedWord64") &&
     hasProjectFunction(selected, packet, "readMemoryFloat64");
-  if (!hasParallelWorkers) return { ...request, runtimes, hostBindings };
-  const memoryExports = [
+  if (!hasParallelWorkers) {
+    if (memoryExports.length > 0) {
+      runtimes.push({
+        module: memory,
+        namespace: "compiler-memory",
+        retainedExports: memoryExports,
+      });
+    }
+    return {
+      ...request,
+      runtimes,
+      hostBindings,
+      weakBindings,
+      foreignMemoryBindings,
+    };
+  }
+  for (const name of [
     "mapMemory",
     "unmapMemory",
     "memoryPageBytes",
@@ -508,7 +660,9 @@ export function compilerBuildRequest(
     "startNativeThread",
     "hostedThreadEntry",
     "collectGarbage",
-  ];
+  ]) {
+    pushMemoryExport(name);
+  }
   const sharedExports = [
     "readSharedWord64",
     "writeSharedWord64",
@@ -539,17 +693,19 @@ export function compilerBuildRequest(
       namespace: "compiler-worker-packet-memory",
       retainedExports: packetExports,
     },
-    {
+  );
+  if (!hasFfiRuntime) {
+    runtimes.push({
       module: primitives,
       namespace: "compiler-worker-ffi",
       retainedExports: ["adoptExternal"],
-    },
-  );
-  foreignMemoryBindings.push({
-    module: primitives,
-    name: "adoptExternal",
-    operation: "adopt",
-  });
+    });
+    foreignMemoryBindings.push({
+      module: primitives,
+      name: "adoptExternal",
+      operation: "adopt",
+    });
+  }
   hostBindings.push(
     { module: memory, name: "mapMemory", operation: "memory-map" },
     { module: memory, name: "unmapMemory", operation: "memory-unmap" },
@@ -566,11 +722,15 @@ export function compilerBuildRequest(
       name: "hostedThreadEntry",
       operation: "hosted-thread-entry",
     },
-    {
+  );
+  if (!hasFfiRuntime) {
+    hostBindings.push({
       module: memory,
       name: "collectGarbage",
       operation: "collect-garbage",
-    },
+    });
+  }
+  hostBindings.push(
     {
       module: shared,
       name: "readSharedWord64",
@@ -625,11 +785,12 @@ export function compilerBuildRequest(
   return {
     ...request,
     entry: cliThreaded,
-    start: "mainThreaded",
+    start: threadedStart,
     threaded: true,
     threadExitPipe: true,
     runtimes,
     hostBindings,
+    weakBindings,
     foreignMemoryBindings,
   };
 }

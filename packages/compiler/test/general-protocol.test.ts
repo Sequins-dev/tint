@@ -1,0 +1,141 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { createSourceTextView } from "@tint/source/text";
+import { parseModule } from "@tint/typescript/syntax";
+import {
+  decodeGeneralRpcRequest,
+  decodeGeneralRpcResponse,
+  encodeGeneralRpcRequest,
+  encodeGeneralRpcResponse,
+  preludeNeededByKind,
+} from "../src/general-protocol.ts";
+
+describe("general-lowering binary RPC protocol", () => {
+  it("round-trips describe requests and responses", () => {
+    const req = {
+      kind: "describe" as const,
+      targetOS: "darwin" as const,
+      targetArch: "aarch64" as const,
+      options: {
+        nodeEventLoop: true,
+        nodeCrypto: true,
+        nodeWorkers: {
+          managedBytes: 67108864,
+          stackBytes: 16777216,
+          nodeHosted: false,
+        },
+        timeZonePath: "/etc/localtime",
+      },
+    };
+    assert.deepEqual(decodeGeneralRpcRequest(encodeGeneralRpcRequest(req)), {
+      ...req,
+      options: {
+        functionFallback: undefined,
+        nativeScriptCalls: undefined,
+        htmlDDAObjects: undefined,
+        nodeEventLoop: true,
+        nodeCrypto: true,
+        nodeVm: undefined,
+        nodeWorkers: req.options.nodeWorkers,
+        timeZonePath: "/etc/localtime",
+      },
+    });
+
+    const res = {
+      kind: "describe" as const,
+      value: {
+        runtimeModules: ["packages/js-runtime/src/objects/index.ts"],
+        recordBindings: [
+          {
+            module: "packages/js-runtime/src/objects/index.ts",
+            name: "viewObjectValue",
+            operation: "view" as const,
+          },
+        ],
+        runtimes: [
+          {
+            module: "packages/js-runtime/src/objects/index.ts",
+            namespace: "general-object-views",
+            retainedExports: ["viewObjectValue"],
+          },
+        ],
+        syntheticModules: ["node:worker_threads", "node:crypto"],
+        globalPreludes: [
+          {
+            kind: "performance" as const,
+            module: "packages/native-runtime/src/node/perf-hooks.ts",
+          },
+          {
+            kind: "network" as const,
+            module: "packages/native-runtime/src/node/web-network.ts",
+          },
+        ],
+        hasPrepareTypedWorkers: true,
+      },
+    };
+    assert.deepEqual(
+      decodeGeneralRpcResponse(encodeGeneralRpcResponse(res)),
+      res,
+    );
+  });
+
+  it("round-trips lower requests and program responses", () => {
+    const parsed = parseModule(
+      createSourceTextView(
+        "export const x = 42;\nconsole.log(performance.now());\n",
+      ),
+    );
+    assert.equal(parsed.ok, true);
+    const mod = {
+      id: "app.mjs",
+      module: parsed.value,
+      dependencies: new Map([
+        ["node:path", "packages/native-runtime/src/node/path.ts"],
+      ]),
+    };
+    assert.equal(preludeNeededByKind("performance", mod), true);
+    assert.equal(preludeNeededByKind("network", mod), false);
+
+    const req = {
+      kind: "lower" as const,
+      targetOS: "linux" as const,
+      targetArch: "x86_64" as const,
+      options: { nodeEventLoop: true },
+      request: {
+        modules: [mod],
+        available: [mod],
+        entry: "app.mjs",
+        boundaries: [],
+      },
+    };
+    const decodedReq = decodeGeneralRpcRequest(encodeGeneralRpcRequest(req));
+    assert.equal(decodedReq.kind, "lower");
+    assert.equal(decodedReq.request.entry, "app.mjs");
+    assert.equal(decodedReq.request.modules.length, 1);
+    assert.equal(
+      decodedReq.request.modules[0]?.dependencies.get("node:path"),
+      "packages/native-runtime/src/node/path.ts",
+    );
+
+    const res = {
+      kind: "program" as const,
+      result: {
+        ok: true as const,
+        value: {
+          modules: [mod],
+          entry: "app.mjs",
+          usesRealm: true,
+          workerModules: ["worker.mjs"],
+        },
+      },
+    };
+    const decodedRes = decodeGeneralRpcResponse(encodeGeneralRpcResponse(res));
+    assert.equal(decodedRes.kind, "program");
+    assert.equal(decodedRes.result.ok, true);
+    if (decodedRes.result.ok) {
+      assert.equal(decodedRes.result.value.entry, "app.mjs");
+      assert.equal(decodedRes.result.value.usesRealm, true);
+      assert.deepEqual(decodedRes.result.value.workerModules, ["worker.mjs"]);
+    }
+  });
+});

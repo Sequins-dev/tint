@@ -14,9 +14,29 @@ test("the compiler targets its own host unless --target names another", () => {
     linuxX86_64Target,
   ]) {
     assert.deepEqual(parseCompilerArguments(["src", "out"], host), {
+      mode: "project",
       root: "src",
       output: "out",
+      runtimeRoot: undefined,
+      start: undefined,
+      optimization: undefined,
+      requireTyped: false,
+      nodeEventLoop: false,
+      nodeCrypto: false,
+      nodeWorkers: false,
+      allowJit: false,
+      allowDebugger: false,
+      managedBytes: undefined,
+      allocationCapacity: undefined,
+      rootCapacity: undefined,
+      stackBytes: undefined,
       debugSymbols: false,
+      stackTraces: false,
+      signposts: false,
+      jitDebugInterface: false,
+      forceFarReach: false,
+      metaOutput: undefined,
+      jsLower: undefined,
       passStatistics: false,
       target: host,
       workers: 0,
@@ -45,9 +65,29 @@ test("the compiler targets its own host unless --target names another", () => {
     darwinAArch64Target,
   );
   assert.deepEqual(parallel, {
+    mode: "project",
     root: "src",
     output: "out",
+    runtimeRoot: undefined,
+    start: undefined,
+    optimization: undefined,
+    requireTyped: false,
+    nodeEventLoop: false,
+    nodeCrypto: false,
+    nodeWorkers: false,
+    allowJit: false,
+    allowDebugger: false,
+    managedBytes: undefined,
+    allocationCapacity: undefined,
+    rootCapacity: undefined,
+    stackBytes: undefined,
     debugSymbols: false,
+    stackTraces: false,
+    signposts: false,
+    jitDebugInterface: false,
+    forceFarReach: false,
+    metaOutput: undefined,
+    jsLower: undefined,
     passStatistics: false,
     target: darwinAArch64Target,
     workers: 2,
@@ -72,8 +112,91 @@ test("the compiler targets its own host unless --target names another", () => {
   );
 });
 
+test("entry, spec, and batch modes parse general AOT compiler flags", () => {
+  const host = darwinAArch64Target;
+  const direct = parseCompilerArguments(
+    [
+      "app/main.ts",
+      "build/app",
+      "--runtime-root",
+      "/repo/tint",
+      "--start",
+      "run",
+      "--optimization",
+      "compact",
+      "--require-typed",
+      "--managed-bytes",
+      "16777216",
+      "--allocation-capacity",
+      "131072",
+      "--root-capacity",
+      "8192",
+      "--stack-bytes",
+      "4194304",
+      "--allow-debugger",
+      "--stack-traces",
+      "--meta-output",
+      "build/app.meta.json",
+    ],
+    host,
+  );
+  assert.equal(direct?.mode, "entry");
+  assert.equal(direct?.root, "app/main.ts");
+  assert.equal(direct?.output, "build/app");
+  assert.equal(direct?.runtimeRoot, "/repo/tint");
+  assert.equal(direct?.start, "run");
+  assert.equal(direct?.optimization, "compact");
+  assert.equal(direct?.requireTyped, true);
+  assert.equal(direct?.managedBytes, 16777216);
+  assert.equal(direct?.allocationCapacity, 131072);
+  assert.equal(direct?.rootCapacity, 8192);
+  assert.equal(direct?.stackBytes, 4194304);
+  assert.equal(direct?.allowDebugger, true);
+  assert.equal(direct?.stackTraces, true);
+  assert.equal(direct?.metaOutput, "build/app.meta.json");
+
+  const mjs = parseCompilerArguments(["hello.mjs", "hello"], host);
+  assert.equal(mjs?.mode, "entry");
+
+  const explicitEntry = parseCompilerArguments(
+    ["--entry", "script", "out", "--node-event-loop", "--node-crypto"],
+    host,
+  );
+  assert.equal(explicitEntry?.mode, "entry");
+  assert.equal(explicitEntry?.root, "script");
+  assert.equal(explicitEntry?.nodeEventLoop, true);
+  assert.equal(explicitEntry?.nodeCrypto, true);
+
+  const spec = parseCompilerArguments(
+    [
+      "--spec",
+      "build.json",
+      "out/bin",
+      "--target",
+      "linux-x86_64",
+      "--workers",
+      "3",
+    ],
+    host,
+  );
+  assert.equal(spec?.mode, "spec");
+  assert.equal(spec?.root, "build.json");
+  assert.equal(spec?.output, "out/bin");
+  assert.equal(spec?.target, linuxX86_64Target);
+  assert.equal(spec?.workers, 3);
+
+  const batch = parseCompilerArguments(
+    ["--batch", "fixtures.json", "--workers", "2"],
+    host,
+  );
+  assert.equal(batch?.mode, "batch");
+  assert.equal(batch?.root, "fixtures.json");
+  assert.equal(batch?.output, "");
+  assert.equal(batch?.workers, 2);
+});
+
 test("compiler usage lists Linux x86-64 as a standard target", () => {
-  assert.match(compilerUsage, /--target selects [^\n]*linux-x86_64/);
+  assert.match(compilerUsage, /--target <target>[^\n]*linux-x86_64/);
   assert.doesNotMatch(compilerUsage, /linux-x86_64 target is experimental/);
 });
 
@@ -82,6 +205,12 @@ test("compiler argument errors are usage errors", () => {
   for (const args of [
     [],
     ["src"],
+    ["--spec"],
+    ["--spec", "build.json"],
+    ["--spec", "build.json", "--workers", "2"],
+    ["--entry", "app.ts"],
+    ["--batch"],
+    ["--unknown", "out"],
     ["src", "out", "--target"],
     ["src", "out", "--target", "darwin-arm64"],
     ["src", "out", "--target", "linux-aarch64", "--target", "linux-aarch64"],
@@ -99,6 +228,9 @@ test("compiler argument errors are usage errors", () => {
     ["src", "out", "--memory-budget-mb", "64"],
     ["src", "out", "--worker-stats", "--worker-stats"],
     ["src", "out", "--parallel-lower-pilot", "--parallel-lower-pilot"],
+    ["src", "out", "--optimization", "fast"],
+    ["src", "out", "--managed-bytes", "15"],
+    ["src", "out", "--managed-bytes", "0"],
     ["src", "out", "extra"],
   ])
     assert.equal(parseCompilerArguments(args, host), undefined, args.join(" "));

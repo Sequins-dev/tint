@@ -6,6 +6,7 @@ import {
   type Statement,
 } from "@tint/typescript/syntax";
 import { bindJavaScriptModule } from "@tint/typescript/binding";
+import { stringListMap, stringMap, stringSet } from "./format-literal.ts";
 
 /** The realm's intrinsic installers, in installation order. Each is an
  * `install*` export of the JavaScript runtime's objects module taking
@@ -57,45 +58,51 @@ const core = [
 ];
 
 /** Installers needed when a global name is referenced. */
-const byGlobal: ReadonlyMap<string, readonly string[]> = new Map<
-  string,
-  readonly string[]
->([
-  ["Map", ["installMapIntrinsics"]],
-  ["Set", ["installSetIntrinsics"]],
-  ["WeakMap", ["installWeakCollectionIntrinsics"]],
-  ["WeakSet", ["installWeakCollectionIntrinsics"]],
-  ["WeakRef", ["installWeakRefIntrinsics"]],
-  ["FinalizationRegistry", ["installFinalizationRegistryIntrinsics"]],
-  ["RegExp", ["installRegExpIntrinsics"]],
-  ["Math", ["installMathIntrinsics"]],
-  ["Proxy", ["installProxyIntrinsics"]],
-  ["Reflect", ["installReflectIntrinsics"]],
-  ["Promise", ["installPromiseIntrinsics"]],
-  ["DisposableStack", ["installDisposableStackIntrinsics"]],
-  [
-    "AsyncDisposableStack",
-    ["installAsyncDisposableStackIntrinsics", "installPromiseIntrinsics"],
-  ],
-  ["ArrayBuffer", ["installArrayBufferIntrinsics"]],
-  [
-    "SharedArrayBuffer",
-    ["installArrayBufferIntrinsics", "installSharedArrayBufferIntrinsics"],
-  ],
-  [
-    "TextEncoder",
-    ["installTypedArrayIntrinsics", "installTextEncodingIntrinsics"],
-  ],
-  ["TextDecoder", ["installTextEncodingIntrinsics"]],
-  ["Event", ["installWebEventIntrinsics"]],
-  ["CustomEvent", ["installWebEventIntrinsics"]],
-  ["EventTarget", ["installWebEventIntrinsics"]],
-  ["DOMException", ["installWebEventIntrinsics"]],
-  ["AbortController", ["installWebEventIntrinsics"]],
-  ["AbortSignal", ["installWebEventIntrinsics"]],
-  [
-    "structuredClone",
-    [
+const byGlobal: ReadonlyMap<string, readonly string[]> = stringListMap([
+  { key: "Map", value: ["installMapIntrinsics"] },
+  { key: "Set", value: ["installSetIntrinsics"] },
+  { key: "WeakMap", value: ["installWeakCollectionIntrinsics"] },
+  { key: "WeakSet", value: ["installWeakCollectionIntrinsics"] },
+  { key: "WeakRef", value: ["installWeakRefIntrinsics"] },
+  {
+    key: "FinalizationRegistry",
+    value: ["installFinalizationRegistryIntrinsics"],
+  },
+  { key: "RegExp", value: ["installRegExpIntrinsics"] },
+  { key: "Math", value: ["installMathIntrinsics"] },
+  { key: "Proxy", value: ["installProxyIntrinsics"] },
+  { key: "Reflect", value: ["installReflectIntrinsics"] },
+  { key: "Promise", value: ["installPromiseIntrinsics"] },
+  { key: "DisposableStack", value: ["installDisposableStackIntrinsics"] },
+  {
+    key: "AsyncDisposableStack",
+    value: [
+      "installAsyncDisposableStackIntrinsics",
+      "installPromiseIntrinsics",
+    ],
+  },
+  { key: "ArrayBuffer", value: ["installArrayBufferIntrinsics"] },
+  {
+    key: "SharedArrayBuffer",
+    value: [
+      "installArrayBufferIntrinsics",
+      "installSharedArrayBufferIntrinsics",
+    ],
+  },
+  {
+    key: "TextEncoder",
+    value: ["installTypedArrayIntrinsics", "installTextEncodingIntrinsics"],
+  },
+  { key: "TextDecoder", value: ["installTextEncodingIntrinsics"] },
+  { key: "Event", value: ["installWebEventIntrinsics"] },
+  { key: "CustomEvent", value: ["installWebEventIntrinsics"] },
+  { key: "EventTarget", value: ["installWebEventIntrinsics"] },
+  { key: "DOMException", value: ["installWebEventIntrinsics"] },
+  { key: "AbortController", value: ["installWebEventIntrinsics"] },
+  { key: "AbortSignal", value: ["installWebEventIntrinsics"] },
+  {
+    key: "structuredClone",
+    value: [
       "installArrayBufferIntrinsics",
       "installTypedArrayIntrinsics",
       "installWebEventIntrinsics",
@@ -104,13 +111,16 @@ const byGlobal: ReadonlyMap<string, readonly string[]> = new Map<
       "installRegExpIntrinsics",
       "installStructuredClone",
     ],
-  ],
-  ["URL", ["installURLIntrinsics"]],
-  ["URLSearchParams", ["installURLIntrinsics"]],
-  ["Atomics", ["installAtomicsIntrinsics"]],
-  ["DataView", ["installArrayBufferIntrinsics", "installDataViewIntrinsics"]],
+  },
+  { key: "URL", value: ["installURLIntrinsics"] },
+  { key: "URLSearchParams", value: ["installURLIntrinsics"] },
+  { key: "Atomics", value: ["installAtomicsIntrinsics"] },
+  {
+    key: "DataView",
+    value: ["installArrayBufferIntrinsics", "installDataViewIntrinsics"],
+  },
 ]);
-const typedArrayGlobals = new Set([
+const typedArrayGlobals = stringSet([
   "Int8Array",
   "Uint8Array",
   "Uint8ClampedArray",
@@ -126,17 +136,17 @@ const typedArrayGlobals = new Set([
 ]);
 /** Globals through which code can reach any intrinsic or compile new code
  * that can: every installer is needed. */
-const dynamicGlobals = new Set(["globalThis", "eval", "Function"]);
+const dynamicGlobals = stringSet(["globalThis", "eval", "Function"]);
 /** Member names whose built-in implementations create objects of a kind
  * the program may not otherwise name: String.prototype.match/matchAll/
  * search create RegExps; Array.fromAsync and Atomics.waitAsync create
  * promises. */
-const byMember: ReadonlyMap<string, string> = new Map<string, string>([
-  ["match", "installRegExpIntrinsics"],
-  ["matchAll", "installRegExpIntrinsics"],
-  ["search", "installRegExpIntrinsics"],
-  ["fromAsync", "installPromiseIntrinsics"],
-  ["waitAsync", "installPromiseIntrinsics"],
+const byMember: ReadonlyMap<string, string> = stringMap([
+  { key: "match", value: "installRegExpIntrinsics" },
+  { key: "matchAll", value: "installRegExpIntrinsics" },
+  { key: "search", value: "installRegExpIntrinsics" },
+  { key: "fromAsync", value: "installPromiseIntrinsics" },
+  { key: "waitAsync", value: "installPromiseIntrinsics" },
 ]);
 
 /** The intrinsic installers a general program needs, in installation order:
@@ -162,7 +172,7 @@ export function createGeneralIntrinsicPlan(): {
   readonly installers: () => readonly string[];
   readonly usesDate: () => boolean;
 } {
-  const needed = new Set<string>(core);
+  const needed = stringSet(core);
   let everything = false;
   let dateUsed = false;
   function add(name: string): void {

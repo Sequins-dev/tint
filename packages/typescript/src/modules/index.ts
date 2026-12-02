@@ -32,6 +32,11 @@ export interface SourceModuleLoader {
   /** Resolve the whole graph with a deferred root without changing this loader.
    * Returns undefined if the requested root is unavailable. */
   readonly loadWithRoot?: (root: string) => LoadResult | undefined;
+  /** Lazy variant of `loadWithRoot`: returns a fresh SourceModuleLoader that
+   * includes the deferred root without pinning parsed ASTs in memory. */
+  readonly loadLoaderWithRoot?: (
+    root: string,
+  ) => LoadSourceGraphLoaderResult | undefined;
 }
 
 export interface SourceModuleText {

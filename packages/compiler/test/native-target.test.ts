@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { darwinArm64CTarget, linuxArm64CTarget } from "@tint/abi/c";
@@ -6,18 +8,30 @@ import type { ExecutableImageRequest } from "@tint/image/executable";
 import {
   darwinAArch64Target,
   linuxAArch64Target,
+  linuxX86_64Target,
   nativeTargetNamed,
 } from "@tint/platform/target";
 import { darwinHostABI } from "@tint/platform/darwin/host-abi";
 import { linuxHostABI } from "@tint/platform/linux/host-abi";
 import type { PosixHostABI } from "@tint/abi/host";
+import { createSourceTextView } from "@tint/source/text";
+import { parseModule } from "@tint/typescript/syntax";
+import { loadSourceGraph } from "@tint/typescript/modules";
+import type { SourceModule } from "@tint/typescript/modules/model";
 import { buildMacOSProgram, type BuildRequest } from "../src/build.ts";
 import { writeExecutableImage } from "../src/image-writer.ts";
 import {
   compileNativeProgram,
+  compileX64HostedProgram,
+  expandForeignInputs,
+  foreignRuntimeModules,
   type ForeignLibrary,
 } from "../src/native/index.ts";
+import { optionalBuiltinRuntimes } from "../src/native/runtime-contracts.ts";
+import { selectX64ForeignRuntime } from "../src/native/foreign/index.ts";
 import { parseCompilerArguments } from "../src/cli-arguments.ts";
+import { projectFiles, projectMappings } from "../src/catalog.ts";
+import { projectRoots, runtimeSources } from "../src/project.ts";
 
 // mov w0, #42; ret
 const code = new Uint8Array([0x40, 5, 0x80, 0x52, 0xc0, 3, 0x5f, 0xd6]);
@@ -295,4 +309,87 @@ test("the ELF image writer preserves the selected x86-64 machine", () => {
   );
   assert.ok(image.ok, JSON.stringify(!image.ok && image.error));
   assert.equal(new DataView(image.value.buffer).getUint16(18, true), 62);
+});
+
+test("selectX64ForeignRuntime preserves loadWithRoot and expandOptionalRuntimes loads multiple optional builtins", () => {
+  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+  const raw = projectFiles().map((file) => ({
+    id: file.id,
+    packageId: file.packageId,
+    bytes: readFileSync(repoRoot + file.id),
+  }));
+  const foreign = expandForeignInputs(raw, linuxX86_64Target.c);
+  assert.ok(foreign.ok, !foreign.ok ? foreign.error : "");
+  const inputs = foreign.value.inputs;
+  const mappings = [...projectMappings(), ...foreign.value.mappings];
+  const optionalIds = new Set(optionalBuiltinRuntimes.map((rt) => rt.module));
+  const baseRoots = [
+    ...projectRoots().filter((id) => !optionalIds.has(id)),
+    foreignRuntimeModules.unsafe,
+    "packages/native-runtime/src/intrinsics/memory.ts",
+  ];
+  const baseGraph = loadSourceGraph(inputs, mappings, baseRoots);
+  assert.ok(baseGraph.ok, !baseGraph.ok ? baseGraph.error.message : "");
+  const entryParsed = parseModule(
+    createSourceTextView(
+      "export function run(): number { const buf = new ArrayBuffer(8); const dv = new DataView(buf); dv.setUint32(0, 42, true); const s = (42).toFixed(1); return s.length === 4 ? dv.getUint32(0, true) : 1; }",
+    ),
+  );
+  assert.ok(entryParsed.ok);
+  const entryMod: SourceModule = {
+    id: "multi-builtin.ts",
+    module: entryParsed.value,
+    dependencies: new Map(),
+  };
+  const initialModules: readonly SourceModule[] = [
+    ...baseGraph.value,
+    entryMod,
+  ];
+  const loadCalls: string[] = [];
+  const loader = {
+    ids: initialModules.map((m) => m.id),
+    load: (selected?: readonly string[]) =>
+      selected === undefined
+        ? initialModules
+        : initialModules.filter((m) => selected.includes(m.id)),
+    loadWithRoot: (root: string) => {
+      loadCalls.push(root);
+      const loaded = loadSourceGraph(inputs, mappings, [...baseRoots, root]);
+      if (!loaded.ok) return loaded;
+      return { ok: true as const, value: [...loaded.value, entryMod] };
+    },
+  };
+  const selected = selectX64ForeignRuntime({
+    modules: [],
+    moduleLoader: loader,
+  });
+  assert.notEqual(typeof selected, "string", String(selected));
+  if (typeof selected === "string") throw new Error(selected);
+  assert.ok(
+    selected.moduleLoader?.loadWithRoot !== undefined,
+    "selectX64ForeignRuntime must preserve loadWithRoot for downstream optional runtimes",
+  );
+  const compiled = compileX64HostedProgram(
+    {
+      modules: selected.modules,
+      moduleLoader: selected.moduleLoader,
+      entry: "multi-builtin.ts",
+      start: "run",
+      exports: ["run"],
+      runtimes: runtimeSources().filter((rt) => !optionalIds.has(rt.module)),
+      closedProgram: true,
+      optimization: "none",
+    },
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(compiled.ok, !compiled.ok ? JSON.stringify(compiled.error) : "");
+  assert.ok(loadCalls.includes(foreignRuntimeModules.sysv));
+  assert.ok(
+    loadCalls.some((id) => id.includes("data-view")),
+    "expected data-view optional runtime to be loaded",
+  );
+  assert.ok(
+    loadCalls.some((id) => id.includes("number-format")),
+    "expected number-format optional runtime to be loaded",
+  );
 });
