@@ -86,8 +86,16 @@ runs:
         if [ "$NEED_TOOLS" = true ]; then
           packages+=(binutils clang gdb llvm time libsqlite3-dev libssl-dev zlib1g-dev libbrotli-dev libzstd-dev)
         fi
-        sudo apt-get update
-        sudo apt-get install -y "${packages[@]}"
+        for attempt in 1 2 3; do
+          if sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=3 update; then
+            break
+          fi
+          if [ "$attempt" -eq 3 ]; then
+            exit 1
+          fi
+          sleep 5
+        done
+        sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=3 install -y "${packages[@]}"
         if [ "$NEED_DEBUGGER" = true ]; then
           lldb --version
         fi
