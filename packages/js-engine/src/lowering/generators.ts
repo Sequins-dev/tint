@@ -1,12 +1,18 @@
 import { scriptRuntimeTypeArguments } from "./runtime-imports.ts";
-import type {
-  BlockStatement,
-  CatchClause,
-  Expression,
-  Span,
-  Statement,
-  SwitchClause,
-  TypeNode,
+import {
+  visitBindingExpressions,
+  visitParameterExpressions,
+  type Binding,
+  type BlockStatement,
+  type CatchClause,
+  type ClassDefinition,
+  type Expression,
+  type Parameter,
+  type Span,
+  type Statement,
+  type SwitchClause,
+  type TypeNode,
+  type VariableBinding,
 } from "@tint/typescript/syntax";
 
 interface LabelTarget {
@@ -20,6 +26,291 @@ interface CompletionTargets {
   readonly head: Expression | undefined;
   readonly returned?: Expression;
   readonly labels: readonly LabelTarget[];
+}
+
+interface SegmentRun {
+  readonly prefix: readonly Statement[];
+  readonly terminator: Statement | undefined;
+  readonly initial: boolean;
+}
+
+function collectParameterListIdentifiers(
+  parameters: readonly Parameter[],
+  out: Set<string>,
+): void {
+  for (const param of parameters) {
+    if (param !== undefined)
+      visitParameterExpressions(param, (child) =>
+        collectExpressionIdentifiers(child, out),
+      );
+  }
+}
+
+function collectClassIdentifiers(
+  definition: ClassDefinition,
+  out: Set<string>,
+): void {
+  if (definition.decorators !== undefined)
+    for (const decorator of definition.decorators)
+      if (decorator !== undefined) collectExpressionIdentifiers(decorator, out);
+  if (definition.heritage !== undefined)
+    collectExpressionIdentifiers(definition.heritage, out);
+  for (const member of definition.elements) {
+    if (member === undefined) continue;
+    if (member.kind === "static-block") {
+      collectStatementIdentifiers(member.body, out);
+      continue;
+    }
+    if (member.decorators !== undefined)
+      for (const decorator of member.decorators)
+        if (decorator !== undefined)
+          collectExpressionIdentifiers(decorator, out);
+    if (member.computed) collectExpressionIdentifiers(member.key, out);
+    if (member.kind === "field") {
+      if (member.initializer !== undefined)
+        collectExpressionIdentifiers(member.initializer, out);
+    } else {
+      collectParameterListIdentifiers(member.parameters, out);
+      collectStatementIdentifiers(member.body, out);
+    }
+  }
+}
+
+function collectExpressionIdentifiers(
+  expr: Expression,
+  out: Set<string>,
+): void {
+  switch (expr.kind) {
+    case "identifier":
+      out.add(expr.name);
+      return;
+    case "number":
+    case "bigint":
+    case "regexp":
+    case "string":
+    case "boolean":
+    case "null":
+    case "this":
+    case "super":
+    case "new-target":
+    case "import-meta":
+    case "elision":
+      return;
+    case "array":
+      for (const element of expr.elements)
+        if (element !== undefined) collectExpressionIdentifiers(element, out);
+      return;
+    case "spread":
+      collectExpressionIdentifiers(expr.value, out);
+      return;
+    case "new":
+      collectExpressionIdentifiers(expr.callee, out);
+      for (const arg of expr.arguments)
+        if (arg !== undefined) collectExpressionIdentifiers(arg, out);
+      return;
+    case "object":
+      for (const prop of expr.properties) {
+        if (prop === undefined) continue;
+        if (prop.kind === "spread") {
+          collectExpressionIdentifiers(prop.value, out);
+        } else {
+          if (prop.keyExpression !== undefined)
+            collectExpressionIdentifiers(prop.keyExpression, out);
+          collectExpressionIdentifiers(prop.value, out);
+        }
+      }
+      return;
+    case "arrow":
+      collectParameterListIdentifiers(expr.parameters, out);
+      if (expr.body.kind === "block")
+        collectStatementIdentifiers(expr.body, out);
+      else collectExpressionIdentifiers(expr.body, out);
+      return;
+    case "function-expression":
+      collectParameterListIdentifiers(expr.parameters, out);
+      collectStatementIdentifiers(expr.body, out);
+      return;
+    case "class-expression":
+      collectClassIdentifiers(expr.definition, out);
+      return;
+    case "template-expression":
+      for (const child of expr.substitutions)
+        if (child !== undefined) collectExpressionIdentifiers(child, out);
+      return;
+    case "tagged-template":
+      collectExpressionIdentifiers(expr.tag, out);
+      for (const child of expr.template.substitutions)
+        if (child !== undefined) collectExpressionIdentifiers(child, out);
+      return;
+    case "import-call":
+      collectExpressionIdentifiers(expr.specifier, out);
+      if (expr.options !== undefined)
+        collectExpressionIdentifiers(expr.options, out);
+      return;
+    case "private-in":
+      collectExpressionIdentifiers(expr.object, out);
+      return;
+    case "unary":
+      collectExpressionIdentifiers(expr.operand, out);
+      return;
+    case "binary":
+      collectExpressionIdentifiers(expr.left, out);
+      collectExpressionIdentifiers(expr.right, out);
+      return;
+    case "update":
+      collectExpressionIdentifiers(expr.target, out);
+      return;
+    case "compound":
+    case "assignment":
+      collectExpressionIdentifiers(expr.target, out);
+      collectExpressionIdentifiers(expr.value, out);
+      return;
+    case "conditional":
+      collectExpressionIdentifiers(expr.test, out);
+      collectExpressionIdentifiers(expr.consequent, out);
+      collectExpressionIdentifiers(expr.alternate, out);
+      return;
+    case "call":
+      collectExpressionIdentifiers(expr.callee, out);
+      for (const arg of expr.arguments)
+        if (arg !== undefined) collectExpressionIdentifiers(arg, out);
+      return;
+    case "member":
+      collectExpressionIdentifiers(expr.object, out);
+      return;
+    case "index":
+      collectExpressionIdentifiers(expr.object, out);
+      collectExpressionIdentifiers(expr.index, out);
+      return;
+    case "await":
+    case "group":
+    case "satisfies":
+      collectExpressionIdentifiers(expr.expression, out);
+      return;
+    case "yield":
+      if (expr.expression !== undefined)
+        collectExpressionIdentifiers(expr.expression, out);
+      return;
+    default: {
+      const exhaustive: never = expr;
+      return exhaustive;
+    }
+  }
+}
+
+function collectStatementIdentifiers(stmt: Statement, out: Set<string>): void {
+  switch (stmt.kind) {
+    case "class":
+      collectClassIdentifiers(stmt.definition, out);
+      return;
+    case "try":
+      collectStatementIdentifiers(stmt.body, out);
+      if (stmt.handler !== undefined) {
+        if (stmt.handler.binding !== undefined)
+          visitBindingExpressions(stmt.handler.binding, (child) =>
+            collectExpressionIdentifiers(child, out),
+          );
+        collectStatementIdentifiers(stmt.handler.body, out);
+      }
+      if (stmt.finalizer !== undefined)
+        collectStatementIdentifiers(stmt.finalizer, out);
+      return;
+    case "switch":
+      collectExpressionIdentifiers(stmt.expression, out);
+      for (const clause of stmt.clauses) {
+        if (clause === undefined) continue;
+        if (clause.test !== undefined)
+          collectExpressionIdentifiers(clause.test, out);
+        for (const child of clause.statements)
+          if (child !== undefined) collectStatementIdentifiers(child, out);
+      }
+      return;
+    case "block":
+      for (const child of stmt.statements)
+        if (child !== undefined) collectStatementIdentifiers(child, out);
+      return;
+    case "throw":
+    case "expression":
+      collectExpressionIdentifiers(stmt.expression, out);
+      return;
+    case "return":
+      if (stmt.expression !== undefined)
+        collectExpressionIdentifiers(stmt.expression, out);
+      return;
+    case "variable":
+      for (const decl of stmt.declarations)
+        if (decl !== undefined)
+          visitBindingExpressions(decl, (child) =>
+            collectExpressionIdentifiers(child, out),
+          );
+      return;
+    case "function":
+      collectParameterListIdentifiers(stmt.parameters, out);
+      collectStatementIdentifiers(stmt.body, out);
+      return;
+    case "if":
+      collectExpressionIdentifiers(stmt.test, out);
+      collectStatementIdentifiers(stmt.consequent, out);
+      if (stmt.alternate !== undefined)
+        collectStatementIdentifiers(stmt.alternate, out);
+      return;
+    case "with":
+      collectExpressionIdentifiers(stmt.object, out);
+      collectStatementIdentifiers(stmt.body, out);
+      return;
+    case "while":
+    case "do-while":
+      collectExpressionIdentifiers(stmt.test, out);
+      collectStatementIdentifiers(stmt.body, out);
+      return;
+    case "for-in-assignment":
+    case "for-of-assignment":
+      collectExpressionIdentifiers(stmt.target, out);
+      collectExpressionIdentifiers(stmt.iterable, out);
+      collectStatementIdentifiers(stmt.body, out);
+      return;
+    case "for-of":
+    case "for-in":
+      visitBindingExpressions(stmt.binding, (child) =>
+        collectExpressionIdentifiers(child, out),
+      );
+      collectExpressionIdentifiers(stmt.iterable, out);
+      collectStatementIdentifiers(stmt.body, out);
+      return;
+    case "for":
+      if (stmt.initializer !== undefined)
+        collectStatementIdentifiers(stmt.initializer, out);
+      if (stmt.test !== undefined) collectExpressionIdentifiers(stmt.test, out);
+      if (stmt.update !== undefined)
+        collectExpressionIdentifiers(stmt.update, out);
+      collectStatementIdentifiers(stmt.body, out);
+      return;
+    case "label":
+      collectStatementIdentifiers(stmt.body, out);
+      return;
+    case "export-default":
+      collectExpressionIdentifiers(stmt.value, out);
+      return;
+    case "interface":
+    case "type-alias":
+    case "break":
+    case "continue":
+    case "empty":
+    case "debugger":
+    case "import":
+    case "export":
+      return;
+    default: {
+      const exhaustive: never = stmt;
+      return exhaustive;
+    }
+  }
+}
+
+function simpleBinding(binding: VariableBinding): Binding | undefined {
+  return binding.kind === "object-binding" || binding.kind === "array-binding"
+    ? undefined
+    : binding;
 }
 
 /** Split a lowered body into native closures. Each closure retains the
@@ -50,6 +341,12 @@ export function generatorContinuation(
   function text(value: string): Expression {
     return { ...span, kind: "string", value };
   }
+  function numberLiteral(value: number): Expression {
+    return { ...span, kind: "number", value, raw: String(value) };
+  }
+  function booleanLiteral(value: boolean): Expression {
+    return { ...span, kind: "boolean", value };
+  }
   function outcome(kind: string, key: string, value: Expression): Expression {
     return {
       ...span,
@@ -69,7 +366,7 @@ export function generatorContinuation(
   }
   function invoke(
     continuation: Expression,
-    inputKind: string = "next",
+    inputKind: string | Expression = "next",
     value: Expression = id("undefined"),
   ): Statement {
     return {
@@ -80,7 +377,7 @@ export function generatorContinuation(
   }
   function transfer(
     continuation: Expression,
-    inputKind: string = "next",
+    inputKind: string | Expression = "next",
     value: Expression = id("undefined"),
   ): Expression {
     return {
@@ -92,7 +389,7 @@ export function generatorContinuation(
         {
           ...span,
           name: "inputKind",
-          value: text(inputKind),
+          value: typeof inputKind === "string" ? text(inputKind) : inputKind,
           shorthand: false,
         },
         { ...span, name: "value", value, shorthand: false },
@@ -312,118 +609,155 @@ export function generatorContinuation(
       alternate: undefined,
     };
   }
-  function segment(
+  function isSplittingStatement(node: Statement): boolean {
+    let unlabelled: Statement = node;
+    while (unlabelled.kind === "label") unlabelled = unlabelled.body;
+    const yieldNode = node.kind === "expression" ? node.expression : undefined;
+    if (
+      yieldNode !== undefined &&
+      (yieldNode.kind === "yield" || yieldNode.kind === "await")
+    )
+      return true;
+    if (node.kind === "try" && node.finalizer !== undefined && suspends(node))
+      return true;
+    if (
+      node.kind === "try" &&
+      node.finalizer === undefined &&
+      node.handler !== undefined &&
+      suspends(node)
+    )
+      return true;
+    if (node.kind === "switch" && suspends(node)) return true;
+    if (unlabelled.kind === "while" && suspends(unlabelled)) return true;
+    if (node.kind === "label" && suspends(node)) return true;
+    if ((node.kind === "block" || node.kind === "if") && suspends(node))
+      return true;
+    return false;
+  }
+
+  function splitRuns(
     nodes: readonly Statement[],
     initial: boolean,
-    following: Expression | undefined,
-    targets: CompletionTargets,
-    catcher: Expression | undefined,
-  ): Expression {
-    const statements: Statement[] = [];
-    let transferred = false;
-    if (!initial) {
-      statements.push(
-        completionTest("throw", {
-          ...span,
-          kind: "throw",
-          expression: id(inputName),
-        }),
-      );
-      statements.push(
-        completionTest("return", finishReturn(id(inputName), targets)),
-      );
-    }
+  ): SegmentRun[] {
+    const runs: SegmentRun[] = [];
+    let prefix: Statement[] = [];
+    let runInitial = initial;
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
       if (node === undefined) throw "GENERATOR_SEGMENT_INVARIANT";
-      const labels: string[] = [];
-      let unlabelled: Statement = node;
-      while (unlabelled.kind === "label") {
-        labels.push(unlabelled.name);
-        unlabelled = unlabelled.body;
+      if (isSplittingStatement(node)) {
+        runs.push({ prefix, terminator: node, initial: runInitial });
+        prefix = [];
+        const isYieldOrAwait =
+          node.kind === "expression" &&
+          (node.expression.kind === "yield" ||
+            node.expression.kind === "await");
+        runInitial = !isYieldOrAwait;
+      } else {
+        prefix.push(node);
       }
-      const yieldNode =
-        node.kind === "expression" ? node.expression : undefined;
-      if (
-        yieldNode !== undefined &&
-        (yieldNode.kind === "yield" || yieldNode.kind === "await")
-      ) {
-        const delegatedYield = yieldNode.kind === "yield" && yieldNode.delegate;
-        const next = segment(
-          nodes.slice(i + 1),
-          false,
-          following,
-          targets,
-          catcher,
-        );
-        const value = yieldNode.expression ?? id("undefined");
-        let continuation: Expression = delegatedYield
-          ? delegate(value, next)
-          : next;
-        if (
-          delegatedYield &&
-          (catcher !== undefined || targets.returned !== undefined)
-        ) {
-          const delegateName = resumeName + "$delegate" + serial++;
-          const resultName = resumeName + "$result" + serial++;
-          statements.push(bindStep(delegateName, continuation));
-          const delegated: Statement[] = [
-            bind(
-              resultName,
-              {
-                ...span,
-                kind: "named",
-                name: asyncGenerator
-                  ? "AsyncGeneratorStepOutcome"
-                  : "GeneratorStepOutcome",
-                arguments: instantiation(
-                  asyncGenerator
-                    ? "AsyncGeneratorStepOutcome"
-                    : "GeneratorStepOutcome",
-                ),
-              },
-              {
-                ...span,
-                kind: "call",
-                callee: id(delegateName),
-                arguments: [id(kindName), id(inputName)],
-              },
-            ),
-          ];
-          if (targets.returned !== undefined)
-            delegated.push({
-              ...span,
-              kind: "if",
-              test: {
-                ...span,
-                kind: "binary",
-                operator: "===",
-                left: {
-                  ...span,
-                  kind: "member",
-                  object: id(resultName),
-                  property: "kind",
-                },
-                right: text("return"),
-              },
-              consequent: finishReturn(
-                {
-                  ...span,
-                  kind: "member",
-                  object: id(resultName),
-                  property: "value",
-                },
-                targets,
-              ),
-              alternate: undefined,
-            });
-          delegated.push({
+    }
+    const last = runs[runs.length - 1];
+    const lastIsYieldOrAwait =
+      last !== undefined &&
+      last.terminator !== undefined &&
+      last.terminator.kind === "expression" &&
+      (last.terminator.expression.kind === "yield" ||
+        last.terminator.expression.kind === "await");
+    if (prefix.length > 0 || runs.length === 0 || lastIsYieldOrAwait) {
+      runs.push({ prefix, terminator: undefined, initial: runInitial });
+    }
+    return runs;
+  }
+
+  function hoistedDefault(
+    decl: Binding,
+  ): { readonly type: TypeNode; readonly value: Expression } | undefined {
+    if (decl.type !== undefined) {
+      if (decl.type.kind === "named" && decl.type.arguments === undefined) {
+        if (decl.type.name === "unknown")
+          return { type: decl.type, value: id("undefined") };
+        if (decl.type.name === "boolean")
+          return { type: decl.type, value: booleanLiteral(false) };
+        if (decl.type.name === "number")
+          return { type: decl.type, value: numberLiteral(0) };
+        if (decl.type.name === "string")
+          return { type: decl.type, value: text("") };
+      }
+      return undefined;
+    }
+    const init = decl.initializer;
+    if (init === undefined) return undefined;
+    if (init.kind === "boolean")
+      return { type: named("boolean"), value: booleanLiteral(false) };
+    if (init.kind === "number")
+      return { type: named("number"), value: numberLiteral(0) };
+    if (init.kind === "string")
+      return { type: named("string"), value: text("") };
+    return undefined;
+  }
+
+  function resumeAt(
+    stateName: string,
+    dispatchName: string,
+    stateIndex: number,
+  ): Expression {
+    return step(
+      [
+        {
+          ...span,
+          kind: "expression",
+          expression: {
             ...span,
-            kind: "return",
-            expression: id(resultName),
-          });
-          continuation = step(delegated, catcher);
-        }
+            kind: "assignment",
+            target: id(stateName),
+            value: numberLiteral(stateIndex),
+          },
+        },
+        invoke(id(dispatchName), id(kindName), id(inputName)),
+      ],
+      undefined,
+    );
+  }
+
+  function emitTerminator(
+    node: Statement,
+    statements: Statement[],
+    following: Expression | undefined,
+    targets: CompletionTargets,
+    catcher: Expression | undefined,
+    nextStep: () => Expression,
+    flatNext?: {
+      readonly stateName: string;
+      readonly dispatchName: string;
+      readonly nextIndex: number;
+    },
+  ): void {
+    const labels: string[] = [];
+    let unlabelled: Statement = node;
+    while (unlabelled.kind === "label") {
+      labels.push(unlabelled.name);
+      unlabelled = unlabelled.body;
+    }
+    const yieldNode = node.kind === "expression" ? node.expression : undefined;
+    if (
+      yieldNode !== undefined &&
+      (yieldNode.kind === "yield" || yieldNode.kind === "await")
+    ) {
+      const delegatedYield = yieldNode.kind === "yield" && yieldNode.delegate;
+      const value = yieldNode.expression ?? id("undefined");
+      if (!delegatedYield && flatNext !== undefined) {
+        statements.push({
+          start: node.start,
+          end: node.end,
+          kind: "expression",
+          expression: {
+            ...span,
+            kind: "assignment",
+            target: id(flatNext.stateName),
+            value: numberLiteral(flatNext.nextIndex),
+          },
+        });
         statements.push({
           start: node.start,
           end: node.end,
@@ -432,306 +766,787 @@ export function generatorContinuation(
             ...span,
             kind: "assignment",
             target: id(resumeName),
-            value: continuation,
+            value: id(flatNext.dispatchName),
           },
         });
         statements.push({
           start: node.start,
           end: node.end,
           kind: "return",
-          expression: delegatedYield
-            ? transfer(id(resumeName))
-            : yieldNode.kind === "await"
+          expression:
+            yieldNode.kind === "await"
               ? outcome("await", "value", value)
               : asyncGenerator
                 ? outcome("yield", "value", value)
                 : outcome("yield", "result", iteratorResult(value)),
         });
-        transferred = true;
-        break;
+        return;
       }
-      const finalizer = node.kind === "try" ? node.finalizer : undefined;
-      if (node.kind === "try" && finalizer !== undefined && suspends(node)) {
-        const afterName = resumeName + "$after" + serial++;
-        const cleanupName = resumeName + "$cleanup" + serial++;
-        const pendingName = resumeName + "$pending" + serial++;
-        const returnName = resumeName + "$return" + serial++;
-        const throwName = resumeName + "$throw" + serial++;
-        statements.push(
-          bindStep(
-            afterName,
-            segment(nodes.slice(i + 1), true, following, targets, catcher),
+      const next = nextStep();
+      let continuation: Expression = delegatedYield
+        ? delegate(value, next)
+        : next;
+      if (
+        delegatedYield &&
+        (catcher !== undefined || targets.returned !== undefined)
+      ) {
+        const delegateName = resumeName + "$delegate" + serial++;
+        const resultName = resumeName + "$result" + serial++;
+        statements.push(bindStep(delegateName, continuation));
+        const delegated: Statement[] = [
+          bind(
+            resultName,
+            {
+              ...span,
+              kind: "named",
+              name: asyncGenerator
+                ? "AsyncGeneratorStepOutcome"
+                : "GeneratorStepOutcome",
+              arguments: instantiation(
+                asyncGenerator
+                  ? "AsyncGeneratorStepOutcome"
+                  : "GeneratorStepOutcome",
+              ),
+            },
+            {
+              ...span,
+              kind: "call",
+              callee: id(delegateName),
+              arguments: [id(kindName), id(inputName)],
+            },
           ),
-        );
-        // This factory is only called inside compiled code. A named local
-        // declaration lets the managed direct-call proof establish that fact.
-        const cleanupReturn: Statement = {
+        ];
+        if (targets.returned !== undefined)
+          delegated.push({
+            ...span,
+            kind: "if",
+            test: {
+              ...span,
+              kind: "binary",
+              operator: "===",
+              left: {
+                ...span,
+                kind: "member",
+                object: id(resultName),
+                property: "kind",
+              },
+              right: text("return"),
+            },
+            consequent: finishReturn(
+              {
+                ...span,
+                kind: "member",
+                object: id(resultName),
+                property: "value",
+              },
+              targets,
+            ),
+            alternate: undefined,
+          });
+        delegated.push({
           ...span,
           kind: "return",
-          expression: segment(
-            finalizer.statements,
+          expression: id(resultName),
+        });
+        continuation = step(delegated, catcher);
+      }
+      statements.push({
+        start: node.start,
+        end: node.end,
+        kind: "expression",
+        expression: {
+          ...span,
+          kind: "assignment",
+          target: id(resumeName),
+          value: continuation,
+        },
+      });
+      statements.push({
+        start: node.start,
+        end: node.end,
+        kind: "return",
+        expression: delegatedYield
+          ? transfer(id(resumeName))
+          : yieldNode.kind === "await"
+            ? outcome("await", "value", value)
+            : asyncGenerator
+              ? outcome("yield", "value", value)
+              : outcome("yield", "result", iteratorResult(value)),
+      });
+      return;
+    }
+    const finalizer = node.kind === "try" ? node.finalizer : undefined;
+    if (node.kind === "try" && finalizer !== undefined && suspends(node)) {
+      const afterName = resumeName + "$after" + serial++;
+      const cleanupName = resumeName + "$cleanup" + serial++;
+      const pendingName = resumeName + "$pending" + serial++;
+      const returnName = resumeName + "$return" + serial++;
+      const throwName = resumeName + "$throw" + serial++;
+      statements.push(bindStep(afterName, nextStep()));
+      // This factory is only called inside compiled code. A named local
+      // declaration lets the managed direct-call proof establish that fact.
+      const cleanupReturn: Statement = {
+        ...span,
+        kind: "return",
+        expression: segment(
+          finalizer.statements,
+          true,
+          id(pendingName),
+          targets,
+          catcher,
+        ),
+      };
+      const cleanupBody: BlockStatement = {
+        ...span,
+        kind: "block",
+        statements: [cleanupReturn],
+      };
+      statements.push({
+        ...span,
+        kind: "function",
+        name: cleanupName,
+        exported: false,
+        parameters: [{ ...span, name: pendingName, type: stepType() }],
+        returnType: stepType(),
+        body: cleanupBody,
+      });
+      statements.push(
+        bindStep(
+          returnName,
+          cleanupRoute(cleanupName, undefined, targets, catcher, "return"),
+        ),
+      );
+      statements.push(
+        bindStep(
+          throwName,
+          cleanupRoute(cleanupName, undefined, targets, catcher, "throw"),
+        ),
+      );
+      const cleanupLabels: LabelTarget[] = [];
+      for (const label of targets.labels) {
+        if (label === undefined) throw "GENERATOR_LABEL_INVARIANT";
+        cleanupLabels.push({
+          name: label.name,
+          exit: cleanupRoute(cleanupName, label.exit, targets, catcher, "next"),
+          head:
+            label.head === undefined
+              ? undefined
+              : cleanupRoute(cleanupName, label.head, targets, catcher, "next"),
+        });
+      }
+      const innerTargets: CompletionTargets = {
+        labels: cleanupLabels,
+        exit:
+          targets.exit === undefined
+            ? undefined
+            : cleanupRoute(cleanupName, targets.exit, targets, catcher, "next"),
+        head:
+          targets.head === undefined
+            ? undefined
+            : cleanupRoute(cleanupName, targets.head, targets, catcher, "next"),
+        returned: id(returnName),
+      };
+      const protectedNodes: Statement[] = [];
+      if (node.handler !== undefined)
+        protectedNodes.push({ ...node, finalizer: undefined });
+      else
+        for (const child of node.body.statements) {
+          if (child === undefined) throw "GENERATOR_FINALLY_INVARIANT";
+          protectedNodes.push(child);
+        }
+      const normal = cleanupRoute(
+        cleanupName,
+        id(afterName),
+        targets,
+        catcher,
+        "next",
+      );
+      statements.push(
+        invoke(
+          segment(protectedNodes, true, normal, innerTargets, id(throwName)),
+        ),
+      );
+      return;
+    }
+    const handler = node.kind === "try" ? node.handler : undefined;
+    if (
+      node.kind === "try" &&
+      node.finalizer === undefined &&
+      handler !== undefined &&
+      suspends(node)
+    ) {
+      const afterName = resumeName + "$after" + serial++;
+      const handlerName = resumeName + "$handler" + serial++;
+      statements.push(bindStep(afterName, nextStep()));
+      const handlerNodes: Statement[] = [];
+      const binding = handler.binding;
+      if (binding !== undefined) {
+        if (
+          binding.kind === "object-binding" ||
+          binding.kind === "array-binding"
+        )
+          throw "GENERATOR_CATCH_BINDING_INVARIANT";
+        handlerNodes.push({
+          ...span,
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              ...span,
+              name: binding.name,
+              type: named("unknown"),
+              initializer: id(inputName),
+            },
+          ],
+        });
+      }
+      for (const child of handler.body.statements) {
+        if (child === undefined) throw "GENERATOR_HANDLER_INVARIANT";
+        handlerNodes.push(child);
+      }
+      statements.push(
+        bindStep(
+          handlerName,
+          segment(handlerNodes, true, id(afterName), targets, catcher),
+        ),
+      );
+      statements.push(
+        invoke(
+          segment(
+            node.body.statements,
             true,
-            id(pendingName),
+            id(afterName),
             targets,
+            id(handlerName),
+          ),
+        ),
+      );
+      return;
+    }
+    if (node.kind === "switch" && suspends(node)) {
+      const afterName = resumeName + "$after" + serial++;
+      statements.push(bindStep(afterName, nextStep()));
+      const names: string[] = [];
+      for (
+        let clauseIndex = 0;
+        clauseIndex < node.clauses.length;
+        clauseIndex++
+      )
+        names.push(resumeName + "$clause" + serial++);
+      let next: Expression = id(afterName);
+      const clauseTargets: CompletionTargets = {
+        ...targets,
+        exit: id(afterName),
+      };
+      // Define fallthrough destinations before the clauses that reference them.
+      for (
+        let clauseIndex = node.clauses.length - 1;
+        clauseIndex >= 0;
+        clauseIndex--
+      ) {
+        const clause = node.clauses[clauseIndex];
+        const name = names[clauseIndex];
+        if (clause === undefined || name === undefined)
+          throw "GENERATOR_SWITCH_INVARIANT";
+        statements.push(
+          bindStep(
+            name,
+            segment(clause.statements, true, next, clauseTargets, catcher),
+          ),
+        );
+        next = id(name);
+      }
+      const clauses: SwitchClause[] = [];
+      for (
+        let clauseIndex = 0;
+        clauseIndex < node.clauses.length;
+        clauseIndex++
+      ) {
+        const clause = node.clauses[clauseIndex];
+        const name = names[clauseIndex];
+        if (clause === undefined || name === undefined)
+          throw "GENERATOR_SWITCH_INVARIANT";
+        clauses.push({ ...clause, statements: [invoke(id(name))] });
+      }
+      statements.push({ ...node, clauses });
+      statements.push(invoke(id(afterName)));
+      return;
+    }
+    if (unlabelled.kind === "while" && suspends(unlabelled)) {
+      const afterName = resumeName + "$exit" + serial++;
+      const headName = resumeName + "$head" + serial++;
+      statements.push(bindStep(afterName, nextStep()));
+      const loopBody = segment(
+        statementsOf(unlabelled.body),
+        true,
+        id(headName),
+        labelledTargets(
+          { ...targets, exit: id(afterName), head: id(headName) },
+          labels,
+          id(afterName),
+          id(headName),
+        ),
+        catcher,
+      );
+      const head = step(
+        [
+          {
+            ...span,
+            kind: "if",
+            test: {
+              ...span,
+              kind: "unary",
+              operator: "!",
+              operand: unlabelled.test,
+            },
+            consequent: invoke(id(afterName)),
+            alternate: undefined,
+          },
+          invoke(loopBody),
+        ],
+        catcher,
+      );
+      statements.push({
+        ...span,
+        kind: "variable",
+        mode: "let",
+        exported: false,
+        declarations: [
+          {
+            ...span,
+            name: headName,
+            type: stepType(),
+            initializer: head,
+          },
+        ],
+      });
+      statements.push(invoke(id(headName)));
+      return;
+    }
+    if (node.kind === "label" && suspends(node)) {
+      const afterName = resumeName + "$after" + serial++;
+      statements.push(bindStep(afterName, nextStep()));
+      const labelTargets = labelledTargets(
+        targets,
+        labels,
+        id(afterName),
+        undefined,
+      );
+      statements.push(
+        invoke(
+          segment(
+            statementsOf(unlabelled),
+            true,
+            id(afterName),
+            labelTargets,
             catcher,
           ),
-        };
-        const cleanupBody: BlockStatement = {
-          ...span,
-          kind: "block",
-          statements: [cleanupReturn],
-        };
-        statements.push({
-          ...span,
-          kind: "function",
-          name: cleanupName,
-          exported: false,
-          parameters: [{ ...span, name: pendingName, type: stepType() }],
-          returnType: stepType(),
-          body: cleanupBody,
-        });
+        ),
+      );
+      return;
+    }
+    if ((node.kind === "block" || node.kind === "if") && suspends(node)) {
+      const afterName = resumeName + "$after" + serial++;
+      statements.push(bindStep(afterName, nextStep()));
+      if (node.kind === "block") {
         statements.push(
-          bindStep(
-            returnName,
-            cleanupRoute(cleanupName, undefined, targets, catcher, "return"),
+          invoke(
+            segment(node.statements, true, id(afterName), targets, catcher),
           ),
         );
-        statements.push(
-          bindStep(
-            throwName,
-            cleanupRoute(cleanupName, undefined, targets, catcher, "throw"),
-          ),
-        );
-        const cleanupLabels: LabelTarget[] = [];
-        for (const label of targets.labels) {
-          if (label === undefined) throw "GENERATOR_LABEL_INVARIANT";
-          cleanupLabels.push({
-            name: label.name,
-            exit: cleanupRoute(
-              cleanupName,
-              label.exit,
-              targets,
-              catcher,
-              "next",
-            ),
-            head:
-              label.head === undefined
-                ? undefined
-                : cleanupRoute(
-                    cleanupName,
-                    label.head,
-                    targets,
-                    catcher,
-                    "next",
-                  ),
-          });
-        }
-        const innerTargets: CompletionTargets = {
-          labels: cleanupLabels,
-          exit:
-            targets.exit === undefined
-              ? undefined
-              : cleanupRoute(
-                  cleanupName,
-                  targets.exit,
-                  targets,
-                  catcher,
-                  "next",
-                ),
-          head:
-            targets.head === undefined
-              ? undefined
-              : cleanupRoute(
-                  cleanupName,
-                  targets.head,
-                  targets,
-                  catcher,
-                  "next",
-                ),
-          returned: id(returnName),
-        };
-        const protectedNodes: Statement[] = [];
-        if (node.handler !== undefined)
-          protectedNodes.push({ ...node, finalizer: undefined });
-        else
-          for (const child of node.body.statements) {
-            if (child === undefined) throw "GENERATOR_FINALLY_INVARIANT";
-            protectedNodes.push(child);
-          }
-        const normal = cleanupRoute(
-          cleanupName,
+      } else {
+        const consequent = segment(
+          statementsOf(node.consequent),
+          true,
           id(afterName),
           targets,
           catcher,
-          "next",
         );
-        statements.push(
-          invoke(
-            segment(protectedNodes, true, normal, innerTargets, id(throwName)),
-          ),
-        );
-        transferred = true;
-        break;
-      }
-      const handler = node.kind === "try" ? node.handler : undefined;
-      if (
-        node.kind === "try" &&
-        node.finalizer === undefined &&
-        handler !== undefined &&
-        suspends(node)
-      ) {
-        const afterName = resumeName + "$after" + serial++;
-        const handlerName = resumeName + "$handler" + serial++;
-        statements.push(
-          bindStep(
-            afterName,
-            segment(nodes.slice(i + 1), true, following, targets, catcher),
-          ),
-        );
-        const handlerNodes: Statement[] = [];
-        const binding = handler.binding;
-        if (binding !== undefined) {
-          if (
-            binding.kind === "object-binding" ||
-            binding.kind === "array-binding"
-          )
-            throw "GENERATOR_CATCH_BINDING_INVARIANT";
-          handlerNodes.push({
-            ...span,
-            kind: "variable",
-            mode: "const",
-            exported: false,
-            declarations: [
-              {
-                ...span,
-                name: binding.name,
-                type: named("unknown"),
-                initializer: id(inputName),
-              },
-            ],
-          });
-        }
-        for (const child of handler.body.statements) {
-          if (child === undefined) throw "GENERATOR_HANDLER_INVARIANT";
-          handlerNodes.push(child);
-        }
-        statements.push(
-          bindStep(
-            handlerName,
-            segment(handlerNodes, true, id(afterName), targets, catcher),
-          ),
-        );
-        statements.push(
-          invoke(
-            segment(
-              node.body.statements,
-              true,
-              id(afterName),
-              targets,
-              id(handlerName),
-            ),
-          ),
-        );
-        transferred = true;
-        break;
-      }
-      if (node.kind === "switch" && suspends(node)) {
-        const afterName = resumeName + "$after" + serial++;
-        statements.push(
-          bindStep(
-            afterName,
-            segment(nodes.slice(i + 1), true, following, targets, catcher),
-          ),
-        );
-        const names: string[] = [];
-        for (
-          let clauseIndex = 0;
-          clauseIndex < node.clauses.length;
-          clauseIndex++
-        )
-          names.push(resumeName + "$clause" + serial++);
-        let next: Expression = id(afterName);
-        const clauseTargets: CompletionTargets = {
-          ...targets,
-          exit: id(afterName),
-        };
-        // Define fallthrough destinations before the clauses that reference them.
-        for (
-          let clauseIndex = node.clauses.length - 1;
-          clauseIndex >= 0;
-          clauseIndex--
-        ) {
-          const clause = node.clauses[clauseIndex];
-          const name = names[clauseIndex];
-          if (clause === undefined || name === undefined)
-            throw "GENERATOR_SWITCH_INVARIANT";
-          statements.push(
-            bindStep(
-              name,
-              segment(clause.statements, true, next, clauseTargets, catcher),
-            ),
-          );
-          next = id(name);
-        }
-        const clauses: SwitchClause[] = [];
-        for (
-          let clauseIndex = 0;
-          clauseIndex < node.clauses.length;
-          clauseIndex++
-        ) {
-          const clause = node.clauses[clauseIndex];
-          const name = names[clauseIndex];
-          if (clause === undefined || name === undefined)
-            throw "GENERATOR_SWITCH_INVARIANT";
-          clauses.push({ ...clause, statements: [invoke(id(name))] });
-        }
-        statements.push({ ...node, clauses });
-        statements.push(invoke(id(afterName)));
-        transferred = true;
-        break;
-      }
-      if (unlabelled.kind === "while" && suspends(unlabelled)) {
-        const afterName = resumeName + "$exit" + serial++;
-        const headName = resumeName + "$head" + serial++;
-        const after = segment(
-          nodes.slice(i + 1),
+        const alternate = segment(
+          statementsOf(node.alternate),
           true,
-          following,
+          id(afterName),
           targets,
           catcher,
         );
-        statements.push(bindStep(afterName, after));
-        const loopBody = segment(
-          statementsOf(unlabelled.body),
-          true,
-          id(headName),
-          labelledTargets(
-            { ...targets, exit: id(afterName), head: id(headName) },
-            labels,
-            id(afterName),
-            id(headName),
-          ),
-          catcher,
-        );
-        const head = step(
-          [
-            {
-              ...span,
-              kind: "if",
-              test: {
-                ...span,
-                kind: "unary",
-                operator: "!",
-                operand: unlabelled.test,
-              },
-              consequent: invoke(id(afterName)),
-              alternate: undefined,
-            },
-            invoke(loopBody),
-          ],
-          catcher,
-        );
         statements.push({
+          ...node,
+          consequent: invoke(consequent),
+          alternate: invoke(alternate),
+        });
+      }
+      return;
+    }
+    void following;
+    throw "GENERATOR_TERMINATOR_INVARIANT";
+  }
+
+  function segmentFromRuns(
+    runs: readonly SegmentRun[],
+    following: Expression | undefined,
+    targets: CompletionTargets,
+    catcher: Expression | undefined,
+  ): Expression {
+    if (runs.length === 0) {
+      return step(
+        [
+          following === undefined
+            ? returned(id("undefined"))
+            : invoke(following),
+        ],
+        catcher,
+      );
+    }
+    // Single-run segments need no state machine wrapper.
+    if (runs.length === 1) {
+      const only = runs[0];
+      if (only === undefined) throw "GENERATOR_SEGMENT_INVARIANT";
+      const statements: Statement[] = [];
+      if (!only.initial) {
+        statements.push(
+          completionTest("throw", {
+            ...span,
+            kind: "throw",
+            expression: id(inputName),
+          }),
+        );
+        statements.push(
+          completionTest("return", finishReturn(id(inputName), targets)),
+        );
+      }
+      for (const stmt of only.prefix) statements.push(statement(stmt, targets));
+      if (only.terminator !== undefined) {
+        emitTerminator(
+          only.terminator,
+          statements,
+          following,
+          targets,
+          catcher,
+          () => following ?? step([returned(id("undefined"))], catcher),
+        );
+      } else {
+        statements.push(
+          following === undefined
+            ? returned(id("undefined"))
+            : invoke(following),
+        );
+      }
+      return step(statements, catcher);
+    }
+
+    // Compute identifier references in each run and suffix unions across runs.
+    const usedIn: Set<string>[] = [];
+    const declaredCount = new Map<string, number>();
+    for (let j = 0; j < runs.length; j++) {
+      const run = runs[j];
+      if (run === undefined) throw "GENERATOR_SEGMENT_INVARIANT";
+      const refs = new Set<string>();
+      for (const stmt of run.prefix) {
+        collectStatementIdentifiers(stmt, refs);
+        if (stmt.kind === "variable") {
+          for (const decl of stmt.declarations) {
+            const simple = decl === undefined ? undefined : simpleBinding(decl);
+            if (simple !== undefined)
+              declaredCount.set(
+                simple.name,
+                (declaredCount.get(simple.name) ?? 0) + 1,
+              );
+          }
+        } else if (stmt.kind === "function") {
+          declaredCount.set(stmt.name, (declaredCount.get(stmt.name) ?? 0) + 1);
+        }
+      }
+      if (run.terminator !== undefined)
+        collectStatementIdentifiers(run.terminator, refs);
+      usedIn.push(refs);
+    }
+    const usedAfter: Set<string>[] = new Array(runs.length);
+    let suffix = new Set<string>();
+    for (let j = runs.length - 1; j >= 0; j--) {
+      usedAfter[j] = suffix;
+      const current = usedIn[j];
+      if (current !== undefined && current.size > 0) {
+        const next = new Set<string>(suffix);
+        for (const name of current) next.add(name);
+        suffix = next;
+      }
+    }
+
+    // Find the longest flat prefix of runs whose cross-run bindings can be
+    // hoisted into one shared state-machine scope; split only at a rare
+    // non-hoistable cross-run binding (e.g. a non-primitive inferred local).
+    const hoistedDecls: Statement[] = [];
+    const hoistedNames = new Set<string>();
+    const rewrittenPrefixes: Statement[][] = [];
+    let groupEnd = runs.length;
+
+    for (let j = 0; j < runs.length; j++) {
+      const run = runs[j];
+      const liveAfter = usedAfter[j];
+      if (run === undefined || liveAfter === undefined)
+        throw "GENERATOR_SEGMENT_INVARIANT";
+      let barrier = false;
+      const runHoisted: Statement[] = [];
+      const runHoistedNames: string[] = [];
+      const prefixOut: Statement[] = [];
+      if (j < runs.length - 1) {
+        for (const stmt of run.prefix) {
+          if (stmt.kind === "function" && liveAfter.has(stmt.name)) {
+            barrier = true;
+            break;
+          }
+          if (stmt.kind === "variable") {
+            let needsRewrite = false;
+            for (const decl of stmt.declarations) {
+              if (decl === undefined) continue;
+              const simple = simpleBinding(decl);
+              if (simple === undefined) {
+                barrier = true;
+                break;
+              }
+              if (liveAfter.has(simple.name)) {
+                if (
+                  declaredCount.get(simple.name) !== 1 ||
+                  hoistedNames.has(simple.name) ||
+                  hoistedDefault(simple) === undefined
+                ) {
+                  barrier = true;
+                  break;
+                }
+                needsRewrite = true;
+              }
+            }
+            if (barrier) break;
+            if (needsRewrite) {
+              for (const decl of stmt.declarations) {
+                const simple =
+                  decl === undefined ? undefined : simpleBinding(decl);
+                if (simple === undefined) continue;
+                if (liveAfter.has(simple.name)) {
+                  const info = hoistedDefault(simple);
+                  if (info === undefined) throw "GENERATOR_HOIST_INVARIANT";
+                  runHoistedNames.push(simple.name);
+                  runHoisted.push({
+                    ...span,
+                    kind: "variable",
+                    mode: "let",
+                    exported: false,
+                    declarations: [
+                      {
+                        ...span,
+                        name: simple.name,
+                        ...(simple.capture === undefined
+                          ? {}
+                          : { capture: simple.capture }),
+                        type: info.type,
+                        initializer: info.value,
+                      },
+                    ],
+                  });
+                  if (simple.initializer !== undefined) {
+                    prefixOut.push({
+                      start: simple.start,
+                      end: simple.end,
+                      kind: "expression",
+                      expression: {
+                        ...span,
+                        kind: "assignment",
+                        target: id(simple.name),
+                        value: simple.initializer,
+                      },
+                    });
+                  }
+                } else {
+                  prefixOut.push(
+                    statement({ ...stmt, declarations: [simple] }, targets),
+                  );
+                }
+              }
+              continue;
+            }
+          }
+          prefixOut.push(statement(stmt, targets));
+        }
+      } else {
+        for (const stmt of run.prefix) prefixOut.push(statement(stmt, targets));
+      }
+
+      if (barrier) {
+        // Keep this run's original prefix so its non-hoistable binding stays in
+        // lexical scope for the nested continuation of runs[j + 1 ..].
+        const originalPrefix: Statement[] = [];
+        for (const stmt of run.prefix)
+          originalPrefix.push(statement(stmt, targets));
+        rewrittenPrefixes.push(originalPrefix);
+        groupEnd = j + 1;
+        break;
+      }
+      for (const name of runHoistedNames) hoistedNames.add(name);
+      for (const declStmt of runHoisted) hoistedDecls.push(declStmt);
+      rewrittenPrefixes.push(prefixOut);
+    }
+
+    // If the very first run hit a barrier, emit a direct step without a switch
+    // and flatten the remaining runs inside its continuation.
+    if (groupEnd === 1) {
+      const first = runs[0];
+      const prefix = rewrittenPrefixes[0];
+      if (first === undefined || prefix === undefined)
+        throw "GENERATOR_SEGMENT_INVARIANT";
+      const statements: Statement[] = [];
+      if (!first.initial) {
+        statements.push(
+          completionTest("throw", {
+            ...span,
+            kind: "throw",
+            expression: id(inputName),
+          }),
+        );
+        statements.push(
+          completionTest("return", finishReturn(id(inputName), targets)),
+        );
+      }
+      for (const stmt of prefix) statements.push(stmt);
+      if (first.terminator === undefined) throw "GENERATOR_BARRIER_INVARIANT";
+      emitTerminator(
+        first.terminator,
+        statements,
+        following,
+        targets,
+        catcher,
+        () => segmentFromRuns(runs.slice(1), following, targets, catcher),
+      );
+      return step(statements, catcher);
+    }
+
+    // Emit one flat switch-based state machine for runs[0 .. groupEnd - 1].
+    const stateName = resumeName + "$state" + serial++;
+    const dispatchName = resumeName + "$dispatch" + serial++;
+    const clauses: SwitchClause[] = [];
+
+    for (let j = 0; j < groupEnd; j++) {
+      const run = runs[j];
+      const prefix = rewrittenPrefixes[j];
+      if (run === undefined || prefix === undefined)
+        throw "GENERATOR_SEGMENT_INVARIANT";
+      const bodyStatements: Statement[] = [];
+      if (!run.initial) {
+        bodyStatements.push(
+          completionTest("throw", {
+            ...span,
+            kind: "throw",
+            expression: id(inputName),
+          }),
+        );
+        bodyStatements.push(
+          completionTest("return", finishReturn(id(inputName), targets)),
+        );
+      }
+      for (const stmt of prefix) bodyStatements.push(stmt);
+      if (run.terminator !== undefined) {
+        const hasMoreInGroup = j + 1 < groupEnd;
+        const hasBarrierTail = j + 1 === groupEnd && groupEnd < runs.length;
+        emitTerminator(
+          run.terminator,
+          bodyStatements,
+          following,
+          targets,
+          catcher,
+          () =>
+            hasMoreInGroup
+              ? resumeAt(stateName, dispatchName, j + 1)
+              : hasBarrierTail
+                ? segmentFromRuns(
+                    runs.slice(groupEnd),
+                    following,
+                    targets,
+                    catcher,
+                  )
+                : (following ?? step([returned(id("undefined"))], catcher)),
+          hasMoreInGroup
+            ? { stateName, dispatchName, nextIndex: j + 1 }
+            : undefined,
+        );
+      } else {
+        bodyStatements.push(
+          following === undefined
+            ? returned(id("undefined"))
+            : invoke(following),
+        );
+      }
+      clauses.push({
+        ...span,
+        test: j === groupEnd - 1 ? undefined : numberLiteral(j),
+        statements: [
+          {
+            ...span,
+            kind: "block",
+            statements: bodyStatements,
+          },
+        ],
+      });
+    }
+
+    let dispatchBodyStatements: Statement[] = [
+      {
+        ...span,
+        kind: "switch",
+        expression: id(stateName),
+        clauses,
+      },
+      returned(id("undefined")),
+    ];
+    if (catcher !== undefined) {
+      const caught = resumeName + "$caught" + serial++;
+      dispatchBodyStatements = [
+        {
+          ...span,
+          kind: "try",
+          body: { ...span, kind: "block", statements: dispatchBodyStatements },
+          handler: {
+            ...span,
+            binding: {
+              ...span,
+              name: caught,
+              type: named("unknown"),
+              initializer: undefined,
+            },
+            body: {
+              ...span,
+              kind: "block",
+              statements: [invoke(catcher, "throw", id(caught))],
+            },
+          },
+          finalizer: undefined,
+        },
+      ];
+    }
+    const dispatchFunction: Statement = {
+      ...span,
+      kind: "function",
+      name: dispatchName,
+      exported: false,
+      parameters: [
+        { ...span, name: kindName, type: named("GeneratorResumeKind") },
+        { ...span, name: inputName, type: named("unknown") },
+      ],
+      returnType: {
+        ...span,
+        kind: "named",
+        name: asyncGenerator
+          ? "AsyncGeneratorStepOutcome"
+          : "GeneratorStepOutcome",
+        arguments: instantiation(
+          asyncGenerator ? "AsyncGeneratorStepOutcome" : "GeneratorStepOutcome",
+        ),
+      },
+      body: { ...span, kind: "block", statements: dispatchBodyStatements },
+    };
+
+    return step(
+      [
+        {
           ...span,
           kind: "variable",
           mode: "let",
@@ -739,94 +1554,33 @@ export function generatorContinuation(
           declarations: [
             {
               ...span,
-              name: headName,
-              type: stepType(),
-              initializer: head,
+              name: stateName,
+              type: named("number"),
+              initializer: numberLiteral(0),
             },
           ],
-        });
-        statements.push(invoke(id(headName)));
-        transferred = true;
-        break;
-      }
-      if (node.kind === "label" && suspends(node)) {
-        const afterName = resumeName + "$after" + serial++;
-        statements.push(
-          bindStep(
-            afterName,
-            segment(nodes.slice(i + 1), true, following, targets, catcher),
-          ),
-        );
-        const labelTargets = labelledTargets(
-          targets,
-          labels,
-          id(afterName),
-          undefined,
-        );
-        statements.push(
-          invoke(
-            segment(
-              statementsOf(unlabelled),
-              true,
-              id(afterName),
-              labelTargets,
-              catcher,
-            ),
-          ),
-        );
-        transferred = true;
-        break;
-      }
-      if ((node.kind === "block" || node.kind === "if") && suspends(node)) {
-        const afterName = resumeName + "$after" + serial++;
-        const after = segment(
-          nodes.slice(i + 1),
-          true,
-          following,
-          targets,
-          catcher,
-        );
-        statements.push(bindStep(afterName, after));
-        if (node.kind === "block") {
-          statements.push(
-            invoke(
-              segment(node.statements, true, id(afterName), targets, catcher),
-            ),
-          );
-        } else {
-          const consequent = segment(
-            statementsOf(node.consequent),
-            true,
-            id(afterName),
-            targets,
-            catcher,
-          );
-          const alternate = segment(
-            statementsOf(node.alternate),
-            true,
-            id(afterName),
-            targets,
-            catcher,
-          );
-          statements.push({
-            ...node,
-            consequent: invoke(consequent),
-            alternate: invoke(alternate),
-          });
-        }
-        transferred = true;
-        break;
-      }
-      statements.push(statement(node, targets));
-    }
-    if (!transferred) {
-      // A terminal scope may have no remaining statements (for example the
-      // continuation after a final try/finally). It still completes the generator.
-      statements.push(
-        following === undefined ? returned(id("undefined")) : invoke(following),
-      );
-    }
-    return step(statements, catcher);
+        },
+        ...hoistedDecls,
+        dispatchFunction,
+        invoke(id(dispatchName), id(kindName), id(inputName)),
+      ],
+      undefined,
+    );
+  }
+
+  function segment(
+    nodes: readonly Statement[],
+    initial: boolean,
+    following: Expression | undefined,
+    targets: CompletionTargets,
+    catcher: Expression | undefined,
+  ): Expression {
+    return segmentFromRuns(
+      splitRuns(nodes, initial),
+      following,
+      targets,
+      catcher,
+    );
   }
   /** Capture the pending completion before entering cleanup. The finalizer's
    * own abrupt completions use the enclosing targets and replace this one. */

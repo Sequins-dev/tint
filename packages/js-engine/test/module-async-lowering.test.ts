@@ -62,7 +62,7 @@ test("module lowering preserves its caller-policy shape through nested async bod
     ],
     [
       "export async function f(){return await 1;}",
-      "cb37125d9fac26120972849501c22b80f1a3a9225fb81c17f444e36381aa3ce7",
+      "fdf01162a97ea832dbc7babd4b9dc243605c42169351d234259a3779e24191af",
     ],
     [
       'export const C=class {["x"](){return 1;}};',
@@ -111,8 +111,16 @@ test("a long nested await expression lowers without expanding one continuation p
   lower("export const result=" + "await ".repeat(100) + "7;");
 });
 
-test("unflattened distinct suspension segments retain the shared compile limit", () => {
-  const source = "await 0;".repeat(100),
+test("sequential distinct suspension segments flatten without hitting the nesting limit", () => {
+  const source = "await 0;".repeat(500),
+    parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok);
+  const result = lowerSourceTextModule(parsed.value, source);
+  assert.equal(result.ok, true);
+});
+
+test("genuinely deep lexical suspension nesting retains the shared compile limit", () => {
+  const source = "try { ".repeat(50) + "await 0;" + " } finally {}".repeat(50),
     parsed = parseModule(createSourceTextView(source));
   assert.ok(parsed.ok);
   const result = lowerSourceTextModule(parsed.value, source);

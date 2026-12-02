@@ -73,7 +73,7 @@ test("import-free lowering retains the caller-policy output contract", () => {
     [
       "async function g(){ await x; } function* k(){ yield 1; }",
       false,
-      "2e2c757a3171dd9c",
+      "2fff4c10c53d5f98",
     ],
     ["new (f())(1); x = y ?? z;", false, "57eb40c98ab3fbc3"],
     ['eval("1");', false, "f6659e7393781f6d"],
@@ -84,7 +84,7 @@ test("import-free lowering retains the caller-policy output contract", () => {
       "3bd985f9da6c2b0e",
     ],
     ['import {x} from "./x"; export default x;', true, "67c98bacde752d99"],
-    ["export async function g(){ await 1; }", true, "5a15686803d9c6d7"],
+    ["export async function g(){ await 1; }", true, "3232dfc72920744d"],
     ["export const o = {a(){ return this?.b; }};", true, "c71d778ab59bbf26"],
   ];
   for (const [source, module, hash] of cases) {
