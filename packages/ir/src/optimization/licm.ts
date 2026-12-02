@@ -1,11 +1,16 @@
 import {
   blockSuccessors,
+  effectAllocate,
   effectInvoke,
+  effectThrow,
+  effectUnknown,
+  effectWriteHeap,
   instructionEffects,
   instructionMayThrow,
   instructionResult,
   naturalLoops,
   recordReadsKept,
+  summarizeEffects,
   visitInstructionOperands,
   visitTerminatorOperands,
   type Block,
@@ -107,12 +112,15 @@ export function hoistLoopInvariants(
   module: ModuleIR,
   budget: number,
   remarks?: RemarkSink,
+  callEffects?: Uint32Array,
 ): InvariantMotion | undefined {
   let visited = 0,
     hoisted = 0,
     redone = 0,
-    current = fn;
-  for (let round = 0; round < 8; round++) {
+    current = dropDeadRecordReads(fn);
+  let effects: Uint32Array | undefined = callEffects;
+  let effectsComputed = callEffects !== undefined;
+  for (let round = 0; round < 16; round++) {
     // Remarks wait for the round that is kept.
     const pending: OptimizationRemark[] = [];
     const sink: RemarkSink | undefined =
@@ -121,7 +129,18 @@ export function hoistLoopInvariants(
         : (remark) => {
             pending.push(remark);
           };
-    let result = hoistRound(current, module, budget - visited, sink, true);
+    if (!effectsComputed && hasDirectCall(current)) {
+      effects = summarizeEffects(module, Math.max(1, budget - visited));
+      effectsComputed = true;
+    }
+    let result = hoistRound(
+      current,
+      module,
+      budget - visited,
+      sink,
+      true,
+      effects,
+    );
     if (result === undefined) return undefined;
     visited += result.visited;
     if (result.hoisted === 0) {
@@ -143,7 +162,14 @@ export function hoistLoopInvariants(
             String(round + 1) +
             " redone without moving checked reads: a moved check left a direct record read unproven",
         });
-      result = hoistRound(current, module, budget - visited, sink, false);
+      result = hoistRound(
+        current,
+        module,
+        budget - visited,
+        sink,
+        false,
+        effects,
+      );
       if (result === undefined) return undefined;
       visited += result.visited;
       if (result.hoisted === 0 || !recordReadsKept(current, result.fn)) {
@@ -156,6 +182,92 @@ export function hoistLoopInvariants(
     current = result.fn;
   }
   return { fn: current, visited, hoisted, redone };
+}
+
+function hasDirectCall(fn: FunctionIR): boolean {
+  for (const block of fn.blocks) {
+    if (block === undefined) continue;
+    for (const op of block.instructions)
+      if (op !== undefined && op.kind === "call") return true;
+  }
+  return false;
+}
+
+/** Drop pure `record-read` instructions whose only use is a store into a slot
+ * never read anywhere in `fn`, so dead proven reads left by
+ * `lower-proven-record-reads` do not pin layout checks inside loops. */
+function dropDeadRecordReads(fn: FunctionIR): FunctionIR {
+  let hasRecordRead = false;
+  const slotUsed = new Uint8Array(fn.slots.length);
+  for (const block of fn.blocks) {
+    if (block === undefined) continue;
+    const term = block.terminator;
+    if (
+      (term.kind === "record" ||
+        term.kind === "record-cell" ||
+        term.kind === "cell") &&
+      term.operation !== "read"
+    )
+      slotUsed[term.slot] = 1;
+    for (const op of block.instructions) {
+      if (op === undefined) continue;
+      if (op.kind === "load") slotUsed[op.slot] = 1;
+      else if (op.kind === "record-read") hasRecordRead = true;
+    }
+  }
+  if (!hasRecordRead) return fn;
+  let changed = false;
+  const blocks: Block[] = [];
+  for (const block of fn.blocks) {
+    if (block === undefined) throw "licm block invariant";
+    const uses = new Map<number, number>();
+    const addUse = (v: number): void => {
+      uses.set(v, (uses.get(v) ?? 0) + 1);
+    };
+    const deadReads = new Set<number>();
+    for (const op of block.instructions) {
+      if (op === undefined) continue;
+      if (op.kind === "record-read") deadReads.add(op.id);
+      visitInstructionOperands(op, addUse);
+    }
+    if (deadReads.size === 0) {
+      blocks.push(block);
+      continue;
+    }
+    visitTerminatorOperands(block.terminator, addUse);
+    const deadStoreAt = new Set<number>();
+    const removableReadIds = new Set<number>();
+    for (let i = 0; i < block.instructions.length; i++) {
+      const op = block.instructions[i];
+      if (op === undefined) continue;
+      if (
+        op.kind === "store" &&
+        slotUsed[op.slot] !== 1 &&
+        deadReads.has(op.value) &&
+        uses.get(op.value) === 1
+      ) {
+        deadStoreAt.add(i);
+        removableReadIds.add(op.value);
+      }
+    }
+    for (const id of deadReads)
+      if ((uses.get(id) ?? 0) === 0) removableReadIds.add(id);
+    if (removableReadIds.size === 0) {
+      blocks.push(block);
+      continue;
+    }
+    changed = true;
+    const instructions: Instruction[] = [];
+    for (let i = 0; i < block.instructions.length; i++) {
+      if (deadStoreAt.has(i)) continue;
+      const op = block.instructions[i];
+      if (op === undefined) continue;
+      if (op.kind === "record-read" && removableReadIds.has(op.id)) continue;
+      instructions.push(op);
+    }
+    blocks.push({ ...block, instructions });
+  }
+  return changed ? { ...fn, blocks } : fn;
 }
 function flush(
   pending: readonly OptimizationRemark[],
@@ -179,6 +291,7 @@ function hoistRound(
   remarks: RemarkSink | undefined,
   /** Whether checked reads may move (see hoistLoopInvariants). */
   readHoists: boolean,
+  callEffects: Uint32Array | undefined,
 ): RoundMotion | undefined {
   const forest = naturalLoops(fn, budget);
   if (forest === undefined) return undefined;
@@ -315,6 +428,7 @@ function hoistRound(
       proofs,
       formatterCache,
       remarks,
+      callEffects,
     );
     if (motion === undefined) return undefined;
     visited += motion.visited;
@@ -381,13 +495,14 @@ function readHoistRefusal(
   originProven: boolean,
   unconditional: boolean,
   objectInvariant: boolean,
-  trappingFailure: boolean,
+  failureHoistable: boolean,
+  fieldUnwritten: boolean,
   field: RecordField | undefined,
 ): string {
   if (field === undefined) return "unknown field";
-  if (field.mutable) return "field is mutable";
+  if (!fieldUnwritten) return "field may be written in loop";
   if (!objectInvariant) return "object is not loop invariant";
-  if (!trappingFailure) return "failed check does not trap";
+  if (!failureHoistable) return "failed check cannot be hoisted safely";
   if (!unconditional)
     return "not executed unconditionally on every loop iteration";
   if (!readHoists)
@@ -398,6 +513,181 @@ function readHoistRefusal(
   if (originProven)
     return "an unchecked access relies on this check's layout proof";
   return "not selected";
+}
+
+interface PureLoopEntryGuard {
+  readonly condition: number;
+  readonly bodyIsConsequent: boolean;
+  readonly exitTarget: number;
+  readonly instructions: readonly Instruction[];
+  readonly start: number;
+  readonly end: number;
+}
+
+interface InvariantSlotDef {
+  readonly defBlockId: number;
+  readonly valueId: number;
+  readonly defInvariant: ReadonlyMap<number, Instruction>;
+  readonly defForwarded: ReadonlyMap<number, InvariantSlotDef>;
+}
+
+function isSimpleThrowBlock(block: Block | undefined): boolean {
+  if (
+    block === undefined ||
+    block.exception !== undefined ||
+    block.terminator.kind !== "throw"
+  )
+    return false;
+  for (const op of block.instructions) {
+    if (op === undefined) return false;
+    if (
+      op.kind !== "string-literal" &&
+      op.kind !== "error-new" &&
+      op.kind !== "general-wrap" &&
+      op.kind !== "constant"
+    )
+      return false;
+  }
+  return true;
+}
+
+function isCloneableHeaderOp(op: Instruction, lengthsChange: boolean): boolean {
+  switch (op.kind) {
+    case "constant":
+    case "load":
+    case "binary":
+    case "unary":
+    case "string-length":
+    case "string-two-byte":
+    case "function-environment":
+    case "reference-value":
+      return true;
+    case "array-length":
+      return !lengthsChange;
+    default:
+      return false;
+  }
+}
+
+/** Matches a pure, non-storing loop header ending in an exit branch so a
+ * throwing loop-invariant read can move into a guarded preheader entered only
+ * when the loop runs at least one iteration. */
+function matchPureLoopEntryGuard(
+  loop: NaturalLoop,
+  byId: ReadonlyMap<number, Block>,
+  lengthsChange: boolean,
+): PureLoopEntryGuard | undefined {
+  const header = byId.get(loop.header);
+  if (header === undefined || header.exception !== undefined) return undefined;
+  const term = header.terminator;
+  if (term.kind !== "branch") return undefined;
+  const bodyIn = loop.body.has(term.consequent);
+  const altIn = loop.body.has(term.alternate);
+  if (bodyIn === altIn) return undefined;
+  for (const op of header.instructions) {
+    if (op === undefined || !isCloneableHeaderOp(op, lengthsChange))
+      return undefined;
+  }
+  return {
+    condition: term.condition,
+    bodyIsConsequent: bodyIn,
+    exitTarget: bodyIn ? term.alternate : term.consequent,
+    instructions: header.instructions,
+    start: term.start,
+    end: term.end,
+  };
+}
+
+/** Whether no observable effect, exception handler, or intervening checked
+ * terminator can occur between entering the loop body from `loop.header` and
+ * reaching `targetId`'s terminator. Caller must also check `mustReachBeforeExit`. */
+function noEffectsBefore(
+  loop: NaturalLoop,
+  targetId: number,
+  byId: ReadonlyMap<number, Block>,
+): boolean {
+  const target = byId.get(targetId);
+  if (target === undefined || target.exception !== undefined) return false;
+  for (const op of target.instructions) {
+    if (
+      op === undefined ||
+      (instructionEffects(op) &
+        (effectThrow | effectWriteHeap | effectInvoke | effectAllocate)) !==
+        0
+    )
+      return false;
+  }
+  if (targetId === loop.header) return true;
+  const header = byId.get(loop.header);
+  if (header === undefined || header.exception !== undefined) return false;
+  const seen = new Set<number>();
+  const queue: number[] = [];
+  for (const next of blockSuccessors(header)) {
+    if (next === undefined || !loop.body.has(next)) continue;
+    if (next === targetId) continue;
+    if (next === loop.header) return false;
+    if (!seen.has(next)) {
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const id = queue[cursor];
+    if (id === undefined) continue;
+    const block = byId.get(id);
+    if (block === undefined || block.exception !== undefined) return false;
+    for (const op of block.instructions) {
+      if (
+        op === undefined ||
+        (instructionEffects(op) &
+          (effectThrow | effectWriteHeap | effectInvoke | effectAllocate)) !==
+          0
+      )
+        return false;
+    }
+    const term = block.terminator;
+    if (term.kind !== "jump" && term.kind !== "branch") return false;
+    for (const next of blockSuccessors(block)) {
+      if (next === undefined || next === targetId) continue;
+      if (next === loop.header || !loop.body.has(next)) return false;
+      if (!seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return true;
+}
+
+/** Whether `domId` strictly dominates `useId` within `loop.body`. */
+function dominatesInLoop(
+  loop: NaturalLoop,
+  domId: number,
+  useId: number,
+  byId: ReadonlyMap<number, Block>,
+): boolean {
+  if (domId === useId) return false;
+  if (domId === loop.header) return true;
+  if (useId === loop.header) return false;
+  const seen = new Set<number>();
+  seen.add(loop.header);
+  const queue: number[] = [loop.header];
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const id = queue[cursor];
+    if (id === undefined) continue;
+    const block = byId.get(id);
+    if (block === undefined) continue;
+    for (const next of blockSuccessors(block)) {
+      if (next === undefined || next === domId || !loop.body.has(next))
+        continue;
+      if (next === useId) return false;
+      if (!seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return true;
 }
 interface RecordProof {
   readonly provenOrigins: ReadonlySet<number>;
@@ -760,6 +1050,55 @@ function matchNumberStringDiamond(
   };
 }
 
+function cloneInvariantValue(
+  value: number,
+  table: ReadonlyMap<number, Instruction>,
+  forwarded: ReadonlyMap<number, InvariantSlotDef>,
+  targetCode: Instruction[],
+  targetMoved: Map<number, number>,
+  newValue: () => number,
+): number {
+  const existing = targetMoved.get(value);
+  if (existing !== undefined) return existing;
+  const fwd = forwarded.get(value);
+  if (fwd !== undefined) {
+    const fresh = cloneInvariantValue(
+      fwd.valueId,
+      fwd.defInvariant,
+      fwd.defForwarded,
+      targetCode,
+      new Map<number, number>(),
+      newValue,
+    );
+    targetMoved.set(value, fresh);
+    return fresh;
+  }
+  const op = table.get(value);
+  if (op === undefined) throw "licm clone invariant";
+  const operands: number[] = [];
+  visitInstructionOperands(op, (operand: number): void => {
+    operands.push(operand);
+  });
+  const remap = new Map<number, number>();
+  for (const operand of operands)
+    if (operand !== undefined)
+      remap.set(
+        operand,
+        cloneInvariantValue(
+          operand,
+          table,
+          forwarded,
+          targetCode,
+          targetMoved,
+          newValue,
+        ),
+      );
+  const fresh = newValue();
+  targetCode.push(renamed(op, fresh, remap));
+  targetMoved.set(value, fresh);
+  return fresh;
+}
+
 function hoistLoop(
   loop: NaturalLoop,
   preheader: Block,
@@ -774,6 +1113,7 @@ function hoistLoop(
   proofs: RecordProof,
   formatterCache: Map<number, boolean>,
   remarks: RemarkSink | undefined,
+  callEffects: Uint32Array | undefined,
 ): LoopMotion | undefined {
   let visited = 0;
   // Instructions appended to the preheader, and the value each moved
@@ -788,18 +1128,131 @@ function hoistLoop(
     preheaderSplit = false;
   const { provenOrigins, unknownProven, readHoists } = proofs;
   let lengthsChange = false;
+  let writesAnyHeap = false;
+  const writtenFields = new Set<number>();
+  const slotWriteCount = new Map<number, number>();
+  const addSlotWrite = (slot: number): void => {
+    slotWriteCount.set(slot, (slotWriteCount.get(slot) ?? 0) + 1);
+  };
   for (const id of loop.body) {
     const block = byId.get(id);
     if (block === undefined) throw "licm block invariant";
-    for (const op of block.instructions)
-      if (op !== undefined && changesArrayLength(op)) lengthsChange = true;
+    if (block.exception !== undefined) addSlotWrite(block.exception.slot);
+    for (const op of block.instructions) {
+      if (op === undefined) continue;
+      if (op.kind === "store") addSlotWrite(op.slot);
+      if (changesArrayLength(op)) lengthsChange = true;
+      if (op.kind === "call") {
+        const eff = callEffects?.[op.target] ?? effectUnknown;
+        if ((eff & (effectWriteHeap | effectInvoke)) !== 0)
+          writesAnyHeap = true;
+      } else if (
+        (instructionEffects(op) & (effectWriteHeap | effectInvoke)) !==
+        0
+      ) {
+        writesAnyHeap = true;
+      }
+    }
+    const term = block.terminator;
+    if (
+      (term.kind === "record" ||
+        term.kind === "record-cell" ||
+        term.kind === "cell") &&
+      term.operation === "read"
+    )
+      addSlotWrite(term.slot);
+    if (
+      (term.kind === "record" || term.kind === "record-cell") &&
+      term.operation !== "read"
+    )
+      writtenFields.add(term.record * 1048576 + term.field);
+    else if (term.kind === "cell" && term.operation !== "read")
+      writesAnyHeap = true;
   }
+  // Single-store loop-invariant slots (e.g. a block storing an invariant
+  // environment into a temporary slot read by a dominated successor block),
+  // iterated so chained single-store copies (e.g. readSlot -> s15 -> s77) resolve.
+  const invariantSlotDefs = new Map<number, InvariantSlotDef>();
+  for (let pass = 0; pass < 4; pass++) {
+    const before = invariantSlotDefs.size;
+    for (const id of loop.body) {
+      const block = byId.get(id);
+      if (block === undefined) continue;
+      let hasCandidateStore = false;
+      for (const op of block.instructions) {
+        if (
+          op !== undefined &&
+          op.kind === "store" &&
+          slotWriteCount.get(op.slot) === 1 &&
+          !invariantSlotDefs.has(op.slot)
+        ) {
+          hasCandidateStore = true;
+          break;
+        }
+      }
+      if (!hasCandidateStore) continue;
+      const defInvariant = new Map<number, Instruction>();
+      const defForwarded = new Map<number, InvariantSlotDef>();
+      const loadedBeforeStore = new Set<number>();
+      const defOperandsInvariant = (op: Instruction): boolean => {
+        let ok = true;
+        visitInstructionOperands(op, (operand: number): void => {
+          if (!defInvariant.has(operand)) ok = false;
+        });
+        return ok;
+      };
+      for (const op of block.instructions) {
+        if (op === undefined) continue;
+        if (op.kind === "constant") defInvariant.set(op.id, op);
+        else if (op.kind === "load") {
+          loadedBeforeStore.add(op.slot);
+          if (!loop.writes.has(op.slot)) defInvariant.set(op.id, op);
+          else {
+            const upstream = invariantSlotDefs.get(op.slot);
+            if (
+              upstream !== undefined &&
+              dominatesInLoop(loop, upstream.defBlockId, block.id, byId)
+            ) {
+              defInvariant.set(op.id, op);
+              defForwarded.set(op.id, upstream);
+            }
+          }
+        } else if (op.kind === "store") {
+          if (
+            slotWriteCount.get(op.slot) === 1 &&
+            !invariantSlotDefs.has(op.slot) &&
+            !loadedBeforeStore.has(op.slot) &&
+            defInvariant.has(op.value)
+          ) {
+            invariantSlotDefs.set(op.slot, {
+              defBlockId: block.id,
+              valueId: op.value,
+              defInvariant,
+              defForwarded,
+            });
+          }
+        } else if (
+          pureType(op) !== undefined &&
+          (op.kind !== "array-length" || !lengthsChange) &&
+          defOperandsInvariant(op) &&
+          (op.kind !== "reference-value" ||
+            defInvariant.get(op.value)?.kind === "function-environment")
+        ) {
+          const result = instructionResult(op);
+          if (result !== undefined) defInvariant.set(result, op);
+        }
+      }
+    }
+    if (invariantSlotDefs.size === before) break;
+  }
+  const headerGuard = matchPureLoopEntryGuard(loop, byId, lengthsChange);
   for (const id of loop.body) {
     if (repurposed.has(id)) continue;
     const block = byId.get(id);
     if (block === undefined) throw "licm block invariant";
     // Invariant values of this block: original id -> definition.
     const invariant = new Map<number, Instruction>(),
+      forwarded = new Map<number, InvariantSlotDef>(),
       moved = new Map<number, number>();
     const operandsInvariant = (op: Instruction): boolean => {
       let ok = true;
@@ -813,9 +1266,19 @@ function hoistLoop(
       if (visited >= budget) return undefined;
       visited++;
       if (op.kind === "constant") invariant.set(op.id, op);
-      else if (op.kind === "load" && !loop.writes.has(op.slot))
-        invariant.set(op.id, op);
-      else if (
+      else if (op.kind === "load") {
+        if (!loop.writes.has(op.slot)) invariant.set(op.id, op);
+        else {
+          const def = invariantSlotDefs.get(op.slot);
+          if (
+            def !== undefined &&
+            dominatesInLoop(loop, def.defBlockId, block.id, byId)
+          ) {
+            invariant.set(op.id, op);
+            forwarded.set(op.id, def);
+          }
+        }
+      } else if (
         pureType(op) !== undefined &&
         (op.kind !== "array-length" || !lengthsChange) &&
         operandsInvariant(op) &&
@@ -827,17 +1290,36 @@ function hoistLoop(
         if (result !== undefined) invariant.set(result, op);
       }
     }
-    // A checked read of an immutable field of an invariant object.
+    // A checked read of an invariant object's loop-invariant field (immutable
+    // or never written in this loop), including proven-initialized or guarded
+    // record-cell reads.
     const term = block.terminator;
     let readHoist = false;
-    if (term.kind === "record" && term.operation === "read") {
+    let readNeedsGuard = false;
+    if (
+      (term.kind === "record" || term.kind === "record-cell") &&
+      term.operation === "read"
+    ) {
       const failure = byId.get(term.alternate);
       const field = module.records?.[term.record]?.fields[term.field];
       const objectOrigin = recordObjectOrigin(block, term.object);
+      const fieldUnwritten =
+        field !== undefined &&
+        (!field.mutable ||
+          (!writesAnyHeap &&
+            !writtenFields.has(term.record * 1048576 + term.field)));
       const trappingFailure =
         failure !== undefined &&
         failure.instructions.length === 0 &&
         failure.terminator.kind === "trap";
+      const throwingFailure =
+        !trappingFailure &&
+        term.kind === "record-cell" &&
+        isSimpleThrowBlock(failure);
+      const failureHoistable =
+        trappingFailure ||
+        (throwingFailure &&
+          (block.id === loop.header || headerGuard !== undefined));
       const eligible =
         readHoists &&
         !preheaderSplit &&
@@ -846,14 +1328,17 @@ function hoistLoop(
         objectOrigin !== undefined &&
         !provenOrigins.has(objectOrigin) &&
         invariant.has(term.object) &&
-        trappingFailure &&
-        field !== undefined &&
-        !field.mutable;
+        failureHoistable &&
+        fieldUnwritten;
       const unconditional =
         eligible || remarks !== undefined
           ? mustReachBeforeExit(loop, block.id, byId)
           : false;
-      readHoist = eligible && unconditional;
+      const effectsSafe =
+        !throwingFailure ||
+        (eligible && unconditional && noEffectsBefore(loop, block.id, byId));
+      readHoist = eligible && unconditional && effectsSafe;
+      readNeedsGuard = readHoist && throwingFailure && block.id !== loop.header;
       if (!readHoist && remarks !== undefined)
         remarks({
           pass: "hoist-loop-invariants",
@@ -862,7 +1347,9 @@ function hoistLoop(
           start: term.start,
           end: term.end,
           message:
-            "record read r" +
+            (term.kind === "record-cell"
+              ? "record-cell read r"
+              : "record read r") +
             String(term.record) +
             ".f" +
             String(term.field) +
@@ -877,7 +1364,8 @@ function hoistLoop(
               objectOrigin !== undefined && provenOrigins.has(objectOrigin),
               unconditional,
               invariant.has(term.object),
-              trappingFailure,
+              failureHoistable && effectsSafe,
+              fieldUnwritten,
               field,
             ),
         });
@@ -919,40 +1407,71 @@ function hoistLoop(
         uses.add(operand);
       });
     const roots: number[] = [];
-    // Only scalar values travel through slots: record layout proofs follow
-    // references through their definitions, not through fresh slots.
+    const hoistedChecks: number[] = [];
+    // Track values that feed an unchecked record-read/record-has or a store
+    // into a proven-origin slot so hoisting a reference never breaks layout proofs.
+    let blockUnconditional = -1;
+    const isBlockUnconditional = (): boolean => {
+      if (blockUnconditional < 0)
+        blockUnconditional = mustReachBeforeExit(loop, block.id, byId) ? 1 : 0;
+      return blockUnconditional === 1;
+    };
+    const canHoistReference = (value: number): boolean => {
+      if (unknownProven || !isBlockUnconditional()) return false;
+      for (const op of block.instructions) {
+        if (op === undefined) continue;
+        if (
+          (op.kind === "record-read" || op.kind === "record-has") &&
+          op.object === value
+        )
+          return false;
+        if (
+          op.kind === "store" &&
+          op.value === value &&
+          provenOrigins.has(op.slot)
+        )
+          return false;
+      }
+      return true;
+    };
+    // Scalar values always travel through slots; invariant environment unwraps
+    // (`reference-value` of `function-environment`) also hoist when unconditional
+    // and not feeding an unchecked layout-proven access.
     for (const [value, op] of invariant) {
       const type = pureType(op);
-      if (
-        uses.has(value) &&
-        op.kind !== "constant" &&
-        op.kind !== "load" &&
-        (type === "number" || type === "boolean")
-      )
-        roots.push(value);
+      if (op.kind === "constant" || op.kind === "load") continue;
+      if (uses.has(value)) {
+        if (
+          type === "number" ||
+          type === "boolean" ||
+          (op.kind === "reference-value" && canHoistReference(value))
+        )
+          roots.push(value);
+      } else if (op.kind === "reference-value" && isBlockUnconditional()) {
+        // Unused trapping unwrap (e.g. left after reuse-union-reads): keep the
+        // check once in the preheader instead of repeating it every iteration.
+        hoistedChecks.push(value);
+      }
     }
-    if (roots.length === 0 && !readHoist && diamond === undefined) {
+    if (
+      roots.length === 0 &&
+      hoistedChecks.length === 0 &&
+      !readHoist &&
+      diamond === undefined
+    ) {
       blocks.push(block);
       continue;
     }
     // Clone the invariant computation into the preheader (in order).
-    const clone: (value: number) => number = (value: number): number => {
-      const existing = moved.get(value);
-      if (existing !== undefined) return existing;
-      const op = invariant.get(value);
-      if (op === undefined) throw "licm clone invariant";
-      const operands: number[] = [];
-      visitInstructionOperands(op, (operand: number): void => {
-        operands.push(operand);
-      });
-      const remap = new Map<number, number>();
-      for (const operand of operands)
-        if (operand !== undefined) remap.set(operand, clone(operand));
-      const fresh = newValue();
-      preheaderCode.push(renamed(op, fresh, remap));
-      moved.set(value, fresh);
-      return fresh;
-    };
+    const clone = (value: number): number =>
+      cloneInvariantValue(
+        value,
+        invariant,
+        forwarded,
+        preheaderCode,
+        moved,
+        newValue,
+      );
     const carried = new Map<number, number>();
     for (const root of roots) {
       if (root === undefined) throw "licm root invariant";
@@ -988,8 +1507,13 @@ function hoistLoop(
             String(preheader.id),
         });
     }
+    for (const check of hoistedChecks) {
+      if (check === undefined) throw "licm check invariant";
+      clone(check);
+      hoisted++;
+    }
     let readSlot: number | undefined;
-    if (readHoist && term.kind === "record") {
+    if (readHoist && (term.kind === "record" || term.kind === "record-cell")) {
       readHoisted = true;
       preheaderSplit = true;
       // The read's destination type, carried in a fresh slot.
@@ -997,25 +1521,83 @@ function hoistLoop(
       if (type === undefined) throw "licm read slot invariant";
       readSlot = slots.length;
       slots.push(type);
-      const object = clone(term.object);
       const continuation = newBlock();
       added.push({
         id: continuation,
         instructions: [],
         terminator: preheaderTerminator,
       });
-      preheaderTerminator = {
-        kind: "record",
-        object,
-        record: term.record,
-        field: term.field,
-        operation: "read",
-        slot: readSlot,
-        consequent: continuation,
-        alternate: term.alternate,
-        start: term.start,
-        end: term.end,
-      };
+      if (readNeedsGuard && headerGuard !== undefined) {
+        // Peel the pure header exit branch so a 0-trip loop skips the hoisted
+        // throwing read completely.
+        const headerRemap = new Map<number, number>();
+        for (const hop of headerGuard.instructions) {
+          if (hop === undefined) throw "licm header op invariant";
+          const fresh = newValue();
+          preheaderCode.push(renamed(hop, fresh, headerRemap));
+          const hid = instructionResult(hop);
+          if (hid !== undefined) headerRemap.set(hid, fresh);
+        }
+        const guardCond = headerRemap.get(headerGuard.condition);
+        if (guardCond === undefined) throw "licm header guard invariant";
+        const guardCode: Instruction[] = [];
+        const guardObject = cloneInvariantValue(
+          term.object,
+          invariant,
+          forwarded,
+          guardCode,
+          new Map<number, number>(),
+          newValue,
+        );
+        const guardEntry = newBlock();
+        const guardTerm: Terminator =
+          term.kind === "record-cell"
+            ? {
+                ...term,
+                object: guardObject,
+                slot: readSlot,
+                consequent: continuation,
+              }
+            : {
+                ...term,
+                object: guardObject,
+                slot: readSlot,
+                consequent: continuation,
+              };
+        added.push({
+          id: guardEntry,
+          instructions: guardCode,
+          terminator: guardTerm,
+        });
+        preheaderTerminator = {
+          kind: "branch",
+          condition: guardCond,
+          consequent: headerGuard.bodyIsConsequent
+            ? guardEntry
+            : headerGuard.exitTarget,
+          alternate: headerGuard.bodyIsConsequent
+            ? headerGuard.exitTarget
+            : guardEntry,
+          start: headerGuard.start,
+          end: headerGuard.end,
+        };
+      } else {
+        const object = clone(term.object);
+        preheaderTerminator =
+          term.kind === "record-cell"
+            ? {
+                ...term,
+                object,
+                slot: readSlot,
+                consequent: continuation,
+              }
+            : {
+                ...term,
+                object,
+                slot: readSlot,
+                consequent: continuation,
+              };
+      }
       hoisted++;
       if (remarks !== undefined)
         remarks({
@@ -1025,7 +1607,7 @@ function hoistLoop(
           start: term.start,
           end: term.end,
           message:
-            "hoisted checked read of immutable field r" +
+            "hoisted checked read of field r" +
             String(term.record) +
             ".f" +
             String(term.field) +
@@ -1250,7 +1832,10 @@ function hoistLoop(
       instructions.push(op);
     }
     let terminator: Terminator = term;
-    if (readSlot !== undefined && term.kind === "record") {
+    if (
+      readSlot !== undefined &&
+      (term.kind === "record" || term.kind === "record-cell")
+    ) {
       const value = newValue();
       instructions.push({
         kind: "load",

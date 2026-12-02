@@ -17,8 +17,8 @@ import { sinkEnvironmentLoads } from "./sink-environment-loads.ts";
 export { sinkEnvironmentLoads } from "./sink-environment-loads.ts";
 import { reuseUnionReads } from "./union-reads.ts";
 export { reuseUnionReads } from "./union-reads.ts";
-import { proveCellStates } from "./cell-states.ts";
-export { proveCellStates } from "./cell-states.ts";
+import { alwaysInitializedCells, proveCellStates } from "./cell-states.ts";
+export { alwaysInitializedCells, proveCellStates } from "./cell-states.ts";
 import { foldSSAConstants } from "./ssa.ts";
 export { foldSSAConstants } from "./ssa.ts";
 import { unary, binary, type Constant } from "./constants.ts";
@@ -2712,14 +2712,28 @@ export function optimizeModuleVersion(
     return exhausted("reuse-union-reads", maxInstructions - used);
   used += reused.visited;
   if (completed("reuse-union-reads", reused, false)) return stop();
-  // Cells already accessed through an unchanged object slot are initialized.
+  // Cells already accessed through an unchanged object slot (or initialized
+  // straight-line before any escape on every allocation) are initialized.
+  const moduleInit = alwaysInitializedCells(
+    version.module,
+    maxInstructions - used,
+  );
+  if (moduleInit === undefined)
+    return exhausted("prove-cell-states", maxInstructions - used);
+  used += moduleInit.visited;
+  const alwaysInit = moduleInit.cells.size > 0 ? moduleInit.cells : undefined;
   const proven = rewriteFunctions(
     version,
     maxInstructions - used,
     undefined,
     sweepChanges,
     (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = proveCellStates(fn, version.module.records, budget);
+      const result = proveCellStates(
+        fn,
+        version.module.records,
+        budget,
+        alwaysInit,
+      );
       return result === undefined
         ? undefined
         : {
@@ -2854,15 +2868,25 @@ export function optimizeModuleVersion(
     );
   if (completed("propagate-slot-copies", copies, true)) return stop();
   used += copies.visited;
-  // Loop-invariant computations and checked immutable reads move to loop
-  // preheaders.
+  // Loop-invariant computations and checked reads (immutable or unwritten in
+  // the loop) move to loop preheaders.
+  const licmEffects = summarizeEffects(
+    version.module,
+    Math.max(1, maxInstructions - used - accessVisited),
+  );
   const hoisted = rewriteFunctions(
     version,
     maxInstructions - used - accessVisited,
     undefined,
     sweepChanges,
     (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-      const result = hoistLoopInvariants(fn, version.module, budget, remarks);
+      const result = hoistLoopInvariants(
+        fn,
+        version.module,
+        budget,
+        remarks,
+        licmEffects,
+      );
       return result === undefined
         ? undefined
         : {

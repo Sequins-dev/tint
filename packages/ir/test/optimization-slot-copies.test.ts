@@ -718,3 +718,91 @@ test("provenRecordReads refusal falls back to propagating non-reference copies",
   assert.deepEqual(loadSlots(result.fn, 2), [2, 1, 3]);
   assert.ok(verify({ ...module, functions: [result.fn] }).ok);
 });
+
+test("copies from terminator-written source slots propagate unless a read terminator overwrites the source", () => {
+  // b0 writes s1 via record read -> b1 copies s2 = s1 -> b2 loads s2 (rewrites to s1).
+  const okFn = fn(
+    ["reference", "number", "number"],
+    [
+      block(0, [{ kind: "load", id: 0, slot: 0, ...s }], {
+        kind: "record",
+        object: 0,
+        record: 0,
+        field: 0,
+        operation: "read",
+        slot: 1,
+        consequent: 1,
+        alternate: 3,
+        ...s,
+      }),
+      block(
+        1,
+        [
+          { kind: "load", id: 1, slot: 1, ...s },
+          { kind: "store", slot: 2, value: 1, ...s },
+        ],
+        { kind: "jump", target: 2, ...s },
+      ),
+      block(2, [{ kind: "load", id: 2, slot: 2, ...s }], ret),
+      block(3, [], { kind: "trap", ...s }),
+    ],
+    [0],
+  );
+  const records = [
+    {
+      byteLength: 24,
+      fields: [{ offset: 8, type: "number" as const, mutable: true }],
+    },
+  ];
+  assert.ok(verify({ records, functions: [okFn] }).ok);
+  const okResult = propagateSlotCopies(okFn, 100000);
+  assert.ok(okResult);
+  assert.deepEqual(loadSlots(okResult.fn, 2), [1]);
+  assert.ok(verify({ records, functions: [okResult.fn] }).ok);
+
+  // b1 copies s2 = s1 and then its terminator overwrites s1 via record read ->
+  // b2's load of s2 must NOT rewrite to s1.
+  const clobberedFn = fn(
+    ["reference", "number", "number"],
+    [
+      block(0, [{ kind: "load", id: 0, slot: 0, ...s }], {
+        kind: "record",
+        object: 0,
+        record: 0,
+        field: 0,
+        operation: "read",
+        slot: 1,
+        consequent: 1,
+        alternate: 3,
+        ...s,
+      }),
+      block(
+        1,
+        [
+          { kind: "load", id: 1, slot: 1, ...s },
+          { kind: "store", slot: 2, value: 1, ...s },
+          { kind: "load", id: 2, slot: 0, ...s },
+        ],
+        {
+          kind: "record",
+          object: 2,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 2,
+          alternate: 3,
+          ...s,
+        },
+      ),
+      block(2, [{ kind: "load", id: 3, slot: 2, ...s }], ret),
+      block(3, [], { kind: "trap", ...s }),
+    ],
+    [0],
+  );
+  assert.ok(verify({ records, functions: [clobberedFn] }).ok);
+  const clobberedResult = propagateSlotCopies(clobberedFn, 100000);
+  assert.ok(clobberedResult);
+  assert.deepEqual(loadSlots(clobberedResult.fn, 2), [2]);
+  assert.ok(verify({ records, functions: [clobberedResult.fn] }).ok);
+});
