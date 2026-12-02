@@ -62,6 +62,8 @@ test("parseCliBuildSpec decodes program and compiler specs", () => {
       managedBytes: 4194304,
       allocationCapacity: 65536,
       allowDebugger: true,
+      debugSymbols: true,
+      debugDirectory: "/src/project",
       denseReferenceLists: false,
       serviceSlots: [
         {
@@ -81,6 +83,8 @@ test("parseCliBuildSpec decodes program and compiler specs", () => {
   assert.equal(program.value.preset, "program");
   assert.equal(program.value.entry, "fixture");
   assert.equal(program.value.start, "run");
+  assert.equal(program.value.debugSymbols, true);
+  assert.equal(program.value.debugDirectory, "/src/project");
   assert.equal(program.value.denseReferenceLists, false);
   assert.deepEqual(program.value.serviceSlots, [
     {

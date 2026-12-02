@@ -862,7 +862,7 @@ function buildCompilerPreset(
     ...baseRequest,
     target: workspace.target,
     debugSymbols: parsed.debugSymbols || spec?.debugSymbols === true,
-    debugDirectory: workspace.root,
+    debugDirectory: spec?.debugDirectory ?? workspace.root,
   };
   const opt = parsed.optimization ?? spec?.optimization;
   if (opt !== undefined) request = { ...request, optimization: opt };
@@ -1547,8 +1547,10 @@ function buildProgramSpec(
     signposts: parsed.signposts || spec.signposts === true,
     jitDebugInterface:
       parsed.jitDebugInterface || spec.jitDebugInterface === true,
-    debugDirectory: workspace.root,
   };
+  const specDebugDirectory = spec.debugDirectory;
+  if (specDebugDirectory !== undefined)
+    buildRequest = { ...buildRequest, debugDirectory: specDebugDirectory };
   if (spec.serviceSlots.length > 0) {
     const slots: {
       readonly bind: { readonly module: string; readonly name: string };

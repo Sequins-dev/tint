@@ -96,6 +96,7 @@ export interface CliBuildSpec {
   readonly forceFarReach?: boolean | undefined;
   readonly machOLayout?: CliMachOLayoutSpec | undefined;
   readonly debugSymbols?: boolean | undefined;
+  readonly debugDirectory?: string | undefined;
   readonly symbols?: boolean | undefined;
   readonly stackTraces?: boolean | undefined;
   readonly signposts?: boolean | undefined;
@@ -828,6 +829,7 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
   const requireTyped = asBoolean(objectEntry(entries, "requireTyped"));
   const forceFarReach = asBoolean(objectEntry(entries, "forceFarReach"));
   const debugSymbols = asBoolean(objectEntry(entries, "debugSymbols"));
+  const debugDirectory = asString(objectEntry(entries, "debugDirectory"));
   const symbols = asBoolean(objectEntry(entries, "symbols"));
   const stackTraces = asBoolean(objectEntry(entries, "stackTraces"));
   const signposts = asBoolean(objectEntry(entries, "signposts"));
@@ -886,6 +888,7 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
       forceFarReach,
       machOLayout,
       debugSymbols,
+      debugDirectory,
       symbols,
       stackTraces,
       signposts,
