@@ -130,6 +130,7 @@ export class TLSSocket extends Socket {
   #blockedRead = false;
   #blockedWrite = false;
   #pumping = false;
+  #pumpAgain = false;
   #sentClose = false;
   #receivedClose = false;
   #transportEOF = false;
@@ -311,99 +312,103 @@ export class TLSSocket extends Socket {
     return false;
   }
   #pump(): void {
-    if (
-      this.#pumping ||
-      this.destroyed ||
-      this.#transport.connecting ||
-      this.#transport.pending
-    )
+    if (this.#pumping) {
+      this.#pumpAgain = true;
+      return;
+    }
+    if (this.destroyed || this.#transport.connecting || this.#transport.pending)
       return;
     this.#pumping = true;
     try {
-      if (!this.#flush()) return;
-      if (!this.#authenticated) {
-        const ready = this.#security.handshake();
-        if (!this.#flush()) {
-          if (ready) this.#authenticate();
-          return;
+      do {
+        this.#pumpAgain = false;
+        if (!this.#flush()) return;
+        if (!this.#authenticated) {
+          const ready = this.#security.handshake();
+          if (!this.#flush()) {
+            if (ready) this.#authenticate();
+            return;
+          }
+          if (!ready) {
+            if (this.#transportEOF)
+              throw error(
+                "ECONNRESET",
+                "Socket disconnected before TLS handshake completed",
+              );
+            return;
+          }
+          this.#authenticate();
         }
-        if (!ready) {
-          if (this.#transportEOF)
-            throw error(
-              "ECONNRESET",
-              "Socket disconnected before TLS handshake completed",
-            );
-          return;
-        }
-        this.#authenticate();
-      }
-      while (
-        !this.destroyed &&
-        !this.#blockedWrite &&
-        !this.#blockedRead &&
-        !this.#receivedClose
-      ) {
-        const data = this.#security.read();
-        if (data === undefined) {
-          if (this.#transportEOF)
-            throw error(
-              "ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
-              "Unexpected EOF in TLS stream",
-            );
-          break;
-        }
-        if (data === null) {
-          this.#receivedClose = true;
-          this.push(null);
-          break;
-        }
-        this.bytesRead += data.length;
-        this.#blockedRead = !this.push(data);
-        this.#flush();
-      }
-      const pending = this.#pendingWrite;
-      if (pending !== undefined) {
         while (
           !this.destroyed &&
           !this.#blockedWrite &&
-          pending.offset < pending.data.length
+          !this.#blockedRead &&
+          !this.#receivedClose
         ) {
-          const count = this.#security.write(
-            pending.data.subarray(pending.offset),
-          );
+          const data = this.#security.read();
+          if (data === undefined) {
+            if (this.#transportEOF)
+              throw error(
+                "ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
+                "Unexpected EOF in TLS stream",
+              );
+            break;
+          }
+          if (data === null) {
+            this.#receivedClose = true;
+            this.push(null);
+            this.read(0);
+            break;
+          }
+          this.bytesRead += data.length;
+          this.#blockedRead = !this.push(data);
           this.#flush();
-          if (count < 0) break;
-          pending.offset += count;
-          this.bytesWritten += count;
+        }
+        const pending = this.#pendingWrite;
+        if (pending !== undefined) {
+          while (
+            !this.destroyed &&
+            !this.#blockedWrite &&
+            pending.offset < pending.data.length
+          ) {
+            const count = this.#security.write(
+              pending.data.subarray(pending.offset),
+            );
+            this.#flush();
+            if (count < 0) break;
+            pending.offset += count;
+            this.bytesWritten += count;
+          }
+          if (
+            pending.offset === pending.data.length &&
+            !this.#blockedWrite &&
+            !this.destroyed
+          ) {
+            this.#pendingWrite = undefined;
+            pending.done();
+          }
         }
         if (
-          pending.offset === pending.data.length &&
+          !this.destroyed &&
           !this.#blockedWrite &&
-          !this.destroyed
+          this.#pendingEnd !== undefined
         ) {
-          this.#pendingWrite = undefined;
-          pending.done();
-        }
-      }
-      if (
-        !this.destroyed &&
-        !this.#blockedWrite &&
-        this.#pendingEnd !== undefined
-      ) {
-        if (!this.#sentClose) {
-          this.#security.shutdown();
-          this.#sentClose = true;
-        }
-        if (this.#flush()) {
-          const finish = this.#pendingEnd;
-          this.#pendingEnd = undefined;
-          this.#transport.end(finish);
-        }
-      } else if (!this.destroyed) this.#flush();
+          if (!this.#sentClose) {
+            this.#security.shutdown();
+            this.#sentClose = true;
+          }
+          if (this.#flush()) {
+            const finish = this.#pendingEnd;
+            this.#pendingEnd = undefined;
+            this.#transport.end(finish);
+          }
+        } else if (!this.destroyed) this.#flush();
+      } while (this.#pumpAgain && !this.destroyed);
     } catch (failure) {
       this.destroy(exception(failure));
     } finally {
       this.#pumping = false;
+      this.#pumpAgain = false;
       if (!this.destroyed) {
         if (this.#blockedRead || this.#blockedWrite) this.#transport.pause();
         else this.#transport.resume();

@@ -90,47 +90,53 @@ export class EventEmitter<Events = unknown> {
     this.#capture = capture || defaultCapture;
   }
 
+  #onceWrap(name: Name, listener: Listener): RegisteredListener {
+    const emitter = this;
+    let fired = false;
+    const entry: RegisteredListener = function onceWrapper(
+      ...args: unknown[]
+    ): unknown {
+      if (fired) return undefined;
+      fired = true;
+      emitter.removeListener(name, entry);
+      return listener.apply(emitter, args);
+    };
+    entry.listener = listener;
+    return entry;
+  }
+
   #add(
     name: Name,
-    listener: Listener,
+    listener: RegisteredListener,
     prepend: boolean,
-    once: boolean,
   ): EventEmitter<Events> {
     if (typeof listener !== "function")
       throw invalidArgument("listener", "of type function", listener);
-    this.#emit("newListener", [name, listener]);
+    this.#emit("newListener", [name, listener.listener ?? listener]);
     const list = this.#listeners[name] ?? (this.#listeners[name] = []);
-    let entry: RegisteredListener = listener;
-    if (once) {
-      const emitter = this;
-      let fired = false;
-      entry = function onceWrapper(...args: unknown[]): unknown {
-        if (fired) return undefined;
-        fired = true;
-        emitter.#remove(name, entry);
-        return listener.apply(emitter, args);
-      };
-      entry.listener = listener;
-    }
-    if (prepend) list.unshift(entry);
-    else list.push(entry);
+    if (prepend) list.unshift(listener);
+    else list.push(listener);
     return this;
   }
 
   addListener(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, false, false);
+    return this.#add(name, listener, false);
   }
   on(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, false, false);
+    return this.#add(name, listener, false);
   }
   once(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, false, true);
+    if (typeof listener !== "function")
+      throw invalidArgument("listener", "of type function", listener);
+    return this.on(name, this.#onceWrap(name, listener));
   }
   prependListener(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, true, false);
+    return this.#add(name, listener, true);
   }
   prependOnceListener(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, true, true);
+    if (typeof listener !== "function")
+      throw invalidArgument("listener", "of type function", listener);
+    return this.prependListener(name, this.#onceWrap(name, listener));
   }
 
   #remove(name: Name, listener: Listener): EventEmitter<Events> {
@@ -157,7 +163,7 @@ export class EventEmitter<Events = unknown> {
     return this.#remove(name, listener);
   }
   off(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#remove(name, listener);
+    return this.removeListener(name, listener);
   }
   removeAllListeners(name?: Name): EventEmitter<Events> {
     if (arguments.length === 0) {

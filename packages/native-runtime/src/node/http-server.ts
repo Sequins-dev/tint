@@ -322,7 +322,7 @@ export class Server extends NetServer {
       stopRequest();
       if (!this.emit("clientError", error, socket)) {
         if (connection.response?.headersSent === true) socket.destroy();
-        else
+        else {
           socket.end(
             "HTTP/1.1 " +
               status +
@@ -330,6 +330,8 @@ export class Server extends NetServer {
               STATUS_CODES[status] +
               "\r\nConnection: close\r\n\r\n",
           );
+          if (!socket.readableEnded && !socket.destroyed) socket.resume();
+        }
       }
     };
     const onError = (value: unknown): void => {
@@ -383,6 +385,7 @@ export class Server extends NetServer {
       if (!reusable || socket.readableEnded) {
         parser.stop();
         socket.end();
+        if (!socket.readableEnded && !socket.destroyed) socket.resume();
       } else {
         socket.setTimeout(
           this.keepAliveTimeout === 0

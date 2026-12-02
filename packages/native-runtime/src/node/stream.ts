@@ -131,6 +131,25 @@ export function addAbortSignal<S extends Stream>(
   return stream;
 }
 
+const MAX_HWM = 0x40000000;
+function computeNewHighWaterMark(n: number): number {
+  if (n > MAX_HWM)
+    throw codedError(
+      new RangeError(
+        `The value of "size" is out of range. It must be <= 1GiB. Received ${n}`,
+      ),
+      "ERR_OUT_OF_RANGE",
+    );
+  let value = n - 1;
+  value |= value >>> 1;
+  value |= value >>> 2;
+  value |= value >>> 4;
+  value |= value >>> 8;
+  value |= value >>> 16;
+  value++;
+  return value;
+}
+
 interface Buffered {
   readonly value: Chunk;
   readonly size: number;
@@ -150,16 +169,26 @@ function normalize(
     const bytes = Buffer.from(chunk, encoding);
     return { value: bytes, size: bytes.length };
   }
-  if (chunk instanceof Uint8Array) return { value: chunk, size: chunk.length };
+  if (Buffer.isBuffer(chunk)) return { value: chunk, size: chunk.length };
+  if (chunk instanceof Uint8Array) {
+    const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    return { value: bytes, size: bytes.length };
+  }
   throw invalidArgument("chunk", "a string or Uint8Array", chunk);
 }
 
+export interface WritevChunk {
+  readonly chunk: Chunk;
+  readonly encoding: string;
+}
 export interface WritableOptions extends StreamOptions {
   readonly defaultEncoding?: string | undefined;
   readonly write?: (chunk: Chunk, encoding: string, done: Completion) => void;
+  readonly writev?: (chunks: WritevChunk[], done: Completion) => void;
   readonly final?: (done: Completion) => void;
 }
 interface WriteEntry extends Buffered {
+  readonly encoding: string;
   readonly callback: Completion | undefined;
 }
 
@@ -168,14 +197,16 @@ export class Writable extends Stream {
   readonly writableObjectMode: boolean;
   writableLength = 0;
   writableNeedDrain = false;
+  writableCorked = 0;
   endOnPipe = true;
   writableEnded = false;
   writableFinished = false;
   readonly #writeHook: WritableOptions["write"];
+  readonly #writevHook: WritableOptions["writev"];
   readonly #finalHook: WritableOptions["final"];
   #defaultEncoding: string;
   readonly #pending: WriteEntry[] = [];
-  #active: WriteEntry | undefined = undefined;
+  #active: WriteEntry[] | undefined = undefined;
   #finalizing = false;
   readonly #ending: Completion[] = [];
   constructor(options: WritableOptions = {}) {
@@ -186,8 +217,19 @@ export class Writable extends Stream {
       this.writableObjectMode ? 16 : 65536,
     );
     this.#writeHook = options.write;
+    this.#writevHook = options.writev;
     this.#finalHook = options.final;
     this.#defaultEncoding = options.defaultEncoding ?? "utf8";
+  }
+  #resolveWritev(): WritableOptions["writev"] {
+    if (this.#writevHook !== undefined) return this.#writevHook;
+    const candidate: unknown = Reflect.get(this, "_writev");
+    if (typeof candidate === "function") {
+      return (chunks, done): void => {
+        Reflect.apply(candidate, this, [chunks, done]);
+      };
+    }
+    return undefined;
   }
   setDefaultEncoding(encoding: string): Writable {
     if (!Buffer.isEncoding(encoding))
@@ -198,19 +240,34 @@ export class Writable extends Stream {
     this.#defaultEncoding = encoding;
     return this;
   }
+  cork(): void {
+    this.writableCorked++;
+  }
+  uncork(): void {
+    if (this.writableCorked > 0) {
+      this.writableCorked--;
+      if (this.writableCorked === 0) this.#pump();
+    }
+  }
   get writable(): boolean {
     return !this.destroyed && !this.writableEnded && this.errored === null;
   }
   _write(chunk: Chunk, encoding: string, done: Completion): void {
-    if (this.#writeHook !== undefined)
+    if (this.#writeHook !== undefined) {
       this.#writeHook.call(this, chunk, encoding, done);
-    else
-      done(
-        codedError(
-          new Error("_write() is not implemented"),
-          "ERR_METHOD_NOT_IMPLEMENTED",
-        ),
-      );
+      return;
+    }
+    const writev = this.#resolveWritev();
+    if (writev !== undefined) {
+      writev.call(this, [{ chunk, encoding }], done);
+      return;
+    }
+    done(
+      codedError(
+        new Error("_write() is not implemented"),
+        "ERR_METHOD_NOT_IMPLEMENTED",
+      ),
+    );
   }
   _final(done: Completion): void {
     if (this.#finalHook !== undefined) this.#finalHook.call(this, done);
@@ -238,40 +295,57 @@ export class Writable extends Stream {
       });
       return false;
     }
-    const value = normalize(
-      chunk,
-      this.writableObjectMode,
-      typeof encoding === "string" ? encoding : this.#defaultEncoding,
-    );
+    const selectedEncoding =
+      typeof encoding === "string" ? encoding : this.#defaultEncoding;
+    const value = normalize(chunk, this.writableObjectMode, selectedEncoding);
     this.writableLength += value.size;
     const room = this.writableLength < this.writableHighWaterMark;
-    this.#pending.push({ value: value.value, size: value.size, callback: cb });
+    this.#pending.push({
+      value: value.value,
+      encoding: this.writableObjectMode ? selectedEncoding : "buffer",
+      size: value.size,
+      callback: cb,
+    });
     this.#pump();
     const accepted = room || this.writableLength === 0;
     if (!accepted && !this.destroyed) this.writableNeedDrain = true;
     return accepted && !this.destroyed;
   }
   #pump(): void {
-    if (this.destroyed || this.#active !== undefined || this.#finalizing)
+    if (
+      this.destroyed ||
+      this.#active !== undefined ||
+      this.#finalizing ||
+      this.writableCorked > 0
+    )
       return;
-    const current = this.#pending.shift();
-    if (current === undefined) {
+    if (this.#pending.length === 0) {
       if (this.writableEnded && !this.writableFinished) this.#finish();
       return;
     }
-    this.#active = current;
+    const writev = this.#pending.length > 1 ? this.#resolveWritev() : undefined;
+    let batch: WriteEntry[];
+    if (writev !== undefined) batch = this.#pending.splice(0);
+    else {
+      const current = this.#pending.shift();
+      if (current === undefined) return;
+      batch = [current];
+    }
+    let totalSize = 0;
+    for (const entry of batch) if (entry !== undefined) totalSize += entry.size;
+    this.#active = batch;
     let synchronous = true;
     let called = false;
     const done = (error?: Error | null): void => {
       if (called) return;
       called = true;
-      if (this.#active !== current) return;
-      this.writableLength -= current.size;
+      if (this.#active !== batch) return;
+      this.writableLength -= totalSize;
       const after = (): void => {
-        if (this.#active !== current) return;
+        if (this.#active !== batch) return;
         this.#active = undefined;
         if (error !== undefined && error !== null) {
-          current.callback?.(error);
+          for (const entry of batch) entry?.callback?.(error);
           this.destroy(error);
           return;
         }
@@ -283,14 +357,24 @@ export class Writable extends Stream {
           this.writableNeedDrain = false;
           this.emit("drain");
         }
-        current.callback?.();
+        for (const entry of batch) entry?.callback?.();
         this.#pump();
       };
       if (synchronous) turn(after);
       else after();
     };
     try {
-      this._write(current.value, "buffer", done);
+      if (writev !== undefined) {
+        const chunks: WritevChunk[] = [];
+        for (const entry of batch)
+          if (entry !== undefined)
+            chunks.push({ chunk: entry.value, encoding: entry.encoding });
+        writev.call(this, chunks, done);
+      } else {
+        const single = batch[0];
+        if (single !== undefined)
+          this._write(single.value, single.encoding, done);
+      }
     } catch (error) {
       done(failure(error));
     }
@@ -315,6 +399,7 @@ export class Writable extends Stream {
       else this.#ending.push(done);
     }
     this.writableEnded = true;
+    this.writableCorked = 0;
     this.#pump();
     return this;
   }
@@ -353,12 +438,14 @@ export class Writable extends Stream {
       const ending = this.#ending.splice(0);
       this.writableLength = 0;
       this.writableNeedDrain = false;
+      this.writableCorked = 0;
       const cause =
         error ??
         codedError(new Error("Stream was destroyed"), "ERR_STREAM_DESTROYED");
       if (active !== undefined || pending.length > 0 || ending.length > 0)
         turn(() => {
-          active?.callback?.(cause);
+          if (active !== undefined)
+            for (const entry of active) entry?.callback?.(cause);
           for (const entry of pending) entry?.callback?.(cause);
           for (const callback of ending) callback?.(cause);
         });
@@ -378,19 +465,25 @@ interface Pipe {
   readonly remove: () => void;
 }
 export class Readable<T = unknown> extends Stream {
-  readonly readableHighWaterMark: number;
+  readableHighWaterMark: number;
   readonly readableObjectMode: boolean;
   readableLength = 0;
   readableEnded = false;
   readableFlowing: boolean | null = null;
   readonly #readHook: ReadableOptions["read"];
   readonly #preserveStrings: boolean;
-  readonly #buffer: Buffered[] = [];
+  readonly #buffer: (Buffered | undefined)[] = [];
+  #bufferHead = 0;
   readonly #change = new StreamChange();
-  #ending = false;
-  #endingQueued = false;
+  #ended = false;
+  #endEmitted = false;
   #reading = false;
-  #scheduled = false;
+  #sync = false;
+  #needReadable = false;
+  #emittedReadable = false;
+  #readableListening = false;
+  #resumeScheduled = false;
+  #readingMore = false;
   readonly #pipes: Pipe[] = [];
   readonly #blocked = new Set<WritableStream>();
   #decoder: StringDecoder | undefined = undefined;
@@ -407,6 +500,31 @@ export class Readable<T = unknown> extends Stream {
   get readable(): boolean {
     return !this.destroyed && !this.readableEnded;
   }
+  #bufferCount(): number {
+    return this.#buffer.length - this.#bufferHead;
+  }
+  #bufferFirst(): Buffered | undefined {
+    return this.#bufferHead < this.#buffer.length
+      ? this.#buffer[this.#bufferHead]
+      : undefined;
+  }
+  #bufferShift(): Buffered | undefined {
+    if (this.#bufferHead >= this.#buffer.length) return undefined;
+    const item = this.#buffer[this.#bufferHead];
+    this.#buffer[this.#bufferHead] = undefined;
+    this.#bufferHead++;
+    if (this.#bufferHead >= this.#buffer.length) {
+      this.#buffer.length = 0;
+      this.#bufferHead = 0;
+    } else if (
+      this.#bufferHead >= 64 &&
+      this.#bufferHead * 2 >= this.#buffer.length
+    ) {
+      this.#buffer.splice(0, this.#bufferHead);
+      this.#bufferHead = 0;
+    }
+    return item;
+  }
   _read(size: number): void {
     if (this.#readHook !== undefined) this.#readHook.call(this, size);
     else
@@ -418,12 +536,15 @@ export class Readable<T = unknown> extends Stream {
       );
   }
   #request(): void {
-    if (this.#reading || this.#ending || this.destroyed) return;
+    if (this.#reading || this.#ended || this.destroyed) return;
     this.#reading = true;
+    this.#sync = true;
     try {
       this._read(this.readableHighWaterMark);
     } catch (error) {
       this.destroy(failure(error));
+    } finally {
+      this.#sync = false;
     }
   }
   setEncoding(encoding: string): Readable<T> {
@@ -431,7 +552,8 @@ export class Readable<T = unknown> extends Stream {
     this.#decoder = decoder;
     const data: Buffered[] = [];
     let length = 0;
-    for (const item of this.#buffer) {
+    for (let index = this.#bufferHead; index < this.#buffer.length; index++) {
+      const item = this.#buffer[index];
       if (item === undefined) continue;
       const value = item.value;
       const text =
@@ -439,59 +561,67 @@ export class Readable<T = unknown> extends Stream {
       if (text.length > 0) data.push({ value: text, size: text.length });
       length += text.length;
     }
-    this.#buffer.splice(0, this.#buffer.length, ...data);
+    this.#buffer.length = 0;
+    this.#bufferHead = 0;
+    for (const entry of data) this.#buffer.push(entry);
     this.readableLength = length;
     return this;
   }
-  #enqueue(item: Buffered): void {
-    if (item.size === 0) return;
-    this.#buffer.push(item);
-    this.readableLength += item.size;
-    if (this.listenerCount("readable") > 0)
-      turn(() => {
-        if (!this.destroyed) this.emit("readable");
-      });
-  }
-  push(chunk: T | null, encoding: string = "utf8"): boolean {
-    if (this.destroyed) return false;
-    this.#reading = false;
-    if (chunk === null) {
-      const tail = this.#decoder?.end() ?? "";
-      this.#enqueue({ value: tail, size: tail.length });
-      this.#ending = true;
-      this.#endIfEmpty();
-    } else if (this.#ending) {
-      this.destroy(
-        codedError(
-          new Error("stream.push() after EOF"),
-          "ERR_STREAM_PUSH_AFTER_EOF",
-        ),
-      );
-      return false;
-    } else {
-      const item =
-        this.#preserveStrings && typeof chunk === "string"
-          ? { value: chunk, size: chunk.length }
-          : normalize(chunk, this.readableObjectMode, encoding);
-      const decoder = this.#decoder;
-      if (decoder !== undefined && item.value instanceof Uint8Array) {
-        const text = decoder.write(item.value);
-        this.#enqueue({ value: text, size: text.length });
-      } else this.#enqueue(item);
+  #emitReadable(): void {
+    this.#needReadable = false;
+    if (!this.#emittedReadable) {
+      this.#emittedReadable = true;
+      turn(() => this.#emitReadable_());
     }
-    this.#change.notify();
-    if (this.readableFlowing === true) this.#scheduleFlow();
-    return (
-      !this.#ending &&
-      (this.readableLength < this.readableHighWaterMark ||
-        this.readableLength === 0)
-    );
   }
-  #endIfEmpty(): void {
-    if (!this.#ending || this.#buffer.length > 0 || this.#endingQueued) return;
-    this.#endingQueued = true;
-    turn(() => {
+  #emitReadable_(): void {
+    this.#emittedReadable = false;
+    if (this.destroyed) return;
+    if (this.#readableListening) {
+      this.#needReadable = false;
+      this.emit("readable");
       if (this.destroyed) return;
+    }
+    this.#needReadable =
+      !this.readableFlowing &&
+      !this.#ended &&
+      this.readableLength <= this.readableHighWaterMark;
+    if (this.readableFlowing === true) this.#flow();
+    else if (
+      this.#readableListening &&
+      this.readableLength === 0 &&
+      this.#ended
+    )
+      this.#endReadable();
+  }
+  #maybeReadMore(): void {
+    if (this.#readingMore || this.destroyed || this.#ended) return;
+    this.#readingMore = true;
+    turn(() => {
+      this.#readingMore = false;
+      while (
+        !this.destroyed &&
+        !this.#reading &&
+        !this.#ended &&
+        (this.readableFlowing !== false || this.#readableListening) &&
+        (this.readableLength < this.readableHighWaterMark ||
+          (this.readableFlowing === true && this.readableLength === 0))
+      ) {
+        const before = this.readableLength;
+        this.read(0);
+        if (before === this.readableLength) break;
+      }
+    });
+  }
+  #endReadable(): void {
+    if (this.#endEmitted) return;
+    this.#endEmitted = true;
+    turn(() => {
+      if (this.destroyed || this.readableEnded) return;
+      if (this.readableLength > 0) {
+        this.#endEmitted = false;
+        return;
+      }
       this.readableEnded = true;
       this.emit("end");
       this.#change.notify();
@@ -502,39 +632,311 @@ export class Readable<T = unknown> extends Stream {
         this.destroy();
     });
   }
-  read(): unknown {
-    if (this.destroyed) return null;
-    if (this.#buffer.length === 0) this.#request();
-    const item = this.#buffer.shift();
-    if (item !== undefined) this.readableLength -= item.size;
+  #onEofChunk(): void {
+    if (this.#ended) return;
+    const tail = this.#decoder?.end() ?? "";
+    if (tail.length > 0) {
+      this.#buffer.push({ value: tail, size: tail.length });
+      this.readableLength += tail.length;
+    }
+    this.#ended = true;
+    if (this.#sync) {
+      if (this.#needReadable || this.#readableListening) this.#emitReadable();
+    } else {
+      this.#needReadable = false;
+      if (this.readableFlowing === true) {
+        if (this.readableLength === 0) this.#endReadable();
+        else this.#scheduleFlow();
+      } else if (this.#readableListening) {
+        this.#emitReadable();
+      }
+    }
+    this.#change.notify();
+  }
+  push(chunk: T | null | undefined, encoding: string = "utf8"): boolean {
+    if (this.destroyed) return false;
+    this.#reading = false;
+    if (chunk === null) {
+      this.#onEofChunk();
+      return false;
+    }
+    if (chunk === undefined) {
+      return !this.#ended && this.readableLength < this.readableHighWaterMark;
+    }
+    let item: Buffered;
+    if (this.readableObjectMode) {
+      if (this.#ended) {
+        this.destroy(
+          codedError(
+            new Error("stream.push() after EOF"),
+            "ERR_STREAM_PUSH_AFTER_EOF",
+          ),
+        );
+        return false;
+      }
+      item = { value: chunk, size: 1 };
+    } else {
+      if (typeof chunk === "string") {
+        if (chunk.length === 0) {
+          if (!this.#ended) this.#maybeReadMore();
+          return (
+            !this.#ended && this.readableLength < this.readableHighWaterMark
+          );
+        }
+        if (this.#ended) {
+          this.destroy(
+            codedError(
+              new Error("stream.push() after EOF"),
+              "ERR_STREAM_PUSH_AFTER_EOF",
+            ),
+          );
+          return false;
+        }
+        if (this.#preserveStrings) {
+          item = { value: chunk, size: chunk.length };
+        } else {
+          const bytes = Buffer.from(chunk, encoding);
+          item = { value: bytes, size: bytes.length };
+        }
+      } else if (chunk instanceof Uint8Array) {
+        if (chunk.length === 0) {
+          if (!this.#ended) this.#maybeReadMore();
+          return (
+            !this.#ended && this.readableLength < this.readableHighWaterMark
+          );
+        }
+        if (this.#ended) {
+          this.destroy(
+            codedError(
+              new Error("stream.push() after EOF"),
+              "ERR_STREAM_PUSH_AFTER_EOF",
+            ),
+          );
+          return false;
+        }
+        const view: Uint8Array = chunk;
+        const bytes = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+        item = { value: bytes, size: bytes.length };
+      } else {
+        this.destroy(invalidArgument("chunk", "a string or Uint8Array", chunk));
+        return false;
+      }
+    }
+    const decoder = this.#decoder;
+    if (decoder !== undefined && item.value instanceof Uint8Array) {
+      const text = decoder.write(item.value);
+      if (text.length === 0) {
+        this.#maybeReadMore();
+        return !this.#ended && this.readableLength < this.readableHighWaterMark;
+      }
+      item = { value: text, size: text.length };
+    }
     if (
-      this.readableLength < this.readableHighWaterMark ||
-      this.readableLength === 0
+      this.readableFlowing === true &&
+      this.readableLength === 0 &&
+      !this.#sync
+    ) {
+      this.emit("data", item.value);
+      if (this.destroyed) return false;
+      if (this.readableFlowing === true) this.read(0);
+    } else {
+      this.#buffer.push(item);
+      this.readableLength += item.size;
+      if (this.#needReadable) this.#emitReadable();
+      else if (this.readableFlowing === true && !this.#sync)
+        this.#scheduleFlow();
+    }
+    this.#change.notify();
+    this.#maybeReadMore();
+    return !this.#ended && this.readableLength < this.readableHighWaterMark;
+  }
+  #howMuchToRead(n: number): number {
+    if (n <= 0 || (this.readableLength === 0 && this.#ended)) return 0;
+    if (this.readableObjectMode) return 1;
+    if (Number.isNaN(n)) {
+      if (this.#decoder !== undefined || this.#preserveStrings)
+        return this.readableLength;
+      const first = this.#bufferFirst();
+      return first !== undefined ? first.size : 0;
+    }
+    if (n <= this.readableLength) return n;
+    return this.#ended ? this.readableLength : 0;
+  }
+  #fromList(n: number): unknown {
+    const count = this.#bufferCount();
+    if (count === 0) return null;
+    if (this.readableObjectMode) {
+      const item = this.#bufferShift();
+      return item === undefined ? null : item.value;
+    }
+    const first = this.#bufferFirst();
+    if (first === undefined) return null;
+    if (typeof first.value === "string") {
+      if (n === first.size) {
+        this.#bufferShift();
+        return first.value;
+      }
+      if (n < first.size) {
+        const head = first.value.slice(0, n);
+        const rest = first.value.slice(n);
+        this.#buffer[this.#bufferHead] = { value: rest, size: rest.length };
+        return head;
+      }
+      let result = "";
+      let remaining = n;
+      while (remaining > 0) {
+        const entry = this.#bufferFirst();
+        if (entry === undefined) break;
+        const text =
+          typeof entry.value === "string" ? entry.value : String(entry.value);
+        if (text.length <= remaining) {
+          this.#bufferShift();
+          result += text;
+          remaining -= text.length;
+        } else {
+          result += text.slice(0, remaining);
+          const rest = text.slice(remaining);
+          this.#buffer[this.#bufferHead] = { value: rest, size: rest.length };
+          remaining = 0;
+        }
+      }
+      return result;
+    }
+    if (first.value instanceof Uint8Array) {
+      if (n === first.size) {
+        this.#bufferShift();
+        return first.value;
+      }
+      if (n < first.size) {
+        const head = first.value.subarray(0, n);
+        const rest = first.value.subarray(n);
+        this.#buffer[this.#bufferHead] = { value: rest, size: rest.length };
+        return head;
+      }
+      const out = Buffer.alloc(n);
+      let offset = 0;
+      while (offset < n) {
+        const entry = this.#bufferFirst();
+        if (entry === undefined || !(entry.value instanceof Uint8Array)) break;
+        const bytes = entry.value;
+        const needed = n - offset;
+        if (bytes.length <= needed) {
+          this.#bufferShift();
+          out.set(bytes, offset);
+          offset += bytes.length;
+        } else {
+          out.set(bytes.subarray(0, needed), offset);
+          const rest = bytes.subarray(needed);
+          this.#buffer[this.#bufferHead] = { value: rest, size: rest.length };
+          offset = n;
+        }
+      }
+      return offset === n ? out : out.subarray(0, offset);
+    }
+    const fallback = this.#bufferShift();
+    return fallback === undefined ? null : fallback.value;
+  }
+  read(size?: number): unknown {
+    if (this.destroyed) return null;
+    let n: number;
+    if (size === undefined || size === null) n = NaN;
+    else if (typeof size === "number")
+      n = Number.isFinite(size) ? Math.trunc(size) : NaN;
+    else n = Number.parseInt(String(size), 10);
+    if (n > this.readableHighWaterMark)
+      this.readableHighWaterMark = computeNewHighWaterMark(n);
+    const nOrig = n;
+    if (n !== 0) this.#emittedReadable = false;
+    if (
+      n === 0 &&
+      this.#needReadable &&
+      (this.readableHighWaterMark !== 0
+        ? this.readableLength >= this.readableHighWaterMark
+        : this.readableLength > 0 || this.#ended)
+    ) {
+      if (this.readableLength === 0 && this.#ended) this.#endReadable();
+      else this.#emitReadable();
+      return null;
+    }
+    n = this.#howMuchToRead(n);
+    if (n === 0 && this.#ended) {
+      if (this.#bufferCount() === 0) this.#endReadable();
+      return null;
+    }
+    let doRead = this.#needReadable;
+    if (
+      this.readableLength === 0 ||
+      this.readableLength - n < this.readableHighWaterMark
     )
+      doRead = true;
+    if (this.#ended || this.#reading || this.destroyed) doRead = false;
+    else if (doRead) {
       this.#request();
-    this.#endIfEmpty();
-    return item === undefined ? null : item.value;
+      if (this.readableLength > 0) n = this.#howMuchToRead(nOrig);
+    }
+    const ret = n > 0 ? this.#fromList(n) : null;
+    if (ret === null) {
+      this.#needReadable = this.readableLength <= this.readableHighWaterMark;
+      n = 0;
+    } else {
+      this.readableLength -= n;
+    }
+    if (this.readableLength === 0) {
+      if (!this.#ended) this.#needReadable = true;
+      if (nOrig !== n && this.#ended) this.#endReadable();
+    }
+    if (ret !== null && !this.destroyed) this.emit("data", ret);
+    return ret;
+  }
+  #flow(): void {
+    while (
+      this.readableFlowing === true &&
+      !this.destroyed &&
+      this.read() !== null
+    ) {
+      // Drains via read(), which emits "data".
+    }
   }
   #scheduleFlow(): void {
-    if (this.#scheduled || this.destroyed) return;
-    this.#scheduled = true;
+    if (this.#resumeScheduled || this.destroyed) return;
+    this.#resumeScheduled = true;
     turn(() => {
-      this.#scheduled = false;
-      while (this.readableFlowing === true && !this.destroyed) {
-        const chunk = this.read();
-        if (chunk === null) break;
-        this.emit("data", chunk);
+      this.#resumeScheduled = false;
+      if (this.destroyed) return;
+      if (this.readableFlowing === true) {
+        if (!this.#reading) this.read(0);
+        this.#flow();
       }
     });
   }
+  #afterAddListener(name: string | symbol): void {
+    if (name === "data") {
+      if (this.readableFlowing !== false) this.resume();
+    } else if (name === "readable") {
+      this.#readableListening = true;
+      this.readableFlowing = false;
+      this.#emittedReadable = false;
+      this.#needReadable = true;
+      if (this.readableLength > 0 || this.#ended) this.#emitReadable();
+      else if (!this.#reading)
+        turn(() => {
+          if (!this.destroyed) this.read(0);
+        });
+    }
+  }
+  #updateReadableListening(): void {
+    if (this.destroyed) return;
+    this.#readableListening = this.listenerCount("readable") > 0;
+    if (this.listenerCount("data") > 0 && !this.#readableListening)
+      this.resume();
+    else if (!this.#readableListening && this.readableFlowing === false)
+      this.readableFlowing = null;
+  }
   override on(name: string | symbol, listener: Listener): Readable<T> {
     super.on(name, listener);
-    if (name === "data" && this.readableFlowing !== false) this.resume();
-    if (name === "readable")
-      turn(() => {
-        if (this.#buffer.length > 0 && !this.destroyed) this.emit("readable");
-        else this.#request();
-      });
+    this.#afterAddListener(name);
     return this;
   }
   override addListener(name: string | symbol, listener: Listener): Readable<T> {
@@ -543,6 +945,23 @@ export class Readable<T = unknown> extends Stream {
   _resetFlow(): void {
     this.readableFlowing = null;
     this.#reading = false;
+  }
+  override removeListener(
+    name: string | symbol,
+    listener: Listener,
+  ): Readable<T> {
+    super.removeListener(name, listener);
+    if (name === "readable") turn(() => this.#updateReadableListening());
+    return this;
+  }
+  override off(name: string | symbol, listener: Listener): Readable<T> {
+    return this.removeListener(name, listener);
+  }
+  override removeAllListeners(name?: string | symbol): Readable<T> {
+    super.removeAllListeners(name);
+    if (name === undefined || name === "readable")
+      turn(() => this.#updateReadableListening());
+    return this;
   }
   pause(): Readable<T> {
     if (this.readableFlowing !== false) {
@@ -585,7 +1004,7 @@ export class Readable<T = unknown> extends Stream {
     const end = (): void => {
       if (
         options?.end !== false &&
-        (!(destination instanceof Writable) || destination.endOnPipe)
+        (!(destination instanceof Writable) || destination.endOnPipe !== false)
       )
         destination.end();
       else this.unpipe(destination);
@@ -624,24 +1043,36 @@ export class Readable<T = unknown> extends Stream {
     return destination;
   }
   unpipe(destination?: WritableStream): Readable<T> {
+    if (this.#pipes.length === 0) return this;
+    if (destination === undefined) {
+      const pipes = this.#pipes.splice(0);
+      for (const pipe of pipes) {
+        if (pipe === undefined) continue;
+        pipe.remove();
+        pipe.destination.emit("unpipe", this);
+      }
+      this.pause();
+      return this;
+    }
+    let removed = false;
     for (const pipe of this.#pipes.slice()) {
-      if (
-        pipe === undefined ||
-        (destination !== undefined && destination !== pipe.destination)
-      )
-        continue;
+      if (pipe === undefined || destination !== pipe.destination) continue;
       const index = this.#pipes.indexOf(pipe);
       if (index >= 0) this.#pipes.splice(index, 1);
       pipe.remove();
       pipe.destination.emit("unpipe", this);
+      removed = true;
     }
-    if (this.#pipes.length === 0) this.pause();
-    else if (this.#blocked.size === 0) this.resume();
+    if (removed) {
+      if (this.#pipes.length === 0) this.pause();
+      else if (this.#blocked.size === 0) this.resume();
+    }
     return this;
   }
   override destroy(error?: Error | null): Readable<T> {
     super.destroy(error);
     this.#buffer.length = 0;
+    this.#bufferHead = 0;
     this.readableLength = 0;
     this.#change.notify();
     return this;
@@ -672,25 +1103,38 @@ export class Readable<T = unknown> extends Stream {
         });
     }
   }
-  static from<T>(
-    source: Iterable<T> | AsyncIterable<T>,
-    options: ReadableOptions = {},
-  ): Readable<T> {
-    let iterator: AsyncIterator<T> | Iterator<T>;
-    if (Symbol.asyncIterator in Object(source))
-      iterator = Reflect.apply(
-        Reflect.get(source, Symbol.asyncIterator),
-        source,
-        [],
-      );
-    else
-      iterator = Reflect.apply(
-        Reflect.get(source, Symbol.iterator),
-        source,
-        [],
-      );
+  static from(source: unknown, options: ReadableOptions = {}): Readable {
+    let iterator: AsyncIterator<unknown> | Iterator<unknown>;
+    if (typeof source === "string" || Buffer.isBuffer(source)) {
+      let yielded = false;
+      iterator = {
+        next(): IteratorResult<unknown> {
+          if (yielded) return { value: undefined, done: true };
+          yielded = true;
+          return { value: source, done: false };
+        },
+      };
+    } else if (
+      source !== null &&
+      source !== undefined &&
+      (typeof source === "object" || typeof source === "function")
+    ) {
+      const asyncMethod: unknown = Reflect.get(source, Symbol.asyncIterator);
+      if (typeof asyncMethod === "function") {
+        iterator = Reflect.apply(asyncMethod, source, []);
+      } else {
+        const syncMethod: unknown = Reflect.get(source, Symbol.iterator);
+        if (typeof syncMethod === "function") {
+          iterator = Reflect.apply(syncMethod, source, []);
+        } else {
+          throw invalidArgument("iterable", "an iterable", source);
+        }
+      }
+    } else {
+      throw invalidArgument("iterable", "an iterable", source);
+    }
     let ended = false;
-    const stream = new Readable<T>({
+    const stream = new Readable({
       objectMode: true,
       highWaterMark: 1,
       ...options,
@@ -744,11 +1188,19 @@ export interface DuplexOptions extends StreamOptions {
   readonly writableObjectMode?: boolean;
   readonly defaultEncoding?: string;
   readonly allowHalfOpen?: boolean;
+  readonly read?: (size: number) => void;
+  readonly write?: (chunk: Chunk, encoding: string, done: Completion) => void;
+  readonly writev?: (chunks: WritevChunk[], done: Completion) => void;
+  readonly final?: (done: Completion) => void;
 }
 
 export class Duplex extends Readable {
   readonly #sink: Writable;
+  readonly #writeHook: DuplexOptions["write"];
+  readonly #writevHook: DuplexOptions["writev"];
+  readonly #finalHook: DuplexOptions["final"];
   allowHalfOpen: boolean;
+  endOnPipe = true;
   constructor(options: DuplexOptions = {}) {
     super({
       ...options,
@@ -756,6 +1208,12 @@ export class Duplex extends Readable {
       objectMode: options.readableObjectMode ?? options.objectMode,
     });
     this.allowHalfOpen = options.allowHalfOpen !== false;
+    this.#writeHook = options.write;
+    this.#writevHook = options.writev;
+    this.#finalHook = options.final;
+    const hasWritev =
+      options.writev !== undefined ||
+      typeof Reflect.get(this, "_writev") === "function";
     this.#sink = new Writable({
       highWaterMark: options.writableHighWaterMark ?? options.highWaterMark,
       objectMode: options.writableObjectMode ?? options.objectMode,
@@ -764,6 +1222,21 @@ export class Duplex extends Readable {
       emitClose: false,
       write: (chunk, encoding, done): void =>
         this._write(chunk, encoding, done),
+      ...(hasWritev
+        ? {
+            writev: (chunks: WritevChunk[], done: Completion): void => {
+              const fn = this.#resolveWritev();
+              if (fn !== undefined) fn.call(this, chunks, done);
+              else
+                done(
+                  codedError(
+                    new Error("_writev() is not implemented"),
+                    "ERR_METHOD_NOT_IMPLEMENTED",
+                  ),
+                );
+            },
+          }
+        : {}),
       final: (done): void => this._final(done),
     });
     this.#sink.on("drain", () => {
@@ -787,7 +1260,26 @@ export class Duplex extends Readable {
       });
     });
   }
-  _write(_chunk: unknown, _encoding: string, done: Completion): void {
+  #resolveWritev(): DuplexOptions["writev"] {
+    if (this.#writevHook !== undefined) return this.#writevHook;
+    const candidate: unknown = Reflect.get(this, "_writev");
+    if (typeof candidate === "function") {
+      return (chunks, done): void => {
+        Reflect.apply(candidate, this, [chunks, done]);
+      };
+    }
+    return undefined;
+  }
+  _write(chunk: unknown, encoding: string, done: Completion): void {
+    if (this.#writeHook !== undefined) {
+      this.#writeHook.call(this, chunk, encoding, done);
+      return;
+    }
+    const writev = this.#resolveWritev();
+    if (writev !== undefined) {
+      writev.call(this, [{ chunk, encoding }], done);
+      return;
+    }
     done(
       codedError(
         new Error("_write() is not implemented"),
@@ -796,7 +1288,8 @@ export class Duplex extends Readable {
     );
   }
   _final(done: Completion): void {
-    done();
+    if (this.#finalHook !== undefined) this.#finalHook.call(this, done);
+    else done();
   }
   get writable(): boolean {
     return this.#sink.writable;
@@ -818,6 +1311,15 @@ export class Duplex extends Readable {
   }
   get writableObjectMode(): boolean {
     return this.#sink.writableObjectMode;
+  }
+  get writableCorked(): number {
+    return this.#sink.writableCorked;
+  }
+  cork(): void {
+    this.#sink.cork();
+  }
+  uncork(): void {
+    this.#sink.uncork();
   }
   write(
     chunk: unknown,
@@ -844,6 +1346,22 @@ export class Duplex extends Readable {
     return this;
   }
 }
+
+const ordinaryHasInstance: unknown = Reflect.get(
+  Object.getPrototypeOf(() => {}),
+  Symbol.hasInstance,
+);
+Object.defineProperty(Writable, Symbol.hasInstance, {
+  value(this: unknown, object: unknown): boolean {
+    if (
+      typeof ordinaryHasInstance === "function" &&
+      Boolean(Reflect.apply(ordinaryHasInstance, this, [object]))
+    )
+      return true;
+    if (this !== Writable) return false;
+    return object instanceof Duplex;
+  },
+});
 
 export interface TransformOptions extends DuplexOptions {
   readonly transform?: (
@@ -959,20 +1477,17 @@ export function finished(
       settle(stream.errored);
       return;
     }
-    const ended =
-      !(stream instanceof Readable) ||
-      options.readable === false ||
-      stream.readableEnded;
-    const written =
-      (!(stream instanceof Writable) && !(stream instanceof Duplex)) ||
-      options.writable === false ||
-      stream.writableFinished;
-    if (
-      ended &&
-      written &&
-      (!stream.autoDestroy || !stream.emitClose || stream.closed)
-    )
-      settle();
+    const watchReadable =
+      stream instanceof Readable && options.readable !== false;
+    const watchWritable =
+      stream instanceof Writable && options.writable !== false;
+    const ended = !watchReadable || stream.readableEnded;
+    const written = !watchWritable || stream.writableFinished;
+    const waitingClose =
+      stream.autoDestroy &&
+      stream.emitClose &&
+      (!(stream instanceof Duplex) || (watchReadable && watchWritable));
+    if (ended && written && (!waitingClose || stream.closed)) settle();
     else if (stream.closed) settle(ended && written ? undefined : premature());
   }
   stream.on("end", check);
@@ -1005,7 +1520,7 @@ export function pump(
     const stages = [source, ...middle, destination];
     const endDestination =
       options.end !== false &&
-      (!(destination instanceof Writable) || destination.endOnPipe);
+      (!(destination instanceof Writable) || destination.endOnPipe !== false);
     let settled = false;
     let remaining = stages.length;
     const signal = options.signal;
@@ -1030,10 +1545,23 @@ export function pump(
         resolve();
       }
     }
-    for (const stage of stages) {
+    for (let index = 0; index < stages.length; index++) {
+      const stage = stages[index];
       if (stage === undefined) continue;
-      const monitored = endDestination || stage !== destination;
-      if (monitored) cleanup.push(finished(stage, {}, finishPipeline));
+      const isSource = index === 0;
+      const isDestination = index === stages.length - 1;
+      const monitored = endDestination || !isDestination;
+      if (monitored)
+        cleanup.push(
+          finished(
+            stage,
+            {
+              readable: !isDestination,
+              writable: !isSource,
+            },
+            finishPipeline,
+          ),
+        );
       else {
         remaining--;
         const error = (cause: unknown): void => finishPipeline(failure(cause));
@@ -1070,7 +1598,7 @@ export function pipelineStages(
   options?: PipelineOptions,
 ): { stream: WritableStream; completion: Promise<void> } {
   const destination = stages.pop();
-  if (!(destination instanceof Writable) && !(destination instanceof Duplex))
+  if (!(destination instanceof Writable))
     throw invalidArgument("destination", "a writable stream", destination);
   const middle: Duplex[] = [];
   for (const stage of stages) {

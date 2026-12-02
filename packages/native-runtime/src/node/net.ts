@@ -434,6 +434,7 @@ export class Socket extends Duplex {
         this.#peerEnded = true;
         this.#readWanted = false;
         this.push(null);
+        this.read(0);
         break;
       }
       if (!Buffer.isBuffer(result)) throw new TypeError("Expected a Buffer");
