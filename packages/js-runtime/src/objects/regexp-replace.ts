@@ -1,13 +1,28 @@
 import {
+  executeRegExp,
+  type CaptureRange,
+  type RegExpMatch,
+} from "@tint/foundation/regexp/engine";
+import type { NamedCapture } from "@tint/foundation/regexp/syntax";
+import {
+  getOwnProperty,
   getProperty,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
-import { createRuntimeError, type ErrorRealm } from "./errors.ts";
+import {
+  createRuntimeError,
+  rejectUnsupportedExecution,
+  type ErrorRealm,
+} from "./errors.ts";
 import { viewObjectValue } from "./values.ts";
 import { toObjectValue } from "./boxing.ts";
 import { lengthOfArrayLike } from "./array-like.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
+import {
+  updateRegExpLegacyState,
+  invalidateRegExpLegacyState,
+} from "./regexp-legacy-state.ts";
 import {
   regexpString,
   regexpInteger,
@@ -15,8 +30,132 @@ import {
   regexpExec,
   setRegExpLastIndex,
   advanceStringIndex,
+  unmodifiedBuiltInRegExp,
 } from "./regexp-runtime.ts";
 import { substituteMatch } from "./substitution.ts";
+
+function readNamedCapture(
+  names: readonly NamedCapture[],
+  captures: readonly (CaptureRange | undefined)[],
+  input: string,
+  name: string,
+): string | undefined {
+  for (let i = 0; i < names.length; i++) {
+    const entry = names[i];
+    if (entry === undefined || entry.name !== name) continue;
+    const range = captures[entry.capture];
+    if (range !== undefined) return input.slice(range.start, range.end);
+  }
+  return undefined;
+}
+
+/** Fast path for unmodified built-in RegExp + string template: executes the
+ * matcher directly without materializing per-match Array objects and joins the
+ * output pieces once in O(n). */
+function tryFastReplaceRegExp(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  input: string,
+  template: string,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+): string | undefined {
+  const data = unmodifiedBuiltInRegExp(object, realm);
+  if (data === undefined || data.program === undefined) return undefined;
+  const program = data.program;
+  const global = data.flags.global;
+  const sticky = data.flags.sticky;
+  const unicode = data.flags.unicode || data.flags.unicodeSets;
+  const updates = global || sticky;
+  let start = 0;
+  if (!global && sticky) {
+    const desc = getOwnProperty<ScriptPropertyKey, unknown>(
+      object,
+      "lastIndex",
+    );
+    const raw = desc === undefined ? undefined : desc.value;
+    if (typeof raw !== "number") return undefined;
+    start = raw > 0 ? Math.min(Math.floor(raw), 9007199254740991) : 0;
+  }
+  if (start > input.length) {
+    if (updates) setRegExpLastIndex(object, 0, realm, hooks);
+    return input;
+  }
+  const hasDollar = template.indexOf("$") >= 0;
+  const hasNamed = program.names.length > 0;
+  let pieces: string[] | undefined = undefined;
+  let next = 0;
+  let lastMatch: RegExpMatch | undefined = undefined;
+  while (start <= input.length) {
+    const result = executeRegExp(
+      program,
+      input,
+      start,
+      sticky,
+      realm.regexpMaxSteps,
+    );
+    if (result.kind === "limit" || result.kind === "invalid") {
+      if (updates) setRegExpLastIndex(object, start, realm, hooks);
+      return rejectUnsupportedExecution(realm);
+    }
+    if (result.kind === "no-match") break;
+    const match = result.match;
+    lastMatch = match;
+    const position = match.start;
+    const end = match.end;
+    if (pieces === undefined) pieces = [];
+    if (position > next) pieces.push(input.slice(next, position));
+    if (!hasDollar) {
+      if (template.length > 0) pieces.push(template);
+    } else {
+      const matched = input.slice(position, end);
+      const captures: (string | undefined)[] = [];
+      for (let i = 1; i < match.captures.length; i++) {
+        const range = match.captures[i];
+        captures.push(
+          range === undefined ? undefined : input.slice(range.start, range.end),
+        );
+      }
+      let readNamed: ((name: string) => string | undefined) | undefined =
+        undefined;
+      if (hasNamed) {
+        const names = program.names;
+        const matchCaptures = match.captures;
+        readNamed = (name): string | undefined =>
+          readNamedCapture(names, matchCaptures, input, name);
+      }
+      const replacement = substituteMatch(
+        matched,
+        input,
+        position,
+        captures,
+        readNamed,
+        template,
+      );
+      if (replacement.length > 0) pieces.push(replacement);
+    }
+    next = end;
+    if (!global) break;
+    start = end === position ? advanceStringIndex(input, end, unicode) : end;
+  }
+  if (global) setRegExpLastIndex(object, 0, realm, hooks);
+  else if (sticky)
+    setRegExpLastIndex(
+      object,
+      lastMatch === undefined ? 0 : lastMatch.end,
+      realm,
+      hooks,
+    );
+  if (lastMatch !== undefined && data.legacyState === realm.regexpLegacyState) {
+    if (data.legacyEnabled)
+      updateRegExpLegacyState(realm.regexpLegacyState, input, lastMatch);
+    else invalidateRegExpLegacyState(realm.regexpLegacyState);
+  }
+  if (pieces === undefined) return input;
+  if (next < input.length) pieces.push(input.slice(next));
+  if (pieces.length === 0) return "";
+  if (pieces.length === 1) return pieces[0] ?? "";
+  return pieces.join("");
+}
 
 /** Collect all exec results before observable replacement callbacks. */
 export function replaceRegExp(
@@ -34,6 +173,10 @@ export function replaceRegExp(
     callable !== undefined &&
     callable.internalRareSlots?.internalCall !== undefined;
   const template = functional ? "" : regexpString(replacer, realm, hooks);
+  if (!functional) {
+    const fast = tryFastReplaceRegExp(object, input, template, realm, hooks);
+    if (fast !== undefined) return fast;
+  }
   const flags = regexpString(
     getProperty<ScriptPropertyKey, unknown>(object, "flags", object, hooks),
     realm,
@@ -72,8 +215,9 @@ export function replaceRegExp(
       );
     }
   }
-  let output = "",
-    next = 0;
+  if (results.length === 0) return input;
+  const pieces: string[] = [];
+  let next = 0;
   for (let resultIndex = 0; resultIndex < results.length; resultIndex++) {
     const result = results[resultIndex];
     if (result === undefined) throw "REGEXP_RESULT_INVARIANT";
@@ -157,9 +301,13 @@ export function replaceRegExp(
       );
     }
     if (position >= next) {
-      output += input.slice(next, position) + replacement;
+      if (position > next) pieces.push(input.slice(next, position));
+      if (replacement.length > 0) pieces.push(replacement);
       next = position + matched.length;
     }
   }
-  return next >= input.length ? output : output + input.slice(next);
+  if (next < input.length) pieces.push(input.slice(next));
+  if (pieces.length === 0) return "";
+  if (pieces.length === 1) return pieces[0] ?? "";
+  return pieces.join("");
 }

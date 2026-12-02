@@ -1,8 +1,3 @@
-import {
-  createStringBuilder,
-  appendString,
-  finishString,
-} from "@tint/foundation/text/string-builder";
 import { latin1Text } from "@tint/foundation/text/latin1";
 
 const hexDigits = "0123456789abcdef";
@@ -184,47 +179,10 @@ export function quoteJSONString(value: string): string {
   if (length <= 128) {
     const fast = quoteJSONStringLatin1(value, first, length);
     if (fast !== undefined) return fast;
-    let out = '"';
-    let start = 0;
-    for (let i = first; i < length; i++) {
-      const unit = value.charCodeAt(i);
-      let escape = "";
-      if (unit === 34) escape = '\\"';
-      else if (unit === 92) escape = "\\\\";
-      else if (unit === 8) escape = "\\b";
-      else if (unit === 9) escape = "\\t";
-      else if (unit === 10) escape = "\\n";
-      else if (unit === 12) escape = "\\f";
-      else if (unit === 13) escape = "\\r";
-      else if (
-        unit >= 0xd800 &&
-        unit <= 0xdbff &&
-        i + 1 < length &&
-        value.charCodeAt(i + 1) >= 0xdc00 &&
-        value.charCodeAt(i + 1) <= 0xdfff
-      ) {
-        i++;
-        continue;
-      } else if (unit < 32 || (unit >= 0xd800 && unit <= 0xdfff))
-        escape =
-          "\\u" +
-          hexDigits.charAt(unit >>> 12) +
-          hexDigits.charAt((unit >>> 8) & 15) +
-          hexDigits.charAt((unit >>> 4) & 15) +
-          hexDigits.charAt(unit & 15);
-      if (escape !== "") {
-        if (i > start) out += value.slice(start, i);
-        out += escape;
-        start = i + 1;
-      }
-    }
-    if (start < length) out += value.slice(start);
-    return out + '"';
   }
-  const output = createStringBuilder();
-  appendString(output, '"');
+  const pieces: string[] = ['"'];
   let start = 0;
-  for (let i = first; i < value.length; i++) {
+  for (let i = first; i < length; i++) {
     const unit = value.charCodeAt(i);
     let escape = "";
     if (unit === 34) escape = '\\"';
@@ -237,6 +195,7 @@ export function quoteJSONString(value: string): string {
     else if (
       unit >= 0xd800 &&
       unit <= 0xdbff &&
+      i + 1 < length &&
       value.charCodeAt(i + 1) >= 0xdc00 &&
       value.charCodeAt(i + 1) <= 0xdfff
     ) {
@@ -250,12 +209,12 @@ export function quoteJSONString(value: string): string {
         hexDigits.charAt((unit >>> 4) & 15) +
         hexDigits.charAt(unit & 15);
     if (escape !== "") {
-      appendString(output, value.slice(start, i));
-      appendString(output, escape);
+      if (i > start) pieces.push(value.slice(start, i));
+      pieces.push(escape);
       start = i + 1;
     }
   }
-  appendString(output, value.slice(start));
-  appendString(output, '"');
-  return finishString(output);
+  if (start < length) pieces.push(value.slice(start));
+  pieces.push('"');
+  return pieces.join("");
 }

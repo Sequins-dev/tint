@@ -33,4 +33,6 @@ test("JSON strings quote plain runs whole and escape wherever a special unit fal
       }
   const long = "x".repeat(1000);
   assert.equal(quoteJSONString(long), JSON.stringify(long));
+  const escapeHeavy = 'a"\\\n\t€😀\ud800'.repeat(200);
+  assert.equal(quoteJSONString(escapeHeavy), JSON.stringify(escapeHeavy));
 });
