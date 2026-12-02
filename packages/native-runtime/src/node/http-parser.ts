@@ -63,17 +63,30 @@ const singleton = new Set([
   "user-agent",
 ]);
 export function headers(raw: string[], join: boolean): Headers {
-  const result: Headers = Object.create(null);
+  const result: Headers = {};
   for (let i = 0; i < raw.length; i += 2) {
     const name = (raw[i] ?? "").toLowerCase();
     const value = raw[i + 1] ?? "";
-    const before = result[name];
+    const before = Object.hasOwn(result, name) ? result[name] : undefined;
+    let next: string | string[];
     if (name === "set-cookie") {
-      if (Array.isArray(before)) before.push(value);
-      else result[name] = [value];
-    } else if (before === undefined) result[name] = value;
+      if (Array.isArray(before)) {
+        before.push(value);
+        continue;
+      }
+      next = [value];
+    } else if (before === undefined) next = value;
     else if (join || !singleton.has(name))
-      result[name] = String(before) + (name === "cookie" ? "; " : ", ") + value;
+      next = String(before) + (name === "cookie" ? "; " : ", ") + value;
+    else continue;
+    if (name === "__proto__")
+      Object.defineProperty(result, name, {
+        value: next,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    else result[name] = next;
   }
   return result;
 }
@@ -99,7 +112,10 @@ type ParseCode =
   | "HPE_LF_EXPECTED"
   | "HPE_INVALID_EOF_STATE";
 function parseError(code: ParseCode): Error {
-  return Object.assign(new Error("Parse Error: " + code), { code });
+  return Object.assign(new Error("Parse Error: " + code), {
+    code,
+    bytesParsed: 0,
+  });
 }
 export interface Head {
   method: string;
@@ -169,8 +185,10 @@ function parseHead(text: string, request: boolean, join: boolean): Head {
 
 export class HttpParser {
   #buffer = Buffer.alloc(0);
+  #packet = Buffer.alloc(0);
   #mode: Mode = "head";
   #remaining = 0;
+  #skippedHeaderBytes = 0;
   #trailers: string[] = [];
   #trailerBytes = 0;
   #stopped = false;
@@ -183,6 +201,7 @@ export class HttpParser {
       this.#buffer.length === 0
         ? Buffer.from(chunk)
         : Buffer.concat([this.#buffer, chunk]);
+    this.#packet = this.#buffer;
     this.#drain();
   };
   readonly #end = (): void => {
@@ -244,6 +263,7 @@ export class HttpParser {
   #finish(): void {
     const trailers = this.#trailers;
     this.#mode = "head";
+    this.#skippedHeaderBytes = 0;
     this.#trailers = [];
     this.#trailerBytes = 0;
     this.receiver.end(trailers);
@@ -290,8 +310,30 @@ export class HttpParser {
   #step(): boolean {
     switch (this.#mode) {
       case "head": {
-        const line = this.#line("\r\n\r\n", this.limit);
+        if (this.request) {
+          while (this.#buffer.length > 0) {
+            const first = this.#buffer[0];
+            if (first === 10) {
+              this.#take(1);
+              this.#skippedHeaderBytes += 1;
+            } else if (first === 13) {
+              if (this.#buffer.length < 2) return false;
+              if (this.#buffer[1] === 10) {
+                this.#take(2);
+                this.#skippedHeaderBytes += 2;
+              } else break;
+            } else break;
+            if (this.#skippedHeaderBytes > this.limit)
+              throw parseError("HPE_HEADER_OVERFLOW");
+          }
+          if (this.#buffer.length === 0) return false;
+        }
+        const line = this.#line(
+          "\r\n\r\n",
+          this.limit - this.#skippedHeaderBytes,
+        );
         if (line === undefined) return false;
+        this.#skippedHeaderBytes = 0;
         this.#start(parseHead(line, this.request, this.join));
         return true;
       }
@@ -360,6 +402,8 @@ export class HttpParser {
         !String(Reflect.get(error, "code")).startsWith("HPE_")
       )
         throw error;
+      if (Reflect.get(error, "rawPacket") === undefined)
+        Object.assign(error, { rawPacket: Buffer.from(this.#packet) });
       this.stop();
       this.receiver.error(error);
     } finally {

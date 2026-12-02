@@ -318,20 +318,19 @@ export class ClientRequest extends OutgoingMessage {
   #owned: Socket | undefined = undefined;
   #handoff: "connect" | "upgrade" | undefined = undefined;
   #settled = false;
+  #socketErrorEmitted = false;
   readonly #pool: Agent;
   readonly #options: RequestOptions;
   readonly #onError = (value: unknown): void => {
+    if (this.#socketErrorEmitted || this.#settled || this.destroyed) return;
+    this.#socketErrorEmitted = true;
     const error = value instanceof Error ? value : new Error(String(value));
-    if (this.res === null) this.destroy(error);
-    else if (!this.res.complete) this.res.destroy(error);
+    this.destroy(error);
   };
   readonly #onClose = (): void => {
     if (this.#settled || this.destroyed) return;
     if (this.res === null) this.destroy(reset("socket hang up"));
-    else {
-      if (!this.res.complete) this.res.destroy(reset("aborted"));
-      this.#settle(false);
-    }
+    else this.#abortResponse();
   };
   constructor(
     input?: RequestOptions | URL | string,
@@ -387,6 +386,8 @@ export class ClientRequest extends OutgoingMessage {
         "Authorization",
         "Basic " + Buffer.from(config.auth).toString("base64"),
       );
+    const expect = this.getHeader("expect");
+    if (expect !== undefined && String(expect) !== "") this.flushHeaders();
     if (config.timeout !== undefined) this._socketTimeout(config.timeout);
     const response = typeof options === "function" ? options : callback;
     if (response !== undefined)
@@ -502,6 +503,7 @@ export class ClientRequest extends OutgoingMessage {
                   head.statusCode === 304 ||
                   head.headers["content-length"] !== undefined ||
                   hasToken(head.headers["transfer-encoding"], "chunked")),
+              incoming,
             );
           });
           incoming._complete(trailers);
@@ -512,15 +514,24 @@ export class ClientRequest extends OutgoingMessage {
           this.#settled = true;
           this.#cleanup();
           this.#pool._detach(socket);
+          socket._resetFlow();
           if (
             message === undefined ||
             event === undefined ||
             !this.emit(event, message, socket, bytes)
           )
             socket.destroy();
-          this.emit("close");
+          this._closeNow();
         },
         error: (error) => {
+          if (
+            this.res !== null &&
+            !this.res.complete &&
+            Reflect.get(error, "code") === "HPE_INVALID_EOF_STATE"
+          ) {
+            this.#abortResponse();
+            return;
+          }
           this.destroy(error);
         },
       },
@@ -537,23 +548,44 @@ export class ClientRequest extends OutgoingMessage {
     this.#owned?.off("error", this.#onError);
     this.#owned = undefined;
   }
-  #settle(reusable: boolean): void {
+  #abortResponse(): void {
+    if (this.#settled) return;
+    const socket = this.#owned;
+    this.#settled = true;
+    this.#cleanup();
+    if (this.res !== null && !this.res.complete && !this.res.destroyed)
+      this.res.destroy(reset("aborted"));
+    if (socket !== undefined) this.#pool._release(socket, false, undefined);
+    this._closeNow();
+  }
+  #settle(reusable: boolean, response?: IncomingMessage): void {
     if (this.#settled) return;
     const socket = this.#owned;
     this.#settled = true;
     this.#cleanup();
     if (socket !== undefined)
       this.#pool._release(socket, reusable, this.#head?.headers["keep-alive"]);
-    this.emit("close");
+    if (response !== undefined && !response.closed) {
+      this.destroyed = true;
+      response.once("close", () => {
+        this._closeNow();
+      });
+    } else {
+      this._closeNow();
+    }
   }
   override _destroy(error: Error | null, done: Completion): void {
     this.#pool._remove(this);
     const socket = this.#owned;
+    this.#settled = true;
     this.#cleanup();
     socket?.destroy();
     if (this.res !== null && !this.res.complete && !this.res.destroyed)
-      this.res.destroy();
-    done(error);
+      this.res.destroy(reset("aborted"));
+    const cause =
+      error ??
+      (this.res === null && !this.aborted ? reset("socket hang up") : null);
+    done(cause);
   }
 }
 
