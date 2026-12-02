@@ -66,31 +66,8 @@ export interface NativeForeignBinding {
   readonly library: string;
   readonly declaration: string;
 }
-/** Explicit binding of a declared runtime export to a `tint:ffi`
- * primitive (docs/native-ffi.md, "External storage", "Dynamic calls"): its
- * body becomes one c-memory `address`, `adopt` or `retarget` access, or
- * (`call`) the universal trampoline's dynamic c-call. */
-export interface NativeForeignMemoryBinding {
-  readonly module: string;
-  readonly name: string;
-  readonly operation:
-    | "address"
-    | "adopt"
-    | "adopt-words"
-    | "address-into"
-    | "retarget"
-    | "stable"
-    | "callback-key"
-    | "call"
-    | "call-callbacks"
-    | "call-scalar"
-    | "call-scalar-callbacks"
-    | "runtime-callback-address"
-    | "call-direct-bytes"
-    | "call-static-scalar"
-    | "call-direct-scalar";
-  readonly staticSignature?: CSignature;
-}
+import type { NativeForeignMemoryBinding } from "../boundary.ts";
+export type { NativeForeignMemoryBinding } from "../boundary.ts";
 /** The `tint:ffi` runtime: its trusted primitives and the weak-storage and
  * collection intrinsics its collector-registered storage uses. */
 export const foreignRuntimeModules = {

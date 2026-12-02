@@ -91,6 +91,10 @@
     "./workers": {
       "types": "./dist/worker-lifecycle.d.ts",
       "import": "./dist/worker-lifecycle.js"
+    },
+    "./process-spawn": {
+      "types": "./dist/process-spawn.d.ts",
+      "import": "./dist/process-spawn.js"
     }
   },
   "files": [

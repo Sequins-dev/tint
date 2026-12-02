@@ -331,6 +331,14 @@ export function projectFiles(): ProjectFile[] {
       packageId: "codegen",
     },
     {
+      id: "packages/compiler/src/binding-operations.ts",
+      packageId: "compiler",
+    },
+    {
+      id: "packages/compiler/src/build-spec.ts",
+      packageId: "compiler",
+    },
+    {
       id: "packages/compiler/src/build.ts",
       packageId: "compiler",
     },
@@ -340,6 +348,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/compiler/src/cli-arguments.ts",
+      packageId: "compiler",
+    },
+    {
+      id: "packages/compiler/src/cli-general.ts",
       packageId: "compiler",
     },
     {
@@ -355,7 +367,23 @@ export function projectFiles(): ProjectFile[] {
       packageId: "compiler",
     },
     {
+      id: "packages/compiler/src/entry-loader.ts",
+      packageId: "compiler",
+    },
+    {
+      id: "packages/compiler/src/general-host.ts",
+      packageId: "compiler",
+    },
+    {
+      id: "packages/compiler/src/general-protocol.ts",
+      packageId: "compiler",
+    },
+    {
       id: "packages/compiler/src/image-writer.ts",
+      packageId: "compiler",
+    },
+    {
+      id: "packages/compiler/src/native/boundary.ts",
       packageId: "compiler",
     },
     {
@@ -1363,7 +1391,23 @@ export function projectFiles(): ProjectFile[] {
       packageId: "ir",
     },
     {
+      id: "packages/js-engine/src/cli-general.ts",
+      packageId: "js-engine",
+    },
+    {
+      id: "packages/js-engine/src/cli-threaded.ts",
+      packageId: "js-engine",
+    },
+    {
+      id: "packages/js-engine/src/cli.ts",
+      packageId: "js-engine",
+    },
+    {
       id: "packages/js-engine/src/dynamic-function.ts",
+      packageId: "js-engine",
+    },
+    {
+      id: "packages/js-engine/src/lower-cli.ts",
       packageId: "js-engine",
     },
     {
@@ -1436,6 +1480,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/js-engine/src/node-vm.ts",
+      packageId: "js-engine",
+    },
+    {
+      id: "packages/js-engine/src/program/format-literal.ts",
       packageId: "js-engine",
     },
     {
@@ -3635,6 +3683,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/process-spawn.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/processors.ts",
       packageId: "native-runtime",
     },
@@ -3815,7 +3867,15 @@ export function projectFiles(): ProjectFile[] {
       packageId: "platform",
     },
     {
+      id: "packages/platform/src/native-spawn.ts",
+      packageId: "platform",
+    },
+    {
       id: "packages/platform/src/parallel-host.ts",
+      packageId: "platform",
+    },
+    {
+      id: "packages/platform/src/spawn.ts",
       packageId: "platform",
     },
     {
@@ -4048,6 +4108,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/typescript/src/syntax/chains.ts",
+      packageId: "typescript",
+    },
+    {
+      id: "packages/typescript/src/syntax/codec.ts",
       packageId: "typescript",
     },
     {
@@ -5008,6 +5072,11 @@ export function projectMappings(): ImportMapping[] {
     },
     {
       packageId: "compiler",
+      specifier: "@tint/native-runtime/process-spawn",
+      target: "packages/native-runtime/src/process-spawn.ts",
+    },
+    {
+      packageId: "compiler",
       specifier: "@tint/native-runtime/relocation",
       target: "packages/native-runtime/src/relocation/index.ts",
     },
@@ -5075,6 +5144,11 @@ export function projectMappings(): ImportMapping[] {
       packageId: "compiler",
       specifier: "@tint/platform/parallel-host",
       target: "packages/platform/src/parallel-host.ts",
+    },
+    {
+      packageId: "compiler",
+      specifier: "@tint/platform/spawn",
+      target: "packages/platform/src/spawn.ts",
     },
     {
       packageId: "compiler",
@@ -5888,8 +5962,23 @@ export function projectMappings(): ImportMapping[] {
     },
     {
       packageId: "js-engine",
+      specifier: "@tint/compiler/cli-threaded",
+      target: "packages/compiler/src/cli-threaded.ts",
+    },
+    {
+      packageId: "js-engine",
+      specifier: "@tint/compiler/general-host",
+      target: "packages/compiler/src/general-host.ts",
+    },
+    {
+      packageId: "js-engine",
       specifier: "@tint/compiler/native",
       target: "packages/compiler/src/native/index.ts",
+    },
+    {
+      packageId: "js-engine",
+      specifier: "@tint/compiler/native/boundary",
+      target: "packages/compiler/src/native/boundary.ts",
     },
     {
       packageId: "js-engine",
@@ -7410,6 +7499,11 @@ export function projectMappings(): ImportMapping[] {
       packageId: "platform",
       specifier: "@tint/native-runtime/intrinsics/weak",
       target: "packages/native-runtime/src/intrinsics/weak.ts",
+    },
+    {
+      packageId: "platform",
+      specifier: "@tint/native-runtime/process-spawn",
+      target: "packages/native-runtime/src/process-spawn.ts",
     },
     {
       packageId: "platform",

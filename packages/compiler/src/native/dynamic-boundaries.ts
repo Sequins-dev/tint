@@ -4,10 +4,8 @@ import { printReifiedTypes } from "@tint/typescript/reify";
 import { typeParameterCount } from "@tint/typescript/syntax";
 import type { Module, Statement, TypeNode } from "@tint/typescript/syntax";
 
-export interface DynamicBoundaryType {
-  readonly name: string;
-  readonly declarations: string;
-}
+import type { DynamicBoundaryType } from "./boundary.ts";
+export type { DynamicBoundaryType } from "./boundary.ts";
 interface TypeDeclaration {
   readonly module: SourceModule;
   readonly node: Statement;

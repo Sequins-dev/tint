@@ -1,7 +1,31 @@
 import {
-  describeDynamicBoundary,
+  boundaryNumber,
+  boundaryString,
+  boundaryBoolean,
+  boundaryUndefined,
+  boundaryNull,
+  boundaryUnknown,
+  type BoundaryExport,
+  type BoundaryField,
+  type BoundaryRecord,
+  type BoundaryRecordUse,
   type DynamicBoundaryType,
-} from "./dynamic-boundaries.ts";
+  type TypedBoundaryModule,
+} from "./boundary.ts";
+export {
+  boundaryNumber,
+  boundaryString,
+  boundaryBoolean,
+  boundaryUndefined,
+  boundaryNull,
+  boundaryUnknown,
+  type BoundaryExport,
+  type BoundaryField,
+  type BoundaryRecord,
+  type BoundaryRecordUse,
+  type TypedBoundaryModule,
+} from "./boundary.ts";
+import { describeDynamicBoundary } from "./dynamic-boundaries.ts";
 import { nodeBuiltins } from "@tint/source/resolver";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
@@ -13,67 +37,6 @@ import {
   type Statement,
   type TypeNode,
 } from "@tint/typescript/syntax";
-
-/** Value classes a checked boundary accepts, as a bit set. `unknown`
- * accepts every value unchanged: typed `unknown` and general values share
- * one representation, so such values cross with their identity. */
-export const boundaryNumber = 1,
-  boundaryString = 2,
-  boundaryBoolean = 4,
-  boundaryUndefined = 8,
-  boundaryNull = 16,
-  boundaryUnknown = 32;
-
-/** A typed export that general code may use through a checked boundary:
- * a function whose parameters and result are primitives or `unknown`, or a
- * constant of such a type. Arguments are checked against the declared types
- * on entry (an explicit cast; `unknown` accepts any value); results need no
- * conversion. */
-export type BoundaryExport =
-  | {
-      readonly kind: "function";
-      readonly name: string;
-      readonly local: string;
-      /** Accepted classes per parameter; optional parameters accept undefined.
-       * A record parameter has no classes (0) and a record use. */
-      readonly parameters: readonly number[];
-      /** Present when a parameter or the result is a record type, which
-       * crosses as a JavaScript view (see BoundaryRecord). */
-      readonly records?: {
-        readonly parameters: readonly (BoundaryRecordUse | undefined)[];
-        readonly result: BoundaryRecordUse | undefined;
-      };
-    }
-  | {
-      readonly kind: "constant";
-      readonly name: string;
-      readonly local: string;
-    };
-
-/** A record type that crosses a checked boundary as a JavaScript view: an
- * exported interface whose fields are primitives, `unknown` or such records
- * (docs/unified-pipeline.md, the value bridge). */
-export interface BoundaryRecord {
-  /** The declaring module and interface name, joined by a NUL. */
-  readonly key: string;
-  readonly module: string;
-  readonly name: string;
-  readonly fields: readonly BoundaryField[];
-}
-export interface BoundaryField {
-  readonly name: string;
-  readonly readonly: boolean;
-  /** Accepted value classes; 0 for a record field. */
-  readonly classes: number;
-  readonly record?: BoundaryRecordUse;
-}
-/** A record type use; optional uses also accept undefined. */
-export interface BoundaryRecordUse {
-  readonly key: string;
-  readonly dynamic?: DynamicBoundaryType;
-  readonly error?: "Error" | "TypeError" | "RangeError";
-  readonly optional: boolean;
-}
 
 /** Resolves interface types used at a boundary to boundary records, across
  * the modules it can see; unsupported types resolve to undefined. */
@@ -265,12 +228,6 @@ export function createBoundaryRecords(
       return result;
     },
   };
-}
-
-/** A typed module that general code imports, and the exports it uses. */
-export interface TypedBoundaryModule {
-  readonly id: string;
-  readonly exports: readonly BoundaryExport[];
 }
 
 function primitiveClasses(type: TypeNode | undefined): number {

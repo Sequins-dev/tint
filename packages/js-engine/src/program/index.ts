@@ -7,6 +7,7 @@ import {
   boundaryUnknown,
   type GeneralLowering,
   type GeneralProgram,
+  type GeneralProgramValue,
   type GeneralProgramRequest,
   type NativeForeignMemoryBinding,
   type NativeHostBinding,
@@ -16,7 +17,7 @@ import {
   type BoundaryRecord,
   type BoundaryRecordUse,
   type WorkerEvaluation,
-} from "@tint/compiler/native";
+} from "@tint/compiler/native/boundary";
 import {
   nodeBuiltins,
   nodeProcessStateSource,
@@ -49,6 +50,15 @@ import {
   type FunctionFallbackPlan,
 } from "./function-fallback.ts";
 import { planNestedCompanions } from "./nested-fallback.ts";
+import {
+  concatImports,
+  concatStatements,
+  copyStringMap,
+  encodeFilePathURI,
+  quoteString,
+  quoteStringArray,
+  stringMap,
+} from "./format-literal.ts";
 
 const performanceGlobals = [
   "performance",
@@ -80,6 +90,7 @@ function usesPreludeGlobals(
   const bound = bindJavaScriptModule(source.module);
   if (!bound.ok) return true;
   return bound.value.references.some((reference) => {
+    if (reference === undefined) return false;
     const name = reference.global;
     return (
       name !== undefined &&
@@ -109,7 +120,7 @@ function usesNetworkGlobals(source: SourceModule): boolean {
   function property(
     object: Expression,
     key: string | undefined,
-    lookup = true,
+    lookup: boolean = true,
   ): void {
     while (object.kind === "group") object = object.expression;
     if (key === undefined || !realmReads.has(object.start)) return;
@@ -305,7 +316,10 @@ export function createGeneralLowering(
     );
   const perfModule = eventLoop?.performance;
   const networkModule = eventLoop?.webNetwork;
-  const globalPreludes = [];
+  const globalPreludes: {
+    readonly module: string;
+    readonly neededBy: (source: SourceModule) => boolean;
+  }[] = [];
   if (perfModule !== undefined) {
     runtimeModules.push(perfModule);
     globalPreludes.push({
@@ -326,8 +340,9 @@ export function createGeneralLowering(
     syntheticModules.push(nodeBuiltins.workers.specifier);
   if (crypto !== undefined)
     syntheticModules.push(nodeBuiltins.crypto.specifier);
-  if (options.nodeVm !== undefined) {
-    runtimeModules.push(options.nodeVm.module);
+  const optNodeVm = options.nodeVm;
+  if (optNodeVm !== undefined) {
+    runtimeModules.push(optNodeVm.module);
     syntheticModules.push(nodeBuiltins.vm.specifier);
   }
   const objectViews = [
@@ -357,57 +372,65 @@ export function createGeneralLowering(
   if (crypto !== undefined)
     for (const name of cryptoViews)
       recordBindings.push({ module: crypto.module, name, operation: "view" });
-  return {
+  const globalExports: string[] = [];
+  for (const name of globalCellNames)
+    if (name !== undefined) globalExports.push(name);
+  const objectExports: string[] = [];
+  for (const name of objectViews)
+    if (name !== undefined) objectExports.push(name);
+  for (const name of propertyCacheNames)
+    if (name !== undefined) objectExports.push(name);
+  for (const name of activationNames)
+    if (name !== undefined) objectExports.push(name);
+  objectExports.push(
+    "objectTypeof",
+    "generalValueTypeof",
+    "callGeneralValue",
+    "realmErrorOperation",
+  );
+  const loweringRuntimes: RuntimeSource[] = [
+    {
+      module: runtime.modules,
+      namespace: "general-module-views",
+      retainedExports: referrerViews,
+    },
+    {
+      module: runtime.globalEnvironment,
+      namespace: "general-global-views",
+      retainedExports: globalExports,
+    },
+    {
+      module: runtime.objects,
+      namespace: "general-object-views",
+      retainedExports: objectExports,
+    },
+  ];
+  if (crypto !== undefined)
+    loweringRuntimes.push({
+      module: crypto.module,
+      namespace: "general-node-crypto-views",
+      retainedExports: cryptoViews,
+    });
+  let lowering: GeneralLowering = {
     runtimeModules,
-    ...(globalPreludes.length === 0 ? {} : { globalPreludes }),
     recordBindings,
-    ...(syntheticModules.length === 0 ? {} : { syntheticModules }),
-    ...(workers?.typedBindings === undefined
-      ? {}
-      : {
-          prepareTypedWorkers: (
-            request: GeneralProgramRequest,
-            typedGuests: boolean,
-          ): GeneralProgram =>
-            lowerGeneralProgram(request, options, true, typedGuests),
-        }),
-    runtimes: [
-      {
-        module: runtime.modules,
-        namespace: "general-module-views",
-        retainedExports: referrerViews,
-      },
-      {
-        module: runtime.globalEnvironment,
-        namespace: "general-global-views",
-        retainedExports: [...globalCellNames],
-      },
-      {
-        module: runtime.objects,
-        namespace: "general-object-views",
-        retainedExports: [
-          ...objectViews,
-          ...propertyCacheNames,
-          ...activationNames,
-          "objectTypeof",
-          "generalValueTypeof",
-          "callGeneralValue",
-          "realmErrorOperation",
-        ],
-      },
-      ...(crypto === undefined
-        ? []
-        : [
-            {
-              module: crypto.module,
-              namespace: "general-node-crypto-views",
-              retainedExports: cryptoViews,
-            },
-          ]),
-    ],
+    runtimes: loweringRuntimes,
     lower: (request: GeneralProgramRequest): GeneralProgram =>
       lowerGeneralProgram(request, options),
   };
+  if (globalPreludes.length !== 0) lowering = { ...lowering, globalPreludes };
+  if (syntheticModules.length !== 0)
+    lowering = { ...lowering, syntheticModules };
+  if (workers?.typedBindings !== undefined)
+    lowering = {
+      ...lowering,
+      prepareTypedWorkers: (
+        request: GeneralProgramRequest,
+        typedGuests: boolean,
+      ): GeneralProgram =>
+        lowerGeneralProgram(request, options, true, typedGuests),
+    };
+  return lowering;
 }
 
 /** A typed Worker entry (docs/design-worker-runtime.md): the host calls `start`
@@ -422,8 +445,8 @@ interface TypedGuestPlan {
 function lowerGeneralProgram(
   original: GeneralProgramRequest,
   options: GeneralLoweringOptions,
-  typedWorkerEntry = false,
-  typedGuests = false,
+  typedWorkerEntry: boolean = false,
+  typedGuests: boolean = false,
 ): GeneralProgram {
   const runtime = options.runtime;
   const workers = options.nodeWorkers;
@@ -432,7 +455,12 @@ function lowerGeneralProgram(
     if (module === undefined) throw "general module invariant";
     available.set(module.id, module);
   }
-  const used = new Set(original.availableIds ?? available.keys());
+  const used = new Set<string>();
+  if (original.availableIds !== undefined) {
+    for (const id of original.availableIds) if (id !== undefined) used.add(id);
+  } else {
+    for (const [id] of available) used.add(id);
+  }
   function fresh(base: string): string {
     let id = base;
     while (used.has(id)) id += "$";
@@ -628,34 +656,35 @@ function lowerGeneralProgram(
           fresh("$typed:" + (original.trigger?.owner.module ?? original.entry)),
         ))
       : undefined;
-  const request: GeneralProgramRequest =
-    guestGraph !== undefined
-      ? {
-          ...original,
-          modules: typedGuests
-            ? []
-            : original.modules.filter(
-                (source) => source !== undefined && guestGraph.has(source.id),
-              ),
-        }
-      : mixed === undefined
-        ? companions === undefined
-          ? original
-          : {
-              ...original,
-              modules: original.modules.map((module) =>
-                module.id === companions.general.id
-                  ? companions.general
-                  : module,
-              ),
-              boundaries: [...original.boundaries, companions.boundary],
-            }
-        : {
-            ...original,
-            modules: [mixed.general],
-            boundaries:
-              mixed.boundary.exports.length === 0 ? [] : [mixed.boundary],
-          };
+  let request: GeneralProgramRequest = original;
+  if (guestGraph !== undefined) {
+    request = {
+      ...original,
+      modules: typedGuests
+        ? []
+        : original.modules.filter(
+            (source) => source !== undefined && guestGraph.has(source.id),
+          ),
+    };
+  } else if (mixed !== undefined) {
+    request = {
+      ...original,
+      modules: [mixed.general],
+      boundaries: mixed.boundary.exports.length === 0 ? [] : [mixed.boundary],
+    };
+  } else if (companions !== undefined) {
+    const nextBoundaries = original.boundaries.slice();
+    nextBoundaries.push(companions.boundary);
+    request = {
+      ...original,
+      modules: original.modules.map((module) =>
+        module !== undefined && module.id === companions.general.id
+          ? companions.general
+          : module,
+      ),
+      boundaries: nextBoundaries,
+    };
+  }
   const typeOnly = new Map<string, Set<string>>();
   function typeNames(id: string): Set<string> | undefined {
     const known = typeOnly.get(id);
@@ -675,11 +704,17 @@ function lowerGeneralProgram(
     typeOnly.set(id, names);
     return names;
   }
-  const runtimeDependencies = new Map<string, string>([
-    ["@tint/js-runtime/objects", runtime.objects],
-    ["@tint/js-runtime/modules", runtime.modules],
-    ["@tint/js-runtime/environments/global", runtime.globalEnvironment],
-    ["@tint/js-runtime/environments/records", runtime.environmentRecords],
+  const runtimeDependencies = stringMap([
+    { key: "@tint/js-runtime/objects", value: runtime.objects },
+    { key: "@tint/js-runtime/modules", value: runtime.modules },
+    {
+      key: "@tint/js-runtime/environments/global",
+      value: runtime.globalEnvironment,
+    },
+    {
+      key: "@tint/js-runtime/environments/records",
+      value: runtime.environmentRecords,
+    },
   ]);
   const generated: SourceModule[] = [];
   const workerModules: string[] | undefined =
@@ -698,16 +733,20 @@ function lowerGeneralProgram(
     return { ok: false, error: "missing typed Worker entry or module binding" };
   const checkMethodCalls =
     request.sourceValidated === true &&
-    request.modules.some((module) =>
-      module.module.statements.some(
-        (statement) =>
-          statement.kind === "class" &&
-          statement.definition.elements.some(
-            (element) =>
-              element.kind === "method" &&
-              (element.decorators?.length ?? 0) !== 0,
-          ),
-      ),
+    request.modules.some(
+      (module) =>
+        module !== undefined &&
+        module.module.statements.some(
+          (statement) =>
+            statement !== undefined &&
+            statement.kind === "class" &&
+            statement.definition.elements.some(
+              (element) =>
+                element !== undefined &&
+                element.kind === "method" &&
+                (element.decorators?.length ?? 0) !== 0,
+            ),
+        ),
     );
   let imports = "",
     creates = "",
@@ -775,7 +814,7 @@ function lowerGeneralProgram(
     const dependencies =
       numericImports === undefined
         ? runtimeDependencies
-        : new Map(runtimeDependencies);
+        : copyStringMap(runtimeDependencies);
     if (mixed !== undefined && numericImports !== undefined)
       dependencies.set(mixed.typed.id, mixed.typed.id);
     generated.push({
@@ -785,11 +824,14 @@ function lowerGeneralProgram(
           ? lowered.value
           : {
               ...lowered.value,
-              imports: [...numericImports.imports, ...lowered.value.imports],
-              statements: [
-                ...numericImports.statements,
-                ...lowered.value.statements,
-              ],
+              imports: concatImports(
+                numericImports.imports,
+                lowered.value.imports,
+              ),
+              statements: concatStatements(
+                numericImports.statements,
+                lowered.value.statements,
+              ),
             },
       dependencies,
       ...(source.sourcePosition === undefined
@@ -797,11 +839,7 @@ function lowerGeneralProgram(
         : { sourcePosition: source.sourcePosition }),
     });
     imports +=
-      "import {create as create" +
-      index +
-      "} from " +
-      JSON.stringify(id) +
-      ";\n";
+      "import {create as create" + index + "} from " + quoteString(id) + ";\n";
     creates +=
       "  case " +
       index +
@@ -825,7 +863,7 @@ function lowerGeneralProgram(
       if (targetIndex >= 0)
         edges +=
           " edges.set(" +
-          JSON.stringify(index + "\u0000" + specifier) +
+          quoteString(index + "\u0000" + specifier) +
           "," +
           targetIndex +
           ");\n";
@@ -870,7 +908,7 @@ function lowerGeneralProgram(
         " as " +
         local +
         "} from " +
-        JSON.stringify(boundary.id) +
+        quoteString(boundary.id) +
         ";\n";
       exportNames.push(item.name);
       let value = "toRealmError(" + local + ")";
@@ -879,7 +917,7 @@ function lowerGeneralProgram(
         if (existing !== undefined) {
           body +=
             "setSyntheticModuleExport(module," +
-            JSON.stringify(item.name) +
+            quoteString(item.name) +
             "," +
             existing +
             ");";
@@ -890,7 +928,7 @@ function lowerGeneralProgram(
           const classes = item.parameters[p];
           if (classes === undefined) throw "general boundary invariant";
           const use = item.records?.parameters[p];
-          if (use?.dynamic !== undefined)
+          if (use !== undefined && use.dynamic !== undefined)
             dynamicDeclarations.add(use.dynamic.declarations);
           checks.push(
             fromGeneral("args[" + p + "]", classes, use, adapters.index),
@@ -911,7 +949,7 @@ function lowerGeneralProgram(
       }
       body +=
         "setSyntheticModuleExport(module," +
-        JSON.stringify(item.name) +
+        quoteString(item.name) +
         "," +
         value +
         ");";
@@ -920,7 +958,7 @@ function lowerGeneralProgram(
       "  case " +
       index +
       ": return createSyntheticModule(realm," +
-      JSON.stringify(exportNames) +
+      quoteStringArray(exportNames) +
       ",(module:ModuleRecord):void=>{" +
       body +
       "},undefined);\n";
@@ -933,12 +971,13 @@ function lowerGeneralProgram(
       (module.id === nodeBuiltins.process.source ||
         module.id === nodeProcessStateSource),
   );
-  if (mixed !== undefined && request.start !== undefined)
+  const requestStart = request.start;
+  if (mixed !== undefined && requestStart !== undefined)
     imports +=
       "import {" +
-      request.start +
+      requestStart +
       " as $tintTypedStart} from " +
-      JSON.stringify(mixed.typed.id) +
+      quoteString(mixed.typed.id) +
       ";\n";
   for (const declarations of dynamicDeclarations)
     imports += declarations + "\n";
@@ -950,33 +989,41 @@ function lowerGeneralProgram(
   const output = options.output;
   const eventLoop = options.nodeEventLoop;
   // Worker filenames resolve to module records, or to typed entries' indices.
-  const names = typedGuests
-    ? (original.workerEntries ?? []).slice()
-    : request.modules.map((module): string => module.id);
+  const names: string[] = [];
+  if (typedGuests) {
+    for (const entry of original.workerEntries ?? [])
+      if (entry !== undefined) names.push(entry);
+  } else {
+    for (const module of request.modules)
+      if (module !== undefined) names.push(module.id);
+  }
   const moduleCount = request.modules.length + request.boundaries.length;
   const crypto = options.nodeCrypto;
   const builtinStart = moduleCount + (workers === undefined ? 0 : 1);
   const vmIndex = builtinStart + (crypto === undefined ? 0 : 1);
   if (workers !== undefined) {
-    const exports = workerExports
-      .map(
-        (name): string =>
-          "setSyntheticModuleExport(module," +
-          JSON.stringify(name) +
-          ",workers." +
-          name +
-          ");createDataProperty<ScriptPropertyKey,unknown>(defaultWorkers," +
-          JSON.stringify(name) +
-          ",workers." +
-          name +
-          ",hooks);",
-      )
-      .join("");
+    let exports = "";
+    for (const name of workerExports) {
+      if (name === undefined) continue;
+      exports +=
+        "setSyntheticModuleExport(module," +
+        quoteString(name) +
+        ",workers." +
+        name +
+        ");createDataProperty<ScriptPropertyKey,unknown>(defaultWorkers," +
+        quoteString(name) +
+        ",workers." +
+        name +
+        ",hooks);";
+    }
+    const workerExportNames: string[] = ["default"];
+    for (const name of workerExports)
+      if (name !== undefined) workerExportNames.push(name);
     creates +=
       "  case " +
       moduleCount +
       ": return createSyntheticModule(realm," +
-      JSON.stringify(["default", ...workerExports]) +
+      quoteStringArray(workerExportNames) +
       ",(module:ModuleRecord):void=>{const defaultWorkers=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);" +
       exports +
       'setSyntheticModuleExport(module,"default",defaultWorkers);},undefined);\n';
@@ -987,28 +1034,30 @@ function lowerGeneralProgram(
       name: string,
       names: readonly string[],
     ): string => {
-      const exportNames = ["default", ...names];
+      const exportNames: string[] = ["default"];
+      let setters = "";
+      for (const key of names) {
+        if (key === undefined) continue;
+        exportNames.push(key);
+        setters +=
+          "setSyntheticModuleExport(module," +
+          quoteString(key) +
+          ",nodeCrypto.exportValue(nodeCrypto." +
+          name +
+          "," +
+          quoteString(key) +
+          "));";
+      }
       return (
         "  case " +
         id +
         ": return createSyntheticModule(realm," +
-        JSON.stringify(exportNames) +
+        quoteStringArray(exportNames) +
         ",(module:ModuleRecord):void=>{" +
         'setSyntheticModuleExport(module,"default",nodeCrypto.' +
         name +
         ");" +
-        names
-          .map(
-            (key): string =>
-              "setSyntheticModuleExport(module," +
-              JSON.stringify(key) +
-              ",nodeCrypto.exportValue(nodeCrypto." +
-              name +
-              "," +
-              JSON.stringify(key) +
-              "));",
-          )
-          .join("") +
+        setters +
         "},undefined" +
         (name === "crypto" ? ",nodeCrypto.reportMissingExport" : "") +
         ");\n"
@@ -1017,23 +1066,26 @@ function lowerGeneralProgram(
     creates += addBuiltin(builtinStart, "crypto", cryptoExports);
   }
   if (options.nodeVm !== undefined) {
+    const vmExportNames: string[] = ["default"];
+    let vmSetters = "";
+    for (const name of vmExports) {
+      if (name === undefined) continue;
+      vmExportNames.push(name);
+      vmSetters +=
+        "setSyntheticModuleExport(module," +
+        quoteString(name) +
+        ",getProperty<ScriptPropertyKey,unknown>(vm," +
+        quoteString(name) +
+        ",vm,hooks));";
+    }
     creates +=
       "  case " +
       vmIndex +
       ": return createSyntheticModule(realm," +
-      JSON.stringify(["default", ...vmExports]) +
+      quoteStringArray(vmExportNames) +
       ",(module:ModuleRecord):void=>{const vm=createNodeVm(program,createProgramScriptService());" +
       'setSyntheticModuleExport(module,"default",vm);' +
-      vmExports
-        .map(
-          (name): string =>
-            "setSyntheticModuleExport(module," +
-            JSON.stringify(name) +
-            ",getProperty<ScriptPropertyKey,unknown>(vm," +
-            JSON.stringify(name) +
-            ",vm,hooks));",
-        )
-        .join("") +
+      vmSetters +
       "},undefined);\n";
   }
   const selectedInstallers = installers.installers().slice();
@@ -1046,7 +1098,7 @@ function lowerGeneralProgram(
     typedEntry !== undefined &&
     typedBindings !== undefined &&
     typedGraph !== undefined &&
-    request.start !== undefined
+    requestStart !== undefined
   ) {
     for (const source of original.modules) {
       if (
@@ -1066,9 +1118,9 @@ function lowerGeneralProgram(
     }
     imports +=
       "import {" +
-      request.start +
+      requestStart +
       " as typedStart} from " +
-      JSON.stringify(typedEntry.id) +
+      quoteString(typedEntry.id) +
       ";\n";
     imports +=
       'import {initializeWorkerThreads} from "typed-worker-bindings";\n';
@@ -1080,7 +1132,7 @@ function lowerGeneralProgram(
         "import {start as typedWorker" +
         k +
         "} from " +
-        JSON.stringify(plan.start.id) +
+        quoteString(plan.start.id) +
         ";\n";
     }
   }
@@ -1156,10 +1208,10 @@ function lowerGeneralProgram(
         " at " +
         String(parsed.error.start),
     };
-  const hostDependencies = new Map<string, string>([
-    ["objects", runtime.objects],
-    ["modules", runtime.modules],
-    ["global", runtime.globalEnvironment],
+  const hostDependencies = stringMap([
+    { key: "objects", value: runtime.objects },
+    { key: "modules", value: runtime.modules },
+    { key: "global", value: runtime.globalEnvironment },
   ]);
   if (output !== undefined) hostDependencies.set("output", output.module);
   if (crypto !== undefined) {
@@ -1171,9 +1223,10 @@ function lowerGeneralProgram(
       "node-module-host",
       "packages/native-runtime/src/node/module-host.ts",
     );
-  if (options.nodeVm !== undefined) {
-    hostDependencies.set("node-vm", options.nodeVm.module);
-    hostDependencies.set("script-service", options.nodeVm.service);
+  const optNodeVm = options.nodeVm;
+  if (optNodeVm !== undefined) {
+    hostDependencies.set("node-vm", optNodeVm.module);
+    hostDependencies.set("script-service", optNodeVm.service);
   }
   if (eventLoop !== undefined) {
     hostDependencies.set("node-event-globals", eventLoop.globals);
@@ -1307,17 +1360,6 @@ function lowerGeneralProgram(
       operation: "wall-clock-time",
     });
   }
-  const capabilityBindings = {
-    ...(capabilityHostBindings.length === 0
-      ? {}
-      : { hostBindings: capabilityHostBindings }),
-    ...(capabilityWeakBindings.length === 0
-      ? {}
-      : { weakBindings: capabilityWeakBindings }),
-    ...(capabilityForeignMemoryBindings.length === 0
-      ? {}
-      : { foreignMemoryBindings: capabilityForeignMemoryBindings }),
-  };
   if (typedBindings !== undefined)
     hostDependencies.set("typed-worker-bindings", typedBindings);
   if (typedEntry !== undefined)
@@ -1339,68 +1381,69 @@ function lowerGeneralProgram(
   const records = request.records ?? [];
   const owner = original.trigger?.owner;
   const unitName = mixed?.name ?? companions?.name;
-  const units =
-    unitName === undefined || owner === undefined
-      ? {}
-      : companions?.kind === "class"
-        ? {
-            classes: [
-              {
-                module: owner.module,
-                name: unitName,
-                start: owner.start,
-                end: owner.end,
-              },
-            ],
-          }
-        : {
-            functions: [
-              {
-                module: owner.module,
-                name: unitName,
-                start: owner.start,
-                end: owner.end,
-              },
-            ],
-          };
-  if (records.length === 0 && errors.stubs === "")
-    return {
-      ok: true,
-      value: {
-        modules: generated,
-        entry: hostId,
-        ...units,
-        ...capabilityBindings,
-        ...(capabilityRuntimes.length === 0
-          ? {}
-          : { runtimes: capabilityRuntimes }),
-        ...(typedBindings === undefined ||
-        typedGraph === undefined ||
-        typedEntry === undefined ||
-        request.start === undefined
-          ? {}
-          : {
-              workerEvaluation: workerEvaluations(
-                typedEntry.id,
-                request.start,
-                typedWorkerModules,
-                typedGuestPlans,
-              ),
-              moduleConstructors: [
-                {
-                  module: typedBindings,
-                  name: "Worker",
-                  factory: "constructWorker",
-                },
-              ],
-            }),
-        ...(typedGuests
-          ? { workerModules: typedGuestModules }
-          : workerModules === undefined
-            ? {}
-            : { workerModules }),
-      },
+  function buildProgramResult(
+    recordBindingsList?: readonly NativeRecordBinding[],
+    extraRuntimes?: readonly RuntimeSource[],
+  ): GeneralProgram {
+    let value: GeneralProgramValue = {
+      modules: generated,
+      entry: hostId,
     };
+    if (unitName !== undefined && owner !== undefined) {
+      const unitEntry = {
+        module: owner.module,
+        name: unitName,
+        start: owner.start,
+        end: owner.end,
+      };
+      if (companions?.kind === "class")
+        value = { ...value, classes: [unitEntry] };
+      else value = { ...value, functions: [unitEntry] };
+    }
+    if (capabilityHostBindings.length !== 0)
+      value = { ...value, hostBindings: capabilityHostBindings };
+    if (capabilityWeakBindings.length !== 0)
+      value = { ...value, weakBindings: capabilityWeakBindings };
+    if (capabilityForeignMemoryBindings.length !== 0)
+      value = {
+        ...value,
+        foreignMemoryBindings: capabilityForeignMemoryBindings,
+      };
+    if (recordBindingsList !== undefined)
+      value = { ...value, recordBindings: recordBindingsList };
+    if (extraRuntimes !== undefined && extraRuntimes.length !== 0)
+      value = { ...value, runtimes: extraRuntimes };
+    else if (capabilityRuntimes.length !== 0)
+      value = { ...value, runtimes: capabilityRuntimes };
+    if (
+      recordBindingsList === undefined &&
+      typedBindings !== undefined &&
+      typedGraph !== undefined &&
+      typedEntry !== undefined &&
+      requestStart !== undefined
+    ) {
+      value = {
+        ...value,
+        workerEvaluation: workerEvaluations(
+          typedEntry.id,
+          requestStart,
+          typedWorkerModules,
+          typedGuestPlans,
+        ),
+        moduleConstructors: [
+          {
+            module: typedBindings,
+            name: "Worker",
+            factory: "constructWorker",
+          },
+        ],
+      };
+    }
+    if (typedGuests) value = { ...value, workerModules: typedGuestModules };
+    else if (workerModules !== undefined) value = { ...value, workerModules };
+    return { ok: true, value };
+  }
+  if (records.length === 0 && errors.stubs === "") return buildProgramResult();
   if (typedGuests)
     return { ok: false, error: "typed Worker entries require no boundaries" };
   const viewsParsed = parseModule(
@@ -1423,11 +1466,15 @@ function lowerGeneralProgram(
     module: viewsParsed.value,
     dependencies: viewsDependencies,
   });
-  const viewSlots: NativeRecordBinding[] = errors.bindings.map((binding) => ({
-    module: viewsId,
-    name: binding.name,
-    operation: binding.operation,
-  }));
+  const viewSlots: NativeRecordBinding[] = [];
+  for (const binding of errors.bindings) {
+    if (binding !== undefined)
+      viewSlots.push({
+        module: viewsId,
+        name: binding.name,
+        operation: binding.operation,
+      });
+  }
   for (let i = 0; i < records.length; i++) {
     viewSlots.push({
       module: viewsId,
@@ -1440,7 +1487,9 @@ function lowerGeneralProgram(
       operation: "set-view-slot",
     });
   }
-  const retainedExports = viewSlots.map((binding) => binding.name);
+  const retainedExports: string[] = [];
+  for (const binding of viewSlots)
+    if (binding !== undefined) retainedExports.push(binding.name);
   if (errors.stubs !== "") retainedExports.push("nativeErrorReceiver");
   if (
     selectedInstallers.includes("installFinalizationRegistryIntrinsics") &&
@@ -1451,21 +1500,12 @@ function lowerGeneralProgram(
       name: "viewWeakRegistryOwner",
       operation: "view",
     });
-  return {
-    ok: true,
-    value: {
-      modules: generated,
-      entry: hostId,
-      ...units,
-      ...capabilityBindings,
-      recordBindings: viewSlots,
-      ...(workerModules === undefined ? {} : { workerModules }),
-      runtimes: [
-        { module: viewsId, namespace: "general-record-views", retainedExports },
-        ...capabilityRuntimes,
-      ],
-    },
-  };
+  const allViewRuntimes: RuntimeSource[] = [
+    { module: viewsId, namespace: "general-record-views", retainedExports },
+  ];
+  for (const rt of capabilityRuntimes)
+    if (rt !== undefined) allViewRuntimes.push(rt);
+  return buildProgramResult(viewSlots, allViewRuntimes);
 }
 
 /** The deferred evaluation scopes: the main entry's, then each typed Worker
@@ -1493,6 +1533,11 @@ function workerEvaluations(
 }
 /** The retained stubs see only native layout identities and traced slots.
  * Publication lives in the host, where the shared realm is available. */
+interface ErrorRecordBinding {
+  readonly name: string;
+  readonly operation: NativeRecordBinding["operation"];
+}
+
 function errorAdapters(
   enabled: boolean,
   nodeErrors: boolean,
@@ -1501,9 +1546,9 @@ function errorAdapters(
   imports: string;
   functions: string;
   stubs: string;
-  bindings: Pick<NativeRecordBinding, "name" | "operation">[];
+  bindings: ErrorRecordBinding[];
 } {
-  const bindings: Pick<NativeRecordBinding, "name" | "operation">[] = [];
+  const bindings: ErrorRecordBinding[] = [];
   if (!enabled) return { imports: "", functions: "", stubs: "", bindings };
   const imports: string[] = [];
   let stubs = "",
@@ -1548,7 +1593,7 @@ export function ${set}(error:${layout}, view:unknown):void { throw "UNBOUND_ERRO
     adapter(
       layout,
       kind,
-      `createNativeErrorView(program.realm,program.hooks,${JSON.stringify(intrinsic)},native.message,native.${flag},value,program.object)`,
+      `createNativeErrorView(program.realm,program.hooks,${quoteString(intrinsic)},native.message,native.${flag},value,program.object)`,
     );
   }
   let factories = "createNativeErrorView,prepareRealmErrorArgument";
@@ -1630,7 +1675,7 @@ function recordAdapters(records: readonly BoundaryRecord[]): {
       " as " +
       type +
       "} from " +
-      JSON.stringify(record.module) +
+      quoteString(record.module) +
       ";\n";
     const keys: string[] = [],
       writable: string[] = [];
@@ -1640,7 +1685,7 @@ function recordAdapters(records: readonly BoundaryRecord[]): {
       const field = record.fields[f];
       if (field === undefined) throw "boundary field invariant";
       const access = "record." + field.name;
-      keys.push(JSON.stringify(field.name));
+      keys.push(quoteString(field.name));
       writable.push(String(!field.readonly));
       reads +=
         "case " + f + ":return " + toGeneral(access, field.record, index) + ";";
@@ -1670,7 +1715,7 @@ function recordAdapters(records: readonly BoundaryRecord[]): {
       " as " +
       type +
       "} from " +
-      JSON.stringify(record.module) +
+      quoteString(record.module) +
       ";\n" +
       "export function viewSlot" +
       i +
@@ -1723,8 +1768,8 @@ function toGeneral(
   index: ReadonlyMap<string, number>,
 ): string {
   if (
-    record?.error !== undefined ||
     record === undefined ||
+    record.error !== undefined ||
     record.dynamic !== undefined
   )
     return "toRealmError(" + value + ")";
@@ -1791,17 +1836,23 @@ function checkedArgument(value: string, classes: number): string {
   // `unknown` parameters take any value unchanged, keeping its identity.
   if ((classes & boundaryUnknown) !== 0) return value;
   let expression = "rejectArgument(realm)";
-  const tests: [number, string, string][] = [
-    [boundaryNull, "a===null", "null"],
-    [boundaryUndefined, "a===undefined", "undefined"],
-    [boundaryBoolean, 'typeof a==="boolean"', "a"],
-    [boundaryString, 'typeof a==="string"', "a"],
-    [boundaryNumber, 'typeof a==="number"', "a"],
+  const tests: readonly {
+    readonly bit: number;
+    readonly test: string;
+    readonly result: string;
+  }[] = [
+    { bit: boundaryNull, test: "a===null", result: "null" },
+    { bit: boundaryUndefined, test: "a===undefined", result: "undefined" },
+    { bit: boundaryBoolean, test: 'typeof a==="boolean"', result: "a" },
+    { bit: boundaryString, test: 'typeof a==="string"', result: "a" },
+    { bit: boundaryNumber, test: 'typeof a==="number"', result: "a" },
   ];
   const types: string[] = [];
-  for (const [bit, test, result] of tests)
+  for (const item of tests) {
+    if (item === undefined) continue;
+    const bit = item.bit;
     if ((classes & bit) !== 0) {
-      expression = test + "?" + result + ":" + expression;
+      expression = item.test + "?" + item.result + ":" + expression;
       types.push(
         bit === boundaryNull
           ? "null"
@@ -1814,18 +1865,17 @@ function checkedArgument(value: string, classes: number): string {
                 : "number",
       );
     }
+  }
   return (
     "((a:unknown):" + types.join("|") + "=>" + expression + ")(" + value + ")"
   );
 }
 
 /** Arguments installers take after `(global object, realm, hooks)`. */
-const installerArguments: ReadonlyMap<string, string> = new Map<string, string>(
-  [
-    ["installTypedArrayIntrinsics", ',"little"'],
-    ["installMathIntrinsics", ",undefined"],
-  ],
-);
+const installerArguments: ReadonlyMap<string, string> = stringMap([
+  { key: "installTypedArrayIntrinsics", value: ',"little"' },
+  { key: "installMathIntrinsics", value: ",undefined" },
+]);
 
 /** The typed host for a general program. Module records are created on
  * first request and resolved per referrer, as the source graph resolved
@@ -1864,15 +1914,23 @@ function moduleHookUrls(
     for (const [specifier, id] of source.dependencies)
       if (canonical.has(specifier)) builtinById.set(id, specifier);
   }
-  const urls = [...request.modules, ...request.boundaries].map((source) => {
+  const urls: string[] = [];
+  for (const source of request.modules) {
+    if (source === undefined) continue;
     const id = source.id;
-    return (
+    urls.push(
       builtinById.get(id) ??
-      "file://" +
-        (id.startsWith("/") ? "" : "/") +
-        encodeURI(id).replaceAll("#", "%23").replaceAll("?", "%3F")
+        "file://" + (id.startsWith("/") ? "" : "/") + encodeFilePathURI(id),
     );
-  });
+  }
+  for (const source of request.boundaries) {
+    if (source === undefined) continue;
+    const id = source.id;
+    urls.push(
+      builtinById.get(id) ??
+        "file://" + (id.startsWith("/") ? "" : "/") + encodeFilePathURI(id),
+    );
+  }
   if (workers) urls.push(nodeBuiltins.workers.specifier);
   if (crypto) urls.push(nodeBuiltins.crypto.specifier);
   if (vm) urls.push(nodeBuiltins.vm.specifier);
@@ -1895,17 +1953,17 @@ function generalHostSource(
   workers: GeneralNodeWorkers | undefined,
   names: readonly string[],
   mixed?: FunctionFallbackPlan,
-  typedWorkerEntry = false,
-  typedGuests = 0,
+  typedWorkerEntry: boolean = false,
+  typedGuests: number = 0,
   crypto?: {
     readonly crypto: number;
   },
-  useWeakStorage = false,
-  useSharedMemory = false,
+  useWeakStorage: boolean = false,
+  useSharedMemory: boolean = false,
   dateTimeZonePath?: string,
   vmIndex?: number,
-  perfIndex = -1,
-  networkIndex = -1,
+  perfIndex: number = -1,
+  networkIndex: number = -1,
   hookUrls?: readonly string[],
 ): string {
   let installs = "";
@@ -1973,7 +2031,7 @@ function generalHostSource(
       installs +=
         " realm.wallClockMilliseconds=():number=>wallClockMilliseconds();\n" +
         " {const tzBytes=readFile<number>(createNativeFileHost()," +
-        JSON.stringify(dateTimeZonePath) +
+        quoteString(dateTimeZonePath) +
         ",1048576);if(tzBytes.ok){const tzZone=createTzifZone(tzBytes.value);if(tzZone.ok)installDateTimeZone(realm,tzZone.value);}}\n";
     }
     programInstallers.push(installer);
@@ -1983,7 +2041,7 @@ function generalHostSource(
       "(object,realm,hooks" +
       (installerArguments.get(installer) ?? "") +
       ");\n core.installed.add(" +
-      JSON.stringify(installer) +
+      quoteString(installer) +
       ");\n";
   }
   const write = output
@@ -2011,7 +2069,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     workers === undefined
       ? ""
       : `
- const workerNames:readonly string[]=${JSON.stringify(names)};
+ const workerNames:readonly string[]=${quoteStringArray(names)};
  const session=startNodeWorkerHost({global:object,realm,reactor:events,
   memory,parking,threads:${threadHostFactory}(${hostedByNode ? "broker" : ""}),threadId,control,
   managedBytes:${workers.managedBytes},stackBytes:${workers.stackBytes},
@@ -2070,16 +2128,15 @@ import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-
     hookUrls === undefined
       ? ""
       : 'import {initializeModuleHooks,hasModuleHookDispatcher,runModuleHookDispatcher} from "node-module-host";';
+  const builtinSpecifiers: string[] = [];
+  for (const builtin of registeredNodeBuiltins)
+    if (builtin !== undefined) builtinSpecifiers.push(builtin.specifier);
+  builtinSpecifiers.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const moduleHooksSetup =
     hookUrls === undefined
       ? ""
-      : `initializeModuleHooks(${JSON.stringify(
-          registeredNodeBuiltins
-            .map((builtin) => builtin.specifier)
-            .sort()
-            .join("\n"),
-        )});
- const urls:readonly string[]=${JSON.stringify(hookUrls)};
+      : `initializeModuleHooks(${quoteString(builtinSpecifiers.join("\n"))});
+ const urls:readonly string[]=${quoteStringArray(hookUrls)};
  const byUrl=new Map<string,number>();
  for(let i=0;i<urls.length;i++){const url=urls[i];if(url!==undefined)byUrl.set(url,i);}
  function resolveCaptured(specifier:string,parentURL:string|undefined):string|undefined{
@@ -2110,17 +2167,17 @@ import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-
   const builtinResolution =
     (crypto === undefined
       ? ""
-      : `if(request.specifier===${JSON.stringify(nodeBuiltins.crypto.specifier)}){
+      : `if(request.specifier===${quoteString(nodeBuiltins.crypto.specifier)}){
    finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${crypto.crypto})});return;
   }`) +
     (vmIndex === undefined
       ? ""
-      : `if(request.specifier===${JSON.stringify(nodeBuiltins.vm.specifier)}){
+      : `if(request.specifier===${quoteString(nodeBuiltins.vm.specifier)}){
    finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${vmIndex})});return;
   }`) +
     (perfIndex < 0
       ? ""
-      : `if(request.specifier===${JSON.stringify(nodeBuiltins.perfHooks.specifier)}){
+      : `if(request.specifier===${quoteString(nodeBuiltins.perfHooks.specifier)}){
    finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${perfIndex})});return;
   }`);
   const entryWrapper =
@@ -2153,44 +2210,60 @@ function runIsolate(moduleId:number,threadId:number,control:NativeWorkerTurnCont
    }
    throw describe(error,hooks,realm);
   }`;
-  const argumentNames = Array.from(
-    { length: mixed?.arity ?? 0 },
-    (_, index) => "arg" + index,
-  );
+  const argumentNames: string[] = [];
+  const mixedArity = mixed?.arity ?? 0;
+  for (let index = 0; index < mixedArity; index++)
+    argumentNames.push("arg" + String(index));
+  const undefinedPlaceholders: string[] = [];
+  const sigParts: string[] = [];
+  const captureParts: string[] = [];
+  for (let index = 0; index < argumentNames.length; index++) {
+    const name = argumentNames[index];
+    if (name === undefined) continue;
+    undefinedPlaceholders.push("undefined");
+    sigParts.push(name + ":number");
+    captureParts.push("mixedArguments[" + String(index) + "]=" + name + ";");
+  }
   const argumentsSource =
     mixed?.rest === true
       ? "const mixedArguments:unknown[]=[undefined];"
       : argumentNames.length === 0
         ? "const mixedArguments:readonly unknown[]=[];"
         : "const mixedArguments:unknown[]=[" +
-          argumentNames.map(() => "undefined").join(",") +
+          undefinedPlaceholders.join(",") +
           "];";
   const signature =
-    mixed?.rest === true
-      ? "...values:number[]"
-      : argumentNames.map((name) => name + ":number").join(",");
+    mixed?.rest === true ? "...values:number[]" : sigParts.join(",");
   const captureArguments =
     mixed?.rest === true
       ? "mixedArguments[0]=values.length;"
-      : argumentNames
-          .map((name, index) => "mixedArguments[" + index + "]=" + name + ";")
-          .join("");
-  const ordinaryAdapters = mixed?.ordinaryEntries?.map((entry) => {
-    const arguments_ = entry.parameters.map((_, i) => "arg" + i);
-    const parameters = arguments_.map(
-      (name, i) => name + ":" + entry.parameters[i],
-    );
-    if (entry.rest !== undefined)
-      parameters.push("...values:" + entry.rest + "[]");
-    return `export function ${entry.adapter}(${parameters.join(",")}):${entry.result} {
+      : captureParts.join("");
+  let ordinaryAdapters: string[] | undefined;
+  const mixedOrdinary = mixed?.ordinaryEntries;
+  if (mixedOrdinary !== undefined) {
+    ordinaryAdapters = [];
+    for (const entry of mixedOrdinary) {
+      if (entry === undefined) continue;
+      const arguments_: string[] = [];
+      const parameters: string[] = [];
+      for (let i = 0; i < entry.parameters.length; i++) {
+        const argName = "arg" + String(i);
+        const paramType = entry.parameters[i];
+        arguments_.push(argName);
+        if (paramType !== undefined) parameters.push(argName + ":" + paramType);
+      }
+      if (entry.rest !== undefined)
+        parameters.push("...values:" + entry.rest + "[]");
+      ordinaryAdapters.push(`export function ${entry.adapter}(${parameters.join(",")}):${entry.result} {
  const program=programRealm();
  const args:unknown[]=[${arguments_.join(",")}];
  ${entry.rest === undefined ? "" : "for(let i=0;i<values.length;i++)args.push(values[i]);"}
  const value=callObjectValue(mixedCallable,undefined,args,program.object).value;
- ${entry.result === "unknown" ? "" : "if(typeof value!==" + JSON.stringify(entry.result) + ")rejectArgument(program.realm);"}
+ ${entry.result === "unknown" ? "" : "if(typeof value!==" + quoteString(entry.result) + ")rejectArgument(program.realm);"}
  return value;
-}`;
-  });
+}`);
+    }
+  }
   const mixedAdapter =
     mixed === undefined
       ? ""
@@ -2234,7 +2307,7 @@ export function $tintCallUnit(${signature}):number {
 `
         : `
  const namespace=getModuleNamespace(root);
- const main=getProperty<ScriptPropertyKey,unknown>(namespace,${JSON.stringify(startExport)},namespace,hooks);
+ const main=getProperty<ScriptPropertyKey,unknown>(namespace,${quoteString(startExport)},namespace,hooks);
  const result=callObjectValue(main,undefined,[],object);
  if(result.error!=="none"){report(result.value);return 1;}
  ${nodeEventLoop ? 'events.loop.run("callback");' : "drainScriptJobs(realm.agent,report);"}
@@ -2252,7 +2325,7 @@ export function $tintCallUnit(${signature}):number {
 `
       : `
  const namespace=getModuleNamespace(root);
- mixedCallable=getProperty<ScriptPropertyKey,unknown>(namespace,${JSON.stringify(mixed.name)},namespace,hooks);
+ mixedCallable=getProperty<ScriptPropertyKey,unknown>(namespace,${quoteString(mixed.name)},namespace,hooks);
  const code=$tintTypedStart();
  ${nodeEventLoop ? 'events.loop.run("callback");' : "drainScriptJobs(realm.agent,report);"}
  return failed?1:code;
@@ -2326,7 +2399,7 @@ ${edges}
  };
  ${globalPreludeSource(perfIndex, performanceGlobals)}
  ${globalPreludeSource(networkIndex, networkGlobals)}
- const root=record(${workers === undefined ? entry : "moduleId"});
+ const root=record(${workers === undefined ? String(entry) : "moduleId"});
  const loaded=settledModulePromise(loadRequestedModules(root,hooks,undefined),realm);
  if(loaded.kind==="rejected"){report(loaded.error);return 1;}
  const linked=linkModule(root);
@@ -2359,7 +2432,7 @@ function globalPreludeSource(index: number, names: readonly string[]): string {
    if(evaluated.kind==="rejected"){report(evaluated.error);return 1;}
    if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";
    const namespace=getModuleNamespace(prelude);
-   for(const name of ${JSON.stringify(names)}) {
+   for(const name of ${quoteStringArray(names)}) {
      const value=getProperty<ScriptPropertyKey,unknown>(namespace,name,namespace,hooks);
      if(name==="performance")createDataProperty<ScriptPropertyKey,unknown>(object,name,value,hooks);
      else builtinProperty(object,name,value,true,true,hooks);

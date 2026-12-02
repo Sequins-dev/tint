@@ -411,7 +411,7 @@ test("loadCompilerSourceGraph and compilerBuildRequest isolate threaded worker m
   );
   assert.ok(
     !x64Graph.value.ids.includes(
-      "packages/native-runtime/src/ffi/primitives.ts",
+      "packages/native-runtime/src/intrinsics/packet-memory.ts",
     ),
   );
   const x64Request = compilerBuildRequest(
