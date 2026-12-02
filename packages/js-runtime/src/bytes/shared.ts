@@ -182,6 +182,11 @@ export interface SharedBlockService {
     order: SharedOrder,
     scratch: Uint32Array,
   ): SharedStatus;
+  /** Optional refcount and weak-hold hooks for services that reclaim
+   * unreachable shared blocks before engine shutdown. */
+  readonly retain?: (handle: number) => boolean;
+  readonly release?: (handle: number) => void;
+  readonly track?: (handle: number, holder: unknown) => void;
   /** Assemble both exact halves before one 64-bit store. */
   writeWord64(
     handle: number,
@@ -236,15 +241,30 @@ export function createSharedStorage(
   )
     return { ok: false, error: "invalid-length" };
   const result = service.create(initial, maximum, growable);
-  return result.ok ? { ok: true, value: wrap(service, result.value) } : result;
+  if (!result.ok) return result;
+  const storage = wrap(service, result.value);
+  const track = service.track;
+  if (track !== undefined) track(result.value.handle, storage);
+  return { ok: true, value: storage };
 }
 export function attachSharedStorage(
   service: SharedBlockService,
   handle: number,
 ): SharedResult<SharedBlockStorage> {
   if (!validLength(handle)) return { ok: false, error: "invalid-handle" };
+  const retain = service.retain;
+  if (retain !== undefined && !retain(handle))
+    return { ok: false, error: "invalid-handle" };
   const result = service.describe(handle);
-  return result.ok ? { ok: true, value: wrap(service, result.value) } : result;
+  if (!result.ok) {
+    const release = service.release;
+    if (release !== undefined) release(handle);
+    return result;
+  }
+  const storage = wrap(service, result.value);
+  const track = service.track;
+  if (track !== undefined) track(handle, storage);
+  return { ok: true, value: storage };
 }
 export function sameSharedBlock(
   left: SharedBlockStorage,

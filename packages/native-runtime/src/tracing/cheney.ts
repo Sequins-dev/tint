@@ -66,6 +66,47 @@ export interface SharedStringSpace {
 export function noSharedStrings(): SharedStringSpace {
   return { base: 0, end: 0, shift: 0, marks: new Uint8Array(0) };
 }
+/** This isolate's typed SharedArrayBuffer hold table (external-memory.ts).
+ * `table === 0` when the isolate holds no typed SharedArrayBuffers; otherwise
+ * borrowed typed arrays (flags === 1) mark their payload address live in the
+ * non-moving open-addressed table at `table`. */
+export interface SharedBlockSpace {
+  table: number;
+  mask: number;
+}
+/** A heap whose isolate currently holds no typed SharedArrayBuffers. */
+export function noSharedBlocks(): SharedBlockSpace {
+  return { table: 0, mask: 0 };
+}
+/** Initial bucket index for a page-aligned shared block address in a power-of-2
+ * hold table (`mask = capacity - 1`). Mixes 16 KiB and 4 KiB page bits so both
+ * Apple Silicon (16 KiB) and Linux (4 KiB) pages distribute evenly. */
+export function sharedBlockHoldSlot(address: number, mask: number): number {
+  const page = Math.floor(address / 4096);
+  return ((page >>> 2) ^ page ^ (page >>> 11)) & mask;
+}
+/** Marks a typed SharedArrayBuffer payload address live in the isolate's
+ * non-moving hold table (64-byte header, 40-byte entries: +0 address, +32
+ * mark word). Safe across parallel mark/evacuation workers because table
+ * structure is immutable during a collection pause and workers only store 1. */
+export function markSharedBlock(
+  table: number,
+  mask: number,
+  address: number,
+): void {
+  if (address <= 0) return;
+  let slot = sharedBlockHoldSlot(address, mask);
+  for (;;) {
+    const entry = table + 64 + slot * 40;
+    const existing = read(entry);
+    if (existing === 0) return;
+    if (existing === address) {
+      write(entry + 32, 1);
+      return;
+    }
+    slot = (slot + 1) & mask;
+  }
+}
 
 /** One evacuation moves every reachable object of the source window and
  * returns the bytes copied. Destinations are packed from `toStart` within
@@ -113,6 +154,9 @@ interface CheneyState {
   sharedEnd: number;
   sharedShift: number;
   readonly sharedMarks: Uint8Array;
+  /** This isolate's typed SharedArrayBuffer hold table for this collection. */
+  sharedBlockTable: number;
+  sharedBlockMask: number;
 }
 
 // Zeroes for bulk clears. `set` copies a block with one memmove where `fill`
@@ -262,7 +306,14 @@ function evacuate(
         destination + nativeArrayDataOffset,
         destination + nativeArrayInlineOffset,
       );
-    else if (flags === 2) {
+    else if (flags === 1) {
+      if (state.sharedBlockTable !== 0)
+        markSharedBlock(
+          state.sharedBlockTable,
+          state.sharedBlockMask,
+          read(address + nativeArrayDataOffset),
+        );
+    } else if (flags === 2) {
       // The source still holds the original data and owner words.
       const owner = read(address + nativeArrayOwnerOffset),
         moved =
@@ -520,6 +571,7 @@ export function createCheneyCollector(
   managedBase: number,
   managedLength: number,
   shared: SharedStringSpace = noSharedStrings(),
+  sharedBlocks: SharedBlockSpace = noSharedBlocks(),
 ): CheneyCollector {
   // Created once with the collector: a collection must not allocate.
   const state: CheneyState = {
@@ -537,6 +589,8 @@ export function createCheneyCollector(
     sharedEnd: 0,
     sharedShift: 0,
     sharedMarks: shared.marks,
+    sharedBlockTable: 0,
+    sharedBlockMask: 0,
   };
   let currentStarts: Uint32Array = new Uint32Array(0);
   const scanRemembered = (address: number): void => {
@@ -575,6 +629,8 @@ export function createCheneyCollector(
       state.sharedBase = shared.base;
       state.sharedEnd = shared.end;
       state.sharedShift = shared.shift;
+      state.sharedBlockTable = sharedBlocks.table;
+      state.sharedBlockMask = sharedBlocks.mask;
       currentStarts = startBits;
       const start = destinationStart;
       if (
@@ -659,6 +715,8 @@ export interface CompactRegion {
   sharedEnd: number;
   sharedShift: number;
   readonly sharedMarks: Uint8Array;
+  sharedBlockTable: number;
+  sharedBlockMask: number;
 }
 interface CompactState extends CompactRegion {
   starts: Uint32Array;
@@ -758,9 +816,18 @@ function markChildren(state: CompactState, address: number): void {
     const capacity = read(address + nativeArrayLengthOffset);
     for (let index = 0; index < capacity; index++)
       markReference(state, read(address + nativeArrayInlineOffset + index * 8));
-  } else if (nativeTypedArrayMarker(marker) && headerFlags(header) === 2) {
-    state.sawView = true;
-    markReference(state, read(address + nativeArrayOwnerOffset));
+  } else if (nativeTypedArrayMarker(marker)) {
+    const flags = headerFlags(header);
+    if (flags === 2) {
+      state.sawView = true;
+      markReference(state, read(address + nativeArrayOwnerOffset));
+    } else if (flags === 1 && state.sharedBlockTable !== 0) {
+      markSharedBlock(
+        state.sharedBlockTable,
+        state.sharedBlockMask,
+        read(address + nativeArrayDataOffset),
+      );
+    }
   } else if (marker === 1 && headerFlags(header) >= nativeStringSlicedFlag)
     markReference(state, read(address + nativeStringParentOffset));
 }
@@ -1010,6 +1077,7 @@ export function createCompactor(
   helpers?: CompactHelpers,
   parallelMinimum: number = 0,
   shared: SharedStringSpace = noSharedStrings(),
+  sharedBlocks: SharedBlockSpace = noSharedBlocks(),
 ): Compactor {
   // Created once with the collector: a collection must not allocate.
   const empty = new Uint32Array(0);
@@ -1023,6 +1091,8 @@ export function createCompactor(
     sharedEnd: 0,
     sharedShift: 0,
     sharedMarks: shared.marks,
+    sharedBlockTable: 0,
+    sharedBlockMask: 0,
     stack: empty,
     depth: 0,
     overflowed: false,
@@ -1058,6 +1128,8 @@ export function createCompactor(
       state.sharedBase = shared.base;
       state.sharedEnd = shared.end;
       state.sharedShift = shared.shift;
+      state.sharedBlockTable = sharedBlocks.table;
+      state.sharedBlockMask = sharedBlocks.mask;
       state.starts = starts;
       state.live = live;
       state.offsets = offsets;

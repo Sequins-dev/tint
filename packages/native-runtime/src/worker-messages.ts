@@ -138,6 +138,7 @@ interface SendState {
   readonly grants: Grant[];
   readonly copies: NativeWorkerBackingGrant[];
   readonly bodies: number[];
+  readonly sharedHandles: number[];
   readonly indices: Map<number, number>;
   readonly blockGrants: Map<number, number>;
   readonly commit: () => void;
@@ -234,9 +235,18 @@ export function createNativeWorkerMessages(
     }
     return id;
   }
+  function retainShared(handle: number): boolean {
+    const retain = shared?.retain;
+    return retain === undefined ? true : retain(handle);
+  }
+  function releaseShared(handle: number): void {
+    const release = shared?.release;
+    if (release !== undefined) release(handle);
+  }
   function discardGrant(grant: Grant): void {
     if (grant.kind === "a") backing.discard(grant.backing);
     else if (grant.kind === "p") ports.discard(grant.port);
+    else if (grant.kind === "s") releaseShared(grant.handle);
     else if (grant.kind === "t") sharedStrings().discard(grant.body);
   }
   function error(message: string): never {
@@ -272,6 +282,7 @@ export function createNativeWorkerMessages(
     const grants: Grant[] = [];
     const copies: NativeWorkerBackingGrant[] = [];
     const bodies: number[] = [];
+    const sharedHandles: number[] = [];
     const indices = new Map<number, number>();
     const blockGrants = new Map<number, number>();
     const sink: WorkerCloneSink = {
@@ -337,6 +348,9 @@ export function createNativeWorkerMessages(
         if (storage === undefined) return undefined;
         if (shared === undefined || storage.engineId !== shared.engineId)
           return error("The SharedArrayBuffer belongs to another engine");
+        if (!retainShared(storage.handle))
+          return error("The SharedArrayBuffer is no longer valid");
+        sharedHandles.push(storage.handle);
         const index = grants.length;
         grants.push({
           kind: "s",
@@ -361,6 +375,9 @@ export function createNativeWorkerMessages(
         if (handle === 0) return undefined;
         const known = blockGrants.get(handle);
         if (known !== undefined) return known;
+        if (!retainShared(handle))
+          return error("The SharedArrayBuffer is no longer valid");
+        sharedHandles.push(handle);
         const index = grants.length;
         grants.push({ kind: "s", engineId: shared.engineId, handle });
         blockGrants.set(handle, index);
@@ -386,6 +403,7 @@ export function createNativeWorkerMessages(
       grants,
       copies,
       bodies,
+      sharedHandles,
       indices,
       blockGrants,
       commit: (): void => {
@@ -455,6 +473,7 @@ export function createNativeWorkerMessages(
         );
         ensureExoticSlots(object).internalSharedArrayBufferData = storage.value;
         used.add(index);
+        releaseShared(grant.handle);
         return object;
       },
       decodeString: (index): string | undefined => {
@@ -481,8 +500,16 @@ export function createNativeWorkerMessages(
   ): void {
     const active = cachedSend ?? createSendState();
     cachedSend = undefined;
-    const { moves, grants, copies, bodies, indices, blockGrants, sink } =
-      active;
+    const {
+      moves,
+      grants,
+      copies,
+      bodies,
+      sharedHandles,
+      indices,
+      blockGrants,
+      sink,
+    } = active;
     active.target = target;
     active.moved = 0;
     let allocated = false;
@@ -622,6 +649,10 @@ export function createNativeWorkerMessages(
           const body = bodies[index];
           if (body !== undefined) sharedStrings().discard(body);
         }
+        for (let index = 0; index < sharedHandles.length; index++) {
+          const handle = sharedHandles[index];
+          if (handle !== undefined) releaseShared(handle);
+        }
         for (let index = 0; index < active.moved; index++) {
           const grant = grants[index];
           if (grant === undefined) throw "NATIVE_WORKER_TRANSFER_INDEX";
@@ -632,6 +663,7 @@ export function createNativeWorkerMessages(
       if (grants.length !== 0) grants.length = 0;
       if (copies.length !== 0) copies.length = 0;
       if (bodies.length !== 0) bodies.length = 0;
+      if (sharedHandles.length !== 0) sharedHandles.length = 0;
       if (indices.size !== 0) indices.clear();
       if (blockGrants.size !== 0) blockGrants.clear();
       active.moved = 0;
