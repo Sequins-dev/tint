@@ -1110,10 +1110,11 @@ function writeClassElement(w: SyntaxBinaryWriter, el: ClassElement): void {
   writeOptBool(w, el.generator);
   writeParameterList(w, el.parameters);
   writeOptTypeNode(w, el.returnType);
-  if (el.body === undefined) writeByte(w, 0);
+  const body = el.body;
+  if (body === undefined) writeByte(w, 0);
   else {
     writeByte(w, 1);
-    writeBlockStatement(w, el.body);
+    writeBlockStatement(w, body);
   }
 }
 
