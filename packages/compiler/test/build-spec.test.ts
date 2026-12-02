@@ -61,6 +61,18 @@ test("parseCliBuildSpec decodes program and compiler specs", () => {
       managedBytes: 4194304,
       allocationCapacity: 65536,
       allowDebugger: true,
+      denseReferenceLists: false,
+      serviceSlots: [
+        {
+          bind: { module: "test262-unit-slots", name: "slot0" },
+          surface: "scriptRuntime",
+        },
+        {
+          bind: { module: "test262-unit-slots", name: "slot1" },
+          contract: "test262-script-v1",
+          surface: "scriptRuntime",
+        },
+      ],
     }),
   );
   assert.equal(program.ok, true);
@@ -68,6 +80,18 @@ test("parseCliBuildSpec decodes program and compiler specs", () => {
   assert.equal(program.value.preset, "program");
   assert.equal(program.value.entry, "fixture");
   assert.equal(program.value.start, "run");
+  assert.equal(program.value.denseReferenceLists, false);
+  assert.deepEqual(program.value.serviceSlots, [
+    {
+      bind: { module: "test262-unit-slots", name: "slot0" },
+      surface: "scriptRuntime",
+    },
+    {
+      bind: { module: "test262-unit-slots", name: "slot1" },
+      contract: "test262-script-v1",
+      surface: "scriptRuntime",
+    },
+  ]);
   assert.equal(program.value.extraModules.length, 1);
   assert.deepEqual(program.value.extraModules[0]?.dependencies, [
     {

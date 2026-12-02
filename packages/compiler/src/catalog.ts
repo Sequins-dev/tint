@@ -363,6 +363,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "compiler",
     },
     {
+      id: "packages/compiler/src/compiled-codec.ts",
+      packageId: "compiler",
+    },
+    {
       id: "packages/compiler/src/debug-types.ts",
       packageId: "compiler",
     },
@@ -5964,6 +5968,11 @@ export function projectMappings(): ImportMapping[] {
       packageId: "js-engine",
       specifier: "@tint/compiler/cli-threaded",
       target: "packages/compiler/src/cli-threaded.ts",
+    },
+    {
+      packageId: "js-engine",
+      specifier: "@tint/compiler/compiled-codec",
+      target: "packages/compiler/src/compiled-codec.ts",
     },
     {
       packageId: "js-engine",

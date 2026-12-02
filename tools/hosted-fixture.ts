@@ -1021,6 +1021,11 @@ function buildHostedFixture(
       const jsLower = process.env.TINT_JS_LOWER;
       if (jsLower !== undefined && jsLower.length > 0)
         cliArgs.push("--js-lower", jsLower);
+      const runtimeCacheDir = fixtureCacheDirectory();
+      if (runtimeCacheDir !== undefined) {
+        mkdirSync(runtimeCacheDir, { recursive: true });
+        cliArgs.push("--runtime-cache-dir", runtimeCacheDir);
+      }
       const workers = process.env.TINT_NATIVE_COMPILER_WORKERS;
       if (workers !== undefined && workers.length > 0)
         cliArgs.push("--workers", workers);

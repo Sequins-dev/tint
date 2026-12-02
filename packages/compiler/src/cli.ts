@@ -1,5 +1,7 @@
 import {
   buildMacOSProgram,
+  compileMacOSProgram,
+  compileX64Program,
   type BuildRequest,
   type BuildResult,
   type CompiledRuntimeUnits,
@@ -9,6 +11,15 @@ import {
   type RuntimeUnitInputs,
   type X64RuntimeUnitInputs,
 } from "./build.ts";
+import {
+  decodeCompiledRuntimeUnits,
+  decodeCompiledX64RuntimeUnit,
+  encodeCompiledMacOSProgram,
+  encodeCompiledRuntimeUnits,
+  encodeCompiledX64Program,
+  encodeCompiledX64RuntimeUnit,
+} from "./compiled-codec.ts";
+import { sha256 } from "@tint/foundation/binary/sha256";
 import {
   expandForeignInputs,
   foreignRuntimeBindings,
@@ -551,19 +562,34 @@ function loadWorkspaceSnapshot(
   };
 }
 
+const hexDigits = "0123456789abcdef";
+function sha256Hex(bytes: Uint8Array): string {
+  const digest = sha256(bytes);
+  const parts: string[] = [];
+  for (let i = 0; i < digest.length; i++) {
+    const b = digest[i] ?? 0;
+    parts.push(hexDigits.charAt((b >>> 4) & 0xf) + hexDigits.charAt(b & 0xf));
+  }
+  return parts.join("");
+}
+
 function runtimeUnitsCacheKey(
+  targetName: string,
   inputsKey: string,
   modules: readonly SourceModule[],
   localModuleIds: ReadonlySet<string>,
+  inputsById: ReadonlyMap<string, SourceInput>,
 ): string | undefined {
-  const parts: string[] = [inputsKey];
+  const parts: string[] = ["tint-runtime-units-bin-v1", targetName, inputsKey];
   for (const source of modules) {
     if (source === undefined || localModuleIds.has(source.id)) return undefined;
+    const raw = inputsById.get(source.id);
+    if (raw === undefined) return undefined;
     const deps: string[] = [];
     for (const [specifier, target] of source.dependencies)
       deps.push(specifier + ">" + target);
     deps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    parts.push(source.id + ":" + deps.join(","));
+    parts.push(source.id + "@" + sha256Hex(raw.bytes) + ":" + deps.join(","));
   }
   return parts.join("\n");
 }
@@ -635,6 +661,56 @@ function executeBuildRequest(
         files: host,
       },
     };
+  }
+  if (parsed.compileOnly) {
+    const targetArch = effectiveRequest.target?.arch ?? "aarch64";
+    const cacheKey = parsed.cacheKey ?? "";
+    let encoded: Uint8Array | undefined;
+    if (targetArch === "x86_64") {
+      const compiled = compileX64Program(effectiveRequest);
+      if (!compiled.ok) {
+        report(compiled.error.stage + ": " + compiled.error.message);
+        return 1;
+      }
+      encoded = encodeCompiledX64Program(cacheKey, compiled.value);
+    } else {
+      const compiled = compileMacOSProgram(effectiveRequest);
+      if (!compiled.ok) {
+        report(compiled.error.stage + ": " + compiled.error.message);
+        return 1;
+      }
+      encoded = encodeCompiledMacOSProgram(cacheKey, compiled.value);
+    }
+    if (encoded === undefined) {
+      report(
+        "compile-only: compiled artifact contains unsupported debug/plan fields",
+      );
+      return 1;
+    }
+    const published = publishFile<number>(host, output, encoded, false);
+    if (!published.ok) {
+      report("cannot publish compiled artifact: " + published.error.operation);
+      return 1;
+    }
+    if (metaOutput !== undefined) {
+      const metaText = formatBuildMetaJSON({
+        bytes: encoded.length,
+        generalFallback: onGeneralFallbackCapture?.reason,
+        generalModules: onGeneralFallbackCapture?.modules,
+      });
+      const wroteMeta = publishFile<number>(
+        host,
+        metaOutput,
+        new TextEncoder().encode(metaText),
+        false,
+      );
+      if (!wroteMeta.ok) {
+        report("cannot publish build metadata: " + wroteMeta.error.operation);
+        return 1;
+      }
+    }
+    report("wrote " + output + " (" + String(encoded.length) + " bytes)");
+    return 0;
   }
   let built: BuildResult;
   if (parsed.workers > 0) {
@@ -984,6 +1060,18 @@ function buildProgramSpec(
   for (const depId of foreignDependencyIds) {
     if (depId !== undefined) pushRoot(depId);
   }
+  for (const surface of spec.managedSurfaces) {
+    if (surface === undefined) continue;
+    if (!localModuleIds.has(surface.bind.module)) pushRoot(surface.bind.module);
+    for (const v of surface.values)
+      if (v !== undefined && !localModuleIds.has(v.module)) pushRoot(v.module);
+    for (const t of surface.types)
+      if (t !== undefined && !localModuleIds.has(t.module)) pushRoot(t.module);
+  }
+  for (const slot of spec.serviceSlots) {
+    if (slot !== undefined && !localModuleIds.has(slot.bind.module))
+      pushRoot(slot.bind.module);
+  }
   if (sysvDynamic) pushRoot(foreignRuntimeModules.sysv);
 
   let modules: SourceModule[] = [];
@@ -1205,39 +1293,37 @@ function buildProgramSpec(
 
   const allowJit = parsed.allowJit || spec.allowJit === true;
   const hostBindings: NativeHostBinding[] = [];
+  const seenHostBindings = new Set<string>();
+  function pushHostBinding(binding: NativeHostBinding): void {
+    const key = binding.module + "\0" + binding.name;
+    if (seenHostBindings.has(key)) return;
+    seenHostBindings.add(key);
+    hostBindings.push(binding);
+  }
   for (const binding of base.hostBindings) {
     if (
       binding !== undefined &&
       !spec.omittedHostOperations.includes(binding.operation)
     )
-      hostBindings.push(binding);
+      pushHostBinding(binding);
   }
   for (const binding of spec.hostBindings) {
-    if (binding !== undefined) hostBindings.push(binding);
+    if (binding !== undefined) pushHostBinding(binding);
   }
   for (const binding of ffi.hostBindings) {
     if (
       binding !== undefined &&
       (allowJit || !binding.operation.startsWith("executable-"))
     )
-      hostBindings.push(binding);
+      pushHostBinding(binding);
   }
   if (generalSpec?.nodeCrypto === true) {
     for (const binding of cryptoHostBindings) {
-      if (
-        binding !== undefined &&
-        !spec.hostBindings.some(
-          (req) =>
-            req !== undefined &&
-            req.module === binding.module &&
-            req.name === binding.name,
-        )
-      )
-        hostBindings.push(binding);
+      if (binding !== undefined) pushHostBinding(binding);
     }
   }
   if (eventLoop) {
-    hostBindings.push({
+    pushHostBinding({
       module: eventLoopClockModule,
       name: "monotonicMilliseconds",
       operation: "monotonic-time",
@@ -1262,51 +1348,121 @@ function buildProgramSpec(
     modules: readonly string[] | undefined;
   } = { reason: undefined, modules: undefined };
 
-  const runtimeUnitsHandler = shareRuntimeUnits
-    ? (
-        inputs: RuntimeUnitInputs,
-        compile: () => CompiledRuntimeUnitsResult,
-      ): CompiledRuntimeUnitsResult => {
-        const key = runtimeUnitsCacheKey(
-          inputs.key,
-          inputs.modules,
-          localModuleIds,
-        );
-        if (key === undefined) return compile();
-        const existing = workspace.runtimeUnitsCache.get(key);
-        if (existing !== undefined) {
-          if (inputs.allocator !== undefined) {
+  const runtimeCacheDir = parsed.runtimeCacheDirectory;
+  const useRuntimeCache = shareRuntimeUnits || runtimeCacheDir !== undefined;
+  let inputsById: Map<string, SourceInput> | undefined;
+  if (useRuntimeCache) {
+    inputsById = new Map<string, SourceInput>();
+    for (const input of workspace.inputs) {
+      if (input !== undefined) inputsById.set(input.id, input);
+    }
+  }
+  const inputBytesLookup = inputsById;
+
+  const runtimeUnitsHandler =
+    useRuntimeCache && inputBytesLookup !== undefined
+      ? (
+          inputs: RuntimeUnitInputs,
+          compile: () => CompiledRuntimeUnitsResult,
+        ): CompiledRuntimeUnitsResult => {
+          const allocator = inputs.allocator;
+          if (allocator === undefined) return compile();
+          const key = runtimeUnitsCacheKey(
+            buildTarget.name,
+            inputs.key,
+            inputs.modules,
+            localModuleIds,
+            inputBytesLookup,
+          );
+          if (key === undefined) return compile();
+          const existing = workspace.runtimeUnitsCache.get(key);
+          if (existing !== undefined) {
             return {
               ok: true,
-              value: { ...existing, allocatorSource: inputs.allocator },
+              value: { ...existing, allocatorSource: allocator },
             };
           }
-          return { ok: true, value: existing };
+          let cachePath: string | undefined;
+          if (runtimeCacheDir !== undefined) {
+            const digest = sha256Hex(new TextEncoder().encode(key));
+            cachePath = joinPosixPath(
+              runtimeCacheDir,
+              "runtime-units-" + digest + ".bin",
+            );
+            const loaded = readFile<number>(host, cachePath, maxInputFileBytes);
+            if (loaded.ok) {
+              const decoded = decodeCompiledRuntimeUnits(loaded.value);
+              if (decoded !== undefined && decoded.key === key) {
+                const restored: CompiledRuntimeUnits = {
+                  ...decoded.units,
+                  allocatorSource: allocator,
+                };
+                if (shareRuntimeUnits)
+                  workspace.runtimeUnitsCache.set(key, restored);
+                return { ok: true, value: restored };
+              }
+            }
+          }
+          const compiled = compile();
+          if (compiled.ok) {
+            if (shareRuntimeUnits)
+              workspace.runtimeUnitsCache.set(key, compiled.value);
+            if (cachePath !== undefined) {
+              const encoded = encodeCompiledRuntimeUnits(key, compiled.value);
+              if (encoded !== undefined)
+                publishFile<number>(host, cachePath, encoded, false);
+            }
+          }
+          return compiled;
         }
-        const compiled = compile();
-        if (compiled.ok) workspace.runtimeUnitsCache.set(key, compiled.value);
-        return compiled;
-      }
-    : undefined;
+      : undefined;
 
-  const x64RuntimeUnitHandler = shareRuntimeUnits
-    ? (
-        inputs: X64RuntimeUnitInputs,
-        compile: () => CompiledX64RuntimeUnitResult,
-      ): CompiledX64RuntimeUnitResult => {
-        const key = runtimeUnitsCacheKey(
-          inputs.key,
-          inputs.modules,
-          localModuleIds,
-        );
-        if (key === undefined) return compile();
-        const existing = workspace.x64RuntimeUnitCache.get(key);
-        if (existing !== undefined) return { ok: true, value: existing };
-        const compiled = compile();
-        if (compiled.ok) workspace.x64RuntimeUnitCache.set(key, compiled.value);
-        return compiled;
-      }
-    : undefined;
+  const x64RuntimeUnitHandler =
+    useRuntimeCache && inputBytesLookup !== undefined
+      ? (
+          inputs: X64RuntimeUnitInputs,
+          compile: () => CompiledX64RuntimeUnitResult,
+        ): CompiledX64RuntimeUnitResult => {
+          const key = runtimeUnitsCacheKey(
+            buildTarget.name,
+            inputs.key,
+            inputs.modules,
+            localModuleIds,
+            inputBytesLookup,
+          );
+          if (key === undefined) return compile();
+          const existing = workspace.x64RuntimeUnitCache.get(key);
+          if (existing !== undefined) return { ok: true, value: existing };
+          let cachePath: string | undefined;
+          if (runtimeCacheDir !== undefined) {
+            const digest = sha256Hex(new TextEncoder().encode(key));
+            cachePath = joinPosixPath(
+              runtimeCacheDir,
+              "x64-runtime-unit-" + digest + ".bin",
+            );
+            const loaded = readFile<number>(host, cachePath, maxInputFileBytes);
+            if (loaded.ok) {
+              const decoded = decodeCompiledX64RuntimeUnit(loaded.value);
+              if (decoded !== undefined && decoded.key === key) {
+                if (shareRuntimeUnits)
+                  workspace.x64RuntimeUnitCache.set(key, decoded.unit);
+                return { ok: true, value: decoded.unit };
+              }
+            }
+          }
+          const compiled = compile();
+          if (compiled.ok) {
+            if (shareRuntimeUnits)
+              workspace.x64RuntimeUnitCache.set(key, compiled.value);
+            if (cachePath !== undefined) {
+              const encoded = encodeCompiledX64RuntimeUnit(key, compiled.value);
+              if (encoded !== undefined)
+                publishFile<number>(host, cachePath, encoded, false);
+            }
+          }
+          return compiled;
+        }
+      : undefined;
 
   const optimization = parsed.optimization ?? spec.optimization;
   const specStartValue = spec.start;
@@ -1363,6 +1519,26 @@ function buildProgramSpec(
       parsed.jitDebugInterface || spec.jitDebugInterface === true,
     debugDirectory: workspace.root,
   };
+  if (spec.serviceSlots.length > 0) {
+    const slots: {
+      readonly bind: { readonly module: string; readonly name: string };
+      readonly contract?: string;
+      readonly surface: string;
+    }[] = [];
+    for (const slot of spec.serviceSlots) {
+      if (slot === undefined) continue;
+      if (slot.contract !== undefined) {
+        slots.push({
+          bind: slot.bind,
+          contract: slot.contract,
+          surface: slot.surface,
+        });
+      } else {
+        slots.push({ bind: slot.bind, surface: slot.surface });
+      }
+    }
+    buildRequest = { ...buildRequest, serviceSlots: slots };
+  }
   if (runtimeUnitsHandler !== undefined)
     buildRequest = { ...buildRequest, runtimeUnits: runtimeUnitsHandler };
   if (x64RuntimeUnitHandler !== undefined)
@@ -1400,6 +1576,9 @@ function buildProgramSpec(
       },
     };
   }
+  const specDenseRefLists = spec.denseReferenceLists;
+  if (specDenseRefLists !== undefined)
+    buildRequest = { ...buildRequest, denseReferenceLists: specDenseRefLists };
   const specMaxSpec = spec.maxSpecializations;
   if (specMaxSpec !== undefined)
     buildRequest = { ...buildRequest, maxSpecializations: specMaxSpec };
@@ -1569,6 +1748,7 @@ export function runCompilerCli(
         foreignBindings: [],
         foreignMemoryBindings: [],
         managedSurfaces: [],
+        serviceSlots: [],
         managedBytes,
         allocationCapacity: parsed.allocationCapacity ?? 1048576,
         rootCapacity: parsed.rootCapacity ?? 65536,
