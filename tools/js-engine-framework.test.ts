@@ -39,6 +39,19 @@ test("JavaScript lowering has a narrow engine entry independent of execution and
       types: "./dist/program/index.d.ts",
       import: "./dist/program/index.js",
     },
+    // Native CLI entrypoints and the standalone tint-js-lower helper.
+    "./cli": {
+      types: "./dist/cli.d.ts",
+      import: "./dist/cli.js",
+    },
+    "./cli-threaded": {
+      types: "./dist/cli-threaded.d.ts",
+      import: "./dist/cli-threaded.js",
+    },
+    "./lower-cli": {
+      types: "./dist/lower-cli.d.ts",
+      import: "./dist/lower-cli.js",
+    },
     // Debugger and perf-map registration of published code (diagnostics).
     "./native/jit-debug": {
       types: "./dist/native/jit-debug.d.ts",
