@@ -394,27 +394,37 @@ test(
 );
 
 test("generational heaps above 4 GiB allocate, collect, and preserve live graphs natively", () => {
-  // 8 GiB virtual mapping (4 GiB active semispace, above the former 2 GiB cap).
+  // 16 GiB virtual mapping (8 GiB active semispace, so nursery offsets exceed
+  // 2^32 and exercise 64-bit slow-path allocation offsets as well as old space).
   // Untouched pages stay lazily demand-paged so RSS stays small.
   const source = `interface Cell { value: number; next: Cell | undefined; }
 export function run(): number {
   let head: Cell | undefined = undefined;
   for (let i = 0; i < 200; i++) head = { value: i, next: head };
-  // Large-object allocations go directly to old space and exercise write barriers.
+  // Large-object allocations go directly to old space and exercise write barriers;
+  // medium allocations exercise slow-path nursery offsets above 4 GiB.
   const large: number[] = [];
   for (let i = 0; i < 4096; i++) large.push(i);
+  const medium = new Uint8Array(65536);
+  medium[0] = 7;
+  medium[65535] = 35;
   let sum = 0;
   let cursor = head;
   while (cursor !== undefined) {
     sum += cursor.value;
     cursor = cursor.next;
   }
-  return sum === 19900 && large.length === 4096 && large[4095] === 4095 ? 42 : 1;
+  return sum === 19900 &&
+    large.length === 4096 &&
+    large[4095] === 4095 &&
+    (medium[0] ?? 0) + (medium[65535] ?? 0) === 42
+    ? 42
+    : 1;
 }`;
-  verifyHostedFixture(source, "large-managed-heap-8gib", [], [], [], [], {
+  verifyHostedFixture(source, "large-managed-heap-16gib", [], [], [], [], {
     runtimeEntry: "initializeGenerationalRuntime",
-    managedBytes: 8589934592,
-    allocationCapacity: 67108864,
+    managedBytes: 17179869184,
+    allocationCapacity: 134217728,
     rootCapacity: 65536,
   });
 });

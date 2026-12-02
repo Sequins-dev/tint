@@ -284,8 +284,8 @@ test("x86-64 generational heap above 4 GiB emits and runs cleanly", () => {
      }`,
     {},
     {
-      managedBytes: 8589934592,
-      allocationCapacity: 67108864,
+      managedBytes: 17179869184,
+      allocationCapacity: 134217728,
       optimization: "none",
     },
   );
