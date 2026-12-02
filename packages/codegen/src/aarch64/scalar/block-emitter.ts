@@ -93,6 +93,7 @@ import {
   emitCMemory,
   type CInteropEmitContext,
 } from "./c-interop.ts";
+import type { BarrierElisionPlan } from "./barrier-elision.ts";
 import { emitCallOp } from "./call-ops.ts";
 import type { DebugTracker } from "./debug-variables.ts";
 import {
@@ -428,6 +429,7 @@ export interface BlockEmitContext {
   readonly provenListHeader: (list: number, header: number) => number;
   readonly provenNonNull: Uint8Array | undefined;
   readonly provenPresence: Set<IRInstruction>;
+  readonly barrierElision: BarrierElisionPlan | undefined;
   readonly pureLeafNoActivation: Uint8Array | undefined;
   readonly quietNumber: (rd: number, rn: number) => void;
   readonly quietValue: (id: number) => boolean;
@@ -753,6 +755,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     provenListHeader,
     provenNonNull,
     provenPresence,
+    barrierElision,
     pureLeafNoActivation,
     quietNumber,
     quietValue,
@@ -4877,7 +4880,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           }
           if (
             generationalBarriers &&
-            (managed(field.type) || field.type === "general")
+            (managed(field.type) || field.type === "general") &&
+            !(barrierElision?.skipInstruction.has(op) ?? false)
           ) {
             rawValue(9, op.object);
             rawLoad(10, contextOffset);
@@ -5520,6 +5524,13 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const different = instructions.length;
           emit({ op: "b.cond", condition: "ne", displacement: 0 });
           if (field.presenceOffset === undefined) imm(12, 1);
+          else if (field.presenceOffset <= 4095)
+            emit({
+              op: "ldrb",
+              rt: 12,
+              rn: 9,
+              offset: field.presenceOffset,
+            });
           else {
             imm(10, field.presenceOffset);
             emit({
@@ -5981,7 +5992,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           });
           rawValue(11, op.value);
           emit({ op: "str", width: 64, rt: 11, rn: 10, offset: 0 });
-          if (generationalBarriers) {
+          if (
+            generationalBarriers &&
+            !(barrierElision?.skipInstruction.has(op) ?? false)
+          ) {
             rawValue(9, op.vector);
             rawLoad(10, contextOffset);
             rememberObject(deferRememberSlow());
@@ -6772,25 +6786,41 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         }
         const presenceOffset = field.presenceOffset;
         if (t.operation !== "read" && presenceOffset !== undefined) {
-          rawValue(9, t.object);
-          imm(10, t.operation === "delete" ? 0 : 1);
-          imm(12, presenceOffset);
-          emit({
-            op: "add-reg",
-            width: 64,
-            rd: 12,
-            rn: 9,
-            rm: 12,
-            shift: "lsl",
-            amount: 0,
-            setFlags: false,
-          });
-          emit({ op: "strb", rt: 10, rn: 12, offset: 0 });
+          if (presenceOffset <= 4095) {
+            const objReg = rawRegister(t.object, 9);
+            if (t.operation === "delete") {
+              emit({
+                op: "strb",
+                rt: "zr",
+                rn: objReg,
+                offset: presenceOffset,
+              });
+            } else {
+              imm(10, 1);
+              emit({ op: "strb", rt: 10, rn: objReg, offset: presenceOffset });
+            }
+          } else {
+            rawValue(9, t.object);
+            imm(10, t.operation === "delete" ? 0 : 1);
+            imm(12, presenceOffset);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 12,
+              rn: 9,
+              rm: 12,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({ op: "strb", rt: 10, rn: 12, offset: 0 });
+          }
         }
         if (
           generationalBarriers &&
           t.operation === "write" &&
-          (managed(field.type) || field.type === "general")
+          (managed(field.type) || field.type === "general") &&
+          barrierElision?.skipTerminator[b.id] !== 1
         ) {
           rawValue(9, t.object);
           rawLoad(10, contextOffset);
@@ -6936,7 +6966,11 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               offset: access.stateOffset,
             });
           }
-          if (generationalBarriers && t.kind === "record-cell") {
+          if (
+            generationalBarriers &&
+            t.kind === "record-cell" &&
+            barrierElision?.skipTerminator[b.id] !== 1
+          ) {
             const field = module.records?.[t.record]?.fields[t.field];
             if (field === undefined) throw "barrier cell invariant";
             if (managed(field.type) || field.type === "general") {
@@ -6976,7 +7010,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         if (
           generationalBarriers &&
           t.kind === "record-cell" &&
-          t.operation !== "read"
+          t.operation !== "read" &&
+          barrierElision?.skipTerminator[b.id] !== 1
         ) {
           const field = module.records?.[t.record]?.fields[t.field];
           if (field === undefined) throw "barrier cell invariant";

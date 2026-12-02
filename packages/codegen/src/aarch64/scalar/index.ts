@@ -227,6 +227,10 @@ import {
   type InlineSequenceBuilder,
 } from "./executable-memory.ts";
 import { rememberedBarrier } from "./barrier.ts";
+import {
+  planBarrierElision,
+  type BarrierElisionPlan,
+} from "./barrier-elision.ts";
 import { allocationHelper, type AllocationHelper } from "./allocation.ts";
 import {
   emitGeneralElementAccess,
@@ -992,6 +996,7 @@ export type CodegenAnalysis =
   | "dead-slot-roots"
   | "join-record-guards"
   | "proven-non-null"
+  | "barrier-elision"
   | "safepoint-liveness";
 
 export interface EmissionOptions {
@@ -14960,6 +14965,18 @@ function emitModuleForms(
             work(2000000),
           ),
         );
+        const barrierElision = generationalBarriers
+          ? limited<BarrierElisionPlan>(
+              "barrier-elision",
+              fn,
+              planBarrierElision(
+                fn,
+                noSafepoints,
+                (id) => value(id).type,
+                work(2000000),
+              ),
+            )
+          : undefined;
         const skippedCasts = new Uint8Array(values.length);
         if (provenNonNull !== undefined)
           for (const block of fn.blocks) {
@@ -16850,6 +16867,7 @@ function emitModuleForms(
           provenListHeader,
           provenNonNull,
           provenPresence,
+          barrierElision,
           pureLeafNoActivation,
           quietNumber,
           quietValue,

@@ -372,20 +372,32 @@ export function emitRecordNew(
         const stateOffset = field.stateOffset ?? field.presenceOffset;
         if (stateOffset !== undefined) {
           const presence = op.presence?.[i];
-          if (presence === undefined) imm(10, arg === undefined ? 0 : 1);
-          else rawValue(10, presence);
-          imm(12, stateOffset);
-          emit({
-            op: "add-reg",
-            width: 64,
-            rd: 12,
-            rn: 9,
-            rm: 12,
-            shift: "lsl",
-            amount: 0,
-            setFlags: false,
-          });
-          emit({ op: "strb", rt: 10, rn: 12, offset: 0 });
+          if (
+            presence === undefined &&
+            arg === undefined &&
+            stateOffset <= 4095
+          ) {
+            emit({ op: "strb", rt: "zr", rn: 9, offset: stateOffset });
+          } else {
+            if (presence === undefined) imm(10, arg === undefined ? 0 : 1);
+            else rawValue(10, presence);
+            if (stateOffset <= 4095) {
+              emit({ op: "strb", rt: 10, rn: 9, offset: stateOffset });
+            } else {
+              imm(12, stateOffset);
+              emit({
+                op: "add-reg",
+                width: 64,
+                rd: 12,
+                rn: 9,
+                rm: 12,
+                shift: "lsl",
+                amount: 0,
+                setFlags: false,
+              });
+              emit({ op: "strb", rt: 10, rn: 12, offset: 0 });
+            }
+          }
         }
       }
       zeroWords.sort((a: number, b: number): number => a - b);
