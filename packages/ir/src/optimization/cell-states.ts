@@ -1,8 +1,13 @@
-import type {
-  Block,
-  FunctionIR,
-  RecordLayout,
-  Terminator,
+import {
+  effectInvoke,
+  effectThrow,
+  effectWriteHeap,
+  instructionEffects,
+  type Block,
+  type FunctionIR,
+  type ModuleIR,
+  type RecordLayout,
+  type Terminator,
 } from "../scalar/index.ts";
 
 export interface CellStateProof {
@@ -10,6 +15,215 @@ export interface CellStateProof {
   readonly visited: number;
   /** Cell accesses marked initialized. */
   readonly rewritten: number;
+}
+
+export interface AlwaysInitializedCells {
+  /** `(record * 1048576 + field)` keys proven initialized on every allocated
+   * instance before any call, return, throw, or heap escape can observe it. */
+  readonly cells: ReadonlySet<number>;
+  readonly visited: number;
+}
+
+export function cellFieldKey(record: number, field: number): number {
+  return record * 1048576 + field;
+}
+
+function isTrapBlock(block: Block | undefined): boolean {
+  return (
+    block !== undefined &&
+    block.instructions.length === 0 &&
+    block.terminator.kind === "trap"
+  );
+}
+
+/** Closed-world proof of managed cell fields that every allocation of their
+ * record initializes straight-line before any call, return, throw, exception
+ * handler, or pre-existing heap write can observe the object. Module-level
+ * bindings and class constructor/inner-binding cells initialized during
+ * straight-line startup satisfy this automatically; cyclic module imports and
+ * calls during initialization disqualify the cell so TDZ throws remain exact. */
+export function alwaysInitializedCells(
+  module: ModuleIR,
+  budget: number,
+): AlwaysInitializedCells | undefined {
+  if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
+  const records = module.records;
+  if (records === undefined || records.length === 0)
+    return { cells: new Set<number>(), visited: 0 };
+  const recordFields = new Map<number, number[]>();
+  const candidates = new Set<number>();
+  let visited = 0;
+  for (let r = 0; r < records.length; r++) {
+    const layout = records[r];
+    if (layout === undefined) continue;
+    const fields: number[] = [];
+    for (let f = 0; f < layout.fields.length; f++) {
+      const field = layout.fields[f];
+      if (field !== undefined && field.stateOffset !== undefined) {
+        fields.push(f);
+        candidates.add(cellFieldKey(r, f));
+      }
+    }
+    if (fields.length > 0) recordFields.set(r, fields);
+  }
+  if (candidates.size === 0) return { cells: candidates, visited: 0 };
+  const allocatedRecords = new Set<number>();
+  for (const fn of module.functions) {
+    if (fn === undefined || fn.import === true) continue;
+    const byId = new Map<number, Block>();
+    for (const block of fn.blocks) {
+      if (block === undefined) continue;
+      byId.set(block.id, block);
+    }
+    for (const startBlock of fn.blocks) {
+      if (startBlock === undefined) continue;
+      for (
+        let startIndex = 0;
+        startIndex < startBlock.instructions.length;
+        startIndex++
+      ) {
+        if (++visited > budget) return undefined;
+        const op = startBlock.instructions[startIndex];
+        if (op === undefined || op.kind !== "record-new") continue;
+        const fields = recordFields.get(op.record);
+        if (fields === undefined) continue;
+        allocatedRecords.add(op.record);
+        // Check if any candidate field of `op.record` is still alive.
+        let anyCandidate = false;
+        for (const f of fields)
+          if (f !== undefined && candidates.has(cellFieldKey(op.record, f))) {
+            anyCandidate = true;
+            break;
+          }
+        if (!anyCandidate) continue;
+        const initializedHere = new Set<number>();
+        const targetSlots = new Set<number>();
+        const freshSlots = new Set<number>();
+        let targetValues = new Set<number>();
+        let freshValues = new Set<number>();
+        targetValues.add(op.id);
+        freshValues.add(op.id);
+        const seenBlocks = new Set<number>();
+        let currentBlock: Block | undefined = startBlock;
+        let firstIndex = startIndex + 1;
+        while (currentBlock !== undefined) {
+          if (currentBlock.exception !== undefined) break;
+          let stopped = false;
+          for (let i = firstIndex; i < currentBlock.instructions.length; i++) {
+            if (++visited > budget) return undefined;
+            const inst = currentBlock.instructions[i];
+            if (inst === undefined) {
+              stopped = true;
+              break;
+            }
+            if (inst.kind === "load") {
+              if (targetSlots.has(inst.slot)) targetValues.add(inst.id);
+              if (freshSlots.has(inst.slot)) freshValues.add(inst.id);
+            } else if (inst.kind === "store") {
+              if (targetValues.has(inst.value)) targetSlots.add(inst.slot);
+              else targetSlots.delete(inst.slot);
+              if (freshValues.has(inst.value)) freshSlots.add(inst.slot);
+              else freshSlots.delete(inst.slot);
+            } else if (
+              inst.kind === "record-new" ||
+              inst.kind === "function-new"
+            ) {
+              freshValues.add(inst.id);
+            } else if (
+              inst.kind === "reference-wrap" ||
+              inst.kind === "reference-value" ||
+              inst.kind === "general-wrap" ||
+              inst.kind === "general-value"
+            ) {
+              if (freshValues.has(inst.value)) freshValues.add(inst.id);
+            } else if (
+              (instructionEffects(inst) &
+                (effectWriteHeap | effectInvoke | effectThrow)) !==
+              0
+            ) {
+              stopped = true;
+              break;
+            }
+          }
+          if (stopped) break;
+          const term = currentBlock.terminator;
+          if (term.kind === "jump") {
+            if (seenBlocks.has(term.target)) break;
+            seenBlocks.add(term.target);
+            currentBlock = byId.get(term.target);
+            firstIndex = 0;
+            targetValues = new Set<number>();
+            freshValues = new Set<number>();
+          } else if (
+            term.kind === "record-cell" &&
+            term.operation === "initialize"
+          ) {
+            if (
+              !isTrapBlock(byId.get(term.alternate)) ||
+              !freshValues.has(term.object)
+            )
+              break;
+            if (term.record === op.record && targetValues.has(term.object))
+              initializedHere.add(term.field);
+            if (seenBlocks.has(term.consequent)) break;
+            seenBlocks.add(term.consequent);
+            currentBlock = byId.get(term.consequent);
+            firstIndex = 0;
+            targetValues = new Set<number>();
+            freshValues = new Set<number>();
+          } else if (term.kind === "record" && term.operation === "read") {
+            if (!isTrapBlock(byId.get(term.alternate))) break;
+            targetSlots.delete(term.slot);
+            freshSlots.delete(term.slot);
+            if (seenBlocks.has(term.consequent)) break;
+            seenBlocks.add(term.consequent);
+            currentBlock = byId.get(term.consequent);
+            firstIndex = 0;
+            targetValues = new Set<number>();
+            freshValues = new Set<number>();
+          } else if (term.kind === "record" && term.operation === "write") {
+            if (
+              !isTrapBlock(byId.get(term.alternate)) ||
+              !freshValues.has(term.object)
+            )
+              break;
+            if (seenBlocks.has(term.consequent)) break;
+            seenBlocks.add(term.consequent);
+            currentBlock = byId.get(term.consequent);
+            firstIndex = 0;
+            targetValues = new Set<number>();
+            freshValues = new Set<number>();
+          } else if (
+            term.kind === "record-cell" &&
+            term.operation === "read" &&
+            isTrapBlock(byId.get(term.alternate)) &&
+            !(term.record === op.record && targetValues.has(term.object))
+          ) {
+            targetSlots.delete(term.slot);
+            freshSlots.delete(term.slot);
+            if (seenBlocks.has(term.consequent)) break;
+            seenBlocks.add(term.consequent);
+            currentBlock = byId.get(term.consequent);
+            firstIndex = 0;
+            targetValues = new Set<number>();
+            freshValues = new Set<number>();
+          } else {
+            break;
+          }
+        }
+        for (const f of fields)
+          if (f !== undefined && !initializedHere.has(f))
+            candidates.delete(cellFieldKey(op.record, f));
+      }
+    }
+  }
+  for (const [record, fields] of recordFields) {
+    if (!allocatedRecords.has(record)) {
+      for (const f of fields)
+        if (f !== undefined) candidates.delete(cellFieldKey(record, f));
+    }
+  }
+  return { cells: candidates, visited };
 }
 
 interface Fact {
@@ -44,6 +258,7 @@ export function proveCellStates(
   fn: FunctionIR,
   records: readonly RecordLayout[] | undefined,
   budget: number,
+  alwaysInitialized?: ReadonlySet<number>,
 ): CellStateProof | undefined {
   if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
   if (records === undefined) return { fn, visited: 0, rewritten: 0 };
@@ -197,17 +412,21 @@ export function proveCellStates(
     const field = layout.fields[term.field];
     if (field === undefined) continue;
     if (term.operation === "write" && !field.mutable) continue;
-    const slot = objectSlot(block, term.object);
-    if (slot < 0) continue;
-    let proven = false;
-    for (const f of through(block, facts))
-      if (
-        f !== undefined &&
-        f.object === slot &&
-        f.record === term.record &&
-        f.field === term.field
-      )
-        proven = true;
+    let proven =
+      alwaysInitialized !== undefined &&
+      alwaysInitialized.has(cellFieldKey(term.record, term.field));
+    if (!proven) {
+      const slot = objectSlot(block, term.object);
+      if (slot < 0) continue;
+      for (const f of through(block, facts))
+        if (
+          f !== undefined &&
+          f.object === slot &&
+          f.record === term.record &&
+          f.field === term.field
+        )
+          proven = true;
+    }
     if (!proven) continue;
     blocks[block.id] = {
       ...block,

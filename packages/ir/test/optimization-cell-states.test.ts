@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { proveCellStates } from "../src/optimization/cell-states.ts";
+import {
+  alwaysInitializedCells,
+  cellFieldKey,
+  proveCellStates,
+} from "../src/optimization/cell-states.ts";
 import {
   verify,
   type Block,
@@ -141,4 +145,110 @@ test("the verifier rejects a proven-initialized initialization", () => {
   };
   const verdict = verify({ records, functions: [bad] });
   assert.equal(verdict.ok, false);
+});
+
+test("alwaysInitializedCells proves straight-line module cells and rejects early calls", () => {
+  const reader: FunctionIR = {
+    id: 1,
+    name: "reader",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...s }],
+        terminator: {
+          kind: "record-cell",
+          object: 0,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 1, ...s }],
+        terminator: { kind: "return", value: 1, ...s },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  };
+  const makeInit = (callBeforeInit: boolean): FunctionIR => ({
+    id: 0,
+    name: "init",
+    exported: true,
+    parameters: [],
+    slots: ["reference", "number"],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          {
+            kind: "record-new",
+            id: 0,
+            record: 0,
+            arguments: [undefined, undefined],
+            ...s,
+          },
+          { kind: "store", slot: 0, value: 0, ...s },
+          ...(callBeforeInit
+            ? [
+                {
+                  kind: "call",
+                  id: 9,
+                  target: 1,
+                  arguments: [0],
+                  ...s,
+                } satisfies Instruction,
+              ]
+            : []),
+          { kind: "constant", id: 1, value: 42, ...s },
+          { kind: "store", slot: 1, value: 1, ...s },
+          { kind: "load", id: 2, slot: 0, ...s },
+        ],
+        terminator: {
+          kind: "record-cell",
+          object: 2,
+          record: 0,
+          field: 0,
+          operation: "initialize",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 3, slot: 0, ...s }],
+        terminator: { kind: "return", value: 3, ...s },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  });
+
+  const cleanModule = { records, functions: [makeInit(false), reader] };
+  assert.ok(verify(cleanModule).ok);
+  const clean = alwaysInitializedCells(cleanModule, 100000);
+  assert.ok(clean);
+  assert.equal(clean.cells.has(cellFieldKey(0, 0)), true);
+  assert.equal(clean.cells.has(cellFieldKey(0, 1)), false);
+  const proven = proveCellStates(reader, records, 100000, clean.cells);
+  assert.ok(proven);
+  assert.deepEqual(marked(proven.fn), [true, false, false]);
+
+  const tdzModule = { records, functions: [makeInit(true), reader] };
+  assert.ok(verify(tdzModule).ok);
+  const tdz = alwaysInitializedCells(tdzModule, 100000);
+  assert.ok(tdz);
+  assert.equal(tdz.cells.has(cellFieldKey(0, 0)), false);
 });

@@ -259,7 +259,7 @@ test("typed-array lengths move unless the loop runs code that may change them", 
   assert.ok(!lengthIn(calling, 0) && lengthIn(calling, 2));
 });
 
-test("checked reads of immutable fields move with their check; mutable fields stay", () => {
+test("checked reads of immutable and loop-unwritten mutable fields move; loop-written mutable fields stay", () => {
   for (const mutable of [false, true]) {
     const module = loop(
       [
@@ -295,8 +295,268 @@ test("checked reads of immutable fields move with their check; mutable fields st
     );
     const fn = hoist(module);
     const preheader = fn.blocks.find((block) => block.id === 0)!;
-    assert.equal(preheader.terminator.kind === "record", !mutable);
+    // Neither immutable nor unwritten mutable fields are modified in the loop.
+    assert.equal(preheader.terminator.kind, "record");
   }
+
+  // Mutable field written directly in the loop must stay inside the loop.
+  const writtenInLoop = loop(
+    [
+      { kind: "load", id: 40, slot: 4, ...span },
+      { kind: "function-environment", id: 41, callee: 40, ...span },
+      { kind: "reference-value", id: 42, value: 41, ...span },
+    ],
+    {
+      slots: ["reference", "number"],
+      records: [
+        {
+          byteLength: 32,
+          fields: [{ offset: 16, type: "number", mutable: true }],
+        },
+      ],
+      bodyTerminator: {
+        kind: "record",
+        object: 42,
+        record: 0,
+        field: 0,
+        operation: "read",
+        slot: 5,
+        consequent: 4,
+        alternate: 5,
+        ...span,
+      },
+      extraBlocks: [
+        {
+          id: 4,
+          instructions: [
+            { kind: "load", id: 50, slot: 4, ...span },
+            { kind: "function-environment", id: 51, callee: 50, ...span },
+            { kind: "reference-value", id: 52, value: 51, ...span },
+          ],
+          terminator: {
+            kind: "record",
+            object: 52,
+            record: 0,
+            field: 0,
+            operation: "write",
+            slot: 5,
+            consequent: 1,
+            alternate: 5,
+            ...span,
+          },
+        },
+        { id: 5, instructions: [], terminator: { kind: "trap", ...span } },
+      ],
+    },
+  );
+  assert.equal(
+    hoist(writtenInLoop).blocks.find((block) => block.id === 0)!.terminator
+      .kind,
+    "jump",
+  );
+
+  // Mutable field stays when a callee has heap write effects, but hoists when
+  // the callee is pure.
+  for (const calleeWrites of [true, false]) {
+    const base = loop(
+      [
+        { kind: "load", id: 40, slot: 4, ...span },
+        { kind: "function-environment", id: 41, callee: 40, ...span },
+        { kind: "reference-value", id: 42, value: 41, ...span },
+        { kind: "call", id: undefined, target: 1, arguments: [42], ...span },
+      ],
+      {
+        slots: ["reference", "number"],
+        records: [
+          {
+            byteLength: 32,
+            fields: [{ offset: 16, type: "number", mutable: true }],
+          },
+        ],
+        bodyTerminator: {
+          kind: "record",
+          object: 42,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 5,
+          consequent: 4,
+          alternate: 5,
+          ...span,
+        },
+        extraBlocks: [
+          {
+            id: 4,
+            instructions: [],
+            terminator: { kind: "jump", target: 1, ...span },
+          },
+          { id: 5, instructions: [], terminator: { kind: "trap", ...span } },
+        ],
+      },
+    );
+    const callee: FunctionIR = {
+      id: 1,
+      name: calleeWrites ? "mutate" : "pure",
+      exported: false,
+      parameters: [0],
+      slots: ["reference", "number"],
+      returnType: "void",
+      entry: 0,
+      blocks: calleeWrites
+        ? [
+            {
+              id: 0,
+              instructions: [
+                { kind: "constant", id: 0, value: 9, ...span },
+                { kind: "store", slot: 1, value: 0, ...span },
+                { kind: "load", id: 1, slot: 0, ...span },
+              ],
+              terminator: {
+                kind: "record",
+                object: 1,
+                record: 0,
+                field: 0,
+                operation: "write",
+                slot: 1,
+                consequent: 1,
+                alternate: 2,
+                ...span,
+              },
+            },
+            {
+              id: 1,
+              instructions: [],
+              terminator: { kind: "return", value: undefined, ...span },
+            },
+            { id: 2, instructions: [], terminator: { kind: "trap", ...span } },
+          ]
+        : [
+            {
+              id: 0,
+              instructions: [],
+              terminator: { kind: "return", value: undefined, ...span },
+            },
+          ],
+    };
+    const module: ModuleIR = {
+      ...base,
+      functions: [base.functions[0]!, callee],
+    };
+    const fn = hoist(module);
+    const preheader = fn.blocks.find((block) => block.id === 0)!;
+    assert.equal(preheader.terminator.kind === "record", !calleeWrites);
+  }
+});
+
+test("throwing record-cell read hoists into a guarded preheader unless effects or try intervene", () => {
+  const makeCellLoop = (withEffectBefore: boolean): ModuleIR =>
+    loop(
+      [
+        ...(withEffectBefore
+          ? [
+              {
+                kind: "call",
+                id: undefined,
+                target: 1,
+                arguments: [],
+                ...span,
+              } satisfies Instruction,
+            ]
+          : []),
+        { kind: "load", id: 40, slot: 4, ...span },
+      ],
+      {
+        slots: ["reference", "number"],
+        records: [
+          {
+            byteLength: 32,
+            fields: [
+              { offset: 16, stateOffset: 8, type: "number", mutable: true },
+            ],
+          },
+        ],
+        bodyTerminator: {
+          kind: "record-cell",
+          object: 40,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 5,
+          consequent: 4,
+          alternate: 5,
+          ...span,
+        },
+        extraBlocks: [
+          {
+            id: 4,
+            instructions: [],
+            terminator: { kind: "jump", target: 1, ...span },
+          },
+          {
+            id: 5,
+            instructions: [
+              { kind: "string-literal", id: 60, value: "tdz", ...span },
+              {
+                kind: "error-new",
+                id: 61,
+                error: "ReferenceError",
+                message: 60,
+                ...span,
+              },
+              { kind: "general-wrap", id: 62, value: 61, ...span },
+            ],
+            terminator: { kind: "throw", value: 62, ...span },
+          },
+        ],
+      },
+    );
+  // Pure header + no intervening effects: preheader peels the header exit
+  // branch so a zero-trip loop skips the hoisted throwing record-cell read.
+  const hoisted = hoist(makeCellLoop(false));
+  const preheader = hoisted.blocks.find((block) => block.id === 0)!;
+  assert.equal(preheader.terminator.kind, "branch");
+  const body = hoisted.blocks.find((block) => block.id === 2)!;
+  assert.equal(body.terminator.kind, "jump");
+  const guardEntryId =
+    preheader.terminator.kind === "branch"
+      ? preheader.terminator.consequent
+      : -1;
+  const guardEntry = hoisted.blocks.find((block) => block.id === guardEntryId)!;
+  assert.equal(guardEntry.terminator.kind, "record-cell");
+
+  // With a call before the throwing read, hoisting must refuse so the throw
+  // cannot happen before the call's observable effect.
+  const withCall = makeCellLoop(true);
+  const stayed = hoist({
+    ...withCall,
+    functions: [
+      withCall.functions[0]!,
+      {
+        id: 1,
+        name: "effect",
+        exported: false,
+        parameters: [],
+        slots: [],
+        returnType: "void",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [],
+            terminator: { kind: "return", value: undefined, ...span },
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(
+    stayed.blocks.find((block) => block.id === 0)!.terminator.kind,
+    "jump",
+  );
+  assert.equal(
+    stayed.blocks.find((block) => block.id === 2)!.terminator.kind,
+    "record-cell",
+  );
 });
 
 test("unchecked reads of objects built in the same block do not block read hoisting", () => {

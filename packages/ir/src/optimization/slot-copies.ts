@@ -160,7 +160,8 @@ function propagationRound(
   // receiver are written at entry, terminator transfer slots and exception
   // slots on edges. Only the latter disqualify a source.
   const opaque = new Uint8Array(slotCount),
-    edgeWritten = new Uint8Array(slotCount);
+    edgeWritten = new Uint8Array(slotCount),
+    exceptionWritten = new Uint8Array(slotCount);
   for (const parameter of fn.parameters)
     if (parameter !== undefined) opaque[parameter] = 1;
   if (fn.receiverSlot !== undefined) opaque[fn.receiverSlot] = 1;
@@ -186,7 +187,10 @@ function propagationRound(
       term.kind === "cell"
     )
       edgeWritten[term.slot] = 1;
-    if (block.exception !== undefined) edgeWritten[block.exception.slot] = 1;
+    if (block.exception !== undefined) {
+      edgeWritten[block.exception.slot] = 1;
+      exceptionWritten[block.exception.slot] = 1;
+    }
   }
   // Candidate copies: 0 unknown, otherwise source + 1.
   const sources = new Uint32Array(slotCount),
@@ -393,7 +397,7 @@ function propagationRound(
     )
       continue;
     const source = (sources[slot] ?? 0) - 1;
-    if (edgeWritten[source] === 1) continue;
+    if (exceptionWritten[source] === 1) continue;
     if (skipReferenceSlots) {
       const slotType = fn.slots[slot];
       if (slotType === fn.slots[source] && !isReferenceSlot(slotType))
@@ -529,6 +533,21 @@ function propagationRound(
       }
       if (list[list.length - 1] !== block.id) list.push(block.id);
     }
+    const term = block.terminator;
+    if (
+      (term.kind === "record" ||
+        term.kind === "record-cell" ||
+        term.kind === "cell") &&
+      term.operation === "read" &&
+      interest[term.slot] === 1
+    ) {
+      let list = storeBlocks[term.slot];
+      if (list === undefined) {
+        list = [];
+        storeBlocks[term.slot] = list;
+      }
+      if (list[list.length - 1] !== block.id) list.push(block.id);
+    }
   }
 
   // Per-candidate scratch, reset by generation stamps.
@@ -606,6 +625,15 @@ function propagationRound(
     if (block === undefined) throw "copy block invariant";
     if (exceptional)
       return storeStamp[from] === generation ? invalid : transparent;
+    const term = block.terminator;
+    if (
+      (term.kind === "record" ||
+        term.kind === "record-cell" ||
+        term.kind === "cell") &&
+      term.operation === "read" &&
+      term.slot === source
+    )
+      return invalid;
     return local(block, slot, source);
   }
 
