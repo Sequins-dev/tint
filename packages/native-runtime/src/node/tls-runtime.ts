@@ -28,6 +28,8 @@ export interface ConnectionOptions extends SecureContextOptions {
   port?: number;
   path?: string;
   family?: 0 | 4 | 6;
+  autoSelectFamily?: boolean;
+  autoSelectFamilyAttemptTimeout?: number;
   socket?: Socket;
   servername?: string;
   secureContext?: SecureContext;
@@ -630,6 +632,15 @@ export function connect(
           port: options.port ?? 443,
           host: options.host ?? "localhost",
           family: options.family ?? 0,
+          ...(options.autoSelectFamily === undefined
+            ? {}
+            : { autoSelectFamily: options.autoSelectFamily }),
+          ...(options.autoSelectFamilyAttemptTimeout === undefined
+            ? {}
+            : {
+                autoSelectFamilyAttemptTimeout:
+                  options.autoSelectFamilyAttemptTimeout,
+              }),
         })
       : tcp({ path: options.path }));
   try {

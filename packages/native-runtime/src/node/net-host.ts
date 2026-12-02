@@ -19,7 +19,6 @@ import {
   getaddrinfo,
   freeaddrinfo,
   getnameinfo,
-  gai_strerror,
   TintAddressResult,
   TintSocketOption,
   TINT_INET_SIZE,
@@ -151,6 +150,8 @@ export function networkNumber(name: string): number {
       return AI_V4MAPPED;
     case "ALL":
       return AI_ALL;
+    case "IS_LINUX":
+      return TINT_SOCKET_LENGTH === 0 ? 1 : 0;
   }
   throw new RangeError("unknown networking constant");
 }
@@ -364,16 +365,31 @@ export function ipVersion(host: string): number {
 }
 
 function dnsFailure(status: number, operation: string, host: string): never {
+  const abs = Math.abs(status);
+  const linux = TINT_SOCKET_LENGTH === 0;
   let code = "EAI_FAIL";
-  if (Math.abs(status) === TINT_EAI_NONAME) code = "ENOTFOUND";
-  else if (Math.abs(status) === TINT_EAI_AGAIN) code = "EAI_AGAIN";
-  else if (Math.abs(status) === TINT_EAI_FAMILY) code = "EAI_FAMILY";
-  else if (Math.abs(status) === TINT_EAI_SERVICE) code = "EAI_SERVICE";
-  else if (Math.abs(status) === TINT_EAI_MEMORY) code = "EAI_MEMORY";
-  const detail = gai_strerror(status);
+  let uvErrno = -3002;
+  if (abs === TINT_EAI_NONAME) {
+    code = "ENOTFOUND";
+    uvErrno = -3008;
+  } else if (abs === TINT_EAI_AGAIN) {
+    code = "EAI_AGAIN";
+    uvErrno = -3001;
+  } else if (abs === TINT_EAI_FAMILY) {
+    code = "EAI_FAMILY";
+    uvErrno = -3003;
+  } else if (abs === TINT_EAI_MEMORY) {
+    code = "EAI_MEMORY";
+    uvErrno = -3004;
+  } else if (abs === (linux ? 5 : 7)) {
+    code = "EAI_NODATA";
+    uvErrno = -3007;
+  } else if (abs === TINT_EAI_SERVICE) {
+    code = "EAI_SERVICE";
+    uvErrno = -3010;
+  }
   const message = operation + " " + code + " " + host;
-  if (detail === 0) throw codedError(message, code, status);
-  throw codedError(message + ": " + cStringAt(detail), code, status);
+  throw codedError(message, code, uvErrno);
 }
 export function lookupAddresses(
   host: string,
