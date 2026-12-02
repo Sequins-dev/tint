@@ -20,6 +20,15 @@ import {
 
 export const nodeProcessModule = "packages/native-runtime/src/node/process.ts";
 
+const fixtureModuleTexts = new WeakMap<SourceModule, string>();
+
+/** Retrieve the raw source text of a module created by `parseFixtureModule`. */
+export function fixtureModuleSourceText(
+  module: SourceModule,
+): string | undefined {
+  return fixtureModuleTexts.get(module);
+}
+
 /** Parse an inline ESM module for inclusion in a combined fixture binary. */
 export function parseFixtureModule(
   id: string,
@@ -28,11 +37,13 @@ export function parseFixtureModule(
 ): SourceModule {
   const parsed = parseModule(createSourceTextView(text));
   assert.ok(parsed.ok, `${id}: ${JSON.stringify(parsed)}`);
-  return {
+  const mod: SourceModule = {
     id,
     module: parsed.value,
     dependencies: new Map(dependencies),
   };
+  fixtureModuleTexts.set(mod, text);
+  return mod;
 }
 
 /** Build the pure top-level ESM `await import(...)` dispatcher source for

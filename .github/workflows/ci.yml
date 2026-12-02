@@ -36,11 +36,11 @@ jobs:
         with:
           name: static
 
-  # macOS runners are scarce (five per organization) and run Node 2–2.5×
-  # slower with 7 GiB RAM, so a 16 GiB Linux x86-64 runner builds the Darwin
-  # stage 1 and prebuilds heavy sharedFixtureImage suites; images are
-  # byte-identical across hosts (docs/results/ci-fast-gate-v1.md), and every
-  # test still executes natively under LLDB on macOS.
+  # macOS runners are scarce (five per organization) with 7 GiB RAM, so a 16 GiB
+  # Linux x86-64 runner handles the initial Node bootstrap of Darwin stage 1.
+  # After fixpoint verifies stage1 == stage2 and compiles tint-js-lower, all
+  # fixture prebuilds and native test shards compile natively via stage1 (only
+  # ~1.4-1.9 GiB RSS per compile, fitting 2 concurrent slots cleanly in 7 GiB).
   macos-arm64:
     name: macOS arm64
     uses: ./.github/workflows/gate.yml
@@ -52,11 +52,11 @@ jobs:
       bootstrap-runner: ubuntu-24.04
       bootstrap-arch: x64
       bootstrap-target: darwin-aarch64
-      memory-slots: 1
+      memory-slots: 2
       node-max-old-space-size: 5120
-      native-shards: "[1, 2, 3, 4, 5]"
-      native-shard-count: 5
-      native-prebuild-runner: ubuntu-24.04
+      native-shards: "[1, 2, 3, 4]"
+      native-shard-count: 4
+      native-prebuild-runner: macos-26
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
 
   linux-x86-64:
@@ -69,10 +69,11 @@ jobs:
       arch: x64
       bootstrap-runner: ubuntu-24.04
       bootstrap-arch: x64
-      memory-slots: 2
+      memory-slots: 3
       node-max-old-space-size: 6144
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
+      native-prebuild-runner: ubuntu-24.04
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
 
   linux-arm64:
@@ -86,9 +87,9 @@ jobs:
       bootstrap-runner: ubuntu-24.04
       bootstrap-arch: x64
       bootstrap-target: linux-aarch64
-      memory-slots: 2
+      memory-slots: 3
       node-max-old-space-size: 6144
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
-      native-prebuild-runner: ubuntu-24.04
+      native-prebuild-runner: ubuntu-24.04-arm
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}

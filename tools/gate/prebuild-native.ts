@@ -1,20 +1,26 @@
 // Pre-compiles heavy, host-independent sharedFixtureImage suites into
-// TINT_FIXTURE_CACHE_DIRECTORY (alongside shared runtime-units-*.v8 entries)
-// without executing them. In CI, a fast 16 GiB Linux x86-64 runner cross-builds
-// these deterministic target images in parallel so scarce/slower target runners
-// reuse them and run 100% of native tests under LLDB without swapping.
+// TINT_FIXTURE_CACHE_DIRECTORY without executing them. In CI, each target runs
+// this natively via stage1 + tint-js-lower (with m2p2-node-vm serialized on
+// 7 GiB hosts to avoid swap) so downstream native shards reuse every heavy
+// image and execute 100% of native tests natively under LLDB.
 import { spawn } from "node:child_process";
+import { totalmem } from "node:os";
 import { nativeTestConcurrency } from "../check-test-files.ts";
 
 interface PrebuildTask {
   readonly name: string;
   readonly args: readonly string[];
+  /** Needs exclusive host memory on 7 GiB runners (e.g. Node-compiled m2p2-node-vm). */
+  readonly exclusiveOnSmallHost?: boolean;
 }
 
-// Ordered heaviest-first so concurrent workers finish close together. Each task
-// runs in its own isolated Node process so V8 releases its heap between images.
+// Ordered heaviest-first so concurrent workers finish close together.
 const allTasks: readonly PrebuildTask[] = [
-  { name: "m2p2-node-vm", args: ["--test", "tools/node-vm-runtime.test.ts"] },
+  {
+    name: "m2p2-node-vm",
+    args: ["--test", "tools/node-vm-runtime.test.ts"],
+    exclusiveOnSmallHost: true,
+  },
   {
     name: "node-crypto-public",
     args: [
@@ -88,26 +94,38 @@ async function main(): Promise<void> {
       `No matching prebuild tasks for ${filter.join(", ")} (available: ${allTasks.map((task) => task.name).join(", ")})`,
     );
   }
-  const concurrency = Math.min(
-    Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
-    selected.length,
-  );
-  let nextIndex = 0;
-  let failure: unknown;
-  const worker = async (): Promise<void> => {
-    while (failure === undefined) {
-      const index = nextIndex++;
-      if (index >= selected.length) return;
-      try {
-        await runTask(selected[index]!);
-      } catch (error) {
-        failure ??= error;
-        return;
+  const smallHost = totalmem() < 10 * 1024 * 1024 * 1024;
+  const exclusive = smallHost
+    ? selected.filter((task) => task.exclusiveOnSmallHost === true)
+    : [];
+  const concurrent = smallHost
+    ? selected.filter((task) => task.exclusiveOnSmallHost !== true)
+    : selected;
+  if (concurrent.length > 0) {
+    const concurrency = Math.min(
+      Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
+      concurrent.length,
+    );
+    let nextIndex = 0;
+    let failure: unknown;
+    const worker = async (): Promise<void> => {
+      while (failure === undefined) {
+        const index = nextIndex++;
+        if (index >= concurrent.length) return;
+        try {
+          await runTask(concurrent[index]!);
+        } catch (error) {
+          failure ??= error;
+          return;
+        }
       }
-    }
-  };
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  if (failure !== undefined) throw failure;
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (failure !== undefined) throw failure;
+  }
+  for (const task of exclusive) {
+    await runTask(task);
+  }
 }
 
 await main();

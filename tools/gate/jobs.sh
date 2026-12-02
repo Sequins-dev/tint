@@ -46,6 +46,41 @@ fixpoint() {
   run_step stage-hashes unlocked gate_sha256 "$gate_output/stage1" "$gate_output/stage2"
 }
 
+# Stage 1 compiles the sibling native general-JS lowerer (tint-js-lower) from
+# the same frozen source snapshot under LLDB so all downstream fixture and
+# prebuild jobs run natively with zero Node.js compilation.
+build_js_lower() {
+  cat >"$gate_output/js-lower.spec.json" <<EOF
+{
+  "preset": "compiler",
+  "runtimeRoot": "source",
+  "entry": "packages/js-engine/src/lower-cli.ts",
+  "start": "main",
+  "threaded": false,
+  "identifier": "tint-js-lower",
+  "managedBytes": 2147483632,
+  "allocationCapacity": 33554432,
+  "rootCapacity": 131072,
+  "stackBytes": 16777216
+}
+EOF
+  TINT_GATE_INFERIOR_PID_FILE="$gate_output/tint-js-lower.pid" \
+    stage_step tint-js-lower "$1" env TZ=UTC sh -c '
+    cd "$1" || exit
+    exec lldb --no-lldbinit --batch \
+      -o "settings set target.disable-aslr false" \
+      -o "process launch --stop-at-entry -- --spec js-lower.spec.json tint-js-lower" \
+      -o "script assert lldb.process.GetState() == lldb.eStateStopped" \
+      -o "script import os; open(os.environ[\"TINT_GATE_INFERIOR_PID_FILE\"], \"w\").write(str(lldb.process.GetProcessID()))" \
+      -o continue \
+      -o "script assert lldb.process.GetState() == lldb.eStateExited and lldb.process.GetExitStatus() == 0" \
+      "./stage1"
+  ' tint-js-lower "$gate_output"
+  grep 'exited with status = 0 ' "$step_log"
+  test -s "$gate_output/tint-js-lower"
+  echo js-lower=0
+}
+
 # Runs one check-test-files group (optionally one shard of it) as a step,
 # recording per-file times for shard balancing.
 check_group() {

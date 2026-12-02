@@ -5,6 +5,7 @@ import type { SourceModule } from "@tint/typescript/modules/model";
 import type { NativeHostBinding } from "@tint/compiler/native";
 import {
   nativeTestResources,
+  nativeScriptServiceInputs,
   nativeScriptServiceModules,
 } from "./test262-native.ts";
 import { createScriptRuntimeRequest } from "./script-runtime-request.ts";
@@ -36,8 +37,7 @@ export function prepareProgramScriptService(
     ["script-host", host],
     ["script-sources", "test262-script-sources"],
   ]);
-  const parsed = parseModule(
-    createSourceTextView(`
+  const sourceText = `
 import {bindScript,invoke,completion} from "script-host";
 import {scriptRuntimeTexts,scriptRuntimeSources,scriptRuntimeGlobalNames} from "script-sources";
 import {readManagedSurfaceDirectory,type ManagedSurfaceLayoutRuntime} from "contracts";
@@ -96,9 +96,25 @@ export function createProgramScriptService():ScriptEvaluationHost {
   fault:(reason):void=>{throw reason;},
  };
 }
-`),
-  );
+`;
+  const parsed = parseModule(createSourceTextView(sourceText));
   assert.ok(parsed.ok, JSON.stringify(parsed));
+  const serviceInputs = nativeScriptServiceInputs(snapshot, contracts);
+  const extraModules = [
+    ...serviceInputs.map((input) => {
+      assert.ok(input.text !== undefined, "missing script service source text");
+      return {
+        id: input.id,
+        text: input.text,
+        dependencies: [...input.dependencies] as readonly [string, string][],
+      };
+    }),
+    {
+      id: programScriptServiceModule,
+      text: sourceText,
+      dependencies: [...dependencies] as readonly [string, string][],
+    },
+  ];
   const modules: SourceModule[] = [
     ...nativeScriptServiceModules(snapshot, contracts),
     { id: programScriptServiceModule, module: parsed.value, dependencies },
@@ -144,6 +160,7 @@ export function createProgramScriptService():ScriptEvaluationHost {
   ];
   return {
     modules,
+    extraModules,
     hostBindings,
     surface: createScriptRuntimeRequest(
       { module: host, name: "bindScript" },

@@ -50,7 +50,7 @@ on:
         default: 4
         type: number
       native-prebuild-runner:
-        description: Optional 16 GiB x86-64 runner that cross-compiles heavy sharedFixtureImage suites before native shards run.
+        description: Optional runner that pre-compiles heavy sharedFixtureImage suites natively using stage1 + tint-js-lower before native shards run.
         default: ""
         type: string
       full:
@@ -67,7 +67,7 @@ env:
   NODE_OPTIONS: --max-old-space-size=${{ inputs.node-max-old-space-size }}
   TINT_GATE_STAGE_TIMEOUT: 2700
   TINT_GATE_MEMORY_SLOTS: ${{ inputs.memory-slots }}
-  TINT_GATE_NATIVE_CONCURRENCY: 2
+  TINT_GATE_NATIVE_CONCURRENCY: ${{ inputs.memory-slots }}
   TINT_GATE_NATIVE_TIMEOUT: 3600
 
 jobs:
@@ -105,12 +105,16 @@ jobs:
         with:
           name: ${{ inputs.id }}-bootstrap
 
-  # Stage 2 on the target's own runner and the byte comparison with stage 1.
+  # Stage 2 on the target's own runner, byte comparison with stage 1, and
+  # native compilation of sibling tint-js-lower by stage 1.
   fixpoint:
     if: inputs.full
     needs: bootstrap
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
+    outputs:
+      native-compiler-bundle-sha256: ${{ steps.gate.outputs.native-compiler-bundle-sha256 }}
+      js-lower-sha256: ${{ steps.gate.outputs.js-lower-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -123,10 +127,17 @@ jobs:
         with:
           name: ${{ inputs.id }}-stage1
           path: ${{ runner.temp }}/tint-bundles
-      - run: tools/gate/ci.sh fixpoint
+      - id: gate
+        run: tools/gate/ci.sh fixpoint
         env:
           TINT_CI_STAGE1_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.stage1-bundle-sha256 }}
           TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.id }}-native-compiler
+          path: ${{ runner.temp }}/tint-bundles/native-compiler.tar
+          compression-level: 1
+          retention-days: 3
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
@@ -175,20 +186,17 @@ jobs:
         with:
           name: ${{ inputs.id }}-tests-${{ matrix.shard }}
 
-  # Cross-compiles heavy host-independent sharedFixtureImage suites and shared
-  # runtime units on a fast 16 GiB Linux x86-64 runner (parallel with bootstrap)
-  # so scarce/slower target runners reuse them without swapping and run 100% of
-  # native tests natively under LLDB.
+  # Pre-compiles heavy sharedFixtureImage suites natively with stage1 +
+  # tint-js-lower so downstream native shards reuse them without swapping and
+  # run 100% of native tests natively under LLDB.
   native-prebuild:
     if: inputs.full && inputs.native-prebuild-runner != ''
-    runs-on: ${{ inputs.native-prebuild-runner || 'ubuntu-24.04' }}
+    needs: [bootstrap, fixpoint]
+    runs-on: ${{ inputs.native-prebuild-runner || inputs.runner }}
     timeout-minutes: 45
     outputs:
       fixture-cache-bundle-sha256: ${{ steps.gate.outputs.fixture-cache-bundle-sha256 }}
     env:
-      NODE_OPTIONS: --max-old-space-size=6144
-      TINT_GATE_MEMORY_SLOTS: 2
-      TINT_GATE_NATIVE_CONCURRENCY: 2
       TINT_NATIVE_TARGET: ${{ inputs.target }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -196,9 +204,22 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/gate-setup
         with:
-          arch: x64
+          arch: ${{ inputs.arch }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.id }}-build
+          path: ${{ runner.temp }}/tint-bundles
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.id }}-native-compiler
+          path: ${{ runner.temp }}/tint-bundles
       - id: gate
         run: tools/gate/ci.sh native-prebuild
+        env:
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.build-bundle-sha256 }}
+          TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256: ${{ needs.fixpoint.outputs.native-compiler-bundle-sha256 }}
+          TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
+          TINT_CI_JS_LOWER_SHA256: ${{ needs.fixpoint.outputs.js-lower-sha256 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.id }}-fixture-cache
@@ -211,11 +232,12 @@ jobs:
           name: ${{ inputs.id }}-native-prebuild
 
   native:
-    needs: [bootstrap, native-prebuild]
+    needs: [bootstrap, fixpoint, native-prebuild]
     if: >-
       inputs.full &&
       !failure() && !cancelled() &&
       needs.bootstrap.result == 'success' &&
+      needs.fixpoint.result == 'success' &&
       (needs.native-prebuild.result == 'success' ||
         (inputs.native-prebuild-runner == '' && needs.native-prebuild.result == 'skipped'))
     runs-on: ${{ inputs.runner }}
@@ -238,6 +260,10 @@ jobs:
         with:
           name: ${{ inputs.id }}-build
           path: ${{ runner.temp }}/tint-bundles
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.id }}-native-compiler
+          path: ${{ runner.temp }}/tint-bundles
       - if: inputs.native-prebuild-runner != ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -248,6 +274,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ inputs.native-shard-count }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.build-bundle-sha256 }}
+          TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256: ${{ needs.fixpoint.outputs.native-compiler-bundle-sha256 }}
+          TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
+          TINT_CI_JS_LOWER_SHA256: ${{ needs.fixpoint.outputs.js-lower-sha256 }}
           TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256: ${{ needs.native-prebuild.outputs.fixture-cache-bundle-sha256 }}
       - name: Run pinned Node crypto cases
         if: matrix.shard == 1
