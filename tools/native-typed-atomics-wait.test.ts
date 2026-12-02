@@ -10,7 +10,9 @@ import { parseModule } from "@tint/typescript/syntax";
 import type { SourceModule } from "@tint/typescript/modules/model";
 
 process.env.TINT_GENERAL_FALLBACK = "0";
-const { verifyHostedFixture } = await import("./hosted-fixture.ts");
+const { prepareHostedFixture, sharedFixtureImage } =
+  await import("./hosted-fixture.ts");
+const { runNativeSuiteCase } = await import("./native-suite-runner.ts");
 const { workerFixtureOptions, workerFixtureRuntimes } =
   await import("./worker-fixture-options.ts");
 const { run } = await import("./worker-typed-atomics-wait/main.ts");
@@ -26,7 +28,7 @@ test("typed Atomics.wait/notify and terminate interruption run natively", () => 
   function source(
     file: string,
     dependencies: readonly (readonly [string, string])[],
-  ): SourceModule {
+  ): { readonly module: SourceModule; readonly text: string } {
     const text = readFileSync(
       new URL("./worker-typed-atomics-wait/" + file, import.meta.url),
       "utf8",
@@ -34,29 +36,42 @@ test("typed Atomics.wait/notify and terminate interruption run natively", () => 
     const parsed = parseModule(createSourceTextView(text));
     if (!parsed.ok) throw Error(file + ": " + JSON.stringify(parsed.error));
     return {
-      id: "worker-typed-atomics-wait/" + file,
-      module: parsed.value,
-      dependencies: new Map(dependencies),
+      text,
+      module: {
+        id: "worker-typed-atomics-wait/" + file,
+        module: parsed.value,
+        dependencies: new Map(dependencies),
+      },
     };
   }
   const peer = source("peer.ts", [[threads, threads]]);
   const main = source("main.ts", [[threads, threads]]);
-  verifyHostedFixture(
-    `import { run as main } from "./main.ts";
-export function run(): number { return main("${peer.id}"); }`,
+  const entrySource = `import { run as main } from "./main.ts";
+export function run(): number { return main("${peer.module.id}"); }`;
+  const image = sharedFixtureImage(
     "worker-typed-atomics-wait",
-    [["./main.ts", main.id]],
-    [peer, main],
-    [],
-    workerFixtureRuntimes,
-    {
-      ...workerFixtureOptions([peer.id]),
-      requireTyped: true,
-      onGeneralFallback: (modules: readonly string[], reason: string): void => {
-        throw Error(
-          "general fallback for " + modules.join(", ") + ": " + reason,
-        );
-      },
-    },
+    [entrySource, peer.text, main.text],
+    () =>
+      prepareHostedFixture(
+        entrySource,
+        "worker-typed-atomics-wait",
+        [["./main.ts", main.module.id]],
+        [peer.module, main.module],
+        [],
+        workerFixtureRuntimes,
+        {
+          ...workerFixtureOptions([peer.module.id]),
+          requireTyped: true,
+          onGeneralFallback: (
+            modules: readonly string[],
+            reason: string,
+          ): void => {
+            throw Error(
+              "general fallback for " + modules.join(", ") + ": " + reason,
+            );
+          },
+        },
+      ),
   );
+  runNativeSuiteCase(image, [], { cleanup: true });
 });
