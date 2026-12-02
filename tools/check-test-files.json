@@ -729,6 +729,7 @@
     "tools/boundaries.test.ts",
     "tools/captured-compiler-roles.test.ts",
     "tools/check-test-files.test.ts",
+    "tools/ci-cache-keys.test.ts",
     "tools/class-construction-body-fixture.test.ts",
     "tools/class-constructor-fixture.test.ts",
     "tools/class-definition-fixture.test.ts",
@@ -1026,5 +1027,23 @@
     "tools/test262-node.test.ts",
     "tools/x64-hosted.test.ts",
     "tools/x64-scalar.test.ts"
+  ],
+  "host": [
+    "packages/compiler/test/foreign-declarations.test.ts",
+    "packages/foundation/test/tzif-local-analysis.test.ts",
+    "packages/foundation/test/tzif-reader.test.ts",
+    "packages/foundation/test/tzif-transitions.test.ts",
+    "packages/foundation/test/tzif-zone.test.ts",
+    "packages/image/test/dwarf-variables.test.ts",
+    "packages/image/test/elf-jit-object.test.ts",
+    "packages/js-runtime/test/ordinary-object-date-time-zone.test.ts",
+    "packages/js-runtime/test/ordinary-object-temporal-zone-local.test.ts",
+    "packages/js-runtime/test/ordinary-object-temporal-zone-offset.test.ts",
+    "tools/file-service.test.ts",
+    "tools/fixture-cache.test.ts",
+    "tools/gate-lock.test.ts",
+    "tools/gate-queue.test.ts",
+    "tools/native-host-target.test.ts",
+    "tools/typed-local-realm-fixture.test.ts"
   ]
 }

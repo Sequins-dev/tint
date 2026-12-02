@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -486,6 +487,10 @@ export function sharedFixtureImage(
       );
     } else kept = prepare();
     sharedImages.set(id, kept);
+  }
+  const usedLog = process.env.TINT_FIXTURE_CACHE_USED_LOG;
+  if (usedLog) {
+    appendFileSync(usedLog, "image-" + id + "\n");
   }
   const copy = join(
     mkdtempSync(

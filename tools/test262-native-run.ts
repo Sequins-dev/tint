@@ -227,6 +227,12 @@ try {
   );
   if (serviceMode === "aot" && !capturedDateTimeService)
     throw Error("the captured runtime has no DateTimeFormat native service");
+  const unitHostContentKey = process.env.TINT_TEST262_UNIT_HOST_KEY;
+  if (
+    unitHostContentKey !== undefined &&
+    !/^[a-f0-9]{64}$/.test(unitHostContentKey)
+  )
+    throw Error("TINT_TEST262_UNIT_HOST_KEY must be a 64-hex SHA-256");
   let serviceImage: ReturnType<typeof prepareDateTimeNativeService> | undefined;
   if (!transport && capturedDateTimeService && serviceMode !== "monolithic") {
     if (frozenToolchainSha256 === undefined)
@@ -234,13 +240,16 @@ try {
     heartbeat.phase("preparing cached DateTimeFormat native service");
     serviceImage = prepareDateTimeNativeService(
       snapshot,
-      frozenToolchainSha256,
+      unitHostContentKey ?? frozenToolchainSha256,
       resolve(
         process.env.TINT_NATIVE_SERVICE_CACHE ??
           ".tint-bootstrap/native-service-cache",
       ),
       {
         generationalBarriers: nativeTestResources.collector === "generational",
+        ...(unitHostContentKey === undefined
+          ? {}
+          : { sourceSnapshotSha256: unitHostContentKey }),
       },
     );
   }
@@ -276,8 +285,8 @@ try {
           ),
           key: JSON.stringify([
             target.name,
-            frozenToolchainSha256,
-            sourceSnapshot.sha256,
+            unitHostContentKey ?? frozenToolchainSha256,
+            unitHostContentKey ?? sourceSnapshot.sha256,
             moduleExecution,
             nativeLinkingIdentity,
           ]),

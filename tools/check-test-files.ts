@@ -7,6 +7,7 @@ const manifest = JSON.parse(
   concurrent: string[];
   memory: string[];
   native: string[];
+  host: string[];
 };
 
 /** Measured seconds per test file on the CI runners, used only to balance
@@ -21,12 +22,20 @@ export function checkTestFiles(): string[] {
 }
 
 export function classifiedCheckTests(files = checkTestFiles()) {
-  const { concurrent, memory, native } = manifest;
+  const { concurrent, memory, native, host } = manifest;
   const exclusive = [...memory, ...native].sort();
   const classified = new Set<string>();
   for (const file of [...concurrent, ...exclusive]) {
     if (classified.has(file)) throw Error("Duplicate check test: " + file);
     classified.add(file);
+  }
+  const unitPool = new Set<string>([...concurrent, ...memory]);
+  const hostSeen = new Set<string>();
+  for (const file of host) {
+    if (hostSeen.has(file)) throw Error("Duplicate host check test: " + file);
+    if (!unitPool.has(file))
+      throw Error("Host check test must be in concurrent or memory: " + file);
+    hostSeen.add(file);
   }
   const found = new Set(files);
   const unclassified = files.filter((file) => !classified.has(file));
@@ -38,7 +47,7 @@ export function classifiedCheckTests(files = checkTestFiles()) {
         ...stale.map((file) => "Missing classified check test: " + file),
       ].join("\n"),
     );
-  return { concurrent, exclusive, memory, native };
+  return { concurrent, exclusive, memory, native, host };
 }
 
 export function nativeTestConcurrency(value: string | undefined): string {

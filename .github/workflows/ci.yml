@@ -17,12 +17,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Typecheck, boundaries, formatting and the compiler catalog do not depend
-  # on the host, so they run once.
+  # Typecheck, boundaries, formatting, catalog, workspace build (packages/*/dist)
+  # and content-addressed cache keys do not depend on the host, so they run ONCE.
+  # On full runs (merge_group, workflow_dispatch, or ci:full), Static checks also
+  # uploads one shared workspace-build bundle and per-target cache hashes.
   static:
     name: Static checks
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      TEST262_SHA: 91c70759363c46557b694792bf34a2551a7af5ba
+      TINT_CI_FULL: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+    outputs:
+      build-bundle-sha256: ${{ steps.gate.outputs.build-bundle-sha256 }}
+      workspace-sources-sha256: ${{ steps.gate.outputs.workspace-sources-sha256 }}
+      macos-arm64-compiler-sha256: ${{ steps.gate.outputs.macos-arm64-compiler-sha256 }}
+      macos-arm64-test262-host-sha256: ${{ steps.gate.outputs.macos-arm64-test262-host-sha256 }}
+      macos-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.macos-arm64-fixture-cache-sha256 }}
+      linux-x86-64-compiler-sha256: ${{ steps.gate.outputs.linux-x86-64-compiler-sha256 }}
+      linux-x86-64-test262-host-sha256: ${{ steps.gate.outputs.linux-x86-64-test262-host-sha256 }}
+      linux-x86-64-fixture-cache-sha256: ${{ steps.gate.outputs.linux-x86-64-fixture-cache-sha256 }}
+      linux-arm64-compiler-sha256: ${{ steps.gate.outputs.linux-arm64-compiler-sha256 }}
+      linux-arm64-test262-host-sha256: ${{ steps.gate.outputs.linux-arm64-test262-host-sha256 }}
+      linux-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.linux-arm64-fixture-cache-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -30,7 +47,15 @@ jobs:
       - uses: ./.github/actions/gate-setup
         with:
           arch: x64
-      - run: tools/gate/ci.sh static
+      - id: gate
+        run: tools/gate/ci.sh static
+      - if: steps.gate.outputs.build-bundle-sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workspace-build
+          path: ${{ runner.temp }}/tint-bundles/build.tar
+          compression-level: 1
+          retention-days: 3
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
@@ -38,11 +63,11 @@ jobs:
 
   # macOS runners are scarce (five per organization) with 7 GiB RAM, so a 16 GiB
   # Linux x86-64 runner handles the initial Node bootstrap of Darwin stage 1.
-  # After fixpoint verifies stage1 == stage2 and compiles tint-js-lower, all
-  # fixture prebuilds and native test shards compile natively via stage1 (only
-  # ~1.4-1.9 GiB RSS per compile, fitting 2 concurrent slots cleanly in 7 GiB).
+  # With portable tests consolidated into Linux x86-64 and macOS native sharded
+  # into 3 slices, a full merge group fits inside the 5-runner pool cleanly.
   macos-arm64:
     name: macOS arm64
+    needs: static
     uses: ./.github/workflows/gate.yml
     with:
       id: macos-arm64
@@ -54,13 +79,18 @@ jobs:
       bootstrap-target: darwin-aarch64
       memory-slots: 2
       node-max-old-space-size: 5120
-      native-shards: "[1, 2, 3, 4]"
-      native-shard-count: 4
+      native-shards: "[1, 2, 3]"
+      native-shard-count: 3
       native-prebuild-runner: macos-26
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+      build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      compiler-sha256: ${{ needs.static.outputs.macos-arm64-compiler-sha256 }}
+      test262-host-sha256: ${{ needs.static.outputs.macos-arm64-test262-host-sha256 }}
+      fixture-cache-sha256: ${{ needs.static.outputs.macos-arm64-fixture-cache-sha256 }}
 
   linux-x86-64:
     name: Linux x86-64
+    needs: static
     uses: ./.github/workflows/gate.yml
     with:
       id: linux-x86-64
@@ -74,10 +104,16 @@ jobs:
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
       native-prebuild-runner: ubuntu-24.04
+      run-portable-tests: true
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+      build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      compiler-sha256: ${{ needs.static.outputs.linux-x86-64-compiler-sha256 }}
+      test262-host-sha256: ${{ needs.static.outputs.linux-x86-64-test262-host-sha256 }}
+      fixture-cache-sha256: ${{ needs.static.outputs.linux-x86-64-fixture-cache-sha256 }}
 
   linux-arm64:
     name: Linux arm64
+    needs: static
     uses: ./.github/workflows/gate.yml
     with:
       id: linux-arm64
@@ -93,3 +129,7 @@ jobs:
       native-shard-count: 4
       native-prebuild-runner: ubuntu-24.04-arm
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+      build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      compiler-sha256: ${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
+      test262-host-sha256: ${{ needs.static.outputs.linux-arm64-test262-host-sha256 }}
+      fixture-cache-sha256: ${{ needs.static.outputs.linux-arm64-fixture-cache-sha256 }}

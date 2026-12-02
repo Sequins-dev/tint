@@ -23,7 +23,8 @@ test("the check rejects an unclassified file before starting any test", () => {
 });
 
 test("native and standalone exclusive checks pass the configured Node test concurrency", () => {
-  const { native, exclusive, memory, concurrent } = classifiedCheckTests();
+  const { native, exclusive, memory, concurrent, host } =
+    classifiedCheckTests();
   assert.deepEqual(checkTestArguments("native", "2"), [
     "--test",
     "--test-concurrency=2",
@@ -39,6 +40,10 @@ test("native and standalone exclusive checks pass the configured Node test concu
     "--test",
     ...concurrent,
   ]);
+  assert.ok(host.length > 0);
+  const unitPool = new Set([...concurrent, ...memory]);
+  for (const file of host) assert.ok(unitPool.has(file));
+  assert.deepEqual(checkTestArguments("host", "2"), ["--test", ...host]);
 });
 
 test("native concurrency defaults to two and rejects invalid overrides", () => {

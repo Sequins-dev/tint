@@ -121,10 +121,16 @@ workspace_tests() {
   check_group check-memory memory memory --shard="$1"
 }
 
+# Host-dependent unit tests (C ABI clang layouts, DWARF/ELF tools, host tzdata,
+# gate locks, target detection, fixture cache) run on every target.
+host_tests() {
+  check_group check-host unlocked host
+}
+
 # Pre-compiles heavy host-independent sharedFixtureImage suites and shared
-# runtime units into $gate_output/fixture-cache for downstream native shards.
+# runtime units into $prebuild_cache for downstream native shards.
 native_prebuild() {
-  prebuild_cache="$gate_output/fixture-cache"
+  prebuild_cache="${TINT_CI_FIXTURE_CACHE_DIR:-$gate_output/fixture-cache}"
   prebuild_tmp="$gate_output/fixture-prebuild-tmp"
   prebuild_images="$gate_output/native-images.jsonl"
   mkdir -p "$prebuild_cache" "$prebuild_tmp"
@@ -182,9 +188,13 @@ test262_smoke_file=language/expressions/object/11.1.5-0-1.js
 # Compiles the linked-unit host into $2 without running a case.
 test262_unit_host() {
   host_report="$gate_output/unit-host.json"
+  mkdir -p "$2"
   run_step_logged test262-unit-host "$1" "$host_report" "$gate_output/unit-host.err" \
     env TZ=UTC TINT_TEST262_LINKING=units TINT_TEST262_UNIT_HOST=prepare \
-    TINT_TEST262_UNIT_HOST_CACHE="$2" NODE_OPTIONS=--max-old-space-size=16000 \
+    TINT_TEST262_UNIT_HOST_CACHE="$2" \
+    TINT_NATIVE_SERVICE_CACHE="$2/native-service-cache" \
+    ${TINT_CI_TEST262_HOST_SHA256:+TINT_TEST262_UNIT_HOST_KEY="$TINT_CI_TEST262_HOST_SHA256"} \
+    NODE_OPTIONS=--max-old-space-size=16000 \
     node "$gate_output/toolchain/tools/test262-native-run.ts" "$test262" \
     "$test262_smoke_file" 128
   cat "$host_report"
@@ -195,9 +205,12 @@ test262_unit_host() {
 test262_smoke() {
   smoke_json="$gate_output/smoke-units.json"
   smoke_status=0
+  smoke_cache="${3:-.tint-bootstrap/unit-host-cache}"
   run_step_logged smoke-units "$1" "$smoke_json" "$gate_output/smoke-units.err" env TZ=UTC \
     TINT_TEST262_LINKING=units ${2:+TINT_TEST262_UNIT_HOST=$2} \
-    TINT_TEST262_UNIT_HOST_CACHE="${3:-.tint-bootstrap/unit-host-cache}" \
+    TINT_TEST262_UNIT_HOST_CACHE="$smoke_cache" \
+    TINT_NATIVE_SERVICE_CACHE="$smoke_cache/native-service-cache" \
+    ${TINT_CI_TEST262_HOST_SHA256:+TINT_TEST262_UNIT_HOST_KEY="$TINT_CI_TEST262_HOST_SHA256"} \
     NODE_OPTIONS=--max-old-space-size=16000 \
     TINT_GATE_STEP_TIMEOUT="${TINT_GATE_SMOKE_TIMEOUT:-600}" \
     TINT_GATE_LAUNCH_LOCK="$TINT_GATE_EXCLUSIVE_LOCK" \

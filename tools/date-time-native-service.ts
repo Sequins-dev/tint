@@ -181,6 +181,7 @@ export function prepareDateTimeNativeService(
   options: {
     readonly linearAllocation?: boolean;
     readonly generationalBarriers?: boolean;
+    readonly sourceSnapshotSha256?: string;
   } = {},
 ): NativeServiceImagePlan & {
   readonly hit: boolean;
@@ -345,7 +346,8 @@ export function prepareDateTimeNativeService(
   assert.ok(read.ok, JSON.stringify(read));
   const cached = prepareCachedNativeServiceUnit(cacheDirectory, {
     toolchainSha256,
-    sourceSnapshotSha256: workspaceSourceIdentity(snapshot).sha256,
+    sourceSnapshotSha256:
+      options.sourceSnapshotSha256 ?? workspaceSourceIdentity(snapshot).sha256,
     request: {
       linearAllocation: options.linearAllocation ?? false,
       generationalBarriers: options.generationalBarriers ?? false,

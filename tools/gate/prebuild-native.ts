@@ -4,7 +4,9 @@
 // 7 GiB hosts to avoid swap) so downstream native shards reuse every heavy
 // image and execute 100% of native tests natively under LLDB.
 import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { totalmem } from "node:os";
+import { join } from "node:path";
 import { nativeTestConcurrency } from "../check-test-files.ts";
 
 interface PrebuildTask {
@@ -117,6 +119,15 @@ async function main(): Promise<void> {
   const concurrent = smallHost
     ? selected.filter((task) => task.exclusiveOnSmallHost !== true)
     : selected;
+  const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
+  const usedLog =
+    filter.length === 0 && cacheDir
+      ? join(cacheDir, ".used-images.log")
+      : undefined;
+  if (usedLog) {
+    rmSync(usedLog, { force: true });
+    process.env.TINT_FIXTURE_CACHE_USED_LOG = usedLog;
+  }
   if (concurrent.length > 0) {
     const concurrency = Math.min(
       Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
@@ -141,6 +152,31 @@ async function main(): Promise<void> {
   }
   for (const task of exclusive) {
     await runTask(task);
+  }
+  if (usedLog && cacheDir && existsSync(usedLog)) {
+    const used = new Set(
+      readFileSync(usedLog, "utf8")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+    );
+    rmSync(usedLog, { force: true });
+    let pruned = 0;
+    for (const entry of readdirSync(cacheDir, { withFileTypes: true })) {
+      if (
+        entry.isDirectory() &&
+        entry.name.startsWith("image-") &&
+        !used.has(entry.name)
+      ) {
+        rmSync(join(cacheDir, entry.name), { recursive: true, force: true });
+        pruned++;
+      }
+    }
+    if (pruned > 0) {
+      console.log(
+        `prebuild pruned ${pruned} stale cached suite image(s); kept ${used.size}`,
+      );
+    }
   }
 }
 
