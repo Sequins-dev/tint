@@ -4077,3 +4077,46 @@ test("Phase C3 private elements, brand checks, static blocks, and class expressi
   ])
     assert.equal(check(text).ok, false, text);
 });
+
+test("postfix non-null assertions narrow nullish types and record operand types", () => {
+  const ok = check(`
+    interface P { x: number; }
+    interface Leaf { c: number; }
+    interface Mid { b: Leaf | undefined; }
+    interface Root { a: Mid | null; }
+    type Shape = { kind: "a"; v: number } | { kind: "b"; w: number };
+    function readP(p: P): number { return p.x; }
+    function readNum(n: number): number { return n; }
+    function exercise(
+      xs: P[],
+      ta: Int32Array,
+      root: Root | undefined,
+      shapes: Shape[],
+      maybeNull: P | null,
+      alreadyPresent: number,
+    ): number {
+      const a = readP(xs[0]!);
+      const p: P = xs[0]!;
+      const open = xs[1]!;
+      const isUndef = open === undefined;
+      const openViaRead = isUndef ? 0 : readP(open);
+      const directField = xs[0]!.x;
+      const typedArr = (Math.imul(3, 31) + ta[0]!) | 0;
+      const nested = root!.a!.b!.c;
+      const shape = shapes[0]!;
+      const shapeVal = shape.kind === "a" ? shape.v : shape.w;
+      const fromNull = readP(maybeNull!);
+      const noop = readNum(alreadyPresent!);
+      return a + p.x + openViaRead + directField + typedArr + nested + shapeVal + fromNull + noop;
+    }
+    function returnDirect(xs: P[]): P { return xs[0]!; }
+  `);
+  assert.ok(ok.ok, JSON.stringify(ok));
+  assert.ok(ok.value.nonNullAssertions !== undefined);
+  let recorded = 0;
+  ok.value.nonNullAssertions.forEach(() => {
+    recorded++;
+  });
+  // 11 nullish `!` sites recorded; `alreadyPresent!` is non-nullish and not recorded.
+  assert.equal(recorded, 11);
+});

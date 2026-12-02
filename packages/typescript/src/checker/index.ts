@@ -99,6 +99,11 @@ export interface ExpressionInfo {
    * and the record layouts (descriptor indices) of accepted object types;
    * any other value throws a TypeError. */
   readonly downcast?: CheckedDowncast | undefined;
+  /** Value flows from a postfix non-null assertion (`e!`): keeps its nullable
+   * storage representation and projects with a TypeError at presence-free uses. */
+  readonly nonNullAssertion?: boolean | undefined;
+  /** Presence-free scalar target for a non-null assertion (e.g. a typed array). */
+  readonly nonNullTarget?: ScalarType | undefined;
   /** C views: the use of a creation call or member/element read, or the
    * write target of an assignment, compound assignment or update. */
   readonly cView?: CViewUse | undefined;

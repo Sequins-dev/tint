@@ -59,6 +59,7 @@ import {
   hasDynamicObject,
   dynamicObjectRuntime,
   planFlowPropertyStorage,
+  planNonNullStorage,
   hasUninitializedReads,
   dynamicRuntimeAliasPrefix,
   type DynamicObjectRuntime,
@@ -1463,10 +1464,12 @@ function lowerEntries(
       realmErrors === undefined && !hasUninitializedReads(checked)
         ? undefined
         : planFlowPropertyStorage(checked);
+    const nonNullStorage = planNonNullStorage(checked, scalar);
     function bindingScalar(binding: number): SourceScalarType {
-      return flowStorage?.bindings.has(binding) === true
-        ? "general"
-        : scalar(checked.bindingTypes[binding]);
+      if (flowStorage?.bindings.has(binding) === true) return "general";
+      const nonNull = nonNullStorage?.bindings.get(binding);
+      if (nonNull !== undefined) return nonNull;
+      return scalar(checked.bindingTypes[binding]);
     }
     function realmTypeofTarget(span: IRSpan): number | undefined {
       if (realmTypeof === undefined || !realmTypeof.applies(span))
@@ -2702,18 +2705,23 @@ function lowerEntries(
         const checkedType = checked.expressions.get(node);
         const dynamicIntrinsic = checked.intrinsics.get(node);
         const speculative = flowStorage?.values.has(node) === true;
+        const nonNullScalar = speculative
+          ? undefined
+          : nonNullStorage?.values.get(node);
         const type: SourceScalarType | "void" =
           speculative ||
           dynamicIntrinsic === "flow-property-read-boxed" ||
           (node.kind === "null" && body?.scriptEntry === true)
             ? "general"
-            : checkedType !== undefined &&
-                (checked.types[checkedType]?.kind === "void" ||
-                  checked.types[checkedType]?.kind === "never")
-              ? "void"
-              : layout === undefined && stringExpression(node)
-                ? "string"
-                : scalar(checkedType);
+            : nonNullScalar !== undefined
+              ? nonNullScalar
+              : checkedType !== undefined &&
+                  (checked.types[checkedType]?.kind === "void" ||
+                    checked.types[checkedType]?.kind === "never")
+                ? "void"
+                : layout === undefined && stringExpression(node)
+                  ? "string"
+                  : scalar(checkedType);
         let callee: number | undefined;
         let functionTarget: number | undefined;
         let indirect = false,
@@ -4596,6 +4604,11 @@ function lowerEntries(
             (checked.voidResultDiscard === true ||
               (checked.voidValueReturns?.size ?? 0) !== 0),
           speculative,
+          nonNullAssertion: nonNullScalar !== undefined,
+          nonNullTarget:
+            nonNullScalar !== undefined && checkedType !== undefined
+              ? scalar(checkedType)
+              : undefined,
           bigint:
             !speculative &&
             checkedType !== undefined &&

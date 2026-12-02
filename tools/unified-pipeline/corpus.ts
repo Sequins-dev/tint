@@ -2262,4 +2262,42 @@ export function run() {
   return (Reflect.get(globalThis, "__tintUntypedSideOrder") ?? []).join(",") === "ua,ub,uc" ? 42 : 1;
 }`,
   },
+  {
+    name: "open-non-null-assertion",
+    typed: `interface P { x: number; }
+function read(p: P): number { return p.x; }
+export function run(): number {
+  const ps: P[] = [{ x: 20 }, { x: 22 }];
+  const absent = ps[9]!;
+  if (absent !== undefined) return 1;
+  return read(ps[0]!) + read(ps[1]!) === 42 ? 42 : 1;
+}`,
+    untyped: `function read(p) { return p.x; }
+export function run() {
+  const ps = [{ x: 20 }, { x: 22 }];
+  const absent = ps[9];
+  if (absent !== undefined) return 1;
+  return read(ps[0]) + read(ps[1]) === 42 ? 42 : 1;
+}`,
+  },
+  {
+    name: "explicit-non-null-contract",
+    node: { typed: 1 },
+    typed: `interface P { x: number; }
+function accept(p: P): number { return 7; }
+export function run(): number {
+  const ps: P[] = [{ x: 42 }];
+  try {
+    accept(ps[9]!);
+    return 1;
+  } catch (e) {
+    return e instanceof TypeError && ps[0]!.x === 42 ? 42 : 2;
+  }
+}`,
+    untyped: `function accept(p) { return p === undefined ? 42 : 1; }
+export function run() {
+  const ps = [{ x: 42 }];
+  return accept(ps[9]);
+}`,
+  },
 ];

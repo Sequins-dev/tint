@@ -10,7 +10,11 @@ import {
   type Span,
   type Statement,
 } from "@tint/typescript/syntax";
-import { createKeyIndex } from "@tint/foundation/collections/key-index";
+import {
+  createKeyIndex,
+  type ReadonlyKeyIndex,
+} from "@tint/foundation/collections/key-index";
+import { isNativeTypedArray, type ScalarType } from "@tint/ir/scalar";
 import { nativeCallableProjectionAlias } from "@tint/typescript/checker";
 import type {
   CheckedClosures,
@@ -369,6 +373,166 @@ export function planFlowPropertyStorage(
         }
         if (boxed) {
           values.add(original);
+          changed = true;
+        }
+        return mapped;
+      },
+    });
+  }
+  return { values, bindings };
+}
+
+export interface NonNullStorage {
+  readonly values: ReadonlyKeyIndex<Expression, ScalarType>;
+  readonly bindings: ReadonlyMap<number, ScalarType>;
+}
+
+function widenOptionalScalar(
+  existing: ScalarType,
+  nullable: ScalarType,
+): ScalarType {
+  if (existing === nullable) return nullable;
+  if (
+    (existing === "reference" || isNativeTypedArray(existing)) &&
+    nullable === "optional-reference"
+  )
+    return "optional-reference";
+  if (existing === "number" && nullable === "optional-number")
+    return "optional-number";
+  if (existing === "string" && nullable === "optional-string")
+    return "optional-string";
+  if (existing === "boolean" && nullable === "optional-boolean")
+    return "optional-boolean";
+  return "general";
+}
+
+/** A postfix non-null assertion `e!` narrows the checked type without
+ * throwing at the assertion itself. Keep its operand's nullable storage
+ * representation and flow that storage through unannotated open locals so
+ * `undefined`/`null` survives into open slots and projects with TypeError
+ * only at presence-free consumers. */
+export function planNonNullStorage(
+  checked: CheckedClosures,
+  scalarOf: (type: number | undefined) => ScalarType,
+): NonNullStorage | undefined {
+  const assertions = checked.nonNullAssertions;
+  if (assertions === undefined) return undefined;
+  let count = 0;
+  const values = createKeyIndex<Expression, ScalarType>(syntaxHash);
+  assertions.forEach((sourceType, node) => {
+    values.set(node, scalarOf(sourceType));
+    count++;
+  });
+  if (count === 0) return undefined;
+  const bindings = new Map<number, ScalarType>(),
+    inferred = new Set<number>(),
+    declarations = createKeyIndex<Span, number>(syntaxHash),
+    references = createKeyIndex<Expression, number>(syntaxHash);
+  for (const binding of checked.bindings.bindings)
+    if (binding !== undefined) declarations.set(binding.node, binding.id);
+  for (const reference of checked.bindings.references)
+    if (reference !== undefined && reference.binding !== undefined)
+      references.set(reference.node, reference.binding);
+  function widenBinding(id: number, source: ScalarType): boolean {
+    const current = bindings.get(id);
+    const next =
+      current === undefined
+        ? widenOptionalScalar(scalarOf(checked.bindingTypes[id]), source)
+        : widenOptionalScalar(current, source);
+    if (current === next) return false;
+    bindings.set(id, next);
+    return true;
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    rewriteModule(checked.module, {
+      statement: (mapped, original) => {
+        if (original.kind === "variable")
+          for (const declaration of original.declarations) {
+            if (
+              declaration === undefined ||
+              declaration.type !== undefined ||
+              declaration.kind === "object-binding" ||
+              declaration.kind === "array-binding"
+            )
+              continue;
+            const id = declarations.get(declaration);
+            if (id === undefined) continue;
+            if (!inferred.has(id)) {
+              inferred.add(id);
+              changed = true;
+            }
+            if (declaration.initializer !== undefined) {
+              const initScalar = values.get(declaration.initializer);
+              if (initScalar !== undefined && widenBinding(id, initScalar))
+                changed = true;
+            }
+          }
+        return mapped;
+      },
+      expression: (mapped, original) => {
+        let nextScalar = values.get(original);
+        switch (original.kind) {
+          case "identifier": {
+            const id = references.get(original);
+            const bindingScalar =
+              id === undefined ? undefined : bindings.get(id);
+            if (bindingScalar !== undefined) nextScalar = bindingScalar;
+            break;
+          }
+          case "group": {
+            const inner = values.get(original.expression);
+            if (inner !== undefined) nextScalar = inner;
+            break;
+          }
+          case "satisfies": {
+            if (
+              checked.downcasts?.get(original) === undefined &&
+              assertions.get(original) === undefined
+            ) {
+              const inner = values.get(original.expression);
+              if (inner !== undefined) nextScalar = inner;
+            }
+            break;
+          }
+          case "conditional": {
+            const a = values.get(original.consequent),
+              b = values.get(original.alternate);
+            if (a !== undefined && b !== undefined)
+              nextScalar = widenOptionalScalar(a, b);
+            else if (a !== undefined)
+              nextScalar = widenOptionalScalar(
+                scalarOf(checked.expressions.get(original.alternate)),
+                a,
+              );
+            else if (b !== undefined)
+              nextScalar = widenOptionalScalar(
+                scalarOf(checked.expressions.get(original.consequent)),
+                b,
+              );
+            break;
+          }
+          case "binary":
+            if (original.operator === ",") {
+              const right = values.get(original.right);
+              if (right !== undefined) nextScalar = right;
+            }
+            break;
+          case "assignment": {
+            const rhs = values.get(original.value);
+            if (rhs === undefined) break;
+            const id = references.get(original.target);
+            if (id !== undefined && inferred.has(id)) {
+              if (widenBinding(id, rhs)) changed = true;
+              const updated = bindings.get(id);
+              if (updated !== undefined) nextScalar = updated;
+            }
+            break;
+          }
+        }
+        if (nextScalar !== undefined && values.get(original) !== nextScalar) {
+          values.set(original, nextScalar);
           changed = true;
         }
         return mapped;
