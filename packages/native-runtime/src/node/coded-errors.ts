@@ -56,7 +56,10 @@ export type NodeErrorCode =
   | "ERR_INVALID_ASYNC_ID"
   | "ERR_ILLEGAL_CONSTRUCTOR"
   | "ERR_PERFORMANCE_INVALID_TIMESTAMP"
-  | "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS";
+  | "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS"
+  | "ERR_BROTLI_INVALID_PARAM"
+  | "ERR_ZSTD_INVALID_PARAM"
+  | "ERR_ZLIB_INITIALIZATION_FAILED";
 
 export function codedError<Failure extends Error, Code extends NodeErrorCode>(
   error: Failure,
@@ -65,15 +68,18 @@ export function codedError<Failure extends Error, Code extends NodeErrorCode>(
   return Object.assign(error, { code });
 }
 
+function describeReceived(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "string") return "type string ('" + value + "')";
+  if (typeof value === "object") return "an instance of Object";
+  return "type " + typeof value + " (" + String(value) + ")";
+}
+
 export function invalidArgument(
   name: string,
   expected: string,
   value: unknown,
 ) {
-  let received: string;
-  if (value === null || value === undefined) received = String(value);
-  else if (typeof value === "object") received = "an instance of Object";
-  else received = "type " + typeof value + " (" + String(value) + ")";
   return codedError(
     new TypeError(
       'The "' +
@@ -81,7 +87,25 @@ export function invalidArgument(
         '" argument must be ' +
         expected +
         ". Received " +
-        received,
+        describeReceived(value),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+
+export function invalidProperty(
+  name: string,
+  expected: string,
+  value: unknown,
+) {
+  return codedError(
+    new TypeError(
+      'The "' +
+        name +
+        '" property must be ' +
+        expected +
+        ". Received " +
+        describeReceived(value),
     ),
     "ERR_INVALID_ARG_TYPE",
   );

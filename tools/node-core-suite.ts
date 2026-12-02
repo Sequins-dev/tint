@@ -1302,17 +1302,21 @@ export function run(rejectEmptySql = true): number {
 
 export const m3p5CompressionSource = `
 import zlib, {
-  gzip, gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync,
+  gzip, gunzip, gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync,
   inflateRawSync, unzipSync, brotliCompressSync, brotliDecompressSync,
-  zstdCompressSync, zstdDecompressSync, createGzip, createGunzip,
+  zstdCompressSync, zstdDecompressSync, createGzip, createGunzip, createInflate,
   createBrotliCompress, createBrotliDecompress, createZstdCompress,
-  createZstdDecompress, constants, crc32,
+  createZstdDecompress, constants, codes, crc32,
 } from "node:zlib";
 import { Buffer } from "node:buffer";
 import { Readable, Writable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 export async function run(): Promise<number> {
   if (zlib.gzipSync !== gzipSync || crc32("123456789") !== 3421780262) return 1;
+  if (zlib.codes !== codes || !Object.isFrozen(codes)) return 14;
+  if (codes.Z_BUF_ERROR !== -5 || codes[-5] !== "Z_BUF_ERROR") return 15;
+  if (codes.Z_DATA_ERROR !== -3 || codes[-3] !== "Z_DATA_ERROR") return 16;
+  if (codes.Z_OK !== 0 || codes[0] !== "Z_OK") return 17;
   const text: string = "compress this 🌲";
   const input = Buffer.from(text);
   if (gunzipSync(gzipSync(input)).toString() !== text) return 2;
@@ -1321,8 +1325,99 @@ export async function run(): Promise<number> {
   if (inflateRawSync(deflateRawSync(input)).toString() !== text) return 5;
   if (brotliDecompressSync(brotliCompressSync(input)).toString() !== text) return 6;
   if (zstdDecompressSync(zstdCompressSync(input)).toString() !== text) return 7;
-  try { gunzipSync(gzipSync(input).subarray(0, 8)); return 8; }
-  catch (error) { if (error.code !== "Z_BUF_ERROR") return 9; }
+  const isTruncatedError = (error: unknown): boolean =>
+    error instanceof Error &&
+    error.name === "Error" &&
+    error.message === "unexpected end of file" &&
+    (error as { code?: unknown }).code === "Z_BUF_ERROR" &&
+    (error as { errno?: unknown }).errno === -5 &&
+    Object.keys(error).join(",") === "errno,code";
+  const truncatedGzip = (gzipSync(input) as Buffer).subarray(0, 8);
+  const truncatedBrotli = (brotliCompressSync("hello hello hello hello") as Buffer).subarray(0, 4);
+  for (const fn of [
+    () => gunzipSync(truncatedGzip),
+    () => inflateSync(Buffer.alloc(0)),
+    () => brotliDecompressSync(truncatedBrotli),
+  ]) {
+    let caught: unknown;
+    try { fn(); return 8; } catch (error) { caught = error; }
+    if (!isTruncatedError(caught)) return 9;
+  }
+  const cbTruncated = await new Promise<unknown>((resolve) => {
+    gunzip(truncatedGzip, (error) => resolve(error));
+  });
+  if (!isTruncatedError(cbTruncated)) return 18;
+  const streamTruncated = await new Promise<unknown>((resolve) => {
+    const decoder = createGunzip();
+    decoder.on("error", (error) => resolve(error));
+    decoder.on("data", () => {});
+    decoder.end(truncatedGzip);
+  });
+  if (!isTruncatedError(streamTruncated)) return 19;
+  let pipeTruncated: unknown;
+  try {
+    await pipeline(
+      Readable.from([truncatedGzip]),
+      createGunzip(),
+      new Writable({ write(_c, _e, done) { done(); } }),
+    );
+    return 20;
+  } catch (error) {
+    pipeTruncated = error;
+  }
+  if (!isTruncatedError(pipeTruncated)) return 21;
+  // Non-object options are ignored (like Node).
+  if (gunzipSync((gzipSync as any)("a", 5)).toString() !== "a") return 22;
+  if (gunzipSync((gzipSync as any)("a", null)).toString() !== "a") return 23;
+  if (!((createGzip as any)(5) instanceof Transform)) return 24;
+  // Brotli and zstd ignore level and strategy.
+  if (brotliDecompressSync(brotliCompressSync("a", { level: 50, strategy: 99 })).toString() !== "a") return 25;
+  if (zstdDecompressSync(zstdCompressSync("a", { level: 50, strategy: 99 })).toString() !== "a") return 26;
+  // Non-number option values throw TypeError ERR_INVALID_ARG_TYPE with Node messages.
+  const expectErr = (
+    fn: () => unknown,
+    Ctor: new (...args: any[]) => Error,
+    code: string,
+    message: string,
+  ): boolean => {
+    try { fn(); return false; }
+    catch (error) {
+      return error instanceof Ctor &&
+        (error as { code?: unknown }).code === code &&
+        error.message === message;
+    }
+  };
+  if (!expectErr(() => (gzipSync as any)("a", { level: "9" }), TypeError, "ERR_INVALID_ARG_TYPE", 'The "options.level" property must be of type number. Received type string (\\'9\\')')) return 27;
+  if (!expectErr(() => (gzipSync as any)("a", { chunkSize: "1024" }), TypeError, "ERR_INVALID_ARG_TYPE", 'The "options.chunkSize" property must be of type number. Received type string (\\'1024\\')')) return 28;
+  if (!expectErr(() => (crc32 as any)("a", "1"), TypeError, "ERR_INVALID_ARG_TYPE", 'The "value" argument must be of type number. Received type string (\\'1\\')')) return 29;
+  if (!expectErr(() => gzipSync("a", { chunkSize: 10 }), RangeError, "ERR_OUT_OF_RANGE", 'The value of "options.chunkSize" is out of range. It must be >= 64. Received 10')) return 30;
+  if (!expectErr(() => crc32("a", -1), RangeError, "ERR_OUT_OF_RANGE", 'The value of "value" is out of range. It must be >= 0 && <= 4294967295. Received -1')) return 31;
+  // Brotli and zstd params validation.
+  if (!expectErr(() => brotliCompressSync("a", { params: { 9999: 1 } }), RangeError, "ERR_BROTLI_INVALID_PARAM", "9999 is not a valid Brotli parameter")) return 32;
+  if (!expectErr(() => (brotliCompressSync as any)("a", { params: { 0: "x" } }), TypeError, "ERR_INVALID_ARG_TYPE", 'The "options.params[key]" property must be of type number. Received type string (\\'x\\')')) return 33;
+  if (brotliDecompressSync(brotliCompressSync("a", { params: { [constants.BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING]: true } })).toString() !== "a") return 34;
+  if (!expectErr(() => brotliDecompressSync(brotliCompressSync("a"), { params: { 2: 0 } }), Error, "ERR_ZLIB_INITIALIZATION_FAILED", "Initialization failed")) return 35;
+  if (!expectErr(() => zstdCompressSync("a", { params: { 9999: 1 } }), RangeError, "ERR_ZSTD_INVALID_PARAM", "9999 is not a valid zstd parameter")) return 36;
+  if (!expectErr(() => (zstdCompressSync as any)("a", { params: { 100: "x" } }), TypeError, "ERR_INVALID_ARG_TYPE", 'The "options.params[key]" property must be of type number. Received type string (\\'x\\')')) return 37;
+  if (!expectErr(() => zstdCompressSync("a", { params: { [constants.ZSTD_c_windowLog]: 99 } }), Error, "ERR_ZLIB_INITIALIZATION_FAILED", "Setting parameter failed")) return 38;
+  // GZIP ignores dictionary option instead of throwing Z_STREAM_ERROR.
+  if (gunzipSync(gzipSync("hello", { dictionary: Buffer.from("abc") })).toString() !== "hello") return 39;
+  // Streams ignore maxOutputLength while sync APIs enforce it.
+  if (!expectErr(() => gzipSync("hello world hello world", { maxOutputLength: 2 }), RangeError, "ERR_BUFFER_TOO_LARGE", "Cannot create a Buffer larger than 2 bytes")) return 40;
+  const streamChunks: Buffer[] = [];
+  await pipeline(
+    Readable.from([Buffer.from("hello world hello world")]),
+    createGzip({ maxOutputLength: 2 }),
+    new Writable({ write(chunk, _e, done) { streamChunks.push(chunk); done(); } }),
+  );
+  if (gunzipSync(Buffer.concat(streamChunks)).toString() !== "hello world hello world") return 41;
+  // params() on inflate and brotli streams invokes callback with no error.
+  if (!expectErr(() => createInflate().params(99, 0, () => {}), RangeError, "ERR_OUT_OF_RANGE", 'The value of "level" is out of range. It must be >= -1 and <= 9. Received 99')) return 43;
+  const paramsDone = await Promise.all([
+    new Promise<boolean>((resolve) => createInflate().params(1, 0, (err) => resolve(err === undefined))),
+    new Promise<boolean>((resolve) => createBrotliCompress().params(1, 0, (err) => resolve(err === undefined))),
+  ]);
+  if (!paramsDone[0] || !paramsDone[1]) return 44;
   let after = false;
   const pending = new Promise((resolve, reject) => {
     gzip(input, (error, output) => {
