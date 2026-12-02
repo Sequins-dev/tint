@@ -78,6 +78,34 @@ const sharedFixtureGroups: readonly (readonly string[])[] = [
     "tools/native-general-property-caches.test.ts",
     "tools/node-buffer-codecs.test.ts",
   ],
+  [
+    "tools/node-events.test.ts",
+    "tools/node-module-runtime.test.ts",
+    "tools/node-observability.test.ts",
+    "tools/node-path-url.test.ts",
+    "tools/node-process-timers-console.test.ts",
+    "tools/node-streams.test.ts",
+    "tools/node-test-runtime.test.ts",
+    "tools/node-util-assert-codecs.test.ts",
+  ],
+  [
+    "tools/node-compression-streams.test.ts",
+    "tools/node-fs-async.test.ts",
+    "tools/node-fs-sync.test.ts",
+    "tools/node-process-tty-runtime.test.ts",
+    "tools/node-readline-runtime.test.ts",
+    "tools/node-sqlite-runtime.test.ts",
+  ],
+  [
+    "tools/node-http.test.ts",
+    "tools/node-network.test.ts",
+    "tools/node-secure-network.test.ts",
+  ],
+  [
+    "tools/node-http2.test.ts",
+    "tools/node-web-network.test.ts",
+    "tools/node-websocket.test.ts",
+  ],
 ];
 
 /**

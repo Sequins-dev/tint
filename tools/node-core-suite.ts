@@ -1,0 +1,1719 @@
+// Shared `argv`-dispatched `node-core-suite` binary for the M1–M3 Node API
+// suites (`m1p3-events`, `m1p4-path-url`, `m1p5-util-assert-codecs`,
+// `m1p6-process-timers-console`, `m1p8-streams`, `m2p1-node-test`,
+// `m2p3-node-observability`, `m2p4-node-module`, `m3p1-node-fs-sync`,
+// `m3p2-node-fs-async`, `m3p3-node-process-tty`, `m3p3-readline`,
+// `m3p4-*`, `m3p5-*`).
+//
+// None of these cases reference Web networking globals (`fetch`, `Headers`,
+// `Request`, `Response`, `EventSource`, `WebSocket`), so the suite also
+// verifies that `web-network.ts` stays excluded from non-networking programs
+// and that typed runtime helpers (`buffer.ts`, `path-cwd.ts`, `process-host.ts`,
+// `fixture:typed-events-helper`) stay on the typed side of the partition.
+import assert from "node:assert/strict";
+import { stripTypeScriptTypes } from "node:module";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
+import {
+  generalRunDispatcher,
+  nodeProcessModule,
+  parseFixtureModule,
+  runNativeSuiteCase,
+} from "./native-suite-runner.ts";
+
+const runtime = "packages/native-runtime/src/node/";
+
+export const m1p3TypedEventsHelper =
+  "export function negate(value: number): number { return -value; }";
+
+export const m1p3EventsSource = `
+import Events, { EventEmitter, addAbortListener, captureRejectionSymbol, errorMonitor, getEventListeners, once, on, setMaxListeners } from "node:events";
+import { negate } from "./typed.ts";
+interface Messages { message: [number]; close: []; }
+export async function run(): Promise<number> {
+  if (Events !== EventEmitter) return 1;
+  const emitter = new EventEmitter<Messages>();
+  const seen: number[] = [];
+  emitter.once("message", (value: number): void => { seen.push(value); });
+  emitter.prependListener("message", (value: number): void => { seen.push(negate(value)); });
+  const waiting = once(emitter, "message");
+  const events = on(emitter, "message", { close: ["close"] });
+  emitter.emit("message", 2);
+  emitter.emit("message", 3);
+  emitter.emit("close");
+  if (seen.join(",") !== "-2,2,-3" || (await waiting)[0] !== 2) return 2;
+  if ((await events.next()).value[0] !== 2 || (await events.next()).value[0] !== 3) return 3;
+  if (!(await events.next()).done || emitter.listenerCount("message") !== 1) return 4;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal]);
+  const target = new EventTarget();
+  let calls = 0;
+  target.addEventListener("data", (event) => {
+    if (event instanceof CustomEvent && event.detail === 7) calls++;
+    event.preventDefault();
+  }, { passive: true, signal });
+  const abortOrder = [];
+  addAbortListener(controller.signal, event => { abortOrder.push(event.target === controller.signal); });
+  controller.signal.addEventListener("abort", event => {
+    event.stopImmediatePropagation();
+    abortOrder.push(signal.aborted);
+  });
+  const canceled = addAbortListener(controller.signal, () => { calls += 100; });
+  canceled[Symbol.dispose]();
+  addAbortListener(controller.signal, event => {
+    calls++;
+    abortOrder.push(event.target === controller.signal);
+  });
+  if (getEventListeners(target, "data").length !== 1) return 8;
+  if (!target.dispatchEvent(new CustomEvent("data", { detail: 7, cancelable: true }))) return 5;
+  const interrupted = once(target, "data", { signal: controller.signal });
+  interrupted.catch(() => {});
+  controller.abort("closed");
+  target.dispatchEvent(new CustomEvent("data", { detail: 7 }));
+  if (!signal.aborted || signal.reason !== "closed" || calls !== 2) return 6;
+  if (abortOrder.join(",") !== "true,true,true") return 9;
+  if (getEventListeners(target, "data").length !== 0) return 10;
+  try {
+    await interrupted;
+    return 11;
+  } catch (error) {
+    if (error.code !== "ABORT_ERR" || error.name !== "AbortError" || error.cause !== "closed") return 12;
+  }
+  if (!(AbortSignal.abort().reason instanceof DOMException)) return 7;
+  const err = new Error("missing");
+  const untyped = new EventEmitter();
+  let watched;
+  untyped.on(errorMonitor, value => { watched = value; });
+  try {
+    untyped.emit("error", err);
+    return 13;
+  } catch (error) {
+    if (error !== err || watched !== err) return 14;
+  }
+  try {
+    untyped.on("broken", null);
+    return 15;
+  } catch (error) {
+    if (!(error instanceof TypeError) || error.code !== "ERR_INVALID_ARG_TYPE") return 16;
+  }
+  setMaxListeners(2, untyped, target);
+  if (untyped.getMaxListeners() !== 2 || Events.getMaxListeners(target) !== 2) return 17;
+  const captured = new EventEmitter({ captureRejections: true });
+  const rejected = new Promise(resolve => {
+    captured[captureRejectionSymbol] = (reason, name, argument) => {
+      resolve(reason === err && name === "async" && argument === 9);
+    };
+  });
+  captured.on("async", () => Promise.reject(err));
+  captured.emit("async", 9);
+  if (!(await rejected)) return 18;
+  const listeners = new EventEmitter();
+  const late = () => seen.push(9);
+  const later = () => seen.push(10);
+  listeners.prependOnceListener("mutable", () => {
+    listeners.removeListener("mutable", late);
+    listeners.on("mutable", later);
+    listeners.emit("mutable");
+  });
+  listeners.on("mutable", late);
+  if (listeners.rawListeners("mutable")[0].listener !== listeners.listeners("mutable")[0]) return 19;
+  listeners.emit("mutable");
+  if (seen.slice(-2).join(",") !== "10,9") return 20;
+  listeners.off("mutable", later);
+  if (listeners.eventNames().length !== 0) return 21;
+  return 42;
+}
+`;
+
+const cwd = JSON.stringify(process.cwd());
+
+export const m1p4PathSource = `
+import path, { posix, win32, sep, resolve } from "node:path";
+import p, { join } from "node:path/posix";
+import w, { normalize } from "node:path/win32";
+export function run(node26: boolean = true): number {
+  if (path !== p || p !== posix || w !== win32 || sep !== "/") return 1;
+  if (p.win32 !== w || w.posix !== p || join !== p.join || normalize !== w.normalize) return 2;
+  if (join("/a", "b", "../c/") !== "/a/c/" || resolve("foo", "bar") !== p.resolve() + "/foo/bar" || p.resolve() !== ${cwd}) return 3;
+  if (w.join("C:/one", "..", "two/") !== "C:\\\\two\\\\") return 4;
+  if (w.relative("C:/ONE/a", "c:/one/b") !== "..\\\\b") return 5;
+  if (w.parse("//server/share/a.txt").root !== "//server/share/") return 6;
+  if (w.toNamespacedPath("C:/foo") !== "\\\\\\\\?\\\\C:\\\\foo") return 7;
+  if (p.basename("a.tar.gz", ".gz") !== "a.tar" || p.extname(".env") !== "") return 8;
+  if (w.format({ dir: "C:/one", name: "a", ext: "txt" }) !== "C:/one\\\\a.txt") return 9;
+  if (w.relative("//server/a/foo", "//server/b/bar") !== "..\\\\..\\\\b\\\\bar") return 11;
+  if (node26 && w.normalize("//?/C:/x/..") !== "\\\\\\\\?\\\\C:") return 12;
+  try { p.join("ok", 5); } catch (error) {
+    if (error instanceof TypeError && error.code === "ERR_INVALID_ARG_TYPE") return 42;
+  }
+  return 10;
+}
+`;
+
+export const m1p4UrlSource = `
+import url, { URL as NodeURL, URLSearchParams as NodeParams, fileURLToPath, pathToFileURL, urlToHttpOptions, format } from "node:url";
+export function run(node26 = true) {
+  if (URL !== NodeURL || URLSearchParams !== NodeParams || url.URL !== URL) return 1;
+  const parsed = new URL("../a%20b?q=two+words#frag", "https://u:p@EXAMPLE.com:443/base/item");
+  if (parsed.href !== "https://u:p@example.com/a%20b?q=two+words#frag" || parsed.origin !== "https://example.com") return 2;
+  const query = parsed.searchParams;
+  query.append("q", "é");
+  query.append("x", "~");
+  query.delete("q", "two words");
+  query.sort();
+  if (parsed.search !== "?q=%C3%A9&x=%7E" || query !== parsed.searchParams) return 3;
+  parsed.search = "?b=1&b=2";
+  if (query.size !== 2 || query.getAll("b").join() !== "1,2") return 4;
+  const entries = [...query];
+  if (entries.length !== 2 || entries[1].join() !== "b,2" || !query.has("b", "2")) return 5;
+  if (!URL.canParse("https://bücher.example") || URL.parse("not absolute") !== null) return 6;
+  if (new URL("http://0x7f.1").hostname !== "127.0.0.1") return 7;
+  if (new URL("https://[2001:0db8::1]:444").host !== "[2001:db8::1]:444") return 8;
+  const win = pathToFileURL("C:\\\\a b#%\\\\x", { windows: true });
+  if (win.href !== "file:///C:/a%20b%23%25/x" || fileURLToPath(win, {windows: true}) !== "C:\\\\a b#%\\\\x") return 9;
+  if (fileURLToPath(pathToFileURL("/tmp/a?b"), { windows: false }) !== "/tmp/a?b") return 10;
+  const http = urlToHttpOptions(parsed);
+  if (http.path !== "/a%20b?b=1&b=2" || http.auth !== "u:p") return 11;
+  if (format(parsed, { auth: false, fragment: false, search: false }) !== "https://example.com/a%20b") return 12;
+  if (pathToFileURL("/").href !== "file:///") return 13;
+  if (format(new URL("https://example.com/?#")) !== "https://example.com/?#") return 14;
+  const unc = pathToFileURL("\\\\\\\\server\\\\share\\\\a b", {windows: true});
+  if (unc.href !== "file://server/share/a%20b" || fileURLToPath(unc, {windows: true}) !== "\\\\\\\\server\\\\share\\\\a b") return 15;
+  try { fileURLToPath("file:///a%2fb"); return 16; } catch (error) {
+    if (!(error instanceof TypeError) || error.code !== "ERR_INVALID_FILE_URL_PATH") return 17;
+  }
+  parsed.host = "example.net:8080stuff";
+  parsed.protocol = "http:";
+  parsed.username = "a@b";
+  parsed.password = "c:d";
+  parsed.pathname = "/x/../y?z";
+  parsed.port = "80";
+  parsed.hash = "#new fragment";
+  if (parsed.href !== "http://a%40b:c%3Ad@example.net/y%3Fz?b=1&b=2#new%20fragment") return 18;
+  const params = new URLSearchParams([["z", "ä"], ["a", "one"], ["a", "two"]]);
+  params.sort();
+  params.set("a", "new");
+  const visited = [];
+  params.forEach((value, key) => visited.push(key + ":" + value));
+  if (visited.join(",") !== "a:new,z:ä" || [...params.keys()].join() !== "a,z" || [...params.values()].join() !== "new,ä") return 19;
+  if (params.entries().next !== params.keys().next || params[Symbol.iterator] !== params.entries) return 20;
+  if (new URL("https://xΣ.gr").hostname !== "xn--x-0mb.gr" || (node26 && URL.canParse("http://xא.test"))) return 21;
+  if (new URL("https://क्‍ष.in").hostname !== "xn--11b2ezcw70k.in" || URL.canParse("http://a‌b.test")) return 22;
+  try { params.append(); return 23; } catch (error) {
+    if (!(error instanceof TypeError) || error.code !== "ERR_MISSING_ARGS") return 24;
+  }
+  return 42;
+}
+`;
+
+export const m1p5UtilAssertCodecsSource = `
+import util, { callbackify, format, inspect, isDeepStrictEqual, MIMEType, parseArgs, parseEnv, promisify, TextDecoder as UtilDecoder, toUSVString } from "node:util";
+import assert, { AssertionError, strict } from "node:assert";
+import strictAssert, { equal } from "node:assert/strict";
+import decoder, { StringDecoder } from "node:string_decoder";
+import query, { parse, stringify, unescapeBuffer } from "node:querystring";
+import { Buffer } from "node:buffer";
+export async function run(): Promise<number> {
+  if (util.TextDecoder !== TextDecoder || UtilDecoder !== TextDecoder || strict !== strictAssert || equal !== strictEqual()) return 1;
+  if (decoder.StringDecoder !== StringDecoder || query.parse !== parse || query.decode !== parse) return 2;
+  const cyclic: { value: number; self?: unknown } = {value: 1};
+  cyclic.self = cyclic;
+  const other = {value: 1, self: undefined};
+  other.self = other;
+  if (!isDeepStrictEqual(cyclic, other) || isDeepStrictEqual({value: -0}, {value: 0})) return 3;
+  strictAssert.deepEqual(new Map([[{x:1},new Set([1,2])]]), new Map([[{x:1},new Set([2,1])]]));
+  strictAssert.partialDeepStrictEqual([1,{a:2,b:3},4], [{a:2},4]);
+  strictAssert.partialDeepStrictEqual(Uint8Array.of(1,2,3), Uint8Array.of(2));
+  try { equal(1, "1"); return 4; } catch (error) {
+    if (!(error instanceof AssertionError) || error.code !== "ERR_ASSERTION" || error.actual !== 1 || error.expected !== "1") return 5;
+  }
+  assert.equal(1,"1");
+  strictAssert.throws(() => { throw new Error("boom"); }, /boom/u);
+  strictAssert.throws(() => { throw new TypeError("boom"); }, {name:"TypeError",message:/boom/u});
+  strictAssert.throws(() => assert.throws(() => { throw new Error("boom"); }, TypeError), {code:"ERR_ASSERTION"});
+  await strictAssert.rejects(async () => { throw new Error("oops"); }, /oops/);
+  if (format("%s:%d:%j:%%","a",2,{k:3}) !== 'a:2:{"k":3}:%' || inspect({a:[1,true]}) !== "{ a: [ 1, true ] }") return 6;
+  const args = parseArgs({args:["-v","--name=x","tail"],options:{verbose:{type:"boolean",short:"v"},name:{type:"string"}},allowPositionals:true});
+  if (args.values.name !== "x" || !args.values.verbose || args.positionals[0] !== "tail") return 7;
+  const double = promisify((x: number, done: (error: unknown, value: number)=>void) => done(null,x * 2));
+  if (await double(21) !== 42) return 8;
+  const utf8 = new StringDecoder("utf-8");
+  const bytes = new Uint8Array([0,0xe2,0x82,0xac,0]);
+  if (utf8.write(new DataView(bytes.buffer,1,2)) !== "" || utf8.end(bytes.subarray(3,4)) !== "€") return 9;
+  const utf16 = new StringDecoder("ucs-2");
+  if (utf16.write(Uint8Array.of(0x3d,0xd8)) !== "" || utf16.end(Uint8Array.of(0x00,0xde)) !== "😀") return 10;
+  const base64 = new StringDecoder("base64");
+  if (base64.write(Uint8Array.of(1,2)) !== "" || base64.end(Uint8Array.of(3,4)) !== "AQIDBA==") return 11;
+  const value = parse("a=1&a=2&__proto__=x&utf=%E2%82%AC+!");
+  if (Object.getPrototypeOf(value)!==null || value.a.join() !== "1,2" || value.__proto__!=="x" || value.utf!=="€ !") return 12;
+  if (stringify({a:[1,true],b:"?+"})!=="a=1&a=true&b=%3F%2B" || !Buffer.isBuffer(unescapeBuffer("%FF"))) return 13;
+  const dynamic = await import("node:assert/strict");
+  if (dynamic.default !== strictAssert || dynamic.equal !== equal) return 14;
+  if ((await import("node:util")).default !== util || (await import("node:assert")).default !== assert) return 15;
+  if ((await import("node:string_decoder")).StringDecoder !== StringDecoder || (await import("node:querystring")).parse !== parse) return 16;
+  if (parse("x=€%ZZ+!").x !== "€%ZZ !" || parse("a=1&b=2","&","=",{maxKeys:1}).b !== undefined) return 17;
+  const custom = parse("a=&b=two+words","&","=",{decodeURIComponent: value => "[" + value + "]"});
+  if (custom["[a]"] !== "" || custom["[b]"] !== "[two%20words]") return 18;
+  const mime = new MIMEType("TEXT/Plain;charset=UTF-8");
+  mime.params.set("purpose", "two words");
+  if (mime.essence !== "text/plain" || mime.params.get("charset") !== "UTF-8" || mime.toString() !== 'text/plain;charset=UTF-8;purpose="two words"') return 19;
+  if (parseEnv("export VALUE='two words' # comment").VALUE !== "two words" || toUSVString("\\uD800x") !== "\uFFFDx") return 20;
+  const reason = await new Promise(resolve => {
+    const wrapped = callbackify(async () => { throw 0; });
+    wrapped(resolve);
+  });
+  if (reason.code !== "ERR_FALSY_VALUE_REJECTION" || reason.reason !== 0) return 21;
+  const separated = parse("x&one&&y&two","&&","&");
+  if (separated["x&one"] !== "" || separated["y&two"] !== "") return 22;
+  return 42;
+}
+function strictEqual(): unknown { return strictAssert.strictEqual; }
+`;
+
+export const m1p6ProcessTimersConsoleSource = String.raw`
+import process, { arch, cwd, nextTick, pid, platform } from "node:process";
+import timers, { setTimeout as after, clearTimeout as cancel, setImmediate, clearImmediate } from "node:timers";
+import promises, { setTimeout as delay, setImmediate as immediate, setInterval as interval } from "node:timers/promises";
+import nodeConsole, { Console, log } from "node:console";
+
+export async function run(tint: boolean = true): Promise<number> {
+  if (typeof pid !== "number" || pid <= 0 || platform !== process.platform ||
+      arch !== process.arch || cwd().length === 0 || process.uptime() < 0) return 1;
+  if (nodeConsole !== console || log !== console.log || Console !== nodeConsole.Console ||
+      after !== timers.setTimeout || after !== globalThis.setTimeout) return 2;
+  if (tint && ("process" in globalThis || "setImmediate" in globalThis ||
+      "clearImmediate" in globalThis)) return 3;
+  const lines: string[] = [];
+  const logger = new Console({ stdout: { write(line: string) { lines.push(line); return true; },
+    on() {}, removeListener() {}, listenerCount() { return 0; }, once() {} } });
+  logger.log("%s:%d", "item", 7);
+  logger.group("heading");
+  logger.dir({ a: true });
+  logger.groupEnd();
+  if (lines.join("") !== "item:7\nheading\n  { a: true }\n") return 4;
+  const trace: string[] = [];
+  const cancelled = setImmediate(() => trace.push("cancelled"));
+  clearImmediate(cancelled);
+  if (cancelled.hasRef()) return 5;
+  const handle = after(() => trace.push("bad timeout"), 5000);
+  if (handle.unref() !== handle || handle.hasRef() || !handle.ref().hasRef() ||
+      handle.refresh() !== handle) return 6;
+  cancel(+handle);
+  await new Promise(resolve => {
+    nextTick((value: string) => trace.push(value), "tick");
+    setImmediate(() => { trace.push("immediate"); resolve(undefined); });
+  });
+  if (trace.join(",") !== "tick,immediate") return 7;
+  const controller = new AbortController();
+  const waiting = delay(5000, 0, { signal: controller.signal });
+  controller.abort("why");
+  try { await waiting; return 8; } catch (err) {
+    if (err.name !== "AbortError" || err.code !== "ABORT_ERR" || err.cause !== "why") return 9;
+  }
+  const signal = new AbortController();
+  const ticks = interval(1, "tick", { signal: signal.signal });
+  if ((await ticks.next()).value !== "tick") return 10;
+  await ticks.return();
+  if (!(await ticks.next()).done || await immediate(17) !== 17 || await promises.scheduler.yield() !== undefined) return 11;
+  if (await delay(1, 42) !== 42) return 12;
+  if ((await import("node:console")).default !== console ||
+      (await import("node:timers")).setImmediate !== setImmediate ||
+      (await import("node:process")).default !== process) return 13;
+  let fired = 0;
+  const refreshed = await new Promise(resolve => {
+    const timer = after(() => { fired++; resolve(timer); }, 1);
+  });
+  refreshed.refresh();
+  await delay(10);
+  if (fired !== 2 || !refreshed.hasRef()) return 14;
+  const abortInterval = new AbortController();
+  const pendingTicks = interval(5000, "unexpected", { signal: abortInterval.signal });
+  const pendingTick = pendingTicks.next();
+  abortInterval.abort("stop interval");
+  try { await pendingTick; return 15; } catch (err) {
+    if (err.code !== "ABORT_ERR" || err.cause !== "stop interval") return 16;
+  }
+  if (!(await pendingTicks.next()).done) return 17;
+  try { await immediate(undefined, { signal: AbortSignal.abort(19) }); return 18; }
+  catch (err) { if (err.code !== "ABORT_ERR" || err.cause !== 19) return 19; }
+  if (tint) after(() => { throw new Error("unref kept the loop alive"); }, 5000).unref();
+  return 42;
+}
+`;
+
+export const m1p8StreamsSource = `
+import Stream, { Readable, Writable } from "node:stream";
+import { pipeline, finished } from "node:stream/promises";
+import { ReadableStream, WritableStream, TransformStream } from "node:stream/web";
+import { setImmediate } from "node:timers";
+import { Buffer } from "node:buffer";
+export async function run(): Promise<number> {
+  if (Stream.Readable !== Readable || (await import("node:stream")).Writable !== Writable) return 1;
+  let release;
+  const turns: string[] = [];
+  const sink = new Writable({ objectMode: true, highWaterMark: 1, write(chunk, _encoding, done) {
+    turns.push("write:" + chunk);
+    release = done;
+  } });
+  sink.on("drain", () => { turns.push("drain"); });
+  if (sink.write(1, () => turns.push("callback")) !== false || !sink.writableNeedDrain) return 2;
+  turns.push("returned");
+  release();
+  sink.end();
+  await finished(sink);
+  if (turns.join(",") !== "write:1,returned,drain,callback") return 3;
+  const output: number[] = [];
+  async function* producer() {
+    yield 2;
+    await Promise.resolve();
+    yield 3;
+  }
+  const source = Readable.from(producer(), {highWaterMark: 1});
+  await pipeline(source, new Writable({ objectMode: true, highWaterMark: 1,
+    write(chunk, _encoding, done) { setImmediate(() => { output.push(chunk); done(); }); }
+  }));
+  if (output.join(",") !== "2,3" || !source.readableEnded) return 4;
+  const piped = Readable.from([4, 5], {highWaterMark: 1});
+  const destination = new Writable({ objectMode: true, highWaterMark: 1,
+    write(chunk, _encoding, done) { setImmediate(() => { output.push(chunk); done(); }); }
+  });
+  piped.pause();
+  if (!piped.isPaused() || piped.pipe(destination) !== destination) return 5;
+  await finished(destination);
+  if (output.join(",") !== "2,3,4,5") return 6;
+  const controller = new AbortController();
+  const blocked = new Readable({ objectMode: true, read() {} });
+  const ending = pipeline(blocked, new Writable({objectMode:true, write(_chunk, _enc, done) {done();}}), {signal:controller.signal});
+  controller.abort("cancel");
+  try { await ending; return 7; } catch (error) {
+    if (error.code !== "ABORT_ERR" || !blocked.destroyed) return 8;
+  }
+  const iterated: number[] = [];
+  for await (const value of Readable.from([6,7])) iterated.push(value);
+  if (iterated.join(",") !== "6,7") return 9;
+  if (ReadableStream !== globalThis.ReadableStream || WritableStream !== globalThis.WritableStream) return 10;
+  let next = 0;
+  const webSource = new ReadableStream({ pull(controller) {
+    if (next === 3) controller.close();
+    else controller.enqueue(next++);
+  } }, {highWaterMark: 1});
+  const webSink = new WritableStream({ async write(value) {
+    await Promise.resolve();
+    output.push(value);
+  } }, {highWaterMark: 1});
+  await webSource.pipeTo(webSink);
+  if (output.slice(-3).join(",") !== "0,1,2" || webSource.locked || webSink.locked) return 11;
+  const doubled = new TransformStream({ transform(value, controller) {controller.enqueue(value * 2);} });
+  const webValues: number[] = [];
+  await new ReadableStream({ start(controller) {controller.enqueue(9);controller.enqueue(10);controller.close();} })
+    .pipeThrough(doubled).pipeTo(new WritableStream({write(value){webValues.push(value);}}));
+  if (webValues.join(",") !== "18,20" || TransformStream !== globalThis.TransformStream) return 12;
+  const expected = new Error("sink failed");
+  const input = Readable.from([1, 2]);
+  const broken = new Writable({objectMode: true, write(_chunk, _encoding, done) { done(expected); }});
+  try { await pipeline(input, broken); return 13; } catch (error) {
+    if (error !== expected || !input.closed || !broken.closed) return 14;
+  }
+  let writeComplete;
+  const writer = new WritableStream({write() { return new Promise(resolve => { writeComplete = resolve; }); }},
+    {highWaterMark: 1}).getWriter();
+  const writing = writer.write("queued");
+  let ready = false;
+  const capacity = writer.ready.then(() => {ready = true;});
+  await Promise.resolve();
+  await Promise.resolve();
+  if (ready || writer.desiredSize !== 0 || typeof writeComplete !== "function") return 15;
+  writeComplete();
+  await writing;
+  await capacity;
+  if (!ready || writer.desiredSize !== 1) return 16;
+  await writer.close();
+  writer.releaseLock();
+  const stopped = new AbortController();
+  const waiting = new ReadableStream({pull() {}});
+  const consumer = new WritableStream();
+  const piping = waiting.pipeTo(consumer, {signal: stopped.signal});
+  stopped.abort(expected);
+  try { await piping; return 17; } catch (error) {
+    if (error !== expected || waiting.locked || consumer.locked) return 18;
+  }
+  const binary: string[] = [];
+  await pipeline(Readable.from(["a", "β"]), new Writable({write(chunk, encoding, done) {
+    if (!Buffer.isBuffer(chunk) || encoding !== "buffer") { done(new Error("Expected a Buffer")); return; }
+    binary.push(chunk.toString("hex"));
+    done();
+  }}));
+  if (binary.join(",") !== "61,ceb2") return 19;
+  return 42;
+}
+`;
+
+export const m2p1NodeTestSource = `
+import test, { test as namedTest, describe, suite, it, before, after, beforeEach, afterEach, mock, skip, todo, only } from "node:test";
+import { setImmediate } from "node:timers";
+import { setTimeout as delay } from "node:timers/promises";
+import assert from "node:assert/strict";
+export async function run(): Promise<number> {
+  if (test !== namedTest || test !== it || test.describe !== describe || suite !== describe ||
+      test.mock !== mock || test.it !== it || test.skip !== skip || test.todo !== todo ||
+      test.only !== only || (await import("node:test")).test !== test) return 1;
+  const trace: string[] = [];
+  let correct = false;
+  before(function (root) { assert.equal(root.name, "<root>"); });
+  await test("parent", async function (t) {
+    assert.equal(this, t);
+    t.before(() => trace.push("before"));
+    t.after(() => trace.push("after"));
+    t.beforeEach(() => trace.push("beforeEach"));
+    t.afterEach(() => trace.push("afterEach"));
+    t.plan(2);
+    const original = { step(value: number): number {return value + 1;} };
+    const spy = t.mock.method(original, "step", function (value: number): number {return value * 2;});
+    t.assert.strictEqual(original.step(4), 8);
+    assert.equal(spy.mock.callCount(), 1);
+    assert.deepEqual(spy.mock.calls[0].arguments, [4]);
+    assert.equal(spy.mock.calls[0].this, original);
+    t.mock.restoreAll();
+    assert.equal(original.step(4), 5);
+    await t.test("child", async (child) => {
+      trace.push("child");
+      await Promise.resolve();
+      child.diagnostic("child note");
+      trace.push("settled");
+    });
+    correct = !t.signal.aborted;
+  });
+  if (!correct || trace.join(",") !== "before,beforeEach,child,settled,afterEach,after") return 2;
+  const calls: string[] = [];
+  suite("suite", () => {
+    before(() => calls.push("before"));
+    beforeEach(() => calls.push("each"));
+    afterEach(() => calls.push("afterEach"));
+    after(() => calls.push("after"));
+    it("async", (_t, done) => { setImmediate(() => {calls.push("it"); done();}); });
+    it.skip("skip", () => {calls.push("wrong");});
+    it.todo("todo", () => {calls.push("todo");});
+  });
+  await test("barrier", () => {});
+  if (calls.join(",") !== "before,each,it,afterEach,each,todo,afterEach,after") return 3;
+  const tracer = mock.fn((value: number) => value + 1, (value: number) => value - 1, {times: 1});
+  if (tracer(8) !== 7 || tracer(8) !== 9 || tracer.mock.callCount() !== 2) return 4;
+  mock.reset();
+  let expired = false;
+  await test.todo("timeout", {timeout:10}, async (t) => {
+    t.signal.addEventListener("abort", () => {expired = true;}, {once:true});
+    await delay(1000, 0, {signal:t.signal});
+  });
+  if (!expired) return 5;
+  const statuses = [];
+  await test("markers and children", (t) => {
+    return t.test("marked todo", (child) => {
+      child.todo("expected failure");
+      throw new Error("known");
+    }).then(() => t.test("marked skip", (child) => {
+      child.skip("irrelevant");
+      statuses.push("skip body");
+    }));
+  });
+  await test("wait for plan", (t) => {
+    t.plan(1, { wait: 100 });
+    setImmediate(() => {
+      statuses.push("plan");
+      t.assert.strictEqual(1, 1);
+    });
+  });
+  const controller = new AbortController();
+  await test.todo("abort", { signal: controller.signal }, (t) => {
+    return new Promise<void>((resolve) => {
+      t.signal.addEventListener("abort", () => {
+        statuses.push(t.signal.reason.name);
+        resolve();
+      });
+      controller.abort(new Error("stop"));
+    });
+  });
+  if (statuses.join(",") !== "skip body,plan,AbortError") return 6;
+  const unawaited: string[] = [];
+  await test("unawaited subtests", (t) => {
+    unawaited.push("before");
+    void t.test("sync child", () => unawaited.push("sync"));
+    unawaited.push("after");
+    void t.test("async child", async () => {
+      await Promise.resolve();
+      unawaited.push("async");
+    });
+  });
+  if (unawaited.join(",") !== "before,sync,after,async") return 7;
+  after(function (root) { assert.equal(root.name, "<root>"); });
+  await test("root cleanup", (t) => {
+    if (typeof t.assert.callCount === "function") {
+      t.assert.callCount(tracer, 2);
+      t.assert.lastCalledWith(tracer, 8);
+    }
+  });
+  return 42;
+}
+`;
+
+export const m2p3ObservabilitySource = `
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import diagnostics, { channel, tracingChannel } from "node:diagnostics_channel";
+import { nextTick } from "node:process";
+import { setImmediate } from "node:timers";
+import { setTimeout as delay } from "node:timers/promises";
+
+function expect(actual, expected) {
+  if (!Object.is(actual, expected))
+    throw new Error("Expected " + String(expected) + ", got " + String(actual));
+}
+export async function run(): Promise<number> {
+  const clock = performance;
+  const perfName = "node:" + "perf_hooks";
+  const perf = await import(perfName);
+  expect(perf.performance, clock);
+  expect(perf.Performance, Performance);
+  expect(perf.PerformanceEntry, PerformanceEntry);
+  expect(perf.PerformanceMark, PerformanceMark);
+  expect(perf.PerformanceMeasure, PerformanceMeasure);
+  expect(perf.PerformanceObserver, PerformanceObserver);
+  expect((await import(perfName)).performance, clock);
+  const storage: AsyncLocalStorage<string> = new AsyncLocalStorage();
+  const other = new AsyncLocalStorage({ defaultValue: "default" });
+  const checks: string[] = [];
+  let settle;
+  const pending = new Promise<void>((resolve) => { settle = resolve; });
+  const outside = pending.then(() => expect(storage.getStore(), undefined));
+  const inside = storage.run("inside", async () => {
+    await pending;
+    expect(storage.getStore(), "inside");
+    await Promise.all([
+      new Promise<void>((resolve) => queueMicrotask(() => {
+        checks.push("microtask"); expect(storage.getStore(), "inside"); resolve();
+      })),
+      new Promise<void>((resolve) => nextTick(() => {
+        checks.push("tick"); expect(storage.getStore(), "inside"); resolve();
+      })),
+      new Promise<void>((resolve) => setImmediate(() => {
+        checks.push("immediate"); expect(storage.getStore(), "inside"); resolve();
+      })),
+      new Promise<void>((resolve) => {
+        const handle = setInterval(() => {
+          clearInterval(handle);
+          checks.push("interval"); expect(storage.getStore(), "inside"); resolve();
+        }, 1);
+      }),
+      delay(2).then(() => expect(storage.getStore(), "inside"))
+    ]);
+  });
+  storage.run("resolver", () => settle());
+  await Promise.all([outside, inside]);
+  expect(checks.length, 4);
+  const bound = storage.run("snapshot", () => AsyncLocalStorage.bind(() => storage.getStore()));
+  const resource = storage.run("resource", () => new AsyncResource("work", { triggerAsyncId: 99 }));
+  expect(bound(), "snapshot");
+  expect(resource.bind(() => storage.getStore())(), "resource");
+  expect(resource.triggerAsyncId(), 99);
+  expect(resource.asyncId() > 0, true);
+  expect(resource.emitDestroy(), resource);
+  expect(resource.runInAsyncScope(() => new AsyncResource("nested")).triggerAsyncId(), resource.asyncId());
+  expect((await import("node:async_hooks")).AsyncLocalStorage, AsyncLocalStorage);
+  storage.run("disabled", () => {
+    const restore = AsyncLocalStorage.snapshot();
+    storage.disable();
+    expect(restore(() => storage.getStore()), undefined);
+  });
+  expect(other.getStore(), "default");
+  storage.run("outer", () => {
+    storage.enterWith("inner");
+    expect(storage.exit(() => storage.getStore()), undefined);
+    expect(storage.getStore(), "inner");
+  });
+  expect(storage.getStore(), undefined);
+
+  expect(channel, diagnostics.channel);
+  expect((await import("node:diagnostics_channel")).channel, channel);
+  const work = channel("tint-work");
+  expect(work, channel("tint-work"));
+  work.bindStore(storage, (value) => value.label);
+  const seen: string[] = [];
+  const listener = (_value, name) => seen.push(name + ":" + storage.getStore());
+  work.subscribe(listener);
+  expect(await work.runStores({ label: "task" }, async () => {
+    await delay(1);
+    return storage.getStore();
+  }), "task");
+  expect(seen.join(","), "tint-work:task");
+  expect(work.unsubscribe(listener), true);
+  expect(work.unbindStore(storage), true);
+  const trace = tracingChannel("tint-trace");
+  const order: string[] = [];
+  trace.subscribe({
+    start: () => order.push("start"),
+    end: () => order.push("end"),
+    asyncStart: (event) => order.push("result:" + event.result),
+    asyncEnd: () => order.push("done"),
+  });
+  expect(await trace.tracePromise(async () => 42), 42);
+  expect(order.join(","), "start,end,result:42,done");
+  order.length = 0;
+  trace.traceCallback((callback) => callback(null, 7), -1, {}, null,
+    (_error, value) => order.push("callback:" + value));
+  expect(order.join(","), "start,result:7,callback:7,done,end");
+  const broken = new Error("broken");
+  let failure;
+  trace.error.subscribe((event) => { failure = event.error; });
+  try { await trace.tracePromise(async () => { throw broken; }); } catch (error) { expect(error, broken); }
+  expect(failure, broken);
+
+  expect(clock.timeOrigin > 0 && clock.now() >= 0, true);
+  const entries = new Promise<string>((resolve) => {
+    const observer = new PerformanceObserver((list, current) => {
+      current.disconnect();
+      resolve(list.getEntries().map((entry) => entry.entryType + ":" + entry.name).join(","));
+    });
+    observer.observe({ entryTypes: ["mark", "measure", "function"] });
+  });
+  const detail = { value: 1 };
+  const mark = clock.mark("start", { startTime: 0, detail });
+  expect(mark instanceof PerformanceMark, true);
+  detail.value = 2;
+  expect(mark.detail.value, 1);
+  const measure = clock.measure("whole", { start: "start", end: 1 });
+  expect(measure.duration, 1);
+  expect(clock.getEntriesByType("mark")[0], mark);
+  expect(clock.getEntriesByName("whole")[0], measure);
+  expect(perf.timerify(function plus(value) { return value + 1; })(41), 42);
+  expect(await entries, "mark:start,measure:whole,function:plus");
+  clock.clearMarks("start");
+  clock.clearMeasures();
+  clock.clearResourceTimings();
+  expect(clock.getEntries().length, 0);
+  try { clock.mark("bad", {startTime: -1}); return 3; } catch (error) { expect(error.code, "ERR_PERFORMANCE_INVALID_TIMESTAMP"); }
+  try { clock.measure("missing", "absent"); return 4; } catch (error) { expect(error.name, "SyntaxError"); }
+  const utilization = clock.eventLoopUtilization();
+  await delay(10);
+  const elapsed = clock.eventLoopUtilization(utilization);
+  expect(elapsed.idle > 0 && elapsed.utilization >= 0 && elapsed.utilization <= 1, true);
+  return 42;
+}
+`;
+
+export const m2p4NodeModuleSource = `
+import mod, { builtinModules, isBuiltin, registerHooks, SourceMap, setSourceMapsSupport, getSourceMapsSupport, constants } from "node:module";
+import { parse as parseQuery } from "node:querystring";
+
+function expect(actual, expected) {
+  if (!Object.is(actual, expected))
+    throw new Error("Expected " + String(expected) + ", got " + String(actual));
+}
+export async function run(): Promise<number> {
+  const tint = builtinModules.includes("node:module");
+  expect(isBuiltin("node:module"), true);
+  expect(isBuiltin("node:not-a-real-module"), false);
+  expect(mod.SourceMap, SourceMap);
+  expect((await import("node:module")).registerHooks, registerHooks);
+  if (tint) {
+    expect(builtinModules.every(name => name.startsWith("node:")), true);
+    expect(isBuiltin("querystring"), false);
+    expect(isBuiltin("node:querystring"), true);
+    expect(mod.createRequire, undefined);
+    try { mod.register("file:///async-loader.mjs", { data: {} }); return 7; }
+    catch (error) { expect(error.code, "ERR_METHOD_NOT_IMPLEMENTED"); }
+  }
+
+  const order: string[] = [];
+  const first = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      order.push("resolve:" + specifier);
+      return nextResolve(specifier === "example:query" ? "node:querystring" : specifier, context);
+    },
+    load(url, context, nextLoad) {
+      order.push("load:" + url);
+      expect(context.format, undefined);
+      const result = nextLoad(url, context);
+      expect(result.format, "builtin");
+      return result;
+    },
+  });
+  const second = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      order.push("second:" + specifier);
+      expect(context.parentURL.startsWith("file:"), true);
+      return nextResolve(specifier);
+    },
+    load(url, context, nextLoad) {
+      order.push("outer-load:" + url);
+      return nextLoad(url, context);
+    },
+  });
+  const redirected = await import("example:query");
+  expect(redirected.parse, parseQuery);
+  expect(order.slice(0, 2).join(","), "second:example:query,resolve:example:query");
+  order.length = 0;
+  expect(typeof (await import("node:string_decoder")).StringDecoder, "function");
+  expect(order.join(","), "second:node:string_decoder,resolve:node:string_decoder,outer-load:node:string_decoder,load:node:string_decoder");
+  second.deregister();
+  second.deregister();
+  order.length = 0;
+  expect(await import("example:query"), redirected);
+  expect(order[0], "resolve:example:query");
+  first.deregister();
+  order.length = 0;
+  expect(await import("node:querystring"), redirected);
+  expect(order.length, 0);
+
+  try { registerHooks({ resolve: 42 }); return 2; }
+  catch (error) { expect(error.code, "ERR_INVALID_ARG_TYPE"); }
+  const interrupted = registerHooks({ resolve() { return { url:"node:querystring" }; } });
+  try { await import("example:query"); return 3; }
+  catch (error) { expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE"); }
+  finally { interrupted.deregister(); }
+  const redirectedAgain = registerHooks({
+    resolve() { return { url:"node:querystring", format:"builtin", shortCircuit:true }; },
+  });
+  expect(await import("example:query"), redirected);
+  redirectedAgain.deregister();
+  const changed = registerHooks({ resolve(_specifier, context, nextResolve) { return nextResolve("node:string_decoder", context); } });
+  expect(typeof (await import("example:query")).StringDecoder, "function");
+  changed.deregister();
+  if (tint) {
+    const badFormat = registerHooks({ resolve() { return {url:"node:querystring", format:"commonjs", shortCircuit:true}; } });
+    try { await import("example:query"); return 8; }
+    catch (error) { expect(error.code, "ERR_UNKNOWN_MODULE_FORMAT"); }
+    finally { badFormat.deregister(); }
+
+    const replacement = registerHooks({
+      load() { return {format:"module", source:"export default -1", shortCircuit:true}; },
+    });
+    try { await import("./captured-fixture.mjs"); return 9; }
+    catch (error) { expect(error.code, "ERR_METHOD_NOT_IMPLEMENTED"); }
+    finally { replacement.deregister(); }
+    let loads = 0;
+    const local = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        return nextResolve(specifier === "example:local" ? "./captured-fixture.mjs" : specifier, context);
+      },
+      load(url, context, nextLoad) {
+        loads++;
+        expect(url.startsWith("file:"), true);
+        const result = nextLoad(url, context);
+        expect(result.source, null);
+        return result;
+      },
+    });
+    const captured = await import("example:local");
+    expect(captured.default, 42);
+    expect(await import("./captured-fixture.mjs"), captured);
+    expect(loads, 1);
+    local[Symbol.dispose]();
+  }
+
+  const document = { version:3, sources:["src.ts"], names:["x"], mappings:"EAAAA,K;AACA" };
+  const map = new SourceMap(document);
+  document.sources[0] = "changed";
+  expect(map.payload.sources[0], "src.ts");
+  map.payload.sources[0] = "changed again";
+  expect(map.payload.sources[0], "src.ts");
+  expect(Object.keys(map.findEntry(0, 1)).length, 0);
+  expect(map.findEntry(0, 2).name, "x");
+  expect(map.findEntry(0, 7).originalSource, undefined);
+  expect(map.findOrigin(1, 5).columnNumber, 3);
+  expect(map.findOrigin(2, 1).lineNumber, 2);
+  expect(new SourceMap({
+    version:3, sections:[{offset:{line:3,column:2},
+      map:{version:3,sources:["part.ts"],names:[],mappings:"AAAA;AACA"}}]
+  }).findEntry(4, 0).originalSource, "part.ts");
+  const initial = getSourceMapsSupport();
+  setSourceMapsSupport(true, { nodeModules:true });
+  expect(getSourceMapsSupport().enabled, true);
+  expect(getSourceMapsSupport().nodeModules, true);
+  expect(getSourceMapsSupport().generatedCode, false);
+  setSourceMapsSupport(initial.enabled, initial);
+  expect(constants.compileCacheStatus.DISABLED, 3);
+  return 42;
+}
+`;
+
+export const m3p1FsSyncSource = `
+import fs, { openSync, closeSync, writeSync, readSync, writeFileSync, readFileSync,
+  statSync, mkdirSync, mkdtempSync, rmSync, readdirSync, existsSync, constants } from "node:fs";
+import { Buffer } from "node:buffer";
+import { pathToFileURL } from "node:url";
+import { argv } from "node:process";
+function check(ok, label) { if (!ok) throw new Error(label); }
+function typedRead(fd: number, buffer: Uint8Array): number {
+  return readSync(fd, buffer, { offset: 1, length: 3, position: 0n });
+}
+export async function run(): Promise<number> {
+  const base = argv[1] && argv[1].startsWith("/") ? argv[1] : "/tmp";
+  const dir = mkdtempSync(base + "/tint-fs-case-");
+  try {
+    const file = dir + "/file.txt";
+    const fd: number = openSync(file, "w+");
+    try {
+      check(writeSync(fd, "hé", 0, "utf8") === 3, "write");
+      const bytes = new Uint8Array(6);
+      check(typedRead(fd, bytes.subarray(1, 5)) === 3, "read");
+      check(bytes[0] === 0 && bytes[2] === 104 && bytes[4] === 169, "byte window");
+    } finally { closeSync(fd); }
+    check(readFileSync(pathToFileURL(file), "utf8") === "hé", "URL");
+    check(readFileSync(Buffer.from(file)).length === 3, "Buffer path");
+    check(statSync(file).isFile(), "stat");
+    check(statSync(file, {bigint:true}).size === 3n, "bigint stat");
+    check(statSync(file, {bigint:true}).mtimeNs > 0n, "nanoseconds");
+    check(statSync(dir + "/missing", {throwIfNoEntry:false}) === undefined, "missing stat");
+    mkdirSync(dir + "/nested/sub", {recursive:true});
+    writeFileSync(dir + "/nested/sub/x", "ff", "hex");
+    check(readFileSync(dir + "/nested/sub/x", "hex") === "ff", "file encoding");
+    check(readdirSync(dir, {withFileTypes:true}).some(item => item.name === "nested" && item.isDirectory()), "dirent");
+    try { openSync(dir + "/missing", "r"); return 2; }
+    catch (error) {
+      check(error.code === "ENOENT" && error.errno === -2, "errno");
+      check(error.path === dir + "/missing" && error.syscall === "open", "error fields");
+    }
+    const vectors = dir + "/vectors";
+    const vectorFd = fs.openSync(vectors, "w+");
+    try {
+      check(fs.writevSync(vectorFd, [Buffer.from("ab"),new Uint8Array([99,100])], 0) === 4, "writev");
+      const one = new Uint8Array(1), two = new DataView(new ArrayBuffer(3));
+      check(fs.readvSync(vectorFd,[one,two],0) === 4 && one[0] === 97 && two.getUint8(2) === 100, "readv");
+      fs.fdatasyncSync(vectorFd); fs.fsyncSync(vectorFd);
+      fs.ftruncateSync(vectorFd,2);
+      fs.fchmodSync(vectorFd,0o640);
+      fs.fchownSync(vectorFd,-1,-1);
+      fs.futimesSync(vectorFd,1000,2000);
+      check(fs.fstatSync(vectorFd).size === 2 && fs.fstatSync(vectorFd).mtimeMs === 2000000,"fd metadata");
+    } finally { fs.closeSync(vectorFd); }
+    fs.appendFileSync(vectors,"c", { flush:true });
+    fs.truncateSync(vectors,2);
+    check(fs.readFileSync(vectors,"utf8") === "ab","append and truncate");
+    try { fs.readSync(vectorFd,new Uint8Array(1)); return 3; } catch (error) {check(error.code === "EBADF","bad fd");}
+    const copied = dir + "/copied";
+    fs.copyFileSync(vectors,copied,constants.COPYFILE_EXCL);
+    try { fs.copyFileSync(vectors,copied,constants.COPYFILE_EXCL); return 4; }
+    catch (error) { check(error.code === "EEXIST" && error.dest === copied,"copy error"); }
+    const hard = dir + "/hard", soft = dir + "/soft";
+    fs.linkSync(copied,hard);
+    fs.symlinkSync("copied",soft);
+    check(fs.lstatSync(soft).isSymbolicLink() && fs.readlinkSync(soft,"buffer").toString() === "copied","link metadata");
+    check(fs.realpathSync(soft) === fs.realpathSync.native(copied),"realpath");
+    check(fs.statSync(hard,{bigint:true}).ino === fs.statSync(copied,{bigint:true}).ino,"hardlink");
+    fs.chmodSync(copied,"600"); fs.chownSync(copied,-1,-1);
+    fs.utimesSync(copied,new Date(3000000),"4000"); fs.lutimesSync(soft,5000,6000);
+    check(fs.statSync(copied).mtimeMs === 4000000 && fs.lstatSync(soft).mtimeMs === 6000000,"path timestamps");
+    check(fs.statfsSync(dir,{bigint:true}).bsize > 0n,"statfs");
+    fs.cpSync(dir + "/nested",dir + "/tree",{recursive:true});
+    fs.renameSync(dir + "/tree/sub/x",dir + "/tree/value");
+    fs.rmdirSync(dir + "/tree/sub");
+    check(fs.readFileSync(dir + "/tree/value","hex") === "ff","copy and rename tree");
+    fs.unlinkSync(dir + "/tree/value");
+    const directory = fs.opendirSync(dir);
+    let files = 0;
+    while (directory.readSync() !== null) files++;
+    directory.closeSync();
+    check(files >= 5,"open directory");
+    try { directory.readSync(); return 5; } catch (error) {check(error.code === "ERR_DIR_CLOSED","closed directory");}
+    try { fs.openSync(vectors + "/child","r"); return 6; } catch (error) {check(error.code === "ENOTDIR","non-directory");}
+    try { fs.readFileSync(dir); return 7; } catch (error) {check(error.code === "EISDIR","directory read");}
+    try { fs.readlinkSync(vectors); return 8; } catch (error) {check(error.code === "EINVAL","non-link");}
+    try { fs.realpathSync.native(dir + "/missing"); return 9; }
+    catch (error) { check(error.code === "ENOENT" && error.syscall === "realpath","native realpath errno"); }
+    try { fs.mkdtempSync(dir + "/missing/tmp-"); return 10; }
+    catch (error) { check(error.code === "ENOENT" && error.syscall === "mkdtemp","mkdtemp errno"); }
+    check(fs.openSync === openSync && (await import("node:fs")).openSync === openSync, "module identity");
+    check(constants.F_OK === 0 && existsSync(dir), "constants");
+  } finally { rmSync(dir, {recursive:true,force:true}); }
+  return 42;
+}
+`;
+
+export const m3p2FsAsyncSource = `
+import fs, {readFile} from "node:fs";
+import promises, {open, writeFile} from "node:fs/promises";
+import {AsyncLocalStorage} from "node:async_hooks";
+import {Buffer} from "node:buffer";
+import {argv} from "node:process";
+import {pipeline} from "node:stream/promises";
+import {once} from "node:events";
+function check(ok, message) { if (!ok) throw new Error(message); }
+async function typedWrite(path: string): Promise<void> {
+  await writeFile(path, "hé");
+}
+export async function run(): Promise<number> {
+  const base = argv[1] && argv[1].startsWith("/") ? argv[1] : "/tmp";
+  const dir = fs.mkdtempSync(base + "/tint-async-fs-");
+  let stage = "identity";
+  try {
+    const path = dir + "/file";
+    check(fs.promises === promises && (await import("node:fs/promises")).open === open, "identity");
+    stage = "promise write";
+    await typedWrite(path);
+    const store = new AsyncLocalStorage();
+    let returned = false;
+    stage = "callback read";
+    await new Promise((resolve, reject) => {
+      store.run("submitted", () => {
+        readFile(path, "utf8", (error, data) => {
+          try {
+            check(returned && store.getStore() === "submitted", "async callback context");
+            if (error) throw error;
+            check(data === "hé", "callback data");
+            resolve();
+          } catch (failure) { reject(failure); }
+        });
+      });
+      returned = true;
+    });
+    stage = "file handle";
+    const handle = await open(path, "r");
+    const bytes = Buffer.alloc(4);
+    const pending = handle.read(bytes, 1, 3, 0);
+    const closing = handle.close();
+    const result = await pending;
+    check(result.bytesRead === 3 && result.buffer === bytes && bytes[1] === 104, "descriptor read");
+    await closing;
+    check(handle.fd === -1, "descriptor close");
+    await new Promise((resolve, reject) => {
+      fs.access(path, (...args) => {
+        if (args[0]) reject(args[0]);
+        else if (args.length !== 1) reject(new Error("status callback arity"));
+        else resolve();
+      });
+    });
+    try { await promises.readFile(path + ".missing"); return 2; }
+    catch (error) { check(error.code === "ENOENT" && error.path === path + ".missing", "filesystem error"); }
+    try { await promises.readFile(path, {signal: AbortSignal.abort("stop")}); return 3; }
+    catch (error) { check(error.code === "ABORT_ERR" && error.cause === "stop", "abort"); }
+    stage = "streams";
+    const copied = dir + "/copy";
+    const reader = fs.createReadStream(path, {highWaterMark: 1});
+    const writer = fs.createWriteStream(copied, {highWaterMark: 1});
+    const opened = [];
+    reader.on("open", () => opened.push("open"));
+    reader.on("ready", () => opened.push("ready"));
+    await pipeline(reader, writer);
+    check(await promises.readFile(copied, "utf8") === "hé", "pipe data");
+    check(reader.bytesRead === 3 && writer.bytesWritten === 3, "pipe counts");
+    check(opened.join(",") === "open,ready", "open order");
+    let contents = "";
+    for await (const chunk of fs.createReadStream(path, {encoding:"utf8", highWaterMark:1}))
+      contents += chunk;
+    check(contents === "hé", "streaming UTF-8 decode");
+    const webHandle = await open(path, "r");
+    try {
+      const webReader = webHandle.readableWebStream().getReader();
+      const data = await webReader.read();
+      check(!data.done && Buffer.from(data.value).toString() === "hé", "Web stream");
+      await webReader.cancel();
+    } finally { await webHandle.close(); }
+    stage = "directory";
+    const directory = await promises.opendir(dir);
+    let entries = 0;
+    for await (const entry of directory) {
+      check(entry.isFile(), "directory item");
+      entries++;
+    }
+    check(entries === 2, "directory items");
+    stage = "watchers";
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort("watch timeout"), 2000);
+    try {
+      const watcher = fs.watch(path, {signal:controller.signal});
+      check(watcher.unref().ref() === watcher, "watcher references");
+      const changed = once(watcher, "change", {signal:controller.signal});
+      await promises.appendFile(path, "!");
+      const [kind, name] = await changed;
+      check(kind === "change" && name === "file", "file event");
+      const closed = once(watcher, "close");
+      watcher.close();
+      await closed;
+      const changes = promises.watch(dir, {signal:controller.signal});
+      const next = changes.next();
+      await promises.writeFile(dir + "/new", "x");
+      let event = await next;
+      while (!event.done && event.value.filename !== "new") event = await changes.next();
+      check(!event.done && event.value.filename === "new", "promise watch event");
+      await changes.return();
+      const stat = new Promise((resolve, reject) => {
+        const unsubscribe = () => fs.unwatchFile(path);
+        controller.signal.addEventListener("abort", () => { unsubscribe(); reject(controller.signal.reason); }, {once:true});
+        fs.watchFile(path, {interval: 20}, (current, previous) => {
+          unsubscribe();
+          if (current.size === 5 && previous.size === 4) resolve();
+          else reject(new Error("stat watcher size"));
+        });
+      });
+      await promises.appendFile(path, "?");
+      await stat;
+    } finally {
+      clearTimeout(deadline);
+      controller.abort();
+    }
+  } catch (error) {
+    console.log(stage + ": " + String(error));
+    throw error;
+  } finally { fs.rmSync(dir, {recursive:true,force:true}); }
+  return 42;
+}
+`;
+
+export const m3p3ProcessTtySource = String.raw`
+import children, { spawnSync, execFile, execSync, spawn } from "node:child_process";
+import tty, { isatty } from "node:tty";
+import { once } from "node:events";
+import { clearLine, cursorTo, moveCursor } from "node:readline";
+import { Writable } from "node:stream";
+import { openSync, closeSync } from "node:fs";
+
+export async function run(): Promise<number> {
+  if (children.spawn !== spawn || tty.isatty !== isatty) return 1;
+  const fd = openSync("/dev/null", "r");
+  try { if (isatty(-1) || isatty(fd)) return 2; }
+  finally { closeSync(fd); }
+  let controls = "";
+  const terminal = new Writable({ write(chunk, encoding, done) { controls += chunk.toString(); done(); } });
+  clearLine(terminal, -1);
+  cursorTo(terminal, 2, 3);
+  moveCursor(terminal, -1, 2);
+  const controlsWritten = once(terminal, "finish");
+  terminal.end();
+  await controlsWritten;
+  if (controls !== "\x1b[1K\x1b[4;3H\x1b[1D\x1b[2B") return 3;
+  const child = spawnSync("/bin/sh", ["-c", "printf output; printf failure >&2; exit 5"], { encoding: "utf8" });
+  if (child.status !== 5 || child.stdout !== "output" || child.stderr !== "failure") return 4;
+  const directory: string = "/tmp";
+  const environment = spawnSync("/bin/sh", ["-c", "printf %s $PROBE"], { cwd: directory, env: { PROBE:"env" }, encoding:"utf8" });
+  if (environment.stdout !== "env") return 5;
+  if (execSync("/bin/cat", { input:"supplied", encoding:"utf8" }) !== "supplied") return 6;
+  const timeout = spawnSync("/bin/sleep", ["1"], { timeout:30 });
+  if (timeout.error?.code !== "ETIMEDOUT" || timeout.signal !== "SIGTERM") return 7;
+  const missing = spawnSync("/tint-no-such-program");
+  if (missing.error?.code !== "ENOENT" || missing.status !== null) return 8;
+  const asyncChild = spawn("/bin/cat");
+  const done = once(asyncChild, "close");
+  let output = "";
+  const read = (async () => { for await (const piece of asyncChild.stdout) output += piece.toString(); })();
+  asyncChild.stdin.end("hello");
+  const [code] = await done;
+  await read;
+  if (code !== 0 || output !== "hello") {
+    console.log("cat exit=" + code + " output=" + JSON.stringify(output));
+    return 9;
+  }
+  const result = await new Promise((resolve, reject) =>
+    execFile("/bin/sh", ["-c", "printf ok"], (err, stdout) => err ? reject(err) : resolve(stdout)));
+  if (result !== "ok") return 10;
+  const terminated = spawn("/bin/sleep", ["1"], { stdio:"ignore" });
+  const closed = once(terminated, "close");
+  if (!terminated.kill("SIGTERM") || !terminated.killed) return 11;
+  const [exit, signal] = await closed;
+  return exit === null && signal === "SIGTERM" ? 42 : 12;
+}
+`;
+
+export const m3p3ReadlineSource = String.raw`
+import readline, { createInterface } from "node:readline";
+import promises from "node:readline/promises";
+import { Readable, Writable } from "node:stream";
+
+export async function run(): Promise<number> {
+  if (readline.createInterface !== createInterface || readline.promises !== promises) return 1;
+  const input = new Readable({ read() {} });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  const collected = [];
+  const consumed = (async () => {
+    for await (const line of lines) collected.push(line);
+  })();
+  input.push("one\r");
+  input.push("\ntwo\nthree");
+  input.push(null);
+  await consumed;
+  if (collected.join("|") !== "one|two|three") return 2;
+  const next = new Readable({ read() {} });
+  const prompt = new Writable({ write(chunk, encoding, done) { done(); } });
+  const questions = promises.createInterface({ input: next, output: prompt });
+  const answer = questions.question("Ready? ");
+  next.push("yes\n");
+  if (await answer !== "yes") return 3;
+  const controller = new AbortController();
+  const canceled = questions.question("Again? ", { signal: controller.signal });
+  controller.abort("stop");
+  try { await canceled; return 4; }
+  catch (error) { if (error.code !== "ABORT_ERR") return 5; }
+  questions.close();
+  return 42;
+}
+`;
+
+export const m3p4TypedSource = `
+import { DatabaseSync } from "node:sqlite";
+export function run(): number {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const input: bigint = 9007199254740993n;
+    const stmt = db.prepare("SELECT ? AS value");
+    stmt.setReadBigInts(true);
+    return stmt.get(input)?.value === input ? 42 : 2;
+  } finally { db.close(); }
+}
+`;
+
+export const m3p4UntypedSource = stripTypeScriptTypes(m3p4TypedSource);
+
+export const m3p4MixedSource = `
+import sqlite, { DatabaseSync, constants } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+function expect(test, name) { if (!test) throw new Error(name); }
+export function run(rejectEmptySql = true): number {
+  expect(sqlite.DatabaseSync === DatabaseSync, "ESM identity");
+  const db = new DatabaseSync(":memory:", { readBigInts: true });
+  try {
+    expect(db.isOpen && !db.isTransaction && db.location() === null, "database state");
+    db.exec("CREATE TABLE t (id INTEGER, name TEXT, data BLOB); BEGIN");
+    expect(db.isTransaction, "transaction begin");
+    const insert = db.prepare("INSERT INTO t VALUES (?, :name, ?)");
+    const change = insert.run({name:"sample"}, 9223372036854775807n, new Uint8Array([0, 255]));
+    expect(change.changes === 1n, "change count");
+    db.exec("COMMIT");
+    const select = db.prepare("SELECT id, name, data FROM t");
+    const row = select.get();
+    expect(Object.getPrototypeOf(row) === null && row.id === 9223372036854775807n, "row and bigint");
+    expect(row.data instanceof Uint8Array && row.data[1] === 255, "blob");
+    expect(select.columns()[1].name === "name", "columns");
+    select.setReturnArrays(true);
+    expect(select.all()[0][1] === "sample", "arrays");
+    const iterator = select.iterate();
+    expect(iterator.next().value[1] === "sample" && iterator.next().done, "iterator");
+    const named = db.prepare("SELECT :known AS result");
+    named.setAllowUnknownNamedParameters(true);
+    expect(named.get({ known:"yes", ignored:1 }).result === "yes", "named options");
+    named.setAllowBareNamedParameters(false);
+    expect(named.get({ ":known":"explicit" }).result === "explicit", "explicit name");
+    expect(named.sourceSQL.includes("SELECT") && named.expandedSQL.includes("'explicit'"), "SQL introspection");
+    expect(typeof constants.SQLITE_CHANGESET_ABORT === "number", "constants");
+    if (rejectEmptySql) {
+      try { db.prepare("  -- empty"); return 4; }
+      catch (error) { expect(error instanceof TypeError && error.code === "ERR_INVALID_ARG_VALUE", "empty SQL"); }
+    }
+    try { db.prepare("SELECT ?").get(9223372036854775808n); return 5; }
+    catch (error) { expect(error instanceof TypeError && error.code === "ERR_INVALID_ARG_VALUE", "binding overflow"); }
+    try { db.exec("SELECT FROM"); return 2; }
+    catch (error) { expect(error.code === "ERR_SQLITE_ERROR" && error.errcode === 1, "coded error"); }
+  } finally { db[Symbol.dispose](); }
+  expect(!db.isOpen, "disposed");
+  const directory = mkdtempSync("/tmp/tint-sqlite-fixture-");
+  try {
+    const path = pathToFileURL(directory + "/database.sqlite");
+    const file = new DatabaseSync(path, {open:false});
+    expect(!file.isOpen, "deferred open");
+    try { void file.isTransaction; return 3; }
+    catch (error) { expect(error.code === "ERR_INVALID_STATE", "closed state"); }
+    file.open();
+    try {
+      file.exec("CREATE TABLE persisted (name TEXT); INSERT INTO persisted VALUES ('file')");
+      expect(file.location()?.endsWith("/database.sqlite"), "database URL");
+    } finally { file.close(); }
+    const reader = new DatabaseSync(path, {readOnly:true});
+    try { expect(reader.prepare("SELECT name FROM persisted").get().name === "file", "read only file"); }
+    finally { reader[Symbol.dispose](); }
+  } finally { rmSync(directory, {recursive:true, force:true}); }
+  return 42;
+}
+`;
+
+export const m3p5CompressionSource = `
+import zlib, {
+  gzip, gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync,
+  inflateRawSync, unzipSync, brotliCompressSync, brotliDecompressSync,
+  zstdCompressSync, zstdDecompressSync, createGzip, createGunzip,
+  createBrotliCompress, createBrotliDecompress, createZstdCompress,
+  createZstdDecompress, constants, crc32,
+} from "node:zlib";
+import { Buffer } from "node:buffer";
+import { Readable, Writable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+export async function run(): Promise<number> {
+  if (zlib.gzipSync !== gzipSync || crc32("123456789") !== 3421780262) return 1;
+  const text: string = "compress this 🌲";
+  const input = Buffer.from(text);
+  if (gunzipSync(gzipSync(input)).toString() !== text) return 2;
+  if (unzipSync(deflateSync(input)).toString() !== text) return 3;
+  if (inflateSync(deflateSync(input)).toString() !== text) return 4;
+  if (inflateRawSync(deflateRawSync(input)).toString() !== text) return 5;
+  if (brotliDecompressSync(brotliCompressSync(input)).toString() !== text) return 6;
+  if (zstdDecompressSync(zstdCompressSync(input)).toString() !== text) return 7;
+  try { gunzipSync(gzipSync(input).subarray(0, 8)); return 8; }
+  catch (error) { if (error.code !== "Z_BUF_ERROR") return 9; }
+  let after = false;
+  const pending = new Promise((resolve, reject) => {
+    gzip(input, (error, output) => {
+      if (error) reject(error);
+      else resolve(after && gunzipSync(output).toString() === text);
+    });
+  });
+  after = true;
+  if (!await pending) return 10;
+  for (const pair of [
+    [createGzip, createGunzip],
+    [createBrotliCompress, createBrotliDecompress],
+    [createZstdCompress, createZstdDecompress],
+  ]) {
+    const chunks = [];
+    const enc = pair[0]({highWaterMark: 1});
+    const dec = pair[1]();
+    if (!(enc instanceof Transform)) return 11;
+    await pipeline(Readable.from([input.subarray(0, 5), input.subarray(5)]), enc, dec,
+      new Writable({write(chunk, encoding, done) { chunks.push(chunk); done(); }}));
+    if (Buffer.concat(chunks).toString() !== text) return 12;
+  }
+  const flushed = new Promise((resolve, reject) => {
+    const encoder = createGzip();
+    encoder.on("error", reject);
+    encoder.resume();
+    encoder.write(input);
+    encoder.flush(constants.Z_SYNC_FLUSH, () => {
+      encoder.end();
+      resolve(encoder.bytesWritten === input.length);
+    });
+  });
+  return await flushed ? 42 : 13;
+}
+`;
+
+export const m3p5StdioSource = `
+import process, { stdin, stdout, stderr } from "node:process";
+import { Readable } from "node:stream";
+import { createInterface } from "node:readline";
+export async function run(): Promise<number> {
+  if (process.stdin !== stdin || process.stdout !== stdout || process.stderr !== stderr) return 1;
+  if (stdin.fd !== 0 || stdout.fd !== 1 || stderr.fd !== 2) return 2;
+  if (typeof stdin.on !== "function" || typeof stdin.pause !== "function") return 3;
+  const rl = createInterface({ input: stdin, output: stdout, terminal: false });
+  if (process.argv.includes("--read-stdin")) {
+    const lines: string[] = [];
+    for await (const line of rl) lines.push(line);
+    if (lines.join("|") !== "one|two") return 4;
+  } else rl.close();
+  const src = Readable.from(["stdout through pipe\\n"]);
+  src.pipe(stdout);
+  await new Promise(resolve => src.on("end", resolve));
+  if (stdout.writableEnded) return 5;
+  await new Promise((resolve, reject) => stderr.write("stderr through write\\n",
+    error => error ? reject(error) : resolve()));
+  return 42;
+}
+`;
+
+// Fixed RSA fixture key. Used to test the sign/verify stream lifecycle.
+const fixturePrivateKey =
+  "-----BEGIN PRIVATE KEY-----\nMIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAMIEBunYTAFdAaFW\ndV4gZPT69lcB+oHEKEw953tQSHaDxKjrpg/dfGR7ZB/Mru+c9nsUL9M9jZaWpMAR\nVaxzrNb1doWmH16GEIeXEplyX6FhBaddbDLIrWgLbv1O0kBs2xLfi/25GXn3W44f\n7czUArKnJziBgQeSNqhDWUJKrGrvAgMBAAECgYAddX0TPrtzrYqU08roauTJad3D\nolJGJ+Gyiee/CpamICXZPEavvAKqQy4Vwf+B9IRcddk5Kux3xBHp8/fdQocorFRi\n3m/rPCFymOCB3nN4Y+MHgUrCGZF/owQl96U36WfgurM8UcZWmnyTGtVR4oeK/idE\nlyd74GbOmTC8co4CEQJBAPwuD+5QEqcv5+MuPpksFPmhL2E4as25noSq0NUheglF\nywim+S3MlQOlYX1jsKQeg9r5/C2ifndXzCMLYaW04BcCQQDE9Ghe5+y1akp9WZ7r\nsI4yDTIhcmNoof+xOEaeSz7fsOgs0g6g5LGvOWnaObkyc/PKMGgTp7ZpV9l5+gUX\nOvrpAkEAqetjoqFjoDGAXyxm05DHZVi9cxWvqYUcEaqDYkjXUO4tG1xe5ARImBdU\ndEe62ysQj3kH+bvW2RVYoHhnyF7y6wJAElNzirEl01OKjtNR+Dg7Yujba0VLfqbk\nNcc4uu3hccryL4l0FwBwkA9VjBqm4szrODr81Cdcz7x+3dynsJuqUQJBAOeTPYw6\nDmIIEOiXqCmsud8wm+kKBRvqp5DJ155eqjYRsKnvw5Pn/ApGMywWtp/0r6e0CtsQ\nehGW3tC/RbUoWzg=\n-----END PRIVATE KEY-----\n";
+const fixturePublicKey =
+  "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDCBAbp2EwBXQGhVnVeIGT0+vZX\nAfqBxChMPed7UEh2g8So66YP3Xxke2QfzK7vnPZ7FC/TPY2WlqTAEVWsc6zW9XaF\nph9ehhCHlxKZcl+hYQWnXWwyyK1oC279TtJAbNsS34v9uRl591uOH+3M1AKypyc4\ngYEHkjaoQ1lCSqxq7wIDAQAB\n-----END PUBLIC KEY-----\n";
+
+export const m3p5CryptoSource = `
+import { createHash, createHmac, createCipheriv, createDecipheriv, createSign, createVerify, Sign, Verify } from "node:crypto";
+import { Buffer } from "node:buffer";
+import { Readable, Writable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+export async function run(): Promise<number> {
+  const data = Buffer.from("abc");
+  for (const make of [() => createHash("sha256"), () => createHmac("sha256", "key")]) {
+    const expected = make().update(data).digest("hex");
+    const stream = make().setEncoding("hex");
+    if (!(stream instanceof Transform)) return 1;
+    const hashes = [];
+    stream.on("readable", () => {
+      let chunk;
+      while ((chunk = stream.read()) !== null) hashes.push(chunk);
+    });
+    await pipeline(Readable.from([data.subarray(0, 1), data.subarray(1)]), stream);
+    if (hashes.join("") !== expected) return 2;
+  }
+  const key = Buffer.alloc(16, 5), iv = Buffer.alloc(16, 6);
+  const cipher = createCipheriv("aes-128-cbc", key, iv);
+  const decipher = createDecipheriv("aes-128-cbc", key, iv);
+  const decoded = [];
+  await pipeline(Readable.from([data]), cipher, decipher,
+    new Writable({write(chunk, encoding, done) { decoded.push(chunk); done(); }}));
+  if (Buffer.concat(decoded).toString() !== "abc") return 3;
+  const signer = createSign("sha256");
+  const verifier = createVerify("sha256");
+  if (!(signer instanceof Sign) || !(verifier instanceof Verify)) return 4;
+  await pipeline(Readable.from([data.subarray(0, 1), data.subarray(1)]), signer);
+  const signature = signer.sign(${JSON.stringify(fixturePrivateKey)});
+  await pipeline(Readable.from([data]), verifier);
+  if (!verifier.verify(${JSON.stringify(fixturePublicKey)}, signature)) return 5;
+  if (createVerify("sha256").update("wrong").verify(${JSON.stringify(fixturePublicKey)}, signature)) return 6;
+  return 42;
+}
+`;
+
+export type NodeCoreSuiteCaseName =
+  | "m1p3-events"
+  | "m1p4-path-url"
+  | "m1p5-util-assert-codecs"
+  | "m1p6-process-timers-console"
+  | "m1p8-streams"
+  | "m2p1-node-test"
+  | "m2p3-node-observability"
+  | "m2p4-node-module"
+  | "m3p1-node-fs-sync"
+  | "m3p2-node-fs-async"
+  | "m3p3-node-process-tty"
+  | "m3p3-readline"
+  | "m3p4-typed"
+  | "m3p4-untyped"
+  | "m3p4-node-sqlite"
+  | "m3p5-compression"
+  | "m3p5-stdio"
+  | "m3p5-crypto";
+
+const typedEventsHelperId = "fixture:typed-events-helper";
+const capturedModuleFixtureId = "captured-fixture.mjs";
+
+const streamDeps: readonly [string, string][] = [
+  ["node:buffer", runtime + "buffer.ts"],
+  ["node:stream", runtime + "stream.ts"],
+  ["node:stream/promises", runtime + "stream-promises.ts"],
+];
+
+const sqliteDep: [string, string] = ["node:sqlite", runtime + "sqlite.ts"];
+
+const coreCases: readonly {
+  readonly name: NodeCoreSuiteCaseName;
+  readonly specifier: string;
+  readonly id: string;
+  readonly text: string;
+  readonly deps: readonly [string, string][];
+}[] = [
+  {
+    name: "m1p3-events",
+    specifier: "./m1p3-events.ts",
+    id: "fixture:m1p3-events",
+    text: m1p3EventsSource,
+    deps: [
+      ["node:events", runtime + "events.ts"],
+      ["./typed.ts", typedEventsHelperId],
+    ],
+  },
+  {
+    name: "m1p4-path-url",
+    specifier: "./m1p4-path-url.ts",
+    id: "fixture:m1p4-path-url",
+    text:
+      m1p4PathSource.replace("function run", "function checkPath") +
+      m1p4UrlSource.replace("function run", "function checkURL") +
+      "\nexport function run(): number { const path = checkPath(); return path === 42 ? checkURL() : path; }",
+    deps: [
+      ["node:path", runtime + "path.ts"],
+      ["node:path/posix", runtime + "path-posix.ts"],
+      ["node:path/win32", runtime + "path-win32.ts"],
+      ["node:url", runtime + "url.ts"],
+    ],
+  },
+  {
+    name: "m1p5-util-assert-codecs",
+    specifier: "./m1p5-util-assert-codecs.ts",
+    id: "fixture:m1p5-util-assert-codecs",
+    text: m1p5UtilAssertCodecsSource,
+    deps: [
+      ["node:util", runtime + "util.ts"],
+      ["node:assert", runtime + "assert.ts"],
+      ["node:assert/strict", runtime + "assert-strict.ts"],
+      ["node:string_decoder", runtime + "string-decoder.ts"],
+      ["node:querystring", runtime + "querystring.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+    ],
+  },
+  {
+    name: "m1p6-process-timers-console",
+    specifier: "./m1p6-process-timers-console.ts",
+    id: "fixture:m1p6-process-timers-console",
+    text: m1p6ProcessTimersConsoleSource,
+    deps: [
+      ["node:process", nodeProcessModule],
+      ["node:timers", runtime + "timers.ts"],
+      ["node:timers/promises", runtime + "timers-promises.ts"],
+      ["node:console", runtime + "console.ts"],
+    ],
+  },
+  {
+    name: "m1p8-streams",
+    specifier: "./m1p8-streams.ts",
+    id: "fixture:m1p8-streams",
+    text: m1p8StreamsSource,
+    deps: [
+      ["node:stream", runtime + "stream.ts"],
+      ["node:stream/promises", runtime + "stream-promises.ts"],
+      ["node:stream/web", runtime + "stream-web.ts"],
+      ["node:timers", runtime + "timers.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+    ],
+  },
+  {
+    name: "m2p1-node-test",
+    specifier: "./m2p1-node-test.ts",
+    id: "fixture:m2p1-node-test",
+    text: m2p1NodeTestSource,
+    deps: [
+      ["node:test", runtime + "test.ts"],
+      ["node:assert/strict", runtime + "assert-strict.ts"],
+      ["node:timers", runtime + "timers.ts"],
+      ["node:timers/promises", runtime + "timers-promises.ts"],
+    ],
+  },
+  {
+    name: "m2p3-node-observability",
+    specifier: "./m2p3-node-observability.ts",
+    id: "fixture:m2p3-node-observability",
+    text: m2p3ObservabilitySource,
+    deps: [
+      ["node:async_hooks", runtime + "async-hooks.ts"],
+      ["node:diagnostics_channel", runtime + "diagnostics-channel.ts"],
+      ["node:process", nodeProcessModule],
+      ["node:timers", runtime + "timers.ts"],
+      ["node:timers/promises", runtime + "timers-promises.ts"],
+    ],
+  },
+  {
+    name: "m2p4-node-module",
+    specifier: "./m2p4-node-module.ts",
+    id: "fixture:m2p4-node-module",
+    text: m2p4NodeModuleSource,
+    deps: [
+      ["node:module", runtime + "module.ts"],
+      ["node:querystring", runtime + "querystring.ts"],
+      ["node:string_decoder", runtime + "string-decoder.ts"],
+      ["./captured-fixture.mjs", capturedModuleFixtureId],
+    ],
+  },
+  {
+    name: "m3p1-node-fs-sync",
+    specifier: "./m3p1-node-fs-sync.ts",
+    id: "fixture:m3p1-node-fs-sync",
+    text: m3p1FsSyncSource,
+    deps: [
+      ["node:fs", runtime + "fs.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:url", runtime + "url.ts"],
+      ["node:process", nodeProcessModule],
+    ],
+  },
+  {
+    name: "m3p2-node-fs-async",
+    specifier: "./m3p2-node-fs-async.ts",
+    id: "fixture:m3p2-node-fs-async",
+    text: m3p2FsAsyncSource,
+    deps: [
+      ["node:fs", runtime + "fs.ts"],
+      ["node:fs/promises", runtime + "fs-promises.ts"],
+      ["node:async_hooks", runtime + "async-hooks.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:process", nodeProcessModule],
+      ["node:stream/promises", runtime + "stream-promises.ts"],
+      ["node:events", runtime + "events.ts"],
+    ],
+  },
+  {
+    name: "m3p3-node-process-tty",
+    specifier: "./m3p3-node-process-tty.ts",
+    id: "fixture:m3p3-node-process-tty",
+    text: m3p3ProcessTtySource,
+    deps: [
+      ["node:child_process", runtime + "child-process.ts"],
+      ["node:tty", runtime + "tty.ts"],
+      ["node:events", runtime + "events.ts"],
+      ["node:readline", runtime + "readline.ts"],
+      ["node:stream", runtime + "stream.ts"],
+      ["node:fs", runtime + "fs.ts"],
+    ],
+  },
+  {
+    name: "m3p3-readline",
+    specifier: "./m3p3-readline.ts",
+    id: "fixture:m3p3-readline",
+    text: m3p3ReadlineSource,
+    deps: [
+      ["node:readline", runtime + "readline.ts"],
+      ["node:readline/promises", runtime + "readline-promises.ts"],
+      ["node:stream", runtime + "stream.ts"],
+    ],
+  },
+  {
+    name: "m3p4-typed",
+    specifier: "./m3p4-typed.ts",
+    id: "fixture:m3p4-typed",
+    text: m3p4TypedSource,
+    deps: [sqliteDep],
+  },
+  {
+    name: "m3p4-untyped",
+    specifier: "./m3p4-untyped.ts",
+    id: "fixture:m3p4-untyped",
+    text: m3p4UntypedSource,
+    deps: [sqliteDep],
+  },
+  {
+    name: "m3p4-node-sqlite",
+    specifier: "./m3p4-node-sqlite.ts",
+    id: "fixture:m3p4-node-sqlite",
+    text: m3p4MixedSource,
+    deps: [
+      sqliteDep,
+      ["node:fs", runtime + "fs.ts"],
+      ["node:url", runtime + "url.ts"],
+    ],
+  },
+  {
+    name: "m3p5-compression",
+    specifier: "./m3p5-compression.ts",
+    id: "fixture:m3p5-compression",
+    text: m3p5CompressionSource,
+    deps: [["node:zlib", runtime + "zlib-public.ts"], ...streamDeps],
+  },
+  {
+    name: "m3p5-stdio",
+    specifier: "./m3p5-stdio.ts",
+    id: "fixture:m3p5-stdio",
+    text: m3p5StdioSource,
+    deps: [
+      ["node:process", runtime + "process-stdio.ts"],
+      ["node:readline", runtime + "readline.ts"],
+      ...streamDeps,
+    ],
+  },
+  {
+    name: "m3p5-crypto",
+    specifier: "./m3p5-crypto.ts",
+    id: "fixture:m3p5-crypto",
+    text: stripTypeScriptTypes(m3p5CryptoSource),
+    deps: [["node:crypto", runtime + "crypto-streams.ts"], ...streamDeps],
+  },
+];
+
+const m1m2Cases = coreCases.filter(
+  (entry) => entry.name.startsWith("m1") || entry.name.startsWith("m2"),
+);
+const m3Cases = coreCases.filter((entry) => entry.name.startsWith("m3"));
+
+function nodeM1M2SuiteImage(): string {
+  const dispatcher = generalRunDispatcher(m1m2Cases);
+  return sharedFixtureImage(
+    "node-m1m2-suite",
+    [
+      dispatcher,
+      m1p3TypedEventsHelper,
+      ...m1m2Cases.map((entry) => entry.text),
+    ],
+    () => {
+      let general: readonly string[] | undefined;
+      const built = prepareHostedFixture(
+        dispatcher,
+        "node-m1m2-suite",
+        [
+          ["node:process", nodeProcessModule],
+          ...m1m2Cases.map(({ specifier, id }): [string, string] => [
+            specifier,
+            id,
+          ]),
+        ],
+        [
+          parseFixtureModule(typedEventsHelperId, m1p3TypedEventsHelper),
+          parseFixtureModule(capturedModuleFixtureId, "export default 42;"),
+          ...m1m2Cases.map(({ id, text, deps }) =>
+            parseFixtureModule(id, text, deps),
+          ),
+        ],
+        [],
+        [{ module: typedEventsHelperId, namespace: "typed-events-fixture" }],
+        {
+          nodeEventLoop: true,
+          managedBytes: 134217728,
+          allocationCapacity: 1048576,
+          onGeneralFallback(modules) {
+            general = modules;
+          },
+        },
+      );
+      assert.ok(general !== undefined, "expected the general path");
+      assert.ok(
+        !general.includes(runtime + "web-network.ts"),
+        "Web networking must stay out of non-networking Node programs",
+      );
+      assert.ok(
+        general.includes("fixture:m1p3-events"),
+        "events fixture must compile on the general path",
+      );
+      assert.ok(
+        !general.includes(typedEventsHelperId),
+        "typed events helper must remain typed",
+      );
+      assert.ok(general.includes(runtime + "url.ts"));
+      assert.ok(
+        !general.includes(runtime + "path-cwd.ts"),
+        "path-cwd must remain typed",
+      );
+      assert.ok(general.includes(runtime + "util.ts"));
+      assert.ok(
+        !general.includes(runtime + "buffer.ts"),
+        "node:buffer must remain typed",
+      );
+      assert.ok(general.includes(runtime + "timers-promises.ts"));
+      assert.ok(
+        !general.includes(runtime + "process-host.ts"),
+        "process-host must remain typed",
+      );
+      assert.ok(general.includes(runtime + "stream.ts"));
+      assert.ok(general.includes(runtime + "test.ts"));
+      return built;
+    },
+  );
+}
+
+function nodeM3SuiteImage(): string {
+  const dispatcher = generalRunDispatcher(m3Cases);
+  return sharedFixtureImage(
+    "node-m3-suite",
+    [dispatcher, ...m3Cases.map((entry) => entry.text)],
+    () => {
+      let general: readonly string[] | undefined;
+      const built = prepareHostedFixture(
+        dispatcher,
+        "node-m3-suite",
+        [
+          ["node:process", nodeProcessModule],
+          ...m3Cases.map(({ specifier, id }): [string, string] => [
+            specifier,
+            id,
+          ]),
+        ],
+        m3Cases.map(({ id, text, deps }) => parseFixtureModule(id, text, deps)),
+        [],
+        [],
+        {
+          nodeEventLoop: true,
+          managedBytes: 134217728,
+          allocationCapacity: 1048576,
+          onGeneralFallback(modules) {
+            general = modules;
+          },
+        },
+      );
+      assert.ok(general !== undefined, "expected the general path");
+      assert.ok(
+        !general.includes(runtime + "web-network.ts"),
+        "Web networking must stay out of an async filesystem program",
+      );
+      return built;
+    },
+  );
+}
+
+/** Run one M1–M3 Node API case natively in its own isolated LLDB process using
+ * its shared cached suite binary (`node-m1m2-suite` or `node-m3-suite`). */
+export function runNodeCoreSuiteCase(caseName: NodeCoreSuiteCaseName): void {
+  const binary = caseName.startsWith("m3")
+    ? nodeM3SuiteImage()
+    : nodeM1M2SuiteImage();
+  runNativeSuiteCase(binary, [caseName], { cleanup: true });
+}
