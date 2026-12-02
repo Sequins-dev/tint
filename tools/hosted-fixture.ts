@@ -326,7 +326,8 @@ function restoreX64RuntimeUnit(
       readonly file: string;
       readonly unit: CompiledX64RuntimeUnit;
     };
-    if (entry.file !== file) return undefined;
+    const expected = basename(file);
+    if (entry.file !== expected && entry.file !== file) return undefined;
     return { ok: true, value: entry.unit };
   } catch {
     return undefined;
@@ -335,7 +336,7 @@ function restoreX64RuntimeUnit(
 function storeX64RuntimeUnit(file: string, unit: CompiledX64RuntimeUnit): void {
   mkdirSync(dirname(file), { recursive: true });
   const staging = file + "." + process.pid + ".tmp";
-  writeFileSync(staging, serialize({ file, unit }));
+  writeFileSync(staging, serialize({ file: basename(file), unit }));
   renameSync(staging, file);
 }
 const sharedX64RuntimeUnits = new Map<string, CompiledX64RuntimeUnitResult>();
