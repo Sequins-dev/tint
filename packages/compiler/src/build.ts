@@ -283,6 +283,38 @@ export interface BuildRequest extends ModuleRequest {
     inputs: RuntimeUnitInputs,
     compile: () => CompiledRuntimeUnitsResult,
   ) => CompiledRuntimeUnitsResult;
+  /** Shares the program-independent Linux x86-64 generational runtime unit
+   * between builds, analogous to `runtimeUnits` on AArch64. */
+  readonly x64RuntimeUnit?: (
+    inputs: X64RuntimeUnitInputs,
+    compile: () => CompiledX64RuntimeUnitResult,
+  ) => CompiledX64RuntimeUnitResult;
+}
+/** Compiled Linux x86-64 generational runtime unit, independent of the
+ * program and of per-build workspace capacities. */
+export interface CompiledX64RuntimeUnit {
+  readonly native: X64Module;
+  readonly lines: readonly SourceLineRange[];
+  readonly functionNames: ReadonlyMap<string, string>;
+  readonly parameterNames: ReadonlyMap<string, string>;
+  readonly entry: number;
+}
+export type CompiledX64RuntimeUnitResult =
+  | { readonly ok: true; readonly value: CompiledX64RuntimeUnit }
+  | {
+      readonly ok: false;
+      readonly error: {
+        readonly stage: string;
+        readonly message: string;
+        readonly module?: string;
+      };
+    };
+/** Everything the Linux x86-64 generational runtime unit is compiled from. */
+export interface X64RuntimeUnitInputs {
+  /** The target and build options the unit reads, encoded as one string. */
+  readonly key: string;
+  /** The runtime and memory modules' import closure. */
+  readonly modules: readonly SourceModule[];
 }
 /** The allocator and runtime of a hosted build. They are compiled from their
  * own sources and the build options in `RuntimeUnitInputs.key`, never from
@@ -458,6 +490,89 @@ function withoutX64Patcher(module: X64Module): X64Module {
       : { relativeFixups: module.relativeFixups }),
   };
 }
+function x64RuntimeUnitKey(
+  request: BuildRequest,
+  target: NativeTarget,
+  forceFarReach: boolean,
+): string {
+  return (
+    target.name +
+    "\n" +
+    request.runtimeModule +
+    "\n" +
+    request.memoryModule +
+    "\n" +
+    (request.optimization ?? "basic") +
+    "\n" +
+    (request.debugSymbols === true ? "debug-symbols" : "") +
+    "\n" +
+    (request.signposts === true ? "signposts" : "") +
+    "\n" +
+    (forceFarReach ? "far-reach" : "") +
+    "\n" +
+    String(request.maxSpecializations ?? 4096)
+  );
+}
+function compileX64RuntimeUnit(
+  request: BuildRequest,
+  target: NativeTarget,
+  forceFarReach: boolean,
+  modules: readonly SourceModule[],
+): CompiledX64RuntimeUnitResult {
+  request.report("runtime");
+  const hostBindings = x64CollectorBindings(request.memoryModule);
+  for (const binding of parallelCollectorBindings(request)) {
+    if (binding === undefined) throw "collector binding invariant";
+    hostBindings.push(binding);
+  }
+  const loweredRuntime = compileX64HostedProgram(
+    {
+      modules,
+      entry: request.runtimeModule,
+      start: "initializeGenerationalRuntime",
+      exports: ["initializeGenerationalRuntime"],
+      runtimes: [{ module: request.memoryModule, namespace: "native-memory" }],
+      hostBindings,
+      closedProgram: true,
+      optimization: request.optimization ?? "basic",
+      debugSymbols: request.debugSymbols === true,
+      maxSpecializations: request.maxSpecializations ?? 4096,
+    },
+    target.hostABI,
+    {
+      runtime: true,
+      forceFarReach,
+      ...(request.signposts === true
+        ? { signposts: collectorSignpostNames(request) }
+        : {}),
+    },
+  );
+  if (!loweredRuntime.ok)
+    return {
+      ok: false,
+      error: {
+        stage: "runtime " + loweredRuntime.error.stage,
+        message: loweredRuntime.error.message,
+      },
+    };
+  const entry =
+    loweredRuntime.native.functions[loweredRuntime.invocation]?.offset;
+  if (entry === undefined)
+    return {
+      ok: false,
+      error: { stage: "runtime", message: "missing collector initializer" },
+    };
+  return {
+    ok: true,
+    value: {
+      native: withoutX64Patcher(loweredRuntime.native),
+      lines: loweredRuntime.lines,
+      functionNames: loweredRuntime.functionNames,
+      parameterNames: loweredRuntime.parameterNames,
+      entry,
+    },
+  };
+}
 /** Validate the memory policy and compile the Linux x86-64 runtime and
  * program. Native services are linked by linkX64Program. */
 export function compileX64Program(
@@ -588,57 +703,26 @@ export function compileX64Program(
         ok: false,
         error: { stage: "memory-policy", message: invalid },
       };
-    request.report("runtime");
-    const hostBindings = x64CollectorBindings(request.memoryModule);
-    for (const binding of parallelCollectorBindings(request)) {
-      if (binding === undefined) throw "collector binding invariant";
-      hostBindings.push(binding);
-    }
-    const loweredRuntime = compileX64HostedProgram(
-      {
-        modules: runtimeModules(request),
-        entry: request.runtimeModule,
-        start: "initializeGenerationalRuntime",
-        exports: ["initializeGenerationalRuntime"],
-        runtimes: [
-          { module: request.memoryModule, namespace: "native-memory" },
-        ],
-        hostBindings,
-        closedProgram: true,
-        optimization: request.optimization ?? "basic",
-        debugSymbols: request.debugSymbols === true,
-        maxSpecializations: request.maxSpecializations ?? 4096,
-      },
-      target.hostABI,
-      {
-        runtime: true,
-        forceFarReach,
-        ...(request.signposts === true
-          ? { signposts: collectorSignpostNames(request) }
-          : {}),
-      },
-    );
-    if (!loweredRuntime.ok)
-      return {
-        ok: false,
-        error: {
-          stage: "runtime " + loweredRuntime.error.stage,
-          message: loweredRuntime.error.message,
-        },
-      };
-    const entry =
-      loweredRuntime.native.functions[loweredRuntime.invocation]?.offset;
-    if (entry === undefined)
-      return {
-        ok: false,
-        error: { stage: "runtime", message: "missing collector initializer" },
-      };
+    const modules = runtimeModules(request);
+    const share = request.x64RuntimeUnit;
+    const unit =
+      share === undefined
+        ? compileX64RuntimeUnit(request, target, forceFarReach, modules)
+        : share(
+            {
+              key: x64RuntimeUnitKey(request, target, forceFarReach),
+              modules,
+            },
+            () =>
+              compileX64RuntimeUnit(request, target, forceFarReach, modules),
+          );
+    if (!unit.ok) return { ok: false, error: unit.error };
     runtime = {
-      native: withoutX64Patcher(loweredRuntime.native),
-      lines: loweredRuntime.lines,
-      functionNames: loweredRuntime.functionNames,
-      parameterNames: loweredRuntime.parameterNames,
-      entry,
+      native: unit.value.native,
+      lines: unit.value.lines,
+      functionNames: unit.value.functionNames,
+      parameterNames: unit.value.parameterNames,
+      entry: unit.value.entry,
       controlBytes: request.controlBytes,
       allocationCapacity: request.allocationCapacity,
       rootCapacity: request.rootCapacity,

@@ -6,7 +6,7 @@
 // strictly on the typed side of the partition boundary.
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
-import { prepareHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import {
   workerFixtureOptions,
@@ -391,46 +391,65 @@ function projectionSuite(): string {
       ] as [string, string][],
     },
   ];
-  let partition: readonly string[] | undefined;
-  suiteBinary = prepareHostedFixture(
-    generalImportDispatcher(cases),
+  const dispatcher = generalImportDispatcher(cases);
+  suiteBinary = sharedFixtureImage(
     "realm-array-projection-suite",
     [
-      ["node:process", nodeProcessModule],
-      ...cases.map(({ specifier, id }): [string, string] => [specifier, id]),
+      dispatcher,
+      trustedSource,
+      sharedTrustedSource,
+      ...cases.map((entry) => entry.text),
     ],
-    [
-      parseFixtureModule(trusted, trustedSource),
-      parseFixtureModule(sharedTrusted, sharedTrustedSource),
-      ...cases.map(({ id, text, deps }) => parseFixtureModule(id, text, deps)),
-    ],
-    [],
-    [
-      {
-        module: trusted,
-        namespace: "trusted-array-projection",
-        retainedExports: [],
-      },
-      {
-        module: sharedTrusted,
-        namespace: "trusted-shared-projection",
-        retainedExports: [],
-      },
-      ...workerFixtureRuntimes,
-    ],
-    {
-      ...workerFixtureOptions([]),
-      managedBytes: 67108864,
-      allocationCapacity: 1048576,
-      onGeneralFallback(modules) {
-        partition = modules;
-      },
+    () => {
+      let partition: readonly string[] | undefined;
+      const built = prepareHostedFixture(
+        dispatcher,
+        "realm-array-projection-suite",
+        [
+          ["node:process", nodeProcessModule],
+          ...cases.map(({ specifier, id }): [string, string] => [
+            specifier,
+            id,
+          ]),
+        ],
+        [
+          parseFixtureModule(trusted, trustedSource),
+          parseFixtureModule(sharedTrusted, sharedTrustedSource),
+          ...cases.map(({ id, text, deps }) =>
+            parseFixtureModule(id, text, deps),
+          ),
+        ],
+        [],
+        [
+          {
+            module: trusted,
+            namespace: "trusted-array-projection",
+            retainedExports: [],
+          },
+          {
+            module: sharedTrusted,
+            namespace: "trusted-shared-projection",
+            retainedExports: [],
+          },
+          ...workerFixtureRuntimes,
+        ],
+        {
+          ...workerFixtureOptions([]),
+          managedBytes: 67108864,
+          allocationCapacity: 1048576,
+          onGeneralFallback(modules) {
+            partition = modules;
+          },
+        },
+      );
+      assert.ok(partition !== undefined, "expected general fallback");
+      assert.ok(
+        !partition.includes(trusted) && !partition.includes(sharedTrusted),
+        "trusted projection modules must stay typed: " +
+          JSON.stringify(partition),
+      );
+      return built;
     },
-  );
-  assert.ok(partition !== undefined, "expected general fallback");
-  assert.ok(
-    !partition.includes(trusted) && !partition.includes(sharedTrusted),
-    "trusted projection modules must stay typed: " + JSON.stringify(partition),
   );
   return suiteBinary;
 }

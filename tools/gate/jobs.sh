@@ -86,6 +86,31 @@ workspace_tests() {
   check_group check-memory memory memory --shard="$1"
 }
 
+# Pre-compiles heavy host-independent sharedFixtureImage suites and shared
+# runtime units into $gate_output/fixture-cache for downstream native shards.
+native_prebuild() {
+  prebuild_cache="$gate_output/fixture-cache"
+  prebuild_tmp="$gate_output/fixture-prebuild-tmp"
+  prebuild_images="$gate_output/native-images.jsonl"
+  mkdir -p "$prebuild_cache" "$prebuild_tmp"
+  prebuild_status=0
+  TINT_GATE_NATIVE_IMAGES="$prebuild_images" \
+    gate_step_timeout=${TINT_GATE_NATIVE_TIMEOUT:-1800} \
+    run_step native-prebuild watchdog env -u TZ \
+    TINT_BUILD_ONLY=defer-admission \
+    TINT_FIXTURE_CACHE_DIRECTORY="$prebuild_cache" \
+    TINT_FIXTURE_TMPDIR="$prebuild_tmp" \
+    node tools/gate/prebuild-native.ts || prebuild_status=$?
+  rm -rf "$prebuild_tmp"
+  rm -f "$prebuild_cache"/lock-*
+  node tools/gate/native-fixture.ts "$prebuild_images"
+  if [ "$prebuild_status" -ne 0 ]; then
+    echo "prebuild=$prebuild_status"
+    exit "$prebuild_status"
+  fi
+  echo "prebuild=0"
+}
+
 # The native fixtures build and launch images under the gate's memory slots
 # and launch lock (see docs/validation-gate.md).
 native_checks() {

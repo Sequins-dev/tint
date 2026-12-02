@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
-import { verifyHostedFixture } from "./hosted-fixture.ts";
+import {
+  prepareHostedFixture,
+  sharedFixtureImage,
+  verifyHostedFixtureImage,
+} from "./hosted-fixture.ts";
 
 const source = `
 import vm, { Script, createContext, isContext, runInContext, runInNewContext, runInThisContext, compileFunction, constants } from "node:vm";
@@ -49,23 +53,26 @@ test("VM contexts and compilation match Node", () => {
 });
 
 test("VM contexts and compilation use the native program realm", () => {
-  verifyHostedFixture(
-    source,
-    "m2p2-node-vm",
-    [["node:vm", "node:vm"]],
-    [],
-    [],
-    [],
-    {
-      allowJit: true,
-      trustedExecutableCode: true,
-      nodeVm: true,
-      optimization: "compact",
-      runtimeEntry: "initializeGenerationalRuntime",
-      managedBytes: 268435456,
-      allocationCapacity: 8388608,
-      rootCapacity: 16384,
-      stackBytes: 16777216,
-    },
+  const image = sharedFixtureImage("m2p2-node-vm", [source], () =>
+    prepareHostedFixture(
+      source,
+      "m2p2-node-vm",
+      [["node:vm", "node:vm"]],
+      [],
+      [],
+      [],
+      {
+        allowJit: true,
+        trustedExecutableCode: true,
+        nodeVm: true,
+        optimization: "compact",
+        runtimeEntry: "initializeGenerationalRuntime",
+        managedBytes: 268435456,
+        allocationCapacity: 8388608,
+        rootCapacity: 16384,
+        stackBytes: 16777216,
+      },
+    ),
   );
+  verifyHostedFixtureImage(image, "m2p2-node-vm");
 });

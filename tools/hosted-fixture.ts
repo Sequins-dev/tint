@@ -37,8 +37,11 @@ import {
   type BuildRequest,
   type CompiledRuntimeUnits,
   type CompiledRuntimeUnitsResult,
+  type CompiledX64RuntimeUnit,
+  type CompiledX64RuntimeUnitResult,
   type ImageOperationRange,
   type RuntimeUnitInputs,
+  type X64RuntimeUnitInputs,
 } from "@tint/compiler/build";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
@@ -206,7 +209,8 @@ function restoreRuntimeUnits(
       readonly file: string;
       readonly units: Omit<CompiledRuntimeUnits, "allocatorSource">;
     };
-    if (entry.file !== file) return undefined;
+    const expected = basename(file);
+    if (entry.file !== expected && entry.file !== file) return undefined;
     return {
       ok: true,
       value: { ...entry.units, allocatorSource: inputs.allocator },
@@ -220,7 +224,7 @@ function storeRuntimeUnits(file: string, units: CompiledRuntimeUnits): void {
   mkdirSync(dirname(file), { recursive: true });
   const staging = file + "." + process.pid + ".tmp";
   const { allocatorSource: _source, ...stored } = units;
-  writeFileSync(staging, serialize({ file, units: stored }));
+  writeFileSync(staging, serialize({ file: basename(file), units: stored }));
   renameSync(staging, file);
 }
 let currentWorkspace:
@@ -286,6 +290,94 @@ function shareRuntimeUnits(
   return units;
 }
 
+function x64RuntimeUnitFile(inputs: X64RuntimeUnitInputs): string | undefined {
+  const directory = fixtureCacheDirectory();
+  const identity = snapshotSyntax.get(inputs.modules[0]?.module ?? {});
+  if (
+    directory === undefined ||
+    identity === undefined ||
+    !inputs.modules.every(
+      (source) => snapshotSyntax.get(source.module) === identity,
+    )
+  )
+    return undefined;
+  const key = createHash("sha256")
+    .update(
+      JSON.stringify([
+        "tint-fixture-x64-runtime-unit-v1",
+        identity,
+        fixtureTarget.name,
+        inputs.key,
+        inputs.modules.map((source) => [
+          source.id,
+          [...source.dependencies].sort(),
+        ]),
+      ]),
+    )
+    .digest("hex");
+  return join(directory, "x64-runtime-unit-" + key + ".v8");
+}
+function restoreX64RuntimeUnit(
+  file: string,
+): CompiledX64RuntimeUnitResult | undefined {
+  if (!existsSync(file)) return undefined;
+  try {
+    const entry = deserialize(readFileSync(file)) as {
+      readonly file: string;
+      readonly unit: CompiledX64RuntimeUnit;
+    };
+    const expected = basename(file);
+    if (entry.file !== expected && entry.file !== file) return undefined;
+    return { ok: true, value: entry.unit };
+  } catch {
+    return undefined;
+  }
+}
+function storeX64RuntimeUnit(file: string, unit: CompiledX64RuntimeUnit): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const staging = file + "." + process.pid + ".tmp";
+  writeFileSync(staging, serialize({ file: basename(file), unit }));
+  renameSync(staging, file);
+}
+const sharedX64RuntimeUnits = new Map<string, CompiledX64RuntimeUnitResult>();
+function shareX64RuntimeUnit(
+  inputs: X64RuntimeUnitInputs,
+  compile: () => CompiledX64RuntimeUnitResult,
+): CompiledX64RuntimeUnitResult {
+  const parts = [inputs.key];
+  for (const source of inputs.modules) {
+    let syntax = syntaxIds.get(source.module);
+    if (syntax === undefined) {
+      syntax = nextSyntaxId++;
+      syntaxIds.set(source.module, syntax);
+    }
+    const dependencies = [...source.dependencies]
+      .map(([specifier, id]) => specifier + ">" + id)
+      .sort();
+    parts.push(source.id + "#" + syntax + ":" + dependencies.join(","));
+  }
+  const key = parts.join("\n");
+  const shared = sharedX64RuntimeUnits.get(key);
+  if (shared !== undefined) {
+    fixtureCacheStatistics.shared++;
+    return shared;
+  }
+  const file = x64RuntimeUnitFile(inputs);
+  const restored = file === undefined ? undefined : restoreX64RuntimeUnit(file);
+  if (restored !== undefined) {
+    fixtureCacheStatistics.restored++;
+    sharedX64RuntimeUnits.set(key, restored);
+    return restored;
+  }
+  fixtureCacheStatistics.compiled++;
+  const unit = compile();
+  if (unit.ok) {
+    sharedX64RuntimeUnits.set(key, unit);
+    if (file !== undefined) storeX64RuntimeUnit(file, unit.value);
+  }
+  return unit;
+}
+
 /** Copy an image and its build records (manifest, source, run records) to a
  * new path. A copied manifest names the copied source; the image bytes, and
  * so the manifest's image hash, are unchanged. */
@@ -324,18 +416,25 @@ export function sharedFixtureImage(
     .filter(
       ([variable]) =>
         variable.startsWith("TINT_") &&
+        !variable.startsWith("TINT_CI_") &&
         !variable.startsWith("TINT_GATE_") &&
         !variable.startsWith("TINT_FIXTURE_") &&
         variable !== "TINT_BUILD_ONLY" &&
-        variable !== "TINT_KEEP_NATIVE",
+        variable !== "TINT_KEEP_NATIVE" &&
+        variable !== "TINT_NATIVE_TARGET" &&
+        variable !== "TINT_NATIVE_RUNNER" &&
+        variable !== "TINT_X64_HOSTED_RUNNER" &&
+        variable !== "TINT_X64_RUNNER_TEST" &&
+        variable !== "TINT_X64_SCALAR_RUNNER",
     )
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const id = createHash("sha256")
     .update(
       JSON.stringify([
-        "tint-fixture-image-v1",
+        "tint-fixture-image-v2",
         captureWorkspace().identity.sha256,
         fixtureTarget.name,
+        nativeTimeZonePath(),
         name,
         key,
         environment,
@@ -979,7 +1078,12 @@ function buildHostedFixture(
   const buildRequest: BuildRequest = {
     ...observation.request,
     ...request,
-    ...(fixtureCache() ? { runtimeUnits: shareRuntimeUnits } : {}),
+    ...(fixtureCache()
+      ? {
+          runtimeUnits: shareRuntimeUnits,
+          x64RuntimeUnit: shareX64RuntimeUnit,
+        }
+      : {}),
     target: fixtureTarget,
     ...(options.optimization === undefined
       ? {}
@@ -1296,16 +1400,16 @@ export function prepareHostedFixture(
   return path;
 }
 
-export function verifyHostedFixture(
-  ...args: Parameters<typeof buildHostedFixture>
+export function verifyHostedFixtureImage(
+  path: string,
+  name: string,
+  nodeWorkerLibrary = false,
 ): string {
-  const name = args[1];
-  const path = prepareHostedFixture(...args);
   const mode = process.env.TINT_BUILD_ONLY;
   if (mode === "defer-admission") return path;
   if (mode === "1") {
     // Admit build-only Darwin images before callers launch their own LLDB.
-    if (fixtureTarget.os === "darwin" && args[6]?.nodeWorkerLibrary !== true)
+    if (fixtureTarget.os === "darwin" && !nodeWorkerLibrary)
       admitDarwinFixture(path);
   } else
     try {
@@ -1333,4 +1437,16 @@ export function verifyHostedFixture(
         rmSync(dirname(path), { recursive: true, force: true });
     }
   return path;
+}
+
+export function verifyHostedFixture(
+  ...args: Parameters<typeof buildHostedFixture>
+): string {
+  const name = args[1];
+  const path = prepareHostedFixture(...args);
+  return verifyHostedFixtureImage(
+    path,
+    name,
+    args[6]?.nodeWorkerLibrary === true,
+  );
 }

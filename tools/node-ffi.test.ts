@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 import test, { after } from "node:test";
 import ts from "typescript";
 import { prepareHostedFixture, verifyHostedFixture } from "./hosted-fixture.ts";
+import { admitDarwinFixture } from "./native-admission.ts";
 import {
   buildDynamicLibrary,
   withDynamicLibrary as withSharedDynamicLibrary,
@@ -702,13 +702,41 @@ function combinedDynamicLibrary(): string {
   const dir = stableScratchDirectory("node-ffi-combined-library");
   const library = buildDynamicLibrary(
     dir,
-    wideLibrary + callbackLibrary + generalCallerLibrary,
+    wideLibrary + callbackLibrary + generalCallerLibrary + abortLibrary,
   );
   assert.ok(library, "clang is required");
   sharedLibraryDir = dir;
   sharedLibraryPath = library;
   return library;
 }
+
+const abortProbesId = "node-ffi-abort-probes.d.ts";
+const abortProbesSpecifier = "tint:c/ffi-abort-probes";
+const callbackAbortSource = `
+import ffi from "node:ffi";
+import process, { argv } from "node:process";
+import { tint_untracked_callback } from "${abortProbesSpecifier}";
+const mode = argv[2];
+const library = argv[3];
+const { lib, functions } = ffi.dlopen(library, {
+  tint_invoke_int: { arguments: ["pointer"], return: "int32" },
+  tint_invoke_thread: { arguments: ["pointer"] },
+});
+if (mode === "thread" || mode === "untracked") {
+  const callback = lib.registerCallback(() => { throw new Error("unexpected callback body"); });
+  if (mode === "thread") functions.tint_invoke_thread(callback);
+  else tint_untracked_callback(Number(callback));
+} else {
+  const callback = lib.registerCallback({ return: "int32" }, () => {
+    if (mode === "throw") throw new Error("callback throw");
+    if (mode === "promise") return Promise.resolve(1);
+    if (mode === "fraction") return 1.5;
+    return 2 ** 40;
+  });
+  functions.tint_invoke_int(callback);
+}
+process.exitCode = 42;
+`;
 
 let generalSuiteBinary: string | undefined;
 function nodeFfiGeneralSuite(): string {
@@ -776,7 +804,19 @@ function nodeFfiGeneralSuite(): string {
         ["node:ffi", nodeFfiModule],
       ] as [string, string][],
     },
+    {
+      name: "callback-abort",
+      specifier: "./callback-abort.ts",
+      id: "fixture:node-ffi-callback-abort",
+      text: callbackAbortSource,
+      deps: [
+        ["node:ffi", nodeFfiModule],
+        ["node:process", nodeProcessModule],
+        [abortProbesSpecifier, abortProbesId],
+      ] as [string, string][],
+    },
   ];
+  const library = combinedDynamicLibrary();
   let general: readonly string[] | undefined;
   generalSuiteBinary = prepareHostedFixture(
     generalImportDispatcher(cases),
@@ -792,6 +832,32 @@ function nodeFfiGeneralSuite(): string {
       allowJit: true,
       managedBytes: 67108864,
       allocationCapacity: 1048576,
+      foreignDeclarations: [
+        {
+          id: abortProbesId,
+          text: `declare module "${abortProbesSpecifier}" {
+            import type { Address } from "tint:ffi";
+            export function tint_untracked_callback(pointer: Address<void>): void;
+          }`,
+          manifest: [
+            {
+              module: abortProbesSpecifier,
+              darwin: {
+                name: library,
+                optional: false,
+                currentVersion: 0,
+                compatibilityVersion: 0,
+              },
+              linux: {
+                name: library,
+                optional: false,
+                currentVersion: 0,
+                compatibilityVersion: 0,
+              },
+            },
+          ],
+        },
+      ],
       onGeneralFallback(modules) {
         general = modules;
       },
@@ -1068,131 +1134,48 @@ export function run() {
 );
 
 test("node:ffi aborts before returning invalid callbacks to C", () => {
-  assert.ok(
-    withDynamicLibrary((library) => {
-      const id = "node-ffi-abort-probes.d.ts";
-      const specifier = "tint:c/ffi-abort-probes";
-      const prior = process.env.TINT_BUILD_ONLY;
-      process.env.TINT_BUILD_ONLY = "1";
-      let binary: string;
-      try {
-        binary = verifyHostedFixture(
-          `import ffi from "node:ffi";
-import { argv } from "node:process";
-import { tint_untracked_callback } from "${specifier}";
-export function run() {
-  const mode = argv[1];
-  const { lib, functions } = ffi.dlopen(${JSON.stringify(library)}, {
-    tint_invoke_int: { arguments: ["pointer"], return: "int32" },
-    tint_invoke_thread: { arguments: ["pointer"] },
-  });
-  if (mode === "thread" || mode === "untracked") {
-    const callback = lib.registerCallback(() => { throw new Error("unexpected callback body"); });
-    if (mode === "thread") functions.tint_invoke_thread(callback);
-    else tint_untracked_callback(Number(callback));
-  } else {
-    const callback = lib.registerCallback({ return: "int32" }, () => {
-      if (mode === "throw") throw new Error("callback throw");
-      if (mode === "promise") return Promise.resolve(1);
-      if (mode === "fraction") return 1.5;
-      return 2 ** 40;
-    });
-    functions.tint_invoke_int(callback);
-  }
-  return 42;
-}`,
-          "node-ffi-callback-abort",
-          [
-            ["node:ffi", nodeFfiModule],
-            ["node:process", nodeProcessModule],
-            [specifier, id],
-          ],
-          [],
-          [],
-          [],
-          {
-            allowJit: true,
-            managedBytes: 67108864,
-            allocationCapacity: 1048576,
-            foreignDeclarations: [
-              {
-                id,
-                text: `declare module "${specifier}" {
-              import type { Address } from "tint:ffi";
-              export function tint_untracked_callback(pointer: Address<void>): void;
-            }`,
-                manifest: [
-                  {
-                    module: specifier,
-                    darwin: {
-                      name: library,
-                      optional: false,
-                      currentVersion: 0,
-                      compatibilityVersion: 0,
-                    },
-                    linux: {
-                      name: library,
-                      optional: false,
-                      currentVersion: 0,
-                      compatibilityVersion: 0,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-        );
-      } finally {
-        if (prior === undefined) delete process.env.TINT_BUILD_ONLY;
-        else process.env.TINT_BUILD_ONLY = prior;
-      }
-      if (prior === "1") return true;
-      const expected: readonly [string, string][] = [
-        ["throw", "Callbacks cannot throw an exception"],
-        ["promise", "Callbacks cannot return promises"],
-        ["fraction", "Callback returned invalid value for declared FFI type"],
-        [
-          "thread",
-          "Callbacks can only be invoked on the system thread they were created on",
-        ],
-        ["untracked", "node:ffi callback outside an FFI transition"],
-        ["overflow", "Callback returned invalid value for declared FFI type"],
-      ];
-      try {
-        const artifact = nativeArtifact(
-          nativeFixtureTarget().name,
-          binary,
-          binary + ".manifest.json",
-        );
-        const results = runNativeBatch(
-          expected.map(([mode]) => ({
-            artifact,
-            args: [mode],
-          })),
-        );
-        writeFileSync(
-          binary + ".run.json",
-          JSON.stringify(results, null, 2) + "\n",
-        );
-        for (const [index, [, message]] of expected.entries()) {
-          const result = results[index];
-          assert.ok(
-            result?.kind === "signaled" && result.signal === "SIGABRT",
-            JSON.stringify(result),
-          );
-          assert.ok(
-            (result.stdout + result.stderr).includes(message),
-            JSON.stringify(result),
-          );
-        }
-      } finally {
-        if (process.env.TINT_KEEP_NATIVE !== "1")
-          rmSync(dirname(binary), { recursive: true, force: true });
-      }
-      return true;
-    }, abortLibrary),
-    "clang is required",
+  const binary = nodeFfiGeneralSuite();
+  if (process.env.TINT_BUILD_ONLY === "1") return;
+  const library = combinedDynamicLibrary();
+  const target = nativeFixtureTarget();
+  if (target.os === "darwin") admitDarwinFixture(binary);
+  const expected: readonly [string, string][] = [
+    ["throw", "Callbacks cannot throw an exception"],
+    ["promise", "Callbacks cannot return promises"],
+    ["fraction", "Callback returned invalid value for declared FFI type"],
+    [
+      "thread",
+      "Callbacks can only be invoked on the system thread they were created on",
+    ],
+    ["untracked", "node:ffi callback outside an FFI transition"],
+    ["overflow", "Callback returned invalid value for declared FFI type"],
+  ];
+  const artifact = nativeArtifact(
+    target.name,
+    binary,
+    binary + ".manifest.json",
   );
+  const results = runNativeBatch(
+    expected.map(([mode]) => ({
+      artifact,
+      args: ["callback-abort", mode, library],
+    })),
+  );
+  writeFileSync(
+    binary + ".callback-abort.run.json",
+    JSON.stringify(results, null, 2) + "\n",
+  );
+  for (const [index, [, message]] of expected.entries()) {
+    const result = results[index];
+    assert.ok(
+      result?.kind === "signaled" && result.signal === "SIGABRT",
+      JSON.stringify(result),
+    );
+    assert.ok(
+      (result.stdout + result.stderr).includes(message),
+      JSON.stringify(result),
+    );
+  }
 });
 
 test("node:ffi releases an unreachable library at the realm checkpoint", () => {

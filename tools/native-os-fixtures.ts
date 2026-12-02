@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { dirname } from "node:path";
-import { prepareHostedFixture, verifyHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import { admitDarwinFixture } from "./native-admission.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import {
@@ -136,24 +136,22 @@ export function run(): number {
  * rendering also changed during that launch. */
 export function verifyOsFixture(): string {
   const name = "node-os";
-  const args: Parameters<typeof verifyHostedFixture> = [
-    osFixtureSource(),
-    name,
-    osFixtureDependencies(),
-    [],
-    [],
-    [],
-    {
+  const source = osFixtureSource();
+  const dependencies = osFixtureDependencies();
+  const path = sharedFixtureImage(name, [source, dependencies], () =>
+    prepareHostedFixture(source, name, dependencies, [], [], [], {
       requireTyped: true,
       managedBytes: 4194304,
       allocationCapacity: 65536,
-    },
-  ];
+    }),
+  );
   const mode = process.env.TINT_BUILD_ONLY;
-  if (mode === "1" || mode === "defer-admission")
-    return verifyHostedFixture(...args);
+  if (mode === "defer-admission") return path;
+  if (mode === "1") {
+    if (nativeFixtureTarget().os === "darwin") admitDarwinFixture(path);
+    return path;
+  }
 
-  const path = prepareHostedFixture(...args);
   const results: NativeResult[] = [];
   try {
     const target = nativeFixtureTarget();

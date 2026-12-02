@@ -1,7 +1,10 @@
 // The Atomics intrinsics over native shared blocks, run natively: shared
 // and ordinary views, width-exact read-modify-writes, notify and wait
 // authority, and the waits that complete without parking.
-import { verifyHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
+import { admitDarwinFixture } from "./native-admission.ts";
+import { nativeFixtureTarget } from "./native-host-target.ts";
+import { runNativeSuiteCase } from "./native-suite-runner.ts";
 import type { NativeHostBinding } from "@tint/compiler/native";
 
 const memory = "packages/native-runtime/src/intrinsics/memory.ts";
@@ -40,8 +43,7 @@ const hostBindings: readonly NativeHostBinding[] = [
   },
 ];
 export function verifyAtomicsFixture(): string {
-  return verifyHostedFixture(
-    `
+  const source = `
   import {cpuPause} from 'spin';
   import {createNativeSharedBlockService,nativeSharedMemoryHost,nativeSharedAtomicMemoryHost} from 'service';
   import {createObject,createCallableObject,createErrorRealm,installAtomicsIntrinsics,installTypedArrayIntrinsics,setProperty,bigIntFromString,bigIntToString,viewBigIntValue,installSharedArrayBufferIntrinsics,installDataViewIntrinsics,installArrayBufferIntrinsics,createDataProperty,viewObjectValue,callObjectValue,constructObject,getProperty,detachArrayBuffer,type OrdinaryObject,type ScriptPropertyKey,type ObjectHooks} from 'object';
@@ -197,52 +199,64 @@ export function verifyAtomicsFixture(): string {
     if(!asyncUnsupported)return 63;
     return 42;
   }
-  `,
-    "atomics-v3",
-    [
-      ["service", "packages/native-runtime/src/shared-blocks.ts"],
-      ["object", object],
-      ["spin", spin],
-    ],
-    [],
-    [
-      { module: object, name: "viewObjectValue", operation: "view" },
-      { module: object, name: "viewSymbolValue", operation: "view" },
-      { module: object, name: "viewBigIntValue", operation: "view" },
-    ],
-    [
+  `;
+  const path = sharedFixtureImage("atomics-v3", [source], () =>
+    prepareHostedFixture(
+      source,
+      "atomics-v3",
+      [
+        ["service", "packages/native-runtime/src/shared-blocks.ts"],
+        ["object", object],
+        ["spin", spin],
+      ],
+      [],
+      [
+        { module: object, name: "viewObjectValue", operation: "view" },
+        { module: object, name: "viewSymbolValue", operation: "view" },
+        { module: object, name: "viewBigIntValue", operation: "view" },
+      ],
+      [
+        {
+          module: spin,
+          namespace: "native-spin-hint",
+          retainedExports: ["cpuPause"],
+        },
+        {
+          module: memory,
+          namespace: "native-memory",
+          retainedExports: ["mapMemory", "unmapMemory"],
+        },
+        {
+          module: shared,
+          namespace: "shared-primitives-fixture",
+          retainedExports: hostBindings
+            .filter((binding) => binding.module === shared)
+            .map((binding) => binding.name),
+        },
+        {
+          module: object,
+          namespace: "ordinary-object",
+          retainedExports: [
+            "viewObjectValue",
+            "viewSymbolValue",
+            "viewBigIntValue",
+          ],
+        },
+      ],
       {
-        module: spin,
-        namespace: "native-spin-hint",
-        retainedExports: ["cpuPause"],
+        managedBytes: 16777216,
+        allocationCapacity: 262144,
+        runtimeEntry: "initializeGenerationalRuntime",
+        hostBindings,
       },
-      {
-        module: memory,
-        namespace: "native-memory",
-        retainedExports: ["mapMemory", "unmapMemory"],
-      },
-      {
-        module: shared,
-        namespace: "shared-primitives-fixture",
-        retainedExports: hostBindings
-          .filter((binding) => binding.module === shared)
-          .map((binding) => binding.name),
-      },
-      {
-        module: object,
-        namespace: "ordinary-object",
-        retainedExports: [
-          "viewObjectValue",
-          "viewSymbolValue",
-          "viewBigIntValue",
-        ],
-      },
-    ],
-    {
-      managedBytes: 16777216,
-      allocationCapacity: 262144,
-      runtimeEntry: "initializeGenerationalRuntime",
-      hostBindings,
-    },
+    ),
   );
+  const mode = process.env.TINT_BUILD_ONLY;
+  if (mode === "defer-admission") return path;
+  if (mode === "1") {
+    if (nativeFixtureTarget().os === "darwin") admitDarwinFixture(path);
+    return path;
+  }
+  runNativeSuiteCase(path, [], { cleanup: true });
+  return path;
 }

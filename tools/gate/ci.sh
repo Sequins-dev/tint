@@ -5,7 +5,7 @@
 # unpacking. See docs/validation-gate.md.
 set -eu
 usage() {
-  echo 'Usage: ci.sh static|bootstrap [TARGET]|fixpoint|tests SHARD|native SHARD|test262-host|test262' >&2
+  echo 'Usage: ci.sh static|bootstrap [TARGET]|fixpoint|tests SHARD|native-prebuild|native SHARD|test262-host|test262' >&2
   exit 2
 }
 job=${1:-}
@@ -136,9 +136,22 @@ case "$job" in
     find_test262
     workspace_tests "$1"
     ;;
+  native-prebuild)
+    # Any 16 GiB host cross-compiles heavy sharedFixtureImage suites and
+    # runtime units for TINT_NATIVE_TARGET into a verified fixture-cache bundle.
+    test "$#" -eq 0 || usage
+    run_step build unlocked pnpm build
+    echo build=0
+    native_prebuild
+    pack fixture-cache "$gate_output" fixture-cache
+    ;;
   native)
     test "$#" -eq 1 || usage
     unpack_build
+    if [ -n "${TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256:-}" ]; then
+      unpack fixture-cache "$TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256" "$gate_output"
+      export TINT_FIXTURE_CACHE_DIRECTORY="$gate_output/fixture-cache"
+    fi
     native_checks "$1"
     ;;
   test262-host)

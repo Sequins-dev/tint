@@ -47,6 +47,11 @@ interface RoundSlotFactsEntry {
   remaining: number;
 }
 
+interface CachedClosureWrites {
+  readonly targets: ReadonlyMap<number, KnownClosure>;
+  readonly unknown: ReadonlySet<number>;
+}
+
 const maxRoundMemoEntries = 4096;
 const maxRoundMemoSlots = 262144;
 
@@ -138,6 +143,8 @@ export function devirtualizeClosureCalls(
       liveIds.add(id);
     };
     const slotNonDeadRead = new Uint8Array(fn.slots.length);
+    const refLoads: number[] = [];
+    const refStores: number[] = [];
     for (const block of fn.blocks) {
       if (block === undefined) throw "closure block invariant";
       if (slotRec !== undefined && block.exception !== undefined)
@@ -161,21 +168,28 @@ export function devirtualizeClosureCalls(
           visitInstructionOperands(op, markNonStore);
         if (op.kind === "function-new") {
           fnNewResultTarget.set(op.id, op.target);
-        } else if (slotRec !== undefined && blockRec !== undefined) {
-          if (op.kind === "record-new") {
-            blockRec.set(op.id, op.record);
-          } else if (
-            op.kind === "reference-wrap" ||
-            op.kind === "reference-value"
-          ) {
-            const rec = blockRec.get(op.value);
-            if (rec !== undefined) blockRec.set(op.id, rec);
-          } else if (op.kind === "store") {
-            const rec = blockRec.get(op.value);
-            const cur = slotRec[op.slot] ?? -2;
-            if (rec === undefined) slotRec[op.slot] = -2;
-            else if (cur === -1) slotRec[op.slot] = rec;
-            else if (cur !== rec) slotRec[op.slot] = -2;
+        } else {
+          if (op.kind === "load" && fn.slots[op.slot] === "reference") {
+            refLoads.push(op.slot, op.id);
+          } else if (op.kind === "store" && fn.slots[op.slot] === "reference") {
+            refStores.push(op.slot, op.value);
+          }
+          if (slotRec !== undefined && blockRec !== undefined) {
+            if (op.kind === "record-new") {
+              blockRec.set(op.id, op.record);
+            } else if (
+              op.kind === "reference-wrap" ||
+              op.kind === "reference-value"
+            ) {
+              const rec = blockRec.get(op.value);
+              if (rec !== undefined) blockRec.set(op.id, rec);
+            } else if (op.kind === "store") {
+              const rec = blockRec.get(op.value);
+              const cur = slotRec[op.slot] ?? -2;
+              if (rec === undefined) slotRec[op.slot] = -2;
+              else if (cur === -1) slotRec[op.slot] = rec;
+              else if (cur !== rec) slotRec[op.slot] = -2;
+            }
           }
         }
       }
@@ -183,34 +197,38 @@ export function devirtualizeClosureCalls(
     }
     // Propagate live-read slots backwards through `store slot=B value=(load A)`
     // so dead stores of a devirtualized `function-new` into an unread slot do
-    // not keep the original closure target falsely live.
-    let liveChanged = true;
-    while (liveChanged) {
-      liveChanged = false;
-      for (const block of fn.blocks) {
-        if (block === undefined) throw "closure block invariant";
-        for (const op of block.instructions) {
-          if (op === undefined) throw "closure instruction invariant";
-          if (
-            op.kind === "load" &&
-            liveIds.has(op.id) &&
-            slotNonDeadRead[op.slot] === 0
-          ) {
-            slotNonDeadRead[op.slot] = 1;
+    // not keep the original closure target falsely live. Only reference slots
+    // can carry `function-new` values, and we skip the fixed point whenever
+    // every local `function-new` target is already known live.
+    let needLiveFixpoint = false;
+    for (const [id, target] of fnNewResultTarget) {
+      if (liveIds.has(id)) usedFnNewTarget[target] = 1;
+      else if (usedFnNewTarget[target] === 0) needLiveFixpoint = true;
+    }
+    if (needLiveFixpoint) {
+      let liveChanged = true;
+      while (liveChanged) {
+        liveChanged = false;
+        for (let i = 0; i < refLoads.length; i += 2) {
+          const slot = refLoads[i] ?? 0;
+          const id = refLoads[i + 1] ?? 0;
+          if (slotNonDeadRead[slot] === 0 && liveIds.has(id)) {
+            slotNonDeadRead[slot] = 1;
             liveChanged = true;
-          } else if (
-            op.kind === "store" &&
-            slotNonDeadRead[op.slot] === 1 &&
-            !liveIds.has(op.value)
-          ) {
-            liveIds.add(op.value);
+          }
+        }
+        for (let i = 0; i < refStores.length; i += 2) {
+          const slot = refStores[i] ?? 0;
+          const val = refStores[i + 1] ?? 0;
+          if (slotNonDeadRead[slot] === 1 && !liveIds.has(val)) {
+            liveIds.add(val);
             liveChanged = true;
           }
         }
       }
-    }
-    for (const [id, target] of fnNewResultTarget) {
-      if (liveIds.has(id)) usedFnNewTarget[target] = 1;
+      for (const [id, target] of fnNewResultTarget) {
+        if (liveIds.has(id)) usedFnNewTarget[target] = 1;
+      }
     }
     if (slotRec === undefined || blockRec === undefined) continue;
     const envSlotRec = slotRec;
@@ -645,7 +663,8 @@ export function devirtualizeClosureCalls(
     hasClosureSource = new Uint8Array(fnCount),
     hasFunctionEnv = new Uint8Array(fnCount),
     activeRecordWriters: FunctionIR[] = [],
-    staticUnknownFields = new Set<number>();
+    staticUnknownFields = new Set<number>(),
+    staticUnknownParams = new Set<number>();
   if (closedRecords) {
     for (let id = 0; id < fnCount; id++) {
       const fn = module.functions[id];
@@ -661,13 +680,93 @@ export function devirtualizeClosureCalls(
       }
     }
   }
+  function isClosureSlot(type: ScalarType | "void" | undefined): boolean {
+    return type === "reference" || type === "optional-reference";
+  }
+  function reachableRoundConsumer(fn: FunctionIR): boolean {
+    return (
+      fn.exported ||
+      fn.scriptEntry !== undefined ||
+      usedFnNewTarget[fn.id] !== 0 ||
+      directCalledTarget[fn.id] !== 0
+    );
+  }
+  // A function can only return a KnownClosure if every `return` block returns
+  // a value traceable through `reference-wrap`/`reference-value` to a
+  // `function-new`, closed reference `record-read`, reference-returning direct
+  // `call`, or closure-slot `load`.
+  const closureReturners: FunctionIR[] = [];
+  const isClosureReturner = new Uint8Array(fnCount);
+  if (closedRecords) {
+    for (const fn of module.functions) {
+      if (
+        fn === undefined ||
+        fn.import === true ||
+        !isClosureSlot(fn.returnType)
+      )
+        continue;
+      let sawReturn = false;
+      let possible = true;
+      for (const block of fn.blocks) {
+        if (block === undefined) throw "closure block invariant";
+        const term = block.terminator;
+        if (term.kind !== "return") continue;
+        sawReturn = true;
+        if (term.value === undefined) {
+          possible = false;
+          break;
+        }
+        let wanted = term.value;
+        let foundSource = false;
+        for (let i = block.instructions.length - 1; i >= 0; i--) {
+          const op = block.instructions[i];
+          if (op === undefined) throw "closure instruction invariant";
+          if (instructionResult(op) !== wanted) continue;
+          if (op.kind === "reference-wrap" || op.kind === "reference-value") {
+            wanted = op.value;
+            continue;
+          }
+          if (
+            (op.kind === "function-new" && eligible(op.target)) ||
+            (op.kind === "record-read" &&
+              isClosedRecord(op.record) &&
+              isReferenceField(op.record, op.field)) ||
+            (op.kind === "load" && isClosureSlot(fn.slots[op.slot])) ||
+            (op.kind === "call" &&
+              module.functions[op.target] !== undefined &&
+              module.functions[op.target]?.import !== true &&
+              isClosureSlot(module.functions[op.target]?.returnType))
+          ) {
+            foundSource = true;
+          }
+          break;
+        }
+        if (!foundSource) {
+          possible = false;
+          break;
+        }
+      }
+      if (sawReturn && possible) {
+        closureReturners.push(fn);
+        isClosureReturner[fn.id] = 1;
+      }
+    }
+  }
+  const hasLocalFnNew = new Uint8Array(fnCount);
+  const fieldReaders = new Map<number, number[]>();
+  const returnCallers = new Map<number, number[]>();
+  let anyIndirectOrDeadEnv = false;
   for (const fn of module.functions) {
     if (fn === undefined) throw "closure function invariant";
     let callsIndirect = false,
       closureSource = false,
+      localFnNew = false,
       functionEnv = false,
       writesRefField = false,
-      callsDirectOnly = false;
+      callsDirectOnly = false,
+      callsClosureReturner = false;
+    const seenFields = closedRecords ? new Set<number>() : undefined;
+    const seenCallees = closedRecords ? new Set<number>() : undefined;
     if (isDirectOnlyInternal[fn.id] === 1) {
       for (const param of fn.parameters) {
         const type = param === undefined ? undefined : fn.slots[param];
@@ -685,24 +784,35 @@ export function devirtualizeClosureCalls(
           isClosedRecord(term.record) &&
           isReferenceField(term.record, term.field)
         ) {
-          if (term.operation === "read") closureSource = true;
-          else writesRefField = true;
+          if (term.operation === "read") {
+            closureSource = true;
+            if (seenFields !== undefined)
+              seenFields.add(term.record * 65536 + term.field);
+          } else writesRefField = true;
         }
       }
       for (const op of block.instructions) {
         if (op === undefined) throw "closure instruction invariant";
-        if (op.kind === "call" && isDirectOnlyInternal[op.target] === 1)
-          callsDirectOnly = true;
-        if (op.kind === "function-new" && eligible(op.target))
+        if (op.kind === "call") {
+          if (isDirectOnlyInternal[op.target] === 1) callsDirectOnly = true;
+          if (op.id !== undefined && isClosureReturner[op.target] === 1) {
+            callsClosureReturner = true;
+            if (seenCallees !== undefined) seenCallees.add(op.target);
+          }
+        }
+        if (op.kind === "function-new" && eligible(op.target)) {
           closureSource = true;
-        else if (op.kind === "function-environment") functionEnv = true;
+          localFnNew = true;
+        } else if (op.kind === "function-environment") functionEnv = true;
         else if (
           op.kind === "record-read" &&
           isClosedRecord(op.record) &&
           isReferenceField(op.record, op.field)
-        )
+        ) {
           closureSource = true;
-        else if (
+          if (seenFields !== undefined)
+            seenFields.add(op.record * 65536 + op.field);
+        } else if (
           op.kind === "call-indirect" &&
           op.scriptArguments === undefined
         )
@@ -721,13 +831,45 @@ export function devirtualizeClosureCalls(
         }
       }
     }
-    if (callsDirectOnly) directCallers.push(fn);
-    if (callsIndirect) hasCallIndirect[fn.id] = 1;
-    if (closureSource) hasClosureSource[fn.id] = 1;
-    if (functionEnv) hasFunctionEnv[fn.id] = 1;
-    if (writesRefField) {
-      if (closureSource) activeRecordWriters.push(fn);
+    if (localFnNew) hasLocalFnNew[fn.id] = 1;
+    const isDirectCaller = callsDirectOnly && reachableRoundConsumer(fn);
+    if (isDirectCaller) {
+      if (closureSource || callsClosureReturner) directCallers.push(fn);
       else {
+        // Functions with neither local closure sources nor calls to closure
+        // returners can only pass unknown values to direct-only callees.
+        for (const block of fn.blocks) {
+          if (block === undefined) throw "closure block invariant";
+          for (const op of block.instructions) {
+            if (op === undefined) throw "closure instruction invariant";
+            if (op.kind !== "call" || isDirectOnlyInternal[op.target] !== 1)
+              continue;
+            const callee = module.functions[op.target];
+            if (callee === undefined) continue;
+            for (let k = 0; k < op.arguments.length; k++) {
+              const pSlot = callee.parameters[k];
+              if (pSlot !== undefined && isClosureSlot(callee.slots[pSlot]))
+                staticUnknownParams.add(op.target * 65536 + k);
+            }
+          }
+        }
+      }
+    }
+    if (callsIndirect) {
+      hasCallIndirect[fn.id] = 1;
+      anyIndirectOrDeadEnv = true;
+    }
+    if (closureSource) hasClosureSource[fn.id] = 1;
+    if (functionEnv) {
+      hasFunctionEnv[fn.id] = 1;
+      if (closedRecords && closureSource) anyIndirectOrDeadEnv = true;
+    }
+    const isActiveWriter =
+      writesRefField && closureSource && reachableRoundConsumer(fn);
+    if (writesRefField) {
+      if (closureSource) {
+        if (isActiveWriter) activeRecordWriters.push(fn);
+      } else {
         // Functions with no closure sources can only write unknown values
         // into every reference field they initialize or store.
         for (const block of fn.blocks) {
@@ -759,7 +901,30 @@ export function devirtualizeClosureCalls(
         }
       }
     }
+    if (
+      closedRecords &&
+      (isDirectCaller ||
+        isActiveWriter ||
+        isClosureReturner[fn.id] === 1 ||
+        callsIndirect ||
+        (functionEnv && closureSource))
+    ) {
+      if (seenFields !== undefined)
+        for (const key of seenFields) {
+          const list = fieldReaders.get(key);
+          if (list === undefined) fieldReaders.set(key, [fn.id]);
+          else list.push(fn.id);
+        }
+      if (seenCallees !== undefined)
+        for (const callee of seenCallees) {
+          const list = returnCallers.get(callee);
+          if (list === undefined) returnCallers.set(callee, [fn.id]);
+          else list.push(fn.id);
+        }
+    }
   }
+  if (!anyIndirectOrDeadEnv && remarks === undefined)
+    return { module, visited, rewritten };
   let fieldTargets = new Map<number, KnownClosure>(),
     unknownFields = new Set<number>();
   function fieldTarget(
@@ -780,27 +945,12 @@ export function devirtualizeClosureCalls(
     const key = fnId * 65536 + paramIndex;
     return unknownParams.has(key) ? undefined : paramTargets.get(key);
   }
-  const closureReturners: FunctionIR[] = [];
-  if (closedRecords) {
-    for (const fn of module.functions) {
-      if (
-        fn !== undefined &&
-        fn.import !== true &&
-        (fn.returnType === "reference" ||
-          fn.returnType === "optional-reference")
-      )
-        closureReturners.push(fn);
-    }
-  }
   /** Slot facts of `fn` under the current field facts. Only `reference`
    * slots can hold a closure (function-new produces `reference`, call-indirect
    * requires `reference`). Propagates closures through both direct writes
    * (`function-new`, `record`/`record-cell` reads, `record-read`) and
    * slot-to-slot copies (`v = load sA; store sB v`) so environment-captured
    * imports copied into call temporaries devirtualize. */
-  function isClosureSlot(type: ScalarType | undefined): boolean {
-    return type === "reference" || type === "optional-reference";
-  }
   function slotFacts(fn: FunctionIR): SlotFacts | undefined {
     const targets = new Map<number, KnownClosure>(),
       unknown = new Set<number>(),
@@ -962,35 +1112,17 @@ export function devirtualizeClosureCalls(
   // slots (whole-function facts) and earlier field facts, so a closure
   // copied from one environment into another (a function declaration
   // captured by value) stays known; facts only grow, to a fixpoint.
-  const consumerCount = new Uint8Array(module.functions.length);
-  function reachableRoundConsumer(fn: FunctionIR): boolean {
-    return (
-      fn.exported ||
-      fn.scriptEntry !== undefined ||
-      usedFnNewTarget[fn.id] !== 0 ||
-      directCalledTarget[fn.id] !== 0
-    );
-  }
-  if (closedRecords) {
-    for (const fn of directCallers)
-      if (fn !== undefined && reachableRoundConsumer(fn))
-        consumerCount[fn.id] = (consumerCount[fn.id] ?? 0) + 1;
-    for (const fn of activeRecordWriters)
-      if (fn !== undefined && reachableRoundConsumer(fn))
-        consumerCount[fn.id] = (consumerCount[fn.id] ?? 0) + 1;
-    for (const fn of closureReturners)
-      if (fn !== undefined)
-        consumerCount[fn.id] = (consumerCount[fn.id] ?? 0) + 1;
-  }
+  const roundUses = new Uint8Array(fnCount);
   // Within one propagation round, directCallers, activeRecordWriters, and
   // closureReturners read the same published epoch of field/param/return facts
-  // and write only to next-round maps. Memoize immutable slotFacts(fn) only
-  // for functions visited by >1 consumer, releasing after the final consumer
-  // and bounding live retention so RSS stays flat on large modules.
+  // and write only to their per-function cached contributions. Memoize
+  // immutable slotFacts(fn) only for functions visited by >1 consumer in the
+  // current round, releasing after the final consumer and bounding live
+  // retention so RSS stays flat on large modules.
   const roundMemo = new Map<number, RoundSlotFactsEntry>();
   let roundMemoSlots = 0;
   function roundSlotFacts(fn: FunctionIR): SlotFacts | undefined {
-    const uses = consumerCount[fn.id] ?? 0;
+    const uses = roundUses[fn.id] ?? 0;
     if (uses <= 1) return slotFacts(fn);
     const cached = roundMemo.get(fn.id);
     if (cached !== undefined) {
@@ -1021,28 +1153,127 @@ export function devirtualizeClosureCalls(
     }
     return facts;
   }
+  const emptyKnownClosureMap = new Map<number, KnownClosure>();
+  const cachedParamWrites = new Map<number, CachedClosureWrites>();
+  const cachedFieldWrites = new Map<number, CachedClosureWrites>();
+  const cachedReturnValues = new Map<number, KnownClosure>();
+  let dirtyFn = new Uint8Array(fnCount);
+  if (closedRecords) {
+    // On round 0, field/param/return facts are empty so any function without a
+    // local `function-new` can only write `undefined` to its target params and
+    // reference fields; seed those contributions without running `slotFacts`.
+    for (const fn of directCallers) {
+      if (fn === undefined || hasLocalFnNew[fn.id] === 1) continue;
+      const fnUnknown = new Set<number>();
+      for (const block of fn.blocks) {
+        if (block === undefined) throw "closure block invariant";
+        for (const op of block.instructions) {
+          if (op === undefined) throw "closure instruction invariant";
+          if (op.kind !== "call" || isDirectOnlyInternal[op.target] !== 1)
+            continue;
+          const callee = module.functions[op.target];
+          if (callee === undefined) continue;
+          for (let k = 0; k < op.arguments.length; k++) {
+            const pSlot = callee.parameters[k];
+            if (pSlot !== undefined && isClosureSlot(callee.slots[pSlot]))
+              fnUnknown.add(op.target * 65536 + k);
+          }
+        }
+      }
+      if (fnUnknown.size > 0)
+        cachedParamWrites.set(fn.id, {
+          targets: emptyKnownClosureMap,
+          unknown: fnUnknown,
+        });
+    }
+    for (const fn of activeRecordWriters) {
+      if (fn === undefined || hasLocalFnNew[fn.id] === 1) continue;
+      const fnUnknown = new Set<number>();
+      for (const block of fn.blocks) {
+        if (block === undefined) throw "closure block invariant";
+        for (const op of block.instructions) {
+          if (op === undefined) throw "closure instruction invariant";
+          if (op.kind !== "record-new" || !isClosedRecord(op.record)) continue;
+          const fields = recordLayouts[op.record]?.fields;
+          for (let field = 0; field < op.arguments.length; field++) {
+            const meta = fields?.[field];
+            if (meta?.type !== "reference") continue;
+            if (
+              op.arguments[field] === undefined &&
+              meta.stateOffset !== undefined
+            )
+              continue;
+            fnUnknown.add(op.record * 65536 + field);
+          }
+        }
+        const term = block.terminator;
+        if (
+          (term.kind === "record" || term.kind === "record-cell") &&
+          term.operation !== "read" &&
+          isClosedRecord(term.record) &&
+          isReferenceField(term.record, term.field)
+        )
+          fnUnknown.add(term.record * 65536 + term.field);
+      }
+      if (fnUnknown.size > 0)
+        cachedFieldWrites.set(fn.id, {
+          targets: emptyKnownClosureMap,
+          unknown: fnUnknown,
+        });
+    }
+  }
   for (let round = 0; closedRecords && round < 8; round++) {
     roundMemo.clear();
     roundMemoSlots = 0;
-    const nextParamTargets = new Map<number, KnownClosure>(),
-      nextUnknownParams = new Set<number>();
-    const writeParam = (key: number, known: KnownClosure | undefined): void => {
-      if (nextUnknownParams.has(key)) return;
-      const previous = nextParamTargets.get(key);
-      if (known === undefined) nextUnknownParams.add(key);
-      else if (previous === undefined) nextParamTargets.set(key, known);
-      else if (previous.target !== known.target) nextUnknownParams.add(key);
-    };
+    roundUses.fill(0);
+    for (const fn of directCallers)
+      if (
+        fn !== undefined &&
+        (round === 0 ? hasLocalFnNew[fn.id] === 1 : dirtyFn[fn.id] === 1)
+      )
+        roundUses[fn.id] = (roundUses[fn.id] ?? 0) + 1;
+    for (const fn of activeRecordWriters)
+      if (
+        fn !== undefined &&
+        (round === 0 ? hasLocalFnNew[fn.id] === 1 : dirtyFn[fn.id] === 1)
+      )
+        roundUses[fn.id] = (roundUses[fn.id] ?? 0) + 1;
+    for (const fn of closureReturners)
+      if (
+        fn !== undefined &&
+        (round === 0 ? hasLocalFnNew[fn.id] === 1 : dirtyFn[fn.id] === 1)
+      )
+        roundUses[fn.id] = (roundUses[fn.id] ?? 0) + 1;
     for (const fn of directCallers) {
       if (fn === undefined) throw "closure function invariant";
-      if (!reachableRoundConsumer(fn)) continue;
+      if (round === 0 ? hasLocalFnNew[fn.id] !== 1 : dirtyFn[fn.id] !== 1)
+        continue;
       const own = roundSlotFacts(fn);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
       const local = new Map<number, KnownClosure>(),
         stored = new Map<number, KnownClosure>(),
-        storedStamp = new Uint32Array(fn.slots.length);
+        storedStamp = new Uint32Array(fn.slots.length),
+        fnTargets = new Map<number, KnownClosure>(),
+        fnUnknown = new Set<number>();
+      const recordParam = (
+        key: number,
+        known: KnownClosure | undefined,
+      ): void => {
+        if (fnUnknown.has(key)) return;
+        if (known === undefined) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
+          return;
+        }
+        const previous = fnTargets.get(key);
+        if (previous === undefined) fnTargets.set(key, known);
+        else if (previous.target !== known.target) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
+        }
+      };
       let blockStamp = 0;
       for (const block of fn.blocks) {
         if (block === undefined) throw "closure block invariant";
@@ -1092,7 +1323,7 @@ export function devirtualizeClosureCalls(
                     isClosureSlot(callee.slots[pSlot])
                   ) {
                     const argId = op.arguments[k];
-                    writeParam(
+                    recordParam(
                       op.target * 65536 + k,
                       argId === undefined ? undefined : local.get(argId),
                     );
@@ -1103,28 +1334,38 @@ export function devirtualizeClosureCalls(
           }
         }
       }
+      cachedParamWrites.set(fn.id, { targets: fnTargets, unknown: fnUnknown });
     }
-    const nextTargets = new Map<number, KnownClosure>(),
-      nextUnknown = new Set<number>();
-    for (const key of staticUnknownFields)
-      if (key !== undefined) nextUnknown.add(key);
-    const writeField = (key: number, known: KnownClosure | undefined): void => {
-      if (nextUnknown.has(key)) return;
-      const previous = nextTargets.get(key);
-      if (known === undefined) nextUnknown.add(key);
-      else if (previous === undefined) nextTargets.set(key, known);
-      else if (previous.target !== known.target) nextUnknown.add(key);
-    };
     for (const fn of activeRecordWriters) {
       if (fn === undefined) throw "closure function invariant";
-      if (!reachableRoundConsumer(fn)) continue;
+      if (round === 0 ? hasLocalFnNew[fn.id] !== 1 : dirtyFn[fn.id] !== 1)
+        continue;
       const own = roundSlotFacts(fn);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
       const local = new Map<number, KnownClosure>(),
         stored = new Map<number, KnownClosure>(),
-        storedStamp = new Uint32Array(fn.slots.length);
+        storedStamp = new Uint32Array(fn.slots.length),
+        fnTargets = new Map<number, KnownClosure>(),
+        fnUnknown = new Set<number>();
+      const recordField = (
+        key: number,
+        known: KnownClosure | undefined,
+      ): void => {
+        if (fnUnknown.has(key)) return;
+        if (known === undefined) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
+          return;
+        }
+        const previous = fnTargets.get(key);
+        if (previous === undefined) fnTargets.set(key, known);
+        else if (previous.target !== known.target) {
+          fnTargets.delete(key);
+          fnUnknown.add(key);
+        }
+      };
       let blockStamp = 0;
       for (const block of fn.blocks) {
         if (block === undefined) throw "closure block invariant";
@@ -1166,7 +1407,7 @@ export function devirtualizeClosureCalls(
               const argument = op.arguments[field];
               if (argument === undefined && meta.stateOffset !== undefined)
                 continue;
-              writeField(
+              recordField(
                 op.record * 65536 + field,
                 argument === undefined ? undefined : local.get(argument),
               );
@@ -1180,17 +1421,19 @@ export function devirtualizeClosureCalls(
           isClosedRecord(term.record) &&
           isReferenceField(term.record, term.field)
         )
-          writeField(
+          recordField(
             term.record * 65536 + term.field,
             storedStamp[term.slot] === blockStamp
               ? stored.get(term.slot)
               : slotTarget(term.slot),
           );
       }
+      cachedFieldWrites.set(fn.id, { targets: fnTargets, unknown: fnUnknown });
     }
-    const nextReturnTargets = new Map<number, KnownClosure>();
     for (const fn of closureReturners) {
       if (fn === undefined) throw "closure function invariant";
+      if (round === 0 ? hasLocalFnNew[fn.id] !== 1 : dirtyFn[fn.id] !== 1)
+        continue;
       const own = roundSlotFacts(fn);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
@@ -1247,28 +1490,96 @@ export function devirtualizeClosureCalls(
           break;
         }
       }
-      if (valid && agreed !== undefined) nextReturnTargets.set(fn.id, agreed);
+      if (valid && agreed !== undefined) cachedReturnValues.set(fn.id, agreed);
+      else cachedReturnValues.delete(fn.id);
     }
-    let same =
-      nextTargets.size === fieldTargets.size &&
-      nextParamTargets.size === paramTargets.size &&
-      nextReturnTargets.size === returnTargets.size;
-    for (const [key, known] of nextTargets)
-      if (
-        fieldTargets.get(key)?.target !== known.target ||
-        nextUnknown.has(key) !== unknownFields.has(key)
-      )
-        same = false;
-    if (nextUnknown.size !== unknownFields.size) same = false;
-    for (const [key, known] of nextParamTargets)
-      if (
-        paramTargets.get(key)?.target !== known.target ||
-        nextUnknownParams.has(key) !== unknownParams.has(key)
-      )
-        same = false;
-    if (nextUnknownParams.size !== unknownParams.size) same = false;
-    for (const [key, known] of nextReturnTargets)
-      if (returnTargets.get(key)?.target !== known.target) same = false;
+    const nextParamTargets = new Map<number, KnownClosure>(),
+      nextUnknownParams = new Set<number>();
+    for (const key of staticUnknownParams)
+      if (key !== undefined) nextUnknownParams.add(key);
+    for (const fn of directCallers) {
+      if (fn === undefined) throw "closure function invariant";
+      const fnWrites = cachedParamWrites.get(fn.id);
+      if (fnWrites === undefined) continue;
+      for (const key of fnWrites.unknown)
+        if (key !== undefined) nextUnknownParams.add(key);
+      for (const [key, known] of fnWrites.targets) {
+        if (nextUnknownParams.has(key)) continue;
+        const previous = nextParamTargets.get(key);
+        if (previous === undefined) nextParamTargets.set(key, known);
+        else if (previous.target !== known.target) nextUnknownParams.add(key);
+      }
+    }
+    const nextTargets = new Map<number, KnownClosure>(),
+      nextUnknown = new Set<number>();
+    for (const key of staticUnknownFields)
+      if (key !== undefined) nextUnknown.add(key);
+    for (const fn of activeRecordWriters) {
+      if (fn === undefined) throw "closure function invariant";
+      const fnWrites = cachedFieldWrites.get(fn.id);
+      if (fnWrites === undefined) continue;
+      for (const key of fnWrites.unknown)
+        if (key !== undefined) nextUnknown.add(key);
+      for (const [key, known] of fnWrites.targets) {
+        if (nextUnknown.has(key)) continue;
+        const previous = nextTargets.get(key);
+        if (previous === undefined) nextTargets.set(key, known);
+        else if (previous.target !== known.target) nextUnknown.add(key);
+      }
+    }
+    const nextReturnTargets = new Map<number, KnownClosure>();
+    for (const [key, known] of cachedReturnValues)
+      nextReturnTargets.set(key, known);
+    const nextDirty = new Uint8Array(fnCount);
+    let anyFactChanged = false;
+    const markFieldChanged = (key: number): void => {
+      anyFactChanged = true;
+      const readers = fieldReaders.get(key);
+      if (readers !== undefined)
+        for (const id of readers) if (id !== undefined) nextDirty[id] = 1;
+    };
+    const markParamChanged = (key: number): void => {
+      anyFactChanged = true;
+      const fnId = Math.floor(key / 65536);
+      if (fnId >= 0 && fnId < fnCount) nextDirty[fnId] = 1;
+    };
+    const markReturnChanged = (callee: number): void => {
+      anyFactChanged = true;
+      const callers = returnCallers.get(callee);
+      if (callers !== undefined)
+        for (const id of callers) if (id !== undefined) nextDirty[id] = 1;
+    };
+    for (const [key, known] of nextTargets) {
+      const nextEff = nextUnknown.has(key) ? undefined : known.target;
+      const prevEff = unknownFields.has(key)
+        ? undefined
+        : fieldTargets.get(key)?.target;
+      if (nextEff !== prevEff) markFieldChanged(key);
+    }
+    for (const [key, known] of fieldTargets) {
+      if (nextTargets.has(key)) continue;
+      const prevEff = unknownFields.has(key) ? undefined : known.target;
+      if (prevEff !== undefined) markFieldChanged(key);
+    }
+    for (const [key, known] of nextParamTargets) {
+      const nextEff = nextUnknownParams.has(key) ? undefined : known.target;
+      const prevEff = unknownParams.has(key)
+        ? undefined
+        : paramTargets.get(key)?.target;
+      if (nextEff !== prevEff) markParamChanged(key);
+    }
+    for (const [key, known] of paramTargets) {
+      if (nextParamTargets.has(key)) continue;
+      const prevEff = unknownParams.has(key) ? undefined : known.target;
+      if (prevEff !== undefined) markParamChanged(key);
+    }
+    for (const [key, known] of nextReturnTargets) {
+      if (returnTargets.get(key)?.target !== known.target)
+        markReturnChanged(key);
+    }
+    for (const [key] of returnTargets) {
+      if (!nextReturnTargets.has(key)) markReturnChanged(key);
+    }
     // Discard any cached slot facts before advancing to the next fact epoch.
     roundMemo.clear();
     roundMemoSlots = 0;
@@ -1277,19 +1588,38 @@ export function devirtualizeClosureCalls(
     paramTargets = nextParamTargets;
     unknownParams = nextUnknownParams;
     returnTargets = nextReturnTargets;
-    if (same) break;
+    dirtyFn = nextDirty;
+    if (!anyFactChanged) break;
+  }
+  const liveSourceFn = new Uint8Array(fnCount);
+  for (let i = 0; i < fnCount; i++) liveSourceFn[i] = hasLocalFnNew[i] ?? 0;
+  if (closedRecords) {
+    for (const [key] of fieldTargets) {
+      if (unknownFields.has(key)) continue;
+      const readers = fieldReaders.get(key);
+      if (readers !== undefined)
+        for (const id of readers) if (id !== undefined) liveSourceFn[id] = 1;
+    }
+    for (const [key] of paramTargets) {
+      if (unknownParams.has(key)) continue;
+      const fnId = Math.floor(key / 65536);
+      if (fnId >= 0 && fnId < fnCount) liveSourceFn[fnId] = 1;
+    }
+    for (const [callee] of returnTargets) {
+      const callers = returnCallers.get(callee);
+      if (callers !== undefined)
+        for (const id of callers) if (id !== undefined) liveSourceFn[id] = 1;
+    }
   }
   const functions: FunctionIR[] = [];
   for (const fn of module.functions) {
     if (fn === undefined) throw "closure function invariant";
     const checkDeadEnv =
-      closedRecords &&
-      hasFunctionEnv[fn.id] === 1 &&
-      hasClosureSource[fn.id] === 1;
+      closedRecords && hasFunctionEnv[fn.id] === 1 && liveSourceFn[fn.id] === 1;
     if (
       !checkDeadEnv &&
       (hasCallIndirect[fn.id] !== 1 ||
-        (remarks === undefined && hasClosureSource[fn.id] !== 1))
+        (remarks === undefined && liveSourceFn[fn.id] !== 1))
     ) {
       functions.push(fn);
       continue;
