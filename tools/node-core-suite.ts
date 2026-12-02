@@ -292,9 +292,15 @@ export async function run(tint: boolean = true): Promise<number> {
   if (lines.join("") !== "item:7\nheading\n  { a: true }\n") return 4;
   const trace: string[] = [];
   const cancelled = setImmediate(() => trace.push("cancelled"));
+  if (cancelled.constructor?.name !== "Immediate") return 5;
   clearImmediate(cancelled);
   if (cancelled.hasRef()) return 5;
   const handle = after(() => trace.push("bad timeout"), 5000);
+  const handle2 = after(() => trace.push("bad timeout 2"), 5000);
+  if (handle.constructor?.name !== "Timeout" ||
+      Object.getPrototypeOf(handle) !== Object.getPrototypeOf(handle2) ||
+      handle.refresh !== handle2.refresh) return 6;
+  cancel(handle2);
   if (handle.unref() !== handle || handle.hasRef() || !handle.ref().hasRef() ||
       handle.refresh() !== handle) return 6;
   cancel(+handle);
@@ -320,11 +326,19 @@ export async function run(tint: boolean = true): Promise<number> {
       (await import("node:process")).default !== process) return 13;
   let fired = 0;
   const refreshed = await new Promise(resolve => {
-    const timer = after(() => { fired++; resolve(timer); }, 1);
+    const timer = after(() => {
+      fired++;
+      if (fired === 1) timer.refresh();
+      else resolve(timer);
+    }, 1);
   });
   refreshed.refresh();
   await delay(10);
-  if (fired !== 2 || !refreshed.hasRef()) return 14;
+  if (fired !== 3 || !refreshed.hasRef()) return 14;
+  cancel(refreshed);
+  refreshed.refresh();
+  await delay(5);
+  if (fired !== 3) return 14;
   const abortInterval = new AbortController();
   const pendingTicks = interval(5000, "unexpected", { signal: abortInterval.signal });
   const pendingTick = pendingTicks.next();

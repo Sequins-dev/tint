@@ -101,7 +101,9 @@ export interface PropertySpill<Value> {
   v14: Value | undefined;
   v15: Value | undefined;
 }
-/** Packed boolean flags stored in `OrdinaryObject.internalFlags`. */
+/** Packed boolean flags stored in the low 8 bits of `OrdinaryObject.internalFlags`.
+ * Bits 8..31 (24 signed bits via `>> 8`) hold an optional host handle tag (0 when
+ * absent), preserved across all bitwise flag updates. */
 export const objectFlagExtensible = 1;
 export const objectFlagDictionary = 2;
 export const objectFlagUsedAsPrototype = 4;
@@ -202,6 +204,8 @@ export interface OrdinaryRareSlots<Key, Value> {
   internalArrayChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
   /** Opaque host-owned digest lifetime slot, read only through a checked view. */
   internalCryptoDigest: unknown;
+  /** Host-owned timer slot (> 0 active slot, < 0 negated public timer ID after close/fire, 0 none). */
+  internalTimerId: number;
   readonly internalExecutionContext: ObjectExecutionContext<Value> | undefined;
 }
 /** Internal slots present only on specific builtin, exotic, error or host
@@ -829,6 +833,7 @@ export function ensureRareSlots<Key, Value>(
     internalDataAliases: undefined,
     internalArrayChildShape: undefined,
     internalCryptoDigest: undefined,
+    internalTimerId: 0,
     internalExecutionContext: undefined,
   };
   object.internalRareSlots = created;
@@ -1121,6 +1126,7 @@ function allocateObject<Key, Value>(
           internalDataAliases,
           internalArrayChildShape: undefined,
           internalCryptoDigest: undefined,
+          internalTimerId: 0,
           internalExecutionContext,
         };
   return {

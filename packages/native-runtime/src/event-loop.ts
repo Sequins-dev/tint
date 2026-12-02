@@ -1,6 +1,7 @@
 import { createJobQueue, drainJobs, enqueueJob } from "@tint/js-runtime/jobs";
 
 type Callback = () => void;
+type TagCallback = (tag: number) => void;
 type Entry = "callback" | "microtask";
 type HandleKind = "timeout" | "immediate" | "handle";
 
@@ -24,6 +25,31 @@ export interface EventLoopHandle {
   close(): void;
 }
 
+/** Zero-closure timer record owned by the event loop heap. Used by hot JS timer
+ * globals to avoid allocating a 4-closure EventLoopHandle per timer and to
+ * refresh deadlines in place without reallocation. */
+export interface EventLoopTimerRecord {
+  repeat: boolean;
+  delay: number;
+  callback: Callback | undefined;
+  dispatch: TagCallback | undefined;
+  tag: number;
+  deadline: number;
+  sequence: number;
+  index: number;
+  active: boolean;
+  referenced: boolean;
+}
+
+/** Zero-closure immediate record queued in the check phase. */
+export interface EventLoopImmediateRecord {
+  callback: Callback | undefined;
+  dispatch: TagCallback | undefined;
+  tag: number;
+  active: boolean;
+  referenced: boolean;
+}
+
 export interface EventLoop {
   monotonicTime(): number;
   idleTime(): number;
@@ -40,6 +66,43 @@ export interface EventLoop {
   clearTimeout(handle: EventLoopHandle | undefined): void;
   setInterval(callback: Callback, delay?: number): EventLoopHandle;
   clearInterval(handle: EventLoopHandle | undefined): void;
+  /** Lightweight closure-free timer/immediate operations for realm globals. */
+  scheduleTimeoutRecord(
+    callback: Callback,
+    delay: number | undefined,
+  ): EventLoopTimerRecord;
+  scheduleIntervalRecord(
+    callback: Callback,
+    delay: number | undefined,
+  ): EventLoopTimerRecord;
+  scheduleImmediateRecord(callback: Callback): EventLoopImmediateRecord;
+  scheduleTimeoutTag(
+    dispatch: TagCallback,
+    tag: number,
+    delay: number | undefined,
+  ): EventLoopTimerRecord;
+  scheduleIntervalTag(
+    dispatch: TagCallback,
+    tag: number,
+    delay: number | undefined,
+  ): EventLoopTimerRecord;
+  scheduleImmediateTag(
+    dispatch: TagCallback,
+    tag: number,
+  ): EventLoopImmediateRecord;
+  refTimerRecord(timer: EventLoopTimerRecord): void;
+  unrefTimerRecord(timer: EventLoopTimerRecord): void;
+  refreshTimerRecord(timer: EventLoopTimerRecord): boolean;
+  closeTimerRecord(timer: EventLoopTimerRecord): void;
+  /** Close a timer record and return it to the loop's bounded free pool.
+   * Callers must drop all references to `timer` after calling this. */
+  releaseTimerRecord(timer: EventLoopTimerRecord): void;
+  refImmediateRecord(item: EventLoopImmediateRecord): void;
+  unrefImmediateRecord(item: EventLoopImmediateRecord): void;
+  closeImmediateRecord(item: EventLoopImmediateRecord): void;
+  /** Close an immediate record and return it to the loop's bounded free pool.
+   * Callers must drop all references to `item` after calling this. */
+  releaseImmediateRecord(item: EventLoopImmediateRecord): void;
   checkpoint(entry: Entry): void;
   /** From inside a running callback: the checkpoint its return would run.
    * A callback that delivers several events runs it between them, as
@@ -48,18 +111,13 @@ export interface EventLoop {
   run(entry: Entry): void;
 }
 
-interface Timer {
-  readonly repeat: boolean;
-  readonly delay: number;
-  callback: Callback | undefined;
-  handle: EventLoopHandle | undefined;
-  deadline: number;
-  sequence: number;
-  index: number;
-}
-
 interface Phase {
   readonly callbacks: Callback[];
+  next: number;
+}
+
+interface ImmediatePhase {
+  readonly items: EventLoopImmediateRecord[];
   next: number;
 }
 
@@ -72,7 +130,7 @@ function timerDelay(delay: number | undefined): number {
   return Math.trunc(delay);
 }
 
-function earlier(a: Timer, b: Timer): boolean {
+function earlier(a: EventLoopTimerRecord, b: EventLoopTimerRecord): boolean {
   return (
     a.deadline < b.deadline ||
     (a.deadline === b.deadline && a.sequence < b.sequence)
@@ -83,9 +141,12 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
   const ticks = createJobQueue<undefined>();
   const pending = createPhase();
   const io = createPhase();
-  const check = createPhase();
+  const check: ImmediatePhase = { items: [], next: 0 };
   const close = createPhase();
-  const timers: Timer[] = [];
+  const timers: EventLoopTimerRecord[] = [];
+  const freeTimerRecords: EventLoopTimerRecord[] = [];
+  let firingTimer: EventLoopTimerRecord | undefined;
+  let firingTimerReleased = false;
   let nextSequence = 0;
   let refs = 0;
   let running = false;
@@ -105,18 +166,18 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
     return time;
   }
 
-  function timerAt(index: number): Timer {
+  function timerAt(index: number): EventLoopTimerRecord {
     const timer = timers[index];
     if (timer === undefined) throw "EVENT_LOOP_TIMER_HEAP";
     return timer;
   }
-  function place(index: number, timer: Timer): void {
+  function place(index: number, timer: EventLoopTimerRecord): void {
     timers[index] = timer;
     timer.index = index;
   }
-  function siftUp(index: number, timer: Timer): void {
+  function siftUp(index: number, timer: EventLoopTimerRecord): void {
     while (index > 0) {
-      const parent = Math.floor((index - 1) / 2);
+      const parent = (index - 1) >> 1;
       const candidate = timerAt(parent);
       if (!earlier(timer, candidate)) break;
       place(index, candidate);
@@ -124,7 +185,7 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
     }
     place(index, timer);
   }
-  function siftDown(index: number, timer: Timer): void {
+  function siftDown(index: number, timer: EventLoopTimerRecord): void {
     while (index * 2 + 1 < timers.length) {
       let child = index * 2 + 1;
       let candidate = timerAt(child);
@@ -139,35 +200,204 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
     }
     place(index, timer);
   }
-  function push(timer: Timer, deadline: number): void {
+  function siftAt(index: number, timer: EventLoopTimerRecord): void {
+    if (index > 0) {
+      const parent = timers[(index - 1) >> 1];
+      if (parent !== undefined && earlier(timer, parent)) {
+        siftUp(index, timer);
+        return;
+      }
+    }
+    siftDown(index, timer);
+  }
+  function push(timer: EventLoopTimerRecord, deadline: number): void {
     timer.deadline = deadline;
     timer.sequence = nextSequence++;
     const index = timers.length;
     timers.push(timer);
     siftUp(index, timer);
   }
-  function remove(timer: Timer): void {
+  function remove(timer: EventLoopTimerRecord): void {
     const index = timer.index;
     if (index < 0) return;
     const last = timers.pop();
     timer.index = -1;
     if (last === undefined) throw "EVENT_LOOP_TIMER_HEAP";
     if (last === timer) return;
-    const parent = timers[Math.floor((index - 1) / 2)];
-    if (parent !== undefined && earlier(last, parent)) siftUp(index, last);
-    else siftDown(index, last);
+    siftAt(index, last);
   }
 
-  function reference(kind: HandleKind, cancel: Callback): EventLoopHandle {
+  function createTimerRecord(
+    callback: Callback | undefined,
+    dispatch: TagCallback | undefined,
+    tag: number,
+    delay: number,
+    repeat: boolean,
+    deadline: number,
+  ): EventLoopTimerRecord {
+    refs++;
+    const reused = freeTimerRecords.pop();
+    const timer: EventLoopTimerRecord =
+      reused !== undefined
+        ? reused
+        : {
+            repeat,
+            delay,
+            callback,
+            dispatch,
+            tag,
+            deadline: 0,
+            sequence: 0,
+            index: -1,
+            active: true,
+            referenced: true,
+          };
+    if (reused !== undefined) {
+      timer.repeat = repeat;
+      timer.delay = delay;
+      timer.callback = callback;
+      timer.dispatch = dispatch;
+      timer.tag = tag;
+      timer.index = -1;
+      timer.active = true;
+      timer.referenced = true;
+    }
+    push(timer, deadline);
+    return timer;
+  }
+  function refTimerRecord(timer: EventLoopTimerRecord): void {
+    if (!timer.referenced) {
+      timer.referenced = true;
+      if (timer.active) refs++;
+    }
+  }
+  function unrefTimerRecord(timer: EventLoopTimerRecord): void {
+    if (timer.referenced) {
+      timer.referenced = false;
+      if (timer.active) refs--;
+    }
+  }
+  function closeTimerRecord(timer: EventLoopTimerRecord): void {
+    timer.callback = undefined;
+    timer.dispatch = undefined;
+    timer.tag = 0;
+    if (!timer.active) return;
+    timer.active = false;
+    if (timer.referenced) refs--;
+    remove(timer);
+  }
+  function releaseTimerRecord(timer: EventLoopTimerRecord): void {
+    closeTimerRecord(timer);
+    if (timer === firingTimer) {
+      firingTimerReleased = true;
+      return;
+    }
+    if (freeTimerRecords.length < 256) freeTimerRecords.push(timer);
+  }
+  function refreshTimerRecord(timer: EventLoopTimerRecord): boolean {
+    if (timer.callback === undefined && timer.dispatch === undefined)
+      return false;
+    const deadline = now() + timer.delay;
+    if (timer.index >= 0) {
+      timer.deadline = deadline;
+      timer.sequence = nextSequence++;
+      if (timers.length > 1) siftAt(timer.index, timer);
+    } else {
+      if (!timer.active) {
+        timer.active = true;
+        if (timer.referenced) refs++;
+      }
+      push(timer, deadline);
+    }
+    return true;
+  }
+
+  function createImmediateRecord(
+    callback: Callback | undefined,
+    dispatch: TagCallback | undefined,
+    tag: number,
+  ): EventLoopImmediateRecord {
+    refs++;
+    const item: EventLoopImmediateRecord = {
+      callback,
+      dispatch,
+      tag,
+      active: true,
+      referenced: true,
+    };
+    check.items.push(item);
+    return item;
+  }
+  function refImmediateRecord(item: EventLoopImmediateRecord): void {
+    if (!item.referenced && item.active) {
+      item.referenced = true;
+      refs++;
+    }
+  }
+  function unrefImmediateRecord(item: EventLoopImmediateRecord): void {
+    if (item.referenced) {
+      item.referenced = false;
+      if (item.active) refs--;
+    }
+  }
+  function closeImmediateRecord(item: EventLoopImmediateRecord): void {
+    if (!item.active) return;
+    item.active = false;
+    if (item.referenced) refs--;
+    item.callback = undefined;
+    item.dispatch = undefined;
+    item.tag = 0;
+  }
+  function releaseImmediateRecord(item: EventLoopImmediateRecord): void {
+    closeImmediateRecord(item);
+  }
+
+  function timerHandle(timer: EventLoopTimerRecord): EventLoopHandle {
+    const handle: EventLoopHandle = {
+      kind: "timeout",
+      ref: (): EventLoopHandle => {
+        refTimerRecord(timer);
+        return handle;
+      },
+      unref: (): EventLoopHandle => {
+        unrefTimerRecord(timer);
+        return handle;
+      },
+      hasRef: (): boolean => timer.referenced,
+      close: (): void => {
+        closeTimerRecord(timer);
+      },
+    };
+    return handle;
+  }
+  function immediateHandle(item: EventLoopImmediateRecord): EventLoopHandle {
+    const handle: EventLoopHandle = {
+      kind: "immediate",
+      ref: (): EventLoopHandle => {
+        refImmediateRecord(item);
+        return handle;
+      },
+      unref: (): EventLoopHandle => {
+        unrefImmediateRecord(item);
+        return handle;
+      },
+      hasRef: (): boolean => item.referenced && item.active,
+      close: (): void => {
+        closeImmediateRecord(item);
+      },
+    };
+    return handle;
+  }
+  function retainHandle(): EventLoopHandle {
     let active = true;
     let referenced = true;
     refs++;
     const handle: EventLoopHandle = {
-      kind,
+      kind: "handle",
       ref: (): EventLoopHandle => {
-        if (!referenced && (active || kind === "timeout")) {
+        if (!referenced && active) {
           referenced = true;
-          if (active) refs++;
+          refs++;
         }
         return handle;
       },
@@ -178,39 +408,16 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
         }
         return handle;
       },
-      hasRef: (): boolean => referenced && (active || kind === "timeout"),
+      hasRef: (): boolean => referenced && active,
       close: (): void => {
         if (!active) return;
         active = false;
         if (referenced) refs--;
-        cancel();
       },
     };
     return handle;
   }
-  function scheduleTimer(
-    callback: Callback,
-    delay: number,
-    repeat: boolean,
-    deadline: number,
-  ): EventLoopHandle {
-    const timer: Timer = {
-      repeat,
-      delay,
-      callback,
-      handle: undefined,
-      deadline: 0,
-      sequence: 0,
-      index: -1,
-    };
-    const handle = reference("timeout", (): void => {
-      timer.callback = undefined;
-      remove(timer);
-    });
-    timer.handle = handle;
-    push(timer, deadline);
-    return handle;
-  }
+
   function clearTimeout(handle: EventLoopHandle | undefined): void {
     if (handle !== undefined && handle.kind === "timeout") handle.close();
   }
@@ -245,19 +452,37 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
       const timer = timers[0];
       if (timer === undefined || timer.deadline > cutoff) return;
       const callback = timer.callback;
-      const handle = timer.handle;
-      if (callback === undefined || handle === undefined)
+      const dispatch = timer.dispatch;
+      const tag = timer.tag;
+      if (callback === undefined && dispatch === undefined)
         throw "EVENT_LOOP_TIMER_HEAP";
       // Repeating timers measure from callback start and run at most once
       // per phase. The cutoff is fixed even if the callback runs for a while.
       const started = timer.repeat ? now() : cutoff;
       remove(timer);
+      firingTimer = timer;
+      firingTimerReleased = false;
       try {
-        callback();
+        if (dispatch !== undefined) dispatch(tag);
+        else if (callback !== undefined) callback();
       } finally {
-        if (!timer.repeat) handle.close();
-        else if (timer.callback !== undefined)
+        const released = firingTimerReleased;
+        firingTimer = undefined;
+        firingTimerReleased = false;
+        if (!timer.repeat) {
+          // Keep active if the callback refreshed this timer back into the heap.
+          if (timer.index < 0 && timer.active) {
+            timer.active = false;
+            if (timer.referenced) refs--;
+          }
+        } else if (
+          timer.active &&
+          timer.index < 0 &&
+          (timer.callback !== undefined || timer.dispatch !== undefined)
+        )
           push(timer, started + timer.delay);
+        if (released && freeTimerRecords.length < 256)
+          freeTimerRecords.push(timer);
       }
       checkpoint("callback");
     }
@@ -287,6 +512,34 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
       phase.next = 0;
     }
   }
+  function runImmediates(): void {
+    const end = check.items.length;
+    try {
+      while (check.next < end && !stopped()) {
+        const item = check.items[check.next++];
+        if (item === undefined) throw "EVENT_LOOP_PHASE_QUEUE";
+        const callback = item.callback;
+        const dispatch = item.dispatch;
+        const tag = item.tag;
+        if (callback === undefined && dispatch === undefined) continue;
+        closeImmediateRecord(item);
+        if (dispatch !== undefined) dispatch(tag);
+        else if (callback !== undefined) callback();
+        checkpoint("callback");
+      }
+    } finally {
+      const remaining = check.items.length - check.next;
+      if (remaining <= 0) check.items.length = 0;
+      else if (check.next > 0) {
+        for (let i = 0; i < remaining; i++) {
+          const item = check.items[check.next + i];
+          if (item !== undefined) check.items[i] = item;
+        }
+        check.items.length = remaining;
+      }
+      check.next = 0;
+    }
+  }
   function hasReady(): boolean {
     return hasQueued(pending) || hasQueued(io) || hasQueued(close);
   }
@@ -307,7 +560,7 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
         if (stopped()) return;
         const timer = timers[0];
         const timeout =
-          refs === 0 || hasReady() || hasQueued(check)
+          refs === 0 || hasReady() || check.next < check.items.length
             ? 0
             : timer === undefined
               ? Infinity
@@ -322,7 +575,7 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
           }
         }
         runPhase(io);
-        runPhase(check);
+        runImmediates();
         runPhase(close);
         if (timers.length > 0) runTimers();
       }
@@ -345,33 +598,80 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
     enqueueClose: (callback): void => {
       close.callbacks.push(callback);
     },
-    retain: (): EventLoopHandle => reference("handle", (): void => {}),
-    setImmediate: (callback): EventLoopHandle => {
-      let scheduled: Callback | undefined = callback;
-      const handle = reference("immediate", (): void => {
-        scheduled = undefined;
-      });
-      check.callbacks.push((): void => {
-        const ready = scheduled;
-        if (ready === undefined) return;
-        handle.close();
-        ready();
-      });
-      return handle;
-    },
+    retain: retainHandle,
+    setImmediate: (callback): EventLoopHandle =>
+      immediateHandle(createImmediateRecord(callback, undefined, 0)),
     clearImmediate: (handle): void => {
       if (handle !== undefined && handle.kind === "immediate") handle.close();
     },
-    setTimeout: (callback, delay): EventLoopHandle =>
-      scheduleTimer(callback, 0, false, now() + timerDelay(delay)),
+    setTimeout: (callback, delay): EventLoopHandle => {
+      const ms = timerDelay(delay);
+      return timerHandle(
+        createTimerRecord(callback, undefined, 0, ms, false, now() + ms),
+      );
+    },
     scheduleDeadline: (callback, deadline): EventLoopHandle =>
-      scheduleTimer(callback, 0, false, deadline),
+      timerHandle(
+        createTimerRecord(callback, undefined, 0, 0, false, deadline),
+      ),
     clearTimeout,
     setInterval: (callback, delay): EventLoopHandle => {
       const interval = timerDelay(delay);
-      return scheduleTimer(callback, interval, true, now() + interval);
+      return timerHandle(
+        createTimerRecord(
+          callback,
+          undefined,
+          0,
+          interval,
+          true,
+          now() + interval,
+        ),
+      );
     },
     clearInterval: clearTimeout,
+    scheduleTimeoutRecord: (callback, delay): EventLoopTimerRecord => {
+      const ms = timerDelay(delay);
+      return createTimerRecord(callback, undefined, 0, ms, false, now() + ms);
+    },
+    scheduleIntervalRecord: (callback, delay): EventLoopTimerRecord => {
+      const interval = timerDelay(delay);
+      return createTimerRecord(
+        callback,
+        undefined,
+        0,
+        interval,
+        true,
+        now() + interval,
+      );
+    },
+    scheduleImmediateRecord: (callback): EventLoopImmediateRecord =>
+      createImmediateRecord(callback, undefined, 0),
+    scheduleTimeoutTag: (dispatch, tag, delay): EventLoopTimerRecord => {
+      const ms = timerDelay(delay);
+      return createTimerRecord(undefined, dispatch, tag, ms, false, now() + ms);
+    },
+    scheduleIntervalTag: (dispatch, tag, delay): EventLoopTimerRecord => {
+      const interval = timerDelay(delay);
+      return createTimerRecord(
+        undefined,
+        dispatch,
+        tag,
+        interval,
+        true,
+        now() + interval,
+      );
+    },
+    scheduleImmediateTag: (dispatch, tag): EventLoopImmediateRecord =>
+      createImmediateRecord(undefined, dispatch, tag),
+    refTimerRecord,
+    unrefTimerRecord,
+    refreshTimerRecord,
+    closeTimerRecord,
+    releaseTimerRecord,
+    refImmediateRecord,
+    unrefImmediateRecord,
+    closeImmediateRecord,
+    releaseImmediateRecord,
     checkpoint: (entry): void => {
       enter();
       try {

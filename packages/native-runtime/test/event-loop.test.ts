@@ -1,9 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasProperty, programRealmCore } from "@tint/js-runtime/objects";
-import { createJobQueue, drainJobs, enqueueJob } from "@tint/js-runtime/jobs";
-import { createEventLoop } from "../src/event-loop.ts";
-import { installNodeEventLoopGlobals } from "../src/node/event-loop-globals.ts";
+import type {
+  OrdinaryObject,
+  ScriptPropertyKey,
+} from "@tint/js-runtime/objects";
+import { bindHostRecordViews } from "../../js-runtime/test/ordinary-object-host-record-views.ts";
+bindHostRecordViews();
+const {
+  callObjectValue,
+  createCallableObject,
+  getProperty,
+  getPrototype,
+  hasProperty,
+  ownKeys,
+  preventExtensions,
+  programRealmCore,
+  scriptPropertyKeyOrder,
+  viewObjectValue,
+  wellKnownSymbol,
+} = await import("@tint/js-runtime/objects");
+const { createJobQueue, drainJobs, enqueueJob } =
+  await import("@tint/js-runtime/jobs");
+const { createEventLoop } = await import("../src/event-loop.ts");
+const { installNodeEventLoopGlobals } =
+  await import("../src/node/event-loop-globals.ts");
+const { schedulingFunction } = await import("../src/node/scheduling.ts");
 
 function fixture() {
   let now = 0;
@@ -278,4 +299,216 @@ test("checkpointWithin runs a callback's checkpoint between the events it delive
   });
   loop.run("callback");
   assert.deepEqual(order, ["first", "after first", "second", "after second"]);
+});
+
+test("refreshTimerRecord sifts in place, re-arms from callbacks and stays inert after close", () => {
+  const { loop, advance } = fixture();
+  const trace: string[] = [];
+  let secondCount = 0;
+  let firstRecord = loop.scheduleTimeoutTag(
+    (tag) => {
+      trace.push("tag:" + tag);
+    },
+    1,
+    5,
+  );
+  const secondRecord = loop.scheduleTimeoutTag(
+    (tag) => {
+      secondCount++;
+      trace.push("tag:" + tag);
+      if (secondCount === 1) {
+        // Refresh from inside its own callback re-arms the same record.
+        assert.equal(loop.refreshTimerRecord(secondRecord), true);
+      }
+    },
+    2,
+    10,
+  );
+  const thirdRecord = loop.scheduleTimeoutTag(
+    (tag) => {
+      trace.push("tag:" + tag);
+    },
+    3,
+    12,
+  );
+  // Advance to t=4 and refresh firstRecord (delay 5 -> deadline 9), sifting down.
+  advance(4);
+  assert.equal(loop.refreshTimerRecord(firstRecord), true);
+  // Advance to t=6 and refresh firstRecord again (delay 5 -> deadline 11), now after secondRecord (10).
+  advance(2);
+  assert.equal(loop.refreshTimerRecord(firstRecord), true);
+  // Close thirdRecord and verify refresh stays inert.
+  loop.closeTimerRecord(thirdRecord);
+  assert.equal(loop.refreshTimerRecord(thirdRecord), false);
+
+  loop.run("callback");
+  assert.deepEqual(trace, ["tag:2", "tag:1", "tag:2"]);
+
+  // Releasing a firing timer while scheduling a replacement inside the callback must not alias.
+  const fired: number[] = [];
+  let inner: ReturnType<typeof loop.scheduleTimeoutTag> | undefined;
+  const outer = loop.scheduleTimeoutTag(
+    () => {
+      fired.push(1);
+      loop.releaseTimerRecord(outer);
+      inner = loop.scheduleTimeoutTag(
+        () => {
+          fired.push(2);
+        },
+        99,
+        1,
+      );
+    },
+    10,
+    1,
+  );
+  loop.run("callback");
+  assert.deepEqual(fired, [1, 2]);
+  assert(inner !== undefined);
+  assert.notEqual(inner, outer);
+});
+
+test("Timeout and Immediate handles share prototypes, preserve tags under freeze, and support refresh", () => {
+  const { loop } = fixture();
+  const core = programRealmCore();
+  installNodeEventLoopGlobals(loop, core.object, core.realm, core.hooks);
+
+  type Obj = OrdinaryObject<ScriptPropertyKey, unknown>;
+  const invoke = (fn: unknown, receiver: unknown, args: unknown[]): unknown => {
+    const res = callObjectValue(fn, receiver, args, core.object);
+    assert.equal(res.error, "none");
+    return res.value;
+  };
+  const get = (obj: Obj, key: ScriptPropertyKey): unknown =>
+    getProperty<ScriptPropertyKey, unknown>(obj, key, obj, core.hooks);
+  const setTimeoutFn = get(core.object, "setTimeout");
+  const clearTimeoutFn = get(core.object, "clearTimeout");
+  const setImmediateFn = schedulingFunction("setImmediate");
+  const clearImmediateFn = schedulingFunction("clearImmediate");
+
+  const trace: string[] = [];
+  const makeCallback = (
+    body: (receiver: unknown, args: readonly unknown[]) => unknown,
+  ): Obj =>
+    createCallableObject<ScriptPropertyKey, unknown>(
+      core.realm.functionPrototype,
+      body,
+      core.realm.executionContext,
+    );
+  const noop = makeCallback(() => undefined);
+
+  const t1 = viewObjectValue(
+    invoke(setTimeoutFn, undefined, [noop, 50]),
+    core.object,
+  );
+  const t2 = viewObjectValue(
+    invoke(setTimeoutFn, undefined, [noop, 60]),
+    core.object,
+  );
+  assert(t1 !== undefined && t2 !== undefined);
+  // Shared Timeout prototype, zero own enumerable properties, constructor.name === "Timeout".
+  const proto1 = getPrototype(t1);
+  const proto2 = getPrototype(t2);
+  assert(proto1 !== undefined);
+  assert.equal(proto1, proto2);
+  assert.deepEqual(
+    ownKeys<ScriptPropertyKey, unknown>(t1, scriptPropertyKeyOrder),
+    [],
+  );
+  const ctor = viewObjectValue(get(t1, "constructor"), core.object);
+  assert(ctor !== undefined);
+  assert.equal(get(ctor, "name"), "Timeout");
+  assert.equal(get(t1, "refresh"), get(t2, "refresh"));
+
+  // Numeric coercion (+t) returns distinct positive integer IDs and survives clear.
+  const toPrim = wellKnownSymbol(core.realm.symbolRegistry, "toPrimitive");
+  const id1 = invoke(get(t1, toPrim), t1, ["number"]);
+  const id2 = invoke(get(t2, toPrim), t2, ["number"]);
+  assert.equal(typeof id1, "number");
+  assert.equal(typeof id2, "number");
+  assert(Number(id1) > 0 && Number(id2) > Number(id1));
+
+  // Freezing / preventing extensions preserves internalFlags host tag.
+  assert.equal(preventExtensions(t1), true);
+  assert.equal(invoke(get(t1, "hasRef"), t1, []), true);
+  assert.equal(invoke(get(t1, "unref"), t1, []), t1);
+  assert.equal(invoke(get(t1, "hasRef"), t1, []), false);
+  assert.equal(invoke(get(t1, "ref"), t1, []), t1);
+  assert.equal(invoke(get(t1, "hasRef"), t1, []), true);
+
+  // Clear t1 by handle, clear t2 by string numeric ID.
+  invoke(clearTimeoutFn, undefined, [t1]);
+  invoke(clearTimeoutFn, undefined, [String(id2)]);
+  // +t1 stays stable after clear, and hasRef() stays true for a reffed Timeout.
+  assert.equal(invoke(get(t1, toPrim), t1, ["number"]), id1);
+  assert.equal(invoke(get(t1, "hasRef"), t1, []), true);
+  assert.equal(invoke(get(t1, "unref"), t1, []), t1);
+  assert.equal(invoke(get(t1, "hasRef"), t1, []), false);
+
+  // A timeout cleared by a guessed numeric id (without calling +t first) is cancelled.
+  const t3 = viewObjectValue(
+    invoke(setTimeoutFn, undefined, [
+      makeCallback(() => trace.push("should-not-fire")),
+      50,
+    ]),
+    core.object,
+  );
+  assert(t3 !== undefined);
+  invoke(clearTimeoutFn, undefined, [Number(id2) + 1]);
+
+  // Refresh after firing re-arms with original arguments; clear after firing makes refresh inert.
+  let fireCount = 0;
+  const firing = viewObjectValue(
+    invoke(setTimeoutFn, undefined, [
+      makeCallback((_r, args) => {
+        fireCount++;
+        trace.push("fire:" + String(args[0]) + ":" + fireCount);
+      }),
+      2,
+      "payload",
+    ]),
+    core.object,
+  );
+  assert(firing !== undefined);
+  loop.run("callback");
+  assert.deepEqual(trace, ["fire:payload:1"]);
+  invoke(get(firing, "refresh"), firing, []);
+  loop.run("callback");
+  assert.deepEqual(trace, ["fire:payload:1", "fire:payload:2"]);
+  invoke(clearTimeoutFn, undefined, [firing]);
+  invoke(get(firing, "refresh"), firing, []);
+  loop.run("callback");
+  assert.deepEqual(trace, ["fire:payload:1", "fire:payload:2"]);
+
+  // Immediate prototype parity and cross-kind clear isolation.
+  const im1 = viewObjectValue(
+    invoke(setImmediateFn, undefined, [noop]),
+    core.object,
+  );
+  const im2 = viewObjectValue(
+    invoke(setImmediateFn, undefined, [noop]),
+    core.object,
+  );
+  assert(im1 !== undefined && im2 !== undefined);
+  assert.equal(getPrototype(im1), getPrototype(im2));
+  assert.notEqual(getPrototype(im1), proto1);
+  assert.deepEqual(
+    ownKeys<ScriptPropertyKey, unknown>(im1, scriptPropertyKeyOrder),
+    [],
+  );
+  const imCtor = viewObjectValue(get(im1, "constructor"), core.object);
+  assert(imCtor !== undefined);
+  assert.equal(get(imCtor, "name"), "Immediate");
+
+  // clearTimeout must not clear an Immediate; Symbol.dispose clears it.
+  invoke(clearTimeoutFn, undefined, [im1]);
+  assert.equal(invoke(get(im1, "hasRef"), im1, []), true);
+  const dispose = wellKnownSymbol(core.realm.symbolRegistry, "dispose");
+  invoke(get(im1, dispose), im1, []);
+  assert.equal(invoke(get(im1, "hasRef"), im1, []), false);
+  invoke(clearImmediateFn, undefined, [im2]);
+  assert.equal(invoke(get(im2, "hasRef"), im2, []), false);
+
+  loop.run("callback");
+  assert.deepEqual(trace, ["fire:payload:1", "fire:payload:2"]);
 });
