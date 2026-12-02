@@ -64,9 +64,13 @@ declare class EventTarget<
   dispatchEvent(event: Event): boolean;
 }
 declare class DOMException extends Error {
-  constructor(message?: string, name?: string);
+  constructor(
+    message?: string,
+    options?: string | { name?: string; cause?: unknown },
+  );
   readonly code: number;
   static readonly ABORT_ERR: 20;
+  static readonly TIMEOUT_ERR: 23;
   static readonly DATA_CLONE_ERR: 25;
   static readonly INVALID_STATE_ERR: 11;
 }
@@ -77,6 +81,7 @@ declare class AbortSignal extends EventTarget<{ abort: Event }> {
   onabort: ((event: Event) => void) | null;
   throwIfAborted(): void;
   static abort(reason?: unknown): AbortSignal;
+  static timeout(milliseconds: number): AbortSignal;
   static any(signals: Iterable<AbortSignal>): AbortSignal;
 }
 declare class AbortController {

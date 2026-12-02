@@ -163,6 +163,70 @@ export async function run(): Promise<number> {
   burst.emit("close");
   if (!(await burstIter.next()).done) return 25;
   if (burstCount !== 200000 || burstSum !== 19999900000) return 26;
+
+  // W01: AbortSignal.timeout(ms) validation, abort reason, and composition with AbortSignal.any
+  try { (AbortSignal as any).timeout("5"); return 27; }
+  catch (e) { if (!(e instanceof TypeError) || e.code !== "ERR_INVALID_ARG_TYPE") return 28; }
+  for (const bad of [-1, 1.5, 4294967296, Number.NaN, Number.POSITIVE_INFINITY]) {
+    try { AbortSignal.timeout(bad); return 29; }
+    catch (e) { if (!(e instanceof RangeError) || e.code !== "ERR_OUT_OF_RANGE") return 30; }
+  }
+  const timed = AbortSignal.timeout(10);
+  const manual = new AbortController();
+  const combined = AbortSignal.any([manual.signal, timed]);
+  let timedEvents = 0;
+  let combinedEvents = 0;
+  timed.addEventListener("abort", () => { timedEvents++; });
+  combined.addEventListener("abort", () => { combinedEvents++; });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  if (!timed.aborted || !combined.aborted || timedEvents !== 1 || combinedEvents !== 1) return 31;
+  const timeoutReason = timed.reason;
+  if (!(timeoutReason instanceof DOMException) ||
+      timeoutReason.name !== "TimeoutError" ||
+      timeoutReason.code !== 23 ||
+      timeoutReason.message !== "The operation was aborted due to timeout" ||
+      typeof timeoutReason.stack !== "string" ||
+      combined.reason !== timeoutReason) return 32;
+
+  // W02 & W03: DOMException options bag ({ name, cause }) and stack capture
+  const withOpts = new DOMException("m", { name: "AbortError", cause: 7 });
+  if (withOpts.name !== "AbortError" || withOpts.message !== "m" ||
+      withOpts.code !== 20 || withOpts.cause !== 7 ||
+      !Object.hasOwn(withOpts, "cause") || typeof withOpts.stack !== "string" ||
+      !(withOpts instanceof Error)) return 33;
+  const plainDom = new DOMException("x", "NotFoundError");
+  if (plainDom.code !== 8 || Object.hasOwn(plainDom, "cause") ||
+      typeof plainDom.stack !== "string") return 34;
+  const defaultAbort = new AbortController();
+  defaultAbort.abort();
+  if (!(defaultAbort.signal.reason instanceof DOMException) ||
+      defaultAbort.signal.reason.name !== "AbortError" ||
+      defaultAbort.signal.reason.code !== 20 ||
+      typeof defaultAbort.signal.reason.stack !== "string") return 35;
+
+  // W04: re-dispatching an in-flight event throws ERR_EVENT_RECURSION
+  const recTarget = new EventTarget();
+  const recEvent = new Event("x");
+  let recError;
+  recTarget.addEventListener("x", () => {
+    try { recTarget.dispatchEvent(recEvent); } catch (e) { recError = e; }
+  });
+  recTarget.dispatchEvent(recEvent);
+  if (!(recError instanceof Error) || recError.code !== "ERR_EVENT_RECURSION" ||
+      recError.message !== 'The event "x" is already being dispatched') return 36;
+
+  // W06: EventTarget invokes at-target listeners strictly in registration order regardless of capture
+  const orderTarget = new EventTarget();
+  const orderLog: string[] = [];
+  const objListener = { handleEvent() { orderLog.push("obj"); } };
+  orderTarget.addEventListener("a", () => orderLog.push("first"));
+  orderTarget.addEventListener("a", objListener);
+  orderTarget.addEventListener("a", () => orderLog.push("once"), { once: true });
+  orderTarget.addEventListener("a", () => orderLog.push("cap"), { capture: true });
+  orderTarget.dispatchEvent(new Event("a"));
+  orderTarget.dispatchEvent(new Event("a"));
+  if (orderLog.join(",") !== "first,obj,once,cap,first,obj,cap" ||
+      getEventListeners(orderTarget, "a").length !== 3) return 37;
   return 42;
 }
 `;
@@ -408,8 +472,8 @@ export async function run(tint: boolean = true): Promise<number> {
       arch !== process.arch || cwd().length === 0 || process.uptime() < 0) return 1;
   if (nodeConsole !== console || log !== console.log || Console !== nodeConsole.Console ||
       after !== timers.setTimeout || after !== globalThis.setTimeout) return 2;
-  if (tint && ("process" in globalThis || "setImmediate" in globalThis ||
-      "clearImmediate" in globalThis)) return 3;
+  if (tint && ("process" in globalThis || !("setImmediate" in globalThis) ||
+      !("clearImmediate" in globalThis))) return 3;
   const lines: string[] = [];
   const logger = new Console({ stdout: { write(line: string) { lines.push(line); return true; },
     on() {}, removeListener() {}, listenerCount() { return 0; }, once() {} } });
@@ -451,6 +515,8 @@ export async function run(tint: boolean = true): Promise<number> {
   if (await delay(1, 42) !== 42) return 12;
   if ((await import("node:console")).default !== console ||
       (await import("node:timers")).setImmediate !== setImmediate ||
+      globalThis.setImmediate !== setImmediate ||
+      globalThis.clearImmediate !== clearImmediate ||
       (await import("node:process")).default !== process) return 13;
   let fired = 0;
   const refreshed = await new Promise(resolve => {

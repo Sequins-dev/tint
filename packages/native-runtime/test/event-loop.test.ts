@@ -57,20 +57,29 @@ function fixture() {
   };
 }
 
-test("the application realm installs only standard scheduling globals", () => {
-  const { loop } = fixture();
+test("the application realm installs standard Node scheduling globals and unref timeout hook", () => {
+  const { loop, pollTimeouts } = fixture();
   const core = programRealmCore();
   installNodeEventLoopGlobals(loop, core.object, core.realm, core.hooks);
-  for (const name of ["process", "setImmediate", "clearImmediate"])
-    assert.equal(hasProperty(core.object, name), false, name);
+  assert.equal(hasProperty(core.object, "process"), false, "process");
   for (const name of [
     "setTimeout",
     "clearTimeout",
     "setInterval",
     "clearInterval",
+    "setImmediate",
+    "clearImmediate",
     "queueMicrotask",
   ])
     assert.equal(hasProperty(core.object, name), true, name);
+  assert.equal(typeof core.realm.scheduleUnrefTimeout, "function");
+  let fired = false;
+  core.realm.scheduleUnrefTimeout!(60_000, () => {
+    fired = true;
+  });
+  loop.run("callback");
+  assert.equal(fired, false);
+  assert.deepEqual(pollTimeouts, []);
 });
 
 for (const entry of ["callback", "microtask"] as const)

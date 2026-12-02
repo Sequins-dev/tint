@@ -57,7 +57,7 @@ import type {
 } from "./native/boundary.ts";
 
 export interface GeneralPreludeEntry {
-  readonly kind: "performance" | "network";
+  readonly kind: "performance" | "network" | "streams";
   readonly module: string;
 }
 
@@ -107,6 +107,19 @@ const performanceGlobals: readonly string[] = [
   "PerformanceObserver",
 ];
 
+const streamGlobals: readonly string[] = [
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "ReadableStreamDefaultController",
+  "WritableStream",
+  "WritableStreamDefaultWriter",
+  "WritableStreamDefaultController",
+  "TransformStream",
+  "TransformStreamDefaultController",
+  "ByteLengthQueuingStrategy",
+  "CountQueuingStrategy",
+];
+
 const networkGlobals: readonly string[] = [
   "fetch",
   "Headers",
@@ -140,7 +153,10 @@ function usesPreludeGlobals(
   });
 }
 
-function usesNetworkGlobals(source: SourceModule): boolean {
+function usesScopedGlobals(
+  source: SourceModule,
+  names: readonly string[],
+): boolean {
   const bound = bindJavaScriptModule(source.module);
   if (!bound.ok) return true;
   const realmReads = new Set<number>();
@@ -148,13 +164,13 @@ function usesNetworkGlobals(source: SourceModule): boolean {
     if (reference === undefined) continue;
     const name = reference.global;
     if (name === undefined) continue;
-    if (networkGlobals.includes(name) || name === "eval" || name === "Function")
+    if (names.includes(name) || name === "eval" || name === "Function")
       return true;
     if (name === "globalThis") realmReads.add(reference.node.start);
   }
   if (realmReads.size === 0) return false;
 
-  let network = false;
+  let needed = false;
   function property(
     object: Expression,
     key: string | undefined,
@@ -165,10 +181,10 @@ function usesNetworkGlobals(source: SourceModule): boolean {
     if (lookup && key === "globalThis") return;
     realmReads.delete(object.start);
     if (
-      networkGlobals.includes(key) ||
+      names.includes(key) ||
       (lookup && (key === "eval" || key === "Function"))
     )
-      network = true;
+      needed = true;
   }
   visitModule(source.module, {
     expression: (original) => {
@@ -181,19 +197,20 @@ function usesNetworkGlobals(source: SourceModule): boolean {
     },
   });
   return (
-    network ||
+    needed ||
     (realmReads.size !== 0 &&
       !source.id.startsWith("packages/native-runtime/src/"))
   );
 }
 
 export function preludeNeededByKind(
-  kind: "performance" | "network",
+  kind: "performance" | "network" | "streams",
   source: SourceModule,
 ): boolean {
-  return kind === "performance"
-    ? usesPreludeGlobals(source, performanceGlobals)
-    : usesNetworkGlobals(source);
+  if (kind === "performance")
+    return usesPreludeGlobals(source, performanceGlobals);
+  if (kind === "streams") return usesScopedGlobals(source, streamGlobals);
+  return usesScopedGlobals(source, networkGlobals);
 }
 
 function writeStringList(w: SyntaxBinaryWriter, list: readonly string[]): void {
@@ -1038,7 +1055,7 @@ export function encodeGeneralRpcResponse(res: GeneralRpcResponse): Uint8Array {
     for (let i = 0; i < res.value.globalPreludes.length; i++) {
       const p = res.value.globalPreludes[i];
       if (p === undefined) throw "general protocol prelude invariant";
-      writeByte(w, p.kind === "performance" ? 1 : 2);
+      writeByte(w, p.kind === "performance" ? 1 : p.kind === "streams" ? 3 : 2);
       writeStr(w, p.module);
     }
     writeBool(w, res.value.hasPrepareTypedWorkers);
@@ -1070,8 +1087,9 @@ export function decodeGeneralRpcResponse(
     const preludeCount = readUint(r);
     const globalPreludes: GeneralPreludeEntry[] = [];
     for (let i = 0; i < preludeCount; i++) {
-      const kind: "performance" | "network" =
-        readByte(r) === 1 ? "performance" : "network";
+      const kindByte = readByte(r);
+      const kind: "performance" | "network" | "streams" =
+        kindByte === 1 ? "performance" : kindByte === 3 ? "streams" : "network";
       const module = readStr(r);
       globalPreludes.push({ kind, module });
     }

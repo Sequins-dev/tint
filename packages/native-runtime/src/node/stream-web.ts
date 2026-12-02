@@ -931,11 +931,4 @@ const web = {
   TransformStream,
   TransformStreamDefaultController,
 };
-for (const name of Object.keys(web))
-  if (name !== undefined && !Object.hasOwn(globalThis, name))
-    Object.defineProperty(globalThis, name, {
-      value: Reflect.get(web, name),
-      writable: true,
-      configurable: true,
-    });
 export default web;
