@@ -6,10 +6,14 @@ import {
   type TransformOptions,
 } from "./stream.ts";
 import { schedulingFunction } from "./scheduling.ts";
-import { codedError, invalidArgument } from "./coded-errors.ts";
-import { codedError as codecError } from "./errors.ts";
-import { int32, option } from "./zlib-options.ts";
-import { constants } from "./zlib-constants.ts";
+import {
+  codedError,
+  invalidArgument,
+  invalidProperty,
+  outOfRange,
+} from "./coded-errors.ts";
+import { int32 } from "./zlib-options.ts";
+import { codes, constants } from "./zlib-constants.ts";
 import {
   closeCodec,
   codecChunks,
@@ -21,7 +25,7 @@ import {
   crc32 as checksum,
 } from "./compression-host.ts";
 
-export { constants };
+export { codes, constants };
 export type ZlibInput = string | ArrayBuffer | ArrayBufferView;
 export interface ZlibOptions extends Omit<TransformOptions, "flush"> {
   readonly flush?: number;
@@ -59,13 +63,72 @@ function turn(callback: () => void): void {
   if (typeof immediate === "function") immediate(callback);
   else void Promise.resolve().then(callback);
 }
-function errorValue(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
+function zlibError(
+  message: string,
+  code: string,
+  errno: number,
+): Error & { errno: number; code: string } {
+  return Object.assign(new Error(message), { errno, code });
 }
-export function crc32(
-  data: string | ArrayBufferView,
-  value: number = 0,
+function option(
+  value: unknown,
+  name: string,
+  lower: number,
+  upper: number,
+  fallback: number,
 ): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number")
+    throw invalidProperty(name, "of type number", value);
+  if (value !== value) return fallback;
+  if (value === Infinity || value === -Infinity)
+    throw outOfRange(name, "a finite number", value);
+  if (value < lower || value > upper)
+    throw outOfRange(
+      name,
+      upper === Infinity
+        ? ">= " + String(lower)
+        : ">= " + String(lower) + " and <= " + String(upper),
+      value,
+    );
+  return value;
+}
+function argumentRange(
+  value: unknown,
+  name: string,
+  lower: number,
+  upper: number,
+): number {
+  if (typeof value !== "number")
+    throw invalidArgument(name, "of type number", value);
+  if (value === Infinity || value === -Infinity)
+    throw outOfRange(name, "a finite number", value);
+  if (value !== value || value < lower || value > upper)
+    throw outOfRange(
+      name,
+      ">= " + String(lower) + " and <= " + String(upper),
+      value,
+    );
+  return value;
+}
+function errorValue(error: unknown): Error {
+  if (error instanceof Error) return error;
+  if (error !== null && typeof error === "object") {
+    const code = Reflect.get(error, "code");
+    if (typeof code === "string") {
+      const message = Reflect.get(error, "message");
+      const errno = Reflect.get(error, "errno");
+      const created = new Error(
+        typeof message === "string" ? message : String(error),
+      );
+      return typeof errno === "number"
+        ? Object.assign(created, { errno, code })
+        : Object.assign(created, { code });
+    }
+  }
+  return new Error(String(error));
+}
+export function crc32(data: unknown, value: unknown = 0): number {
   if (typeof data !== "string" && !ArrayBuffer.isView(data))
     throw invalidArgument(
       "data",
@@ -73,12 +136,10 @@ export function crc32(
       data,
     );
   if (typeof value !== "number")
-    throw invalidArgument("value", "a number", value);
-  if (!Number.isInteger(value) || value < 0 || value > 4294967295)
-    throw codedError(
-      new RangeError("crc32 value must be an unsigned 32-bit integer"),
-      "ERR_OUT_OF_RANGE",
-    );
+    throw invalidArgument("value", "of type number", value);
+  if (!Number.isInteger(value)) throw outOfRange("value", "an integer", value);
+  if (value < 0 || value > 4294967295)
+    throw outOfRange("value", ">= 0 && <= 4294967295", value);
   return checksum(bytes(data), value);
 }
 
@@ -105,46 +166,53 @@ export class ZlibBase extends Transform {
   #strategy: number;
   bytesWritten = 0;
 
-  constructor(mode: number, options: ZlibOptions = {}) {
-    if (options === null || typeof options !== "object")
-      throw invalidArgument("options", "an object", options);
+  constructor(mode: number, options?: unknown) {
+    const settings: ZlibOptions =
+      options !== null && typeof options === "object" ? options : {};
     super({
-      highWaterMark: options.highWaterMark,
-      readableHighWaterMark: options.readableHighWaterMark,
-      writableHighWaterMark: options.writableHighWaterMark,
-      emitClose: options.emitClose,
-      autoDestroy: options.autoDestroy,
-      signal: options.signal,
+      highWaterMark: settings.highWaterMark,
+      readableHighWaterMark: settings.readableHighWaterMark,
+      writableHighWaterMark: settings.writableHighWaterMark,
+      emitClose: settings.emitClose,
+      autoDestroy: settings.autoDestroy,
+      signal: settings.signal,
     });
     this.#mode = mode;
-    this.#options = options;
+    this.#options = settings;
     this.#chunkSize = int32(
-      option(options.chunkSize, "options.chunkSize", 64, maxLength, 16384),
+      option(settings.chunkSize, "options.chunkSize", 64, Infinity, 16384),
     );
     this.#limit = option(
-      options.maxOutputLength,
+      settings.maxOutputLength,
       "options.maxOutputLength",
       1,
       maxLength,
       maxLength,
     );
     const maximum = mode <= 7 ? 5 : mode <= 9 ? 3 : 2;
-    this.#flush = int32(option(options.flush, "options.flush", 0, maximum, 0));
+    this.#flush = int32(option(settings.flush, "options.flush", 0, maximum, 0));
     this.#finish = int32(
       option(
-        options.finishFlush,
+        settings.finishFlush,
         "options.finishFlush",
         0,
         maximum,
         mode <= 7 ? 4 : mode <= 9 ? 2 : 2,
       ),
     );
-    this.#level = int32(option(options.level, "options.level", -1, 9, -1));
-    this.#strategy = int32(
-      option(options.strategy, "options.strategy", 0, 4, 0),
-    );
+    if (mode <= 7) {
+      this.#level = int32(option(settings.level, "options.level", -1, 9, -1));
+      this.#strategy = int32(
+        option(settings.strategy, "options.strategy", 0, 4, 0),
+      );
+    } else {
+      this.#level = -1;
+      this.#strategy = 0;
+    }
     this.#dictionary =
-      options.dictionary === undefined ? undefined : bytes(options.dictionary);
+      settings.dictionary === undefined
+        ? undefined
+        : bytes(settings.dictionary);
     this.#initialize();
   }
 
@@ -186,22 +254,48 @@ export class ZlibBase extends Transform {
     this.#state = openCodec(mode);
     this.#open = true;
     try {
-      if (options.params !== undefined) {
-        for (const key of Object.keys(options.params)) {
+      if (
+        options.params !== undefined &&
+        options.params !== null &&
+        typeof options.params === "object"
+      ) {
+        const params = options.params;
+        const brotli = mode <= 9;
+        const maxParam = brotli ? 8 : mode === 10 ? 402 : 100;
+        for (const key of Object.keys(params)) {
           const parameter = Number(key);
-          const value = options.params[parameter];
           if (
+            key.trim().length === 0 ||
             !Number.isInteger(parameter) ||
             parameter < 0 ||
-            parameter > 2147483647 ||
-            (typeof value !== "boolean" &&
-              (typeof value !== "number" || !Number.isInteger(value)))
-          )
+            parameter > maxParam
+          ) {
             throw codedError(
-              new RangeError("Invalid compression parameter: " + key),
-              "ERR_OUT_OF_RANGE",
+              new RangeError(
+                key +
+                  " is not a valid " +
+                  (brotli ? "Brotli" : "zstd") +
+                  " parameter",
+              ),
+              brotli ? "ERR_BROTLI_INVALID_PARAM" : "ERR_ZSTD_INVALID_PARAM",
             );
-          setCodecParameter(mode, this.#state, parameter, Number(value));
+          }
+          const value: unknown = Reflect.get(params, key);
+          if (typeof value !== "number" && typeof value !== "boolean")
+            throw invalidProperty(
+              "options.params[key]",
+              "of type number",
+              value,
+            );
+          const encoded =
+            typeof value === "boolean"
+              ? value
+                ? 1
+                : 0
+              : Number.isFinite(value)
+                ? int32(value)
+                : 0;
+          setCodecParameter(mode, this.#state, parameter, encoded);
         }
       }
       if (mode >= 10) {
@@ -242,6 +336,7 @@ export class ZlibBase extends Transform {
     complete: boolean,
     level: number,
     strategy: number,
+    limit: number,
   ): Buffer {
     this.#assertOpen();
     const mode = this.#mode;
@@ -254,7 +349,7 @@ export class ZlibBase extends Transform {
       } else if (input.length > 0 && mode === 11) this.#ended = false;
       else {
         if (input.length > 0 && this.#options.rejectGarbageAfterEnd === true)
-          throw codecError(
+          throw zlibError(
             "Trailing garbage after compressed stream",
             "Z_DATA_ERROR",
             -3,
@@ -270,7 +365,7 @@ export class ZlibBase extends Transform {
       input,
       operation,
       this.#chunkSize,
-      this.#limit,
+      limit,
       flags,
       this.#dictionary,
       level,
@@ -286,13 +381,13 @@ export class ZlibBase extends Transform {
       consumed < input.length &&
       this.#options.rejectGarbageAfterEnd === true
     )
-      throw codecError(
+      throw zlibError(
         "Trailing garbage after compressed stream",
         "Z_DATA_ERROR",
         -3,
       );
     if (complete && !this.#ended && operation === (mode <= 7 ? 4 : 2))
-      throw codecError("unexpected end of file", "Z_BUF_ERROR", -5);
+      throw zlibError("unexpected end of file", "Z_BUF_ERROR", -5);
     if (!Buffer.isBuffer(output))
       throw new Error("Invalid native compression result");
     return output;
@@ -305,6 +400,7 @@ export class ZlibBase extends Transform {
         true,
         this.#level,
         this.#strategy,
+        this.#limit,
       );
     } finally {
       this.#dispose();
@@ -325,6 +421,7 @@ export class ZlibBase extends Transform {
         false,
         action?.level ?? this.#level,
         action?.strategy ?? this.#strategy,
+        maxLength,
       );
       done(undefined, output);
     } catch (error) {
@@ -335,7 +432,14 @@ export class ZlibBase extends Transform {
     try {
       done(
         undefined,
-        this.#process(empty(), this.#finish, true, this.#level, this.#strategy),
+        this.#process(
+          empty(),
+          this.#finish,
+          true,
+          this.#level,
+          this.#strategy,
+          maxLength,
+        ),
       );
     } catch (error) {
       done(errorValue(error));
@@ -369,14 +473,13 @@ export class ZlibBase extends Transform {
       cb,
     );
   }
-  params(level: number, strategy: number, callback?: Completion): void {
-    if (this.#mode !== 1 && this.#mode !== 3 && this.#mode !== 5)
-      throw codedError(
-        new Error("This codec does not support params"),
-        "ERR_INVALID_STATE",
-      );
-    const nextLevel = int32(option(level, "level", -1, 9, -1));
-    const nextStrategy = int32(option(strategy, "strategy", 0, 4, 0));
+  params(level: unknown, strategy: unknown, callback?: Completion): void {
+    const nextLevel = int32(argumentRange(level, "level", -1, 9));
+    const nextStrategy = int32(argumentRange(strategy, "strategy", 0, 4));
+    if (this.#mode !== 1 && this.#mode !== 3 && this.#mode !== 5) {
+      if (callback !== undefined) turn(() => callback());
+      return;
+    }
     this.#enqueue(
       { action: -1, level: nextLevel, strategy: nextStrategy },
       callback,
@@ -401,22 +504,26 @@ export interface ZlibResult {
   readonly buffer: Buffer;
   readonly engine: ZlibBase;
 }
-type Codec = new (options?: ZlibOptions) => ZlibBase;
+type Codec = new (options?: unknown) => ZlibBase;
 type Callback = (error: Error | null, result?: Buffer | ZlibResult) => void;
 function sync(
   Codec: Codec,
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   const data = bytes(input);
   const engine = new Codec(options);
   const buffer = engine._processSync(data);
-  return options?.info === true ? { buffer, engine } : buffer;
+  const info =
+    options !== null &&
+    typeof options === "object" &&
+    Reflect.get(options, "info") === true;
+  return info ? { buffer, engine } : buffer;
 }
 function asyncCodec(
   Codec: Codec,
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   const options = typeof settings === "function" ? undefined : settings;
@@ -425,263 +532,266 @@ function asyncCodec(
     throw invalidArgument("callback", "a function", done);
   const data = bytes(input);
   const engine = new Codec(options);
+  const info =
+    options !== null &&
+    typeof options === "object" &&
+    Reflect.get(options, "info") === true;
   turn(() => {
     let buffer: Buffer;
     try {
       buffer = engine._processSync(data);
     } catch (error) {
-      done(errorValue(error));
+      Reflect.apply(done, undefined, [errorValue(error)]);
       return;
     }
-    done(null, options?.info === true ? { buffer, engine } : buffer);
+    Reflect.apply(done, undefined, [null, info ? { buffer, engine } : buffer]);
   });
 }
 
 export class Deflate extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(1, options);
   }
 }
-export function createDeflate(options?: ZlibOptions): Deflate {
+export function createDeflate(options?: unknown): Deflate {
   return new Deflate(options);
 }
 export function deflateSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(Deflate, input, options);
 }
 export function deflate(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(Deflate, input, settings, callback);
 }
 
 export class Inflate extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(2, options);
   }
 }
-export function createInflate(options?: ZlibOptions): Inflate {
+export function createInflate(options?: unknown): Inflate {
   return new Inflate(options);
 }
 export function inflateSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(Inflate, input, options);
 }
 export function inflate(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(Inflate, input, settings, callback);
 }
 
 export class Gzip extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(3, options);
   }
 }
-export function createGzip(options?: ZlibOptions): Gzip {
+export function createGzip(options?: unknown): Gzip {
   return new Gzip(options);
 }
 export function gzipSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(Gzip, input, options);
 }
 export function gzip(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(Gzip, input, settings, callback);
 }
 
 export class Gunzip extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(4, options);
   }
 }
-export function createGunzip(options?: ZlibOptions): Gunzip {
+export function createGunzip(options?: unknown): Gunzip {
   return new Gunzip(options);
 }
 export function gunzipSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(Gunzip, input, options);
 }
 export function gunzip(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(Gunzip, input, settings, callback);
 }
 
 export class DeflateRaw extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(5, options);
   }
 }
-export function createDeflateRaw(options?: ZlibOptions): DeflateRaw {
+export function createDeflateRaw(options?: unknown): DeflateRaw {
   return new DeflateRaw(options);
 }
 export function deflateRawSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(DeflateRaw, input, options);
 }
 export function deflateRaw(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(DeflateRaw, input, settings, callback);
 }
 
 export class InflateRaw extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(6, options);
   }
 }
-export function createInflateRaw(options?: ZlibOptions): InflateRaw {
+export function createInflateRaw(options?: unknown): InflateRaw {
   return new InflateRaw(options);
 }
 export function inflateRawSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(InflateRaw, input, options);
 }
 export function inflateRaw(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(InflateRaw, input, settings, callback);
 }
 
 export class Unzip extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(7, options);
   }
 }
-export function createUnzip(options?: ZlibOptions): Unzip {
+export function createUnzip(options?: unknown): Unzip {
   return new Unzip(options);
 }
 export function unzipSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(Unzip, input, options);
 }
 export function unzip(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(Unzip, input, settings, callback);
 }
 
 export class BrotliCompress extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(8, options);
   }
 }
-export function createBrotliCompress(options?: ZlibOptions): BrotliCompress {
+export function createBrotliCompress(options?: unknown): BrotliCompress {
   return new BrotliCompress(options);
 }
 export function brotliCompressSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(BrotliCompress, input, options);
 }
 export function brotliCompress(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(BrotliCompress, input, settings, callback);
 }
 
 export class BrotliDecompress extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(9, options);
   }
 }
-export function createBrotliDecompress(
-  options?: ZlibOptions,
-): BrotliDecompress {
+export function createBrotliDecompress(options?: unknown): BrotliDecompress {
   return new BrotliDecompress(options);
 }
 export function brotliDecompressSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(BrotliDecompress, input, options);
 }
 export function brotliDecompress(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(BrotliDecompress, input, settings, callback);
 }
 
 export class ZstdCompress extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(10, options);
   }
 }
-export function createZstdCompress(options?: ZlibOptions): ZstdCompress {
+export function createZstdCompress(options?: unknown): ZstdCompress {
   return new ZstdCompress(options);
 }
 export function zstdCompressSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(ZstdCompress, input, options);
 }
 export function zstdCompress(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(ZstdCompress, input, settings, callback);
 }
 
 export class ZstdDecompress extends ZlibBase {
-  constructor(options?: ZlibOptions) {
+  constructor(options?: unknown) {
     super(11, options);
   }
 }
-export function createZstdDecompress(options?: ZlibOptions): ZstdDecompress {
+export function createZstdDecompress(options?: unknown): ZstdDecompress {
   return new ZstdDecompress(options);
 }
 export function zstdDecompressSync(
-  input: ZlibInput,
-  options?: ZlibOptions,
+  input: unknown,
+  options?: unknown,
 ): Buffer | ZlibResult {
   return sync(ZstdDecompress, input, options);
 }
 export function zstdDecompress(
-  input: ZlibInput,
-  settings: ZlibOptions | Callback,
+  input: unknown,
+  settings: unknown,
   callback?: Callback,
 ): void {
   asyncCodec(ZstdDecompress, input, settings, callback);
 }
 
 export default {
+  codes,
   constants,
   crc32,
   ZlibBase,

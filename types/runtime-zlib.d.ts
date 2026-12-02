@@ -56,6 +56,7 @@ declare module "node:zlib" {
     ): void;
   }
   export const constants: Readonly<Record<string, number>>;
+  export const codes: Readonly<Record<string, number | string>>;
   export function crc32(
     input: string | ArrayBufferView,
     value?: number,
