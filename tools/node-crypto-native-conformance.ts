@@ -225,7 +225,6 @@ if (import.meta.main) {
   try {
     const observations = runNativeBatch(jobs, {
       ...process.env,
-      TINT_LINUX_DEBUGGER_LAUNCH: "lldb",
       ...(process.platform === "linux" &&
       process.arch === "x64" &&
       process.env.TINT_NATIVE_RUNNER === undefined

@@ -5,7 +5,7 @@
 # See docs/validation-gate.md.
 set -eu
 usage() {
-  echo 'Usage: ci.sh static|bootstrap [TARGET]|js-lower [TARGET]|fixpoint|cache-compiler|tests SHARD|host-tests|native-prebuild|native SHARD|test262-host|test262' >&2
+  echo 'Usage: ci.sh static|bootstrap [TARGET]|tests SHARD|host-tests|native-prebuild|native SHARD|test262' >&2
   exit 2
 }
 job=${1:-}
@@ -14,20 +14,12 @@ shift
 gate_tools=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$gate_tools/common.sh"
 . "$gate_tools/jobs.sh"
-# A CI job owns its runner, so its bundles and locks live in the job's
-# temporary directory. The locks still order LLDB launches and heavy builds
-# within the job.
+# A CI job owns its runner, so its bundles and memory slots live in the job's
+# temporary directory. Direct native execution requires no exclusive launch lock.
 ci_temp=${RUNNER_TEMP:-$gate_output}
 bundles=${TINT_CI_BUNDLES:-$ci_temp/tint-bundles}
-export TINT_GATE_EXCLUSIVE_LOCK="${TINT_GATE_EXCLUSIVE_LOCK:-$ci_temp/tint-gate/exclusive.lock}"
 export TINT_GATE_MEMORY_DIRECTORY="${TINT_GATE_MEMORY_DIRECTORY:-$ci_temp/tint-gate/memory}"
-mkdir -p "$(dirname -- "$TINT_GATE_EXCLUSIVE_LOCK")"
-case "$(uname -s)" in
-  Darwin)
-    lldb_resource=exclusive
-    ;;
-  *) lldb_resource=watchdog ;;
-esac
+unset TINT_GATE_EXCLUSIVE_LOCK
 # On a native Linux x86-64 runner, enable direct x86-64 native execution.
 if [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ]; then
   export TINT_NATIVE_RUNNER="${TINT_NATIVE_RUNNER:-x64-local}"
@@ -155,23 +147,24 @@ case "$job" in
     fi
     ;;
   bootstrap)
-    # TARGET cross-builds stage 1; Node compiles it identically on any host.
-    # When a verified (stage1, tint-js-lower, fixpoint attestation) bundle hits
-    # actions/cache for this exact transitive compiler-sha256, verify its
-    # SHA-256s and emit native-compiler.tar directly so fixpoint is skipped.
+    # TARGET cross-builds stage1 + sibling tint-js-lower in parallel; Node
+    # compiles both identically on any host. Restores from actions/cache when
+    # the exact transitive compiler-sha256 matches, otherwise builds both in
+    # parallel and writes the attested cache dir before packing
+    # native-compiler.tar.
     test "$#" -le 1 || usage
     ensure_build
     compiler_cache_hit=false
     if [ -n "${TINT_CI_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" ]; then
-      if verified_json=$(node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
-        "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256"); then
+      if node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
+        "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" >/dev/null; then
         cp "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$gate_output/stage1"
         cp "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower" "$gate_output/tint-js-lower"
         cp "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" "$gate_output/attestation.json"
         chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
         stage1_sha=$(sha256 "$gate_output/stage1")
         js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
-        cache_log "cache native-compiler HIT target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_sha js_lower_sha256=$js_lower_sha fixpoint_verified=true"
+        cache_log "cache native-compiler HIT target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_sha js_lower_sha256=$js_lower_sha"
         output cache-hit true
         output stage1-sha256 "$stage1_sha"
         output js-lower-sha256 "$js_lower_sha"
@@ -182,70 +175,46 @@ case "$job" in
       fi
     fi
     if [ "$compiler_cache_hit" != true ]; then
-      cache_log "cache native-compiler MISS target=${TINT_CI_TARGET:-${1:-host}} compiler_sha256=${TINT_CI_COMPILER_SHA256:-none} (running full bootstrap + fixpoint)"
-      bootstrap unlocked "${1:-}"
+      cache_log "cache native-compiler MISS target=${TINT_CI_TARGET:-${1:-host}} compiler_sha256=${TINT_CI_COMPILER_SHA256:-none} (building stage1 + tint-js-lower in parallel)"
+      bootstrap unlocked "${1:-}" &
+      pid_stage1=$!
+      bootstrap_js_lower unlocked "${1:-}" &
+      pid_js_lower=$!
+      status_stage1=0
+      wait "$pid_stage1" || status_stage1=$?
+      status_js_lower=0
+      wait "$pid_js_lower" || status_js_lower=$?
+      if [ "$status_stage1" -ne 0 ]; then
+        echo "bootstrap stage1 failed with exit=$status_stage1" >&2
+        exit "$status_stage1"
+      fi
+      if [ "$status_js_lower" -ne 0 ]; then
+        echo "bootstrap tint-js-lower failed with exit=$status_js_lower" >&2
+        exit "$status_js_lower"
+      fi
+      chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
+      stage1_sha=$(sha256 "$gate_output/stage1")
+      js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
+      if [ -n "${TINT_CI_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ]; then
+        mkdir -p "$TINT_CI_COMPILER_CACHE_DIR"
+        cp "$gate_output/stage1" "$TINT_CI_COMPILER_CACHE_DIR/stage1"
+        cp "$gate_output/tint-js-lower" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
+        chmod +x "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
+        node tools/gate/ci-cache-keys.ts write-compiler-attestation \
+          "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" \
+          "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
+        cp "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" "$gate_output/attestation.json"
+        cache_log "cache native-compiler SAVE target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_sha js_lower_sha256=$js_lower_sha"
+      fi
       output cache-hit false
-      output stage1-sha256 "$(sha256 "$gate_output/stage1")"
-      pack stage1 "$gate_output" stage1 source
+      output stage1-sha256 "$stage1_sha"
+      output js-lower-sha256 "$js_lower_sha"
+      if [ -f "$gate_output/attestation.json" ]; then
+        pack native-compiler "$gate_output" stage1 tint-js-lower attestation.json
+      else
+        pack native-compiler "$gate_output" stage1 tint-js-lower
+      fi
     fi
-    ;;
-  js-lower)
-    # Cross-compiles tint-js-lower from bootstrap's frozen source snapshot on
-    # the bootstrap runner in parallel with fixpoint, packing stage1 +
-    # tint-js-lower into native-compiler.tar (without writing a fixpoint cache
-    # attestation; cache-compiler writes and saves that only after fixpoint passes).
-    test "$#" -le 1 || usage
-    ensure_build
-    unpack stage1 "${TINT_CI_STAGE1_BUNDLE_SHA256:-}" "$gate_output"
-    stage1_actual=$(sha256 "$gate_output/stage1")
-    if [ "$stage1_actual" != "${TINT_CI_STAGE1_SHA256:-}" ]; then
-      printf 'stage1 has SHA-256 %s; the bootstrap job reported %s.\n' \
-        "$stage1_actual" "${TINT_CI_STAGE1_SHA256:-}" >&2
-      exit 1
-    fi
-    echo "stage1 sha256=$stage1_actual verified"
-    bootstrap_js_lower unlocked "${1:-}"
-    js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
-    output js-lower-sha256 "$js_lower_sha"
-    pack native-compiler "$gate_output" stage1 tint-js-lower
-    ;;
-  fixpoint)
-    test "$#" -eq 0 || usage
-    unpack stage1 "${TINT_CI_STAGE1_BUNDLE_SHA256:-}" "$gate_output"
-    stage1_actual=$(sha256 "$gate_output/stage1")
-    if [ "$stage1_actual" != "${TINT_CI_STAGE1_SHA256:-}" ]; then
-      printf 'stage1 has SHA-256 %s; the bootstrap job reported %s.\n' \
-        "$stage1_actual" "${TINT_CI_STAGE1_SHA256:-}" >&2
-      exit 1
-    fi
-    echo "stage1 sha256=$stage1_actual verified"
-    fixpoint "$lldb_resource"
-    ;;
-  cache-compiler)
-    # Runs only after bootstrap, js-lower, AND fixpoint (stage1 == stage2) all
-    # succeed. Verifies both binary SHA-256s and stages the attested cache dir.
-    test "$#" -eq 0 || usage
-    unpack native-compiler "${TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256:-}" "$gate_output"
-    stage1_actual=$(sha256 "$gate_output/stage1")
-    if [ "$stage1_actual" != "${TINT_CI_STAGE1_SHA256:-}" ]; then
-      printf 'stage1 has SHA-256 %s; the bootstrap job reported %s.\n' \
-        "$stage1_actual" "${TINT_CI_STAGE1_SHA256:-}" >&2
-      exit 1
-    fi
-    js_lower_actual=$(sha256 "$gate_output/tint-js-lower")
-    if [ "$js_lower_actual" != "${TINT_CI_JS_LOWER_SHA256:-}" ]; then
-      printf 'tint-js-lower has SHA-256 %s; the js-lower job reported %s.\n' \
-        "$js_lower_actual" "${TINT_CI_JS_LOWER_SHA256:-}" >&2
-      exit 1
-    fi
-    mkdir -p "$TINT_CI_COMPILER_CACHE_DIR"
-    cp "$gate_output/stage1" "$TINT_CI_COMPILER_CACHE_DIR/stage1"
-    cp "$gate_output/tint-js-lower" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
-    chmod +x "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
-    node tools/gate/ci-cache-keys.ts write-compiler-attestation \
-      "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" \
-      "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
-    cache_log "cache native-compiler SAVE target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_actual js_lower_sha256=$js_lower_actual fixpoint_verified=true"
     ;;
   tests)
     test "$#" -eq 1 || usage
@@ -292,62 +261,13 @@ case "$job" in
     fi
     native_checks "$1"
     ;;
-  test262-host)
-    # Any host with the memory for it compiles TINT_NATIVE_TARGET's units host.
-    # Restores from actions/cache when the exact transitive test262-host-sha256 matches.
-    test "$#" -eq 0 || usage
-    ensure_build
-    unit_host_dir="${TINT_CI_UNIT_HOST_CACHE_DIR:-$gate_output/unit-host}"
-    unit_host_cache_hit=false
-    if [ -n "${TINT_CI_UNIT_HOST_CACHE_DIR:-}" ] && [ -n "${TINT_CI_TEST262_HOST_SHA256:-}" ] && [ -n "${TINT_NATIVE_TARGET:-}" ] && [ -f "$unit_host_dir/attestation.json" ]; then
-      if verified_host=$(node tools/gate/ci-cache-keys.ts verify-unit-host-attestation \
-        "$unit_host_dir" "$TINT_NATIVE_TARGET" "$TINT_CI_TEST262_HOST_SHA256"); then
-        host_sha=$(node -p 'JSON.parse(process.argv[1]).unitHostSha256' "$verified_host")
-        cache_log "cache test262-host HIT target=$TINT_NATIVE_TARGET test262_host_sha256=$TINT_CI_TEST262_HOST_SHA256 unit_host_sha256=$host_sha"
-        output cache-hit true
-        output toolchain-sha256 ""
-        output unit-host-sha256 "$host_sha"
-        pack unit-host "$(dirname -- "$unit_host_dir")" "$(basename -- "$unit_host_dir")"
-        unit_host_cache_hit=true
-      else
-        cache_log "cache test262-host INVALID target=$TINT_NATIVE_TARGET test262_host_sha256=$TINT_CI_TEST262_HOST_SHA256 (recompiling)"
-        rm -rf "$unit_host_dir"
-      fi
-    fi
-    if [ "$unit_host_cache_hit" != true ]; then
-      cache_log "cache test262-host MISS target=${TINT_NATIVE_TARGET:-host} test262_host_sha256=${TINT_CI_TEST262_HOST_SHA256:-none} (compiling unit host)"
-      find_test262
-      freeze_toolchain unlocked
-      output cache-hit false
-      output toolchain-sha256 "$frozen_toolchain"
-      test262_unit_host unlocked "$unit_host_dir"
-      host_path=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).path' "$host_report")
-      host_sha=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).sha256' "$host_report")
-      if [ -n "${TINT_CI_TEST262_HOST_SHA256:-}" ] && [ -n "${TINT_NATIVE_TARGET:-}" ]; then
-        node tools/gate/ci-cache-keys.ts write-unit-host-attestation \
-          "$unit_host_dir" "$TINT_NATIVE_TARGET" "$TINT_CI_TEST262_HOST_SHA256" "$host_path"
-        cache_log "cache test262-host SAVE target=$TINT_NATIVE_TARGET test262_host_sha256=$TINT_CI_TEST262_HOST_SHA256 unit_host_sha256=$host_sha"
-      fi
-      output unit-host-sha256 "$host_sha"
-      pack unit-host "$(dirname -- "$unit_host_dir")" "$(basename -- "$unit_host_dir")"
-    fi
-    ;;
   test262)
     test "$#" -eq 0 || usage
     unpack_build
-    unpack unit-host "${TINT_CI_UNIT_HOST_BUNDLE_SHA256:-}" "$gate_output"
+    unpack_native_compiler
     find_test262
-    freeze_toolchain unlocked
-    if [ -n "${TINT_CI_TEST262_HOST_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$gate_output/unit-host/attestation.json" ]; then
-      node tools/gate/ci-cache-keys.ts verify-unit-host-attestation \
-        "$gate_output/unit-host" "$TINT_CI_TARGET" "$TINT_CI_TEST262_HOST_SHA256" >/dev/null
-      echo "unit-host attestation verified for $TINT_CI_TARGET ($TINT_CI_TEST262_HOST_SHA256)"
-    elif [ -n "${TINT_CI_UNIT_HOST_TOOLCHAIN:-}" ] && [ "$frozen_toolchain" != "$TINT_CI_UNIT_HOST_TOOLCHAIN" ]; then
-      printf 'Frozen toolchain %s differs from the unit host'"'"'s %s.\n' \
-        "$frozen_toolchain" "$TINT_CI_UNIT_HOST_TOOLCHAIN" >&2
-      exit 1
-    fi
-    test262_smoke unlocked require "$gate_output/unit-host"
+    stage1_fixpoint unlocked
+    test262_smoke unlocked
     if [ "${TINT_CI_RUN_HOST_TESTS:-0}" = 1 ]; then
       host_tests
     fi

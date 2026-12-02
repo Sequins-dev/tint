@@ -4,7 +4,6 @@ import { rmSync, writeFileSync } from "node:fs";
 import test, { after } from "node:test";
 import ts from "typescript";
 import { prepareHostedFixture, verifyHostedFixture } from "./hosted-fixture.ts";
-import { admitDarwinFixture } from "./native-admission.ts";
 import {
   buildDynamicLibrary,
   withDynamicLibrary as withSharedDynamicLibrary,
@@ -1138,7 +1137,6 @@ test("node:ffi aborts before returning invalid callbacks to C", () => {
   if (process.env.TINT_BUILD_ONLY === "1") return;
   const library = combinedDynamicLibrary();
   const target = nativeFixtureTarget();
-  if (target.os === "darwin") admitDarwinFixture(binary);
   const expected: readonly [string, string][] = [
     ["throw", "Callbacks cannot throw an exception"],
     ["promise", "Callbacks cannot return promises"],

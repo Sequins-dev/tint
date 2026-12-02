@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   closeSync,
   copyFileSync,
@@ -11,12 +11,9 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { constants, homedir, version } from "node:os";
+import { homedir, version } from "node:os";
 import { join, resolve } from "node:path";
 import type { NativeTarget } from "@tint/platform/target";
-import { runNativeFixture } from "./gate/native-fixture.ts";
-import { admitUnderLldb } from "./native-admission.ts";
-import { lldbStartCommands } from "./lldb-launch.ts";
 
 type TargetName = NativeTarget["name"] | "linux-x86_64";
 export type NativeRunnerName =
@@ -133,63 +130,31 @@ function localDarwinRun(
   invocation: NativeInvocation,
   env: NodeJS.ProcessEnv,
 ): Observation {
-  const marker = "TINT_NATIVE_" + randomUUID();
-  const report = `script p = lldb.process; t = p.GetSelectedThread(); print('${marker} EXIT', p.GetExitStatus()) if p.GetState() == lldb.eStateExited else print('${marker} SIGNAL', t.GetStopReasonDataAtIndex(0)) if t.GetStopReason() == lldb.eStopReasonSignal else None`;
-  const result = spawnSync(
-    "lldb",
-    [
-      "--no-lldbinit",
-      "--batch",
-      "-o",
-      "settings set target.disable-aslr false",
-      ...lldbStartCommands(),
-      "-o",
-      `script assert lldb.process.GetState() == lldb.eStateStopped; print('${marker} AT_ENTRY')`,
-      "-o",
-      "continue",
-      "-o",
-      report,
-      "-k",
-      report,
-      "--",
-      invocation.artifact.path,
-      ...(invocation.args ?? []),
-    ],
-    { env, encoding: "utf8", timeout: invocation.timeoutMs ?? 60000 },
-  );
+  const result = spawnSync(invocation.artifact.path, invocation.args ?? [], {
+    env,
+    encoding: "utf8",
+    timeout: invocation.timeoutMs ?? 60000,
+    killSignal: "SIGKILL",
+  });
   const streams = { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
   const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT")
     return {
       ...streams,
       kind: "execution-unavailable",
-      reason: "darwin-local: lldb is missing",
+      reason: `darwin-local: executable missing: ${invocation.artifact.path}`,
     };
   if (code === "ETIMEDOUT") return { ...streams, kind: "timed-out" };
-  const entered = new RegExp(`^${marker} AT_ENTRY$`, "m").test(streams.stdout);
-  if (!entered)
-    return {
-      ...streams,
-      kind: "runner-error",
-      reason: "darwin-local: LLDB launch failed before confirmed entry",
-    };
-  const exit = new RegExp(`^${marker} EXIT (\\d+)$`, "m").exec(streams.stdout);
-  if (result.status === 0 && exit?.[1] !== undefined)
-    return { ...streams, kind: "exited", status: Number(exit[1]) };
-  const signal = new RegExp(`^${marker} SIGNAL (\\d+)$`, "m").exec(
-    streams.stdout,
-  );
-  const signalName = Object.entries(constants.signals).find(
-    ([, number]) => number === Number(signal?.[1]),
-  )?.[0];
-  if (signalName !== undefined)
-    return { ...streams, kind: "signaled", signal: signalName };
+  if (result.signal !== null)
+    return { ...streams, kind: "signaled", signal: result.signal };
+  if (result.status !== null)
+    return { ...streams, kind: "exited", status: result.status };
   return {
     ...streams,
     kind: "runner-error",
     reason:
-      "darwin-local: LLDB did not report an inferior exit or signal: " +
-      (result.error?.message ?? result.signal ?? result.status),
+      "darwin-local: direct launch failed: " +
+      (result.error?.message ?? "unknown error"),
   };
 }
 
@@ -268,11 +233,6 @@ function linuxBatch(
     );
     const setup = [`mode=${quote(runner)}`];
     if (!ssh) setup.push(`inferior_cwd=${quote(process.cwd())}`);
-    if (
-      (runner === "linux-dev" || runner === "x64-local") &&
-      env.TINT_LINUX_DEBUGGER_LAUNCH === "lldb"
-    )
-      setup.push("debugger=lldb");
     if (env.TZ !== undefined) setup.push(`export TZ=${quote(env.TZ)}`);
     let sysrootSha256: string | undefined;
     if (runner === "x64-qemu-dev") {
@@ -485,56 +445,7 @@ export function runNativeBatch(
     runner === "darwin-local"
       ? {
           executor: { runner, identity: version() } satisfies Executor,
-          observations: (() => {
-            const admission = new Map<string, Observation | undefined>();
-            return invocations.map((job) => {
-              const { path } = job.artifact;
-              if (env.TINT_GATE_NATIVE_IMAGES) {
-                const failureBeforeLaunch = admission.get(path);
-                if (failureBeforeLaunch !== undefined)
-                  return failureBeforeLaunch;
-                let admitted = false;
-                try {
-                  return runNativeFixture(
-                    path,
-                    () => {
-                      admitted = true;
-                      return localDarwinRun(job, env);
-                    },
-                    () => admitUnderLldb(path, env),
-                    env,
-                  );
-                } catch (error) {
-                  if (admitted) throw error;
-                  const outcome = failure(
-                    (error as NodeJS.ErrnoException).code === "ENOENT"
-                      ? "execution-unavailable"
-                      : "runner-error",
-                    String(error),
-                  );
-                  admission.set(path, outcome);
-                  return outcome;
-                }
-              }
-              if (!admission.has(path)) {
-                try {
-                  admitUnderLldb(path, env);
-                  admission.set(path, undefined);
-                } catch (error) {
-                  admission.set(
-                    path,
-                    failure(
-                      (error as NodeJS.ErrnoException).code === "ENOENT"
-                        ? "execution-unavailable"
-                        : "runner-error",
-                      String(error),
-                    ),
-                  );
-                }
-              }
-              return admission.get(path) ?? localDarwinRun(job, env);
-            });
-          })(),
+          observations: invocations.map((job) => localDarwinRun(job, env)),
         }
       : linuxBatch(
           runner as Exclude<NativeRunnerName, "darwin-local">,

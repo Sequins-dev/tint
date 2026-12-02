@@ -28,20 +28,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      TEST262_SHA: 91c70759363c46557b694792bf34a2551a7af5ba
       TINT_CI_NODE_SOURCE_SHA256: 60c6cdf11c3e9d5932fccd0eafae77f1152661584e129047684cb8646f228d3e
       TINT_CI_FULL: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     outputs:
       build-bundle-sha256: ${{ steps.gate.outputs.build-bundle-sha256 }}
       workspace-sources-sha256: ${{ steps.gate.outputs.workspace-sources-sha256 }}
       macos-arm64-compiler-sha256: ${{ steps.gate.outputs.macos-arm64-compiler-sha256 }}
-      macos-arm64-test262-host-sha256: ${{ steps.gate.outputs.macos-arm64-test262-host-sha256 }}
       macos-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.macos-arm64-fixture-cache-sha256 }}
       linux-x86-64-compiler-sha256: ${{ steps.gate.outputs.linux-x86-64-compiler-sha256 }}
-      linux-x86-64-test262-host-sha256: ${{ steps.gate.outputs.linux-x86-64-test262-host-sha256 }}
       linux-x86-64-fixture-cache-sha256: ${{ steps.gate.outputs.linux-x86-64-fixture-cache-sha256 }}
       linux-arm64-compiler-sha256: ${{ steps.gate.outputs.linux-arm64-compiler-sha256 }}
-      linux-arm64-test262-host-sha256: ${{ steps.gate.outputs.linux-arm64-test262-host-sha256 }}
       linux-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.linux-arm64-fixture-cache-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -88,7 +84,6 @@ jobs:
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
       compiler-sha256: ${{ needs.static.outputs.macos-arm64-compiler-sha256 }}
-      test262-host-sha256: ${{ needs.static.outputs.macos-arm64-test262-host-sha256 }}
       fixture-cache-sha256: ${{ needs.static.outputs.macos-arm64-fixture-cache-sha256 }}
 
   linux-x86-64:
@@ -111,7 +106,6 @@ jobs:
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
       compiler-sha256: ${{ needs.static.outputs.linux-x86-64-compiler-sha256 }}
-      test262-host-sha256: ${{ needs.static.outputs.linux-x86-64-test262-host-sha256 }}
       fixture-cache-sha256: ${{ needs.static.outputs.linux-x86-64-fixture-cache-sha256 }}
 
   linux-arm64:
@@ -134,5 +128,4 @@ jobs:
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
       compiler-sha256: ${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
-      test262-host-sha256: ${{ needs.static.outputs.linux-arm64-test262-host-sha256 }}
       fixture-cache-sha256: ${{ needs.static.outputs.linux-arm64-fixture-cache-sha256 }}

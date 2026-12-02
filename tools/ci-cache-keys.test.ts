@@ -7,9 +7,7 @@ import {
   computeCiCacheKeys,
   defaultCiTargets,
   verifyCompilerAttestation,
-  verifyUnitHostAttestation,
   writeCompilerAttestation,
-  writeUnitHostAttestation,
 } from "./gate/ci-cache-keys.ts";
 
 function mutate(path: string): Map<string, Uint8Array> {
@@ -18,20 +16,18 @@ function mutate(path: string): Map<string, Uint8Array> {
   return new Map([[path, new Uint8Array(edited)]]);
 }
 
-const baseline = computeCiCacheKeys({ test262Sha: "test-pinned-sha" });
+const baseline = computeCiCacheKeys();
 
 test("computeCiCacheKeys is deterministic and distinct per target", () => {
-  const second = computeCiCacheKeys({ test262Sha: "test-pinned-sha" });
+  const second = computeCiCacheKeys();
   assert.deepEqual(second, baseline);
   const mac = baseline.targets["macos-arm64"]!;
   const x64 = baseline.targets["linux-x86-64"]!;
   const arm = baseline.targets["linux-arm64"]!;
   for (const entry of [mac, x64, arm]) {
     assert.match(entry.compilerSha256, /^[a-f0-9]{64}$/);
-    assert.match(entry.test262HostSha256, /^[a-f0-9]{64}$/);
     assert.match(entry.fixtureCacheSha256, /^[a-f0-9]{64}$/);
     assert.ok(entry.compilerModuleCount > 350);
-    assert.ok(entry.test262HostModuleCount > 700);
   }
   assert.notEqual(mac.compilerSha256, x64.compilerSha256);
   assert.notEqual(mac.compilerSha256, arm.compilerSha256);
@@ -52,7 +48,6 @@ test("1-byte edit to any compiler, codegen, ir, lower-cli, or bootstrap file inv
   for (const file of compilerFiles) {
     const updated = computeCiCacheKeys({
       targets: singleTarget,
-      test262Sha: "test-pinned-sha",
       fileOverrides: mutate(file),
     });
     const id = singleTarget[0]!.id;
@@ -62,11 +57,6 @@ test("1-byte edit to any compiler, codegen, ir, lower-cli, or bootstrap file inv
       `${file} must invalidate ${id} compilerSha256`,
     );
     assert.notEqual(
-      updated.targets[id]!.test262HostSha256,
-      baseline.targets[id]!.test262HostSha256,
-      `${file} must invalidate ${id} test262HostSha256`,
-    );
-    assert.notEqual(
       updated.targets[id]!.fixtureCacheSha256,
       baseline.targets[id]!.fixtureCacheSha256,
       `${file} must invalidate ${id} fixtureCacheSha256`,
@@ -74,9 +64,8 @@ test("1-byte edit to any compiler, codegen, ir, lower-cli, or bootstrap file inv
   }
 });
 
-test("1-byte edit to packages/native-runtime/src/node/fs.ts preserves compiler + test262-host keys but invalidates fixture-cache", () => {
+test("1-byte edit to packages/native-runtime/src/node/fs.ts preserves compilerSha256 but invalidates fixture-cache", () => {
   const updated = computeCiCacheKeys({
-    test262Sha: "test-pinned-sha",
     fileOverrides: mutate("packages/native-runtime/src/node/fs.ts"),
   });
   for (const id of ["macos-arm64", "linux-x86-64", "linux-arm64"]) {
@@ -84,11 +73,6 @@ test("1-byte edit to packages/native-runtime/src/node/fs.ts preserves compiler +
       updated.targets[id]!.compilerSha256,
       baseline.targets[id]!.compilerSha256,
       `node/fs.ts edit should preserve ${id} compilerSha256`,
-    );
-    assert.equal(
-      updated.targets[id]!.test262HostSha256,
-      baseline.targets[id]!.test262HostSha256,
-      `node/fs.ts edit should preserve ${id} test262HostSha256`,
     );
     assert.notEqual(
       updated.targets[id]!.fixtureCacheSha256,
@@ -98,9 +82,8 @@ test("1-byte edit to packages/native-runtime/src/node/fs.ts preserves compiler +
   }
 });
 
-test("1-byte edit to packages/js-runtime/src/objects/index.ts preserves compilerSha256 but invalidates test262-host and fixture-cache", () => {
+test("1-byte edit to packages/js-runtime/src/objects/index.ts preserves compilerSha256 but invalidates fixture-cache", () => {
   const updated = computeCiCacheKeys({
-    test262Sha: "test-pinned-sha",
     fileOverrides: mutate("packages/js-runtime/src/objects/index.ts"),
   });
   for (const id of ["macos-arm64", "linux-x86-64", "linux-arm64"]) {
@@ -109,36 +92,10 @@ test("1-byte edit to packages/js-runtime/src/objects/index.ts preserves compiler
       baseline.targets[id]!.compilerSha256,
     );
     assert.notEqual(
-      updated.targets[id]!.test262HostSha256,
-      baseline.targets[id]!.test262HostSha256,
-    );
-    assert.notEqual(
       updated.targets[id]!.fixtureCacheSha256,
       baseline.targets[id]!.fixtureCacheSha256,
     );
   }
-});
-
-test("1-byte edit to tools/test262-native-run.ts invalidates only test262HostSha256", () => {
-  const singleTarget = [defaultCiTargets[0]!];
-  const updated = computeCiCacheKeys({
-    targets: singleTarget,
-    test262Sha: "test-pinned-sha",
-    fileOverrides: mutate("tools/test262-native-run.ts"),
-  });
-  const id = singleTarget[0]!.id;
-  assert.equal(
-    updated.targets[id]!.compilerSha256,
-    baseline.targets[id]!.compilerSha256,
-  );
-  assert.notEqual(
-    updated.targets[id]!.test262HostSha256,
-    baseline.targets[id]!.test262HostSha256,
-  );
-  assert.equal(
-    updated.targets[id]!.fixtureCacheSha256,
-    baseline.targets[id]!.fixtureCacheSha256,
-  );
 });
 
 test("1-byte edit to tools/gate/prebuild-native.ts, tools/node-crypto-conformance.ts, or nodeSourceSha256 invalidates only fixtureCacheSha256", () => {
@@ -150,16 +107,11 @@ test("1-byte edit to tools/gate/prebuild-native.ts, tools/node-crypto-conformanc
   ]) {
     const updated = computeCiCacheKeys({
       targets: singleTarget,
-      test262Sha: "test-pinned-sha",
       fileOverrides: mutate(file),
     });
     assert.equal(
       updated.targets[id]!.compilerSha256,
       baseline.targets[id]!.compilerSha256,
-    );
-    assert.equal(
-      updated.targets[id]!.test262HostSha256,
-      baseline.targets[id]!.test262HostSha256,
     );
     assert.notEqual(
       updated.targets[id]!.fixtureCacheSha256,
@@ -168,16 +120,11 @@ test("1-byte edit to tools/gate/prebuild-native.ts, tools/node-crypto-conformanc
   }
   const updatedTarball = computeCiCacheKeys({
     targets: singleTarget,
-    test262Sha: "test-pinned-sha",
     nodeSourceSha256: "different-node-tarball-sha",
   });
   assert.equal(
     updatedTarball.targets[id]!.compilerSha256,
     baseline.targets[id]!.compilerSha256,
-  );
-  assert.equal(
-    updatedTarball.targets[id]!.test262HostSha256,
-    baseline.targets[id]!.test262HostSha256,
   );
   assert.notEqual(
     updatedTarball.targets[id]!.fixtureCacheSha256,
@@ -185,23 +132,20 @@ test("1-byte edit to tools/gate/prebuild-native.ts, tools/node-crypto-conformanc
   );
 });
 
-test("1-byte edit to an unrelated test file preserves all three cache keys", () => {
+test("1-byte edit to an unrelated test file preserves both cache keys", () => {
   const updated = computeCiCacheKeys({
-    test262Sha: "test-pinned-sha",
     fileOverrides: mutate("tools/node-http.test.ts"),
   });
   assert.deepEqual(updated, baseline);
 });
 
-test("compiler and unit-host attestations verify integrity and reject tampering", () => {
+test("compiler attestation verifies integrity and rejects tampering", () => {
   const dir = mkdtempSync(join(tmpdir(), "tint-ci-attestation-"));
   try {
     const stage1 = join(dir, "stage1");
     const jsLower = join(dir, "tint-js-lower");
-    const hostBin = join(dir, "deadbeef.bin");
     writeFileSync(stage1, "stage1-binary-bytes");
     writeFileSync(jsLower, "js-lower-binary-bytes");
-    writeFileSync(hostBin, "unit-host-binary-bytes");
 
     const compilerSha = "a".repeat(64);
     const writtenCompiler = writeCompilerAttestation(
@@ -230,32 +174,6 @@ test("compiler and unit-host attestations verify integrity and reject tampering"
       () => verifyCompilerAttestation(dir, "darwin-aarch64", compilerSha),
       /stage1 SHA-256 mismatch/,
     );
-
-    const hostDir = mkdtempSync(join(tmpdir(), "tint-ci-host-attestation-"));
-    try {
-      const hostCopy = join(hostDir, "deadbeef.bin");
-      writeFileSync(hostCopy, "unit-host-binary-bytes");
-      const test262Sha = "c".repeat(64);
-      const writtenHost = writeUnitHostAttestation(
-        hostDir,
-        "linux-x86_64",
-        test262Sha,
-        hostCopy,
-      );
-      const verifiedHost = verifyUnitHostAttestation(
-        hostDir,
-        "linux-x86_64",
-        test262Sha,
-      );
-      assert.deepEqual(verifiedHost, writtenHost);
-      writeFileSync(hostCopy, "tampered-unit-host");
-      assert.throws(
-        () => verifyUnitHostAttestation(hostDir, "linux-x86_64", test262Sha),
-        /unit-host SHA-256 mismatch/,
-      );
-    } finally {
-      rmSync(hostDir, { recursive: true, force: true });
-    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

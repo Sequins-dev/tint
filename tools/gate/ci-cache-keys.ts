@@ -11,13 +11,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import {
   compilerMappingsForTarget,
   loadCompilerSourceGraph,
   projectFiles,
   projectMappings,
-  projectRoots,
 } from "@tint/compiler/cli";
 import { expandForeignInputs } from "@tint/compiler/native";
 import {
@@ -27,17 +26,14 @@ import {
   nativeTargetNamed,
   type NativeTarget,
 } from "@tint/platform/target";
-import {
-  loadSourceGraphLoader,
-  type SourceInput,
-} from "@tint/typescript/modules";
+import type { SourceInput } from "@tint/typescript/modules";
 import {
   workspaceSourceIdentity,
   workspaceSources,
   type WorkspaceSourceSnapshot,
 } from "../workspace-sources.ts";
 
-export const ciCacheSchemaVersion = "ci-cache-keys-v1";
+export const ciCacheSchemaVersion = "ci-cache-keys-v2";
 
 export interface CiTargetSpec {
   readonly id: string;
@@ -55,8 +51,6 @@ export interface TargetCacheKeys {
   readonly target: string;
   readonly compilerSha256: string;
   readonly compilerModuleCount: number;
-  readonly test262HostSha256: string;
-  readonly test262HostModuleCount: number;
   readonly fixtureCacheSha256: string;
 }
 
@@ -71,29 +65,18 @@ export interface ComputeCiCacheKeysOptions {
   readonly rootDirectory?: string;
   readonly targets?: readonly CiTargetSpec[];
   readonly nodeVersion?: string;
-  readonly test262Sha?: string;
   readonly nodeSourceSha256?: string;
   /** In-memory overrides keyed by POSIX repo-relative paths (for unit tests). */
   readonly fileOverrides?: ReadonlyMap<string, Uint8Array | string>;
 }
 
 export interface CompilerAttestation {
-  readonly version: 1;
-  readonly kind: "native-compiler-verified";
+  readonly version: 2;
+  readonly kind: "native-compiler";
   readonly target: string;
   readonly compilerSha256: string;
   readonly stage1Sha256: string;
   readonly jsLowerSha256: string;
-  readonly fixpointVerified: true;
-}
-
-export interface UnitHostAttestation {
-  readonly version: 1;
-  readonly kind: "test262-unit-host";
-  readonly target: string;
-  readonly test262HostSha256: string;
-  readonly unitHostFile: string;
-  readonly unitHostSha256: string;
 }
 
 const sha256Pattern = /^[a-f0-9]{64}$/;
@@ -230,8 +213,6 @@ const compilerBootstrapToolEntries = [
   "tools/gate/jobs.sh",
 ] as const;
 
-const test262HostToolEntries = ["tools/test262-native-run.ts"] as const;
-
 const fixturePrebuildToolEntries = [
   "tools/gate/prebuild-native.ts",
   "tools/hosted-fixture.ts",
@@ -252,7 +233,6 @@ export function computeCiCacheKeys(
   const rootDirectory = options.rootDirectory ?? ".";
   const targets = options.targets ?? defaultCiTargets;
   const nodeVersion = options.nodeVersion ?? process.version;
-  const test262Sha = options.test262Sha ?? process.env.TEST262_SHA ?? "";
   const nodeSourceSha256 =
     options.nodeSourceSha256 ?? process.env.TINT_CI_NODE_SOURCE_SHA256 ?? "";
   const overrides = options.fileOverrides;
@@ -272,11 +252,6 @@ export function computeCiCacheKeys(
   const bootstrapTools = traceLocalImports(
     rootDirectory,
     compilerBootstrapToolEntries,
-    overrides,
-  );
-  const test262Tools = traceLocalImports(
-    rootDirectory,
-    test262HostToolEntries,
     overrides,
   );
   const prebuildTools = traceLocalImports(
@@ -392,105 +367,7 @@ export function computeCiCacheKeys(
     );
     const compilerSha256 = compilerHash.digest("hex");
 
-    // 2. Test262 unit-host transitive closure (excludes packages/native-runtime/src/node/*).
-    // Reuse the target's already-expanded foreign inputs if catalogInputs match snapshot.
-    const test262Foreign =
-      catalogInputs.length === baseSnapshot.inputs.length
-        ? compilerForeign
-        : expandForeignInputs(baseSnapshot.inputs, target.c);
-    if (!test262Foreign.ok) {
-      throw Error(
-        `ci-cache-keys(${id}): test262 expandForeignInputs failed: ${test262Foreign.error}`,
-      );
-    }
-    const test262Mappings = [
-      ...baseSnapshot.mappings,
-      ...test262Foreign.value.mappings,
-    ];
-    const test262Roots = [
-      ...projectRoots().filter(
-        (root) => root !== "packages/compiler/src/cli.ts",
-      ),
-      "packages/compiler/src/native/index.ts",
-      "packages/native-runtime/src/shared-blocks.ts",
-      "packages/native-runtime/src/intrinsics/shared-atomics.ts",
-      "packages/native-runtime/src/intrinsics/memory.ts",
-      "packages/native-runtime/src/intrinsics/clock.ts",
-      "packages/native-runtime/src/intrinsics/random.ts",
-      "packages/native-runtime/src/intrinsics/weak.ts",
-      "packages/native-runtime/src/intrinsics/value-views.ts",
-      "packages/js-engine/src/dynamic-function.ts",
-      "packages/js-engine/src/native/code-storage.ts",
-      "packages/js-engine/src/script-evaluation.ts",
-      "packages/js-runtime/src/objects/date-time-service-factory.ts",
-      "packages/js-runtime/src/environments/global/index.ts",
-      "packages/platform/src/" + target.os + "/fs.ts",
-      "packages/platform/src/files/service.ts",
-      "packages/foundation/src/chrono/tzif/index.ts",
-      "packages/foundation/src/chrono/time-zone-identifiers/index.ts",
-    ];
-    const test262Graph = loadSourceGraphLoader(
-      test262Foreign.value.inputs,
-      test262Mappings,
-      test262Roots,
-    );
-    if (!test262Graph.ok) {
-      throw Error(
-        `ci-cache-keys(${id}): test262-host graph failed: ${JSON.stringify(test262Graph.error)}`,
-      );
-    }
-    const test262InputsById = new Map<string, SourceInput>();
-    for (const input of test262Foreign.value.inputs) {
-      test262InputsById.set(input.id, input);
-    }
-    const test262ModuleSet = new Set<string>(test262Graph.value.ids);
-    const test262RelevantMappings = test262Mappings
-      .filter((mapping) => test262ModuleSet.has(mapping.target))
-      .sort((a, b) =>
-        a.packageId !== b.packageId
-          ? a.packageId < b.packageId
-            ? -1
-            : 1
-          : a.specifier !== b.specifier
-            ? a.specifier < b.specifier
-              ? -1
-              : 1
-            : a.target < b.target
-              ? -1
-              : a.target > b.target
-                ? 1
-                : 0,
-      );
-
-    const test262Hash = createHash("sha256");
-    test262Hash.update(
-      JSON.stringify([
-        ciCacheSchemaVersion,
-        "test262-host",
-        target.name,
-        compilerSha256,
-        test262Sha,
-      ]),
-    );
-    hashFileList(
-      test262Hash,
-      "test262-tools",
-      rootDirectory,
-      test262Tools,
-      overrides,
-    );
-    test262Hash.update(
-      JSON.stringify(["test262-mappings", test262RelevantMappings]),
-    );
-    const test262HostModuleCount = hashGraphModules(
-      test262Hash,
-      "test262-modules",
-      test262ModuleSet,
-      test262InputsById,
-    );
-    const test262HostSha256 = test262Hash.digest("hex");
-
-    // 3. Fixture prebuild cache key (exact workspace sources + compiler + prebuild suites + pinned Node source SHA).
+    // 2. Fixture prebuild cache key (exact workspace sources + compiler + prebuild suites + pinned Node source SHA).
     const fixtureHash = createHash("sha256");
     fixtureHash.update(
       JSON.stringify([
@@ -516,8 +393,6 @@ export function computeCiCacheKeys(
       target: target.name,
       compilerSha256,
       compilerModuleCount,
-      test262HostSha256,
-      test262HostModuleCount,
       fixtureCacheSha256,
     };
   }
@@ -541,13 +416,12 @@ export function writeCompilerAttestation(
     throw Error("Invalid compilerSha256: " + compilerSha256);
   }
   const attestation: CompilerAttestation = {
-    version: 1,
-    kind: "native-compiler-verified",
+    version: 2,
+    kind: "native-compiler",
     target,
     compilerSha256,
     stage1Sha256: sha256File(stage1Path),
     jsLowerSha256: sha256File(jsLowerPath),
-    fixpointVerified: true,
   };
   writeFileSync(
     join(directory, "attestation.json"),
@@ -574,12 +448,10 @@ export function verifyCompilerAttestation(
     throw Error("Invalid compiler attestation JSON");
   }
   const attestation = raw as Partial<CompilerAttestation>;
-  if (
-    attestation.version !== 1 ||
-    attestation.kind !== "native-compiler-verified" ||
-    attestation.fixpointVerified !== true
-  ) {
-    throw Error("Compiler attestation is not a verified v1 fixpoint record");
+  if (attestation.version !== 2 || attestation.kind !== "native-compiler") {
+    throw Error(
+      "Compiler attestation is not a valid v2 native-compiler record",
+    );
   }
   if (attestation.target !== expectedTarget) {
     throw Error(
@@ -609,82 +481,6 @@ export function verifyCompilerAttestation(
   return attestation as CompilerAttestation;
 }
 
-export function writeUnitHostAttestation(
-  directory: string,
-  target: string,
-  test262HostSha256: string,
-  unitHostFilePath: string,
-): UnitHostAttestation {
-  if (!sha256Pattern.test(test262HostSha256)) {
-    throw Error("Invalid test262HostSha256: " + test262HostSha256);
-  }
-  const unitHostFile = basename(unitHostFilePath);
-  const attestation: UnitHostAttestation = {
-    version: 1,
-    kind: "test262-unit-host",
-    target,
-    test262HostSha256,
-    unitHostFile,
-    unitHostSha256: sha256File(unitHostFilePath),
-  };
-  writeFileSync(
-    join(directory, "attestation.json"),
-    JSON.stringify(attestation, null, 2) + "\n",
-  );
-  return attestation;
-}
-
-export function verifyUnitHostAttestation(
-  directory: string,
-  expectedTarget: string,
-  expectedTest262HostSha256: string,
-): UnitHostAttestation {
-  const attestationPath = join(directory, "attestation.json");
-  if (!existsSync(attestationPath)) {
-    throw Error("Missing unit-host attestation: " + attestationPath);
-  }
-  const raw: unknown = JSON.parse(readFileSync(attestationPath, "utf8"));
-  if (typeof raw !== "object" || raw === null) {
-    throw Error("Invalid unit-host attestation JSON");
-  }
-  const attestation = raw as Partial<UnitHostAttestation>;
-  if (attestation.version !== 1 || attestation.kind !== "test262-unit-host") {
-    throw Error("Unit-host attestation is not a valid v1 record");
-  }
-  if (attestation.target !== expectedTarget) {
-    throw Error(
-      `Unit-host attestation target mismatch: got ${String(attestation.target)}, expected ${expectedTarget}`,
-    );
-  }
-  if (
-    !sha256Pattern.test(expectedTest262HostSha256) ||
-    attestation.test262HostSha256 !== expectedTest262HostSha256
-  ) {
-    throw Error(
-      `Unit-host attestation hash mismatch: got ${String(attestation.test262HostSha256)}, expected ${expectedTest262HostSha256}`,
-    );
-  }
-  if (
-    typeof attestation.unitHostFile !== "string" ||
-    attestation.unitHostFile.length === 0 ||
-    attestation.unitHostFile.includes("/") ||
-    attestation.unitHostFile.includes("..")
-  ) {
-    throw Error("Invalid unitHostFile in attestation");
-  }
-  const hostFilePath = join(directory, attestation.unitHostFile);
-  if (!existsSync(hostFilePath) || statSync(hostFilePath).size === 0) {
-    throw Error("Missing or empty cached unit-host binary: " + hostFilePath);
-  }
-  const actualSha = sha256File(hostFilePath);
-  if (actualSha !== attestation.unitHostSha256) {
-    throw Error(
-      `Cached unit-host SHA-256 mismatch: disk=${actualSha} attestation=${String(attestation.unitHostSha256)}`,
-    );
-  }
-  return attestation as UnitHostAttestation;
-}
-
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const subcommand = args[0];
@@ -711,29 +507,6 @@ if (import.meta.main) {
       );
     }
     const verified = verifyCompilerAttestation(dir, target, compilerSha256);
-    console.log(JSON.stringify(verified));
-  } else if (subcommand === "write-unit-host-attestation") {
-    const [, dir, target, test262HostSha256, unitHostFilePath] = args;
-    if (!dir || !target || !test262HostSha256 || !unitHostFilePath) {
-      throw Error(
-        "Usage: ci-cache-keys.ts write-unit-host-attestation <dir> <target> <test262-host-sha256> <unit-host-file>",
-      );
-    }
-    const written = writeUnitHostAttestation(
-      dir,
-      target,
-      test262HostSha256,
-      unitHostFilePath,
-    );
-    console.log(JSON.stringify(written));
-  } else if (subcommand === "verify-unit-host-attestation") {
-    const [, dir, target, test262HostSha256] = args;
-    if (!dir || !target || !test262HostSha256) {
-      throw Error(
-        "Usage: ci-cache-keys.ts verify-unit-host-attestation <dir> <target> <test262-host-sha256>",
-      );
-    }
-    const verified = verifyUnitHostAttestation(dir, target, test262HostSha256);
     console.log(JSON.stringify(verified));
   } else {
     let targetName: string | undefined;
@@ -774,9 +547,6 @@ if (import.meta.main) {
       for (const entry of Object.values(result.targets)) {
         lines.push(`${entry.id}-compiler-sha256=${entry.compilerSha256}`);
         lines.push(
-          `${entry.id}-test262-host-sha256=${entry.test262HostSha256}`,
-        );
-        lines.push(
           `${entry.id}-fixture-cache-sha256=${entry.fixtureCacheSha256}`,
         );
       }
@@ -790,7 +560,7 @@ if (import.meta.main) {
       );
       for (const entry of Object.values(result.targets)) {
         console.log(
-          `  ${entry.id} (${entry.target}): compiler=${entry.compilerSha256} (${entry.compilerModuleCount} modules) test262-host=${entry.test262HostSha256} (${entry.test262HostModuleCount} modules) fixture-cache=${entry.fixtureCacheSha256}`,
+          `  ${entry.id} (${entry.target}): compiler=${entry.compilerSha256} (${entry.compilerModuleCount} modules) fixture-cache=${entry.fixtureCacheSha256}`,
         );
       }
     }

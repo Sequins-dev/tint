@@ -1,16 +1,13 @@
 // Shared runner helpers for `argv`-dispatched multi-case native binaries.
-// Each case runs in its own isolated native LLDB process (asserting
-// stopped-at-entry and expected exit status or signal), while sharing one
-// compiled binary across compatible cases.
+// Each case runs in its own isolated native process (asserting expected exit
+// status or terminating signal), while sharing one compiled binary across
+// compatible cases.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { createSourceTextView } from "@tint/source/text";
 import { parseModule } from "@tint/typescript/syntax";
 import type { SourceModule } from "@tint/typescript/modules/model";
-import { lldbStartCommands } from "./lldb-launch.ts";
-import { admitDarwinFixture, runDarwinFixture } from "./native-admission.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import {
   nativeArtifact,
@@ -128,10 +125,8 @@ ${branches}
 `;
 }
 
-const admittedBinaries = new Set<string>();
-
-/** Run one case of a prepared native binary under LLDB in its own isolated
- * process (defaulting to two runs, matching `verifyHostedFixture`). */
+/** Run one case of a prepared native binary in its own isolated process
+ * (defaulting to two runs, matching `verifyHostedFixture`). */
 export function runNativeSuiteCase(
   binary: string,
   args: readonly string[],
@@ -147,10 +142,6 @@ export function runNativeSuiteCase(
   const runs = options.runs ?? 2;
   const expectedStatus = options.expectedStatus ?? 42;
   try {
-    if (target.os === "darwin" && !admittedBinaries.has(binary)) {
-      admitDarwinFixture(binary);
-      admittedBinaries.add(binary);
-    }
     const artifact = nativeArtifact(
       target.name,
       binary,
@@ -172,61 +163,42 @@ export function runNativeSuiteCase(
     return results;
   } finally {
     if (options.cleanup === true && process.env.TINT_KEEP_NATIVE !== "1") {
-      admittedBinaries.delete(binary);
       rmSync(dirname(binary), { recursive: true, force: true });
     }
   }
 }
 
-/** Run one trap-expecting case of a prepared native binary under LLDB. */
+/** Run one trap-expecting case of a prepared native binary directly and assert
+ * the expected terminating signal. */
 export function runNativeSuiteTrap(
   binary: string,
   args: readonly string[],
   expected: {
     readonly x64Signal: string;
-    readonly darwinPattern: RegExp;
+    readonly arm64Signals: readonly string[];
   },
 ): void {
   const mode = process.env.TINT_BUILD_ONLY;
   if (mode === "1" || mode === "defer-admission") return;
   const target = nativeFixtureTarget();
+  const [result] = runNativeBatch([
+    {
+      artifact: nativeArtifact(target.name, binary),
+      args: [...args],
+    },
+  ]);
+  assert.equal(result?.kind, "signaled", JSON.stringify(result));
   if (target.arch === "x86_64") {
-    const [result] = runNativeBatch([
-      {
-        artifact: nativeArtifact("linux-x86_64", binary),
-        args: [...args],
-      },
-    ]);
-    assert.equal(result?.kind, "signaled", JSON.stringify(result));
     assert.equal(result.signal, expected.x64Signal, JSON.stringify(result));
-    return;
+  } else {
+    assert.ok(
+      expected.arm64Signals.includes(result.signal),
+      `expected one of ${expected.arm64Signals.join(", ")}, got ${JSON.stringify(result)}`,
+    );
   }
-  const result = runDarwinFixture(binary, () =>
-    spawnSync(
-      "lldb",
-      [
-        "--no-lldbinit",
-        "--batch",
-        ...lldbStartCommands(),
-        "-o",
-        "continue",
-        "-o",
-        "script assert lldb.process.GetState() == lldb.eStateStopped",
-        "-o",
-        "kill",
-        "--",
-        binary,
-        ...args,
-      ],
-      { encoding: "utf8", timeout: 60000 },
-    ),
-  );
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, expected.darwinPattern, result.stdout);
 }
 
 export function cleanupNativeBinary(binary: string | undefined): void {
   if (binary === undefined || process.env.TINT_KEEP_NATIVE === "1") return;
-  admittedBinaries.delete(binary);
   rmSync(dirname(binary), { recursive: true, force: true });
 }

@@ -6,7 +6,6 @@ import { rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { dirname } from "node:path";
 import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
-import { admitDarwinFixture } from "./native-admission.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import {
   nativeArtifact,
@@ -146,16 +145,11 @@ export function verifyOsFixture(): string {
     }),
   );
   const mode = process.env.TINT_BUILD_ONLY;
-  if (mode === "defer-admission") return path;
-  if (mode === "1") {
-    if (nativeFixtureTarget().os === "darwin") admitDarwinFixture(path);
-    return path;
-  }
+  if (mode === "defer-admission" || mode === "1") return path;
 
   const results: NativeResult[] = [];
   try {
     const target = nativeFixtureTarget();
-    if (target.os === "darwin") admitDarwinFixture(path);
     const artifact = nativeArtifact(target.name, path, path + ".manifest.json");
     for (let run = 0; run < 2; run++) {
       for (let attempt = 1; ; attempt++) {

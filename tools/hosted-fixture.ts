@@ -83,7 +83,6 @@ import {
   type NativeFixtureBuild,
 } from "./gate/native-fixture.ts";
 import { withGateLock } from "./gate/lock.ts";
-import { admitDarwinFixture } from "./native-admission.ts";
 import { nativeArtifact, runNativeBatch } from "./native-target-runner.ts";
 import {
   cryptoHostBindings,
@@ -1666,39 +1665,31 @@ export function prepareHostedFixture(
 export function verifyHostedFixtureImage(
   path: string,
   name: string,
-  nodeWorkerLibrary = false,
+  _nodeWorkerLibrary = false,
 ): string {
   const mode = process.env.TINT_BUILD_ONLY;
-  if (mode === "defer-admission") return path;
-  if (mode === "1") {
-    // Admit build-only Darwin images before callers launch their own LLDB.
-    if (fixtureTarget.os === "darwin" && !nodeWorkerLibrary)
-      admitDarwinFixture(path);
-  } else
-    try {
-      const artifact = nativeArtifact(
-        fixtureTarget.name,
-        path,
-        path + ".manifest.json",
+  if (mode === "defer-admission" || mode === "1") return path;
+  try {
+    const artifact = nativeArtifact(
+      fixtureTarget.name,
+      path,
+      path + ".manifest.json",
+    );
+    const results = runNativeBatch([{ artifact }, { artifact }]);
+    writeFileSync(path + ".run.json", JSON.stringify(results, null, 2) + "\n");
+    for (const result of results) {
+      if (result.kind === "execution-unavailable")
+        throw Error("execution unavailable: " + result.reason);
+      assert.ok(
+        result.kind === "exited" && result.status === 42,
+        JSON.stringify(result),
       );
-      const results = runNativeBatch([{ artifact }, { artifact }]);
-      writeFileSync(
-        path + ".run.json",
-        JSON.stringify(results, null, 2) + "\n",
-      );
-      for (const result of results) {
-        if (result.kind === "execution-unavailable")
-          throw Error("execution unavailable: " + result.reason);
-        assert.ok(
-          result.kind === "exited" && result.status === 42,
-          JSON.stringify(result),
-        );
-      }
-      console.log("Verified native " + name + " twice.");
-    } finally {
-      if (process.env.TINT_KEEP_NATIVE !== "1")
-        rmSync(dirname(path), { recursive: true, force: true });
     }
+    console.log("Verified native " + name + " twice.");
+  } finally {
+    if (process.env.TINT_KEEP_NATIVE !== "1")
+      rmSync(dirname(path), { recursive: true, force: true });
+  }
   return path;
 }
 

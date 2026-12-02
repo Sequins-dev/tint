@@ -2,8 +2,6 @@
 // and ordinary views, width-exact read-modify-writes, notify and wait
 // authority, and the waits that complete without parking.
 import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
-import { admitDarwinFixture } from "./native-admission.ts";
-import { nativeFixtureTarget } from "./native-host-target.ts";
 import { runNativeSuiteCase } from "./native-suite-runner.ts";
 import type { NativeHostBinding } from "@tint/compiler/native";
 
@@ -252,11 +250,7 @@ export function verifyAtomicsFixture(): string {
     ),
   );
   const mode = process.env.TINT_BUILD_ONLY;
-  if (mode === "defer-admission") return path;
-  if (mode === "1") {
-    if (nativeFixtureTarget().os === "darwin") admitDarwinFixture(path);
-    return path;
-  }
+  if (mode === "defer-admission" || mode === "1") return path;
   runNativeSuiteCase(path, [], { cleanup: true });
   return path;
 }

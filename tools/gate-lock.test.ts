@@ -134,19 +134,18 @@ test(
   },
 );
 
-test("macOS bootstrap stages use the exclusive lock", () => {
+test("macOS bootstrap stages use direct stage execution and CI omits exclusive lock", () => {
   const read = (file: string) =>
     readFileSync(new URL("./gate/" + file, import.meta.url), "utf8");
   const gate = read("mac-gate.sh"),
     ci = read("ci.sh"),
     jobs = read("jobs.sh");
   assert.match(gate, /^bootstrap memory$/m);
-  assert.match(gate, /^fixpoint exclusive$/m);
-  assert.match(gate, /^freeze_toolchain memory$/m);
-  assert.match(ci, /^ {2}Darwin\)\n {4}lldb_resource=exclusive$/m);
-  assert.match(ci, /^ {4}fixpoint "\$lldb_resource"$/m);
-  assert.match(jobs, /^ {2}stage_lldb "\$1" stage1 stage2$/m);
-  assert.match(jobs, /^ {2}run_step freeze "\$1" /m);
+  assert.match(gate, /^selfhost_fixpoint exclusive$/m);
+  assert.match(ci, /^unset TINT_GATE_EXCLUSIVE_LOCK$/m);
+  assert.doesNotMatch(ci, /lldb_resource/);
+  assert.match(jobs, /^ {2}stage_run "\$1" stage1 stage2$/m);
+  assert.doesNotMatch(jobs, /stage_lldb/);
   assert.match(
     jobs,
     /^ {2}run_step compare unlocked cmp "\$gate_output\/stage1" "\$gate_output\/stage2"$/m,

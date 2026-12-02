@@ -40,6 +40,7 @@ export interface CliSpecModule {
   readonly id: string;
   readonly text?: string | undefined;
   readonly file?: string | undefined;
+  readonly astFile?: string | undefined;
   readonly dependencies: readonly CliSpecDependency[];
 }
 
@@ -229,14 +230,18 @@ function parseExtraModules(
     const id = asString(objectEntry(entries, "id"));
     const text = asString(objectEntry(entries, "text"));
     const file = asString(objectEntry(entries, "file"));
+    const astFile = asString(objectEntry(entries, "astFile"));
     if (id === undefined || id.length === 0)
       return fail("extraModules[].id must be a non-empty string");
-    if (
-      (text === undefined && file === undefined) ||
-      (text !== undefined && file !== undefined)
-    )
+    const sourceKinds =
+      (text === undefined ? 0 : 1) +
+      (file === undefined ? 0 : 1) +
+      (astFile === undefined ? 0 : 1);
+    if (sourceKinds !== 1)
       return fail(
-        "extraModules[" + id + "] must specify exactly one of text or file",
+        "extraModules[" +
+          id +
+          "] must specify exactly one of text, file, or astFile",
       );
     const depsNode = objectEntry(entries, "dependencies");
     const dependencies: CliSpecDependency[] = [];
@@ -276,7 +281,7 @@ function parseExtraModules(
         );
       }
     }
-    result.push({ id, text, file, dependencies });
+    result.push({ id, text, file, astFile, dependencies });
   }
   return { ok: true, value: result };
 }
