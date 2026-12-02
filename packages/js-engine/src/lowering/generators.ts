@@ -61,6 +61,7 @@ function collectClassIdentifiers(
       collectStatementIdentifiers(member.body, out);
       continue;
     }
+    if (member.ambient !== undefined) continue;
     if (member.decorators !== undefined)
       for (const decorator of member.decorators)
         if (decorator !== undefined)
@@ -71,7 +72,8 @@ function collectClassIdentifiers(
         collectExpressionIdentifiers(member.initializer, out);
     } else {
       collectParameterListIdentifiers(member.parameters, out);
-      collectStatementIdentifiers(member.body, out);
+      const body = member.body;
+      if (body !== undefined) collectStatementIdentifiers(body, out);
     }
   }
 }
@@ -120,12 +122,14 @@ function collectExpressionIdentifiers(
         }
       }
       return;
-    case "arrow":
+    case "arrow": {
       collectParameterListIdentifiers(expr.parameters, out);
-      if (expr.body.kind === "block")
-        collectStatementIdentifiers(expr.body, out);
-      else collectExpressionIdentifiers(expr.body, out);
+      const arrowBody = expr.body;
+      if (arrowBody.kind === "block")
+        collectStatementIdentifiers(arrowBody, out);
+      else collectExpressionIdentifiers(arrowBody, out);
       return;
+    }
     case "function-expression":
       collectParameterListIdentifiers(expr.parameters, out);
       collectStatementIdentifiers(expr.body, out);
@@ -191,10 +195,8 @@ function collectExpressionIdentifiers(
       if (expr.expression !== undefined)
         collectExpressionIdentifiers(expr.expression, out);
       return;
-    default: {
-      const exhaustive: never = expr;
-      return exhaustive;
-    }
+    default:
+      return;
   }
 }
 
@@ -203,18 +205,21 @@ function collectStatementIdentifiers(stmt: Statement, out: Set<string>): void {
     case "class":
       collectClassIdentifiers(stmt.definition, out);
       return;
-    case "try":
+    case "try": {
       collectStatementIdentifiers(stmt.body, out);
-      if (stmt.handler !== undefined) {
-        if (stmt.handler.binding !== undefined)
-          visitBindingExpressions(stmt.handler.binding, (child) =>
+      const handler = stmt.handler;
+      if (handler !== undefined) {
+        const binding = handler.binding;
+        if (binding !== undefined)
+          visitBindingExpressions(binding, (child) =>
             collectExpressionIdentifiers(child, out),
           );
-        collectStatementIdentifiers(stmt.handler.body, out);
+        collectStatementIdentifiers(handler.body, out);
       }
-      if (stmt.finalizer !== undefined)
-        collectStatementIdentifiers(stmt.finalizer, out);
+      const finalizer = stmt.finalizer;
+      if (finalizer !== undefined) collectStatementIdentifiers(finalizer, out);
       return;
+    }
     case "switch":
       collectExpressionIdentifiers(stmt.expression, out);
       for (const clause of stmt.clauses) {
@@ -300,10 +305,8 @@ function collectStatementIdentifiers(stmt: Statement, out: Set<string>): void {
     case "import":
     case "export":
       return;
-    default: {
-      const exhaustive: never = stmt;
-      return exhaustive;
-    }
+    default:
+      return;
   }
 }
 
@@ -366,7 +369,7 @@ export function generatorContinuation(
   }
   function invoke(
     continuation: Expression,
-    inputKind: string | Expression = "next",
+    inputKind: string = "next",
     value: Expression = id("undefined"),
   ): Statement {
     return {
@@ -375,10 +378,28 @@ export function generatorContinuation(
       expression: transfer(continuation, inputKind, value),
     };
   }
+  function invokeDynamic(
+    continuation: Expression,
+    inputKind: Expression,
+    value: Expression,
+  ): Statement {
+    return {
+      ...span,
+      kind: "return",
+      expression: transferDynamic(continuation, inputKind, value),
+    };
+  }
   function transfer(
     continuation: Expression,
-    inputKind: string | Expression = "next",
+    inputKind: string = "next",
     value: Expression = id("undefined"),
+  ): Expression {
+    return transferDynamic(continuation, text(inputKind), value);
+  }
+  function transferDynamic(
+    continuation: Expression,
+    inputKind: Expression,
+    value: Expression,
   ): Expression {
     return {
       ...span,
@@ -386,12 +407,7 @@ export function generatorContinuation(
       properties: [
         { ...span, name: "kind", value: text("transfer"), shorthand: false },
         { ...span, name: "next", value: continuation, shorthand: false },
-        {
-          ...span,
-          name: "inputKind",
-          value: typeof inputKind === "string" ? text(inputKind) : inputKind,
-          shorthand: false,
-        },
+        { ...span, name: "inputKind", value: inputKind, shorthand: false },
         { ...span, name: "value", value, shorthand: false },
       ],
     };
@@ -658,12 +674,12 @@ export function generatorContinuation(
       }
     }
     const last = runs[runs.length - 1];
+    const lastTerminator = last?.terminator;
     const lastIsYieldOrAwait =
-      last !== undefined &&
-      last.terminator !== undefined &&
-      last.terminator.kind === "expression" &&
-      (last.terminator.expression.kind === "yield" ||
-        last.terminator.expression.kind === "await");
+      lastTerminator !== undefined &&
+      lastTerminator.kind === "expression" &&
+      (lastTerminator.expression.kind === "yield" ||
+        lastTerminator.expression.kind === "await");
     if (prefix.length > 0 || runs.length === 0 || lastIsYieldOrAwait) {
       runs.push({ prefix, terminator: undefined, initial: runInitial });
     }
@@ -673,16 +689,17 @@ export function generatorContinuation(
   function hoistedDefault(
     decl: Binding,
   ): { readonly type: TypeNode; readonly value: Expression } | undefined {
-    if (decl.type !== undefined) {
-      if (decl.type.kind === "named" && decl.type.arguments === undefined) {
-        if (decl.type.name === "unknown")
-          return { type: decl.type, value: id("undefined") };
-        if (decl.type.name === "boolean")
-          return { type: decl.type, value: booleanLiteral(false) };
-        if (decl.type.name === "number")
-          return { type: decl.type, value: numberLiteral(0) };
-        if (decl.type.name === "string")
-          return { type: decl.type, value: text("") };
+    const declType = decl.type;
+    if (declType !== undefined) {
+      if (declType.kind === "named" && declType.arguments === undefined) {
+        if (declType.name === "unknown")
+          return { type: declType, value: id("undefined") };
+        if (declType.name === "boolean")
+          return { type: declType, value: booleanLiteral(false) };
+        if (declType.name === "number")
+          return { type: declType, value: numberLiteral(0) };
+        if (declType.name === "string")
+          return { type: declType, value: text("") };
       }
       return undefined;
     }
@@ -714,7 +731,7 @@ export function generatorContinuation(
             value: numberLiteral(stateIndex),
           },
         },
-        invoke(id(dispatchName), id(kindName), id(inputName)),
+        invokeDynamic(id(dispatchName), id(kindName), id(inputName)),
       ],
       undefined,
     );
@@ -1261,17 +1278,19 @@ export function generatorContinuation(
         collectStatementIdentifiers(run.terminator, refs);
       usedIn.push(refs);
     }
-    const usedAfter: Set<string>[] = new Array(runs.length);
+    const usedAfter: Set<string>[] = [];
     let suffix = new Set<string>();
     for (let j = runs.length - 1; j >= 0; j--) {
-      usedAfter[j] = suffix;
+      usedAfter.push(suffix);
       const current = usedIn[j];
       if (current !== undefined && current.size > 0) {
-        const next = new Set<string>(suffix);
+        const next = new Set<string>();
+        for (const name of suffix) next.add(name);
         for (const name of current) next.add(name);
         suffix = next;
       }
     }
+    usedAfter.reverse();
 
     // Find the longest flat prefix of runs whose cross-run bindings can be
     // hoisted into one shared state-machine scope; split only at a rare
@@ -1344,7 +1363,8 @@ export function generatorContinuation(
                       },
                     ],
                   });
-                  if (simple.initializer !== undefined) {
+                  const simpleInit = simple.initializer;
+                  if (simpleInit !== undefined) {
                     prefixOut.push({
                       start: simple.start,
                       end: simple.end,
@@ -1353,7 +1373,7 @@ export function generatorContinuation(
                         ...span,
                         kind: "assignment",
                         target: id(simple.name),
-                        value: simple.initializer,
+                        value: simpleInit,
                       },
                     });
                   }
@@ -1497,31 +1517,37 @@ export function generatorContinuation(
       },
       returned(id("undefined")),
     ];
-    if (catcher !== undefined) {
+    const activeCatcher = catcher;
+    if (activeCatcher !== undefined) {
       const caught = resumeName + "$caught" + serial++;
-      dispatchBodyStatements = [
-        {
+      const tryBody: BlockStatement = {
+        ...span,
+        kind: "block",
+        statements: dispatchBodyStatements,
+      };
+      const handler: CatchClause = {
+        ...span,
+        binding: {
           ...span,
-          kind: "try",
-          body: { ...span, kind: "block", statements: dispatchBodyStatements },
-          handler: {
-            ...span,
-            binding: {
-              ...span,
-              name: caught,
-              type: named("unknown"),
-              initializer: undefined,
-            },
-            body: {
-              ...span,
-              kind: "block",
-              statements: [invoke(catcher, "throw", id(caught))],
-            },
-          },
-          finalizer: undefined,
+          name: caught,
+          type: named("unknown"),
+          initializer: undefined,
         },
+        body: {
+          ...span,
+          kind: "block",
+          statements: [invoke(activeCatcher, "throw", id(caught))],
+        },
+      };
+      dispatchBodyStatements = [
+        { ...span, kind: "try", body: tryBody, handler, finalizer: undefined },
       ];
     }
+    const dispatchBody: BlockStatement = {
+      ...span,
+      kind: "block",
+      statements: dispatchBodyStatements,
+    };
     const dispatchFunction: Statement = {
       ...span,
       kind: "function",
@@ -1541,31 +1567,31 @@ export function generatorContinuation(
           asyncGenerator ? "AsyncGeneratorStepOutcome" : "GeneratorStepOutcome",
         ),
       },
-      body: { ...span, kind: "block", statements: dispatchBodyStatements },
+      body: dispatchBody,
     };
 
-    return step(
-      [
-        {
-          ...span,
-          kind: "variable",
-          mode: "let",
-          exported: false,
-          declarations: [
-            {
-              ...span,
-              name: stateName,
-              type: named("number"),
-              initializer: numberLiteral(0),
-            },
-          ],
-        },
-        ...hoistedDecls,
-        dispatchFunction,
-        invoke(id(dispatchName), id(kindName), id(inputName)),
-      ],
-      undefined,
+    const wrapperStatements: Statement[] = [
+      {
+        ...span,
+        kind: "variable",
+        mode: "let",
+        exported: false,
+        declarations: [
+          {
+            ...span,
+            name: stateName,
+            type: named("number"),
+            initializer: numberLiteral(0),
+          },
+        ],
+      },
+    ];
+    for (const decl of hoistedDecls) wrapperStatements.push(decl);
+    wrapperStatements.push(
+      dispatchFunction,
+      invokeDynamic(id(dispatchName), id(kindName), id(inputName)),
     );
+    return step(wrapperStatements, undefined);
   }
 
   function segment(
