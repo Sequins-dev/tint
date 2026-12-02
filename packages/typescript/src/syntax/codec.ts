@@ -58,6 +58,7 @@ interface FieldClassElement extends Span {
   readonly private?: boolean;
   readonly computed: boolean;
   readonly static: boolean;
+  readonly ambient?: "abstract" | "declare" | undefined;
   readonly accessor?: boolean | undefined;
   readonly readonly?: boolean | undefined;
   readonly optional?: boolean | undefined;
@@ -72,13 +73,14 @@ interface MethodClassElement extends Span {
   readonly private?: boolean;
   readonly computed: boolean;
   readonly static: boolean;
+  readonly ambient?: "abstract" | "declare" | undefined;
   readonly typeParameters?: TypeParameters | undefined;
   readonly sourceStart?: number | undefined;
   readonly async?: boolean | undefined;
   readonly generator?: boolean | undefined;
   readonly parameters: readonly Parameter[];
   readonly returnType: TypeNode | undefined;
-  readonly body: BlockStatement;
+  readonly body: BlockStatement | undefined;
 }
 interface ArrowExpressionNode extends Span {
   readonly kind: "arrow";
@@ -1089,6 +1091,10 @@ function writeClassElement(w: SyntaxBinaryWriter, el: ClassElement): void {
   writeOptBool(w, el.private);
   writeBool(w, el.computed);
   writeBool(w, el.static);
+  writeByte(
+    w,
+    el.ambient === "abstract" ? 1 : el.ambient === "declare" ? 2 : 0,
+  );
   if (el.kind === "field") {
     writeOptBool(w, el.accessor);
     writeOptBool(w, el.readonly);
@@ -1104,7 +1110,11 @@ function writeClassElement(w: SyntaxBinaryWriter, el: ClassElement): void {
   writeOptBool(w, el.generator);
   writeParameterList(w, el.parameters);
   writeOptTypeNode(w, el.returnType);
-  writeBlockStatement(w, el.body);
+  if (el.body === undefined) writeByte(w, 0);
+  else {
+    writeByte(w, 1);
+    writeBlockStatement(w, el.body);
+  }
 }
 
 function readClassElement(r: SyntaxBinaryReader): ClassElement {
@@ -1118,6 +1128,9 @@ function readClassElement(r: SyntaxBinaryReader): ClassElement {
   const priv = readOptBool(r);
   const computed = readBool(r);
   const isStatic = readBool(r);
+  const ambientTag = readByte(r);
+  const ambient: "abstract" | "declare" | undefined =
+    ambientTag === 1 ? "abstract" : ambientTag === 2 ? "declare" : undefined;
   if (tag === 2) {
     const accessor = readOptBool(r);
     const readonly = readOptBool(r);
@@ -1136,6 +1149,7 @@ function readClassElement(r: SyntaxBinaryReader): ClassElement {
     };
     if (decorators !== undefined) out = { ...out, decorators };
     if (priv !== undefined) out = { ...out, private: priv };
+    if (ambient !== undefined) out = { ...out, ambient };
     if (accessor !== undefined) out = { ...out, accessor };
     if (readonly !== undefined) out = { ...out, readonly };
     if (optional !== undefined) out = { ...out, optional };
@@ -1150,7 +1164,7 @@ function readClassElement(r: SyntaxBinaryReader): ClassElement {
   const generator = readOptBool(r);
   const parameters = readParameterList(r);
   const returnType = readOptTypeNode(r);
-  const body = readBlockStatement(r);
+  const body = readByte(r) === 0 ? undefined : readBlockStatement(r);
   let out: MethodClassElement = {
     ...span,
     kind,
@@ -1163,6 +1177,7 @@ function readClassElement(r: SyntaxBinaryReader): ClassElement {
   };
   if (decorators !== undefined) out = { ...out, decorators };
   if (priv !== undefined) out = { ...out, private: priv };
+  if (ambient !== undefined) out = { ...out, ambient };
   if (typeParameters !== undefined) out = { ...out, typeParameters };
   if (sourceStart !== undefined) out = { ...out, sourceStart };
   if (asyncFlag !== undefined) out = { ...out, async: asyncFlag };
@@ -1177,6 +1192,7 @@ function writeClassDefinition(
   writeSpan(w, def);
   writeOptUint(w, def.sourceStart);
   writeOptExpressionList(w, def.decorators);
+  writeOptBool(w, def.abstract);
   writeOptStr(w, def.name);
   writeTypeParameters(w, def.typeParameters);
   writeOptExpression(w, def.heritage);
@@ -1205,6 +1221,7 @@ function readClassDefinition(r: SyntaxBinaryReader): ClassDefinition {
   const span = readSpan(r);
   const sourceStart = readOptUint(r);
   const decorators = readOptExpressionList(r);
+  const isAbstract = readOptBool(r);
   const name = readOptStr(r);
   const typeParameters = readTypeParameters(r) ?? [];
   const heritage = readOptExpression(r);
@@ -1228,6 +1245,7 @@ function readClassDefinition(r: SyntaxBinaryReader): ClassDefinition {
   };
   if (sourceStart !== undefined) out = { ...out, sourceStart };
   if (decorators !== undefined) out = { ...out, decorators };
+  if (isAbstract !== undefined) out = { ...out, abstract: isAbstract };
   if (heritageTypeArguments !== undefined)
     out = { ...out, heritageTypeArguments };
   if (impls !== undefined) out = { ...out, implements: impls };

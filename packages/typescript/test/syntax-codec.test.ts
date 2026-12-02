@@ -37,6 +37,14 @@ export interface Box<T extends number = 1> {
 
 export type Alias<A, B> = readonly [A, B] | (A & B) | A["k"];
 
+export abstract class Shape {
+  declare id: number;
+  abstract readonly name: string;
+  abstract area(): number;
+  abstract get label(): string;
+  abstract set label(value: string);
+}
+
 export class Widget<T> extends Base<T> {
   static {
     const s = "\\uD800\\uDC00\\uD800-surrogate-\\u{1F600}";
