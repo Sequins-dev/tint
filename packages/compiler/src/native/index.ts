@@ -1768,6 +1768,26 @@ function missingBuiltinRuntimes(
   return missing;
 }
 
+function mergeExpandedModules(
+  existing: readonly SourceModule[],
+  added: readonly SourceModule[],
+): readonly SourceModule[] {
+  if (existing.length === 0) return added;
+  const merged: SourceModule[] = [];
+  const seen = new Set<string>();
+  for (const source of existing) {
+    if (source === undefined) continue;
+    seen.add(source.id);
+    merged.push(source);
+  }
+  for (const source of added) {
+    if (source === undefined || seen.has(source.id)) continue;
+    seen.add(source.id);
+    merged.push(source);
+  }
+  return merged;
+}
+
 function expandOptionalRuntimes(
   request: CompileRequest,
   current: CompileRequest,
@@ -1786,6 +1806,8 @@ function expandOptionalRuntimes(
   const needed = error.needsBuiltins ?? [];
   if (needed.length !== 0) {
     const runtimes = nextRequest.runtimes.slice();
+    const initialLoader = nextRequest.moduleLoader;
+    let expandedModules: readonly SourceModule[] | undefined = undefined;
     for (const namespace of needed) {
       if (namespace === undefined) throw "optional builtin namespace invariant";
       const runtime = optionalBuiltinRuntimes.find(
@@ -1793,14 +1815,16 @@ function expandOptionalRuntimes(
       );
       if (runtime === undefined)
         return { ok: false, failure: { ok: false, error } };
-      const loader = nextRequest.moduleLoader;
-      if (loader === undefined) {
-        if (
-          !nextRequest.modules.some((source) => source?.id === runtime.module)
-        )
-          return { ok: false, failure: { ok: false, error } };
-      } else if (!loader.ids.includes(runtime.module)) {
-        const loadWithRoot = loader.loadWithRoot;
+      const present =
+        expandedModules !== undefined
+          ? expandedModules.some((source) => source?.id === runtime.module)
+          : initialLoader !== undefined
+            ? initialLoader.ids.includes(runtime.module)
+            : nextRequest.modules.some(
+                (source) => source?.id === runtime.module,
+              );
+      if (!present) {
+        const loadWithRoot = initialLoader?.loadWithRoot;
         const expanded =
           loadWithRoot === undefined ? undefined : loadWithRoot(runtime.module);
         if (expanded === undefined)
@@ -1814,19 +1838,54 @@ function expandOptionalRuntimes(
               expanded.error.module,
             ),
           };
-        nextRequest = {
-          ...nextRequest,
-          modules: expanded.value,
-          moduleLoader: undefined,
-        };
-        sourceRequest = {
-          ...sourceRequest,
-          modules: expanded.value,
-          moduleLoader: undefined,
-        };
+        expandedModules =
+          expandedModules === undefined
+            ? expanded.value
+            : mergeExpandedModules(expandedModules, expanded.value);
       }
       if (!runtimes.some((existing) => existing?.namespace === namespace))
         runtimes.push(runtime);
+    }
+    if (expandedModules !== undefined) {
+      const modules = expandedModules;
+      const baseLoadWithRoot = initialLoader?.loadWithRoot;
+      let nextLoader: CompileRequest["moduleLoader"] = undefined;
+      if (baseLoadWithRoot !== undefined) {
+        const ids: string[] = [];
+        for (const source of modules) {
+          if (source !== undefined) ids.push(source.id);
+        }
+        nextLoader = {
+          ids,
+          load: (selected) => {
+            if (selected === undefined) return modules;
+            const result: SourceModule[] = [];
+            for (const source of modules) {
+              if (source !== undefined && selected.includes(source.id))
+                result.push(source);
+            }
+            return result;
+          },
+          loadWithRoot: (root) => {
+            const more = baseLoadWithRoot(root);
+            if (more === undefined || !more.ok) return more;
+            return {
+              ok: true,
+              value: mergeExpandedModules(modules, more.value),
+            };
+          },
+        };
+      }
+      nextRequest = {
+        ...nextRequest,
+        modules,
+        moduleLoader: nextLoader,
+      };
+      sourceRequest = {
+        ...sourceRequest,
+        modules,
+        moduleLoader: nextLoader,
+      };
     }
     nextRequest = { ...nextRequest, runtimes };
   }

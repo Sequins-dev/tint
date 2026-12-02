@@ -21,6 +21,7 @@ import {
   requestModules,
   type ModuleRequest,
   type SourceInput,
+  type SourceModuleLoader,
 } from "@tint/typescript/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import type { CViewRegistry, CViewShape } from "@tint/typescript/checker";
@@ -345,7 +346,43 @@ export function selectX64ForeignRuntime(
     if (source === undefined) throw "FFI source invariant";
     modules.push(source.id === id ? { ...source, dependencies } : source);
   }
-  return { modules };
+  const baseLoadWithRoot = loader?.loadWithRoot;
+  if (baseLoadWithRoot === undefined) return { modules };
+  const ids: string[] = [];
+  for (const source of modules) {
+    if (source !== undefined) ids.push(source.id);
+  }
+  const wrappedLoader: SourceModuleLoader = {
+    ids,
+    load: (selected) => {
+      if (selected === undefined) return modules;
+      const result: SourceModule[] = [];
+      for (const source of modules) {
+        if (source !== undefined && selected.includes(source.id))
+          result.push(source);
+      }
+      return result;
+    },
+    loadWithRoot: (root) => {
+      const expanded = baseLoadWithRoot(root);
+      if (expanded === undefined || !expanded.ok) return expanded;
+      const merged: SourceModule[] = [];
+      const seen = new Set<string>();
+      for (const source of expanded.value) {
+        if (source === undefined) throw "FFI source invariant";
+        seen.add(source.id);
+        merged.push(source.id === id ? { ...source, dependencies } : source);
+      }
+      for (const source of modules) {
+        if (source !== undefined && !seen.has(source.id)) {
+          seen.add(source.id);
+          merged.push(source);
+        }
+      }
+      return { ok: true, value: merged };
+    },
+  };
+  return { modules, moduleLoader: wrappedLoader };
 }
 
 /** Parse and expand one binding declaration module. */

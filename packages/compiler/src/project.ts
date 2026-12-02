@@ -213,6 +213,7 @@ export function loadCompilerSourceGraph(
         )
           return loadSourceGraph(inputs, mappings, roots);
         if (root !== foreignRuntimeModules.sysv) return undefined;
+        if (!roots.includes(root)) roots.push(root);
         const additional = loader.ids.slice();
         additional.push(root);
         return loadSourceGraph(inputs, mappings, additional);
