@@ -20,6 +20,7 @@ import {
 } from "./intrinsics.ts";
 import { constructorPrototype } from "./functions.ts";
 import {
+  regexpFlagNames,
   regexpString,
   regexpSource,
   allocateRegExpObject,
@@ -63,7 +64,7 @@ export function installRegExpIntrinsics(
     key: ScriptPropertyKey,
     name: string,
     call: ObjectCall<unknown>,
-  ): void {
+  ): OrdinaryObject<ScriptPropertyKey, unknown> {
     const getter = builtinFunction(
       realm.functionPrototype,
       "get " + name,
@@ -72,6 +73,7 @@ export function installRegExpIntrinsics(
       hooks,
     );
     builtinAccessor(object, key, getter, undefined, hooks);
+    return getter;
   }
   function construct(
     pattern: unknown,
@@ -163,52 +165,56 @@ export function installRegExpIntrinsics(
     "[Symbol.species]",
     (receiver, args): unknown => receiver,
   );
-  const names = [
-    "hasIndices",
-    "global",
-    "ignoreCase",
-    "multiline",
-    "dotAll",
-    "unicode",
-    "unicodeSets",
-    "sticky",
-  ];
+  const names = regexpFlagNames;
   const flags = ["d", "g", "i", "m", "s", "u", "v", "y"];
+  const flagGetters: OrdinaryObject<ScriptPropertyKey, unknown>[] = [];
   for (let index = 0; index < names.length; index++) {
     const name = names[index],
       flag = flags[index];
     if (name === undefined || flag === undefined) throw "REGEXP_FLAG_INVARIANT";
-    accessor(prototype, name, name, (receiver, args): unknown => {
-      const object = requireObject(receiver),
-        data = exoticSlots(object).internalRegExpData;
-      if (data !== undefined) return data.originalFlags.includes(flag);
-      if (object === prototype) return undefined;
-      throw createRuntimeError(realm, "type");
-    });
+    const getter = accessor(
+      prototype,
+      name,
+      name,
+      (receiver, args): unknown => {
+        const object = requireObject(receiver),
+          data = exoticSlots(object).internalRegExpData;
+        if (data !== undefined) return data.originalFlags.includes(flag);
+        if (object === prototype) return undefined;
+        throw createRuntimeError(realm, "type");
+      },
+    );
+    flagGetters.push(getter);
   }
-  accessor(prototype, "flags", "flags", (receiver, args): unknown => {
-    const object = requireObject(receiver);
-    let result = "";
-    for (let index = 0; index < names.length; index++) {
-      const name = names[index],
-        flag = flags[index];
-      if (name === undefined || flag === undefined)
-        throw "REGEXP_FLAG_INVARIANT";
-      if (
-        scriptBoolean(
-          getProperty<ScriptPropertyKey, unknown>(
-            object,
-            name,
-            receiver,
-            hooks,
-          ),
-          realm.objectPrototype,
+  realm.regexpPrototypeFlagGetters = flagGetters;
+  realm.regexpPrototypeFlagsGetter = accessor(
+    prototype,
+    "flags",
+    "flags",
+    (receiver, args): unknown => {
+      const object = requireObject(receiver);
+      let result = "";
+      for (let index = 0; index < names.length; index++) {
+        const name = names[index],
+          flag = flags[index];
+        if (name === undefined || flag === undefined)
+          throw "REGEXP_FLAG_INVARIANT";
+        if (
+          scriptBoolean(
+            getProperty<ScriptPropertyKey, unknown>(
+              object,
+              name,
+              receiver,
+              hooks,
+            ),
+            realm.objectPrototype,
+          )
         )
-      )
-        result += flag;
-    }
-    return result;
-  });
+          result += flag;
+      }
+      return result;
+    },
+  );
   accessor(prototype, "source", "source", (receiver, args): unknown => {
     const object = requireObject(receiver),
       data = exoticSlots(object).internalRegExpData;
@@ -265,30 +271,25 @@ export function installRegExpIntrinsics(
     true,
     hooks,
   );
-  builtinProperty(
-    prototype,
+  const execMethod = builtinFunction(
+    realm.functionPrototype,
     "exec",
-    builtinFunction(
-      realm.functionPrototype,
-      "exec",
-      1,
-      (receiver, args): unknown => {
-        const object = requireObject(receiver);
-        if (exoticSlots(object).internalRegExpData === undefined)
-          throw createRuntimeError(realm, "type");
-        return executeRegExpObject(
-          object,
-          regexpString(args[0], realm, hooks),
-          realm,
-          hooks,
-        );
-      },
-      hooks,
-    ),
-    true,
-    true,
+    1,
+    (receiver, args): unknown => {
+      const object = requireObject(receiver);
+      if (exoticSlots(object).internalRegExpData === undefined)
+        throw createRuntimeError(realm, "type");
+      return executeRegExpObject(
+        object,
+        regexpString(args[0], realm, hooks),
+        realm,
+        hooks,
+      );
+    },
     hooks,
   );
+  realm.regexpPrototypeExec = execMethod;
+  builtinProperty(prototype, "exec", execMethod, true, true, hooks);
   builtinProperty(
     prototype,
     "test",

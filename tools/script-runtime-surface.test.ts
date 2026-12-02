@@ -400,7 +400,9 @@ test("Script surface instantiations match the real linked export namespaces and 
   // Shape group caches (`ShapeGroupCache.groupKeys`), inherited method shape
   // verification (`verifyInheritedMethodShape` visited list), and `warmMethodDispatch`
   // (`extraProps`, `extraCallees`, `exactKeys`) add five list anchors.
-  assert.equal(census.value.anchors.length, 147);
+  // RegExp prototype fast-path flag getters (`ErrorRealm.regexpPrototypeFlagGetters`)
+  // add one list anchor.
+  assert.equal(census.value.anchors.length, 148);
   assert.equal(census.value.collections.length, 63);
   assert.deepEqual(
     ["list", "set", "map"].map(

@@ -202,6 +202,14 @@ export interface ErrorRealm {
   regexpMaxSteps: number | undefined;
   readonly regexpLegacyState: RegExpLegacyState;
   readonly regexpPrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
+  /** Last propertyEpoch at which RegExp.prototype kept its unmodified exec,
+   * flags, and per-flag getters (-1 when unverified). */
+  cleanRegExpPrototypeEpoch: number;
+  regexpPrototypeExec: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  regexpPrototypeFlagsGetter:
+    OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  regexpPrototypeFlagGetters:
+    readonly OrdinaryObject<ScriptPropertyKey, unknown>[] | undefined;
   /** Embedding resource limit in base-2^26 digits; defaults to the representation limit. */
   bigIntMaxDigits: number;
   readonly asyncFromSyncIteratorPrototype: OrdinaryObject<
@@ -658,6 +666,10 @@ export function createErrorRealm(
     regexpMaxSteps: undefined,
     regexpLegacyState: createRegExpLegacyState(),
     regexpPrototype: createObject<ScriptPropertyKey, unknown>(objectPrototype),
+    cleanRegExpPrototypeEpoch: -1,
+    regexpPrototypeExec: undefined,
+    regexpPrototypeFlagsGetter: undefined,
+    regexpPrototypeFlagGetters: undefined,
     bigIntPrototype: createObject<ScriptPropertyKey, unknown>(objectPrototype),
     templateObjects: [],
     numberPrototype: createPrimitiveObject("number", 0, objectPrototype, hooks),

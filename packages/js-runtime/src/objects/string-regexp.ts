@@ -181,9 +181,11 @@ export function installStringRegExpMethods(
           const template = functional
             ? ""
             : regexpString(replacer, realm, hooks);
-          let next = 0,
-            output = "",
-            position = input.indexOf(needle);
+          let position = input.indexOf(needle);
+          if (position < 0) return input;
+          const hasDollar = !functional && template.indexOf("$") >= 0;
+          const pieces: string[] = [];
+          let next = 0;
           while (position >= 0) {
             const replacement = functional
               ? regexpString(
@@ -191,15 +193,18 @@ export function installStringRegExpMethods(
                   realm,
                   hooks,
                 )
-              : substituteMatch(
-                  needle,
-                  input,
-                  position,
-                  [],
-                  undefined,
-                  template,
-                );
-            output += input.slice(next, position) + replacement;
+              : hasDollar
+                ? substituteMatch(
+                    needle,
+                    input,
+                    position,
+                    [],
+                    undefined,
+                    template,
+                  )
+                : template;
+            if (position > next) pieces.push(input.slice(next, position));
+            if (replacement.length > 0) pieces.push(replacement);
             next = position + needle.length;
             if (!all || position + Math.max(needle.length, 1) > input.length)
               break;
@@ -208,7 +213,10 @@ export function installStringRegExpMethods(
               position + Math.max(needle.length, 1),
             );
           }
-          return output + input.slice(next);
+          if (next < input.length) pieces.push(input.slice(next));
+          if (pieces.length === 0) return "";
+          if (pieces.length === 1) return pieces[0] ?? "";
+          return pieces.join("");
         },
         hooks,
       ),

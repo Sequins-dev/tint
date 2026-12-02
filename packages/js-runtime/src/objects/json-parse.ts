@@ -2,11 +2,6 @@ import {
   parseJSONText,
   type JSONNode,
 } from "@tint/foundation/text/json-syntax";
-import {
-  createStringBuilder,
-  appendString,
-  finishString,
-} from "@tint/foundation/text/string-builder";
 import { latin1Text } from "@tint/foundation/text/latin1";
 import { createArrayObject } from "./arrays.ts";
 import {
@@ -172,87 +167,39 @@ export function tryParseJSONStringLiteral(source: string): string | undefined {
       }
       if (latin1) return latin1Text(bytes, 0, outLen);
     }
-    let out = "";
-    let start = 1;
-    while (i < end) {
-      const c = source.charCodeAt(i);
-      if (c < 32 || c === 34) return undefined;
-      if (c === 92) {
-        if (i + 1 >= end) return undefined;
-        if (i > start) out += source.slice(start, i);
-        const esc = source.charCodeAt(i + 1);
-        if (esc === 34) {
-          out += '"';
-          i += 2;
-        } else if (esc === 92) {
-          out += "\\";
-          i += 2;
-        } else if (esc === 47) {
-          out += "/";
-          i += 2;
-        } else if (esc === 98) {
-          out += "\b";
-          i += 2;
-        } else if (esc === 102) {
-          out += "\f";
-          i += 2;
-        } else if (esc === 110) {
-          out += "\n";
-          i += 2;
-        } else if (esc === 114) {
-          out += "\r";
-          i += 2;
-        } else if (esc === 116) {
-          out += "\t";
-          i += 2;
-        } else if (esc === 117) {
-          if (i + 5 >= end) return undefined;
-          const h0 = hexNibble(source.charCodeAt(i + 2)),
-            h1 = hexNibble(source.charCodeAt(i + 3)),
-            h2 = hexNibble(source.charCodeAt(i + 4)),
-            h3 = hexNibble(source.charCodeAt(i + 5));
-          if ((h0 | h1 | h2 | h3) < 0) return undefined;
-          out += String.fromCharCode((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
-          i += 6;
-        } else return undefined;
-        start = i;
-      } else i++;
-    }
-    if (start < end) out += source.slice(start, end);
-    return out;
   }
-  const out = createStringBuilder();
+  const pieces: string[] = [];
   let start = 1;
   while (i < end) {
     const c = source.charCodeAt(i);
     if (c < 32 || c === 34) return undefined;
     if (c === 92) {
       if (i + 1 >= end) return undefined;
-      if (i > start) appendString(out, source.slice(start, i));
+      if (i > start) pieces.push(source.slice(start, i));
       const esc = source.charCodeAt(i + 1);
       if (esc === 34) {
-        appendString(out, '"');
+        pieces.push('"');
         i += 2;
       } else if (esc === 92) {
-        appendString(out, "\\");
+        pieces.push("\\");
         i += 2;
       } else if (esc === 47) {
-        appendString(out, "/");
+        pieces.push("/");
         i += 2;
       } else if (esc === 98) {
-        appendString(out, "\b");
+        pieces.push("\b");
         i += 2;
       } else if (esc === 102) {
-        appendString(out, "\f");
+        pieces.push("\f");
         i += 2;
       } else if (esc === 110) {
-        appendString(out, "\n");
+        pieces.push("\n");
         i += 2;
       } else if (esc === 114) {
-        appendString(out, "\r");
+        pieces.push("\r");
         i += 2;
       } else if (esc === 116) {
-        appendString(out, "\t");
+        pieces.push("\t");
         i += 2;
       } else if (esc === 117) {
         if (i + 5 >= end) return undefined;
@@ -261,8 +208,7 @@ export function tryParseJSONStringLiteral(source: string): string | undefined {
           h2 = hexNibble(source.charCodeAt(i + 4)),
           h3 = hexNibble(source.charCodeAt(i + 5));
         if ((h0 | h1 | h2 | h3) < 0) return undefined;
-        appendString(
-          out,
+        pieces.push(
           String.fromCharCode((h0 << 12) | (h1 << 8) | (h2 << 4) | h3),
         );
         i += 6;
@@ -270,8 +216,10 @@ export function tryParseJSONStringLiteral(source: string): string | undefined {
       start = i;
     } else i++;
   }
-  if (start < end) appendString(out, source.slice(start, end));
-  return finishString(out);
+  if (start < end) pieces.push(source.slice(start, end));
+  if (pieces.length === 0) return "";
+  if (pieces.length === 1) return pieces[0] ?? "";
+  return pieces.join("");
 }
 
 /** Direct recursive-descent JSON parser realizing realm objects/arrays with
@@ -306,29 +254,30 @@ function parseJSONDirect(
       if (unit === 92 || unit < 32) break;
       position++;
     }
-    const out = createStringBuilder();
+    const pieces: string[] = [];
     let start = begin;
     while (position < length) {
       const unit = source.charCodeAt(position++);
       if (unit === 34) {
         if (position - 1 > start)
-          appendString(out, source.slice(start, position - 1));
-        return finishString(out);
+          pieces.push(source.slice(start, position - 1));
+        if (pieces.length === 0) return "";
+        if (pieces.length === 1) return pieces[0] ?? "";
+        return pieces.join("");
       }
       if (unit < 32) syntaxError();
       if (unit !== 92) continue;
-      if (position - 1 > start)
-        appendString(out, source.slice(start, position - 1));
+      if (position - 1 > start) pieces.push(source.slice(start, position - 1));
       if (position >= length) syntaxError();
       const esc = source.charCodeAt(position++);
-      if (esc === 34) appendString(out, '"');
-      else if (esc === 92) appendString(out, "\\");
-      else if (esc === 47) appendString(out, "/");
-      else if (esc === 98) appendString(out, "\b");
-      else if (esc === 102) appendString(out, "\f");
-      else if (esc === 110) appendString(out, "\n");
-      else if (esc === 114) appendString(out, "\r");
-      else if (esc === 116) appendString(out, "\t");
+      if (esc === 34) pieces.push('"');
+      else if (esc === 92) pieces.push("\\");
+      else if (esc === 47) pieces.push("/");
+      else if (esc === 98) pieces.push("\b");
+      else if (esc === 102) pieces.push("\f");
+      else if (esc === 110) pieces.push("\n");
+      else if (esc === 114) pieces.push("\r");
+      else if (esc === 116) pieces.push("\t");
       else if (esc === 117) {
         if (position + 4 > length) syntaxError();
         const h0 = hexNibble(source.charCodeAt(position)),
@@ -337,8 +286,7 @@ function parseJSONDirect(
           h3 = hexNibble(source.charCodeAt(position + 3));
         if ((h0 | h1 | h2 | h3) < 0) syntaxError();
         position += 4;
-        appendString(
-          out,
+        pieces.push(
           String.fromCharCode((h0 << 12) | (h1 << 8) | (h2 << 4) | h3),
         );
       } else syntaxError();

@@ -13,7 +13,11 @@ import {
   exoticSlots,
   createObject,
   createDataProperty,
+  getOwnProperty,
   getProperty,
+  markPrototype,
+  objectFlagDictionary,
+  propertyEpoch,
   setProperty,
   type OrdinaryObject,
   type ObjectHooks,
@@ -339,6 +343,118 @@ export function advanceStringIndex(
   if (first < 0xd800 || first > 0xdbff) return index + 1;
   const second = input.charCodeAt(index + 1);
   return second >= 0xdc00 && second <= 0xdfff ? index + 2 : index + 1;
+}
+
+export const regexpFlagNames = [
+  "hasIndices",
+  "global",
+  "ignoreCase",
+  "multiline",
+  "dotAll",
+  "unicode",
+  "unicodeSets",
+  "sticky",
+];
+
+function hasUnmodifiedRegExpPrototype(realm: ErrorRealm): boolean {
+  const epoch = propertyEpoch.value;
+  if (realm.cleanRegExpPrototypeEpoch === epoch) return true;
+  const prototype = realm.regexpPrototype;
+  const builtinExec = realm.regexpPrototypeExec;
+  const builtinFlags = realm.regexpPrototypeFlagsGetter;
+  const flagGetters = realm.regexpPrototypeFlagGetters;
+  if (
+    builtinExec === undefined ||
+    builtinFlags === undefined ||
+    flagGetters === undefined ||
+    flagGetters.length !== regexpFlagNames.length
+  )
+    return false;
+  const execDesc = getOwnProperty<ScriptPropertyKey, unknown>(
+    prototype,
+    "exec",
+  );
+  if (
+    execDesc === undefined ||
+    execDesc.accessor ||
+    execDesc.value !== builtinExec
+  )
+    return false;
+  const flagsDesc = getOwnProperty<ScriptPropertyKey, unknown>(
+    prototype,
+    "flags",
+  );
+  if (
+    flagsDesc === undefined ||
+    !flagsDesc.accessor ||
+    flagsDesc.get !== builtinFlags
+  )
+    return false;
+  for (let i = 0; i < regexpFlagNames.length; i++) {
+    const name = regexpFlagNames[i];
+    const getter = flagGetters[i];
+    if (name === undefined || getter === undefined) return false;
+    const desc = getOwnProperty<ScriptPropertyKey, unknown>(prototype, name);
+    if (desc === undefined || !desc.accessor || desc.get !== getter)
+      return false;
+  }
+  markPrototype<ScriptPropertyKey, unknown>(prototype);
+  realm.cleanRegExpPrototypeEpoch = epoch;
+  return true;
+}
+
+/** Returns internal RegExp state when `object` is an unmodified built-in RegExp
+ * whose `flags`, `exec`, and `lastIndex` reads/writes have no observable user
+ * overrides. Otherwise returns undefined so callers take the spec-exact path. */
+export function unmodifiedBuiltInRegExp(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  realm: ErrorRealm,
+): RegExpData | undefined {
+  if (object.internalMethods !== undefined) return undefined;
+  if (object.prototype !== realm.regexpPrototype) return undefined;
+  const data = exoticSlots(object).internalRegExpData;
+  if (data === undefined || data.program === undefined) return undefined;
+  const rare = object.internalRareSlots;
+  if (
+    rare !== undefined &&
+    (rare.internalPropertyContract !== undefined ||
+      rare.internalDataAliases !== undefined)
+  )
+    return undefined;
+  if (!hasUnmodifiedRegExpPrototype(realm)) return undefined;
+  const shape = object.internalShape;
+  const onlyLastIndex =
+    (object.internalFlags & objectFlagDictionary) === 0 &&
+    (rare === undefined || rare.properties === undefined) &&
+    shape !== undefined &&
+    shape.keys.length === 1 &&
+    shape.keys[0] === "lastIndex";
+  if (!onlyLastIndex) {
+    if (
+      getOwnProperty<ScriptPropertyKey, unknown>(object, "exec") !==
+        undefined ||
+      getOwnProperty<ScriptPropertyKey, unknown>(object, "flags") !== undefined
+    )
+      return undefined;
+    for (let i = 0; i < regexpFlagNames.length; i++) {
+      const name = regexpFlagNames[i];
+      if (
+        name === undefined ||
+        getOwnProperty<ScriptPropertyKey, unknown>(object, name) !== undefined
+      )
+        return undefined;
+    }
+  }
+  const lastIndexDesc = getOwnProperty<ScriptPropertyKey, unknown>(
+    object,
+    "lastIndex",
+  );
+  if (lastIndexDesc === undefined || lastIndexDesc.accessor) return undefined;
+  const global = data.flags.global;
+  const sticky = data.flags.sticky;
+  if ((global || sticky) && !lastIndexDesc.writable) return undefined;
+  if (!global && typeof lastIndexDesc.value !== "number") return undefined;
+  return data;
 }
 
 export function regexpInteger(
