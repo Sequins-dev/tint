@@ -8,6 +8,10 @@ import {
   createUTF8Decoder,
   decodeUTF8,
 } from "../src/text/text-encoding/index.ts";
+import {
+  singleByteIndexes,
+  singleByteLabels,
+} from "../src/text/text-encoding/single-byte-data.ts";
 test("native UTF-8 encoder matches TextEncoder including lone surrogates", () => {
   const encoder = new TextEncoder();
   for (const value of [
@@ -306,4 +310,238 @@ test("TextDecoder retains legacy multibyte state across streaming chunks", () =>
     }
     assert.equal(native.decode(), reference.decode());
   }
+});
+
+function referenceSingleByteDecode(
+  rowIndex: number,
+  bytes: Uint8Array,
+  fatal: boolean,
+): string | undefined {
+  const base = rowIndex * 128;
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i] ?? 0;
+    if (b < 0x80) {
+      out += String.fromCharCode(b);
+      continue;
+    }
+    const mapped = singleByteIndexes.charCodeAt(base + (b - 0x80));
+    if (mapped === 0) {
+      if (fatal) return undefined;
+      out += "\ufffd";
+    } else {
+      out += String.fromCharCode(mapped);
+    }
+  }
+  return out;
+}
+
+test("TextDecoder matches WHATWG spec for every single-byte alias and all 256 byte values", () => {
+  const allBytes = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) allBytes[i] = i;
+  const rows = singleByteLabels.split("\n");
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const words = rows[rowIndex]!.split(" ");
+    const canonical = words[0];
+    assert.ok(canonical);
+    for (const alias of words) {
+      for (const variant of [alias, ` \t${alias.toUpperCase()}\r\n`]) {
+        const native = createNativeTextDecoder(variant);
+        assert.equal(native.encoding, canonical);
+      }
+    }
+    const native = createNativeTextDecoder(canonical);
+    assert.equal(
+      native.decode(allBytes),
+      referenceSingleByteDecode(rowIndex, allBytes, false),
+      canonical,
+    );
+    // Test fatal mode on every single byte value.
+    const nativeFatal = createNativeTextDecoder(canonical, { fatal: true });
+    for (let b = 0; b < 256; b++) {
+      const part = Uint8Array.of(b);
+      const want = referenceSingleByteDecode(rowIndex, part, true);
+      if (want === undefined) {
+        assert.throws(
+          () => nativeFatal.decode(part),
+          TypeError,
+          `${canonical}:${b}`,
+        );
+      } else {
+        assert.equal(nativeFatal.decode(part), want, `${canonical}:${b}`);
+      }
+    }
+  }
+});
+
+test("TextDecoder bulk paths match spec and Node across >16 KiB mixed inputs", () => {
+  const rows = singleByteLabels.split("\n");
+  const rowIndexOf = (name: string): number =>
+    rows.findIndex((row) => row.split(" ")[0] === name);
+
+  const pureAscii = new Uint8Array(20000);
+  for (let i = 0; i < pureAscii.length; i++) pureAscii[i] = 0x20 + (i % 95);
+
+  // Mix long ASCII runs, short ASCII runs, 0x80..0x9F, and 0xA0..0xFF.
+  const mixed = new Uint8Array(20000);
+  for (let i = 0; i < mixed.length; i++) {
+    const block = (i / 64) | 0;
+    if (block % 4 === 0) mixed[i] = 0x41 + (i % 26);
+    else if (block % 4 === 1) mixed[i] = 0xa0 + (i % 96);
+    else if (block % 4 === 2) mixed[i] = 0x80 + (i % 32);
+    else mixed[i] = i & 0xff;
+  }
+
+  for (const label of [
+    "windows-1252",
+    "koi8-r",
+    "windows-1251",
+    "iso-8859-7",
+  ]) {
+    const rowIndex = rowIndexOf(label);
+    assert.ok(rowIndex >= 0);
+    const native = createNativeTextDecoder(label);
+    assert.equal(
+      native.decode(pureAscii),
+      referenceSingleByteDecode(rowIndex, pureAscii, false),
+      `${label}:ascii`,
+    );
+    assert.equal(
+      native.decode(mixed),
+      referenceSingleByteDecode(rowIndex, mixed, false),
+      `${label}:mixed`,
+    );
+    // Also check against Node's TextDecoder for encodings unaffected by
+    // Node's windows-1252 latin1 fast-path discrepancy.
+    if (label !== "windows-1252") {
+      const reference = new TextDecoder(label);
+      assert.equal(
+        native.decode(mixed),
+        reference.decode(mixed),
+        `${label}:node`,
+      );
+    }
+  }
+
+  // Also test windows-1252 fast path with no 0x80..0x9F bytes (Latin-1 identity).
+  const latin1NoC1 = new Uint8Array(20000);
+  for (let i = 0; i < latin1NoC1.length; i++) {
+    latin1NoC1[i] = i % 2 === 0 ? 0x41 + (i % 26) : 0xa0 + (i % 96);
+  }
+  assert.equal(
+    createNativeTextDecoder("windows-1252").decode(latin1NoC1),
+    referenceSingleByteDecode(rowIndexOf("windows-1252"), latin1NoC1, false),
+    "windows-1252:no-c1",
+  );
+
+  // x-user-defined (WHATWG spec: byte < 0x80 -> byte, else 0xF780 + byte - 0x80)
+  const referenceUserDefined = (bytes: Uint8Array): string => {
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i] ?? 0;
+      out += String.fromCharCode(b < 0x80 ? b : 0xf780 + b - 0x80);
+    }
+    return out;
+  };
+  const userDefined = createNativeTextDecoder("x-user-defined");
+  assert.equal(
+    userDefined.decode(pureAscii),
+    referenceUserDefined(pureAscii),
+    "x-user-defined:ascii",
+  );
+  assert.equal(
+    userDefined.decode(mixed),
+    referenceUserDefined(mixed),
+    "x-user-defined:mixed",
+  );
+});
+
+test("TextDecoder UTF-16LE/BE bulk and streaming edge cases match Node", () => {
+  for (const label of ["utf-16le", "utf-16be"]) {
+    const little = label === "utf-16le";
+    const pushUnit = (out: number[], unit: number): void => {
+      if (little) out.push(unit & 0xff, (unit >>> 8) & 0xff);
+      else out.push((unit >>> 8) & 0xff, unit & 0xff);
+    };
+
+    // Large (>32 KiB) pure Latin-1 and mixed Latin-1 + CJK + emoji + lone surrogates.
+    const latinUnits: number[] = [];
+    for (let i = 0; i < 20000; i++) pushUnit(latinUnits, i & 0xff);
+    const latinBuf = Uint8Array.from(latinUnits);
+    assert.equal(
+      createNativeTextDecoder(label).decode(latinBuf),
+      new TextDecoder(label).decode(latinBuf),
+      `${label}:latin1`,
+    );
+
+    const mixedUnits: number[] = [];
+    pushUnit(mixedUnits, 0xfeff);
+    for (let i = 0; i < 9000; i++) {
+      if (i % 7 === 0) pushUnit(mixedUnits, 0x41 + (i % 26));
+      else if (i % 7 === 1) pushUnit(mixedUnits, 0x00e9);
+      else if (i % 7 === 2) pushUnit(mixedUnits, 0x0416);
+      else if (i % 7 === 3) pushUnit(mixedUnits, 0x4e16);
+      else if (i % 7 === 4) {
+        pushUnit(mixedUnits, 0xd83d);
+        pushUnit(mixedUnits, 0xde00);
+      } else if (i % 7 === 5) pushUnit(mixedUnits, 0xd800);
+      else pushUnit(mixedUnits, 0xdc00);
+    }
+    const mixedBuf = Uint8Array.from(mixedUnits);
+    for (const ignoreBOM of [false, true]) {
+      assert.equal(
+        createNativeTextDecoder(label, { ignoreBOM }).decode(mixedBuf),
+        new TextDecoder(label, { ignoreBOM }).decode(mixedBuf),
+        `${label}:mixed:ignoreBOM=${ignoreBOM}`,
+      );
+    }
+
+    // Streaming split across every chunk size (1..5 bytes) including odd trailing byte & lone surrogates.
+    const edgeUnits: number[] = [];
+    for (const u of [
+      0xfeff, 0xfeff, 0x0041, 0x00ff, 0x07ff, 0x4e16, 0xd83d, 0xde00, 0xd800,
+      0x0042, 0xdc00, 0xd800, 0xd83d, 0xde00, 0xd800,
+    ])
+      pushUnit(edgeUnits, u);
+    edgeUnits.push(0x41); // trailing odd byte
+    const edgeBuf = Uint8Array.from(edgeUnits);
+
+    for (const fatal of [false, true]) {
+      for (const ignoreBOM of [false, true]) {
+        for (const step of [1, 2, 3, 5]) {
+          const native = createNativeTextDecoder(label, { fatal, ignoreBOM });
+          const reference = new TextDecoder(label, { fatal, ignoreBOM });
+          for (let at = 0; at <= edgeBuf.length; at += step) {
+            const part = edgeBuf.subarray(at, at + step);
+            const stream = at + step < edgeBuf.length;
+            let want: string | undefined;
+            try {
+              want = reference.decode(part, { stream });
+            } catch (error) {
+              assert.ok(error instanceof TypeError);
+            }
+            if (want === undefined) {
+              assert.throws(
+                () => native.decode(part, { stream }),
+                TypeError,
+                `${label}:fatal=${fatal}:ignoreBOM=${ignoreBOM}:step=${step}:at=${at}`,
+              );
+              break;
+            }
+            assert.equal(
+              native.decode(part, { stream }),
+              want,
+              `${label}:fatal=${fatal}:ignoreBOM=${ignoreBOM}:step=${step}:at=${at}`,
+            );
+          }
+        }
+      }
+    }
+  }
+});
+
+test("TextDecoder encodingLabel uses ASCII whitespace trimming and ASCII lowercase only", () => {
+  assert.equal(createNativeTextDecoder("\t\n\f\r UTF-8 ").encoding, "utf-8");
+  assert.throws(() => createNativeTextDecoder("\u00a0utf-8"), RangeError);
+  assert.throws(() => createNativeTextDecoder("gb\u212a"), RangeError);
 });

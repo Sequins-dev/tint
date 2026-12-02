@@ -1,7 +1,9 @@
 import {
-  createNativeTextDecoder,
+  decodeTextWithState,
   encodeUTF8,
   encodeUTF8Into,
+  tryCreateTextDecoderState,
+  type TextDecoderState,
 } from "@tint/foundation/text/text-encoding";
 import { readSharedUnsigned, writeSharedUnsigned } from "../bytes/shared.ts";
 import { adoptArrayBuffer } from "./array-buffer.ts";
@@ -42,12 +44,21 @@ function copyBytes(
   storage: BufferStorage,
   offset: number,
   length: number,
+  empty: Uint8Array,
 ): Uint8Array {
   if (storage.kind === "ordinary") {
     const bytes = storage.data;
-    return bytes === undefined
-      ? new Uint8Array(0)
+    if (bytes === undefined || length === 0) return empty;
+    return offset === 0 && length === bytes.length
+      ? bytes
       : bytes.subarray(offset, offset + length);
+  }
+  if (length === 0) return empty;
+  const direct = storage.service.bytes(storage.handle);
+  if (direct !== undefined && offset + length <= direct.length) {
+    const snapshot = new Uint8Array(length);
+    snapshot.set(direct.subarray(offset, offset + length));
+    return snapshot;
   }
   const bytes = new Uint8Array(length);
   for (let i = 0; i < length; i++) {
@@ -63,6 +74,7 @@ export function installTextEncodingIntrinsics(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): void {
+  const emptyBytes = new Uint8Array(0);
   function property(object: RealmObject, key: ScriptPropertyKey): unknown {
     return getProperty<ScriptPropertyKey, unknown>(object, key, object, hooks);
   }
@@ -76,34 +88,45 @@ export function installTextEncodingIntrinsics(
     return object !== undefined && scriptBoolean(property(object, key), global);
   }
   function inputBytes(value: unknown): Uint8Array {
-    if (value === undefined) return new Uint8Array(0);
+    if (value === undefined) return emptyBytes;
     const object = objectOf(value);
-    const range = projectArrayBufferViewRange(object);
+    const range = projectArrayBufferViewRange(object, "seq-cst");
     if (range !== undefined)
-      return copyBytes(range.storage, range.byteOffset, range.byteLength);
+      return copyBytes(
+        range.storage,
+        range.byteOffset,
+        range.byteLength,
+        emptyBytes,
+      );
     const slots = exoticSlots(object);
     const storage =
       slots.internalArrayBufferData ?? slots.internalSharedArrayBufferData;
     if (storage === undefined) throw createRuntimeError(realm, "type");
     const length = bufferStorageByteLength(storage) ?? 0;
-    return copyBytes(storage, 0, length);
+    return copyBytes(storage, 0, length, emptyBytes);
   }
   function construct(
     name: string,
     prototype: RealmObject,
     init: (instance: RealmObject, args: readonly unknown[]) => void,
   ): void {
-    const constructor = createConstructorObject<ScriptPropertyKey, unknown>(
+    const constructor: RealmObject = createConstructorObject<
+      ScriptPropertyKey,
+      unknown
+    >(
       realm.functionPrototype,
       (_receiver, _args): unknown => {
         throw createRuntimeError(realm, "type");
       },
       (args, newTarget): unknown => {
-        const target = objectOf(newTarget);
-        const parent = viewObjectValue(property(target, "prototype"), global);
-        const instance = createObject<ScriptPropertyKey, unknown>(
-          parent ?? prototype,
-        );
+        const parent =
+          newTarget === constructor
+            ? prototype
+            : (viewObjectValue(
+                property(objectOf(newTarget), "prototype"),
+                global,
+              ) ?? prototype);
+        const instance = createObject<ScriptPropertyKey, unknown>(parent);
         init(instance, args);
         return instance;
       },
@@ -153,9 +176,7 @@ export function installTextEncodingIntrinsics(
     if (!exoticSlots(objectOf(receiver)).internalTextEncoder)
       throw createRuntimeError(realm, "type");
   }
-  function decoder(
-    receiver: unknown,
-  ): (operation: string, input: Uint8Array, stream: boolean) => unknown {
+  function decoder(receiver: unknown): TextDecoderState {
     const state = exoticSlots(objectOf(receiver)).internalTextDecoder;
     if (state === undefined) throw createRuntimeError(realm, "type");
     return state;
@@ -215,18 +236,27 @@ export function installTextEncodingIntrinsics(
           );
     const result = encodeUTF8Into(text, bytes);
     const storage = range.storage;
-    if (storage.kind === "shared")
-      for (let i = 0; i < result.written; i++)
-        if (
-          writeSharedUnsigned(
-            storage,
-            range.byteOffset + i,
-            1,
-            bytes[i] ?? 0,
-            "unordered",
-          ) !== "none"
-        )
-          throw "TEXT_ENCODE_SHARED_WRITE";
+    if (storage.kind === "shared" && result.written > 0) {
+      const direct = storage.service.bytes(storage.handle);
+      if (
+        direct !== undefined &&
+        range.byteOffset + result.written <= direct.length
+      ) {
+        direct.set(bytes.subarray(0, result.written), range.byteOffset);
+      } else {
+        for (let i = 0; i < result.written; i++)
+          if (
+            writeSharedUnsigned(
+              storage,
+              range.byteOffset + i,
+              1,
+              bytes[i] ?? 0,
+              "unordered",
+            ) !== "none"
+          )
+            throw "TEXT_ENCODE_SHARED_WRITE";
+      }
+    }
     const output = createObject<ScriptPropertyKey, unknown>(
       realm.objectPrototype,
     );
@@ -250,45 +280,46 @@ export function installTextEncodingIntrinsics(
   const decodePrototype = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
   );
-  getter(decodePrototype, "encoding", (receiver, _args): unknown =>
-    decoder(receiver)("encoding", new Uint8Array(0), false),
+  getter(
+    decodePrototype,
+    "encoding",
+    (receiver, _args): unknown => decoder(receiver).encoding,
   );
-  getter(decodePrototype, "fatal", (receiver, _args): unknown =>
-    decoder(receiver)("fatal", new Uint8Array(0), false),
+  getter(
+    decodePrototype,
+    "fatal",
+    (receiver, _args): unknown => decoder(receiver).fatal,
   );
-  getter(decodePrototype, "ignoreBOM", (receiver, _args): unknown =>
-    decoder(receiver)("ignoreBOM", new Uint8Array(0), false),
+  getter(
+    decodePrototype,
+    "ignoreBOM",
+    (receiver, _args): unknown => decoder(receiver).ignoreBOM,
   );
   method(decodePrototype, "decode", 0, (receiver, args): unknown => {
     const state = decoder(receiver);
-    const stream = option(args[1], "stream");
+    const opt = args[1];
+    const stream = opt !== undefined && option(opt, "stream");
     const bytes = inputBytes(args[0]);
-    try {
-      return state("decode", bytes, stream);
-    } catch {
-      throw createRuntimeError(realm, "type");
-    }
+    const text = decodeTextWithState(state, bytes, stream);
+    if (text === undefined) throw createRuntimeError(realm, "type");
+    return text;
   });
   construct("TextDecoder", decodePrototype, (object, args): void => {
     const label = args[0];
     const name =
       label === undefined ? "utf-8" : stringValueOrThrow(label, hooks, realm);
-    const fatal = option(args[1], "fatal");
-    const ignoreBOM = option(args[1], "ignoreBOM");
-    try {
-      const state = createNativeTextDecoder(name, { fatal, ignoreBOM });
-      ensureExoticSlots(object).internalTextDecoder = (
-        operation,
-        bytes,
-        stream,
-      ): unknown => {
-        if (operation === "encoding") return state.encoding;
-        if (operation === "fatal") return state.fatal;
-        if (operation === "ignoreBOM") return state.ignoreBOM;
-        return state.decode(bytes, { stream });
-      };
-    } catch {
-      throw createRuntimeError(realm, "range");
+    const opt = args[1];
+    let fatal = false;
+    let ignoreBOM = false;
+    if (opt !== undefined) {
+      const optObj = viewObjectValue(opt, global);
+      if (optObj !== undefined) {
+        fatal = scriptBoolean(property(optObj, "fatal"), global);
+        ignoreBOM = scriptBoolean(property(optObj, "ignoreBOM"), global);
+      }
     }
+    const state = tryCreateTextDecoderState(name, fatal, ignoreBOM);
+    if (state === undefined) throw createRuntimeError(realm, "range");
+    ensureExoticSlots(object).internalTextDecoder = state;
   });
 }

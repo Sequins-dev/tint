@@ -24,6 +24,7 @@ import type {
 } from "@tint/foundation/chrono/iso-date-time";
 import type { Duration } from "@tint/foundation/chrono/temporal-duration";
 import type { GregorianDate } from "@tint/foundation/chrono/gregorian-calendar";
+import type { TextDecoderState } from "@tint/foundation/text/text-encoding";
 import type { ScriptMap, ScriptMapCursor } from "./collection-data.ts";
 import type { TypedArrayData } from "./typed-array-data.ts";
 import type { RegExpIteratorData } from "./regexp-iterator.ts";
@@ -237,9 +238,7 @@ export interface ExoticObjectSlots {
   internalURL: URLState | undefined;
   internalURLParameters: ParametersState | undefined;
   internalURLParametersIterator: ParametersIteratorState | undefined;
-  internalTextDecoder:
-    | ((operation: string, input: Uint8Array, stream: boolean) => unknown)
-    | undefined;
+  internalTextDecoder: TextDecoderState | undefined;
   internalModuleSourceClassName: string | undefined;
   internalShadowRealm: ShadowRealmHost | undefined;
   /** Presence of [[ErrorData]], independent of the object's prototype chain. */
