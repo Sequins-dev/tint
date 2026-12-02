@@ -134,6 +134,43 @@ export function pollProcess(
   entry.events = writing ? POLLOUT : POLLIN;
   return poll(data, 1, timeout);
 }
+export function pollBufferSize(): number {
+  return pollfd.size * 3;
+}
+export function pollProcessSet(
+  buffer: unknown,
+  writer: number,
+  out: number,
+  err: number,
+  timeout: number,
+): number {
+  const bytes = byteView(buffer);
+  const step = pollfd.size;
+  let count = 0;
+  if (writer >= 0) {
+    const entry = pollfd.view(bytes.subarray(count * step, (count + 1) * step));
+    entry.fd = writer;
+    entry.events = POLLOUT;
+    entry.revents = 0;
+    count++;
+  }
+  if (out >= 0) {
+    const entry = pollfd.view(bytes.subarray(count * step, (count + 1) * step));
+    entry.fd = out;
+    entry.events = POLLIN;
+    entry.revents = 0;
+    count++;
+  }
+  if (err >= 0) {
+    const entry = pollfd.view(bytes.subarray(count * step, (count + 1) * step));
+    entry.fd = err;
+    entry.events = POLLIN;
+    entry.revents = 0;
+    count++;
+  }
+  if (count === 0) return 0;
+  return poll(bytes, count, timeout);
+}
 function vector(encoded: string): Uint8Array {
   const strings = encoded.split("\0");
   const text = new TextEncoder();

@@ -119,6 +119,8 @@ export function createReactorEventLoop(
       : Math.max(0, timeout - (options.now() - started));
   }
   const descriptors = createKeyIndex<number, boolean>((fd): number => fd);
+  const processWatches = createKeyIndex<number, boolean>((pid): number => pid);
+  const signalWatches = createKeyIndex<number, boolean>((sig): number => sig);
   function activeReactor(): NativeReactor {
     if (closed) throw new Error("event loop is closed");
     const existing = reactor;
@@ -171,13 +173,14 @@ export function createReactorEventLoop(
   ): DescriptorWatch {
     if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647)
       throw new RangeError("invalid file descriptor");
-    if (descriptors.has(fd))
-      throw new Error("file descriptor is already watched");
+    const table =
+      mask === 32 ? processWatches : mask === 64 ? signalWatches : descriptors;
+    if (table.has(fd)) throw new Error("file descriptor is already watched");
     const active = activeReactor();
     let token = generation();
     let interest = mask;
     if (interest !== 0) active.register(fd, token, interest);
-    descriptors.set(fd, true);
+    table.set(fd, true);
     const reference = loop.retain();
     reads.set(token, { callback, reference });
     const watch: DescriptorWatch = {
@@ -205,7 +208,7 @@ export function createReactorEventLoop(
       close: (): void => {
         if (!reads.has(token)) return;
         reads.delete(token);
-        descriptors.delete(fd);
+        table.delete(fd);
         reference.close();
         if (interest !== 0) active.unregister(fd, interest);
       },
@@ -239,6 +242,8 @@ export function createReactorEventLoop(
       reads.forEach(closeReadWatch);
       reads.clear();
       descriptors.clear();
+      processWatches.clear();
+      signalWatches.clear();
     },
   };
 }

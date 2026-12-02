@@ -5,6 +5,8 @@ export const writeReady = 2;
 export const peerEOF = 4;
 export const failed = 8;
 export const hangup = 16;
+export const processExit = 32;
+export const signalEvent = 64;
 
 export interface Watch {
   ref(): void;
@@ -22,4 +24,12 @@ export function watch(
   if (typeof register !== "function")
     throw new Error("Networking requires an active event loop");
   return register(fd, mask, callback);
+}
+
+export function watchProcessExit(pid: number, callback: () => void): Watch {
+  return watch(pid, processExit, (_ready: number): void => callback());
+}
+
+export function watchSignal(signal: number, callback: () => void): Watch {
+  return watch(signal, signalEvent, (_ready: number): void => callback());
 }

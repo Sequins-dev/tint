@@ -10,20 +10,28 @@ import {
 import { close } from "@tint/native-runtime/intrinsics/fs";
 import type { NativeReactor } from "@tint/native-runtime/event-loop";
 
-// sys/event.h: kevent64_s, EVFILT_READ, EVFILT_USER and EV_*.
+// sys/event.h: kevent64_s, EVFILT_*, EV_* and NOTE_EXIT.
 const EVENT_BYTES = 48;
 const BATCH = 16;
 const USER = -10;
 const READ = -1;
 const WRITE = -2;
+const PROC = -5;
+const SIGNAL = -6;
 const ADD = 1;
 const DELETE = 2;
+const ONESHOT = 0x10;
 const CLEAR = 0x20;
+const NOTE_EXIT = 0x80000000;
 const TRIGGER = 0x01000000;
+const PROCESS_EXIT = 32;
+const SIGNAL_EVENT = 64;
 // kevent64's KEVENT_FLAG_IMMEDIATE. A zero timespec is not a poll: it takes
 // the timed-wait path and reschedules the thread, about 11 us per call on
 // macOS arm64, against 0.15 us for an immediate poll.
 const IMMEDIATE = 1;
+const ENOENT = -2;
+const ESRCH = -3;
 const INTERRUPTED = -4;
 
 function writeU32LE(
@@ -80,6 +88,7 @@ function change(
   flags: number,
   filterFlags: number,
   token: number,
+  allowMissing: boolean = false,
 ): void {
   if (
     !writeU32LE(event, 0, identifier) ||
@@ -92,7 +101,10 @@ function change(
   let status: number = INTERRUPTED;
   while (status === INTERRUPTED)
     status = kevent64$change(queue, event, 1, 0, 0, 0, 0);
-  if (status < 0) throw new Error("kevent change failed: " + String(status));
+  if (status < 0) {
+    if (allowMissing && (status === ENOENT || status === ESRCH)) return;
+    throw new Error("kevent change failed: " + String(status));
+  }
 }
 
 /** EVFILT_USER retains a trigger until poll retrieves it. A producer can
@@ -127,6 +139,14 @@ export function createReactor(): NativeReactor {
     register: (fd, token, mask): void => {
       ensureOpen();
       if (token === 0) throw new RangeError("reactor token zero is reserved");
+      if (mask === PROCESS_EXIT) {
+        change(queue, changes, fd, PROC, ADD | ONESHOT, NOTE_EXIT, token, true);
+        return;
+      }
+      if (mask === SIGNAL_EVENT) {
+        change(queue, changes, fd, SIGNAL, ADD | CLEAR, 0, token, false);
+        return;
+      }
       if ((mask & 1) !== 0) change(queue, changes, fd, READ, ADD, 0, token);
       try {
         if ((mask & 2) !== 0) change(queue, changes, fd, WRITE, ADD, 0, token);
@@ -137,6 +157,14 @@ export function createReactor(): NativeReactor {
     },
     unregister: (fd, mask): void => {
       ensureOpen();
+      if (mask === PROCESS_EXIT) {
+        change(queue, changes, fd, PROC, DELETE, 0, 0, true);
+        return;
+      }
+      if (mask === SIGNAL_EVENT) {
+        change(queue, changes, fd, SIGNAL, DELETE, 0, 0, true);
+        return;
+      }
       if ((mask & 1) !== 0) change(queue, changes, fd, READ, DELETE, 0, 0);
       if ((mask & 2) !== 0) change(queue, changes, fd, WRITE, DELETE, 0, 0);
     },
@@ -165,15 +193,18 @@ export function createReactor(): NativeReactor {
         const lane = filter & 65535;
         const flags = filter >>> 16;
         const end = (flags & 32768) !== 0;
-        publish(
-          readU32LE(events, base + 24),
-          (lane === 65535 ? 1 : lane === 65534 ? 2 : 0) |
-            (end ? (lane === 65534 ? 16 : 4) : 0) |
-            ((flags & 16384) !== 0 ||
-            (end && readU32LE(events, base + 12) !== 0)
-              ? 8
-              : 0),
-        );
+        const ready =
+          lane === 65531
+            ? PROCESS_EXIT
+            : lane === 65530
+              ? SIGNAL_EVENT
+              : (lane === 65535 ? 1 : lane === 65534 ? 2 : 0) |
+                (end ? (lane === 65534 ? 16 : 4) : 0) |
+                ((flags & 16384) !== 0 ||
+                (end && readU32LE(events, base + 12) !== 0)
+                  ? 8
+                  : 0);
+        publish(readU32LE(events, base + 24), ready);
       }
     },
     close: (): void => {

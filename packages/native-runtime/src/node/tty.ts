@@ -11,12 +11,41 @@ import {
   DescriptorReadable,
   DescriptorWritable,
 } from "./descriptor-streams.ts";
+import { watchSignal, type Watch } from "./net-readiness.ts";
 import {
   clearLine,
   clearScreenDown,
   cursorTo,
   moveCursor,
 } from "./readline.ts";
+
+// SIGWINCH is 28 on Darwin, Linux arm64, and Linux x86-64.
+const SIGWINCH = 28;
+const resizeListeners = new Set<() => void>();
+let winchWatch: Watch | undefined = undefined;
+
+function subscribeWinch(listener: () => void): void {
+  resizeListeners.add(listener);
+  if (winchWatch === undefined) {
+    try {
+      winchWatch = watchSignal(SIGWINCH, () => {
+        for (const callback of resizeListeners) callback();
+      });
+      winchWatch.unref();
+    } catch {
+      winchWatch = undefined;
+    }
+  }
+}
+
+function unsubscribeWinch(listener: () => void): void {
+  resizeListeners.delete(listener);
+  if (resizeListeners.size === 0 && winchWatch !== undefined) {
+    const current = winchWatch;
+    winchWatch = undefined;
+    current.close();
+  }
+}
 
 export function isatty(value: unknown): boolean {
   return (
@@ -75,7 +104,7 @@ export class WriteStream extends DescriptorWritable {
   override readonly isTTY = true;
   columns: number | undefined;
   rows: number | undefined;
-  #timer: TintTimerHandle | undefined;
+  #onWinch: (() => void) | undefined = undefined;
   constructor(descriptor: number, inherited: boolean = false) {
     super(descriptor, inherited);
     checked(
@@ -83,8 +112,9 @@ export class WriteStream extends DescriptorWritable {
       "uv_tty_init",
     );
     this.#refresh(false);
-    this.#timer = setInterval(() => this.#refresh(true), 100);
-    this.#timer.unref();
+    const onWinch = (): void => this.#refresh(true);
+    this.#onWinch = onWinch;
+    subscribeWinch(onWinch);
   }
   #refresh(emit: boolean): void {
     const data = new Uint8Array(8);
@@ -98,8 +128,10 @@ export class WriteStream extends DescriptorWritable {
     if (emit) this.emit("resize");
   }
   override _destroy(error: Error | null, done: Completion): void {
-    if (this.#timer !== undefined) clearInterval(this.#timer);
-    this.#timer = undefined;
+    if (this.#onWinch !== undefined) {
+      unsubscribeWinch(this.#onWinch);
+      this.#onWinch = undefined;
+    }
     done(error);
   }
   getWindowSize(): [number | undefined, number | undefined] {
