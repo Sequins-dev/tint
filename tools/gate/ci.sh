@@ -102,6 +102,28 @@ unpack_build() {
   unpack build "${TINT_CI_BUILD_BUNDLE_SHA256:-}" "$gate_root"
 }
 
+# Verified native compiler binaries (stage1 + sibling tint-js-lower) and the
+# frozen runtime source snapshot from the fixpoint job.
+unpack_native_compiler() {
+  unpack native-compiler "${TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256:-}" "$gate_output"
+  stage1_actual=$(sha256 "$gate_output/stage1")
+  if [ "$stage1_actual" != "${TINT_CI_STAGE1_SHA256:-}" ]; then
+    printf 'stage1 has SHA-256 %s; the bootstrap job reported %s.\n' \
+      "$stage1_actual" "${TINT_CI_STAGE1_SHA256:-}" >&2
+    exit 1
+  fi
+  js_lower_actual=$(sha256 "$gate_output/tint-js-lower")
+  if [ "$js_lower_actual" != "${TINT_CI_JS_LOWER_SHA256:-}" ]; then
+    printf 'tint-js-lower has SHA-256 %s; the fixpoint job reported %s.\n' \
+      "$js_lower_actual" "${TINT_CI_JS_LOWER_SHA256:-}" >&2
+    exit 1
+  fi
+  export TINT_NATIVE_COMPILER="$gate_output/stage1"
+  export TINT_JS_LOWER="$gate_output/tint-js-lower"
+  export TINT_NATIVE_COMPILER_RUNTIME_ROOT="$gate_output/source"
+  echo "native-compiler stage1=$stage1_actual js-lower=$js_lower_actual verified"
+}
+
 case "$job" in
   static)
     test "$#" -eq 0 || usage
@@ -129,6 +151,9 @@ case "$job" in
     fi
     echo "stage1 sha256=$stage1_actual verified"
     fixpoint "$lldb_resource"
+    build_js_lower "$lldb_resource"
+    output js-lower-sha256 "$(sha256 "$gate_output/tint-js-lower")"
+    pack native-compiler "$gate_output" stage1 tint-js-lower source
     ;;
   tests)
     test "$#" -eq 1 || usage
@@ -137,20 +162,33 @@ case "$job" in
     workspace_tests "$1"
     ;;
   native-prebuild)
-    # Any 16 GiB host cross-compiles heavy sharedFixtureImage suites and
-    # runtime units for TINT_NATIVE_TARGET into a verified fixture-cache bundle.
+    # Pre-compiles heavy sharedFixtureImage suites natively with stage1 +
+    # tint-js-lower into a verified fixture-cache bundle for native shards.
     test "$#" -eq 0 || usage
-    run_step build unlocked pnpm build
-    echo build=0
+    unpack_build
+    unpack_native_compiler
     native_prebuild
     pack fixture-cache "$gate_output" fixture-cache
     ;;
   native)
     test "$#" -eq 1 || usage
     unpack_build
+    unpack_native_compiler
     if [ -n "${TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256:-}" ]; then
       unpack fixture-cache "$TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256" "$gate_output"
       export TINT_FIXTURE_CACHE_DIRECTORY="$gate_output/fixture-cache"
+    fi
+    # Export the verified native compiler paths for follow-up steps in the
+    # same CI job (e.g. shard 1's pinned Node crypto conformance run).
+    if [ -n "${GITHUB_ENV:-}" ]; then
+      {
+        printf 'TINT_NATIVE_COMPILER=%s\n' "$TINT_NATIVE_COMPILER"
+        printf 'TINT_JS_LOWER=%s\n' "$TINT_JS_LOWER"
+        printf 'TINT_NATIVE_COMPILER_RUNTIME_ROOT=%s\n' "$TINT_NATIVE_COMPILER_RUNTIME_ROOT"
+        if [ -n "${TINT_FIXTURE_CACHE_DIRECTORY:-}" ]; then
+          printf 'TINT_FIXTURE_CACHE_DIRECTORY=%s\n' "$TINT_FIXTURE_CACHE_DIRECTORY"
+        fi
+      } >>"$GITHUB_ENV"
     fi
     native_checks "$1"
     ;;

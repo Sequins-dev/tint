@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import {
@@ -95,6 +96,7 @@ import {
   prepareProgramScriptService,
   programScriptServiceModule,
 } from "./program-script-service.ts";
+import { fixtureModuleSourceText } from "./native-suite-runner.ts";
 
 const foreignSnapshots = new WeakMap<
   WorkspaceSourceSnapshot,
@@ -423,6 +425,8 @@ export function sharedFixtureImage(
         variable !== "TINT_KEEP_NATIVE" &&
         variable !== "TINT_NATIVE_TARGET" &&
         variable !== "TINT_NATIVE_RUNNER" &&
+        !variable.startsWith("TINT_NATIVE_COMPILER") &&
+        variable !== "TINT_JS_LOWER" &&
         variable !== "TINT_X64_HOSTED_RUNNER" &&
         variable !== "TINT_X64_RUNNER_TEST" &&
         variable !== "TINT_X64_SCALAR_RUNNER",
@@ -840,6 +844,263 @@ function buildHostedFixture(
   const scriptService = options.nodeVm
     ? prepareProgramScriptService(captured, fixtureTarget.arch)
     : undefined;
+  const serviceMode = process.env.TINT_HOSTED_NATIVE_SERVICES;
+  if (
+    serviceMode !== undefined &&
+    serviceMode !== "aot" &&
+    serviceMode !== "monolithic"
+  )
+    throw Error("TINT_HOSTED_NATIVE_SERVICES must be aot, monolithic or unset");
+  const observability = observabilityOptions();
+  const nativeCompiler = process.env.TINT_NATIVE_COMPILER;
+  if (
+    nativeCompiler !== undefined &&
+    nativeCompiler.length > 0 &&
+    replaySources === undefined &&
+    serviceMode !== "aot" &&
+    // m2p2-node-vm embeds both the full compiler/JIT (programScriptService) and
+    // the general Node realm in one monolithic ModuleIR whose optimization live
+    // set exceeds stage1's 2 GiB uint32 active generational heap; it is prebuilt
+    // once into fixture-cache and reused by native shards.
+    options.nodeVm !== true &&
+    options.validateSource === undefined &&
+    options.onFallbackTrigger === undefined &&
+    (options.nativeServices === undefined ||
+      options.nativeServices.length === 0) &&
+    (options.programPaddingBytes ?? 0) === 0 &&
+    process.env.TINT_DUMP_IR === undefined &&
+    process.env.TINT_OPERATION_RANGES !== "1" &&
+    !observability.passStats &&
+    !observability.codeSize &&
+    observability.passDumps === undefined &&
+    observability.remarks === undefined &&
+    observability.passLimit === undefined
+  ) {
+    const serializedGenerated: {
+      readonly id: string;
+      readonly text: string;
+      readonly dependencies: readonly [string, string][];
+    }[] = [];
+    let allGeneratedHaveText = true;
+    for (const mod of generatedModules) {
+      const modText = fixtureModuleSourceText(mod);
+      if (modText === undefined) {
+        allGeneratedHaveText = false;
+        break;
+      }
+      serializedGenerated.push({
+        id: mod.id,
+        text: modText,
+        dependencies: [...mod.dependencies],
+      });
+    }
+    if (allGeneratedHaveText) {
+      const entryStart =
+        "start" in options
+          ? options.start
+          : original === undefined || moduleExportsName(original.module, "run")
+            ? "run"
+            : undefined;
+      const maxSpecializations =
+        options.maxSpecializations ?? scriptService?.maxSpecializations;
+      const generalDisabled =
+        process.env.TINT_GENERAL_FALLBACK === "0" && workerImage === undefined;
+      const spec = {
+        preset: "program" as const,
+        target: fixtureTarget.name,
+        entry: fixtureSource,
+        start: entryStart ?? null,
+        identifier: "tint-hosted-" + name,
+        extraModules: [
+          ...serializedGenerated,
+          ...(scriptService?.extraModules ?? []),
+          { id: fixtureSource, text, dependencies },
+        ],
+        foreignDeclarations: (options.foreignDeclarations ?? []).map(
+          (decl) => ({
+            id: decl.id,
+            text: decl.text,
+            ...(decl.manifest === undefined ? {} : { manifest: decl.manifest }),
+          }),
+        ),
+        runtimes: [...additionalRuntimes, ...(scriptService?.runtimes ?? [])],
+        hostBindings: [
+          ...(options.hostBindings ?? []),
+          ...(scriptService?.hostBindings ?? []),
+        ],
+        omittedHostOperations: options.omittedHostOperations ?? [],
+        recordBindings: [
+          ...recordBindings,
+          ...(scriptService === undefined ? [] : [scriptService.view]),
+        ],
+        weakBindings: options.weakBindings ?? [],
+        foreignBindings: options.foreignBindings ?? [],
+        foreignMemoryBindings: options.foreignMemoryBindings ?? [],
+        managedSurfaces: [
+          ...(options.managedSurfaces ?? []),
+          ...(scriptService === undefined ? [] : [scriptService.surface]),
+        ],
+        ...(options.workerModules === undefined
+          ? {}
+          : { workerModules: options.workerModules }),
+        ...(options.runtimeModule === undefined
+          ? {}
+          : { runtimeModule: options.runtimeModule }),
+        ...(options.runtimeEntry === undefined
+          ? {}
+          : { runtimeEntry: options.runtimeEntry }),
+        ...(options.optimization === undefined
+          ? {}
+          : { optimization: options.optimization }),
+        threaded: options.threaded ?? options.nodeCrypto !== undefined,
+        nodeWorkerLibrary: options.nodeWorkerLibrary === true,
+        threadExitPipe: options.threadExitPipe ?? false,
+        allowDebugger: true,
+        allowJit: options.allowJit ?? false,
+        trustedExecutableCode: options.trustedExecutableCode ?? false,
+        requireTyped:
+          options.requireTyped === true ||
+          process.env.TINT_GENERAL_FALLBACK === "0",
+        forceFarReach:
+          options.forceFarReach ?? process.env.TINT_FORCE_FAR_REACH === "1",
+        ...(process.env.TINT_FORCE_LARGE_IMAGE === "1"
+          ? { machOLayout: { compactVMLimit: 1, signedChunkBytes: 65536 } }
+          : {}),
+        debugSymbols: process.env.TINT_DEBUG_SYMBOLS === "1",
+        stackTraces,
+        signposts,
+        jitDebugInterface,
+        ...(heapIntrospection === undefined ? {} : { heapIntrospection }),
+        ...(maxSpecializations === undefined ? {} : { maxSpecializations }),
+        managedBytes: options.managedBytes,
+        allocationCapacity: options.allocationCapacity,
+        rootCapacity: options.rootCapacity ?? 4096,
+        stackBytes:
+          options.stackBytes ??
+          (options.nodeCrypto !== undefined
+            ? nodeIsolateStackBytes
+            : fixtureTarget.arch === "x86_64"
+              ? 4194304
+              : 1048576),
+        general: generalDisabled
+          ? null
+          : {
+              functionFallback,
+              nativeScriptCalls: nativeScriptCallsEnabled(),
+              nodeEventLoop: needsNodeLoop,
+              ...(options.nodeCrypto === undefined ? {} : { nodeCrypto: true }),
+              ...(workerImage === undefined
+                ? {}
+                : { nodeWorkers: workerImage }),
+              timeZonePath: nativeTimeZonePath(),
+            },
+      };
+      const directory = mkdtempSync(
+        join(
+          process.env.TINT_FIXTURE_TMPDIR ?? tmpdir(),
+          "tint-hosted-" + name + "-",
+        ),
+      );
+      const path = join(directory, name);
+      const specPath = join(directory, ".build-spec.json");
+      const metaPath = join(directory, ".build-meta.json");
+      writeFileSync(specPath, JSON.stringify(spec));
+      const runtimeRoot =
+        process.env.TINT_NATIVE_COMPILER_RUNTIME_ROOT ?? process.cwd();
+      const cliArgs = [
+        "--spec",
+        specPath,
+        path,
+        "--meta-output",
+        metaPath,
+        "--target",
+        fixtureTarget.name,
+        "--runtime-root",
+        runtimeRoot,
+      ];
+      const jsLower = process.env.TINT_JS_LOWER;
+      if (jsLower !== undefined && jsLower.length > 0)
+        cliArgs.push("--js-lower", jsLower);
+      const workers = process.env.TINT_NATIVE_COMPILER_WORKERS;
+      if (workers !== undefined && workers.length > 0)
+        cliArgs.push("--workers", workers);
+      const memoryBudget = process.env.TINT_NATIVE_COMPILER_MEMORY_BUDGET_MB;
+      if (memoryBudget !== undefined && memoryBudget.length > 0)
+        cliArgs.push("--memory-budget-mb", memoryBudget);
+      const run = spawnSync(nativeCompiler, cliArgs, {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (run.error !== undefined) throw run.error;
+      if (run.status !== 0) {
+        rmSync(directory, { recursive: true, force: true });
+        assert.fail(
+          `native compiler (${nativeCompiler}) failed for ${name} (status=${String(run.status)} signal=${String(run.signal)}):\n${run.stderr}${run.stdout}`,
+        );
+      }
+      if (existsSync(metaPath)) {
+        const meta = JSON.parse(readFileSync(metaPath, "utf8")) as {
+          readonly generalFallback?: string;
+          readonly generalModules?: readonly string[];
+        };
+        if (meta.generalFallback !== undefined) {
+          generalFallback = meta.generalFallback;
+          const fallbackModules = meta.generalModules ?? [];
+          options.onGeneralFallback?.(fallbackModules, meta.generalFallback);
+          process.stderr.write(
+            "general fallback for " +
+              fallbackModules.join(", ") +
+              " (" +
+              meta.generalFallback +
+              ")\n",
+          );
+        }
+      }
+      rmSync(specPath, { force: true });
+      rmSync(metaPath, { force: true });
+      const builtBytes = readFileSync(path);
+      const imageHash = createHash("sha256");
+      for (let offset = 0; offset < builtBytes.length; offset += 0x4000000)
+        imageHash.update(builtBytes.subarray(offset, offset + 0x4000000));
+      const fixturePath = path + ".source.ts";
+      writeFileSync(fixturePath, bytes, { flag: "wx" });
+      const generated = generatedModules.map((module) => ({
+        id: module.id,
+        dependencies: [...module.dependencies],
+        module: module.module,
+      }));
+      const { replaySources: _replaySources, ...manifestOptions } = options;
+      writeFileSync(
+        path + ".manifest.json",
+        JSON.stringify(
+          {
+            kind: "tint-hosted-native-build",
+            version: 1,
+            compiler: "native",
+            target: fixtureTarget.name,
+            sourceSnapshot,
+            imageSha256: imageHash.digest("hex"),
+            fixture: fixturePath,
+            fixtureSha256: createHash("sha256").update(bytes).digest("hex"),
+            generatorArguments: process.argv.slice(1),
+            generatedModulesSha256: createHash("sha256")
+              .update(JSON.stringify(generated))
+              .digest("hex"),
+            options: manifestOptions,
+            debugSymbols: process.env.TINT_DEBUG_SYMBOLS === "1",
+            stackTraces,
+            signposts,
+            jitDebugInterface,
+            ...(heapIntrospection === undefined ? {} : { heapIntrospection }),
+          },
+          null,
+          2,
+        ) + "\n",
+        { flag: "wx" },
+      );
+      return generalFallback === undefined ? path : { path, generalFallback };
+    }
+  }
   const foreign = expandForeignSnapshot(captured);
   const foreignLibraries: ForeignLibrary[] = [...foreign.libraries];
   const foreignModules: SourceModule[] = [];
@@ -877,13 +1138,6 @@ function buildHostedFixture(
       dependencies,
     });
   }
-  const serviceMode = process.env.TINT_HOSTED_NATIVE_SERVICES;
-  if (
-    serviceMode !== undefined &&
-    serviceMode !== "aot" &&
-    serviceMode !== "monolithic"
-  )
-    throw Error("TINT_HOSTED_NATIVE_SERVICES must be aot, monolithic or unset");
   let serviceImage: ReturnType<typeof prepareDateTimeNativeService> | undefined;
   if (serviceMode === "aot") {
     const toolchain = frozenNativeRunIdentity(import.meta.url, sourceSnapshot);
@@ -1065,8 +1319,7 @@ function buildHostedFixture(
   const dumps: [string, string][] = [];
   // Compiler observability (docs/compiler-observability.md): TINT_PASS_STATS,
   // TINT_CODE_SIZE, TINT_DUMP_PASSES, TINT_REMARKS and TINT_OPT_PASS_LIMIT.
-  const observability = observabilityOptions(),
-    observation = createBuildObservation(observability);
+  const observation = createBuildObservation(observability);
   const entryStart =
     "start" in options
       ? options.start

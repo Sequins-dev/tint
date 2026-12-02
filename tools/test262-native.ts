@@ -307,6 +307,7 @@ export function nativeVariantRoute(
  * is created outside the preparation frame that owns the first parse. */
 export interface NativeModuleRecipe {
   readonly id: string;
+  readonly text?: string;
   readonly dependencies: ReadonlyMap<string, string>;
   readonly load: () => SourceModule["module"];
   readonly syntaxKey?: string;
@@ -875,6 +876,7 @@ export function nativeHostRecipe(
 ): NativeModuleRecipe {
   return {
     id,
+    text,
     dependencies,
     load: () => {
       const bytes = new TextEncoder().encode(text);
@@ -2476,7 +2478,7 @@ export function nativeScriptServiceModules(
 ): SourceModule[] {
   return nativeScriptServiceInputs(snapshot, contracts).map(loadNativeModule);
 }
-function nativeScriptServiceInputs(
+export function nativeScriptServiceInputs(
   snapshot: WorkspaceSourceSnapshot,
   contracts = nativeCompilerModule,
 ): NativeModuleRecipe[] {
