@@ -61,6 +61,8 @@ export function installTypedArrayIntrinsics(
     string,
     OrdinaryObject<ScriptPropertyKey, unknown>
   >();
+  const intrinsicConstructors: OrdinaryObject<ScriptPropertyKey, unknown>[] =
+    [];
   function getter(
     object: OrdinaryObject<ScriptPropertyKey, unknown>,
     key: ScriptPropertyKey,
@@ -91,7 +93,7 @@ export function installTypedArrayIntrinsics(
     },
   );
   builtinFunctionMetadata(abstract, "TypedArray", 0, hooks);
-  installTypedArrayStatic(abstract, realm, hooks);
+  installTypedArrayStatic(abstract, realm, hooks, intrinsicConstructors);
   builtinProperty(abstract, "prototype", prototype, false, false, hooks);
   builtinProperty(prototype, "constructor", abstract, true, true, hooks);
   getter(
@@ -202,6 +204,7 @@ export function installTypedArrayIntrinsics(
     builtinProperty(parent, "constructor", constructor, true, true, hooks);
     builtinProperty(global, name, constructor, true, true, hooks);
     constructors.set(kind, constructor);
+    intrinsicConstructors.push(constructor);
     if (kind === "Uint8")
       installUint8ArrayCodecs(constructor, parent, realm, hooks, endian);
   }

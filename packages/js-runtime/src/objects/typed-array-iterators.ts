@@ -30,6 +30,7 @@ export function installTypedArrayIterators(
   }
   const values = method("values", "value"),
     prototype = realm.typedArrayPrototype;
+  realm.typedArrayValues = values;
   builtinProperty(prototype, "values", values, true, true, hooks);
   builtinProperty(
     prototype,

@@ -154,61 +154,62 @@ export function installIteratorIntrinsics(
     true,
     hooks,
   );
+  const arrayIteratorNext = builtinFunction(
+    realm.functionPrototype,
+    "next",
+    0,
+    (receiver, args): unknown => {
+      const iterator = viewObjectValue(receiver, realm.objectPrototype);
+      const state =
+        iterator === undefined
+          ? undefined
+          : exoticSlots(iterator).internalArrayIteratorData;
+      if (state === undefined) throw createRuntimeError(realm, "type");
+      const source = state.iterated;
+      if (source === undefined)
+        return createIteratorResult(undefined, true, realm, hooks);
+      // Capture the index before observable length access. Abrupt completion
+      // preserves the slots; only exhaustion releases the iterated object.
+      const index = state.index;
+      const data = exoticSlots(source).internalTypedArrayData;
+      let length: number;
+      if (data === undefined) length = lengthOfArrayLike(source, realm, hooks);
+      else {
+        const window = typedArrayWindow(data);
+        if (window === undefined) throw createRuntimeError(realm, "type");
+        length = window.length;
+      }
+      if (index >= length) {
+        state.iterated = undefined;
+        return createIteratorResult(undefined, true, realm, hooks);
+      }
+      state.index = index + 1;
+      if (state.kind === "key")
+        return createIteratorResult(index, false, realm, hooks);
+      const value = getProperty<ScriptPropertyKey, unknown>(
+        source,
+        String(index),
+        source,
+        hooks,
+      );
+      if (state.kind === "value")
+        return createIteratorResult(value, false, realm, hooks);
+      const entry = createArrayFromList(
+        [index, value],
+        0,
+        realm.arrayPrototype,
+        realm,
+        hooks,
+      );
+      return createIteratorResult(entry, false, realm, hooks);
+    },
+    hooks,
+  );
+  realm.arrayIteratorNext = arrayIteratorNext;
   builtinProperty(
     realm.arrayIteratorPrototype,
     "next",
-    builtinFunction(
-      realm.functionPrototype,
-      "next",
-      0,
-      (receiver, args): unknown => {
-        const iterator = viewObjectValue(receiver, realm.objectPrototype);
-        const state =
-          iterator === undefined
-            ? undefined
-            : exoticSlots(iterator).internalArrayIteratorData;
-        if (state === undefined) throw createRuntimeError(realm, "type");
-        const source = state.iterated;
-        if (source === undefined)
-          return createIteratorResult(undefined, true, realm, hooks);
-        // Capture the index before observable length access. Abrupt completion
-        // preserves the slots; only exhaustion releases the iterated object.
-        const index = state.index;
-        const data = exoticSlots(source).internalTypedArrayData;
-        let length: number;
-        if (data === undefined)
-          length = lengthOfArrayLike(source, realm, hooks);
-        else {
-          const window = typedArrayWindow(data);
-          if (window === undefined) throw createRuntimeError(realm, "type");
-          length = window.length;
-        }
-        if (index >= length) {
-          state.iterated = undefined;
-          return createIteratorResult(undefined, true, realm, hooks);
-        }
-        state.index = index + 1;
-        if (state.kind === "key")
-          return createIteratorResult(index, false, realm, hooks);
-        const value = getProperty<ScriptPropertyKey, unknown>(
-          source,
-          String(index),
-          source,
-          hooks,
-        );
-        if (state.kind === "value")
-          return createIteratorResult(value, false, realm, hooks);
-        const entry = createArrayFromList(
-          [index, value],
-          0,
-          realm.arrayPrototype,
-          realm,
-          hooks,
-        );
-        return createIteratorResult(entry, false, realm, hooks);
-      },
-      hooks,
-    ),
+    arrayIteratorNext,
     true,
     true,
     hooks,

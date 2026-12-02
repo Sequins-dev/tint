@@ -90,6 +90,7 @@
   "tools/native-truncated-sums.test.ts": 21,
   "tools/native-typed-array-access.test.ts": 9,
   "tools/native-typed-array-buffer.test.ts": 7,
+  "tools/native-typed-array-from.test.ts": 90,
   "tools/native-typed-array-kinds.test.ts": 19,
   "tools/native-typed-atomics-wait.test.ts": 155,
   "tools/native-typed-atomics.test.ts": 8,

@@ -248,6 +248,8 @@ export interface ErrorRealm {
   readonly arrayIteratorPrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   readonly stringIteratorPrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   arrayValues: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  arrayIteratorNext: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  typedArrayValues: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   /** Builtins generated calls may perform inline (see intrinsic-functions.ts). */
   readonly intrinsicFunctions: IntrinsicFunctions;
   readonly symbolRegistry: SymbolRegistry;
@@ -625,6 +627,8 @@ export function createErrorRealm(
       iteratorPrototype,
     ),
     arrayValues: undefined,
+    arrayIteratorNext: undefined,
+    typedArrayValues: undefined,
     intrinsicFunctions: createIntrinsicFunctions(),
     symbolRegistry,
     intlFallbackSymbol: createSymbolValue("IntlLegacyConstructedSymbol"),

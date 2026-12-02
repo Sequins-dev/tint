@@ -387,7 +387,7 @@ export class WebSocket extends EventTarget {
         ? new TextDecoder("utf-8", { fatal: true }).decode(bytes)
         : this.#binaryType === "blob"
           ? new Blob([bytes])
-          : Uint8Array.from(bytes).buffer;
+          : new Uint8Array(bytes).buffer;
     this.dispatchEvent(
       new MessageEvent("message", { data, origin: this.#origin }),
     );
