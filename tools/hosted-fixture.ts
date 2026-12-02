@@ -586,6 +586,7 @@ export function workspaceGeneralLowering(
       tzif: "packages/foundation/src/chrono/tzif/index.ts",
       timeZonePath,
     },
+    random: "packages/native-runtime/src/intrinsics/random.ts",
     ...(nodeCrypto === undefined
       ? {}
       : {
