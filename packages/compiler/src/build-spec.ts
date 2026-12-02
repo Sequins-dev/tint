@@ -54,6 +54,12 @@ export interface CliMachOLayoutSpec {
   readonly signedChunkBytes?: number | undefined;
 }
 
+export interface CliServiceSlotSpec {
+  readonly bind: { readonly module: string; readonly name: string };
+  readonly contract?: string | undefined;
+  readonly surface: string;
+}
+
 export interface CliBuildSpec {
   readonly preset: "program" | "compiler";
   readonly runtimeRoot?: string | undefined;
@@ -73,6 +79,7 @@ export interface CliBuildSpec {
   readonly foreignBindings: readonly NativeForeignBinding[];
   readonly foreignMemoryBindings: readonly NativeForeignMemoryBinding[];
   readonly managedSurfaces: readonly ManagedSurfaceRequest[];
+  readonly serviceSlots: readonly CliServiceSlotSpec[];
   readonly workerModules?: readonly string[] | undefined;
   readonly runtimeModule?: string | undefined;
   readonly runtimeEntry?:
@@ -84,6 +91,7 @@ export interface CliBuildSpec {
   readonly allowDebugger?: boolean | undefined;
   readonly allowJit?: boolean | undefined;
   readonly trustedExecutableCode?: boolean | undefined;
+  readonly denseReferenceLists?: boolean | undefined;
   readonly requireTyped?: boolean | undefined;
   readonly forceFarReach?: boolean | undefined;
   readonly machOLayout?: CliMachOLayoutSpec | undefined;
@@ -591,6 +599,36 @@ function parseManagedSurfaces(
   return { ok: true, value: result };
 }
 
+function parseServiceSlots(
+  node: JSONNode | undefined,
+): CliSpecResult<readonly CliServiceSlotSpec[]> {
+  if (node === undefined) return { ok: true, value: [] };
+  const elements = asArray(node);
+  if (elements === undefined) return fail("serviceSlots must be an array");
+  const result: CliServiceSlotSpec[] = [];
+  for (const element of elements) {
+    const entries = asObject(element);
+    if (entries === undefined)
+      return fail("serviceSlots entries must be objects");
+    const bindEntries = asObject(objectEntry(entries, "bind"));
+    const surface = asString(objectEntry(entries, "surface"));
+    const contract = asString(objectEntry(entries, "contract"));
+    if (bindEntries === undefined || surface === undefined)
+      return fail("serviceSlots entries require bind and surface");
+    const bindModule = asString(objectEntry(bindEntries, "module"));
+    const bindName = asString(objectEntry(bindEntries, "name"));
+    if (bindModule === undefined || bindName === undefined)
+      return fail("serviceSlots[].bind requires module and name");
+    let slot: CliServiceSlotSpec = {
+      bind: { module: bindModule, name: bindName },
+      surface,
+    };
+    if (contract !== undefined) slot = { ...slot, contract };
+    result.push(slot);
+  }
+  return { ok: true, value: result };
+}
+
 function parseGeneralOptions(
   node: JSONNode | undefined,
 ): CliSpecResult<CliGeneralOptions | null | undefined> {
@@ -723,6 +761,8 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
     objectEntry(entries, "managedSurfaces"),
   );
   if (!managedSurfaces.ok) return managedSurfaces;
+  const serviceSlots = parseServiceSlots(objectEntry(entries, "serviceSlots"));
+  if (!serviceSlots.ok) return serviceSlots;
 
   const workerModulesNode = objectEntry(entries, "workerModules");
   let workerModules: readonly string[] | undefined;
@@ -782,6 +822,9 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
   const trustedExecutableCode = asBoolean(
     objectEntry(entries, "trustedExecutableCode"),
   );
+  const denseReferenceLists = asBoolean(
+    objectEntry(entries, "denseReferenceLists"),
+  );
   const requireTyped = asBoolean(objectEntry(entries, "requireTyped"));
   const forceFarReach = asBoolean(objectEntry(entries, "forceFarReach"));
   const debugSymbols = asBoolean(objectEntry(entries, "debugSymbols"));
@@ -827,6 +870,7 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
       foreignBindings: foreignBindings.value,
       foreignMemoryBindings: foreignMemoryBindings.value,
       managedSurfaces: managedSurfaces.value,
+      serviceSlots: serviceSlots.value,
       workerModules,
       runtimeModule,
       runtimeEntry,
@@ -837,6 +881,7 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
       allowDebugger,
       allowJit,
       trustedExecutableCode,
+      denseReferenceLists,
       requireTyped,
       forceFarReach,
       machOLayout,

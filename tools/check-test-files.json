@@ -69,6 +69,7 @@
     "packages/compiler/test/build-capabilities.test.ts",
     "packages/compiler/test/build-spec.test.ts",
     "packages/compiler/test/cli-arguments.test.ts",
+    "packages/compiler/test/compiled-codec.test.ts",
     "packages/compiler/test/entry-loader.test.ts",
     "packages/compiler/test/foreign-declarations.test.ts",
     "packages/compiler/test/general-fallback-policy.test.ts",

@@ -38,6 +38,9 @@ Diagnostics & parallel emission options:
   --force-far-reach            Force far-reach branch/address forms.
   --meta-output <path>         Write build metadata JSON to <path>.
   --js-lower <path>            Path to the native tint-js-lower helper binary for general JS lowering.
+  --runtime-cache-dir <dir>    Directory for persistent binary runtime-unit cache entries.
+  --compile-only               Write a compiled pre-link binary artifact instead of linking an executable.
+  --cache-key <key>            Cache identity string recorded inside a --compile-only artifact.
   --pass-stats                 Print optimizer passes and write <output>.pass-stats.json on arm64 targets.
   --workers <n>                Enable opt-in prepared-fragment native worker emission (0 = serial, default: 0).
   --spill-dir <dir>            Directory for temporary packed IR and fragment spill files (default: output directory).
@@ -75,6 +78,9 @@ export interface CompilerArguments {
   readonly forceFarReach: boolean;
   readonly metaOutput: string | undefined;
   readonly jsLower: string | undefined;
+  readonly runtimeCacheDirectory: string | undefined;
+  readonly compileOnly: boolean;
+  readonly cacheKey: string | undefined;
   readonly passStatistics: boolean;
   readonly target: NativeTarget;
   readonly workers: number;
@@ -204,6 +210,9 @@ export function parseCompilerArguments(
     forceFarReach = false,
     metaOutput: string | undefined,
     jsLower: string | undefined,
+    runtimeCacheDirectory: string | undefined,
+    compileOnly = false,
+    cacheKey: string | undefined,
     passStatistics = false,
     workerStatistics = false,
     parallelLowering = false,
@@ -293,6 +302,21 @@ export function parseCompilerArguments(
       const file = args[index];
       if (file === undefined || file.length === 0) return undefined;
       jsLower = file;
+    } else if (
+      flag === "--runtime-cache-dir" &&
+      runtimeCacheDirectory === undefined
+    ) {
+      index++;
+      const dir = args[index];
+      if (dir === undefined || dir.length === 0) return undefined;
+      runtimeCacheDirectory = dir;
+    } else if (flag === "--compile-only" && !compileOnly) {
+      compileOnly = true;
+    } else if (flag === "--cache-key" && cacheKey === undefined) {
+      index++;
+      const value = args[index];
+      if (value === undefined || value.length === 0) return undefined;
+      cacheKey = value;
     } else if (flag === "--target" && target === undefined) {
       index++;
       const name = args[index];
@@ -358,6 +382,9 @@ export function parseCompilerArguments(
     forceFarReach,
     metaOutput,
     jsLower,
+    runtimeCacheDirectory,
+    compileOnly,
+    cacheKey,
     passStatistics,
     target: target ?? hostTarget,
     workers: workers ?? 0,
