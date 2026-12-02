@@ -1,4 +1,5 @@
 import { addAbortListener } from "./events.ts";
+import { codedError } from "./coded-errors.ts";
 import { StreamChange } from "./stream-state.ts";
 import { disturbReadableStream } from "./stream-web-disturbance.ts";
 
@@ -94,6 +95,27 @@ export class ReadableStream<T = unknown> {
   #pulling = false;
   #pullAgain = false;
   constructor(source: UnderlyingSource<T> = {}, strategy: Strategy<T> = {}) {
+    const sourceType: unknown =
+      source !== null && typeof source === "object"
+        ? Reflect.get(source, "type")
+        : undefined;
+    if (sourceType !== undefined) {
+      if (sourceType === "bytes")
+        throw codedError(
+          new TypeError(
+            "ReadableStream byte streams (type: 'bytes') are not supported",
+          ),
+          "ERR_INVALID_ARG_VALUE",
+        );
+      throw codedError(
+        new RangeError(
+          "The property 'source.type' is invalid. Received '" +
+            String(sourceType) +
+            "'",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    }
     this.#source = source;
     this.#strategy = strategy;
     this.#mark = highWater(strategy.highWaterMark, 1);
@@ -107,10 +129,40 @@ export class ReadableStream<T = unknown> {
       (error: unknown): void => this.errorSource(error),
     );
   }
+  _state(): "readable" | "closed" | "errored" {
+    return this.#state;
+  }
+  _reason(): unknown {
+    return this.#reason;
+  }
   get locked(): boolean {
     return this.#reader !== undefined;
   }
-  getReader(): ReadableStreamDefaultReader<T> {
+  getReader(options?: {
+    readonly mode?: unknown;
+  }): ReadableStreamDefaultReader<T> {
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object")
+        throw codedError(
+          new TypeError('The "options" argument must be of type object'),
+          "ERR_INVALID_ARG_TYPE",
+        );
+      const mode: unknown = Reflect.get(options, "mode");
+      if (mode === "byob")
+        throw codedError(
+          new TypeError("The argument 'stream' must be a byte stream."),
+          "ERR_INVALID_ARG_VALUE",
+        );
+      if (mode !== undefined)
+        throw codedError(
+          new TypeError(
+            "The property 'options.mode' is invalid. Received '" +
+              String(mode) +
+              "'",
+          ),
+          "ERR_INVALID_ARG_VALUE",
+        );
+    }
     return new ReadableStreamDefaultReader<T>(this);
   }
   acquire(reader: ReadableStreamDefaultReader<T>): Promise<void> {
@@ -235,27 +287,45 @@ export class ReadableStream<T = unknown> {
     this.#closeIfDrained();
     await this.#source.cancel?.(reason);
   }
-  async *values(
+  values(
     options: { readonly preventCancel?: boolean } = {},
   ): AsyncIterableIterator<T | undefined> {
+    const preventCancel = options.preventCancel === true;
     const reader = this.getReader();
-    let complete = false;
-    try {
-      for (;;) {
-        const result = await reader.read();
-        if (result.done) {
-          complete = true;
-          return;
+    let finished = false;
+    const iterator: AsyncIterableIterator<T | undefined> = {
+      [Symbol.asyncIterator](): AsyncIterableIterator<T | undefined> {
+        return iterator;
+      },
+      async next(): Promise<IteratorResult<T | undefined>> {
+        if (finished) return { done: true, value: undefined };
+        try {
+          const result = await reader.read();
+          if (result.done) {
+            finished = true;
+            reader.releaseLock();
+            return { done: true, value: undefined };
+          }
+          return { done: false, value: result.value };
+        } catch (error) {
+          finished = true;
+          reader.releaseLock();
+          throw error;
         }
-        yield result.value;
-      }
-    } finally {
-      try {
-        if (!complete && options.preventCancel !== true) await reader.cancel();
-      } finally {
-        reader.releaseLock();
-      }
-    }
+      },
+      async return(reason?: unknown): Promise<IteratorResult<T | undefined>> {
+        if (!finished) {
+          finished = true;
+          try {
+            if (!preventCancel) await reader.cancel(reason);
+          } finally {
+            reader.releaseLock();
+          }
+        }
+        return { done: true, value: undefined };
+      },
+    };
+    return iterator;
   }
   [Symbol.asyncIterator](): AsyncIterableIterator<T | undefined> {
     return this.values();
@@ -272,68 +342,174 @@ export class ReadableStream<T = unknown> {
     void this.pipeTo(transform.writable, options).catch(() => {});
     return transform.readable;
   }
-  async pipeTo(
+  pipeTo(
     destination: WritableStream<T>,
     options: PipeOptions = {},
   ): Promise<void> {
-    const reader = this.getReader();
+    if (!(destination instanceof WritableStream))
+      return Promise.reject(
+        new TypeError("Destination must be a WritableStream"),
+      );
+    let reader: ReadableStreamDefaultReader<T>;
+    try {
+      reader = this.getReader();
+    } catch (error) {
+      return Promise.reject(error);
+    }
     let writer: WritableStreamDefaultWriter<T>;
     try {
       writer = destination.getWriter();
     } catch (error) {
       reader.releaseLock();
-      throw error;
+      return Promise.reject(error);
     }
+    const preventClose = options.preventClose === true;
+    const preventAbort = options.preventAbort === true;
+    const preventCancel = options.preventCancel === true;
     const signal = options.signal;
-    let rejectOperation: ((reason: unknown) => void) | undefined;
-    let subscription: Record<symbol, () => void> | undefined;
-    let reading = true;
-    async function duringPipe<R>(operation: () => Promise<R>): Promise<R> {
-      if (signal === undefined) return operation();
-      if (signal.aborted) throw signal.reason;
-      return new Promise<R>((resolve, reject) => {
-        rejectOperation = reject;
-        void operation().then(
-          (value): void => {
-            rejectOperation = undefined;
-            resolve(value);
-          },
-          (error: unknown): void => {
-            rejectOperation = undefined;
-            reject(error);
-          },
-        );
-      });
-    }
-    try {
-      if (signal !== undefined) {
-        if (signal.aborted) throw signal.reason;
-        subscription = addAbortListener(signal, () =>
-          rejectOperation?.(signal.reason),
-        );
-      }
-      for (;;) {
-        reading = true;
-        const result = await duringPipe(() => reader.read());
-        reading = false;
-        if (result.done) break;
-        await duringPipe(() => writer.write(result.value));
-      }
-      if (options.preventClose !== true) await duringPipe(() => writer.close());
-    } catch (error) {
-      const aborted = signal?.aborted === true;
-      const cleanup: Promise<void>[] = [];
-      if ((reading || aborted) && options.preventAbort !== true)
-        cleanup.push(writer.abort(error));
-      if ((!reading || aborted) && options.preventCancel !== true)
-        cleanup.push(reader.cancel(error));
-      await Promise.all(cleanup);
-      throw error;
-    } finally {
-      subscription?.[Symbol.dispose]?.();
+    if (signal !== undefined && !(signal instanceof AbortSignal)) {
       reader.releaseLock();
       writer.releaseLock();
+      return Promise.reject(
+        codedError(
+          new TypeError('The "options.signal" argument must be an AbortSignal'),
+          "ERR_INVALID_ARG_TYPE",
+        ),
+      );
     }
+    const done = deferred();
+    let shuttingDown = false;
+    let sourceClosed = false;
+    let currentRead: Promise<void> | undefined;
+    let currentWrite: Promise<void> = Promise.resolve();
+    let subscription: Record<symbol, () => void> | undefined;
+    const finalize = (isError: boolean, error?: unknown): void => {
+      subscription?.[Symbol.dispose]?.();
+      subscription = undefined;
+      writer.releaseLock();
+      reader.releaseLock();
+      if (isError) done.reject(error);
+      else done.resolve();
+    };
+    const waitForWrite = (): Promise<void> =>
+      destination._state() === "writable" ? currentWrite : Promise.resolve();
+    const shutdownWithAction = (
+      action: () => Promise<void>,
+      originalIsError: boolean,
+      originalError?: unknown,
+    ): void => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void waitForWrite().then(() => {
+        void action().then(
+          () => finalize(originalIsError, originalError),
+          (newError: unknown) => finalize(true, newError),
+        );
+      });
+    };
+    const shutdown = (isError: boolean, error?: unknown): void => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void waitForWrite().then(() => finalize(isError, error));
+    };
+    const onAbort = (): void => {
+      const error = signal?.reason;
+      const actions: (() => Promise<void>)[] = [];
+      if (!preventAbort)
+        actions.push(() =>
+          destination._state() === "writable"
+            ? writer.abort(error)
+            : Promise.resolve(),
+        );
+      if (!preventCancel)
+        actions.push(() =>
+          this._state() === "readable"
+            ? reader.cancel(error)
+            : Promise.resolve(),
+        );
+      shutdownWithAction(
+        () => Promise.all(actions.map((run) => run())).then(() => {}),
+        true,
+        error,
+      );
+    };
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort();
+        return done.promise;
+      }
+      subscription = addAbortListener(signal, onAbort);
+    }
+    const onSourceErrored = (error: unknown): void => {
+      if (!preventAbort)
+        shutdownWithAction(() => writer.abort(error), true, error);
+      else shutdown(true, error);
+    };
+    const onDestErrored = (error: unknown): void => {
+      if (!preventCancel)
+        shutdownWithAction(() => reader.cancel(error), true, error);
+      else shutdown(true, error);
+    };
+    const onSourceClosed = (): void => {
+      sourceClosed = true;
+      const finish = (): void => {
+        if (!preventClose) shutdownWithAction(() => writer.close(), false);
+        else shutdown(false);
+      };
+      if (currentRead !== undefined) void currentRead.then(finish);
+      else finish();
+    };
+    const onDestClosed = (): void => {
+      const error = new TypeError(
+        "Cannot pipe to a closing or closed WritableStream",
+      );
+      if (!preventCancel)
+        shutdownWithAction(() => reader.cancel(error), true, error);
+      else shutdown(true, error);
+    };
+    if (this._state() === "errored") onSourceErrored(this._reason());
+    else void reader.closed.then(() => {}, onSourceErrored);
+    if (destination._state() === "errored")
+      onDestErrored(destination._reason());
+    else void writer.closed.then(() => {}, onDestErrored);
+    if (this._state() === "closed") onSourceClosed();
+    else void reader.closed.then(onSourceClosed, () => {});
+    if (destination._state() === "closing" || destination._state() === "closed")
+      onDestClosed();
+    else void writer.closed.then(onDestClosed, () => {});
+
+    const pump = async (): Promise<void> => {
+      while (!shuttingDown && !sourceClosed) {
+        try {
+          await writer.ready;
+        } catch {
+          return;
+        }
+        if (shuttingDown || sourceClosed) return;
+        const readCycle = deferred();
+        currentRead = readCycle.promise;
+        let result: StreamRead<T>;
+        try {
+          result = await reader.read();
+        } catch {
+          currentRead = undefined;
+          readCycle.resolve();
+          return;
+        }
+        if (shuttingDown || result.done) {
+          currentRead = undefined;
+          readCycle.resolve();
+          return;
+        }
+        const write = writer.write(result.value);
+        currentWrite = write.catch(() => {});
+        void write.catch(() => {});
+        currentRead = undefined;
+        readCycle.resolve();
+      }
+    };
+    if (!shuttingDown && !sourceClosed) void pump();
+    return done.promise;
   }
 }
 
@@ -420,6 +596,12 @@ export class WritableStream<T = unknown> {
       (): void => {},
       (error: unknown): void => this.errorSink(error),
     );
+  }
+  _state(): "writable" | "closing" | "closed" | "errored" {
+    return this.#state;
+  }
+  _reason(): unknown {
+    return this.#reason;
   }
   get locked(): boolean {
     return this.#writer !== undefined;
@@ -638,13 +820,33 @@ export class TransformStream<I = unknown, O = I> {
     let writeController: WritableStreamDefaultController<I> | undefined;
     let demanded = false;
     let failed = false;
+    let terminated = false;
+    let readableClosing = false;
     let reason: unknown;
     function fail(error: unknown): void {
       if (failed) return;
       failed = true;
       reason = error;
-      readController?.error(error);
+      if (!terminated) readController?.error(error);
       writeController?.error(error);
+      changed.notify();
+    }
+    function terminate(): void {
+      if (!readableClosing && !failed) {
+        readableClosing = true;
+        try {
+          readController?.close();
+        } catch {
+          /* Readable may already be closing or closed. */
+        }
+      }
+      if (failed || terminated) return;
+      terminated = true;
+      reason = codedError(
+        new TypeError("Invalid state: TransformStream has been terminated"),
+        "ERR_INVALID_STATE",
+      );
+      writeController?.error(reason);
       changed.notify();
     }
     this.readable = new ReadableStream<O>(
@@ -665,10 +867,7 @@ export class TransformStream<I = unknown, O = I> {
     const controller = new TransformStreamDefaultController<O>(
       readable,
       fail,
-      (): void => {
-        readable.close();
-        fail(new TypeError("TransformStream terminated"));
-      },
+      terminate,
     );
     this.writable = new WritableStream<I>(
       {
@@ -682,9 +881,14 @@ export class TransformStream<I = unknown, O = I> {
           return transformer.start?.(controller);
         },
         async write(chunk): Promise<void> {
-          while (!demanded && !failed && (readable.desiredSize ?? 0) <= 0)
+          while (
+            !demanded &&
+            !failed &&
+            !terminated &&
+            (readable.desiredSize ?? 0) <= 0
+          )
             await changed.wait();
-          if (failed) throw reason;
+          if (failed || terminated) throw reason;
           demanded = false;
           try {
             if (transformer.transform === undefined)
@@ -699,7 +903,10 @@ export class TransformStream<I = unknown, O = I> {
           try {
             await transformer.flush?.(controller);
             if (failed) throw reason;
-            readable.close();
+            if (!terminated && !readableClosing) {
+              readableClosing = true;
+              readable.close();
+            }
           } catch (error) {
             fail(error);
             throw error;

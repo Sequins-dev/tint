@@ -492,6 +492,137 @@ export async function run(): Promise<number> {
     done();
   }}));
   if (binary.join(",") !== "61,ceb2") return 19;
+
+  // S19: TransformStreamDefaultController.terminate() closes readable (preserving queued chunks) & errors writable
+  {
+    const ts = new TransformStream({ start(c) { c.enqueue("x"); c.terminate(); } });
+    const r = ts.readable.getReader();
+    const first = await r.read();
+    const second = await r.read();
+    if (first.done || first.value !== "x" || !second.done) return 20;
+    let termErr;
+    try { await ts.writable.getWriter().closed; return 21; } catch (e) { termErr = e; }
+    if (!(termErr instanceof TypeError) || termErr.code !== "ERR_INVALID_STATE" || termErr.message !== "Invalid state: TransformStream has been terminated") return 22;
+
+    const ts2 = new TransformStream({ transform(chunk, c) { c.enqueue(chunk); c.terminate(); } });
+    const w2 = ts2.writable.getWriter();
+    const r2 = ts2.readable.getReader();
+    const wp = w2.write("last");
+    const got = await r2.read();
+    const eof = await r2.read();
+    await wp;
+    if (got.done || got.value !== "last" || !eof.done) return 23;
+    let afterErr;
+    try { await w2.write("nope"); return 24; } catch (e) { afterErr = e; }
+    if (afterErr.code !== "ERR_INVALID_STATE") return 25;
+  }
+
+  // S20: getReader({ mode }) and source.type validation
+  {
+    let byobErr;
+    try { new ReadableStream().getReader({ mode: "byob" }); return 26; } catch (e) { byobErr = e; }
+    if (!(byobErr instanceof TypeError) || byobErr.code !== "ERR_INVALID_ARG_VALUE") return 27;
+    let badModeErr;
+    try { new ReadableStream().getReader({ mode: "invalid" }); return 28; } catch (e) { badModeErr = e; }
+    if (!(badModeErr instanceof TypeError) || badModeErr.code !== "ERR_INVALID_ARG_VALUE") return 29;
+    const defReader = new ReadableStream().getReader({ mode: undefined });
+    defReader.releaseLock();
+    let badTypeErr;
+    try { new ReadableStream({ type: "invalid" }); return 30; } catch (e) { badTypeErr = e; }
+    if (badTypeErr.code !== "ERR_INVALID_ARG_VALUE") return 31;
+  }
+
+  // S22: pipeTo watches destination/source concurrently, propagates cancel/abort, honors prevent*
+  {
+    let sinkCtrl;
+    let cancelReason;
+    const destBoom = new Error("dest boom");
+    const idleSrc = new ReadableStream({ pull() {}, cancel(r) { cancelReason = r; } });
+    const errDest = new WritableStream({ start(c) { sinkCtrl = c; } });
+    const p1 = idleSrc.pipeTo(errDest);
+    await new Promise(r => setImmediate(r));
+    sinkCtrl.error(destBoom);
+    let caught1;
+    try { await p1; return 32; } catch (e) { caught1 = e; }
+    if (caught1 !== destBoom || cancelReason !== destBoom || idleSrc.locked || errDest.locked) return 33;
+
+    // preventCancel: true
+    let cancelCalled = false;
+    const idleSrc2 = new ReadableStream({ pull() {}, cancel() { cancelCalled = true; } });
+    let sinkCtrl2;
+    const errDest2 = new WritableStream({ start(c) { sinkCtrl2 = c; } });
+    const p2 = idleSrc2.pipeTo(errDest2, { preventCancel: true });
+    await new Promise(r => setImmediate(r));
+    sinkCtrl2.error(destBoom);
+    try { await p2; return 34; } catch (e) { if (e !== destBoom) return 35; }
+    if (cancelCalled) return 36;
+
+    // Source error during slow in-flight write waits for write to settle, then aborts dest
+    const order = [];
+    const srcBoom = new Error("src boom");
+    let srcCtrl;
+    let finishWrite;
+    const slowSrc = new ReadableStream({
+      start(c) { srcCtrl = c; c.enqueue("item"); },
+    });
+    const slowDest = new WritableStream({
+      write() {
+        order.push("write-start");
+        return new Promise(r => { finishWrite = () => { order.push("write-done"); r(); }; });
+      },
+      abort(r) { order.push("abort:" + r.message); },
+    });
+    const p3 = slowSrc.pipeTo(slowDest);
+    await new Promise(r => setImmediate(r));
+    srcCtrl.error(srcBoom);
+    await new Promise(r => setImmediate(r));
+    if (order.join(",") !== "write-start") return 37;
+    finishWrite();
+    try { await p3; return 38; } catch (e) { if (e !== srcBoom) return 39; }
+    if (order.join(",") !== "write-start,write-done,abort:src boom") return 40;
+
+    // Dest already errored before pipeTo rejects, cancels source, and (per WHATWG spec) does not pull
+    let pulled = false;
+    let preCancelReason;
+    const unpulled = new ReadableStream(
+      { pull() { pulled = true; }, cancel(r) { preCancelReason = r; } },
+      { highWaterMark: 0 },
+    );
+    let preCtrl;
+    const preErrored = new WritableStream({ start(c) { preCtrl = c; } });
+    preCtrl.error(destBoom);
+    try { await unpulled.pipeTo(preErrored); return 41; } catch (e) { if (e !== destBoom) return 43; }
+    if (preCancelReason !== destBoom || unpulled.locked || preErrored.locked) return 44;
+    const nodeVer = typeof process === "object" && process !== null && process.versions ? process.versions.node : "";
+    const isNode26Plus = typeof nodeVer === "string" && Number(nodeVer.split(".")[0]) >= 26;
+    if (!isNode26Plus && pulled) return 44;
+  }
+
+  // S24: values() / [Symbol.asyncIterator]() lock synchronously & honor preventCancel
+  {
+    let canceledA = false;
+    const rsA = new ReadableStream({
+      start(c) { c.enqueue(1); c.enqueue(2); c.close(); },
+      cancel() { canceledA = true; },
+    });
+    const itA = rsA[Symbol.asyncIterator]();
+    if (!rsA.locked) return 45;
+    const v1 = await itA.next();
+    if (v1.done || v1.value !== 1) return 46;
+    await itA.return();
+    if (rsA.locked || !canceledA) return 47;
+
+    let canceledB = false;
+    const rsB = new ReadableStream({
+      start(c) { c.enqueue(10); c.enqueue(20); c.close(); },
+      cancel() { canceledB = true; },
+    });
+    const itB = rsB.values({ preventCancel: true });
+    if (!rsB.locked) return 48;
+    await itB.next();
+    await itB.return();
+    if (rsB.locked || canceledB) return 49;
+  }
   return 42;
 }
 `;

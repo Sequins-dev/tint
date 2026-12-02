@@ -36,7 +36,7 @@ declare module "node:stream/web" {
   export class ReadableStream<T = unknown> implements AsyncIterable<T> {
     constructor(source?: UnderlyingSource<T>, strategy?: QueuingStrategy<T>);
     readonly locked: boolean;
-    getReader(): ReadableStreamDefaultReader<T>;
+    getReader(options?: { mode?: undefined }): ReadableStreamDefaultReader<T>;
     cancel(reason?: unknown): Promise<void>;
     pipeTo(
       destination: WritableStream<T>,
