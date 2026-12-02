@@ -71,6 +71,7 @@ let recentDigest = 0;
 const encodedDigest = new Uint8Array(64);
 const finalizedSize = new Uint8Array(4);
 const updateScratch = new Uint8Array(4096);
+const emptyHmacKey = new Uint8Array(1);
 let spareHash = 0;
 let spareHashDigest = 0;
 let spareHmac = 0;
@@ -544,9 +545,25 @@ export function openDigest(
   algorithm: string,
   key: Uint8Array | undefined,
 ): DigestLifetime {
+  return openDigestWithKey(
+    algorithm,
+    key,
+    key === undefined ? 0 : key.length,
+    key !== undefined,
+  );
+}
+
+/** Open a context with an explicit key byte length (allowing a shared scratch
+ * buffer) and configurable unknown-digest error code. */
+export function openDigestWithKey(
+  algorithm: string,
+  key: Uint8Array | undefined,
+  keyLength: number,
+  invalidDigestCode: boolean,
+): DigestLifetime {
   sweepDigests();
   const hmac = key !== undefined;
-  const digest = resolveDigest(algorithm, hmac);
+  const digest = resolveDigest(algorithm, invalidDigestCode);
   let context = 0;
   try {
     const ready = !hmac && spareHash !== 0 && spareHashDigest === digest;
@@ -557,8 +574,8 @@ export function openDigest(
         ? ready || EVP_DigestInit_ex2(context, digest, 0) === 1
         : HMAC_Init_ex(
             context,
-            key.length === 0 ? new Uint8Array(1) : key,
-            key.length,
+            keyLength === 0 ? emptyHmacKey : key,
+            keyLength,
             digest,
             0,
           ) === 1;
@@ -605,6 +622,15 @@ export function freeDigest(lifetime: DigestLifetime): void {
   lifetime.address = 0;
 }
 
+/** Return an active context to the spare slot after non-destructive use (e.g.
+ * EVP_SignFinal / EVP_VerifyFinal, which finalize a copy of the context). */
+export function recycleDigest(lifetime: DigestLifetime): void {
+  const address = lifetime.address;
+  if (address === 0) return;
+  lifetime.address = 0;
+  recycleContext(address, lifetime.hmac, lifetime.digest);
+}
+
 export function digestFinished(lifetime: DigestLifetime): boolean {
   return lifetime.address === 0;
 }
@@ -631,13 +657,15 @@ export function finishDigestAs(
     // Leaf calls cannot re-enter JavaScript. The string owns its data.
     return digestHex(encodedDigest, finishDigest(lifetime, encodedDigest));
   }
-  const bytes = lifetime.address === 0 ? new Uint8Array(0) : new Uint8Array(64);
-  const output =
-    bytes.length === 0
-      ? bytes
-      : bytes.subarray(0, finishDigest(lifetime, bytes));
   const name = encoding === undefined ? undefined : bufferEncoding(encoding);
-  return name === undefined ? output : bufferText(output, name);
+  if (lifetime.address === 0)
+    return name === undefined ? new Uint8Array(0) : "";
+  const size = finishDigest(lifetime, encodedDigest);
+  if (name !== undefined)
+    return bufferText(encodedDigest.subarray(0, size), name);
+  const output = new Uint8Array(size);
+  output.set(encodedDigest.subarray(0, size));
+  return output;
 }
 
 export function randomBytes(size: number): Uint8Array {

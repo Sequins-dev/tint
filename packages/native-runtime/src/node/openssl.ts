@@ -105,6 +105,8 @@ export interface OpenSSL {
   readonly clearErrors: ForeignFunction;
   readonly pbkdf2: ForeignFunction;
   readonly setThreadContext: ForeignFunction;
+  readonly signFinal: ForeignFunction;
+  readonly verifyFinal: ForeignFunction;
 }
 
 function loadLibrary(path: string): OpenSSL {
@@ -138,6 +140,8 @@ function loadLibrary(path: string): OpenSSL {
       "HMAC_Init_ex",
       "HMAC_Update",
       "HMAC_Final",
+      "EVP_SignFinal",
+      "EVP_VerifyFinal",
     ]) {
       if (symbol === undefined || findSymbol(library, symbol) === 0)
         throw new Error("OpenSSL symbol is unavailable");
@@ -166,6 +170,18 @@ function loadLibrary(path: string): OpenSSL {
         pointer,
       ]),
       setThreadContext: bind(library, "OSSL_LIB_CTX_set0_default", pointer, [
+        pointer,
+      ]),
+      signFinal: bind(library, "EVP_SignFinal", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      verifyFinal: bind(library, "EVP_VerifyFinal", integer, [
+        pointer,
+        pointer,
+        major,
         pointer,
       ]),
     };
@@ -288,6 +304,47 @@ export function registeredDigestName(
   invoke(ffi.digestName);
   const address = resultNumber(ffi.digestName);
   return address === 0 ? undefined : cStringAt(address);
+}
+
+export function signFinal(
+  ffi: OpenSSL,
+  ctx: number,
+  out: Uint8Array,
+  outLen: Uint8Array,
+  pkey: number,
+): number {
+  setNumber(ffi.signFinal, 0, ctx);
+  setBytes(ffi.signFinal, 1, out);
+  setBytes(ffi.signFinal, 2, outLen);
+  setNumber(ffi.signFinal, 3, pkey);
+  try {
+    invoke(ffi.signFinal);
+    return resultNumber(ffi.signFinal);
+  } finally {
+    setNumber(ffi.signFinal, 1, 0);
+    setNumber(ffi.signFinal, 2, 0);
+  }
+}
+
+const emptyVerifySignature = new Uint8Array(1);
+
+export function verifyFinal(
+  ffi: OpenSSL,
+  ctx: number,
+  sig: Uint8Array,
+  sigLen: number,
+  pkey: number,
+): number {
+  setNumber(ffi.verifyFinal, 0, ctx);
+  setBytes(ffi.verifyFinal, 1, sigLen === 0 ? emptyVerifySignature : sig);
+  setNumber(ffi.verifyFinal, 2, sigLen);
+  setNumber(ffi.verifyFinal, 3, pkey);
+  try {
+    invoke(ffi.verifyFinal);
+    return resultNumber(ffi.verifyFinal);
+  } finally {
+    setNumber(ffi.verifyFinal, 1, 0);
+  }
 }
 
 /** Node's OpenSSL bindings pass digest names as C strings. */

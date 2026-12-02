@@ -1336,7 +1336,7 @@ const fixturePublicKey =
   "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDCBAbp2EwBXQGhVnVeIGT0+vZX\nAfqBxChMPed7UEh2g8So66YP3Xxke2QfzK7vnPZ7FC/TPY2WlqTAEVWsc6zW9XaF\nph9ehhCHlxKZcl+hYQWnXWwyyK1oC279TtJAbNsS34v9uRl591uOH+3M1AKypyc4\ngYEHkjaoQ1lCSqxq7wIDAQAB\n-----END PUBLIC KEY-----\n";
 
 export const m3p5CryptoSource = `
-import { createHash, createHmac, createCipheriv, createDecipheriv, createSign, createVerify, Sign, Verify } from "node:crypto";
+import { createHash, createHmac, createCipheriv, createDecipheriv, createSign, createVerify, hash, Sign, Verify } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { Readable, Writable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -1354,6 +1354,25 @@ export async function run(): Promise<number> {
     await pipeline(Readable.from([data.subarray(0, 1), data.subarray(1)]), stream);
     if (hashes.join("") !== expected) return 2;
   }
+  // One-shot hash, DataView/Unicode inputs, exact binary digest length, and finalized-state semantics.
+  const dvBacking = new Uint8Array([0, 97, 98, 99, 0]);
+  const dv = new DataView(dvBacking.buffer, 1, 3);
+  const abcHex = createHash("sha256").update("abc").digest("hex");
+  if (hash("sha256", "abc", "hex") !== abcHex) return 7;
+  if (hash("sha256", dv, { outputEncoding: "hex" }) !== abcHex) return 8;
+  const abcBuf = hash("sha256", "abc", "buffer");
+  if (!Buffer.isBuffer(abcBuf) || abcBuf.length !== 32 || abcBuf.toString("hex") !== abcHex) return 9;
+  if (createHash("sha256").update("héllo 🚀").digest("base64") !== hash("sha256", Buffer.from("héllo 🚀", "utf8"), "base64")) return 10;
+  const doneHash = createHash("sha256").update("x");
+  doneHash.digest();
+  let finalizedErr = "";
+  try { doneHash.digest(); } catch (e) { finalizedErr = e.code; }
+  if (finalizedErr !== "ERR_CRYPTO_HASH_FINALIZED") return 11;
+  const doneHmac = createHmac("sha256", "secret").update("x");
+  doneHmac.digest("hex");
+  if (doneHmac.digest("hex") !== "" || doneHmac.digest().length !== 0) return 12;
+  // Abandoned digest contexts must still be tracked cleanly.
+  for (let i = 0; i < 64; i++) createHash("sha256").update("abandoned-" + i);
   const key = Buffer.alloc(16, 5), iv = Buffer.alloc(16, 6);
   const cipher = createCipheriv("aes-128-cbc", key, iv);
   const decipher = createDecipheriv("aes-128-cbc", key, iv);
@@ -1361,6 +1380,14 @@ export async function run(): Promise<number> {
   await pipeline(Readable.from([data]), cipher, decipher,
     new Writable({write(chunk, encoding, done) { decoded.push(chunk); done(); }}));
   if (Buffer.concat(decoded).toString() !== "abc") return 3;
+  // AEAD AES-256-GCM string/hex fast paths + AAD + authTag.
+  const gcmKey = Buffer.alloc(32, 3), gcmIv = Buffer.alloc(12, 4);
+  const gcmEnc = createCipheriv("aes-256-gcm", gcmKey, gcmIv).setAAD(Buffer.from("hdr"));
+  const gcmCt = gcmEnc.update("hello-gcm", "utf8", "hex") + gcmEnc.final("hex");
+  const gcmTag = gcmEnc.getAuthTag();
+  const gcmDec = createDecipheriv("aes-256-gcm", gcmKey, gcmIv).setAAD(Buffer.from("hdr")).setAuthTag(gcmTag);
+  const gcmPt = gcmDec.update(gcmCt, "hex", "utf8") + gcmDec.final("utf8");
+  if (gcmPt !== "hello-gcm") return 13;
   const signer = createSign("sha256");
   const verifier = createVerify("sha256");
   if (!(signer instanceof Sign) || !(verifier instanceof Verify)) return 4;
@@ -1369,6 +1396,14 @@ export async function run(): Promise<number> {
   await pipeline(Readable.from([data]), verifier);
   if (!verifier.verify(${JSON.stringify(fixturePublicKey)}, signature)) return 5;
   if (createVerify("sha256").update("wrong").verify(${JSON.stringify(fixturePublicKey)}, signature)) return 6;
+  // Streaming Sign/Verify with mixed string + DataView + hex signature output/input + finalized error.
+  const s2 = createSign("sha256");
+  s2.update("a").update(new DataView(dvBacking.buffer, 2, 2));
+  const sigHex = s2.sign(${JSON.stringify(fixturePrivateKey)}, "hex");
+  let signStateErr = "";
+  try { s2.update("more"); } catch (e) { signStateErr = e.code; }
+  if (signStateErr !== "ERR_CRYPTO_INVALID_STATE") return 14;
+  if (!createVerify("sha256").update("abc").verify(${JSON.stringify(fixturePublicKey)}, sigHex, "hex")) return 15;
   return 42;
 }
 `;
