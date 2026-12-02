@@ -694,7 +694,7 @@ export function stringifyJSON(
         emitAscii("[\n");
         emitText(nested);
       }
-      if (packed.generalCount === 0) {
+      if (packed.generalCount === 0 && packed.queueMode === 0) {
         const numbers = packed.numbers;
         for (let i = 0; i < length; i++) {
           if (i > 0) {

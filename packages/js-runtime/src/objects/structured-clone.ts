@@ -742,7 +742,7 @@ function serializeWorkerGraph(
           scriptPropertyKeyOrder,
         )
       : undefined;
-    if (elements.generalCount === 0) {
+    if (elements.generalCount === 0 && elements.queueMode === 0) {
       const numbers = elements.numbers;
       // Encoding numbers runs no script, so the run is one snapshot.
       tag(tagNumberArray);
@@ -1701,6 +1701,9 @@ function deserializeWorkerGraph(
         generalRefs: noGeneralRefs,
         length,
         lengthWritable: true,
+        queueHead: 0,
+        queueCount: 0,
+        queueMode: 0,
       };
       const object = remember(
         createMarkedPackedArrayObject(

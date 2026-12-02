@@ -149,6 +149,16 @@ export interface ArrayElements<Key, Value> {
   length: number;
   /** Whether the array's own "length" property is writable. */
   lengthWritable: boolean;
+  /** Starting index in backing storage when in head-offset queue mode
+   * (`queueMode !== 0`). Always 0 when `numberCount > 0` or `generalCount > 0`. */
+  queueHead: number;
+  /** Active element count when in head-offset queue mode (`queueMode !== 0`).
+   * While `queueMode !== 0`, `numberCount` and `generalCount` stay 0 so
+   * zero-offset inline IR element probes miss cleanly to runtime helpers. */
+  queueCount: number;
+  /** 0 = standard zero-offset mode, 1 = head-offset binary64 queue,
+   * 2 = head-offset flat general queue. */
+  queueMode: number;
 }
 
 const dataFields =
@@ -160,7 +170,7 @@ export const noGeneralRefs = allocGeneralRefs(0);
 // Initial and minimum grown capacity of packed element storage.
 export const firstCapacity = 4;
 // Largest Float64Array / ReferenceVector extent below the native allocator's aligned uint32 bound.
-const maximumCapacity = 536870906;
+export const maximumCapacity = 536870906;
 
 export function createArrayElements<Key, Value>(
   keys: ArrayObjectHooks<Key, Value>,
@@ -177,6 +187,9 @@ export function createArrayElements<Key, Value>(
     generalRefs: noGeneralRefs,
     length: length === 0 ? 0 : length,
     lengthWritable: true,
+    queueHead: 0,
+    queueCount: 0,
+    queueMode: 0,
   };
 }
 
@@ -218,6 +231,9 @@ export function createArrayElementsFromList(
         generalRefs: noGeneralRefs,
         length,
         lengthWritable: true,
+        queueHead: 0,
+        queueCount: 0,
+        queueMode: 0,
       };
     const generalTags = new Uint8Array(capacity);
     for (let i = 0; i < index; i++) generalTags[i] = 1;
@@ -238,6 +254,9 @@ export function createArrayElementsFromList(
       generalRefs,
       length,
       lengthWritable: true,
+      queueHead: 0,
+      queueCount: 0,
+      queueMode: 0,
     };
   }
   if (length > maximumCapacity) throw "ARRAY_ELEMENTS_CAPACITY";
@@ -263,6 +282,9 @@ export function createArrayElementsFromList(
     generalRefs,
     length,
     lengthWritable: true,
+    queueHead: 0,
+    queueCount: 0,
+    queueMode: 0,
   };
 }
 
@@ -286,7 +308,62 @@ export function arrayElementCount<Key, Value>(
   elements: ArrayElements<Key, Value>,
 ): number {
   const general = elements.generalCount;
-  return general === 0 ? elements.numberCount : general;
+  if (general !== 0) return general;
+  const numbers = elements.numberCount;
+  return numbers !== 0 ? numbers : elements.queueCount;
+}
+
+/** Move a head-offset queue back to index 0, restoring standard zero-offset mode. */
+export function compactArrayElements<Key, Value>(
+  elements: ArrayElements<Key, Value>,
+): void {
+  const mode = elements.queueMode;
+  if (mode === 0) return;
+  const head = elements.queueHead;
+  const count = elements.queueCount;
+  if (count === 0) {
+    elements.queueHead = 0;
+    elements.queueCount = 0;
+    elements.queueMode = 0;
+    elements.numberCount = 0;
+    elements.generalCount = 0;
+    elements.generalTags = noGeneralTags;
+    elements.generalRefs = noGeneralRefs;
+    elements.numbers = noNumbers;
+    return;
+  }
+  if (mode === 1) {
+    if (head > 0)
+      elements.numbers.set(elements.numbers.subarray(head, head + count), 0);
+    elements.queueHead = 0;
+    elements.queueCount = 0;
+    elements.queueMode = 0;
+    elements.numberCount = count;
+    return;
+  }
+  const tags = elements.generalTags;
+  const refs = elements.generalRefs;
+  const numbers = elements.numbers;
+  if (head > 0) {
+    for (let i = 0; i < count; i++) {
+      if (
+        !writeGeneralSlot(
+          tags,
+          refs,
+          numbers,
+          i,
+          readGeneralSlot(tags, refs, numbers, head + i),
+        )
+      )
+        throw "ARRAY_ELEMENTS_INVARIANT";
+    }
+    const end = head + count;
+    for (let i = count; i < end; i++) clearGeneralRef(refs, i);
+  }
+  elements.queueHead = 0;
+  elements.queueCount = 0;
+  elements.queueMode = 0;
+  elements.generalCount = count;
 }
 
 /** The caller has checked `index < count`. */
@@ -295,28 +372,70 @@ export function readArrayElement<Key, Value>(
   index: number,
 ): Value {
   const general = elements.generalCount;
-  if (general === 0) {
-    if (index >= elements.numberCount) throw "ARRAY_ELEMENTS_INVARIANT";
+  if (general !== 0) {
+    if (index >= general) throw "ARRAY_ELEMENTS_INVARIANT";
+    return elements.keys.fromGeneral(
+      readGeneralSlot(
+        elements.generalTags,
+        elements.generalRefs,
+        elements.numbers,
+        index,
+      ),
+    );
+  }
+  const numbers = elements.numberCount;
+  if (numbers !== 0) {
+    if (index >= numbers) throw "ARRAY_ELEMENTS_INVARIANT";
     const value = elements.numbers[index];
     if (value === undefined) throw "ARRAY_ELEMENTS_INVARIANT";
     return elements.keys.fromNumber(value);
   }
-  if (index >= general) throw "ARRAY_ELEMENTS_INVARIANT";
+  const mode = elements.queueMode;
+  if (mode === 0 || index >= elements.queueCount)
+    throw "ARRAY_ELEMENTS_INVARIANT";
+  const slot = elements.queueHead + index;
+  if (mode === 1) {
+    const value = elements.numbers[slot];
+    if (value === undefined) throw "ARRAY_ELEMENTS_INVARIANT";
+    return elements.keys.fromNumber(value);
+  }
   return elements.keys.fromGeneral(
     readGeneralSlot(
       elements.generalTags,
       elements.generalRefs,
       elements.numbers,
-      index,
+      slot,
     ),
   );
 }
 
-/** Number storage with room for `required` elements. */
-function reserveNumbers<Key, Value>(
+/** Number storage with room for `required` elements at index 0. */
+export function reserveNumbers<Key, Value>(
   elements: ArrayElements<Key, Value>,
   required: number,
 ): Float64Array {
+  if (elements.queueMode === 1) {
+    const old = elements.numbers;
+    const head = elements.queueHead;
+    const count = elements.queueCount;
+    if (required <= old.length) {
+      compactArrayElements<Key, Value>(elements);
+      return old;
+    }
+    if (required > maximumCapacity) throw "ARRAY_ELEMENTS_CAPACITY";
+    let capacity = old.length < firstCapacity ? firstCapacity : old.length;
+    while (capacity < required)
+      capacity =
+        capacity > maximumCapacity / 2 ? maximumCapacity : capacity * 2;
+    const numbers = new Float64Array(capacity);
+    if (count > 0) numbers.set(old.subarray(head, head + count), 0);
+    elements.numbers = numbers;
+    elements.queueHead = 0;
+    elements.queueCount = 0;
+    elements.queueMode = 0;
+    elements.numberCount = count;
+    return numbers;
+  }
   const old = elements.numbers;
   if (required <= old.length) return old;
   if (required > maximumCapacity) throw "ARRAY_ELEMENTS_CAPACITY";
@@ -330,11 +449,52 @@ function reserveNumbers<Key, Value>(
   return numbers;
 }
 
-/** General storage with room for `required` elements. */
+/** General storage with room for `required` elements at index 0. */
 export function reserveGeneral<Key, Value>(
   elements: ArrayElements<Key, Value>,
   required: number,
 ): void {
+  if (elements.queueMode === 2) {
+    const oldTags = elements.generalTags;
+    const head = elements.queueHead;
+    const count = elements.queueCount;
+    if (required <= oldTags.length) {
+      compactArrayElements<Key, Value>(elements);
+      return;
+    }
+    if (required > maximumCapacity) throw "ARRAY_ELEMENTS_CAPACITY";
+    let capacity =
+      oldTags.length < firstCapacity ? firstCapacity : oldTags.length;
+    while (capacity < required)
+      capacity =
+        capacity > maximumCapacity / 2 ? maximumCapacity : capacity * 2;
+    const tags = new Uint8Array(capacity);
+    const refs = allocGeneralRefs(capacity);
+    const oldRefs = elements.generalRefs;
+    const oldNumbers = elements.numbers;
+    const numbers =
+      oldNumbers.length > 0 ? new Float64Array(capacity) : noNumbers;
+    for (let i = 0; i < count; i++) {
+      if (
+        !writeGeneralSlot(
+          tags,
+          refs,
+          numbers,
+          i,
+          readGeneralSlot(oldTags, oldRefs, oldNumbers, head + i),
+        )
+      )
+        throw "ARRAY_ELEMENTS_INVARIANT";
+    }
+    elements.generalTags = tags;
+    elements.generalRefs = refs;
+    elements.numbers = numbers;
+    elements.queueHead = 0;
+    elements.queueCount = 0;
+    elements.queueMode = 0;
+    elements.generalCount = count;
+    return;
+  }
   const oldTags = elements.generalTags;
   if (required <= oldTags.length) return;
   if (required > maximumCapacity) throw "ARRAY_ELEMENTS_CAPACITY";
@@ -376,6 +536,89 @@ export function writeArrayElement<Key, Value>(
   index: number,
   value: Value,
 ): void {
+  const mode = elements.queueMode;
+  if (mode !== 0) {
+    const count = elements.queueCount;
+    if (index > count) throw "ARRAY_ELEMENTS_INVARIANT";
+    if (mode === 1) {
+      const payload = elements.keys.numberPayload(value);
+      if (payload !== undefined) {
+        const head = elements.queueHead;
+        const slot = head + index;
+        if (slot < elements.numbers.length) {
+          elements.numbers[slot] = payload;
+          if (index === count) elements.queueCount = count + 1;
+          return;
+        }
+        if (head >= elements.numbers.length >>> 1) {
+          compactArrayElements<Key, Value>(elements);
+          elements.numbers[index] = payload;
+          if (index === count) elements.numberCount = count + 1;
+          return;
+        }
+        reserveNumbers<Key, Value>(elements, index + 1)[index] = payload;
+        if (index === count) elements.numberCount = count + 1;
+        return;
+      }
+      compactArrayElements<Key, Value>(elements);
+    } else {
+      const head = elements.queueHead;
+      const slot = head + index;
+      if (slot < elements.generalTags.length) {
+        if (
+          !writeGeneralSlot(
+            elements.generalTags,
+            elements.generalRefs,
+            elements.numbers,
+            slot,
+            value,
+          )
+        ) {
+          ensureGeneralNumbers<Key, Value>(elements);
+          if (
+            !writeGeneralSlot(
+              elements.generalTags,
+              elements.generalRefs,
+              elements.numbers,
+              slot,
+              value,
+            )
+          )
+            throw "ARRAY_ELEMENTS_INVARIANT";
+        }
+        if (index === count) elements.queueCount = count + 1;
+        return;
+      }
+      if (head >= elements.generalTags.length >>> 1) {
+        compactArrayElements<Key, Value>(elements);
+      } else {
+        reserveGeneral<Key, Value>(elements, index + 1);
+      }
+      if (
+        !writeGeneralSlot(
+          elements.generalTags,
+          elements.generalRefs,
+          elements.numbers,
+          index,
+          value,
+        )
+      ) {
+        ensureGeneralNumbers<Key, Value>(elements);
+        if (
+          !writeGeneralSlot(
+            elements.generalTags,
+            elements.generalRefs,
+            elements.numbers,
+            index,
+            value,
+          )
+        )
+          throw "ARRAY_ELEMENTS_INVARIANT";
+      }
+      if (index === count) elements.generalCount = count + 1;
+      return;
+    }
+  }
   if (elements.generalCount === 0) {
     const count = elements.numberCount;
     if (index > count) throw "ARRAY_ELEMENTS_INVARIANT";
@@ -442,6 +685,30 @@ export function truncateArrayElements<Key, Value>(
   elements: ArrayElements<Key, Value>,
   count: number,
 ): void {
+  const mode = elements.queueMode;
+  if (mode !== 0) {
+    const qCount = elements.queueCount;
+    if (count >= qCount) return;
+    if (count === 0) {
+      elements.queueHead = 0;
+      elements.queueCount = 0;
+      elements.queueMode = 0;
+      elements.generalTags = noGeneralTags;
+      elements.generalRefs = noGeneralRefs;
+      elements.numbers = noNumbers;
+      elements.numberCount = 0;
+      elements.generalCount = 0;
+      return;
+    }
+    if (mode === 2) {
+      const refs = elements.generalRefs;
+      const head = elements.queueHead;
+      for (let i = head + count; i < head + qCount; i++)
+        clearGeneralRef(refs, i);
+    }
+    elements.queueCount = count;
+    return;
+  }
   const general = elements.generalCount;
   if (general === 0) {
     if (count < elements.numberCount) elements.numberCount = count;

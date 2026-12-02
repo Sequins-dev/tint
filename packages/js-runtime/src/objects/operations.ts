@@ -1392,7 +1392,7 @@ function unpackArrayElements<Key, Value>(
   );
   const count = arrayElementCount<Key, Value>(elements);
   const keys = elements.keys;
-  if (elements.generalCount === 0) {
+  if (elements.generalCount === 0 && elements.queueMode === 0) {
     const numbers = elements.numbers;
     const undef = elements.undefinedValue;
     for (let index = 0; index < count; index++) {

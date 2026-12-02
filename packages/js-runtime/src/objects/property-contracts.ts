@@ -454,7 +454,7 @@ function validateObject(
       pendingSchemas.push(schema);
       const count = arrayElementCount<ScriptPropertyKey, unknown>(packed);
       if (count > 0) {
-        if (packed.generalCount === 0) {
+        if (packed.generalCount === 0 && packed.queueMode === 0) {
           const elemRule = schema.types[rule.element];
           if (elemRule === undefined) throw "PROPERTY_CONTRACT_VALUE_INVARIANT";
           if (elemRule.kind !== "number" && elemRule.kind !== "unknown") {

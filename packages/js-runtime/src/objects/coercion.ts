@@ -81,6 +81,16 @@ export function readObjectValuePropertyKey(
             );
         } else if (key < elements.numberCount) {
           return elements.numbers[key];
+        } else if (key < elements.queueCount) {
+          const slot = elements.queueHead + key;
+          return elements.queueMode === 1
+            ? elements.numbers[slot]
+            : readGeneralSlot(
+                elements.generalTags,
+                elements.generalRefs,
+                elements.numbers,
+                slot,
+              );
         }
       }
     }
