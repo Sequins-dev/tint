@@ -84,6 +84,19 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
         case "intersection":
           mapped = { ...node, members: node.members.map(type) };
           break;
+        case "qualified-name":
+        case "type-query":
+        case "import-type":
+          mapped = {
+            ...node,
+            ...(node.arguments === undefined
+              ? {}
+              : { arguments: node.arguments.map(type) }),
+          };
+          break;
+        case "type-operator":
+          mapped = { ...node, type: type(node.type) };
+          break;
         case "object":
           mapped = {
             ...node,

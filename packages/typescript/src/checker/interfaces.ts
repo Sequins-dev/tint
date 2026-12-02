@@ -204,6 +204,10 @@ export interface InterfaceFallback {
     | "tuple-layout"
     | "template-call"
     | "generic-contract"
+    | "qualified-type-name"
+    | "type-query"
+    | "import-type"
+    | "type-operator"
     | DynamicPayloadRejection["capability"];
   readonly ownerKind: "class" | "module";
   readonly owner: Span;
@@ -2646,6 +2650,32 @@ export function resolveInterfaceTypes(
             node.instancePredicate === undefined
               ? undefined
               : resolve(node.instancePredicate),
+          );
+        case "qualified-name":
+          return unsupportedContract(
+            node,
+            "qualified-type-name",
+            "qualified type names are not implemented on the typed path",
+          );
+        case "type-query":
+          return unsupportedContract(
+            node,
+            "type-query",
+            "typeof type queries are not implemented on the typed path",
+          );
+        case "import-type":
+          return unsupportedContract(
+            node,
+            "import-type",
+            "import() types are not implemented on the typed path",
+          );
+        case "type-operator":
+          return unsupportedContract(
+            node,
+            "type-operator",
+            "type operator '" +
+              node.operator +
+              "' is not implemented on the typed path",
           );
       }
       throw "unhandled type syntax";

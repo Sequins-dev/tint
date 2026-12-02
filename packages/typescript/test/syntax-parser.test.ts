@@ -2,9 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSourceText } from "@tint/source/text";
 import {
+  decodeModule,
+  encodeModule,
   parseModule,
   parseScript,
   rewriteModule,
+  syntaxKey,
 } from "@tint/typescript/syntax";
 function parse(text: string) {
   const bytes = new TextEncoder().encode(text),
@@ -883,4 +886,41 @@ test("type parameter constraints and defaults survive parsing and rewriting", ()
     assert.equal(seen.filter((name) => name === "Box").length, 4, text);
     assert.equal(seen.filter((name) => name === "T").length, 2, text);
   }
+});
+
+test("qualified type names, typeof queries, import() types, and keyof/unique operators round-trip through parser, rewrite, key, and binary codec", () => {
+  const text = `
+    type Q = Intl.DateTimeFormatOptions;
+    type QG = Foo.Bar.Baz<number, string>;
+    type TQ = typeof obj.nested.value;
+    type TQG = typeof fn<number>;
+    type I1 = import("node:fs").Stats;
+    type I2 = typeof import("./mod.ts").helper<string>;
+    type I3 = import("./mod.ts");
+    type K1 = keyof Q;
+    type K2 = readonly (keyof typeof obj)[];
+    type K3 = keyof Q[];
+    type U = unique symbol;
+    interface Sub extends Foo.Bar<number> { a: keyof typeof obj.nested }
+    const x: Intl.DateTimeFormatOptions = {} as import("./mod.ts").Opts;
+  `;
+  const parsed = parse(text);
+  assert.equal(parsed.ok, true, JSON.stringify(parsed));
+  if (!parsed.ok) return;
+  assert.deepEqual(rewriteModule(parsed.value, {}), parsed.value);
+  const encoded = encodeModule(parsed.value);
+  const decoded = decodeModule(encoded);
+  assert.deepEqual(decoded, parsed.value);
+  assert.equal(syntaxKey(decoded), syntaxKey(parsed.value));
+  const kinds: string[] = [];
+  rewriteModule(parsed.value, {
+    type(mapped) {
+      kinds.push(mapped.kind);
+      return mapped;
+    },
+  });
+  assert.ok(kinds.includes("qualified-name"));
+  assert.ok(kinds.includes("type-query"));
+  assert.ok(kinds.includes("import-type"));
+  assert.ok(kinds.includes("type-operator"));
 });

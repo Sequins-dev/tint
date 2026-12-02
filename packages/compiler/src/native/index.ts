@@ -2712,11 +2712,20 @@ function generalApplicationModules(
     if (module === undefined) throw "general module invariant";
     byId.set(module.id, module);
   }
+  // Portable pure-TS stdlib modules under packages/foundation/src/ may also be
+  // registered in request.runtimes (or carry optional performance hostBindings)
+  // for the typed runtime, but general user code can safely lower its own copy
+  // of their portable TypeScript source while the typed runtime keeps using the
+  // original intrinsic-bound typed modules.
+  const isPortableFoundation = (id: string): boolean =>
+    id.startsWith("packages/foundation/src/");
   const trusted = new Set<string>();
   for (const runtime of request.runtimes)
-    if (runtime !== undefined) trusted.add(runtime.module);
+    if (runtime !== undefined && !isPortableFoundation(runtime.module))
+      trusted.add(runtime.module);
   for (const binding of request.hostBindings ?? [])
-    if (binding !== undefined) trusted.add(binding.module);
+    if (binding !== undefined && !isPortableFoundation(binding.module))
+      trusted.add(binding.module);
   for (const binding of request.recordBindings ?? [])
     if (binding !== undefined) trusted.add(binding.module);
   for (const binding of request.weakBindings ?? [])

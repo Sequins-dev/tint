@@ -153,6 +153,31 @@ export function specializeModule(
         case "union":
         case "intersection":
           return t.kind + "[" + t.members.map(key).join(",") + "]";
+        case "qualified-name":
+        case "type-query":
+          return (
+            t.kind +
+            "[" +
+            t.parts.join(".") +
+            "][" +
+            (t.arguments ?? []).map(key).join(",") +
+            "]"
+          );
+        case "import-type":
+          return (
+            "imp[" +
+            (t.isTypeOf ? "typeof:" : "") +
+            String(t.specifier.length) +
+            ":" +
+            t.specifier +
+            ":" +
+            (t.parts ?? []).join(".") +
+            "][" +
+            (t.arguments ?? []).map(key).join(",") +
+            "]"
+          );
+        case "type-operator":
+          return "op[" + t.operator + ":" + key(t.type) + "]";
         case "object": {
           const index = t.indexSignature;
           return (

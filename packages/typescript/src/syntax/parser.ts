@@ -854,14 +854,16 @@ function parseSource(
   } {
     return generics.length === 0 ? {} : { typeParameters: generics };
   }
-  function typeReference(): TypeNode {
-    const token = name(false);
-    if (
-      reservedName(token.value) &&
-      token.value !== "null" &&
-      token.value !== "void"
-    )
-      fail("unsupported type syntax", "UNSUPPORTED_SYNTAX", token);
+  function parseImportType(start: number, isTypeOf: boolean): TypeNode {
+    expect("import");
+    expect("(");
+    const specifierToken = current();
+    if (specifierToken.kind !== "string")
+      fail("import type requires a string literal module specifier");
+    take();
+    expect(")");
+    const parts: string[] = [];
+    while (eat(".")) parts.push(name(false).value);
     const args: TypeNode[] = [];
     if (eat("<")) {
       do {
@@ -869,6 +871,67 @@ function parseSource(
       } while (eat(",") && !at(">"));
       typeClose();
     }
+    return {
+      kind: "import-type",
+      specifier: specifierToken.value,
+      ...(parts.length === 0 ? {} : { parts }),
+      ...(isTypeOf ? { isTypeOf: true } : {}),
+      ...(args.length === 0 ? {} : { arguments: args }),
+      start,
+      end: end(),
+    };
+  }
+  function typeReference(): TypeNode {
+    if (at("typeof")) {
+      const start = take().start;
+      if (at("import") && at("(", 1)) return parseImportType(start, true);
+      const first = name(false);
+      const parts = [first.value];
+      while (eat(".")) parts.push(name(false).value);
+      const args: TypeNode[] = [];
+      if (eat("<")) {
+        do {
+          args.push(type());
+        } while (eat(",") && !at(">"));
+        typeClose();
+      }
+      return {
+        kind: "type-query",
+        parts,
+        ...(args.length === 0 ? {} : { arguments: args }),
+        start,
+        end: end(),
+      };
+    }
+    if (at("import") && at("(", 1))
+      return parseImportType(current().start, false);
+    const token = name(false);
+    if (
+      reservedName(token.value) &&
+      token.value !== "null" &&
+      token.value !== "void"
+    )
+      fail("unsupported type syntax", "UNSUPPORTED_SYNTAX", token);
+    let parts: string[] | undefined;
+    if (eat(".")) {
+      parts = [token.value, name(false).value];
+      while (eat(".")) parts.push(name(false).value);
+    }
+    const args: TypeNode[] = [];
+    if (eat("<")) {
+      do {
+        args.push(type());
+      } while (eat(",") && !at(">"));
+      typeClose();
+    }
+    if (parts !== undefined)
+      return {
+        kind: "qualified-name",
+        parts,
+        ...(args.length === 0 ? {} : { arguments: args }),
+        start: token.start,
+        end: end(),
+      };
     return {
       kind: "named",
       name: token.value,
@@ -1202,6 +1265,25 @@ function parseSource(
           leadingIntersection = eat("&"),
           parts: TypeNode[] = [];
         do {
+          const operatorStart = current().start;
+          const typeOperator: "keyof" | "unique" | undefined =
+            (at("keyof") || at("unique")) &&
+            !at(".", 1) &&
+            !at("<", 1) &&
+            !at("[", 1) &&
+            !at("|", 1) &&
+            !at("&", 1) &&
+            !at(")", 1) &&
+            !at("]", 1) &&
+            !at("}", 1) &&
+            !at(";", 1) &&
+            !at(",", 1) &&
+            !at(">", 1) &&
+            !at("=", 1)
+              ? take().value === "keyof"
+                ? "keyof"
+                : "unique"
+              : undefined;
           const readonlyStart = current().start,
             readonly = eat("readonly");
           const token = current();
@@ -1318,6 +1400,14 @@ function parseSource(
               fail("readonly type modifier requires an array or tuple");
             node = { ...node, readonly: true, start: readonlyStart };
           }
+          if (typeOperator !== undefined)
+            node = {
+              kind: "type-operator",
+              operator: typeOperator,
+              type: node,
+              start: operatorStart,
+              end: node.end,
+            };
           parts.push(node);
         } while (eat("&"));
         const part = parts[0];

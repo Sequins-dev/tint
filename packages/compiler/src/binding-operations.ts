@@ -219,6 +219,15 @@ export function parseFallbackCapability(
     case "class-implements":
     case "class-initialization":
     case "index-key-layout":
+    case "intersection-layout":
+    case "indexed-access-layout":
+    case "tuple-layout":
+    case "template-call":
+    case "generic-contract":
+    case "qualified-type-name":
+    case "type-query":
+    case "import-type":
+    case "type-operator":
     case "function-signature-inference":
     case "open-binding-write":
     case "checked-index-read":

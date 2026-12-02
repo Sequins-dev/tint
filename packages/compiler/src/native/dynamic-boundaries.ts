@@ -93,6 +93,11 @@ export function describeDynamicBoundary(
           ...node,
           members: node.members.map((member) => map(source, member, depth + 1)),
         };
+      case "qualified-name":
+      case "type-query":
+      case "import-type":
+      case "type-operator":
+        throw abort;
       case "object": {
         const index = node.indexSignature;
         if (index !== undefined) indexed = true;

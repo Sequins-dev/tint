@@ -106,6 +106,28 @@ export type TypeNode = Span &
         readonly kind: "union" | "intersection";
         readonly members: readonly TypeNode[];
       }
+    | {
+        readonly kind: "qualified-name";
+        readonly parts: readonly string[];
+        readonly arguments?: readonly TypeNode[];
+      }
+    | {
+        readonly kind: "type-query";
+        readonly parts: readonly string[];
+        readonly arguments?: readonly TypeNode[];
+      }
+    | {
+        readonly kind: "import-type";
+        readonly specifier: string;
+        readonly parts?: readonly string[];
+        readonly isTypeOf?: boolean;
+        readonly arguments?: readonly TypeNode[];
+      }
+    | {
+        readonly kind: "type-operator";
+        readonly operator: "keyof" | "unique";
+        readonly type: TypeNode;
+      }
   );
 export type Expression = Span &
   (

@@ -775,6 +775,23 @@ export function linkModules(
                 },
                 node,
               );
+            case "qualified-name":
+            case "type-query":
+            case "import-type":
+              return mark<TypeNode>(
+                node.arguments === undefined
+                  ? { ...node }
+                  : {
+                      ...node,
+                      arguments: node.arguments.map((a) => type(a, parameters)),
+                    },
+                node,
+              );
+            case "type-operator":
+              return mark<TypeNode>(
+                { ...node, type: type(node.type, parameters) },
+                node,
+              );
             case "object":
               return mark<TypeNode>(
                 {
