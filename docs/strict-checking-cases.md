@@ -91,9 +91,12 @@ function bad(xs: number[]): number {
 
 A bounds check alone does not prove a normal array element is present: arrays can
 have holes. Refinement requires presence/density evidence as well as stable bounds.
-Initialize locals/fields before reads; postfix non-null or definite-assignment
-assertions cannot supply missing proof. Checked access retains ordinary runtime
-errors/values for supported operations rather than performing unsafe loads.
+Initialize locals/fields before reads; definite-assignment assertions cannot supply
+missing proof. Postfix non-null assertions (`e!`) narrow the static type while
+preserving the operand's nullable storage into open bindings and emitting a checked
+`TypeError` projection at presence-free consumers (`docs/unified-pipeline.md`).
+Checked access retains ordinary runtime errors/values for supported operations rather
+than performing unsafe loads.
 
 ## Refinement across effects
 

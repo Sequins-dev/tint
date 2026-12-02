@@ -1083,6 +1083,7 @@ const infoHasPropertyKey = 2097152;
 function hasUnsupportedExpressionInfo(info: ExpressionInfo): boolean {
   return (
     info.speculative === true ||
+    info.nonNullAssertion === true ||
     info.realmGlobal !== undefined ||
     info.realmInstaller !== undefined ||
     info.realmMember === true ||

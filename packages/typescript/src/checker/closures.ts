@@ -444,6 +444,9 @@ export interface CheckedClosures {
   /** `x as T` assertions from `unknown` to T: checked downcasts, which
    * throw a TypeError when the value is not a T (docs/unified-pipeline.md). */
   readonly downcasts?: ReadonlyKeyIndex<Expression, number>;
+  /** `e!` postfix non-null assertions where nullish members were stripped:
+   * maps each assertion expression to its pre-narrowing operand type. */
+  readonly nonNullAssertions?: ReadonlyKeyIndex<Expression, number>;
   readonly dynamicEnrollments?: ReadonlyKeyIndex<Expression, number>;
   readonly nativeCallableViews?: ReadonlyKeyIndex<Expression, boolean>;
   readonly nativeCallbackViews?: ReadonlyKeyIndex<
@@ -5464,6 +5467,7 @@ function checkClosureModuleLayout(
   const chainValues = createKeyIndex<Expression, number>(syntaxHash),
     chainReceivers = createKeyIndex<Expression, number>(syntaxHash),
     downcasts = createKeyIndex<Expression, number>(syntaxHash),
+    nonNullAssertions = createKeyIndex<Expression, number>(syntaxHash),
     dynamicEnrollments = createKeyIndex<Expression, number>(syntaxHash),
     nativeCallableViews = createKeyIndex<Expression, boolean>(syntaxHash),
     nativeCallbackViews = createKeyIndex<Expression, NativeCallbackView>(
@@ -6581,13 +6585,24 @@ function checkClosureModuleLayout(
             result = constraint;
             break;
           }
+          if (node.assertion === "non-null") {
+            const narrowed = presentType(result, true);
+            if (narrowed !== undefined) {
+              nonNullAssertions.set(node, result);
+              result = narrowed;
+            } else {
+              const proof = contextualProofs.get(node.expression);
+              if (proof !== undefined) contextualProofs.set(node, proof);
+            }
+            break;
+          }
           requireType(
             contextualProofs.get(node.expression) ?? result,
             constraint,
             node,
           );
-          // An upcast (proven above) has the asserted type; `x!` and
-          // `as const` assert `unknown` and keep the operand's type.
+          // An upcast (proven above) has the asserted type; `as const`
+          // asserts `unknown` and keeps the operand's type.
           if (
             node.assertion === "as" &&
             types[constraint]?.kind !== "unknown"
@@ -12741,6 +12756,7 @@ function checkClosureModuleLayout(
       voidValueCalls,
       voidValueReturns,
       downcasts,
+      nonNullAssertions,
       dynamicEnrollments,
       nativeCallableViews,
       nativeCallbackViews,

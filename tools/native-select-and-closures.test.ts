@@ -141,6 +141,92 @@ function testOptionalStringSelect(): string {
   }
   return out;
 }
+interface NonNullPoint {
+  readonly x: number;
+}
+interface NonNullLeaf {
+  readonly c: number;
+}
+interface NonNullMid {
+  readonly b: NonNullLeaf | undefined;
+}
+interface NonNullRoot {
+  readonly a: NonNullMid | null;
+}
+type NonNullShape =
+  | { readonly kind: "sq"; readonly s: number }
+  | { readonly kind: "rc"; readonly w: number; readonly h: number };
+function readNonNullPoint(p: NonNullPoint): number {
+  return p.x * 2;
+}
+function testNonNullAssertions(): string {
+  const ps: NonNullPoint[] = [{ x: 3 }, { x: 7 }];
+  let sum = 0;
+  for (let i = 0; i < ps.length; i++) sum += readNonNullPoint(ps[i]!);
+  const annotated: NonNullPoint = ps[1]!;
+  const openPresent = ps[0]!;
+  const openAbsent = ps[9]!;
+  const openAbsentFlag =
+    String(openAbsent === undefined) + ":" + typeof openAbsent;
+  let fieldMiss = "no";
+  try {
+    sum += openAbsent.x;
+  } catch (e) {
+    fieldMiss = e instanceof TypeError ? "TypeError" : "other";
+  }
+  const ta = new Int32Array(3);
+  ta[0] = 5;
+  ta[1] = 11;
+  ta[2] = 13;
+  let h = 1;
+  for (let i = 0; i < ta.length; i++) h = (Math.imul(h, 31) + ta[i]!) | 0;
+  const taOpenAbsent = ta[9]!;
+  const taAbsentFlag = String(taOpenAbsent === undefined);
+  const root: NonNullRoot | undefined = { a: { b: { c: 19 } } };
+  const nested = root!.a!.b!.c;
+  const maybeNull: NonNullPoint | null = ps[0]!;
+  const nullVal: NonNullPoint | null = null;
+  const openNull = nullVal!;
+  const openNullFlag = String(openNull === null);
+  const shapes: NonNullShape[] = [
+    { kind: "sq", s: 4 },
+    { kind: "rc", w: 3, h: 5 },
+  ];
+  let shapeSum = 0;
+  for (let i = 0; i < shapes.length; i++) {
+    const sh = shapes[i]!;
+    shapeSum += sh.kind === "sq" ? sh.s * sh.s : sh.w * sh.h;
+  }
+  const cb: ((v: number) => number) | undefined = (v: number): number => v + 1;
+  const str: string | undefined = "abcd";
+  return (
+    String(sum) +
+    "," +
+    String(annotated.x) +
+    "," +
+    String(openPresent.x) +
+    "," +
+    openAbsentFlag +
+    "," +
+    fieldMiss +
+    "," +
+    String(h) +
+    "," +
+    taAbsentFlag +
+    "," +
+    String(nested) +
+    "," +
+    String(maybeNull!.x) +
+    "," +
+    openNullFlag +
+    "," +
+    String(shapeSum) +
+    "," +
+    String(cb!(41)) +
+    "," +
+    String(str!.length)
+  );
+}
 export function trace(): string {
   return (
     testSelectEdges() +
@@ -149,8 +235,46 @@ export function trace(): string {
     "|" +
     testListLengthAndNullChecks() +
     "|" +
-    testOptionalStringSelect()
+    testOptionalStringSelect() +
+    "|" +
+    testNonNullAssertions()
   );
+}
+`;
+
+const nonNullContractCheck = `
+function acceptPointWithOrder(p: NonNullPoint, side: number): number {
+  return side;
+}
+function acceptNumber(n: number): number {
+  return n;
+}
+function checkNonNullContracts(): boolean {
+  const ps: NonNullPoint[] = [{ x: 1 }];
+  let order = "";
+  let caughtParam = false;
+  try {
+    acceptPointWithOrder(ps[5]!, (order += "arg2", 1));
+  } catch (e) {
+    caughtParam = e instanceof TypeError;
+  }
+  const ta = new Int32Array(1);
+  ta[0] = 10;
+  let caughtNum = false;
+  try {
+    acceptNumber(ta[5]!);
+  } catch (e) {
+    caughtNum = e instanceof TypeError;
+  }
+  const nullPoint: NonNullPoint | null = null;
+  let caughtNull = false;
+  try {
+    const strict: NonNullPoint = nullPoint!;
+    if (strict.x === -1) return false;
+  } catch (e) {
+    caughtNull = e instanceof TypeError;
+  }
+  return order === "arg2" && caughtParam && caughtNum && caughtNull;
 }
 `;
 
@@ -172,7 +296,8 @@ test("select diamonds, narrowed non-null reads, promoted closure cells and list 
   const expected = await expectedTrace(source);
   verifyHostedFixture(
     source +
-      `export function run(): number { return trace() === ${JSON.stringify(expected)} ? 42 : 1; }\n`,
+      nonNullContractCheck +
+      `export function run(): number { return trace() === ${JSON.stringify(expected)} && checkNonNullContracts() ? 42 : 1; }\n`,
     "select-and-closures",
     [],
     [],

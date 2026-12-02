@@ -105,10 +105,12 @@ An arbitrary base instance cannot be downcast without proof. `instanceof` provid
 a useful source operation, but prototype mutation and custom instance checks must
 not be allowed to forge native layout facts.
 
-Keep `as const` and `satisfies` where their usual meaning is safe. Non-null and
-definite-assignment assertions cannot substitute for initialization/presence
-proof. Diagnostics should name the missing guarantee and suggest narrowing or a
-safe view, rather than merely reporting that two types are unrelated.
+Keep `as const`, `satisfies`, and postfix non-null (`e!`) assertions: `e!` narrows
+the static type while keeping the operand's nullable representation in open slots
+and projecting with a `TypeError` at presence-free consumers. Definite-assignment
+assertions cannot substitute for initialization proof. Diagnostics should name the
+missing guarantee and suggest narrowing or a safe view, rather than merely reporting
+that two types are unrelated.
 
 Runtime-checked conversion, if exposed, should be an explicit operation with a
 defined failure result. Do not silently make ordinary `as` execute a conversion.

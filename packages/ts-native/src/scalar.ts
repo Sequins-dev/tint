@@ -809,6 +809,8 @@ export function lowerFunction(
     speculativeValues: number[] = [];
   const sharedBufferFlowSlots: number[] = [],
     sharedBufferFlowValues: number[] = [];
+  const nonNullSlots: number[] = [],
+    nonNullValues: number[] = [];
   const undefinedValues: number[] = [],
     undefinedSlots: number[] = [],
     // Slots holding BigInts (references to BigIntValue, possibly absent).
@@ -1082,6 +1084,16 @@ export function lowerFunction(
     ) {
       const input = save(id, "general", node);
       return load(nativeSharedArrayBufferArgument(input, node), node);
+    }
+    if (
+      nonNullValues[id] === 1 &&
+      type !== undefined &&
+      sourceType !== undefined &&
+      sourceType !== type &&
+      type !== "general"
+    ) {
+      const projected = projectNonNull(id, type, node);
+      if (projected !== undefined) return projected;
     }
     if (sourceType === "general" && type === "primitive") {
       if (primitives === undefined) throw "primitive runtime invariant";
@@ -1611,12 +1623,14 @@ export function lowerFunction(
     if (undefinedSlots[slot] === 1) undefinedValues[id] = 1;
     if (speculativeSlots[slot] === 1) speculativeValues[id] = 1;
     if (sharedBufferFlowSlots[slot] === 1) sharedBufferFlowValues[id] = 1;
+    if (nonNullSlots[slot] === 1) nonNullValues[id] = 1;
     return id;
   }
   function store(slot: number, value: number, node: IRSpan): void {
     // A saved undefined literal is constant only until its slot is overwritten.
     undefinedSlots[slot] = 0;
     sharedBufferFlowSlots[slot] = 0;
+    nonNullSlots[slot] = 0;
     emit({
       kind: "store",
       slot,
@@ -1889,6 +1903,7 @@ export function lowerFunction(
     if (undefinedValues[id] === 1) undefinedSlots[slot] = 1;
     if (type === "general" && sharedBufferFlowValues[id] === 1)
       sharedBufferFlowSlots[slot] = 1;
+    if (nonNullValues[id] === 1) nonNullSlots[slot] = 1;
     return slot;
   }
   const expressionOverrides = createKeyIndex<Expression, number>(syntaxHash);
@@ -2694,6 +2709,18 @@ export function lowerFunction(
     right: number,
     node: IRSpan,
   ): number {
+    if (
+      (nonNullSlots[left] === 1 || nonNullSlots[right] === 1) &&
+      operator !== "===" &&
+      operator !== "!==" &&
+      operator !== "==" &&
+      operator !== "!="
+    ) {
+      if (nonNullSlots[left] === 1 && slots[left] !== "number")
+        left = save(coerce(load(left, node), "number", node), "number", node);
+      if (nonNullSlots[right] === 1 && slots[right] !== "number")
+        right = save(coerce(load(right, node), "number", node), "number", node);
+    }
     if (slots[left] === "general" || slots[right] === "general") {
       if (operator !== "===" && operator !== "!==")
         throw "unsupported general operation";
@@ -3585,7 +3612,24 @@ export function lowerFunction(
   ): number {
     if (kind === "list-length")
       return listValue(listRuntime(source), "length", [receiver], node);
-    if (kind === "array-length") return arrayLength(receiver, node);
+    if (kind === "array-length") {
+      if (nonNullSlots[receiver] === 1) {
+        const target = info(source).nonNullTarget;
+        if (target !== undefined && slots[receiver] !== target)
+          receiver = save(
+            coerce(load(receiver, node), target, node),
+            target,
+            node,
+          );
+      }
+      return arrayLength(receiver, node);
+    }
+    if (nonNullSlots[receiver] === 1 && slots[receiver] !== "string")
+      receiver = save(
+        coerce(load(receiver, node), "string", node),
+        "string",
+        node,
+      );
     const id = nextValue++;
     emit({
       kind: "string-length",
@@ -5874,6 +5918,197 @@ export function lowerFunction(
   }
   /** A speculative carrier reaching typed storage crosses a checked contract.
    * Open locals and expressions have general slots, so they never project here. */
+  function projectNonNull(
+    id: number,
+    targetType: ScalarType,
+    node: IRSpan,
+  ): number | undefined {
+    const sourceType = valueTypes[id];
+    if (
+      sourceType === "optional-reference" &&
+      (targetType === "reference" || isNativeTypedArray(targetType))
+    ) {
+      const source = save(id, "optional-reference", node);
+      nonNullSlots[source] = 0;
+      const present = nextValue++;
+      emit({
+        kind: "unary",
+        id: present,
+        operator: "truthy",
+        operand: load(source, node),
+        start: node.start,
+        end: node.end,
+      });
+      requireCondition(
+        save(present, "boolean", node),
+        "TypeError",
+        "value does not match its declared type",
+        node,
+      );
+      const unwrapped = nextValue++;
+      emitUnwrap(
+        unwrapped,
+        load(source, node),
+        isNativeTypedArray(targetType)
+          ? typedArraySlot(targetType)
+          : "reference",
+        node,
+      );
+      return unwrapped;
+    }
+    if (sourceType === "optional-number" && targetType === "number") {
+      const source = save(id, "optional-number", node);
+      nonNullSlots[source] = 0;
+      const present = nextValue++;
+      emitPresence(present, load(source, node), false, node);
+      requireCondition(
+        save(present, "boolean", node),
+        "TypeError",
+        "value does not match its declared type",
+        node,
+      );
+      const unwrapped = nextValue++;
+      emitUnwrap(unwrapped, load(source, node), "number", node);
+      return unwrapped;
+    }
+    if (sourceType === "optional-string" && targetType === "string") {
+      const source = save(id, "optional-string", node);
+      nonNullSlots[source] = 0;
+      const present = nextValue++;
+      emitPresence(present, load(source, node), true, node);
+      requireCondition(
+        save(present, "boolean", node),
+        "TypeError",
+        "value does not match its declared type",
+        node,
+      );
+      const unwrapped = nextValue++;
+      emitUnwrap(unwrapped, load(source, node), "string", node);
+      return unwrapped;
+    }
+    if (sourceType === "optional-boolean" && targetType === "boolean") {
+      const source = save(id, "optional-boolean", node);
+      nonNullSlots[source] = 0;
+      const present = nextValue++;
+      emitPresence(present, load(source, node), false, node);
+      requireCondition(
+        save(present, "boolean", node),
+        "TypeError",
+        "value does not match its declared type",
+        node,
+      );
+      const unwrapped = nextValue++;
+      emitUnwrap(unwrapped, load(source, node), "boolean", node);
+      return unwrapped;
+    }
+    if (sourceType === "general") {
+      if (
+        targetType === "number" ||
+        targetType === "boolean" ||
+        targetType === "string" ||
+        targetType === "reference" ||
+        isNativeTypedArray(targetType)
+      ) {
+        const source = save(id, "general", node);
+        nonNullSlots[source] = 0;
+        const match = nextValue++;
+        const testType: "number" | "boolean" | "string" | "object" =
+          targetType === "number" ||
+          targetType === "boolean" ||
+          targetType === "string"
+            ? targetType
+            : "object";
+        emit({
+          kind: "general-is",
+          id: match,
+          value: load(source, node),
+          type: testType,
+          start: node.start,
+          end: node.end,
+        });
+        requireCondition(
+          save(match, "boolean", node),
+          "TypeError",
+          "value does not match its declared type",
+          node,
+        );
+        const unwrapped = nextValue++;
+        emit({
+          kind: "general-value",
+          id: unwrapped,
+          value: load(source, node),
+          type: generalValueType(targetType),
+          start: node.start,
+          end: node.end,
+        });
+        return unwrapped;
+      }
+      if (
+        targetType === "optional-number" ||
+        targetType === "optional-string" ||
+        targetType === "optional-boolean" ||
+        targetType === "optional-reference"
+      ) {
+        const source = save(id, "general", node);
+        nonNullSlots[source] = 0;
+        const isNull = nextValue++,
+          notNull = nextValue++;
+        emit({
+          kind: "general-is",
+          id: isNull,
+          value: load(source, node),
+          type: "null",
+          start: node.start,
+          end: node.end,
+        });
+        emit({
+          kind: "unary",
+          id: notNull,
+          operator: "!",
+          operand: isNull,
+          start: node.start,
+          end: node.end,
+        });
+        requireCondition(
+          save(notNull, "boolean", node),
+          "TypeError",
+          "value does not match its declared type",
+          node,
+        );
+        return coerce(load(source, node), targetType, node);
+      }
+      if (targetType === "primitive") {
+        const source = save(id, "general", node);
+        nonNullSlots[source] = 0;
+        const isNullish = nextValue++,
+          notNullish = nextValue++;
+        emit({
+          kind: "general-is",
+          id: isNullish,
+          value: load(source, node),
+          type: "nullish",
+          start: node.start,
+          end: node.end,
+        });
+        emit({
+          kind: "unary",
+          id: notNullish,
+          operator: "!",
+          operand: isNullish,
+          start: node.start,
+          end: node.end,
+        });
+        requireCondition(
+          save(notNullish, "boolean", node),
+          "TypeError",
+          "value does not match its declared type",
+          node,
+        );
+        return coerce(load(source, node), "primitive", node);
+      }
+    }
+    return undefined;
+  }
   function requireSpeculativeContract(
     input: number,
     type: ScalarType,
@@ -7405,6 +7640,16 @@ export function lowerFunction(
       receiver === undefined
         ? undefined
         : save(coerce(load(receiver, node), "general", node), "general", node);
+    if (
+      calleeSlot !== undefined &&
+      nonNullSlots[calleeSlot] === 1 &&
+      slots[calleeSlot] !== "reference"
+    )
+      calleeSlot = save(
+        coerce(load(calleeSlot, node), "reference", node),
+        "reference",
+        node,
+      );
     if (candidates !== undefined) {
       const callee = calleeSlot;
       if (callee === undefined)
@@ -7805,7 +8050,13 @@ export function lowerFunction(
         store(physicalSlot, load(transfer, node), node);
       }
       let receiver = load(object, node);
-      if (valueTypes[receiver] === "optional-reference") {
+      if (
+        nonNullValues[receiver] === 1 &&
+        (valueTypes[receiver] === "optional-reference" ||
+          valueTypes[receiver] === "general")
+      ) {
+        receiver = projectNonNull(receiver, "reference", node) ?? receiver;
+      } else if (valueTypes[receiver] === "optional-reference") {
         const unwrapped = nextValue++;
         emitUnwrap(unwrapped, receiver, "reference", node);
         receiver = unwrapped;
@@ -9070,6 +9321,8 @@ export function lowerFunction(
       speculativeSlots[result] = 1;
     if (result !== undefined && info(node).sharedBufferFlow === true)
       sharedBufferFlowSlots[result] = 1;
+    if (result !== undefined && info(node).nonNullAssertion === true)
+      nonNullSlots[result] = 1;
     return result;
   }
   function chainExpression(node: Expression): number | undefined {
@@ -11134,8 +11387,24 @@ export function lowerFunction(
             node,
           );
         }
-        const operand = load(value(node.operand), node.operand),
-          id = nextValue++;
+        const operandSlot = value(node.operand);
+        if (node.operator === "!" && nonNullSlots[operandSlot] === 1)
+          return unarySlot(
+            "!",
+            save(truth(operandSlot, node), "boolean", node),
+            "boolean",
+            node,
+          );
+        let operand = load(operandSlot, node.operand);
+        if (
+          nonNullValues[operand] === 1 &&
+          (node.operator === "-" ||
+            node.operator === "+" ||
+            node.operator === "~") &&
+          valueTypes[operand] !== "number"
+        )
+          operand = coerce(operand, "number", node);
+        const id = nextValue++;
         emit({
           kind: "unary",
           id,
@@ -11184,16 +11453,28 @@ export function lowerFunction(
           recordAccess(reference.base, result, "read", access, node);
           return result;
         }
-        const array = reference.base,
-          index = reference.key,
-          builtin = info(node).builtin;
+        let array = reference.base,
+          index = reference.key;
+        const builtin = info(node).builtin;
         if (
           builtin === "list-length" ||
           builtin === "string-length" ||
           builtin === "array-length"
         )
           return readLength(array, node.object, builtin, node);
+        if (nonNullSlots[index] === 1 && slots[index] !== "number")
+          index = save(
+            coerce(load(index, node.index), "number", node),
+            "number",
+            node,
+          );
         if (builtin === "string-read") {
+          if (nonNullSlots[array] === 1 && slots[array] !== "string")
+            array = save(
+              coerce(load(array, node.object), "string", node),
+              "string",
+              node,
+            );
           const none = nextValue++;
           emit({
             kind: "string-none",
@@ -11258,6 +11539,15 @@ export function lowerFunction(
             [array, index],
             node,
           );
+        if (nonNullSlots[array] === 1) {
+          const targetArray = info(node.object).nonNullTarget;
+          if (targetArray !== undefined && slots[array] !== targetArray)
+            array = save(
+              coerce(load(array, node.object), targetArray, node),
+              targetArray,
+              node,
+            );
+        }
         return readArrayElement(array, index, node);
       }
       case "member": {
@@ -11380,8 +11670,17 @@ export function lowerFunction(
           });
           return save(id, "number", node);
         }
-        const array = value(node.object),
-          id = nextValue++;
+        let array = value(node.object);
+        if (nonNullSlots[array] === 1) {
+          const targetArray = info(node.object).nonNullTarget;
+          if (targetArray !== undefined && slots[array] !== targetArray)
+            array = save(
+              coerce(load(array, node.object), targetArray, node),
+              targetArray,
+              node,
+            );
+        }
+        const id = nextValue++;
         emit({
           kind:
             metadata === "array-buffer" ||
@@ -11624,7 +11923,7 @@ export function lowerFunction(
           }
           return emitStringPieces(pieces, node);
         }
-        const left = value(node.left);
+        let left = value(node.left);
         if (node.operator === "&&" || node.operator === "||") {
           const result = temporary(scalarType(node));
           store(result, load(left, node.left), node);
@@ -11645,9 +11944,39 @@ export function lowerFunction(
           current = merge;
           return result;
         }
-        const right = value(node.right);
+        let right = value(node.right);
         if (speculativeSlots[left] === 1 || speculativeSlots[right] === 1)
           return speculativeBinaryOperation(node, left, right);
+        if (
+          (nonNullSlots[left] === 1 || nonNullSlots[right] === 1) &&
+          node.operator !== "===" &&
+          node.operator !== "!==" &&
+          node.operator !== "==" &&
+          node.operator !== "!=" &&
+          !(node.operator === "+" && scalarType(node) === "string")
+        ) {
+          const stringOrder =
+            ["<", ">", "<=", ">="].includes(node.operator) &&
+            (slots[left] === "string" ||
+              slots[right] === "string" ||
+              slots[left] === "optional-string" ||
+              slots[right] === "optional-string" ||
+              info(node.left).nonNullTarget === "string" ||
+              info(node.right).nonNullTarget === "string");
+          const targetScalar: ScalarType = stringOrder ? "string" : "number";
+          if (nonNullSlots[left] === 1 && slots[left] !== targetScalar)
+            left = save(
+              coerce(load(left, node.left), targetScalar, node),
+              targetScalar,
+              node,
+            );
+          if (nonNullSlots[right] === 1 && slots[right] !== targetScalar)
+            right = save(
+              coerce(load(right, node.right), targetScalar, node),
+              targetScalar,
+              node,
+            );
+        }
         if (bigIntSlots[left] === 1 || bigIntSlots[right] === 1) {
           const lowered = bigIntBinary(node, left, right);
           if (lowered !== undefined) return lowered;
