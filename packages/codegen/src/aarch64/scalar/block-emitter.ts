@@ -1334,7 +1334,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     // loop-carried sums/stencils and redundant GP mov on loop counters).
     directIntAlias.clear();
     directFloatAlias.clear();
-    if (tracker === undefined && scalarRegisters !== undefined) {
+    if (scalarRegisters !== undefined) {
       const regs = scalarRegisters;
       const claimedUntil = new Map<number, number>();
       function directTargetOf(id: number): number {
@@ -1739,26 +1739,25 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         );
       }
     }
-    const directGeneralTarget =
-      hasScriptOps && tracker === undefined
-        ? planDirectGeneralTargets({
-            block: b,
-            slots: fn.slots,
-            slotOffset,
-            valueUses,
-            internValue: (id: number): number => valueIds.intern(id),
-            foldedConstants,
-            ...(fusion === undefined
-              ? {}
-              : {
-                  skippedStores: fusion.skipped,
-                  fusionAccessId: fusion.access,
-                  ...(fusion.test === undefined
-                    ? {}
-                    : { fusionTestId: fusion.test }),
-                }),
-          })
-        : undefined;
+    const directGeneralTarget = hasScriptOps
+      ? planDirectGeneralTargets({
+          block: b,
+          slots: fn.slots,
+          slotOffset,
+          valueUses,
+          internValue: (id: number): number => valueIds.intern(id),
+          foldedConstants,
+          ...(fusion === undefined
+            ? {}
+            : {
+                skippedStores: fusion.skipped,
+                fusionAccessId: fusion.access,
+                ...(fusion.test === undefined
+                  ? {}
+                  : { fusionTestId: fusion.test }),
+              }),
+        })
+      : undefined;
     const loadFloatSelectArm = (arm: SelectArm, scratch: number): number => {
       if (arm.kind === "load") {
         const offset = slotOffset(arm.slot),
@@ -4306,7 +4305,6 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           ) {
             const nextOp = b.instructions[siteIndex + 1];
             if (
-              tracker === undefined &&
               nextOp !== undefined &&
               nextOp.kind === "store" &&
               nextOp.value === op.id &&
@@ -4328,7 +4326,6 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const castSrc = rawRegister(op.value, 9);
           trapIf({ op: "cbz", width: 64, rt: castSrc });
           if (
-            tracker === undefined &&
             (valueUses[valueIds.intern(op.id)] ?? 0) === 1 &&
             homeOf(op.value) >= 32
           ) {
@@ -5678,7 +5675,6 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const optHome = homeOf(op.value),
             dstHome = homeOf(op.id);
           if (
-            tracker === undefined &&
             options.hostABI?.javascriptConversion?.kind === "baseline" &&
             numberConstant(op.fallback) === 0 &&
             (valueUses[valueIds.intern(op.id)] ?? 0) === 1 &&

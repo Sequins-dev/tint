@@ -9,6 +9,7 @@ import {
   type Instruction,
   type NaturalLoop,
   type Terminator,
+  type ValueBinding,
 } from "../scalar/index.ts";
 import { recordReadsKept } from "./counted-loops.ts";
 import type { RemarkSink } from "./observer.ts";
@@ -37,8 +38,7 @@ const maxVersionedInstructions = 96;
  * The innermost loops are versioned first, and a block joins at most one
  * versioned loop. Loops whose preheader is not a plain jump, or whose
  * copies would join a proven record read's path at an exit, are left
- * alone, as are functions with debug metadata. Verified IR with dense
- * block IDs only.
+ * alone. Verified IR with dense block IDs only.
  */
 export function versionStringLoops(
   fn: FunctionIR,
@@ -47,7 +47,7 @@ export function versionStringLoops(
 ): StringLoopVersions | undefined {
   if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
   const count = fn.blocks.length;
-  if (fn.import === true || fn.debug !== undefined || count === 0)
+  if (fn.import === true || count === 0)
     return { fn, visited: 0, versioned: 0 };
   for (let index = 0; index < count; index++)
     if (fn.blocks[index]?.id !== index) return { fn, visited: 0, versioned: 0 };
@@ -242,7 +242,12 @@ function versionLoop(
     visited = 0;
   const blocks: Block[] = fn.blocks.slice(),
     start = candidate.start,
-    end = candidate.end;
+    end = candidate.end,
+    fnDebug = fn.debug,
+    debugValues: ValueBinding[] | undefined =
+      fnDebug === undefined || fnDebug.values.length === 0
+        ? undefined
+        : fnDebug.values.slice();
   /** A copy of every body block with the slot's code-unit reads marked. */
   function copyLoop(unitKind: "one-byte" | "two-byte"): number {
     const copies = new Map<number, number>();
@@ -282,6 +287,26 @@ function versionLoop(
         if (copied.kind === "string-code-unit" && fromSlot.has(copied.string))
           instructions.push({ ...copied, unitKind });
         else instructions.push(copied);
+      }
+      if (debugValues !== undefined && fnDebug !== undefined) {
+        for (const binding of fnDebug.values) {
+          if (binding === undefined) continue;
+          const mapped =
+            binding.value < substitution.length
+              ? (substitution[binding.value] ?? 0)
+              : 0;
+          if (mapped === 0) continue;
+          const afterMapped =
+            binding.after >= 0 && binding.after < substitution.length
+              ? (substitution[binding.after] ?? 0)
+              : 0;
+          if (binding.after >= 0 && afterMapped === 0) continue;
+          debugValues.push({
+            variable: binding.variable,
+            value: mapped - 1,
+            after: binding.after < 0 ? -1 : afterMapped - 1,
+          });
+        }
       }
       const exception = block.exception;
       const copy: Block = {
@@ -358,7 +383,18 @@ function versionLoop(
       end,
     },
   });
-  return { fn: { ...fn, blocks }, nextValue, visited };
+  const nextDebug =
+    fnDebug === undefined || debugValues === undefined
+      ? fnDebug
+      : { ...fnDebug, values: debugValues };
+  return {
+    fn:
+      nextDebug === undefined
+        ? { ...fn, blocks }
+        : { ...fn, blocks, debug: nextDebug },
+    nextValue,
+    visited,
+  };
 }
 
 function successors(term: Terminator): number[] {

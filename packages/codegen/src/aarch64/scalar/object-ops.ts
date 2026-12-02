@@ -12,7 +12,6 @@ import {
 } from "@tint/ir/scalar";
 import { float64Immediate, type Branch, type Instruction } from "../isa.ts";
 import type { FusedPropertyAccess } from "../../scalar/property-fusion.ts";
-import type { DebugTracker } from "./debug-variables.ts";
 import { emitPolymorphicPropertyStore } from "./general-elements.ts";
 
 export interface ObjectOpsValue {
@@ -26,13 +25,11 @@ export interface ObjectOpsEmitContext {
   readonly instructions: WordBuffer;
   readonly valueIds: NumberIndex;
   readonly stackWords: Map<number, number>;
-  readonly coldStubs: (() => void)[];
   readonly deferredIntegers: Map<number, number>;
   readonly hoistedFloatConst: Map<number, number>;
   readonly offsets: (number | undefined)[];
   readonly forwardable: Set<number>;
   readonly scalarRegisters: Uint8Array | undefined;
-  readonly tracker: DebugTracker | undefined;
   readonly contextOffset: number;
   readonly floatSaveBytes: number;
   readonly generationalBarriers: boolean;
@@ -64,6 +61,7 @@ export interface ObjectOpsEmitContext {
     targetBlock: number | undefined,
   ) => void;
   readonly coldStubsAvailable: () => boolean;
+  readonly pushColdStub: (stub: () => void) => void;
   readonly descriptorPointer: (record: number) => void;
   readonly emit: (i: Instruction) => void;
   readonly exactInteger: (id: number) => boolean;
@@ -122,7 +120,6 @@ export function emitRecordNew(
     deferredIntegers,
     hoistedFloatConst,
     scalarRegisters,
-    tracker,
     contextOffset,
     floatSaveBytes,
     generationalBarriers,
@@ -465,7 +462,6 @@ export function emitRecordNew(
       // No safepoint occurs between allocation, initialization and root publication.
       const nextAfterRecord = b.instructions[operationIndex + 1];
       if (
-        tracker === undefined &&
         nextAfterRecord !== undefined &&
         (valueUses[valueIds.intern(op.id)] ?? 0) === 1
       ) {
@@ -530,7 +526,6 @@ export function emitPropertyAccess(
     instructions,
     valueIds,
     stackWords,
-    coldStubs,
     offsets,
     forwardable,
     scalarRegisters,
@@ -544,6 +539,7 @@ export function emitPropertyAccess(
     value,
     branch,
     coldStubsAvailable,
+    pushColdStub,
     emit,
     farBranch,
     generalPair,
@@ -1141,7 +1137,7 @@ export function emitPropertyAccess(
         if (stringCold) {
           const siteReg = site,
             stringShapeOffset = epochAt + 16;
-          coldStubs.push((): void => {
+          pushColdStub((): void => {
             farBranch(stringBranch, {
               op: "b.cond",
               condition: "ne",
@@ -1196,7 +1192,7 @@ export function emitPropertyAccess(
                 ? hitDoneAt
                 : storeResultAt
               : hitAt;
-          coldStubs.push((): void => {
+          pushColdStub((): void => {
             farBranch(further, {
               op: "b.cond",
               condition: "ne",
@@ -1296,7 +1292,7 @@ export function emitPropertyAccess(
         }
         if (directInheritedCold) {
           const returnAt = bothHomed ? hitDoneAt : storeResultAt;
-          coldStubs.push((): void => {
+          pushColdStub((): void => {
             const ownOrSpillAt = instructions.length;
             for (const branchIndex of ownOrSpillBranches)
               farBranch(branchIndex, {
@@ -1361,7 +1357,7 @@ export function emitPropertyAccess(
             });
           });
         } else if (spillCold)
-          coldStubs.push((): void => {
+          pushColdStub((): void => {
             farBranch(spillBranch, {
               op: "b.cond",
               condition: "mi",
@@ -1447,9 +1443,7 @@ export function emitPropertyAccess(
           deleteForwardable: (block: number): void => {
             forwardable.delete(block);
           },
-          pushColdStub: (stub: () => void): void => {
-            coldStubs.push(stub);
-          },
+          pushColdStub,
         },
         op,
       );
@@ -1473,7 +1467,6 @@ export function emitScriptEntry(
     fn,
     instructions,
     stackWords,
-    coldStubs,
     offsets,
     forwardable,
     contextOffset,
@@ -1483,6 +1476,7 @@ export function emitScriptEntry(
     value,
     branch,
     coldStubsAvailable,
+    pushColdStub,
     descriptorPointer,
     emit,
     farBranch,
@@ -1673,7 +1667,7 @@ export function emitScriptEntry(
         saveRaw(11, op.id);
         const realmOffset = realm.offset,
           scriptOrModuleOffset = scriptOrModule.offset;
-        coldStubs.push((): void => {
+        pushColdStub((): void => {
           farBranch(contextCheck, {
             op: "b.cond",
             condition: "ne",
@@ -2411,7 +2405,6 @@ export function emitElementAccess(
     instructions,
     valueIds,
     stackWords,
-    coldStubs,
     offsets,
     forwardable,
     contextOffset,

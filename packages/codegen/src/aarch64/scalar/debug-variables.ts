@@ -71,8 +71,10 @@ export interface DebugTracker {
   ): void;
   operation(block: number, index: number, inline: number, at: number): void;
   end(at: number): void;
-  /** A value's home received its value, ending at `at`. */
-  saved(id: number, at: number): void;
+  /** A value's home received its value, ending at `at`. When `directHome` is
+   * provided, the value was written directly into that register home instead of
+   * its block-initial home. */
+  saved(id: number, at: number, directHome?: number): void;
   /** A frame word a leaf frame keeps in FP register `register` throughout. */
   promoted(byteOffset: number, register: number): void;
   finish(context: DebugFrameContext): NativeFunctionDebug;
@@ -453,8 +455,11 @@ export function createDebugTracker(fn: FunctionIR): DebugTracker | undefined {
     end(at) {
       close(at);
     },
-    saved(id, at) {
-      if (held.has(id) && !saves.has(id)) saves.set(id, at);
+    saved(id, at, directHome) {
+      if (held.has(id) && !saves.has(id)) {
+        saves.set(id, at);
+        if (directHome !== undefined) valueHomes.set(id, directHome);
+      }
     },
     promoted(byteOffset, register) {
       promotedWords.set(byteOffset, register);

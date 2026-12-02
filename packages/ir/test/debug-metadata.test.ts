@@ -320,6 +320,11 @@ test("SSA promotion binds promoted variables to their values", () => {
     bindings.some((binding) => defined.get(binding.value) === 2),
     "the join block's value holds x",
   );
+  const { debug: _unusedDebug, ...plainFn } = fn;
+  const plainFolded = foldSSAConstants(plainFn, 100000);
+  assert.ok(plainFolded !== undefined);
+  assert.deepEqual(folded.fn.slots, plainFolded.fn.slots);
+  assert.deepEqual(folded.fn.blocks, plainFolded.fn.blocks);
 });
 
 test("the verifier rejects malformed debug metadata", () => {

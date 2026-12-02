@@ -3694,26 +3694,37 @@ function emitModuleForms(
    * through. Each stub patches its own entry branch. Functions emitted with
    * trap islands or long branches keep such code inline instead
    * (coldStubsAvailable). */
-  let coldStubs: (() => void)[] = [];
+  let coldStubs: {
+    readonly emit: () => void;
+    readonly span: Span | undefined;
+  }[] = [];
   let flushingColdStubs = false;
   function coldStubsAvailable(): boolean {
     const owner = functionId;
     return (
       owner !== undefined &&
-      !debugSpans &&
       !forms.islands.has(owner) &&
       !forms.longBranches.has(owner)
     );
   }
+  function pushColdStub(stub: () => void): void {
+    coldStubs.push({ emit: stub, span });
+  }
   function flushColdStubs(): void {
     flushingColdStubs = true;
+    const previousSpan = span;
     try {
       while (coldStubs.length !== 0) {
         const stubs = coldStubs;
         coldStubs = [];
-        for (const stub of stubs) stub();
+        for (const entry of stubs) {
+          if (entry === undefined) continue;
+          span = entry.span;
+          entry.emit();
+        }
       }
     } finally {
+      span = previousSpan;
       flushingColdStubs = false;
     }
   }
@@ -8180,18 +8191,8 @@ function emitModuleForms(
               }
             }
           }
-          const debugBoundValues = new Uint8Array(
-            debugSpans && fn.debug !== undefined ? resultBound : 0,
-          );
-          if (debugSpans && fn.debug !== undefined)
-            for (const binding of fn.debug.values)
-              if (binding !== undefined) {
-                const idx = valueIds.intern(binding.value);
-                if (idx < debugBoundValues.length) debugBoundValues[idx] = 1;
-              }
           for (let index = 0; index < resultBound; index++)
             if (
-              debugBoundValues[index] !== 1 &&
               (numericConstants[index] === 1 ||
                 undefinedValues[index] === 1 ||
                 noneValues[index] === 1 ||
@@ -8292,7 +8293,6 @@ function emitModuleForms(
           coldListReads: ColdListReadStub[] = [],
           coldSlices: ColdSliceStub[] = [],
           allowColdStubs =
-            !debugSpans &&
             !forms.far &&
             (hasScriptOps
               ? !forms.islands.has(fn.id) &&
@@ -10636,7 +10636,7 @@ function emitModuleForms(
               emitFastActualSpills(scriptActualSlotsInFrame);
               const resumeAt = instructions.length;
               stackWords.clear();
-              coldStubs.push((): void => {
+              pushColdStub((): void => {
                 farBranch(
                   branchIndex,
                   useCbz
@@ -10697,7 +10697,7 @@ function emitModuleForms(
               }
               const resumeAt = instructions.length;
               stackWords.clear();
-              coldStubs.push((): void => {
+              pushColdStub((): void => {
                 farBranch(
                   branchIndex,
                   useCbnz
@@ -15733,11 +15733,7 @@ function emitModuleForms(
          * pure safepoint-free innermost loop. */
         const hoistedImulConst = new Map<number, number>();
         const loopPreheaderHoists = new Map<number, PreheaderHoistPlan>();
-        if (
-          !hasScriptOps &&
-          fn.scriptEntry !== true &&
-          !(debugSpans && fn.debug !== undefined)
-        ) {
+        if (!hasScriptOps && fn.scriptEntry !== true) {
           const loopForest = naturalLoops(fn, work(100000));
           if (loopForest !== undefined && loopForest.loops.length > 0) {
             const loops = loopForest.loops;
@@ -16738,13 +16734,11 @@ function emitModuleForms(
             instructions,
             valueIds,
             stackWords,
-            coldStubs,
             deferredIntegers,
             hoistedFloatConst,
             offsets,
             forwardable,
             scalarRegisters,
-            tracker,
             contextOffset,
             floatSaveBytes,
             generationalBarriers,
@@ -16766,6 +16760,7 @@ function emitModuleForms(
             allocate,
             branch,
             coldStubsAvailable,
+            pushColdStub,
             descriptorPointer,
             emit,
             exactInteger,
@@ -17175,6 +17170,7 @@ function emitModuleForms(
             tailExitBlock = v;
           },
         });
+        span = undefined;
         for (const emitSlow of deferredAllocSlowPaths)
           if (emitSlow !== undefined) emitSlow();
         if (coldReciprocals.length > 0) {
@@ -17199,6 +17195,11 @@ function emitModuleForms(
             (coldBlock, coldIndex) => {
               blockId = coldBlock;
               siteIndex = coldIndex;
+              const coldOp = fn.blocks[coldBlock]?.instructions[coldIndex];
+              span =
+                coldOp === undefined
+                  ? undefined
+                  : { start: coldOp.start, end: coldOp.end };
             },
             safepoint,
             exceptionalBranch,
@@ -17206,6 +17207,7 @@ function emitModuleForms(
             contextOffset,
             coldListReads,
           );
+          span = undefined;
         }
         if (coldSlices.length > 0) {
           emitColdSliceStubs(
@@ -17221,6 +17223,11 @@ function emitModuleForms(
             (coldBlock, coldIndex) => {
               blockId = coldBlock;
               siteIndex = coldIndex;
+              const coldOp = fn.blocks[coldBlock]?.instructions[coldIndex];
+              span =
+                coldOp === undefined
+                  ? undefined
+                  : { start: coldOp.start, end: coldOp.end };
             },
             () => stackWords.clear(),
             instructions,
@@ -17228,6 +17235,7 @@ function emitModuleForms(
             allocationOffset,
             coldSlices,
           );
+          span = undefined;
         }
         for (const block of fn.blocks) {
           if (block === undefined) throw "exception block invariant";
