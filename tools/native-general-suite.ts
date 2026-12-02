@@ -2625,6 +2625,27 @@ function checkBufferWindowOperations() {
   const jis = new TextDecoder("windows-31j");
   if (jis.decode(new Uint8Array([0x82]), { stream: true }) !== "" ||
       jis.decode(new Uint8Array([0xa0])) !== "あ") return 21;
+  if (Buffer.from(new Uint16Array([0x1234, 0xabcd])).toString("hex") !== "34cd" ||
+      Buffer.from(new Int8Array([-1, 127])).toString("hex") !== "ff7f" ||
+      Buffer.from(new Float32Array([1.9, -1.5, NaN, Infinity, 257.9])).toString("hex") !== "01ff000001" ||
+      Buffer.from(new BigInt64Array(0)).length !== 0) return 22;
+  try { Buffer.from(new BigInt64Array([1n])); return 23; } catch (error) { if (!(error instanceof TypeError)) return 23; }
+  const overlap = Buffer.from("abcdef");
+  if (overlap.copy(overlap, 2, 0, 4) !== 4 || overlap.toString() !== "ababcd") return 24;
+  if (overlap.copy(overlap, 0, 2, 6) !== 4 || overlap.toString() !== "abcdcd") return 25;
+  if (Buffer.alloc(17, "xyz").toString() !== "xyzxyzxyzxyzxyzxy" ||
+      Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]).swap32().toString("hex") !== "0403020108070605" ||
+      Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]).swap64().toString("hex") !== "0807060504030201") return 26;
+  const fixed = Buffer.alloc(16);
+  if (fixed.writeUInt32LE(0x89abcdef, 0) !== 4 || fixed.readUInt32LE(0) !== 0x89abcdef ||
+      fixed.writeInt32BE(-0x12345678, 4) !== 8 || fixed.readInt32BE(4) !== -0x12345678 ||
+      fixed.writeUInt16BE(0xfe01, 8) !== 10 || fixed.readUInt16BE(8) !== 0xfe01 ||
+      fixed.writeInt16LE(-1234, 10) !== 12 || fixed.readInt16LE(10) !== -1234 ||
+      fixed.writeInt8(-42, 12) !== 13 || fixed.readInt8(12) !== -42 ||
+      fixed.writeUInt8(250, 13) !== 14 || fixed.readUInt8(13) !== 250) return 27;
+  if (Buffer.byteLength("a\u20ac\ud800", "utf8") !== 7 ||
+      Buffer.byteLength("aGVsbG8=", "base64") !== 5 ||
+      Buffer.byteLength("4fa", "hex") !== 1) return 28;
   return 42;
 }
 process.exitCode = checkBufferWindowOperations();

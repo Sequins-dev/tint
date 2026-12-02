@@ -14,6 +14,7 @@ import {
   decodeUTF8,
   encodeUTF8Into,
 } from "@tint/foundation/text/text-encoding";
+import { writeUTF8Bytes } from "@tint/foundation/text/utf8";
 import {
   readSharedUnsigned,
   writeSharedUnsigned,
@@ -49,6 +50,7 @@ import {
   numberValue,
   programRealmCore,
   projectArrayBufferViewRange,
+  readNumericElement,
   rejectUnsupportedExecution,
   viewObjectValue,
   type BufferStorage,
@@ -57,8 +59,10 @@ import {
   type OrdinaryObject,
   type ProgramRealmCore,
   type ScriptPropertyKey,
+  type TypedArrayData,
 } from "@tint/js-runtime/objects";
 import {
+  bufferByteLength,
   bufferBytes,
   bufferEncoding,
   bufferText,
@@ -271,6 +275,8 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       )
         return from(value, encoding, length);
     }
+    const typedData = objectSlots.internalTypedArrayData;
+    if (typedData !== undefined) return fromTypedArray(object, typedData);
     const size = read(core, object, "length");
     if (size !== undefined) return fromArrayLike(object, size);
     const possibleBuffer = viewObjectValue(
@@ -313,6 +319,38 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       "Expected a string, ArrayBuffer, Array, or array-like object",
       "ERR_INVALID_ARG_TYPE",
     );
+  }
+
+  function fromTypedArray(
+    object: RealmObject,
+    data: TypedArrayData,
+  ): RealmObject {
+    const range = projectArrayBufferViewRange(object);
+    if (range === undefined) return adoptNodeBuffer(core, new Uint8Array(0));
+    const width = typedArrayElementWidth(data.kind);
+    const count = range.byteLength / width;
+    if (count === 0) return adoptNodeBuffer(core, new Uint8Array(0));
+    const kind = data.kind;
+    if (kind === "BigInt64" || kind === "BigUint64")
+      throw createRuntimeError(realm, "type");
+    if (width === 1) return adoptNodeBuffer(core, snapshot(range, 0, count));
+    const bytes = new Uint8Array(count);
+    const src = range.bytes;
+    if (src !== undefined) {
+      let at = range.byteOffset;
+      for (let i = 0; i < count; i++) {
+        bytes[i] = readNumericElement(src, at, kind, data.endian) & 255;
+        at += width;
+      }
+      return adoptNodeBuffer(core, bytes);
+    }
+    const raw = snapshot(range, 0, range.byteLength);
+    let at = 0;
+    for (let i = 0; i < count; i++) {
+      bytes[i] = readNumericElement(raw, at, kind, data.endian) & 255;
+      at += width;
+    }
+    return adoptNodeBuffer(core, bytes);
   }
 
   function fromArrayLike(object: RealmObject, size: unknown): RealmObject {
@@ -449,6 +487,14 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     count: number,
   ): Uint8Array {
     const bytes = new Uint8Array(count);
+    const src = range.bytes;
+    if (src !== undefined) {
+      if (count > 0) {
+        const begin = range.byteOffset + start;
+        bytes.set(src.subarray(begin, begin + count));
+      }
+      return bytes;
+    }
     for (let i = 0; i < count; i++) bytes[i] = byteAt(range, start + i);
     return bytes;
   }
@@ -488,6 +534,20 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     const leftLength = Math.max(0, leftEnd - leftStart);
     const rightLength = Math.max(0, rightEnd - rightStart);
     const common = Math.min(leftLength, rightLength);
+    const lb = left.bytes,
+      rb = right.bytes;
+    if (lb !== undefined && rb !== undefined) {
+      const lo = left.byteOffset + leftStart,
+        ro = right.byteOffset + rightStart;
+      if (lb !== rb || lo !== ro) {
+        for (let i = 0; i < common; i++) {
+          const a = lb[lo + i] ?? 0;
+          const b = rb[ro + i] ?? 0;
+          if (a !== b) return a < b ? -1 : 1;
+        }
+      }
+      return leftLength === rightLength ? 0 : leftLength < rightLength ? -1 : 1;
+    }
     for (let i = 0; i < common; i++) {
       const a = byteAt(left, leftStart + i);
       const b = byteAt(right, rightStart + i);
@@ -547,6 +607,34 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
         "Attempt to access memory outside buffer bounds",
         "ERR_BUFFER_OUT_OF_BOUNDS",
       );
+    const dst = current.bytes;
+    if (dst !== undefined) {
+      if (!current.writable)
+        return bufferError(
+          core,
+          "type",
+          "Buffer is not writable",
+          "ERR_INVALID_ARG_VALUE",
+        );
+      const base = current.byteOffset + start;
+      const len = stop - start;
+      if (pattern.length === 1) {
+        dst.fill(pattern[0] ?? 0, base, base + len);
+      } else {
+        const first = Math.min(pattern.length, len);
+        dst.set(
+          first === pattern.length ? pattern : pattern.subarray(0, first),
+          base,
+        );
+        let filled = first;
+        while (filled < len) {
+          const chunk = Math.min(filled, len - filled);
+          dst.set(dst.subarray(base, base + chunk), base + filled);
+          filled += chunk;
+        }
+      }
+      return receiver;
+    }
     for (let i = start; i < stop; i++)
       storeByte(current, i, pattern[(i - start) % pattern.length] ?? 0);
     return receiver;
@@ -608,6 +696,31 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     if (pattern.length === 0) return Math.min(Math.max(start, 0), end);
     const limit = end - pattern.length;
     const first = backwards ? Math.min(start, limit) : Math.max(start, 0);
+    const hay = range.bytes;
+    if (hay !== undefined) {
+      const base = range.byteOffset;
+      const pLen = pattern.length;
+      const p0 = pattern[0] ?? 0;
+      const delta = backwards ? -step : step;
+      if (pLen === 1) {
+        for (let i = first - (first % step); i >= 0 && i <= limit; i += delta)
+          if (hay[base + i] === p0) return i;
+        return -1;
+      }
+      const lastOff = pLen - 1;
+      const pLast = pattern[lastOff] ?? 0;
+      for (let i = first - (first % step); i >= 0 && i <= limit; i += delta) {
+        if (hay[base + i] !== p0 || hay[base + i + lastOff] !== pLast) continue;
+        let matched = 1;
+        while (
+          matched < lastOff &&
+          hay[base + i + matched] === pattern[matched]
+        )
+          matched++;
+        if (matched === lastOff) return i;
+      }
+      return -1;
+    }
     for (
       let i = first - (first % step);
       i >= 0 && i <= limit;
@@ -733,8 +846,18 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       let i = 0;
       for (const range of ranges) {
         if (range === undefined) throw "BUFFER_CONCAT_INVARIANT";
-        for (let j = 0; i < length && j < range.byteLength; j++)
-          bytes[i++] = byteAt(range, j);
+        const copyLen = Math.min(range.byteLength, length - i);
+        if (copyLen <= 0) break;
+        const src = range.bytes;
+        if (src !== undefined) {
+          bytes.set(
+            src.subarray(range.byteOffset, range.byteOffset + copyLen),
+            i,
+          );
+          i += copyLen;
+        } else {
+          for (let j = 0; j < copyLen; j++) bytes[i++] = byteAt(range, j);
+        }
       }
       return adoptNodeBuffer(core, bytes);
     });
@@ -767,6 +890,7 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     method(prototype, "equals", 1, (receiver, args): unknown => {
       const other = byteView(args[0], "otherBuffer"),
         source = byteView(receiver, "this");
+      if (source.byteLength !== other.byteLength) return false;
       return (
         compareRanges(
           source,
@@ -801,6 +925,22 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
         Math.min(end ?? source.byteLength, source.byteLength) - from,
       );
       const length = Math.max(0, Math.min(count, target.byteLength - to));
+      if (length === 0) return 0;
+      const src = source.bytes,
+        dst = target.bytes;
+      if (src !== undefined && dst !== undefined) {
+        if (!target.writable)
+          return bufferError(
+            core,
+            "type",
+            "Buffer is not writable",
+            "ERR_INVALID_ARG_VALUE",
+          );
+        const srcStart = source.byteOffset + from;
+        const dstStart = target.byteOffset + to;
+        dst.set(src.subarray(srcStart, srcStart + length), dstStart);
+        return length;
+      }
       const bytes = snapshot(source, from, length);
       for (let i = 0; i < length; i++) storeByte(target, to + i, bytes[i] ?? 0);
       return length;
@@ -834,6 +974,37 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
         core,
         legacy ? supplied : typeof requested === "string" ? requested : args[3],
       );
+      const dst = range.bytes;
+      if (dst !== undefined) {
+        if (length === 0) return 0;
+        if (!range.writable)
+          return bufferError(
+            core,
+            "type",
+            "Buffer is not writable",
+            "ERR_INVALID_ARG_VALUE",
+          );
+        const dstStart = range.byteOffset + offset;
+        if (encoding === "utf8")
+          return writeUTF8Bytes(
+            text,
+            0,
+            text.length,
+            dstStart === 0 && length === dst.length
+              ? dst
+              : dst.subarray(dstStart, dstStart + length),
+            0,
+          );
+        const bytes = bufferBytes(text, encoding);
+        let count = Math.min(bytes.length, length);
+        if (encoding === "utf16le") count -= count % 2;
+        if (count > 0)
+          dst.set(
+            count === bytes.length ? bytes : bytes.subarray(0, count),
+            dstStart,
+          );
+        return count;
+      }
       let bytes: Uint8Array;
       let count: number;
       if (encoding === "utf8") {
@@ -877,13 +1048,58 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
                 "-bits",
               "ERR_INVALID_BUFFER_SIZE",
             );
+          const b = range.bytes;
+          if (b !== undefined) {
+            if (range.byteLength === 0) return receiver;
+            if (!range.writable)
+              return bufferError(
+                core,
+                "type",
+                "Buffer is not writable",
+                "ERR_INVALID_ARG_VALUE",
+              );
+            const start = range.byteOffset;
+            const end = start + range.byteLength;
+            if (width === 2) {
+              for (let i = start; i < end; i += 2) {
+                const t = b[i] ?? 0;
+                b[i] = b[i + 1] ?? 0;
+                b[i + 1] = t;
+              }
+            } else if (width === 4) {
+              for (let i = start; i < end; i += 4) {
+                const t0 = b[i] ?? 0,
+                  t1 = b[i + 1] ?? 0;
+                b[i] = b[i + 3] ?? 0;
+                b[i + 1] = b[i + 2] ?? 0;
+                b[i + 2] = t1;
+                b[i + 3] = t0;
+              }
+            } else {
+              for (let i = start; i < end; i += 8) {
+                const t0 = b[i] ?? 0,
+                  t1 = b[i + 1] ?? 0,
+                  t2 = b[i + 2] ?? 0,
+                  t3 = b[i + 3] ?? 0;
+                b[i] = b[i + 7] ?? 0;
+                b[i + 1] = b[i + 6] ?? 0;
+                b[i + 2] = b[i + 5] ?? 0;
+                b[i + 3] = b[i + 4] ?? 0;
+                b[i + 4] = t3;
+                b[i + 5] = t2;
+                b[i + 6] = t1;
+                b[i + 7] = t0;
+              }
+            }
+            return receiver;
+          }
           for (let i = 0; i < range.byteLength; i += width)
             for (let j = 0; j < width / 2; j++) {
               const a = i + j,
-                b = i + width - j - 1;
+                c = i + width - j - 1;
               const previous = byteAt(range, a);
-              storeByte(range, a, byteAt(range, b));
-              storeByte(range, b, previous);
+              storeByte(range, a, byteAt(range, c));
+              storeByte(range, c, previous);
             }
           return receiver;
         },
@@ -892,7 +1108,15 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     method(prototype, "toJSON", 0, (receiver, _args): unknown => {
       const range = byteView(receiver, "this");
       const values: unknown[] = [];
-      for (let i = 0; i < range.byteLength; i++) values.push(byteAt(range, i));
+      const b = range.bytes;
+      if (b !== undefined) {
+        const base = range.byteOffset;
+        for (let i = 0; i < range.byteLength; i++)
+          values.push(b[base + i] ?? 0);
+      } else {
+        for (let i = 0; i < range.byteLength; i++)
+          values.push(byteAt(range, i));
+      }
       installProgramArrayIntrinsics(core);
       const array = realm.arrayPrototype;
       const result = createObject<ScriptPropertyKey, unknown>(
@@ -920,22 +1144,54 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     width: number,
     variable: boolean,
   ): number {
-    if (variable && value === undefined)
+    if (value === undefined) {
+      if (variable)
+        return bufferError(
+          core,
+          "type",
+          'The "offset" argument must be of type number. Received undefined',
+          "ERR_INVALID_ARG_TYPE",
+        );
+      if (range.byteLength < width)
+        return bufferError(
+          core,
+          "range",
+          "Attempt to access memory outside buffer bounds",
+          "ERR_BUFFER_OUT_OF_BOUNDS",
+        );
+      return 0;
+    }
+    if (typeof value !== "number")
       return bufferError(
         core,
         "type",
-        'The "offset" argument must be of type number. Received undefined',
+        'The "offset" argument must be of type number',
         "ERR_INVALID_ARG_TYPE",
       );
-    const offset = bounded(value, "offset", 0, kMaxLength);
-    if (range.byteLength < width)
+    if (range.byteLength < width) {
+      if (!Number.isInteger(value) || value < 0 || value > kMaxLength)
+        return bufferError(
+          core,
+          "range",
+          'The value of "offset" is out of range',
+          "ERR_OUT_OF_RANGE",
+        );
       return bufferError(
         core,
         "range",
         "Attempt to access memory outside buffer bounds",
         "ERR_BUFFER_OUT_OF_BOUNDS",
       );
-    return bounded(offset, "offset", 0, range.byteLength - width);
+    }
+    const max = range.byteLength - width;
+    if (!Number.isInteger(value) || value < 0 || value > max)
+      return bufferError(
+        core,
+        "range",
+        'The value of "offset" is out of range',
+        "ERR_OUT_OF_RANGE",
+      );
+    return value;
   }
 
   function numericWidth(value: unknown): number {
@@ -1004,14 +1260,172 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     signed: boolean,
     format: "integer" | "float" | "bigint",
   ): void {
+    const fixedTotal =
+      fixedWidth === 1
+        ? 256
+        : fixedWidth === 2
+          ? 65536
+          : fixedWidth === 4
+            ? 4294967296
+            : 0;
+    const fixedLower = signed ? -fixedTotal / 2 : 0;
+    const fixedUpper = signed ? fixedTotal / 2 - 1 : fixedTotal - 1;
+    const little = endian === "little";
+    function readOrdinary(
+      bytes: Uint8Array,
+      at: number,
+      width: number,
+    ): unknown {
+      if (format === "float") {
+        const result = readFloat(bytes, at, width === 4 ? 4 : 8, endian);
+        if (result.ok) return result.value;
+        throw "BUFFER_FLOAT_READ_INVARIANT";
+      }
+      if (format === "bigint") {
+        const result = readWord64(bytes, at, endian);
+        if (result.ok) return readBigInt(result.value, signed);
+        throw "BUFFER_BIGINT_READ_INVARIANT";
+      }
+      if (fixedWidth === 1) {
+        const b0 = bytes[at] ?? 0;
+        return signed && b0 >= 128 ? b0 - 256 : b0;
+      }
+      if (fixedWidth === 2) {
+        const b0 = bytes[at] ?? 0,
+          b1 = bytes[at + 1] ?? 0;
+        const v = little ? b0 | (b1 << 8) : (b0 << 8) | b1;
+        return signed && v >= 32768 ? v - 65536 : v;
+      }
+      if (fixedWidth === 4) {
+        const b0 = bytes[at] ?? 0,
+          b1 = bytes[at + 1] ?? 0,
+          b2 = bytes[at + 2] ?? 0,
+          b3 = bytes[at + 3] ?? 0;
+        if (signed)
+          return little
+            ? b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            : (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        return little
+          ? (b0 | (b1 << 8) | (b2 << 16)) + b3 * 16777216
+          : b0 * 16777216 + ((b1 << 16) | (b2 << 8) | b3);
+      }
+      let value = 0;
+      for (let i = 0; i < width; i++)
+        value = value * 256 + (bytes[at + (little ? width - i - 1 : i)] ?? 0);
+      let total = 1;
+      for (let i = 0; i < width; i++) total *= 256;
+      return signed && value >= total / 2 ? value - total : value;
+    }
+    function writeOrdinary(
+      dst: Uint8Array,
+      at: number,
+      width: number,
+      offset: number,
+      value: number,
+      rawValue: unknown,
+    ): number {
+      if (format !== "integer") {
+        const result =
+          format === "bigint"
+            ? writeWord64(dst, at, numericWord(rawValue, signed), endian)
+            : writeFloat(dst, at, width === 4 ? 4 : 8, value, endian);
+        if (!result.ok) throw "BUFFER_NUMERIC_WRITE_INVARIANT";
+        return offset + width;
+      }
+      if (fixedWidth > 0) {
+        if (value < fixedLower || value > fixedUpper)
+          return bufferError(
+            core,
+            "range",
+            'The value of "value" is out of range',
+            "ERR_OUT_OF_RANGE",
+          );
+        const v = Number.isNaN(value) ? 0 : Math.trunc(value);
+        if (fixedWidth === 1) {
+          dst[at] = v & 255;
+        } else if (fixedWidth === 2) {
+          if (little) {
+            dst[at] = v & 255;
+            dst[at + 1] = (v >>> 8) & 255;
+          } else {
+            dst[at] = (v >>> 8) & 255;
+            dst[at + 1] = v & 255;
+          }
+        } else {
+          if (little) {
+            dst[at] = v & 255;
+            dst[at + 1] = (v >>> 8) & 255;
+            dst[at + 2] = (v >>> 16) & 255;
+            dst[at + 3] = (v >>> 24) & 255;
+          } else {
+            dst[at] = (v >>> 24) & 255;
+            dst[at + 1] = (v >>> 16) & 255;
+            dst[at + 2] = (v >>> 8) & 255;
+            dst[at + 3] = v & 255;
+          }
+        }
+        return offset + width;
+      }
+      let total = 1;
+      for (let i = 0; i < width; i++) total *= 256;
+      const lower = signed ? -total / 2 : 0;
+      const upper = signed ? total / 2 - 1 : total - 1;
+      if (value < lower || value > upper)
+        return bufferError(
+          core,
+          "range",
+          'The value of "value" is out of range',
+          "ERR_OUT_OF_RANGE",
+        );
+      let remaining = Number.isNaN(value) ? 0 : Math.trunc(value);
+      if (remaining < 0) remaining += total;
+      for (let i = 0; i < width; i++) {
+        dst[at + (little ? i : width - i - 1)] = remaining % 256;
+        remaining = Math.floor(remaining / 256);
+      }
+      return offset + width;
+    }
     method(
       prototype,
       "read" + name,
       fixedWidth === 0 ? 2 : 0,
       (receiver, args): unknown => {
+        if (fixedWidth > 0) {
+          const object = viewObjectValue(receiver, core.object);
+          const data =
+            object !== undefined
+              ? exoticSlots(object).internalTypedArrayData
+              : undefined;
+          if (data !== undefined && data.kind === "Uint8") {
+            const storage = data.storage;
+            if (storage.kind === "ordinary") {
+              const bytes = storage.data;
+              if (bytes !== undefined) {
+                const rawOffset = data.byteOffset;
+                const avail = bytes.length - rawOffset;
+                const fixed = data.length;
+                if (avail >= 0 && (fixed === undefined || fixed <= avail)) {
+                  const byteLength = fixed === undefined ? avail : fixed;
+                  const rawArg = args[0];
+                  const offset = rawArg === undefined ? 0 : rawArg;
+                  if (
+                    typeof offset === "number" &&
+                    offset >= 0 &&
+                    offset <= byteLength - fixedWidth &&
+                    (offset | 0) === offset
+                  )
+                    return readOrdinary(bytes, rawOffset + offset, fixedWidth);
+                }
+              }
+            }
+          }
+        }
         const width = fixedWidth === 0 ? numericWidth(args[1]) : fixedWidth;
         const range = byteView(receiver, "this");
         const offset = numericOffset(args[0], range, width, fixedWidth === 0);
+        const bytes = range.bytes;
+        if (bytes !== undefined)
+          return readOrdinary(bytes, range.byteOffset + offset, width);
         if (format === "float") {
           const result = readFloat(
             snapshot(range, offset, width),
@@ -1044,8 +1458,81 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       (receiver, args): unknown => {
         const width = fixedWidth === 0 ? numericWidth(args[2]) : fixedWidth;
         const value = format === "bigint" ? 0 : number(core, args[0]);
+        if (fixedWidth > 0) {
+          const object = viewObjectValue(receiver, core.object);
+          const data =
+            object !== undefined
+              ? exoticSlots(object).internalTypedArrayData
+              : undefined;
+          if (data !== undefined && data.kind === "Uint8") {
+            const storage = data.storage;
+            if (storage.kind === "ordinary" && !storage.immutable) {
+              const dst = storage.data;
+              if (dst !== undefined) {
+                const rawOffset = data.byteOffset;
+                const avail = dst.length - rawOffset;
+                const fixed = data.length;
+                if (avail >= 0 && (fixed === undefined || fixed <= avail)) {
+                  const byteLength = fixed === undefined ? avail : fixed;
+                  const rawArg = args[1];
+                  const offset = rawArg === undefined ? 0 : rawArg;
+                  if (
+                    typeof offset === "number" &&
+                    offset >= 0 &&
+                    offset <= byteLength - fixedWidth &&
+                    (offset | 0) === offset
+                  )
+                    return writeOrdinary(
+                      dst,
+                      rawOffset + offset,
+                      fixedWidth,
+                      offset,
+                      value,
+                      args[0],
+                    );
+                }
+              }
+            }
+          }
+        }
         const range = byteView(receiver, "this");
         const offset = numericOffset(args[1], range, width, fixedWidth === 0);
+        const dst = range.bytes;
+        if (dst !== undefined) {
+          if (format === "bigint") {
+            const word = numericWord(args[0], signed);
+            if (!range.writable)
+              return bufferError(
+                core,
+                "type",
+                "Buffer is not writable",
+                "ERR_INVALID_ARG_VALUE",
+              );
+            const result = writeWord64(
+              dst,
+              range.byteOffset + offset,
+              word,
+              endian,
+            );
+            if (!result.ok) throw "BUFFER_NUMERIC_WRITE_INVARIANT";
+            return offset + width;
+          }
+          if (!range.writable)
+            return bufferError(
+              core,
+              "type",
+              "Buffer is not writable",
+              "ERR_INVALID_ARG_VALUE",
+            );
+          return writeOrdinary(
+            dst,
+            range.byteOffset + offset,
+            width,
+            offset,
+            value,
+            args[0],
+          );
+        }
         if (format !== "integer") {
           const bytes = new Uint8Array(width);
           const result =
@@ -1150,14 +1637,7 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
       const encoding = args[1];
       const selected =
         typeof encoding === "string" ? bufferEncoding(encoding) : undefined;
-      if (selected === "hex") return Math.floor(input.length / 2);
-      if (selected === "base64" || selected === "base64url") {
-        let length = input.length;
-        if (input.charAt(length - 1) === "=") length--;
-        if (input.charAt(length - 1) === "=") length--;
-        return Math.floor((length * 3) / 4);
-      }
-      return bufferBytes(input, selected ?? "utf8").length;
+      return bufferByteLength(input, selected ?? "utf8");
     }
     const object = viewObjectValue(input, core.object);
     if (object !== undefined) {

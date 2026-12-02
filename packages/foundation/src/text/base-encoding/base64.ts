@@ -1,14 +1,23 @@
-import {
-  appendString,
-  createStringBuilder,
-  finishString,
-} from "../string-builder.ts";
+import { latin1Text } from "../latin1.ts";
 import { validByteWindow } from "./window.ts";
 import type {
   BaseDecodeResult,
   Base64Alphabet,
   Base64LastChunkHandling,
 } from "./model.ts";
+
+function alphabetBytes(text: string): Uint8Array {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+  return bytes;
+}
+
+const base64Table = alphabetBytes(
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+);
+const base64UrlTable = alphabetBytes(
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+);
 
 function skipWhitespace(source: string, index: number): number {
   while (index < source.length) {
@@ -121,29 +130,46 @@ export function encodeBase64(
   omitPadding: boolean,
 ): string | undefined {
   if (!validByteWindow(source, offset, length)) return undefined;
-  const table =
-    alphabet === "base64url"
-      ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-      : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  const builder = createStringBuilder();
-  for (let index = 0; index < length; index += 3) {
-    const count = Math.min(3, length - index),
-      first = source[offset + index];
-    if (first === undefined) return undefined;
-    const second = count > 1 ? source[offset + index + 1] : 0,
-      third = count > 2 ? source[offset + index + 2] : 0;
-    if (second === undefined || third === undefined) return undefined;
+  if (length === 0) return "";
+  const table = alphabet === "base64url" ? base64UrlTable : base64Table;
+  const fullGroups = Math.floor(length / 3);
+  const rem = length - fullGroups * 3;
+  const outLength =
+    fullGroups * 4 + (rem === 0 ? 0 : omitPadding ? rem + 1 : 4);
+  const out = new Uint8Array(outLength);
+  let si = offset,
+    di = 0;
+  const fullEnd = offset + fullGroups * 3;
+  while (si < fullEnd) {
+    const first = source[si++],
+      second = source[si++],
+      third = source[si++];
+    if (first === undefined || second === undefined || third === undefined)
+      return undefined;
     const value = (first << 16) | (second << 8) | third;
-    const tail = count > 2 ? table.charAt(value & 63) : omitPadding ? "" : "=";
-    const middle =
-      count > 1 ? table.charAt((value >>> 6) & 63) : omitPadding ? "" : "=";
-    appendString(
-      builder,
-      table.charAt(value >>> 18) +
-        table.charAt((value >>> 12) & 63) +
-        middle +
-        tail,
-    );
+    out[di++] = table[value >>> 18] ?? 0;
+    out[di++] = table[(value >>> 12) & 63] ?? 0;
+    out[di++] = table[(value >>> 6) & 63] ?? 0;
+    out[di++] = table[value & 63] ?? 0;
   }
-  return finishString(builder);
+  if (rem === 1) {
+    const first = source[si];
+    if (first === undefined) return undefined;
+    out[di++] = table[first >>> 2] ?? 0;
+    out[di++] = table[(first & 3) << 4] ?? 0;
+    if (!omitPadding) {
+      out[di++] = 61;
+      out[di++] = 61;
+    }
+  } else if (rem === 2) {
+    const first = source[si],
+      second = source[si + 1];
+    if (first === undefined || second === undefined) return undefined;
+    const value = (first << 8) | second;
+    out[di++] = table[value >>> 10] ?? 0;
+    out[di++] = table[(value >>> 4) & 63] ?? 0;
+    out[di++] = table[(value & 15) << 2] ?? 0;
+    if (!omitPadding) out[di++] = 61;
+  }
+  return latin1Text(out, 0, outLength);
 }

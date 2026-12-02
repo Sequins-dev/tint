@@ -1,10 +1,6 @@
 import { validByteWindow } from "./window.ts";
 import type { BaseDecodeResult } from "./model.ts";
-import {
-  appendString,
-  createStringBuilder,
-  finishString,
-} from "../string-builder.ts";
+import { latin1Text } from "../latin1.ts";
 
 function hexDigit(code: number): number {
   if (code >= 48 && code <= 57) return code - 48;
@@ -40,15 +36,17 @@ export function encodeHex(
   length: number,
 ): string | undefined {
   if (!validByteWindow(source, offset, length)) return undefined;
-  const alphabet = "0123456789abcdef",
-    builder = createStringBuilder();
-  for (let index = 0; index < length; index++) {
-    const byte = source[offset + index];
+  if (length === 0) return "";
+  const out = new Uint8Array(length * 2);
+  let di = 0;
+  const end = offset + length;
+  for (let si = offset; si < end; si++) {
+    const byte = source[si];
     if (byte === undefined) return undefined;
-    appendString(
-      builder,
-      alphabet.charAt(byte >>> 4) + alphabet.charAt(byte & 15),
-    );
+    const hi = byte >>> 4,
+      lo = byte & 15;
+    out[di++] = hi < 10 ? 48 + hi : 87 + hi;
+    out[di++] = lo < 10 ? 48 + lo : 87 + lo;
   }
-  return finishString(builder);
+  return latin1Text(out, 0, out.length);
 }
