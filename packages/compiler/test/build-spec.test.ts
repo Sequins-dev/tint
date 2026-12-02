@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   formatBuildMetaJSON,
+  formatCliErrorJSON,
   parseCliBatchSpec,
   parseCliBuildSpec,
 } from "../src/build-spec.ts";
@@ -162,6 +163,18 @@ test("formatBuildMetaJSON emits valid JSON with escaped fallback details", () =>
     generalFallback: 'unsupported "dynamic" feature\nline 2',
     generalModules: ["fixture", "helper.ts"],
   });
+  assert.equal(
+    formatCliErrorJSON(
+      "resolve",
+      "packages/native-runtime/src/node/os-darwin-host.ts",
+      "UNDECLARED_IMPORT: tint:c/darwin-os",
+    ),
+    '{"stage":"resolve","module":"packages/native-runtime/src/node/os-darwin-host.ts","message":"UNDECLARED_IMPORT: tint:c/darwin-os"}',
+  );
+  assert.equal(
+    formatCliErrorJSON("link", undefined, "missing entry"),
+    '{"stage":"link","message":"missing entry"}',
+  );
 });
 
 test("parseCliBuildSpec rejects invalid host operations and malformed JSON", () => {

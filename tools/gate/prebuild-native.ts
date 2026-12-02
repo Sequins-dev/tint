@@ -22,6 +22,22 @@ const allTasks: readonly PrebuildTask[] = [
     exclusiveOnSmallHost: true,
   },
   {
+    name: "node-m3-suite",
+    args: [
+      "--input-type=module",
+      "-e",
+      'import { runNodeCoreSuiteCase } from "./tools/node-core-suite.ts"; runNodeCoreSuiteCase("m3p5-compression");',
+    ],
+  },
+  {
+    name: "node-net-core-suite",
+    args: [
+      "--input-type=module",
+      "-e",
+      'import { runNodeNetSuiteCase } from "./tools/node-net-suite.ts"; runNodeNetSuiteCase("m4p2-http-mixed");',
+    ],
+  },
+  {
     name: "node-crypto-public",
     args: [
       "--input-type=module",

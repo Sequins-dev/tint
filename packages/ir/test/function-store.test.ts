@@ -1619,3 +1619,37 @@ test("cohort packing returns zero-copy used-prefix views while writtenBytes keep
   assert.equal(allSelectedGen.unselectedBodies.length, 0);
   assert.equal(allSelectedGen.unselectedBodies.buffer.byteLength, 0);
 });
+
+test("packed functions round-trip large UTF-16 string literals across chunk boundaries", () => {
+  const literals = [
+    "",
+    "a".repeat(31),
+    "b".repeat(32),
+    "c".repeat(33),
+    "d".repeat(64),
+    "e".repeat(65),
+    ("a\u{1F600}\ud800é" + "0123456789abcdef").repeat(4096),
+  ];
+  const fn: FunctionIR = {
+    id: 0,
+    name: "large-strings",
+    exported: false,
+    parameters: [],
+    returnType: "void",
+    slots: [],
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: literals.map((value, id) => ({
+          kind: "string-literal" as const,
+          id,
+          value,
+          ...span,
+        })),
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  assert.deepStrictEqual(withoutUndefined(roundTrip(fn)), withoutUndefined(fn));
+});

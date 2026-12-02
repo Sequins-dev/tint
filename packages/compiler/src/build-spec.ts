@@ -989,3 +989,14 @@ export function formatBuildMetaJSON(meta: CliBuildMeta): string {
   }
   return "{" + parts.join(",") + "}\n";
 }
+
+export function formatCliErrorJSON(
+  stage: string,
+  module: string | undefined,
+  message: string,
+): string {
+  const parts: string[] = ['"stage":' + quoteJSONString(stage)];
+  if (module !== undefined) parts.push('"module":' + quoteJSONString(module));
+  parts.push('"message":' + quoteJSONString(message));
+  return "{" + parts.join(",") + "}";
+}

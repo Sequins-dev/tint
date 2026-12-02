@@ -81,6 +81,7 @@ import {
 } from "./cli-arguments.ts";
 import {
   formatBuildMetaJSON,
+  formatCliErrorJSON,
   parseCliBatchSpec,
   parseCliBuildSpec,
   type CliBuildSpec,
@@ -669,14 +670,24 @@ function executeBuildRequest(
     if (targetArch === "x86_64") {
       const compiled = compileX64Program(effectiveRequest);
       if (!compiled.ok) {
-        report(compiled.error.stage + ": " + compiled.error.message);
+        const err = compiled.error;
+        report(
+          err.stage +
+            ": " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
         return 1;
       }
       encoded = encodeCompiledX64Program(cacheKey, compiled.value);
     } else {
       const compiled = compileMacOSProgram(effectiveRequest);
       if (!compiled.ok) {
-        report(compiled.error.stage + ": " + compiled.error.message);
+        const err = compiled.error;
+        report(
+          err.stage +
+            ": " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
         return 1;
       }
       encoded = encodeCompiledMacOSProgram(cacheKey, compiled.value);
@@ -746,7 +757,10 @@ function executeBuildRequest(
     built = buildMacOSProgram(effectiveRequest);
   }
   if (!built.ok) {
-    report(built.error.stage + ": " + built.error.message);
+    const err = built.error;
+    report(
+      err.stage + ": " + formatCliErrorJSON(err.stage, err.module, err.message),
+    );
     return 1;
   }
   const published = publishFile<number>(host, output, built.value, true);
@@ -1085,7 +1099,11 @@ function buildProgramSpec(
       workspace.graphCache,
     );
     if (!workspaceGraph.ok) {
-      report("workspace graph: " + workspaceGraph.error.message);
+      const err = workspaceGraph.error;
+      report(
+        "workspace graph: " +
+          formatCliErrorJSON(err.stage, err.module, err.message),
+      );
       return 1;
     }
     if (
@@ -1106,7 +1124,11 @@ function buildProgramSpec(
         workspace.graphCache,
       );
       if (!workspaceGraph.ok) {
-        report("workspace graph: " + workspaceGraph.error.message);
+        const err = workspaceGraph.error;
+        report(
+          "workspace graph: " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
         return 1;
       }
     }
@@ -1126,7 +1148,11 @@ function buildProgramSpec(
       roots,
     );
     if (!workspaceLoader.ok) {
-      report("workspace graph: " + workspaceLoader.error.message);
+      const err = workspaceLoader.error;
+      report(
+        "workspace graph: " +
+          formatCliErrorJSON(err.stage, err.module, err.message),
+      );
       return 1;
     }
     if (
@@ -1142,7 +1168,11 @@ function buildProgramSpec(
         roots,
       );
       if (!workspaceLoader.ok) {
-        report("workspace graph: " + workspaceLoader.error.message);
+        const err = workspaceLoader.error;
+        report(
+          "workspace graph: " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
         return 1;
       }
     }
