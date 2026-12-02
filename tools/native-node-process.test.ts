@@ -18,7 +18,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { prepareHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import { admitDarwinFixture } from "./native-admission.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import { parseFixtureModule } from "./native-suite-runner.ts";
@@ -270,9 +270,7 @@ export const unreachable = boomValue();
     ],
   );
 
-  let generalModules: readonly string[] | undefined;
-  const binary = prepareHostedFixture(
-    `import process, { argv } from "node:process";
+  const entrySource = `import process, { argv } from "node:process";
 import * as proc from "node:process";
 if (typeof globalThis.process !== "undefined") {
   process.exitCode = 1;
@@ -352,53 +350,67 @@ if (typeof globalThis.process !== "undefined") {
       break;
   }
 }
-`,
+`;
+  const binary = sharedFixtureImage(
     "node-process-general",
-    [
-      ["node:process", nodeProcessModule],
-      ["./case-a.ts", "fixture:case-a"],
-      ["./case-b.ts", "fixture:case-b"],
-      ["./unselected-boom.ts", "fixture:unselected-boom"],
-      ["./esm-entry.mjs", "fixture:esm-entry"],
-      ["./esm-sync.mjs", "fixture:esm-sync"],
-      ["./esm-log.mjs", "fixture:esm-log"],
-    ],
-    [
-      leafA,
-      leafB,
-      boomSideEffect,
-      boomTypedHelper,
-      unselectedBoom,
-      esmLog,
-      esmDiamond,
-      esmTla,
-      esmSync,
-      esmSideEffect,
-      esmEntry,
-    ],
-    [],
-    [],
-    {
-      managedBytes: 67108864,
-      allocationCapacity: 1048576,
-      onGeneralFallback(modules) {
-        generalModules = modules;
-      },
+    [entrySource, esmGraphSources, esmTraceExpectation],
+    () => {
+      let generalModules: readonly string[] | undefined;
+      const built = prepareHostedFixture(
+        entrySource,
+        "node-process-general",
+        [
+          ["node:process", nodeProcessModule],
+          ["./case-a.ts", "fixture:case-a"],
+          ["./case-b.ts", "fixture:case-b"],
+          ["./unselected-boom.ts", "fixture:unselected-boom"],
+          ["./esm-entry.mjs", "fixture:esm-entry"],
+          ["./esm-sync.mjs", "fixture:esm-sync"],
+          ["./esm-log.mjs", "fixture:esm-log"],
+        ],
+        [
+          leafA,
+          leafB,
+          boomSideEffect,
+          boomTypedHelper,
+          unselectedBoom,
+          esmLog,
+          esmDiamond,
+          esmTla,
+          esmSync,
+          esmSideEffect,
+          esmEntry,
+        ],
+        [],
+        [],
+        {
+          managedBytes: 67108864,
+          allocationCapacity: 1048576,
+          onGeneralFallback(modules) {
+            generalModules = modules;
+          },
+        },
+      );
+      assert.ok(generalModules !== undefined, "expected general fallback");
+      assert.ok(
+        !generalModules.includes(
+          "packages/native-runtime/src/node/process-host.ts",
+        ),
+        "process-host must remain on the typed side of the boundary",
+      );
+      assert.ok(
+        generalModules.includes("fixture:boom-side-effect") &&
+          generalModules.includes("fixture:boom-typed-helper"),
+        "observable static dependencies of dynamic imports must remain lazy general module records",
+      );
+      return built;
     },
   );
-  assert.ok(generalModules !== undefined, "expected general fallback");
-  assert.ok(
-    !generalModules.includes(
-      "packages/native-runtime/src/node/process-host.ts",
-    ),
-    "process-host must remain on the typed side of the boundary",
-  );
-  assert.ok(
-    generalModules.includes("fixture:boom-side-effect") &&
-      generalModules.includes("fixture:boom-typed-helper"),
-    "observable static dependencies of dynamic imports must remain lazy general module records",
-  );
-  if (process.env.TINT_BUILD_ONLY === "1") return;
+  if (
+    process.env.TINT_BUILD_ONLY === "1" ||
+    process.env.TINT_BUILD_ONLY === "defer-admission"
+  )
+    return;
   runBinaryCases(binary, [
     { args: [], expectedStatus: 0 },
     { args: ["explicit"], expectedStatus: 42 },

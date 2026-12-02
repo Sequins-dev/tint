@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
-import { verifyHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import { osModule } from "./native-os-fixtures.ts";
+import { runNativeSuiteCase } from "./native-suite-runner.ts";
 import {
   workerFixtureOptions,
   workerFixtureRuntimes,
@@ -54,22 +55,28 @@ test("OS, crypto, cloning and worker APIs match Node", async () => {
 });
 
 test("OS, crypto, cloning and worker APIs run natively", () => {
-  verifyHostedFixture(
-    source,
+  const image = sharedFixtureImage(
     "m1p7-os-crypto-workers",
-    [
-      ["node:os", osModule],
-      ["node:crypto", "node:crypto"],
-      ["node:worker_threads", "node:worker_threads"],
-    ],
-    [],
-    [],
-    workerFixtureRuntimes,
-    {
-      ...workerFixtureOptions([]),
-      nodeCrypto: "esm",
-      managedBytes: 134217728,
-      allocationCapacity: 1048576,
-    },
+    [source, osModule],
+    () =>
+      prepareHostedFixture(
+        source,
+        "m1p7-os-crypto-workers",
+        [
+          ["node:os", osModule],
+          ["node:crypto", "node:crypto"],
+          ["node:worker_threads", "node:worker_threads"],
+        ],
+        [],
+        [],
+        workerFixtureRuntimes,
+        {
+          ...workerFixtureOptions([]),
+          nodeCrypto: "esm",
+          managedBytes: 134217728,
+          allocationCapacity: 1048576,
+        },
+      ),
   );
+  runNativeSuiteCase(image, [], { cleanup: true });
 });
