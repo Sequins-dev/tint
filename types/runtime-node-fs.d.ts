@@ -353,7 +353,7 @@ declare module "node:fs" {
     preserveTimestamps?: boolean;
     verbatimSymlinks?: boolean;
     mode?: number;
-    filter?: (src: string, dest: string) => boolean;
+    filter?: (src: string, dest: string) => boolean | Promise<boolean>;
   }
   export function cpSync(
     src: PathLike,

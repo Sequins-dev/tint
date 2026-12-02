@@ -52,6 +52,10 @@ export type NodeErrorCode =
   | "ERR_FS_CP_EEXIST"
   | "ERR_FS_CP_DIR_TO_NON_DIR"
   | "ERR_FS_CP_NON_DIR_TO_DIR"
+  | "ERR_FS_CP_FIFO_PIPE"
+  | "ERR_FS_CP_SOCKET"
+  | "ERR_FS_CP_UNKNOWN"
+  | "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY"
   | "ERR_TEST_FAILURE"
   | "ERR_INVALID_ASYNC_ID"
   | "ERR_ILLEGAL_CONSTRUCTOR"
@@ -123,6 +127,39 @@ export function outOfRange(name: string, range: string, value: number) {
     ),
     "ERR_OUT_OF_RANGE",
   );
+}
+
+export interface NodeSystemErrorInfo {
+  readonly code: string;
+  readonly message: string;
+  readonly path?: string;
+  readonly syscall: string;
+  readonly errno: number;
+}
+
+export function fsSystemError<Code extends NodeErrorCode>(
+  code: Code,
+  prefix: string,
+  info: NodeSystemErrorInfo,
+): Error {
+  const full =
+    prefix +
+    ": " +
+    info.syscall +
+    " returned " +
+    info.code +
+    " (" +
+    info.message +
+    ")" +
+    (info.path !== undefined ? " " + info.path : "");
+  const error = new Error(full);
+  error.name = "SystemError";
+  return Object.assign(codedError(error, code), {
+    errno: info.errno,
+    syscall: info.syscall,
+    path: info.path,
+    info,
+  });
 }
 
 export function abortError(reason: unknown) {

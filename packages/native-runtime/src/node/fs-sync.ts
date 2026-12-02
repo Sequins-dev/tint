@@ -1,5 +1,10 @@
 import { Buffer } from "node:buffer";
-import { codedError, invalidArgument, outOfRange } from "./coded-errors.ts";
+import {
+  codedError,
+  fsSystemError,
+  invalidArgument,
+  outOfRange,
+} from "./coded-errors.ts";
 import {
   c,
   call,
@@ -664,6 +669,79 @@ export function unlinkSync(path: PathLike): void {
   const source = pathArgument(path);
   checked(call("unlink", source.bytes), "unlink", source);
 }
+function validateBooleanProperty(
+  value: unknown,
+  name: string,
+  fallback: boolean,
+): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") {
+    let received: string;
+    if (value === null) received = "null";
+    else if (typeof value === "object") received = "an instance of Object";
+    else received = "type " + typeof value + " (" + String(value) + ")";
+    throw codedError(
+      new TypeError(
+        'The "' +
+          name +
+          '" property must be of type boolean. Received ' +
+          received,
+      ),
+      "ERR_INVALID_ARG_TYPE",
+    );
+  }
+  return value;
+}
+
+function validateRmOptions(options: unknown): {
+  readonly force: boolean;
+  readonly recursive: boolean;
+  readonly maxRetries: number;
+  readonly retryDelay: number;
+} {
+  if (options === undefined)
+    return { force: false, recursive: false, maxRetries: 0, retryDelay: 100 };
+  if (options === null || typeof options !== "object" || Array.isArray(options))
+    throw invalidArgument("options", "of type object", options);
+  const force = validateBooleanProperty(
+    Reflect.get(options, "force"),
+    "options.force",
+    false,
+  );
+  const recursive = validateBooleanProperty(
+    Reflect.get(options, "recursive"),
+    "options.recursive",
+    false,
+  );
+  const rawRetries: unknown = Reflect.get(options, "maxRetries");
+  let maxRetries = 0;
+  if (rawRetries !== undefined) {
+    if (typeof rawRetries !== "number")
+      throw invalidArgument("options.maxRetries", "of type number", rawRetries);
+    if (
+      !Number.isInteger(rawRetries) ||
+      rawRetries < 0 ||
+      rawRetries > 4294967295
+    )
+      throw outOfRange(
+        "options.maxRetries",
+        ">= 0 && <= 4294967295",
+        rawRetries,
+      );
+    maxRetries = rawRetries;
+  }
+  const rawDelay: unknown = Reflect.get(options, "retryDelay");
+  let retryDelay = 100;
+  if (rawDelay !== undefined) {
+    if (typeof rawDelay !== "number")
+      throw invalidArgument("options.retryDelay", "of type number", rawDelay);
+    if (!Number.isInteger(rawDelay) || rawDelay < 0 || rawDelay > 2147483647)
+      throw outOfRange("options.retryDelay", ">= 0 && <= 2147483647", rawDelay);
+    retryDelay = rawDelay;
+  }
+  return { force, recursive, maxRetries, retryDelay };
+}
+
 export function rmSync(
   path: PathLike,
   options?: {
@@ -674,9 +752,10 @@ export function rmSync(
   },
 ): void {
   const source = pathArgument(path);
+  const validated = validateRmOptions(options);
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (info === undefined) {
-    if (options?.force === true) return;
+    if (validated.force) return;
     checked(-c("ENOENT"), "lstat", source);
     return;
   }
@@ -684,18 +763,49 @@ export function rmSync(
     unlinkSync(path);
     return;
   }
-  if (options?.recursive !== true)
-    throw codedError(
-      Object.assign(new Error("Path is a directory: " + source.text), {
-        path: source.text,
-        syscall: "rm",
-        errno: -c("EISDIR"),
-      }),
-      "ERR_FS_EISDIR",
-    );
-  const bare = source.bytes.subarray(0, -1);
-  for (const child of scan(path)) rmSync(joinBytes(bare, child.name), options);
-  rmdirSync(path);
+  if (!validated.recursive)
+    throw fsSystemError("ERR_FS_EISDIR", "Path is a directory", {
+      code: "EISDIR",
+      message: "is a directory",
+      path: source.text,
+      syscall: "rm",
+      errno: c("EISDIR"),
+    });
+  interface RmFrame {
+    readonly target: PathLike;
+    readonly bare: Uint8Array;
+    readonly entered: boolean;
+  }
+  const stack: RmFrame[] = [
+    { target: path, bare: source.bytes.subarray(0, -1), entered: false },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+    if (frame.entered) {
+      rmdirSync(frame.target);
+      continue;
+    }
+    stack.push({ target: frame.target, bare: frame.bare, entered: true });
+    for (const child of scan(frame.target)) {
+      const childBytes = joinBytes(frame.bare, child.name);
+      const childInfo = lstatSync(childBytes, { throwIfNoEntry: false });
+      if (childInfo === undefined) {
+        if (validated.force) continue;
+        checked(-c("ENOENT"), "lstat", pathArgument(childBytes));
+        return;
+      }
+      if (childInfo.isDirectory()) {
+        stack.push({
+          target: childBytes,
+          bare: childBytes,
+          entered: false,
+        });
+      } else {
+        unlinkSync(childBytes);
+      }
+    }
+  }
 }
 
 function twoPaths(operation: string, path: PathLike, dest: PathLike): void {
@@ -927,95 +1037,578 @@ export interface CopyOptions {
   preserveTimestamps?: boolean;
   verbatimSymlinks?: boolean;
   mode?: number;
-  filter?: (source: string, destination: string) => boolean;
+  filter?: (source: string, destination: string) => boolean | Promise<boolean>;
 }
-function copyTree(
-  source: string,
-  destination: string,
-  options: CopyOptions,
-): void {
-  if (options.filter !== undefined && !options.filter(source, destination))
-    return;
-  const info =
-    options.dereference === true ? statSync(source) : lstatSync(source);
-  if (info === undefined) checked(-c("ENOENT"), "lstat", pathArgument(source));
-  if (info === undefined) return;
-  const previous = lstatSync(destination, { throwIfNoEntry: false });
-  if (
-    previous !== undefined &&
-    previous.dev === info.dev &&
-    previous.ino === info.ino
-  )
-    throw codedError(
-      new Error("Source and destination refer to the same file"),
-      "ERR_FS_CP_EINVAL",
-    );
-  if (info.isDirectory()) {
-    if (options.recursive !== true)
-      throw codedError(
-        new Error("Cannot copy a directory without recursive"),
-        "ERR_FS_EISDIR",
-      );
-    if (previous !== undefined && !previous.isDirectory())
-      throw codedError(
-        new Error("Cannot overwrite a non-directory with a directory"),
-        "ERR_FS_CP_DIR_TO_NON_DIR",
-      );
-    mkdirSync(destination, {
-      recursive: true,
-      mode: Number(info.mode) & 0o777,
-    });
-    for (const item of readdirSync(source)) {
-      if (typeof item !== "string") continue;
-      copyTree(source + sep + item, destination + sep + item, options);
-    }
-  } else {
-    if (previous?.isDirectory() === true)
-      throw codedError(
-        new Error("Cannot overwrite a directory with a non-directory"),
-        "ERR_FS_CP_NON_DIR_TO_DIR",
-      );
-    if (previous !== undefined && options.force === false) {
-      if (options.errorOnExist === true)
-        throw codedError(
-          new Error("Destination already exists"),
-          "ERR_FS_CP_EEXIST",
-        );
-      return;
-    }
-    mkdirSync(dirname(destination), { recursive: true });
-    if (previous !== undefined) unlinkSync(destination);
-    if (info.isSymbolicLink()) {
-      const target = readlinkSync(source);
-      if (typeof target !== "string") throw new Error("Invalid symbolic link");
-      symlinkSync(
-        options.verbatimSymlinks === true
-          ? target
-          : resolve(dirname(source), target),
-        destination,
-      );
-      return;
-    }
-    copyFileSync(source, destination, options.mode);
+
+interface ValidatedCopyOptions {
+  readonly recursive: boolean;
+  readonly dereference: boolean;
+  readonly force: boolean;
+  readonly errorOnExist: boolean;
+  readonly preserveTimestamps: boolean;
+  readonly verbatimSymlinks: boolean;
+  readonly mode: number;
+  readonly filter:
+    ((source: string, destination: string) => unknown) | undefined;
+}
+
+function validateCopyOptions(options: unknown): ValidatedCopyOptions {
+  if (options === undefined)
+    return {
+      recursive: false,
+      dereference: false,
+      force: true,
+      errorOnExist: false,
+      preserveTimestamps: false,
+      verbatimSymlinks: false,
+      mode: 0,
+      filter: undefined,
+    };
+  if (options === null || typeof options !== "object" || Array.isArray(options))
+    throw invalidArgument("options", "of type object", options);
+  const recursive = validateBooleanProperty(
+    Reflect.get(options, "recursive"),
+    "options.recursive",
+    false,
+  );
+  const dereference = validateBooleanProperty(
+    Reflect.get(options, "dereference"),
+    "options.dereference",
+    false,
+  );
+  const force = validateBooleanProperty(
+    Reflect.get(options, "force"),
+    "options.force",
+    true,
+  );
+  const errorOnExist = validateBooleanProperty(
+    Reflect.get(options, "errorOnExist"),
+    "options.errorOnExist",
+    false,
+  );
+  const preserveTimestamps = validateBooleanProperty(
+    Reflect.get(options, "preserveTimestamps"),
+    "options.preserveTimestamps",
+    false,
+  );
+  const verbatimSymlinks = validateBooleanProperty(
+    Reflect.get(options, "verbatimSymlinks"),
+    "options.verbatimSymlinks",
+    false,
+  );
+  const rawMode: unknown = Reflect.get(options, "mode");
+  let copyMode = 0;
+  if (rawMode !== undefined) {
+    if (typeof rawMode !== "number")
+      throw invalidArgument("options.mode", "of type number", rawMode);
+    copyMode = integer(rawMode, "options.mode", 0, 7);
   }
-  if (options.preserveTimestamps === true)
-    utimesSync(destination, info.atime, info.mtime);
+  const rawFilter: unknown = Reflect.get(options, "filter");
+  if (rawFilter !== undefined && typeof rawFilter !== "function")
+    throw invalidArgument("options.filter", "of type function", rawFilter);
+  const filter =
+    typeof rawFilter === "function"
+      ? (s: string, d: string): unknown =>
+          Reflect.apply(rawFilter, options, [s, d])
+      : undefined;
+  return {
+    recursive,
+    dereference,
+    force,
+    errorOnExist,
+    preserveTimestamps,
+    verbatimSymlinks,
+    mode: copyMode,
+    filter,
+  };
 }
+
+function ensureTrailingSep(value: string): string {
+  return value.endsWith(sep) ? value : value + sep;
+}
+
+type CpStat = Stats | BigIntStats;
+
+function areIdentical(srcStat: CpStat, destStat: CpStat): boolean {
+  return srcStat.ino === destStat.ino && srcStat.dev === destStat.dev;
+}
+
+function isSrcSubdir(src: string, dest: string): boolean {
+  const srcParts = resolve(src)
+    .split(sep)
+    .filter((segment) => segment.length > 0);
+  const destParts = resolve(dest)
+    .split(sep)
+    .filter((segment) => segment.length > 0);
+  return srcParts.every((part, index) => destParts[index] === part);
+}
+
+function cpErrorEexist(dest: string): Error {
+  return fsSystemError("ERR_FS_CP_EEXIST", "Target already exists", {
+    message: dest + " already exists",
+    path: dest,
+    syscall: "cp",
+    errno: c("EEXIST"),
+    code: "EEXIST",
+  });
+}
+
+function cpErrorSame(src: string, asyncMode: boolean): Error {
+  if (asyncMode)
+    return fsSystemError("ERR_FS_CP_EINVAL", "Invalid src or dest", {
+      message: "src and dest cannot be the same",
+      path: src,
+      syscall: "cp",
+      errno: c("EINVAL"),
+      code: "EINVAL",
+    });
+  return codedError(
+    new Error("src and dest cannot be the same " + src),
+    "ERR_FS_CP_EINVAL",
+  );
+}
+
+function cpErrorSubdir(src: string, dest: string, asyncMode: boolean): Error {
+  if (asyncMode)
+    return fsSystemError("ERR_FS_CP_EINVAL", "Invalid src or dest", {
+      message: "cannot copy " + src + " to a subdirectory of self " + dest,
+      path: dest,
+      syscall: "cp",
+      errno: c("EINVAL"),
+      code: "EINVAL",
+    });
+  return codedError(
+    new Error(
+      "Cannot copy " +
+        ensureTrailingSep(src) +
+        " to a subdirectory of self " +
+        dest,
+    ),
+    "ERR_FS_CP_EINVAL",
+  );
+}
+
+function cpErrorIsDir(src: string, asyncMode: boolean): Error {
+  if (asyncMode)
+    return fsSystemError("ERR_FS_EISDIR", "Path is a directory", {
+      message: src + " is a directory (not copied)",
+      path: src,
+      syscall: "cp",
+      errno: c("EISDIR"),
+      code: "EISDIR",
+    });
+  return codedError(
+    new Error(
+      "Recursive option not enabled, cannot copy a directory: " +
+        ensureTrailingSep(src),
+    ),
+    "ERR_FS_EISDIR",
+  );
+}
+
+function cpErrorDirToNonDir(
+  src: string,
+  dest: string,
+  asyncMode: boolean,
+): Error {
+  if (asyncMode)
+    return fsSystemError(
+      "ERR_FS_CP_DIR_TO_NON_DIR",
+      "Cannot overwrite non-directory with directory",
+      {
+        message:
+          "cannot overwrite non-directory " + dest + " with directory " + src,
+        path: dest,
+        syscall: "cp",
+        errno: c("EISDIR"),
+        code: "EISDIR",
+      },
+    );
+  return codedError(
+    new Error(
+      "Cannot overwrite non-directory " + dest + " with directory " + src,
+    ),
+    "ERR_FS_CP_DIR_TO_NON_DIR",
+  );
+}
+
+function cpErrorNonDirToDir(
+  src: string,
+  dest: string,
+  asyncMode: boolean,
+): Error {
+  if (asyncMode)
+    return fsSystemError(
+      "ERR_FS_CP_NON_DIR_TO_DIR",
+      "Cannot overwrite directory with non-directory",
+      {
+        message:
+          "cannot overwrite directory " + dest + " with non-directory " + src,
+        path: dest,
+        syscall: "cp",
+        errno: c("ENOTDIR"),
+        code: "ENOTDIR",
+      },
+    );
+  return codedError(
+    new Error(
+      "Cannot overwrite directory " + dest + " with non-directory " + src,
+    ),
+    "ERR_FS_CP_NON_DIR_TO_DIR",
+  );
+}
+
+function cpErrorSymlinkToSubdir(
+  src: string,
+  dest: string,
+  asyncMode: boolean,
+): Error {
+  if (asyncMode)
+    return fsSystemError(
+      "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY",
+      "Cannot overwrite symlink in subdirectory of self",
+      {
+        message: "cannot overwrite " + dest + " with " + src,
+        path: dest,
+        syscall: "cp",
+        errno: c("EINVAL"),
+        code: "EINVAL",
+      },
+    );
+  return codedError(
+    new Error("Cannot overwrite " + dest + " with " + src),
+    "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY",
+  );
+}
+
+function cpErrorSpecial(
+  srcStat: CpStat,
+  dest: string,
+  asyncMode: boolean,
+): Error {
+  if (srcStat.isFIFO()) {
+    if (asyncMode)
+      return fsSystemError("ERR_FS_CP_FIFO_PIPE", "Cannot copy a FIFO pipe", {
+        message: "cannot copy a FIFO pipe: " + dest,
+        path: dest,
+        syscall: "cp",
+        errno: c("EINVAL"),
+        code: "EINVAL",
+      });
+    return codedError(
+      new Error("Cannot copy a FIFO pipe: " + dest),
+      "ERR_FS_CP_FIFO_PIPE",
+    );
+  }
+  if (srcStat.isSocket()) {
+    if (asyncMode)
+      return fsSystemError("ERR_FS_CP_SOCKET", "Cannot copy a socket file", {
+        message: "cannot copy a socket file: " + dest,
+        path: dest,
+        syscall: "cp",
+        errno: c("EINVAL"),
+        code: "EINVAL",
+      });
+    return codedError(
+      new Error("Cannot copy a socket file: " + dest),
+      "ERR_FS_CP_SOCKET",
+    );
+  }
+  if (asyncMode)
+    return fsSystemError(
+      "ERR_FS_CP_UNKNOWN",
+      "Cannot copy an unknown file type",
+      {
+        message: "cannot copy " + dest,
+        path: dest,
+        syscall: "cp",
+        errno: c("EINVAL"),
+        code: "EINVAL",
+      },
+    );
+  return codedError(new Error("Cannot copy " + dest), "ERR_FS_CP_UNKNOWN");
+}
+
+function checkCpParentPaths(
+  src: string,
+  srcStat: CpStat,
+  dest: string,
+  asyncMode: boolean,
+): void {
+  let cursor = resolve(dest);
+  for (;;) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return;
+    const parentStat = statSync(parent, {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    if (parentStat !== undefined && areIdentical(srcStat, parentStat))
+      throw cpErrorSubdir(src, dest, asyncMode);
+    cursor = parent;
+  }
+}
+
+function statForCp(
+  path: string,
+  dereference: boolean,
+  throwIfNoEntry: boolean,
+): CpStat | undefined {
+  return dereference
+    ? statSync(path, { bigint: true, throwIfNoEntry })
+    : lstatSync(path, { bigint: true, throwIfNoEntry });
+}
+
+function checkCpPaths(
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+  asyncMode: boolean,
+): { readonly srcStat: CpStat; readonly destStat: CpStat | undefined } {
+  const srcStat = statForCp(src, options.dereference, true);
+  if (srcStat === undefined)
+    checked(
+      -c("ENOENT"),
+      options.dereference ? "stat" : "lstat",
+      pathArgument(src),
+    );
+  if (srcStat === undefined) throw new Error("Missing source stat");
+  const destStat = statForCp(dest, options.dereference, false);
+  if (destStat !== undefined && areIdentical(srcStat, destStat))
+    throw cpErrorSame(src, asyncMode);
+  if (
+    srcStat.isDirectory() &&
+    destStat !== undefined &&
+    !destStat.isDirectory()
+  )
+    throw cpErrorDirToNonDir(src, dest, asyncMode);
+  if (
+    !srcStat.isDirectory() &&
+    destStat !== undefined &&
+    destStat.isDirectory()
+  )
+    throw cpErrorNonDirToDir(src, dest, asyncMode);
+  if (srcStat.isDirectory() && isSrcSubdir(src, dest))
+    throw cpErrorSubdir(src, dest, asyncMode);
+  return { srcStat, destStat };
+}
+
+function copySingleFile(
+  srcStat: CpStat,
+  destStat: CpStat | undefined,
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+): void {
+  if (destStat !== undefined) {
+    if (!options.force) {
+      if (options.errorOnExist) throw cpErrorEexist(dest);
+      return;
+    }
+    unlinkSync(dest);
+  }
+  copyFileSync(src, dest, options.mode);
+  if (options.preserveTimestamps)
+    utimesSync(dest, srcStat.atime, srcStat.mtime);
+}
+
+function copySingleLink(
+  destStat: CpStat | undefined,
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+  asyncMode: boolean,
+): void {
+  const rawTarget = readlinkSync(src);
+  if (typeof rawTarget !== "string") throw new Error("Invalid symbolic link");
+  const target = options.verbatimSymlinks
+    ? rawTarget
+    : resolve(dirname(src), rawTarget);
+  if (destStat === undefined) {
+    symlinkSync(target, dest);
+    return;
+  }
+  if (!options.force) {
+    if (options.errorOnExist) throw cpErrorEexist(dest);
+    return;
+  }
+  if (destStat.isSymbolicLink()) {
+    const existingTarget = readlinkSync(dest);
+    if (typeof existingTarget === "string") {
+      const resolvedDestTarget = resolve(dirname(dest), existingTarget);
+      if (isSrcSubdir(target, resolvedDestTarget))
+        throw cpErrorSymlinkToSubdir(src, dest, asyncMode);
+    }
+  }
+  unlinkSync(dest);
+  symlinkSync(target, dest);
+}
+
+function evalSyncFilter(
+  filter: (source: string, destination: string) => unknown,
+  src: string,
+  dest: string,
+): boolean {
+  const result: unknown = filter(src, dest);
+  if (
+    result instanceof Promise ||
+    (typeof result === "object" &&
+      result !== null &&
+      typeof Reflect.get(result, "then") === "function")
+  ) {
+    throw codedError(
+      new TypeError(
+        'Expected boolean to be returned from the "filter" function but got an instance of Promise.',
+      ),
+      "ERR_INVALID_RETURN_VALUE",
+    );
+  }
+  return Boolean(result);
+}
+
+function copyEntrySync(
+  srcStat: CpStat,
+  destStat: CpStat | undefined,
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+  topLevel: boolean,
+): void {
+  if (srcStat.isFile()) {
+    copySingleFile(srcStat, destStat, src, dest, options);
+    return;
+  }
+  if (srcStat.isDirectory()) {
+    if (!options.recursive) throw cpErrorIsDir(src, false);
+    if (destStat === undefined) mkdirSync(dest, { recursive: true });
+    for (const item of readdirSync(src)) {
+      if (typeof item !== "string") continue;
+      const srcChild = src + sep + item;
+      const destChild = dest + sep + item;
+      if (
+        options.filter !== undefined &&
+        !evalSyncFilter(options.filter, srcChild, destChild)
+      )
+        continue;
+      const childPaths = checkCpPaths(srcChild, destChild, options, false);
+      copyEntrySync(
+        childPaths.srcStat,
+        childPaths.destStat,
+        srcChild,
+        destChild,
+        options,
+        false,
+      );
+    }
+    chmodSync(dest, Number(srcStat.mode) & 0o777);
+    if (options.preserveTimestamps)
+      utimesSync(dest, srcStat.atime, srcStat.mtime);
+    return;
+  }
+  if (srcStat.isSymbolicLink()) {
+    copySingleLink(destStat, src, dest, options, false);
+    return;
+  }
+  if (topLevel) throw cpErrorSpecial(srcStat, dest, false);
+}
+
 export function cpSync(
   src: PathLike,
   dest: PathLike,
-  options: CopyOptions = {},
+  options?: CopyOptions,
 ): void {
   const source = pathArgument(src).text;
   const destination = pathArgument(dest, "dest").text;
-  const base = resolve(source);
-  const target = resolve(destination);
-  if (base === target || target.startsWith(base + sep))
-    throw codedError(
-      new Error("Cannot copy a path into itself"),
-      "ERR_FS_CP_EINVAL",
+  const validated = validateCopyOptions(options);
+  if (
+    validated.filter !== undefined &&
+    !evalSyncFilter(validated.filter, source, destination)
+  )
+    return;
+  const { srcStat, destStat } = checkCpPaths(
+    source,
+    destination,
+    validated,
+    false,
+  );
+  checkCpParentPaths(source, srcStat, destination, false);
+  const parent = dirname(destination);
+  if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
+  copyEntrySync(srcStat, destStat, source, destination, validated, true);
+}
+
+async function copyEntryAsync(
+  srcStat: CpStat,
+  destStat: CpStat | undefined,
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+): Promise<void> {
+  if (srcStat.isFile()) {
+    await fsPromise(() =>
+      copySingleFile(srcStat, destStat, src, dest, options),
     );
-  copyTree(source, destination, options);
+    return;
+  }
+  if (srcStat.isDirectory()) {
+    if (!options.recursive) throw cpErrorIsDir(src, true);
+    if (destStat === undefined)
+      await fsPromise(() => mkdirSync(dest, { recursive: true }));
+    const entries = await fsPromise(() => readdirSync(src));
+    for (const item of entries) {
+      if (typeof item !== "string") continue;
+      const srcChild = src + sep + item;
+      const destChild = dest + sep + item;
+      if (options.filter !== undefined) {
+        const include = await options.filter(srcChild, destChild);
+        if (!include) continue;
+      }
+      const childPaths = await fsPromise(() =>
+        checkCpPaths(srcChild, destChild, options, true),
+      );
+      await copyEntryAsync(
+        childPaths.srcStat,
+        childPaths.destStat,
+        srcChild,
+        destChild,
+        options,
+      );
+    }
+    await fsPromise(() => {
+      chmodSync(dest, Number(srcStat.mode) & 0o777);
+      if (options.preserveTimestamps)
+        utimesSync(dest, srcStat.atime, srcStat.mtime);
+    });
+    return;
+  }
+  if (srcStat.isSymbolicLink()) {
+    await fsPromise(() => copySingleLink(destStat, src, dest, options, true));
+    return;
+  }
+  throw cpErrorSpecial(srcStat, dest, true);
+}
+
+export async function cpAsync(
+  src: PathLike,
+  dest: PathLike,
+  options?: CopyOptions,
+): Promise<void> {
+  const source = pathArgument(src).text;
+  const destination = pathArgument(dest, "dest").text;
+  const validated = validateCopyOptions(options);
+  if (validated.filter !== undefined) {
+    const include = await validated.filter(source, destination);
+    if (!include) return;
+  }
+  const { srcStat, destStat } = await fsPromise(() =>
+    checkCpPaths(source, destination, validated, true),
+  );
+  await fsPromise(() => {
+    checkCpParentPaths(source, srcStat, destination, true);
+    const parent = dirname(destination);
+    if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
+  });
+  await copyEntryAsync(srcStat, destStat, source, destination, validated);
 }
 
 export default {

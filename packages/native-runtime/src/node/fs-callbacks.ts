@@ -1,4 +1,4 @@
-import sync from "./fs-sync.ts";
+import sync, { cpAsync, type CopyOptions } from "./fs-sync.ts";
 import { fd, pathArgument, type PathLike } from "./fs-common.ts";
 import { invalidArgument } from "./coded-errors.ts";
 import { checkFsSignal, defaultRead, fsTurn } from "./fs-turn.ts";
@@ -73,7 +73,28 @@ export const rm = asCallback(sync.rmSync);
 export const unlink = asCallback(sync.unlinkSync);
 export const rename = asCallback(sync.renameSync, false, "pair");
 export const copyFile = asCallback(sync.copyFileSync, false, "pair");
-export const cp = asCallback(sync.cpSync, false, "pair");
+export function cp(
+  src: PathLike,
+  dest: PathLike,
+  optionsOrCallback?: CopyOptions | ((error: unknown) => void),
+  maybeCallback?: (error: unknown) => void,
+): void {
+  const args: unknown[] =
+    maybeCallback === undefined
+      ? [src, dest, optionsOrCallback]
+      : [src, dest, optionsOrCallback, maybeCallback];
+  const callback = takeCallback(args);
+  pathArgument(src);
+  pathArgument(dest, "dest");
+  const options =
+    maybeCallback === undefined && typeof optionsOrCallback === "function"
+      ? undefined
+      : optionsOrCallback;
+  cpAsync(src, dest, typeof options === "function" ? undefined : options).then(
+    () => callback(null),
+    (error: unknown) => callback(error),
+  );
+}
 export const link = asCallback(sync.linkSync, false, "pair");
 export const symlink = asCallback(sync.symlinkSync, false, "pair");
 export const readlink = asCallback(sync.readlinkSync, true);
