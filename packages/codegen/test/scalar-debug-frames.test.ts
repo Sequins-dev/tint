@@ -273,3 +273,114 @@ test("debugSpans emits byte-identical code with direct-targeted loops, preheader
   assert.ok(debug.value.functions[1]?.debug !== undefined);
   assert.ok(debug.value.sourceRanges.length > 0);
 });
+
+test("folded debug constants emit implicit constant locations and deferred slow paths stay in cold inline ranges", () => {
+  const irModule: ModuleIR = {
+    records: [
+      {
+        byteLength: 24,
+        fields: [{ offset: 16, type: "number", mutable: true }],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "inlinedAllocAndFoldedConst",
+        exported: true,
+        parameters: [0],
+        slots: ["number"],
+        returnType: "number",
+        entry: 0,
+        debug: {
+          variables: [
+            { name: "x", start: 1, end: 2, parameter: true },
+            { name: "factor", start: 3, end: 9, parameter: true, inline: 0 },
+          ],
+          slots: [{ slot: 0, variable: 0 }],
+          values: [{ variable: 1, value: 1, after: -1 }],
+          inlineSites: [{ callee: "scale", start: 10, end: 20 }],
+        },
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, inline: 0, start: 10, end: 12 },
+              {
+                kind: "constant",
+                id: 1,
+                value: 2,
+                inline: 0,
+                start: 12,
+                end: 14,
+              },
+              {
+                kind: "record-new",
+                id: 2,
+                record: 0,
+                arguments: [0],
+                inline: 0,
+                start: 14,
+                end: 18,
+              },
+              {
+                kind: "record-read",
+                id: 3,
+                object: 2,
+                record: 0,
+                field: 0,
+                inline: 0,
+                start: 18,
+                end: 20,
+              },
+              {
+                kind: "binary",
+                id: 4,
+                operator: "*",
+                left: 3,
+                right: 1,
+                inline: 0,
+                start: 20,
+                end: 24,
+              },
+            ],
+            terminator: { kind: "return", value: 4, start: 24, end: 26 },
+          },
+        ],
+      },
+    ],
+  };
+  const plain = emitModule(irModule, {
+    maxByteLength: 0xffffffff,
+    linearAllocation: true,
+  });
+  const debug = emitModule(irModule, {
+    maxByteLength: 0xffffffff,
+    linearAllocation: true,
+    debugSpans: true,
+  });
+  assert.ok(plain.ok, plain.ok ? "" : plain.error.message);
+  assert.ok(debug.ok, debug.ok ? "" : debug.error.message);
+  assert.equal(Buffer.compare(debug.value.code, plain.value.code), 0);
+  const fnDebug = debug.value.functions[0]!.debug!;
+  const factor = fnDebug.variables.find((v) => v.name === "factor")!;
+  assert.ok(
+    factor.locations.length > 0,
+    "folded factor has a constant location",
+  );
+  assert.deepEqual(factor.locations[0]!.words, [
+    { kind: "constant", low: 0, high: 0x40000000 },
+  ]);
+  const coldRanges = debug.value.sourceRanges.filter((r) => r.cold === true);
+  assert.ok(coldRanges.length > 0, "deferred allocation slow path marked cold");
+  for (const cold of coldRanges) {
+    assert.ok(
+      fnDebug.inlineRanges.some(
+        (range) =>
+          range.site === 0 &&
+          cold.offset >= range.offset &&
+          cold.offset + cold.byteLength <= range.offset + range.byteLength,
+      ),
+      "cold slow path is covered by its enclosing inline site",
+    );
+  }
+});

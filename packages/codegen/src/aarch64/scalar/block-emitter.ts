@@ -579,7 +579,7 @@ export interface BlockEmitContext {
   readonly setBatch: (kind: number, total: number) => void;
   readonly setFrameStart: (v: number) => void;
   readonly setSiteIndex: (v: number) => void;
-  readonly setSpan: (s: Span | undefined) => void;
+  readonly setSpan: (s: Span | undefined, inline?: number) => void;
   readonly setTailExitBlock: (v: number) => void;
 }
 
@@ -2392,7 +2392,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           op.inline ?? -1,
           instructions.length * 4,
         );
-      setSpan({ start: op.start, end: op.end });
+      setSpan({ start: op.start, end: op.end }, op.inline ?? -1);
       recordInstructionFacts(op);
       // Binary operations keep an immediate operand deferred, and
       // integer slot stores write a deferred constant directly.
@@ -6360,7 +6360,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     if (recordOperations) beginTerminator(b.id, t);
     if (tracker !== undefined)
       tracker.operation(b.id, -1, t.inline ?? -1, instructions.length * 4);
-    setSpan({ start: t.start, end: t.end });
+    setSpan({ start: t.start, end: t.end }, t.inline ?? -1);
     if (tailExitBlock === b.id) {
       // The tail call already left this frame.
     } else if (t.kind === "trap") emit({ op: "brk", immediate: 0 });

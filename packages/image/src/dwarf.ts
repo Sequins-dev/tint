@@ -5,6 +5,8 @@ export interface LineRange {
   readonly file: string;
   readonly line: number;
   readonly column: number;
+  /** False for out-of-line slow-path continuations (emits is_stmt = 0). */
+  readonly statement?: boolean | undefined;
 }
 export interface FrameRange {
   /** Offsets use the same code coordinate system as FunctionRange. */
@@ -21,7 +23,8 @@ export interface DebugFrame {
   readonly ranges: readonly FrameRange[];
   readonly variables: readonly FrameVariable[];
 }
-/** A machine word: a DWARF register, or memory at a register plus offset.
+/** A machine word: a DWARF register, memory at a register plus offset, or an
+ * implicit 8-byte constant (little-endian low/high uint32 halves).
  * AArch64 numbers x0-x30 as 0-30, SP as 31 and v0-v31 as 64-95. */
 export type DebugWord =
   | { readonly kind: "register"; readonly register: number }
@@ -29,6 +32,11 @@ export type DebugWord =
       readonly kind: "memory";
       readonly register: number;
       readonly offset: number;
+    }
+  | {
+      readonly kind: "constant";
+      readonly low: number;
+      readonly high: number;
     };
 /** Part of a value's storage. `pointer` addresses memory at a pointer word
  * plus `add`; with `value`, it is the loaded word itself (a computed value). */
@@ -209,6 +217,7 @@ const OP_ADDR = 0x03,
   OP_FBREG = 0x91,
   OP_BREGX = 0x92,
   OP_PIECE = 0x93,
+  OP_IMPLICIT_VALUE = 0x9e,
   OP_STACK_VALUE = 0x9f;
 const LANGUAGE_C99 = 0x0c,
   INLINE_INLINED = 1;
@@ -340,6 +349,7 @@ function rangesWithin(
   return true;
 }
 function validWord(word: DebugWord): boolean {
+  if (word.kind === "constant") return uint(word.low) && uint(word.high);
   return (
     register(word.register) &&
     (word.kind === "register" || signed32(word.offset))
@@ -361,7 +371,9 @@ function validLocations(
       } else if (!uint(size) || size === 0) return false;
       const part = piece.part;
       if (part.kind === "pointer") {
-        if (!validWord(part.base) || !uint(part.add)) return false;
+        const base = part.base;
+        if (base.kind === "constant" || !validWord(base) || !uint(part.add))
+          return false;
       } else if (!validWord(part)) return false;
     }
   }
@@ -369,6 +381,13 @@ function validLocations(
 }
 
 function wordExpression(out: Sink, word: DebugWord, address: boolean): void {
+  if (word.kind === "constant") {
+    byte(out, OP_IMPLICIT_VALUE);
+    uleb(out, 8);
+    u32(out, word.low);
+    u32(out, word.high);
+    return;
+  }
   if (word.kind === "register") {
     if (address) {
       // The register's value is the address (a pointer held in a register).
@@ -955,6 +974,7 @@ function writeLines(encoder: Encoder, rowFiles: readonly number[]): Uint8Array {
     sleb(line, row.line - 1);
     byte(line, 5);
     uleb(line, row.column);
+    if (row.statement === false) byte(line, 6);
     byte(line, 1);
     byte(line, 2);
     uleb(line, row.byteLength);

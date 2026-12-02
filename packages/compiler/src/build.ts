@@ -2151,6 +2151,7 @@ function linkHostedImage(
                 file: source.id,
                 line: position.line,
                 column: position.column,
+                statement: range.cold === true ? false : undefined,
               });
           }
         }

@@ -479,3 +479,172 @@ test("globals are unit-level variables at fixed code addresses", () => {
       error: "INVALID_INPUT",
     });
 });
+
+test("constant debug words emit DW_OP_implicit_value and non-statement lines emit is_stmt=0", (t) => {
+  const base = request(),
+    fn = base.functions[0]!;
+  const built = buildDebugInfo({
+    ...base,
+    lines: [
+      { offset: 0, byteLength: 16, file: "main.ts", line: 2, column: 3 },
+      {
+        offset: 16,
+        byteLength: 16,
+        file: "main.ts",
+        line: 2,
+        column: 9,
+        statement: false,
+      },
+      { offset: 32, byteLength: 24, file: "main.ts", line: 4, column: 1 },
+    ],
+    functions: [
+      {
+        ...fn,
+        variables: [
+          {
+            name: "factor",
+            type: 0,
+            parameter: true,
+            file: "main.ts",
+            line: 1,
+            locations: [
+              {
+                offset: 4,
+                byteLength: 12,
+                pieces: [
+                  {
+                    part: { kind: "constant", low: 0, high: 0x40000000 },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(built.ok);
+  const unit = decodeInfo(built.value.abbrev, built.value.info),
+    sub = unit.children.find(
+      (die) => die.tag === 0x2e && die.attrs.get(3) === "main",
+    )!,
+    factor = sub.children.find((die) => die.attrs.get(3) === "factor")!,
+    locs = decodeLocations(built.value.loc, factor.attrs.get(2) as number);
+  assert.equal(locs.length, 1);
+  // DW_OP_implicit_value (0x9e), length 8, IEEE 754 2.0 little-endian.
+  assert.deepEqual(
+    [...locs[0]!.expression],
+    [0x9e, 8, 0, 0, 0, 0, 0, 0, 0, 0x40],
+  );
+  // Pointer bases must be a register or memory word, never an implicit constant.
+  assert.deepEqual(
+    buildDebugInfo({
+      ...base,
+      functions: [
+        {
+          ...fn,
+          variables: [
+            {
+              name: "bad",
+              type: 0,
+              parameter: false,
+              locations: [
+                {
+                  offset: 4,
+                  byteLength: 4,
+                  pieces: [
+                    {
+                      part: {
+                        kind: "pointer",
+                        base: { kind: "constant", low: 0, high: 0 },
+                        add: 0,
+                        value: false,
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+    { ok: false, error: "INVALID_INPUT" },
+  );
+  const tool = dwarfdump();
+  if (tool === undefined) return t.skip("llvm-dwarfdump is unavailable");
+  const code = new Uint8Array(64);
+  for (let at = 0; at < code.length; at += 4)
+    code.set([0xc0, 0x03, 0x5f, 0xd6], at);
+  const image = buildAArch64Executable({
+    code,
+    entryOffset: 0,
+    identifier: "tint.dwarf.const.test",
+    minimumOS: { major: 14, minor: 0, patch: 0 },
+    sdk: { major: 15, minor: 0, patch: 0 },
+    maxByteLength: 1024 * 1024,
+    debug: {
+      directory: "/project",
+      lines: [
+        { offset: 0, byteLength: 16, file: "main.ts", line: 2, column: 3 },
+        {
+          offset: 16,
+          byteLength: 16,
+          file: "main.ts",
+          line: 2,
+          column: 9,
+          statement: false,
+        },
+      ],
+      types: base.types,
+      origins: base.origins,
+      functions: [
+        {
+          ...fn,
+          variables: [
+            {
+              name: "factor",
+              type: 0,
+              parameter: true,
+              file: "main.ts",
+              line: 1,
+              locations: [
+                {
+                  offset: 4,
+                  byteLength: 12,
+                  pieces: [
+                    { part: { kind: "constant", low: 0, high: 0x40000000 } },
+                  ],
+                },
+              ],
+            },
+          ],
+          inlined: [],
+        },
+      ],
+    },
+  });
+  assert.ok(image.ok);
+  const directory = mkdtempSync(join(tmpdir(), "tint-dwarf-const-"));
+  try {
+    const path = join(directory, "image");
+    writeFileSync(path, image.value.bytes);
+    const verified = spawnSync(tool, ["--verify", path], { encoding: "utf8" });
+    assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+    assert.match(verified.stdout, /No errors\./);
+    const lineDump = spawnSync(tool, ["--debug-line", path], {
+      encoding: "utf8",
+    });
+    assert.equal(lineDump.status, 0, lineDump.stderr);
+    const row1 = lineDump.stdout
+      .split("\n")
+      .find((l) => /\b2\s+3\s+1\b/.test(l));
+    const row2 = lineDump.stdout
+      .split("\n")
+      .find((l) => /\b2\s+9\s+1\b/.test(l));
+    assert.ok(row1 !== undefined && /is_stmt/.test(row1), lineDump.stdout);
+    assert.ok(row2 !== undefined && !/is_stmt/.test(row2), lineDump.stdout);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

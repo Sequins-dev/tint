@@ -475,6 +475,8 @@ function dwarfWord(source: NativeDebugWord): DebugWord {
     return { kind: "memory", register: 29, offset: source.offset };
   if (source.kind === "general")
     return { kind: "register", register: source.register };
+  if (source.kind === "constant")
+    return { kind: "constant", low: source.low, high: source.high };
   return { kind: "register", register: 64 + source.register };
 }
 function pieces(
