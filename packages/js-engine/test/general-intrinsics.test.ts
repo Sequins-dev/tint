@@ -204,6 +204,13 @@ test("general lowering wires weak, shared-memory, and date capabilities selectiv
   assert.equal(weak.hostBindings, undefined);
   assert.equal(weak.foreignMemoryBindings, undefined);
 
+  const webEvents = lowerOne(
+    "export function run() { return AbortSignal.any([]); }",
+  );
+  assert.equal(webEvents.weakBindings?.length, 5);
+  assert.equal(webEvents.hostBindings, undefined);
+  assert.equal(webEvents.foreignMemoryBindings, undefined);
+
   const sab = lowerOne(
     "export function run() { return new SharedArrayBuffer(16); }",
   );
