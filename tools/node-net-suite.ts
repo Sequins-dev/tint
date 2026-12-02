@@ -523,6 +523,53 @@ export async function run() {
       return parsedBig.ok === 42 && parsedBig.pad.length === 512 * 1024;
     }
     if (!(await checkBigJson())) return 11;
+    stage = "blob-and-clone";
+    async function checkBlobAndClone() {
+      const src = new Uint8Array([1, 2, 3, 4, 5, 6]);
+      const blob = new Blob([src], { type: "application/octet-stream" });
+      src[0] = 99;
+      const b1 = await blob.bytes();
+      if (b1.length !== 6 || b1[0] !== 1) return false;
+      b1[1] = 88;
+      const b2 = new Uint8Array(await blob.arrayBuffer());
+      if (b2.byteLength !== 6 || b2[1] !== 2) return false;
+      const slice1 = blob.slice(1, 4, "TEXT/Plain");
+      if (slice1.type !== "text/plain" || slice1.size !== 3) return false;
+      if ((await slice1.bytes()).join(",") !== "2,3,4") return false;
+      if ((await blob.slice(-2).bytes()).join(",") !== "5,6") return false;
+      if ((await blob.slice(4, 2).bytes()).length !== 0) return false;
+      if ((await slice1.slice(1, 3).bytes()).join(",") !== "3,4") return false;
+      const composite = new Blob([blob.slice(0, 2), "AB", blob.slice(4, 6)]);
+      if ((await composite.slice(1, 5).bytes()).join(",") !== "2,65,66,5") return false;
+      if (await new Blob(["hello ", "world"]).slice(3, 8).text() !== "lo wo") return false;
+      const reader = blob.stream().getReader();
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        part.value[0] = 77;
+      }
+      if ((await blob.bytes())[0] !== 1) return false;
+      const subSrc = new Uint8Array([10, 20, 30, 40]);
+      const subResp = new Response(subSrc.subarray(1, 3));
+      subSrc[1] = 0;
+      const subAb = await subResp.arrayBuffer();
+      if (subAb.byteLength !== 2 || new Uint8Array(subAb).join(",") !== "20,30") return false;
+      const big = new Uint8Array(150000);
+      for (let i = 0; i < big.length; i++) big[i] = i & 255;
+      const orig = new Response(new Blob([big]));
+      const cloned = orig.clone();
+      const [c1, c2] = await Promise.all([orig.bytes(), cloned.bytes()]);
+      if (c1.length !== big.length || c2.length !== big.length) return false;
+      c1[0] = 123;
+      if (c2[0] !== 0) return false;
+      const orig2 = new Response(new Blob([big]));
+      const cloned2 = orig2.clone();
+      const cancelPromise = orig2.body.cancel();
+      const kept = await cloned2.bytes();
+      await cancelPromise;
+      return kept.length === big.length && kept[1234] === (1234 & 255);
+    }
+    if (!(await checkBlobAndClone())) return 12;
     const reason = new Error("cancel");
     try { await fetch(base, { signal: AbortSignal.abort(reason) }); return 5; }
     catch (error) { if (error !== reason) return 6; }
