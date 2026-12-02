@@ -39,7 +39,7 @@ export function installEvalIntrinsic(
       if (typeof source !== "string") return source;
       const compiler = realm.evalCompiler;
       return compiler === undefined
-        ? rejectUnsupportedExecution(realm)
+        ? rejectUnsupportedExecution(realm, "dynamic code evaluation (eval)")
         : compiler(source);
     },
     hooks,
@@ -140,6 +140,10 @@ function evalCandidate(
   const source = arguments_[0];
   if (typeof source !== "string") return { error: "none", value: source };
   const compiler = realm.directEvalCompiler;
-  if (compiler === undefined) return rejectUnsupportedExecution(realm);
+  if (compiler === undefined)
+    return rejectUnsupportedExecution(
+      realm,
+      "dynamic code evaluation (direct eval)",
+    );
   return { error: "none", value: compiler(source, flags, site) };
 }

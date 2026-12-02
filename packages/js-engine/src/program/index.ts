@@ -2128,10 +2128,10 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
   installNodeEventLoopGlobals(events.loop,object,realm,hooks,events);
   ${crypto === undefined ? "" : "cryptoJobs=createCryptoJobHost(events);"}
   ${workerRegistry}`
-    : "";
+    : "try {";
   const closeWorkers = workers === undefined ? "" : "workerHost?.close();";
   const eventCleanup = nodeEventLoop
-    ? `} catch(error){report(error);return 1;} finally{${
+    ? `} catch(error){if(realm.unsupported)return reportUnsupported();report(error);return 1;} finally{${
         crypto === undefined
           ? workers === undefined
             ? "events.close();"
@@ -2140,7 +2140,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
             closeWorkers +
             "}finally{events.close();}}}"
       }}`
-    : "";
+    : `} catch(error){if(realm.unsupported)return reportUnsupported();throw error;}`;
   const supportsAsyncEntry = nodeEventLoop;
   const nodeCryptoImport =
     crypto === undefined
@@ -2336,8 +2336,10 @@ export function $tintCallUnit(${signature}):number {
  const namespace=getModuleNamespace(root);
  const main=getProperty<ScriptPropertyKey,unknown>(namespace,${quoteString(startExport)},namespace,hooks);
  const result=callObjectValue(main,undefined,[],object);
+ if(realm.unsupported)return reportUnsupported();
  if(result.error!=="none"){report(result.value);return 1;}
  ${nodeEventLoop ? 'events.loop.run("callback");' : "drainScriptJobs(realm.agent,report);"}
+ if(realm.unsupported)return reportUnsupported();
  if(failed)return 1;
  const value=result.value;
  if(typeof value==="number")return value;
@@ -2404,6 +2406,7 @@ ${adapters}${mixedAdapter}${entryWrapper}
  const global=program.global,realm=program.realm,hooks=program.hooks,object=program.object;
  let failed=false;
  function report(error:unknown):void{failed=true;${workerError}emit(2,"Uncaught "+describe(error,hooks,realm)+"\\n");}
+ function reportUnsupported():number{failed=true;const reason=realm.unsupportedReason??"unimplemented runtime operation";${workers === undefined ? "" : 'const activeControl=control;if(activeControl!==undefined){if(activeControl.stopRequested())return 70;throw "Unsupported execution: "+reason;}'}emit(2,"Unsupported execution: "+reason+"\\n");return 70;}
  ${eventSetup}
  ${nodeCryptoSetup}
  const records:(ModuleRecord|undefined)[]=[];for(let i=0;i<${count};i++)records.push(undefined);
@@ -2443,8 +2446,9 @@ ${edges}
  ${nodeEventLoop ? 'events.loop.checkpoint("microtask");' : "drainScriptJobs(realm.agent,report);"}
  ${supportsAsyncEntry ? "let" : "const"} evaluated=settledModulePromise(evaluation,realm);
  ${supportsAsyncEntry ? 'if(evaluated.kind==="pending"){events.loop.run("microtask");evaluated=settledModulePromise(evaluation,realm);}' : ""}
- if(evaluated.kind==="rejected"){report(evaluated.error);return 1;}
+ if(evaluated.kind==="rejected"){if(realm.unsupported)return reportUnsupported();report(evaluated.error);return 1;}
  if(evaluated.kind==="pending"){emit(2,"module evaluation did not settle\\n");return 1;}
+ if(realm.unsupported)return reportUnsupported();
  if(failed)return 1;
  ${workers === undefined ? "" : 'if(threadId!==0){events.loop.run("callback");return failed?1:0;}'}
  ${exitCodeHelper}

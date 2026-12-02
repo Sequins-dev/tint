@@ -254,7 +254,11 @@ export function installMathIntrinsics(
       "random",
       0,
       (receiver, args): unknown => {
-        if (random === undefined) return rejectUnsupportedExecution(realm);
+        if (random === undefined)
+          return rejectUnsupportedExecution(
+            realm,
+            "Math.random without host entropy",
+          );
         return random();
       },
       hooks,

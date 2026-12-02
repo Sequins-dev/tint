@@ -18,6 +18,7 @@ export interface IteratorHooks<Value> {
   readonly isNullish: (value: Value) => boolean;
   readonly truthy: (value: Value) => boolean;
   readonly typeError: () => Value;
+  readonly checkError?: (error: unknown) => void;
 }
 export interface IteratorStep<Value> {
   readonly done: boolean;
@@ -97,6 +98,7 @@ export function iteratorClose<Value>(
     const result = hooks.call(method, record.iterator, []);
     if (!throwing && !hooks.isObject(result)) throw hooks.typeError();
   } catch (error) {
+    hooks.checkError?.(error);
     if (!throwing) throw error;
   }
 }

@@ -17,7 +17,7 @@ import { builtinProperty } from "./intrinsics.ts";
 import { createSourceExecutionContext, runScriptContext } from "./jobs.ts";
 import { makeMethod } from "./methods.ts";
 import type { SourceFunctionCall } from "./functions.ts";
-import type { ErrorRealm } from "./errors.ts";
+import { rejectEngineAbort, type ErrorRealm } from "./errors.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import { primitiveContractPredicate } from "./values.ts";
 
@@ -155,14 +155,14 @@ export function runAsyncContinuation(
           } catch (error) {
             // Setup can fail before suspension; preserve local catch/finally.
             kind = "throw";
-            value = error;
+            value = rejectEngineAbort(realm, error);
             continue;
           }
           return undefined;
         }
       } catch (error) {
         continuation = undefined;
-        functions.reject(error);
+        functions.reject(rejectEngineAbort(realm, error));
         return undefined;
       }
     });
@@ -206,7 +206,7 @@ function createAsyncFunction(
         }
       } catch (error) {
         failed = true;
-        failure = error;
+        failure = rejectEngineAbort(realm, error);
       }
       const promise = createPromiseObject(realm.promisePrototype);
       const record = exoticSlots(promise).internalPromiseData;
@@ -220,7 +220,7 @@ function createAsyncFunction(
         if (failed) functions.reject(failure);
         else body(receiver, args, identity.value, functions, protocol);
       } catch (error) {
-        functions.reject(error);
+        functions.reject(rejectEngineAbort(realm, error));
       }
       return promise;
     },

@@ -294,6 +294,7 @@ export interface ErrorRealm {
   readonly objectPrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   /** Sticky embedding diagnostic; reset only at the start of a new host job. */
   unsupported: boolean;
+  unsupportedReason: string | undefined;
   readonly prototypes: Map<string, OrdinaryObject<ScriptPropertyKey, unknown>>;
   readonly constructors: Map<
     string,
@@ -710,6 +711,7 @@ export function createErrorRealm(
     functionPrototype,
     ordinaryHasInstanceMethod: undefined,
     unsupported: false,
+    unsupportedReason: undefined,
   };
   installObjectPrototype(realm, hooks);
   installModuleSourceIntrinsic(realm, hooks);
@@ -1089,9 +1091,20 @@ function errorFromPrototype(
   return error;
 }
 
-export function rejectUnsupportedExecution(realm: ErrorRealm): never {
+const unsupportedExecutionAbort = (): void => {};
+
+export function isUnsupportedExecutionAbort(value: unknown): boolean {
+  return value === unsupportedExecutionAbort;
+}
+
+export function rejectUnsupportedExecution(
+  realm: ErrorRealm,
+  reason?: string,
+): never {
   realm.unsupported = true;
-  throw undefined;
+  if (reason !== undefined && realm.unsupportedReason === undefined)
+    realm.unsupportedReason = reason;
+  throw unsupportedExecutionAbort;
 }
 /** Complete a lowered runtime result's error: "none" continues, "unsupported"
  * rejects the execution, and any other kind throws its engine-created error.

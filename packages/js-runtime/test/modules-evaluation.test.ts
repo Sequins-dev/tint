@@ -209,7 +209,7 @@ test("top-level await rejects as unsupported before any graph effects or capabil
   modules.linkModule(root);
   assert.throws(
     () => modules.evaluateModule(root, hooks),
-    (error) => error === undefined,
+    (error) => objects.isUnsupportedExecutionAbort(error),
   );
   assert.equal(realm.unsupported, true);
   assert.deepEqual(log, []);

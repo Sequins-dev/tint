@@ -11,6 +11,7 @@ import { getObjectValueProperty, viewObjectValue } from "./values.ts";
 import { callObject, isCallableObject } from "./call.ts";
 import {
   createRuntimeError,
+  rejectEngineAbort,
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "./errors.ts";
@@ -211,8 +212,9 @@ export function combinePromises(
       addElement(next.value, resolve);
     }
   } catch (error) {
+    const failure = rejectEngineAbort(realm, error);
     if (iterator !== undefined) closeScriptIterator(iterator, true);
-    capability.reject(error);
+    capability.reject(failure);
     return capability.promise;
   }
 }

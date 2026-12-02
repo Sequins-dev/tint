@@ -218,7 +218,10 @@ test("module completion maps thrown values and sticky unsupported without invent
       ?.internalExoticSlots?.internalPromiseData?.result,
     error,
   );
-  modules.evaluateModule(unsupported.module, hooks);
+  assert.throws(
+    () => modules.evaluateModule(unsupported.module, hooks),
+    (error) => objects.isUnsupportedExecutionAbort(error),
+  );
   assert.equal(unsupported.realm.unsupported, true);
 });
 test("a hoisted factory arity mismatch is an uncached linker invariant", () => {

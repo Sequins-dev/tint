@@ -38,15 +38,25 @@ test("runtime errors use realm-local prototypes and non-enumerable inherited nam
   }
 });
 
-test("unsupported execution remains an embedding outcome after a user catches the payload", () => {
+test("unsupported execution throws an uncatchable engine abort and records its reason", () => {
   const realm = objects.createErrorRealm(
     objects.createObject<ScriptPropertyKey, unknown>(undefined),
     hooks,
   );
   assert.equal(typeof objects.rejectUnsupportedExecution, "function");
+  let caught: unknown;
   try {
-    objects.rejectUnsupportedExecution(realm);
-  } catch {}
+    objects.rejectUnsupportedExecution(realm, "missing host feature");
+  } catch (error) {
+    caught = error;
+  }
+  assert.equal(objects.isUnsupportedExecutionAbort(caught), true);
+  assert.equal(objects.isEngineAbort(realm, caught), true);
+  assert.equal(realm.unsupportedReason, "missing host feature");
+  assert.throws(
+    () => objects.rejectEngineAbort(realm, caught),
+    (error) => error === caught,
+  );
   assert.deepEqual(objects.finishScriptExecution(realm, "none", 42), {
     error: "unsupported",
     value: undefined,
@@ -87,7 +97,8 @@ test("lowered result completion continues, rejects or throws exactly like inline
   } catch (error) {
     payload = error;
   }
-  assert.equal(payload, undefined);
+  assert.equal(objects.isUnsupportedExecutionAbort(payload), true);
+  assert.equal(objects.isEngineAbort(realm, payload), true);
   assert.equal(realm.unsupported, true);
   assert.deepEqual(objects.finishScriptExecution(realm, "none", 1), {
     error: "unsupported",

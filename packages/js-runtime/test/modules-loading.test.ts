@@ -272,7 +272,7 @@ test("missing loader sets sticky unsupported rather than manufacturing a rejecti
     root = make("root", [request("a")]);
   assert.throws(
     () => modules.loadRequestedModules(root, hooks, undefined),
-    (error) => error === undefined,
+    (error) => objects.isUnsupportedExecutionAbort(error),
   );
   assert.equal(realm.unsupported, true);
   assert.equal(root.status, "new");

@@ -192,7 +192,7 @@ test("a missing dynamic loader is sticky unsupported", () => {
   const { realm } = fixture();
   assert.throws(
     () => modules.evaluateImportCall("./target", undefined, hooks, realm),
-    (error) => error === undefined,
+    (error) => objects.isUnsupportedExecutionAbort(error),
   );
   assert.equal(realm.unsupported, true);
 });
