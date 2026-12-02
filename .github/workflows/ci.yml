@@ -1,19 +1,20 @@
 name: CI
 
-# Gate each commit once: pushes to main, plus every pull request (its head
-# commit is gated by the pull_request event, not a duplicate push run).
+# Fast static feedback on pull_request (deferring the full 3-platform gate to
+# GitHub's Merge Queue on merge_group, unless the PR carries the `ci:full`
+# label). Manual workflow_dispatch always runs the full 3-platform gate.
 on:
-  push:
-    branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'merge_group' && github.sha || github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Typecheck, boundaries, formatting and the compiler catalog do not depend
@@ -56,6 +57,7 @@ jobs:
       native-shards: "[1, 2, 3, 4, 5]"
       native-shard-count: 5
       native-prebuild-runner: ubuntu-24.04
+      full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
 
   linux-x86-64:
     name: Linux x86-64
@@ -71,6 +73,7 @@ jobs:
       node-max-old-space-size: 6144
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
+      full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
 
   linux-arm64:
     name: Linux arm64
@@ -88,3 +91,4 @@ jobs:
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
       native-prebuild-runner: ubuntu-24.04
+      full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}

@@ -53,6 +53,10 @@ on:
         description: Optional 16 GiB x86-64 runner that cross-compiles heavy sharedFixtureImage suites before native shards run.
         default: ""
         type: string
+      full:
+        description: Run the full target gate (bootstrap, fixpoint, tests, native, test262). When false on pull_request, defers to GitHub Merge Queue (merge_group).
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -68,6 +72,7 @@ env:
 
 jobs:
   bootstrap:
+    if: inputs.full
     runs-on: ${{ inputs.bootstrap-runner }}
     timeout-minutes: 30
     outputs:
@@ -102,6 +107,7 @@ jobs:
 
   # Stage 2 on the target's own runner and the byte comparison with stage 1.
   fixpoint:
+    if: inputs.full
     needs: bootstrap
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
@@ -138,6 +144,7 @@ jobs:
   # the organization's five-runner pool cleanly; on Linux both x86-64 and
   # arm64 run the exact same full suite with zero skipped jobs.
   tests:
+    if: inputs.full
     needs: bootstrap
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
@@ -173,7 +180,7 @@ jobs:
   # so scarce/slower target runners reuse them without swapping and run 100% of
   # native tests natively under LLDB.
   native-prebuild:
-    if: inputs.native-prebuild-runner != ''
+    if: inputs.full && inputs.native-prebuild-runner != ''
     runs-on: ${{ inputs.native-prebuild-runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     outputs:
@@ -206,6 +213,7 @@ jobs:
   native:
     needs: [bootstrap, native-prebuild]
     if: >-
+      inputs.full &&
       !failure() && !cancelled() &&
       needs.bootstrap.result == 'success' &&
       (needs.native-prebuild.result == 'success' ||
@@ -272,6 +280,7 @@ jobs:
   # without swapping (byte-identical across hosts; docs/results/ci-fast-gate-v1.md).
   # The target's own test262 job then only links and runs.
   test262-host:
+    if: inputs.full
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
@@ -302,6 +311,7 @@ jobs:
           name: ${{ inputs.id }}-test262-host
 
   test262:
+    if: inputs.full
     needs: [bootstrap, test262-host]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
@@ -349,10 +359,15 @@ jobs:
     timeout-minutes: 5
     steps:
       - env:
+          FULL: ${{ inputs.full }}
           PREBUILD_ENABLED: ${{ inputs.native-prebuild-runner != '' }}
           PREBUILD_RESULT: ${{ needs.native-prebuild.result }}
           RESULTS: ${{ needs.bootstrap.result }} ${{ needs.fixpoint.result }} ${{ needs.tests.result }} ${{ needs.native.result }} ${{ needs.test262-host.result }} ${{ needs.test262.result }}
         run: |
+          if [ "$FULL" != true ]; then
+            echo "Deferred full target gate to GitHub Merge Queue (merge_group); add label ci:full to run full gate on pull_request."
+            exit 0
+          fi
           echo "bootstrap/fixpoint/tests/native/test262-host/test262=$RESULTS native-prebuild=$PREBUILD_RESULT"
           for result in $RESULTS; do test "$result" = success; done
           if [ "$PREBUILD_ENABLED" = true ]; then test "$PREBUILD_RESULT" = success; else test "$PREBUILD_RESULT" = skipped; fi
