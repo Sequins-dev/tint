@@ -885,9 +885,10 @@ export async function run(): Promise<number> {
 export const m3p1FsSyncSource = `
 import fs, { openSync, closeSync, writeSync, readSync, writeFileSync, readFileSync,
   statSync, mkdirSync, mkdtempSync, rmSync, readdirSync, existsSync, constants } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { Buffer } from "node:buffer";
 import { pathToFileURL } from "node:url";
-import { argv } from "node:process";
+import { argv, platform } from "node:process";
 function check(ok, label) { if (!ok) throw new Error(label); }
 function typedRead(fd: number, buffer: Uint8Array): number {
   return readSync(fd, buffer, { offset: 1, length: 3, position: 0n });
@@ -897,13 +898,17 @@ export async function run(): Promise<number> {
   const dir = mkdtempSync(base + "/tint-fs-case-");
   try {
     const file = dir + "/file.txt";
+    const fdDir = platform === "linux" ? "/proc/self/fd" : "/dev/fd";
     const fd: number = openSync(file, "w+");
     try {
       check(writeSync(fd, "hé", 0, "utf8") === 3, "write");
       const bytes = new Uint8Array(6);
       check(typedRead(fd, bytes.subarray(1, 5)) === 3, "read");
       check(bytes[0] === 0 && bytes[2] === 104 && bytes[4] === 169, "byte window");
+      const child = spawnSync("/bin/sh", ["-c", "if [ -e " + fdDir + "/" + String(fd) + " ]; then echo LEAKED; else echo closed; fi"], { encoding: "utf8" });
+      check(child.status === 0 && child.stdout.trim() === "closed", "openSync cloexec");
     } finally { closeSync(fd); }
+    if (platform === "darwin") check(!("O_CLOEXEC" in constants), "O_CLOEXEC not exposed on darwin");
     check(readFileSync(pathToFileURL(file), "utf8") === "hé", "URL");
     check(readFileSync(Buffer.from(file)).length === 3, "Buffer path");
     check(statSync(file).isFile(), "stat");
@@ -970,6 +975,48 @@ export async function run(): Promise<number> {
     catch (error) { check(error.code === "ENOENT" && error.syscall === "mkdtemp","mkdtemp errno"); }
     check(fs.openSync === openSync && (await import("node:fs")).openSync === openSync, "module identity");
     check(constants.F_OK === 0 && existsSync(dir), "constants");
+    // readdirSync sorted byte order (strcmp), encoding: buffer, and recursive BFS + symlinks.
+    const sorted = dir + "/sorted";
+    mkdirSync(sorted);
+    for (const name of ["zeta", "Alpha", "beta", "_x", "10", "9", "B", "c0", "d1", "apple", "Zebra", "mango", "é"])
+      writeFileSync(sorted + "/" + name, "");
+    const expectedOrder = "10 9 Alpha B Zebra _x apple beta c0 d1 mango zeta é";
+    check(readdirSync(sorted).join(" ") === expectedOrder, "readdirSync sorted");
+    check(readdirSync(sorted, { withFileTypes: true }).map(d => d.name).join(" ") === expectedOrder, "readdirSync dirent sorted");
+    const bufNames = readdirSync(sorted, { encoding: "buffer" });
+    check(bufNames.every(b => Buffer.isBuffer(b)) && bufNames.map(b => b.toString("utf8")).join(" ") === expectedOrder, "readdirSync buffer sorted");
+    const bfs = dir + "/bfs";
+    mkdirSync(bfs + "/d1/sub", { recursive: true });
+    mkdirSync(bfs + "/c0");
+    writeFileSync(bfs + "/d1/sub/g", "g");
+    writeFileSync(bfs + "/d1/f", "f");
+    writeFileSync(bfs + "/c0/h", "h");
+    writeFileSync(bfs + "/top", "t");
+    fs.symlinkSync(bfs + "/c0", bfs + "/a_link");
+    fs.symlinkSync(bfs + "/missing", bfs + "/b_broken");
+    const expectedBfs = "a_link b_broken c0 d1 top a_link/h c0/h d1/f d1/sub d1/sub/g";
+    check(readdirSync(bfs, { recursive: true }).join(" ") === expectedBfs, "readdirSync recursive BFS");
+    const bfsDirents = readdirSync(bfs, { recursive: true, withFileTypes: true });
+    check(bfsDirents.map(d => (d.parentPath === bfs ? "" : d.parentPath.slice(bfs.length + 1) + "/") + d.name).join(" ") === expectedBfs, "readdirSync dirent BFS");
+    // Long UTF-8 filenames (>255 bytes on darwin APFS): readdir, cpSync, rmSync.
+    if (platform === "darwin") {
+      const longDir = dir + "/long";
+      mkdirSync(longDir);
+      const name300 = "漢".repeat(100);
+      const name765 = "漢".repeat(255);
+      writeFileSync(longDir + "/" + name300, "a");
+      writeFileSync(longDir + "/" + name765, "b");
+      const listed = readdirSync(longDir);
+      check(listed.length === 2 && listed[0] === name300 && listed[1] === name765, "long names readdirSync");
+      const listedBuf = readdirSync(longDir, { encoding: "buffer" });
+      check(listedBuf[0].length === 300 && listedBuf[1].length === 765, "long names buffer lengths");
+      const longCopy = dir + "/long-copy";
+      fs.cpSync(longDir, longCopy, { recursive: true });
+      check(readFileSync(longCopy + "/" + name300, "utf8") === "a" && readFileSync(longCopy + "/" + name765, "utf8") === "b", "long names cpSync");
+      rmSync(longDir, { recursive: true });
+      rmSync(longCopy, { recursive: true });
+      check(!existsSync(longDir) && !existsSync(longCopy), "long names rmSync");
+    }
   } finally { rmSync(dir, {recursive:true,force:true}); }
   return 42;
 }
@@ -978,14 +1025,37 @@ export async function run(): Promise<number> {
 export const m3p2FsAsyncSource = `
 import fs, {readFile} from "node:fs";
 import promises, {open, writeFile} from "node:fs/promises";
+import {spawnSync} from "node:child_process";
 import {AsyncLocalStorage} from "node:async_hooks";
 import {Buffer} from "node:buffer";
-import {argv} from "node:process";
+import {argv, platform} from "node:process";
 import {pipeline} from "node:stream/promises";
 import {once} from "node:events";
 function check(ok, message) { if (!ok) throw new Error(message); }
 async function typedWrite(path: string): Promise<void> {
   await writeFile(path, "hé");
+}
+async function checkAsyncReaddir(dir: string): Promise<void> {
+  const sorted = dir + "/sorted-async";
+  await promises.mkdir(sorted);
+  for (const name of ["zeta", "Alpha", "beta", "_x", "10", "9", "B", "c0", "d1", "apple", "Zebra", "mango", "é"])
+    fs.writeFileSync(sorted + "/" + name, "");
+  const expectedOrder = "10 9 Alpha B Zebra _x apple beta c0 d1 mango zeta é";
+  check((await promises.readdir(sorted)).join(" ") === expectedOrder, "fsp.readdir sorted");
+  const cbOrder = await new Promise((resolve, reject) => {
+    fs.readdir(sorted, (err, list) => err ? reject(err) : resolve(list.join(" ")));
+  });
+  check(cbOrder === expectedOrder, "fs.readdir sorted");
+  const bfs = dir + "/bfs-async";
+  fs.mkdirSync(bfs + "/d1/sub", { recursive: true });
+  fs.mkdirSync(bfs + "/c0");
+  fs.writeFileSync(bfs + "/d1/sub/g", "g");
+  fs.writeFileSync(bfs + "/d1/f", "f");
+  fs.writeFileSync(bfs + "/c0/h", "h");
+  fs.writeFileSync(bfs + "/top", "t");
+  const recursive = await promises.readdir(bfs, { recursive: true });
+  check(recursive.slice(0, 3).join(" ") === "c0 d1 top", "fsp.readdir recursive root");
+  check([...recursive].sort().join(" ") === "c0 c0/h d1 d1/f d1/sub d1/sub/g top", "fsp.readdir recursive entries");
 }
 export async function run(): Promise<number> {
   const base = argv[1] && argv[1].startsWith("/") ? argv[1] : "/tmp";
@@ -1013,7 +1083,13 @@ export async function run(): Promise<number> {
       returned = true;
     });
     stage = "file handle";
+    const fdDir = platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+    const isClosedInChild = (fd: number): boolean => {
+      const child = spawnSync("/bin/sh", ["-c", "if [ -e " + fdDir + "/" + String(fd) + " ]; then echo LEAKED; else echo closed; fi"], { encoding: "utf8" });
+      return child.status === 0 && child.stdout.trim() === "closed";
+    };
     const handle = await open(path, "r");
+    check(isClosedInChild(handle.fd), "fsp.open cloexec");
     const bytes = Buffer.alloc(4);
     const pending = handle.read(bytes, 1, 3, 0);
     const closing = handle.close();
@@ -1037,8 +1113,9 @@ export async function run(): Promise<number> {
     const reader = fs.createReadStream(path, {highWaterMark: 1});
     const writer = fs.createWriteStream(copied, {highWaterMark: 1});
     const opened = [];
-    reader.on("open", () => opened.push("open"));
+    reader.on("open", (rfd) => { opened.push("open"); check(isClosedInChild(rfd), "createReadStream cloexec"); });
     reader.on("ready", () => opened.push("ready"));
+    writer.on("open", (wfd) => { check(isClosedInChild(wfd), "createWriteStream cloexec"); });
     await pipeline(reader, writer);
     check(await promises.readFile(copied, "utf8") === "hé", "pipe data");
     check(reader.bytesRead === 3 && writer.bytesWritten === 3, "pipe counts");
@@ -1062,6 +1139,7 @@ export async function run(): Promise<number> {
       entries++;
     }
     check(entries === 2, "directory items");
+    await checkAsyncReaddir(dir);
     stage = "watchers";
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort("watch timeout"), 2000);
@@ -1654,6 +1732,7 @@ const coreCases: readonly {
     text: m3p1FsSyncSource,
     deps: [
       ["node:fs", runtime + "fs.ts"],
+      ["node:child_process", runtime + "child-process.ts"],
       ["node:buffer", runtime + "buffer.ts"],
       ["node:url", runtime + "url.ts"],
       ["node:process", nodeProcessModule],
@@ -1667,6 +1746,7 @@ const coreCases: readonly {
     deps: [
       ["node:fs", runtime + "fs.ts"],
       ["node:fs/promises", runtime + "fs-promises.ts"],
+      ["node:child_process", runtime + "child-process.ts"],
       ["node:async_hooks", runtime + "async-hooks.ts"],
       ["node:buffer", runtime + "buffer.ts"],
       ["node:process", nodeProcessModule],

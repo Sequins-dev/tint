@@ -123,15 +123,18 @@ extern int fdatasync(int fd);
 #define TINT_STAT_MTIME offsetof(struct stat, st_mtimespec)
 #define TINT_STAT_CTIME offsetof(struct stat, st_ctimespec)
 #define TINT_STAT_BIRTHTIME offsetof(struct stat, st_birthtimespec)
+#define TINT_DIRENT_NAMLEN offsetof(struct dirent, d_namlen)
 #else
 #define TINT_STAT_ATIME offsetof(struct stat, st_atim)
 #define TINT_STAT_MTIME offsetof(struct stat, st_mtim)
 #define TINT_STAT_CTIME offsetof(struct stat, st_ctim)
 #define TINT_STAT_BIRTHTIME 0
+#define TINT_DIRENT_NAMLEN 0
 #endif
 #define TINT_CWD_FD (-AT_FDCWD)
 #define TINT_STAT_SIZEOF sizeof(struct stat)
 #define TINT_STATFS_SIZEOF sizeof(struct statfs)
+#define TINT_DIRENT_RECLEN offsetof(struct dirent, d_reclen)
 #define TINT_DIRENT_TYPE offsetof(struct dirent, d_type)
 #define TINT_DIRENT_NAME offsetof(struct dirent, d_name)
 ${fields("st", "STAT", statFields)}
@@ -201,6 +204,7 @@ ${fields("f", "STATFS", fsFields)}
     "O_NOFOLLOW",
     "O_DIRECTORY",
     "O_NOCTTY",
+    "O_CLOEXEC",
     "S_IFMT",
     "S_IFREG",
     "S_IFDIR",
@@ -258,6 +262,8 @@ ${fields("f", "STATFS", fsFields)}
     "DT_SOCK",
     "TINT_STAT_SIZEOF",
     "TINT_STATFS_SIZEOF",
+    "TINT_DIRENT_RECLEN",
+    "TINT_DIRENT_NAMLEN",
     "TINT_DIRENT_TYPE",
     "TINT_DIRENT_NAME",
     ...timestampFields.map((key) => "TINT_STAT_" + key),

@@ -81,6 +81,11 @@ declare module "tint:c/posix-fs" {
     "linux-arm64": 0x100;
     "linux-x86_64": 0x100;
   }>;
+  export const O_CLOEXEC: ByTarget<{
+    "darwin-arm64": 0x1000000;
+    "linux-arm64": 0x80000;
+    "linux-x86_64": 0x80000;
+  }>;
   export const S_IFMT: 0xf000;
   export const S_IFREG: 0x8000;
   export const S_IFDIR: 0x4000;
@@ -185,6 +190,12 @@ declare module "tint:c/posix-fs" {
     "darwin-arm64": 0x878;
     "linux-arm64": 120;
     "linux-x86_64": 120;
+  }>;
+  export const TINT_DIRENT_RECLEN: 16;
+  export const TINT_DIRENT_NAMLEN: ByTarget<{
+    "darwin-arm64": 18;
+    "linux-arm64": 0;
+    "linux-x86_64": 0;
   }>;
   export const TINT_DIRENT_TYPE: ByTarget<{
     "darwin-arm64": 20;
