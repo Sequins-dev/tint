@@ -1199,6 +1199,36 @@ export function run(rejectEmptySql = true): number {
     catch (error) { expect(error instanceof TypeError && error.code === "ERR_INVALID_ARG_VALUE", "binding overflow"); }
     try { db.exec("SELECT FROM"); return 2; }
     catch (error) { expect(error.code === "ERR_SQLITE_ERROR" && error.errcode === 1, "coded error"); }
+    // 64-bit integer safe-range boundaries, changes/lastInsertRowid, shared-shape row isolation, ambiguous/cleared bindings.
+    const numDb = new DatabaseSync(":memory:");
+    try {
+      numDb.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER, txt TEXT, raw BLOB)");
+      const ins = numDb.prepare("INSERT INTO items (val, txt, raw) VALUES (?, ?, ?)");
+      const r1 = ins.run(9007199254740991n, "", new Uint8Array(0));
+      const r2 = ins.run(-9007199254740991n, "héllo 🚀", new Uint8Array([1, 2]));
+      expect(r1.changes === 1 && r1.lastInsertRowid === 1 && r2.changes === 1 && r2.lastInsertRowid === 2, "number run stats");
+      const upd = numDb.prepare("UPDATE items SET txt = ? WHERE id = ?");
+      const r3 = upd.run("updated", 1);
+      expect(r3.changes === 1 && r3.lastInsertRowid === 2, "update preserves rowid");
+      const allRows = numDb.prepare("SELECT id, val, txt, raw FROM items ORDER BY id").all();
+      expect(allRows.length === 2 && allRows[0].val === 9007199254740991 && allRows[0].txt === "updated" && allRows[0].raw.length === 0, "row 0");
+      expect(allRows[1].val === -9007199254740991 && allRows[1].txt === "héllo 🚀" && allRows[1].raw[0] === 1 && allRows[1].raw[1] === 2, "row 1");
+      expect(numDb.prepare("SELECT ? AS empty").get("").empty === "", "empty text");
+      allRows[0].extra = 99;
+      allRows[0].txt = "changed";
+      expect(allRows[1].extra === undefined && allRows[1].txt === "héllo 🚀", "shared row shape isolation");
+      for (const unsafe of [9007199254740992n, -9007199254740992n]) {
+        try { numDb.prepare("SELECT ? AS v").get(unsafe); return 6; }
+        catch (error) { expect(error instanceof RangeError && error.code === "ERR_OUT_OF_RANGE", "unsafe int64"); }
+      }
+      const ambig = numDb.prepare("SELECT :a AS x, @a AS y");
+      try { ambig.get({ a: 1 }); return 7; }
+      catch (error) { expect(error.code === "ERR_INVALID_STATE", "ambiguous bare param"); }
+      const disambig = ambig.get({ ":a": 10, "@a": 20 });
+      expect(disambig.x === 10 && disambig.y === 20, "explicit disambig");
+      const partial = numDb.prepare("SELECT ? AS a, ? AS b");
+      expect(partial.get(1, 2).b === 2 && partial.get(3).b === null, "clear stale bindings on fewer args");
+    } finally { numDb.close(); }
   } finally { db[Symbol.dispose](); }
   expect(!db.isOpen, "disposed");
   const directory = mkdtempSync("/tmp/tint-sqlite-fixture-");
