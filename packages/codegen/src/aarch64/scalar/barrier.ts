@@ -1,3 +1,8 @@
+import {
+  nativeGenerationalOldCapacityOffset,
+  nativeGenerationalOldTopOffset,
+  nativeGenerationalYoungBaseOffset,
+} from "@tint/abi/host";
 import type { Instruction } from "../isa.ts";
 import { createLeafAssembler } from "./leaf.ts";
 /** x9 is an initialized object start, x10 the runtime context. Preserve x0 and x9;
@@ -50,11 +55,29 @@ export function rememberedBarrier(): readonly Instruction[] {
   asm.branch("done", "eq");
   emit({ op: "ldr", width: 64, rt: 10, rn: 10, offset: 8 });
   subtract(11, 9, 10);
-  emit({ op: "ldr", width: 32, rt: 13, rn: 12, offset: 8 });
-  emit({ op: "ldr", width: 32, rt: 14, rn: 12, offset: 28 });
+  emit({
+    op: "ldr",
+    width: 64,
+    rt: 13,
+    rn: 12,
+    offset: nativeGenerationalOldCapacityOffset,
+  });
+  emit({
+    op: "ldr",
+    width: 64,
+    rt: 14,
+    rn: 12,
+    offset: nativeGenerationalYoungBaseOffset,
+  });
   subtract(13, 13, 14);
   subtract(11, 11, 13);
-  emit({ op: "ldr", width: 32, rt: 13, rn: 12, offset: 12 });
+  emit({
+    op: "ldr",
+    width: 64,
+    rt: 13,
+    rn: 12,
+    offset: nativeGenerationalOldTopOffset,
+  });
   compare(11, 13);
   asm.branch("done", "cs");
   // One dirty bit per 8-byte granule: byte offset >> 6, bit (offset >> 3) & 7.

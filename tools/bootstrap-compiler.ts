@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { writeNodeExecutable } from "./node-file-host.ts";
 import { dirname, resolve } from "node:path";
+import { nativeManagedBytesLimit } from "@tint/abi/host";
 import { loadSourceGraphLoader } from "@tint/typescript/modules";
 import { expandForeignInputs } from "@tint/compiler/native";
 import { nativeTargetNamed } from "@tint/platform/target";
@@ -49,11 +50,11 @@ if (
   (managedBytes === undefined ||
     !Number.isSafeInteger(managedBytes) ||
     managedBytes <= 0 ||
-    managedBytes > 0xffffffff ||
+    managedBytes > nativeManagedBytesLimit ||
     managedBytes % 16 !== 0)
 )
   throw Error(
-    "--managed-bytes requires a positive, 16-byte-aligned uint32 extent",
+    "--managed-bytes requires a positive, 16-byte-aligned extent within the managed heap limit",
   );
 const capacityFlag = bootstrapArgv.indexOf("--allocation-capacity");
 const capacityArgument =
@@ -219,9 +220,9 @@ const built = buildMacOSProgram({
   // The self-build (and the frozen workloads built from older project
   // sources) must stay typed: its speed is the compiler benchmark.
   requireTyped: true,
-  managedBytes: managedBytes ?? (jsLower ? 2147483632 : request.managedBytes),
+  managedBytes: managedBytes ?? (jsLower ? 8589934592 : request.managedBytes),
   allocationCapacity:
-    allocationCapacity ?? (jsLower ? 33554432 : request.allocationCapacity),
+    allocationCapacity ?? (jsLower ? 67108864 : request.allocationCapacity),
   ...(jsLower ? { rootCapacity: 131072, stackBytes: 16777216 } : {}),
   debugSymbols: bootstrapArgv.includes("--debug-symbols"),
   // --stack-traces: an uncaught throw prints its value and a symbolicated

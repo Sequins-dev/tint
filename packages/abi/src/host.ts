@@ -10,8 +10,19 @@ export const nativeGenerationalNurseryAddressOffset = 64;
  * allocator's policy compares against it instead of deriving it. */
 export const nativeGenerationalLargeObjectOffset = 72;
 /** The generational state block's minimum length in uint32 words, through the
- * GC epoch word; publication rejects a shorter block. */
-export const nativeGenerationalStateWords = 21;
+ * 64-bit old-space offsets (words 22..27); publication rejects a shorter block. */
+export const nativeGenerationalStateWords = 28;
+/** Byte offset in the generational allocation state block of old-space top
+ * (u64, words 22..23), old-space capacity (u64, words 24..25), and young-space
+ * base offset from managed base (u64, words 26..27). */
+export const nativeGenerationalOldTopOffset = 88;
+export const nativeGenerationalOldCapacityOffset = 96;
+export const nativeGenerationalYoungBaseOffset = 104;
+/** Maximum active generational capacity (32 GiB - 512 bytes): every 8-byte
+ * granule index fits in uint32 (covering chunkOffsets in Uint32Array). */
+export const nativeGenerationalCapacityLimit = 34359737856;
+/** Maximum managed mapping byte length (64 GiB - 1024 bytes). */
+export const nativeManagedBytesLimit = 68719475712;
 /** Hosted contexts reserve the last word for an opaque process-local domain.
  * The issuer retains a dedicated identity mapping permanently, even after heap
  * teardown, so virtual-address reuse cannot make stale code match a new heap.

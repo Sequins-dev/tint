@@ -144,8 +144,17 @@ test("glibc targets enter through _start and __libc_start_main", () => {
 });
 test("invalid host budgets and entry contracts fail before emission", () => {
   const input = request();
-  for (const managedBytes of [0, -1, 17, 0x100000000])
+  for (const managedBytes of [0, -1, 17, 0x1000000000000])
     assert.equal(emitHostedEntry({ ...input, managedBytes }).ok, false);
+  // Heaps above 4 GiB emit cleanly with 64-bit managed region bounds.
+  assert.equal(
+    emitHostedEntry({ ...input, managedBytes: 0x100000000 }).ok,
+    true,
+  );
+  assert.equal(
+    emitHostedEntry({ ...input, managedBytes: 17179869184 }).ok,
+    true,
+  );
   assert.equal(emitHostedEntry({ ...input, rootCapacity: 0 }).ok, false);
   assert.equal(
     emitHostedEntry({ ...input, program: { ...input.program, entry: 9 } }).ok,

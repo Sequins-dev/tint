@@ -269,6 +269,30 @@ test("x86-64 forced far image resolves calls, branches, permanent data and impor
   if (runner !== undefined) assert.equal(run(built.value).status, 42);
 });
 
+test("x86-64 generational heap above 4 GiB emits and runs cleanly", () => {
+  const built = build(
+    `interface Node { value: number; next: Node | undefined; }
+     export function run(): number {
+       let head: Node | undefined = undefined;
+       for (let i = 0; i < 64; i++) head = { value: i, next: head };
+       let sum = 0;
+       while (head !== undefined) {
+         sum += head.value;
+         head = head.next;
+       }
+       return sum === 2016 ? 42 : 1;
+     }`,
+    {},
+    {
+      managedBytes: 8589934592,
+      allocationCapacity: 67108864,
+      optimization: "none",
+    },
+  );
+  assert.ok(built.ok, JSON.stringify(built));
+  if (runner !== undefined) assert.equal(run(built.value).status, 42);
+});
+
 test("x86-64 publishes code from an owned executable mapping", () => {
   const built = build(
     `import { mapExecutableMemory, writeExecutableMemory, callExecutableNumber,

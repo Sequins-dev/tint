@@ -1,4 +1,6 @@
 import {
+  nativeGenerationalOldCapacityOffset,
+  nativeGenerationalOldTopOffset,
   nativeStringLengthOffset,
   nativeStringOneByteHeader,
   nativeStringTwoByteHeader,
@@ -1279,10 +1281,10 @@ export function emitDiagnostics(
     load(16, 0, nativeAllocationStateOffset);
     load32(17, 16, 0);
     store(17, "sp", 32);
-    load32(17, 16, 12);
+    load(17, 16, nativeGenerationalOldTopOffset);
     store(17, "sp", 40);
     // major = force || young top == 0 || young top > old capacity - old top
-    load32(17, 16, 8);
+    load(17, 16, nativeGenerationalOldCapacityOffset);
     load(16, "sp", 40);
     emit({
       op: "sub-reg",
@@ -1320,7 +1322,7 @@ export function emitDiagnostics(
     store(10, "sp", 120);
     load(16, "sp", 24);
     load(16, 16, nativeAllocationStateOffset);
-    load32(17, 16, 12);
+    load(17, 16, nativeGenerationalOldTopOffset);
     load(9, "sp", 48);
     load(10, "sp", 40);
     emit({

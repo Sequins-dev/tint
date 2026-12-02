@@ -1,3 +1,7 @@
+import {
+  nativeGenerationalOldCapacityOffset,
+  nativeGenerationalOldTopOffset,
+} from "@tint/abi/host";
 import type { Memory } from "./isa.ts";
 import {
   allocationStateOffset,
@@ -106,8 +110,12 @@ export function collectionBefore(
   emit({ op: "mov", dst: state, src: context });
   emit({ op: "mov", dst: state, src: mem(11, allocationStateOffset) });
   emit({ op: "mov", dst: word(9), src: { ...mem(11, 0), width: 32 } });
-  emit({ op: "mov", dst: word(10), src: { ...mem(11, 12), width: 32 } });
-  emit({ op: "mov", dst: word(8), src: { ...mem(11, 8), width: 32 } });
+  emit({ op: "mov", dst: old, src: mem(11, nativeGenerationalOldTopOffset) });
+  emit({
+    op: "mov",
+    dst: limit,
+    src: mem(11, nativeGenerationalOldCapacityOffset),
+  });
   emit({ op: "mov", dst: metric(0), src: nursery });
   emit({ op: "mov", dst: metric(8), src: old });
   if (force !== undefined) {
@@ -137,7 +145,7 @@ export function collectionAfter(
   const old = gpr(11);
   emit({ op: "mov", dst: old, src: context });
   emit({ op: "mov", dst: old, src: mem(11, allocationStateOffset) });
-  emit({ op: "mov", dst: word(11), src: { ...mem(11, 12), width: 32 } });
+  emit({ op: "mov", dst: old, src: mem(11, nativeGenerationalOldTopOffset) });
   emit({ op: "mov", dst: major, src: metric(16) });
   emit({ op: "mov", dst: gpr(9), src: metric(0) });
   emit({ op: "mov", dst: copied, src: old });

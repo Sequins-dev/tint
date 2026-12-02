@@ -428,15 +428,15 @@ export function projectBuildRequest(
     memoryModule: "packages/native-runtime/src/intrinsics/memory.ts",
     identifier: "tint-compiler",
     // The measured emission live set exceeds 1.76 GB, excluding output storage.
-    // Use the aligned uint32 extent supported by both relocation spaces. Native
-    // CLI output and Node bootstrap must share this budget for stage identity.
-    managedBytes: 4294966272,
+    // Reserve 16 GiB virtual (8 GiB active space, lazily demand-paged) so self-
+    // builds and large compilation batches never hit the former 2 GiB ceiling.
+    // Native CLI output and Node bootstrap share this budget for stage identity.
+    managedBytes: 17179869184,
     controlBytes: 65536,
     // Compiler syntax, bindings and index entries are predominantly small objects.
-    // Descriptor capacity must cover their count independently of heap bytes.
-    // Native self-build profiles reached the former 16M/64M caps before the
-    // heap could serve the next phase; this allows 96M small allocations.
-    allocationCapacity: 100663296,
+    // Descriptor capacity covers both their count and the 8 GiB old-space card
+    // table (130,023,424 dirty-card bytes).
+    allocationCapacity: 134217728,
     rootCapacity: 1048576,
     stackBytes: 268435456,
     report,

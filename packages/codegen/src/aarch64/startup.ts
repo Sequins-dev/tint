@@ -216,6 +216,9 @@ interface LocalReference {
 function uint(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
 }
+function uint64(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 281474976710655;
+}
 function align(value: number, alignment: number): number {
   return Math.ceil(value / alignment) * alignment;
 }
@@ -278,7 +281,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     page < 4096 ||
     page > 65536 ||
     (page & (page - 1)) !== 0 ||
-    !uint(request.managedBytes) ||
+    !uint64(request.managedBytes) ||
     request.managedBytes === 0 ||
     request.managedBytes % 16 !== 0 ||
     !uint(request.controlBytes) ||
@@ -424,7 +427,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
       nativeStackHeadroomBytes,
       Math.floor(request.stackBytes / 64) * 16,
     );
-  if (!uint(controlLength) || !uint(stackLength))
+  if (!uint64(controlLength) || !uint(stackLength))
     return { ok: false, error: "host memory policy exceeds region domain" };
   const instructions: Instruction[] = [],
     imports: NativeImportReference[] = [],

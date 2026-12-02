@@ -6,7 +6,11 @@ import {
   nativeContextDomainOffset,
   nativeContextManagedBaseOffset,
   nativeContextManagedLengthOffset,
+  nativeGenerationalCapacityLimit,
+  nativeGenerationalOldCapacityOffset,
+  nativeGenerationalOldTopOffset,
   nativeGenerationalStateWords,
+  nativeGenerationalYoungBaseOffset,
   nativeHeaderFlagsShift,
   nativeIdentityReleasableBaseOffset,
   nativeIdentityReleasableLengthOffset,
@@ -2561,13 +2565,19 @@ function emitHostCallSystem(
     emit({ op: "ldr", width: 32, rt: 9, rn: 12, offset: 0 });
     compareState(9, 10);
     requireState("ne");
-    emit({ op: "ldr", width: 32, rt: 17, rn: 12, offset: 28 });
+    emit({
+      op: "ldr",
+      width: 64,
+      rt: 17,
+      rn: 12,
+      offset: nativeGenerationalYoungBaseOffset,
+    });
     imm(10, 512);
     compareState(17, 10);
     requireState("cc");
     emit({
       op: "ubfm",
-      width: 32,
+      width: 64,
       rd: 10,
       rn: 17,
       immr: 0,
@@ -2576,10 +2586,22 @@ function emitHostCallSystem(
     imm(11, 0);
     compareState(10, 11);
     requireState("ne");
-    emit({ op: "ldr", width: 32, rt: 9, rn: 12, offset: 8 });
+    emit({
+      op: "ldr",
+      width: 64,
+      rt: 9,
+      rn: 12,
+      offset: nativeGenerationalOldCapacityOffset,
+    });
     compareState(9, 17);
     requireState("ne");
-    emit({ op: "ldr", width: 32, rt: 9, rn: 12, offset: 12 });
+    emit({
+      op: "ldr",
+      width: 64,
+      rt: 9,
+      rn: 12,
+      offset: nativeGenerationalOldTopOffset,
+    });
     compareState(9, 11);
     requireState("ne");
     emit({ op: "ldr", width: 32, rt: 9, rn: 12, offset: 4 });
@@ -2599,7 +2621,11 @@ function emitHostCallSystem(
       amount: 0,
       setFlags: false,
     });
-    imm(11, 0x7ffffff0);
+    imm64(
+      11,
+      nativeGenerationalCapacityLimit % 4294967296,
+      Math.floor(nativeGenerationalCapacityLimit / 4294967296),
+    );
     compareState(10, 11);
     requireState("hi");
     emit({

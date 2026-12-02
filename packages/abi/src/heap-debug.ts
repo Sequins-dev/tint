@@ -273,10 +273,10 @@ export function heapDebugDescriptorBytes(): Uint8Array {
   u32(heapDebugContextStateOffset, 56);
   u32(heapDebugStateYoungTopOffset, 0);
   u32(heapDebugStateYoungLimitOffset, 1);
-  u32(heapDebugStateYoungBaseOffset, 2);
-  u32(heapDebugStateOldTopOffset, 3);
+  u32(heapDebugStateYoungBaseOffset, 26);
+  u32(heapDebugStateOldTopOffset, 22);
   u32(heapDebugStateStartBitsOffset, 4);
-  u32(heapDebugStateOldCapacityOffset, 7);
+  u32(heapDebugStateOldCapacityOffset, 24);
   u32(heapDebugStateDirtyBitsOffset, 8);
   u32(heapDebugStateQueueCountOffset, 12);
   u32(heapDebugKindTotalOffset, heapDebugKinds.length);

@@ -2,7 +2,11 @@ import {
   nativeArrayDataOffset,
   nativeArrayLengthOffset,
   nativeContextDomainOffset,
+  nativeGenerationalCapacityLimit,
+  nativeGenerationalOldCapacityOffset,
+  nativeGenerationalOldTopOffset,
   nativeGenerationalStateWords,
+  nativeGenerationalYoungBaseOffset,
   nativeIdentityReleasableBaseOffset,
   nativeIdentityReleasableLengthOffset,
   nativeHeaderFlagsShift,
@@ -509,23 +513,45 @@ export function emitHostCall(request: HostCall): boolean {
       branch(emit, "b", invalid);
       emit({ op: "cmp", dst: { ...mem(10, 0), width: 32 }, src: imm(0) });
       branch(emit, "ne", invalid);
-      emit({ op: "cmp", dst: { ...mem(10, 12), width: 32 }, src: imm(0) });
+      emit({
+        op: "cmp",
+        dst: mem(10, nativeGenerationalOldTopOffset),
+        src: imm(0),
+      });
       branch(emit, "ne", invalid);
-      emit({ op: "mov", dst: word(8), src: { ...mem(10, 28), width: 32 } });
+      emit({
+        op: "mov",
+        dst: old,
+        src: mem(10, nativeGenerationalYoungBaseOffset),
+      });
       emit({ op: "cmp", dst: old, src: imm(512) });
       branch(emit, "b", invalid);
       emit({ op: "test", dst: old, src: imm(511) });
       branch(emit, "ne", invalid);
-      emit({ op: "cmp", dst: { ...mem(10, 8), width: 32 }, src: word(8) });
+      emit({
+        op: "cmp",
+        dst: mem(10, nativeGenerationalOldCapacityOffset),
+        src: old,
+      });
       branch(emit, "ne", invalid);
       emit({ op: "mov", dst: word(9), src: { ...mem(10, 4), width: 32 } });
       emit({ op: "cmp", dst: young, src: imm(16) });
       branch(emit, "b", invalid);
       emit({ op: "test", dst: young, src: imm(7) });
       branch(emit, "ne", invalid);
+      emit({ op: "cmp", dst: young, src: imm(0x7ffffff0) });
+      branch(emit, "a", invalid);
       emit({ op: "mov", dst: rax, src: old });
       emit({ op: "add", dst: rax, src: young });
-      emit({ op: "cmp", dst: rax, src: imm(0x7ffffff0) });
+      emit({
+        op: "mov",
+        dst: rdx,
+        src: bits(
+          nativeGenerationalCapacityLimit % 4294967296,
+          Math.floor(nativeGenerationalCapacityLimit / 4294967296),
+        ),
+      });
+      emit({ op: "cmp", dst: rax, src: rdx });
       branch(emit, "a", invalid);
       emit({ op: "cmp", dst: rax, src: mem(11, managedLengthOffset) });
       branch(emit, "a", invalid);

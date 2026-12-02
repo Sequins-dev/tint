@@ -38,6 +38,7 @@ import {
   nativeGcEpochWord,
   nativeGenerationalLargeObjectOffset,
   nativeGenerationalNurseryAddressOffset,
+  nativeGenerationalOldTopOffset,
   nativeStackMapFooterMagic,
   nativeStackMapRegistryOffset,
   nativeStackLimitOffset,
@@ -7380,7 +7381,11 @@ export function emitModule(
     branch(emit, "e", done);
     emit({ op: "mov", dst: rax, src: gpr(9) });
     emit({ op: "sub", dst: rax, src: mem(7, managedBaseOffset) });
-    emit({ op: "mov", dst: word(10), src: { ...mem(11, 12), width: 32 } });
+    emit({
+      op: "mov",
+      dst: gpr(10),
+      src: mem(11, nativeGenerationalOldTopOffset),
+    });
     emit({ op: "cmp", dst: rax, src: gpr(10) });
     branch(emit, "ae", done);
     emit({ op: "mov", dst: gpr(10), src: rax });

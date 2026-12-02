@@ -392,3 +392,29 @@ test(
     }
   },
 );
+
+test("generational heaps above 4 GiB allocate, collect, and preserve live graphs natively", () => {
+  // 8 GiB virtual mapping (4 GiB active semispace, above the former 2 GiB cap).
+  // Untouched pages stay lazily demand-paged so RSS stays small.
+  const source = `interface Cell { value: number; next: Cell | undefined; }
+export function run(): number {
+  let head: Cell | undefined = undefined;
+  for (let i = 0; i < 200; i++) head = { value: i, next: head };
+  // Large-object allocations go directly to old space and exercise write barriers.
+  const large: number[] = [];
+  for (let i = 0; i < 4096; i++) large.push(i);
+  let sum = 0;
+  let cursor = head;
+  while (cursor !== undefined) {
+    sum += cursor.value;
+    cursor = cursor.next;
+  }
+  return sum === 19900 && large.length === 4096 && large[4095] === 4095 ? 42 : 1;
+}`;
+  verifyHostedFixture(source, "large-managed-heap-8gib", [], [], [], [], {
+    runtimeEntry: "initializeGenerationalRuntime",
+    managedBytes: 8589934592,
+    allocationCapacity: 67108864,
+    rootCapacity: 65536,
+  });
+});
