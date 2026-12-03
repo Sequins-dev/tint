@@ -341,8 +341,7 @@ export function installDataViewIntrinsics(
       }
       return (sign | (exp32 << 23) | mantissa) >>> 0;
     }
-    if (exp32 < -24) return sign >>> 0;
-    if (exp32 === -24) return (sign | (fracHi !== 0 || lo !== 0 ? 1 : 0)) >>> 0;
+    if (exp32 < -23) return sign >>> 0;
     const sig24 = 0x800000 | (fracHi << 3) | (lo >>> 29);
     const rem29 = lo & 0x1fffffff;
     const shift = 1 - exp32;

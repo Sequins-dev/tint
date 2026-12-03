@@ -27,6 +27,7 @@ declare module "node:process" {
   export const argv: string[];
   export const argv0: string;
   export const execPath: string;
+  export const env: Record<string, string | undefined>;
   export const arch: string;
   export const platform: string;
   export const pid: number;
@@ -43,6 +44,7 @@ declare module "node:process" {
     argv: typeof argv;
     argv0: typeof argv0;
     execPath: typeof execPath;
+    env: typeof env;
     arch: typeof arch;
     platform: typeof platform;
     pid: typeof pid;

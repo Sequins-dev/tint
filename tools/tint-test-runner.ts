@@ -129,8 +129,8 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
   let compileConcurrency = 1;
   let maxBundleFiles = 64;
   let bundleMode: "per-package" | "pack" = "per-package";
-  let managedBytes = 268435456;
-  let allocationCapacity = 4194304;
+  let managedBytes = 1073741824;
+  let allocationCapacity = 16777216;
   let rootCapacity = 131072;
   let stackBytes = 8388608;
   let optimization: "none" | "basic" | "compact" = "none";
