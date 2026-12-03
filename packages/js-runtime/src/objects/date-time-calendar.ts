@@ -35,59 +35,89 @@ export function createDateTimeCalendarProfile(
   if (profile === undefined) throw "DATE_TIME_CALENDAR_PROFILE_INVARIANT";
   return { locale: matched, calendar, groups: profile.split(",") };
 }
-function groupData(profile: DateTimeCalendarProfile, group: string): string {
-  const names: readonly string[] = [
-    "styles",
-    "patterns",
-    "intervals",
-    "months",
-    "days",
-    "eras",
-    "dayPeriods",
-    "cyclicYears",
-    "leapMonths",
-    "appendItems",
-  ];
-  const index = names.indexOf(group);
-  if (index < 0) throw "DATE_TIME_CALENDAR_GROUP_INVARIANT";
-  const id = profile.groups[index];
-  if (id === undefined) throw "DATE_TIME_CALENDAR_GROUP_ID_INVARIANT";
-  const data = localeTableValue(dateTimeCalendarFields(), id);
-  if (data === undefined) throw "DATE_TIME_CALENDAR_FIELD_INVARIANT";
-  return data;
+const calendarGroupNames: readonly string[] = [
+  "styles",
+  "patterns",
+  "intervals",
+  "months",
+  "days",
+  "eras",
+  "dayPeriods",
+  "cyclicYears",
+  "leapMonths",
+  "appendItems",
+];
+
+interface ParsedCalendarGroup {
+  readonly map: Map<string, string>;
+  readonly entries: readonly DateTimeCalendarEntry[];
 }
+
+const parsedCalendarGroups = new Map<string, ParsedCalendarGroup>();
+
 function entryText(id: string): string {
   const value = localeTableValue(dateTimeCalendarStrings(), id);
   if (value === undefined) throw "DATE_TIME_CALENDAR_TEXT_INVARIANT";
   return value;
 }
+
+function parsedGroup(
+  profile: DateTimeCalendarProfile,
+  group: string,
+): ParsedCalendarGroup {
+  const index = calendarGroupNames.indexOf(group);
+  if (index < 0) throw "DATE_TIME_CALENDAR_GROUP_INVARIANT";
+  const id = profile.groups[index];
+  if (id === undefined) throw "DATE_TIME_CALENDAR_GROUP_ID_INVARIANT";
+  const cached = parsedCalendarGroups.get(id);
+  if (cached !== undefined) return cached;
+  const data = localeTableValue(dateTimeCalendarFields(), id);
+  if (data === undefined) throw "DATE_TIME_CALENDAR_FIELD_INVARIANT";
+  const map = new Map<string, string>(),
+    entries: DateTimeCalendarEntry[] = [];
+  if (data !== "") {
+    let pos = 0;
+    const len = data.length;
+    while (pos <= len) {
+      let comma = data.indexOf(",", pos);
+      if (comma === -1) comma = len;
+      const split = data.indexOf(":", pos);
+      const entryKey =
+        split !== -1 && split < comma
+          ? data.slice(pos, split)
+          : data.slice(pos, comma);
+      const textId =
+        split !== -1 && split < comma ? data.slice(split + 1, comma) : "";
+      const resolved = entryText(textId);
+      if (!map.has(entryKey)) map.set(entryKey, resolved);
+      entries.push({ key: entryKey, value: resolved });
+      if (comma === len) break;
+      pos = comma + 1;
+    }
+  }
+  const built: ParsedCalendarGroup = { map, entries };
+  parsedCalendarGroups.set(id, built);
+  return built;
+}
+
 export function dateTimeCalendarValue(
   profile: DateTimeCalendarProfile,
   group: string,
   key: string,
 ): string | undefined {
-  for (const entry of groupData(profile, group).split(",")) {
-    if (entry === undefined) throw "DATE_TIME_CALENDAR_ENTRY_INVARIANT";
-    const split = entry.indexOf(":");
-    if (entry.slice(0, split) === key) return entryText(entry.slice(split + 1));
-  }
-  return undefined;
+  return parsedGroup(profile, group).map.get(key);
 }
 /** Fresh entries let matching engines order candidates without mutating data. */
 export function dateTimeCalendarEntries(
   profile: DateTimeCalendarProfile,
   group: string,
 ): DateTimeCalendarEntry[] {
-  const data = groupData(profile, group),
+  const entries = parsedGroup(profile, group).entries,
     result: DateTimeCalendarEntry[] = [];
-  if (data === "") return result;
-  for (const entry of data.split(",")) {
-    if (entry === undefined) throw "DATE_TIME_CALENDAR_ENTRY_INVARIANT";
-    const split = entry.indexOf(":");
-    result.push({
-      key: entry.slice(0, split),
-      value: entryText(entry.slice(split + 1)),
-    });
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry !== undefined)
+      result.push({ key: entry.key, value: entry.value });
   }
   return result;
 }

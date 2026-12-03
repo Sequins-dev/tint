@@ -48,28 +48,48 @@ export function createUnitFormatProfile(
     throw "UNIT_FORMAT_PROFILE_SHAPE_INVARIANT";
   return { locale: matched, units, digital, lists };
 }
+const parsedUnitFields = new Map<string, Map<string, string>>();
+
+function unitFieldMap(id: string): Map<string, string> {
+  const cached = parsedUnitFields.get(id);
+  if (cached !== undefined) return cached;
+  const row = localeTableValue(unitFormatFields, id);
+  if (row === undefined) throw "UNIT_FORMAT_PROFILE_INVARIANT";
+  const map = new Map<string, string>();
+  if (row !== "") {
+    let pos = 0;
+    const len = row.length;
+    while (pos <= len) {
+      let comma = row.indexOf(",", pos);
+      if (comma === -1) comma = len;
+      const split = row.indexOf(":", pos);
+      if (split !== -1 && split < comma) {
+        const entryKey = row.slice(pos, split);
+        if (!map.has(entryKey)) {
+          const result = localeTableValue(
+            unitFormatStrings,
+            row.slice(split + 1, comma),
+          );
+          if (result === undefined) throw "UNIT_FORMAT_TEXT_INVARIANT";
+          map.set(entryKey, result);
+        }
+      }
+      if (comma === len) break;
+      pos = comma + 1;
+    }
+  }
+  parsedUnitFields.set(id, map);
+  return map;
+}
+
 function value(
   profile: UnitFormatProfile,
   group: number,
   key: string,
 ): string | undefined {
   const id =
-      group === 0
-        ? profile.units
-        : group === 1
-          ? profile.digital
-          : profile.lists,
-    row = localeTableValue(unitFormatFields, id);
-  if (row === undefined) throw "UNIT_FORMAT_PROFILE_INVARIANT";
-  for (const entry of row.split(",")) {
-    if (entry === undefined) throw "UNIT_FORMAT_ENTRY_INVARIANT";
-    const split = entry.indexOf(":");
-    if (entry.slice(0, split) !== key) continue;
-    const result = localeTableValue(unitFormatStrings, entry.slice(split + 1));
-    if (result === undefined) throw "UNIT_FORMAT_TEXT_INVARIANT";
-    return result;
-  }
-  return undefined;
+    group === 0 ? profile.units : group === 1 ? profile.digital : profile.lists;
+  return unitFieldMap(id).get(key);
 }
 export function unitFormatPattern(
   profile: UnitFormatProfile,

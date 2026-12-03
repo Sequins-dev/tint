@@ -34,35 +34,56 @@ export function createDateTimeZoneProfile(
     throw "DATE_TIME_ZONE_PROFILE_INVARIANT";
   return { locale: matched, groups: profile.split(","), dayPeriods };
 }
+const zoneGroupNames: readonly string[] = [
+  "formats",
+  "zones",
+  "metazones",
+  "countries",
+];
+const parsedZoneFields = new Map<string, Map<string, string>>();
+
+function zoneFieldMap(id: string): Map<string, string> {
+  const cached = parsedZoneFields.get(id);
+  if (cached !== undefined) return cached;
+  const field = localeTableValue(dateTimeZoneFields(), id);
+  if (field === undefined) throw "DATE_TIME_ZONE_FIELD_INVARIANT";
+  const map = new Map<string, string>();
+  if (field !== "") {
+    let pos = 0;
+    const len = field.length;
+    while (pos <= len) {
+      let comma = field.indexOf(",", pos);
+      if (comma === -1) comma = len;
+      const split = field.indexOf(":", pos);
+      if (split !== -1 && split < comma) {
+        const entryKey = field.slice(pos, split);
+        if (!map.has(entryKey)) {
+          const text = localeTableValue(
+            dateTimeZoneStrings(),
+            field.slice(split + 1, comma),
+          );
+          if (text === undefined) throw "DATE_TIME_ZONE_TEXT_INVARIANT";
+          map.set(entryKey, text);
+        }
+      }
+      if (comma === len) break;
+      pos = comma + 1;
+    }
+  }
+  parsedZoneFields.set(id, map);
+  return map;
+}
+
 export function dateTimeZoneValue(
   profile: DateTimeZoneProfile,
   group: string,
   key: string,
 ): string | undefined {
-  const names: readonly string[] = [
-      "formats",
-      "zones",
-      "metazones",
-      "countries",
-    ],
-    index = names.indexOf(group);
+  const index = zoneGroupNames.indexOf(group);
   if (index < 0) throw "DATE_TIME_ZONE_GROUP_INVARIANT";
   const id = profile.groups[index];
   if (id === undefined) throw "DATE_TIME_ZONE_GROUP_ID_INVARIANT";
-  const field = localeTableValue(dateTimeZoneFields(), id);
-  if (field === undefined) throw "DATE_TIME_ZONE_FIELD_INVARIANT";
-  for (const entry of field.split(",")) {
-    if (entry === undefined) throw "DATE_TIME_ZONE_ENTRY_INVARIANT";
-    const split = entry.indexOf(":");
-    if (entry.slice(0, split) !== key) continue;
-    const text = localeTableValue(
-      dateTimeZoneStrings(),
-      entry.slice(split + 1),
-    );
-    if (text === undefined) throw "DATE_TIME_ZONE_TEXT_INVARIANT";
-    return text;
-  }
-  return undefined;
+  return zoneFieldMap(id).get(key);
 }
 /** CLDR naming identity is separate from the provider's public IANA identity. */
 export function dateTimeZoneCanonicalName(zone: string): string | undefined {
