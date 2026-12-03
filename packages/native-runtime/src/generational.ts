@@ -339,8 +339,8 @@ export function initializeGenerationalRuntime(
   function collect(forceMajor: boolean): boolean {
     if (exhausted) return false;
     // The number-string and string-split caches are never traced: drop them.
-    allocation[nativeNumberStringCacheWord] = 0;
-    allocation[nativeStringSplitCacheWord] = 0;
+    writeState64(allocation, nativeNumberStringCacheWord, 0);
+    writeState64(allocation, nativeStringSplitCacheWord, 0);
     allocation[nativeGcEpochWord] =
       ((allocation[nativeGcEpochWord] ?? 0) + 1) >>> 0;
     const youngTop = allocation[0] ?? 0,

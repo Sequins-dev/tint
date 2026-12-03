@@ -414,10 +414,29 @@ export function run(): number {
     sum += cursor.value;
     cursor = cursor.next;
   }
+  // Exercise both the number-string cache and string-split cache with nursery
+  // offsets above 4 GiB (each cache table is allocated in the nursery and
+  // stored as a 64-bit managed offset in the allocation state block).
+  let numHits = 0;
+  for (let round = 0; round < 4; round++) {
+    for (let i = 0; i < 64; i++) {
+      if (String(i) === String(i)) numHits++;
+    }
+  }
+  const csv = "alpha,beta,gamma,delta";
+  let splitHits = 0;
+  for (let round = 0; round < 8; round++) {
+    const parts = csv.split(",");
+    if (parts.length === 4 && parts[0] === "alpha" && parts[3] === "delta") {
+      splitHits++;
+    }
+  }
   return sum === 19900 &&
     large.length === 4096 &&
     large[4095] === 4095 &&
-    (medium[0] ?? 0) + (medium[65535] ?? 0) === 42
+    (medium[0] ?? 0) + (medium[65535] ?? 0) === 42 &&
+    numHits === 256 &&
+    splitHits === 8
     ? 42
     : 1;
 }`;

@@ -10,8 +10,9 @@ export const nativeGenerationalNurseryAddressOffset = 64;
  * allocator's policy compares against it instead of deriving it. */
 export const nativeGenerationalLargeObjectOffset = 72;
 /** The generational state block's minimum length in uint32 words, through the
- * 64-bit old-space offsets (words 22..27); publication rejects a shorter block. */
-export const nativeGenerationalStateWords = 28;
+ * 64-bit old-space offsets (words 22..27) and 64-bit string-cache offsets
+ * (words 28..31); publication rejects a shorter block. */
+export const nativeGenerationalStateWords = 32;
 /** Byte offset in the generational allocation state block of old-space top
  * (u64, words 22..23), old-space capacity (u64, words 24..25), and young-space
  * base offset from managed base (u64, words 26..27). */
@@ -471,24 +472,24 @@ export const nativeStringOneByteHeader = 281474976710657;
  * bits of its truncation (saturating) plus its bits' low 32-bit word and
  * that word's upper 24 bits: like V8's index of a small integer by its low
  * bits, consecutive integers below 2^21, whose low words are zero, take
- * consecutive entries and never evict each other. Word
- * nativeNumberStringCacheWord of the published allocation state (context
- * +56) holds the table's managed offset, 0 when there is none. The table
- * is a one-byte string object whose units are those pairs; the first store
- * after a collection allocates it. Every collection clears the word before
- * tracing, so the table is never traced, and it and any string only it
- * references die there: no entry outlives a move, and nothing is retained
- * across collections. */
-export const nativeNumberStringCacheWord = 15;
+ * consecutive entries and never evict each other. The 64-bit slot starting at
+ * word nativeNumberStringCacheWord (words 28..29, offset 112) of the published
+ * allocation state (context +56) holds the table's 64-bit managed offset, 0
+ * when there is none. The table is a one-byte string object whose units are
+ * those pairs; the first store after a collection allocates it. Every
+ * collection clears both words before tracing, so the table is never traced,
+ * and it and any string only it references die there: no entry outlives a
+ * move, and nothing is retained across collections. */
+export const nativeNumberStringCacheWord = 28;
 export const nativeNumberStringCacheEntries = 256;
 /** The string-split cache (V8's StringSplitCache): a direct-mapped table of
  * nativeStringSplitCacheEntries 32-byte entries (string pointer, separator
- * pointer, immutable snapshot list pointer, 0). Word
- * nativeStringSplitCacheWord of the published allocation state holds the
- * table's managed offset (0 when none); every collection clears the word
- * before tracing so nothing is retained across collections or outlives a
- * move. */
-export const nativeStringSplitCacheWord = 19;
+ * pointer, immutable snapshot list pointer, 0). The 64-bit slot starting at
+ * word nativeStringSplitCacheWord (words 30..31, offset 120) of the published
+ * allocation state holds the table's 64-bit managed offset (0 when none);
+ * every collection clears both words before tracing so nothing is retained
+ * across collections or outlives a move. */
+export const nativeStringSplitCacheWord = 30;
 export const nativeStringSplitCacheEntries = 16;
 /** Monotonic uint32 counter incremented at every moving collection so address-
  * hashed collections can detect reference movement and rehash in place. */
