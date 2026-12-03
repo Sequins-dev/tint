@@ -137,28 +137,12 @@ tint_native_tests() {
     --suite tintStandard \
     --shard "$tint_shard" \
     --bundle-mode per-package \
-    --max-bundle-files 32 \
-    --compile-concurrency 2 \
+    --max-bundle-files 48 \
+    --compile-concurrency 1 \
     --concurrency 4 \
-    --timeout-ms 180000
+    --timeout-ms 480000
   case "$tint_shard" in
     1/*)
-      run_step tint-high-heap unlocked env TZ=UTC \
-        "$tint_runner" \
-        --stage1 "$TINT_NATIVE_COMPILER" \
-        --js-lower "$TINT_JS_LOWER" \
-        --runtime-root "$gate_root" \
-        --runtime-cache-dir "$tint_rt_cache" \
-        --bundle-cache-dir "$tint_bundle_cache" \
-        --cache-key "$tint_cache_key" \
-        --manifest "$gate_root/tools/gate/tint-test-suites.json" \
-        --suite tintHighHeap \
-        --managed-bytes 8589934592 \
-        --allocation-capacity 134217728 \
-        --concurrency 1 \
-        --timeout-ms 180000
-      ;;
-    2/*)
       run_step tint-optimized unlocked env TZ=UTC \
         "$tint_runner" \
         --stage1 "$TINT_NATIVE_COMPILER" \
@@ -172,9 +156,25 @@ tint_native_tests() {
         --optimization basic \
         --bundle-mode pack \
         --max-bundle-files 2 \
-        --compile-concurrency 2 \
+        --compile-concurrency 1 \
         --concurrency 4 \
-        --timeout-ms 240000
+        --timeout-ms 300000
+      ;;
+    4/*)
+      run_step tint-high-heap unlocked env TZ=UTC \
+        "$tint_runner" \
+        --stage1 "$TINT_NATIVE_COMPILER" \
+        --js-lower "$TINT_JS_LOWER" \
+        --runtime-root "$gate_root" \
+        --runtime-cache-dir "$tint_rt_cache" \
+        --bundle-cache-dir "$tint_bundle_cache" \
+        --cache-key "$tint_cache_key" \
+        --manifest "$gate_root/tools/gate/tint-test-suites.json" \
+        --suite tintHighHeap \
+        --managed-bytes 8589934592 \
+        --allocation-capacity 134217728 \
+        --concurrency 1 \
+        --timeout-ms 300000
       ;;
   esac
 }

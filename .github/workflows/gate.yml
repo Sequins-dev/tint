@@ -241,7 +241,7 @@ jobs:
           TINT_CI_RUNTIME_CACHE_DIR: ${{ runner.temp }}/tint-test-cache/rt-cache
           TINT_CI_BUNDLE_CACHE_DIR: ${{ runner.temp }}/tint-test-cache/bundles
       - name: Save Tint test bundle cache
-        if: inputs.workspace-sources-sha256 != '' && steps.tint-bundle-cache.outputs.cache-hit != 'true'
+        if: always() && inputs.workspace-sources-sha256 != '' && steps.tint-bundle-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:

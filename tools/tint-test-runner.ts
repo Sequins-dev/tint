@@ -1266,6 +1266,13 @@ async function main(): Promise<void> {
     let filesPassed = 0;
     let filesFailed = 0;
 
+    const formatFailureReason = (res: FileRunResult): string =>
+      res.compileError !== undefined
+        ? `compile error: ${res.compileError}`
+        : res.timedOut
+          ? `timed out after ${options.timeoutMs}ms`
+          : `exit=${String(res.status)} signal=${String(res.signal)}`;
+
     for (const res of allResults) {
       totalTests += res.tests;
       totalSuites += res.suites;
@@ -1280,13 +1287,9 @@ async function main(): Promise<void> {
         }
       } else {
         filesFailed++;
-        const reason =
-          res.compileError !== undefined
-            ? `compile error: ${res.compileError}`
-            : res.timedOut
-              ? `timed out after ${options.timeoutMs}ms`
-              : `exit=${String(res.status)} signal=${String(res.signal)}`;
-        console.log(`✖ ${res.file} (${reason}, ${res.durationMs}ms)`);
+        console.log(
+          `✖ ${res.file} (${formatFailureReason(res)}, ${res.durationMs}ms)`,
+        );
         if (
           res.output !== undefined &&
           res.output.length > 0 &&
@@ -1335,6 +1338,22 @@ async function main(): Promise<void> {
           2,
         ) + "\n",
       );
+    }
+
+    if (filesFailed > 0) {
+      console.log(`# failed files (${filesFailed}):`);
+      let printed = 0;
+      for (const res of allResults) {
+        if (res.ok) continue;
+        printed++;
+        if (printed > 12) {
+          console.log(`#   ... and ${filesFailed - 12} more`);
+          break;
+        }
+        console.log(
+          `#   ✖ ${res.file} (${formatFailureReason(res)}, ${res.durationMs}ms)`,
+        );
+      }
     }
 
     console.log(
