@@ -129,10 +129,10 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
   let compileConcurrency = 1;
   let maxBundleFiles = 64;
   let bundleMode: "per-package" | "pack" = "per-package";
-  let managedBytes = 1073741824;
-  let allocationCapacity = 16777216;
-  let rootCapacity = 131072;
-  let stackBytes = 8388608;
+  let managedBytes = 2147483648;
+  let allocationCapacity = 33554432;
+  let rootCapacity = 262144;
+  let stackBytes = 67108864;
   let optimization: "none" | "basic" | "compact" = "none";
   let workers = 0;
   const testNamePatterns: string[] = [];
