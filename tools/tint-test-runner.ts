@@ -77,9 +77,12 @@ interface BatchCompileResult {
 
 function isNodeRuntime(): boolean {
   const proc = process as unknown as {
-    readonly versions?: { readonly node?: unknown };
+    readonly versions?: { readonly node?: unknown; readonly tint?: unknown };
   };
-  return typeof proc.versions?.node === "string";
+  return (
+    typeof proc.versions?.tint !== "string" &&
+    typeof proc.versions?.node === "string"
+  );
 }
 
 function readEnv(name: string): string | undefined {
