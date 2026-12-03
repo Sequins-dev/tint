@@ -375,10 +375,14 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     emit({ op: "mov", dst: mem(12, threadArgumentOffset), src: rdx });
     emit({ op: "mov", dst: mem(12, threadModeOffset), src: gpr(1) });
   }
+  const heapMapFlags =
+    host.executableMemory?.kind === "linux-dual-mapping"
+      ? host.executableMemory.reservationFlags
+      : host.anonymousPrivateFlags;
   emit({ op: "xor", dst: edi, src: edi });
   mappingLength();
   emit({ op: "mov", dst: edx, src: imm(3) }); // PROT_READ | PROT_WRITE
-  emit({ op: "mov", dst: word(1), src: imm(host.anonymousPrivateFlags) });
+  emit({ op: "mov", dst: word(1), src: imm(heapMapFlags) });
   emit({ op: "mov", dst: word(8), src: imm(-1) });
   emit({ op: "xor", dst: word(9), src: word(9) });
   call(host.symbolPrefix + "mmap");

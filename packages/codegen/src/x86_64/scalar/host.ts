@@ -1082,10 +1082,14 @@ export function emitHostCall(request: HostCall): boolean {
       }
       if (mapping || release) {
         emit({ op: "mov", dst: edx, src: imm(3) });
+        const mapFlags =
+          policy.executableMemory?.kind === "linux-dual-mapping"
+            ? policy.executableMemory.reservationFlags
+            : policy.anonymousPrivateFlags;
         emit({
           op: "mov",
           dst: word(1),
-          src: imm(policy.anonymousPrivateFlags | (release ? (fixed ?? 0) : 0)),
+          src: imm(mapFlags | (release ? (fixed ?? 0) : 0)),
         });
         emit({ op: "mov", dst: word(8), src: imm(-1) });
         emit({ op: "xor", dst: word(9), src: word(9) });

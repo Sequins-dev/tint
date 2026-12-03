@@ -3804,8 +3804,13 @@ function emitHostCallPosix(
       condition: "ls",
       displacement: (instructions.length - insideManaged) * 4,
     });
+    const execMem = host().executableMemory;
+    const releaseFlags =
+      execMem?.kind === "linux-dual-mapping"
+        ? execMem.reservationFlags
+        : host().anonymousPrivateFlags;
     imm(2, 3);
-    imm(3, host().anonymousPrivateFlags | fixed);
+    imm(3, releaseFlags | fixed);
     imm(4, 0xffffffff);
     imm(5, 0);
     symbol = "mmap";
