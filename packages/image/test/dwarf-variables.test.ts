@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildDebugInfo, type DebugRequest } from "@tint/image/dwarf";
-import { buildAArch64Executable } from "../../../tools/aarch64-executable.ts";
+import { buildAArch64Executable } from "./support/aarch64-executable.ts";
 import {
   decodeInfo,
   decodeLocations,
