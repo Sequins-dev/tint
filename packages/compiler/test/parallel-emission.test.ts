@@ -249,6 +249,7 @@ test("parallel emission wire messages round-trip init, job, reply, and error pay
       pageAlignedCode: true,
       closedRoots: [42],
       workerFunctions: new Set(["worker_a", "worker_b"]),
+      fastEmission: true,
     },
     ranges: [
       { first: 0, end: 10 },
@@ -265,6 +266,7 @@ test("parallel emission wire messages round-trip init, job, reply, and error pay
   assert.equal(decodedInit.options.linearAllocation, true);
   assert.equal(decodedInit.options.generationalBarriers, true);
   assert.equal(decodedInit.options.pageAlignedCode, true);
+  assert.equal(decodedInit.options.fastEmission, true);
   assert.deepEqual(decodedInit.options.closedRoots, [42]);
   assert.deepEqual(
     [...(decodedInit.options.workerFunctions ?? [])],

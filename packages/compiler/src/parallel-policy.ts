@@ -735,7 +735,8 @@ export function encodeInitMessage(payload: WorkerInitPayload): Uint8Array {
     (options.forceFarReach === true ? 2 : 0) |
     (options.farAddresses === false ? 4 : 0) |
     (options.closedRoots !== undefined ? 8 : 0) |
-    (options.workerFunctions !== undefined ? 16 : 0);
+    (options.workerFunctions !== undefined ? 16 : 0) |
+    (options.fastEmission === true ? 32 : 0);
   writeByte(writer, optionFlags);
   writeByte(writer, optionFlags2);
   if (options.closedRoots !== undefined)
@@ -801,6 +802,7 @@ export function decodeInitMessage(bytes: Uint8Array): WorkerInitPayload {
     farAddresses: (optionFlags2 & 4) !== 0 ? false : undefined,
     ...(closedRoots === undefined ? {} : { closedRoots }),
     ...(workerFunctions === undefined ? {} : { workerFunctions }),
+    ...((optionFlags2 & 32) !== 0 ? { fastEmission: true } : {}),
   };
   return {
     wireBase,

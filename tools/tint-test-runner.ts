@@ -630,7 +630,12 @@ function compileBatchAsync(
     stageArgs.push("--runtime-cache-dir", options.runtimeCacheDir);
   }
   if (options.workers > 0) {
-    stageArgs.push("--workers", String(options.workers));
+    stageArgs.push(
+      "--workers",
+      String(options.workers),
+      "--worker-heap-mb",
+      "2048",
+    );
   }
   const spillDir = batchPath + ".spill";
   mkdirSync(spillDir, { recursive: true });
@@ -710,7 +715,12 @@ function compileBatch(
     stageArgs.push("--runtime-cache-dir", options.runtimeCacheDir);
   }
   if (options.workers > 0) {
-    stageArgs.push("--workers", String(options.workers));
+    stageArgs.push(
+      "--workers",
+      String(options.workers),
+      "--worker-heap-mb",
+      "2048",
+    );
   }
   const spillDir = batchPath + ".spill";
   mkdirSync(spillDir, { recursive: true });

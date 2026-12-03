@@ -252,7 +252,7 @@ case "$job" in
           --managed-bytes 68719475712 \
           --allocation-capacity 536870912 \
           --stack-bytes 33554432 \
-          ${runner_workers:+--workers "$runner_workers"}
+          ${runner_workers:+--workers "$runner_workers" --worker-heap-mb 2048}
         chmod +x "$gate_output/tint-test-runner"
         runner_sha=$(sha256 "$gate_output/tint-test-runner")
         if [ -n "${TINT_CI_TEST_RUNNER_CACHE_DIR:-}" ]; then

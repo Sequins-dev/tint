@@ -1064,6 +1064,8 @@ export interface EmissionOptions {
   readonly signatureRoots?: readonly number[] | undefined;
   /** Start from these forms (see EmissionFormHints). */
   readonly formHints?: EmissionFormHints | undefined;
+  /** Skip optional codegen optimization analyses (`--optimization none`). */
+  readonly fastEmission?: boolean | undefined;
   /** Diagnostics: each throw origin (throw terminator) calls the hosted
    * image's trace-capture routine (see NativeModule.startupCalls). */
   readonly throwTraces?: boolean | undefined;
@@ -1185,23 +1187,34 @@ function initialBranchForms(
 ): BranchForms {
   // Single-instruction local addresses only pay off below ADR's 1 MiB reach;
   // larger modules start with the four-instruction form instead of retrying.
+  // In fastEmission mode (--optimization none), also predict BL's 128 MiB call
+  // reach and single-function 1 MiB conditional-branch reach so large bundles
+  // finish on attempt 1 without a whole-module retry.
+  const fastEmission = options.fastEmission === true;
+  const fastCompactCallInstructions = 1200000;
+  const fastCompactBranchInstructions = 16384;
   let size = 0;
-  if (options.compactAddresses === undefined)
+  const longBranches = new Set<number>();
+  if (options.compactAddresses === undefined || fastEmission)
     for (let id = 0; id < module.functions.length; id++) {
-      if (size >= compactAddressInstructions) break;
+      if (!fastEmission && size >= compactAddressInstructions) break;
       if (module.functions[id] === undefined) continue;
       const fn = bodies.get(id);
+      let fnSize = 0;
       try {
         for (const block of fn.blocks)
-          size += 1 + (block?.instructions.length ?? 0);
+          fnSize += 1 + (block?.instructions.length ?? 0);
       } finally {
         bodies.release(id);
       }
+      size += fnSize;
+      if (fastEmission && fnSize >= fastCompactBranchInstructions)
+        longBranches.add(id);
     }
   const forms: BranchForms = {
-    calls: true,
+    calls: !fastEmission || size < fastCompactCallInstructions,
     addresses: options.compactAddresses ?? size < compactAddressInstructions,
-    longBranches: new Set(),
+    longBranches,
     longAddresses: new Set(),
     islands: new Set(),
     far: options.farAddresses === true || options.forceFarReach === true,
@@ -1344,17 +1357,6 @@ export function openPreparedEmission(
     return { kind: "done", emission: prepAttempt.emission };
   if (prepAttempt.kind !== "prepared") throw "prepared emission invariant";
   const prepared = prepAttempt.preparation;
-  if (prepared.hasForeignCallbacks === true)
-    return {
-      kind: "done",
-      emission: emitPreparedSerial(
-        prepared,
-        bodies,
-        options,
-        initialForms,
-        facts,
-      ),
-    };
   beforePack?.();
   let packed: PackedPreparation | undefined = packPreparationWithIndex(
     prepared,
@@ -3054,6 +3056,7 @@ function emitModuleForms(
   reusedPreparation?: Preparation,
 ): EmissionAttempt {
   /** An analysis work limit: unlimited for ahead-of-time builds. */
+  const fastEmission = options.fastEmission === true;
   const work = (limit: number): number =>
     options.unboundedAnalysis === true ? Number.MAX_SAFE_INTEGER : limit;
   const analysisLimit = options.analysisLimit;
@@ -5799,8 +5802,7 @@ function emitModuleForms(
         hasResultDiscard = false,
         hasTypeErrors = false,
         hasPlainErrors = false,
-        hasReferenceErrors = false,
-        hasForeignCallbacks = false;
+        hasReferenceErrors = false;
       for (const header of module.functions) {
         if (header === undefined) throw "feature function invariant";
         const fn = bodies.get(header.id);
@@ -5837,18 +5839,7 @@ function emitModuleForms(
                 if (op.kind === "error-new" && op.error === "Error")
                   hasPlainErrors = true;
                 if (op.error === "ReferenceError") hasReferenceErrors = true;
-              } else if (
-                op.kind === "c-call" &&
-                (op.call.mayCallback === true ||
-                  op.call.callbacks !== undefined ||
-                  op.call.directCallbacks !== undefined)
-              )
-                hasForeignCallbacks = true;
-              else if (
-                op.kind === "c-memory" &&
-                op.access.callback !== undefined
-              )
-                hasForeignCallbacks = true;
+              }
             }
           }
         } finally {
@@ -5993,13 +5984,13 @@ function emitModuleForms(
         !module.functions.some((fn) => fn.environment !== undefined);
       const wordReturns =
         facts.wordReturns ??
-        (stableSlots
+        (!fastEmission && stableSlots
           ? provenWordReturns(module, work(10000000), work(1000000), bodies)
           : new Uint8Array(module.functions.length));
       facts.wordReturns = wordReturns;
       if (!facts.wordArgumentsKnown) {
         facts.wordArguments =
-          stableSlots && closedRoots !== undefined
+          !fastEmission && stableSlots && closedRoots !== undefined
             ? provenWordArguments(
                 module,
                 closedRoots,
@@ -6013,7 +6004,7 @@ function emitModuleForms(
       const wordArguments = facts.wordArguments;
       if (!facts.recordFlowsKnown) {
         facts.recordFlows =
-          closedRoots === undefined
+          fastEmission || closedRoots === undefined
             ? undefined
             : provenRecordFacts(
                 module,
@@ -6025,13 +6016,15 @@ function emitModuleForms(
         facts.recordFlowsKnown = true;
       }
       if (!facts.noSafepointsKnown) {
-        facts.noSafepoints = provenNoSafepoints(module, work(10000000), bodies);
+        facts.noSafepoints = fastEmission
+          ? undefined
+          : provenNoSafepoints(module, work(10000000), bodies);
         facts.noSafepointsKnown = true;
       }
       const noSafepoints = facts.noSafepoints;
       if (!facts.directReturnsKnown) {
         facts.directReturns =
-          closedRoots === undefined
+          fastEmission || closedRoots === undefined
             ? undefined
             : provenDirectOnlyFunctions(
                 module,
@@ -6044,11 +6037,9 @@ function emitModuleForms(
       const directReturns = facts.directReturns;
       let pureLeafNoActivation = facts.pureLeafNoActivation;
       if (pureLeafNoActivation === undefined) {
-        pureLeafNoActivation = computePureLeafNoActivation(
-          module,
-          bodies,
-          noSafepoints,
-        );
+        pureLeafNoActivation = fastEmission
+          ? new Uint8Array(module.functions.length)
+          : computePureLeafNoActivation(module, bodies, noSafepoints);
         facts.pureLeafNoActivation = pureLeafNoActivation;
       }
       const signatures = module.functions.map((fn): SignatureLayout => {
@@ -6082,7 +6073,6 @@ function emitModuleForms(
         recordValues: facts.recordFlows,
         localGroups,
         signatureGroups: localSignatures.byFunction,
-        hasForeignCallbacks,
       };
     }
     const prepared =
@@ -6308,9 +6298,45 @@ function emitModuleForms(
           if (site === undefined) throw "emission fragment site invariant";
           startupCalls.push({ ...site, offset: site.offset + offset });
         }
+        const callbackSlotMap: number[] = [];
+        for (const thunk of part.callbackThunkRequests) {
+          if (thunk === undefined)
+            throw "emission fragment callback thunk invariant";
+          callbackSlotMap.push(
+            callbackThunk(
+              thunk.signature,
+              thunk.ordinal,
+              thunk.views,
+              thunk.viewOffsets,
+              thunk.runtimePrototype,
+            ),
+          );
+        }
+        const callbackThunkPrefix = "tint:callback-thunk:";
         for (const site of part.imports) {
           if (site === undefined) throw "emission fragment site invariant";
-          imports.push({ ...site, offset: site.offset + offset });
+          let target = site.target;
+          const name = target.name;
+          if (
+            callbackSlotMap.length !== 0 &&
+            name.startsWith(callbackThunkPrefix)
+          ) {
+            let local = 0;
+            for (let i = callbackThunkPrefix.length; i < name.length; i++) {
+              const code = name.charCodeAt(i) - 48;
+              if (code < 0 || code > 9)
+                throw "emission fragment callback slot invariant";
+              local = local * 10 + code;
+            }
+            const global = callbackSlotMap[local];
+            if (global === undefined)
+              throw "emission fragment callback slot invariant";
+            target = {
+              kind: "import",
+              name: callbackThunkPrefix + String(global),
+            };
+          }
+          imports.push({ ...site, target, offset: site.offset + offset });
         }
         for (const index of part.resolvedFixups)
           resolvedFixups.add(index + fixupStart);
@@ -6616,10 +6642,11 @@ function emitModuleForms(
             }
           }
           cachedIntegerFacts =
-            stableSlots ||
-            hasShapeDispatch ||
-            (fn.environment === undefined &&
-              fn.name.includes("__tint_spec_loop_"))
+            !fastEmission &&
+            (stableSlots ||
+              hasShapeDispatch ||
+              (fn.environment === undefined &&
+                fn.name.includes("__tint_spec_loop_")))
               ? provenWordFacts(
                   fn,
                   work(1000000),
@@ -7072,7 +7099,12 @@ function emitModuleForms(
         // +, - and * results that may be -0 where the sign is observed. Int64
         // arithmetic turns -0 into +0, so these keep double arithmetic (see
         // the +/-/* case).
-        const zeroSignFacts = findZeroSignResults(),
+        const zeroSignFacts = fastEmission
+            ? {
+                results: new Uint8Array(resultBound),
+                signless: new Uint8Array(resultBound),
+              }
+            : findZeroSignResults(),
           zeroSignResults = zeroSignFacts.results,
           // Read by findIntegerUses, declared above.
           signlessResults: Uint8Array = zeroSignFacts.signless;
@@ -7108,39 +7140,42 @@ function emitModuleForms(
         // no `sxtw` on stores (eliminating a 1-cycle critical-path stall in
         // loop-carried bitwise mixers).
         const wordOnlySlots = new Uint8Array(fn.slots.length);
-        for (let changed = true; changed;) {
-          changed = false;
-          integerUses = findIntegerUses();
-          integerLoadWeights.fill(0);
-          floatLoadWeights.fill(0);
-          for (const block of fn.blocks) {
-            if (block === undefined) throw "integer slot block invariant";
-            const weight =
-              [1, 4, 16, 64, 256, 1024, 4096][slotLoadDepth[block.id] ?? 0] ??
-              4096;
-            for (const op of block.instructions)
+        if (fastEmission) {
+          integerUses = new Uint8Array(resultBound);
+        } else
+          for (let changed = true; changed;) {
+            changed = false;
+            integerUses = findIntegerUses();
+            integerLoadWeights.fill(0);
+            floatLoadWeights.fill(0);
+            for (const block of fn.blocks) {
+              if (block === undefined) throw "integer slot block invariant";
+              const weight =
+                [1, 4, 16, 64, 256, 1024, 4096][slotLoadDepth[block.id] ?? 0] ??
+                4096;
+              for (const op of block.instructions)
+                if (
+                  op !== undefined &&
+                  op.kind === "load" &&
+                  integerSlots[op.slot] === 1
+                ) {
+                  if (integerUses[valueIds.intern(op.id)] === 1)
+                    integerLoadWeights[op.slot] =
+                      (integerLoadWeights[op.slot] ?? 0) + weight;
+                  else
+                    floatLoadWeights[op.slot] =
+                      (floatLoadWeights[op.slot] ?? 0) + weight;
+                }
+            }
+            for (let slot = 0; slot < fn.slots.length; slot++)
               if (
-                op !== undefined &&
-                op.kind === "load" &&
-                integerSlots[op.slot] === 1
+                integerSlots[slot] === 1 &&
+                (floatLoadWeights[slot] ?? 0) > (integerLoadWeights[slot] ?? 0)
               ) {
-                if (integerUses[valueIds.intern(op.id)] === 1)
-                  integerLoadWeights[op.slot] =
-                    (integerLoadWeights[op.slot] ?? 0) + weight;
-                else
-                  floatLoadWeights[op.slot] =
-                    (floatLoadWeights[op.slot] ?? 0) + weight;
+                integerSlots[slot] = 0;
+                changed = true;
               }
           }
-          for (let slot = 0; slot < fn.slots.length; slot++)
-            if (
-              integerSlots[slot] === 1 &&
-              (floatLoadWeights[slot] ?? 0) > (integerLoadWeights[slot] ?? 0)
-            ) {
-              integerSlots[slot] = 0;
-              changed = true;
-            }
-        }
         {
           const notWordOnly = new Uint8Array(fn.slots.length),
             boundInvalid = new Uint8Array(fn.slots.length),
@@ -8487,35 +8522,36 @@ function emitModuleForms(
           if (handler !== undefined) privateSlots[handler.slot] = 1;
         }
         if (!homesKnown) {
-          cachedHomes = leafRegisters
-            ? undefined
-            : limited<SlotHomes>(
-                "slot-homes",
-                fn,
-                slotHomes(
+          cachedHomes =
+            fastEmission || leafRegisters
+              ? undefined
+              : limited<SlotHomes>(
+                  "slot-homes",
                   fn,
-                  integerSlots,
-                  undefined,
-                  [28, 27, 26, 25, 24, 23, 22, 21],
-                  {
-                    // Single-word managed references; the collector sees them
-                    // through their frame words, refreshed around safepoints.
-                    eligible: (slot: number): boolean => {
-                      const type = fn.slots[slot];
-                      return (
-                        !callsBack &&
-                        type !== undefined &&
-                        managed(type) &&
-                        scalarByteLength(type) === 8
-                      );
+                  slotHomes(
+                    fn,
+                    integerSlots,
+                    undefined,
+                    [28, 27, 26, 25, 24, 23, 22, 21],
+                    {
+                      // Single-word managed references; the collector sees them
+                      // through their frame words, refreshed around safepoints.
+                      eligible: (slot: number): boolean => {
+                        const type = fn.slots[slot];
+                        return (
+                          !callsBack &&
+                          type !== undefined &&
+                          managed(type) &&
+                          scalarByteLength(type) === 8
+                        );
+                      },
+                      collects: mayCollect,
                     },
-                    collects: mayCollect,
-                  },
-                  work(2000000),
-                  undefined,
-                  inlineCall,
-                ),
-              );
+                    work(2000000),
+                    undefined,
+                    inlineCall,
+                  ),
+                );
           // Homes planned without interference: one register per group.
           if (
             cachedHomes !== undefined &&
@@ -8653,7 +8689,7 @@ function emitModuleForms(
           slotStorage[slot] = reg !== 0 ? reg : 256 + slotOffset(slot) / 8;
         }
         const slotAliases =
-          options.aliasSlotLoads === false
+          fastEmission || options.aliasSlotLoads === false
             ? undefined
             : aliasedSlotLoads(fn, work(1000000), valueIds, slotStorage);
         // A load aliasing a register-homed reference slot keeps the reference
@@ -8745,9 +8781,10 @@ function emitModuleForms(
         // never overwrites one). Words are reused within one size and class
         // (integer or boolean, managed reference, other) only.
         const shareValueWords = leafRegisters && !hasRoots,
-          leafWords = shareValueWords
-            ? wordOnlyValues(fn, work(1000000))
-            : undefined;
+          leafWords =
+            shareValueWords && !fastEmission
+              ? wordOnlyValues(fn, work(1000000))
+              : undefined;
         for (const b of fn.blocks) {
           if (b === undefined) throw "block invariant";
           if (!hasRoots) cursor = valuesOffset;
@@ -9143,7 +9180,7 @@ function emitModuleForms(
           maximumCursor = Math.max(maximumCursor, cursor);
         }
         let transientRegisters: Uint8Array | undefined;
-        if (!leafRegisters && maximumCursor <= 8000000) {
+        if (!fastEmission && !leafRegisters && maximumCursor <= 8000000) {
           // Candidates and returned register homes are indexed by compact
           // `valueIds` rather than sparse raw SSA result IDs.
           const candidates = new Uint8Array(values.length);
@@ -9462,7 +9499,9 @@ function emitModuleForms(
         let integerWords: Uint8Array | undefined;
         if (leafRegisters) {
           // Word-only values hold raw 32-bit words.
-          const leafWordStorage = wordOnlyValues(fn, work(1000000));
+          const leafWordStorage = fastEmission
+            ? undefined
+            : wordOnlyValues(fn, work(1000000));
           const words = new Uint8Array(Math.ceil(maximumCursor / 8)),
             rejected = new Uint8Array(words.length);
           const occupy = (offset: number, integral: boolean): void => {
@@ -11011,7 +11050,9 @@ function emitModuleForms(
           wordMagnitudes = new Float64Array(values.length),
           slotWordBlocks = new Uint32Array(fn.slots.length),
           slotWordValues = new Uint32Array(fn.slots.length);
-        const wordStorage = wordOnlyValues(fn, work(1000000));
+        const wordStorage = fastEmission
+          ? undefined
+          : wordOnlyValues(fn, work(1000000));
         function quietValue(id: number): boolean {
           const index = valueIds.intern(id),
             kind = wordKinds[index] ?? 0;
@@ -14958,33 +14999,40 @@ function emitModuleForms(
         const flowGuards =
           recordFlows === undefined ? undefined : recordFlows[fn.id];
         if (!recordGuardsKnown) {
-          cachedChainGuards = provenRecordGuards(
-            fn,
-            Math.min(
-              work(100000),
-              values.length * 8 + fn.blocks.length * 8 + 256,
-            ),
-            stableGuards,
-          );
-          // Join-crossing proofs; emission-only, never fed back into the IR.
-          provenPresence.clear();
-          layoutPairs.clear();
-          cachedJoinGuards = limited<Uint8Array>(
-            "join-record-guards",
-            fn,
-            dataflowRecordGuards(
-              fn,
-              work(2000000),
-              stableGuards,
-              undefined,
-              provenPresence,
-              layoutPairs,
-            ),
-          );
-          // An exhausted analysis proves nothing.
-          if (cachedJoinGuards === undefined) {
+          if (fastEmission) {
+            cachedChainGuards = undefined;
+            cachedJoinGuards = undefined;
             provenPresence.clear();
             layoutPairs.clear();
+          } else {
+            cachedChainGuards = provenRecordGuards(
+              fn,
+              Math.min(
+                work(100000),
+                values.length * 8 + fn.blocks.length * 8 + 256,
+              ),
+              stableGuards,
+            );
+            // Join-crossing proofs; emission-only, never fed back into the IR.
+            provenPresence.clear();
+            layoutPairs.clear();
+            cachedJoinGuards = limited<Uint8Array>(
+              "join-record-guards",
+              fn,
+              dataflowRecordGuards(
+                fn,
+                work(2000000),
+                stableGuards,
+                undefined,
+                provenPresence,
+                layoutPairs,
+              ),
+            );
+            // An exhausted analysis proves nothing.
+            if (cachedJoinGuards === undefined) {
+              provenPresence.clear();
+              layoutPairs.clear();
+            }
           }
           recordGuardsKnown = true;
         }
@@ -15005,28 +15053,31 @@ function emitModuleForms(
             flowGuards === undefined || ((flowGuards[block] ?? 0) & 1) === 0
           );
         });
-        const provenNonNull = limited<Uint8Array>(
-          "proven-non-null",
-          fn,
-          provenNonNullValues(
-            fn,
-            (id) => valueIds.intern(id),
-            values.length,
-            work(2000000),
-          ),
-        );
-        const barrierElision = generationalBarriers
-          ? limited<BarrierElisionPlan>(
-              "barrier-elision",
+        const provenNonNull = fastEmission
+          ? undefined
+          : limited<Uint8Array>(
+              "proven-non-null",
               fn,
-              planBarrierElision(
+              provenNonNullValues(
                 fn,
-                noSafepoints,
-                (id) => value(id).type,
+                (id) => valueIds.intern(id),
+                values.length,
                 work(2000000),
               ),
-            )
-          : undefined;
+            );
+        const barrierElision =
+          !fastEmission && generationalBarriers
+            ? limited<BarrierElisionPlan>(
+                "barrier-elision",
+                fn,
+                planBarrierElision(
+                  fn,
+                  noSafepoints,
+                  (id) => value(id).type,
+                  work(2000000),
+                ),
+              )
+            : undefined;
         const skippedCasts = new Uint8Array(values.length);
         if (provenNonNull !== undefined)
           for (const block of fn.blocks) {
@@ -17459,6 +17510,54 @@ function emitModuleForms(
             baseRootSet = rootSet;
             sharedFallbackMaps = new Map<number, number[]>();
           }
+          // Sweep-line state over temporariesOf(site.block), which lists
+          // temporaries in definition order [def, lastUse, offset, isGeneral].
+          let activeBlock = -1,
+            activeFound: readonly number[] | undefined,
+            activeCursor = 0,
+            lastSiteIndex = -1;
+          const activeIndices: number[] = [];
+          function appendSortedUniqueOffsets(
+            map: number[],
+            list: number[],
+          ): void {
+            const count = list.length;
+            if (count === 0) {
+              map.push(0);
+              return;
+            }
+            if (count === 1) {
+              const only = list[0];
+              if (only === undefined) throw "safepoint map invariant";
+              map.push(1, only);
+              return;
+            }
+            let sorted = true;
+            for (let i = 1; i < count; i++) {
+              if ((list[i - 1] ?? 0) > (list[i] ?? 0)) {
+                sorted = false;
+                break;
+              }
+            }
+            if (!sorted) list.sort((left, right) => left - right);
+            let uniqueCount = 0;
+            let prev = -1;
+            for (let i = 0; i < count; i++) {
+              const offset = list[i];
+              if (
+                offset !== undefined &&
+                (uniqueCount === 0 || offset !== prev)
+              ) {
+                list[uniqueCount++] = offset;
+                prev = offset;
+              }
+            }
+            map.push(uniqueCount);
+            for (let i = 0; i < uniqueCount; i++) {
+              const offset = list[i];
+              if (offset !== undefined) map.push(offset);
+            }
+          }
           let collectingIndex = 0;
           for (let index = 0; index < callSites.length; index++) {
             const site = callSites[index];
@@ -17550,16 +17649,35 @@ function emitModuleForms(
                   generals.push(slotOffset(slot));
                 else references.push(slotOffset(slot));
               }
-              const found = temporariesOf(site.block);
-              for (let at = 0; at < found.length; at += 4)
-                if (
-                  (found[at] ?? 0) < site.index &&
-                  (found[at + 1] ?? 0) >= site.index
+              if (site.block !== activeBlock || site.index < lastSiteIndex) {
+                activeBlock = site.block;
+                activeFound = temporariesOf(site.block);
+                activeCursor = 0;
+                activeIndices.length = 0;
+              }
+              lastSiteIndex = site.index;
+              const found = activeFound;
+              if (found !== undefined) {
+                while (
+                  activeCursor < found.length &&
+                  (found[activeCursor] ?? 0) < site.index
                 ) {
-                  const offset = found[at + 2] ?? 0;
-                  if (found[at + 3] === 1) generals.push(offset);
-                  else references.push(offset);
+                  if ((found[activeCursor + 1] ?? 0) >= site.index)
+                    activeIndices.push(activeCursor);
+                  activeCursor += 4;
                 }
+                let keep = 0;
+                for (let i = 0; i < activeIndices.length; i++) {
+                  const at = activeIndices[i] ?? 0;
+                  if ((found[at + 1] ?? 0) >= site.index) {
+                    activeIndices[keep++] = at;
+                    const offset = found[at + 2] ?? 0;
+                    if (found[at + 3] === 1) generals.push(offset);
+                    else references.push(offset);
+                  }
+                }
+                activeIndices.length = keep;
+              }
             }
             for (const offset of extraSiteRefs ?? []) {
               if (offset === undefined) throw "site reference invariant";
@@ -17576,20 +17694,8 @@ function emitModuleForms(
             }
             for (let i = 0; i < scriptOverflow; i++) generals.push(i * 16);
             const map: number[] = [frameBytes];
-            for (const list of [references, generals]) {
-              if (list === undefined) throw "safepoint map invariant";
-              list.sort((left, right) => left - right);
-              const unique: number[] = [];
-              for (const offset of list)
-                if (
-                  offset !== undefined &&
-                  unique[unique.length - 1] !== offset
-                )
-                  unique.push(offset);
-              map.push(unique.length);
-              for (const offset of unique)
-                if (offset !== undefined) map.push(offset);
-            }
+            appendSortedUniqueOffsets(map, references);
+            appendSortedUniqueOffsets(map, generals);
             registerSection(map, held);
             safepoints.push({ offset: site.offset, start, map });
           }
@@ -17674,10 +17780,7 @@ function emitModuleForms(
     }
     scalarRegisters = undefined;
     if (job !== undefined) {
-      if (
-        callbackThunkRequests.length !== 0 ||
-        managedPointerFixups.length !== 0
-      )
+      if (managedPointerFixups.length !== 0)
         fail("UNSUPPORTED", unsupportedFragmentMessage);
       return {
         kind: "fragment",
@@ -17700,6 +17803,7 @@ function emitModuleForms(
           startupCalls,
           imports,
           safepoints,
+          callbackThunkRequests,
           cellRequests,
           dispatchSets,
           dispatchFamilies,

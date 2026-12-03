@@ -5979,6 +5979,7 @@ function prepareTypedProgram(
   const emissionOptions: EmissionOptions = {
     maxByteLength: Number.MAX_SAFE_INTEGER,
     unboundedAnalysis: request.optimization !== "none",
+    fastEmission: request.optimization === "none",
     analysisLimit: (analysis: CodegenAnalysis, fn: FunctionIR): void => {
       analysisLimits++;
       if (programRemark !== undefined)
