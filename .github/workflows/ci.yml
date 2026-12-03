@@ -33,6 +33,7 @@ jobs:
     outputs:
       build-bundle-sha256: ${{ steps.gate.outputs.build-bundle-sha256 }}
       workspace-sources-sha256: ${{ steps.gate.outputs.workspace-sources-sha256 }}
+      tint-test-runner-sha256: ${{ steps.gate.outputs.tint-test-runner-sha256 }}
       macos-arm64-compiler-sha256: ${{ steps.gate.outputs.macos-arm64-compiler-sha256 }}
       macos-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.macos-arm64-fixture-cache-sha256 }}
       linux-x86-64-compiler-sha256: ${{ steps.gate.outputs.linux-x86-64-compiler-sha256 }}
@@ -105,6 +106,8 @@ jobs:
       run-portable-tests: true
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      workspace-sources-sha256: ${{ needs.static.outputs.workspace-sources-sha256 }}
+      tint-test-runner-sha256: ${{ needs.static.outputs.tint-test-runner-sha256 }}
       compiler-sha256: ${{ needs.static.outputs.linux-x86-64-compiler-sha256 }}
       fixture-cache-sha256: ${{ needs.static.outputs.linux-x86-64-fixture-cache-sha256 }}
 

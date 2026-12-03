@@ -106,6 +106,79 @@ workspace_tests() {
   check_group check-memory memory memory --shard="$1"
 }
 
+# node_oracle_tests INDEX/COUNT: runs only the explicit Node-hosted oracle,
+# registerHooks stub, lowered-node-host, trusted-internal, compiler-heavy and
+# host-tooling subset (the complement of tools/gate/tint-test-suites.json's
+# native Tint suites).
+node_oracle_tests() {
+  case "$1" in 1/*) selfhost_subset ;; esac
+  check_group check-node-oracles-concurrent unlocked node-oracles-concurrent --shard="$1"
+  check_group check-node-oracles-memory memory node-oracles-memory --shard="$1"
+}
+
+# tint_native_tests INDEX/COUNT: runs Tint's native node:test suites via the
+# self-hosted native tint-test-runner binary (zero Node.js execution).
+tint_native_tests() {
+  tint_shard=$1
+  tint_runner="${TINT_TEST_RUNNER:?TINT_TEST_RUNNER must point to the native tint-test-runner binary}"
+  tint_rt_cache="${TINT_CI_RUNTIME_CACHE_DIR:-$gate_output/rt-cache}"
+  tint_bundle_cache="${TINT_CI_BUNDLE_CACHE_DIR:-$gate_output/tint-bundle-cache}"
+  tint_cache_key="${TINT_CI_STAGE1_SHA256:-local}:${TINT_CI_JS_LOWER_SHA256:-local}:${TINT_CI_WORKSPACE_SOURCES_SHA256:-local}"
+  mkdir -p "$tint_rt_cache" "$tint_bundle_cache"
+  run_step "tint-standard-$(echo "$tint_shard" | tr / -)" unlocked env TZ=UTC \
+    "$tint_runner" \
+    --stage1 "$TINT_NATIVE_COMPILER" \
+    --js-lower "$TINT_JS_LOWER" \
+    --runtime-root "$gate_root" \
+    --runtime-cache-dir "$tint_rt_cache" \
+    --bundle-cache-dir "$tint_bundle_cache" \
+    --cache-key "$tint_cache_key" \
+    --manifest "$gate_root/tools/gate/tint-test-suites.json" \
+    --suite tintStandard \
+    --shard "$tint_shard" \
+    --bundle-mode per-package \
+    --max-bundle-files 32 \
+    --compile-concurrency 2 \
+    --concurrency 4 \
+    --timeout-ms 180000
+  case "$tint_shard" in
+    1/*)
+      run_step tint-high-heap unlocked env TZ=UTC \
+        "$tint_runner" \
+        --stage1 "$TINT_NATIVE_COMPILER" \
+        --js-lower "$TINT_JS_LOWER" \
+        --runtime-root "$gate_root" \
+        --runtime-cache-dir "$tint_rt_cache" \
+        --bundle-cache-dir "$tint_bundle_cache" \
+        --cache-key "$tint_cache_key" \
+        --manifest "$gate_root/tools/gate/tint-test-suites.json" \
+        --suite tintHighHeap \
+        --managed-bytes 8589934592 \
+        --allocation-capacity 134217728 \
+        --concurrency 1 \
+        --timeout-ms 180000
+      ;;
+    2/*)
+      run_step tint-optimized unlocked env TZ=UTC \
+        "$tint_runner" \
+        --stage1 "$TINT_NATIVE_COMPILER" \
+        --js-lower "$TINT_JS_LOWER" \
+        --runtime-root "$gate_root" \
+        --runtime-cache-dir "$tint_rt_cache" \
+        --bundle-cache-dir "$tint_bundle_cache" \
+        --cache-key "$tint_cache_key" \
+        --manifest "$gate_root/tools/gate/tint-test-suites.json" \
+        --suite tintOptimized \
+        --optimization basic \
+        --bundle-mode pack \
+        --max-bundle-files 2 \
+        --compile-concurrency 2 \
+        --concurrency 4 \
+        --timeout-ms 240000
+      ;;
+  esac
+}
+
 # Host-dependent unit tests (C ABI clang layouts, DWARF/ELF tools, host tzdata,
 # gate locks, target detection, fixture cache) run on every target.
 host_tests() {

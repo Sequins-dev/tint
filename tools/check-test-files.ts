@@ -10,6 +10,18 @@ const manifest = JSON.parse(
   host: string[];
 };
 
+const tintSuitesManifest = JSON.parse(
+  readFileSync(
+    new URL("./gate/tint-test-suites.json", import.meta.url),
+    "utf8",
+  ),
+) as {
+  tintStandard: string[];
+  tintHighHeap: string[];
+  tintOptimized: string[];
+  nodeOracles: Record<string, string[]>;
+};
+
 /** Measured seconds per test file on the CI runners, used only to balance
  * shards (see docs/validation-gate.md). Stale or missing entries cost
  * balance, never coverage. */
@@ -48,6 +60,64 @@ export function classifiedCheckTests(files = checkTestFiles()) {
       ].join("\n"),
     );
   return { concurrent, exclusive, memory, native, host };
+}
+
+export function classifiedTintTestSuites(files = checkTestFiles()) {
+  const { concurrent, memory } = classifiedCheckTests(files);
+  const unitPool = new Set<string>([...concurrent, ...memory]);
+  const memorySet = new Set<string>(memory);
+  const seen = new Set<string>();
+  const addChecked = (label: string, list: readonly string[]): string[] => {
+    for (const file of list) {
+      if (seen.has(file))
+        throw Error(`Duplicate Tint suite test (${label}): ${file}`);
+      if (!unitPool.has(file))
+        throw Error(
+          `Tint suite test (${label}) is not in concurrent/memory: ${file}`,
+        );
+      seen.add(file);
+    }
+    return [...list];
+  };
+  const tintStandard = addChecked(
+    "tintStandard",
+    tintSuitesManifest.tintStandard,
+  );
+  const tintHighHeap = addChecked(
+    "tintHighHeap",
+    tintSuitesManifest.tintHighHeap,
+  );
+  const tintOptimized = addChecked(
+    "tintOptimized",
+    tintSuitesManifest.tintOptimized,
+  );
+  const nodeOracleAll: string[] = [];
+  for (const [category, list] of Object.entries(
+    tintSuitesManifest.nodeOracles,
+  )) {
+    nodeOracleAll.push(...addChecked("nodeOracles." + category, list));
+  }
+  const missing = [...unitPool].filter((file) => !seen.has(file)).sort();
+  if (missing.length > 0) {
+    throw Error(
+      missing
+        .map((file) => "Unclassified Tint/Node suite test: " + file)
+        .join("\n"),
+    );
+  }
+  nodeOracleAll.sort();
+  const nodeOraclesConcurrent = nodeOracleAll.filter(
+    (file) => !memorySet.has(file),
+  );
+  const nodeOraclesMemory = nodeOracleAll.filter((file) => memorySet.has(file));
+  return {
+    tintStandard,
+    tintHighHeap,
+    tintOptimized,
+    nodeOracles: nodeOracleAll,
+    nodeOraclesConcurrent,
+    nodeOraclesMemory,
+  };
 }
 
 export function nativeTestConcurrency(value: string | undefined): string {
@@ -181,9 +251,16 @@ export function checkTestArguments(
   shard?: CheckTestShard,
 ): string[] {
   const tests = classifiedCheckTests();
-  if (group === undefined || !Object.hasOwn(tests, group))
-    throw Error("Expected check test group: " + Object.keys(tests).join(", "));
-  const all = tests[group as keyof typeof tests];
+  const tintSuites = classifiedTintTestSuites();
+  const groups: Record<string, readonly string[]> = {
+    ...tests,
+    "node-oracles": tintSuites.nodeOracles,
+    "node-oracles-concurrent": tintSuites.nodeOraclesConcurrent,
+    "node-oracles-memory": tintSuites.nodeOraclesMemory,
+  };
+  if (group === undefined || !Object.hasOwn(groups, group))
+    throw Error("Expected check test group: " + Object.keys(groups).join(", "));
+  const all = groups[group]!;
   const files = shard === undefined ? all : shardCheckTests(all, shard);
   if (files.length === 0) throw Error("Empty check test group: " + group);
   const args = ["--test"];

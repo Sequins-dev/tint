@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   checkTestArguments,
   classifiedCheckTests,
+  classifiedTintTestSuites,
   checkTestFiles,
   nativeTestConcurrency,
   parseCheckTestShard,
@@ -13,6 +14,34 @@ test("every workspace check test has exactly one resource classification", () =>
   const files = checkTestFiles();
   const { concurrent, exclusive } = classifiedCheckTests(files);
   assert.deepEqual([...concurrent, ...exclusive].sort(), files);
+});
+
+test("Tint native node:test suites and Node oracles form an exact partition of unit tests", () => {
+  const files = checkTestFiles();
+  const { concurrent, memory } = classifiedCheckTests(files);
+  const suites = classifiedTintTestSuites(files);
+  assert.ok(suites.tintStandard.length > 0);
+  assert.ok(suites.tintHighHeap.length > 0);
+  assert.ok(suites.tintOptimized.length > 0);
+  const combined = [
+    ...suites.tintStandard,
+    ...suites.tintHighHeap,
+    ...suites.tintOptimized,
+    ...suites.nodeOracles,
+  ].sort();
+  assert.deepEqual(combined, [...concurrent, ...memory].sort());
+  assert.deepEqual(
+    [...suites.nodeOraclesConcurrent, ...suites.nodeOraclesMemory].sort(),
+    suites.nodeOracles,
+  );
+  assert.deepEqual(checkTestArguments("node-oracles-concurrent", "2"), [
+    "--test",
+    ...suites.nodeOraclesConcurrent,
+  ]);
+  assert.deepEqual(checkTestArguments("node-oracles-memory", "2"), [
+    "--test",
+    ...suites.nodeOraclesMemory,
+  ]);
 });
 
 test("the check rejects an unclassified file before starting any test", () => {
