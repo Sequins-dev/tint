@@ -571,11 +571,20 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
         headerOffset = 0;
       }
       emit({ op: "mov", dst: mem(headerBase, headerOffset), src: rax });
-      emit({
-        op: "mov",
-        dst: mem(headerBase, headerOffset + nativeArrayLengthOffset),
-        src: imm(array.length),
-      });
+      if (array.length <= 0x7fffffff) {
+        emit({
+          op: "mov",
+          dst: mem(headerBase, headerOffset + nativeArrayLengthOffset),
+          src: imm(array.length),
+        });
+      } else {
+        constantAddress(rax, array.length);
+        emit({
+          op: "mov",
+          dst: mem(headerBase, headerOffset + nativeArrayLengthOffset),
+          src: rax,
+        });
+      }
       mappedAddress(pointer, array.data);
       emit({
         op: "mov",

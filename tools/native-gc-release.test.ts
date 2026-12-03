@@ -189,3 +189,50 @@ test("data survives majors into released semispaces", async () => {
 test("large old allocations force majors into released semispaces", async () => {
   runNativeSuiteCase(await gcReleaseSuite(), ["large"]);
 });
+
+test("64 GiB virtual heap grows lazily and compacts via adaptive major threshold", async () => {
+  const adaptive = `function block(seed: number, length: number): number[] {
+  const values: number[] = [];
+  for (let i = 0; i < length; i++) values.push((seed + i) % 9973);
+  return values;
+}
+export function checksum(): number {
+  const kept: number[][] = [];
+  let total = 0;
+  // Allocate ~1.2 GiB of transient large arrays (> 512 MiB initial major threshold)
+  // while keeping only a tiny live set (~2 MiB).
+  for (let round = 0; round < 180; round++) {
+    const values = block(round, 100000);
+    if (round % 90 === 0) kept.push(values);
+    total = (total * 3 + (values[round % 100] ?? 0) + values.length) % 1000003;
+  }
+  for (let i = 0; i < kept.length; i++) {
+    const held = kept[i];
+    if (held !== undefined) total = (total * 7 + (held[i] ?? 0)) % 1000003;
+  }
+  return total;
+}
+`;
+  const expected = await expectedChecksum(adaptive);
+  const binary = prepareHostedFixture(
+    adaptive +
+      `export function run(): number { return checksum() === ${expected} ? 42 : 1; }\n`,
+    "gc-release-adaptive-64g",
+    [],
+    [],
+    [],
+    [],
+    {
+      requireTyped: true,
+      runtimeEntry: "initializeGenerationalRuntime",
+      managedBytes: 68719475712,
+      allocationCapacity: 536870912,
+      rootCapacity: 65536,
+    },
+  );
+  try {
+    runNativeSuiteCase(binary, []);
+  } finally {
+    cleanupNativeBinary(binary);
+  }
+});

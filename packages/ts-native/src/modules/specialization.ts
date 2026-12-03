@@ -5,6 +5,7 @@ import {
 } from "@tint/foundation/collections/key-index";
 import {
   rewriteModule,
+  visitModule,
   type Module,
   type Statement,
   type Expression,
@@ -13,7 +14,12 @@ import {
   type Span,
   type BlockStatement,
 } from "@tint/typescript/syntax";
-import type { BoundModule, Reference } from "@tint/typescript/binding";
+import type {
+  Binding as BoundBinding,
+  BoundModule,
+  FunctionBinding,
+  Reference,
+} from "@tint/typescript/binding";
 type FunctionNode = Statement & { readonly kind: "function" };
 export interface FunctionSpecialization {
   readonly source: FunctionNode;
@@ -88,6 +94,7 @@ export function specializeModule(
   const localGenerated = createKeyIndex<BlockStatement, Statement[]>(
     syntaxHash,
   );
+  let hasLocalGenerated = false;
   let failure: SpecializationError = { message: "", start: 0, end: 0 };
   function fail(node: Span, message: string): never {
     failure = { message, start: node.start, end: node.end };
@@ -313,20 +320,19 @@ export function specializeModule(
   ): readonly Statement[] {
     const allowed = createKeyIndex<Expression, number>(syntaxHash);
     // Mark the direct callee nodes before the postorder rewrite visits identifiers.
-    rewriteModule(
+    visitModule(
       { ...module, statements },
       {
         descend: (node) =>
           node === root ||
           node.kind !== "function" ||
           !typeParameterCount(node.typeParameters),
-        expression: (mapped, original) => {
+        expression: (original) => {
           if (original.kind === "call") {
             let callee = original.callee;
             while (callee.kind === "group") callee = callee.expression;
             allowed.set(callee, 1);
           }
-          return mapped;
         },
       },
     );
@@ -434,6 +440,21 @@ export function specializeModule(
       fail(module, "specialization requires resolved imports");
     if (!Number.isSafeInteger(maxSpecializations) || maxSpecializations < 0)
       fail(module, "invalid specialization limit");
+    const functionBindingByNode = createKeyIndex<Span, BoundBinding>(
+      syntaxHash,
+    );
+    for (const b of bound.bindings) {
+      if (
+        b !== undefined &&
+        b.kind === "function" &&
+        functionBindingByNode.get(b.node) === undefined
+      )
+        functionBindingByNode.set(b.node, b);
+    }
+    const functionById = new Map<number, FunctionBinding>();
+    for (const f of bound.functions) {
+      if (f !== undefined && !functionById.has(f.id)) functionById.set(f.id, f);
+    }
     function register(
       nodes: readonly Statement[],
       scope: BlockStatement | undefined,
@@ -450,9 +471,7 @@ export function specializeModule(
             fail(node, "duplicate type parameter");
           unique.add(parameter.name);
         }
-        const binding = bound.bindings.find(
-          (b) => b !== undefined && b.node === node && b.kind === "function",
-        );
+        const binding = functionBindingByNode.get(node);
         if (binding === undefined)
           fail(node, "specialization binding graph mismatch");
         templates.set(binding.id, node);
@@ -460,10 +479,9 @@ export function specializeModule(
       }
     }
     register(module.statements, undefined);
-    rewriteModule(module, {
-      statement: (mapped, original) => {
+    visitModule(module, {
+      statement: (original) => {
         if (original.kind === "block") register(original.statements, original);
-        return mapped;
       },
     });
     for (const binding of bound.bindings) {
@@ -485,16 +503,9 @@ export function specializeModule(
     }
     for (const request of options.roots ?? []) {
       if (request === undefined) throw "missing specialization root";
-      const fn = bound.functions.find(
-        (f) => f !== undefined && f.id === request.function,
-      );
+      const fn = functionById.get(request.function);
       const binding =
-        fn === undefined
-          ? undefined
-          : bound.bindings.find(
-              (b) =>
-                b !== undefined && b.node === fn.node && b.kind === "function",
-            );
+        fn === undefined ? undefined : functionBindingByNode.get(fn.node);
       const template =
         binding === undefined ? undefined : templates.get(binding.id);
       if (
@@ -557,6 +568,7 @@ export function specializeModule(
           declarations = [];
           localGenerated.set(scope, declarations);
         }
+        hasLocalGenerated = true;
         declarations.push(concrete);
       }
     }
@@ -569,37 +581,44 @@ export function specializeModule(
       if (statement === undefined) throw "missing generated statement";
       completedStatements.push(statement);
     }
-    const completed = rewriteModule(
-      { ...module, statements: completedStatements },
-      {
-        hashes: true,
-        statement: (mapped, original) => {
-          if (mapped.kind !== "block" || original.kind !== "block")
-            return mapped;
-          const scope = blockOrigins.get(original) ?? original;
-          const declarations = localGenerated.get(scope);
-          if (declarations === undefined) return mapped;
-          const statements: Statement[] = [];
-          for (const statement of mapped.statements) {
-            if (statement === undefined) throw "missing block statement";
-            if (statement.kind !== "empty") statements.push(statement);
-          }
-          for (const declaration of declarations) {
-            if (declaration === undefined)
-              throw "missing generated declaration";
-            statements.push(declaration);
-          }
-          return { ...mapped, statements };
-        },
-      },
-    );
+    const completed = !hasLocalGenerated
+      ? rewriteModule(
+          { ...module, statements: completedStatements },
+          { hashes: true },
+        )
+      : rewriteModule(
+          { ...module, statements: completedStatements },
+          {
+            hashes: true,
+            statement: (mapped, original) => {
+              if (mapped.kind !== "block" || original.kind !== "block")
+                return mapped;
+              const scope = blockOrigins.get(original) ?? original;
+              const declarations = localGenerated.get(scope);
+              if (declarations === undefined) return mapped;
+              const statements: Statement[] = [];
+              for (const statement of mapped.statements) {
+                if (statement === undefined) throw "missing block statement";
+                if (statement.kind !== "empty") statements.push(statement);
+              }
+              for (const declaration of declarations) {
+                if (declaration === undefined)
+                  throw "missing generated declaration";
+                statements.push(declaration);
+              }
+              return { ...mapped, statements };
+            },
+          },
+        );
     return {
       ok: true,
       value: {
         // Local declarations are inserted by the postorder block callback above,
         // after that traversal has already assigned hashes to existing children.
-        // Rehash the completed tree before rebinding and indexing generated copies.
-        module: rewriteModule(completed, { hashes: true }),
+        // Rehash only when local declarations were actually spliced in.
+        module: !hasLocalGenerated
+          ? completed
+          : rewriteModule(completed, { hashes: true }),
         specializations: instances,
         roots: rootNames,
       },

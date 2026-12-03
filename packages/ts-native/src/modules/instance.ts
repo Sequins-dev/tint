@@ -2,10 +2,13 @@ import {
   createStringIndex,
   createKeyIndex,
 } from "@tint/foundation/collections/key-index";
-import type { BoundModule } from "@tint/typescript/binding";
+import type {
+  Binding as BoundBinding,
+  BoundModule,
+} from "@tint/typescript/binding";
 import {
   typeParameterCount,
-  rewriteModule,
+  visitModule,
   bindingIdentifiers,
   syntaxHash,
   type Module,
@@ -193,12 +196,11 @@ export function prepareModuleInstance(
   // Ownership follows the actual tree, not source coordinates. Generated nodes
   // may share positions/hashes or carry synthetic declaration-only spans.
   const retainedReferences = createKeyIndex<Expression, boolean>(syntaxHash);
-  rewriteModule(
+  visitModule(
     { ...module, statements: retainedStatements },
     {
-      expression: (node, original) => {
+      expression: (original) => {
         retainedReferences.set(original, true);
-        return node;
       },
     },
   );
@@ -220,10 +222,9 @@ export function prepareModuleInstance(
       };
   }
   // Avoid capturing any previously unresolved source reference with the generated name.
-  rewriteModule(module, {
-    expression: (node, _original) => {
+  visitModule(module, {
+    expression: (node) => {
       if (node.kind === "identifier") names.set(node.name, 1);
-      return node;
     },
   });
   let name = "__tint_initialize";
@@ -232,6 +233,20 @@ export function prepareModuleInstance(
     values: ObjectProperty[] = [];
   let directReturn: TypeNode | undefined;
   let directCall: Expression | undefined;
+  const topBindingByNode = createKeyIndex<Span, BoundBinding>(syntaxHash);
+  for (const b of bound.bindings) {
+    if (
+      b !== undefined &&
+      b.owner === undefined &&
+      topBindingByNode.get(b.node) === undefined
+    )
+      topBindingByNode.set(b.node, b);
+  }
+  const writtenBindings = new Set<number>();
+  for (const r of bound.references) {
+    if (r !== undefined && r.binding !== undefined && r.access !== "read")
+      writtenBindings.add(r.binding);
+  }
   for (const selected of exports) {
     if (selected === undefined) throw "missing selected export";
     const name = selected.name,
@@ -242,17 +257,10 @@ export function prepareModuleInstance(
         ok: false,
         error: "selected module export must be a function declaration",
       };
-    const binding = bound.bindings.find(
-      (b) => b !== undefined && b.node === fn && b.owner === undefined,
-    );
+    const binding = topBindingByNode.get(fn);
     if (binding === undefined)
       return { ok: false, error: "module instance binding graph mismatch" };
-    if (
-      bound.references.some(
-        (r) =>
-          r !== undefined && r.binding === binding.id && r.access !== "read",
-      )
-    )
+    if (writtenBindings.has(binding.id))
       return {
         ok: false,
         error: "reassigned module exports require live binding accessors",
@@ -269,12 +277,11 @@ export function prepareModuleInstance(
     const returnType = fn.returnType;
     if (invokeDirectly) {
       let receiver = false;
-      rewriteModule(
+      visitModule(
         { ...module, statements: [fn] },
         {
-          expression: (node, _original) => {
+          expression: (node) => {
             if (node.kind === "this") receiver = true;
-            return node;
           },
         },
       );

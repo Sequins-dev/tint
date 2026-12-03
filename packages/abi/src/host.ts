@@ -340,10 +340,14 @@ export const nativeStackMapVersion = 2;
  * return offset then its map word index, and maps of full words. */
 export const nativeStackMapWideVersion = 3;
 /** Compact tables (docs/gc-stack-maps.md, "Tables"): a directory of
- * per-function records holding packed return offsets and a varint stream
- * (frame section, long-lived words as safepoint runs, per-safepoint residual
- * lists). */
+ * per-function records holding packed return offsets (4-byte instruction
+ * units) and a varint stream (frame section, long-lived words as safepoint
+ * runs, per-safepoint residual lists). */
 export const nativeStackMapCompactVersion = 4;
+/** Byte-granular compact tables for variable-length ISAs (x86-64): identical
+ * to nativeStackMapCompactVersion except function start offsets and return
+ * offset deltas are in bytes rather than 4-byte instruction units. */
+export const nativeStackMapCompactByteVersion = 5;
 /** Compact directory words: function start / 4 + record word index * 2^30. */
 export const nativeStackMapRecordShift = 1073741824;
 export const nativeStackMapRecordLimit = 8388608;

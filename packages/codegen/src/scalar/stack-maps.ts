@@ -8,6 +8,7 @@ import {
   nativeStackMapVersion,
   nativeStackMapWideVersion,
   nativeStackMapCompactVersion,
+  nativeStackMapCompactByteVersion,
   nativeStackMapRecordShift,
   nativeStackMapRecordLimit,
   nativeStackMapStreamBytes,
@@ -209,9 +210,37 @@ interface FunctionSafepoints {
   readonly entries: SafepointEntry[];
 }
 
+interface ResidualKey {
+  readonly mask: number;
+  readonly list: readonly number[];
+}
+
+function residualKeyHash(entry: ResidualKey): number {
+  let hash = Math.imul(entry.mask ^ entry.list.length, 16777619);
+  for (let i = 0; i < entry.list.length; i++) {
+    hash = Math.imul(hash ^ ((entry.list[i] ?? 0) >>> 0), 16777619);
+  }
+  return hash >>> 0;
+}
+
+function sameResidualKey(left: ResidualKey, right: ResidualKey): boolean {
+  if (left.mask !== right.mask || left.list.length !== right.list.length)
+    return false;
+  for (let i = 0; i < left.list.length; i++)
+    if (left.list[i] !== right.list[i]) return false;
+  return true;
+}
+
 /** A function's record words (see encodeStackMapTable); its first word, the
- * distance from the function, is set once the record's position is known. */
-function encodeFunctionRecord(fn: FunctionSafepoints): number[] | undefined {
+ * distance from the function, is set once the record's position is known.
+ * `offsetShift` is 4 for 4-byte instruction units (v4) or 1 for byte units (v5). */
+function encodeFunctionRecord(
+  fn: {
+    readonly start: number;
+    readonly entries: readonly SafepointEntry[];
+  },
+  offsetShift: 1 | 4 = 4,
+): number[] | undefined {
   const entries = fn.entries,
     count = entries.length,
     first = entries[0];
@@ -236,17 +265,44 @@ function encodeFunctionRecord(fn: FunctionSafepoints): number[] | undefined {
     if (referenceCount < 0 || generalCount < 0 || registerWord < 0)
       return undefined;
     const list: number[] = [];
-    for (let at = 0; at < referenceCount; at++) {
-      const offset = map[2 + at] ?? -1;
-      if (offset < 0 || offset % 8 !== 0) return undefined;
-      list.push((offset / 8) * 2);
+    // Reference and general offset slices are normally sorted ascending; merge
+    // them in O(N) and fall back to sorting only if an input is out of order.
+    let r = 0,
+      g = 0,
+      prevKey = -1,
+      sorted = true;
+    while (r < referenceCount || g < generalCount) {
+      let nextKey: number;
+      if (r < referenceCount && g < generalCount) {
+        const refOff = map[2 + r] ?? -1,
+          genOff = map[generalAt + 1 + g] ?? -1;
+        if (refOff < 0 || refOff % 8 !== 0 || genOff < 0 || genOff % 8 !== 0)
+          return undefined;
+        const refKey = (refOff / 8) * 2,
+          genKey = (genOff / 8) * 2 + 1;
+        if (refKey < genKey) {
+          nextKey = refKey;
+          r++;
+        } else {
+          nextKey = genKey;
+          g++;
+        }
+      } else if (r < referenceCount) {
+        const refOff = map[2 + r] ?? -1;
+        if (refOff < 0 || refOff % 8 !== 0) return undefined;
+        nextKey = (refOff / 8) * 2;
+        r++;
+      } else {
+        const genOff = map[generalAt + 1 + g] ?? -1;
+        if (genOff < 0 || genOff % 8 !== 0) return undefined;
+        nextKey = (genOff / 8) * 2 + 1;
+        g++;
+      }
+      if (nextKey < prevKey) sorted = false;
+      prevKey = nextKey;
+      list.push(nextKey);
     }
-    for (let at = 0; at < generalCount; at++) {
-      const offset = map[generalAt + 1 + at] ?? -1;
-      if (offset < 0 || offset % 8 !== 0) return undefined;
-      list.push((offset / 8) * 2 + 1);
-    }
-    list.sort((left, right) => left - right);
+    if (!sorted) list.sort((left, right) => left - right);
     keys.push(list);
     const savedMask = registerWord % registerLimit,
       saves = map.slice(registerAt + 1);
@@ -374,12 +430,15 @@ function encodeFunctionRecord(fn: FunctionSafepoints): number[] | undefined {
   for (const byte of longSection) if (byte !== undefined) stream.push(byte);
   // Residual records, shared by equal safepoints of the function.
   const positions: number[] = [],
-    known = new Map<string, number>();
+    known = createKeyIndex<ResidualKey, number>(
+      residualKeyHash,
+      sameResidualKey,
+    );
   for (let k = 0; k < count; k++) {
     const list = residual[k],
       mask = held[k] ?? 0;
     if (list === undefined) throw "safepoint residual invariant";
-    const key = mask + ":" + list.join(",");
+    const key: ResidualKey = { mask, list };
     const at = known.get(key);
     if (at !== undefined) {
       positions.push(at);
@@ -396,14 +455,15 @@ function encodeFunctionRecord(fn: FunctionSafepoints): number[] | undefined {
       last = word;
     }
   }
-  // Units: return offsets (from the function start, in instructions), then
-  // residual positions (stream bytes); the narrowest width that holds both.
+  // Units: return offsets (from the function start, in instruction or byte
+  // units), then residual positions (stream bytes); the narrowest width that
+  // holds both.
   const units: number[] = [];
   for (const entry of entries) {
     if (entry === undefined) throw "safepoint entry invariant";
     const delta = entry.offset - fn.start;
-    if (delta <= 0 || delta % 4 !== 0) return undefined;
-    units.push(delta / 4);
+    if (delta <= 0 || (offsetShift === 4 && delta % 4 !== 0)) return undefined;
+    units.push(offsetShift === 4 ? delta / 4 : delta);
   }
   for (const position of positions)
     if (position !== undefined) units.push(position);
@@ -564,6 +624,97 @@ export interface WideStackMapPlan {
 export interface WideStackMapBuilder {
   readonly add: (offset: number, map: readonly number[]) => void;
   readonly finish: () => WideStackMapPlan;
+}
+
+export interface CompactByteStackMapBuilder {
+  readonly addFunction: (
+    start: number,
+    entries: readonly SafepointEntry[],
+  ) => void;
+  readonly finish: (tableOffset: number) => WideStackMapPlan;
+}
+
+/** Stream per-function byte-granular compact stack maps (v5, for x86-64).
+ * Each function's safepoints are compressed immediately and discarded so large
+ * modules never retain uncompressed per-safepoint maps across functions. */
+export function createCompactByteStackMapBuilder(): CompactByteStackMapBuilder {
+  const functions: { readonly start: number; readonly record: number[] }[] = [];
+  let lastStart = -1;
+  let sorted = true;
+  return {
+    addFunction(start: number, entries: readonly SafepointEntry[]): void {
+      if (entries.length === 0) return;
+      if (
+        !Number.isSafeInteger(start) ||
+        start < 0 ||
+        start >= nativeStackMapRecordShift
+      )
+        throw "compact stack-map function start invariant";
+      let ordered = entries;
+      let prevOffset = -1;
+      let entriesSorted = true;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry === undefined) throw "safepoint entry invariant";
+        if (entry.offset <= prevOffset) {
+          entriesSorted = false;
+          break;
+        }
+        prevOffset = entry.offset;
+      }
+      if (!entriesSorted) {
+        const copy = entries.slice();
+        copy.sort((left, right) => left.offset - right.offset);
+        ordered = copy;
+      }
+      const record = encodeFunctionRecord({ start, entries: ordered }, 1);
+      if (record === undefined) throw "compact stack-map record invariant";
+      if (start < lastStart) sorted = false;
+      lastStart = start;
+      functions.push({ start, record });
+    },
+    finish(tableOffset: number): WideStackMapPlan {
+      if (!sorted) functions.sort((left, right) => left.start - right.start);
+      const header = nativeStackMapTableHeaderBytes / 8;
+      const count = functions.length;
+      const directory: number[] = [];
+      let at = header + count;
+      for (let index = 0; index < count; index++) {
+        const fn = functions[index];
+        if (fn === undefined) throw "compact stack-map function invariant";
+        if (at >= nativeStackMapRecordLimit || tableOffset + at * 8 <= fn.start)
+          throw "compact stack-map bounds exceeded";
+        directory.push(fn.start + at * nativeStackMapRecordShift);
+        fn.record[0] = tableOffset + at * 8 - fn.start;
+        at += fn.record.length;
+      }
+      const totalWords = at;
+      return {
+        wordLength: totalWords,
+        forEachWord(write: (value: number) => void): void {
+          write(nativeStackMapMagic);
+          write(nativeStackMapCompactByteVersion);
+          write(count);
+          for (let index = 0; index < count; index++) {
+            const entry = directory[index];
+            if (entry === undefined)
+              throw "compact stack-map directory invariant";
+            write(entry);
+          }
+          for (let index = 0; index < count; index++) {
+            const fn = functions[index];
+            if (fn === undefined) throw "compact stack-map function invariant";
+            const record = fn.record;
+            for (let i = 0; i < record.length; i++) {
+              const word = record[i];
+              if (word === undefined) throw "compact stack-map word invariant";
+              write(word);
+            }
+          }
+        },
+      };
+    },
+  };
 }
 
 const directoryChunkEntries = 32768;
@@ -758,6 +909,7 @@ function decodeCompactRecord(
   record: number,
   start: number,
   codeOffset: number,
+  unitShift: 1 | 4,
   result: DecodedSafepoint[],
 ): boolean {
   const header = tableWord(code, record + 8),
@@ -833,7 +985,8 @@ function decodeCompactRecord(
       else if (listed % 2 === 0) references.push((listed / 2) * 8);
       else generals.push(((listed - 1) / 2) * 8);
     result.push({
-      offset: codeOffset + start + recordUnit(code, record, k, width) * 4,
+      offset:
+        codeOffset + start + recordUnit(code, record, k, width) * unitShift,
       frameBytes,
       references,
       generals,
@@ -861,15 +1014,28 @@ export function decodeStackMaps(module: {
     const version = tableWord(code, base + 8);
     if (tableWord(code, base) !== nativeStackMapMagic) return undefined;
     const count = tableWord(code, base + 16);
-    if (version === nativeStackMapCompactVersion) {
+    if (
+      version === nativeStackMapCompactVersion ||
+      version === nativeStackMapCompactByteVersion
+    ) {
+      const unitShift: 1 | 4 = version === nativeStackMapCompactVersion ? 4 : 1;
       for (let index = 0; index < count; index++) {
         const word = tableWord(
             code,
             base + nativeStackMapTableHeaderBytes + index * 8,
           ),
-          start = (word % nativeStackMapRecordShift) * 4,
+          start = (word % nativeStackMapRecordShift) * unitShift,
           record = base + Math.floor(word / nativeStackMapRecordShift) * 8;
-        if (!decodeCompactRecord(code, record, start, table.codeOffset, result))
+        if (
+          !decodeCompactRecord(
+            code,
+            record,
+            start,
+            table.codeOffset,
+            unitShift,
+            result,
+          )
+        )
           return undefined;
       }
       continue;

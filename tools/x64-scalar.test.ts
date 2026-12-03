@@ -12,7 +12,7 @@ import {
 } from "@tint/ir/scalar";
 import { decodeStackMaps, emitModule } from "@tint/codegen/aarch64/scalar";
 import {
-  nativeStackMapWideVersion,
+  nativeStackMapCompactByteVersion,
   nativeStackMapTransitionTable,
 } from "@tint/abi/host";
 import { createNativeRootScan } from "@tint/native-runtime/tracing";
@@ -488,7 +488,7 @@ test("x86-64 byte-PC maps relocate live homes across managed and transition fram
   const code = Buffer.from(native.code);
   assert.equal(
     code.readBigUInt64LE(table.tableOffset + 8),
-    BigInt(nativeStackMapWideVersion),
+    BigInt(nativeStackMapCompactByteVersion),
   );
   const maps = decodeStackMaps(native);
   assert.equal(maps?.length, 2);

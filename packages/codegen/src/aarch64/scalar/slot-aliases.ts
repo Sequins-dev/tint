@@ -51,13 +51,17 @@ export function aliasedSlotLoads(
   work += maximum + 1;
   const aliases = new Uint8Array(maximum + 1),
     // Storage key of each open candidate load; zero when none.
-    pending = new Uint32Array(maximum + 1);
+    pending = new Uint32Array(maximum + 1),
+    // Per-storageKey singly-linked list of open candidate loads (index -> previous candidate or -1).
+    nextOpen = new Int32Array(maximum + 1);
+  const openByKey = new Map<number, number>();
   for (const block of fn.blocks) {
     if (block === undefined) throw "slot alias block invariant";
     // Candidate loads of this block: value key -> storage key. A store to any
     // slot sharing that storage while a candidate is still to be used cancels
     // that candidate.
     const open: number[] = [];
+    openByKey.clear();
     let index = 0;
     for (const op of block.instructions) {
       if (op === undefined) throw "slot alias instruction invariant";
@@ -72,17 +76,25 @@ export function aliasedSlotLoads(
       });
       if (op.kind === "store") {
         const writtenKey = storageKey(op.slot);
-        for (let i = 0; i < open.length; i++) {
-          const candidate = open[i];
-          if (candidate === undefined) continue;
+        let prev = -1;
+        let candidate = openByKey.get(writtenKey) ?? -1;
+        while (candidate >= 0) {
+          const next = nextOpen[candidate] ?? -1;
           // Conflicted unless this was its last use (checked at block end).
-          // A candidate already used after an earlier store (3) stays out.
-          if (
-            pending[candidate] === writtenKey &&
-            aliases[candidate] === 1 &&
-            !used.includes(candidate)
-          )
+          // Once marked 2, unlink it so subsequent stores to the same slot
+          // do not rescan it.
+          if (aliases[candidate] === 1 && !used.includes(candidate)) {
             aliases[candidate] = 2;
+            if (prev < 0) {
+              if (next < 0) openByKey.delete(writtenKey);
+              else openByKey.set(writtenKey, next);
+            } else {
+              nextOpen[prev] = next;
+            }
+          } else {
+            prev = candidate;
+          }
+          candidate = next;
         }
       }
       for (const candidate of used) {
@@ -96,9 +108,12 @@ export function aliasedSlotLoads(
         !exposedKeys.has(storageKey(op.slot))
       ) {
         const key = valueIds === undefined ? op.id : valueIds.intern(op.id);
-        pending[key] = storageKey(op.slot);
+        const sk = storageKey(op.slot);
+        pending[key] = sk;
         aliases[key] = 1;
         open.push(key);
+        nextOpen[key] = openByKey.get(sk) ?? -1;
+        openByKey.set(sk, key);
       }
       index++;
     }

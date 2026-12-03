@@ -273,11 +273,11 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
   let workDir: string | undefined;
   let concurrency = 4;
   let compileConcurrency = 1;
-  let maxBundleFiles = 64;
+  let maxBundleFiles = 128;
   let bundleMode: "per-package" | "pack" = "per-package";
   let shard: ShardSpec | undefined;
-  let managedBytes = 2147483648;
-  let allocationCapacity = 33554432;
+  let managedBytes = 68719475712;
+  let allocationCapacity = 536870912;
   let rootCapacity = 262144;
   let stackBytes = 67108864;
   let optimization: "none" | "basic" | "compact" = "none";
@@ -914,13 +914,40 @@ function summarizeCompileError(
   return exitTag.length > 0 ? `compile failed (${exitTag})` : "compile failed";
 }
 
+function loadManifestBundleWeights(
+  manifestPath: string | undefined,
+): Map<string, number> {
+  const weights = new Map<string, number>();
+  if (manifestPath === undefined) return weights;
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<
+    string,
+    unknown
+  >;
+  const raw = manifest["bundleWeights"];
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return weights;
+  }
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      weights.set(key, value);
+    }
+  }
+  return weights;
+}
+
 function selectShardBundles(
   bundles: readonly BundleSpec[],
   shard: ShardSpec | undefined,
+  bundleWeights?: ReadonlyMap<string, number>,
 ): BundleSpec[] {
   if (shard === undefined) return [...bundles];
+  const weightOf = (bundle: BundleSpec): number =>
+    bundleWeights?.get(bundle.name) ??
+    bundleWeights?.get(bundle.group) ??
+    Math.max(1, bundle.files.length);
   const ordered = [...bundles].sort(
     (a, b) =>
+      weightOf(b) - weightOf(a) ||
       b.files.length - a.files.length ||
       (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
   );
@@ -932,7 +959,7 @@ function selectShardBundles(
     for (let i = 1; i < loads.length; i++) {
       if ((loads[i] ?? 0) < (loads[best] ?? 0)) best = i;
     }
-    loads[best] = (loads[best] ?? 0) + Math.max(1, bundle.files.length);
+    loads[best] = (loads[best] ?? 0) + weightOf(bundle);
     if (best === shard.index - 1) selected.push(bundle);
   }
   return selected.sort((a, b) =>
@@ -999,7 +1026,8 @@ async function main(): Promise<void> {
     options.maxBundleFiles,
     options.bundleMode,
   );
-  const bundles = selectShardBundles(allBundles, options.shard);
+  const bundleWeights = loadManifestBundleWeights(options.manifestPath);
+  const bundles = selectShardBundles(allBundles, options.shard, bundleWeights);
   if (bundles.length === 0) {
     console.log(
       `# tint-test-runner: shard ${String(options.shard?.index)}/${String(options.shard?.count)} has 0 bundles (no-op)`,

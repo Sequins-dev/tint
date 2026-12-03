@@ -1,7 +1,7 @@
 import { bindingIdentifiers } from "@tint/typescript/syntax";
 import { createStringIndex } from "@tint/foundation/collections/key-index";
 import {
-  rewriteModule,
+  visitModule,
   type Module,
   type Statement,
   type Parameter,
@@ -45,10 +45,9 @@ export function prepareModuleInvocation(
         }
       }
   }
-  rewriteModule(instance.module, {
-    expression: (node, _original) => {
+  visitModule(instance.module, {
+    expression: (node) => {
       if (node.kind === "identifier") names.set(node.name, 1);
-      return node;
     },
   });
   let name = "__tint_invoke";

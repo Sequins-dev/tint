@@ -6,6 +6,7 @@ import {
 import { isPureNumericInitializer } from "./constants.ts";
 import {
   rewriteModule,
+  visitModule,
   type Module,
   type Expression,
   type Statement,
@@ -14,7 +15,12 @@ import {
   type Span,
   type TypeNode,
 } from "@tint/typescript/syntax";
-import type { BoundModule, Reference } from "@tint/typescript/binding";
+import type {
+  Binding as BoundBinding,
+  BoundModule,
+  FunctionBinding,
+  Reference,
+} from "@tint/typescript/binding";
 type FunctionNode = Statement & { readonly kind: "function" };
 export interface InitializedNumericModule {
   readonly module: Module;
@@ -44,8 +50,15 @@ export function prepareNumericModule(
   try {
     if (module.imports.length !== 0)
       fail("module initialization requires resolved imports");
+    const bindingByNode = createKeyIndex<Span, BoundBinding>(syntaxHash);
+    for (const b of bound.bindings) {
+      if (b !== undefined && bindingByNode.get(b.node) === undefined)
+        bindingByNode.set(b.node, b);
+    }
+    const topLevelStatements = createKeyIndex<Span, boolean>(syntaxHash);
     for (const s of module.statements) {
       if (s === undefined) throw "missing module statement";
+      topLevelStatements.set(s, true);
       if (s.kind === "variable")
         for (const d of s.declarations) {
           if (d === undefined) throw "missing declaration";
@@ -60,7 +73,7 @@ export function prepareNumericModule(
             fail(
               "module arrays require const bindings and pure numeric literal initializers",
             );
-          const b = bound.bindings.find((b) => b !== undefined && b.node === d);
+          const b = bindingByNode.get(d);
           if (b === undefined || b.owner !== undefined)
             fail("module binding graph mismatch");
           globals.set(b.id, d);
@@ -83,13 +96,16 @@ export function prepareNumericModule(
       if (r === undefined) throw "missing bound reference";
       refs.set(r.node, r);
     }
+    const functionByNode = createKeyIndex<Span, FunctionBinding>(syntaxHash);
+    for (const f of bound.functions) {
+      if (f !== undefined && functionByNode.get(f.node) === undefined)
+        functionByNode.set(f.node, f);
+    }
     const direct = new Map<number, number>();
     for (const b of bound.bindings) {
       if (b === undefined) throw "missing binding";
       if (b.kind === "function") {
-        const fn = bound.functions.find(
-          (f) => f !== undefined && f.node === b.node,
-        );
+        const fn = functionByNode.get(b.node);
         if (fn !== undefined) direct.set(b.id, fn.id);
       }
     }
@@ -110,8 +126,8 @@ export function prepareNumericModule(
         needed.add(owner);
       }
     }
-    rewriteModule(module, {
-      expression: (mapped, original) => {
+    visitModule(module, {
+      expression: (original) => {
         if (original.kind === "call") {
           let callee = original.callee;
           while (callee.kind === "group") callee = callee.expression;
@@ -128,7 +144,6 @@ export function prepareNumericModule(
             callees.add(callee);
           }
         }
-        return mapped;
       },
     });
     let changed = true;
@@ -225,9 +240,7 @@ export function prepareNumericModule(
       },
       statement: (mapped, original) => {
         if (mapped.kind === "function") {
-          const fn = bound.functions.find(
-            (f) => f !== undefined && f.node === original,
-          );
+          const fn = functionByNode.get(original);
           let result: FunctionNode = mapped;
           if (fn !== undefined && needed.has(fn.id)) {
             const parameters: Parameter[] = [
@@ -243,7 +256,7 @@ export function prepareNumericModule(
           return result;
         }
         if (
-          module.statements.includes(original) &&
+          topLevelStatements.get(original) === true &&
           mapped.kind === "variable" &&
           original.kind === "variable"
         ) {

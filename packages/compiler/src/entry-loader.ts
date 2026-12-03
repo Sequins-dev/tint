@@ -12,7 +12,7 @@ import {
 import { createSourceText } from "@tint/source/text";
 import {
   parseModule,
-  rewriteModule,
+  visitModule,
   type Expression,
   type Module,
 } from "@tint/typescript/syntax";
@@ -428,13 +428,12 @@ function resolveWorkspacePackageExport(
 
 function collectDynamicImportSpecifiers(module: Module): readonly string[] {
   const found: string[] = [];
-  rewriteModule(module, {
-    expression: (mapped: Expression, original: Expression): Expression => {
+  visitModule(module, {
+    expression: (original: Expression): void => {
       if (original.kind === "import-call") {
         const specifier = original.specifier;
         if (specifier.kind === "string") found.push(specifier.value);
       }
-      return mapped;
     },
   });
   return found;

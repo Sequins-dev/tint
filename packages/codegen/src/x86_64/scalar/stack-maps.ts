@@ -149,10 +149,20 @@ export function emitFrameStackMaps(
   let genLen = 0;
   const map: number[] = [];
   const lastUse = new Map<number, number>();
-  const definitions: number[] = [];
-  const defIds: number[] = [];
-  const defWords: number[] = [];
-  const defIsGeneral: number[] = [];
+  const rawDefs: number[] = [];
+  const rawIds: number[] = [];
+  const rawWords: number[] = [];
+  const rawIsGeneral: number[] = [];
+  let defDefIndex = new Int32Array(32);
+  let defEndIndex = new Int32Array(32);
+  let defWordArr = new Int32Array(32);
+  let defGenArr = new Uint8Array(32);
+  let defCount = 0;
+  let activeList = new Int32Array(32);
+  let activeLen = 0;
+  let activeCursor = 0;
+  let activeSweep = false;
+  let lastSweepIndex = -1;
   function addRootFallback(word: number, general: boolean): void {
     if (general) {
       if (genLen === genBuf.length) {
@@ -170,14 +180,14 @@ export function emitFrameStackMaps(
       refBuf[refLen++] = word;
     }
   }
-  function prepareBlockTemporaries(blockId: number): void {
+  function prepareBlockTemporaries(blockId: number, sweep: boolean): void {
     const block = fn.blocks[blockId];
     if (block === undefined) throw "x86-64 safepoint block invariant";
     lastUse.clear();
-    definitions.length = 0;
-    defIds.length = 0;
-    defWords.length = 0;
-    defIsGeneral.length = 0;
+    rawDefs.length = 0;
+    rawIds.length = 0;
+    rawWords.length = 0;
+    rawIsGeneral.length = 0;
     for (let index = 0; index < block.instructions.length; index++) {
       const op = block.instructions[index];
       if (op === undefined) throw "x86-64 safepoint instruction invariant";
@@ -188,10 +198,10 @@ export function emitFrameStackMaps(
           const offset = homes.get(id);
           if (offset === undefined)
             throw "x86-64 temporary root home invariant";
-          definitions.push(index);
-          defIds.push(id);
-          defWords.push(frameBytes + offset);
-          defIsGeneral.push(type === "general" ? 1 : 0);
+          rawDefs.push(index);
+          rawIds.push(id);
+          rawWords.push(frameBytes + offset);
+          rawIsGeneral.push(type === "general" ? 1 : 0);
         }
       }
       visitInstructionOperands(op, (operand) => {
@@ -201,6 +211,61 @@ export function emitFrameStackMaps(
     visitTerminatorOperands(block.terminator, (operand) => {
       lastUse.set(operand, block.instructions.length);
     });
+    // Compact to only definitions whose lifetime can span at least one
+    // safepoint (defIndex < site.index <= lastUse requires lastUse > defIndex),
+    // eliminating Map lookups from per-safepoint emission.
+    const totalRaw = rawDefs.length;
+    if (totalRaw > defDefIndex.length) {
+      let cap = defDefIndex.length;
+      while (cap < totalRaw) cap *= 2;
+      defDefIndex = new Int32Array(cap);
+      defEndIndex = new Int32Array(cap);
+      defWordArr = new Int32Array(cap);
+      defGenArr = new Uint8Array(cap);
+      activeList = new Int32Array(cap);
+    }
+    defCount = 0;
+    for (let i = 0; i < totalRaw; i++) {
+      const defIndex = rawDefs[i] ?? 0;
+      const id = rawIds[i] ?? 0;
+      const end = lastUse.get(id) ?? -1;
+      if (end <= defIndex) continue;
+      defDefIndex[defCount] = defIndex;
+      defEndIndex[defCount] = end;
+      defWordArr[defCount] = rawWords[i] ?? 0;
+      defGenArr[defCount] = rawIsGeneral[i] ?? 0;
+      defCount++;
+    }
+    activeLen = 0;
+    activeCursor = 0;
+    activeSweep = sweep;
+    lastSweepIndex = -1;
+  }
+  function advanceActiveTemporaries(siteIndex: number): void {
+    if (!activeSweep || siteIndex < lastSweepIndex) {
+      activeLen = 0;
+      for (let d = 0; d < defCount; d++) {
+        if ((defDefIndex[d] ?? 0) >= siteIndex) break;
+        if ((defEndIndex[d] ?? -1) >= siteIndex) activeList[activeLen++] = d;
+      }
+      return;
+    }
+    if (siteIndex === lastSweepIndex) return;
+    lastSweepIndex = siteIndex;
+    let write = 0;
+    for (let i = 0; i < activeLen; i++) {
+      const d = activeList[i] ?? 0;
+      if ((defEndIndex[d] ?? -1) >= siteIndex) activeList[write++] = d;
+    }
+    activeLen = write;
+    while (
+      activeCursor < defCount &&
+      (defDefIndex[activeCursor] ?? 0) < siteIndex
+    ) {
+      if ((defEndIndex[activeCursor] ?? -1) >= siteIndex)
+        activeList[activeLen++] = activeCursor;
+      activeCursor++;
+    }
   }
   const envWord = environment !== undefined ? frameBytes + environment : -1;
   function emitSiteFallback(
@@ -222,14 +287,10 @@ export function emitFrameStackMaps(
         throw "x86-64 live slot home invariant";
       addRootFallback(slotWord[slot] ?? 0, slotIsGeneral[slot] === 1);
     }
-    for (let d = 0; d < definitions.length; d++) {
-      const index = definitions[d];
-      if (index === undefined) throw "x86-64 definition index invariant";
-      if (index >= site.index) break;
-      const id = defIds[d];
-      if (id === undefined) throw "x86-64 temporary ID invariant";
-      if ((lastUse.get(id) ?? -1) < site.index) continue;
-      addRootFallback(defWords[d] ?? 0, defIsGeneral[d] === 1);
+    advanceActiveTemporaries(site.index);
+    for (let i = 0; i < activeLen; i++) {
+      const d = activeList[i] ?? 0;
+      addRootFallback(defWordArr[d] ?? 0, defGenArr[d] === 1);
     }
     sortUint32(refBuf, refLen);
     sortUint32(genBuf, genLen);
@@ -330,14 +391,10 @@ export function emitFrameStackMaps(
       }
     }
     if (!fallback) {
-      for (let d = 0; d < definitions.length; d++) {
-        const index = definitions[d];
-        if (index === undefined) throw "x86-64 definition index invariant";
-        if (index >= site.index) break;
-        const id = defIds[d];
-        if (id === undefined) throw "x86-64 temporary ID invariant";
-        if ((lastUse.get(id) ?? -1) < site.index) continue;
-        const word = defWords[d] ?? 0;
+      advanceActiveTemporaries(site.index);
+      for (let i = 0; i < activeLen; i++) {
+        const d = activeList[i] ?? 0;
+        const word = defWordArr[d] ?? 0;
         if (word < 0 || word >= frameBytes || (word & 7) !== 0) {
           fallback = true;
           break;
@@ -345,7 +402,7 @@ export function emitFrameStackMaps(
         const idx = word >>> 3,
           w = idx >>> 5,
           mask = 1 << (idx & 31);
-        if (defIsGeneral[d] === 1) {
+        if (defGenArr[d] === 1) {
           const prev = genBits[w] ?? 0;
           if ((prev & mask) !== 0) {
             fallback = true;
@@ -442,7 +499,7 @@ export function emitFrameStackMaps(
         throw "x86-64 safepoint liveness invariant";
       if (site.block !== previous) {
         previous = site.block;
-        prepareBlockTemporaries(site.block);
+        prepareBlockTemporaries(site.block, false);
       }
       if (live.length > scratch.length) scratch = new Uint32Array(live.length);
       for (let j = 0; j < live.length; j++) scratch[j] = live[j] ?? 0;
@@ -645,7 +702,7 @@ export function emitFrameStackMaps(
       else if (op.kind === "load") enter(op.slot);
     }
     if (next !== runLen) throw "safepoint site invariant";
-    prepareBlockTemporaries(blockId);
+    prepareBlockTemporaries(blockId, ascending);
     for (let local = 0; local < runLen; local++) {
       const site = sites[runStart + local];
       if (site === undefined) throw "x86-64 safepoint site invariant";

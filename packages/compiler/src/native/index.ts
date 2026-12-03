@@ -108,7 +108,16 @@ import {
   type X64SignpostSite,
 } from "@tint/codegen/x86_64/scalar";
 import type { PosixHostFacts } from "@tint/abi/host";
-import { bindingIdentifiers, rewriteModule } from "@tint/typescript/syntax";
+import {
+  bindingIdentifiers,
+  visitModule,
+  syntaxHash,
+  type Span as SyntaxSpan,
+} from "@tint/typescript/syntax";
+import {
+  createKeyIndex,
+  type KeyIndex,
+} from "@tint/foundation/collections/key-index";
 import {
   optimizeModuleVersion,
   pruneClosedModule,
@@ -166,7 +175,11 @@ import {
   hasStaticFfiNumberEntry,
   staticFfiBytesEntry,
 } from "./foreign/static-ffi.ts";
-import { bindModule } from "@tint/typescript/binding";
+import {
+  bindModule,
+  type Binding as BoundBinding,
+  type FunctionBinding,
+} from "@tint/typescript/binding";
 import {
   checkClosureModule,
   withRealmGlobals,
@@ -2774,8 +2787,8 @@ function generalApplicationModules(
       const dependency = module.dependencies.get(source.specifier);
       if (dependency !== undefined) queue.push(dependency);
     }
-    rewriteModule(module.module, {
-      expression: (mapped, original) => {
+    visitModule(module.module, {
+      expression: (original) => {
         if (original.kind === "import-call") {
           const specifier = original.specifier;
           if (specifier.kind === "string") {
@@ -2783,7 +2796,6 @@ function generalApplicationModules(
             if (dependency !== undefined) queue.push(dependency);
           }
         }
-        return mapped;
       },
     });
   }
@@ -3937,27 +3949,53 @@ function lowerTypedProgram(
     initializerName = checkedProgram.initializerName,
     entryName = checkedProgram.entryName,
     start = request.start;
+  const functionByNode = createKeyIndex<SyntaxSpan, FunctionBinding>(
+    syntaxHash,
+  );
+  const topLevelFunctionByNode = createKeyIndex<SyntaxSpan, FunctionBinding>(
+    syntaxHash,
+  );
+  for (const fn of nativeChecked.bindings.functions) {
+    if (fn === undefined) continue;
+    if (functionByNode.get(fn.node) === undefined)
+      functionByNode.set(fn.node, fn);
+    if (
+      fn.parent === undefined &&
+      topLevelFunctionByNode.get(fn.node) === undefined
+    )
+      topLevelFunctionByNode.set(fn.node, fn);
+  }
+  const topLevelFunctionDeclByName = new Map<string, Statement>();
+  for (const statement of nativeChecked.module.statements) {
+    if (
+      statement !== undefined &&
+      statement.kind === "function" &&
+      !topLevelFunctionDeclByName.has(statement.name)
+    )
+      topLevelFunctionDeclByName.set(statement.name, statement);
+  }
+  const valueExportByKey = new Map<string, LinkedExport>();
+  for (const item of exports) {
+    if (item !== undefined && item.namespace === "value") {
+      const key = item.module + "\0" + item.name;
+      if (!valueExportByKey.has(key)) valueExportByKey.set(key, item);
+    }
+  }
   const surfaceSources = new Map<string, number>();
   if (surfacePlans.length !== 0)
-    rewriteModule(nativeChecked.module, {
-      statement: (node, original) => {
+    visitModule(nativeChecked.module, {
+      statement: (original) => {
         if (original.kind === "function") {
           const name = original.name;
-          const fn = nativeChecked.bindings.functions.find(
-            (fn) => fn !== undefined && fn.node === original,
-          );
+          const fn = functionByNode.get(original);
           if (fn !== undefined) surfaceSources.set(name, fn.id);
         }
-        return node;
       },
     });
   const runtimeSources = new Map<string, number>();
   for (const statement of nativeChecked.module.statements) {
     if (statement === undefined || statement.kind !== "function") continue;
-    const fn = nativeChecked.bindings.functions.find(
-      (fn) =>
-        fn !== undefined && fn.parent === undefined && fn.node === statement,
-    );
+    const fn = topLevelFunctionByNode.get(statement);
     if (fn !== undefined) runtimeSources.set(statement.name, fn.id);
   }
   const functionAddressBindings: FunctionAddressBinding[] = [];
@@ -3973,14 +4011,11 @@ function lowerTypedProgram(
       functionAddressBindings.push(binding);
     }
   }
-  const initializerDeclaration = nativeChecked.module.statements.find(
-    (s) =>
-      s !== undefined && s.kind === "function" && s.name === initializerName,
-  );
-  const entryDeclaration = nativeChecked.module.statements.find(
-    (s) => s !== undefined && s.kind === "function" && s.name === entryName,
-  );
+  const initializerDeclaration =
+    topLevelFunctionDeclByName.get(initializerName);
+  const entryDeclaration = topLevelFunctionDeclByName.get(entryName);
   const entries: number[] = [];
+  const entryIndexByFunctionId = new Map<number, number>();
   let initializer = -1,
     invocation = -1;
   for (const fn of nativeChecked.bindings.functions) {
@@ -3988,6 +4023,8 @@ function lowerTypedProgram(
     if (fn.parent !== undefined) continue;
     if (fn.node === initializerDeclaration) initializer = entries.length;
     if (fn.node === entryDeclaration) invocation = entries.length;
+    if (!entryIndexByFunctionId.has(fn.id))
+      entryIndexByFunctionId.set(fn.id, entries.length);
     entries.push(fn.id);
   }
   if (initializer < 0)
@@ -4041,18 +4078,11 @@ function lowerTypedProgram(
         "record binding export is missing: " + name,
       );
     const linkedName = exported.linkedName;
-    const declaration = nativeChecked.module.statements.find(
-      (item) =>
-        item !== undefined &&
-        item.kind === "function" &&
-        item.name === linkedName,
-    );
-    const fn = nativeChecked.bindings.functions.find(
-      (item) =>
-        item !== undefined &&
-        item.node === declaration &&
-        item.parent === undefined,
-    );
+    const declaration = topLevelFunctionDeclByName.get(linkedName);
+    const fn =
+      declaration === undefined
+        ? undefined
+        : topLevelFunctionByNode.get(declaration);
     if (fn === undefined)
       return stageFailure(
         "record-binding",
@@ -4101,31 +4131,15 @@ function lowerTypedProgram(
         "service-import",
         "service imports require an authorized runtime export and contract",
       );
-    const exported = exports.find(
-      (item) =>
-        item !== undefined &&
-        item.module === binding.module &&
-        item.name === binding.name &&
-        item.namespace === "value",
-    );
+    const exported = valueExportByKey.get(binding.module + "\0" + binding.name);
     const declaration =
       exported === undefined
         ? undefined
-        : nativeChecked.module.statements.find(
-            (item) =>
-              item !== undefined &&
-              item.kind === "function" &&
-              item.name === exported.linkedName,
-          );
+        : topLevelFunctionDeclByName.get(exported.linkedName);
     const fn =
       declaration === undefined
         ? undefined
-        : nativeChecked.bindings.functions.find(
-            (item) =>
-              item !== undefined &&
-              item.node === declaration &&
-              item.parent === undefined,
-          );
+        : topLevelFunctionByNode.get(declaration);
     if (fn === undefined || serviceNames.has(fn.id))
       return stageFailure(
         "service-import",
@@ -4573,31 +4587,13 @@ function lowerTypedProgram(
   // source spelling alone. Host and managed capabilities share this lookup.
   function runtimeEntry(module: string, name: string): number | undefined {
     if (!runtimeNamespacesByModule.has(module)) return undefined;
-    const exported = exports.find(
-      (item) =>
-        item !== undefined &&
-        item.module === module &&
-        item.namespace === "value" &&
-        item.name === name,
-    );
+    const exported = valueExportByKey.get(module + "\0" + name);
     if (exported === undefined) return undefined;
-    const linkedName = exported.linkedName;
-    const declaration = nativeChecked.module.statements.find(
-      (item) =>
-        item !== undefined &&
-        item.kind === "function" &&
-        item.name === linkedName,
-    );
+    const declaration = topLevelFunctionDeclByName.get(exported.linkedName);
     if (declaration === undefined) return undefined;
-    const fn = nativeChecked.bindings.functions.find(
-      (item) =>
-        item !== undefined &&
-        item.node === declaration &&
-        item.parent === undefined,
-    );
+    const fn = topLevelFunctionByNode.get(declaration);
     if (fn === undefined) return undefined;
-    const index = entries.indexOf(fn.id);
-    return index < 0 ? undefined : index;
+    return entryIndexByFunctionId.get(fn.id);
   }
   const hostBindings: HostBinding[] = [];
   for (const binding of request.hostBindings ?? []) {
@@ -4783,18 +4779,29 @@ function lowerTypedProgram(
   const workerModules = request.workerModules;
   const workerFunctions =
     workerModules === undefined ? undefined : new Set<string>();
+  let functionBindingByNode: KeyIndex<SyntaxSpan, BoundBinding> | undefined;
+  function getFunctionBindingByNode(): KeyIndex<SyntaxSpan, BoundBinding> {
+    if (functionBindingByNode !== undefined) return functionBindingByNode;
+    const table = createKeyIndex<SyntaxSpan, BoundBinding>(syntaxHash);
+    for (const candidate of nativeChecked.bindings.bindings) {
+      if (
+        candidate !== undefined &&
+        candidate.kind === "function" &&
+        table.get(candidate.node) === undefined
+      )
+        table.set(candidate.node, candidate);
+    }
+    functionBindingByNode = table;
+    return table;
+  }
   if (workerModules !== undefined && workerFunctions !== undefined) {
+    const bindingByNode = getFunctionBindingByNode();
     for (const fn of nativeChecked.bindings.functions) {
       if (fn === undefined) throw "worker function invariant";
       const origin = locateSourceRange(ranges, fn.node);
       if (origin === undefined || !workerModules.includes(origin.module))
         continue;
-      const binding = nativeChecked.bindings.bindings.find(
-        (candidate) =>
-          candidate !== undefined &&
-          candidate.kind === "function" &&
-          candidate.node === fn.node,
-      );
+      const binding = bindingByNode.get(fn.node);
       workerFunctions.add(
         binding === undefined ? "closure_" + fn.id : binding.name + "$" + fn.id,
       );
@@ -4826,11 +4833,10 @@ function lowerTypedProgram(
         variables.set(key, binding.name);
       }
     }
+    const bindingByNode = getFunctionBindingByNode();
     for (const fn of nativeChecked.bindings.functions) {
       if (fn === undefined) throw "debug function invariant";
-      const binding = nativeChecked.bindings.bindings.find(
-        (b) => b !== undefined && b.kind === "function" && b.node === fn.node,
-      );
+      const binding = bindingByNode.get(fn.node);
       const generated =
         binding === undefined ? "closure_" + fn.id : binding.name + "$" + fn.id;
       const origin = locateSourceRange(ranges, fn.node);

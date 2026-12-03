@@ -220,9 +220,8 @@ const built = buildMacOSProgram({
   // The self-build (and the frozen workloads built from older project
   // sources) must stay typed: its speed is the compiler benchmark.
   requireTyped: true,
-  managedBytes: managedBytes ?? (jsLower ? 8589934592 : request.managedBytes),
-  allocationCapacity:
-    allocationCapacity ?? (jsLower ? 67108864 : request.allocationCapacity),
+  managedBytes: managedBytes ?? request.managedBytes,
+  allocationCapacity: allocationCapacity ?? request.allocationCapacity,
   ...(jsLower ? { rootCapacity: 131072, stackBytes: 16777216 } : {}),
   debugSymbols: bootstrapArgv.includes("--debug-symbols"),
   // --stack-traces: an uncaught throw prints its value and a symbolicated

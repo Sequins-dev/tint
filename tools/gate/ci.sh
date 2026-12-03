@@ -247,8 +247,8 @@ case "$job" in
           --runtime-root "$gate_root" \
           --node-event-loop \
           --optimization none \
-          --managed-bytes 2147483648 \
-          --allocation-capacity 33554432 \
+          --managed-bytes 68719475712 \
+          --allocation-capacity 536870912 \
           --stack-bytes 33554432
         chmod +x "$gate_output/tint-test-runner"
         runner_sha=$(sha256 "$gate_output/tint-test-runner")

@@ -22,6 +22,391 @@ export function syntaxHash(node: Span): number {
   hash = Math.imul(hash ^ node.end, 0x85ebca6b);
   return (hash ^ (hash >>> 16)) >>> 0;
 }
+export interface SyntaxVisitor {
+  /** False skips children but still invokes the postorder statement callback. */
+  readonly descend?: (node: Statement) => boolean;
+  readonly type?: (node: TypeNode) => void;
+  readonly expression?: (node: Expression) => void;
+  readonly statement?: (node: Statement) => void;
+}
+/** Postorder allocation-free syntax traversal matching rewriteModule's visit order. */
+export function visitModule(module: Module, visitor: SyntaxVisitor): void {
+  let depth = 0;
+  const visitTypeCb = visitor.type;
+  const visitExprCb = visitor.expression;
+  const visitStmtCb = visitor.statement;
+  const descendCb = visitor.descend;
+  function enter(): void {
+    if (++depth > 256) throw "syntax rewrite nesting limit exceeded";
+  }
+  function indexSignature(index: IndexSignature): void {
+    type(index.keyType);
+    type(index.valueType);
+  }
+  function type(node: TypeNode): void {
+    if (visitTypeCb === undefined) return;
+    enter();
+    switch (node.kind) {
+      case "named":
+        if (node.arguments !== undefined)
+          for (const arg of node.arguments) if (arg !== undefined) type(arg);
+        break;
+      case "literal":
+      case "this-type":
+        break;
+      case "group":
+      case "type-operator":
+        type(node.type);
+        break;
+      case "indexed-access":
+        type(node.object);
+        type(node.index);
+        break;
+      case "tuple":
+        for (const el of node.elements) if (el !== undefined) type(el);
+        break;
+      case "array":
+        type(node.element);
+        break;
+      case "union":
+      case "intersection":
+        for (const m of node.members) if (m !== undefined) type(m);
+        break;
+      case "qualified-name":
+      case "type-query":
+      case "import-type":
+        if (node.arguments !== undefined)
+          for (const arg of node.arguments) if (arg !== undefined) type(arg);
+        break;
+      case "mapped":
+        type(node.constraint);
+        if (node.nameType !== undefined) type(node.nameType);
+        type(node.type);
+        break;
+      case "type-predicate":
+        if (node.type !== undefined) type(node.type);
+        break;
+      case "object":
+        if (node.indexSignature !== undefined)
+          indexSignature(node.indexSignature);
+        if (node.call !== undefined) type(node.call);
+        if (node.construct !== undefined) type(node.construct);
+        for (const p of node.properties) if (p !== undefined) type(p.type);
+        break;
+      case "function":
+        generics(node);
+        for (const p of node.parameters) if (p !== undefined) parameter(p);
+        type(node.returnType);
+        if (node.instancePredicate !== undefined) type(node.instancePredicate);
+        if (node.receiver !== undefined) type(node.receiver);
+        break;
+    }
+    visitTypeCb(node);
+    depth--;
+  }
+  function typeParameters(values: readonly TypeParameter[]): void {
+    if (visitTypeCb === undefined) return;
+    for (const value of values) {
+      if (value === undefined) continue;
+      if (value.constraint !== undefined) type(value.constraint);
+      if (value.defaultType !== undefined) type(value.defaultType);
+    }
+  }
+  function generics(node: {
+    readonly typeParameters?: readonly TypeParameter[] | undefined;
+  }): void {
+    if (node.typeParameters !== undefined) typeParameters(node.typeParameters);
+  }
+  function parameter(p: Parameter): void {
+    if (p.kind === "pattern-parameter") variableBinding(p.pattern);
+    if (p.type !== undefined) type(p.type);
+    if (p.initializer !== undefined) expression(p.initializer);
+  }
+  function binding(b: Binding): void {
+    if (b.type !== undefined) type(b.type);
+    if (b.initializer !== undefined) expression(b.initializer);
+  }
+  function variableBinding(b: VariableBinding): void {
+    if (b.kind === "array-binding") {
+      if (b.type !== undefined) type(b.type);
+      if (b.initializer !== undefined) expression(b.initializer);
+      for (const el of b.elements) if (el !== undefined) variableBinding(el);
+      if (b.rest !== undefined) variableBinding(b.rest);
+      return;
+    }
+    if (b.kind !== "object-binding") {
+      binding(b);
+      return;
+    }
+    if (b.type !== undefined) type(b.type);
+    if (b.initializer !== undefined) expression(b.initializer);
+    for (const prop of b.properties) {
+      if (prop === undefined) continue;
+      if (prop.keyExpression !== undefined) expression(prop.keyExpression);
+      variableBinding(prop.binding);
+    }
+    if (b.rest !== undefined) binding(b.rest);
+  }
+  function classDefinition(node: ClassDefinition): void {
+    typeParameters(node.typeParameters);
+    if (node.decorators !== undefined)
+      for (const d of node.decorators) if (d !== undefined) expression(d);
+    if (node.heritage !== undefined) expression(node.heritage);
+    if (node.heritageTypeArguments !== undefined)
+      for (const t of node.heritageTypeArguments) if (t !== undefined) type(t);
+    if (node.implements !== undefined)
+      for (const t of node.implements) if (t !== undefined) type(t);
+    for (const element of node.elements) {
+      if (element === undefined) continue;
+      if (element.kind === "static-block") {
+        statement(element.body);
+        continue;
+      }
+      expression(element.key);
+      if (element.decorators !== undefined)
+        for (const d of element.decorators) if (d !== undefined) expression(d);
+      if (element.kind !== "field") {
+        generics(element);
+        for (const p of element.parameters) if (p !== undefined) parameter(p);
+        if (element.returnType !== undefined) type(element.returnType);
+        if (element.body !== undefined) statement(element.body);
+      } else {
+        if (element.type !== undefined) type(element.type);
+        if (element.initializer !== undefined) expression(element.initializer);
+      }
+    }
+  }
+  function expression(node: Expression): void {
+    enter();
+    switch (node.kind) {
+      case "class-expression":
+        classDefinition(node.definition);
+        break;
+      case "identifier":
+      case "bigint":
+      case "regexp":
+      case "number":
+      case "string":
+      case "boolean":
+      case "elision":
+      case "new-target":
+      case "import-meta":
+      case "super":
+      case "this":
+      case "null":
+        break;
+      case "private-in":
+      case "member":
+        expression(node.object);
+        break;
+      case "import-call":
+        expression(node.specifier);
+        if (node.options !== undefined) expression(node.options);
+        break;
+      case "await":
+      case "group":
+        expression(node.expression);
+        break;
+      case "yield":
+        if (node.expression !== undefined) expression(node.expression);
+        break;
+      case "spread":
+        expression(node.value);
+        break;
+      case "template-expression":
+        for (const s of node.substitutions) if (s !== undefined) expression(s);
+        break;
+      case "tagged-template":
+        expression(node.tag);
+        for (const s of node.template.substitutions)
+          if (s !== undefined) expression(s);
+        break;
+      case "array":
+        for (const e of node.elements) if (e !== undefined) expression(e);
+        break;
+      case "object":
+        for (const p of node.properties) {
+          if (p === undefined) continue;
+          if (p.kind === "spread") expression(p.value);
+          else {
+            if (p.keyExpression !== undefined) expression(p.keyExpression);
+            expression(p.value);
+          }
+        }
+        break;
+      case "function-expression":
+        generics(node);
+        for (const p of node.parameters) if (p !== undefined) parameter(p);
+        if (node.returnType !== undefined) type(node.returnType);
+        if (node.receiver !== undefined) type(node.receiver);
+        statement(node.body);
+        break;
+      case "arrow": {
+        generics(node);
+        for (const p of node.parameters) if (p !== undefined) parameter(p);
+        if (node.returnType !== undefined) type(node.returnType);
+        const body = node.body;
+        if (body.kind === "block") statement(body);
+        else expression(body);
+        break;
+      }
+      case "satisfies":
+        expression(node.expression);
+        type(node.type);
+        break;
+      case "unary":
+        expression(node.operand);
+        break;
+      case "binary":
+        expression(node.left);
+        expression(node.right);
+        break;
+      case "assignment":
+      case "compound":
+        expression(node.target);
+        expression(node.value);
+        break;
+      case "update":
+        expression(node.target);
+        break;
+      case "conditional":
+        expression(node.test);
+        expression(node.consequent);
+        expression(node.alternate);
+        break;
+      case "call":
+      case "new":
+        if (node.typeArguments !== undefined)
+          for (const t of node.typeArguments) if (t !== undefined) type(t);
+        expression(node.callee);
+        for (const a of node.arguments) if (a !== undefined) expression(a);
+        break;
+      case "index":
+        expression(node.object);
+        expression(node.index);
+        break;
+    }
+    if (visitExprCb !== undefined) visitExprCb(node);
+    depth--;
+  }
+  function statement(node: Statement): void {
+    enter();
+    if (descendCb !== undefined && !descendCb(node)) {
+      if (visitStmtCb !== undefined) visitStmtCb(node);
+      depth--;
+      return;
+    }
+    switch (node.kind) {
+      case "class":
+        classDefinition(node.definition);
+        break;
+      case "try":
+        statement(node.body);
+        if (node.handler !== undefined) {
+          const handler = node.handler;
+          if (handler.binding !== undefined) variableBinding(handler.binding);
+          statement(handler.body);
+        }
+        if (node.finalizer !== undefined) statement(node.finalizer);
+        break;
+      case "block":
+        for (const s of node.statements) if (s !== undefined) statement(s);
+        break;
+      case "variable":
+        for (const d of node.declarations)
+          if (d !== undefined) variableBinding(d);
+        break;
+      case "export-default":
+        expression(node.value);
+        break;
+      case "function":
+        generics(node);
+        for (const p of node.parameters) if (p !== undefined) parameter(p);
+        if (node.returnType !== undefined) type(node.returnType);
+        if (node.receiver !== undefined) type(node.receiver);
+        statement(node.body);
+        break;
+      case "if":
+        expression(node.test);
+        statement(node.consequent);
+        if (node.alternate !== undefined) statement(node.alternate);
+        break;
+      case "label":
+        statement(node.body);
+        break;
+      case "with":
+        expression(node.object);
+        statement(node.body);
+        break;
+      case "do-while":
+      case "while":
+        expression(node.test);
+        statement(node.body);
+        break;
+      case "for-of-assignment":
+      case "for-in-assignment":
+        expression(node.target);
+        expression(node.iterable);
+        statement(node.body);
+        break;
+      case "for-in":
+      case "for-of":
+        variableBinding(node.binding);
+        expression(node.iterable);
+        statement(node.body);
+        break;
+      case "for":
+        if (node.initializer !== undefined) statement(node.initializer);
+        if (node.test !== undefined) expression(node.test);
+        if (node.update !== undefined) expression(node.update);
+        statement(node.body);
+        break;
+      case "switch":
+        expression(node.expression);
+        for (const c of node.clauses) {
+          if (c === undefined) continue;
+          if (c.test !== undefined) expression(c.test);
+          for (const s of c.statements) if (s !== undefined) statement(s);
+        }
+        break;
+      case "return":
+        if (node.expression !== undefined) expression(node.expression);
+        break;
+      case "throw":
+      case "expression":
+        expression(node.expression);
+        break;
+      case "interface":
+        if (visitTypeCb !== undefined) {
+          generics(node);
+          if (node.indexSignature !== undefined)
+            indexSignature(node.indexSignature);
+          if (node.call !== undefined) type(node.call);
+          if (node.construct !== undefined) type(node.construct);
+          for (const p of node.properties) if (p !== undefined) type(p.type);
+          if (node.bases !== undefined)
+            for (const b of node.bases) if (b !== undefined) type(b);
+        }
+        break;
+      case "type-alias":
+        if (visitTypeCb !== undefined) {
+          generics(node);
+          type(node.type);
+        }
+        break;
+      case "export":
+      case "import":
+      case "break":
+      case "continue":
+      case "debugger":
+      case "empty":
+        break;
+    }
+    if (visitStmtCb !== undefined) visitStmtCb(node);
+    depth--;
+  }
+  for (const s of module.statements) if (s !== undefined) statement(s);
+}
 export interface SyntaxRewrite {
   /** Assign fresh per-traversal hashes without changing source locations or input nodes. */
   readonly hashes?: boolean;

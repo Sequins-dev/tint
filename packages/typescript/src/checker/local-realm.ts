@@ -4,7 +4,7 @@ import {
 } from "@tint/foundation/collections/key-index";
 import type { Binding, BoundModule } from "../binding/index.ts";
 import {
-  rewriteModule,
+  visitModule,
   syntaxHash,
   type Expression,
   type Module,
@@ -92,16 +92,16 @@ export function planLocalRealm(
   const functionNodes = new Map<number, DirectFunction>();
   const called = createKeyIndex<Expression, boolean>(syntaxHash);
   const writes = createKeyIndex<Expression, boolean>(syntaxHash);
-  rewriteModule(module, {
-    statement: (mapped, node) => {
-      if (node.kind !== "function") return mapped;
+  visitModule(module, {
+    statement: (node) => {
+      if (node.kind !== "function") return;
       const params = node.parameters,
         exported = node.exported;
       const binding = declarations.get(node);
       if (binding === undefined) throw "realm function binding invariant";
       const id = functions.get(node);
       const type = types[bindingTypes[binding.id] ?? -1];
-      if (id === undefined || type?.kind !== "function") return mapped;
+      if (id === undefined || type?.kind !== "function") return;
       const parameters = params.map((parameter) =>
         parameter === undefined ? undefined : declarations.get(parameter)?.id,
       );
@@ -123,7 +123,6 @@ export function planLocalRealm(
       };
       direct.set(binding.id, plan);
       functionNodes.set(id, plan);
-      return mapped;
     },
   });
 
@@ -166,8 +165,8 @@ export function planLocalRealm(
         fn.node.end >= node.end,
     );
   }
-  rewriteModule(module, {
-    statement: (mapped, node) => {
+  visitModule(module, {
+    statement: (node) => {
       if (node.kind === "expression" && node.expression.kind === "assignment")
         use(node.expression);
       if (node.kind === "variable") {
@@ -196,9 +195,8 @@ export function planLocalRealm(
         const result = functionNodes.get(returnOwners.get(node) ?? -1)?.result;
         if (result !== undefined) use(value, result);
       }
-      return mapped;
     },
-    expression: (mapped, node) => {
+    expression: (node) => {
       const type = expressions.get(node);
       const flow =
         type !== undefined && aggregatePayload(types, type, bytes)
@@ -433,7 +431,6 @@ export function planLocalRealm(
           if (flow !== undefined) flow.rejected = true;
           break;
       }
-      return mapped;
     },
   });
   nodes.forEach((flow, node) => {
