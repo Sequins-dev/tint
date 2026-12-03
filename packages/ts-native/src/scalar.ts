@@ -813,6 +813,8 @@ export function lowerFunction(
     nonNullValues: number[] = [];
   const undefinedValues: number[] = [],
     undefinedSlots: number[] = [],
+    neverValues: number[] = [],
+    neverSlots: number[] = [],
     // Slots holding BigInts (references to BigIntValue, possibly absent).
     bigIntSlots: number[] = [];
   function block(): Builder {
@@ -1410,7 +1412,7 @@ export function lowerFunction(
       sourceType !== "primitive"
     ) {
       const wrapped = nextValue++;
-      if (undefinedValues[id] === 1)
+      if (undefinedValues[id] === 1 || neverValues[id] === 1)
         emit({
           kind: "boolean-none",
           id: wrapped,
@@ -1621,6 +1623,7 @@ export function lowerFunction(
     const id = nextValue++;
     emit({ kind: "load", id, slot, start: node.start, end: node.end });
     if (undefinedSlots[slot] === 1) undefinedValues[id] = 1;
+    if (neverSlots[slot] === 1) neverValues[id] = 1;
     if (speculativeSlots[slot] === 1) speculativeValues[id] = 1;
     if (sharedBufferFlowSlots[slot] === 1) sharedBufferFlowValues[id] = 1;
     if (nonNullSlots[slot] === 1) nonNullValues[id] = 1;
@@ -1629,6 +1632,7 @@ export function lowerFunction(
   function store(slot: number, value: number, node: IRSpan): void {
     // A saved undefined literal is constant only until its slot is overwritten.
     undefinedSlots[slot] = 0;
+    neverSlots[slot] = 0;
     sharedBufferFlowSlots[slot] = 0;
     nonNullSlots[slot] = 0;
     emit({
@@ -1901,6 +1905,7 @@ export function lowerFunction(
     const slot = temporary(type);
     store(slot, id, node);
     if (undefinedValues[id] === 1) undefinedSlots[slot] = 1;
+    if (neverValues[id] === 1) neverSlots[slot] = 1;
     if (type === "general" && sharedBufferFlowValues[id] === 1)
       sharedBufferFlowSlots[slot] = 1;
     if (nonNullValues[id] === 1) nonNullSlots[slot] = 1;
@@ -2548,7 +2553,11 @@ export function lowerFunction(
   }
   function value(node: Expression): number {
     const slot = expression(node);
-    if (slot === undefined && info(node).never) return numberSlot(0, node);
+    if (slot === undefined && info(node).never) {
+      const dummy = numberSlot(0, node);
+      neverSlots[dummy] = 1;
+      return dummy;
+    }
     if (slot === undefined) throw "value expression invariant";
     return slot;
   }

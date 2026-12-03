@@ -42,3 +42,30 @@ for (const [type, conversions] of [
     );
   });
 }
+
+test("never branch in conditional coerces cleanly to optional boolean", () => {
+  const parsed = parseModule(
+    createSourceTextView(
+      `function fail(): never { throw "boom"; }
+export function check(a: unknown): boolean | undefined {
+  return typeof a === "boolean" ? a : a === undefined ? undefined : fail();
+}`,
+    ),
+  );
+  assert.ok(parsed.ok);
+  const checked = checkClosureModule(parsed.value);
+  assert.ok(checked.ok, JSON.stringify(checked));
+  const lowered = lowerModuleEntries(
+    checked.value,
+    [0, 1],
+    {
+      pointerSize: 8,
+      wordSize: 8,
+      allocationAlignment: 16,
+      frameAlignment: 16,
+      maxAlignment: 16,
+    },
+    4096,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+});
