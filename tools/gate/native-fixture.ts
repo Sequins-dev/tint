@@ -138,17 +138,19 @@ function queueNativeFixture(
   output: string,
 ) {
   const file = env.TINT_GATE_EXCLUSIVE_LOCK;
-  if (!file)
-    throw Error("Native fixture execution requires TINT_GATE_EXCLUSIVE_LOCK");
   const path = resolve(image);
   const stat = statSync(path);
   const worker = Number(env.TINT_GATE_NATIVE_WORKER_PID) || undefined;
   const fields = { path, bytes: stat.size };
   const queued = performance.now();
-  record(output, "lock-wait-start", queued, fields, worker);
-  function begin(lock: GateLock, admissionOnly = false): () => void {
+  if (file) record(output, "lock-wait-start", queued, fields, worker);
+  function begin(
+    lock: GateLock | undefined,
+    admissionOnly = false,
+  ): () => void {
     const acquired = performance.now();
     function releaseLock() {
+      if (!lock) return;
       try {
         record(output, "lock-release", acquired, fields, worker);
       } finally {
@@ -157,7 +159,7 @@ function queueNativeFixture(
     }
     let started: number;
     try {
-      record(output, "lock-wait", queued, fields, worker);
+      if (lock) record(output, "lock-wait", queued, fields, worker);
       const previous = admitted.get(path);
       if (
         admit &&
@@ -222,7 +224,13 @@ export async function beginNativeFixtureExecution(
   }
   const { file, begin } = queueNativeFixture(image, admit, env, output);
   return begin(
-    await acquireGateLock([file], "fixture-launch", env.TINT_GATE_LOCK_TIMING),
+    file
+      ? await acquireGateLock(
+          [file],
+          "fixture-launch",
+          env.TINT_GATE_LOCK_TIMING,
+        )
+      : undefined,
   );
 }
 
@@ -238,11 +246,13 @@ export function runNativeFixture<T>(
     admit?.();
     return execute();
   }
-  // These callers perform admission and execution synchronously, releasing
-  // the launch lock before returning to the event loop.
+  // When an exclusive launch lock is configured, synchronize admission and
+  // execution across concurrent workers; otherwise log phases and run directly.
   const { file, begin } = queueNativeFixture(image, admit, env, output);
   const release = begin(
-    acquireGateLockSync([file], "fixture-launch", env.TINT_GATE_LOCK_TIMING),
+    file
+      ? acquireGateLockSync([file], "fixture-launch", env.TINT_GATE_LOCK_TIMING)
+      : undefined,
     admissionOnly,
   );
   try {

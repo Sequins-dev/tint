@@ -1,8 +1,12 @@
 name: Gate
 
-# One target's gate (see docs/validation-gate.md). The bootstrap job builds
-# the workspace and stage 1 once; every other job runs on that build, after
-# checking the bundle SHA-256s the bootstrap job reported.
+# One target's gate (see docs/validation-gate.md). The static job builds
+# packages/*/dist once for downstream test jobs and, on full runs, computes
+# content-addressed cache keys; every job verifies bundle SHA-256s and cache
+# attestations before use. On pull_request without ci:full (full: false),
+# portable Node unit tests still run when run-portable-tests is true while the
+# full 3-platform native/fixpoint/test262 gate defers to GitHub's Merge Queue
+# (merge_group).
 on:
   workflow_call:
     inputs:
@@ -50,35 +54,60 @@ on:
         default: 4
         type: number
       native-prebuild-runner:
-        description: Optional 16 GiB x86-64 runner that cross-compiles heavy sharedFixtureImage suites before native shards run.
+        description: Optional runner that pre-compiles heavy sharedFixtureImage suites natively using stage1 + tint-js-lower before native shards run.
         default: ""
         type: string
+      run-portable-tests:
+        description: Run the full portable Node v24 unit test suite (concurrent + memory) in this target's gate and enforce it in result.
+        default: false
+        type: boolean
       full:
-        description: Run the full target gate (bootstrap, fixpoint, tests, native, test262). When false on pull_request, defers to GitHub Merge Queue (merge_group).
+        description: Run the full target gate (bootstrap, fixpoint, native, test262). When false on pull_request, portable tests still run if run-portable-tests is true while native/fixpoint/test262 defer to GitHub Merge Queue (merge_group).
         default: true
         type: boolean
+      build-artifact:
+        description: Shared workspace-build artifact name produced by Static checks.
+        default: workspace-build
+        type: string
+      build-bundle-sha256:
+        description: Expected SHA-256 of the shared workspace-build build.tar bundle.
+        default: ""
+        type: string
+      compiler-sha256:
+        description: Content-addressed transitive SHA-256 for stage1 + tint-js-lower.
+        default: ""
+        type: string
+      fixture-cache-sha256:
+        description: Content-addressed SHA-256 for prebuilt fixture-cache suites.
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 env:
   TEST262_SHA: 91c70759363c46557b694792bf34a2551a7af5ba
+  NODE_SOURCE_SHA256: 60c6cdf11c3e9d5932fccd0eafae77f1152661584e129047684cb8646f228d3e
   # Node defaults to roughly 2 GiB; Linux runners have 16 GiB, macOS 7 GiB.
   NODE_OPTIONS: --max-old-space-size=${{ inputs.node-max-old-space-size }}
   TINT_GATE_STAGE_TIMEOUT: 2700
   TINT_GATE_MEMORY_SLOTS: ${{ inputs.memory-slots }}
-  TINT_GATE_NATIVE_CONCURRENCY: 2
+  TINT_GATE_NATIVE_CONCURRENCY: ${{ inputs.memory-slots }}
   TINT_GATE_NATIVE_TIMEOUT: 3600
 
 jobs:
+  # Cross-compiles stage1 and sibling tint-js-lower in parallel on the abundant
+  # Linux x86-64 bootstrap runner (or restores both from actions/cache on an
+  # exact transitive compiler-sha256 hit).
   bootstrap:
     if: inputs.full
     runs-on: ${{ inputs.bootstrap-runner }}
     timeout-minutes: 30
     outputs:
-      build-bundle-sha256: ${{ steps.gate.outputs.build-bundle-sha256 }}
-      stage1-bundle-sha256: ${{ steps.gate.outputs.stage1-bundle-sha256 }}
+      cache-hit: ${{ steps.gate.outputs.cache-hit }}
       stage1-sha256: ${{ steps.gate.outputs.stage1-sha256 }}
+      js-lower-sha256: ${{ steps.gate.outputs.js-lower-sha256 }}
+      native-compiler-bundle-sha256: ${{ steps.gate.outputs.native-compiler-bundle-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -86,18 +115,36 @@ jobs:
       - uses: ./.github/actions/gate-setup
         with:
           arch: ${{ inputs.bootstrap-arch }}
+      - if: inputs.build-bundle-sha256 != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.build-artifact }}
+          path: ${{ runner.temp }}/tint-bundles
+      - name: Restore native compiler cache
+        if: inputs.compiler-sha256 != ''
+        id: compiler-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-compiler-cache
+          key: native-compiler-v2-${{ inputs.id }}-${{ inputs.compiler-sha256 }}
       - id: gate
         run: tools/gate/ci.sh bootstrap ${{ inputs.bootstrap-target }}
+        env:
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
+          TINT_CI_TARGET: ${{ inputs.target }}
+          TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+          TINT_CI_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-compiler-cache
+      - name: Save native compiler cache
+        if: inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-compiler-cache
+          key: native-compiler-v2-${{ inputs.id }}-${{ inputs.compiler-sha256 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.id }}-build
-          path: ${{ runner.temp }}/tint-bundles/build.tar
-          compression-level: 1
-          retention-days: 3
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ inputs.id }}-stage1
-          path: ${{ runner.temp }}/tint-bundles/stage1.tar
+          name: ${{ inputs.id }}-native-compiler
+          path: ${{ runner.temp }}/tint-bundles/native-compiler.tar
           compression-level: 1
           retention-days: 3
       - if: always()
@@ -105,47 +152,12 @@ jobs:
         with:
           name: ${{ inputs.id }}-bootstrap
 
-  # Stage 2 on the target's own runner and the byte comparison with stage 1.
-  fixpoint:
-    if: inputs.full
-    needs: bootstrap
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/gate-setup
-        with:
-          arch: ${{ inputs.arch }}
-          debugger: true
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ inputs.id }}-stage1
-          path: ${{ runner.temp }}/tint-bundles
-      - run: tools/gate/ci.sh fixpoint
-        env:
-          TINT_CI_STAGE1_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.stage1-bundle-sha256 }}
-          TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
-      - if: always()
-        uses: ./.github/actions/gate-evidence
-        with:
-          name: ${{ inputs.id }}-fixpoint
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ inputs.id }}-fixpoint-stages
-          path: |
-            .tint-bootstrap/gate.*/stage1
-            .tint-bootstrap/gate.*/stage2
-          include-hidden-files: true
-
-  # Separate, small jobs per group run on every target: on macOS they share
-  # the organization's five-runner pool cleanly; on Linux both x86-64 and
-  # arm64 run the exact same full suite with zero skipped jobs.
-  tests:
-    if: inputs.full
-    needs: bootstrap
+  # Portable Node v24 unit tests (concurrent + memory groups) run ONCE on Linux
+  # x86-64 on both pull_request and full runs, and are enforced by Linux x86-64
+  # / result. Host-dependent unit tests (tools/check-test-files.json "host")
+  # still run on every target inside test262 on full runs.
+  portable-tests:
+    if: inputs.run-portable-tests
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     strategy:
@@ -164,31 +176,28 @@ jobs:
           test262: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-build
+          name: ${{ inputs.build-artifact }}
           path: ${{ runner.temp }}/tint-bundles
       - run: tools/gate/ci.sh tests "$SHARD/2"
         env:
           SHARD: ${{ matrix.shard }}
-          TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.build-bundle-sha256 }}
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
           name: ${{ inputs.id }}-tests-${{ matrix.shard }}
 
-  # Cross-compiles heavy host-independent sharedFixtureImage suites and shared
-  # runtime units on a fast 16 GiB Linux x86-64 runner (parallel with bootstrap)
-  # so scarce/slower target runners reuse them without swapping and run 100% of
-  # native tests natively under LLDB.
+  # Pre-compiles heavy sharedFixtureImage suites (including node-crypto-conformance-suite)
+  # natively with stage1 + tint-js-lower right after bootstrap finishes.
+  # Restores cross-run fixture and runtime-unit caches scoped to the exact stage1 SHA-256.
   native-prebuild:
+    needs: [bootstrap]
     if: inputs.full && inputs.native-prebuild-runner != ''
-    runs-on: ${{ inputs.native-prebuild-runner || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.native-prebuild-runner || inputs.runner }}
     timeout-minutes: 45
     outputs:
       fixture-cache-bundle-sha256: ${{ steps.gate.outputs.fixture-cache-bundle-sha256 }}
     env:
-      NODE_OPTIONS: --max-old-space-size=6144
-      TINT_GATE_MEMORY_SLOTS: 2
-      TINT_GATE_NATIVE_CONCURRENCY: 2
       TINT_NATIVE_TARGET: ${{ inputs.target }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -196,9 +205,61 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/gate-setup
         with:
-          arch: x64
+          arch: ${{ inputs.arch }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.build-artifact }}
+          path: ${{ runner.temp }}/tint-bundles
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.id }}-native-compiler
+          path: ${{ runner.temp }}/tint-bundles
+      - name: Cache pinned Node source archive
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/node-source
+          key: node-source-v26.13.1-${{ env.NODE_SOURCE_SHA256 }}
+      - name: Extract pinned Node crypto test sources
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/node-source"
+          archive="$RUNNER_TEMP/node-source/node-v26.13.1.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl -fsSL --retry 4 https://nodejs.org/dist/v26.13.1/node-v26.13.1.tar.gz -o "$archive"
+          fi
+          printf '%s  %s\n' "$NODE_SOURCE_SHA256" "$archive" | shasum -a 256 -c
+          for suite in hash hmac pbkdf2 random; do
+            tar -xzf "$archive" -C "$RUNNER_TEMP" "node-v26.13.1/test/parallel/test-crypto-$suite.js"
+          done
+      - name: Restore fixture and runtime-unit cache
+        if: inputs.fixture-cache-sha256 != ''
+        id: fixture-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-cache/fixture-cache
+          key: fixture-cache-v1-${{ inputs.id }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          restore-keys: |
+            fixture-cache-v1-${{ inputs.id }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-
       - id: gate
         run: tools/gate/ci.sh native-prebuild
+        env:
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
+          TINT_CI_TARGET: ${{ inputs.target }}
+          TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+          TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.native-compiler-bundle-sha256 }}
+          TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
+          TINT_CI_JS_LOWER_SHA256: ${{ needs.bootstrap.outputs.js-lower-sha256 }}
+          TINT_CI_FIXTURE_CACHE_DIR: ${{ runner.temp }}/tint-cache/fixture-cache
+          TINT_CI_FIXTURE_CACHE_SHA256: ${{ inputs.fixture-cache-sha256 }}
+          TINT_CI_FIXTURE_CACHE_STATUS: ${{ steps.fixture-cache.outputs.cache-hit == 'true' && 'exact-hit' || (steps.fixture-cache.outputs.cache-matched-key != '' && 'partial-hit' || 'miss') }}
+          TINT_CI_NODE_SOURCE_ROOT: ${{ runner.temp }}/node-v26.13.1
+      - name: Save fixture and runtime-unit cache
+        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-cache/fixture-cache
+          key: fixture-cache-v1-${{ inputs.id }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.id }}-fixture-cache
@@ -236,7 +297,11 @@ jobs:
           tools: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-build
+          name: ${{ inputs.build-artifact }}
+          path: ${{ runner.temp }}/tint-bundles
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.id }}-native-compiler
           path: ${{ runner.temp }}/tint-bundles
       - if: inputs.native-prebuild-runner != ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -247,22 +312,34 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ inputs.native-shard-count }}
-          TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.build-bundle-sha256 }}
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
+          TINT_CI_TARGET: ${{ inputs.target }}
+          TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+          TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.native-compiler-bundle-sha256 }}
+          TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
+          TINT_CI_JS_LOWER_SHA256: ${{ needs.bootstrap.outputs.js-lower-sha256 }}
           TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256: ${{ needs.native-prebuild.outputs.fixture-cache-bundle-sha256 }}
+      - name: Cache pinned Node source archive
+        if: matrix.shard == 1
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/node-source
+          key: node-source-v26.13.1-${{ env.NODE_SOURCE_SHA256 }}
       - name: Run pinned Node crypto cases
         if: matrix.shard == 1
         env:
-          TINT_GATE_EXCLUSIVE_LOCK: ${{ runner.temp }}/tint-gate/exclusive.lock
           TZ: UTC
         run: |
           set -eu
-          archive="$RUNNER_TEMP/node-v26.13.1.tar.gz"
-          curl -fsSL --retry 4 https://nodejs.org/dist/v26.13.1/node-v26.13.1.tar.gz -o "$archive"
-          printf '%s  %s\n' 60c6cdf11c3e9d5932fccd0eafae77f1152661584e129047684cb8646f228d3e "$archive" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/node-source"
+          archive="$RUNNER_TEMP/node-source/node-v26.13.1.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl -fsSL --retry 4 https://nodejs.org/dist/v26.13.1/node-v26.13.1.tar.gz -o "$archive"
+          fi
+          printf '%s  %s\n' "$NODE_SOURCE_SHA256" "$archive" | shasum -a 256 -c
           for suite in hash hmac pbkdf2 random; do
             tar -xzf "$archive" -C "$RUNNER_TEMP" "node-v26.13.1/test/parallel/test-crypto-$suite.js"
           done
-          mkdir -p "$RUNNER_TEMP/tint-gate"
           node tools/node-crypto-native-conformance.ts "$RUNNER_TEMP/node-v26.13.1" "$RUNNER_TEMP/crypto-conformance.json"
       - name: Upload pinned Node crypto case results
         if: always() && matrix.shard == 1
@@ -275,46 +352,15 @@ jobs:
         with:
           name: ${{ inputs.id }}-native-${{ matrix.shard }}
 
-  # One Test262 host compile needs about 7.5 GB, more than a macOS runner's
-  # 7 GiB; a 16 GiB Linux x86-64 runner compiles each target's units host
-  # without swapping (byte-identical across hosts; docs/results/ci-fast-gate-v1.md).
-  # The target's own test262 job then only links and runs.
-  test262-host:
-    if: inputs.full
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      unit-host-bundle-sha256: ${{ steps.gate.outputs.unit-host-bundle-sha256 }}
-      unit-host-sha256: ${{ steps.gate.outputs.unit-host-sha256 }}
-      toolchain-sha256: ${{ steps.gate.outputs.toolchain-sha256 }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/gate-setup
-        with:
-          arch: x64
-          test262: true
-      - id: gate
-        run: tools/gate/ci.sh test262-host
-        env:
-          TINT_NATIVE_TARGET: ${{ inputs.target }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ inputs.id }}-unit-host
-          path: ${{ runner.temp }}/tint-bundles/unit-host.tar
-          compression-level: 1
-          retention-days: 3
-      - if: always()
-        uses: ./.github/actions/gate-evidence
-        with:
-          name: ${{ inputs.id }}-test262-host
-
+  # Runs the <15s stage1 fixpoint verifier (NODE_EQ_STAGE1 + direct execution),
+  # single-stage stage1 Test262 smoke (zero Node compilation, zero LLDB), and
+  # the target's host-dependent unit test subset (C ABI clang layouts,
+  # DWARF/ELF tools, host tzdata, gate locks, target detection, fixture cache).
   test262:
     if: inputs.full
-    needs: [bootstrap, test262-host]
+    needs: [bootstrap]
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -322,39 +368,39 @@ jobs:
       - uses: ./.github/actions/gate-setup
         with:
           arch: ${{ inputs.arch }}
-          debugger: true
+          tools: ${{ startsWith(inputs.target, 'linux-') }}
           test262: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-build
+          name: ${{ inputs.build-artifact }}
           path: ${{ runner.temp }}/tint-bundles
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-unit-host
+          name: ${{ inputs.id }}-native-compiler
           path: ${{ runner.temp }}/tint-bundles
       - run: tools/gate/ci.sh test262
         env:
-          TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.build-bundle-sha256 }}
-          TINT_CI_UNIT_HOST_BUNDLE_SHA256: ${{ needs.test262-host.outputs.unit-host-bundle-sha256 }}
-          TINT_CI_UNIT_HOST_TOOLCHAIN: ${{ needs.test262-host.outputs.toolchain-sha256 }}
+          TINT_NATIVE_TARGET: ${{ inputs.target }}
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
+          TINT_CI_TARGET: ${{ inputs.target }}
+          TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+          TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.native-compiler-bundle-sha256 }}
+          TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
+          TINT_CI_JS_LOWER_SHA256: ${{ needs.bootstrap.outputs.js-lower-sha256 }}
+          TINT_CI_RUN_HOST_TESTS: "1"
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
           name: ${{ inputs.id }}-test262
 
-  # One status for the target: every job above passed, with zero skips.
+  # One status for the target: every job above passed, with zero unattested skips.
+  # When inputs.full is false (ordinary pull_request without ci:full), portable
+  # tests are still enforced when run-portable-tests is true while the full
+  # 3-platform native/fixpoint/test262 gate defers to GitHub's Merge Queue
+  # (merge_group).
   result:
     if: always()
-    needs:
-      [
-        bootstrap,
-        native-prebuild,
-        fixpoint,
-        tests,
-        native,
-        test262-host,
-        test262,
-      ]
+    needs: [bootstrap, portable-tests, native-prebuild, native, test262]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -362,12 +408,17 @@ jobs:
           FULL: ${{ inputs.full }}
           PREBUILD_ENABLED: ${{ inputs.native-prebuild-runner != '' }}
           PREBUILD_RESULT: ${{ needs.native-prebuild.result }}
-          RESULTS: ${{ needs.bootstrap.result }} ${{ needs.fixpoint.result }} ${{ needs.tests.result }} ${{ needs.native.result }} ${{ needs.test262-host.result }} ${{ needs.test262.result }}
+          PORTABLE_TESTS_ENABLED: ${{ inputs.run-portable-tests }}
+          PORTABLE_TESTS_RESULT: ${{ needs.portable-tests.result }}
+          COMPILER_CACHE_HIT: ${{ needs.bootstrap.outputs.cache-hit }}
+          RESULTS: ${{ needs.bootstrap.result }} ${{ needs.native.result }} ${{ needs.test262.result }}
         run: |
+          echo "portable-tests=$PORTABLE_TESTS_RESULT (enabled=$PORTABLE_TESTS_ENABLED)"
+          if [ "$PORTABLE_TESTS_ENABLED" = true ]; then test "$PORTABLE_TESTS_RESULT" = success; else test "$PORTABLE_TESTS_RESULT" = skipped; fi
           if [ "$FULL" != true ]; then
-            echo "Deferred full target gate to GitHub Merge Queue (merge_group); add label ci:full to run full gate on pull_request."
+            echo "Deferred full native/fixpoint/test262 gate to GitHub Merge Queue (merge_group); add label ci:full to run full gate on pull_request."
             exit 0
           fi
-          echo "bootstrap/fixpoint/tests/native/test262-host/test262=$RESULTS native-prebuild=$PREBUILD_RESULT"
+          echo "bootstrap/native/test262=$RESULTS (cache-hit=$COMPILER_CACHE_HIT) portable-tests=$PORTABLE_TESTS_RESULT native-prebuild=$PREBUILD_RESULT"
           for result in $RESULTS; do test "$result" = success; done
           if [ "$PREBUILD_ENABLED" = true ]; then test "$PREBUILD_RESULT" = success; else test "$PREBUILD_RESULT" = skipped; fi

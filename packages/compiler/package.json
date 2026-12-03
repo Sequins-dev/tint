@@ -16,6 +16,10 @@
       "types": "./dist/build.d.ts",
       "import": "./dist/build.js"
     },
+    "./compiled-codec": {
+      "types": "./dist/compiled-codec.d.ts",
+      "import": "./dist/compiled-codec.js"
+    },
     "./project": {
       "types": "./dist/project.d.ts",
       "import": "./dist/project.js"

@@ -1,5 +1,7 @@
 import {
   buildMacOSProgram,
+  compileMacOSProgram,
+  compileX64Program,
   type BuildRequest,
   type BuildResult,
   type CompiledRuntimeUnits,
@@ -9,6 +11,15 @@ import {
   type RuntimeUnitInputs,
   type X64RuntimeUnitInputs,
 } from "./build.ts";
+import {
+  decodeCompiledRuntimeUnits,
+  decodeCompiledX64RuntimeUnit,
+  encodeCompiledMacOSProgram,
+  encodeCompiledRuntimeUnits,
+  encodeCompiledX64Program,
+  encodeCompiledX64RuntimeUnit,
+} from "./compiled-codec.ts";
+import { sha256 } from "@tint/foundation/binary/sha256";
 import {
   expandForeignInputs,
   foreignRuntimeBindings,
@@ -32,7 +43,7 @@ import { runNativeProcess } from "@tint/platform/spawn";
 import { writeAll } from "@tint/platform/io/sync";
 import type { ImportMapping } from "@tint/source/resolver";
 import { createSourceText } from "@tint/source/text";
-import { parseModule } from "@tint/typescript/syntax";
+import { decodeModule, parseModule } from "@tint/typescript/syntax";
 import {
   createSourceGraphCache,
   loadSourceGraph,
@@ -60,9 +71,16 @@ import {
   compilerMappingsForTarget,
   loadCompilerSourceGraph,
   projectBuildRequest,
-  projectRoots,
+  runtimeSources,
   type CompilerEntryOverride,
 } from "./project.ts";
+import {
+  dynamicObjectRuntimeModule,
+  nativeArrayDetachModule,
+  nativeValueViewsModule,
+  nativeWeakModule,
+  optionalBuiltinRuntimes,
+} from "./native/runtime-contracts.ts";
 import {
   compilerUsage,
   parseCompilerArguments,
@@ -70,6 +88,7 @@ import {
 } from "./cli-arguments.ts";
 import {
   formatBuildMetaJSON,
+  formatCliErrorJSON,
   parseCliBatchSpec,
   parseCliBuildSpec,
   type CliBuildSpec,
@@ -551,19 +570,34 @@ function loadWorkspaceSnapshot(
   };
 }
 
+const hexDigits = "0123456789abcdef";
+function sha256Hex(bytes: Uint8Array): string {
+  const digest = sha256(bytes);
+  const parts: string[] = [];
+  for (let i = 0; i < digest.length; i++) {
+    const b = digest[i] ?? 0;
+    parts.push(hexDigits.charAt((b >>> 4) & 0xf) + hexDigits.charAt(b & 0xf));
+  }
+  return parts.join("");
+}
+
 function runtimeUnitsCacheKey(
+  targetName: string,
   inputsKey: string,
   modules: readonly SourceModule[],
   localModuleIds: ReadonlySet<string>,
+  inputsById: ReadonlyMap<string, SourceInput>,
 ): string | undefined {
-  const parts: string[] = [inputsKey];
+  const parts: string[] = ["tint-runtime-units-bin-v1", targetName, inputsKey];
   for (const source of modules) {
     if (source === undefined || localModuleIds.has(source.id)) return undefined;
+    const raw = inputsById.get(source.id);
+    if (raw === undefined) return undefined;
     const deps: string[] = [];
     for (const [specifier, target] of source.dependencies)
       deps.push(specifier + ">" + target);
     deps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    parts.push(source.id + ":" + deps.join(","));
+    parts.push(source.id + "@" + sha256Hex(raw.bytes) + ":" + deps.join(","));
   }
   return parts.join("\n");
 }
@@ -636,6 +670,66 @@ function executeBuildRequest(
       },
     };
   }
+  if (parsed.compileOnly) {
+    const targetArch = effectiveRequest.target?.arch ?? "aarch64";
+    const cacheKey = parsed.cacheKey ?? "";
+    let encoded: Uint8Array | undefined;
+    if (targetArch === "x86_64") {
+      const compiled = compileX64Program(effectiveRequest);
+      if (!compiled.ok) {
+        const err = compiled.error;
+        report(
+          err.stage +
+            ": " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
+        return 1;
+      }
+      encoded = encodeCompiledX64Program(cacheKey, compiled.value);
+    } else {
+      const compiled = compileMacOSProgram(effectiveRequest);
+      if (!compiled.ok) {
+        const err = compiled.error;
+        report(
+          err.stage +
+            ": " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
+        return 1;
+      }
+      encoded = encodeCompiledMacOSProgram(cacheKey, compiled.value);
+    }
+    if (encoded === undefined) {
+      report(
+        "compile-only: compiled artifact contains unsupported debug/plan fields",
+      );
+      return 1;
+    }
+    const published = publishFile<number>(host, output, encoded, false);
+    if (!published.ok) {
+      report("cannot publish compiled artifact: " + published.error.operation);
+      return 1;
+    }
+    if (metaOutput !== undefined) {
+      const metaText = formatBuildMetaJSON({
+        bytes: encoded.length,
+        generalFallback: onGeneralFallbackCapture?.reason,
+        generalModules: onGeneralFallbackCapture?.modules,
+      });
+      const wroteMeta = publishFile<number>(
+        host,
+        metaOutput,
+        new TextEncoder().encode(metaText),
+        false,
+      );
+      if (!wroteMeta.ok) {
+        report("cannot publish build metadata: " + wroteMeta.error.operation);
+        return 1;
+      }
+    }
+    report("wrote " + output + " (" + String(encoded.length) + " bytes)");
+    return 0;
+  }
   let built: BuildResult;
   if (parsed.workers > 0) {
     if (buildParallel !== undefined) {
@@ -670,7 +764,10 @@ function executeBuildRequest(
     built = buildMacOSProgram(effectiveRequest);
   }
   if (!built.ok) {
-    report(built.error.stage + ": " + built.error.message);
+    const err = built.error;
+    report(
+      err.stage + ": " + formatCliErrorJSON(err.stage, err.module, err.message),
+    );
     return 1;
   }
   const published = publishFile<number>(host, output, built.value, true);
@@ -772,7 +869,7 @@ function buildCompilerPreset(
     ...baseRequest,
     target: workspace.target,
     debugSymbols: parsed.debugSymbols || spec?.debugSymbols === true,
-    debugDirectory: workspace.root,
+    debugDirectory: spec?.debugDirectory ?? workspace.root,
   };
   const opt = parsed.optimization ?? spec?.optimization;
   if (opt !== undefined) request = { ...request, optimization: opt };
@@ -796,27 +893,30 @@ function buildCompilerPreset(
   );
 }
 
-function buildProgramSpec(
+interface PreparedProgramSpec {
+  readonly buildRequest: BuildRequest;
+  readonly fallbackCapture: {
+    reason: string | undefined;
+    modules: readonly string[] | undefined;
+  };
+}
+
+function prepareProgramSpecRequest(
   workspace: WorkspaceSnapshot,
   spec: CliBuildSpec,
   specDir: string,
   extraParsedModules: readonly SourceModule[],
-  output: string,
-  metaOutput: string | undefined,
   parsed: CompilerArguments,
   host: FileHost<number>,
   report: (message: string) => void,
-  buildParallel:
-    | ((request: BuildRequest, options: ParallelBuildOptions) => BuildResult)
-    | undefined,
   createGeneral: CliGeneralLoweringFactory | undefined,
   shareRuntimeUnits: boolean,
-): number {
+): PreparedProgramSpec | undefined {
   const buildTarget = workspace.target;
   const entry = spec.entry;
   if (entry === undefined || entry.length === 0) {
     report("build spec: missing entry module");
-    return 1;
+    return undefined;
   }
 
   const foreignLibraries: ForeignLibrary[] = workspace.foreignLibraries.slice();
@@ -832,7 +932,7 @@ function buildProgramSpec(
     );
     if (!prepared.ok) {
       report("foreign declaration " + decl.id + ": " + prepared.error);
-      return 1;
+      return undefined;
     }
     const generatedBytes = new TextEncoder().encode(prepared.value.text);
     const generatedSource = createSourceText(
@@ -841,14 +941,14 @@ function buildProgramSpec(
     );
     if (!generatedSource.ok) {
       report("foreign declaration " + decl.id + ": decode failed");
-      return 1;
+      return undefined;
     }
     const generatedModule = parseModule(generatedSource.value);
     if (!generatedModule.ok) {
       report(
         "foreign declaration " + decl.id + ": " + generatedModule.error.message,
       );
-      return 1;
+      return undefined;
     }
     foreignLibraries.push(prepared.value.library);
     const deps = new Map<string, string>();
@@ -877,6 +977,30 @@ function buildProgramSpec(
     if (specMod === undefined) continue;
     const modText = specMod.text;
     const modFile = specMod.file;
+    const modAstFile = specMod.astFile;
+    const deps = new Map<string, string>();
+    for (const dep of specMod.dependencies) {
+      if (dep !== undefined) deps.set(dep.specifier, dep.target);
+    }
+    if (modAstFile !== undefined) {
+      const filePath = joinPosixPath(specDir, modAstFile);
+      const loaded = readFile<number>(host, filePath, maxInputFileBytes);
+      if (!loaded.ok) {
+        report(
+          "cannot read module AST " +
+            modAstFile +
+            ": " +
+            loaded.error.operation,
+        );
+        return undefined;
+      }
+      parsedSpecModules.push({
+        id: specMod.id,
+        module: decodeModule(loaded.value),
+        dependencies: deps,
+      });
+      continue;
+    }
     let bytes: Uint8Array;
     if (modText !== undefined) {
       bytes = new TextEncoder().encode(modText);
@@ -885,26 +1009,22 @@ function buildProgramSpec(
       const loaded = readFile<number>(host, filePath, maxInputFileBytes);
       if (!loaded.ok) {
         report("cannot read module " + modFile + ": " + loaded.error.operation);
-        return 1;
+        return undefined;
       }
       bytes = loaded.value;
     } else {
-      report("module " + specMod.id + " has neither text nor file");
-      return 1;
+      report("module " + specMod.id + " has neither text, file, nor astFile");
+      return undefined;
     }
     const sourceText = createSourceText(bytes, bytes.length);
     if (!sourceText.ok) {
       report("decode " + specMod.id + ": " + sourceText.error.kind);
-      return 1;
+      return undefined;
     }
     const parsedMod = parseModule(sourceText.value);
     if (!parsedMod.ok) {
       report("parse " + specMod.id + ": " + parsedMod.error.message);
-      return 1;
-    }
-    const deps = new Map<string, string>();
-    for (const dep of specMod.dependencies) {
-      if (dep !== undefined) deps.set(dep.specifier, dep.target);
+      return undefined;
     }
     const view = sourceText.value;
     parsedSpecModules.push({
@@ -959,8 +1079,26 @@ function buildProgramSpec(
   function pushRoot(id: string): void {
     if (!roots.includes(id)) roots.push(id);
   }
-  for (const id of projectRoots()) {
-    if (id !== undefined) pushRoot(id);
+  // Programs need only the runtime and allocator roots, never the compiler's
+  // own CLI graph. Single builds defer dynamic-object and optional stdlib
+  // runtimes to loadLoaderWithRoot so small typed programs parse ~66 modules
+  // instead of ~809.
+  pushRoot("packages/native-runtime/src/index.ts");
+  pushRoot("packages/native-runtime/src/allocators/region/index.ts");
+  pushRoot(nativeWeakModule);
+  pushRoot(nativeValueViewsModule);
+  pushRoot(nativeArrayDetachModule);
+  const specRuntimeModule = spec.runtimeModule;
+  if (specRuntimeModule !== undefined && !localModuleIds.has(specRuntimeModule))
+    pushRoot(specRuntimeModule);
+  for (const source of runtimeSources()) {
+    if (source !== undefined) pushRoot(source.module);
+  }
+  if (shareRuntimeUnits) {
+    pushRoot(dynamicObjectRuntimeModule);
+    for (const source of optionalBuiltinRuntimes) {
+      if (source !== undefined) pushRoot(source.module);
+    }
   }
   if (!localModuleIds.has(entry)) pushRoot(entry);
   if (general !== undefined) {
@@ -968,9 +1106,31 @@ function buildProgramSpec(
       if (id !== undefined) pushRoot(id);
     }
   }
+  if (generalSpec?.nodeCrypto === true) pushRoot(cryptoSharedModule);
+  if (eventLoop) pushRoot(eventLoopClockModule);
   for (const runtime of spec.runtimes) {
     if (runtime !== undefined && !localModuleIds.has(runtime.module))
       pushRoot(runtime.module);
+  }
+  for (const binding of spec.hostBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.recordBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.weakBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.foreignBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
+  }
+  for (const binding of spec.foreignMemoryBindings) {
+    if (binding !== undefined && !localModuleIds.has(binding.module))
+      pushRoot(binding.module);
   }
   const syntheticModules = general?.syntheticModules ?? [];
   for (const depId of allLocalDependencies) {
@@ -983,6 +1143,18 @@ function buildProgramSpec(
   }
   for (const depId of foreignDependencyIds) {
     if (depId !== undefined) pushRoot(depId);
+  }
+  for (const surface of spec.managedSurfaces) {
+    if (surface === undefined) continue;
+    if (!localModuleIds.has(surface.bind.module)) pushRoot(surface.bind.module);
+    for (const v of surface.values)
+      if (v !== undefined && !localModuleIds.has(v.module)) pushRoot(v.module);
+    for (const t of surface.types)
+      if (t !== undefined && !localModuleIds.has(t.module)) pushRoot(t.module);
+  }
+  for (const slot of spec.serviceSlots) {
+    if (slot !== undefined && !localModuleIds.has(slot.bind.module))
+      pushRoot(slot.bind.module);
   }
   if (sysvDynamic) pushRoot(foreignRuntimeModules.sysv);
 
@@ -997,8 +1169,12 @@ function buildProgramSpec(
       workspace.graphCache,
     );
     if (!workspaceGraph.ok) {
-      report("workspace graph: " + workspaceGraph.error.message);
-      return 1;
+      const err = workspaceGraph.error;
+      report(
+        "workspace graph: " +
+          formatCliErrorJSON(err.stage, err.module, err.message),
+      );
+      return undefined;
     }
     if (
       buildTarget.arch === "x86_64" &&
@@ -1018,8 +1194,12 @@ function buildProgramSpec(
         workspace.graphCache,
       );
       if (!workspaceGraph.ok) {
-        report("workspace graph: " + workspaceGraph.error.message);
-        return 1;
+        const err = workspaceGraph.error;
+        report(
+          "workspace graph: " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
+        return undefined;
       }
     }
     const ids: string[] = [];
@@ -1038,8 +1218,12 @@ function buildProgramSpec(
       roots,
     );
     if (!workspaceLoader.ok) {
-      report("workspace graph: " + workspaceLoader.error.message);
-      return 1;
+      const err = workspaceLoader.error;
+      report(
+        "workspace graph: " +
+          formatCliErrorJSON(err.stage, err.module, err.message),
+      );
+      return undefined;
     }
     if (
       buildTarget.arch === "x86_64" &&
@@ -1054,8 +1238,12 @@ function buildProgramSpec(
         roots,
       );
       if (!workspaceLoader.ok) {
-        report("workspace graph: " + workspaceLoader.error.message);
-        return 1;
+        const err = workspaceLoader.error;
+        report(
+          "workspace graph: " +
+            formatCliErrorJSON(err.stage, err.module, err.message),
+        );
+        return undefined;
       }
     }
     const baseLoader = workspaceLoader.value;
@@ -1105,6 +1293,25 @@ function buildProgramSpec(
           }
           return result;
         },
+        loadWithRoot: (root: string) => {
+          if (!workspace.inputs.some((input) => input?.id === root))
+            return undefined;
+          const nextRoots = activeRoots.slice();
+          if (!nextRoots.includes(root)) nextRoots.push(root);
+          const extended = loadSourceGraph(
+            workspace.inputs,
+            workspace.mappings,
+            nextRoots,
+            workspace.graphCache,
+          );
+          if (!extended.ok) return extended;
+          const combined: SourceModule[] = [];
+          for (const mod of extended.value) {
+            if (mod !== undefined && !localMap.has(mod.id)) combined.push(mod);
+          }
+          for (const mod of localModules) combined.push(mod);
+          return { ok: true, value: combined };
+        },
         loadLoaderWithRoot: (root: string) => {
           if (!workspace.inputs.some((input) => input?.id === root))
             return undefined;
@@ -1148,7 +1355,7 @@ function buildProgramSpec(
       (rt) => rt !== undefined && rt.module === sharedBlocksModule,
     );
   let ffiModuleIds: Set<string>;
-  if (hasExplicitSharedBlocks) {
+  if (hasExplicitSharedBlocks || !roots.includes(sharedBlocksModule)) {
     ffiModuleIds = new Set<string>();
     for (const id of workspaceIds) ffiModuleIds.add(id);
     for (const id of localModuleIds) ffiModuleIds.add(id);
@@ -1205,39 +1412,37 @@ function buildProgramSpec(
 
   const allowJit = parsed.allowJit || spec.allowJit === true;
   const hostBindings: NativeHostBinding[] = [];
+  const seenHostBindings = new Set<string>();
+  function pushHostBinding(binding: NativeHostBinding): void {
+    const key = binding.module + "\0" + binding.name;
+    if (seenHostBindings.has(key)) return;
+    seenHostBindings.add(key);
+    hostBindings.push(binding);
+  }
   for (const binding of base.hostBindings) {
     if (
       binding !== undefined &&
       !spec.omittedHostOperations.includes(binding.operation)
     )
-      hostBindings.push(binding);
+      pushHostBinding(binding);
   }
   for (const binding of spec.hostBindings) {
-    if (binding !== undefined) hostBindings.push(binding);
+    if (binding !== undefined) pushHostBinding(binding);
   }
   for (const binding of ffi.hostBindings) {
     if (
       binding !== undefined &&
       (allowJit || !binding.operation.startsWith("executable-"))
     )
-      hostBindings.push(binding);
+      pushHostBinding(binding);
   }
   if (generalSpec?.nodeCrypto === true) {
     for (const binding of cryptoHostBindings) {
-      if (
-        binding !== undefined &&
-        !spec.hostBindings.some(
-          (req) =>
-            req !== undefined &&
-            req.module === binding.module &&
-            req.name === binding.name,
-        )
-      )
-        hostBindings.push(binding);
+      if (binding !== undefined) pushHostBinding(binding);
     }
   }
   if (eventLoop) {
-    hostBindings.push({
+    pushHostBinding({
       module: eventLoopClockModule,
       name: "monotonicMilliseconds",
       operation: "monotonic-time",
@@ -1262,51 +1467,121 @@ function buildProgramSpec(
     modules: readonly string[] | undefined;
   } = { reason: undefined, modules: undefined };
 
-  const runtimeUnitsHandler = shareRuntimeUnits
-    ? (
-        inputs: RuntimeUnitInputs,
-        compile: () => CompiledRuntimeUnitsResult,
-      ): CompiledRuntimeUnitsResult => {
-        const key = runtimeUnitsCacheKey(
-          inputs.key,
-          inputs.modules,
-          localModuleIds,
-        );
-        if (key === undefined) return compile();
-        const existing = workspace.runtimeUnitsCache.get(key);
-        if (existing !== undefined) {
-          if (inputs.allocator !== undefined) {
+  const runtimeCacheDir = parsed.runtimeCacheDirectory;
+  const useRuntimeCache = shareRuntimeUnits || runtimeCacheDir !== undefined;
+  let inputsById: Map<string, SourceInput> | undefined;
+  if (useRuntimeCache) {
+    inputsById = new Map<string, SourceInput>();
+    for (const input of workspace.inputs) {
+      if (input !== undefined) inputsById.set(input.id, input);
+    }
+  }
+  const inputBytesLookup = inputsById;
+
+  const runtimeUnitsHandler =
+    useRuntimeCache && inputBytesLookup !== undefined
+      ? (
+          inputs: RuntimeUnitInputs,
+          compile: () => CompiledRuntimeUnitsResult,
+        ): CompiledRuntimeUnitsResult => {
+          const allocator = inputs.allocator;
+          if (allocator === undefined) return compile();
+          const key = runtimeUnitsCacheKey(
+            buildTarget.name,
+            inputs.key,
+            inputs.modules,
+            localModuleIds,
+            inputBytesLookup,
+          );
+          if (key === undefined) return compile();
+          const existing = workspace.runtimeUnitsCache.get(key);
+          if (existing !== undefined) {
             return {
               ok: true,
-              value: { ...existing, allocatorSource: inputs.allocator },
+              value: { ...existing, allocatorSource: allocator },
             };
           }
-          return { ok: true, value: existing };
+          let cachePath: string | undefined;
+          if (runtimeCacheDir !== undefined) {
+            const digest = sha256Hex(new TextEncoder().encode(key));
+            cachePath = joinPosixPath(
+              runtimeCacheDir,
+              "runtime-units-" + digest + ".bin",
+            );
+            const loaded = readFile<number>(host, cachePath, maxInputFileBytes);
+            if (loaded.ok) {
+              const decoded = decodeCompiledRuntimeUnits(loaded.value);
+              if (decoded !== undefined && decoded.key === key) {
+                const restored: CompiledRuntimeUnits = {
+                  ...decoded.units,
+                  allocatorSource: allocator,
+                };
+                if (shareRuntimeUnits)
+                  workspace.runtimeUnitsCache.set(key, restored);
+                return { ok: true, value: restored };
+              }
+            }
+          }
+          const compiled = compile();
+          if (compiled.ok) {
+            if (shareRuntimeUnits)
+              workspace.runtimeUnitsCache.set(key, compiled.value);
+            if (cachePath !== undefined) {
+              const encoded = encodeCompiledRuntimeUnits(key, compiled.value);
+              if (encoded !== undefined)
+                publishFile<number>(host, cachePath, encoded, false);
+            }
+          }
+          return compiled;
         }
-        const compiled = compile();
-        if (compiled.ok) workspace.runtimeUnitsCache.set(key, compiled.value);
-        return compiled;
-      }
-    : undefined;
+      : undefined;
 
-  const x64RuntimeUnitHandler = shareRuntimeUnits
-    ? (
-        inputs: X64RuntimeUnitInputs,
-        compile: () => CompiledX64RuntimeUnitResult,
-      ): CompiledX64RuntimeUnitResult => {
-        const key = runtimeUnitsCacheKey(
-          inputs.key,
-          inputs.modules,
-          localModuleIds,
-        );
-        if (key === undefined) return compile();
-        const existing = workspace.x64RuntimeUnitCache.get(key);
-        if (existing !== undefined) return { ok: true, value: existing };
-        const compiled = compile();
-        if (compiled.ok) workspace.x64RuntimeUnitCache.set(key, compiled.value);
-        return compiled;
-      }
-    : undefined;
+  const x64RuntimeUnitHandler =
+    useRuntimeCache && inputBytesLookup !== undefined
+      ? (
+          inputs: X64RuntimeUnitInputs,
+          compile: () => CompiledX64RuntimeUnitResult,
+        ): CompiledX64RuntimeUnitResult => {
+          const key = runtimeUnitsCacheKey(
+            buildTarget.name,
+            inputs.key,
+            inputs.modules,
+            localModuleIds,
+            inputBytesLookup,
+          );
+          if (key === undefined) return compile();
+          const existing = workspace.x64RuntimeUnitCache.get(key);
+          if (existing !== undefined) return { ok: true, value: existing };
+          let cachePath: string | undefined;
+          if (runtimeCacheDir !== undefined) {
+            const digest = sha256Hex(new TextEncoder().encode(key));
+            cachePath = joinPosixPath(
+              runtimeCacheDir,
+              "x64-runtime-unit-" + digest + ".bin",
+            );
+            const loaded = readFile<number>(host, cachePath, maxInputFileBytes);
+            if (loaded.ok) {
+              const decoded = decodeCompiledX64RuntimeUnit(loaded.value);
+              if (decoded !== undefined && decoded.key === key) {
+                if (shareRuntimeUnits)
+                  workspace.x64RuntimeUnitCache.set(key, decoded.unit);
+                return { ok: true, value: decoded.unit };
+              }
+            }
+          }
+          const compiled = compile();
+          if (compiled.ok) {
+            if (shareRuntimeUnits)
+              workspace.x64RuntimeUnitCache.set(key, compiled.value);
+            if (cachePath !== undefined) {
+              const encoded = encodeCompiledX64RuntimeUnit(key, compiled.value);
+              if (encoded !== undefined)
+                publishFile<number>(host, cachePath, encoded, false);
+            }
+          }
+          return compiled;
+        }
+      : undefined;
 
   const optimization = parsed.optimization ?? spec.optimization;
   const specStartValue = spec.start;
@@ -1361,8 +1636,30 @@ function buildProgramSpec(
     signposts: parsed.signposts || spec.signposts === true,
     jitDebugInterface:
       parsed.jitDebugInterface || spec.jitDebugInterface === true,
-    debugDirectory: workspace.root,
   };
+  const specDebugDirectory = spec.debugDirectory;
+  if (specDebugDirectory !== undefined)
+    buildRequest = { ...buildRequest, debugDirectory: specDebugDirectory };
+  if (spec.serviceSlots.length > 0) {
+    const slots: {
+      readonly bind: { readonly module: string; readonly name: string };
+      readonly contract?: string;
+      readonly surface: string;
+    }[] = [];
+    for (const slot of spec.serviceSlots) {
+      if (slot === undefined) continue;
+      if (slot.contract !== undefined) {
+        slots.push({
+          bind: slot.bind,
+          contract: slot.contract,
+          surface: slot.surface,
+        });
+      } else {
+        slots.push({ bind: slot.bind, surface: slot.surface });
+      }
+    }
+    buildRequest = { ...buildRequest, serviceSlots: slots };
+  }
   if (runtimeUnitsHandler !== undefined)
     buildRequest = { ...buildRequest, runtimeUnits: runtimeUnitsHandler };
   if (x64RuntimeUnitHandler !== undefined)
@@ -1400,6 +1697,9 @@ function buildProgramSpec(
       },
     };
   }
+  const specDenseRefLists = spec.denseReferenceLists;
+  if (specDenseRefLists !== undefined)
+    buildRequest = { ...buildRequest, denseReferenceLists: specDenseRefLists };
   const specMaxSpec = spec.maxSpecializations;
   if (specMaxSpec !== undefined)
     buildRequest = { ...buildRequest, maxSpecializations: specMaxSpec };
@@ -1413,16 +1713,126 @@ function buildProgramSpec(
       heapIntrospection: specHeapIntrospection,
     };
 
+  return { buildRequest, fallbackCapture };
+}
+
+function buildProgramSpec(
+  workspace: WorkspaceSnapshot,
+  spec: CliBuildSpec,
+  specDir: string,
+  extraParsedModules: readonly SourceModule[],
+  output: string,
+  metaOutput: string | undefined,
+  parsed: CompilerArguments,
+  host: FileHost<number>,
+  report: (message: string) => void,
+  buildParallel:
+    | ((request: BuildRequest, options: ParallelBuildOptions) => BuildResult)
+    | undefined,
+  createGeneral: CliGeneralLoweringFactory | undefined,
+  shareRuntimeUnits: boolean,
+): number {
+  const prepared = prepareProgramSpecRequest(
+    workspace,
+    spec,
+    specDir,
+    extraParsedModules,
+    parsed,
+    host,
+    report,
+    createGeneral,
+    shareRuntimeUnits,
+  );
+  if (prepared === undefined) return 1;
   return executeBuildRequest(
-    buildRequest,
+    prepared.buildRequest,
     output,
     parsed,
     host,
     report,
     buildParallel,
     metaOutput,
-    fallbackCapture,
+    prepared.fallbackCapture,
   );
+}
+
+export interface ProgramSpecBuildRequestOptions {
+  readonly specPath: string;
+  readonly target: NativeTarget;
+  readonly host: FileHost<number>;
+  readonly report: (message: string) => void;
+  readonly runtimeRoot?: string;
+  readonly createGeneral?: CliGeneralLoweringFactory;
+}
+
+/** Construct the exact BuildRequest that `stage1 --spec <specPath> <output>`
+ * passes to `buildMacOSProgram`, so Node and native stage1 build byte-identical
+ * images from the same spec file. */
+export function prepareProgramSpecBuildRequest(
+  options: ProgramSpecBuildRequestOptions,
+): BuildRequest | undefined {
+  const host = options.host;
+  const report = options.report;
+  const specLoaded = readFile<number>(
+    host,
+    options.specPath,
+    maxInputFileBytes,
+  );
+  if (!specLoaded.ok) {
+    report(
+      "cannot read spec " +
+        options.specPath +
+        ": " +
+        specLoaded.error.operation,
+    );
+    return undefined;
+  }
+  const specText = new TextDecoder("utf-8", { fatal: true }).decode(
+    specLoaded.value,
+  );
+  const decoded = parseCliBuildSpec(specText);
+  if (!decoded.ok) {
+    report("spec error: " + decoded.error);
+    return undefined;
+  }
+  const spec = decoded.value;
+  const specDir = dirnamePosixPath(options.specPath);
+  const specRuntimeRoot = spec.runtimeRoot;
+  const runtimeRoot =
+    options.runtimeRoot ??
+    (specRuntimeRoot !== undefined
+      ? specRuntimeRoot.startsWith("/") || specDir === "."
+        ? specRuntimeRoot
+        : joinPosixPath(specDir, specRuntimeRoot)
+      : ".");
+  const workspace = loadWorkspaceSnapshot(
+    host,
+    runtimeRoot,
+    options.target,
+    report,
+  );
+  if (workspace === undefined) return undefined;
+  const parsedArgs = parseCompilerArguments(
+    ["--spec", options.specPath, "out", "--target", options.target.name],
+    options.target,
+  );
+  if (parsedArgs === undefined) {
+    report(compilerUsage);
+    return undefined;
+  }
+  const prepared = prepareProgramSpecRequest(
+    workspace,
+    spec,
+    specDir,
+    [],
+    parsedArgs,
+    host,
+    report,
+    options.createGeneral,
+    false,
+  );
+  if (prepared === undefined) return undefined;
+  return prepared.buildRequest;
 }
 
 export function main(): number {
@@ -1569,6 +1979,7 @@ export function runCompilerCli(
         foreignBindings: [],
         foreignMemoryBindings: [],
         managedSurfaces: [],
+        serviceSlots: [],
         managedBytes,
         allocationCapacity: parsed.allocationCapacity ?? 1048576,
         rootCapacity: parsed.rootCapacity ?? 65536,

@@ -19,7 +19,6 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
-import { admitDarwinFixture } from "./native-admission.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import { parseFixtureModule } from "./native-suite-runner.ts";
 import { nativeArtifact, runNativeBatch } from "./native-target-runner.ts";
@@ -35,7 +34,6 @@ function runBinaryCases(
 ): void {
   const target = nativeFixtureTarget();
   try {
-    if (target.os === "darwin") admitDarwinFixture(binary);
     const artifact = nativeArtifact(
       target.name,
       binary,

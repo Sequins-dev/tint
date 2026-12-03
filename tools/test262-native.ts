@@ -3,14 +3,18 @@ import {
   intlFormatViewNames,
 } from "./intl-format-views.ts";
 import { nativeAgentHostSource } from "./native-agent-host.ts";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { functionStorageFromEnvironment } from "./emission-storage.ts";
 import {
@@ -54,6 +58,11 @@ import {
   type CompiledX64Program,
   type CompiledX64ProgramResult,
 } from "@tint/compiler/build";
+import {
+  decodeCompiledUnitHost,
+  encodeCompiledMacOSProgram,
+  encodeCompiledX64Program,
+} from "@tint/compiler/compiled-codec";
 import { deserialize, serialize } from "node:v8";
 import type {
   NativeServiceUnit,
@@ -307,6 +316,7 @@ export function nativeVariantRoute(
  * is created outside the preparation frame that owns the first parse. */
 export interface NativeModuleRecipe {
   readonly id: string;
+  readonly text?: string;
   readonly dependencies: ReadonlyMap<string, string>;
   readonly load: () => SourceModule["module"];
   readonly syntaxKey?: string;
@@ -875,6 +885,7 @@ export function nativeHostRecipe(
 ): NativeModuleRecipe {
   return {
     id,
+    text,
     dependencies,
     load: () => {
       const bytes = new TextEncoder().encode(text);
@@ -2476,7 +2487,7 @@ export function nativeScriptServiceModules(
 ): SourceModule[] {
   return nativeScriptServiceInputs(snapshot, contracts).map(loadNativeModule);
 }
-function nativeScriptServiceInputs(
+export function nativeScriptServiceInputs(
   snapshot: WorkspaceSourceSnapshot,
   contracts = nativeCompilerModule,
 ): NativeModuleRecipe[] {
@@ -2781,9 +2792,9 @@ export function unitHostCacheEntry(
   slotCount: number = nativeUnitSlotCount,
 ): { readonly key: string; readonly path: string } {
   const key = createHash("sha256")
-    .update(JSON.stringify(["test262-unit-host-v1", cache.key, slotCount]))
+    .update(JSON.stringify(["test262-unit-host-v2", cache.key, slotCount]))
     .digest("hex");
-  return { key, path: join(cache.directory, key + ".v8") };
+  return { key, path: join(cache.directory, key + ".bin") };
 }
 /** A directory of compiled unit hosts. `key` must cover every input of the
  * host: frozen toolchain, sources and configuration. With `required`, a
@@ -2801,6 +2812,32 @@ function isCompiledX64Host(
 ): host is CompiledX64Program {
   return "arch" in host && host.arch === "x86_64";
 }
+function decodeUnitHostBytes(
+  raw: Uint8Array,
+  expectedKey: string,
+  allocatorSource: SourceModule | undefined,
+): CompiledUnitHostResult | undefined {
+  const binary = decodeCompiledUnitHost(raw);
+  if (binary !== undefined) {
+    if (binary.key !== expectedKey) return undefined;
+    if (isCompiledX64Host(binary.compiled))
+      return { ok: true, value: binary.compiled };
+    if (allocatorSource !== undefined)
+      return { ok: true, value: { ...binary.compiled, allocatorSource } };
+    return undefined;
+  }
+  const entry = deserialize(raw) as {
+    readonly key: string;
+    readonly compiled:
+      Omit<CompiledMacOSProgram, "allocatorSource"> | CompiledX64Program;
+  };
+  if (entry.key !== expectedKey) return undefined;
+  if (isCompiledX64Host(entry.compiled))
+    return { ok: true, value: entry.compiled };
+  if (allocatorSource !== undefined)
+    return { ok: true, value: { ...entry.compiled, allocatorSource } };
+  return undefined;
+}
 /** Compile a unit host, or restore one compiled for the same cache key. An
  * entry records its key, so a damaged or foreign file is recompiled. */
 function cachedUnitHost(
@@ -2808,43 +2845,60 @@ function cachedUnitHost(
   slotCount: number,
   compile: () => CompiledUnitHostResult,
   allocatorSource: SourceModule | undefined,
+  compileNativeToFile?: (cacheKey: string, outputPath: string) => boolean,
 ): CompiledUnitHostResult {
   if (cache === undefined) return compile();
   const { key, path } = unitHostCacheEntry(cache, slotCount);
   if (existsSync(path)) {
     try {
-      const entry = deserialize(readFileSync(path)) as {
-        readonly key: string;
-        readonly compiled:
-          Omit<CompiledMacOSProgram, "allocatorSource"> | CompiledX64Program;
-      };
-      if (entry.key === key) {
-        if (isCompiledX64Host(entry.compiled))
-          return { ok: true, value: entry.compiled };
-        if (allocatorSource !== undefined)
-          return { ok: true, value: { ...entry.compiled, allocatorSource } };
-      }
+      const restored = decodeUnitHostBytes(
+        readFileSync(path),
+        key,
+        allocatorSource,
+      );
+      if (restored !== undefined) return restored;
     } catch {
       // Recompile below; the rename replaces the unreadable entry.
     }
   }
   if (cache.required)
     throw Error("no precompiled unit host for this toolchain at " + path);
+  if (compileNativeToFile !== undefined) {
+    mkdirSync(cache.directory, { recursive: true });
+    const staging = path + "." + process.pid + ".tmp";
+    if (compileNativeToFile(key, staging)) {
+      renameSync(staging, path);
+      const restored = decodeUnitHostBytes(
+        readFileSync(path),
+        key,
+        allocatorSource,
+      );
+      if (restored !== undefined) return restored;
+      throw Error("native compiler produced unreadable unit host at " + path);
+    }
+    rmSync(staging, { force: true });
+  }
   const compiled = compile();
   if (compiled.ok) {
     mkdirSync(cache.directory, { recursive: true });
     const staging = path + "." + process.pid + ".tmp";
     // The allocator source is not cloneable (it may hold position
     // callbacks); a restore takes it from the same frozen sources.
-    let stored:
-      Omit<CompiledMacOSProgram, "allocatorSource"> | CompiledX64Program;
+    let encoded: Uint8Array | undefined;
     if (isCompiledX64Host(compiled.value)) {
-      stored = compiled.value;
+      encoded = encodeCompiledX64Program(key, compiled.value);
     } else {
       const { allocatorSource: _source, ...rest } = compiled.value;
-      stored = rest;
+      encoded = encodeCompiledMacOSProgram(key, rest);
     }
-    writeFileSync(staging, serialize({ key, compiled: stored }));
+    if (encoded !== undefined) {
+      writeFileSync(staging, encoded);
+    } else if (isCompiledX64Host(compiled.value)) {
+      writeFileSync(staging, serialize({ key, compiled: compiled.value }));
+    } else {
+      const { allocatorSource: _source, ...rest } = compiled.value;
+      writeFileSync(staging, serialize({ key, compiled: rest }));
+    }
     renameSync(staging, path);
   }
   return compiled;
@@ -2914,30 +2968,29 @@ export function createNativeUnitBatchBuilder(
     | undefined;
   function prepareHost(): NonNullable<typeof compiledHost> {
     const { capabilities } = config;
-    const base = hostRequest(
-      prepareNativeUnitHostInputs(
-        slotCount,
-        capabilities.disposal,
-        capabilities.asyncDisposal,
-        capabilities.sharedBuffers,
-        capabilities.atomics,
-        capabilities.spinHint,
-        capabilities.sharedAtomics,
-        config.storageProvider,
-        config.dynamicProvider,
-        capabilities.weakStorage,
-        capabilities.weakRef,
-        capabilities.finalizationRegistry,
-        config.scriptEvaluation,
-        moduleExecution,
-        config.dynamicImport,
-        config.topLevelAwait,
-        config.jsonModules,
-        config.agentProvider,
-        config.sourcePhases,
-        config.assetModules,
-      ),
+    const unitHostInputs = prepareNativeUnitHostInputs(
+      slotCount,
+      capabilities.disposal,
+      capabilities.asyncDisposal,
+      capabilities.sharedBuffers,
+      capabilities.atomics,
+      capabilities.spinHint,
+      capabilities.sharedAtomics,
+      config.storageProvider,
+      config.dynamicProvider,
+      capabilities.weakStorage,
+      capabilities.weakRef,
+      capabilities.finalizationRegistry,
+      config.scriptEvaluation,
+      moduleExecution,
+      config.dynamicImport,
+      config.topLevelAwait,
+      config.jsonModules,
+      config.agentProvider,
+      config.sourcePhases,
+      config.assetModules,
     );
+    const base = hostRequest(unitHostInputs);
     const request = {
       ...base,
       serviceSlots: slots,
@@ -2953,6 +3006,105 @@ export function createNativeUnitBatchBuilder(
       ],
     };
     const x64 = nativeTestTarget.arch === "x86_64";
+    // Full monolithic test262-host embeds both the full JS realm and the
+    // compiler/lowering stack, exceeding stage1's current 2.00 GiB active
+    // generational heap limit (uint32 managedBytes max 4 GiB / 2 -> exit 70 at
+    // ~2.06 GiB RSS). Keep native --compile-only behind an explicit opt-in
+    // until 64-bit managedBytes lands; compiled-codec (.bin) still applies
+    // automatically to all cached unit hosts.
+    const nativeCompiler =
+      process.env.TINT_TEST262_NATIVE_COMPILER === "1"
+        ? process.env.TINT_NATIVE_COMPILER
+        : undefined;
+    const compileNativeToFile =
+      nativeCompiler !== undefined &&
+      nativeCompiler.length > 0 &&
+      serviceImage === undefined &&
+      process.env.TINT_DEBUG_SYMBOLS !== "1"
+        ? (cacheKey: string, outputPath: string): boolean => {
+            const localRecipes = [
+              ...nativeScriptServiceInputs(snapshot),
+              ...unitHostInputs,
+            ];
+            const extraModules: {
+              readonly id: string;
+              readonly text: string;
+              readonly dependencies: readonly [string, string][];
+            }[] = [];
+            for (const recipe of localRecipes) {
+              if ("module" in recipe || recipe.text === undefined) return false;
+              extraModules.push({
+                id: recipe.id,
+                text: recipe.text,
+                dependencies: [...recipe.dependencies],
+              });
+            }
+            const specDir = mkdtempSync(join(tmpdir(), "tint-unit-host-spec-"));
+            const specPath = join(specDir, "unit-host.spec.json");
+            try {
+              const spec = {
+                preset: "program" as const,
+                target: nativeTestTarget.name,
+                entry: request.entry,
+                start: request.start ?? null,
+                identifier: request.identifier,
+                extraModules,
+                runtimes: request.runtimes,
+                hostBindings: request.hostBindings,
+                recordBindings: request.recordBindings ?? [],
+                weakBindings: request.weakBindings ?? [],
+                managedSurfaces: request.managedSurfaces ?? [],
+                serviceSlots: request.serviceSlots,
+                runtimeModule: request.runtimeModule,
+                runtimeEntry: request.runtimeEntry,
+                threaded: request.threaded === true,
+                allowDebugger: request.allowDebugger === true,
+                allowJit: request.allowJit === true,
+                trustedExecutableCode: request.trustedExecutableCode === true,
+                denseReferenceLists: request.denseReferenceLists === true,
+                requireTyped: true,
+                maxSpecializations: request.maxSpecializations,
+                managedBytes: request.managedBytes,
+                allocationCapacity: request.allocationCapacity,
+                rootCapacity: request.rootCapacity,
+                stackBytes: request.stackBytes,
+                general: null,
+              };
+              writeFileSync(specPath, JSON.stringify(spec));
+              const runtimeRoot =
+                process.env.TINT_NATIVE_COMPILER_RUNTIME_ROOT ?? process.cwd();
+              const runtimeCacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
+              const cliArgs = [
+                "--spec",
+                specPath,
+                outputPath,
+                "--compile-only",
+                "--cache-key",
+                cacheKey,
+                "--target",
+                nativeTestTarget.name,
+                "--runtime-root",
+                runtimeRoot,
+                ...(runtimeCacheDir !== undefined && runtimeCacheDir.length > 0
+                  ? ["--runtime-cache-dir", runtimeCacheDir]
+                  : []),
+              ];
+              const run = spawnSync(nativeCompiler, cliArgs, {
+                encoding: "utf8",
+                maxBuffer: 16 * 1024 * 1024,
+              });
+              if (run.error !== undefined) throw run.error;
+              if (run.status !== 0) {
+                throw Error(
+                  `native compiler (${nativeCompiler}) failed to compile test262 unit host (status=${String(run.status)} signal=${String(run.signal)}):\n${run.stderr}${run.stdout}`,
+                );
+              }
+              return true;
+            } finally {
+              rmSync(specDir, { recursive: true, force: true });
+            }
+          }
+        : undefined;
     const compiled = cachedUnitHost(
       options.hostCache,
       slotCount,
@@ -2960,6 +3112,7 @@ export function createNativeUnitBatchBuilder(
       x64
         ? undefined
         : request.moduleLoader?.load([request.allocatorModule])[0],
+      compileNativeToFile,
     );
     if (!compiled.ok)
       throw Error("unit host compilation: " + JSON.stringify(compiled.error));

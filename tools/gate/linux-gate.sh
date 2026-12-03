@@ -15,5 +15,5 @@ unset TINT_GATE_EXCLUSIVE_LOCK
 run_step build unlocked pnpm build
 storage_tests
 bootstrap unlocked
-fixpoint watchdog
+selfhost_fixpoint watchdog
 test "$(git rev-parse HEAD)" = "$gate_head"

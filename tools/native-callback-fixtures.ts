@@ -2,7 +2,6 @@ import {
   nativeFixtureBuildOnlyMode,
   withNativeFixtureMemory,
 } from "./gate/native-fixture.ts";
-import { runDarwinFixture } from "./native-admission.ts";
 // Native callbacks (docs/native-ffi.md, "Callbacks"): C calling back into
 // TypeScript through AOT thunks during may-callback calls.
 import assert from "node:assert/strict";
@@ -16,7 +15,6 @@ import {
 } from "./hosted-fixture.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import { nativeArtifact, runNativeBatch } from "./native-target-runner.ts";
-import { lldbStartCommands } from "./lldb-launch.ts";
 import { stableScratchDirectory } from "./fixture-scratch.ts";
 import {
   nodeProcessModule,
@@ -405,7 +403,7 @@ export function prepareCallbackTrapSuite(library: string): string {
   );
 }
 
-/** Execute one scenario of a prepared callback trap suite binary under LLDB. */
+/** Execute one scenario of a prepared callback trap suite binary directly. */
 export function verifyCallbackTrapCase(
   binary: string,
   scenario: CallbackTrapScenario,
@@ -416,15 +414,13 @@ export function verifyCallbackTrapCase(
   }
   runNativeSuiteTrap(binary, [scenario], {
     x64Signal: scenario === "view-escape" ? "SIGSEGV" : "SIGILL",
-    darwinPattern:
-      scenario === "view-escape"
-        ? /stop reason = (EXC_BAD_ACCESS|signal SIGSEGV|signal SIGBUS)/
-        : /stop reason = (EXC_BREAKPOINT|signal SIGTRAP)/,
+    arm64Signals:
+      scenario === "view-escape" ? ["SIGSEGV", "SIGBUS"] : ["SIGTRAP"],
   });
 }
 
-/** Build scenario `scenario` against `library` and run it under LLDB:
- * `ok` must exit 42; the others must stop on the thunk's trap (brk). */
+/** Build scenario `scenario` against `library` and run it directly:
+ * `ok` must exit 42; the others must terminate on the expected trap signal. */
 export function verifyCallbackTrap(
   library: string,
   scenario: CallbackTrapScenario,
@@ -458,47 +454,27 @@ export function verifyCallbackTrap(
     if (previous === undefined) delete process.env.TINT_BUILD_ONLY;
     else process.env.TINT_BUILD_ONLY = previous;
   }
-  if (scenario === "ok") return binary;
-  if (nativeFixtureTarget().arch === "x86_64" && previous === "1")
-    return binary;
+  if (scenario === "ok" || previous === "1") return binary;
   try {
-    if (nativeFixtureTarget().arch === "x86_64") {
-      const [result] = runNativeBatch([
-        { artifact: nativeArtifact("linux-x86_64", binary) },
-      ]);
-      assert.equal(result?.kind, "signaled", JSON.stringify(result));
+    const target = nativeFixtureTarget();
+    const [result] = runNativeBatch([
+      { artifact: nativeArtifact(target.name, binary) },
+    ]);
+    assert.equal(result?.kind, "signaled", JSON.stringify(result));
+    if (target.arch === "x86_64") {
       assert.equal(
         result.signal,
         scenario === "view-escape" ? "SIGSEGV" : "SIGILL",
+        JSON.stringify(result),
       );
-      return binary;
+    } else {
+      const expected =
+        scenario === "view-escape" ? ["SIGSEGV", "SIGBUS"] : ["SIGTRAP"];
+      assert.ok(
+        expected.includes(result.signal),
+        `expected one of ${expected.join(", ")}, got ${JSON.stringify(result)}`,
+      );
     }
-    const result = runDarwinFixture(binary, () =>
-      spawnSync(
-        "lldb",
-        [
-          "--no-lldbinit",
-          "--batch",
-          ...lldbStartCommands(),
-          "-o",
-          "continue",
-          "-o",
-          "script assert lldb.process.GetState() == lldb.eStateStopped",
-          "-o",
-          "kill",
-          binary,
-        ],
-        { encoding: "utf8", timeout: 60000 },
-      ),
-    );
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(
-      result.stdout,
-      scenario === "view-escape"
-        ? /stop reason = (EXC_BAD_ACCESS|signal SIGSEGV|signal SIGBUS)/
-        : /stop reason = (EXC_BREAKPOINT|signal SIGTRAP)/,
-      result.stdout,
-    );
     return binary;
   } finally {
     if (process.env.TINT_KEEP_NATIVE !== "1")

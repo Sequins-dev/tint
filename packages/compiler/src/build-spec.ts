@@ -40,6 +40,7 @@ export interface CliSpecModule {
   readonly id: string;
   readonly text?: string | undefined;
   readonly file?: string | undefined;
+  readonly astFile?: string | undefined;
   readonly dependencies: readonly CliSpecDependency[];
 }
 
@@ -52,6 +53,12 @@ export interface CliForeignDeclarationSpec {
 export interface CliMachOLayoutSpec {
   readonly compactVMLimit?: number | undefined;
   readonly signedChunkBytes?: number | undefined;
+}
+
+export interface CliServiceSlotSpec {
+  readonly bind: { readonly module: string; readonly name: string };
+  readonly contract?: string | undefined;
+  readonly surface: string;
 }
 
 export interface CliBuildSpec {
@@ -73,6 +80,7 @@ export interface CliBuildSpec {
   readonly foreignBindings: readonly NativeForeignBinding[];
   readonly foreignMemoryBindings: readonly NativeForeignMemoryBinding[];
   readonly managedSurfaces: readonly ManagedSurfaceRequest[];
+  readonly serviceSlots: readonly CliServiceSlotSpec[];
   readonly workerModules?: readonly string[] | undefined;
   readonly runtimeModule?: string | undefined;
   readonly runtimeEntry?:
@@ -84,10 +92,12 @@ export interface CliBuildSpec {
   readonly allowDebugger?: boolean | undefined;
   readonly allowJit?: boolean | undefined;
   readonly trustedExecutableCode?: boolean | undefined;
+  readonly denseReferenceLists?: boolean | undefined;
   readonly requireTyped?: boolean | undefined;
   readonly forceFarReach?: boolean | undefined;
   readonly machOLayout?: CliMachOLayoutSpec | undefined;
   readonly debugSymbols?: boolean | undefined;
+  readonly debugDirectory?: string | undefined;
   readonly symbols?: boolean | undefined;
   readonly stackTraces?: boolean | undefined;
   readonly signposts?: boolean | undefined;
@@ -220,14 +230,18 @@ function parseExtraModules(
     const id = asString(objectEntry(entries, "id"));
     const text = asString(objectEntry(entries, "text"));
     const file = asString(objectEntry(entries, "file"));
+    const astFile = asString(objectEntry(entries, "astFile"));
     if (id === undefined || id.length === 0)
       return fail("extraModules[].id must be a non-empty string");
-    if (
-      (text === undefined && file === undefined) ||
-      (text !== undefined && file !== undefined)
-    )
+    const sourceKinds =
+      (text === undefined ? 0 : 1) +
+      (file === undefined ? 0 : 1) +
+      (astFile === undefined ? 0 : 1);
+    if (sourceKinds !== 1)
       return fail(
-        "extraModules[" + id + "] must specify exactly one of text or file",
+        "extraModules[" +
+          id +
+          "] must specify exactly one of text, file, or astFile",
       );
     const depsNode = objectEntry(entries, "dependencies");
     const dependencies: CliSpecDependency[] = [];
@@ -267,7 +281,7 @@ function parseExtraModules(
         );
       }
     }
-    result.push({ id, text, file, dependencies });
+    result.push({ id, text, file, astFile, dependencies });
   }
   return { ok: true, value: result };
 }
@@ -591,6 +605,36 @@ function parseManagedSurfaces(
   return { ok: true, value: result };
 }
 
+function parseServiceSlots(
+  node: JSONNode | undefined,
+): CliSpecResult<readonly CliServiceSlotSpec[]> {
+  if (node === undefined) return { ok: true, value: [] };
+  const elements = asArray(node);
+  if (elements === undefined) return fail("serviceSlots must be an array");
+  const result: CliServiceSlotSpec[] = [];
+  for (const element of elements) {
+    const entries = asObject(element);
+    if (entries === undefined)
+      return fail("serviceSlots entries must be objects");
+    const bindEntries = asObject(objectEntry(entries, "bind"));
+    const surface = asString(objectEntry(entries, "surface"));
+    const contract = asString(objectEntry(entries, "contract"));
+    if (bindEntries === undefined || surface === undefined)
+      return fail("serviceSlots entries require bind and surface");
+    const bindModule = asString(objectEntry(bindEntries, "module"));
+    const bindName = asString(objectEntry(bindEntries, "name"));
+    if (bindModule === undefined || bindName === undefined)
+      return fail("serviceSlots[].bind requires module and name");
+    let slot: CliServiceSlotSpec = {
+      bind: { module: bindModule, name: bindName },
+      surface,
+    };
+    if (contract !== undefined) slot = { ...slot, contract };
+    result.push(slot);
+  }
+  return { ok: true, value: result };
+}
+
 function parseGeneralOptions(
   node: JSONNode | undefined,
 ): CliSpecResult<CliGeneralOptions | null | undefined> {
@@ -723,6 +767,8 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
     objectEntry(entries, "managedSurfaces"),
   );
   if (!managedSurfaces.ok) return managedSurfaces;
+  const serviceSlots = parseServiceSlots(objectEntry(entries, "serviceSlots"));
+  if (!serviceSlots.ok) return serviceSlots;
 
   const workerModulesNode = objectEntry(entries, "workerModules");
   let workerModules: readonly string[] | undefined;
@@ -782,9 +828,13 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
   const trustedExecutableCode = asBoolean(
     objectEntry(entries, "trustedExecutableCode"),
   );
+  const denseReferenceLists = asBoolean(
+    objectEntry(entries, "denseReferenceLists"),
+  );
   const requireTyped = asBoolean(objectEntry(entries, "requireTyped"));
   const forceFarReach = asBoolean(objectEntry(entries, "forceFarReach"));
   const debugSymbols = asBoolean(objectEntry(entries, "debugSymbols"));
+  const debugDirectory = asString(objectEntry(entries, "debugDirectory"));
   const symbols = asBoolean(objectEntry(entries, "symbols"));
   const stackTraces = asBoolean(objectEntry(entries, "stackTraces"));
   const signposts = asBoolean(objectEntry(entries, "signposts"));
@@ -827,6 +877,7 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
       foreignBindings: foreignBindings.value,
       foreignMemoryBindings: foreignMemoryBindings.value,
       managedSurfaces: managedSurfaces.value,
+      serviceSlots: serviceSlots.value,
       workerModules,
       runtimeModule,
       runtimeEntry,
@@ -837,10 +888,12 @@ function decodeBuildSpecNode(node: JSONNode): CliSpecResult<CliBuildSpec> {
       allowDebugger,
       allowJit,
       trustedExecutableCode,
+      denseReferenceLists,
       requireTyped,
       forceFarReach,
       machOLayout,
       debugSymbols,
+      debugDirectory,
       symbols,
       stackTraces,
       signposts,
@@ -943,4 +996,15 @@ export function formatBuildMetaJSON(meta: CliBuildMeta): string {
     parts.push('"generalModules":[' + quoted.join(",") + "]");
   }
   return "{" + parts.join(",") + "}\n";
+}
+
+export function formatCliErrorJSON(
+  stage: string,
+  module: string | undefined,
+  message: string,
+): string {
+  const parts: string[] = ['"stage":' + quoteJSONString(stage)];
+  if (module !== undefined) parts.push('"module":' + quoteJSONString(module));
+  parts.push('"message":' + quoteJSONString(message));
+  return "{" + parts.join(",") + "}";
 }

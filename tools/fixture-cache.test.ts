@@ -15,6 +15,7 @@ import { nativeFixtureTarget } from "./native-host-target.ts";
 
 process.env.TINT_GENERAL_FALLBACK = "0";
 process.env.TINT_BUILD_ONLY = "defer-admission";
+delete process.env.TINT_NATIVE_COMPILER;
 const { fixtureCacheStatistics, sharedFixtureImage, verifyHostedFixture } =
   await import("./hosted-fixture.ts");
 
@@ -216,6 +217,7 @@ test("relocated cache directory restores shared images and ignores non-build CI/
         TINT_GENERAL_FALLBACK: "0",
       };
       delete env.TZ;
+      delete env.TINT_NATIVE_COMPILER;
       delete env.TINT_NATIVE_TARGET;
       delete env.TINT_CI_BUILD_BUNDLE_SHA256;
       delete env.TINT_NATIVE_RUNNER;

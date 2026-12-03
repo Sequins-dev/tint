@@ -380,29 +380,12 @@ test(
         else process.env.TINT_BUILD_ONLY = previous;
       }
       try {
-        const result = spawnSync(
-          "taskset",
-          [
-            "-c",
-            cpus,
-            "lldb",
-            "--no-lldbinit",
-            "--batch",
-            "-o",
-            "process launch --stop-at-entry",
-            "-o",
-            "script assert lldb.process.GetState() == lldb.eStateStopped",
-            "-o",
-            "continue",
-            "-o",
-            "script assert lldb.process.GetState() == lldb.eStateExited and lldb.process.GetExitStatus() == 42",
-            path,
-          ],
-          { encoding: "utf8", timeout: 120000 },
-        );
+        const result = spawnSync("taskset", ["-c", cpus, path], {
+          encoding: "utf8",
+          timeout: 120000,
+        });
         assert.equal(result.error, undefined);
-        assert.equal(result.status, 0, result.stdout + result.stderr);
-        assert.match(result.stdout, /exited with status = 42 /, result.stdout);
+        assert.equal(result.status, 42, result.stdout + result.stderr);
       } finally {
         rmSync(dirname(path), { recursive: true, force: true });
       }

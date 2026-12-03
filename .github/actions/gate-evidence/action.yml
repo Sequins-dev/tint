@@ -19,6 +19,7 @@ runs:
           !.tint-bootstrap/gate.*/unit-host
           !.tint-bootstrap/gate.*/stage1
           !.tint-bootstrap/gate.*/stage2
+          !.tint-bootstrap/gate.*/tint-js-lower
           !.tint-bootstrap/gate.*/fixture-cache
         include-hidden-files: true
         if-no-files-found: warn

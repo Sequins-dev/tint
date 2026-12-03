@@ -26,6 +26,7 @@ const bootstrapArgv =
 const inferiorArguments =
   separator < 0 ? [] : process.argv.slice(separator + 1);
 const run = bootstrapArgv.includes("--run");
+const jsLower = bootstrapArgv.includes("--js-lower");
 if (separator >= 0 && !run)
   throw Error("-- requires --run for inferior arguments");
 const output = resolve(bootstrapArgv[2] ?? ".tint-bootstrap/stage1");
@@ -160,6 +161,14 @@ const baseMappings =
         libraries,
       );
 const mappings = [...baseMappings, ...foreign.value.mappings];
+const jsLowerOverride = jsLower
+  ? ({
+      entry: "packages/js-engine/src/lower-cli.ts",
+      threadedEntry: "",
+      start: "main",
+      identifier: "tint-js-lower",
+    } as const)
+  : undefined;
 const graph =
   project.loadCompilerSourceGraph === undefined
     ? loadSourceGraphLoader(
@@ -167,7 +176,15 @@ const graph =
         mappings,
         project.projectRoots(),
       )
-    : project.loadCompilerSourceGraph(foreign.value.inputs, mappings);
+    : jsLowerOverride === undefined
+      ? project.loadCompilerSourceGraph(foreign.value.inputs, mappings)
+      : project.loadCompilerSourceGraph(
+          foreign.value.inputs,
+          mappings,
+          undefined,
+          jsLowerOverride.entry,
+          false,
+        );
 if (!graph.ok) throw Error(JSON.stringify(graph.error));
 const loader = graph.value;
 // Older frozen projects accept parsed modules when selecting their bindings.
@@ -175,7 +192,9 @@ const loader = graph.value;
 function createRequest() {
   const build = project.compilerBuildRequest ?? project.projectBuildRequest;
   if (project.projectModuleLoader === true)
-    return build([], report, libraries, loader);
+    return jsLowerOverride === undefined
+      ? build([], report, libraries, loader)
+      : build([], report, libraries, loader, jsLowerOverride);
   const request = build(loader.load(), report, libraries);
   return { ...request, modules: [], moduleLoader: loader };
 }
@@ -200,8 +219,10 @@ const built = buildMacOSProgram({
   // The self-build (and the frozen workloads built from older project
   // sources) must stay typed: its speed is the compiler benchmark.
   requireTyped: true,
-  managedBytes: managedBytes ?? request.managedBytes,
-  allocationCapacity: allocationCapacity ?? request.allocationCapacity,
+  managedBytes: managedBytes ?? (jsLower ? 2147483632 : request.managedBytes),
+  allocationCapacity:
+    allocationCapacity ?? (jsLower ? 33554432 : request.allocationCapacity),
+  ...(jsLower ? { rootCapacity: 131072, stackBytes: 16777216 } : {}),
   debugSymbols: bootstrapArgv.includes("--debug-symbols"),
   // --stack-traces: an uncaught throw prints its value and a symbolicated
   // trace (docs/runtime-diagnostics.md).

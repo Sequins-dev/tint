@@ -28,10 +28,11 @@ native_checks
 storage_tests
 
 bootstrap memory
-fixpoint exclusive
+selfhost_fixpoint exclusive
 
-freeze_toolchain memory
-test262_smoke memory
+export TINT_NATIVE_COMPILER="$gate_output/stage1"
+stage1_fixpoint unlocked
+test262_smoke unlocked
 
 test "$(git rev-parse HEAD)" = "$gate_head"
 echo MAC-DONE

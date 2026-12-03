@@ -36,14 +36,34 @@ bootstrap() {
   echo bootstrap=0
 }
 
-# Stage 1 builds stage 2 from the same snapshot under LLDB. Stage 1 is the
-# Node-hosted pipeline's output, so stage1 == stage2 shows that the native
-# compiler reproduces the Node-hosted build of itself byte for byte.
-fixpoint() {
-  stage_lldb "$1" stage1 stage2
+# bootstrap_js_lower RESOURCE [TARGET]: cross-compiles sibling tint-js-lower
+# with the Node-hosted compiler from the frozen stage-1 source snapshot so
+# native-prebuild and native shards can run in parallel with stage2 fixpoint.
+bootstrap_js_lower() {
+  run_step js-lower "$1" env TZ=UTC node tools/bootstrap-compiler.ts \
+    "$gate_output/tint-js-lower" --js-lower ${2:+--target "$2"}
+  test -s "$gate_output/tint-js-lower"
+  echo js-lower=0
+}
+
+# Stage 1 builds stage 2 directly (no LLDB) from the same snapshot. Stage 1 is
+# the Node-hosted pipeline's output, so stage1 == stage2 shows that the native
+# compiler reproduces the Node-hosted build of itself byte for byte. Used by
+# local self-host gates (mac-gate.sh / linux-gate.sh).
+selfhost_fixpoint() {
+  stage_run "$1" stage1 stage2
   run_step compare unlocked cmp "$gate_output/stage1" "$gate_output/stage2"
   echo STAGE1_EQ_STAGE2
   run_step stage-hashes unlocked gate_sha256 "$gate_output/stage1" "$gate_output/stage2"
+}
+
+# Fast (<15s) stage1 fixpoint verifier on the target host: builds a multi-module
+# typed fixture via both Node and native stage1 (direct exec, no LLDB), asserts
+# byte-for-byte identity (NODE_EQ_STAGE1), and executes the compiled binary.
+stage1_fixpoint() {
+  run_step stage1-fixpoint "$1" env TZ=UTC node tools/verify-stage1-fixpoint.ts \
+    "$TINT_NATIVE_COMPILER" ${TINT_NATIVE_TARGET:+--target "$TINT_NATIVE_TARGET"}
+  echo stage1-fixpoint=0
 }
 
 # Runs one check-test-files group (optionally one shard of it) as a step,
@@ -86,10 +106,16 @@ workspace_tests() {
   check_group check-memory memory memory --shard="$1"
 }
 
+# Host-dependent unit tests (C ABI clang layouts, DWARF/ELF tools, host tzdata,
+# gate locks, target detection, fixture cache) run on every target.
+host_tests() {
+  check_group check-host unlocked host
+}
+
 # Pre-compiles heavy host-independent sharedFixtureImage suites and shared
-# runtime units into $gate_output/fixture-cache for downstream native shards.
+# runtime units into $prebuild_cache for downstream native shards.
 native_prebuild() {
-  prebuild_cache="$gate_output/fixture-cache"
+  prebuild_cache="${TINT_CI_FIXTURE_CACHE_DIR:-$gate_output/fixture-cache}"
   prebuild_tmp="$gate_output/fixture-prebuild-tmp"
   prebuild_images="$gate_output/native-images.jsonl"
   mkdir -p "$prebuild_cache" "$prebuild_tmp"
@@ -129,64 +155,42 @@ native_checks() {
   check_summary "$native_name"
 }
 
-freeze_toolchain() {
-  run_step freeze "$1" node --input-type=module -e '
-    import { freezeNodeToolchain } from "./tools/frozen-node-toolchain.ts";
-    import { workspaceSources } from "./tools/workspace-sources.ts";
-    console.log(freezeNodeToolchain(workspaceSources(), process.argv[1]).sha256);
-  ' "$gate_output/toolchain"
-  frozen_toolchain=$(tail -n 1 "$step_log")
-  echo "freeze=0 toolchain=$frozen_toolchain"
-}
-
-# The Test262 smoke runs one file (strict and sloppy) through the frozen
-# Node-hosted toolchain with linked Script units, the only linking whose
-# runtime host can be compiled once and reused (docs/test262-runner.md).
-test262_smoke_file=language/expressions/object/11.1.5-0-1.js
-
-# Compiles the linked-unit host into $2 without running a case.
-test262_unit_host() {
-  host_report="$gate_output/unit-host.json"
-  run_step_logged test262-unit-host "$1" "$host_report" "$gate_output/unit-host.err" \
-    env TZ=UTC TINT_TEST262_LINKING=units TINT_TEST262_UNIT_HOST=prepare \
-    TINT_TEST262_UNIT_HOST_CACHE="$2" NODE_OPTIONS=--max-old-space-size=16000 \
-    node "$gate_output/toolchain/tools/test262-native-run.ts" "$test262" \
-    "$test262_smoke_file" 128
-  cat "$host_report"
-}
-
-# test262_smoke RESOURCE [require HOST-CACHE]: with require, the smoke loads
-# the host precompiled into HOST-CACHE and fails rather than compile one.
+# Single-stage Test262 smoke compiled natively by stage1 (--spec, zero Node
+# compilation) and executed directly (zero LLDB). Runs unchanged Test262 files
+# and harnesses across strict + sloppy Scripts, runtime-negative TDZ errors,
+# and parse-negative SyntaxErrors (never evaluated).
 test262_smoke() {
-  smoke_json="$gate_output/smoke-units.json"
+  smoke_json="$gate_output/smoke-stage1.json"
   smoke_status=0
-  run_step_logged smoke-units "$1" "$smoke_json" "$gate_output/smoke-units.err" env TZ=UTC \
-    TINT_TEST262_LINKING=units ${2:+TINT_TEST262_UNIT_HOST=$2} \
-    TINT_TEST262_UNIT_HOST_CACHE="${3:-.tint-bootstrap/unit-host-cache}" \
-    NODE_OPTIONS=--max-old-space-size=16000 \
-    TINT_GATE_STEP_TIMEOUT="${TINT_GATE_SMOKE_TIMEOUT:-600}" \
-    TINT_GATE_LAUNCH_LOCK="$TINT_GATE_EXCLUSIVE_LOCK" \
-    node "$gate_output/toolchain/tools/test262-native-run.ts" "$test262" \
-    "$test262_smoke_file" 128 || smoke_status=$?
+  run_step_logged smoke-stage1 "$1" "$smoke_json" "$gate_output/smoke-stage1.err" \
+    env TZ=UTC node tools/test262-native-smoke.ts "$test262" \
+    --stage1 "$TINT_NATIVE_COMPILER" \
+    ${TINT_NATIVE_TARGET:+--target "$TINT_NATIVE_TARGET"} || smoke_status=$?
   if [ "$smoke_status" -eq 0 ]; then
     result=$(node --input-type=module -e '
       import { readFileSync } from "node:fs";
-      const { totals, compilation } = JSON.parse(
+      const { totals, timingsMs } = JSON.parse(
         readFileSync(process.argv[1], "utf8"),
       );
-      console.log(totals.passed + "/" + totals.total);
-      if (totals.passed !== 2 || totals.total !== 2) process.exitCode = 1;
-      // A Script that fell back to a whole-program batch passes its tests
-      // but compiles the runtime per batch.
-      if (compilation.batches.some((batch) => batch.linking !== "units")) {
-        console.log("units smoke fell back to program linking");
+      console.log(
+        totals.passed +
+          "/" +
+          totals.total +
+          " execMs=" +
+          timingsMs.execCompileMs +
+          " syntaxMs=" +
+          timingsMs.syntaxCompileMs +
+          " runMs=" +
+          timingsMs.runMs,
+      );
+      if (totals.passed !== totals.total || totals.total === 0) {
         process.exitCode = 1;
       }
     ' "$smoke_json") || smoke_status=$?
   else
     result=incomplete
   fi
-  echo "smoke units exit=$smoke_status $result"
+  echo "smoke stage1 exit=$smoke_status $result"
   if [ "$smoke_status" -ne 0 ]; then exit "$smoke_status"; fi
 }
 

@@ -88,20 +88,11 @@ stage_step() {
   gate_step_timeout=${TINT_GATE_STAGE_TIMEOUT:-1800} run_step "$@"
 }
 
-stage_lldb() {
+stage_run() {
   stage_resource=$1 stage_input=$2 stage_output=$3
-  TINT_GATE_INFERIOR_PID_FILE="$gate_output/$stage_output.pid" \
-    stage_step "$stage_output" "$stage_resource" env TZ=UTC sh -c '
+  stage_step "$stage_output" "$stage_resource" env TZ=UTC sh -c '
     cd "$1" || exit
-    exec lldb --no-lldbinit --batch \
-      -o "settings set target.disable-aslr false" \
-      -o "process launch --stop-at-entry -- source $3" \
-      -o "script assert lldb.process.GetState() == lldb.eStateStopped" \
-      -o "script import os; open(os.environ[\"TINT_GATE_INFERIOR_PID_FILE\"], \"w\").write(str(lldb.process.GetProcessID()))" \
-      -o continue \
-      -o "script assert lldb.process.GetState() == lldb.eStateExited and lldb.process.GetExitStatus() == 0" \
-      "./$2"
+    exec "./$2" source "$3"
   ' tint-stage "$gate_output" "$stage_input" "$stage_output"
-  grep 'exited with status = 0 ' "$step_log"
   test -s "$gate_output/$stage_output"
 }

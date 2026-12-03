@@ -1,9 +1,8 @@
-import { runDarwinFixture } from "./native-admission.ts";
 // Native evidence for collector signposts (docs/runtime-diagnostics.md).
 // Builds a GC-heavy fixture with signposts for the host target. On macOS it
-// records every process with `xctrace` (Logging template) while LLDB runs
-// the fixture, and summarizes the fixture's os_signpost intervals per name
-// and thread, and the collection metrics each gc.collect interval ends
+// records every process with `xctrace` (Logging template) while running the
+// fixture directly, and summarizes the fixture's os_signpost intervals per
+// name and thread, and the collection metrics each gc.collect interval ends
 // with. On Linux it lists the image's USDT probes and counts their hits
 // under GDB (tools/gdb/tint-probes.py), which needs no kernel uprobes.
 //   node tools/verify-hosted-signposts.ts <new-output-directory>
@@ -13,7 +12,6 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifyHostedFixture } from "./hosted-fixture.ts";
-import { lldbStartCommands } from "./lldb-launch.ts";
 
 /** Builds lists that die young, with a few survivors, so the generational
  * runtime runs minor collections and majors whose mark and forwarding
@@ -38,28 +36,16 @@ export function buildSignpostFixture(name: string): string {
     signposts: true,
   });
 }
-/** LLDB launch of an image that must exit with status 42. */
+/** Direct execution of an image that must exit with status 42. */
 export function runUnderLldb(image: string): string {
-  const result = runDarwinFixture(image, () =>
-    spawnSync(
-      "lldb",
-      [
-        "--no-lldbinit",
-        "--batch",
-        ...lldbStartCommands(),
-        "-o",
-        "continue",
-        "-o",
-        "script assert lldb.process.GetState() == lldb.eStateExited and lldb.process.GetExitStatus() == 42",
-        image,
-      ],
-      { encoding: "utf8", timeout: 120000 },
-    ),
-  );
+  const result = spawnSync(image, [], { encoding: "utf8", timeout: 120000 });
   assert.equal(result.error, undefined);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /exited with status = 42 /);
-  return result.stdout;
+  assert.equal(
+    result.status,
+    42,
+    (result.stdout ?? "") + (result.stderr ?? ""),
+  );
+  return (result.stdout ?? "") + (result.stderr ?? "");
 }
 
 /** USDT probe hits of one run under GDB (tools/gdb/tint-probes.py). */

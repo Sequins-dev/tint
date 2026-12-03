@@ -1,16 +1,11 @@
-import { runDarwinFixture } from "./native-admission.ts";
 // Native evidence for symbolicated uncaught-throw traces
 // (docs/runtime-diagnostics.md). Builds typed and JavaScript (general
-// fallback) fixtures with stackTraces, runs each under LLDB and checks the
+// fallback) fixtures with stackTraces, runs each directly and checks the
 // inferior's exact standard error and exit status.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifyHostedFixture } from "./hosted-fixture.ts";
-import { lldbStartCommands } from "./lldb-launch.ts";
 
 /** Recursion keeps the frames from being inlined. `outer` rethrows, which
  * keeps the original origin; `other` throws the same literal first and is
@@ -36,42 +31,20 @@ function outer(n) { return inner(n) * 2; }
 export function run() { console.log("start"); return outer(0); }
 `;
 
-/** Runs an image under LLDB with its standard error captured; returns the
- * exit status and the captured text. */
+/** Runs an image directly with its standard error captured; returns the exit
+ * status and the captured text. */
 export function runCapturingStandardError(image: string): {
   readonly status: number | undefined;
   readonly stderr: string;
   readonly session: string;
 } {
-  const directory = mkdtempSync(join(tmpdir(), "tint-stack-trace-"));
-  const capture = join(directory, "stderr.txt");
-  try {
-    const result = runDarwinFixture(image, () =>
-      spawnSync(
-        "lldb",
-        [
-          "--no-lldbinit",
-          "--batch",
-          ...lldbStartCommands({ stderr: capture }),
-          "-o",
-          "continue",
-          "-o",
-          "script print('exit-status', lldb.process.GetExitStatus() if lldb.process.GetState() == lldb.eStateExited else -1)",
-          image,
-        ],
-        { encoding: "utf8", timeout: 120000 },
-      ),
-    );
-    assert.equal(result.error, undefined);
-    const match = /exit-status (-?\d+)/.exec(result.stdout);
-    return {
-      status: match?.[1] === undefined ? undefined : Number(match[1]),
-      stderr: readFileSync(capture, "utf8"),
-      session: result.stdout + result.stderr,
-    };
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  const result = spawnSync(image, [], { encoding: "utf8", timeout: 120000 });
+  assert.equal(result.error, undefined);
+  return {
+    status: result.status ?? undefined,
+    stderr: result.stderr ?? "",
+    session: (result.stdout ?? "") + (result.stderr ?? ""),
+  };
 }
 export function assertTrace(
   stderr: string,

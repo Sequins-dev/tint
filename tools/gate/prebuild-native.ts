@@ -1,26 +1,58 @@
 // Pre-compiles heavy, host-independent sharedFixtureImage suites into
-// TINT_FIXTURE_CACHE_DIRECTORY (alongside shared runtime-units-*.v8 entries)
-// without executing them. In CI, a fast 16 GiB Linux x86-64 runner cross-builds
-// these deterministic target images in parallel so scarce/slower target runners
-// reuse them and run 100% of native tests under LLDB without swapping.
+// TINT_FIXTURE_CACHE_DIRECTORY without executing them. In CI, each target runs
+// this natively via stage1 + tint-js-lower (with m2p2-node-vm serialized on
+// 7 GiB hosts to avoid swap) so downstream native shards reuse every heavy
+// image and execute 100% of native tests natively under LLDB.
 import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { totalmem } from "node:os";
+import { join } from "node:path";
 import { nativeTestConcurrency } from "../check-test-files.ts";
 
 interface PrebuildTask {
   readonly name: string;
   readonly args: readonly string[];
+  /** Needs exclusive host memory on 7 GiB runners (e.g. Node-compiled m2p2-node-vm). */
+  readonly exclusiveOnSmallHost?: boolean;
 }
 
-// Ordered heaviest-first so concurrent workers finish close together. Each task
-// runs in its own isolated Node process so V8 releases its heap between images.
+// Ordered heaviest-first so concurrent workers finish close together.
 const allTasks: readonly PrebuildTask[] = [
-  { name: "m2p2-node-vm", args: ["--test", "tools/node-vm-runtime.test.ts"] },
+  {
+    name: "m2p2-node-vm",
+    args: ["--test", "tools/node-vm-runtime.test.ts"],
+    exclusiveOnSmallHost: true,
+  },
+  {
+    name: "node-m3-suite",
+    args: [
+      "--input-type=module",
+      "-e",
+      'import { runNodeCoreSuiteCase } from "./tools/node-core-suite.ts"; runNodeCoreSuiteCase("m3p5-compression");',
+    ],
+  },
+  {
+    name: "node-net-core-suite",
+    args: [
+      "--input-type=module",
+      "-e",
+      'import { runNodeNetSuiteCase } from "./tools/node-net-suite.ts"; runNodeNetSuiteCase("m4p2-http-mixed");',
+    ],
+  },
   {
     name: "node-crypto-public",
     args: [
       "--input-type=module",
       "-e",
       'import { verifyCryptoPublicFixture } from "./tools/build-node-crypto-async-fixture.ts"; verifyCryptoPublicFixture();',
+    ],
+  },
+  {
+    name: "node-crypto-conformance-suite",
+    args: [
+      "--input-type=module",
+      "-e",
+      'import { rmSync } from "node:fs"; import { dirname } from "node:path"; import { prepareCryptoConformanceFixture } from "./tools/node-crypto-native-conformance.ts"; const root = process.env.TINT_CI_NODE_SOURCE_ROOT; if (root) { const prepared = prepareCryptoConformanceFixture(root); if (prepared) rmSync(dirname(prepared.image), { recursive: true, force: true }); }',
     ],
   },
   {
@@ -88,26 +120,72 @@ async function main(): Promise<void> {
       `No matching prebuild tasks for ${filter.join(", ")} (available: ${allTasks.map((task) => task.name).join(", ")})`,
     );
   }
-  const concurrency = Math.min(
-    Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
-    selected.length,
-  );
-  let nextIndex = 0;
-  let failure: unknown;
-  const worker = async (): Promise<void> => {
-    while (failure === undefined) {
-      const index = nextIndex++;
-      if (index >= selected.length) return;
-      try {
-        await runTask(selected[index]!);
-      } catch (error) {
-        failure ??= error;
-        return;
+  const smallHost = totalmem() < 10 * 1024 * 1024 * 1024;
+  const exclusive = smallHost
+    ? selected.filter((task) => task.exclusiveOnSmallHost === true)
+    : [];
+  const concurrent = smallHost
+    ? selected.filter((task) => task.exclusiveOnSmallHost !== true)
+    : selected;
+  const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
+  const usedLog =
+    filter.length === 0 && cacheDir
+      ? join(cacheDir, ".used-images.log")
+      : undefined;
+  if (usedLog) {
+    rmSync(usedLog, { force: true });
+    process.env.TINT_FIXTURE_CACHE_USED_LOG = usedLog;
+  }
+  if (concurrent.length > 0) {
+    const concurrency = Math.min(
+      Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
+      concurrent.length,
+    );
+    let nextIndex = 0;
+    let failure: unknown;
+    const worker = async (): Promise<void> => {
+      while (failure === undefined) {
+        const index = nextIndex++;
+        if (index >= concurrent.length) return;
+        try {
+          await runTask(concurrent[index]!);
+        } catch (error) {
+          failure ??= error;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (failure !== undefined) throw failure;
+  }
+  for (const task of exclusive) {
+    await runTask(task);
+  }
+  if (usedLog && cacheDir && existsSync(usedLog)) {
+    const used = new Set(
+      readFileSync(usedLog, "utf8")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+    );
+    rmSync(usedLog, { force: true });
+    let pruned = 0;
+    for (const entry of readdirSync(cacheDir, { withFileTypes: true })) {
+      if (
+        entry.isDirectory() &&
+        entry.name.startsWith("image-") &&
+        !used.has(entry.name)
+      ) {
+        rmSync(join(cacheDir, entry.name), { recursive: true, force: true });
+        pruned++;
       }
     }
-  };
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  if (failure !== undefined) throw failure;
+    if (pruned > 0) {
+      console.log(
+        `prebuild pruned ${pruned} stale cached suite image(s); kept ${used.size}`,
+      );
+    }
+  }
 }
 
 await main();

@@ -140,10 +140,25 @@ function readWord32(reader: ByteReader): number {
   }
   return value;
 }
+/** Read a UTF-16 string in bounded chunks so large literals (such as Unicode
+ * and Intl tables) decode in O(N) time instead of O(N^2) flat-string copies. */
 export function readString(reader: ByteReader): string {
   const length = readUnsigned(reader);
-  let value = "";
-  for (let index = 0; index < length; index++)
-    value += String.fromCharCode(readUnsigned(reader));
-  return value;
+  if (length === 0) return "";
+  if (length <= 32) {
+    let value = "";
+    for (let index = 0; index < length; index++)
+      value += String.fromCharCode(readUnsigned(reader));
+    return value;
+  }
+  const chunks: string[] = [];
+  let index = 0;
+  while (index < length) {
+    const end = index + 32 < length ? index + 32 : length;
+    let chunk = "";
+    for (; index < end; index++)
+      chunk += String.fromCharCode(readUnsigned(reader));
+    chunks.push(chunk);
+  }
+  return chunks.join("");
 }

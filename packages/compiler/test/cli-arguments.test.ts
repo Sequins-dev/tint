@@ -37,6 +37,9 @@ test("the compiler targets its own host unless --target names another", () => {
       forceFarReach: false,
       metaOutput: undefined,
       jsLower: undefined,
+      runtimeCacheDirectory: undefined,
+      compileOnly: false,
+      cacheKey: undefined,
       passStatistics: false,
       target: host,
       workers: 0,
@@ -88,6 +91,9 @@ test("the compiler targets its own host unless --target names another", () => {
     forceFarReach: false,
     metaOutput: undefined,
     jsLower: undefined,
+    runtimeCacheDirectory: undefined,
+    compileOnly: false,
+    cacheKey: undefined,
     passStatistics: false,
     target: darwinAArch64Target,
     workers: 2,
@@ -176,6 +182,11 @@ test("entry, spec, and batch modes parse general AOT compiler flags", () => {
       "linux-x86_64",
       "--workers",
       "3",
+      "--runtime-cache-dir",
+      "/tmp/rt-cache",
+      "--compile-only",
+      "--cache-key",
+      "unit-host-key-v2",
     ],
     host,
   );
@@ -184,6 +195,9 @@ test("entry, spec, and batch modes parse general AOT compiler flags", () => {
   assert.equal(spec?.output, "out/bin");
   assert.equal(spec?.target, linuxX86_64Target);
   assert.equal(spec?.workers, 3);
+  assert.equal(spec?.runtimeCacheDirectory, "/tmp/rt-cache");
+  assert.equal(spec?.compileOnly, true);
+  assert.equal(spec?.cacheKey, "unit-host-key-v2");
 
   const batch = parseCompilerArguments(
     ["--batch", "fixtures.json", "--workers", "2"],
@@ -231,6 +245,11 @@ test("compiler argument errors are usage errors", () => {
     ["src", "out", "--optimization", "fast"],
     ["src", "out", "--managed-bytes", "15"],
     ["src", "out", "--managed-bytes", "0"],
+    ["src", "out", "--runtime-cache-dir"],
+    ["src", "out", "--runtime-cache-dir", ""],
+    ["src", "out", "--compile-only", "--compile-only"],
+    ["src", "out", "--cache-key"],
+    ["src", "out", "--cache-key", "a", "--cache-key", "b"],
     ["src", "out", "extra"],
   ])
     assert.equal(parseCompilerArguments(args, host), undefined, args.join(" "));
