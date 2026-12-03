@@ -48,12 +48,15 @@ const calendarGroupNames: readonly string[] = [
   "appendItems",
 ];
 
-interface ParsedCalendarGroup {
-  readonly map: Map<string, string>;
-  readonly entries: readonly DateTimeCalendarEntry[];
-}
-
-const parsedCalendarGroups = new Map<string, ParsedCalendarGroup>();
+// Flat string[]/number[] pool keeps this module within the DateTime native
+// service surface (no Map or private collection element types).
+const calendarGroupStarts: number[] = [];
+const calendarGroupEnds: number[] = [];
+const calendarGroupSorted: number[] = [];
+const calendarEntryKeys: string[] = [];
+const calendarEntryTextIds: string[] = [];
+const calendarEntryValues: string[] = [];
+const calendarEntryResolved: number[] = [];
 
 function entryText(id: string): string {
   const value = localeTableValue(dateTimeCalendarStrings(), id);
@@ -61,20 +64,39 @@ function entryText(id: string): string {
   return value;
 }
 
-function parsedGroup(
+function parseGroupId(id: string): number {
+  if (id.length === 0) return -1;
+  let value = 0;
+  for (let i = 0; i < id.length; i++) {
+    const code = id.charCodeAt(i) - 48;
+    if (code < 0 || code > 9) return -1;
+    value = value * 10 + code;
+  }
+  return value;
+}
+
+function ensureCalendarGroup(
   profile: DateTimeCalendarProfile,
   group: string,
-): ParsedCalendarGroup {
+): number {
   const index = calendarGroupNames.indexOf(group);
   if (index < 0) throw "DATE_TIME_CALENDAR_GROUP_INVARIANT";
   const id = profile.groups[index];
   if (id === undefined) throw "DATE_TIME_CALENDAR_GROUP_ID_INVARIANT";
-  const cached = parsedCalendarGroups.get(id);
-  if (cached !== undefined) return cached;
+  const slot = parseGroupId(id);
+  if (slot < 0) throw "DATE_TIME_CALENDAR_GROUP_ID_INVARIANT";
+  while (calendarGroupStarts.length <= slot) {
+    calendarGroupStarts.push(-1);
+    calendarGroupEnds.push(-1);
+    calendarGroupSorted.push(0);
+  }
+  if (calendarGroupStarts[slot] !== -1) return slot;
   const data = localeTableValue(dateTimeCalendarFields(), id);
   if (data === undefined) throw "DATE_TIME_CALENDAR_FIELD_INVARIANT";
-  const map = new Map<string, string>(),
-    entries: DateTimeCalendarEntry[] = [];
+  const start = calendarEntryKeys.length;
+  let sorted = 1;
+  let previous = "";
+  let hasPrevious = false;
   if (data !== "") {
     let pos = 0;
     const len = data.length;
@@ -88,16 +110,34 @@ function parsedGroup(
           : data.slice(pos, comma);
       const textId =
         split !== -1 && split < comma ? data.slice(split + 1, comma) : "";
-      const resolved = entryText(textId);
-      if (!map.has(entryKey)) map.set(entryKey, resolved);
-      entries.push({ key: entryKey, value: resolved });
+      if (hasPrevious && entryKey <= previous) sorted = 0;
+      previous = entryKey;
+      hasPrevious = true;
+      calendarEntryKeys.push(entryKey);
+      calendarEntryTextIds.push(textId);
+      calendarEntryValues.push("");
+      calendarEntryResolved.push(0);
       if (comma === len) break;
       pos = comma + 1;
     }
   }
-  const built: ParsedCalendarGroup = { map, entries };
-  parsedCalendarGroups.set(id, built);
-  return built;
+  calendarGroupStarts[slot] = start;
+  calendarGroupEnds[slot] = calendarEntryKeys.length;
+  calendarGroupSorted[slot] = sorted;
+  return slot;
+}
+
+function resolvedCalendarEntryValue(index: number): string {
+  if (calendarEntryResolved[index] === 1) {
+    const cached = calendarEntryValues[index];
+    if (cached !== undefined) return cached;
+  }
+  const textId = calendarEntryTextIds[index];
+  if (textId === undefined) throw "DATE_TIME_CALENDAR_TEXT_INVARIANT";
+  const resolved = entryText(textId);
+  calendarEntryValues[index] = resolved;
+  calendarEntryResolved[index] = 1;
+  return resolved;
 }
 
 export function dateTimeCalendarValue(
@@ -105,19 +145,40 @@ export function dateTimeCalendarValue(
   group: string,
   key: string,
 ): string | undefined {
-  return parsedGroup(profile, group).map.get(key);
+  const slot = ensureCalendarGroup(profile, group),
+    start = calendarGroupStarts[slot] ?? 0,
+    end = calendarGroupEnds[slot] ?? 0;
+  if (calendarGroupSorted[slot] === 1) {
+    let low = start,
+      high = end - 1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const current = calendarEntryKeys[mid];
+      if (current === undefined) throw "DATE_TIME_CALENDAR_ENTRY_INVARIANT";
+      if (current === key) return resolvedCalendarEntryValue(mid);
+      if (current < key) low = mid + 1;
+      else high = mid - 1;
+    }
+    return undefined;
+  }
+  for (let i = start; i < end; i++) {
+    if (calendarEntryKeys[i] === key) return resolvedCalendarEntryValue(i);
+  }
+  return undefined;
 }
 /** Fresh entries let matching engines order candidates without mutating data. */
 export function dateTimeCalendarEntries(
   profile: DateTimeCalendarProfile,
   group: string,
 ): DateTimeCalendarEntry[] {
-  const entries = parsedGroup(profile, group).entries,
+  const slot = ensureCalendarGroup(profile, group),
+    start = calendarGroupStarts[slot] ?? 0,
+    end = calendarGroupEnds[slot] ?? 0,
     result: DateTimeCalendarEntry[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (entry !== undefined)
-      result.push({ key: entry.key, value: entry.value });
+  for (let i = start; i < end; i++) {
+    const entryKey = calendarEntryKeys[i];
+    if (entryKey === undefined) throw "DATE_TIME_CALENDAR_ENTRY_INVARIANT";
+    result.push({ key: entryKey, value: resolvedCalendarEntryValue(i) });
   }
   return result;
 }
