@@ -19,6 +19,7 @@ interface RunnerOptions {
   readonly runtimeCacheDir: string | undefined;
   readonly workDir: string | undefined;
   readonly concurrency: number;
+  readonly compileConcurrency: number;
   readonly maxBundleFiles: number;
   readonly bundleMode: "per-package" | "pack";
   readonly managedBytes: number;
@@ -125,6 +126,7 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
   let runtimeCacheDir: string | undefined;
   let workDir: string | undefined;
   let concurrency = 4;
+  let compileConcurrency = 1;
   let maxBundleFiles = 64;
   let bundleMode: "per-package" | "pack" = "per-package";
   let managedBytes = 268435456;
@@ -196,6 +198,8 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
         throw new Error(`--workers requires an integer in 0..64`);
       }
       workers = parsed;
+    } else if (arg === "--compile-concurrency") {
+      compileConcurrency = parsePositiveInt(next(), arg);
     } else if (arg === "--test-name-pattern") testNamePatterns.push(next());
     else if (arg.startsWith("--test-name-pattern="))
       testNamePatterns.push(arg.slice("--test-name-pattern=".length));
@@ -222,6 +226,7 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
       runtimeCacheDir === undefined ? undefined : resolve(runtimeCacheDir),
     workDir: workDir === undefined ? undefined : resolve(workDir),
     concurrency,
+    compileConcurrency,
     maxBundleFiles,
     bundleMode,
     managedBytes,
@@ -415,6 +420,81 @@ function parsePeakRssBytes(stderr: string): number | undefined {
   return undefined;
 }
 
+function compileBatchAsync(
+  bundles: readonly BundleSpec[],
+  options: RunnerOptions,
+  batchPath: string,
+): Promise<BatchCompileResult> {
+  const builds = bundles.map((bundle) => ({
+    entry: bundle.entryPath,
+    output: bundle.binaryPath,
+    managedBytes: options.managedBytes,
+    allocationCapacity: options.allocationCapacity,
+    rootCapacity: options.rootCapacity,
+    stackBytes: options.stackBytes,
+    optimization: options.optimization,
+    nodeEventLoop: true,
+  }));
+  writeFileSync(
+    batchPath,
+    JSON.stringify({ runtimeRoot: options.runtimeRoot, builds }, null, 2),
+  );
+  const stageArgs: string[] = ["--batch", batchPath];
+  if (options.jsLower !== undefined) {
+    stageArgs.push("--js-lower", options.jsLower);
+  }
+  if (options.runtimeCacheDir !== undefined) {
+    mkdirSync(options.runtimeCacheDir, { recursive: true });
+    stageArgs.push("--runtime-cache-dir", options.runtimeCacheDir);
+  }
+  if (options.workers > 0) {
+    stageArgs.push("--workers", String(options.workers));
+  }
+  const spillDir = batchPath + ".spill";
+  mkdirSync(spillDir, { recursive: true });
+  stageArgs.push("--spill-dir", spillDir);
+
+  let command = options.stage1;
+  let args = stageArgs;
+  if (options.measureRss) {
+    if (platform() === "darwin") {
+      command = "/usr/bin/time";
+      args = ["-l", options.stage1, ...stageArgs];
+    } else {
+      command = "/usr/bin/time";
+      args = ["-v", options.stage1, ...stageArgs];
+    }
+  }
+
+  const started = Date.now();
+  return new Promise((resolveResult) => {
+    const child = spawn(command, args, {
+      cwd: options.runtimeRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stderrChunks: string[] = [];
+    child.stderr?.on("data", (chunk: unknown) => {
+      stderrChunks.push(String(chunk));
+    });
+    child.stdout?.on("data", () => {
+      // Drain stdout so the compiler never blocks on pipe backpressure.
+    });
+    child.on("close", (code: number | null, signal: string | null) => {
+      const durationMs = Date.now() - started;
+      const stderr = stderrChunks.join("");
+      const peakRssBytes = options.measureRss
+        ? parsePeakRssBytes(stderr)
+        : undefined;
+      resolveResult({
+        ok: code === 0 && signal === null,
+        durationMs,
+        peakRssBytes,
+        stderr,
+      });
+    });
+  });
+}
+
 function compileBatch(
   bundles: readonly BundleSpec[],
   options: RunnerOptions,
@@ -445,6 +525,9 @@ function compileBatch(
   if (options.workers > 0) {
     stageArgs.push("--workers", String(options.workers));
   }
+  const spillDir = batchPath + ".spill";
+  mkdirSync(spillDir, { recursive: true });
+  stageArgs.push("--spill-dir", spillDir);
 
   let command = options.stage1;
   let args = stageArgs;
@@ -665,7 +748,55 @@ async function main(): Promise<void> {
   const compileFailures: FileRunResult[] = [];
 
   try {
-    const batchCompile = compileBatch(bundles, options, batchPath);
+    let batchCompile: BatchCompileResult;
+    if (options.compileConcurrency > 1 && bundles.length > 1) {
+      const compileStart = Date.now();
+      const perBundle = await runPool(
+        bundles,
+        options.compileConcurrency,
+        async (bundle) => {
+          const singleBatchPath = join(workDir, `${bundle.name}.batch.json`);
+          const res = await compileBatchAsync(
+            [bundle],
+            options,
+            singleBatchPath,
+          );
+          if (!res.ok && !options.quiet) {
+            console.error(
+              `tint-test-runner: bundle ${bundle.name} failed in ${res.durationMs}ms: ${summarizeCompileError(res.stderr)}`,
+            );
+          }
+          return { bundle, res };
+        },
+      );
+      const durationMs = Date.now() - compileStart;
+      let allOk = true;
+      const failedStderrs: string[] = [];
+      let maxRss: number | undefined;
+      for (const item of perBundle) {
+        if (item === undefined) continue;
+        if (
+          item.res.peakRssBytes !== undefined &&
+          (maxRss === undefined || item.res.peakRssBytes > maxRss)
+        ) {
+          maxRss = item.res.peakRssBytes;
+        }
+        if (!item.res.ok) {
+          allOk = false;
+          failedStderrs.push(
+            `--- ${item.bundle.name} (${item.res.durationMs}ms) ---\n${item.res.stderr}`,
+          );
+        }
+      }
+      batchCompile = {
+        ok: allOk,
+        durationMs,
+        peakRssBytes: maxRss,
+        stderr: failedStderrs.join("\n"),
+      };
+    } else {
+      batchCompile = compileBatch(bundles, options, batchPath);
+    }
     compileDurationMs += batchCompile.durationMs;
     peakRssBytes = batchCompile.peakRssBytes;
 
