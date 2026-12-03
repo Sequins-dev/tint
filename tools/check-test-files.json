@@ -580,6 +580,7 @@
     "packages/js-runtime/test/ordinary-object-typed-array-intrinsics.test.ts",
     "packages/js-runtime/test/ordinary-object-uri.test.ts",
     "packages/js-runtime/test/ordinary-object-weak-collections.test.ts",
+    "packages/js-runtime/test/ordinary-object-web-events.test.ts",
     "packages/js-runtime/test/promise-protocol-index.test.ts",
     "packages/js-runtime/test/property-descriptor-index.test.ts",
     "packages/js-runtime/test/record-views.test.ts",
