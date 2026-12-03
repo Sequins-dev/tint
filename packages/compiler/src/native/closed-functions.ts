@@ -159,7 +159,7 @@ export function prepareNativeFunctionEntry(
     checked.value,
     functions.map((fn) => fn.id),
     nativeTargetLayout,
-    4096,
+    65536,
     {
       recordTypes: options?.recordTypes ?? false,
       signatureTypes: options?.signatureTypes ?? false,

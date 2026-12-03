@@ -4250,7 +4250,7 @@ function lowerTypedProgram(
     nativeChecked,
     entries,
     nativeTargetLayout,
-    4096,
+    65536,
     {
       ...checkedProgram.options,
       realmTypeof:

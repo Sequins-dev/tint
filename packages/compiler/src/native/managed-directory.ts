@@ -466,7 +466,7 @@ function deriveSurfacePhysicalFacts(
     graph,
     functions.map((fn) => fn.id),
     runtime.target ?? nativeTargetLayout,
-    4096,
+    65536,
     { ...prepared.value.options, recordBindings: bindings, recordTypes: true },
   );
   if (!lowered.ok) return failure("layout lowering", lowered.error);

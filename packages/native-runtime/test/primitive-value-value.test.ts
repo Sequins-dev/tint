@@ -23,6 +23,8 @@ import {
   readOptionalBoolean,
   fromOptionalBox,
 } from "../src/values/index.ts";
+import * as bi from "../src/values/bigint.ts";
+import { bigIntFromString } from "@tint/js-runtime/objects";
 
 test("primitive boxes retain kind, payload, signed zero and UTF-16", () => {
   assert.equal(kindOf(fromUndefined()), "undefined");
@@ -121,9 +123,7 @@ test("null boxes preserve JavaScript equality, typeof and nullish behavior", () 
   assert.equal(isNullish(fromString("")), false);
 });
 
-test("flat BigIntValue runtime ops match ECMAScript BigInt across 1 to 6 limbs and negative XOR", async () => {
-  const bi = await import("../src/values/bigint.ts");
-  const { bigIntFromString } = await import("@tint/js-runtime/objects");
+test("flat BigIntValue runtime ops match ECMAScript BigInt across 1 to 6 limbs and negative XOR", () => {
   const samples = [
     0n,
     1n,
