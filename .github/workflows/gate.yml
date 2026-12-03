@@ -190,18 +190,18 @@ jobs:
 
   # Native Tint node:test suites compiled by stage1 and executed directly via
   # the self-hosted native tint-test-runner binary (zero Node.js execution).
-  # Covers tintStandard (sharded across 4 lanes), tintHighHeap (8 GiB heap on
+  # Covers tintStandard (sharded across 6 lanes), tintHighHeap (8 GiB heap on
   # shard 1), and tintOptimized (--optimization basic stress tests on shard 2).
   tint-tests:
     needs: [bootstrap]
     if: inputs.run-portable-tests
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
-    name: tint tests (${{ matrix.shard }}/4)
+        shard: [1, 2, 3, 4, 5, 6]
+    name: tint tests (${{ matrix.shard }}/6)
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -227,7 +227,7 @@ jobs:
           key: tint-test-bundles-v1-${{ inputs.id }}-s${{ matrix.shard }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.workspace-sources-sha256 }}
           restore-keys: |
             tint-test-bundles-v1-${{ inputs.id }}-s${{ matrix.shard }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-
-      - run: tools/gate/ci.sh tint-tests "$SHARD/4"
+      - run: tools/gate/ci.sh tint-tests "$SHARD/6"
         env:
           SHARD: ${{ matrix.shard }}
           TINT_CI_TARGET: ${{ inputs.target }}
