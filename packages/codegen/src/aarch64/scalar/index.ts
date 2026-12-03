@@ -8451,6 +8451,7 @@ function emitModuleForms(
           !scriptPlan.hasActivationRead &&
           !scriptPlan.hasLoopCall &&
           scriptPlan.callCount <= 64 &&
+          activationOffset + activationCalleeOffset + 8 <= 504 &&
           (scriptActualSlotsInFrame === 0 ||
             scriptArgumentsOffset + (scriptActualSlotsInFrame - 1) * 16 <= 504);
         const deferZeroFrom = Math.max(
@@ -9815,13 +9816,18 @@ function emitModuleForms(
           // Unlink the activation record (elided for pure leaves and handled
           // around individual cold calls for lazyActivation functions).
           if (fn.scriptEntry === true && !elideActivation && !lazyActivation) {
-            emit({
-              op: "ldr",
-              width: 64,
-              rt: 16,
-              rn: "sp",
-              offset: activationOffset,
-            });
+            if (activationOffset <= 32760) {
+              emit({
+                op: "ldr",
+                width: 64,
+                rt: 16,
+                rn: "sp",
+                offset: activationOffset,
+              });
+            } else {
+              address(16, activationOffset);
+              emit({ op: "ldr", width: 64, rt: 16, rn: 16, offset: 0 });
+            }
             if (!tail) rawLoad(17, contextOffset);
             emit({
               op: "str",
@@ -10410,9 +10416,51 @@ function emitModuleForms(
               rm: 17,
               condition: "eq",
             });
-            if (storesCount) rawStore(17, scriptCountOffset);
+            if (storesCount) {
+              if (scriptCountOffset <= 32760) {
+                rawStore(17, scriptCountOffset);
+              } else {
+                address(16, scriptCountOffset);
+                emit({ op: "str", width: 64, rt: 17, rn: 16, offset: 0 });
+              }
+            }
           }
           if (scriptActualSlotsInFrame > 0) {
+            const spillScriptActual = (i: number): void => {
+              const off = scriptArgumentsOffset + i * 16;
+              if (off + 8 <= 32760) {
+                if (i < scriptGpActualRegisterPairs) {
+                  generalPair(scriptFirstActualRegister + i * 2, off, false);
+                } else {
+                  scriptActualPair(i, off, false, 16);
+                }
+              } else if (i < scriptGpActualRegisterPairs) {
+                address(16, off);
+                emit({
+                  op: "stp",
+                  width: 64,
+                  rt: scriptFirstActualRegister + i * 2,
+                  rt2: scriptFirstActualRegister + i * 2 + 1,
+                  rn: 16,
+                  offset: 0,
+                  mode: "offset",
+                });
+              } else {
+                const d = (i - scriptGpActualRegisterPairs) * 2;
+                emit({ op: "fmov-x-d", rd: 10, rn: d });
+                emit({ op: "fmov-x-d", rd: 11, rn: d + 1 });
+                address(16, off);
+                emit({
+                  op: "stp",
+                  width: 64,
+                  rt: 10,
+                  rt2: 11,
+                  rn: 16,
+                  offset: 0,
+                  mode: "offset",
+                });
+              }
+            };
             const emitFullSpillCascade = (): void => {
               const zeroJumps: number[] = [];
               for (let i = 0; i < scriptActualSlotsInFrame; i++) {
@@ -10427,20 +10475,7 @@ function emitModuleForms(
                 });
                 zeroJumps.push(instructions.length);
                 emit({ op: "b.cond", condition: "cc", displacement: 0 });
-                if (i < scriptGpActualRegisterPairs) {
-                  generalPair(
-                    scriptFirstActualRegister + i * 2,
-                    scriptArgumentsOffset + i * 16,
-                    false,
-                  );
-                } else {
-                  scriptActualPair(
-                    i,
-                    scriptArgumentsOffset + i * 16,
-                    false,
-                    16,
-                  );
-                }
+                spillScriptActual(i);
               }
               const done = instructions.length;
               emit({ op: "b", displacement: 0 });
@@ -10484,20 +10519,7 @@ function emitModuleForms(
               }
               const branchIndex = useCbz ? coldBranch : coldBranch + 1;
               for (let i = 0; i < scriptActualSlotsInFrame; i++) {
-                if (i < scriptGpActualRegisterPairs) {
-                  generalPair(
-                    scriptFirstActualRegister + i * 2,
-                    scriptArgumentsOffset + i * 16,
-                    false,
-                  );
-                } else {
-                  scriptActualPair(
-                    i,
-                    scriptArgumentsOffset + i * 16,
-                    false,
-                    16,
-                  );
-                }
+                spillScriptActual(i);
               }
               const resumeAt = instructions.length;
               stackWords.clear();
@@ -10557,20 +10579,7 @@ function emitModuleForms(
               }
               const branchIndex = useCbnz ? coldBranch : coldBranch + 1;
               for (let i = 0; i < expected; i++) {
-                if (i < scriptGpActualRegisterPairs) {
-                  generalPair(
-                    scriptFirstActualRegister + i * 2,
-                    scriptArgumentsOffset + i * 16,
-                    false,
-                  );
-                } else {
-                  scriptActualPair(
-                    i,
-                    scriptArgumentsOffset + i * 16,
-                    false,
-                    16,
-                  );
-                }
+                spillScriptActual(i);
               }
               for (let i = expected; i < zeroUpper; i++) {
                 zeroScriptActualSlot(i);
@@ -10608,47 +10617,88 @@ function emitModuleForms(
           // callee pair is a root from here on; the kind is x2's list bit.
           if (!elideActivation) {
             const record = activationOffset;
-            if (record + activationCalleeOffset + 8 > 504)
-              fail("FRAME_LIMIT", "activation record beyond pair reach");
-            emit({
-              op: "stp",
-              width: 64,
-              rt: 4,
-              rt2: 5,
-              rn: "sp",
-              offset: record + activationCalleeOffset,
-              mode: "offset",
-            });
-            emit({ op: "ubfm", width: 64, rd: 17, rn: 2, immr: 0, imms: 0 });
-            emit({ op: "orr-reg", width: 64, rd: 17, rn: 17, rm: 29 });
-            if (lazyActivation) {
-              // Store fp | kind now; link/unlink nativeActivationTopOffset
-              // only around the cold calls in this function.
+            if (record + activationCalleeOffset + 8 <= 504) {
+              emit({
+                op: "stp",
+                width: 64,
+                rt: 4,
+                rt2: 5,
+                rn: "sp",
+                offset: record + activationCalleeOffset,
+                mode: "offset",
+              });
+              emit({ op: "ubfm", width: 64, rd: 17, rn: 2, immr: 0, imms: 0 });
+              emit({ op: "orr-reg", width: 64, rd: 17, rn: 17, rm: 29 });
+              if (lazyActivation) {
+                // Store fp | kind now; link/unlink nativeActivationTopOffset
+                // only around the cold calls in this function.
+                emit({
+                  op: "str",
+                  width: 64,
+                  rt: 17,
+                  rn: "sp",
+                  offset: record + activationFrameOffset,
+                });
+              } else {
+                emit({
+                  op: "ldr",
+                  width: 64,
+                  rt: 16,
+                  rn: 0,
+                  offset: nativeActivationTopOffset,
+                });
+                emit({
+                  op: "stp",
+                  width: 64,
+                  rt: 16,
+                  rt2: 17,
+                  rn: "sp",
+                  offset: record,
+                  mode: "offset",
+                });
+                address(16, record);
+                emit({
+                  op: "str",
+                  width: 64,
+                  rt: 16,
+                  rn: 0,
+                  offset: nativeActivationTopOffset,
+                });
+              }
+            } else {
+              address(16, record);
+              emit({
+                op: "stp",
+                width: 64,
+                rt: 4,
+                rt2: 5,
+                rn: 16,
+                offset: activationCalleeOffset,
+                mode: "offset",
+              });
+              emit({ op: "ubfm", width: 64, rd: 17, rn: 2, immr: 0, imms: 0 });
+              emit({ op: "orr-reg", width: 64, rd: 17, rn: 17, rm: 29 });
               emit({
                 op: "str",
                 width: 64,
                 rt: 17,
-                rn: "sp",
-                offset: record + activationFrameOffset,
+                rn: 16,
+                offset: activationFrameOffset,
               });
-            } else {
               emit({
                 op: "ldr",
                 width: 64,
-                rt: 16,
+                rt: 17,
                 rn: 0,
                 offset: nativeActivationTopOffset,
               });
               emit({
-                op: "stp",
+                op: "str",
                 width: 64,
-                rt: 16,
-                rt2: 17,
-                rn: "sp",
-                offset: record,
-                mode: "offset",
+                rt: 17,
+                rn: 16,
+                offset: 0,
               });
-              address(16, record);
               emit({
                 op: "str",
                 width: 64,

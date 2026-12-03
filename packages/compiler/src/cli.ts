@@ -144,7 +144,7 @@ export interface ParallelBuildOptions {
 }
 
 const maxInputFileBytes = 67108864;
-const maxGeneralRpcBytes = 268435456;
+const maxGeneralRpcBytes = 1073741824;
 let generalRpcSequence = 0;
 
 function fileExists(host: FileHost<number>, path: string): boolean {

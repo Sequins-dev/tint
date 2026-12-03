@@ -513,3 +513,105 @@ test("prepared fragments retain the JavaScript entry calling convention and root
   assert.equal(emitted.ok, true);
   assert.deepEqual(emitted, emitModule(scriptCall, options));
 });
+
+test("script entries emit cleanly when outgoing arguments push the activation record beyond STP and LDR immediate reach", () => {
+  for (const argCount of [40, 2100]) {
+    const scriptArguments: number[] = [];
+    for (let i = 0; i < argCount; i++) scriptArguments.push(1);
+    const mod: ModuleIR = {
+      functions: [
+        {
+          id: 0,
+          name: "callee",
+          exported: false,
+          scriptEntry: true,
+          parameters: [0, 1, 2, 3],
+          slots: ["general", "general", "general", "optional-reference"],
+          returnType: "general",
+          entry: 0,
+          blocks: [
+            {
+              id: 0,
+              instructions: [{ kind: "general-none", id: 0, ...span }],
+              terminator: { kind: "return", value: 0, ...span },
+            },
+          ],
+        },
+        {
+          id: 1,
+          name: "largeCaller",
+          exported: false,
+          scriptEntry: true,
+          parameters: [0, 1, 2, 3],
+          slots: ["general", "general", "general", "optional-reference"],
+          returnType: "general",
+          entry: 0,
+          blocks: [
+            {
+              id: 0,
+              instructions: [
+                { kind: "function-new", id: 0, target: 0, ...span },
+                { kind: "general-none", id: 1, ...span },
+                { kind: "reference-none", id: 2, ...span },
+                {
+                  kind: "call-indirect",
+                  id: 3,
+                  target: 0,
+                  callee: 0,
+                  arguments: [1, 1, 1, 2],
+                  scriptArguments,
+                  ...span,
+                },
+              ],
+              terminator: { kind: "return", value: 3, ...span },
+            },
+          ],
+        },
+        {
+          id: 2,
+          name: "main",
+          exported: true,
+          parameters: [],
+          slots: [],
+          returnType: "number",
+          entry: 0,
+          blocks: [
+            {
+              id: 0,
+              instructions: [
+                { kind: "function-new", id: 0, target: 1, ...span },
+                { kind: "general-none", id: 1, ...span },
+                { kind: "reference-none", id: 2, ...span },
+                {
+                  kind: "call-indirect",
+                  id: 3,
+                  target: 1,
+                  callee: 0,
+                  arguments: [1, 1, 1, 2],
+                  scriptArguments: [1],
+                  ...span,
+                },
+                { kind: "constant", id: 4, value: 0, ...span },
+              ],
+              terminator: { kind: "return", value: 4, ...span },
+            },
+          ],
+        },
+      ],
+    };
+    const verified = verify(mod);
+    assert.ok(verified.ok, JSON.stringify(verified));
+    const emitted = emitModule(mod, { closedRoots: [2] });
+    assert.ok(emitted.ok, `argCount=${argCount}: ${JSON.stringify(emitted)}`);
+    const maps = decodeStackMaps(emitted.value);
+    assert.ok(maps);
+    const caller = emitted.value.functions[1]!;
+    assert.ok(
+      maps.some(
+        (site) =>
+          site.offset > caller.offset &&
+          site.offset <= caller.offset + caller.byteLength,
+      ),
+    );
+  }
+});

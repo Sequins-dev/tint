@@ -22,7 +22,7 @@ export type {
   CliGeneralOptions,
 } from "./cli-general.ts";
 
-const maxRpcFileBytes = 268435456;
+const maxRpcFileBytes = 1073741824;
 
 function readArgument(index: number): string | undefined {
   const length = argumentByteLength(index);
