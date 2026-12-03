@@ -22,7 +22,7 @@ test("Tint native node:test suites and Node oracles form an exact partition of u
   const suites = classifiedTintTestSuites(files);
   assert.ok(suites.tintStandard.length > 0);
   assert.ok(suites.tintHighHeap.length > 0);
-  assert.ok(suites.tintOptimized.length > 0);
+  assert.ok(Array.isArray(suites.tintOptimized));
   const combined = [
     ...suites.tintStandard,
     ...suites.tintHighHeap,

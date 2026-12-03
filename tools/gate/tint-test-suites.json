@@ -140,7 +140,6 @@
     "packages/ir/test/optimization-reference-list-resize.test.ts",
     "packages/ir/test/optimization-reference-list-write.test.ts",
     "packages/ir/test/optimization-sink-environment-loads.test.ts",
-    "packages/ir/test/optimization-slot-copies.test.ts",
     "packages/ir/test/optimization-slots.test.ts",
     "packages/ir/test/optimization-ssa.test.ts",
     "packages/ir/test/optimization-stencil-loops.test.ts",
@@ -181,7 +180,6 @@
     "packages/ir/test/semantic.test.ts",
     "packages/ir/test/structured-patterns.test.ts",
     "packages/js-runtime/test/byte-storage-index.test.ts",
-    "packages/js-runtime/test/date-time-calendar.test.ts",
     "packages/js-runtime/test/date-time-contracts.test.ts",
     "packages/js-runtime/test/date-time-locale.test.ts",
     "packages/js-runtime/test/date-time-parts.test.ts",
@@ -280,7 +278,6 @@
     "packages/typescript/test/syntax-javascript.test.ts",
     "packages/typescript/test/syntax-legacy-literals.test.ts",
     "packages/typescript/test/syntax-model.test.ts",
-    "packages/typescript/test/syntax-parser-token-window.test.ts",
     "packages/typescript/test/syntax-parser.test.ts",
     "packages/typescript/test/syntax-source-views.test.ts",
     "packages/typescript/test/syntax-token-scanner.test.ts",
@@ -296,13 +293,7 @@
   "tintHighHeap": [
     "packages/ir/test/optimization-reference-list-budget.test.ts"
   ],
-  "tintOptimized": [
-    "packages/foundation/test/collections-key-index-numbers.test.ts",
-    "packages/foundation/test/numeric-number-text-fast-paths.test.ts",
-    "packages/foundation/test/numeric-number-text-format.test.ts",
-    "packages/foundation/test/numeric-number-text-precision.test.ts",
-    "packages/native-runtime/test/region-allocator-index.test.ts"
-  ],
+  "tintOptimized": [],
   "nodeOracles": {
     "v8AndTypeScriptOracles": [
       "packages/codegen/test/scalar-managed-indexed-stubs.test.ts",
@@ -917,6 +908,16 @@
       "tools/worker-typed-entry.test.ts",
       "tools/worker-typed-shared.test.ts",
       "tools/workspace-sources.test.ts"
+    ],
+    "unoptimizedComputeStress": [
+      "packages/foundation/test/collections-key-index-numbers.test.ts",
+      "packages/foundation/test/numeric-number-text-fast-paths.test.ts",
+      "packages/foundation/test/numeric-number-text-format.test.ts",
+      "packages/foundation/test/numeric-number-text-precision.test.ts",
+      "packages/ir/test/optimization-slot-copies.test.ts",
+      "packages/js-runtime/test/date-time-calendar.test.ts",
+      "packages/native-runtime/test/region-allocator-index.test.ts",
+      "packages/typescript/test/syntax-parser-token-window.test.ts"
     ]
   }
 }
