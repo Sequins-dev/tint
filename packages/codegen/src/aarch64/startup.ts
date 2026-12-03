@@ -623,9 +623,10 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     emit({ op: "ldr", width: 64, rt: 16, rn: 16, offset: 0 });
     emit({ op: "blr", rn: 16 });
   }
+  const execMem = abi.executableMemory;
   const heapMapFlags =
-    abi.executableMemory?.kind === "linux-dual-mapping"
-      ? abi.executableMemory.reservationFlags
+    execMem !== undefined && execMem.kind === "linux-dual-mapping"
+      ? execMem.reservationFlags
       : abi.anonymousPrivateFlags;
   function map(register: number, length: number): void {
     imm(0, 0);

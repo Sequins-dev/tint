@@ -375,9 +375,10 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     emit({ op: "mov", dst: mem(12, threadArgumentOffset), src: rdx });
     emit({ op: "mov", dst: mem(12, threadModeOffset), src: gpr(1) });
   }
+  const execMem = host.executableMemory;
   const heapMapFlags =
-    host.executableMemory?.kind === "linux-dual-mapping"
-      ? host.executableMemory.reservationFlags
+    execMem !== undefined && execMem.kind === "linux-dual-mapping"
+      ? execMem.reservationFlags
       : host.anonymousPrivateFlags;
   emit({ op: "xor", dst: edi, src: edi });
   mappingLength();

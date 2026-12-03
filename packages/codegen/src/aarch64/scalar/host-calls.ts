@@ -3806,7 +3806,7 @@ function emitHostCallPosix(
     });
     const execMem = host().executableMemory;
     const releaseFlags =
-      execMem?.kind === "linux-dual-mapping"
+      execMem !== undefined && execMem.kind === "linux-dual-mapping"
         ? execMem.reservationFlags
         : host().anonymousPrivateFlags;
     imm(2, 3);
