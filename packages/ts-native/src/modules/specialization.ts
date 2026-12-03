@@ -178,6 +178,29 @@ export function specializeModule(
           );
         case "type-operator":
           return "op[" + t.operator + ":" + key(t.type) + "]";
+        case "this-type":
+          return "this";
+        case "mapped":
+          return (
+            "map[" +
+            (t.readonly === undefined ? "" : String(t.readonly) + ":") +
+            t.parameter +
+            ":" +
+            key(t.constraint) +
+            (t.nameType === undefined ? "" : ":as:" + key(t.nameType)) +
+            (t.optional === undefined ? "" : ":opt:" + String(t.optional)) +
+            ":" +
+            key(t.type) +
+            "]"
+          );
+        case "type-predicate":
+          return (
+            "pred[" +
+            (t.asserts ? "asserts:" : "") +
+            t.parameter +
+            (t.type === undefined ? "" : ":" + key(t.type)) +
+            "]"
+          );
         case "object": {
           const index = t.indexSignature;
           return (

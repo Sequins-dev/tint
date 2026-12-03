@@ -97,6 +97,25 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
         case "type-operator":
           mapped = { ...node, type: type(node.type) };
           break;
+        case "this-type":
+          mapped = node;
+          break;
+        case "mapped":
+          mapped = {
+            ...node,
+            constraint: type(node.constraint),
+            ...(node.nameType === undefined
+              ? {}
+              : { nameType: type(node.nameType) }),
+            type: type(node.type),
+          };
+          break;
+        case "type-predicate":
+          mapped = {
+            ...node,
+            ...(node.type === undefined ? {} : { type: type(node.type) }),
+          };
+          break;
         case "object":
           mapped = {
             ...node,

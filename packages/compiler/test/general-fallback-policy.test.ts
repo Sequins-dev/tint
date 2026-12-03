@@ -576,6 +576,18 @@ test("qualified type names, typeof queries, import() types, and keyof trigger ex
       "interface Box { a: number } export function run(k: keyof Box): number { return 1; }",
       "type-operator",
     ],
+    [
+      "class C { add(): this { return this; } } export function run(): number { return 1; }",
+      "this-type",
+    ],
+    [
+      "type M = { readonly [K in 'a' | 'b']: true }; export function run(m: M): number { return 1; }",
+      "mapped-type",
+    ],
+    [
+      "export function run(x: unknown): x is string { return typeof x === 'string'; }",
+      "type-predicate",
+    ],
   ] as const;
   for (const [text, capability] of cases) {
     const { lowering, requests } = recordingLowering();

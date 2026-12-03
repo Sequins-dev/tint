@@ -165,6 +165,33 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         text(node.operator);
         type(node.type);
         return;
+      case "this-type":
+        return;
+      case "mapped":
+        text(node.parameter);
+        type(node.constraint);
+        optionalType(node.nameType);
+        type(node.type);
+        optionalText(
+          node.readonly === undefined
+            ? undefined
+            : node.readonly === true
+              ? "true"
+              : node.readonly,
+        );
+        optionalText(
+          node.optional === undefined
+            ? undefined
+            : node.optional === true
+              ? "true"
+              : node.optional,
+        );
+        return;
+      case "type-predicate":
+        flag(node.asserts);
+        text(node.parameter);
+        optionalType(node.type);
+        return;
     }
   }
   function indexSignature(index: IndexSignature | undefined): void {

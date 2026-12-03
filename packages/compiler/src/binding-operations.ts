@@ -228,6 +228,9 @@ export function parseFallbackCapability(
     case "type-query":
     case "import-type":
     case "type-operator":
+    case "this-type":
+    case "mapped-type":
+    case "type-predicate":
     case "function-signature-inference":
     case "open-binding-write":
     case "checked-index-read":

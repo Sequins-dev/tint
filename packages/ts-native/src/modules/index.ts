@@ -792,6 +792,33 @@ export function linkModules(
                 { ...node, type: type(node.type, parameters) },
                 node,
               );
+            case "this-type":
+              return mark<TypeNode>({ ...node }, node);
+            case "mapped": {
+              const innerParameters = new Set<string>(parameters);
+              innerParameters.add(node.parameter);
+              return mark<TypeNode>(
+                {
+                  ...node,
+                  constraint: type(node.constraint, parameters),
+                  ...(node.nameType === undefined
+                    ? {}
+                    : { nameType: type(node.nameType, innerParameters) }),
+                  type: type(node.type, innerParameters),
+                },
+                node,
+              );
+            }
+            case "type-predicate":
+              return mark<TypeNode>(
+                {
+                  ...node,
+                  ...(node.type === undefined
+                    ? {}
+                    : { type: type(node.type, parameters) }),
+                },
+                node,
+              );
             case "object":
               return mark<TypeNode>(
                 {

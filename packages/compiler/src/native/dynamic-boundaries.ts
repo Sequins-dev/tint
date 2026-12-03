@@ -97,6 +97,9 @@ export function describeDynamicBoundary(
       case "type-query":
       case "import-type":
       case "type-operator":
+      case "this-type":
+      case "mapped":
+      case "type-predicate":
         throw abort;
       case "object": {
         const index = node.indexSignature;

@@ -208,6 +208,9 @@ export interface InterfaceFallback {
     | "type-query"
     | "import-type"
     | "type-operator"
+    | "this-type"
+    | "mapped-type"
+    | "type-predicate"
     | DynamicPayloadRejection["capability"];
   readonly ownerKind: "class" | "module";
   readonly owner: Span;
@@ -2676,6 +2679,24 @@ export function resolveInterfaceTypes(
             "type operator '" +
               node.operator +
               "' is not implemented on the typed path",
+          );
+        case "this-type":
+          return unsupportedContract(
+            node,
+            "this-type",
+            "polymorphic 'this' types are not implemented on the typed path",
+          );
+        case "mapped":
+          return unsupportedContract(
+            node,
+            "mapped-type",
+            "mapped types are not implemented on the typed path",
+          );
+        case "type-predicate":
+          return unsupportedContract(
+            node,
+            "type-predicate",
+            "type predicate return types are not implemented on the typed path",
           );
       }
       throw "unhandled type syntax";
