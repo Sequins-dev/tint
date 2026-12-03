@@ -126,8 +126,18 @@ unpack_native_compiler() {
     exit 1
   fi
   if [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$gate_output/attestation.json" ]; then
-    node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
-      "$gate_output" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" >/dev/null
+    if [ -f "$gate_root/packages/compiler/dist/cli.js" ]; then
+      node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
+        "$gate_output" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" >/dev/null
+    else
+      # Native-only jobs (such as tint-tests) do not unpack Node's dist/ build:
+      # stage1 and tint-js-lower SHA-256s were already verified above, so check
+      # the attestation's target, compilerSha256, and binary hashes directly.
+      grep -q "\"target\": \"$TINT_CI_TARGET\"" "$gate_output/attestation.json"
+      grep -q "\"compilerSha256\": \"$TINT_CI_COMPILER_SHA256\"" "$gate_output/attestation.json"
+      grep -q "\"stage1Sha256\": \"$stage1_actual\"" "$gate_output/attestation.json"
+      grep -q "\"jsLowerSha256\": \"$js_lower_actual\"" "$gate_output/attestation.json"
+    fi
   fi
   chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
   export TINT_NATIVE_COMPILER="$gate_output/stage1"
