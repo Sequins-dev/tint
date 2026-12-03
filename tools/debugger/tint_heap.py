@@ -207,9 +207,9 @@ class Descriptor(object):
         s = {
             "youngTop": word("youngTop"),
             "youngLimit": word("youngLimit"),
-            "youngBaseOffset": word("youngBase"),
-            "oldTop": word("oldTop"),
-            "oldCapacity": word("oldCapacity"),
+            "youngBaseOffset": dword("youngBase"),
+            "oldTop": dword("oldTop"),
+            "oldCapacity": dword("oldCapacity"),
             "youngStartBits": dword("startBits"),
             "dirtyBits": dword("dirtyBits"),
             "queueCount": word("queueCount"),

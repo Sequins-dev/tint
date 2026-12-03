@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createSourceTextView } from "@tint/source/text";
 import {
+  eraseTypeSyntax,
   parseModule,
   parameterIdentifiers,
   rewriteModule,
@@ -177,4 +178,16 @@ test("module bodies address live local and imported cells without name resolutio
   assert.equal(names.filter((name) => name === "getIdentifierValue").length, 0);
   assert.equal(names.filter((name) => name === "resolveBinding").length, 0);
   assert.equal(names.filter((name) => name === "findBinding").length, 2);
+});
+
+test("captured type-annotated let bindings do not split into shadow local slots after initialization", () => {
+  const source =
+    'type Status = "ok" | "bad"; export function make() { let status: Status = "ok"; function mutate() { status = "bad"; } return () => { mutate(); return status; }; }';
+  const result = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parse(source)),
+    source,
+  );
+  assert.ok(result.ok, JSON.stringify(result));
+  const names = calls(result.value);
+  assert.equal(names.filter((name) => name === "getBindingValue").length, 0);
 });

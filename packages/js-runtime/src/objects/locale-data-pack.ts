@@ -99,8 +99,14 @@ export function unpackLocaleData(
     const literals = readInteger(input);
     if (literals > length - written || literals > bytes.length - input.position)
       throw "CLDR_PACK_LITERAL";
-    for (let index = 0; index < literals; index++)
-      output[written++] = byteAt(bytes, input.position++);
+    if (literals > 0) {
+      output.set(
+        bytes.subarray(input.position, input.position + literals),
+        written,
+      );
+      input.position += literals;
+      written += literals;
+    }
     if (written === length) break;
     const distance = readInteger(input),
       matchLength = readInteger(input);
@@ -111,9 +117,17 @@ export function unpackLocaleData(
       matchLength > length - written
     )
       throw "CLDR_PACK_REFERENCE";
-    for (let index = 0; index < matchLength; index++) {
-      output[written] = byteAt(output, written - distance);
-      written++;
+    if (distance >= matchLength) {
+      output.set(
+        output.subarray(written - distance, written - distance + matchLength),
+        written,
+      );
+      written += matchLength;
+    } else {
+      for (let index = 0; index < matchLength; index++) {
+        output[written] = output[written - distance] ?? 0;
+        written++;
+      }
     }
   }
   if (input.position !== bytes.length) throw "CLDR_PACK_TRAILING";

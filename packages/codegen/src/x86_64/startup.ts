@@ -375,10 +375,15 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     emit({ op: "mov", dst: mem(12, threadArgumentOffset), src: rdx });
     emit({ op: "mov", dst: mem(12, threadModeOffset), src: gpr(1) });
   }
+  const execMem = host.executableMemory;
+  const heapMapFlags =
+    execMem !== undefined && execMem.kind === "linux-dual-mapping"
+      ? execMem.reservationFlags
+      : host.anonymousPrivateFlags;
   emit({ op: "xor", dst: edi, src: edi });
   mappingLength();
   emit({ op: "mov", dst: edx, src: imm(3) }); // PROT_READ | PROT_WRITE
-  emit({ op: "mov", dst: word(1), src: imm(host.anonymousPrivateFlags) });
+  emit({ op: "mov", dst: word(1), src: imm(heapMapFlags) });
   emit({ op: "mov", dst: word(8), src: imm(-1) });
   emit({ op: "xor", dst: word(9), src: word(9) });
   call(host.symbolPrefix + "mmap");
@@ -566,11 +571,20 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
         headerOffset = 0;
       }
       emit({ op: "mov", dst: mem(headerBase, headerOffset), src: rax });
-      emit({
-        op: "mov",
-        dst: mem(headerBase, headerOffset + nativeArrayLengthOffset),
-        src: imm(array.length),
-      });
+      if (array.length <= 0x7fffffff) {
+        emit({
+          op: "mov",
+          dst: mem(headerBase, headerOffset + nativeArrayLengthOffset),
+          src: imm(array.length),
+        });
+      } else {
+        constantAddress(rax, array.length);
+        emit({
+          op: "mov",
+          dst: mem(headerBase, headerOffset + nativeArrayLengthOffset),
+          src: rax,
+        });
+      }
       mappedAddress(pointer, array.data);
       emit({
         op: "mov",

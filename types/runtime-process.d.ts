@@ -20,13 +20,22 @@ declare module "node:process" {
   export const stdout: StandardOutput & { readonly fd: 1 };
   export const stderr: StandardOutput & { readonly fd: 2 };
 
+  export interface CpuUsage {
+    user: number;
+    system: number;
+  }
   export const argv: string[];
   export const argv0: string;
+  export const execPath: string;
+  export const env: Record<string, string | undefined>;
   export const arch: string;
   export const platform: string;
   export const pid: number;
+  export const version: string;
+  export const versions: { readonly node: string; readonly tint: string };
   export function cwd(): string;
   export function uptime(): number;
+  export function threadCpuUsage(previous?: CpuUsage): CpuUsage;
   export function nextTick<Args extends unknown[]>(
     callback: (...args: Args) => void,
     ...args: Args
@@ -34,12 +43,17 @@ declare module "node:process" {
   const process: {
     argv: typeof argv;
     argv0: typeof argv0;
+    execPath: typeof execPath;
+    env: typeof env;
     arch: typeof arch;
     platform: typeof platform;
     pid: typeof pid;
+    version: typeof version;
+    versions: typeof versions;
     exitCode: number | undefined;
     cwd: typeof cwd;
     uptime: typeof uptime;
+    threadCpuUsage: typeof threadCpuUsage;
     nextTick: typeof nextTick;
     readonly stdin: typeof stdin;
     readonly stdout: typeof stdout;

@@ -50,7 +50,7 @@ import { open, O_RDWR, O_NONBLOCK } from "tint:c/posix-fs";
 import { close } from "tint:c/libsystem";
 import { dlsym, TARGET_AAPCS64 } from "tint:c/dl";
 import { address, allocate, release } from "tint:ffi";
-import { viewAt } from "tint:ffi/unsafe";
+import { cStringAt, viewAt } from "tint:ffi/unsafe";
 import { bytes as byteView } from "./fs-syscalls.ts";
 
 export function terminal(fd: number): boolean {
@@ -163,6 +163,20 @@ function inheritedEnvironment(): number {
   );
   const slot = symbol.low + symbol.high * 4294967296;
   return slot === 0 ? 0 : viewAt(TintPointerSlot, slot).value;
+}
+
+/** Return the process environment encoded as NUL-separated `KEY=VALUE` lines. */
+export function readEnvironmentText(): string {
+  const envp = inheritedEnvironment();
+  if (envp === 0) return "";
+  let out = "";
+  for (let offset = 0; ; offset += TintPointerSlot.size) {
+    const entryAddress = viewAt(TintPointerSlot, envp + offset).value;
+    if (entryAddress === 0) break;
+    if (out.length > 0) out += "\0";
+    out += cStringAt(entryAddress);
+  }
+  return out;
 }
 
 /** Return errno or the pid and the parent's standard descriptors. */

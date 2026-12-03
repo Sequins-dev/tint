@@ -106,6 +106,44 @@ export type TypeNode = Span &
         readonly kind: "union" | "intersection";
         readonly members: readonly TypeNode[];
       }
+    | {
+        readonly kind: "qualified-name";
+        readonly parts: readonly string[];
+        readonly arguments?: readonly TypeNode[];
+      }
+    | {
+        readonly kind: "type-query";
+        readonly parts: readonly string[];
+        readonly arguments?: readonly TypeNode[];
+      }
+    | {
+        readonly kind: "import-type";
+        readonly specifier: string;
+        readonly parts?: readonly string[];
+        readonly isTypeOf?: boolean;
+        readonly arguments?: readonly TypeNode[];
+      }
+    | {
+        readonly kind: "type-operator";
+        readonly operator: "keyof" | "unique";
+        readonly type: TypeNode;
+      }
+    | { readonly kind: "this-type" }
+    | {
+        readonly kind: "mapped";
+        readonly parameter: string;
+        readonly constraint: TypeNode;
+        readonly nameType?: TypeNode;
+        readonly type: TypeNode;
+        readonly readonly?: "readonly" | "+" | "-";
+        readonly optional?: "?" | "+" | "-";
+      }
+    | {
+        readonly kind: "type-predicate";
+        readonly asserts?: boolean;
+        readonly parameter: string;
+        readonly type?: TypeNode;
+      }
   );
 export type Expression = Span &
   (
@@ -299,6 +337,8 @@ export interface Binding extends Span {
   readonly kind?: "binding";
   /** Capture order established by the lowering that created this binding. */
   readonly capture?: "reference" | "value";
+  /** `let x!: T`: TypeScript definite assignment assertion. */
+  readonly definite?: boolean | undefined;
   readonly name: string;
   readonly type: TypeNode | undefined;
   readonly initializer: Expression | undefined;

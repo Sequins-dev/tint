@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { UnwindRange } from "@tint/abi/unwind";
 import { buildEhFrame, type CallFrameTarget } from "@tint/image/eh-frame";
-import { buildAArch64Executable } from "../../../tools/aarch64-executable.ts";
+import { buildAArch64Executable } from "./support/aarch64-executable.ts";
 
 const arm64: CallFrameTarget = {
   stackPointer: 31,

@@ -269,6 +269,30 @@ test("x86-64 forced far image resolves calls, branches, permanent data and impor
   if (runner !== undefined) assert.equal(run(built.value).status, 42);
 });
 
+test("x86-64 generational heap above 4 GiB emits and runs cleanly", () => {
+  const built = build(
+    `interface Node { value: number; next: Node | undefined; }
+     export function run(): number {
+       let head: Node | undefined = undefined;
+       for (let i = 0; i < 64; i++) head = { value: i, next: head };
+       let sum = 0;
+       while (head !== undefined) {
+         sum += head.value;
+         head = head.next;
+       }
+       return sum === 2016 ? 42 : 1;
+     }`,
+    {},
+    {
+      managedBytes: 17179869184,
+      allocationCapacity: 134217728,
+      optimization: "none",
+    },
+  );
+  assert.ok(built.ok, JSON.stringify(built));
+  if (runner !== undefined) assert.equal(run(built.value).status, 42);
+});
+
 test("x86-64 publishes code from an owned executable mapping", () => {
   const built = build(
     `import { mapExecutableMemory, writeExecutableMemory, callExecutableNumber,
@@ -494,20 +518,153 @@ test(
     function word(address: number): number {
       return readWord(address, 8, 0);
     }
-    function mapFor(registry: number, pc: number): number {
+    function varint(position: number): number {
+      let index = position % 8;
+      let address = position - index;
+      let scale = 1;
+      for (let i = 0; i < index; i++) scale *= 256;
+      let current = Math.floor(word(address) / scale);
+      let value = 0;
+      let factor = 1;
+      for (let consumed = 1; consumed <= 6; consumed++) {
+        if (index === 6) {
+          address += 8;
+          index = 0;
+          current = word(address);
+        }
+        const byte = current % 256;
+        current = (current - byte) / 256;
+        index++;
+        if (byte < 128) return (value + byte * factor) * 8 + consumed;
+        value += (byte - 128) * factor;
+        factor *= 128;
+      }
+      return -1;
+    }
+    function advance(position: number, bytes: number): number {
+      const index = (position % 8) + bytes;
+      return (
+        position -
+        (position % 8) +
+        Math.floor(index / 6) * 8 +
+        (index % 6)
+      );
+    }
+    function recordUnit(record: number, index: number, width: number): number {
+      const perWord = width === 0 ? 3 : width === 1 ? 2 : 1;
+      const entry = word(record + 16 + Math.floor(index / perWord) * 8);
+      if (width === 2) return entry;
+      const scale = width === 0 ? 65536 : 67108864;
+      const part = index % perWord;
+      return (
+        Math.floor(entry / (part === 0 ? 1 : part === 1 ? scale : scale * scale)) %
+        scale
+      );
+    }
+    function recordFor(registry: number, pc: number): number {
       if (word(registry) !== 1) return 0;
       const start = word(registry + 32);
       const length = word(registry + 40);
       const table = word(registry + 48);
       if (pc < start || pc >= start + length ||
-          word(table) !== 1346456915 || word(table + 8) !== 3) return 0;
+          word(table) !== 1346456915 || word(table + 8) !== 5) return 0;
       const count = word(table + 16);
-      for (let i = 0; i < count; i++) {
-        const entry = table + 24 + i * 16;
-        if (word(entry) === pc - start)
-          return table + word(entry + 8) * 8;
+      const offset = pc - start;
+      let low = 0;
+      let high = count;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        const entry = word(table + 24 + mid * 8);
+        if (entry % 1073741824 < offset) low = mid + 1;
+        else high = mid;
       }
-      return 0;
+      if (low === 0) return 0;
+      const entry = word(table + 24 + (low - 1) * 8);
+      return table + Math.floor(entry / 1073741824) * 8;
+    }
+    function siteIndexFor(record: number, pc: number): number {
+      if (record === 0) return -1;
+      const distance = word(record);
+      const header = word(record + 8);
+      const delta = pc - (record - distance);
+      if (delta <= 0) return -1;
+      const width = header % 4;
+      const count = Math.floor(header / 4);
+      for (let i = 0; i < count; i++) {
+        if (recordUnit(record, i, width) === delta) return i;
+      }
+      return -1;
+    }
+    function recordStream(record: number): number {
+      const header = word(record + 8);
+      const width = header % 4;
+      const perWord = width === 0 ? 3 : width === 1 ? 2 : 1;
+      return record + 16 + Math.ceil((Math.floor(header / 4) * 2) / perWord) * 8;
+    }
+    function frameBytesFor(record: number): number {
+      const frame = varint(recordStream(record));
+      return frame < 0 ? -1 : Math.floor(frame / 8) * 16;
+    }
+    // When wanted < 0, returns the count of reference roots; otherwise returns
+    // the wanted-th reference frame offset (or -1 if out of range).
+    function refQuery(record: number, siteIndex: number, wanted: number): number {
+      let found = 0;
+      const stream = recordStream(record);
+      const frame = varint(stream);
+      let at = advance(stream, frame % 8);
+      const mask = varint(at);
+      const saved = Math.floor(mask / 8);
+      at = advance(at, mask % 8);
+      for (let bit = 0; bit < 10; bit++) {
+        if ((saved & (1 << bit)) === 0) continue;
+        const off = varint(at);
+        at = advance(at, off % 8);
+      }
+      const longCount = varint(at);
+      at = advance(at, longCount % 8);
+      let key = -1;
+      for (let w = Math.floor(longCount / 8); w > 0; w--) {
+        const delta = varint(at);
+        at = advance(at, delta % 8);
+        key += Math.floor(delta / 8) + 1;
+        const runs = varint(at);
+        at = advance(at, runs % 8);
+        let end = 0;
+        let live = false;
+        for (let r = Math.floor(runs / 8); r > 0; r--) {
+          const gap = varint(at);
+          at = advance(at, gap % 8);
+          const len = varint(at);
+          at = advance(at, len % 8);
+          const from = end + Math.floor(gap / 8);
+          end = from + Math.floor(len / 8) + 1;
+          if (siteIndex >= from && siteIndex < end) live = true;
+        }
+        if (live && key % 2 === 0) {
+          if (found === wanted) return (key / 2) * 8;
+          found++;
+        }
+      }
+      const header = word(record + 8);
+      const width = header % 4;
+      const count = Math.floor(header / 4);
+      const pos = recordUnit(record, count + siteIndex, width);
+      at = advance(stream, pos);
+      const held = varint(at);
+      at = advance(at, held % 8);
+      const residual = varint(at);
+      at = advance(at, residual % 8);
+      key = -1;
+      for (let w = Math.floor(residual / 8); w > 0; w--) {
+        const delta = varint(at);
+        at = advance(at, delta % 8);
+        key += Math.floor(delta / 8) + 1;
+        if (key % 2 === 0) {
+          if (found === wanted) return (key / 2) * 8;
+          found++;
+        }
+      }
+      return wanted < 0 ? found : -1;
     }
     function scan(): number {
       // This fixture relocates one byte array to an already allocated copy.
@@ -519,28 +676,33 @@ test(
       const outer = word(relay);
       const relayPc = word(start + 8);
       const outerPc = word(relay + 8);
-      const relayMap = mapFor(registry, relayPc);
-      const outerMap = mapFor(registry, outerPc);
-      if (relayMap === 0 || outerMap === 0) return 2;
-      if (mapFor(registry, outerPc + 1) !== 0) return 8;
-      if (relay - word(relayMap) !== start + 16 ||
-          outer - word(outerMap) !== relay + 16) return 9;
+      const relayRecord = recordFor(registry, relayPc);
+      const outerRecord = recordFor(registry, outerPc);
+      const relaySite = siteIndexFor(relayRecord, relayPc);
+      const outerSite = siteIndexFor(outerRecord, outerPc);
+      if (relaySite < 0 || outerSite < 0) return 2;
+      if (siteIndexFor(recordFor(registry, outerPc + 1), outerPc + 1) >= 0) return 8;
+      const relayFrame = frameBytesFor(relayRecord);
+      const outerFrame = frameBytesFor(outerRecord);
+      if (relay - relayFrame !== start + 16 ||
+          outer - outerFrame !== relay + 16) return 9;
       let entry = word(outer);
       for (let i = 0; i < 4 && word(entry) !== 0; i++) entry = word(entry);
       if (word(entry) !== 0) return 10;
-      if (word(relayMap + 8) !== 1 || word(outerMap + 8) !== 3) return 3;
-      const relayRoot = relay - word(relayMap) + word(relayMap + 16);
+      if (refQuery(relayRecord, relaySite, -1) !== 1 ||
+          refQuery(outerRecord, outerSite, -1) !== 3) return 3;
+      const relayRoot = relay - relayFrame + refQuery(relayRecord, relaySite, 0);
       const from = word(relayRoot);
       let to = 0;
       for (let i = 0; i < 3; i++) {
-        const slot = outer - word(outerMap) + word(outerMap + 16 + i * 8);
+        const slot = outer - outerFrame + refQuery(outerRecord, outerSite, i);
         const object = word(slot);
         if (object !== from) to = object;
       }
       if (to === 0 || word(to) !== 2) return 4;
       if (writeWord(relayRoot, 8, 0, to) !== 0) return 5;
       for (let i = 0; i < 3; i++) {
-        const slot = outer - word(outerMap) + word(outerMap + 16 + i * 8);
+        const slot = outer - outerFrame + refQuery(outerRecord, outerSite, i);
         if (word(slot) === from && writeWord(slot, 8, 0, to) !== 0) return 6;
       }
       return 0;

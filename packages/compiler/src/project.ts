@@ -1,4 +1,5 @@
 import type { BuildRequest } from "./build.ts";
+import { nativeManagedBytesLimit } from "@tint/abi/host";
 import {
   loadSourceGraph,
   loadSourceGraphLoader,
@@ -427,16 +428,17 @@ export function projectBuildRequest(
     runtimeEntry: "initializeGenerationalRuntime",
     memoryModule: "packages/native-runtime/src/intrinsics/memory.ts",
     identifier: "tint-compiler",
-    // The measured emission live set exceeds 1.76 GB, excluding output storage.
-    // Use the aligned uint32 extent supported by both relocation spaces. Native
-    // CLI output and Node bootstrap must share this budget for stage identity.
-    managedBytes: 4294966272,
+    // Reserve the full generational virtual ceiling (64 GiB - 1024 bytes,
+    // 32 GiB - 512 active space) with lazy demand-paging; adaptive major GC
+    // keeps physical residency proportional to the live set rather than the
+    // virtual limit. Native CLI output and Node bootstrap share this budget
+    // for stage identity.
+    managedBytes: nativeManagedBytesLimit,
     controlBytes: 65536,
-    // Compiler syntax, bindings and index entries are predominantly small objects.
-    // Descriptor capacity must cover their count independently of heap bytes.
-    // Native self-build profiles reached the former 16M/64M caps before the
-    // heap could serve the next phase; this allows 96M small allocations.
-    allocationCapacity: 100663296,
+    // Descriptor capacity covers the 32 GiB old-space card table
+    // (532,676,600 dirty-card bytes) plus shared-string hold marks, mapped
+    // lazily without faulting untouched pages.
+    allocationCapacity: 536870912,
     rootCapacity: 1048576,
     stackBytes: 268435456,
     report,

@@ -38,6 +38,7 @@ import {
   nativeGcEpochWord,
   nativeGenerationalLargeObjectOffset,
   nativeGenerationalNurseryAddressOffset,
+  nativeGenerationalOldTopOffset,
   nativeStackMapFooterMagic,
   nativeStackMapRegistryOffset,
   nativeStackLimitOffset,
@@ -189,8 +190,9 @@ import {
   type NativeManagedPointerImport,
 } from "../../scalar/managed-abi.ts";
 import {
-  createWideStackMapBuilder,
+  createCompactByteStackMapBuilder,
   rootHeadBinding,
+  type SafepointEntry,
   type WideStackMapPlan,
 } from "../../scalar/stack-maps.ts";
 import { emitFrameStackMaps, isRootType } from "./stack-maps.ts";
@@ -445,7 +447,7 @@ export function emitModule(
   const sourceLabels: { readonly name: string; readonly span: Span }[] = [];
   const debugFrames = new Map<number, readonly X64DebugParameter[]>();
   const stackMapBuilder =
-    host === undefined ? undefined : createWideStackMapBuilder();
+    host === undefined ? undefined : createCompactByteStackMapBuilder();
   const emit: Emit = (insn) => {
     assembler.instruction(insn);
     instructionCount++;
@@ -7330,6 +7332,10 @@ export function emitModule(
     }
     if (callSites.length > 0 && stackMapBuilder !== undefined) {
       const builder = stackMapBuilder;
+      const fnStart = assembler.labels.get(fnLabel);
+      if (fnStart === undefined)
+        throw "x86-64 safepoint function label invariant";
+      const fnEntries: SafepointEntry[] = [];
       emitFrameStackMaps(
         fn,
         frameBytes,
@@ -7341,9 +7347,10 @@ export function emitModule(
         (siteLabel, map) => {
           const offset = assembler.labels.get(siteLabel);
           if (offset === undefined) throw "x86-64 safepoint label invariant";
-          builder.add(offset, map);
+          fnEntries.push({ start: fnStart, offset, map: map.slice() });
         },
       );
+      builder.addFunction(fnStart, fnEntries);
     }
     const debugBody = fnLabel + ":debug-body";
     assembler.endScope(
@@ -7380,7 +7387,11 @@ export function emitModule(
     branch(emit, "e", done);
     emit({ op: "mov", dst: rax, src: gpr(9) });
     emit({ op: "sub", dst: rax, src: mem(7, managedBaseOffset) });
-    emit({ op: "mov", dst: word(10), src: { ...mem(11, 12), width: 32 } });
+    emit({
+      op: "mov",
+      dst: gpr(10),
+      src: mem(11, nativeGenerationalOldTopOffset),
+    });
     emit({ op: "cmp", dst: rax, src: gpr(10) });
     branch(emit, "ae", done);
     emit({ op: "mov", dst: gpr(10), src: rax });
@@ -7754,7 +7765,7 @@ export function emitModule(
     const stackMaps: X64Module["stackMaps"][number][] = [];
     let stackMapPlan: WideStackMapPlan | undefined;
     if (stackMapBuilder !== undefined) {
-      stackMapPlan = stackMapBuilder.finish();
+      stackMapPlan = stackMapBuilder.finish(tableOffset);
       const thunkStart = assembler.labels.get(callbackThunksLabel);
       stackMaps.push({
         codeOffset: 0,

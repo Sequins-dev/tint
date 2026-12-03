@@ -137,6 +137,49 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
       case "intersection":
         types(node.members);
         return;
+      case "qualified-name":
+      case "type-query":
+        sink.count(node.parts.length);
+        for (const part of node.parts) {
+          if (part === undefined) throw "syntax key type parts invariant";
+          text(part);
+        }
+        types(node.arguments);
+        return;
+      case "import-type": {
+        text(node.specifier);
+        flag(node.isTypeOf);
+        const parts = node.parts;
+        if (parts === undefined) sink.put("none");
+        else {
+          sink.count(parts.length);
+          for (const part of parts) {
+            if (part === undefined) throw "syntax key import parts invariant";
+            text(part);
+          }
+        }
+        types(node.arguments);
+        return;
+      }
+      case "type-operator":
+        text(node.operator);
+        type(node.type);
+        return;
+      case "this-type":
+        return;
+      case "mapped":
+        text(node.parameter);
+        type(node.constraint);
+        optionalType(node.nameType);
+        type(node.type);
+        optionalText(node.readonly);
+        optionalText(node.optional);
+        return;
+      case "type-predicate":
+        flag(node.asserts);
+        text(node.parameter);
+        optionalType(node.type);
+        return;
     }
   }
   function indexSignature(index: IndexSignature | undefined): void {

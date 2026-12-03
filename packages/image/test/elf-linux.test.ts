@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import process from "node:process";
 import { buildElfExecutable } from "@tint/image/linux/elf";
 import { ABSENT_SYMBOL, helloRequest } from "./support/elf-hello.ts";
 

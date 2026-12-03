@@ -285,6 +285,7 @@ export const stackMapMagic = 0x50414d53;
 export const stackMapVersion = 2;
 export const stackMapWideVersion = 3;
 export const stackMapCompactVersion = 4;
+export const stackMapCompactByteVersion = 5;
 export const stackMapRegistryHeaderBytes = 32;
 export const stackMapRegistryEntryBytes = 24;
 export const stackMapTableHeaderBytes = 24;
@@ -386,11 +387,13 @@ function recordStream(read: ReadWord, record: number): number {
   return record + 16 + Math.ceil((Math.floor(header / 4) * 2) / perWord) * 8;
 }
 /** The safepoint index of `returnAddress` in a compact record, or -2 for a
- * missing safepoint, -3 / -4. */
+ * missing safepoint, -3 / -4. `unitShift` is 4 for 4-byte instruction units
+ * (stackMapCompactVersion) or 1 for byte units (stackMapCompactByteVersion). */
 function recordIndex(
   read: ReadWord,
   record: number,
   returnAddress: number,
+  unitShift: number,
 ): number {
   const distance = read(record),
     header = recordHeader(read, record);
@@ -398,8 +401,8 @@ function recordIndex(
   if (header < 0) return header;
   if (!natural(distance)) return -4;
   const delta = returnAddress - (record - distance);
-  if (delta <= 0 || delta % 4 !== 0) return -2;
-  const target = delta / 4,
+  if (delta <= 0 || (unitShift === 4 && delta % 4 !== 0)) return -2;
+  const target = unitShift === 4 ? delta / 4 : delta,
     width = header % 4;
   let low = 0,
     high = Math.floor(header / 4);
@@ -414,9 +417,10 @@ function recordIndex(
   return -2;
 }
 /** The safepoint map of a return address: a full-word map's address, a
- * compact record's address plus 4, -1 for a transparent range, -2 for
- * unknown code or a missing safepoint, -3 for an unreadable or -4 for a
- * malformed table, -5 for a callback thunk (see transitions.ts). */
+ * compact record's address plus 4 (4-byte instruction units) or plus 2 (byte
+ * units), -1 for a transparent range, -2 for unknown code or a missing
+ * safepoint, -3 for an unreadable or -4 for a malformed table, -5 for a
+ * callback thunk (see transitions.ts). */
 function safepointMap(
   read: ReadWord,
   registry: number,
@@ -449,7 +453,11 @@ function safepointMap(
   if (magic === undefined || version === undefined || entries === undefined)
     return -3;
   if (magic !== stackMapMagic || !bounded(entries)) return -4;
-  if (version === stackMapCompactVersion) {
+  if (
+    version === stackMapCompactVersion ||
+    version === stackMapCompactByteVersion
+  ) {
+    const unitShift = version === stackMapCompactVersion ? 4 : 1;
     // The last function starting at or before the offset.
     let low = 0,
       high = entries;
@@ -458,7 +466,7 @@ function safepointMap(
         word = read(table + stackMapTableHeaderBytes + middle * 8);
       if (word === undefined) return -3;
       if (!natural(word)) return -4;
-      if ((word % recordShift) * 4 < offset) low = middle + 1;
+      if ((word % recordShift) * unitShift < offset) low = middle + 1;
       else high = middle;
     }
     // Return offsets lie past their function's start.
@@ -466,7 +474,9 @@ function safepointMap(
     const word = read(table + stackMapTableHeaderBytes + (low - 1) * 8);
     if (word === undefined) return -3;
     if (!natural(word)) return -4;
-    return table + Math.floor(word / recordShift) * 8 + 4;
+    return (
+      table + Math.floor(word / recordShift) * 8 + (unitShift === 4 ? 4 : 2)
+    );
   }
   const wide = version === stackMapWideVersion;
   if (version !== stackMapVersion && !wide) return -4;
@@ -591,9 +601,10 @@ export function walkNativeStack(
     const map = safepointMap(read, registry, count, block - 1);
     if (map < 0) return map === -1 ? "invalid" : mapStatus(map);
     let frameBytes = 0;
-    if (map % 8 === 4) {
-      const record = map - 4,
-        index = recordIndex(read, record, block - 1),
+    const startTag = map % 8;
+    if (startTag === 4 || startTag === 2) {
+      const record = map - startTag,
+        index = recordIndex(read, record, block - 1, startTag === 4 ? 4 : 1),
         stream = index < 0 ? index : recordStream(read, record);
       if (stream < 0) return mapStatus(stream);
       const frame = varint(read, stream);
@@ -661,14 +672,20 @@ export function walkNativeStack(
     if (map < 0) return mapStatus(map);
     // This frame's map: frame bytes, then where its saves and listed words
     // are. Compact: the record, the safepoint's index and stream positions.
-    const compact = map % 8 === 4,
-      record = map - 4;
+    const compactTag = map % 8,
+      compact = compactTag === 4 || compactTag === 2,
+      record = map - compactTag;
     let frameBytes = 0,
       index = 0,
       stream = 0,
       ownSaves = 0;
     if (compact) {
-      index = recordIndex(read, record, returnAddress);
+      index = recordIndex(
+        read,
+        record,
+        returnAddress,
+        compactTag === 4 ? 4 : 1,
+      );
       if (index < 0) return mapStatus(index);
       stream = recordStream(read, record);
       if (stream < 0) return mapStatus(stream);

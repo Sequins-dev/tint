@@ -29,7 +29,7 @@ import { describeDynamicBoundary } from "./dynamic-boundaries.ts";
 import { nodeBuiltins } from "@tint/source/resolver";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
-  rewriteModule,
+  visitModule,
   typeParameterCount,
   typeOnlyDeclarations,
   type Expression,
@@ -546,13 +546,12 @@ export function closeGeneralPartition(
     const cached = dynamicSpecifiers.get(module.id);
     if (cached !== undefined) return cached;
     const found: string[] = [];
-    rewriteModule(module.module, {
-      expression: (mapped: Expression, original: Expression): Expression => {
+    visitModule(module.module, {
+      expression: (original: Expression): void => {
         if (original.kind === "import-call") {
           const specifier = original.specifier;
           if (specifier.kind === "string") found.push(specifier.value);
         }
-        return mapped;
       },
     });
     dynamicSpecifiers.set(module.id, found);

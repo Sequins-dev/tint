@@ -15,7 +15,7 @@ import {
   syntaxHash,
   literalPropertyName,
   isOptionalChain,
-  rewriteModule,
+  visitModule,
   visitBindingExpressions,
   bindingIdentifiers,
 } from "../syntax/index.ts";
@@ -1388,8 +1388,8 @@ function checkClosureModuleLayout(
     }
     return false;
   }
-  rewriteModule(module, {
-    expression: (mapped, node) => {
+  visitModule(module, {
+    expression: (node) => {
       if (
         ((node.kind === "assignment" ||
           node.kind === "compound" ||
@@ -1400,7 +1400,6 @@ function checkClosureModuleLayout(
           writesPrototype(node.operand))
       )
         prototypesWritten = true;
-      return mapped;
     },
   });
   const classContracts = createKeyIndex<ClassDefinition, ClassContract>(
@@ -1921,8 +1920,8 @@ function checkClosureModuleLayout(
       Statement & { readonly kind: "function" }
     >();
     const emptyConstObjects = new Set<number>();
-    rewriteModule(module, {
-      statement: (mapped, original) => {
+    visitModule(module, {
+      statement: (original) => {
         if (original.kind === "function") {
           const declared = declarations.get(original);
           if (declared !== undefined)
@@ -1943,7 +1942,6 @@ function checkClosureModuleLayout(
             }
           }
         }
-        return mapped;
       },
     });
     function calledFunction(call: Expression): number | undefined {
@@ -3166,16 +3164,18 @@ function checkClosureModuleLayout(
       node,
     );
     const result = new Set(base);
-    for (const token of result) {
-      const fact = narrowed[token - graph.bindings.length];
-      if (
-        fact !== undefined &&
-        fact.binding === info.binding &&
-        (fact.property === undefined ||
-          fact.property === factKey(info.property))
-      )
-        result.delete(token);
-    }
+    const existingTokens = narrowingTokens.get(info.binding);
+    if (existingTokens !== undefined)
+      for (const token of existingTokens) {
+        if (token === undefined || !result.has(token)) continue;
+        const fact = narrowed[token - graph.bindings.length];
+        if (
+          fact !== undefined &&
+          (fact.property === undefined ||
+            fact.property === factKey(info.property))
+        )
+          result.delete(token);
+      }
     const tagTypes = selected.map((v): number => {
       if (v === undefined) throw "missing selected discriminant";
       return v.tag;
@@ -3223,19 +3223,21 @@ function checkClosureModuleLayout(
         }
       } else if ((type?.kind === "null") === equal) selected.push(id);
     }
-    collect(narrowedType(binding.id, declared, base));
+    const current = narrowedType(binding.id, declared, base);
+    collect(current);
     if (selected.length === 0) return undefined;
+    const targetType = unionSubset(selected, node);
+    if (targetType === current) return base;
     const result = new Set(base);
-    for (const token of result) {
-      const fact = narrowed[token - graph.bindings.length];
-      if (
-        fact !== undefined &&
-        fact.binding === binding.id &&
-        fact.property === undefined
-      )
-        result.delete(token);
-    }
-    result.add(narrowToken(binding.id, unionSubset(selected, node)));
+    const existingTokens = narrowingTokens.get(binding.id);
+    if (existingTokens !== undefined)
+      for (const token of existingTokens) {
+        if (token === undefined || !result.has(token)) continue;
+        const fact = narrowed[token - graph.bindings.length];
+        if (fact !== undefined && fact.property === undefined)
+          result.delete(token);
+      }
+    result.add(narrowToken(binding.id, targetType));
     return result;
   }
   function isBufferLike(id: number): boolean {
@@ -3594,15 +3596,14 @@ function checkClosureModuleLayout(
     const refined = unionSubset(selected, node);
     if (refined === declared) return undefined;
     const result = new Set(base);
-    for (const token of result) {
-      const fact = narrowed[token - graph.bindings.length];
-      if (
-        fact !== undefined &&
-        fact.binding === binding.id &&
-        fact.property === property
-      )
-        result.delete(token);
-    }
+    const existingTokens = narrowingTokens.get(binding.id);
+    if (existingTokens !== undefined)
+      for (const token of existingTokens) {
+        if (token === undefined || !result.has(token)) continue;
+        const fact = narrowed[token - graph.bindings.length];
+        if (fact !== undefined && fact.property === property)
+          result.delete(token);
+      }
     result.add(narrowToken(binding.id, refined, property));
     if (property !== undefined) instancePropertyNarrowing = true;
     return result;
@@ -3715,15 +3716,14 @@ function checkClosureModuleLayout(
     const refined = unionSubset(selected, node);
     if (refined === declared) return undefined;
     const result = new Set(base);
-    for (const token of result) {
-      const fact = narrowed[token - graph.bindings.length];
-      if (
-        fact !== undefined &&
-        fact.binding === binding.id &&
-        fact.property === property
-      )
-        result.delete(token);
-    }
+    const existingTokens = narrowingTokens.get(binding.id);
+    if (existingTokens !== undefined)
+      for (const token of existingTokens) {
+        if (token === undefined || !result.has(token)) continue;
+        const fact = narrowed[token - graph.bindings.length];
+        if (fact !== undefined && fact.property === property)
+          result.delete(token);
+      }
     if (property !== undefined) instancePropertyNarrowing = true;
     result.add(narrowToken(binding.id, refined, property));
     return result;
@@ -4119,19 +4119,18 @@ function checkClosureModuleLayout(
     }
     if (!collect(input) || selected.length === 0) return undefined;
     const propertyKey = property === undefined ? undefined : factKey(property);
+    const refined = unionSubset(selected, node);
+    if (refined === input) return base;
     const result = new Set(base);
-    for (const token of result) {
-      const fact = narrowed[token - graph.bindings.length];
-      if (
-        fact !== undefined &&
-        fact.binding === binding.id &&
-        fact.property === propertyKey
-      )
-        result.delete(token);
-    }
-    result.add(
-      narrowToken(binding.id, unionSubset(selected, node), propertyKey),
-    );
+    const existingTokens = narrowingTokens.get(binding.id);
+    if (existingTokens !== undefined)
+      for (const token of existingTokens) {
+        if (token === undefined || !result.has(token)) continue;
+        const fact = narrowed[token - graph.bindings.length];
+        if (fact !== undefined && fact.property === propertyKey)
+          result.delete(token);
+      }
+    result.add(narrowToken(binding.id, refined, propertyKey));
     return result;
   }
   function refineDiscriminant(
@@ -4439,15 +4438,14 @@ function checkClosureModuleLayout(
     )
       return undefined;
     const result = new Set(base);
-    for (const token of result) {
-      const fact = narrowed[token - graph.bindings.length];
-      if (
-        fact !== undefined &&
-        fact.binding === binding.id &&
-        fact.property === factKey(target.property)
-      )
-        result.delete(token);
-    }
+    const existingTokens = narrowingTokens.get(binding.id);
+    if (existingTokens !== undefined)
+      for (const token of existingTokens) {
+        if (token === undefined || !result.has(token)) continue;
+        const fact = narrowed[token - graph.bindings.length];
+        if (fact !== undefined && fact.property === factKey(target.property))
+          result.delete(token);
+      }
     result.add(narrowToken(binding.id, selectedType, factKey(target.property)));
     return result;
   }
@@ -4486,10 +4484,10 @@ function checkClosureModuleLayout(
       const binding = declarations.get(declaration);
       if (binding !== undefined) written.add(binding.id);
     }
-    rewriteModule(
+    visitModule(
       { start: node.start, end: node.end, imports: [], statements: [node] },
       {
-        statement: (mapped: Statement, original: Statement): Statement => {
+        statement: (original: Statement): void => {
           if (
             original.kind === "for-in-assignment" ||
             original.kind === "for-of-assignment"
@@ -4505,16 +4503,14 @@ function checkClosureModuleLayout(
               if (declaration === undefined) throw "declaration invariant";
               declare(declaration);
             }
-          return mapped;
         },
-        expression: (mapped: Expression, original: Expression): Expression => {
+        expression: (original: Expression): void => {
           if (
             original.kind === "assignment" ||
             original.kind === "compound" ||
             original.kind === "update"
           )
             assignTarget(original.target);
-          return mapped;
         },
       },
     );
@@ -5971,7 +5967,20 @@ function checkClosureModuleLayout(
     const path = instancePropertyNarrowing ? stablePath(receiver) : undefined;
     const binding = path?.binding ?? references.get(ungroup(receiver));
     if (binding === undefined) return undefined;
+    const tokens = narrowingTokens.get(binding.id);
+    if (tokens === undefined) return undefined;
     const key = (path?.property ?? "") + factKey(property);
+    let found: number | undefined;
+    let matches = 0;
+    for (const token of tokens) {
+      if (token === undefined || !facts.has(token)) continue;
+      const fact = narrowed[token - graph.bindings.length];
+      if (fact !== undefined && fact.property === key) {
+        found = fact.type;
+        if (++matches > 1) break;
+      }
+    }
+    if (matches <= 1) return found;
     for (const token of facts) {
       const fact = narrowed[token - graph.bindings.length];
       if (
@@ -12681,9 +12690,9 @@ function checkClosureModuleLayout(
   try {
     const plan = realmPlan;
     if (plan !== undefined)
-      rewriteModule(module, {
-        statement: (mapped, node) => {
-          if (node.kind !== "function") return mapped;
+      visitModule(module, {
+        statement: (node) => {
+          if (node.kind !== "function") return;
           const params = node.parameters;
           const b = binding(node),
             owner = functions.get(node);
@@ -12707,7 +12716,6 @@ function checkClosureModuleLayout(
               node,
               "invalid realm function signature",
             );
-          return mapped;
         },
       });
     for (const node of module.statements) {

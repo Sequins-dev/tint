@@ -12,6 +12,7 @@ import {
   type NativeModule,
 } from "../src/aarch64/scalar/index.ts";
 import {
+  createCompactByteStackMapBuilder,
   encodeStackMapTable,
   encodeWideStackMapTable,
 } from "../src/scalar/stack-maps.ts";
@@ -21,6 +22,7 @@ import {
 } from "../src/x86_64/scalar/stack-maps.ts";
 import {
   nativeStackMapMagic,
+  nativeStackMapCompactByteVersion,
   nativeStackMapCompactVersion,
   nativeStackMapWideVersion,
 } from "@tint/abi/host";
@@ -729,4 +731,55 @@ test("x86-64 emitFrameStackMaps matches bitset, fallback heapsort, non-contiguou
     ...expectedGens,
     0,
   ]);
+});
+
+test("byte-granular compact stack maps compress x86-64 non-4-byte return offsets", () => {
+  const builder = createCompactByteStackMapBuilder();
+  const fn0Entries = [];
+  let listed = 0;
+  for (let k = 0; k < 64; k++) {
+    const refs = [8, 16, 24, 32, 40, 48, 56, 64];
+    if (k % 2 === 0) refs.push(72);
+    listed += refs.length;
+    fn0Entries.push({
+      start: 3,
+      offset: 3 + 5 + k * 7,
+      map: [128, refs.length, ...refs, 1, 80, 0],
+    });
+  }
+  builder.addFunction(3, fn0Entries);
+  builder.addFunction(1001, [
+    { start: 1001, offset: 1006, map: [64, 1, 16, 1, 32, 0] },
+    { start: 1001, offset: 1013, map: [64, 0, 1, 32, 0] },
+  ]);
+  const tableOffset = 2048;
+  const plan = builder.finish(tableOffset);
+  const words: number[] = [];
+  plan.forEachWord((w) => words.push(w));
+  assert.equal(words.length, plan.wordLength);
+  assert.deepEqual(words.slice(0, 3), [
+    nativeStackMapMagic,
+    nativeStackMapCompactByteVersion,
+    2,
+  ]);
+  assert.ok(words.length * 8 < listed * 2, String(words.length));
+  const decoded = decodeTable(words, tableOffset);
+  assert.ok(decoded);
+  assert.equal(decoded.length, fn0Entries.length + 2);
+  assert.ok(decoded.some((site) => site.offset % 4 !== 0));
+  for (let k = 0; k < fn0Entries.length; k++) {
+    assert.equal(decoded[k]?.offset, 100 + fn0Entries[k]!.offset);
+    assert.equal(decoded[k]?.frameBytes, 128);
+    assert.deepEqual(
+      decoded[k]?.references,
+      fn0Entries[k]!.map.slice(2, 2 + fn0Entries[k]!.map[1]!),
+    );
+    assert.deepEqual(decoded[k]?.generals, [80]);
+  }
+  assert.equal(decoded[fn0Entries.length]?.offset, 100 + 1006);
+  assert.deepEqual(decoded[fn0Entries.length]?.references, [16]);
+  assert.deepEqual(decoded[fn0Entries.length]?.generals, [32]);
+  assert.equal(decoded[fn0Entries.length + 1]?.offset, 100 + 1013);
+  assert.deepEqual(decoded[fn0Entries.length + 1]?.references, []);
+  assert.deepEqual(decoded[fn0Entries.length + 1]?.generals, [32]);
 });

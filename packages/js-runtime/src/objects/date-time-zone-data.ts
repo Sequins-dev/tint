@@ -34,33 +34,108 @@ export function createDateTimeZoneProfile(
     throw "DATE_TIME_ZONE_PROFILE_INVARIANT";
   return { locale: matched, groups: profile.split(","), dayPeriods };
 }
+const zoneGroupNames: readonly string[] = [
+  "formats",
+  "zones",
+  "metazones",
+  "countries",
+];
+
+// Flat string[]/number[] pool keeps this module within the DateTime native
+// service surface (no Map or private collection element types).
+const zoneGroupStarts: number[] = [];
+const zoneGroupEnds: number[] = [];
+const zoneGroupSorted: number[] = [];
+const zoneEntryKeys: string[] = [];
+const zoneEntryTextIds: string[] = [];
+
+function parseZoneGroupId(id: string): number {
+  if (id.length === 0) return -1;
+  let value = 0;
+  for (let i = 0; i < id.length; i++) {
+    const code = id.charCodeAt(i) - 48;
+    if (code < 0 || code > 9) return -1;
+    value = value * 10 + code;
+  }
+  return value;
+}
+
+function ensureZoneField(id: string): number {
+  const slot = parseZoneGroupId(id);
+  if (slot < 0) throw "DATE_TIME_ZONE_GROUP_ID_INVARIANT";
+  while (zoneGroupStarts.length <= slot) {
+    zoneGroupStarts.push(-1);
+    zoneGroupEnds.push(-1);
+    zoneGroupSorted.push(0);
+  }
+  if (zoneGroupStarts[slot] !== -1) return slot;
+  const field = localeTableValue(dateTimeZoneFields(), id);
+  if (field === undefined) throw "DATE_TIME_ZONE_FIELD_INVARIANT";
+  const start = zoneEntryKeys.length;
+  let sorted = 1;
+  let previous = "";
+  let hasPrevious = false;
+  if (field !== "") {
+    let pos = 0;
+    const len = field.length;
+    while (pos <= len) {
+      let comma = field.indexOf(",", pos);
+      if (comma === -1) comma = len;
+      const split = field.indexOf(":", pos);
+      if (split !== -1 && split < comma) {
+        const entryKey = field.slice(pos, split);
+        const textId = field.slice(split + 1, comma);
+        if (hasPrevious && entryKey <= previous) sorted = 0;
+        previous = entryKey;
+        hasPrevious = true;
+        zoneEntryKeys.push(entryKey);
+        zoneEntryTextIds.push(textId);
+      }
+      if (comma === len) break;
+      pos = comma + 1;
+    }
+  }
+  zoneGroupStarts[slot] = start;
+  zoneGroupEnds[slot] = zoneEntryKeys.length;
+  zoneGroupSorted[slot] = sorted;
+  return slot;
+}
+
+function zoneTextByEntry(index: number): string {
+  const textId = zoneEntryTextIds[index];
+  if (textId === undefined) throw "DATE_TIME_ZONE_TEXT_INVARIANT";
+  const text = localeTableValue(dateTimeZoneStrings(), textId);
+  if (text === undefined) throw "DATE_TIME_ZONE_TEXT_INVARIANT";
+  return text;
+}
+
 export function dateTimeZoneValue(
   profile: DateTimeZoneProfile,
   group: string,
   key: string,
 ): string | undefined {
-  const names: readonly string[] = [
-      "formats",
-      "zones",
-      "metazones",
-      "countries",
-    ],
-    index = names.indexOf(group);
+  const index = zoneGroupNames.indexOf(group);
   if (index < 0) throw "DATE_TIME_ZONE_GROUP_INVARIANT";
   const id = profile.groups[index];
   if (id === undefined) throw "DATE_TIME_ZONE_GROUP_ID_INVARIANT";
-  const field = localeTableValue(dateTimeZoneFields(), id);
-  if (field === undefined) throw "DATE_TIME_ZONE_FIELD_INVARIANT";
-  for (const entry of field.split(",")) {
-    if (entry === undefined) throw "DATE_TIME_ZONE_ENTRY_INVARIANT";
-    const split = entry.indexOf(":");
-    if (entry.slice(0, split) !== key) continue;
-    const text = localeTableValue(
-      dateTimeZoneStrings(),
-      entry.slice(split + 1),
-    );
-    if (text === undefined) throw "DATE_TIME_ZONE_TEXT_INVARIANT";
-    return text;
+  const slot = ensureZoneField(id),
+    start = zoneGroupStarts[slot] ?? 0,
+    end = zoneGroupEnds[slot] ?? 0;
+  if (zoneGroupSorted[slot] === 1) {
+    let low = start,
+      high = end - 1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const current = zoneEntryKeys[mid];
+      if (current === undefined) throw "DATE_TIME_ZONE_ENTRY_INVARIANT";
+      if (current === key) return zoneTextByEntry(mid);
+      if (current < key) low = mid + 1;
+      else high = mid - 1;
+    }
+    return undefined;
+  }
+  for (let i = start; i < end; i++) {
+    if (zoneEntryKeys[i] === key) return zoneTextByEntry(i);
   }
   return undefined;
 }

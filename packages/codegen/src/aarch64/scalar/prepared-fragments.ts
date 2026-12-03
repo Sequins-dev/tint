@@ -77,7 +77,6 @@ export interface Preparation {
   readonly directReturns: Uint8Array | undefined;
   readonly pureLeafNoActivation: Uint8Array;
   readonly signatures: readonly SignatureLayout[];
-  readonly hasForeignCallbacks?: boolean;
 }
 
 export interface PreparedFragments {
@@ -288,7 +287,10 @@ const callClasses: readonly CSignature["callClass"][] = [
   "may-callback",
   "async",
 ];
-function writeCSignature(writer: ByteWriter, signature: CSignature): void {
+export function writeCSignature(
+  writer: ByteWriter,
+  signature: CSignature,
+): void {
   writeRows<CType>(writer, signature.parameters, writeCType);
   writeCType(writer, signature.result);
   writeUnsigned(writer, signature.fixedParameters);
@@ -302,7 +304,7 @@ function writeCSignature(writer: ByteWriter, signature: CSignature): void {
   );
   writeByte(writer, signature.errno === "negated-result" ? 1 : 0);
 }
-function readCSignature(reader: ByteReader): CSignature {
+export function readCSignature(reader: ByteReader): CSignature {
   return {
     parameters: readRows<CType>(reader, readCType),
     result: readCType(reader),
@@ -330,21 +332,17 @@ const accesses: readonly ForeignMemoryAccess["operation"][] = [
   "store",
   "fits",
   "address",
+  "address-into",
   "adopt",
+  "adopt-words",
   "retarget",
   "available",
   "callback-key",
   "callback-address",
+  "runtime-callback-address",
   "stable",
 ];
 function writeForeignCall(writer: ByteWriter, call: ForeignCall): void {
-  // Callback thunks require the serial placement state.
-  if (
-    call.mayCallback === true ||
-    call.callbacks !== undefined ||
-    call.directCallbacks !== undefined
-  )
-    throw "callback outside prepared fragment vocabulary";
   writeString(writer, call.symbol);
   writeCSignature(writer, call.signature);
   writeUnsigned(writer, call.operands.length);
@@ -364,6 +362,27 @@ function writeForeignCall(writer: ByteWriter, call: ForeignCall): void {
   const specialized = call.staticScalar;
   writeByte(writer, specialized === undefined ? 0 : 1);
   if (specialized !== undefined) writeCSignature(writer, specialized);
+  writeByte(writer, call.mayCallback === true ? 1 : 0);
+  const callbacks = call.callbacks;
+  writeByte(writer, callbacks === undefined ? 0 : 1);
+  if (callbacks !== undefined) {
+    writeUnsigned(writer, callbacks.length);
+    for (let i = 0; i < callbacks.length; i++) {
+      const entry = callbacks[i];
+      writeByte(writer, entry === undefined ? 0 : 1);
+      if (entry !== undefined) writeCSignature(writer, entry);
+    }
+  }
+  const directCallbacks = call.directCallbacks;
+  writeByte(writer, directCallbacks === undefined ? 0 : 1);
+  if (directCallbacks !== undefined) {
+    writeUnsigned(writer, directCallbacks.length);
+    for (let i = 0; i < directCallbacks.length; i++) {
+      const entry = directCallbacks[i];
+      writeByte(writer, entry === undefined ? 0 : 1);
+      if (entry !== undefined) writeRows<number>(writer, entry, writeUnsigned);
+    }
+  }
 }
 function readForeignCall(reader: ByteReader): ForeignCall {
   const symbol = readString(reader);
@@ -376,17 +395,35 @@ function readForeignCall(reader: ByteReader): ForeignCall {
   const target = readByte(reader);
   const dynamicScalar = readBool(reader);
   const staticScalar = readBool(reader) ? readCSignature(reader) : undefined;
+  const mayCallback = readBool(reader);
+  let callbacks: (CSignature | undefined)[] | undefined;
+  if (readBool(reader)) {
+    const n = count(reader);
+    callbacks = [];
+    for (let i = 0; i < n; i++)
+      callbacks.push(readBool(reader) ? readCSignature(reader) : undefined);
+  }
+  let directCallbacks: (number[] | undefined)[] | undefined;
+  if (readBool(reader)) {
+    const n = count(reader);
+    directCallbacks = [];
+    for (let i = 0; i < n; i++)
+      directCallbacks.push(
+        readBool(reader) ? readRows<number>(reader, readUnsigned) : undefined,
+      );
+  }
   let call: ForeignCall = { symbol, signature, operands: args, result };
   if (target === 1) call = { ...call, dynamic: true };
   else if (target === 2) call = { ...call, indirect: true };
   else if (target !== 0) throw "invalid foreign target tag";
   if (dynamicScalar) call = { ...call, dynamicScalar: true };
   if (staticScalar !== undefined) call = { ...call, staticScalar };
+  if (mayCallback) call = { ...call, mayCallback: true };
+  if (callbacks !== undefined) call = { ...call, callbacks };
+  if (directCallbacks !== undefined) call = { ...call, directCallbacks };
   return call;
 }
 function writeAccess(writer: ByteWriter, access: ForeignMemoryAccess): void {
-  if (access.callback !== undefined)
-    throw "callback outside prepared fragment vocabulary";
   writeUnsigned(
     writer,
     indexOfOrThrow<ForeignMemoryAccess["operation"]>(
@@ -403,6 +440,9 @@ function writeAccess(writer: ByteWriter, access: ForeignMemoryAccess): void {
   if (symbol !== undefined) writeString(writer, symbol);
   writeOptional(writer, access.stride);
   writeOptional(writer, access.length);
+  const callback = access.callback;
+  writeByte(writer, callback === undefined ? 0 : 1);
+  if (callback !== undefined) writeCSignature(writer, callback);
   writeOptional(writer, access.slot);
 }
 function readAccess(reader: ByteReader): ForeignMemoryAccess {
@@ -416,8 +456,19 @@ function readAccess(reader: ByteReader): ForeignMemoryAccess {
   const symbol = readBool(reader) ? readString(reader) : undefined;
   const stride = readOptional(reader);
   const length = readOptional(reader);
+  const callback = readBool(reader) ? readCSignature(reader) : undefined;
   const slot = readOptional(reader);
-  return { operation, type, offset, minimum, symbol, stride, length, slot };
+  return {
+    operation,
+    type,
+    offset,
+    minimum,
+    symbol,
+    stride,
+    length,
+    callback,
+    slot,
+  };
 }
 const hostOps: readonly HostOperation[] = [
   "hosted-thread-entry",
@@ -643,7 +694,6 @@ export function packPreparationWithIndex(
   prepared: Preparation,
   source: FunctionBodySource,
 ): PackedPreparation | undefined {
-  if (prepared.hasForeignCallbacks === true) return undefined;
   const vocabulary = createPackedVocabulary();
   const metadata = createByteWriter(65536);
   const bodyWriter = createByteWriter(1048576);
@@ -702,16 +752,6 @@ export function packPreparationWithIndex(
       writeRaw(metadata, row);
     }
   }
-  for (const call of vocabulary.foreignCalls)
-    if (
-      call !== undefined &&
-      (call.mayCallback === true ||
-        call.callbacks !== undefined ||
-        call.directCallbacks !== undefined)
-    )
-      return undefined;
-  for (const access of vocabulary.foreignAccesses)
-    if (access !== undefined && access.callback !== undefined) return undefined;
   writeVocabulary(metadata, vocabulary);
   writeRaw(metadata, prepared.rootHeadBindings);
   writeByte(metadata, prepared.hasPlainErrors ? 1 : 0);

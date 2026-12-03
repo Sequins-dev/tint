@@ -750,7 +750,8 @@ function lowerGeneralProgram(
     );
   let imports = "",
     creates = "",
-    edges = "";
+    edges = "",
+    usesImportMeta = false;
   for (let index = 0; index < request.modules.length; index++) {
     const source = request.modules[index];
     if (source === undefined) throw "general module invariant";
@@ -808,6 +809,22 @@ function lowerGeneralProgram(
           lowered.error.message,
       };
     installers.addModule(erased);
+    if (!usesImportMeta) {
+      for (const imp of lowered.value.imports) {
+        if (
+          imp !== undefined &&
+          imp.specifier === "@tint/js-runtime/modules" &&
+          imp.bindings.some(
+            (binding) =>
+              binding !== undefined &&
+              binding.imported === "getActiveImportMeta",
+          )
+        ) {
+          usesImportMeta = true;
+          break;
+        }
+      }
+    }
     const id = fresh("$general:" + source.id);
     workerModules?.push(id);
     const numericImports = mixed?.numericImports;
@@ -1167,6 +1184,12 @@ function lowerGeneralProgram(
         options.nodeVm !== undefined,
       )
     : undefined;
+  const importMetaUrls = usesImportMeta
+    ? moduleHookUrls(request, false, false, false).slice(
+        0,
+        request.modules.length,
+      )
+    : undefined;
   const text = generalHostSource(
     imports,
     creates,
@@ -1197,6 +1220,7 @@ function lowerGeneralProgram(
     perfIndex,
     networkIndex,
     hookUrls,
+    importMetaUrls,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1965,6 +1989,7 @@ function generalHostSource(
   perfIndex: number = -1,
   networkIndex: number = -1,
   hookUrls?: readonly string[],
+  importMetaUrls?: readonly string[],
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2389,6 +2414,14 @@ ${creates}  }
  const edges=new Map<string,number>();
 ${edges}
  ${moduleHooksSetup}
+ ${
+   importMetaUrls === undefined
+     ? ""
+     : (hookUrls === undefined
+         ? `const importMetaUrls:readonly string[]=${quoteStringArray(importMetaUrls)};\n `
+         : "") +
+       `realm.importMetaUrl=(hostDefined:unknown):string|undefined=>typeof hostDefined==="number"?${hookUrls !== undefined ? "urls" : "importMetaUrls"}[hostDefined]:undefined;`
+ }
  realm.moduleLoader=(referrer:ModuleReferrer,request:ModuleRequest,hostDefined:unknown,payload:ModuleLoadPayload):void=>{
   ${customizedImport}
   ${builtinResolution}

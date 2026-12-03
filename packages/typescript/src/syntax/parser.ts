@@ -854,14 +854,16 @@ function parseSource(
   } {
     return generics.length === 0 ? {} : { typeParameters: generics };
   }
-  function typeReference(): TypeNode {
-    const token = name(false);
-    if (
-      reservedName(token.value) &&
-      token.value !== "null" &&
-      token.value !== "void"
-    )
-      fail("unsupported type syntax", "UNSUPPORTED_SYNTAX", token);
+  function parseImportType(start: number, isTypeOf: boolean): TypeNode {
+    expect("import");
+    expect("(");
+    const specifierToken = current();
+    if (specifierToken.kind !== "string")
+      fail("import type requires a string literal module specifier");
+    take();
+    expect(")");
+    const parts: string[] = [];
+    while (eat(".")) parts.push(name(false).value);
     const args: TypeNode[] = [];
     if (eat("<")) {
       do {
@@ -869,6 +871,69 @@ function parseSource(
       } while (eat(",") && !at(">"));
       typeClose();
     }
+    return {
+      kind: "import-type",
+      specifier: specifierToken.value,
+      ...(parts.length === 0 ? {} : { parts }),
+      ...(isTypeOf ? { isTypeOf: true } : {}),
+      ...(args.length === 0 ? {} : { arguments: args }),
+      start,
+      end: end(),
+    };
+  }
+  function typeReference(): TypeNode {
+    if (at("typeof")) {
+      const start = take().start;
+      if (at("import") && at("(", 1)) return parseImportType(start, true);
+      const first = name(false);
+      const parts = [first.value];
+      while (eat(".")) parts.push(name(false).value);
+      const args: TypeNode[] = [];
+      if (eat("<")) {
+        do {
+          args.push(type());
+        } while (eat(",") && !at(">"));
+        typeClose();
+      }
+      return {
+        kind: "type-query",
+        parts,
+        ...(args.length === 0 ? {} : { arguments: args }),
+        start,
+        end: end(),
+      };
+    }
+    if (at("import") && at("(", 1))
+      return parseImportType(current().start, false);
+    const token = name(false);
+    if (token.value === "this" && !at(".") && !at("<"))
+      return { kind: "this-type", start: token.start, end: token.end };
+    if (
+      reservedName(token.value) &&
+      token.value !== "null" &&
+      token.value !== "void"
+    )
+      fail("unsupported type syntax", "UNSUPPORTED_SYNTAX", token);
+    let parts: string[] | undefined;
+    if (eat(".")) {
+      parts = [token.value, name(false).value];
+      while (eat(".")) parts.push(name(false).value);
+    }
+    const args: TypeNode[] = [];
+    if (eat("<")) {
+      do {
+        args.push(type());
+      } while (eat(",") && !at(">"));
+      typeClose();
+    }
+    if (parts !== undefined)
+      return {
+        kind: "qualified-name",
+        parts,
+        ...(args.length === 0 ? {} : { arguments: args }),
+        start: token.start,
+        end: end(),
+      };
     return {
       kind: "named",
       name: token.value,
@@ -963,12 +1028,19 @@ function parseSource(
       }
       if (!eat("{")) {
         const id = variableName(mode);
+        const definite =
+          annotation && mode !== "const" && at("!") && at(":", 1)
+            ? (take(), true)
+            : undefined;
         const declared = annotation && eat(":") ? type() : undefined;
         const initializer = eat("=")
           ? expression(1, false, true, allowIn)
           : undefined;
+        if (definite && initializer !== undefined)
+          fail("definite assignment assertion cannot have an initializer");
         return {
           name: id.value,
+          ...(definite ? { definite: true } : {}),
           type: declared,
           initializer,
           start: begin,
@@ -1060,7 +1132,12 @@ function parseSource(
         )
           fail("construct signatures cannot declare a this parameter");
         expect(":");
-        const signature = functionType(params, type(), start, generics);
+        const signature = functionType(
+          params,
+          returnTypeAnnotation(),
+          start,
+          generics,
+        );
         if (
           construct
             ? constructSignature !== undefined
@@ -1159,7 +1236,7 @@ function parseSource(
             narrowed,
           );
         } else {
-          const returnType = type();
+          const returnType = returnTypeAnnotation();
           annotation = functionType(params, returnType, key.start, generics);
         }
       } else {
@@ -1190,6 +1267,96 @@ function parseSource(
         : { construct: constructSignature }),
     };
   }
+  function returnTypeAnnotation(): TypeNode {
+    const begin = current().start;
+    if (
+      at("asserts") &&
+      !current(1).lineBreakBefore &&
+      (current(1).kind === "identifier" || at("this", 1)) &&
+      !at(".", 1) &&
+      !at("<", 1) &&
+      !at("[", 1) &&
+      !at("|", 1) &&
+      !at("&", 1)
+    ) {
+      take();
+      const param = at("this") ? take() : name(false);
+      const narrowed = eat("is") ? type() : undefined;
+      return {
+        kind: "type-predicate",
+        asserts: true,
+        parameter: param.value,
+        ...(narrowed === undefined ? {} : { type: narrowed }),
+        start: begin,
+        end: end(),
+      };
+    }
+    if (
+      (current().kind === "identifier" || at("this")) &&
+      at("is", 1) &&
+      !current(1).lineBreakBefore
+    ) {
+      const param = take();
+      expect("is");
+      const narrowed = type();
+      return {
+        kind: "type-predicate",
+        parameter: param.value,
+        type: narrowed,
+        start: begin,
+        end: end(),
+      };
+    }
+    return type();
+  }
+  function isMappedTypeStart(): boolean {
+    let offset = 0;
+    if ((at("+", offset) || at("-", offset)) && at("readonly", offset + 1))
+      offset += 2;
+    else if (at("readonly", offset)) offset += 1;
+    return (
+      at("[", offset) &&
+      current(offset + 1).kind === "identifier" &&
+      at("in", offset + 2)
+    );
+  }
+  function parseMappedType(start: number): TypeNode {
+    let readonlyMod: "readonly" | "+" | "-" | undefined;
+    if ((at("+") || at("-")) && at("readonly", 1)) {
+      readonlyMod = take().value === "+" ? "+" : "-";
+      take();
+    } else if (eat("readonly")) {
+      readonlyMod = "readonly";
+    }
+    expect("[");
+    const parameter = name();
+    expect("in");
+    const constraint = type();
+    const nameType = eat("as") ? type() : undefined;
+    expect("]");
+    let optionalMod: "?" | "+" | "-" | undefined;
+    if ((at("+") || at("-")) && at("?", 1)) {
+      optionalMod = take().value === "+" ? "+" : "-";
+      take();
+    } else if (eat("?")) {
+      optionalMod = "?";
+    }
+    expect(":");
+    const valueType = type();
+    eat(";") || eat(",");
+    expect("}");
+    return {
+      kind: "mapped",
+      parameter: parameter.value,
+      constraint,
+      ...(nameType === undefined ? {} : { nameType }),
+      type: valueType,
+      ...(readonlyMod === undefined ? {} : { readonly: readonlyMod }),
+      ...(optionalMod === undefined ? {} : { optional: optionalMod }),
+      start,
+      end: end(),
+    };
+  }
   function type(): TypeNode {
     typescriptSyntax();
     enter();
@@ -1202,6 +1369,25 @@ function parseSource(
           leadingIntersection = eat("&"),
           parts: TypeNode[] = [];
         do {
+          const operatorStart = current().start;
+          const typeOperator: "keyof" | "unique" | undefined =
+            (at("keyof") || at("unique")) &&
+            !at(".", 1) &&
+            !at("<", 1) &&
+            !at("[", 1) &&
+            !at("|", 1) &&
+            !at("&", 1) &&
+            !at(")", 1) &&
+            !at("]", 1) &&
+            !at("}", 1) &&
+            !at(";", 1) &&
+            !at(",", 1) &&
+            !at(">", 1) &&
+            !at("=", 1)
+              ? take().value === "keyof"
+                ? "keyof"
+                : "unique"
+              : undefined;
           const readonlyStart = current().start,
             readonly = eat("readonly");
           const token = current();
@@ -1215,7 +1401,7 @@ function parseSource(
           ) {
             take();
             let value: string | number | boolean;
-            if (token.value === "-") {
+            if (token.kind === "punctuation" && token.value === "-") {
               const numeric = current();
               if (numeric.kind !== "number")
                 fail("negative literal type requires a number");
@@ -1232,18 +1418,30 @@ function parseSource(
           } else if (eat("[")) {
             const elements: TypeNode[] = [];
             while (!at("]")) {
+              eat("...");
+              if (
+                current().kind === "identifier" &&
+                (at(":", 1) || (at("?", 1) && at(":", 2)))
+              ) {
+                take();
+                eat("?");
+                expect(":");
+              }
               elements.push(type());
+              if (at("?") && (at(",", 1) || at("]", 1))) take();
               if (!eat(",")) break;
             }
             expect("]");
             node = { kind: "tuple", elements, start: token.start, end: end() };
           } else if (eat("{"))
-            node = {
-              kind: "object",
-              ...propertiesBody(),
-              start: token.start,
-              end: end(),
-            };
+            node = isMappedTypeStart()
+              ? parseMappedType(token.start)
+              : {
+                  kind: "object",
+                  ...propertiesBody(),
+                  start: token.start,
+                  end: end(),
+                };
           else if (eat("new")) {
             if (
               members.length !== 0 ||
@@ -1280,7 +1478,12 @@ function parseSource(
               const generics = typeParameters();
               const params = parameters(true);
               expect("=>");
-              node = functionType(params, type(), token.start, generics);
+              node = functionType(
+                params,
+                returnTypeAnnotation(),
+                token.start,
+                generics,
+              );
             } else {
               take();
               const inner = type();
@@ -1318,6 +1521,14 @@ function parseSource(
               fail("readonly type modifier requires an array or tuple");
             node = { ...node, readonly: true, start: readonlyStart };
           }
+          if (typeOperator !== undefined)
+            node = {
+              kind: "type-operator",
+              operator: typeOperator,
+              type: node,
+              start: operatorStart,
+              end: node.end,
+            };
           parts.push(node);
         } while (eat("&"));
         const part = parts[0];
@@ -1679,7 +1890,7 @@ function parseSource(
                 "SYNTAX_ERROR",
                 key,
               );
-            const returnType = eat(":") ? type() : undefined;
+            const returnType = eat(":") ? returnTypeAnnotation() : undefined;
             if (at("{"))
               fail(
                 "abstract or ambient member cannot have a body",
@@ -1729,7 +1940,7 @@ function parseSource(
               "class method receiver annotations are not implemented",
               "UNSUPPORTED_SYNTAX",
             );
-          const returnType = eat(":") ? type() : undefined;
+          const returnType = eat(":") ? returnTypeAnnotation() : undefined;
           // An overload signature or a bodiless optional method declares
           // types only.
           if (language !== "javascript" && !at("{")) {
@@ -2211,7 +2422,7 @@ function parseSource(
     )
       fail("invalid strict function name", "SYNTAX_ERROR", functionName);
     const params = parameters(false, true, method);
-    const returnType = eat(":") ? type() : undefined;
+    const returnType = eat(":") ? returnTypeAnnotation() : undefined;
     const previousLoops = loops,
       previousLabels = labels,
       previousSwitches = switches;
@@ -2280,7 +2491,7 @@ function parseSource(
       yieldAllowed = previousYieldAllowed;
       awaitContext = previousAwaitContext;
     }
-    const returnType = eat(":") ? type() : undefined;
+    const returnType = eat(":") ? returnTypeAnnotation() : undefined;
     if (current().lineBreakBefore) fail("line break before arrow");
     expect("=>");
     const previousStaticAwait = staticAwait;
@@ -2357,7 +2568,11 @@ function parseSource(
     return undefined;
   }
   function assignable(node: Expression, allowCall: boolean = true): boolean {
-    while (node.kind === "group") node = node.expression;
+    while (
+      node.kind === "group" ||
+      (node.kind === "satisfies" && node.assertion === "non-null")
+    )
+      node = node.expression;
     if (isOptionalChain(node)) return false;
     return (
       (node.kind === "identifier" && !restrictedIdentifier(node.name)) ||
@@ -3904,7 +4119,7 @@ function parseSource(
         yieldContext = generator;
         yieldAllowed = false;
         const params = parameters(false, true, false);
-        const returnType = eat(":") ? type() : undefined;
+        const returnType = eat(":") ? returnTypeAnnotation() : undefined;
         if (!at("{")) fail("expected function body");
         const previousLoops = loops,
           previousLabels = labels,

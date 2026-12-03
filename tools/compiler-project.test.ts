@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  nativeGenerationalCapacityLimit,
+  nativeManagedBytesLimit,
+} from "@tint/abi/host";
 import { projectBuildRequest } from "@tint/compiler/cli";
 import { createSourceText } from "@tint/source/text";
 import { parseModule } from "@tint/typescript/syntax";
@@ -148,7 +152,11 @@ test("runtime providers preserve stable namespaces independently of package path
 test("compiler heap fits the measured live set plus output storage within native offsets", () => {
   const request = projectBuildRequest([], () => {});
   const extent = request.managedBytes;
-  assert.ok(Number.isSafeInteger(extent) && extent > 0 && extent <= 0xffffffff);
+  assert.ok(
+    Number.isSafeInteger(extent) &&
+      extent > 0 &&
+      extent <= nativeManagedBytesLimit,
+  );
   assert.equal(extent % 1024, 0);
   const semispace = Math.floor(extent / 1024) * 512;
   const nursery = Math.min(
@@ -158,5 +166,5 @@ test("compiler heap fits the measured live set plus output storage within native
   // Frozen diagnostic: 1,761,087,024 live bytes at emission. Reserve another
   // 64 MiB for image storage; both Node bootstrap and native CLI use this request.
   assert.ok(semispace - nursery >= 1761087024 + 67108864);
-  assert.ok(semispace <= 0x7ffffff0);
+  assert.ok(semispace <= nativeGenerationalCapacityLimit);
 });

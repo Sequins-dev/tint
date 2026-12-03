@@ -2810,10 +2810,8 @@ function lowerEntries(
           switch (node.kind) {
             case "function-expression":
             case "arrow": {
-              const fn = checked.bindings.functions.find(
-                (f) => f !== undefined && f.node === node,
-              );
-              functionTarget = fn === undefined ? undefined : targetIds[fn.id];
+              const fnId = functionIdByNode.get(node);
+              functionTarget = fnId === undefined ? undefined : targetIds[fnId];
               if (functionTarget === undefined || layout !== undefined)
                 fail("arrow requires an included managed function");
               break;

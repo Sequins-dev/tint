@@ -69,11 +69,34 @@ function parseAliasRules(): readonly AliasRule[] {
   return result;
 }
 
-/** Sorted, immutable key|value rows avoid host dictionaries and eager data graphs. */
-export function localeTableValue(
-  rows: string,
-  key: string,
-): string | undefined {
+interface CachedLocaleTable {
+  readonly rows: string;
+  readonly length: number;
+  hits: number;
+  map: Map<string, string> | undefined;
+}
+const cachedLocaleTables: CachedLocaleTable[] = [];
+const maxCachedLocaleTables = 64;
+const localeTableIndexThreshold = 4;
+
+function buildLocaleTableMap(rows: string): Map<string, string> {
+  const map = new Map<string, string>(),
+    len = rows.length;
+  let pos = 0;
+  while (pos < len) {
+    let nl = rows.indexOf("\n", pos);
+    if (nl === -1) nl = len;
+    const sep = rows.indexOf("|", pos);
+    if (sep !== -1 && sep < nl) {
+      const k = rows.slice(pos, sep);
+      if (!map.has(k)) map.set(k, rows.slice(sep + 1, nl));
+    }
+    pos = nl + 1;
+  }
+  return map;
+}
+
+function binaryLocaleTableValue(rows: string, key: string): string | undefined {
   let start = 0,
     end = rows.length;
   while (start < end) {
@@ -82,14 +105,60 @@ export function localeTableValue(
     while (rowStart > start && rows.charCodeAt(rowStart - 1) !== 10) rowStart--;
     const newline = rows.indexOf("\n", middle);
     const rowEnd = newline === -1 ? rows.length : newline;
-    const row = rows.slice(rowStart, rowEnd);
-    const separator = row.indexOf("|"),
-      candidate = row.slice(0, separator);
-    if (candidate === key) return row.slice(separator + 1);
+    const separator = rows.indexOf("|", rowStart);
+    const candidate =
+      separator !== -1 && separator < rowEnd
+        ? rows.slice(rowStart, separator)
+        : rows.slice(rowStart, rowEnd);
+    if (candidate === key)
+      return separator !== -1 && separator < rowEnd
+        ? rows.slice(separator + 1, rowEnd)
+        : "";
     if (candidate < key) start = rowEnd + 1;
     else end = rowStart;
   }
   return undefined;
+}
+
+/** Sorted, immutable key|value rows avoid eager data graphs; hot tables are
+ * lazily indexed once after repeated lookups for O(1) access. */
+export function localeTableValue(
+  rows: string,
+  key: string,
+): string | undefined {
+  const len = rows.length;
+  let found: CachedLocaleTable | undefined = undefined;
+  let foundIndex = -1;
+  for (let i = 0; i < cachedLocaleTables.length; i++) {
+    const entry = cachedLocaleTables[i];
+    if (entry !== undefined && entry.length === len && entry.rows === rows) {
+      found = entry;
+      foundIndex = i;
+      break;
+    }
+  }
+  if (found !== undefined) {
+    if (foundIndex > 0) {
+      const first = cachedLocaleTables[0];
+      if (first !== undefined) {
+        cachedLocaleTables[foundIndex] = first;
+        cachedLocaleTables[0] = found;
+      }
+    }
+    const map = found.map;
+    if (map !== undefined) return map.get(key);
+    found.hits++;
+    if (found.hits >= localeTableIndexThreshold) {
+      const built = buildLocaleTableMap(rows);
+      found.map = built;
+      return built.get(key);
+    }
+    return binaryLocaleTableValue(rows, key);
+  }
+  if (cachedLocaleTables.length >= maxCachedLocaleTables)
+    cachedLocaleTables.pop();
+  cachedLocaleTables.push({ rows, length: len, hits: 1, map: undefined });
+  return binaryLocaleTableValue(rows, key);
 }
 
 function fieldAt(

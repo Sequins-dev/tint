@@ -12,7 +12,13 @@ export {
   parseEvalScript,
   type EvalScriptContext,
 } from "./parser.ts";
-export { syntaxHash, rewriteModule, type SyntaxRewrite } from "./rewrite.ts";
+export {
+  syntaxHash,
+  visitModule,
+  rewriteModule,
+  type SyntaxVisitor,
+  type SyntaxRewrite,
+} from "./rewrite.ts";
 export { syntaxKey, syntaxKeyHash, syntaxKeyMatches } from "./key.ts";
 export { literalPropertyName } from "./literals.ts";
 

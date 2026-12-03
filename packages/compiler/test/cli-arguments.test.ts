@@ -207,6 +207,18 @@ test("entry, spec, and batch modes parse general AOT compiler flags", () => {
   assert.equal(batch?.root, "fixtures.json");
   assert.equal(batch?.output, "");
   assert.equal(batch?.workers, 2);
+
+  const largeHeap = parseCompilerArguments(
+    ["src", "out", "--managed-bytes", "17179869184"],
+    host,
+  );
+  assert.equal(largeHeap?.managedBytes, 17179869184);
+
+  const maxHeap = parseCompilerArguments(
+    ["src", "out", "--managed-bytes", "68719475712"],
+    host,
+  );
+  assert.equal(maxHeap?.managedBytes, 68719475712);
 });
 
 test("compiler usage lists Linux x86-64 as a standard target", () => {
@@ -245,6 +257,7 @@ test("compiler argument errors are usage errors", () => {
     ["src", "out", "--optimization", "fast"],
     ["src", "out", "--managed-bytes", "15"],
     ["src", "out", "--managed-bytes", "0"],
+    ["src", "out", "--managed-bytes", "68719475728"],
     ["src", "out", "--runtime-cache-dir"],
     ["src", "out", "--runtime-cache-dir", ""],
     ["src", "out", "--compile-only", "--compile-only"],

@@ -16,9 +16,15 @@ export interface KeyIndex<K, V> extends ReadonlyKeyIndex<K, V> {
 // table maps a probe position to entry index + 1 (0 empty, 0xffffffff
 // deleted). An entry costs its key and value slots plus one stored hash, with
 // no per-entry record or links; traversal walks the arrays.
+interface StoredValue<V> {
+  readonly value: V;
+}
 interface IndexState<K, V> {
   keys: K[];
   values: V[];
+  /** Witness when `undefined` has been stored as a value (zero-cost in the
+   * common non-undefined case, avoids closure allocation in `rebuild`/`traverse`). */
+  undefinedValue: StoredValue<V> | undefined;
   /** The mixed hash of each entry; `removedHash` marks a deleted entry. */
   hashes: Uint32Array;
   slots: Uint32Array;
@@ -59,6 +65,7 @@ export function createKeyIndex<K, V>(
   const state: IndexState<K, V> = {
     keys: [],
     values: [],
+    undefinedValue: undefined,
     hashes: new Uint32Array(initialSlots / 2),
     slots: new Uint32Array(initialSlots),
     length: 0,
@@ -105,31 +112,39 @@ export function createKeyIndex<K, V>(
     state.found = -1;
     return deleted < 0 ? at : deleted;
   }
+  function readValue(values: V[], entry: number): V {
+    const value = values[entry];
+    if (value !== undefined) return value;
+    const witness = state.undefinedValue;
+    if (witness !== undefined) return witness.value;
+    throw "index entry invariant";
+  }
   /** Compact the live entries in order and re-index them in `capacity` slots. */
   function rebuild(capacity: number): void {
     if (capacity > 0x40000000) throw "INDEX_CAPACITY";
     const keys = state.keys,
       values = state.values,
       hashes = state.hashes,
+      length = state.length,
       nextKeys: K[] = [],
       nextValues: V[] = [],
       nextHashes = new Uint32Array(capacity / 2),
       nextSlots = new Uint32Array(capacity),
       mask = capacity - 1;
     let count = 0;
-    values.forEach((value: V, entry: number): void => {
+    for (let entry = 0; entry < length; entry++) {
       const entryHash = hashes[entry] ?? removedHash;
-      if (entryHash === removedHash) return;
+      if (entryHash === removedHash) continue;
       const key = keys[entry];
       if (key === undefined) throw "index entry invariant";
       let at = entryHash & mask;
       while (nextSlots[at] !== 0) at = (at + 1) & mask;
       nextKeys.push(key);
-      nextValues.push(value);
+      nextValues.push(readValue(values, entry));
       nextHashes[count] = entryHash;
       count++;
       nextSlots[at] = count;
-    });
+    }
     state.keys = nextKeys;
     state.values = nextValues;
     state.hashes = nextHashes;
@@ -142,29 +157,35 @@ export function createKeyIndex<K, V>(
     state.traversals++;
     try {
       const keys = state.keys,
-        hashes = state.hashes;
+        values = state.values,
+        hashes = state.hashes,
+        length = state.length;
       // The arrays grow in step, and traversal forbids structural changes.
-      state.values.forEach((value: V, entry: number): void => {
-        if (hashes[entry] === removedHash) return;
+      for (let entry = 0; entry < length; entry++) {
+        if (hashes[entry] === removedHash) continue;
         const key = keys[entry];
         if (key === undefined) throw "index entry invariant";
-        visit(value, key, entry);
-      });
+        visit(readValue(values, entry), key, entry);
+      }
     } finally {
       state.traversals--;
     }
   }
   return {
     get(key) {
+      if (state.count === 0) return undefined;
       position(key, index(key));
       const entry = state.found;
       return entry < 0 ? undefined : state.values[entry];
     },
     has(key) {
+      if (state.count === 0) return false;
       position(key, index(key));
       return state.found >= 0;
     },
     set(key, value) {
+      if (value === undefined && state.undefinedValue === undefined)
+        state.undefinedValue = { value };
       const hashValue = index(key);
       let at = position(key, hashValue);
       const existing = state.found;
@@ -224,7 +245,10 @@ export function createKeyIndex<K, V>(
     replaceValues(transform) {
       const values = state.values;
       traverse((value: V, key: K, entry: number): void => {
-        values[entry] = transform(value, key);
+        const next = transform(value, key);
+        if (next === undefined && state.undefinedValue === undefined)
+          state.undefinedValue = { value: next };
+        values[entry] = next;
       });
     },
     forEach(visit) {

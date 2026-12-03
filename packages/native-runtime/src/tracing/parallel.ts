@@ -235,8 +235,8 @@ function reserve(w: Worker, size: number): number {
   const offset = fetchAddMemoryWord(record + recordCursor, 8, 0, labBytes);
   if (offset < 0 || w.toBase + offset + labBytes > w.toLimit) fail(w, 1);
   const lab = w.toBase + offset;
-  w.firstWord = (lab - w.startBase) >>> 8;
-  w.lastWord = (lab + labBytes - w.startBase) >>> 8;
+  w.firstWord = Math.floor((lab - w.startBase) / 256);
+  w.lastWord = Math.floor((lab + labBytes - w.startBase) / 256);
   w.scan = lab;
   w.free = lab + size;
   w.limit = lab + labBytes;
@@ -252,7 +252,7 @@ function markStart(
   owned: boolean,
 ): void {
   const startBase = w.startBase,
-    unit = (destination - startBase) >>> 3,
+    unit = (destination - startBase) / 8,
     word = unit >>> 5,
     bit = 1 << (unit & 31);
   if (owned && word > w.firstWord && word < w.lastWord) {
@@ -402,9 +402,9 @@ function evacuate(w: Worker, starts: Uint32Array, address: number): number {
     write(destination, header);
     if (size <= largeBytes) {
       const delta = destination - w.startBase,
-        word = delta >>> 8;
+        word = Math.floor(delta / 256);
       if (word > (w.firstWord | 0) && word < (w.lastWord | 0))
-        starts[word] = (starts[word] ?? 0) | (1 << ((delta >>> 3) & 31));
+        starts[word] = (starts[word] ?? 0) | (1 << ((delta / 8) & 31));
       else markStart(w, starts, destination, true);
     } else markStart(w, starts, destination, false);
     if (marker < nativeBuiltinMarkerLimit) {
@@ -698,7 +698,7 @@ function scanRemembered(
         for (let bit = 0; bit < 8; bit++)
           if ((flags & (1 << bit)) !== 0) {
             const offset = byte * 64 + bit * 8,
-              unit = offset >>> 3;
+              unit = offset / 8;
             if (
               offset < shared.oldTop &&
               ((starts[unit >>> 5] ?? 0) & (1 << (unit & 31))) !== 0
@@ -783,7 +783,7 @@ function setLiveRange(
  * queues the object. */
 function markObject(w: Worker, region: CompactRegion, address: number): void {
   const live = region.live,
-    granule = (address - region.base) >>> 3,
+    granule = (address - region.base) / 8,
     word = granule >>> 5,
     shift = granule & 31,
     header = read(address),

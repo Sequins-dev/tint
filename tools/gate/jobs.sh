@@ -106,6 +106,46 @@ workspace_tests() {
   check_group check-memory memory memory --shard="$1"
 }
 
+# node_oracle_tests INDEX/COUNT: runs only the explicit Node-hosted oracle,
+# registerHooks stub, lowered-node-host, trusted-internal, compiler-heavy and
+# host-tooling subset (the complement of tools/gate/tint-test-suites.json's
+# native Tint suites).
+node_oracle_tests() {
+  case "$1" in 1/*) selfhost_subset ;; esac
+  check_group check-node-oracles-concurrent unlocked node-oracles-concurrent --shard="$1"
+  check_group check-node-oracles-memory memory node-oracles-memory --shard="$1"
+}
+
+# tint_native_tests INDEX/COUNT: runs Tint's native node:test suites via the
+# self-hosted native tint-test-runner binary (zero Node.js execution).
+tint_native_tests() {
+  tint_shard=$1
+  tint_runner="${TINT_TEST_RUNNER:?TINT_TEST_RUNNER must point to the native tint-test-runner binary}"
+  tint_rt_cache="${TINT_CI_RUNTIME_CACHE_DIR:-$gate_output/rt-cache}"
+  tint_bundle_cache="${TINT_CI_BUNDLE_CACHE_DIR:-$gate_output/tint-bundle-cache}"
+  tint_cache_key="${TINT_CI_STAGE1_SHA256:-local}:${TINT_CI_JS_LOWER_SHA256:-local}:${TINT_CI_WORKSPACE_SOURCES_SHA256:-local}"
+  mkdir -p "$tint_rt_cache" "$tint_bundle_cache"
+  tint_workers=0
+  case "$(uname -m)" in aarch64|arm64) tint_workers=4 ;; esac
+  run_step "tint-standard-$(echo "$tint_shard" | tr / -)" unlocked env TZ=UTC \
+    "$tint_runner" \
+    --stage1 "$TINT_NATIVE_COMPILER" \
+    --js-lower "$TINT_JS_LOWER" \
+    --runtime-root "$gate_root" \
+    --runtime-cache-dir "$tint_rt_cache" \
+    --bundle-cache-dir "$tint_bundle_cache" \
+    --cache-key "$tint_cache_key" \
+    --manifest "$gate_root/tools/gate/tint-test-suites.json" \
+    --suite tintStandard \
+    --shard "$tint_shard" \
+    --bundle-mode per-package \
+    --max-bundle-files 128 \
+    --compile-concurrency 1 \
+    --workers "$tint_workers" \
+    --concurrency 4 \
+    --timeout-ms 480000
+}
+
 # Host-dependent unit tests (C ABI clang layouts, DWARF/ELF tools, host tzdata,
 # gate locks, target detection, fixture cache) run on every target.
 host_tests() {

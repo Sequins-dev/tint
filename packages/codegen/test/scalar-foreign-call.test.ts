@@ -156,6 +156,145 @@ test("typed fragment packets preserve near and far foreign relocations", () => {
   }
 });
 
+test("typed fragment packets preserve foreign callback thunks and remap slots canonically", () => {
+  const cbI32 = {
+    parameters: [s("i32")],
+    result: s("i32"),
+    fixedParameters: 1,
+    callClass: "leaf" as const,
+    errno: "none" as const,
+  };
+  const cbI64 = {
+    parameters: [s("i64")],
+    result: s("i64"),
+    fixedParameters: 1,
+    callClass: "leaf" as const,
+    errno: "none" as const,
+  };
+  const module: ModuleIR = {
+    records: [],
+    functions: [
+      {
+        id: 0,
+        name: "cb_first",
+        exported: true,
+        parameters: [],
+        slots: [],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              {
+                id: 0,
+                kind: "c-memory",
+                access: {
+                  operation: "callback-address",
+                  type: { kind: "void" },
+                  offset: 0,
+                  minimum: 0,
+                  callback: cbI32,
+                  slot: 0,
+                },
+                arguments: [],
+                start: 0,
+                end: 0,
+              },
+            ],
+            terminator: { kind: "return", value: 0, start: 0, end: 0 },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "cb_second",
+        exported: true,
+        parameters: [],
+        slots: [],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              {
+                id: 0,
+                kind: "c-memory",
+                access: {
+                  operation: "callback-address",
+                  type: { kind: "void" },
+                  offset: 0,
+                  minimum: 0,
+                  callback: cbI64,
+                  slot: 1,
+                },
+                arguments: [],
+                start: 0,
+                end: 0,
+              },
+              {
+                id: 1,
+                kind: "c-memory",
+                access: {
+                  operation: "runtime-callback-address",
+                  type: { kind: "void" },
+                  offset: 0,
+                  minimum: 0,
+                  callback: cbI32,
+                },
+                arguments: [],
+                start: 0,
+                end: 0,
+              },
+              {
+                id: 2,
+                kind: "binary",
+                operator: "+",
+                left: 0,
+                right: 1,
+                start: 0,
+                end: 0,
+              },
+            ],
+            terminator: { kind: "return", value: 2, start: 0, end: 0 },
+          },
+        ],
+      },
+    ],
+  };
+  const options = { hostABI: darwinHostABI() };
+  const functions = module.functions.slice();
+  const emitted = emitModuleFromStore(
+    module,
+    {
+      get: (id) => functions[id]!,
+      put: (fn) => {
+        functions[fn.id] = fn;
+      },
+      release: () => {},
+    },
+    options,
+    {
+      ranges: [
+        { first: 0, end: 1 },
+        { first: 1, end: 2 },
+      ],
+      execute: (input, forms, ranges, publish) => {
+        const actor = openFragmentActor(input, options);
+        // Submit range 1 before range 0 to verify canonical global slot remapping.
+        const second = actor(forms, ranges[1]!);
+        const first = actor(forms, ranges[0]!);
+        assert.ok(first && second);
+        publish(second);
+        publish(first);
+        return true;
+      },
+    },
+  );
+  assert.deepEqual(emitted, emitModule(module, options));
+});
+
 test("every argument class and record result lowers on the target ABI", () => {
   const big = record("big", [s("i64"), s("i64"), s("i64")]),
     hfa = record("hfa", [s("f32"), s("f32"), s("f32")]),

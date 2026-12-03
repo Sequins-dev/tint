@@ -15,7 +15,7 @@ import {
   planX64ServiceModules,
   type X64ServiceLink,
 } from "./native/service-unit-link.ts";
-import type { PosixHostABI } from "@tint/abi/host";
+import { nativeManagedBytesLimit, type PosixHostABI } from "@tint/abi/host";
 import { optimizeModule, unboundedWork } from "@tint/ir/optimization";
 import {
   compileNativeProgram,
@@ -685,7 +685,7 @@ export function compileX64Program(
     stackBytes <= nativeCStackReserveBytes ||
     stackBytes % pageBytes !== 0 ||
     stackBytes + pageBytes * 2 > 0x7fffffff ||
-    managedBytes > 0xffffffff
+    managedBytes > nativeManagedBytesLimit
   )
     return {
       ok: false,
@@ -1310,7 +1310,7 @@ function generationalWorkspaceError(request: BuildRequest): string | undefined {
     requiredMarks = Math.ceil((capacity - youngCapacity) / 64);
   if (
     !Number.isSafeInteger(request.managedBytes) ||
-    request.managedBytes > 0xffffffff ||
+    request.managedBytes > nativeManagedBytesLimit ||
     capacity < 1024 ||
     !Number.isSafeInteger(request.allocationCapacity) ||
     request.allocationCapacity < Math.max(1, requiredMarks) ||

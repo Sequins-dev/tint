@@ -33,6 +33,7 @@ jobs:
     outputs:
       build-bundle-sha256: ${{ steps.gate.outputs.build-bundle-sha256 }}
       workspace-sources-sha256: ${{ steps.gate.outputs.workspace-sources-sha256 }}
+      tint-test-runner-sha256: ${{ steps.gate.outputs.tint-test-runner-sha256 }}
       macos-arm64-compiler-sha256: ${{ steps.gate.outputs.macos-arm64-compiler-sha256 }}
       macos-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.macos-arm64-fixture-cache-sha256 }}
       linux-x86-64-compiler-sha256: ${{ steps.gate.outputs.linux-x86-64-compiler-sha256 }}
@@ -62,8 +63,9 @@ jobs:
 
   # macOS runners are scarce (five per organization) with 7 GiB RAM, so a 16 GiB
   # Linux x86-64 runner handles the initial Node bootstrap of Darwin stage 1.
-  # With portable tests consolidated into Linux x86-64 and macOS native sharded
-  # into 3 slices, a full merge group fits inside the 5-runner pool cleanly.
+  # Portable tests (tint-tests + node-oracles) run on Linux arm64 (Tint's
+  # optimized AArch64 backend with 4-core parallel emission) and macOS native
+  # is sharded into 3 slices, so a full merge group fits inside the 5-runner pool.
   macos-arm64:
     name: macOS arm64
     needs: static
@@ -102,7 +104,6 @@ jobs:
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
       native-prebuild-runner: ubuntu-24.04
-      run-portable-tests: true
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
       compiler-sha256: ${{ needs.static.outputs.linux-x86-64-compiler-sha256 }}
@@ -117,15 +118,17 @@ jobs:
       target: linux-aarch64
       runner: ubuntu-24.04-arm
       arch: arm64
-      bootstrap-runner: ubuntu-24.04
-      bootstrap-arch: x64
-      bootstrap-target: linux-aarch64
+      bootstrap-runner: ubuntu-24.04-arm
+      bootstrap-arch: arm64
       memory-slots: 3
       node-max-old-space-size: 6144
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
       native-prebuild-runner: ubuntu-24.04-arm
+      run-portable-tests: true
       full: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      workspace-sources-sha256: ${{ needs.static.outputs.workspace-sources-sha256 }}
+      tint-test-runner-sha256: ${{ needs.static.outputs.tint-test-runner-sha256 }}
       compiler-sha256: ${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
       fixture-cache-sha256: ${{ needs.static.outputs.linux-arm64-fixture-cache-sha256 }}

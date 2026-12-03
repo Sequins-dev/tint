@@ -119,3 +119,61 @@ test("loadEntrySourceGraph resolves relative, .js->.ts, node_modules, and node:*
   );
   assert.equal(normalizePosixPath("/a/b/../c/./d.ts"), "/a/c/d.ts");
 });
+
+test("loadEntrySourceGraph discovers static import(), deduplicates workspace files, and resolves @tint/* package exports", () => {
+  const host = memoryFileHost({
+    "/repo/packages/demo/test/a.test.ts": `
+      import { helper } from "../src/helper.ts";
+      import { lower } from "@tint/js-engine/lowering";
+      export { helper };
+      const lazy = await import("./b.ts");
+      const missing = await import("./does-not-exist.ts");
+      console.log(helper, lower, lazy, missing);
+    `,
+    "/repo/packages/demo/test/b.ts": `export const value = 42;\n`,
+    "/repo/packages/demo/src/helper.ts": `export const helper = 1;\n`,
+    "/repo/packages/js-engine/package.json": JSON.stringify({
+      name: "@tint/js-engine",
+      exports: {
+        "./lowering": {
+          types: "./dist/lowering/index.d.ts",
+          import: "./dist/lowering/index.js",
+        },
+      },
+    }),
+  });
+
+  const workspaceFileIds = new Set<string>([
+    "packages/demo/src/helper.ts",
+    "packages/js-engine/src/lowering/index.ts",
+  ]);
+
+  const loaded = loadEntrySourceGraph(
+    host,
+    "/repo/packages/demo/test/a.test.ts",
+    {
+      target: darwinAArch64Target,
+      mappings: [],
+      workspaceRoot: "/repo",
+      workspaceFileIds,
+    },
+  );
+  assert.equal(loaded.ok, true);
+  if (!loaded.ok) return;
+  assert.equal(loaded.value.modules.length, 2);
+  const entryDeps = loaded.value.modules[0]?.dependencies;
+  assert.equal(
+    entryDeps?.get("../src/helper.ts"),
+    "packages/demo/src/helper.ts",
+  );
+  assert.equal(
+    entryDeps?.get("@tint/js-engine/lowering"),
+    "packages/js-engine/src/lowering/index.ts",
+  );
+  assert.equal(entryDeps?.get("./b.ts"), "/repo/packages/demo/test/b.ts");
+  assert.equal(entryDeps?.get("./does-not-exist.ts"), undefined);
+  assert.deepEqual(loaded.value.workspaceRoots, [
+    "packages/demo/src/helper.ts",
+    "packages/js-engine/src/lowering/index.ts",
+  ]);
+});

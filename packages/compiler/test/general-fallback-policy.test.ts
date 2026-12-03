@@ -501,3 +501,110 @@ test("requireTyped fails fast with the typed Worker preparation reason instead o
     );
   }
 });
+
+test("portable foundation runtime modules can enter the general partition while native-runtime stays trusted", () => {
+  const { lowering, requests } = recordingLowering();
+  const foundationId = "packages/foundation/src/collections/example.ts";
+  const foundation = source(
+    foundationId,
+    "export function box<T>(value: T): { value: T } { return { value }; }",
+  );
+  const main = source(
+    "main",
+    'import { box } from "./foundation.ts";\nfunction* seq(): Generator<number> { yield 42; }\nexport function run(): number { return box(seq().next().value ?? 0).value; }',
+  );
+  main.dependencies.set("./foundation.ts", foundationId);
+  const compiled = compileArm64Program({
+    modules: [main, foundation],
+    entry: "main",
+    exports: ["run"],
+    start: "run",
+    runtimes: [{ module: foundationId, namespace: "foundation-example" }],
+    generalLowering: lowering,
+  });
+  assert.equal(compiled.ok, false);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(
+    requests[0]?.modules.map((m) => m.id),
+    ["main", foundationId],
+  );
+
+  // A native-runtime module remains trusted and is blocked instead of lowered.
+  const nativeId = "packages/native-runtime/src/example.ts";
+  const nativeMod = source(
+    nativeId,
+    "export function box<T>(value: T): { value: T } { return { value }; }",
+  );
+  const mainNative = source(
+    "main",
+    'import { box } from "./native.ts";\nfunction* seq(): Generator<number> { yield 42; }\nexport function run(): number { return box(seq().next().value ?? 0).value; }',
+  );
+  mainNative.dependencies.set("./native.ts", nativeId);
+  const { lowering: nativeLowering, requests: nativeRequests } =
+    recordingLowering();
+  const blocked = compileArm64Program({
+    modules: [mainNative, nativeMod],
+    entry: "main",
+    exports: ["run"],
+    start: "run",
+    runtimes: [{ module: nativeId, namespace: "native-example" }],
+    generalLowering: nativeLowering,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(nativeRequests.length, 0);
+  if (!blocked.ok) {
+    assert.equal(blocked.error.stage, "general");
+    assert.match(blocked.error.message, /trusted module/);
+  }
+});
+
+test("qualified type names, typeof queries, import() types, and keyof trigger explicit typed fallback", () => {
+  const cases = [
+    [
+      "export function run(x: Intl.DateTimeFormatOptions): number { return 1; }",
+      "qualified-type-name",
+    ],
+    [
+      "const seed = 1; export function run(x: typeof seed): number { return 1; }",
+      "type-query",
+    ],
+    [
+      'export function run(x: import("node:fs").Stats): number { return 1; }',
+      "import-type",
+    ],
+    [
+      "interface Box { a: number } export function run(k: keyof Box): number { return 1; }",
+      "type-operator",
+    ],
+    [
+      "class C { add(): this { return this; } } export function run(): number { return 1; }",
+      "this-type",
+    ],
+    [
+      "type M = { readonly [K in 'a' | 'b']: true }; export function run(m: M): number { return 1; }",
+      "mapped-type",
+    ],
+    [
+      "export function run(x: unknown): x is string { return typeof x === 'string'; }",
+      "type-predicate",
+    ],
+  ] as const;
+  for (const [text, capability] of cases) {
+    const { lowering, requests } = recordingLowering();
+    const compiled = compileArm64Program({
+      ...generatorProgram({ ...lowering, validateSource: () => [] }),
+      modules: [source("main", text)],
+    });
+    assert.equal(compiled.ok, false);
+    assert.equal(requests.length, 1, text);
+    assert.equal(requests[0]?.trigger?.capability, capability, text);
+    // requireTyped refuses fallback with an explicit check error.
+    const typed = compileArm64Program({
+      ...generatorProgram(lowering),
+      modules: [source("main", text)],
+      requireTyped: true,
+    });
+    assert.equal(typed.ok, false);
+    if (!typed.ok) assert.equal(typed.error.stage, "check");
+  }
+});

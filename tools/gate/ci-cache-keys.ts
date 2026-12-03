@@ -58,6 +58,7 @@ export interface CiCacheKeysResult {
   readonly schemaVersion: string;
   readonly nodeVersion: string;
   readonly workspaceSourcesSha256: string;
+  readonly tintTestRunnerSha256: string;
   readonly targets: Readonly<Record<string, TargetCacheKeys>>;
 }
 
@@ -397,10 +398,28 @@ export function computeCiCacheKeys(
     };
   }
 
+  const runnerHash = createHash("sha256");
+  runnerHash.update(
+    JSON.stringify([
+      ciCacheSchemaVersion,
+      "tint-test-runner",
+      workspaceIdentity.sha256,
+    ]),
+  );
+  hashFileList(
+    runnerHash,
+    "tint-test-runner-tools",
+    rootDirectory,
+    traceLocalImports(rootDirectory, ["tools/tint-test-runner.ts"], overrides),
+    overrides,
+  );
+  const tintTestRunnerSha256 = runnerHash.digest("hex");
+
   return {
     schemaVersion: ciCacheSchemaVersion,
     nodeVersion,
     workspaceSourcesSha256: workspaceIdentity.sha256,
+    tintTestRunnerSha256,
     targets: results,
   };
 }
@@ -543,6 +562,7 @@ if (import.meta.main) {
     if (githubOutputPath) {
       const lines = [
         `workspace-sources-sha256=${result.workspaceSourcesSha256}`,
+        `tint-test-runner-sha256=${result.tintTestRunnerSha256}`,
       ];
       for (const entry of Object.values(result.targets)) {
         lines.push(`${entry.id}-compiler-sha256=${entry.compilerSha256}`);

@@ -268,6 +268,34 @@ let rootIndex = 0;
 let pumping = false;
 const onlyMode = process.argv.includes("--test-only");
 
+function parseNamePatterns(argv: readonly string[]): readonly RegExp[] {
+  const patterns: RegExp[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
+    let raw: string | undefined;
+    if (arg.startsWith("--test-name-pattern=")) {
+      raw = arg.slice("--test-name-pattern=".length);
+    } else if (arg === "--test-name-pattern" && i + 1 < argv.length) {
+      raw = argv[++i];
+    }
+    if (raw === undefined || raw.length === 0) continue;
+    if (raw.length >= 2 && raw.startsWith("/")) {
+      const lastSlash = raw.lastIndexOf("/");
+      if (lastSlash > 0) {
+        const body = raw.slice(1, lastSlash);
+        const flags = raw.slice(lastSlash + 1);
+        patterns.push(new RegExp(body, flags));
+        continue;
+      }
+    }
+    patterns.push(new RegExp(raw));
+  }
+  return patterns;
+}
+
+const namePatterns = parseNamePatterns(process.argv);
+
 function getMockContext(fn: unknown): MockFunctionContext {
   const context: unknown = typeof fn === "function" && Reflect.get(fn, "mock");
   if (!(context instanceof MockFunctionContext))
@@ -359,6 +387,9 @@ class TestContext {
   }
   selectedAncestor(): boolean {
     return this.#node.details.options.only === true;
+  }
+  matchedPatternAncestor(): boolean {
+    return matchesNamePattern(this.#node.details.name);
   }
   after(fn?: Function, options?: TimeOptions): void {
     this.children.hook("after", fn, options);
@@ -520,6 +551,31 @@ function includesOnly(node: TestCase): boolean {
     ) === true
   );
 }
+function matchesNamePattern(name: string): boolean {
+  if (namePatterns.length === 0) return true;
+  for (const pattern of namePatterns) {
+    if (pattern !== undefined && pattern.test(name)) return true;
+  }
+  return false;
+}
+function includesPatternMatch(node: TestCase): boolean {
+  if (matchesNamePattern(node.details.name)) return true;
+  return (
+    node.context?.children.children.some(
+      (child) => child !== undefined && includesPatternMatch(child),
+    ) === true
+  );
+}
+function selectedByPattern(node: TestCase): boolean {
+  if (namePatterns.length === 0 || includesPatternMatch(node)) return true;
+  let scope: Scope | undefined = node.parent;
+  while (scope !== undefined) {
+    if (scope.owner !== undefined && scope.owner.matchedPatternAncestor())
+      return true;
+    scope = scope.parent;
+  }
+  return false;
+}
 function selected(node: TestCase): boolean {
   if (!onlyMode || includesOnly(node)) return true;
   let scope: Scope | undefined = node.parent;
@@ -532,12 +588,17 @@ function selected(node: TestCase): boolean {
 }
 async function runCase(node: TestCase): Promise<void> {
   const config = node.details.options;
-  const excluded = !selected(node);
-  if (config.skip || excluded) {
+  const excludedByOnly = !selected(node);
+  const excludedByPattern = !selectedByPattern(node);
+  if (config.skip || excludedByOnly || excludedByPattern) {
     node.outcome = {
       failed: false,
       error: undefined,
-      skip: config.skip || "only option not set",
+      skip:
+        config.skip ||
+        (excludedByOnly
+          ? "only option not set"
+          : "test name does not match pattern"),
       todo: config.todo ?? false,
     };
     node.complete();
@@ -655,6 +716,58 @@ function printResult(node: TestCase, index: number, depth: number): void {
       );
   if (result.failed) console.log(indent + "# " + String(result.error));
 }
+interface SummaryCounts {
+  tests: number;
+  suites: number;
+  pass: number;
+  fail: number;
+  skipped: number;
+  todo: number;
+}
+function collectSummary(node: TestCase, counts: SummaryCounts): void {
+  const result = node.outcome;
+  if (result === undefined) return;
+  const children = node.context?.children.children ?? [];
+  if (node.suite) {
+    counts.suites++;
+    for (const child of children) {
+      if (child !== undefined) collectSummary(child, counts);
+    }
+    return;
+  }
+  if (children.length > 0 && !result.skip) {
+    for (const child of children) {
+      if (child !== undefined) collectSummary(child, counts);
+    }
+  }
+  counts.tests++;
+  if (result.skip) counts.skipped++;
+  else if (result.todo) counts.todo++;
+  else if (result.failed) counts.fail++;
+  else counts.pass++;
+}
+function printSummary(): void {
+  if (root.children.length === 0) return;
+  const counts: SummaryCounts = {
+    tests: 0,
+    suites: 0,
+    pass: 0,
+    fail: 0,
+    skipped: 0,
+    todo: 0,
+  };
+  for (const child of root.children) {
+    if (child !== undefined) collectSummary(child, counts);
+  }
+  console.log("1.." + root.children.length);
+  console.log("# tests " + counts.tests);
+  console.log("# suites " + counts.suites);
+  console.log("# pass " + counts.pass);
+  console.log("# fail " + counts.fail);
+  console.log("# cancelled 0");
+  console.log("# skipped " + counts.skipped);
+  console.log("# todo " + counts.todo);
+}
 async function drainRoot(): Promise<void> {
   const context = (root.owner ??= new TestContext(
     new TestCase({ name: "<root>", body: noBody, options: {} }, root, true),
@@ -669,6 +782,7 @@ async function drainRoot(): Promise<void> {
       }
       if (root.after.length > 0) await runHooks(root.after.splice(0), context);
     } while (rootIndex < root.children.length);
+    printSummary();
   } catch (error) {
     process.exitCode = 1;
     console.log("# " + String(error));

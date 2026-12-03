@@ -43,7 +43,8 @@ const MAPPING_QUANTUM = 16384,
   LARGE = 64,
   LARGE_BYTES = 72,
   MESSAGE_HEADER = 16,
-  MAX_UNITS = 8 * 1024 * 1024;
+  MAX_UNITS = 8 * 1024 * 1024,
+  MAX_PACKET_PAYLOAD = 256 * 1024 * 1024;
 /** Most payload blocks one recycling mailbox keeps for reuse. */
 export const recycledMessageBlocks = 128;
 
@@ -274,7 +275,7 @@ export function allocateNativeAgentPacket(
   scratch: Uint32Array = new Uint32Array(2),
   window?: MutableSharedWindow,
 ): NativeAgentPacket | undefined {
-  if (!integer(payload) || payload > MAX_UNITS * 4) return undefined;
+  if (!integer(payload) || payload > MAX_PACKET_PAYLOAD) return undefined;
   const byteLength = packetBytes(payload);
   if (byteLength > MAPPING_QUANTUM) {
     const cached = takeLarge(host, parking, registry, byteLength, scratch);

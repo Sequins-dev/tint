@@ -51,6 +51,38 @@ interface FunctionTypeNode extends Span {
   readonly instancePredicate?: TypeNode;
   readonly receiver?: TypeNode;
 }
+interface QualifiedNameTypeNode extends Span {
+  readonly kind: "qualified-name";
+  readonly parts: readonly string[];
+  readonly arguments?: readonly TypeNode[];
+}
+interface MappedTypeNode extends Span {
+  readonly kind: "mapped";
+  readonly parameter: string;
+  readonly constraint: TypeNode;
+  readonly nameType?: TypeNode;
+  readonly type: TypeNode;
+  readonly readonly?: "readonly" | "+" | "-";
+  readonly optional?: "?" | "+" | "-";
+}
+interface TypePredicateTypeNode extends Span {
+  readonly kind: "type-predicate";
+  readonly asserts?: boolean;
+  readonly parameter: string;
+  readonly type?: TypeNode;
+}
+interface TypeQueryTypeNode extends Span {
+  readonly kind: "type-query";
+  readonly parts: readonly string[];
+  readonly arguments?: readonly TypeNode[];
+}
+interface ImportTypeNode extends Span {
+  readonly kind: "import-type";
+  readonly specifier: string;
+  readonly parts?: readonly string[];
+  readonly isTypeOf?: boolean;
+  readonly arguments?: readonly TypeNode[];
+}
 interface FieldClassElement extends Span {
   readonly kind: "field";
   readonly key: Expression;
@@ -669,6 +701,85 @@ function writeTypeNode(w: SyntaxBinaryWriter, node: TypeNode): void {
       writeByte(w, 10);
       writeTypeNodeList(w, node.members);
       return;
+    case "qualified-name":
+      writeByte(w, 11);
+      writeUint(w, node.parts.length);
+      for (let i = 0; i < node.parts.length; i++) {
+        const part = node.parts[i];
+        if (part === undefined) throw "syntax codec qualified-name invariant";
+        writeStr(w, part);
+      }
+      writeOptTypeNodeList(w, node.arguments);
+      return;
+    case "type-query":
+      writeByte(w, 12);
+      writeUint(w, node.parts.length);
+      for (let i = 0; i < node.parts.length; i++) {
+        const part = node.parts[i];
+        if (part === undefined) throw "syntax codec type-query invariant";
+        writeStr(w, part);
+      }
+      writeOptTypeNodeList(w, node.arguments);
+      return;
+    case "import-type": {
+      writeByte(w, 13);
+      writeStr(w, node.specifier);
+      const parts = node.parts;
+      if (parts === undefined) writeByte(w, 0);
+      else {
+        writeByte(w, 1);
+        writeUint(w, parts.length);
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          if (part === undefined) throw "syntax codec import-type invariant";
+          writeStr(w, part);
+        }
+      }
+      writeOptBool(w, node.isTypeOf);
+      writeOptTypeNodeList(w, node.arguments);
+      return;
+    }
+    case "type-operator":
+      writeByte(w, 14);
+      writeByte(w, node.operator === "keyof" ? 1 : 2);
+      writeTypeNode(w, node.type);
+      return;
+    case "this-type":
+      writeByte(w, 15);
+      return;
+    case "mapped":
+      writeByte(w, 16);
+      writeStr(w, node.parameter);
+      writeTypeNode(w, node.constraint);
+      writeOptTypeNode(w, node.nameType);
+      writeTypeNode(w, node.type);
+      writeByte(
+        w,
+        node.readonly === undefined
+          ? 0
+          : node.readonly === "readonly"
+            ? 1
+            : node.readonly === "+"
+              ? 2
+              : 3,
+      );
+      writeByte(
+        w,
+        node.optional === undefined
+          ? 0
+          : node.optional === "?"
+            ? 1
+            : node.optional === "+"
+              ? 2
+              : 3,
+      );
+      return;
+    case "type-predicate":
+      writeByte(w, 17);
+      writeOptBool(w, node.asserts);
+      writeStr(w, node.parameter);
+      writeOptTypeNode(w, node.type);
+      return;
   }
 }
 
@@ -754,6 +865,89 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
       return { ...span, kind: "union", members: readTypeNodeList(r) };
     case 10:
       return { ...span, kind: "intersection", members: readTypeNodeList(r) };
+    case 11: {
+      const count = readUint(r);
+      const parts: string[] = [];
+      for (let i = 0; i < count; i++) parts.push(readStr(r));
+      const args = readOptTypeNodeList(r);
+      let out: QualifiedNameTypeNode = {
+        ...span,
+        kind: "qualified-name",
+        parts,
+      };
+      if (args !== undefined) out = { ...out, arguments: args };
+      return out;
+    }
+    case 12: {
+      const count = readUint(r);
+      const parts: string[] = [];
+      for (let i = 0; i < count; i++) parts.push(readStr(r));
+      const args = readOptTypeNodeList(r);
+      let out: TypeQueryTypeNode = { ...span, kind: "type-query", parts };
+      if (args !== undefined) out = { ...out, arguments: args };
+      return out;
+    }
+    case 13: {
+      const specifier = readStr(r);
+      const hasParts = readByte(r) !== 0;
+      let parts: string[] | undefined;
+      if (hasParts) {
+        const count = readUint(r);
+        parts = [];
+        for (let i = 0; i < count; i++) parts.push(readStr(r));
+      }
+      const isTypeOf = readOptBool(r);
+      const args = readOptTypeNodeList(r);
+      let out: ImportTypeNode = { ...span, kind: "import-type", specifier };
+      if (parts !== undefined) out = { ...out, parts };
+      if (isTypeOf !== undefined) out = { ...out, isTypeOf };
+      if (args !== undefined) out = { ...out, arguments: args };
+      return out;
+    }
+    case 14: {
+      const operator: "keyof" | "unique" =
+        readByte(r) === 1 ? "keyof" : "unique";
+      const type = readTypeNode(r);
+      return { ...span, kind: "type-operator", operator, type };
+    }
+    case 15:
+      return { ...span, kind: "this-type" };
+    case 16: {
+      const parameter = readStr(r);
+      const constraint = readTypeNode(r);
+      const nameType = readOptTypeNode(r);
+      const type = readTypeNode(r);
+      const roTag = readByte(r);
+      const optTag = readByte(r);
+      let out: MappedTypeNode = {
+        ...span,
+        kind: "mapped",
+        parameter,
+        constraint,
+        type,
+      };
+      if (nameType !== undefined) out = { ...out, nameType };
+      if (roTag === 1) out = { ...out, readonly: "readonly" };
+      else if (roTag === 2) out = { ...out, readonly: "+" };
+      else if (roTag === 3) out = { ...out, readonly: "-" };
+      if (optTag === 1) out = { ...out, optional: "?" };
+      else if (optTag === 2) out = { ...out, optional: "+" };
+      else if (optTag === 3) out = { ...out, optional: "-" };
+      return out;
+    }
+    case 17: {
+      const assertsFlag = readOptBool(r);
+      const parameter = readStr(r);
+      const type = readOptTypeNode(r);
+      let out: TypePredicateTypeNode = {
+        ...span,
+        kind: "type-predicate",
+        parameter,
+      };
+      if (assertsFlag !== undefined) out = { ...out, asserts: assertsFlag };
+      if (type !== undefined) out = { ...out, type };
+      return out;
+    }
     default:
       throw "syntax codec invalid type node tag";
   }
@@ -766,6 +960,7 @@ function writeBinding(w: SyntaxBinaryWriter, binding: Binding): void {
     w,
     binding.capture === undefined ? 0 : binding.capture === "reference" ? 1 : 2,
   );
+  writeOptBool(w, binding.definite);
   writeStr(w, binding.name);
   writeOptTypeNode(w, binding.type);
   writeOptExpression(w, binding.initializer);
@@ -775,6 +970,7 @@ function readBinding(r: SyntaxBinaryReader): Binding {
   const span = readSpan(r);
   const hasKind = readByte(r) === 1;
   const captureTag = readByte(r);
+  const definite = readOptBool(r);
   const name = readStr(r);
   const type = readOptTypeNode(r);
   const initializer = readOptExpression(r);
@@ -782,6 +978,7 @@ function readBinding(r: SyntaxBinaryReader): Binding {
   if (hasKind) out = { ...out, kind: "binding" };
   if (captureTag === 1) out = { ...out, capture: "reference" };
   else if (captureTag === 2) out = { ...out, capture: "value" };
+  if (definite !== undefined) out = { ...out, definite };
   return out;
 }
 

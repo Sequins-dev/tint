@@ -1,3 +1,4 @@
+import type { CSignature } from "@tint/abi/c";
 import type { UnwindRule, UnwindSave, UnwindRow } from "@tint/abi/unwind";
 import type { FunctionIR } from "@tint/ir/scalar";
 import {
@@ -32,8 +33,18 @@ import type {
   SafepointEntry,
 } from "./index.ts";
 import type { SignatureLayout } from "./abi.ts";
+import { readCSignature, writeCSignature } from "./prepared-fragments.ts";
 import type { Branch, Condition, DataRegister } from "../isa.ts";
 import type { CellAccess } from "../cell.ts";
+
+export interface CallbackThunkRequest {
+  readonly key: string;
+  readonly signature: CSignature | undefined;
+  readonly ordinal: number;
+  readonly runtimePrototype: boolean;
+  readonly views: readonly number[] | undefined;
+  readonly viewOffsets: readonly number[];
+}
 
 export interface FamilySite {
   readonly key: string;
@@ -86,6 +97,7 @@ export interface Fragment {
   readonly startupCalls: readonly NativeStartupCall[];
   readonly imports: readonly NativeImportReference[];
   readonly safepoints: readonly SafepointEntry[];
+  readonly callbackThunkRequests: readonly CallbackThunkRequest[];
   readonly cellRequests: ReadonlyMap<string, CellAccess>;
   readonly dispatchSets: ReadonlyMap<
     string,
@@ -107,7 +119,7 @@ export interface Fixup {
   readonly far?: true | undefined;
 }
 
-const packetVersion: number = 2;
+const packetVersion: number = 3;
 const conditions: readonly Condition[] = [
   "eq",
   "ne",
@@ -617,18 +629,6 @@ function readNativeOperationRange(reader: ByteReader): NativeOperationRange {
     operands: readString(reader),
   };
 }
-function writeSafepointEntry(sink: ByteWriter, value: SafepointEntry): void {
-  writeUnsigned(sink, value.offset);
-  writeUnsigned(sink, value.start);
-  writeRows<number>(sink, value.map, writeUnsigned);
-}
-function readSafepointEntry(reader: ByteReader): SafepointEntry {
-  return {
-    offset: readUnsigned(reader),
-    start: readUnsigned(reader),
-    map: readRows<number>(reader, readUnsigned),
-  };
-}
 function writeFamilySite(sink: ByteWriter, value: FamilySite): void {
   writeUnsigned(sink, value.word);
   writeString(sink, value.key);
@@ -682,7 +682,79 @@ export function encodeFragment(fragment: Fragment): Uint8Array {
   );
   writeRows<NativeStartupCall>(sink, fragment.startupCalls, writeStartup);
   writeRows<NativeImportReference>(sink, fragment.imports, writeImport);
-  writeRows<SafepointEntry>(sink, fragment.safepoints, writeSafepointEntry);
+  const uniqueMaps: (readonly number[])[] = [];
+  const mapByRef = new Map<readonly number[], number>();
+  const mapBuckets = new Map<number, number[]>();
+  const mapIndices: number[] = [];
+  for (let i = 0; i < fragment.safepoints.length; i++) {
+    const entry = fragment.safepoints[i];
+    if (entry === undefined) throw "fragment safepoint invariant";
+    const map = entry.map;
+    let id = mapByRef.get(map);
+    if (id === undefined) {
+      let hash = map.length | 0;
+      for (let j = 0; j < map.length; j++)
+        hash = (Math.imul(hash, 16777619) ^ (map[j] ?? 0)) | 0;
+      const bucket = mapBuckets.get(hash);
+      if (bucket !== undefined) {
+        for (let b = 0; b < bucket.length; b++) {
+          const candidateId = bucket[b] ?? 0;
+          const candidate = uniqueMaps[candidateId];
+          if (candidate !== undefined && candidate.length === map.length) {
+            let same = true;
+            for (let j = 0; j < map.length; j++)
+              if (candidate[j] !== map[j]) {
+                same = false;
+                break;
+              }
+            if (same) {
+              id = candidateId;
+              break;
+            }
+          }
+        }
+      }
+      if (id === undefined) {
+        id = uniqueMaps.length;
+        uniqueMaps.push(map);
+        if (bucket !== undefined) bucket.push(id);
+        else mapBuckets.set(hash, [id]);
+      }
+      mapByRef.set(map, id);
+    }
+    mapIndices.push(id);
+  }
+  writeUnsigned(sink, uniqueMaps.length);
+  for (let i = 0; i < uniqueMaps.length; i++) {
+    const map = uniqueMaps[i];
+    if (map === undefined) throw "fragment safepoint map invariant";
+    writeRows<number>(sink, map, writeUnsigned);
+  }
+  writeUnsigned(sink, fragment.safepoints.length);
+  for (let i = 0; i < fragment.safepoints.length; i++) {
+    const entry = fragment.safepoints[i];
+    const mapId = mapIndices[i];
+    if (entry === undefined || mapId === undefined)
+      throw "fragment safepoint invariant";
+    writeUnsigned(sink, entry.offset);
+    writeUnsigned(sink, entry.start);
+    writeUnsigned(sink, mapId);
+  }
+  writeRows<CallbackThunkRequest>(
+    sink,
+    fragment.callbackThunkRequests,
+    (writer, req) => {
+      writeString(writer, req.key);
+      writeByte(writer, req.signature === undefined ? 0 : 1);
+      if (req.signature !== undefined) writeCSignature(writer, req.signature);
+      writeSigned(writer, req.ordinal);
+      writeByte(writer, req.runtimePrototype ? 1 : 0);
+      writeByte(writer, req.views === undefined ? 0 : 1);
+      if (req.views !== undefined)
+        writeRows<number>(writer, req.views, writeUnsigned);
+      writeRows<number>(writer, req.viewOffsets, writeUnsigned);
+    },
+  );
   writeUnsigned(sink, fragment.cellRequests.size);
   for (const [key, cell] of fragment.cellRequests) {
     writeString(sink, key);
@@ -760,7 +832,34 @@ export function decodeFragment(
   );
   const startupCalls = readRows<NativeStartupCall>(reader, readStartup);
   const imports = readRows<NativeImportReference>(reader, readImport);
-  const safepoints = readRows<SafepointEntry>(reader, readSafepointEntry);
+  const uniqueMapCount = length(reader);
+  const uniqueMaps: (readonly number[])[] = [];
+  for (let i = 0; i < uniqueMapCount; i++)
+    uniqueMaps.push(readRows<number>(reader, readUnsigned));
+  const safepointCount = length(reader);
+  const safepoints: SafepointEntry[] = [];
+  for (let i = 0; i < safepointCount; i++) {
+    const offset = readUnsigned(reader);
+    const start = readUnsigned(reader);
+    const mapId = readUnsigned(reader);
+    const map = uniqueMaps[mapId];
+    if (map === undefined) throw "invalid fragment safepoint map";
+    safepoints.push({ offset, start, map });
+  }
+  const callbackThunkRequests = readRows<CallbackThunkRequest>(
+    reader,
+    (src) => {
+      const key = readString(src);
+      const signature = readFlag(src) ? readCSignature(src) : undefined;
+      const ordinal = readSigned(src);
+      const runtimePrototype = readFlag(src);
+      const views = readFlag(src)
+        ? readRows<number>(src, readUnsigned)
+        : undefined;
+      const viewOffsets = readRows<number>(src, readUnsigned);
+      return { key, signature, ordinal, runtimePrototype, views, viewOffsets };
+    },
+  );
   const cellRequests = new Map<string, CellAccess>();
   const cellCount = length(reader);
   for (let i = 0; i < cellCount; i++) {
@@ -815,6 +914,7 @@ export function decodeFragment(
     startupCalls,
     imports,
     safepoints,
+    callbackThunkRequests,
     cellRequests,
     dispatchSets,
     dispatchFamilies,

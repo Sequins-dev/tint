@@ -1,11 +1,13 @@
 import type { CheckedClosures, ClosureBody } from "@tint/typescript/checker";
-import type {
-  ClassDefinition,
-  ClassElement,
-  Expression,
-  Span,
-  Statement,
-  VariableBinding,
+import { createKeyIndex } from "@tint/foundation/collections/key-index";
+import {
+  syntaxHash,
+  type ClassDefinition,
+  type ClassElement,
+  type Expression,
+  type Span,
+  type Statement,
+  type VariableBinding,
 } from "@tint/typescript/syntax";
 import type { FunctionIR, RecordLayout, ScalarType } from "@tint/ir/scalar";
 import type {
@@ -80,13 +82,16 @@ export function reserveClassEntries(
 ): readonly ClassEntries[] {
   const reserved: ClassEntries[] = [];
   const byInstance = new Map<number, ClassEntries>();
+  const functionIdByNode = createKeyIndex<Span, number>(syntaxHash);
+  for (const fn of checked.bindings.functions) {
+    if (fn !== undefined && functionIdByNode.get(fn.node) === undefined)
+      functionIdByNode.set(fn.node, fn.id);
+  }
   function memberFunctionId(element: ClassElement): number {
-    const member = checked.bindings.functions.find(
-      (fn) => fn !== undefined && fn.node === element,
-    );
-    if (member === undefined)
+    const id = functionIdByNode.get(element);
+    if (id === undefined)
       fail("class members are lowered with the function evaluating the class");
-    return member.id;
+    return id;
   }
   function memberTarget(element: ClassElement): number {
     const target = targetIds[memberFunctionId(element)];

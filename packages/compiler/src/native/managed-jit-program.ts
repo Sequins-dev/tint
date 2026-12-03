@@ -409,7 +409,7 @@ export function lowerManagedJitProgram(
     program.checked,
     [program.entry, program.view],
     target,
-    4096,
+    65536,
     {
       ...loweringOptions,
       recordTypes: true,

@@ -5,7 +5,7 @@
 # See docs/validation-gate.md.
 set -eu
 usage() {
-  echo 'Usage: ci.sh static|bootstrap [TARGET]|tests SHARD|host-tests|native-prebuild|native SHARD|test262' >&2
+  echo 'Usage: ci.sh static|bootstrap [TARGET]|tests SHARD|tint-tests SHARD|node-oracles SHARD|host-tests|native-prebuild|native SHARD|test262' >&2
   exit 2
 }
 job=${1:-}
@@ -126,8 +126,18 @@ unpack_native_compiler() {
     exit 1
   fi
   if [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$gate_output/attestation.json" ]; then
-    node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
-      "$gate_output" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" >/dev/null
+    if [ -f "$gate_root/packages/compiler/dist/cli.js" ]; then
+      node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
+        "$gate_output" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" >/dev/null
+    else
+      # Native-only jobs (such as tint-tests) do not unpack Node's dist/ build:
+      # stage1 and tint-js-lower SHA-256s were already verified above, so check
+      # the attestation's target, compilerSha256, and binary hashes directly.
+      grep -q "\"target\": \"$TINT_CI_TARGET\"" "$gate_output/attestation.json"
+      grep -q "\"compilerSha256\": \"$TINT_CI_COMPILER_SHA256\"" "$gate_output/attestation.json"
+      grep -q "\"stage1Sha256\": \"$stage1_actual\"" "$gate_output/attestation.json"
+      grep -q "\"jsLowerSha256\": \"$js_lower_actual\"" "$gate_output/attestation.json"
+    fi
   fi
   chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
   export TINT_NATIVE_COMPILER="$gate_output/stage1"
@@ -142,9 +152,7 @@ case "$job" in
     static_checks
     storage_tests
     pack build "$gate_root" packages/*/dist packages/*/tsconfig.tsbuildinfo
-    if [ "${TINT_CI_FULL:-true}" = true ]; then
-      node tools/gate/ci-cache-keys.ts --emit-github-output | tee "$gate_output/cache-keys.txt"
-    fi
+    node tools/gate/ci-cache-keys.ts --emit-github-output | tee "$gate_output/cache-keys.txt"
     ;;
   bootstrap)
     # TARGET cross-builds stage1 + sibling tint-js-lower in parallel; Node
@@ -215,12 +223,78 @@ case "$job" in
         pack native-compiler "$gate_output" stage1 tint-js-lower
       fi
     fi
+    if [ "${TINT_CI_BUILD_TEST_RUNNER:-0}" = 1 ]; then
+      runner_cache_hit=false
+      if [ -n "${TINT_CI_TEST_RUNNER_CACHE_DIR:-}" ] && [ -s "$TINT_CI_TEST_RUNNER_CACHE_DIR/tint-test-runner" ] && [ -f "$TINT_CI_TEST_RUNNER_CACHE_DIR/runner-key.txt" ]; then
+        expected_runner_key="$stage1_sha:$js_lower_sha:${TINT_CI_TEST_RUNNER_SHA256:-}"
+        actual_runner_key=$(cat "$TINT_CI_TEST_RUNNER_CACHE_DIR/runner-key.txt")
+        if [ "$actual_runner_key" = "$expected_runner_key" ]; then
+          cp "$TINT_CI_TEST_RUNNER_CACHE_DIR/tint-test-runner" "$gate_output/tint-test-runner"
+          chmod +x "$gate_output/tint-test-runner"
+          runner_sha=$(sha256 "$gate_output/tint-test-runner")
+          cache_log "cache tint-test-runner HIT sha256=$runner_sha"
+          output test-runner-cache-hit true
+          runner_cache_hit=true
+        fi
+      fi
+      if [ "$runner_cache_hit" != true ]; then
+        cache_log "cache tint-test-runner MISS (compiling self-hosted tint-test-runner natively with stage1)"
+        runner_workers=
+        case "$(uname -m)" in aarch64|arm64) runner_workers=4 ;; esac
+        run_step build-tint-test-runner unlocked env TZ=UTC \
+          "$gate_output/stage1" \
+          --entry "$gate_root/tools/tint-test-runner.ts" \
+          "$gate_output/tint-test-runner" \
+          --js-lower "$gate_output/tint-js-lower" \
+          --runtime-root "$gate_root" \
+          --node-event-loop \
+          --optimization none \
+          --managed-bytes 68719475712 \
+          --allocation-capacity 536870912 \
+          --stack-bytes 33554432 \
+          ${runner_workers:+--workers "$runner_workers" --worker-heap-mb 2048}
+        chmod +x "$gate_output/tint-test-runner"
+        runner_sha=$(sha256 "$gate_output/tint-test-runner")
+        if [ -n "${TINT_CI_TEST_RUNNER_CACHE_DIR:-}" ]; then
+          mkdir -p "$TINT_CI_TEST_RUNNER_CACHE_DIR"
+          cp "$gate_output/tint-test-runner" "$TINT_CI_TEST_RUNNER_CACHE_DIR/tint-test-runner"
+          chmod +x "$TINT_CI_TEST_RUNNER_CACHE_DIR/tint-test-runner"
+          printf '%s\n' "$stage1_sha:$js_lower_sha:${TINT_CI_TEST_RUNNER_SHA256:-}" \
+            >"$TINT_CI_TEST_RUNNER_CACHE_DIR/runner-key.txt"
+          cache_log "cache tint-test-runner SAVE sha256=$runner_sha"
+        fi
+        output test-runner-cache-hit false
+      fi
+      output test-runner-sha256 "$runner_sha"
+      pack tint-test-runner "$gate_output" tint-test-runner
+    fi
     ;;
   tests)
     test "$#" -eq 1 || usage
     unpack_build
     find_test262
     workspace_tests "$1"
+    ;;
+  tint-tests)
+    test "$#" -eq 1 || usage
+    unpack_native_compiler
+    unpack tint-test-runner "${TINT_CI_TEST_RUNNER_BUNDLE_SHA256:-}" "$gate_output"
+    runner_actual=$(sha256 "$gate_output/tint-test-runner")
+    if [ "$runner_actual" != "${TINT_CI_TEST_RUNNER_BINARY_SHA256:-}" ]; then
+      printf 'tint-test-runner has SHA-256 %s; the producing job reported %s.\n' \
+        "$runner_actual" "${TINT_CI_TEST_RUNNER_BINARY_SHA256:-}" >&2
+      exit 1
+    fi
+    chmod +x "$gate_output/tint-test-runner"
+    export TINT_TEST_RUNNER="$gate_output/tint-test-runner"
+    echo "tint-test-runner=$runner_actual verified"
+    tint_native_tests "$1"
+    ;;
+  node-oracles)
+    test "$#" -eq 1 || usage
+    unpack_build
+    find_test262
+    node_oracle_tests "$1"
     ;;
   host-tests)
     test "$#" -eq 0 || usage

@@ -65,7 +65,7 @@ test("emission options preserve default and configured byte images", () => {
     [
       {},
       728,
-      "a6ce240170fdae9782a846b61fc5812ef45db5e709124361f7adf9eeb9c54dc5",
+      "2a41bd75feedbeeaf8609d35c04e1f9da48f221e208e8889814d465055ae01a6",
     ],
     [
       {
@@ -77,7 +77,7 @@ test("emission options preserve default and configured byte images", () => {
         closedRoots: [0],
       },
       776,
-      "5600557866a54a768ecfba5a4194cc91a3fa739ef117ee87e467b45e2659d046",
+      "254e98aa8818891875759b982ddf4db35287e3d8694994bf55ae26df78aeb1b0",
     ],
   ] as const) {
     const r = emitModule(fixture(), options);

@@ -392,3 +392,58 @@ test(
     }
   },
 );
+
+test("generational heaps above 4 GiB allocate, collect, and preserve live graphs natively", () => {
+  // 16 GiB virtual mapping (8 GiB active semispace, so nursery offsets exceed
+  // 2^32 and exercise 64-bit slow-path allocation offsets as well as old space).
+  // Untouched pages stay lazily demand-paged so RSS stays small.
+  const source = `interface Cell { value: number; next: Cell | undefined; }
+export function run(): number {
+  let head: Cell | undefined = undefined;
+  for (let i = 0; i < 200; i++) head = { value: i, next: head };
+  // Large-object allocations go directly to old space and exercise write barriers;
+  // medium allocations exercise slow-path nursery offsets above 4 GiB.
+  const large: number[] = [];
+  for (let i = 0; i < 4096; i++) large.push(i);
+  const medium = new Uint8Array(65536);
+  medium[0] = 7;
+  medium[65535] = 35;
+  let sum = 0;
+  let cursor = head;
+  while (cursor !== undefined) {
+    sum += cursor.value;
+    cursor = cursor.next;
+  }
+  // Exercise both the number-string cache and string-split cache with nursery
+  // offsets above 4 GiB (each cache table is allocated in the nursery and
+  // stored as a 64-bit managed offset in the allocation state block).
+  let numHits = 0;
+  for (let round = 0; round < 4; round++) {
+    for (let i = 0; i < 64; i++) {
+      if (String(i) === String(i)) numHits++;
+    }
+  }
+  const csv = "alpha,beta,gamma,delta";
+  let splitHits = 0;
+  for (let round = 0; round < 8; round++) {
+    const parts = csv.split(",");
+    if (parts.length === 4 && parts[0] === "alpha" && parts[3] === "delta") {
+      splitHits++;
+    }
+  }
+  return sum === 19900 &&
+    large.length === 4096 &&
+    large[4095] === 4095 &&
+    (medium[0] ?? 0) + (medium[65535] ?? 0) === 42 &&
+    numHits === 256 &&
+    splitHits === 8
+    ? 42
+    : 1;
+}`;
+  verifyHostedFixture(source, "large-managed-heap-16gib", [], [], [], [], {
+    runtimeEntry: "initializeGenerationalRuntime",
+    managedBytes: 17179869184,
+    allocationCapacity: 134217728,
+    rootCapacity: 65536,
+  });
+});

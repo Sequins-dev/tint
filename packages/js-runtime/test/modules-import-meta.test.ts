@@ -65,3 +65,31 @@ test("distinct module records have distinct import.meta objects even with identi
   objects.createDataProperty(first, "private", 1, hooks);
   assert.equal(objects.hasProperty(second, "private"), false);
 });
+test("realm.importMetaUrl populates import.meta.url when configured", () => {
+  const realm = objects.createErrorRealm(
+    objects.createObject<objects.ScriptPropertyKey, unknown>(undefined),
+    hooks,
+  );
+  realm.importMetaUrl = (hostDefined) =>
+    typeof hostDefined === "string" ? "file://" + hostDefined : undefined;
+  const mod = modules.createSourceTextModule(
+    realm,
+    {
+      requests: [],
+      imports: [],
+      localExports: [],
+      indirectExports: [],
+      starExports: [],
+      hasTopLevelAwait: false,
+    },
+    "/repo/demo.ts",
+    () => {},
+    () => {},
+    () => {},
+  );
+  const meta = modules.getImportMeta(mod);
+  assert.equal(
+    objects.getOwnProperty(meta, "url")?.value,
+    "file:///repo/demo.ts",
+  );
+});

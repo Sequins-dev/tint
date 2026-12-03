@@ -534,7 +534,11 @@ export function runFragmentWorker(argument: number): number {
                   const message =
                     typeof error === "string"
                       ? error
-                      : "worker actor threw an exception";
+                      : typeof error === "function"
+                        ? "worker actor out of memory"
+                        : error instanceof Error
+                          ? error.message
+                          : "worker actor threw an exception";
                   sendRaw(
                     endpoint,
                     packetMem,
@@ -576,7 +580,11 @@ export function runFragmentWorker(argument: number): number {
               const message =
                 typeof error === "string"
                   ? error
-                  : "worker message dispatch failed";
+                  : typeof error === "function"
+                    ? "worker message dispatch out of memory"
+                    : error instanceof Error
+                      ? error.message
+                      : "worker message dispatch failed";
               try {
                 sendRaw(endpoint, packetMem, encodeErrorMessage(-1, message));
               } catch (_sendErr) {

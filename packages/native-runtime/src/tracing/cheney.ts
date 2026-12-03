@@ -144,7 +144,7 @@ export function recordObjectStarts(
 ): void {
   let address = from;
   while (address < to) {
-    const granule = (address - base) >>> 3,
+    const granule = (address - base) / 8,
       word = granule >>> 5;
     starts[word] = ((starts[word] ?? 0) | (1 << (granule & 31))) >>> 0;
     address += compactObjectSize(address, read(address));
@@ -252,7 +252,7 @@ function evacuate(
     throw "CHENEY_MOVE";
   state.free = free + size;
   // One start bit per 8-byte unit; offsets are below 2^31.
-  const unit = (destination - state.startBase) >>> 3,
+  const unit = (destination - state.startBase) / 8,
     word = unit >>> 5;
   starts[word] = (starts[word] ?? 0) | (1 << (unit & 31));
   write(address, destination + nativeHeaderForwarded);
@@ -697,7 +697,7 @@ function extentOf(address: number): number {
 
 /** Marks the object at `address` (inside the region) and queues it. */
 function markObject(state: CompactState, address: number): void {
-  const granule = (address - state.base) >>> 3,
+  const granule = (address - state.base) / 8,
     word = granule >>> 5,
     bit = 1 << (granule & 31),
     live = state.live;
@@ -792,7 +792,7 @@ export function compactKeyAlive(state: CompactRegion, slot: number): number {
   const key = read(slot + nativeWeakSlotKeyPayloadOffset);
   if (key === 0) return 0;
   if (key < state.base || key >= state.end) return 1;
-  const granule = (key - state.base) >>> 3;
+  const granule = (key - state.base) / 8;
   return ((state.live[granule >>> 5] ?? 0) & (1 << (granule & 31))) !== 0
     ? 1
     : 0;
@@ -838,7 +838,7 @@ function forEachLive(
 
 /** The destination of a live object of the region. */
 export function compactForward(state: CompactRegion, address: number): number {
-  const granule = (address - state.base) >>> 3,
+  const granule = (address - state.base) / 8,
     word = granule >>> 5,
     bit = granule & 31,
     below = bit === 0 ? 0 : ((state.live[word] ?? 0) << (32 - bit)) >>> 0;
@@ -978,7 +978,7 @@ function compactLive(
         ) !== 0
       )
         throw "COMPACT_MOVE";
-      const granule = (destination - base) >>> 3,
+      const granule = (destination - base) / 8,
         at = granule >>> 5;
       starts[at] = ((starts[at] ?? 0) | (1 << (granule & 31))) >>> 0;
       cursor = destination + size;

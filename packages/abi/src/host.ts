@@ -10,8 +10,20 @@ export const nativeGenerationalNurseryAddressOffset = 64;
  * allocator's policy compares against it instead of deriving it. */
 export const nativeGenerationalLargeObjectOffset = 72;
 /** The generational state block's minimum length in uint32 words, through the
- * GC epoch word; publication rejects a shorter block. */
-export const nativeGenerationalStateWords = 21;
+ * 64-bit old-space offsets (words 22..27) and 64-bit string-cache offsets
+ * (words 28..31); publication rejects a shorter block. */
+export const nativeGenerationalStateWords = 32;
+/** Byte offset in the generational allocation state block of old-space top
+ * (u64, words 22..23), old-space capacity (u64, words 24..25), and young-space
+ * base offset from managed base (u64, words 26..27). */
+export const nativeGenerationalOldTopOffset = 88;
+export const nativeGenerationalOldCapacityOffset = 96;
+export const nativeGenerationalYoungBaseOffset = 104;
+/** Maximum active generational capacity (32 GiB - 512 bytes): every 8-byte
+ * granule index fits in uint32 (covering chunkOffsets in Uint32Array). */
+export const nativeGenerationalCapacityLimit = 34359737856;
+/** Maximum managed mapping byte length (64 GiB - 1024 bytes). */
+export const nativeManagedBytesLimit = 68719475712;
 /** Hosted contexts reserve the last word for an opaque process-local domain.
  * The issuer retains a dedicated identity mapping permanently, even after heap
  * teardown, so virtual-address reuse cannot make stale code match a new heap.
@@ -328,10 +340,14 @@ export const nativeStackMapVersion = 2;
  * return offset then its map word index, and maps of full words. */
 export const nativeStackMapWideVersion = 3;
 /** Compact tables (docs/gc-stack-maps.md, "Tables"): a directory of
- * per-function records holding packed return offsets and a varint stream
- * (frame section, long-lived words as safepoint runs, per-safepoint residual
- * lists). */
+ * per-function records holding packed return offsets (4-byte instruction
+ * units) and a varint stream (frame section, long-lived words as safepoint
+ * runs, per-safepoint residual lists). */
 export const nativeStackMapCompactVersion = 4;
+/** Byte-granular compact tables for variable-length ISAs (x86-64): identical
+ * to nativeStackMapCompactVersion except function start offsets and return
+ * offset deltas are in bytes rather than 4-byte instruction units. */
+export const nativeStackMapCompactByteVersion = 5;
 /** Compact directory words: function start / 4 + record word index * 2^30. */
 export const nativeStackMapRecordShift = 1073741824;
 export const nativeStackMapRecordLimit = 8388608;
@@ -460,24 +476,24 @@ export const nativeStringOneByteHeader = 281474976710657;
  * bits of its truncation (saturating) plus its bits' low 32-bit word and
  * that word's upper 24 bits: like V8's index of a small integer by its low
  * bits, consecutive integers below 2^21, whose low words are zero, take
- * consecutive entries and never evict each other. Word
- * nativeNumberStringCacheWord of the published allocation state (context
- * +56) holds the table's managed offset, 0 when there is none. The table
- * is a one-byte string object whose units are those pairs; the first store
- * after a collection allocates it. Every collection clears the word before
- * tracing, so the table is never traced, and it and any string only it
- * references die there: no entry outlives a move, and nothing is retained
- * across collections. */
-export const nativeNumberStringCacheWord = 15;
+ * consecutive entries and never evict each other. The 64-bit slot starting at
+ * word nativeNumberStringCacheWord (words 28..29, offset 112) of the published
+ * allocation state (context +56) holds the table's 64-bit managed offset, 0
+ * when there is none. The table is a one-byte string object whose units are
+ * those pairs; the first store after a collection allocates it. Every
+ * collection clears both words before tracing, so the table is never traced,
+ * and it and any string only it references die there: no entry outlives a
+ * move, and nothing is retained across collections. */
+export const nativeNumberStringCacheWord = 28;
 export const nativeNumberStringCacheEntries = 256;
 /** The string-split cache (V8's StringSplitCache): a direct-mapped table of
  * nativeStringSplitCacheEntries 32-byte entries (string pointer, separator
- * pointer, immutable snapshot list pointer, 0). Word
- * nativeStringSplitCacheWord of the published allocation state holds the
- * table's managed offset (0 when none); every collection clears the word
- * before tracing so nothing is retained across collections or outlives a
- * move. */
-export const nativeStringSplitCacheWord = 19;
+ * pointer, immutable snapshot list pointer, 0). The 64-bit slot starting at
+ * word nativeStringSplitCacheWord (words 30..31, offset 120) of the published
+ * allocation state holds the table's 64-bit managed offset (0 when none);
+ * every collection clears both words before tracing so nothing is retained
+ * across collections or outlives a move. */
+export const nativeStringSplitCacheWord = 30;
 export const nativeStringSplitCacheEntries = 16;
 /** Monotonic uint32 counter incremented at every moving collection so address-
  * hashed collections can detect reference movement and rehash in place. */

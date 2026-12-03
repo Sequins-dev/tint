@@ -4231,6 +4231,7 @@ function lowerScriptEntry(
       const frameSlot = localSlots.get(binding);
       let slot: Expression;
       if (frameSlot === undefined) {
+        if (capturedBindings.has(binding)) continue;
         const initial = temporary(
           call(
             "getBindingValue",

@@ -21,7 +21,7 @@ const contextManagedBase = 8,
  *
  * allocate-finish: x9 = the allocator's result word (`number | undefined`,
  * NaN-boxed), x10 = byte size, x11 = context. Returns the object's native
- * address in x9 after checking that the result is an exact, 8-aligned uint32
+ * address in x9 after checking that the result is an exact, 8-aligned uint64
  * offset whose extent lies within the managed region. Clobbers x9..x14, d0,
  * d1, NZCV. Every failed check traps: they are invariant failures. */
 export function allocationHelper(
@@ -93,27 +93,18 @@ export function allocationHelper(
       setFlags: true,
     });
     branch("trap", "eq");
-    // An exact uint32: converting to one and back is the identity (NaN,
-    // negatives, fractions and values past 2^32 - 1 all differ).
+    // An exact unsigned 64-bit integer: converting to uint64 and back is the
+    // identity (NaN, negatives, and fractions all differ); the managed limit
+    // check below bounds it to the configured managed region.
     emit({ op: "fmov-d-x", rd: 0, rn: 9 });
-    emit({ op: "fcvtzu-w-d", rd: 12, rn: 0 });
-    emit({ op: "ucvtf-d-w", rd: 1, rn: 12 });
+    emit({ op: "fcvtzu-x-d", rd: 12, rn: 0 });
+    emit({ op: "ucvtf-d-x", rd: 1, rn: 12 });
     emit({ op: "fcmp", rn: 0, rm: 1 });
     branch("trap", "ne");
-    // 8-aligned, and its extent within the managed limit.
-    emit({ op: "ubfm", width: 32, rd: 13, rn: 12, immr: 0, imms: 2 });
+    // 8-aligned, and its extent within the managed limit without wrapping.
+    emit({ op: "ubfm", width: 64, rd: 13, rn: 12, immr: 0, imms: 2 });
     compareZero(13);
     branch("trap", "ne");
-    emit({
-      op: "add-reg",
-      width: 64,
-      rd: 13,
-      rn: 12,
-      rm: 10,
-      shift: "lsl",
-      amount: 0,
-      setFlags: false,
-    });
     emit({
       op: "ldr",
       width: 64,
@@ -124,8 +115,19 @@ export function allocationHelper(
     emit({
       op: "sub-reg",
       width: 64,
+      rd: 14,
+      rn: 14,
+      rm: 10,
+      shift: "lsl",
+      amount: 0,
+      setFlags: true,
+    });
+    branch("trap", "cc");
+    emit({
+      op: "sub-reg",
+      width: 64,
       rd: "zr",
-      rn: 13,
+      rn: 12,
       rm: 14,
       shift: "lsl",
       amount: 0,

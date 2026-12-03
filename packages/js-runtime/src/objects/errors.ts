@@ -107,6 +107,7 @@ export interface ErrorRealm {
     unknown
   >;
   moduleLoader: ModuleLoader | undefined;
+  importMetaUrl: ((hostDefined: unknown) => string | undefined) | undefined;
   realmReferrer: RealmReferrer | undefined;
   readonly supportedImportAttributes: readonly string[];
   /** The realm-owned %eval% identity; ordinary global writes cannot replace it. */
@@ -504,6 +505,7 @@ export function createErrorRealm(
       objectPrototype,
     ),
     moduleLoader: undefined,
+    importMetaUrl: undefined,
     realmReferrer: undefined,
     supportedImportAttributes: importAttributes,
     dynamicFunctionCompiler: undefined,

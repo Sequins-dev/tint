@@ -6880,12 +6880,27 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         else rawLoad(9, environmentOffset);
         // A proven-initialized cell needs no state test.
         if (t.kind !== "record-cell" || t.initialized !== true) {
-          emit({
-            op: "ldrb",
-            rt: 10,
-            rn: 9,
-            offset: access.stateOffset,
-          });
+          if (access.stateOffset <= 4095) {
+            emit({
+              op: "ldrb",
+              rt: 10,
+              rn: 9,
+              offset: access.stateOffset,
+            });
+          } else {
+            imm(11, access.stateOffset);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 11,
+              rn: 9,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({ op: "ldrb", rt: 10, rn: 11, offset: 0 });
+          }
           emit({
             op: "sub-imm",
             width: 32,
@@ -6898,13 +6913,29 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           branch({ op: "b.cond", condition: "ne" }, fn.id, t.alternate);
         }
         for (let offset = 0; offset < access.byteLength; offset += 8) {
-          emit({
-            op: "ldr",
-            width: 64,
-            rt: 10,
-            rn: 9,
-            offset: access.valueOffset + offset,
-          });
+          const wordOffset = access.valueOffset + offset;
+          if (wordOffset <= 32760) {
+            emit({
+              op: "ldr",
+              width: 64,
+              rt: 10,
+              rn: 9,
+              offset: wordOffset,
+            });
+          } else {
+            imm(11, wordOffset);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 11,
+              rn: 9,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({ op: "ldr", width: 64, rt: 10, rn: 11, offset: 0 });
+          }
           rawStore(10, slotOffset(t.slot) + offset);
         }
         if (t.consequent !== nextBlock)
@@ -6917,13 +6948,29 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         if (t.kind === "record-cell") rawValue(9, t.object);
         else rawLoad(9, environmentOffset);
         const proven = t.kind === "record-cell" && t.initialized === true;
-        if (!proven)
-          emit({
-            op: "ldrb",
-            rt: 10,
-            rn: 9,
-            offset: access.stateOffset,
-          });
+        if (!proven) {
+          if (access.stateOffset <= 4095) {
+            emit({
+              op: "ldrb",
+              rt: 10,
+              rn: 9,
+              offset: access.stateOffset,
+            });
+          } else {
+            imm(11, access.stateOffset);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 11,
+              rn: 9,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({ op: "ldrb", rt: 10, rn: 11, offset: 0 });
+          }
+        }
         if (t.operation === "write" && !access.mutable)
           branch({ op: "b" }, fn.id, t.alternate);
         else {
@@ -6943,13 +6990,29 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             branch({ op: "cbnz", width: 32, rt: 10 }, fn.id, t.alternate);
           for (let offset = 0; offset < access.byteLength; offset += 8) {
             rawLoad(10, slotOffset(t.slot) + offset);
-            emit({
-              op: "str",
-              width: 64,
-              rt: 10,
-              rn: 9,
-              offset: access.valueOffset + offset,
-            });
+            const wordOffset = access.valueOffset + offset;
+            if (wordOffset <= 32760) {
+              emit({
+                op: "str",
+                width: 64,
+                rt: 10,
+                rn: 9,
+                offset: wordOffset,
+              });
+            } else {
+              imm(11, wordOffset);
+              emit({
+                op: "add-reg",
+                width: 64,
+                rd: 11,
+                rn: 9,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: false,
+              });
+              emit({ op: "str", width: 64, rt: 10, rn: 11, offset: 0 });
+            }
           }
           if (t.operation === "initialize") {
             emit({
@@ -6959,12 +7022,27 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               immediate: 1,
               shift: 0,
             });
-            emit({
-              op: "strb",
-              rt: 10,
-              rn: 9,
-              offset: access.stateOffset,
-            });
+            if (access.stateOffset <= 4095) {
+              emit({
+                op: "strb",
+                rt: 10,
+                rn: 9,
+                offset: access.stateOffset,
+              });
+            } else {
+              imm(11, access.stateOffset);
+              emit({
+                op: "add-reg",
+                width: 64,
+                rd: 11,
+                rn: 9,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: false,
+              });
+              emit({ op: "strb", rt: 10, rn: 11, offset: 0 });
+            }
           }
           if (
             generationalBarriers &&

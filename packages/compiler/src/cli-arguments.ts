@@ -1,3 +1,4 @@
+import { nativeManagedBytesLimit } from "@tint/abi/host";
 import { nativeTargetNamed, type NativeTarget } from "@tint/platform/target";
 import {
   defaultWorkerHeapMiB,
@@ -25,7 +26,7 @@ Target & execution options:
   --node-workers               Enable node:worker_threads support (implies --node-event-loop).
   --allow-jit                  Enable executable-memory host capabilities.
   --allow-debugger             Allow attaching a debugger to the produced executable.
-  --managed-bytes <n>          Managed heap size in bytes (16-byte aligned uint32).
+  --managed-bytes <n>          Managed heap size in bytes (16-byte aligned, up to 64 GiB).
   --allocation-capacity <n>    Managed descriptor capacity (positive uint32).
   --root-capacity <n>          Root-stack capacity (positive uint32).
   --stack-bytes <n>            Native stack budget in bytes (positive uint32).
@@ -106,6 +107,13 @@ function parseNonNegativeInteger(text: string): number | undefined {
 function parsePositiveUint32(text: string): number | undefined {
   const parsed = parseNonNegativeInteger(text);
   if (parsed === undefined || parsed <= 0 || parsed > 0xffffffff)
+    return undefined;
+  return parsed;
+}
+
+function parsePositiveManagedBytes(text: string): number | undefined {
+  const parsed = parseNonNegativeInteger(text);
+  if (parsed === undefined || parsed <= 0 || parsed > nativeManagedBytesLimit)
     return undefined;
   return parsed;
 }
@@ -265,7 +273,7 @@ export function parseCompilerArguments(
       index++;
       const text = args[index];
       if (text === undefined) return undefined;
-      const parsed = parsePositiveUint32(text);
+      const parsed = parsePositiveManagedBytes(text);
       if (parsed === undefined || parsed % 16 !== 0) return undefined;
       managedBytes = parsed;
     } else if (

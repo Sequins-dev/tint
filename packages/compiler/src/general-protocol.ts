@@ -13,7 +13,7 @@ import {
   readOptUint,
   readStr,
   readUint,
-  rewriteModule,
+  visitModule,
   writeBool,
   writeByte,
   writeModuleTo,
@@ -170,15 +170,14 @@ function usesNetworkGlobals(source: SourceModule): boolean {
     )
       network = true;
   }
-  rewriteModule(source.module, {
-    expression: (mapped, original) => {
+  visitModule(source.module, {
+    expression: (original) => {
       if (original.kind === "member")
         property(original.object, original.property);
       else if (original.kind === "index")
         property(original.object, literalPropertyName(original.index));
       else if (original.kind === "binary" && original.operator === "in")
         property(original.right, literalPropertyName(original.left), false);
-      return mapped;
     },
   });
   return (

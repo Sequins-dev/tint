@@ -2,9 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSourceText } from "@tint/source/text";
 import {
+  decodeModule,
+  encodeModule,
   parseModule,
   parseScript,
   rewriteModule,
+  syntaxKey,
 } from "@tint/typescript/syntax";
 function parse(text: string) {
   const bytes = new TextEncoder().encode(text),
@@ -883,4 +886,81 @@ test("type parameter constraints and defaults survive parsing and rewriting", ()
     assert.equal(seen.filter((name) => name === "Box").length, 4, text);
     assert.equal(seen.filter((name) => name === "T").length, 2, text);
   }
+});
+
+test("qualified type names, typeof queries, import() types, and keyof/unique operators round-trip through parser, rewrite, key, and binary codec", () => {
+  const text = `
+    type Q = Intl.DateTimeFormatOptions;
+    type QG = Foo.Bar.Baz<number, string>;
+    type TQ = typeof obj.nested.value;
+    type TQG = typeof fn<number>;
+    type I1 = import("node:fs").Stats;
+    type I2 = typeof import("./mod.ts").helper<string>;
+    type I3 = import("./mod.ts");
+    type K1 = keyof Q;
+    type K2 = readonly (keyof typeof obj)[];
+    type K3 = keyof Q[];
+    type U = unique symbol;
+    interface Sub extends Foo.Bar<number> { a: keyof typeof obj.nested }
+    const x: Intl.DateTimeFormatOptions = {} as import("./mod.ts").Opts;
+  `;
+  const parsed = parse(text);
+  assert.equal(parsed.ok, true, JSON.stringify(parsed));
+  if (!parsed.ok) return;
+  assert.deepEqual(rewriteModule(parsed.value, {}), parsed.value);
+  const encoded = encodeModule(parsed.value);
+  const decoded = decodeModule(encoded);
+  assert.equal(syntaxKey(decoded), syntaxKey(parsed.value));
+  assert.deepEqual(decodeModule(encodeModule(decoded)), decoded);
+  const kinds: string[] = [];
+  rewriteModule(parsed.value, {
+    type(mapped) {
+      kinds.push(mapped.kind);
+      return mapped;
+    },
+  });
+  assert.ok(kinds.includes("qualified-name"));
+  assert.ok(kinds.includes("type-query"));
+  assert.ok(kinds.includes("import-type"));
+  assert.ok(kinds.includes("type-operator"));
+});
+
+test("parses, rewrites, keys, and round-trips this types, mapped types, predicates, labeled tuples, definite lets, and non-null updates", () => {
+  const text = `
+    interface Chain {
+      add(x: number): this;
+    }
+    type Flags<T> = { readonly [K in keyof T]+?: true | "-" };
+    type Pair = readonly [name: string, count?: number];
+    function isString(v: unknown): v is string {
+      return typeof v === "string";
+    }
+    function assertDefined(v: unknown): asserts v is string {
+      if (typeof v !== "string") throw new Error("bad");
+    }
+    const filter = (x: unknown): x is number => typeof x === "number";
+    let realm!: Chain;
+    const arr = [0];
+    arr[0]!++;
+    arr[0]! += 1;
+  `;
+  const parsed = parse(text);
+  assert.equal(parsed.ok, true, JSON.stringify(parsed));
+  if (!parsed.ok) return;
+  assert.deepEqual(rewriteModule(parsed.value, {}), parsed.value);
+  const encoded = encodeModule(parsed.value);
+  const decoded = decodeModule(encoded);
+  assert.equal(syntaxKey(decoded), syntaxKey(parsed.value));
+  assert.deepEqual(decodeModule(encodeModule(decoded)), decoded);
+  const kinds: string[] = [];
+  rewriteModule(parsed.value, {
+    type(mapped) {
+      kinds.push(mapped.kind);
+      return mapped;
+    },
+  });
+  assert.ok(kinds.includes("this-type"));
+  assert.ok(kinds.includes("mapped"));
+  assert.ok(kinds.includes("type-predicate"));
+  assert.ok(kinds.includes("tuple"));
 });

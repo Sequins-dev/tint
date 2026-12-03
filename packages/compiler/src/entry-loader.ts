@@ -10,7 +10,12 @@ import {
   type ImportMapping,
 } from "@tint/source/resolver";
 import { createSourceText } from "@tint/source/text";
-import { parseModule } from "@tint/typescript/syntax";
+import {
+  parseModule,
+  visitModule,
+  type Expression,
+  type Module,
+} from "@tint/typescript/syntax";
 import type { SourceModule } from "@tint/typescript/modules/model";
 
 const maxSourceFileBytes = 67108864;
@@ -33,6 +38,8 @@ export interface EntryLoadOptions {
   readonly target: NativeTarget;
   readonly mappings: readonly ImportMapping[];
   readonly syntheticCrypto?: boolean;
+  readonly workspaceRoot?: string;
+  readonly workspaceFileIds?: ReadonlySet<string>;
 }
 
 export function normalizePosixPath(raw: string): string {
@@ -338,6 +345,100 @@ function lookupWorkspaceMapping(
   return undefined;
 }
 
+function workspaceIdForPath(
+  path: string,
+  workspaceRoot: string | undefined,
+  workspaceFileIds: ReadonlySet<string> | undefined,
+): string | undefined {
+  if (workspaceFileIds === undefined) return undefined;
+  const normalized = normalizePosixPath(path);
+  if (workspaceFileIds.has(normalized)) return normalized;
+  if (workspaceRoot !== undefined) {
+    const normalizedRoot = normalizePosixPath(workspaceRoot);
+    if (normalizedRoot === ".") {
+      const trimmed = normalized.startsWith("./")
+        ? normalized.slice(2)
+        : normalized;
+      if (workspaceFileIds.has(trimmed)) return trimmed;
+    } else {
+      const prefix = normalizedRoot.endsWith("/")
+        ? normalizedRoot
+        : normalizedRoot + "/";
+      if (normalized.startsWith(prefix)) {
+        const relative = normalized.slice(prefix.length);
+        if (workspaceFileIds.has(relative)) return relative;
+      }
+    }
+  }
+  if (
+    normalized.startsWith("/") &&
+    (workspaceRoot === undefined || !workspaceRoot.startsWith("/"))
+  ) {
+    const marker = normalized.lastIndexOf("/packages/");
+    if (marker >= 0) {
+      const candidate = normalized.slice(marker + 1);
+      if (workspaceFileIds.has(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+function resolveWorkspacePackageExport(
+  host: FileHost<number>,
+  workspaceRoot: string | undefined,
+  workspaceFileIds: ReadonlySet<string> | undefined,
+  specifier: string,
+): string | undefined {
+  if (!specifier.startsWith("@tint/")) return undefined;
+  const split = splitBareSpecifier(specifier);
+  const pkgName = split.pkg.slice("@tint/".length);
+  if (pkgName.length === 0) return undefined;
+  const root = workspaceRoot ?? ".";
+  const pkgDir = joinPosixPath(root, "packages/" + pkgName);
+  const manifestBytes = tryReadBytes(
+    host,
+    joinPosixPath(pkgDir, "package.json"),
+  );
+  if (manifestBytes === undefined) return undefined;
+  const text = new TextDecoder("utf-8").decode(manifestBytes);
+  const parsed = parseJSONText(text);
+  const exportsNode = jsonObjectField(parsed.node, "exports");
+  if (exportsNode === undefined || exportsNode.kind !== "object")
+    return undefined;
+  const exportKey = split.subpath.length === 0 ? "." : "./" + split.subpath;
+  const targetRelative = resolvePackageExportTarget(
+    jsonObjectField(exportsNode, exportKey),
+  );
+  if (targetRelative === undefined) return undefined;
+  let sourceId: string;
+  if (targetRelative.startsWith("./dist/") && targetRelative.endsWith(".js")) {
+    const stem = targetRelative.slice(
+      "./dist/".length,
+      targetRelative.length - ".js".length,
+    );
+    sourceId = "packages/" + pkgName + "/src/" + stem + ".ts";
+  } else {
+    const joined = joinPosixPath("packages/" + pkgName, targetRelative);
+    sourceId = joined;
+  }
+  if (workspaceFileIds !== undefined && !workspaceFileIds.has(sourceId))
+    return undefined;
+  return sourceId;
+}
+
+function collectDynamicImportSpecifiers(module: Module): readonly string[] {
+  const found: string[] = [];
+  visitModule(module, {
+    expression: (original: Expression): void => {
+      if (original.kind === "import-call") {
+        const specifier = original.specifier;
+        if (specifier.kind === "string") found.push(specifier.value);
+      }
+    },
+  });
+  return found;
+}
+
 /** Load an arbitrary TypeScript/JavaScript/Node.js ESM entrypoint and its
  * local + node_modules + `node:*` + workspace module dependencies from disk. */
 export function loadEntrySourceGraph(
@@ -372,6 +473,103 @@ export function loadEntrySourceGraph(
     }
   }
 
+  function resolveSpecifier(
+    itemPath: string,
+    importerDir: string,
+    dependencies: Map<string, string>,
+    specifier: string,
+    required: boolean,
+  ): string | undefined {
+    if (dependencies.has(specifier)) return undefined;
+
+    if (
+      specifier.startsWith("./") ||
+      specifier.startsWith("../") ||
+      specifier.startsWith("/")
+    ) {
+      const candidate = joinPosixPath(importerDir, specifier);
+      const resolved = resolveFileCandidate(host, candidate);
+      if (resolved === undefined) {
+        if (!required) return undefined;
+        return (
+          "resolve " + itemPath + ": cannot find module '" + specifier + "'"
+        );
+      }
+      const workspaceId = workspaceIdForPath(
+        resolved.path,
+        options.workspaceRoot,
+        options.workspaceFileIds,
+      );
+      if (workspaceId !== undefined) {
+        dependencies.set(specifier, workspaceId);
+        addWorkspaceRoot(workspaceId);
+        return undefined;
+      }
+      dependencies.set(specifier, resolved.path);
+      if (!seenFiles.has(resolved.path)) {
+        seenFiles.add(resolved.path);
+        queue.push(resolved);
+      }
+      return undefined;
+    }
+
+    const canonicalNode = canonicalNodeBuiltinSpecifier(specifier);
+    if (canonicalNode !== undefined) {
+      const builtin = resolveNodeBuiltinTarget(
+        canonicalNode,
+        options.target,
+        syntheticCrypto,
+      );
+      if (builtin !== undefined) {
+        usesNodeBuiltins = true;
+        if (builtin.eventLoop) usesNodeEventLoop = true;
+        if (builtin.workers) usesNodeWorkers = true;
+        if (builtin.crypto) usesNodeCrypto = true;
+        dependencies.set(specifier, builtin.targetId);
+        if (!builtin.synthetic) addWorkspaceRoot(builtin.targetId);
+        return undefined;
+      }
+    }
+
+    const mapped = lookupWorkspaceMapping(options.mappings, specifier);
+    if (mapped !== undefined) {
+      dependencies.set(specifier, mapped);
+      addWorkspaceRoot(mapped);
+      return undefined;
+    }
+
+    const workspaceExport = resolveWorkspacePackageExport(
+      host,
+      options.workspaceRoot,
+      options.workspaceFileIds,
+      specifier,
+    );
+    if (workspaceExport !== undefined) {
+      dependencies.set(specifier, workspaceExport);
+      addWorkspaceRoot(workspaceExport);
+      return undefined;
+    }
+
+    const pkg = resolveNodeModule(host, importerDir, specifier);
+    if (pkg !== undefined) {
+      dependencies.set(specifier, pkg.path);
+      if (!seenFiles.has(pkg.path)) {
+        seenFiles.add(pkg.path);
+        queue.push(pkg);
+      }
+      return undefined;
+    }
+
+    if (!required) return undefined;
+    return (
+      "resolve " +
+      itemPath +
+      ": unsupported or missing module '" +
+      specifier +
+      "'"
+    );
+  }
+
   for (let index = 0; index < queue.length; index++) {
     const item = queue[index];
     if (item === undefined) continue;
@@ -390,81 +588,39 @@ export function loadEntrySourceGraph(
 
     const dependencies = new Map<string, string>();
     const importerDir = dirnamePosixPath(item.path);
-
+    const staticSpecifiers: string[] = [];
     for (const declaration of parsed.value.imports) {
-      if (declaration === undefined) continue;
-      const specifier = declaration.specifier;
-      if (dependencies.has(specifier)) continue;
+      if (declaration !== undefined)
+        staticSpecifiers.push(declaration.specifier);
+    }
+    for (const statement of parsed.value.statements) {
+      if (statement === undefined || statement.kind !== "export") continue;
+      const source = statement.declaration.source;
+      if (source !== undefined) staticSpecifiers.push(source.specifier);
+    }
+    const dynamicSpecifiers = collectDynamicImportSpecifiers(parsed.value);
 
-      if (
-        specifier.startsWith("./") ||
-        specifier.startsWith("../") ||
-        specifier.startsWith("/")
-      ) {
-        const candidate = joinPosixPath(importerDir, specifier);
-        const resolved = resolveFileCandidate(host, candidate);
-        if (resolved === undefined)
-          return {
-            ok: false,
-            error:
-              "resolve " +
-              item.path +
-              ": cannot find module '" +
-              specifier +
-              "'",
-          };
-        dependencies.set(specifier, resolved.path);
-        if (!seenFiles.has(resolved.path)) {
-          seenFiles.add(resolved.path);
-          queue.push(resolved);
-        }
-        continue;
-      }
-
-      const canonicalNode = canonicalNodeBuiltinSpecifier(specifier);
-      if (canonicalNode !== undefined) {
-        const builtin = resolveNodeBuiltinTarget(
-          canonicalNode,
-          options.target,
-          syntheticCrypto,
-        );
-        if (builtin !== undefined) {
-          usesNodeBuiltins = true;
-          if (builtin.eventLoop) usesNodeEventLoop = true;
-          if (builtin.workers) usesNodeWorkers = true;
-          if (builtin.crypto) usesNodeCrypto = true;
-          dependencies.set(specifier, builtin.targetId);
-          if (!builtin.synthetic) addWorkspaceRoot(builtin.targetId);
-          continue;
-        }
-      }
-
-      const mapped = lookupWorkspaceMapping(options.mappings, specifier);
-      if (mapped !== undefined) {
-        dependencies.set(specifier, mapped);
-        addWorkspaceRoot(mapped);
-        continue;
-      }
-
-      const pkg = resolveNodeModule(host, importerDir, specifier);
-      if (pkg !== undefined) {
-        dependencies.set(specifier, pkg.path);
-        if (!seenFiles.has(pkg.path)) {
-          seenFiles.add(pkg.path);
-          queue.push(pkg);
-        }
-        continue;
-      }
-
-      return {
-        ok: false,
-        error:
-          "resolve " +
-          item.path +
-          ": unsupported or missing module '" +
-          specifier +
-          "'",
-      };
+    for (const specifier of staticSpecifiers) {
+      if (specifier === undefined) continue;
+      const err = resolveSpecifier(
+        item.path,
+        importerDir,
+        dependencies,
+        specifier,
+        true,
+      );
+      if (err !== undefined) return { ok: false, error: err };
+    }
+    for (const specifier of dynamicSpecifiers) {
+      if (specifier === undefined) continue;
+      const err = resolveSpecifier(
+        item.path,
+        importerDir,
+        dependencies,
+        specifier,
+        false,
+      );
+      if (err !== undefined) return { ok: false, error: err };
     }
 
     const view = sourceText.value;

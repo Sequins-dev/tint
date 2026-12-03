@@ -118,6 +118,16 @@ export interface CliBatchItem {
   readonly metaOutput?: string | undefined;
   readonly spec?: CliBuildSpec | undefined;
   readonly specFile?: string | undefined;
+  readonly entry?: string | undefined;
+  readonly managedBytes?: number | undefined;
+  readonly allocationCapacity?: number | undefined;
+  readonly rootCapacity?: number | undefined;
+  readonly stackBytes?: number | undefined;
+  readonly optimization?: "none" | "basic" | "compact" | undefined;
+  readonly nodeEventLoop?: boolean | undefined;
+  readonly nodeCrypto?: boolean | undefined;
+  readonly nodeWorkers?: boolean | undefined;
+  readonly allowJit?: boolean | undefined;
 }
 
 export interface CliBatchSpec {
@@ -945,12 +955,16 @@ export function parseCliBatchSpec(text: string): CliSpecResult<CliBatchSpec> {
     const metaOutput = asString(objectEntry(itemEntries, "metaOutput"));
     const specFile = asString(objectEntry(itemEntries, "specFile"));
     const specNode = objectEntry(itemEntries, "spec");
-    if (
-      (specFile === undefined && specNode === undefined) ||
-      (specFile !== undefined && specNode !== undefined)
-    )
+    const entry = asString(objectEntry(itemEntries, "entry"));
+    const kindCount =
+      (specFile !== undefined ? 1 : 0) +
+      (specNode !== undefined ? 1 : 0) +
+      (entry !== undefined ? 1 : 0);
+    if (kindCount !== 1)
       return fail(
-        "batch build for " + output + " must specify either spec or specFile",
+        "batch build for " +
+          output +
+          " must specify exactly one of spec, specFile, or entry",
       );
     let spec: CliBuildSpec | undefined;
     if (specNode !== undefined) {
@@ -958,7 +972,31 @@ export function parseCliBatchSpec(text: string): CliSpecResult<CliBatchSpec> {
       if (!decoded.ok) return decoded;
       spec = decoded.value;
     }
-    builds.push({ output, metaOutput, spec, specFile });
+    const optimizationRaw = asString(objectEntry(itemEntries, "optimization"));
+    let optimization: "none" | "basic" | "compact" | undefined;
+    if (optimizationRaw === "none") optimization = "none";
+    else if (optimizationRaw === "basic") optimization = "basic";
+    else if (optimizationRaw === "compact") optimization = "compact";
+    else if (optimizationRaw !== undefined)
+      return fail("invalid optimization in batch item: " + optimizationRaw);
+    builds.push({
+      output,
+      metaOutput,
+      spec,
+      specFile,
+      entry,
+      managedBytes: asInteger(objectEntry(itemEntries, "managedBytes")),
+      allocationCapacity: asInteger(
+        objectEntry(itemEntries, "allocationCapacity"),
+      ),
+      rootCapacity: asInteger(objectEntry(itemEntries, "rootCapacity")),
+      stackBytes: asInteger(objectEntry(itemEntries, "stackBytes")),
+      optimization,
+      nodeEventLoop: asBoolean(objectEntry(itemEntries, "nodeEventLoop")),
+      nodeCrypto: asBoolean(objectEntry(itemEntries, "nodeCrypto")),
+      nodeWorkers: asBoolean(objectEntry(itemEntries, "nodeWorkers")),
+      allowJit: asBoolean(objectEntry(itemEntries, "allowJit")),
+    });
   }
   return {
     ok: true,

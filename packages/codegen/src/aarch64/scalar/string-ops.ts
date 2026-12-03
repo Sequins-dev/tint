@@ -2659,7 +2659,7 @@ export function emitStringCacheOp(
       exitIf(12);
       emit({
         op: "ldr",
-        width: 32,
+        width: 64,
         rt: 13,
         rn: 12,
         offset: stateWord,
@@ -2791,7 +2791,7 @@ export function emitStringCacheOp(
       });
       emit({
         op: "str",
-        width: 32,
+        width: 64,
         rt: 13,
         rn: 12,
         offset: stateWord,
@@ -2964,7 +2964,7 @@ export function emitStringTextOp(
       splitExitIf(12);
       emit({
         op: "ldr",
-        width: 32,
+        width: 64,
         rt: 13,
         rn: 12,
         offset: stateWord,
@@ -3118,7 +3118,7 @@ export function emitStringTextOp(
       });
       emit({
         op: "str",
-        width: 32,
+        width: 64,
         rt: 13,
         rn: 12,
         offset: stateWord,
