@@ -98,6 +98,11 @@
 - Optimisations that depend on an environment property need an explicit
   opt-in contract.
 - Widening an optimisation: re-check the invariants the narrow form relied on.
+- Prefer architecture-independent optimizations in shared IR or shared
+  `codegen/scalar` passes rather than duplicating them inside one backend. Keep
+  architecture-specific passes strictly to what depends on the ISA, and whenever
+  adding an architecture-specific optimization, consider and track its
+  equivalent across the other supported architectures.
 - Compiler sources must stay in the native subset; bootstrap natively early.
 
 ## Conformance and progress records

@@ -239,6 +239,8 @@ case "$job" in
       fi
       if [ "$runner_cache_hit" != true ]; then
         cache_log "cache tint-test-runner MISS (compiling self-hosted tint-test-runner natively with stage1)"
+        runner_workers=
+        case "$(uname -m)" in aarch64|arm64) runner_workers=4 ;; esac
         run_step build-tint-test-runner unlocked env TZ=UTC \
           "$gate_output/stage1" \
           --entry "$gate_root/tools/tint-test-runner.ts" \
@@ -249,7 +251,8 @@ case "$job" in
           --optimization none \
           --managed-bytes 68719475712 \
           --allocation-capacity 536870912 \
-          --stack-bytes 33554432
+          --stack-bytes 33554432 \
+          ${runner_workers:+--workers "$runner_workers"}
         chmod +x "$gate_output/tint-test-runner"
         runner_sha=$(sha256 "$gate_output/tint-test-runner")
         if [ -n "${TINT_CI_TEST_RUNNER_CACHE_DIR:-}" ]; then

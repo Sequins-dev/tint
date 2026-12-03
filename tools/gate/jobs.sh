@@ -125,6 +125,8 @@ tint_native_tests() {
   tint_bundle_cache="${TINT_CI_BUNDLE_CACHE_DIR:-$gate_output/tint-bundle-cache}"
   tint_cache_key="${TINT_CI_STAGE1_SHA256:-local}:${TINT_CI_JS_LOWER_SHA256:-local}:${TINT_CI_WORKSPACE_SOURCES_SHA256:-local}"
   mkdir -p "$tint_rt_cache" "$tint_bundle_cache"
+  tint_workers=0
+  case "$(uname -m)" in aarch64|arm64) tint_workers=4 ;; esac
   run_step "tint-standard-$(echo "$tint_shard" | tr / -)" unlocked env TZ=UTC \
     "$tint_runner" \
     --stage1 "$TINT_NATIVE_COMPILER" \
@@ -139,6 +141,7 @@ tint_native_tests() {
     --bundle-mode per-package \
     --max-bundle-files 128 \
     --compile-concurrency 1 \
+    --workers "$tint_workers" \
     --concurrency 4 \
     --timeout-ms 480000
 }
