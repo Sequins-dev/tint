@@ -135,8 +135,8 @@ export type TypeNode = Span &
         readonly constraint: TypeNode;
         readonly nameType?: TypeNode;
         readonly type: TypeNode;
-        readonly readonly?: true | "+" | "-";
-        readonly optional?: true | "+" | "-";
+        readonly readonly?: "readonly" | "+" | "-";
+        readonly optional?: "?" | "+" | "-";
       }
     | {
         readonly kind: "type-predicate";

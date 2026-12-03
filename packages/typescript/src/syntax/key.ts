@@ -172,20 +172,8 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         type(node.constraint);
         optionalType(node.nameType);
         type(node.type);
-        optionalText(
-          node.readonly === undefined
-            ? undefined
-            : node.readonly === true
-              ? "true"
-              : node.readonly,
-        );
-        optionalText(
-          node.optional === undefined
-            ? undefined
-            : node.optional === true
-              ? "true"
-              : node.optional,
-        );
+        optionalText(node.readonly);
+        optionalText(node.optional);
         return;
       case "type-predicate":
         flag(node.asserts);

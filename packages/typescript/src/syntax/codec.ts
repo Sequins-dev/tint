@@ -62,8 +62,8 @@ interface MappedTypeNode extends Span {
   readonly constraint: TypeNode;
   readonly nameType?: TypeNode;
   readonly type: TypeNode;
-  readonly readonly?: true | "+" | "-";
-  readonly optional?: true | "+" | "-";
+  readonly readonly?: "readonly" | "+" | "-";
+  readonly optional?: "?" | "+" | "-";
 }
 interface TypePredicateTypeNode extends Span {
   readonly kind: "type-predicate";
@@ -757,7 +757,7 @@ function writeTypeNode(w: SyntaxBinaryWriter, node: TypeNode): void {
         w,
         node.readonly === undefined
           ? 0
-          : node.readonly === true
+          : node.readonly === "readonly"
             ? 1
             : node.readonly === "+"
               ? 2
@@ -767,7 +767,7 @@ function writeTypeNode(w: SyntaxBinaryWriter, node: TypeNode): void {
         w,
         node.optional === undefined
           ? 0
-          : node.optional === true
+          : node.optional === "?"
             ? 1
             : node.optional === "+"
               ? 2
@@ -927,10 +927,10 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
         type,
       };
       if (nameType !== undefined) out = { ...out, nameType };
-      if (roTag === 1) out = { ...out, readonly: true };
+      if (roTag === 1) out = { ...out, readonly: "readonly" };
       else if (roTag === 2) out = { ...out, readonly: "+" };
       else if (roTag === 3) out = { ...out, readonly: "-" };
-      if (optTag === 1) out = { ...out, optional: true };
+      if (optTag === 1) out = { ...out, optional: "?" };
       else if (optTag === 2) out = { ...out, optional: "+" };
       else if (optTag === 3) out = { ...out, optional: "-" };
       return out;

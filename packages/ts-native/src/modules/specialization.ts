@@ -183,12 +183,12 @@ export function specializeModule(
         case "mapped":
           return (
             "map[" +
-            (t.readonly === undefined ? "" : String(t.readonly) + ":") +
+            (t.readonly === undefined ? "" : t.readonly + ":") +
             t.parameter +
             ":" +
             key(t.constraint) +
             (t.nameType === undefined ? "" : ":as:" + key(t.nameType)) +
-            (t.optional === undefined ? "" : ":opt:" + String(t.optional)) +
+            (t.optional === undefined ? "" : ":opt:" + t.optional) +
             ":" +
             key(t.type) +
             "]"

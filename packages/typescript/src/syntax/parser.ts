@@ -1321,12 +1321,12 @@ function parseSource(
     );
   }
   function parseMappedType(start: number): TypeNode {
-    let readonlyMod: true | "+" | "-" | undefined;
+    let readonlyMod: "readonly" | "+" | "-" | undefined;
     if ((at("+") || at("-")) && at("readonly", 1)) {
       readonlyMod = take().value === "+" ? "+" : "-";
       take();
     } else if (eat("readonly")) {
-      readonlyMod = true;
+      readonlyMod = "readonly";
     }
     expect("[");
     const parameter = name();
@@ -1334,12 +1334,12 @@ function parseSource(
     const constraint = type();
     const nameType = eat("as") ? type() : undefined;
     expect("]");
-    let optionalMod: true | "+" | "-" | undefined;
+    let optionalMod: "?" | "+" | "-" | undefined;
     if ((at("+") || at("-")) && at("?", 1)) {
       optionalMod = take().value === "+" ? "+" : "-";
       take();
     } else if (eat("?")) {
-      optionalMod = true;
+      optionalMod = "?";
     }
     expect(":");
     const valueType = type();
