@@ -1355,7 +1355,53 @@ export async function run(): Promise<number> {
       resolve(encoder.bytesWritten === input.length);
     });
   });
-  return await flushed ? 42 : 13;
+  if (!await flushed) return 13;
+  // One-shot input views: string, managed Uint8Array, subarray with non-zero offset, DataView, ArrayBuffer.
+  const u8 = new Uint8Array([0, 1, 97, 98, 99, 100, 2]);
+  const slice = u8.subarray(2, 6);
+  const view = new DataView(u8.buffer, 2, 4);
+  if (inflateSync(deflateSync(text)).toString() !== text) return 14;
+  if (inflateSync(deflateSync(slice)).toString() !== "abcd") return 15;
+  if (inflateSync(deflateSync(view)).toString() !== "abcd") return 16;
+  if (inflateSync(deflateSync(slice.slice().buffer)).toString() !== "abcd") return 17;
+  // Multi-member gzip and trailing zero padding.
+  const multi = Buffer.concat([gzipSync("part1-"), gzipSync("part2"), Buffer.alloc(4)]);
+  if (gunzipSync(multi).toString() !== "part1-part2") return 18;
+  if (unzipSync(multi).toString() !== "part1-part2") return 19;
+  // maxOutputLength exact boundary and ERR_BUFFER_TOO_LARGE overflow.
+  const packed = deflateSync(input);
+  if (inflateSync(packed, { maxOutputLength: input.length }).toString() !== text) return 20;
+  try { inflateSync(packed, { maxOutputLength: 4 }); return 21; }
+  catch (error) { if (error.code !== "ERR_BUFFER_TOO_LARGE") return 22; }
+  // Corrupt data error must not poison subsequent cached-stream calls.
+  try { inflateSync(Buffer.from([0x78, 0x9c, 0xff, 0xff, 0xff])); return 23; }
+  catch (error) { if (error.code !== "Z_DATA_ERROR") return 24; }
+  if (inflateSync(packed).toString() !== text) return 25;
+  // Dictionary option must not share or poison cached streams.
+  const dict = Buffer.from("shared dictionary prefix ");
+  const withDict = deflateSync("shared dictionary prefix payload", { dictionary: dict });
+  if (inflateSync(withDict, { dictionary: dict }).toString() !== "shared dictionary prefix payload") return 26;
+  if (inflateSync(deflateSync(input)).toString() !== text) return 27;
+  // info: true returns { buffer, engine } with ZlibBase instance & bytesWritten.
+  const infoRes = deflateSync(input, { info: true, level: 6 });
+  if (!(infoRes.engine instanceof zlib.Deflate) || infoRes.engine.bytesWritten !== input.length ||
+      inflateSync(infoRes.buffer).toString() !== text) return 28;
+  // Async callback with options and info: true.
+  const asyncInfo = await new Promise((resolve, reject) => {
+    gzip(input, { level: 1, info: true }, (error, result) => {
+      if (error) reject(error);
+      else resolve(result.engine instanceof zlib.Gzip && gunzipSync(result.buffer).toString() === text);
+    });
+  });
+  if (!asyncInfo) return 29;
+  // Large (>64 KiB) output exercises growing native output scratch.
+  const big = Buffer.from("0123456789abcdef".repeat(12000));
+  if (!gunzipSync(gzipSync(big)).equals(big)) return 30;
+  // Empty roundtrips and empty inflate Z_BUF_ERROR.
+  if (gunzipSync(gzipSync("")).length !== 0 || inflateRawSync(deflateRawSync("")).length !== 0) return 31;
+  try { inflateSync(Buffer.alloc(0)); return 32; }
+  catch (error) { if (error.code !== "Z_BUF_ERROR") return 33; }
+  return 42;
 }
 `;
 

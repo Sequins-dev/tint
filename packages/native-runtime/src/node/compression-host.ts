@@ -50,15 +50,24 @@ import {
   ZSTD_getErrorName,
 } from "tint:c/zstd";
 import { memcpy, memcpy$into } from "tint:c/memory";
-import { allocate, release, address, type View } from "tint:ffi";
+import { allocate, release, address, stableBytes, type View } from "tint:ffi";
 import {
   openLibrary,
   registerOptionalLibrary,
   cStringAt,
 } from "tint:ffi/unsafe";
+import { byteStorageData } from "@tint/js-runtime/bytes";
+import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
 import { bytes } from "./fs-syscalls.ts";
 import { adoptNodeBuffer } from "./buffer.ts";
-import { programRealmCore } from "@tint/js-runtime/objects";
+import {
+  exoticSlots,
+  programRealmCore,
+  projectArrayBufferViewRange,
+  typedArrayElementWidth,
+  viewObjectValue,
+  type ProgramRealmCore,
+} from "@tint/js-runtime/objects";
 import {
   codedError,
   codedRangeError,
@@ -146,14 +155,204 @@ function zstdStatus(status: TintZstdResult): number {
 function inflateMode(mode: number): boolean {
   return mode === 2 || mode === 4 || mode === 6 || mode === 7;
 }
-export function openClassic(
+
+// Persistent per-isolate native scratch blocks (non-moving external memory) so
+// repeated sync/stream calls avoid malloc/mmap/munmap churn.
+const maxReusableScratch = 4194304; // 4 MiB
+const initialOutputScratch = 65536; // 64 KiB
+const maxStepOutput = 2147483647; // zlib uInt / int32 cap
+const maxStreamCache = 16;
+
+interface HostState {
+  workspaceBlock: Uint8Array | undefined;
+  workspaceAddr: number;
+  emptyBlock: Uint8Array | undefined;
+  emptyAddr: number;
+  inputScratchBlock: Uint8Array | undefined;
+  inputScratchAddr: number;
+  outputScratchBlock: Uint8Array | undefined;
+  outputScratchAddr: number;
+  outputScratchBusy: boolean;
+  readonly cachedStreamKeys: number[];
+  readonly cachedStreamBlocks: (Uint8Array | undefined)[];
+  stepUsed: number;
+  stepOutput: number;
+  stepEnd: boolean;
+  stepMore: boolean;
+  lastPumpConsumed: number;
+  lastPumpEnded: boolean;
+}
+
+let hostState: HostState | undefined = undefined;
+function stateOf(): HostState {
+  const existing = hostState;
+  if (existing !== undefined) return existing;
+  const created: HostState = {
+    workspaceBlock: undefined,
+    workspaceAddr: 0,
+    emptyBlock: undefined,
+    emptyAddr: 0,
+    inputScratchBlock: undefined,
+    inputScratchAddr: 0,
+    outputScratchBlock: undefined,
+    outputScratchAddr: 0,
+    outputScratchBusy: false,
+    cachedStreamKeys: [],
+    cachedStreamBlocks: [],
+    stepUsed: 0,
+    stepOutput: 0,
+    stepEnd: false,
+    stepMore: false,
+    lastPumpConsumed: 0,
+    lastPumpEnded: false,
+  };
+  hostState = created;
+  return created;
+}
+
+function ensureWorkspace(host: HostState): Uint8Array {
+  const existing = host.workspaceBlock;
+  if (existing !== undefined) return existing;
+  const created = allocate(64);
+  host.workspaceBlock = created;
+  host.workspaceAddr = address(created);
+  return created;
+}
+
+function ensureEmptyAddr(host: HostState): number {
+  if (host.emptyBlock === undefined) {
+    const created = allocate(16);
+    host.emptyBlock = created;
+    host.emptyAddr = address(created);
+  }
+  return host.emptyAddr;
+}
+
+function ensureInputScratch(host: HostState, minBytes: number): Uint8Array {
+  const existing = host.inputScratchBlock;
+  if (existing !== undefined && existing.length >= minBytes) return existing;
+  let size = existing !== undefined ? existing.length : 65536;
+  while (size < minBytes) size *= 2;
+  if (size > maxReusableScratch) size = minBytes;
+  const created = allocate(size);
+  if (existing !== undefined) release(existing);
+  host.inputScratchBlock = created;
+  host.inputScratchAddr = address(created);
+  return created;
+}
+
+function ensureOutputScratch(host: HostState, minBytes: number): Uint8Array {
+  const existing = host.outputScratchBlock;
+  if (existing !== undefined && existing.length >= minBytes) return existing;
+  let size = existing !== undefined ? existing.length : initialOutputScratch;
+  while (size < minBytes) size *= 2;
+  if (size > maxReusableScratch) size = maxReusableScratch;
+  const created = allocate(size);
+  if (existing !== undefined) release(existing);
+  host.outputScratchBlock = created;
+  host.outputScratchAddr = address(created);
+  return created;
+}
+
+function growOutputScratch(
+  host: HostState,
+  buffered: number,
+  targetCap: number,
+  temp: boolean,
+  current: Uint8Array,
+): Uint8Array {
+  let nextCap = current.length * 2;
+  if (nextCap < targetCap) nextCap = targetCap;
+  if (nextCap > maxReusableScratch) nextCap = maxReusableScratch;
+  const next = allocate(nextCap);
+  const nextAddr: number = address(next);
+  if (buffered > 0) memcpy$into(nextAddr, current, buffered);
+  release(current);
+  if (!temp) {
+    host.outputScratchBlock = next;
+    host.outputScratchAddr = nextAddr;
+  }
+  return next;
+}
+
+interface InputSlice {
+  readonly backing: Uint8Array;
+  readonly offset: number;
+  readonly length: number;
+  readonly shared: boolean;
+}
+
+function resolveInputSlice(
+  core: ProgramRealmCore,
+  value: unknown,
+): InputSlice | undefined {
+  if (typeof value === "string") {
+    const encoded = encodeUTF8(value);
+    return {
+      backing: encoded,
+      offset: 0,
+      length: encoded.length,
+      shared: false,
+    };
+  }
+  const view = viewObjectValue(value, core.object);
+  if (view === undefined) return undefined;
+  const slots = exoticSlots(view);
+  const typed = slots.internalTypedArrayData;
+  if (typed !== undefined) {
+    const storage = typed.storage;
+    if (storage.kind === "ordinary") {
+      const data = storage.data;
+      const count = typed.length;
+      if (data !== undefined && count !== undefined) {
+        const byteLength = count * typedArrayElementWidth(typed.kind);
+        const offset = typed.byteOffset;
+        if (offset + byteLength <= data.length)
+          return { backing: data, offset, length: byteLength, shared: false };
+      }
+    }
+  }
+  const range = projectArrayBufferViewRange(view, "seq-cst");
+  if (range !== undefined) {
+    const data = range.bytes;
+    if (data !== undefined)
+      return {
+        backing: data,
+        offset: range.byteOffset,
+        length: range.byteLength,
+        shared: range.kind !== "ordinary",
+      };
+  }
+  const bufferStorage = slots.internalArrayBufferData;
+  if (bufferStorage !== undefined) {
+    const data = byteStorageData(bufferStorage);
+    if (data !== undefined)
+      return { backing: data, offset: 0, length: data.length, shared: false };
+  }
+  return undefined;
+}
+
+function classicCacheKey(
   mode: number,
   window: number,
   level: number,
   memory: number,
   strategy: number,
-  dictionary: unknown,
-): unknown {
+): number {
+  return (
+    (((((mode << 6) | (window + 16)) << 4) | (level + 1)) << 7) |
+    (memory << 3) |
+    strategy
+  );
+}
+
+function initClassicBlock(
+  mode: number,
+  window: number,
+  level: number,
+  memory: number,
+  strategy: number,
+): Uint8Array {
   classic();
   const block = allocate(z_stream.size);
   const stream = z_stream.view(block);
@@ -175,6 +374,82 @@ export function openClassic(
     release(block);
     throw error;
   }
+  return block;
+}
+
+function disposeClassicBlock(mode: number, block: Uint8Array): void {
+  const stream = z_stream.view(block);
+  if (inflateMode(mode)) inflateEnd(stream);
+  else deflateEnd(stream);
+  release(block);
+}
+
+function acquireCachedClassic(
+  host: HostState,
+  mode: number,
+  window: number,
+  level: number,
+  memory: number,
+  strategy: number,
+): Uint8Array {
+  const key = classicCacheKey(mode, window, level, memory, strategy);
+  const keys = host.cachedStreamKeys;
+  const blocks = host.cachedStreamBlocks;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === key) {
+      const existing = blocks[i];
+      if (existing !== undefined) {
+        blocks[i] = undefined;
+        const stream = z_stream.view(existing);
+        const status = inflateMode(mode)
+          ? inflateReset(stream)
+          : deflateReset(stream);
+        if (status === 0) return existing;
+        disposeClassicBlock(mode, existing);
+        break;
+      }
+    }
+  }
+  return initClassicBlock(mode, window, level, memory, strategy);
+}
+
+function returnCachedClassic(
+  host: HostState,
+  mode: number,
+  window: number,
+  level: number,
+  memory: number,
+  strategy: number,
+  block: Uint8Array,
+): void {
+  const key = classicCacheKey(mode, window, level, memory, strategy);
+  const keys = host.cachedStreamKeys;
+  const blocks = host.cachedStreamBlocks;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === key && blocks[i] === undefined) {
+      blocks[i] = block;
+      return;
+    }
+  }
+  if (keys.length < maxStreamCache) {
+    keys.push(key);
+    blocks.push(block);
+    return;
+  }
+  disposeClassicBlock(mode, block);
+}
+
+export function openClassic(
+  mode: number,
+  window: number,
+  level: number,
+  memory: number,
+  strategy: number,
+  dictionary: unknown,
+): unknown {
+  const block = initClassicBlock(mode, window, level, memory, strategy);
+  const inflating = inflateMode(mode);
+  const stream = z_stream.view(block);
   try {
     if (dictionary !== undefined && (!inflating || mode === 6)) {
       const value = bytes(dictionary);
@@ -185,9 +460,7 @@ export function openClassic(
     }
     return adoptNodeBuffer(programRealmCore(), block);
   } catch (error) {
-    if (inflating) inflateEnd(stream);
-    else deflateEnd(stream);
-    release(block);
+    disposeClassicBlock(mode, block);
     throw error;
   }
 }
@@ -252,11 +525,7 @@ export function closeCodec(
   storage: unknown,
 ): void {
   if (mode <= 7) {
-    const block = bytes(storage);
-    const stream = z_stream.view(block);
-    if (inflateMode(mode)) inflateEnd(stream);
-    else deflateEnd(stream);
-    release(block);
+    disposeClassicBlock(mode, bytes(storage));
   } else if (mode === 8) BrotliEncoderDestroyInstance(state);
   else if (mode === 9) BrotliDecoderDestroyInstance(state);
   else if (mode === 10) ZSTD_freeCCtx(state);
@@ -264,29 +533,33 @@ export function closeCodec(
 }
 export function crc32(input: unknown, initial: number): number {
   classic();
-  const data = bytes(input);
-  return data.length === 0 ? initial : checksum(initial, data, data.length);
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  if (slice === undefined) {
+    const data = bytes(input);
+    return data.length === 0 ? initial : checksum(initial, data, data.length);
+  }
+  if (slice.length === 0) return initial;
+  const data =
+    slice.offset === 0 && slice.length === slice.backing.length
+      ? slice.backing
+      : slice.backing.subarray(slice.offset, slice.offset + slice.length);
+  return checksum(initial, data, slice.length);
 }
 
-interface Window {
-  used: number;
-  output: number;
-  end: boolean;
-  more: boolean;
-}
-function classicStep(
+function runClassicStep(
+  host: HostState,
   mode: number,
-  storage: Uint8Array,
+  stream: View<z_stream>,
   input: number,
   available: number,
   output: number,
   capacity: number,
   operation: number,
-  dictionary: unknown,
+  dictionary: Uint8Array | undefined,
   level: number,
   strategy: number,
-): Window {
-  const stream = z_stream.view(storage);
+): void {
   stream.next_in = input;
   stream.avail_in = available;
   stream.next_out = output;
@@ -299,24 +572,33 @@ function classicStep(
         ? inflate(stream, operation)
         : deflate(stream, operation);
   if (status === 2 && dictionary !== undefined) {
-    const data = bytes(dictionary);
-    const set = inflateSetDictionary(stream, data, data.length);
-    if (set !== 0) throw codedError("Bad dictionary", "Z_NEED_DICT", 2);
+    const set = inflateSetDictionary(stream, dictionary, dictionary.length);
+    if (set !== 0) {
+      stream.next_in = 0;
+      stream.next_out = 0;
+      throw codedError("Bad dictionary", "Z_NEED_DICT", 2);
+    }
     status = inflate(stream, operation);
   }
-  if (status === 2) throw codedError("Missing dictionary", "Z_NEED_DICT", 2);
-  if (status !== 0 && status !== 1 && status !== -5)
-    throw zlibError(stream, status, "Zlib error");
-  const result = {
-    used: available - stream.avail_in,
-    output: capacity - stream.avail_out,
-    end: status === 1,
-    more: stream.avail_out === 0,
-  };
+  if (status === 2) {
+    stream.next_in = 0;
+    stream.next_out = 0;
+    throw codedError("Missing dictionary", "Z_NEED_DICT", 2);
+  }
+  if (status !== 0 && status !== 1 && status !== -5) {
+    const error = zlibError(stream, status, "Zlib error");
+    stream.next_in = 0;
+    stream.next_out = 0;
+    throw error;
+  }
+  host.stepUsed = available - stream.avail_in;
+  host.stepOutput = capacity - stream.avail_out;
+  host.stepEnd = status === 1;
+  host.stepMore = stream.avail_out === 0;
   stream.next_in = 0;
   stream.next_out = 0;
-  return result;
 }
+
 export function resetClassic(mode: number, storage: unknown): void {
   const stream = z_stream.view(bytes(storage));
   const status = inflateMode(mode)
@@ -324,17 +606,19 @@ export function resetClassic(mode: number, storage: unknown): void {
     : deflateReset(stream);
   if (status !== 0) throw zlibError(stream, status, "Reset failed");
 }
-function brotliStep(
+
+function runBrotliStep(
+  host: HostState,
   mode: number,
   state: number,
   workspace: Uint8Array,
+  position: number,
   input: number,
   available: number,
   output: number,
   capacity: number,
   operation: number,
-): Window {
-  const position: number = address(workspace);
+): void {
   const a = TintBrotliWindow.view(workspace);
   const b = TintBrotliWindow.view(workspace.subarray(TintBrotliWindow.size));
   a.next = input;
@@ -373,24 +657,25 @@ function brotliStep(
     const name = cStringAt(BrotliDecoderErrorString(error));
     throw codedError("Decompression failed", "ERR_" + name, error);
   }
-  return {
-    used: available - a.available,
-    output: capacity - b.available,
-    end: mode === 8 ? BrotliEncoderIsFinished(state) !== 0 : status === 1,
-    more: mode === 8 ? b.available === 0 : status === 3,
-  };
+  host.stepUsed = available - a.available;
+  host.stepOutput = capacity - b.available;
+  host.stepEnd =
+    mode === 8 ? BrotliEncoderIsFinished(state) !== 0 : status === 1;
+  host.stepMore = mode === 8 ? b.available === 0 : status === 3;
 }
-function zstdStep(
+
+function runZstdStep(
+  host: HostState,
   mode: number,
   state: number,
   workspace: Uint8Array,
+  position: number,
   input: number,
   available: number,
   output: number,
   capacity: number,
   operation: number,
-): Window {
-  const position: number = address(workspace);
+): void {
   const a = ZSTD_inBuffer.view(workspace);
   const b = ZSTD_outBuffer.view(workspace.subarray(ZSTD_inBuffer.size));
   a.src = input;
@@ -405,17 +690,223 @@ function zstdStep(
       ? ZSTD_compressStream2(state, out, position, operation)
       : ZSTD_decompressStream(state, out, position),
   );
-  return {
-    used: a.pos,
-    output: b.pos,
-    end: remaining === 0 && (mode === 11 || operation === 2),
-    more: mode === 10 ? operation !== 0 && remaining !== 0 : b.pos === capacity,
-  };
+  host.stepUsed = a.pos;
+  host.stepOutput = b.pos;
+  host.stepEnd = remaining === 0 && (mode === 11 || operation === 2);
+  host.stepMore =
+    mode === 10 ? operation !== 0 && remaining !== 0 : b.pos === capacity;
 }
 
-// All pointers stored in C are backed by separately allocated, non-moving
-// storage. The input and output windows last for the entire pump. The caller
-// owns the codec until closeCodec, including across separate writes.
+/** Core native pump shared by streaming `codecChunks` and one-shot codecs.
+ * Avoids copying external inputs, reuses persistent native input/output scratch
+ * blocks, and writes directly into a growing native output window so outputs up
+ * to 4 MiB are copied once into the returned Buffer. */
+function pumpCodec(
+  host: HostState,
+  core: ProgramRealmCore,
+  mode: number,
+  state: number,
+  classicStorage: Uint8Array | undefined,
+  slice: InputSlice,
+  operation: number,
+  chunkSize: number,
+  limit: number,
+  dictionaryBytes: Uint8Array | undefined,
+  level: number,
+  strategy: number,
+  member: boolean,
+): unknown {
+  const dataLen = slice.length;
+  const backing = slice.backing;
+  const sliceOffset = slice.offset;
+
+  let inputAddr = 0;
+  let tempInput: Uint8Array | undefined = undefined;
+  if (dataLen === 0) {
+    inputAddr = ensureEmptyAddr(host);
+  } else if (!slice.shared && stableBytes(backing)) {
+    try {
+      inputAddr = address(backing) + sliceOffset;
+    } catch {
+      inputAddr = 0;
+    }
+  }
+  if (inputAddr === 0) {
+    if (dataLen <= maxReusableScratch) {
+      ensureInputScratch(host, dataLen);
+      inputAddr = host.inputScratchAddr;
+    } else {
+      tempInput = allocate(dataLen);
+      inputAddr = address(tempInput);
+    }
+    const source =
+      sliceOffset === 0 && dataLen === backing.length
+        ? backing
+        : backing.subarray(sliceOffset, sliceOffset + dataLen);
+    memcpy$into(inputAddr, source, dataLen);
+  }
+
+  const workspace = mode > 7 ? ensureWorkspace(host) : undefined;
+  const wsAddr = mode > 7 ? host.workspaceAddr : 0;
+
+  let outBlock: Uint8Array;
+  let outAddr: number;
+  let tempOut = false;
+  const initialMin = Math.min(
+    maxReusableScratch,
+    Math.max(initialOutputScratch, chunkSize),
+  );
+  if (!host.outputScratchBusy) {
+    host.outputScratchBusy = true;
+    outBlock = ensureOutputScratch(host, initialMin);
+    outAddr = host.outputScratchAddr;
+  } else {
+    tempOut = true;
+    outBlock = allocate(initialMin);
+    outAddr = address(outBlock);
+  }
+
+  const stream =
+    classicStorage !== undefined ? z_stream.view(classicStorage) : undefined;
+  let chunks: Uint8Array[] | undefined = undefined;
+  let consumed = 0;
+  let total = 0;
+  let buffered = 0;
+  let ended = false;
+
+  try {
+    for (;;) {
+      let availOut = outBlock.length - buffered;
+      if (availOut === 0) {
+        if (outBlock.length < maxReusableScratch && total < limit) {
+          outBlock = growOutputScratch(
+            host,
+            buffered,
+            Math.min(maxReusableScratch, outBlock.length * 2),
+            tempOut,
+            outBlock,
+          );
+          outAddr = tempOut ? address(outBlock) : host.outputScratchAddr;
+          availOut = outBlock.length - buffered;
+        } else {
+          const chunk = new Uint8Array(buffered);
+          memcpy(chunk, outAddr, buffered);
+          if (chunks === undefined) chunks = [chunk];
+          else chunks.push(chunk);
+          buffered = 0;
+          availOut = outBlock.length;
+        }
+      }
+      const remainingLimit = limit - total;
+      let stepCap = availOut;
+      if (remainingLimit < maxStepOutput && stepCap > remainingLimit + 1)
+        stepCap = remainingLimit + 1;
+      if (stepCap > maxStepOutput) stepCap = maxStepOutput;
+      if (stepCap < 1) stepCap = 1;
+
+      const remainingIn = dataLen - consumed;
+      const inCap = remainingIn > maxStepOutput ? maxStepOutput : remainingIn;
+      if (stream !== undefined) {
+        runClassicStep(
+          host,
+          mode,
+          stream,
+          inputAddr + consumed,
+          inCap,
+          outAddr + buffered,
+          stepCap,
+          operation,
+          dictionaryBytes,
+          level,
+          strategy,
+        );
+      } else if (mode <= 9) {
+        if (workspace === undefined) throw "compression workspace invariant";
+        runBrotliStep(
+          host,
+          mode,
+          state,
+          workspace,
+          wsAddr,
+          inputAddr + consumed,
+          inCap,
+          outAddr + buffered,
+          stepCap,
+          operation,
+        );
+      } else {
+        if (workspace === undefined) throw "compression workspace invariant";
+        runZstdStep(
+          host,
+          mode,
+          state,
+          workspace,
+          wsAddr,
+          inputAddr + consumed,
+          inCap,
+          outAddr + buffered,
+          stepCap,
+          operation,
+        );
+      }
+
+      consumed += host.stepUsed;
+      total += host.stepOutput;
+      buffered += host.stepOutput;
+      if (total > limit)
+        throw codedRangeError(
+          "Cannot create a Buffer larger than " + String(limit) + " bytes",
+          "ERR_BUFFER_TOO_LARGE",
+        );
+      ended = host.stepEnd;
+      if (ended && consumed < dataLen) {
+        if (
+          member &&
+          stream !== undefined &&
+          (backing[sliceOffset + consumed] ?? 0) !== 0
+        ) {
+          const resetStatus = inflateMode(mode)
+            ? inflateReset(stream)
+            : deflateReset(stream);
+          if (resetStatus !== 0)
+            throw zlibError(stream, resetStatus, "Reset failed");
+          ended = false;
+          continue;
+        }
+        if (mode === 11) continue; // Zstd accepts concatenated frames.
+      }
+      if (
+        ended ||
+        (!host.stepMore && consumed === dataLen) ||
+        (host.stepUsed === 0 && host.stepOutput === 0)
+      )
+        break;
+    }
+
+    host.lastPumpConsumed = consumed;
+    host.lastPumpEnded = ended;
+
+    const result = new Uint8Array(total);
+    if (chunks === undefined) {
+      if (total > 0) memcpy(result, outAddr, total);
+    } else {
+      let offset = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        if (chunk === undefined) throw "compression chunk invariant";
+        result.set(chunk, offset);
+        offset += chunk.length;
+      }
+      if (buffered > 0) memcpy(result.subarray(offset), outAddr, buffered);
+    }
+    return adoptNodeBuffer(core, result);
+  } finally {
+    if (tempOut) release(outBlock);
+    else host.outputScratchBusy = false;
+    if (tempInput !== undefined) release(tempInput);
+  }
+}
+
 export function codecChunks(
   mode: number,
   state: number,
@@ -430,95 +921,232 @@ export function codecChunks(
   strategy: number,
   member: boolean,
 ): unknown {
-  const data = bytes(input);
+  const host = stateOf();
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  const resolved: InputSlice =
+    slice !== undefined
+      ? slice
+      : {
+          backing: bytes(input),
+          offset: 0,
+          length: bytes(input).length,
+          shared: false,
+        };
+  const classicStorage = mode <= 7 ? bytes(storage) : undefined;
+  const dictBytes = dictionary === undefined ? undefined : bytes(dictionary);
+  const output = pumpCodec(
+    host,
+    core,
+    mode,
+    state,
+    classicStorage,
+    resolved,
+    operation,
+    chunkSize,
+    limit,
+    dictBytes,
+    level,
+    strategy,
+    member,
+  );
   const status = new DataView(bytes(flags).buffer);
-  const block = allocate(Math.max(1, data.length) + chunkSize);
-  const workspace = allocate(64);
-  const base: number = address(block);
-  const output = base + Math.max(1, data.length);
-  const chunks: Uint8Array[] = [];
-  let consumed = 0;
-  let total = 0;
-  let ended = false;
-  try {
-    if (data.length > 0) memcpy$into(base, data, data.length);
-    const classicStorage = mode <= 7 ? bytes(storage) : undefined;
-    for (;;) {
-      const remaining = data.length - consumed;
-      const result =
-        classicStorage !== undefined
-          ? classicStep(
-              mode,
-              classicStorage,
-              base + consumed,
-              remaining,
-              output,
-              chunkSize,
-              operation,
-              dictionary,
-              level,
-              strategy,
-            )
-          : mode <= 9
-            ? brotliStep(
-                mode,
-                state,
-                workspace,
-                base + consumed,
-                remaining,
-                output,
-                chunkSize,
-                operation,
-              )
-            : zstdStep(
-                mode,
-                state,
-                workspace,
-                base + consumed,
-                remaining,
-                output,
-                chunkSize,
-                operation,
-              );
-      consumed += result.used;
-      total += result.output;
-      if (total > limit)
-        throw codedRangeError(
-          "Cannot create a Buffer larger than " + String(limit) + " bytes",
-          "ERR_BUFFER_TOO_LARGE",
-        );
-      if (result.output > 0) {
-        const chunk = new Uint8Array(result.output);
-        memcpy(chunk, output, result.output);
-        chunks.push(chunk);
-      }
-      ended = result.end;
-      if (ended && consumed < data.length) {
-        if (member && (data[consumed] ?? 0) !== 0) {
-          resetClassic(mode, storage);
-          continue;
-        }
-        if (mode === 11) continue; // Zstd accepts concatenated frames.
-      }
-      if (
-        ended ||
-        (!result.more && consumed === data.length) ||
-        (result.used === 0 && result.output === 0)
-      )
-        break;
-    }
-    status.setUint32(0, consumed, true);
-    status.setUint32(4, ended ? 1 : 0, true);
-    const result = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      if (chunk === undefined) throw "compression chunk invariant";
-      result.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return adoptNodeBuffer(programRealmCore(), result);
-  } finally {
-    release(workspace);
-    release(block);
+  status.setUint32(0, host.lastPumpConsumed, true);
+  status.setUint32(4, host.lastPumpEnded ? 1 : 0, true);
+  return output;
+}
+
+/** Direct one-shot classic zlib execution without a Transform shell. Reuses a
+ * per-isolate cached z_stream (via deflateReset/inflateReset) when no
+ * dictionary is specified. Returns undefined if `input` is not a valid ZlibInput. */
+export function oneShotClassic(
+  mode: number,
+  input: unknown,
+  window: number,
+  level: number,
+  memory: number,
+  strategy: number,
+  finishFlush: number,
+  chunkSize: number,
+  limit: number,
+  dictionary: unknown,
+  rejectGarbageAfterEnd: boolean,
+): unknown {
+  const host = stateOf();
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  if (slice === undefined) return undefined;
+
+  const hasDict = dictionary !== undefined;
+  let dictBytes: Uint8Array | undefined = undefined;
+  if (hasDict) {
+    const dictSlice = resolveInputSlice(core, dictionary);
+    if (dictSlice === undefined) dictBytes = bytes(dictionary);
+    else
+      dictBytes =
+        dictSlice.offset === 0 && dictSlice.length === dictSlice.backing.length
+          ? dictSlice.backing
+          : dictSlice.backing.subarray(
+              dictSlice.offset,
+              dictSlice.offset + dictSlice.length,
+            );
   }
+
+  const inflating = inflateMode(mode);
+  const block = hasDict
+    ? initClassicBlock(mode, window, level, memory, strategy)
+    : acquireCachedClassic(host, mode, window, level, memory, strategy);
+  let reusable = !hasDict;
+  try {
+    if (dictBytes !== undefined && (!inflating || mode === 6)) {
+      const stream = z_stream.view(block);
+      const installed = inflating
+        ? inflateSetDictionary(stream, dictBytes, dictBytes.length)
+        : deflateSetDictionary(stream, dictBytes, dictBytes.length);
+      if (installed !== 0) throw zlibError(stream, installed, "Bad dictionary");
+    }
+    const member =
+      mode === 4 ||
+      (mode === 7 &&
+        slice.length > 0 &&
+        (slice.backing[slice.offset] ?? 0) === 31);
+    const output = pumpCodec(
+      host,
+      core,
+      mode,
+      0,
+      block,
+      slice,
+      finishFlush,
+      chunkSize,
+      limit,
+      dictBytes,
+      level,
+      strategy,
+      member,
+    );
+    if (
+      host.lastPumpEnded &&
+      host.lastPumpConsumed < slice.length &&
+      rejectGarbageAfterEnd
+    )
+      throw codedError(
+        "Trailing garbage after compressed stream",
+        "Z_DATA_ERROR",
+        -3,
+      );
+    if (!host.lastPumpEnded && finishFlush === 4)
+      throw codedError("unexpected end of file", "Z_BUF_ERROR", -5);
+    return output;
+  } catch (error) {
+    reusable = false;
+    throw error;
+  } finally {
+    if (reusable)
+      returnCachedClassic(host, mode, window, level, memory, strategy, block);
+    else disposeClassicBlock(mode, block);
+  }
+}
+
+/** Fast path for one-shot classic/Brotli/Zstd calls with default options
+ * (`options === undefined`). Returns undefined if `input` is not a valid ZlibInput. */
+export function oneShotDefault(mode: number, input: unknown): unknown {
+  if (mode <= 7) {
+    const window =
+      mode === 1
+        ? 15
+        : mode === 2
+          ? 0
+          : mode === 3
+            ? 31
+            : mode === 4
+              ? 16
+              : mode === 5 || mode === 6
+                ? -15
+                : 32;
+    return oneShotClassic(
+      mode,
+      input,
+      window,
+      -1,
+      8,
+      0,
+      4,
+      16384,
+      9007199254740991,
+      undefined,
+      false,
+    );
+  }
+  const host = stateOf();
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  if (slice === undefined) return undefined;
+  const state = openCodec(mode);
+  try {
+    const output = pumpCodec(
+      host,
+      core,
+      mode,
+      state,
+      undefined,
+      slice,
+      2,
+      16384,
+      9007199254740991,
+      undefined,
+      -1,
+      0,
+      false,
+    );
+    if (!host.lastPumpEnded)
+      throw codedError("unexpected end of file", "Z_BUF_ERROR", -5);
+    return output;
+  } finally {
+    closeCodec(mode, state, undefined);
+  }
+}
+
+/** Direct one-shot Brotli/Zstd execution with custom options (already applied to `state`). */
+export function oneShotModern(
+  mode: number,
+  state: number,
+  input: unknown,
+  finishFlush: number,
+  chunkSize: number,
+  limit: number,
+  rejectGarbageAfterEnd: boolean,
+): unknown {
+  const host = stateOf();
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  if (slice === undefined) return undefined;
+  const output = pumpCodec(
+    host,
+    core,
+    mode,
+    state,
+    undefined,
+    slice,
+    finishFlush,
+    chunkSize,
+    limit,
+    undefined,
+    -1,
+    0,
+    false,
+  );
+  if (
+    host.lastPumpEnded &&
+    host.lastPumpConsumed < slice.length &&
+    rejectGarbageAfterEnd
+  )
+    throw codedError(
+      "Trailing garbage after compressed stream",
+      "Z_DATA_ERROR",
+      -3,
+    );
+  if (!host.lastPumpEnded && finishFlush === 2)
+    throw codedError("unexpected end of file", "Z_BUF_ERROR", -5);
+  return output;
 }
