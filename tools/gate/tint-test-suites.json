@@ -237,6 +237,7 @@
     "packages/native-runtime/test/reactor-event-loop.test.ts",
     "packages/native-runtime/test/relocation-plan-commit.test.ts",
     "packages/native-runtime/test/relocation-plan-plan.test.ts",
+    "packages/native-runtime/test/value-comparison.test.ts",
     "packages/platform/test/file-service-lifecycle.test.ts",
     "packages/platform/test/native-fs-filesystem.test.ts",
     "packages/platform/test/sync-io-transfers.test.ts",

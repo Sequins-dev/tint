@@ -221,6 +221,16 @@ export async function run(): Promise<number> {
   other.self = other;
   if (!isDeepStrictEqual(cyclic, other) || isDeepStrictEqual({value: -0}, {value: 0})) return 3;
   strictAssert.deepEqual(new Map([[{x:1},new Set([1,2])]]), new Map([[{x:1},new Set([2,1])]]));
+  const largeLeftMap = new Map<number, number>(), largeRightMap = new Map<number, number>();
+  const largeLeftSet = new Set<string>(), largeRightSet = new Set<string>();
+  for (let i = 0; i < 50000; i++) {
+    largeLeftMap.set(i, i);
+    largeRightMap.set(i, i);
+    largeLeftSet.add("k" + i);
+    largeRightSet.add("k" + (49999 - i));
+  }
+  strictAssert.deepStrictEqual(largeLeftMap, largeRightMap);
+  strictAssert.deepStrictEqual(largeLeftSet, largeRightSet);
   strictAssert.partialDeepStrictEqual([1,{a:2,b:3},4], [{a:2},4]);
   strictAssert.partialDeepStrictEqual(Uint8Array.of(1,2,3), Uint8Array.of(2));
   try { equal(1, "1"); return 4; } catch (error) {
