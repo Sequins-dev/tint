@@ -16,13 +16,17 @@ import {
   getObjectValuePropertyOrThrow,
   warmGlobalChain,
   writePropertyCell,
+  viewObjectValue,
+  useDictionaryProperties,
   propertyEpoch,
+  globalConstantEpoch,
   objectFlagDictionary,
   objectFlagGlobalStructure,
   objectFlagUsedAsPrototype,
   throwIfRuntimeError,
   type ErrorRealm,
   type GlobalChainCache,
+  type GlobalConstantEpoch,
   type PropertyEpoch,
   type ScriptPropertyKey,
 } from "../../objects/index.ts";
@@ -434,6 +438,62 @@ export function resolveGlobalChain(
     }
   }
   return current;
+}
+
+/** Verify and watch a top-level classic-script primitive global constant
+ * (`var STATE_HELD = 4`). Sets `cell.watchState |= 1` and
+ * `objectFlagGlobalStructure` so any future mutation, deletion,
+ * `defineProperty`, or global lexical shadowing bumps
+ * `globalConstantEpoch.value`. Arms `site.constEpoch = globalConstantEpoch.value`
+ * once all `totalCount` watched constants in the script have been verified
+ * cleanly. */
+export function watchGlobalConstant(
+  global: GlobalEnvironment<ScriptPropertyKey, unknown>,
+  name: string,
+  expected: unknown,
+  site: GlobalConstantEpoch,
+  totalCount: number,
+): void {
+  if (site.constEpoch === -2) return;
+  const globalObj = global.object;
+  if (
+    findBinding<unknown>(global.lexical, name) !== undefined ||
+    globalObj.internalMethods !== undefined ||
+    globalObj.internalRareSlots?.internalDataAliases !== undefined
+  ) {
+    site.constEpoch = -2;
+    return;
+  }
+  if ((globalObj.internalFlags & objectFlagDictionary) === 0)
+    useDictionaryProperties<ScriptPropertyKey, unknown>(globalObj);
+  const cell = ordinaryGetOwnProperty<ScriptPropertyKey, unknown>(
+    globalObj,
+    global.keyForName(name),
+  );
+  if (
+    cell === undefined ||
+    cell.accessor ||
+    !global.hooks.sameValue(cell.value, expected)
+  ) {
+    site.constEpoch = -2;
+    return;
+  }
+  const watchState = cell.watchState ?? 0;
+  if (watchState >= 8) {
+    site.constEpoch = -2;
+    return;
+  }
+  if ((globalObj.internalFlags & objectFlagGlobalStructure) === 0)
+    globalObj.internalFlags |= objectFlagGlobalStructure;
+  if ((watchState & 1) === 0) cell.watchState = watchState | 1;
+  const epoch = globalConstantEpoch.value;
+  if (site.watchedCount === 0) site.watchEpoch = epoch;
+  else if (site.watchEpoch !== epoch) {
+    site.constEpoch = -2;
+    return;
+  }
+  site.watchedCount = site.watchedCount + 1;
+  if (site.watchedCount === totalCount) site.constEpoch = epoch;
 }
 export function getIdentifierValue<Key, Value>(
   start: EnvironmentScope<Key, Value>,

@@ -214,6 +214,7 @@ export function scriptRuntimeImports(
               "warmCallDispatch",
               "readCallCallee",
               "readCallEntry",
+              "createGlobalConstantEpoch",
               "createNativeSourceFunction",
               "markForwardingConstructor",
               "createSourceInstance",
@@ -435,6 +436,9 @@ export function scriptRuntimeImports(
         "cachedDirectGlobalIdentifierCell",
         ...(usesGlobalChains || declarations === "all"
           ? ["resolveGlobalChain"]
+          : []),
+        ...(usesNativeScriptCalls || declarations === "all"
+          ? ["watchGlobalConstant"]
           : []),
         "getBindingReference",
         "getBindingReferenceForTypeof",

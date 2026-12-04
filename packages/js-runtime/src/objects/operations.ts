@@ -514,6 +514,11 @@ export interface PropertyEpoch {
   value: number;
 }
 export const propertyEpoch: PropertyEpoch = { value: 1 };
+/** Shared epoch bumped ONLY when a watched global constant binding, a watched
+ * constant root object, or a global lexical scope changes. Isolated from
+ * `propertyEpoch` so unrelated prototype definitions or new global `var`s in
+ * later scripts never disarm an earlier script's watched constant fold. */
+export const globalConstantEpoch: PropertyEpoch = { value: 1 };
 /** Inline entries per site for own reads and stores (IR property-load /
  * property-store `entries`). */
 export const propertyCacheEntries = 4;
@@ -1328,6 +1333,9 @@ export function ordinaryDefineOwnProperty<Key, Value>(
     }
     useDictionaryProperties<Key, Value>(object);
     ensureProperties<Key, Value>(object).set(key, descriptor);
+    const currentWatch = current === undefined ? undefined : current.watchState;
+    if (currentWatch !== undefined && (currentWatch & 1) !== 0)
+      globalConstantEpoch.value++;
     noteStructureChange<Key, Value>(object);
     return "accepted";
   }
@@ -1366,6 +1374,9 @@ export function ordinaryDefineOwnProperty<Key, Value>(
         current === undefined || (update.fields & valueField) !== 0,
       );
     ensureProperties<Key, Value>(object).set(key, descriptor);
+    const currentWatch = current === undefined ? undefined : current.watchState;
+    if (currentWatch !== undefined && (currentWatch & 1) !== 0)
+      globalConstantEpoch.value++;
     noteStructureChange<Key, Value>(object);
     if (aliases !== undefined && alias !== undefined) {
       if (descriptor.accessor) aliases.delete(key);
@@ -1714,10 +1725,33 @@ export function createGlobalChainCache(): GlobalChainCache {
     chainInvalidations: 0,
   };
 }
+/** Shared per-script epoch record for watched top-level classic-script
+ * primitive constants (`STATE_HELD = 4`, `Direction.FORWARD = 1`). Starts
+ * disarmed (`constEpoch = -1`) until every watched constant initializer has
+ * executed and verified cleanly; any subsequent mutation, deletion,
+ * `defineProperty`, or global lexical shadowing bumps
+ * `globalConstantEpoch.value`, invalidating `constEpoch === constEpochRef.value`
+ * in one check. */
+export interface GlobalConstantEpoch {
+  readonly constEpochRef: PropertyEpoch;
+  constEpoch: number;
+  watchedCount: number;
+  watchEpoch: number;
+}
+export function createGlobalConstantEpoch(): GlobalConstantEpoch {
+  return {
+    constEpochRef: globalConstantEpoch,
+    constEpoch: -1,
+    watchedCount: 0,
+    watchEpoch: -1,
+  };
+}
 /** Advance the shared prototype/global-structure epoch (called on global
- * lexical declaration/deletion so `GlobalChainCache` invalidates immediately). */
+ * lexical declaration/deletion so `GlobalChainCache` and `GlobalConstantEpoch`
+ * invalidate immediately). */
 export function bumpPropertyEpoch(): void {
   propertyEpoch.value++;
+  globalConstantEpoch.value++;
 }
 /** A 2-entry per-site cache mapping fast-mode `ScriptShape`s to packed 4-bit
  * inline slot indices (`0..7`) for up to 8 own data properties of an object. */
@@ -2052,6 +2086,9 @@ export function ordinaryDeleteProperty<Key, Value>(
     rare === undefined ? undefined : rare.internalPropertyContract;
   if (contract !== undefined && !contract.canDelete(key)) return false;
   if (properties !== undefined) properties.delete(key);
+  const deletedWatch = descriptor.watchState;
+  if (deletedWatch !== undefined && (deletedWatch & 1) !== 0)
+    globalConstantEpoch.value++;
   noteStructureChange<Key, Value>(object);
   const aliases = rare === undefined ? undefined : rare.internalDataAliases;
   if (aliases !== undefined) aliases.delete(key);
@@ -2238,6 +2275,7 @@ export function writePropertyCell<Value>(
   if (state !== undefined && (state & 1) !== 0) {
     cell.watchState = state + 1;
     propertyEpoch.value++;
+    globalConstantEpoch.value++;
   }
 }
 

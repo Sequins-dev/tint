@@ -163,6 +163,17 @@ export interface InlineEmitterContext {
     strictMode?: boolean,
     dirtyFlagName?: string,
   ) => Expression | undefined;
+  readonly lookupWatchedConstant?:
+    | ((expr: Expression) =>
+        | {
+            readonly expr: Expression;
+            readonly isNumber: boolean;
+            readonly rootName: string;
+          }
+        | undefined)
+    | undefined;
+  readonly watchedConstValid?: ((span: Span) => Expression) | undefined;
+  readonly watchedConstInvalid?: ((span: Span) => Expression) | undefined;
   readonly emitFallbackCall: (
     out: Statement[],
     callee: Expression,
@@ -5308,6 +5319,33 @@ function emitSingleCandidate(
   }
   declareBodyLocals(cand.body);
 
+  let watchedConstGuarded = false;
+  function emitWatchedGuard(out: Statement[], span: Span): void {
+    const invalid = ctx.watchedConstInvalid;
+    if (invalid === undefined || committed || watchedConstGuarded) return;
+    out.push(ifStmt(invalid(span), breakTo(bailLabel, span), undefined, span));
+    if (localCondDepth === 0 && !sawConditionalReturn)
+      watchedConstGuarded = true;
+  }
+
+  function isPrimitiveLiteralExpr(expr: Expression): boolean {
+    const raw = unwrapGroup(expr);
+    if (
+      raw.kind === "number" ||
+      raw.kind === "boolean" ||
+      raw.kind === "string" ||
+      raw.kind === "null"
+    )
+      return true;
+    if (
+      raw.kind === "unary" &&
+      raw.operator === "-" &&
+      unwrapGroup(raw.operand).kind === "number"
+    )
+      return true;
+    return false;
+  }
+
   function emitIntoTemp(
     out: Statement[],
     expr: Expression,
@@ -5315,6 +5353,16 @@ function emitSingleCandidate(
   ): Expression {
     const name = ctx.freshName("$it");
     out.push(constVar(name, expr, span, namedType("unknown", span)));
+    return ident(name, span);
+  }
+
+  function emitIntoNumberTemp(
+    out: Statement[],
+    expr: Expression,
+    span: Span,
+  ): Expression {
+    const name = ctx.freshName("$itn");
+    out.push(constVar(name, expr, span, namedType("number", span)));
     return ident(name, span);
   }
 
@@ -6377,6 +6425,7 @@ function emitSingleCandidate(
               committed ? icCleanName : undefined,
             );
             if (cached !== undefined) {
+              if (isPrimitiveLiteralExpr(cached)) return cached;
               if (localCondDepth === 0 && !sawConditionalReturn) {
                 const name = hoistReadVar(out, "$igc", cached, expr);
                 globalChainReads.set(chainKey, name);
@@ -6706,6 +6755,146 @@ function emitSingleCandidate(
               isNullishLiteralExpr(expr.left))
           ) {
             return bool(expr.operator === "!=", expr);
+          }
+          const lookupWatched = ctx.lookupWatchedConstant;
+          const checkWatched = ctx.watchedConstValid;
+          const watchedR =
+            lookupWatched !== undefined ? lookupWatched(expr.right) : undefined;
+          if (
+            watchedR !== undefined &&
+            watchedR.isNumber &&
+            !locals.has(watchedR.rootName)
+          ) {
+            const isNeq = expr.operator === "!=";
+            if (!committed && ctx.watchedConstInvalid !== undefined) {
+              const leftVal = emitExpr(out, expr.left);
+              if (leftVal === undefined) return undefined;
+              emitWatchedGuard(out, expr);
+              if (isKnownNumberExpr(expr.left)) {
+                return bin(isNeq ? "!==" : "===", leftVal, watchedR.expr, expr);
+              }
+              const lt = emitIntoTemp(out, leftVal, expr.left);
+              out.push(
+                ifStmt(
+                  un("!", typeofIs(lt, "number", expr), expr),
+                  breakTo(bailLabel, expr),
+                  undefined,
+                  expr,
+                ),
+              );
+              return bin(
+                isNeq ? "!==" : "===",
+                asNumber(lt, expr),
+                watchedR.expr,
+                expr,
+              );
+            }
+            if (committed && checkWatched !== undefined) {
+              const leftVal = emitExpr(out, expr.left);
+              if (leftVal === undefined) return undefined;
+              const lt = emitIntoTemp(out, leftVal, expr.left);
+              const eqName = ctx.freshName("$ieq");
+              out.push(
+                letVar(
+                  eqName,
+                  bool(false, expr),
+                  expr,
+                  namedType("boolean", expr),
+                ),
+              );
+              const litR = watchedR.expr;
+              const fastLoose = fallbackLooseEqualExpr(ctx, lt, litR, expr);
+              const fastLooseBlock = blockOf(
+                [
+                  assignStmt(icCleanName, bool(false, expr), expr),
+                  assignStmt(
+                    eqName,
+                    isNeq ? un("!", fastLoose, expr) : fastLoose,
+                    expr,
+                  ),
+                ],
+                expr,
+              );
+              let fastNonNum: Statement = fastLooseBlock;
+              if (!ctx.htmlDDAObjects) {
+                ctx.markExcludesHTMLDDA();
+                fastNonNum = ifStmt(
+                  isNullishExpr(lt, expr),
+                  assignStmt(eqName, bool(isNeq, expr), expr),
+                  fastLooseBlock,
+                  expr,
+                );
+              }
+              const fastOut: Statement[] = [
+                ifStmt(
+                  typeofIs(lt, "number", expr),
+                  assignStmt(
+                    eqName,
+                    bin(isNeq ? "!==" : "===", lt, litR, expr),
+                    expr,
+                  ),
+                  fastNonNum,
+                  expr,
+                ),
+              ];
+              const slowOut: Statement[] = [];
+              const rightVal = emitExpr(slowOut, expr.right);
+              if (rightVal === undefined) return undefined;
+              const rt = emitIntoTemp(slowOut, rightVal, expr.right);
+              const slowLoose = fallbackLooseEqualExpr(ctx, lt, rt, expr);
+              slowOut.push(
+                assignStmt(icCleanName, bool(false, expr), expr),
+                assignStmt(
+                  eqName,
+                  isNeq ? un("!", slowLoose, expr) : slowLoose,
+                  expr,
+                ),
+              );
+              out.push(
+                ifStmt(
+                  checkWatched(expr),
+                  blockOf(fastOut, expr),
+                  blockOf(slowOut, expr),
+                  expr,
+                ),
+              );
+              return ident(eqName, expr);
+            }
+          }
+        }
+        if (!committed && isArithmeticBinary(expr.operator)) {
+          const lookupArithWatched = ctx.lookupWatchedConstant;
+          const watchedArithR =
+            lookupArithWatched !== undefined &&
+            ctx.watchedConstInvalid !== undefined
+              ? lookupArithWatched(expr.right)
+              : undefined;
+          if (
+            watchedArithR !== undefined &&
+            watchedArithR.isNumber &&
+            !locals.has(watchedArithR.rootName)
+          ) {
+            const leftVal = emitExpr(out, expr.left);
+            if (leftVal === undefined) return undefined;
+            emitWatchedGuard(out, expr);
+            if (isKnownNumberExpr(expr.left)) {
+              return bin(expr.operator, leftVal, watchedArithR.expr, expr);
+            }
+            const lt = emitIntoTemp(out, leftVal, expr.left);
+            out.push(
+              ifStmt(
+                un("!", typeofIs(lt, "number", expr), expr),
+                breakTo(bailLabel, expr),
+                undefined,
+                expr,
+              ),
+            );
+            return bin(
+              expr.operator,
+              asNumber(lt, expr),
+              watchedArithR.expr,
+              expr,
+            );
           }
         }
         const left = emitExpr(out, expr.left);
@@ -7113,28 +7302,107 @@ function emitSingleCandidate(
           const obj = emitExpr(out, target.object);
           if (obj === undefined) return undefined;
           const objTemp = emitIntoTemp(out, obj, target.object);
-          const rhs = emitExpr(out, expr.value);
-          if (rhs === undefined) return undefined;
-          const rhsTemp = emitIntoTemp(out, rhs, expr.value);
           if (committed) {
-            emitCommittedPropertyWrite(
+            const lookupWatched = ctx.lookupWatchedConstant;
+            const checkWatched = ctx.watchedConstValid;
+            const watchedRhs =
+              lookupWatched !== undefined && checkWatched !== undefined
+                ? lookupWatched(expr.value)
+                : undefined;
+            if (
+              watchedRhs !== undefined &&
+              checkWatched !== undefined &&
+              !locals.has(watchedRhs.rootName)
+            ) {
+              const resName = ctx.freshName("$iwc");
+              out.push(
+                letVar(
+                  resName,
+                  ident("undefined", expr),
+                  expr,
+                  namedType("unknown", expr),
+                ),
+              );
+              const fastOut: Statement[] = [];
+              emitCommittedPropertyWrite(
+                fastOut,
+                objTemp,
+                target.property,
+                watchedRhs.expr,
+                target,
+                target.object,
+              );
+              fastOut.push(assignStmt(resName, watchedRhs.expr, expr));
+              const slowOut: Statement[] = [];
+              const dynRhs = emitExpr(slowOut, expr.value);
+              if (dynRhs === undefined) return undefined;
+              const dynTemp = emitIntoTemp(slowOut, dynRhs, expr.value);
+              emitCommittedPropertyWrite(
+                slowOut,
+                objTemp,
+                target.property,
+                dynTemp,
+                target,
+                target.object,
+              );
+              slowOut.push(assignStmt(resName, dynTemp, expr));
+              out.push(
+                ifStmt(
+                  checkWatched(expr),
+                  blockOf(fastOut, expr),
+                  blockOf(slowOut, expr),
+                  expr,
+                ),
+              );
+              return ident(resName, expr);
+            }
+          }
+          if (!committed) {
+            const lookupWatched = ctx.lookupWatchedConstant;
+            const watchedRhs =
+              lookupWatched !== undefined &&
+              ctx.watchedConstInvalid !== undefined
+                ? lookupWatched(expr.value)
+                : undefined;
+            if (watchedRhs !== undefined && !locals.has(watchedRhs.rootName)) {
+              emitWatchedGuard(out, expr);
+              emitStagedPropertyStore(
+                out,
+                objTemp,
+                watchedRhs.expr,
+                target.object,
+                target.property,
+                target,
+                allowNestedMutation,
+              );
+              return watchedRhs.expr;
+            }
+            const rhs = emitExpr(out, expr.value);
+            if (rhs === undefined) return undefined;
+            const rhsTemp = isKnownNumberExpr(expr.value)
+              ? emitIntoNumberTemp(out, rhs, expr.value)
+              : emitIntoTemp(out, rhs, expr.value);
+            emitStagedPropertyStore(
               out,
               objTemp,
-              target.property,
               rhsTemp,
-              target,
               target.object,
+              target.property,
+              target,
+              allowNestedMutation,
             );
             return rhsTemp;
           }
-          emitStagedPropertyStore(
+          const rhs = emitExpr(out, expr.value);
+          if (rhs === undefined) return undefined;
+          const rhsTemp = emitIntoTemp(out, rhs, expr.value);
+          emitCommittedPropertyWrite(
             out,
             objTemp,
-            rhsTemp,
-            target.object,
             target.property,
+            rhsTemp,
             target,
-            allowNestedMutation,
+            target.object,
           );
           return rhsTemp;
         }

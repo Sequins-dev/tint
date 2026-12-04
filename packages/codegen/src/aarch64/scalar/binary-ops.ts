@@ -182,6 +182,37 @@ export function emitBinaryOp(
       if (blockBitTest !== undefined && op.id === comparisonValue) {
         materializeInteger(blockBitTest.source);
         const rn = wordOperand(blockBitTest.source, 9);
+        const term = b.terminator;
+        if (
+          blockBitTest.bit !== undefined &&
+          blockDiamond === undefined &&
+          term.kind === "branch"
+        ) {
+          const zeroIsTrue = op.operator === "===" || op.operator === "==";
+          const bit = blockBitTest.bit;
+          if (term.consequent === nextBlock) {
+            branch(
+              { op: zeroIsTrue ? "tbnz" : "tbz", rt: rn, bit },
+              fn.id,
+              term.alternate,
+            );
+          } else if (term.alternate === nextBlock) {
+            branch(
+              { op: zeroIsTrue ? "tbz" : "tbnz", rt: rn, bit },
+              fn.id,
+              term.consequent,
+            );
+          } else {
+            branch(
+              { op: zeroIsTrue ? "tbz" : "tbnz", rt: rn, bit },
+              fn.id,
+              term.consequent,
+            );
+            branch({ op: "b" }, fn.id, term.alternate);
+          }
+          comparisonBranch = "emitted";
+          break;
+        }
         emit({
           op: "ands-imm",
           width: 32,

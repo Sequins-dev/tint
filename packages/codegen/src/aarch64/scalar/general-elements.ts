@@ -1,3 +1,4 @@
+import { encodeFloat64 } from "@tint/foundation/binary/bytes";
 import {
   nativeArrayDataOffset,
   nativeArrayInlineOffset,
@@ -9,7 +10,10 @@ import {
   type RecordLayout,
   type ScalarType,
 } from "@tint/ir/scalar";
-import type { Instruction as MachineInstruction } from "../isa.ts";
+import {
+  float64Immediate,
+  type Instruction as MachineInstruction,
+} from "../isa.ts";
 
 export interface DirectGeneralTargetPlanContext {
   readonly block: Block;
@@ -1537,6 +1541,7 @@ export interface GeneralEqualSpecializedContext {
     instruction: MachineInstruction,
   ) => void;
   readonly imm: (rd: number, value: number) => void;
+  readonly imm64?: ((rd: number, lo: number, hi: number) => void) | undefined;
   readonly generalPair: (first: number, offset: number, load: boolean) => void;
   readonly valueOffset: (id: number) => number;
   readonly rawValue: (target: number, id: number) => void;
@@ -1546,6 +1551,7 @@ export interface GeneralEqualSpecializedContext {
   readonly stringEqual: () => void;
   readonly saveRaw: (source: number, id: number) => void;
   readonly clearStackWords: () => void;
+  readonly branchFalse?: (() => void) | undefined;
 }
 
 /** Emits specialized AArch64 code for `general-equal` when at least one
@@ -1561,12 +1567,14 @@ export function emitSpecializedGeneralEqual(
   rightTag: number | undefined,
   knownPayloadId?: number,
   compareForBranch?: boolean,
+  knownNumberConstant?: number,
 ): boolean {
   const {
     instructionCount,
     emit,
     patchInstruction,
     imm,
+    imm64,
     generalPair,
     valueOffset,
     rawValue,
@@ -1576,6 +1584,7 @@ export function emitSpecializedGeneralEqual(
     stringEqual,
     saveRaw,
     clearStackWords,
+    branchFalse,
   } = ctx;
   if (leftTag !== undefined && rightTag !== undefined) {
     if (leftTag !== rightTag) {
@@ -1666,6 +1675,95 @@ export function emitSpecializedGeneralEqual(
     saveRaw(9, opId);
     return false;
   }
+  if (knownTag === 1) {
+    if (
+      knownNumberConstant !== undefined &&
+      Number.isNaN(knownNumberConstant)
+    ) {
+      if (compareForBranch === true && branchFalse !== undefined) {
+        imm(9, 0);
+        emit({
+          op: "sub-imm",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          immediate: 1,
+          shift: 0,
+          setFlags: true,
+        });
+        return true;
+      }
+      imm(9, 0);
+      saveRaw(9, opId);
+      return false;
+    }
+    const loadKnownIntoD1 = (
+      numConst: number | undefined,
+      payloadId: number | undefined,
+      emitImm64: ((rd: number, lo: number, hi: number) => void) | undefined,
+    ): void => {
+      if (numConst !== undefined) {
+        if (numConst === 0) {
+          emit({ op: "fmov-d-x", rd: 1, rn: "zr" });
+          return;
+        }
+        const imm8 = float64Immediate(numConst);
+        if (imm8 !== undefined) {
+          emit({ op: "fmov-d-imm", rd: 1, imm8 });
+          return;
+        }
+        if (emitImm64 !== undefined) {
+          const bits = encodeFloat64(numConst);
+          emitImm64(11, bits.lo, bits.hi);
+          emit({ op: "fmov-d-x", rd: 1, rn: 11 });
+          return;
+        }
+      }
+      if (payloadId !== undefined) {
+        floatLoad(1, payloadId, 0);
+      } else {
+        floatLoad(1, knownId, 8);
+      }
+    };
+    generalPair(9, valueOffset(otherId), true);
+    emit({
+      op: "sub-imm",
+      width: 64,
+      rd: "zr",
+      rn: 9,
+      immediate: 1,
+      shift: 0,
+      setFlags: true,
+    });
+    if (compareForBranch === true && branchFalse !== undefined) {
+      branchFalse();
+      emit({ op: "fmov-d-x", rd: 0, rn: 10 });
+      loadKnownIntoD1(knownNumberConstant, knownPayloadId, imm64);
+      emit({ op: "fcmp", rn: 0, rm: 1 });
+      return true;
+    }
+    const mismatch = instructionCount();
+    emit({ op: "b.cond", condition: "ne", displacement: 0 });
+    emit({ op: "fmov-d-x", rd: 0, rn: 10 });
+    loadKnownIntoD1(knownNumberConstant, knownPayloadId, imm64);
+    emit({ op: "fcmp", rn: 0, rm: 1 });
+    emit({ op: "cset", rd: 9, condition: "eq" });
+    const done = instructionCount();
+    emit({ op: "b", displacement: 0 });
+    patchInstruction(mismatch, {
+      op: "b.cond",
+      condition: "ne",
+      displacement: (instructionCount() - mismatch) * 4,
+    });
+    imm(9, 0);
+    patchInstruction(done, {
+      op: "b",
+      displacement: (instructionCount() - done) * 4,
+    });
+    clearStackWords();
+    saveRaw(9, opId);
+    return false;
+  }
   rawValue(9, otherId);
   emit({
     op: "sub-imm",
@@ -1678,16 +1776,9 @@ export function emitSpecializedGeneralEqual(
   });
   const mismatch = instructionCount();
   emit({ op: "b.cond", condition: "ne", displacement: 0 });
-  if (knownTag === 1) {
-    floatLoad(0, otherId, 8);
-    floatLoad(1, knownId, 8);
-    emit({ op: "fcmp", rn: 0, rm: 1 });
-    emit({ op: "cset", rd: 9, condition: "eq" });
-  } else {
-    rawLoad(9, valueOffset(otherId) + 8);
-    rawLoad(10, valueOffset(knownId) + 8);
-    stringEqual();
-  }
+  rawLoad(9, valueOffset(otherId) + 8);
+  rawLoad(10, valueOffset(knownId) + 8);
+  stringEqual();
   const done = instructionCount();
   emit({ op: "b", displacement: 0 });
   patchInstruction(mismatch, {
