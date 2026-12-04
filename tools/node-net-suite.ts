@@ -410,9 +410,10 @@ export async function run(): Promise<number> {
 
 export const m4p2HttpMixedSource = `
 import http, { Agent, createServer, get, request, validateHeaderName, validateHeaderValue } from "node:http";
-import { connect } from "node:net";
+import { connect, createServer as createNetServer } from "node:net";
 import { once } from "node:events";
 import { Buffer } from "node:buffer";
+import { Writable } from "node:stream";
 
 async function wire(port: number, request: string): Promise<string> {
   const socket = connect({ host: "127.0.0.1", port });
@@ -522,7 +523,492 @@ export async function run(): Promise<number> {
   const closed = once(server, "close");
   server.close();
   await closed;
+  const parity = await checkHttpParity();
+  if (parity !== 0) return parity;
   return 42;
+}
+
+async function checkHttpParity(): Promise<number> {
+  const isNode24 =
+    typeof process !== "undefined" &&
+    typeof process.versions?.node === "string" &&
+    process.versions.node.startsWith("24.");
+  // H1, H3, H4, H9, H24: headers proto, implicit headers, ERR_HTTP_HEADERS_SENT, close ordering, leading CRLF/LF.
+  let h1Ok = false;
+  let h3Ok = false;
+  let h4Ok = false;
+  const h9Events: string[] = [];
+  let h9FinishOk = false;
+  let h9CloseOk = false;
+  let keepAliveCloses = 0;
+  let activeMode = "";
+  const srv = createServer((req, res) => {
+    if (req.url === "/h1-h3-h4") {
+      h1Ok =
+        Object.getPrototypeOf(req.headers) === Object.prototype &&
+        typeof req.headers.hasOwnProperty === "function" &&
+        req.headers.hasOwnProperty("host") === true &&
+        (isNode24 || Object.getPrototypeOf(req.headersDistinct) === null) &&
+        Object.getPrototypeOf(res.getHeaders()) === null;
+      res.setHeader("X-A", ["1", "2"]);
+      res.end("hello", () => {
+        h3Ok =
+          res.getHeaderNames().join(",") === "x-a" &&
+          res.getHeader("content-length") === undefined &&
+          res.getHeader("date") === undefined &&
+          res.getHeader("connection") === undefined &&
+          res.getHeader("keep-alive") === undefined;
+        const msgs: string[] = [];
+        for (const fn of [
+          () => res.setHeader("X-B", "1"),
+          () => res.removeHeader("X-A"),
+          () => res.appendHeader("X-A", "3"),
+          () => res.writeHead(200),
+        ]) {
+          try { fn(); } catch (e) { msgs.push(e.code + ":" + e.message); }
+        }
+        h4Ok =
+          msgs[0] === "ERR_HTTP_HEADERS_SENT:Cannot set headers after they are sent to the client" &&
+          msgs[1] === "ERR_HTTP_HEADERS_SENT:Cannot remove headers after they are sent to the client" &&
+          msgs[2] === "ERR_HTTP_HEADERS_SENT:Cannot append headers after they are sent to the client" &&
+          msgs[3] === "ERR_HTTP_HEADERS_SENT:Cannot write headers after they are sent to the client";
+      });
+    } else if (req.url === "/close-header") {
+      res.setHeader("Connection", "close");
+      res.end("bye");
+    } else if (req.url === "/h9") {
+      req.on("end", () => h9Events.push("s-req-end"));
+      req.on("close", () => h9Events.push("s-req-close"));
+      res.on("finish", () => {
+        h9FinishOk = res.socket === null && !res.destroyed && !res.closed;
+        h9Events.push("s-res-finish");
+      });
+      res.on("close", () => {
+        h9CloseOk = res.socket === null && res.destroyed && res.closed;
+        h9Events.push("s-res-close");
+      });
+      req.resume();
+      setTimeout(() => res.end("x"), 10);
+    } else if (req.url === "/ka") {
+      res.on("close", () => { keepAliveCloses++; });
+      res.end("ok");
+    } else if (req.url === "/a" || req.url === "/b" || req.url === "/lf") {
+      req.resume();
+      req.on("end", () => res.end("u=" + req.url));
+    } else if (req.url === "/expect-ok") {
+      h9Events.push("s-expect");
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (d) => { body += d; });
+      req.on("end", () => res.end(body));
+    } else if (req.url === "/hang") {
+      req.resume();
+      // Intentionally never respond for H17 timeout/abort checks.
+    } else if (activeMode === "h22-with-err" || activeMode === "h22-no-err") {
+      req.on("data", () => h9Events.push("data"));
+      req.on("aborted", () => h9Events.push("aborted"));
+      if (activeMode === "h22-with-err") {
+        req.on("error", (e) => h9Events.push("error:" + e.code + ":" + e.message));
+      }
+      req.on("close", () => h9Events.push("req-close"));
+      res.on("close", () => h9Events.push("res-close"));
+    } else {
+      res.end("default");
+    }
+  });
+  srv.on("checkContinue", (req, res) => {
+    if (req.url === "/expect-417") {
+      res.writeHead(417);
+      res.end("rejected");
+    } else {
+      res.writeContinue();
+      srv.emit("request", req, res);
+    }
+  });
+  let serverLateGot = "";
+  let serverLateDone: (() => void) | undefined;
+  let serverPipeGot = "";
+  let serverPipeDone: (() => void) | undefined;
+  let connectLateGot = "";
+  let connectLateDone: (() => void) | undefined;
+  srv.on("upgrade", (req, socket, head) => {
+    if (req.url === "/late-server") {
+      serverLateGot += "head(" + head.length + ")";
+      socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: x\\r\\nConnection: Upgrade\\r\\n\\r\\n");
+      setTimeout(() => {
+        socket.on("data", (d) => { serverLateGot += d.toString(); });
+        socket.on("end", () => { socket.end(); serverLateDone?.(); });
+      }, 60);
+    } else if (req.url === "/late-client") {
+      socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: x\\r\\nConnection: Upgrade\\r\\n\\r\\n");
+      setTimeout(() => {
+        socket.end("from-server");
+      }, 10);
+    } else if (req.url === "/late-pipe") {
+      socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: x\\r\\nConnection: Upgrade\\r\\n\\r\\n");
+      setTimeout(() => {
+        const sink = new Writable({
+          write(chunk, _enc, done) {
+            serverPipeGot += Buffer.from(chunk).toString("utf8");
+            done();
+          },
+        });
+        sink.on("finish", () => { socket.end(); serverPipeDone?.(); });
+        socket.pipe(sink);
+      }, 60);
+    }
+  });
+  srv.on("connect", (_req, socket, head) => {
+    connectLateGot += "head(" + head.length + ")";
+    socket.write("HTTP/1.1 200 Connection Established\\r\\n\\r\\n");
+    setTimeout(() => {
+      socket.on("data", (d) => { connectLateGot += d.toString(); });
+      socket.on("end", () => { socket.end(); connectLateDone?.(); });
+    }, 60);
+  });
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  const port: number = srv.address().port;
+  let result = 0;
+  try {
+    result = await runSrvChecks();
+  } finally {
+    const srvClosed = once(srv, "close");
+    srv.close();
+    srv.closeAllConnections();
+    await srvClosed;
+  }
+  if (result !== 0) return result;
+  return await runRawChecks();
+
+  async function runSrvChecks(): Promise<number> {
+
+  // Run H1/H3/H4
+  {
+    const req = get({ host: "127.0.0.1", port, path: "/h1-h3-h4", agent: false });
+    const [res] = await once(req, "response");
+    if (Object.getPrototypeOf(res.headers) !== Object.prototype) return 20;
+    if (typeof res.headers.hasOwnProperty !== "function") return 21;
+    if (!isNode24 && Object.getPrototypeOf(res.headersDistinct) !== null) return 22;
+    let body = "";
+    res.setEncoding("utf8");
+    for await (const c of res) body += c;
+    if (Object.getPrototypeOf(res.trailers) !== Object.prototype) return 23;
+    if (!isNode24 && Object.getPrototypeOf(res.trailersDistinct) !== null) return 24;
+    if (body !== "hello" || !h1Ok || !h3Ok || !h4Ok) return 25;
+  }
+
+  // Connection: close must omit Keep-Alive header on the wire
+  {
+    const raw = await wire(port, "GET /close-header HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n");
+    if (/keep-alive:/i.test(raw) || !/connection: close/i.test(raw) || !raw.endsWith("bye")) return 26;
+  }
+
+  // H9: non-keep-alive event order + ServerResponse close + req.destroy() after completion is no-op
+  {
+    h9Events.length = 0;
+    const req = request({
+      host: "127.0.0.1",
+      port,
+      path: "/h9",
+      method: "POST",
+      agent: new Agent({ keepAlive: false }),
+    });
+    let reqCloseCount = 0;
+    req.on("socket", () => h9Events.push("c-req-socket"));
+    req.on("finish", () => h9Events.push("c-req-finish"));
+    req.on("close", () => { reqCloseCount++; h9Events.push("c-req-close"); });
+    const closed = once(req, "close");
+    req.on("response", (res) => {
+      h9Events.push("c-response");
+      res.on("end", () => h9Events.push("c-res-end"));
+      res.on("close", () => h9Events.push("c-res-close"));
+      res.resume();
+    });
+    req.end("hi");
+    await closed;
+    await new Promise((r) => setTimeout(r, 20));
+    if (!req.destroyed || !req.closed) return 27;
+    req.destroy();
+    await new Promise((r) => setTimeout(r, 15));
+    if (reqCloseCount !== 1) return 28;
+    if (!h9FinishOk || !h9CloseOk) return 29;
+    const iResFinish = h9Events.indexOf("s-res-finish");
+    const iResClose = h9Events.indexOf("s-res-close");
+    const iClientResEnd = h9Events.indexOf("c-res-end");
+    const iClientResClose = h9Events.indexOf("c-res-close");
+    const iClientReqClose = h9Events.indexOf("c-req-close");
+    if (
+      iResFinish < 0 ||
+      iResClose < 0 ||
+      iResClose < iResFinish ||
+      iClientResEnd < 0 ||
+      iClientResClose < 0 ||
+      iClientReqClose < 0 ||
+      !(iClientResEnd < iClientResClose && iClientResClose < iClientReqClose)
+    )
+      return 30;
+  }
+
+  // H9 keep-alive variant: two requests on one socket, each ServerResponse emits close once
+  {
+    keepAliveCloses = 0;
+    const ka = new Agent({ keepAlive: true, maxSockets: 1 });
+    let firstSocket: unknown;
+    for (let i = 0; i < 2; i++) {
+      const req = get({ host: "127.0.0.1", port, path: "/ka", agent: ka });
+      const [res] = await once(req, "response");
+      if (i === 0) firstSocket = req.socket;
+      else if (req.socket !== firstSocket || !req.reusedSocket) return 31;
+      res.resume();
+      await once(req, "close");
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    ka.destroy();
+    if (keepAliveCloses !== 2) return 32;
+  }
+
+  // H13: Expect: 100-continue without flushHeaders(), 417 rejection without body, and immediate req.end()
+  {
+    h9Events.length = 0;
+    const req = request({
+      host: "127.0.0.1",
+      port,
+      path: "/expect-ok",
+      method: "PUT",
+      headers: { Expect: "100-continue", "Content-Length": 4 },
+      agent: false,
+    });
+    if (!req.headersSent) return 33;
+    let sentCode = "";
+    try { req.setHeader("X-Late", "1"); } catch (e) { sentCode = e.code; }
+    if (sentCode !== "ERR_HTTP_HEADERS_SENT") return 34;
+    req.on("continue", () => {
+      h9Events.push("c-continue");
+      req.end("data");
+    });
+    const [res] = await once(req, "response");
+    let body = "";
+    res.setEncoding("utf8");
+    for await (const c of res) body += c;
+    h9Events.push("body:" + body);
+    if (h9Events.join(",") !== "s-expect,c-continue,body:data") return 35;
+
+    // 417 rejection without writing body
+    let sawContinue = false;
+    const req417 = request({
+      host: "127.0.0.1",
+      port,
+      path: "/expect-417",
+      method: "PUT",
+      headers: { Expect: "100-continue", "Content-Length": 4 },
+      agent: false,
+    });
+    req417.on("continue", () => { sawContinue = true; });
+    const [res417] = await once(req417, "response");
+    let b417 = "";
+    res417.setEncoding("utf8");
+    for await (const c of res417) b417 += c;
+    if (sawContinue || res417.statusCode !== 417 || b417 !== "rejected") return 36;
+
+    // Chunked Expect with immediate req.end() before continue
+    const reqFast = request({
+      host: "127.0.0.1",
+      port,
+      path: "/expect-ok",
+      method: "PUT",
+      headers: { Expect: "100-continue" },
+      agent: false,
+    });
+    reqFast.end("fast");
+    const [resFast] = await once(reqFast, "response");
+    let bFast = "";
+    resFast.setEncoding("utf8");
+    for await (const c of resFast) bFast += c;
+    if (bFast !== "fast") return 37;
+  }
+
+  // H15: Upgrade late server listener, late client listener, late pipe(), and CONNECT late listener
+  {
+    const done1 = new Promise<void>((r) => { serverLateDone = r; });
+    const u1 = request({ host: "127.0.0.1", port, path: "/late-server", headers: { Connection: "Upgrade", Upgrade: "x" }, agent: false });
+    u1.end();
+    const [, s1] = await once(u1, "upgrade");
+    s1.end("after-upgrade");
+    s1.resume();
+    await done1;
+    if (serverLateGot !== "head(0)after-upgrade") return 38;
+
+    const u2 = request({ host: "127.0.0.1", port, path: "/late-client", headers: { Connection: "Upgrade", Upgrade: "x" }, agent: false });
+    u2.end();
+    const [, s2, head2] = await once(u2, "upgrade");
+    let clientLateGot = head2.toString("utf8");
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        s2.on("data", (d) => { clientLateGot += d.toString("utf8"); });
+        s2.on("end", () => { s2.end(); resolve(); });
+      }, 60);
+    });
+    if (clientLateGot !== "from-server") return 39;
+
+    const done3 = new Promise<void>((r) => { serverPipeDone = r; });
+    const u3 = request({ host: "127.0.0.1", port, path: "/late-pipe", headers: { Connection: "Upgrade", Upgrade: "x" }, agent: false });
+    u3.end();
+    const [, s3] = await once(u3, "upgrade");
+    s3.end("piped-payload");
+    s3.resume();
+    await done3;
+    if (serverPipeGot !== "piped-payload") return 40;
+
+    const done4 = new Promise<void>((r) => { connectLateDone = r; });
+    const c1 = request({ host: "127.0.0.1", port, method: "CONNECT", path: "example:80", agent: false });
+    c1.end();
+    const [, cs1] = await once(c1, "connect");
+    cs1.end("tunnel-data");
+    cs1.resume();
+    await done4;
+    if (connectLateGot !== "head(0)tunnel-data") return 41;
+  }
+
+  // H17: req.destroy() before response emits ECONNRESET socket hang up; req.abort() stays silent
+  {
+    const ev: string[] = [];
+    const req = get({ host: "127.0.0.1", port, path: "/hang", agent: false });
+    req.setTimeout(40, () => { ev.push("timeout-cb"); req.destroy(); });
+    req.on("timeout", () => ev.push("timeout-ev"));
+    req.on("error", (e) => ev.push("error:" + e.code + ":" + e.message));
+    await new Promise<void>((r) => {
+      req.once("close", () => { ev.push("close"); r(); });
+    });
+    if (ev.join(",") !== "timeout-cb,timeout-ev,error:ECONNRESET:socket hang up,close") return 43;
+
+    const evAbort: string[] = [];
+    const req2 = get({ host: "127.0.0.1", port, path: "/hang", agent: false });
+    req2.on("abort", () => evAbort.push("abort"));
+    req2.on("error", (e) => evAbort.push("error:" + e.code));
+    const closed2 = new Promise<void>((r) => {
+      req2.once("close", () => { evAbort.push("close"); r(); });
+    });
+    setTimeout(() => req2.abort(), 20);
+    await closed2;
+    await new Promise((r) => setTimeout(r, 20));
+    if (evAbort.includes("error:") || !evAbort.includes("abort") || !evAbort.includes("close")) return 44;
+  }
+
+  // H22: Server premature client abort mid-body (with and without req error listener)
+  {
+    for (const mode of ["h22-with-err", "h22-no-err"]) {
+      activeMode = mode;
+      h9Events.length = 0;
+      const sock = connect({ host: "127.0.0.1", port });
+      await once(sock, "connect");
+      sock.write("POST /h22 HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 100\\r\\n\\r\\n0123456789");
+      await new Promise((r) => setTimeout(r, 30));
+      sock.destroy();
+      await new Promise((r) => setTimeout(r, 60));
+      const expected =
+        mode === "h22-with-err"
+          ? "data,aborted,res-close,error:ECONNRESET:aborted,req-close"
+          : "data,aborted,res-close,req-close";
+      if (h9Events.join(",") !== expected) return mode === "h22-with-err" ? 45 : 46;
+    }
+    activeMode = "";
+  }
+
+  // H24: Leading CRLF and bare LF before request line
+  {
+    const crlf = await wire(
+      port,
+      "POST /a HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 1\\r\\n\\r\\nz\\r\\nGET /b HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n",
+    );
+    const ia = crlf.indexOf("u=/a");
+    const ib = crlf.indexOf("u=/b");
+    if (ia < 0 || ib < ia) return 47;
+    const lf = await wire(port, "\\nGET /lf HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n");
+    if (!lf.includes("u=/lf")) return 48;
+  }
+
+  return 0;
+  }
+
+  async function runRawChecks(): Promise<number> {
+  // H10 & H20: Truncated Content-Length & chunked responses (with & without error listeners) + protocol error
+  let rawMode = "";
+  const rawSrv = createNetServer((socket) => {
+    let sent = false;
+    socket.on("data", () => {
+      if (sent) return;
+      sent = true;
+      if (rawMode === "trunc-cl") {
+        socket.write("HTTP/1.1 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\n12345", () => {
+          setTimeout(() => socket.destroy(), 15);
+        });
+      } else if (rawMode === "trunc-chunked") {
+        socket.write("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n5\\r\\n12345\\r\\n", () => {
+          setTimeout(() => socket.destroy(), 15);
+        });
+      } else if (rawMode === "bad-proto") {
+        socket.end("NOTHTTP\\r\\n\\r\\n");
+      }
+    });
+  });
+  rawSrv.listen(0, "127.0.0.1");
+  await once(rawSrv, "listening");
+  const rawPort: number = rawSrv.address().port;
+  try {
+  for (const mode of ["trunc-cl", "trunc-chunked"]) {
+    // With listeners (H10)
+    rawMode = mode;
+    const ev: string[] = [];
+    const req = get({ host: "127.0.0.1", port: rawPort, agent: false });
+    req.on("error", (e) => ev.push("req-error:" + e.code));
+    req.on("close", () => ev.push("req-close"));
+    const [res] = await once(req, "response");
+    res.on("data", () => ev.push("res-data"));
+    res.on("aborted", () => ev.push("res-aborted"));
+    res.on("error", (e) => ev.push("res-error:" + e.code + ":" + e.message));
+    const resClosed = new Promise<void>((r) => {
+      res.once("close", () => { ev.push("res-close"); r(); });
+    });
+    await resClosed;
+    await new Promise((r) => setTimeout(r, 15));
+    if (ev.join(",") !== "res-data,res-aborted,req-close,res-error:ECONNRESET:aborted,res-close")
+      return mode === "trunc-cl" ? 49 : 50;
+
+    // Without ANY error listeners (H20) — must survive!
+    const ev2: string[] = [];
+    const req2 = get({ host: "127.0.0.1", port: rawPort, agent: false });
+    const [res2] = await once(req2, "response");
+    res2.on("data", () => ev2.push("res-data"));
+    res2.on("aborted", () => ev2.push("res-aborted"));
+    const resClosed2 = new Promise<void>((r) => {
+      res2.once("close", () => { ev2.push("res-close"); r(); });
+    });
+    await resClosed2;
+    await new Promise((r) => setTimeout(r, 15));
+    if (ev2.join(",") !== "res-data,res-aborted,res-close")
+      return mode === "trunc-cl" ? 51 : 52;
+  }
+
+  // Real protocol error on response head stays on req with HPE_* + bytesParsed + rawPacket
+  {
+    rawMode = "bad-proto";
+    const req = get({ host: "127.0.0.1", port: rawPort, agent: false });
+    const [err] = await once(req, "error");
+    if (
+      !String(err.code).startsWith("HPE_") ||
+      typeof err.bytesParsed !== "number" ||
+      !(err.rawPacket instanceof Uint8Array)
+    )
+      return 53;
+  }
+  return 0;
+  } finally {
+    const rawClosed = once(rawSrv, "close");
+    rawSrv.close();
+    await rawClosed;
+  }
+  }
 }
 `;
 
@@ -1090,7 +1576,7 @@ const netCases: readonly {
     specifier: "./m4p2-http-mixed.ts",
     id: "fixture:m4p2-http-mixed",
     text: m4p2HttpMixedSource,
-    deps: nodeBuiltinDeps(["http", "net", "events", "buffer"]),
+    deps: nodeBuiltinDeps(["http", "net", "events", "buffer", "stream"]),
   },
   {
     name: "m4p2-http-typed",

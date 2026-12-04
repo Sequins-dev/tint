@@ -88,8 +88,14 @@ export class ServerResponse extends OutgoingMessage {
   statusCode = 200;
   statusMessage: string | undefined = undefined;
   override sendDate = true;
+  _keepAliveTimeout = 0;
   constructor(readonly req: IncomingMessage) {
     super();
+  }
+  override _keepAliveHeader(): string | undefined {
+    if (this.shouldKeepAlive && this._keepAliveTimeout > 0)
+      return "timeout=" + Math.floor(this._keepAliveTimeout / 1000);
+    return undefined;
   }
   override _usesBody(): boolean {
     const status = this.statusCode;
@@ -295,14 +301,18 @@ export class Server extends NetServer {
       detach();
       parser.stop();
       const message = connection.request;
-      if (message !== undefined && !message.complete) message.destroy();
       const response = connection.response;
+      if (message !== undefined && !message.complete) message._abort();
       if (
         response !== undefined &&
         !response.writableFinished &&
         !response.destroyed
       )
         response.destroy();
+      if (message !== undefined && !message.complete && !message.destroyed)
+        message.destroy(
+          Object.assign(new Error("aborted"), { code: "ECONNRESET" }),
+        );
     };
     const reject = (status: number, error: Error): void => {
       if (failed || socket.destroyed) return;
@@ -441,15 +451,12 @@ export class Server extends NetServer {
             !this.#closing &&
             (this.maxRequestsPerSocket === 0 ||
               count < this.maxRequestsPerSocket);
-          if (response.shouldKeepAlive && this.keepAliveTimeout > 0)
-            response.setHeader(
-              "Keep-Alive",
-              "timeout=" + Math.floor(this.keepAliveTimeout / 1000),
-            );
+          response._keepAliveTimeout = this.keepAliveTimeout;
           response.on("error", () => {
             socket.destroy();
           });
           response.once("finish", () => {
+            response._detachSocket();
             responseDone = true;
             if (
               !message.complete &&
@@ -458,6 +465,7 @@ export class Server extends NetServer {
             )
               message.resume();
             advance();
+            response._closeClean();
           });
           const expect = String(head.headers.expect ?? "").toLowerCase();
           if (expect === "100-continue" && head.version === "1.1") {
@@ -489,6 +497,7 @@ export class Server extends NetServer {
         handoff: (bytes) => {
           if (failed) return;
           detach();
+          socket._resetFlow();
           if (
             handoff === undefined ||
             !this.emit(handoff, connection.request, socket, bytes)

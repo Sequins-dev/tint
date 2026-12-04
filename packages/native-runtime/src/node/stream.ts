@@ -54,6 +54,29 @@ export class Stream extends EventEmitter {
   async waitClosed(): Promise<void> {
     while (!this.closed) await this.#closedChange.wait();
   }
+  _closeClean(): void {
+    if (this.destroyed || this.closed) return;
+    turn(() => {
+      if (this.destroyed || this.closed) return;
+      this.destroyed = true;
+      this.closed = true;
+      try {
+        if (this.emitClose) this._emitClose();
+      } finally {
+        this.#closedChange.notify();
+      }
+    });
+  }
+  _closeNow(): void {
+    if (this.closed) return;
+    this.destroyed = true;
+    this.closed = true;
+    try {
+      if (this.emitClose) this._emitClose();
+    } finally {
+      this.#closedChange.notify();
+    }
+  }
   destroy(error?: Error | null): Stream {
     if (this.destroyed) return this;
     this.destroyed = true;
@@ -62,11 +85,12 @@ export class Stream extends EventEmitter {
     const complete = (result?: Error | null): void => {
       if (done) return;
       done = true;
-      this.errored = result ?? this.errored;
+      const emitError = result === undefined ? this.errored : result;
+      if (result !== undefined && result !== null) this.errored = result;
       turn(() => {
         this.closed = true;
         try {
-          if (this.errored !== null) this.emit("error", this.errored);
+          if (emitError !== null) this.emit("error", emitError);
           if (this.emitClose) this._emitClose();
         } finally {
           this.#closedChange.notify();
@@ -515,6 +539,10 @@ export class Readable<T = unknown> extends Stream {
   }
   override addListener(name: string | symbol, listener: Listener): Readable<T> {
     return this.on(name, listener);
+  }
+  _resetFlow(): void {
+    this.readableFlowing = null;
+    this.#reading = false;
   }
   pause(): Readable<T> {
     if (this.readableFlowing !== false) {

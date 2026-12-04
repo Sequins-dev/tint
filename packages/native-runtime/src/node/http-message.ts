@@ -63,9 +63,9 @@ export class IncomingMessage extends Readable<Buffer> {
   url: string | undefined = undefined;
   statusCode: number | undefined = undefined;
   statusMessage: string | undefined = undefined;
-  headers: Headers = Object.create(null);
+  headers: Headers = {};
   rawHeaders: string[] = [];
-  trailers: Headers = Object.create(null);
+  trailers: Headers = {};
   rawTrailers: string[] = [];
   complete = false;
   aborted = false;
@@ -123,13 +123,17 @@ export class IncomingMessage extends Readable<Buffer> {
   override _read(): void {
     if (!this.complete) this.#pull?.();
   }
+  _abort(): void {
+    if (this.aborted || this.complete) return;
+    this.aborted = true;
+    this.emit("aborted");
+  }
   override _destroy(error: Error | null, done: Completion): void {
     if (!this.complete) {
-      this.aborted = true;
-      this.emit("aborted");
-      this.socket.destroy();
+      this._abort();
+      if (!this.socket.destroyed) this.socket.destroy();
     }
-    done(error);
+    done(error !== null && this.listenerCount("error") > 0 ? error : null);
   }
   setTimeout(
     milliseconds: number,
@@ -184,11 +188,18 @@ export class OutgoingMessage extends Writable {
   _startLine(): string {
     return "";
   }
+  _keepAliveHeader(): string | undefined {
+    return undefined;
+  }
   _setSocket(socket: Socket, timeoutManaged = false): void {
     this.socket = socket;
     this.#timeoutManaged = timeoutManaged;
     if (this.#timeout !== 0) this.#attachTimeout(socket);
     this.emit("socket", socket);
+  }
+  _detachSocket(): void {
+    this._detachTimeout();
+    this.socket = null;
   }
   _socketTimeout(milliseconds: number): void {
     this.#timeout = milliseconds;
@@ -213,15 +224,19 @@ export class OutgoingMessage extends Writable {
     this._socketTimeout(milliseconds);
     return this;
   }
-  #checkHeaders(): void {
+  #checkHeaders(
+    action: "set" | "remove" | "append" | "write" | "render",
+  ): void {
     if (this.headersSent)
       throw codedError(
-        new Error("Cannot modify headers after they are sent to the client"),
+        new Error(
+          "Cannot " + action + " headers after they are sent to the client",
+        ),
         "ERR_HTTP_HEADERS_SENT",
       );
   }
   setHeader(name: string, value: unknown): OutgoingMessage {
-    this.#checkHeaders();
+    this.#checkHeaders("set");
     validateHeaderName(name);
     const key = name.toLowerCase();
     this.#headers.set(key, { name, values: values(name, value) });
@@ -234,7 +249,7 @@ export class OutgoingMessage extends Writable {
     return this;
   }
   appendHeader(name: string, value: HeaderValue): OutgoingMessage {
-    this.#checkHeaders();
+    this.#checkHeaders("append");
     validateHeaderName(name);
     const key = name.toLowerCase();
     const header = this.#headers.get(key);
@@ -270,7 +285,7 @@ export class OutgoingMessage extends Writable {
     return Array.from(this.#headers.values(), (entry) => entry.name);
   }
   removeHeader(name: string): void {
-    this.#checkHeaders();
+    this.#checkHeaders("remove");
     const key = name.toLowerCase();
     this.#headers.delete(key);
     delete this.#original[key];
@@ -286,8 +301,6 @@ export class OutgoingMessage extends Writable {
   _seal(): void {
     if (this.#sealed) return;
     const line = this._startLine();
-    if (this.sendDate && !this.hasHeader("date"))
-      this.setHeader("Date", new Date().toUTCString());
     const body = this._usesBody();
     const length = this.getHeader("content-length");
     if (length !== undefined) {
@@ -306,31 +319,43 @@ export class OutgoingMessage extends Writable {
         new Error("Content-Length cannot be combined with Transfer-Encoding"),
         "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
       );
+    let implicitLength: number | undefined;
+    let implicitChunked = false;
     if (body && length === undefined && !this.hasHeader("transfer-encoding")) {
       if (
         this.#sizeHint !== undefined &&
         (this.#sizeHint > 0 || this._defaultsToChunked()) &&
         !this.hasHeader("trailer")
       )
-        this.setHeader("Content-Length", this.#sizeHint);
+        implicitLength = this.#sizeHint;
       else if (this._defaultsToChunked() && this._version() === "1.1") {
         this.#chunked = true;
-        this.setHeader("Transfer-Encoding", "chunked");
+        implicitChunked = true;
       } else if (this._defaultsToChunked()) this.shouldKeepAlive = false;
     }
     if (hasToken(this.getHeader("connection"), "close"))
       this.shouldKeepAlive = false;
-    if (!this.hasHeader("connection"))
-      this.setHeader(
-        "Connection",
-        this.shouldKeepAlive ? "keep-alive" : "close",
-      );
     this.#line = line + "\r\n";
     for (const { name, values } of this.#headers.values()) {
       const parts =
         name.toLowerCase() === "cookie" ? [values.join("; ")] : values;
       for (const part of parts) this.#line += name + ": " + part + "\r\n";
     }
+    if (this.sendDate && !this.hasHeader("date"))
+      this.#line += "Date: " + new Date().toUTCString() + "\r\n";
+    if (!this.hasHeader("connection"))
+      this.#line +=
+        "Connection: " +
+        (this.shouldKeepAlive ? "keep-alive" : "close") +
+        "\r\n";
+    if (this.shouldKeepAlive && !this.hasHeader("keep-alive")) {
+      const keepAlive = this._keepAliveHeader();
+      if (keepAlive !== undefined)
+        this.#line += "Keep-Alive: " + keepAlive + "\r\n";
+    }
+    if (implicitLength !== undefined)
+      this.#line += "Content-Length: " + String(implicitLength) + "\r\n";
+    else if (implicitChunked) this.#line += "Transfer-Encoding: chunked\r\n";
     this.#line += "\r\n";
     this.#sealed = true;
     this.headersSent = true;
