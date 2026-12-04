@@ -12925,8 +12925,9 @@ function lowerScriptEntry(
       // This operation always establishes a declarative body scope. Bodies
       // that bind nothing never read it (and may share an object scope).
       lexical = member(scope, "declarative", body);
-      const record = noEagerScope ? id("undefined") : temporary(lexical);
-      if (!noEagerScope)
+      const rawRecord = noEagerScope ? id("undefined") : temporary(lexical);
+      let record = rawRecord;
+      if (!noEagerScope) {
         statements.push({
           ...at(body),
           kind: "if",
@@ -12934,7 +12935,7 @@ function lowerScriptEntry(
             ...at(body),
             kind: "binary",
             operator: "===",
-            left: record,
+            left: rawRecord,
             right: id("undefined"),
           },
           consequent: {
@@ -12944,6 +12945,11 @@ function lowerScriptEntry(
           },
           alternate: undefined,
         });
+        // Bind a narrowed const for suspending bodies so continuation and
+        // flattened state-machine closures capture the non-optional
+        // DeclarativeEnvironmentRecord type rather than the unnarrowed union.
+        if (suspending) record = temporary(rawRecord);
+      }
       lexical = record;
       annexVariableRecord = record;
       if (!strict && evalBody) {
