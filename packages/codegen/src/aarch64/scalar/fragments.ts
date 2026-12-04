@@ -251,12 +251,21 @@ function writeFixup(sink: ByteWriter, site: Fixup): void {
       writeCondition(sink, branch.condition);
       break;
     case "cbz":
-    case "cbnz":
+    case "cbnz": {
       writeByte(sink, branch.op === "cbz" ? 3 : 4);
       writeFlag(sink, branch.width === 64);
       const register = branch.rt;
       writeUnsigned(sink, typeof register === "number" ? register : 32);
       break;
+    }
+    case "tbz":
+    case "tbnz": {
+      writeByte(sink, branch.op === "tbz" ? 5 : 6);
+      const register = branch.rt;
+      writeUnsigned(sink, typeof register === "number" ? register : 32);
+      writeUnsigned(sink, branch.bit);
+      break;
+    }
   }
   writeUnsigned(sink, site.offset);
   writeUnsigned(sink, site.function);
@@ -271,13 +280,22 @@ function readBranch(reader: ByteReader): Branch {
   if (kind === 0) return { op: "b" };
   if (kind === 1) return { op: "bl" };
   if (kind === 2) return { op: "b.cond", condition: readCondition(reader) };
-  if (kind !== 3 && kind !== 4) throw "invalid fragment branch kind";
-  const width: 32 | 64 = readFlag(reader) ? 64 : 32;
+  if (kind === 3 || kind === 4) {
+    const width: 32 | 64 = readFlag(reader) ? 64 : 32;
+    const register = readUnsigned(reader);
+    if (register > 32) throw "invalid fragment branch register";
+    const rt: DataRegister = register === 32 ? "zr" : register;
+    if (kind === 3) return { op: "cbz", width, rt };
+    return { op: "cbnz", width, rt };
+  }
+  if (kind !== 5 && kind !== 6) throw "invalid fragment branch kind";
   const register = readUnsigned(reader);
   if (register > 32) throw "invalid fragment branch register";
   const rt: DataRegister = register === 32 ? "zr" : register;
-  if (kind === 3) return { op: "cbz", width, rt };
-  return { op: "cbnz", width, rt };
+  const bit = readUnsigned(reader);
+  if (bit > 63) throw "invalid fragment branch bit";
+  if (kind === 5) return { op: "tbz", rt, bit };
+  return { op: "tbnz", rt, bit };
 }
 
 function readFixup(reader: ByteReader): Fixup {

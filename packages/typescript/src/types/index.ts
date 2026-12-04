@@ -360,15 +360,25 @@ export function createTypeSystemWithBudget(
     return Number.isInteger(id) && id >= 0 && id < types.length;
   }
   let relationCapacity = 16;
-  while (relationCapacity < types.length * 4 && relationCapacity < 65536)
+  while (relationCapacity < types.length * 4 && relationCapacity < 262144)
     relationCapacity *= 2;
   let relationActual = new Uint32Array(relationCapacity),
     relationExpected = new Uint32Array(relationCapacity),
     relationResults = new Uint8Array(relationCapacity),
     relationMask = relationCapacity - 1;
+  function relationSlot(
+    actual: number,
+    expected: number,
+    exact: boolean,
+  ): number {
+    return (
+      ((Math.imul(actual, 0x9e3779b1) ^ expected ^ (exact ? 40503 : 0)) >>> 0) &
+      relationMask
+    );
+  }
   function growRelationCache(typeCount: number): void {
     let capacity = relationCapacity;
-    while (capacity < typeCount * 4 && capacity < 65536) capacity *= 2;
+    while (capacity < typeCount * 4 && capacity < 262144) capacity *= 2;
     if (capacity === relationCapacity) return;
     const actuals = new Uint32Array(capacity),
       expected = new Uint32Array(capacity),
@@ -379,7 +389,9 @@ export function createTypeSystemWithBudget(
       if (result === 0) continue;
       const a = relationActual[old] ?? 0,
         b = relationExpected[old] ?? 0,
-        index = ((a * 31) ^ b ^ (result >= 3 ? 40503 : 0)) & mask;
+        index =
+          ((Math.imul(a, 0x9e3779b1) ^ b ^ (result >= 3 ? 40503 : 0)) >>> 0) &
+          mask;
       actuals[index] = a;
       expected[index] = b;
       results[index] = result;
@@ -567,7 +579,7 @@ export function createTypeSystemWithBudget(
     actual = canonicalIds[actual] ?? actual;
     expected = canonicalIds[expected] ?? expected;
     if (actual === expected) return true;
-    const cache = ((actual * 31) ^ expected) & relationMask,
+    const cache = relationSlot(actual, expected, false),
       cached = relationResults[cache];
     if (
       cached !== undefined &&
@@ -678,7 +690,7 @@ export function createTypeSystemWithBudget(
     scalarWork--;
     if (scalarWork < 0) return undefined;
     if (a === b) return true;
-    const cache = ((a * 31) ^ b ^ (exact ? 40503 : 0)) & relationMask,
+    const cache = relationSlot(a, b, exact),
       cached = relationResults[cache] ?? 0;
     if (
       (exact ? cached === 3 || cached === 4 : cached === 1 || cached === 2) &&
@@ -1239,7 +1251,7 @@ export function createTypeSystemWithBudget(
       if (a === undefined || b === undefined)
         throw "completed relation invariant";
       cacheRelation(
-        ((a * 31) ^ b ^ (exact ? 40503 : 0)) & relationMask,
+        relationSlot(a, b, exact),
         a,
         b,
         nodeValues[index] === 1,
@@ -1493,22 +1505,104 @@ export function createTypeSystemWithBudget(
   }
   // Each widening candidate's kind mask, by candidate position (plus the
   // known bit, so zero means not yet computed).
-  let candidateMasks = new Uint32Array(16);
+  let candidateMasks = new Uint32Array(16),
+    // For each widening candidate: 2 when it is a flat union of string
+    // literals (with Bloom signature populated), 1 otherwise, 0 uncomputed.
+    candidateFlatStrings = new Uint8Array(16),
+    // 64-bit Bloom signature of the string-literal members for flat string-
+    // literal union candidates (lo/hi 32-bit words). Zero false negatives.
+    candidateBloomLo = new Uint32Array(16),
+    candidateBloomHi = new Uint32Array(16);
+  function computeFlatStringSignature(index: number, id: number): number {
+    const t = types[canonicalIds[id] ?? id];
+    if (t === undefined || t.kind !== "union" || t.members.length === 0) {
+      candidateFlatStrings[index] = 1;
+      return 1;
+    }
+    const members = t.members;
+    let lo = 0,
+      hi = 0;
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
+      if (m === undefined) {
+        candidateFlatStrings[index] = 1;
+        return 1;
+      }
+      const spelling = stringLiteralValue(canonicalIds[m] ?? m);
+      if (spelling === undefined) {
+        candidateFlatStrings[index] = 1;
+        return 1;
+      }
+      const h = mixStringHash(spelling),
+        bit = h & 63;
+      if (bit < 32) lo = (lo | (1 << bit)) >>> 0;
+      else hi = (hi | (1 << (bit - 32))) >>> 0;
+    }
+    candidateBloomLo[index] = lo;
+    candidateBloomHi[index] = hi;
+    candidateFlatStrings[index] = 2;
+    return 2;
+  }
   function widerProperty(
     fields: readonly number[],
     start: number,
     prior: number | undefined,
   ): number | undefined {
-    // A candidate that lacks a field's kind cannot accept that field, so it
-    // fails allAssignable; skipping it leaves the result unchanged.
-    let required = 0;
-    for (const field of fields) {
-      if (field === undefined) throw "field type invariant";
-      required = required | kindMask(canonicalIds[field] ?? field);
+    const candidateCount = wideningCandidates.length;
+    if (
+      candidateCount === 0 ||
+      (wideningCandidates[candidateCount - 1] ?? -1) < start
+    )
+      return prior;
+    // Deduplicate fields by canonical ID and compute the required kind mask
+    // and (when all fields are string literals) their 64-bit Bloom signature.
+    let required = 0,
+      allStringLiterals = fields.length > 0,
+      reqLo = 0,
+      reqHi = 0;
+    const uniqueFields: number[] = [];
+    let seenFields: Set<number> | undefined;
+    for (const raw of fields) {
+      if (raw === undefined) throw "field type invariant";
+      const field = canonicalIds[raw] ?? raw;
+      if (uniqueFields.length < 8) {
+        let dup = false;
+        for (let i = 0; i < uniqueFields.length; i++)
+          if (uniqueFields[i] === field) {
+            dup = true;
+            break;
+          }
+        if (dup) continue;
+        uniqueFields.push(field);
+        if (uniqueFields.length === 8) {
+          seenFields = new Set<number>();
+          for (let i = 0; i < uniqueFields.length; i++) {
+            const f = uniqueFields[i];
+            if (f !== undefined) seenFields.add(f);
+          }
+        }
+      } else {
+        if (seenFields !== undefined) {
+          if (seenFields.has(field)) continue;
+          seenFields.add(field);
+        }
+        uniqueFields.push(field);
+      }
+      required = required | kindMask(field);
+      if (allStringLiterals) {
+        const spelling = stringLiteralValue(field);
+        if (spelling === undefined) allStringLiterals = false;
+        else {
+          const h = mixStringHash(spelling),
+            bit = h & 63;
+          if (bit < 32) reqLo = (reqLo | (1 << bit)) >>> 0;
+          else reqHi = (reqHi | (1 << (bit - 32))) >>> 0;
+        }
+      }
     }
     let best = prior,
       low = 0,
-      high = wideningCandidates.length;
+      high = candidateCount;
     while (low < high) {
       const middle = Math.floor((low + high) / 2),
         id = wideningCandidates[middle];
@@ -1516,15 +1610,23 @@ export function createTypeSystemWithBudget(
       if (id < start) low = middle + 1;
       else high = middle;
     }
-    for (let index = low; index < wideningCandidates.length; index++) {
+    for (let index = low; index < candidateCount; index++) {
       const id = wideningCandidates[index];
       if (id === undefined) throw "widening candidate invariant";
       if (index >= candidateMasks.length) {
-        const grown = new Uint32Array(
-          Math.max(index + 1, candidateMasks.length * 2),
-        );
+        const size = Math.max(index + 1, candidateMasks.length * 2),
+          grown = new Uint32Array(size),
+          grownFlat = new Uint8Array(size),
+          grownLo = new Uint32Array(size),
+          grownHi = new Uint32Array(size);
         grown.set(candidateMasks);
+        grownFlat.set(candidateFlatStrings);
+        grownLo.set(candidateBloomLo);
+        grownHi.set(candidateBloomHi);
         candidateMasks = grown;
+        candidateFlatStrings = grownFlat;
+        candidateBloomLo = grownLo;
+        candidateBloomHi = grownHi;
       }
       let mask = candidateMasks[index] ?? 0;
       if (mask === 0) {
@@ -1532,9 +1634,19 @@ export function createTypeSystemWithBudget(
         candidateMasks[index] = mask;
       }
       if ((required & ~mask) !== 0) continue;
+      if (allStringLiterals) {
+        let flat = candidateFlatStrings[index] ?? 0;
+        if (flat === 0) flat = computeFlatStringSignature(index, id);
+        if (
+          flat === 2 &&
+          ((reqLo & ~(candidateBloomLo[index] ?? 0)) >>> 0 !== 0 ||
+            (reqHi & ~(candidateBloomHi[index] ?? 0)) >>> 0 !== 0)
+        )
+          continue;
+      }
       if (
-        (best === undefined || relates(id, best)) &&
-        allAssignable(fields, id)
+        allAssignable(uniqueFields, id) &&
+        (best === undefined || relates(id, best))
       )
         best = id;
     }

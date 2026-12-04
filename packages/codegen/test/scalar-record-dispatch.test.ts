@@ -487,6 +487,88 @@ test("fragment packet decoding rejects an incomplete header", async () => {
   assert.throws(() => decodeFragment(new Uint8Array(0), [], []));
 });
 
+test("fragment packet round-trips tbz and tbnz branch fixups", async () => {
+  const { decodeFragment, encodeFragment } =
+    await import("../src/aarch64/scalar/fragments.ts");
+  const header: FunctionIR = {
+    id: 0,
+    name: "imp",
+    exported: false,
+    import: true,
+    parameters: [],
+    slots: [],
+    returnType: "void",
+    entry: 0,
+    blocks: [],
+  };
+  const signature = { parameters: [], stackBytes: 0 };
+  const fixups = [
+    {
+      offset: 4,
+      branch: { op: "tbz" as const, rt: 12 as const, bit: 0 },
+      function: 0,
+      block: 1,
+      far: undefined,
+    },
+    {
+      offset: 8,
+      branch: { op: "tbnz" as const, rt: "zr" as const, bit: 63 },
+      function: 0,
+      block: 2,
+      far: true as const,
+    },
+  ];
+  const encoded = encodeFragment({
+    range: { first: 0, end: 1 },
+    instructions: {
+      pages: [new Uint32Array([0, 0, 0])],
+      tail: new Uint32Array(0),
+      tailUsed: 0,
+      length: 3,
+      pageWords: 3,
+      maxWords: 3,
+    },
+    functions: [
+      {
+        id: 0,
+        name: "imp",
+        exported: false,
+        import: true,
+        offset: 0,
+        byteLength: 0,
+        frameBytes: 0,
+        signature,
+      },
+    ],
+    blockOffsets: [{ offsets: [] }],
+    fixups,
+    resolvedFixups: new Set(),
+    helperFixups: [],
+    recordFixups: [],
+    functionAddresses: [],
+    signatureFixups: [],
+    cellFixups: [],
+    stringFixups: [],
+    dispatchFixups: [],
+    sourceRanges: [],
+    operationRanges: [],
+    startupCalls: [],
+    imports: [],
+    safepoints: [],
+    callbackThunkRequests: [],
+    cellRequests: new Map(),
+    dispatchSets: new Map(),
+    dispatchFamilies: new Map(),
+    familySites: [],
+    compactSites: new Map(),
+    pageSites: new Set(),
+    compactOverflow: false,
+    usesUnitStrings: false,
+  });
+  const decoded = decodeFragment(encoded, [header], [signature]);
+  assert.deepEqual(decoded.fixups, fixups);
+});
+
 test("a detached backend opens prepared bytes once and answers out of order", async () => {
   const { emitModuleFromStore, openFragmentActor } =
     await import("../src/aarch64/scalar/index.ts");
