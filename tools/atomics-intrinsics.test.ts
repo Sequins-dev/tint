@@ -511,7 +511,7 @@ test("shared compareExchange never emulates an absent atomic capability using lo
   Object.defineProperty(f.service, "atomics", { value: undefined });
   assert.throws(
     () => f.invoke("compareExchange", [view, 0, 19, 42]),
-    (error) => error === undefined,
+    (error) => o.isUnsupportedExecutionAbort(error),
   );
   assert.equal(f.realm.unsupported, true);
   assert.equal(f.invoke("load", [view, 0]), 19);
@@ -847,7 +847,7 @@ test("all atomic updates reject missing authority after conversion and before re
             return 1;
           }),
         ]),
-      (error) => error === undefined,
+      (error) => o.isUnsupportedExecutionAbort(error),
     );
     assert.equal(reads, 0);
     assert.equal(conversions, 1);
@@ -922,7 +922,7 @@ test("shared notify requires real waiter authority even when count is zero", asy
   for (const count of [0, -0, -1, -Infinity, NaN, 1])
     assert.throws(
       () => f.invoke("notify", [view, 0, count]),
-      (error) => error === undefined,
+      (error) => o.isUnsupportedExecutionAbort(error),
     );
   assert.equal(f.realm.unsupported, true);
 });
@@ -996,7 +996,7 @@ test("async wait that must park requires genuine waiter authority", async () => 
     view = f.view("BigInt64Array");
   assert.throws(
     () => f.invoke("waitAsync", [view, 0, "0", Infinity]),
-    (error) => error === undefined,
+    (error) => o.isUnsupportedExecutionAbort(error),
   );
   assert.equal(f.realm.unsupported, true);
 });
