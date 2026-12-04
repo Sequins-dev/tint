@@ -1,11 +1,24 @@
 import { Buffer } from "node:buffer";
 import { Readable, Writable, type Completion } from "./stream.ts";
-import { checked, fd } from "./fs-common.ts";
+import { fd } from "./fs-common.ts";
 import { readSync, writeSync } from "./fs-sync.ts";
-import { pollProcess } from "./posix-process.ts";
+import { readReady, watch, type Watch } from "./net-readiness.ts";
+import { schedulingFunction } from "./scheduling.ts";
 
 function failure(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+function scheduleImmediate(callback: () => void): TintTimerHandle {
+  const schedule = schedulingFunction("setImmediate");
+  if (typeof schedule === "function") return schedule(callback);
+  return setTimeout(callback, 0);
+}
+
+function cancelImmediate(handle: TintTimerHandle): void {
+  const clear = schedulingFunction("clearImmediate");
+  if (typeof clear === "function") clear(handle);
+  else clearTimeout(handle);
 }
 
 /** Inherited descriptors belong to the process. Stream teardown only
@@ -13,56 +26,132 @@ function failure(error: unknown): Error {
 export class DescriptorReadable extends Readable<Buffer> {
   readonly fd: number;
   readonly isTTY: true | undefined = undefined;
-  #timer: TintTimerHandle | undefined = undefined;
+  #watch: Watch | undefined = undefined;
+  #scratch: Uint8Array | undefined = undefined;
+  #immediate: TintTimerHandle | undefined = undefined;
+  #unwatchable = false;
+  #readWanted = false;
+  #readSize = 65536;
   #referenced = true;
+  #eof = false;
   constructor(descriptor: number, options: { highWaterMark?: number } = {}) {
     super(options);
     this.fd = fd(descriptor);
   }
   override _read(size: number): void {
-    this.#schedule(size, 0);
-  }
-  #schedule(size: number, delay: number): void {
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
-      if (this.destroyed) return;
+    this.#readSize = Math.max(size, 1);
+    this.#readWanted = true;
+    if (this.destroyed || this.#eof) return;
+    if (this.#unwatchable) {
+      this.#scheduleImmediateRead();
+      return;
+    }
+    if (this.#watch === undefined) {
       try {
-        if (checked(pollProcess(this.fd, false, 0), "poll") === 0) {
-          this.#schedule(size, 10);
-          return;
-        }
-        const data = Buffer.alloc(Math.max(size, 1));
-        const count = readSync(this.fd, data);
-        this.push(count === 0 ? null : data.subarray(0, count));
-      } catch (error) {
-        this.destroy(failure(error));
+        this.#watch = watch(this.fd, readReady, () => this.#readOnce());
+        this.#syncRef();
+      } catch {
+        // Regular files and /dev/null reject epoll_ctl(ADD) with EPERM on Linux;
+        // their reads never block, so schedule one immediate read per _read().
+        this.#unwatchable = true;
+        this.#scheduleImmediateRead();
       }
-    }, delay);
-    if (!this.#referenced || this.isPaused()) this.#timer.unref();
+      return;
+    }
+    this.#watch.update(readReady);
+    this.#syncRef();
+  }
+  #scheduleImmediateRead(): void {
+    if (this.#immediate !== undefined || this.destroyed || this.#eof) return;
+    this.#immediate = scheduleImmediate(() => {
+      this.#immediate = undefined;
+      this.#readOnce();
+    });
+    if (!this.#referenced || this.isPaused()) this.#immediate.unref();
+  }
+  #readOnce(): void {
+    if (this.destroyed || this.#eof || !this.#readWanted) return;
+    try {
+      let scratch = this.#scratch;
+      if (scratch === undefined || scratch.length < this.#readSize) {
+        scratch = new Uint8Array(this.#readSize);
+        this.#scratch = scratch;
+      }
+      const target =
+        scratch.length === this.#readSize
+          ? scratch
+          : scratch.subarray(0, this.#readSize);
+      const count = readSync(this.fd, target);
+      if (count === 0) {
+        this.#eof = true;
+        this.#readWanted = false;
+        this.#closeWatch();
+        this.push(null);
+        return;
+      }
+      const chunk = Buffer.alloc(count);
+      chunk.set(target.subarray(0, count));
+      this.#readWanted = this.push(chunk);
+      if (!this.destroyed && !this.#eof) {
+        if (this.#watch !== undefined) {
+          this.#watch.update(
+            this.#readWanted && !this.isPaused() ? readReady : 0,
+          );
+          this.#syncRef();
+        } else if (this.#unwatchable && this.#readWanted && !this.isPaused()) {
+          this.#scheduleImmediateRead();
+        }
+      }
+    } catch (error) {
+      this.destroy(failure(error));
+    }
+  }
+  #syncRef(): void {
+    const active = this.#referenced && !this.isPaused();
+    if (active) {
+      this.#watch?.ref();
+      this.#immediate?.ref();
+    } else {
+      this.#watch?.unref();
+      this.#immediate?.unref();
+    }
+  }
+  #closeWatch(): void {
+    const current = this.#watch;
+    this.#watch = undefined;
+    current?.close();
+    if (this.#immediate !== undefined) cancelImmediate(this.#immediate);
+    this.#immediate = undefined;
   }
   override pause(): DescriptorReadable {
     super.pause();
-    this.#timer?.unref();
+    this.#watch?.update(0);
+    this.#syncRef();
     return this;
   }
   override resume(): DescriptorReadable {
     super.resume();
-    if (this.#referenced) this.#timer?.ref();
+    if (!this.destroyed && !this.#eof && this.#readWanted) {
+      if (this.#watch !== undefined) this.#watch.update(readReady);
+      else if (this.#unwatchable) this.#scheduleImmediateRead();
+    }
+    this.#syncRef();
     return this;
   }
   ref(): DescriptorReadable {
     this.#referenced = true;
-    if (!this.isPaused()) this.#timer?.ref();
+    this.#syncRef();
     return this;
   }
   unref(): DescriptorReadable {
     this.#referenced = false;
-    this.#timer?.unref();
+    this.#syncRef();
     return this;
   }
   override _destroy(error: Error | null, done: Completion): void {
-    if (this.#timer !== undefined) clearTimeout(this.#timer);
-    this.#timer = undefined;
+    this.#readWanted = false;
+    this.#closeWatch();
+    this.#scratch = undefined;
     done(error);
   }
 }

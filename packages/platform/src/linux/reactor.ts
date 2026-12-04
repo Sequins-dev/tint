@@ -4,9 +4,13 @@ import {
   epoll_ctl$delete,
   epoll_wait,
   eventfd,
+  signalfd,
+  sigprocmask,
+  syscall$pidfd_open,
 } from "tint:c/linux-reactor";
 import { nativeTargetArchX86_64 } from "@tint/abi/host";
 import { readUnsigned, writeUnsigned } from "@tint/foundation/binary/bytes";
+import { createKeyIndex } from "@tint/foundation/collections/key-index";
 import { close, read, write } from "@tint/native-runtime/intrinsics/fs";
 import { memoryPageBytes } from "@tint/native-runtime/intrinsics/memory";
 import { targetArchitecture } from "@tint/native-runtime/intrinsics/process";
@@ -20,8 +24,18 @@ const NONBLOCKING = 0x800;
 const ADD = 1;
 const DELETE = 2;
 const READ = 1;
+const ESRCH = -3;
 const INTERRUPTED = -4;
 const WOULD_BLOCK = -11;
+const SYS_PIDFD_OPEN = 434;
+const SIG_BLOCK = 0;
+const PROCESS_EXIT = 32;
+const SIGNAL_EVENT = 64;
+
+interface AuxiliaryWatch {
+  readonly fd: number;
+  readonly token: number;
+}
 
 /** eventfd remains readable until the owner drains it. A saturated
  * nonblocking counter already has a wake pending. */
@@ -48,6 +62,18 @@ export function createReactor(): NativeReactor {
   const event = new Uint8Array(eventBytes);
   const events = new Uint8Array(eventBytes * BATCH);
   const wake = new Uint8Array(8);
+  const siginfo = new Uint8Array(128);
+  const pidWatches = createKeyIndex<number, AuxiliaryWatch>(
+    (pid): number => pid,
+  );
+  const pidTokens = createKeyIndex<number, boolean>((token): number => token);
+  const signalWatches = createKeyIndex<number, AuxiliaryWatch>(
+    (sig): number => sig,
+  );
+  const signalTokens = createKeyIndex<number, number>((token): number => token);
+  const closeAuxiliary = (entry: AuxiliaryWatch, _key: number): void => {
+    close(entry.fd);
+  };
 
   function watch(fd: number, token: number, mask: number): void {
     const flags =
@@ -77,10 +103,61 @@ export function createReactor(): NativeReactor {
     register: (fd, token, mask): void => {
       ensureOpen();
       if (token === 0) throw new RangeError("reactor token zero is reserved");
+      if (mask === PROCESS_EXIT) {
+        const pidfd = syscall$pidfd_open(SYS_PIDFD_OPEN, fd, 0);
+        if (pidfd === ESRCH) return;
+        if (pidfd < 0) throw new Error("pidfd_open failed: " + String(pidfd));
+        try {
+          watch(pidfd, token, 1);
+        } catch (error) {
+          close(pidfd);
+          throw error;
+        }
+        pidWatches.set(fd, { fd: pidfd, token });
+        pidTokens.set(token, true);
+        return;
+      }
+      if (mask === SIGNAL_EVENT) {
+        if (fd < 1 || fd > 64) throw new RangeError("invalid signal number");
+        const sigmask = new Uint8Array(128);
+        sigmask[(fd - 1) >>> 3] = 1 << ((fd - 1) & 7);
+        const blocked = sigprocmask(SIG_BLOCK, sigmask, 0);
+        if (blocked < 0)
+          throw new Error("sigprocmask failed: " + String(blocked));
+        const sfd = signalfd(-1, sigmask, CLOSE_ON_EXEC | NONBLOCKING);
+        if (sfd < 0) throw new Error("signalfd failed: " + String(sfd));
+        try {
+          watch(sfd, token, 1);
+        } catch (error) {
+          close(sfd);
+          throw error;
+        }
+        signalWatches.set(fd, { fd: sfd, token });
+        signalTokens.set(token, sfd);
+        return;
+      }
       watch(fd, token, mask);
     },
-    unregister: (fd, _interest): void => {
+    unregister: (fd, interest): void => {
       ensureOpen();
+      if (interest === PROCESS_EXIT) {
+        const entry = pidWatches.get(fd);
+        if (entry === undefined) return;
+        pidWatches.delete(fd);
+        pidTokens.delete(entry.token);
+        epoll_ctl$delete(queue, DELETE, entry.fd, 0);
+        close(entry.fd);
+        return;
+      }
+      if (interest === SIGNAL_EVENT) {
+        const entry = signalWatches.get(fd);
+        if (entry === undefined) return;
+        signalWatches.delete(fd);
+        signalTokens.delete(entry.token);
+        epoll_ctl$delete(queue, DELETE, entry.fd, 0);
+        close(entry.fd);
+        return;
+      }
       const status = epoll_ctl$delete(queue, DELETE, fd, 0);
       if (status < 0) throw new Error("epoll delete failed: " + String(status));
     },
@@ -107,6 +184,20 @@ export function createReactor(): NativeReactor {
           if (status !== 8 && status !== WOULD_BLOCK)
             throw new Error("eventfd read failed: " + String(status));
         }
+        if (pidTokens.has(token.value)) {
+          publish(token.value, PROCESS_EXIT);
+          continue;
+        }
+        const sfd = signalTokens.get(token.value);
+        if (sfd !== undefined) {
+          while (true) {
+            const drained = read(sfd, siginfo);
+            if (drained === INTERRUPTED) continue;
+            if (drained <= 0) break;
+          }
+          publish(token.value, SIGNAL_EVENT);
+          continue;
+        }
         const flags = readUnsigned(events, i * eventBytes, 4, "little");
         if (!flags.ok) throw "EPOLL_EVENT_LAYOUT";
         const bits = flags.value;
@@ -123,6 +214,12 @@ export function createReactor(): NativeReactor {
     close: (): void => {
       if (closed) return;
       closed = true;
+      pidWatches.forEach(closeAuxiliary);
+      pidWatches.clear();
+      pidTokens.clear();
+      signalWatches.forEach(closeAuxiliary);
+      signalWatches.clear();
+      signalTokens.clear();
       close(control);
       close(queue);
     },

@@ -7,12 +7,31 @@ import {
   launchProcess,
   pipeWrite,
   pipeFailure,
+  pollBufferSize,
   pollProcess,
+  pollProcessSet,
   processSignal,
   signalProcess,
   waitProcess,
 } from "./posix-process.ts";
+import {
+  failed,
+  hangup,
+  peerEOF,
+  readReady,
+  watch,
+  watchProcessExit,
+  writeReady,
+  type Watch,
+} from "./net-readiness.ts";
+import { schedulingFunction } from "./scheduling.ts";
 import { Readable, Writable, type Completion } from "./stream.ts";
+
+function nextTurn(callback: () => void): void {
+  const schedule = schedulingFunction("setImmediate");
+  if (typeof schedule === "function") schedule(callback);
+  else setTimeout(callback, 0);
+}
 
 type Stdio = "pipe" | "ignore" | "inherit" | number | null | undefined;
 export interface SpawnOptions {
@@ -188,19 +207,23 @@ function inputBytes(input: SpawnOptions["input"]): Uint8Array {
     throw invalidArgument("input", "a string or ArrayBuffer view", input);
   return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
 }
-function collect(
+function drainSyncFd(
   fd: number,
+  scratch: Uint8Array,
   chunks: Uint8Array[],
   current: number,
   limit: number,
 ): number {
-  const bytes = new Uint8Array(65536);
-  const size = call("read", fd, bytes, -1);
-  if (wouldBlock(size)) return current;
-  if (size <= 0) return -1;
-  const kept = Math.min(size, Math.max(0, limit - current));
-  if (kept > 0) chunks.push(bytes.subarray(0, kept));
-  return current + size;
+  let total = current;
+  while (true) {
+    const size = call("read", fd, scratch, -1);
+    if (wouldBlock(size)) return total;
+    if (size <= 0) return -(total + 1);
+    const kept = Math.min(size, Math.max(0, limit - total));
+    if (kept > 0) chunks.push(scratch.slice(0, kept));
+    total += size;
+    if (total > limit) return total;
+  }
 }
 export interface SpawnSyncResult {
   pid: number;
@@ -238,6 +261,8 @@ function synchronous(task: Request): SpawnSyncResult {
     errSize = 0,
     written = 0;
   const status = new Uint8Array(4);
+  const readBuf = new Uint8Array(65536);
+  const pollBuf = new Uint8Array(pollBufferSize());
   const end = Date.now() + time;
   let reaped = false;
   let error: Error | undefined;
@@ -252,12 +277,17 @@ function synchronous(task: Request): SpawnSyncResult {
         }
       }
       if (writer >= 0) {
-        if (written < input.length) {
+        while (written < input.length && !reaped) {
           const count = pipeWrite(writer, input.subarray(written));
           if (count > 0) {
             written += count;
             activity = true;
-          } else if (!wouldBlock(count)) written = input.length;
+          } else if (wouldBlock(count)) {
+            break;
+          } else {
+            written = input.length;
+            break;
+          }
         }
         if (written >= input.length || reaped) {
           closeFd(writer);
@@ -266,8 +296,9 @@ function synchronous(task: Request): SpawnSyncResult {
         }
       }
       if (out >= 0) {
-        const count = collect(out, outChunks, outSize, limit);
+        const count = drainSyncFd(out, readBuf, outChunks, outSize, limit);
         if (count < 0) {
+          outSize = -count - 1;
           closeFd(out);
           out = -1;
           activity = true;
@@ -277,8 +308,9 @@ function synchronous(task: Request): SpawnSyncResult {
         }
       }
       if (err >= 0) {
-        const count = collect(err, errChunks, errSize, limit);
+        const count = drainSyncFd(err, readBuf, errChunks, errSize, limit);
         if (count < 0) {
+          errSize = -count - 1;
           closeFd(err);
           err = -1;
           activity = true;
@@ -300,13 +332,28 @@ function synchronous(task: Request): SpawnSyncResult {
           { code, syscall: "spawnSync", path: task.command },
         );
         if (!reaped) signalProcess(pid, killSignal);
+        closeFd(writer);
+        writer = -1;
         closeFd(out);
         out = -1;
         closeFd(err);
         err = -1;
       }
-      if (!activity && (!reaped || writer >= 0 || out >= 0 || err >= 0))
-        pollProcess(out >= 0 ? out : err, false, 5);
+      if (!activity && (!reaped || writer >= 0 || out >= 0 || err >= 0)) {
+        if (writer >= 0 || out >= 0 || err >= 0) {
+          const waitMs = time > 0 ? Math.max(1, end - Date.now()) : -1;
+          pollProcessSet(pollBuf, writer, out, err, waitMs);
+        } else if (!reaped) {
+          if (time === 0) {
+            const waited = waitProcess(pid, status, false);
+            if (waited > 0 || (waited < 0 && !wouldBlock(waited)))
+              reaped = true;
+          } else {
+            const remaining = end - Date.now();
+            if (remaining > 0) pollProcess(-1, false, Math.min(5, remaining));
+          }
+        }
+      }
     }
   } finally {
     closeFd(writer);
@@ -375,35 +422,98 @@ export function execSync(
 
 class OutputPipe extends Readable<Buffer> {
   #descriptor: number;
+  #watch: Watch | undefined = undefined;
+  #scratch: Uint8Array | undefined = undefined;
+  #readWanted = false;
   #readingStarted = false;
+  #referenced = true;
+  #eof = false;
   constructor(descriptor: number) {
     super();
     this.#descriptor = descriptor;
   }
-  override _read(size: number): void {
+  override _read(_size: number): void {
     this.#readingStarted = true;
-    const attempt = (): void => {
-      if (this.destroyed || this.#descriptor < 0) return;
-      const bytes = Buffer.alloc(Math.max(1, size));
-      const read = call("read", this.#descriptor, bytes, -1);
-      if (wouldBlock(read)) setTimeout(attempt, 5);
-      else if (read < 0) this.destroy(systemError(read, "read"));
-      else if (read === 0) this.push(null);
-      else this.push(Buffer.from(bytes.buffer, bytes.byteOffset, read));
-    };
-    setTimeout(attempt, 0);
+    this.#readWanted = true;
+    if (this.destroyed || this.#descriptor < 0 || this.#eof) return;
+    if (this.#watch === undefined) {
+      this.#watch = watch(this.#descriptor, readReady, (ready) =>
+        this.#onReady(ready),
+      );
+      if (!this.#referenced) this.#watch.unref();
+    } else {
+      this.#watch.update(readReady);
+    }
+  }
+  #onReady(_ready: number): void {
+    if (this.destroyed || this.#descriptor < 0 || !this.#readWanted) return;
+    let scratch = this.#scratch;
+    if (scratch === undefined) {
+      scratch = new Uint8Array(65536);
+      this.#scratch = scratch;
+    }
+    for (
+      let attempt = 0;
+      attempt < 16 &&
+      this.#readWanted &&
+      !this.destroyed &&
+      this.#descriptor >= 0;
+      attempt++
+    ) {
+      const read = call("read", this.#descriptor, scratch, -1);
+      if (wouldBlock(read)) break;
+      if (read < 0) {
+        this.destroy(systemError(read, "read"));
+        return;
+      }
+      if (read === 0) {
+        this.#eof = true;
+        this.#readWanted = false;
+        this.#closeWatch();
+        this.push(null);
+        return;
+      }
+      const chunk = Buffer.alloc(read);
+      chunk.set(scratch.subarray(0, read));
+      this.#readWanted = this.push(chunk);
+    }
+    if (!this.destroyed && this.#watch !== undefined)
+      this.#watch.update(this.#readWanted && !this.#eof ? readReady : 0);
+  }
+  setReferenced(referenced: boolean): void {
+    this.#referenced = referenced;
+    if (referenced) this.#watch?.ref();
+    else this.#watch?.unref();
   }
   drainUnconsumed(): void {
     if (!this.#readingStarted) this.resume();
   }
+  #closeWatch(): void {
+    const current = this.#watch;
+    this.#watch = undefined;
+    current?.close();
+  }
   override _destroy(error: Error | null, done: Completion): void {
+    this.#readWanted = false;
+    this.#closeWatch();
+    this.#scratch = undefined;
     closeFd(this.#descriptor);
     this.#descriptor = -1;
     done(error);
   }
 }
+
+interface PendingWrite {
+  readonly bytes: Uint8Array;
+  offset: number;
+  readonly done: Completion;
+}
+
 class InputPipe extends Writable {
   #descriptor: number;
+  #watch: Watch | undefined = undefined;
+  #pending: PendingWrite | undefined = undefined;
+  #referenced = true;
   constructor(descriptor: number) {
     super();
     this.#descriptor = descriptor;
@@ -413,29 +523,58 @@ class InputPipe extends Writable {
       done(new TypeError("Expected bytes"));
       return;
     }
-    let offset = 0;
-    const attempt = (): void => {
-      if (this.destroyed) {
-        done(new Error("Child input was closed"));
+    if (this.destroyed || this.#descriptor < 0) {
+      done(new Error("Child input was closed"));
+      return;
+    }
+    this.#pending = { bytes: chunk, offset: 0, done };
+    this.#flush();
+  }
+  #flush(): void {
+    const pending = this.#pending;
+    if (pending === undefined || this.destroyed || this.#descriptor < 0) return;
+    while (pending.offset < pending.bytes.length) {
+      const count = pipeWrite(
+        this.#descriptor,
+        pending.bytes.subarray(pending.offset),
+      );
+      if (wouldBlock(count)) {
+        if (this.#watch === undefined) {
+          this.#watch = watch(this.#descriptor, writeReady, (ready) => {
+            if ((ready & (writeReady | hangup | failed | peerEOF)) !== 0)
+              this.#flush();
+          });
+        } else {
+          this.#watch.update(writeReady);
+        }
+        if (this.#referenced) this.#watch.ref();
+        else this.#watch.unref();
         return;
       }
-      while (offset < chunk.length) {
-        const count = pipeWrite(this.#descriptor, chunk.subarray(offset));
-        if (wouldBlock(count)) {
-          setTimeout(attempt, 5);
-          return;
-        }
-        if (count <= 0) {
-          done(pipeError(count === 0 ? -c("EIO") : count));
-          return;
-        }
-        offset += count;
+      if (count <= 0) {
+        this.#pending = undefined;
+        this.#watch?.update(0);
+        this.#watch?.unref();
+        pending.done(pipeError(count === 0 ? -c("EIO") : count));
+        return;
       }
-      done();
-    };
-    setTimeout(attempt, 0);
+      pending.offset += count;
+    }
+    this.#pending = undefined;
+    this.#watch?.update(0);
+    this.#watch?.unref();
+    pending.done();
+  }
+  setReferenced(referenced: boolean): void {
+    this.#referenced = referenced;
+    if (referenced && this.#pending !== undefined) this.#watch?.ref();
+    else this.#watch?.unref();
   }
   override _destroy(error: Error | null, done: Completion): void {
+    this.#pending = undefined;
+    const current = this.#watch;
+    this.#watch = undefined;
+    current?.close();
     closeFd(this.#descriptor);
     this.#descriptor = -1;
     done(error);
@@ -450,7 +589,10 @@ export class ChildProcess extends EventEmitter {
   stdin: Writable | null = null;
   stdout: Readable<Buffer> | null = null;
   stderr: Readable<Buffer> | null = null;
-  #timer: TintTimerHandle | undefined;
+  #exitWatch: Watch | undefined = undefined;
+  #fallbackTimer: TintTimerHandle | undefined = undefined;
+  #timeoutTimer: TintTimerHandle | undefined = undefined;
+  #referenced = true;
   #cancel: (() => void) | undefined;
   #settled = false;
   #pipes = 0;
@@ -499,26 +641,26 @@ export class ChildProcess extends EventEmitter {
       aborted = true;
       if (this.kill(killSignal)) this.emit("error", abortError(signal?.reason));
     };
-    setTimeout(() => {
+    const emitSpawn = (): void => {
+      if (spawned) return;
       spawned = true;
       this.emit("spawn");
       if (signal?.aborted === true) abort();
-    }, 0);
+    };
+    nextTurn(emitSpawn);
     if (signal !== undefined && !signal.aborted) {
       const subscription = addAbortListener(signal, abort);
       this.#cancel = () => subscription[Symbol.dispose]?.();
     }
-    const deadline = Date.now() + timeout;
     const status = new Uint8Array(4);
-    this.#timer = setInterval(() => {
-      if (timeout > 0 && Date.now() >= deadline && !this.killed)
-        this.kill(killSignal);
+    const reap = (): void => {
+      if (this.#settled) return;
       const result = waitProcess(pid, status, true);
       if (result === 0 || wouldBlock(result)) return;
-      if (this.#timer !== undefined) clearInterval(this.#timer);
-      this.#timer = undefined;
+      this.#clearExitTracking();
       this.#cancel?.();
       this.#settled = true;
+      emitSpawn();
       if (result > 0) {
         const exit = readStatus(status);
         this.exitCode = exit.code;
@@ -529,7 +671,30 @@ export class ChildProcess extends EventEmitter {
       if (this.stdout instanceof OutputPipe) this.stdout.drainUnconsumed();
       if (this.stderr instanceof OutputPipe) this.stderr.drainUnconsumed();
       this.#finish();
-    }, 5);
+    };
+    if (timeout > 0) {
+      this.#timeoutTimer = setTimeout(() => {
+        this.#timeoutTimer = undefined;
+        if (!this.#settled && !this.killed) this.kill(killSignal);
+      }, timeout);
+      this.#timeoutTimer.unref();
+    }
+    try {
+      this.#exitWatch = watchProcessExit(pid, reap);
+      // Cover the race where the child already exited before the watch registered.
+      nextTurn(reap);
+    } catch {
+      this.#fallbackTimer = setInterval(reap, 5);
+    }
+  }
+  #clearExitTracking(): void {
+    const watchHandle = this.#exitWatch;
+    this.#exitWatch = undefined;
+    watchHandle?.close();
+    if (this.#fallbackTimer !== undefined) clearInterval(this.#fallbackTimer);
+    this.#fallbackTimer = undefined;
+    if (this.#timeoutTimer !== undefined) clearTimeout(this.#timeoutTimer);
+    this.#timeoutTimer = undefined;
   }
   #finish(): void {
     if (this.#settled && this.#pipes === 0 && !this.#closed) {
@@ -546,11 +711,21 @@ export class ChildProcess extends EventEmitter {
     return true;
   }
   ref(): ChildProcess {
-    this.#timer?.ref();
+    this.#referenced = true;
+    this.#exitWatch?.ref();
+    this.#fallbackTimer?.ref();
+    if (this.stdin instanceof InputPipe) this.stdin.setReferenced(true);
+    if (this.stdout instanceof OutputPipe) this.stdout.setReferenced(true);
+    if (this.stderr instanceof OutputPipe) this.stderr.setReferenced(true);
     return this;
   }
   unref(): ChildProcess {
-    this.#timer?.unref();
+    this.#referenced = false;
+    this.#exitWatch?.unref();
+    this.#fallbackTimer?.unref();
+    if (this.stdin instanceof InputPipe) this.stdin.setReferenced(false);
+    if (this.stdout instanceof OutputPipe) this.stdout.setReferenced(false);
+    if (this.stderr instanceof OutputPipe) this.stderr.setReferenced(false);
     return this;
   }
   [Symbol.dispose](): void {

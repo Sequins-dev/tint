@@ -288,3 +288,53 @@ test("a changed descriptor interest discards queued events from the old generati
   assert.deepEqual(events, [1, 2]);
   runtime.close();
 });
+
+test("process exit and signal watches use separate namespaces from fd watches", () => {
+  const registered: Array<{ id: number; token: number; mask: number }> = [];
+  const unregistered: Array<{ id: number; mask: number }> = [];
+  const fired: string[] = [];
+  let polled = 0;
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 99,
+      register: (id, token, mask) => {
+        registered.push({ id, token, mask });
+      },
+      unregister: (id, mask) => {
+        unregistered.push({ id, mask });
+      },
+      poll: (_wait, emit) => {
+        if (polled++ === 0) {
+          for (const entry of registered) emit(entry.token, entry.mask);
+        }
+      },
+      close: () => {},
+    }),
+    now: () => 0,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+  });
+  // Register an fd, a pid, and a signal all with the same numeric identifier (7).
+  const fdWatch = runtime.watchFD(7, 1, (mask) => {
+    fired.push("fd:" + String(mask));
+    fdWatch.close();
+  });
+  const procWatch = runtime.watchFD(7, 32, (mask) => {
+    fired.push("proc:" + String(mask));
+    procWatch.close();
+  });
+  const sigWatch = runtime.watchFD(7, 64, (mask) => {
+    fired.push("sig:" + String(mask));
+    sigWatch.close();
+  });
+  assert.throws(() => runtime.watchFD(7, 32, () => {}), /already watched/);
+  assert.throws(() => runtime.watchFD(7, 64, () => {}), /already watched/);
+  runtime.loop.run("callback");
+  runtime.close();
+  assert.deepEqual(fired, ["fd:1", "proc:32", "sig:64"]);
+  assert.deepEqual(unregistered, [
+    { id: 7, mask: 1 },
+    { id: 7, mask: 32 },
+    { id: 7, mask: 64 },
+  ]);
+});
