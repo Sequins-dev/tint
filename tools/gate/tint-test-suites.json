@@ -679,6 +679,7 @@
       "packages/compiler/test/parallel-emission.test.ts",
       "packages/js-engine/test/annex-admission.test.ts",
       "packages/js-engine/test/assignment-name-lowering.test.ts",
+      "packages/js-engine/test/await-flattening.test.ts",
       "packages/js-engine/test/code-storage.test.ts",
       "packages/js-engine/test/direct-eval-lowering.test.ts",
       "packages/js-engine/test/dynamic-function-lowering.test.ts",
