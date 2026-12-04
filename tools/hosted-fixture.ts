@@ -862,9 +862,11 @@ function buildHostedFixture(
     nativeCompiler.length > 0 &&
     replaySources === undefined &&
     serviceMode !== "aot" &&
-    // On aarch64, stage1 compiles m2p2-node-vm natively in ~4 GiB RSS instead
-    // of Node's ~6 GiB V8 heap (which swaps heavily on 7 GiB macOS runners).
-    (options.nodeVm !== true || fixtureTarget.arch === "aarch64") &&
+    // m2p2-node-vm embeds both the full compiler/JIT (programScriptService) and
+    // the general Node realm in one monolithic ModuleIR; Node compiles it
+    // faster than serial stage1 (~26% faster with the widerProperty Bloom
+    // filter), and it is prebuilt once into fixture-cache and reused by shards.
+    options.nodeVm !== true &&
     options.validateSource === undefined &&
     options.onFallbackTrigger === undefined &&
     (options.nativeServices === undefined ||

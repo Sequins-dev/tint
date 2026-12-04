@@ -79,17 +79,13 @@ const allTasks: readonly PrebuildTask[] = [
   },
 ];
 
-function runTask(
-  task: PrebuildTask,
-  extraEnv?: Readonly<Record<string, string>>,
-): Promise<void> {
+function runTask(task: PrebuildTask): Promise<void> {
   return new Promise((resolve, reject) => {
     const started = performance.now();
     const child = spawn(process.execPath, task.args, {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
-        ...extraEnv,
         TINT_BUILD_ONLY: "defer-admission",
       },
     });
@@ -152,18 +148,6 @@ async function main(): Promise<void> {
         return [...(firstHeavy ? [firstHeavy] : []), ...light, ...heavy];
       })()
     : rawConcurrent;
-  // On arm64 small hosts, parallel worker emission (2 workers, 2048 MiB heap)
-  // lowers peak RSS via GC + wire spilling while saturating the 3rd core on
-  // concurrent suites. Keep exclusive m2p2-node-vm serial (its >128 dispatch
-  // families fall back to serial placement).
-  const smallHostArm64 = smallHost && process.arch === "arm64";
-  const concurrentEnv: Readonly<Record<string, string>> | undefined =
-    smallHostArm64 && process.env.TINT_NATIVE_COMPILER_WORKERS === undefined
-      ? {
-          TINT_NATIVE_COMPILER_WORKERS: "2",
-          TINT_NATIVE_COMPILER_WORKER_HEAP_MB: "2048",
-        }
-      : undefined;
   const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
   const usedLog =
     filter.length === 0 && cacheDir
@@ -185,7 +169,7 @@ async function main(): Promise<void> {
         const index = nextIndex++;
         if (index >= concurrent.length) return;
         try {
-          await runTask(concurrent[index]!, concurrentEnv);
+          await runTask(concurrent[index]!);
         } catch (error) {
           failure ??= error;
           return;
