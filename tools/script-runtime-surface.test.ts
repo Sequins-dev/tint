@@ -402,7 +402,8 @@ test("Script surface instantiations match the real linked export namespaces and 
   // (`extraProps`, `extraCallees`, `exactKeys`) add five list anchors.
   // RegExp prototype fast-path flag getters (`ErrorRealm.regexpPrototypeFlagGetters`)
   // add one list anchor.
-  assert.equal(census.value.anchors.length, 148);
+  // Weak dependent signal links (`AbortSignalState.weakDependents`) add one list anchor.
+  assert.equal(census.value.anchors.length, 149);
   assert.equal(census.value.collections.length, 63);
   assert.deepEqual(
     ["list", "set", "map"].map(
