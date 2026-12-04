@@ -7,7 +7,7 @@ const objects = "packages/js-runtime/src/objects/index.ts";
 verifyHostedFixture(
   `
 import {createDirectEvaluator,createIndirectEvaluator,createScriptEvaluator,type ScriptEvaluationHost} from "evaluator";
-import {type ScriptPropertyKey,type ObjectHooks,type ErrorRealm,type OrdinaryObject,createObject,createErrorRealm,installErrorIntrinsics,installRegExpIntrinsics,scriptSameValue,callObjectValue,viewObjectValue,getProperty} from "objects";
+import {type ScriptPropertyKey,type ObjectHooks,type ErrorRealm,isUnsupportedExecutionAbort,type OrdinaryObject,createObject,createErrorRealm,installErrorIntrinsics,installRegExpIntrinsics,scriptSameValue,callObjectValue,viewObjectValue,getProperty} from "objects";
 import {createGlobalEnvironment} from "global";
 interface State{compiles:number;}
 function regexp(realm:ErrorRealm,value:unknown):OrdinaryObject<ScriptPropertyKey,unknown>|undefined{const object=viewObjectValue(value,realm.objectPrototype);return object!==undefined&&object.prototype===realm.regexpPrototype?object:undefined;}
@@ -36,7 +36,7 @@ export function run():number{
   count++;
  }
  if(count!==65521||state.compiles!==0)return 66;
- try{direct("/a/; /b/",2,site);return 67;}catch(error){if(error!==undefined)return 68;}
+ try{direct("/a/; /b/",2,site);return 67;}catch(error){if(!isUnsupportedExecutionAbort(error))return 68;}
  return state.compiles===1&&realm.unsupported?42:69;
 }
 `,
