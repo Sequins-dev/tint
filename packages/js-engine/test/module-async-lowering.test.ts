@@ -62,7 +62,7 @@ test("module lowering preserves its caller-policy shape through nested async bod
     ],
     [
       "export async function f(){return await 1;}",
-      "0f6d39e288e81fb47102264942c6e5f0cf5a825baf8a925f19f43b1a731615cf",
+      "2258b7d056b523eadf66710c5b5dfb2b4dde79004382cbb93df5de3b3ce10f41",
     ],
     [
       'export const C=class {["x"](){return 1;}};',

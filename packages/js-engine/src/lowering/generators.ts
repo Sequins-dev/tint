@@ -918,27 +918,25 @@ export function generatorContinuation(
         kind: "block",
         statements: [cleanupReturn],
       };
-      statements.push({
-        ...span,
-        kind: "function",
-        name: cleanupName,
-        exported: false,
-        parameters: [{ ...span, name: pendingName, type: stepType() }],
-        returnType: stepType(),
-        body: cleanupBody,
-      });
-      statements.push(
+      const cleanupStatements: Statement[] = [
+        {
+          ...span,
+          kind: "function",
+          name: cleanupName,
+          exported: false,
+          parameters: [{ ...span, name: pendingName, type: stepType() }],
+          returnType: stepType(),
+          body: cleanupBody,
+        },
         bindStep(
           returnName,
           cleanupRoute(cleanupName, undefined, targets, catcher, "return"),
         ),
-      );
-      statements.push(
         bindStep(
           throwName,
           cleanupRoute(cleanupName, undefined, targets, catcher, "throw"),
         ),
-      );
+      ];
       const cleanupLabels: LabelTarget[] = [];
       for (const label of targets.labels) {
         if (label === undefined) throw "GENERATOR_LABEL_INVARIANT";
@@ -978,11 +976,18 @@ export function generatorContinuation(
         catcher,
         "next",
       );
-      statements.push(
+      cleanupStatements.push(
         invoke(
           segment(protectedNodes, true, normal, innerTargets, id(throwName)),
         ),
       );
+      // Isolate cleanupName inside its own block so block-level function
+      // hoisting never lifts it above value-captured locals from the prefix.
+      statements.push({
+        ...span,
+        kind: "block",
+        statements: cleanupStatements,
+      });
       return;
     }
     const handler = node.kind === "try" ? node.handler : undefined;
@@ -1355,7 +1360,8 @@ export function generatorContinuation(
                       {
                         ...span,
                         name: simple.name,
-                        ...(simple.capture === undefined
+                        ...(simple.capture === undefined ||
+                        simple.capture === "value"
                           ? {}
                           : { capture: simple.capture }),
                         type: info.type,
@@ -1587,10 +1593,16 @@ export function generatorContinuation(
       },
     ];
     for (const decl of hoistedDecls) wrapperStatements.push(decl);
-    wrapperStatements.push(
-      dispatchFunction,
-      invokeDynamic(id(dispatchName), id(kindName), id(inputName)),
-    );
+    // Isolate dispatchFunction in its own block so block-level function
+    // hoisting never lifts it above stateName or hoistedDecls.
+    wrapperStatements.push({
+      ...span,
+      kind: "block",
+      statements: [
+        dispatchFunction,
+        invokeDynamic(id(dispatchName), id(kindName), id(inputName)),
+      ],
+    });
     return step(wrapperStatements, undefined);
   }
 

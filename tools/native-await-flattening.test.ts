@@ -46,6 +46,13 @@ ${lines.join("\n")}
       fns.push(() => b);
     }
     log.push("closures:" + fns.map((fn) => fn()).join(","));
+    // Value-captured const initialized by await immediately before a suspending try/finally.
+    const handle = await tick("h1");
+    try {
+      log.push("handle-try:" + (await tick(handle)));
+    } finally {
+      log.push("handle-finally:" + (await tick(handle)));
+    }
   } finally {
     log.push("outer-finally:" + (await wait(99)));
   }
