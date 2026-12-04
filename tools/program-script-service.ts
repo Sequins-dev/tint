@@ -97,8 +97,6 @@ export function createProgramScriptService():ScriptEvaluationHost {
  };
 }
 `;
-  const parsed = parseModule(createSourceTextView(sourceText));
-  assert.ok(parsed.ok, JSON.stringify(parsed));
   const serviceInputs = nativeScriptServiceInputs(snapshot, contracts);
   const extraModules = [
     ...serviceInputs.map((input) => {
@@ -115,10 +113,7 @@ export function createProgramScriptService():ScriptEvaluationHost {
       dependencies: [...dependencies] as readonly [string, string][],
     },
   ];
-  const modules: SourceModule[] = [
-    ...nativeScriptServiceModules(snapshot, contracts),
-    { id: programScriptServiceModule, module: parsed.value, dependencies },
-  ];
+  let cachedModules: SourceModule[] | undefined;
   const hostBindings: NativeHostBinding[] = [
     {
       module: memory,
@@ -159,7 +154,21 @@ export function createProgramScriptService():ScriptEvaluationHost {
     { module: host, name: "invoke", operation: "executable-call-managed" },
   ];
   return {
-    modules,
+    get modules(): SourceModule[] {
+      if (cachedModules === undefined) {
+        const parsed = parseModule(createSourceTextView(sourceText));
+        assert.ok(parsed.ok, JSON.stringify(parsed));
+        cachedModules = [
+          ...nativeScriptServiceModules(snapshot, contracts),
+          {
+            id: programScriptServiceModule,
+            module: parsed.value,
+            dependencies,
+          },
+        ];
+      }
+      return cachedModules;
+    },
     extraModules,
     hostBindings,
     surface: createScriptRuntimeRequest(

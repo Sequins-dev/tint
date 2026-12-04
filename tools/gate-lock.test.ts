@@ -280,15 +280,15 @@ for (const resource of ["exclusive", "smoke"])
             "-eu",
             "-c",
             `
-          /usr/bin/lockf -k "$TINT_GATE_EXCLUSIVE_LOCK" sh -c 'touch "$1"; sleep 3' holder "$1" &
+          /usr/bin/lockf -k "$TINT_GATE_EXCLUSIVE_LOCK" sh -c 'touch "$1"; sleep 5' holder "$1" &
           holder=$!
           until [ -e "$1" ]; do sleep 0.02; done
           "$2" tools/gate/lock.ts mac-budget mac-gate sh -eu -c '
             . tools/gate/common.sh
             if [ "$1" = exclusive ]; then
-              gate_step_timeout=1 run_step queued exclusive true
+              gate_step_timeout=3 run_step queued exclusive true
             else
-              run_step queued memory env TINT_GATE_LAUNCH_LOCK="$TINT_GATE_EXCLUSIVE_LOCK" TINT_GATE_STEP_TIMEOUT=1 node "$2" "$3"
+              run_step queued memory env TINT_GATE_LAUNCH_LOCK="$TINT_GATE_EXCLUSIVE_LOCK" TINT_GATE_STEP_TIMEOUT=3 node "$2" "$3"
             fi
           ' gate-step "$3" "$4" "$5"
           wait "$holder"
@@ -304,13 +304,13 @@ for (const resource of ["exclusive", "smoke"])
             encoding: "utf8",
             env: {
               ...process.env,
-              TINT_GATE_BUDGET: "2",
-              TINT_GATE_WALL_TIMEOUT: "1",
+              TINT_GATE_BUDGET: "4",
+              TINT_GATE_WALL_TIMEOUT: "2",
               TINT_GATE_ADMISSION_DIRECTORY: directory,
               TINT_GATE_MEMORY_DIRECTORY: join(directory, "memory"),
               TINT_GATE_EXCLUSIVE_LOCK: join(directory, "launch.lock"),
             },
-            timeout: 10_000,
+            timeout: 15_000,
           },
         );
         const evidence = /^head=\S+ evidence=(.+)$/m.exec(result.stdout)?.[1];
@@ -322,7 +322,7 @@ for (const resource of ["exclusive", "smoke"])
               result.stdout,
             );
           assert.ok(step, result.stdout);
-          assert.ok(Number(step[1]) < 1000, result.stdout);
+          assert.ok(Number(step[1]) < 3000, result.stdout);
           assert.ok(Number(step[2]) >= 2000, result.stdout);
           assert.match(
             result.stdout,

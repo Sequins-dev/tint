@@ -862,11 +862,9 @@ function buildHostedFixture(
     nativeCompiler.length > 0 &&
     replaySources === undefined &&
     serviceMode !== "aot" &&
-    // m2p2-node-vm embeds both the full compiler/JIT (programScriptService) and
-    // the general Node realm in one monolithic ModuleIR whose optimization live
-    // set exceeds stage1's 2 GiB uint32 active generational heap; it is prebuilt
-    // once into fixture-cache and reused by native shards.
-    options.nodeVm !== true &&
+    // On aarch64, stage1 compiles m2p2-node-vm natively in ~4 GiB RSS instead
+    // of Node's ~6 GiB V8 heap (which swaps heavily on 7 GiB macOS runners).
+    (options.nodeVm !== true || fixtureTarget.arch === "aarch64") &&
     options.validateSource === undefined &&
     options.onFallbackTrigger === undefined &&
     (options.nativeServices === undefined ||
@@ -993,6 +991,9 @@ function buildHostedFixture(
               nativeScriptCalls: nativeScriptCallsEnabled(),
               nodeEventLoop: needsNodeLoop,
               ...(options.nodeCrypto === undefined ? {} : { nodeCrypto: true }),
+              ...(options.nodeVm
+                ? { nodeVm: { service: programScriptServiceModule } }
+                : {}),
               ...(workerImage === undefined
                 ? {}
                 : { nodeWorkers: workerImage }),
@@ -1033,6 +1034,9 @@ function buildHostedFixture(
       const workers = process.env.TINT_NATIVE_COMPILER_WORKERS;
       if (workers !== undefined && workers.length > 0)
         cliArgs.push("--workers", workers);
+      const workerHeap = process.env.TINT_NATIVE_COMPILER_WORKER_HEAP_MB;
+      if (workerHeap !== undefined && workerHeap.length > 0)
+        cliArgs.push("--worker-heap-mb", workerHeap);
       const memoryBudget = process.env.TINT_NATIVE_COMPILER_MEMORY_BUDGET_MB;
       if (memoryBudget !== undefined && memoryBudget.length > 0)
         cliArgs.push("--memory-budget-mb", memoryBudget);

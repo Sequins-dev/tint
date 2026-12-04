@@ -2944,9 +2944,12 @@ function checkClosureModuleLayout(
           return true;
         }
         if (tag?.kind !== "literal") return false;
-        for (const factType of propertyFacts())
+        const activeFacts = propertyFacts();
+        for (let index = activeFacts.length - 1; index >= 0; index--) {
+          const factType = activeFacts[index];
           if (factType !== undefined && !system.assignable(tagId, factType))
             return true;
+        }
         variants.push({ type: id, tag: tagId, value: tag.value });
         return true;
       }

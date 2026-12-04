@@ -12,11 +12,14 @@ import { nativeTestConcurrency } from "../check-test-files.ts";
 interface PrebuildTask {
   readonly name: string;
   readonly args: readonly string[];
-  /** Needs exclusive host memory on 7 GiB runners (e.g. Node-compiled m2p2-node-vm). */
+  /** Needs exclusive host memory on 7 GiB runners (e.g. m2p2-node-vm). */
   readonly exclusiveOnSmallHost?: boolean;
+  /** Large 2+ GiB suite; interleaved with lighter suites on 7 GiB hosts to
+   * avoid pairing two peak-RSS builds simultaneously. */
+  readonly heavyOnSmallHost?: boolean;
 }
 
-// Ordered heaviest-first so concurrent workers finish close together.
+// Ordered heaviest-first so concurrent workers finish close together on 16 GiB hosts.
 const allTasks: readonly PrebuildTask[] = [
   {
     name: "m2p2-node-vm",
@@ -30,6 +33,7 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { runNodeCoreSuiteCase } from "./tools/node-core-suite.ts"; runNodeCoreSuiteCase("m3p5-compression");',
     ],
+    heavyOnSmallHost: true,
   },
   {
     name: "node-net-core-suite",
@@ -38,6 +42,7 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { runNodeNetSuiteCase } from "./tools/node-net-suite.ts"; runNodeNetSuiteCase("m4p2-http-mixed");',
     ],
+    heavyOnSmallHost: true,
   },
   {
     name: "node-crypto-public",
@@ -46,6 +51,7 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { verifyCryptoPublicFixture } from "./tools/build-node-crypto-async-fixture.ts"; verifyCryptoPublicFixture();',
     ],
+    heavyOnSmallHost: true,
   },
   {
     name: "node-crypto-conformance-suite",
@@ -73,13 +79,17 @@ const allTasks: readonly PrebuildTask[] = [
   },
 ];
 
-function runTask(task: PrebuildTask): Promise<void> {
+function runTask(
+  task: PrebuildTask,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const started = performance.now();
     const child = spawn(process.execPath, task.args, {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
+        ...extraEnv,
         TINT_BUILD_ONLY: "defer-admission",
       },
     });
@@ -124,9 +134,36 @@ async function main(): Promise<void> {
   const exclusive = smallHost
     ? selected.filter((task) => task.exclusiveOnSmallHost === true)
     : [];
-  const concurrent = smallHost
+  const rawConcurrent = smallHost
     ? selected.filter((task) => task.exclusiveOnSmallHost !== true)
     : selected;
+  // On 7 GiB hosts (e.g. macOS arm64 CI), interleave the 2+ GiB suites with
+  // lighter suites so slot 1 runs a heavy suite while slot 2 drains lighter
+  // ones instead of peaking two 2.4 GiB builds together into swap.
+  const concurrent = smallHost
+    ? (() => {
+        const heavy = rawConcurrent.filter(
+          (task) => task.heavyOnSmallHost === true,
+        );
+        const light = rawConcurrent.filter(
+          (task) => task.heavyOnSmallHost !== true,
+        );
+        const firstHeavy = heavy.shift();
+        return [...(firstHeavy ? [firstHeavy] : []), ...light, ...heavy];
+      })()
+    : rawConcurrent;
+  // On arm64 small hosts, parallel worker emission (2 workers, 2048 MiB heap)
+  // lowers peak RSS via GC + wire spilling while saturating the 3rd core on
+  // concurrent suites. Keep exclusive m2p2-node-vm serial (its >128 dispatch
+  // families fall back to serial placement).
+  const smallHostArm64 = smallHost && process.arch === "arm64";
+  const concurrentEnv: Readonly<Record<string, string>> | undefined =
+    smallHostArm64 && process.env.TINT_NATIVE_COMPILER_WORKERS === undefined
+      ? {
+          TINT_NATIVE_COMPILER_WORKERS: "2",
+          TINT_NATIVE_COMPILER_WORKER_HEAP_MB: "2048",
+        }
+      : undefined;
   const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
   const usedLog =
     filter.length === 0 && cacheDir
@@ -148,7 +185,7 @@ async function main(): Promise<void> {
         const index = nextIndex++;
         if (index >= concurrent.length) return;
         try {
-          await runTask(concurrent[index]!);
+          await runTask(concurrent[index]!, concurrentEnv);
         } catch (error) {
           failure ??= error;
           return;
