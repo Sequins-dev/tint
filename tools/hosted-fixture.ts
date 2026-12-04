@@ -863,9 +863,9 @@ function buildHostedFixture(
     replaySources === undefined &&
     serviceMode !== "aot" &&
     // m2p2-node-vm embeds both the full compiler/JIT (programScriptService) and
-    // the general Node realm in one monolithic ModuleIR whose optimization live
-    // set exceeds stage1's 2 GiB uint32 active generational heap; it is prebuilt
-    // once into fixture-cache and reused by native shards.
+    // the general Node realm in one monolithic ModuleIR; Node compiles it
+    // faster than serial stage1 (~26% faster with the widerProperty Bloom
+    // filter), and it is prebuilt once into fixture-cache and reused by shards.
     options.nodeVm !== true &&
     options.validateSource === undefined &&
     options.onFallbackTrigger === undefined &&
@@ -993,6 +993,9 @@ function buildHostedFixture(
               nativeScriptCalls: nativeScriptCallsEnabled(),
               nodeEventLoop: needsNodeLoop,
               ...(options.nodeCrypto === undefined ? {} : { nodeCrypto: true }),
+              ...(options.nodeVm
+                ? { nodeVm: { service: programScriptServiceModule } }
+                : {}),
               ...(workerImage === undefined
                 ? {}
                 : { nodeWorkers: workerImage }),
@@ -1033,6 +1036,9 @@ function buildHostedFixture(
       const workers = process.env.TINT_NATIVE_COMPILER_WORKERS;
       if (workers !== undefined && workers.length > 0)
         cliArgs.push("--workers", workers);
+      const workerHeap = process.env.TINT_NATIVE_COMPILER_WORKER_HEAP_MB;
+      if (workerHeap !== undefined && workerHeap.length > 0)
+        cliArgs.push("--worker-heap-mb", workerHeap);
       const memoryBudget = process.env.TINT_NATIVE_COMPILER_MEMORY_BUDGET_MB;
       if (memoryBudget !== undefined && memoryBudget.length > 0)
         cliArgs.push("--memory-budget-mb", memoryBudget);
