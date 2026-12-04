@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  bufferByteLength,
   bufferBytes,
   bufferEncoding,
   bufferText,
@@ -22,14 +23,33 @@ const textCases = [
   ["\u0159!Q=garbage", "BASE64"],
   ["-_+/G", "base64url"],
   ["a", "base64url"],
+  ["YWJjZA==", "base64"],
+  ["YWJjZ===", "base64"],
+  ["", "base64"],
 ] as const;
 const byteCases = [
   [[0xef, 0xbb, 0xbf, 0xc0, 0x80], "utf-8"],
   [[0x00, 0xd8, 0x33], "UTF-16LE"],
+  [
+    [
+      0x41, 0x00, 0x42, 0x00, 0x43, 0x00, 0x44, 0x00, 0x45, 0x00, 0x46, 0x00,
+      0x47, 0x00, 0x48, 0x00, 0x49, 0x00,
+    ],
+    "utf16le",
+  ],
+  [
+    [
+      0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x04, 0x04, 0x05, 0x05, 0x06, 0x06,
+      0x07, 0x07, 0x08, 0x08, 0x3d, 0xd8, 0x00, 0xde, 0x61, 0x00,
+    ],
+    "utf16le",
+  ],
   [[0x80, 0xff, 0x42], "ascii"],
   [[0x80, 0xff, 0x42], "latin1"],
   [[0xaa, 0xff], "base64"],
   [[0xaa, 0xff], "base64url"],
+  [[0xaa, 0xff, 0x01, 0x02], "base64"],
+  [[0xaa, 0xff, 0x01, 0x02], "base64url"],
   [[0xaa, 0xff], "hex"],
 ] as const;
 
@@ -42,6 +62,10 @@ test("Buffer encodings match Node's UTF, byte truncation and base decoders", () 
       new Uint8Array(
         Buffer.from(text, spelling.toLowerCase() as BufferEncoding),
       ),
+    );
+    assert.equal(
+      bufferByteLength(text, encoding),
+      Buffer.byteLength(text, spelling.toLowerCase() as BufferEncoding),
     );
   }
   for (const [bytes, spelling] of byteCases) {
@@ -57,7 +81,7 @@ test("Buffer encodings match Node's UTF, byte truncation and base decoders", () 
 
 test("Buffer encodings run in native typed code", () => {
   const lines = [
-    'import { bufferBytes, bufferEncoding, bufferText } from "buffer-codecs";',
+    'import { bufferByteLength, bufferBytes, bufferEncoding, bufferText } from "buffer-codecs";',
     "export function run(): number {",
   ];
   let code = 1;
@@ -66,12 +90,17 @@ test("Buffer encodings run in native typed code", () => {
       text,
       spelling.toLowerCase() as BufferEncoding,
     ).toString("hex");
+    const expectedLen = Buffer.byteLength(
+      text,
+      spelling.toLowerCase() as BufferEncoding,
+    );
     lines.push(`
   {
     const encoding = bufferEncoding(${JSON.stringify(spelling)});
     if (encoding === undefined) return ${code};
     const actual = bufferBytes(${JSON.stringify(text)}, encoding);
     if (bufferText(actual, "hex") !== ${JSON.stringify(hex)}) return ${code};
+    if (bufferByteLength(${JSON.stringify(text)}, encoding) !== ${expectedLen}) return ${code};
   }`);
     code++;
   }

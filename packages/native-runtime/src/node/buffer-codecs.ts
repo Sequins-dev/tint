@@ -3,48 +3,119 @@ import {
   copyLatin1,
   latin1Text,
 } from "@tint/foundation/text/latin1";
-import {
-  decodeBase64Into,
-  decodeHexInto,
-  encodeBase64,
-  encodeHex,
-} from "@tint/foundation/text/base-encoding";
-import {
-  appendString,
-  createStringBuilder,
-  finishString,
-} from "@tint/foundation/text/string-builder";
+import { encodeBase64, encodeHex } from "@tint/foundation/text/base-encoding";
 import {
   createUTF8Decoder,
   decodeUTF8,
   encodeUTF8,
 } from "@tint/foundation/text/text-encoding";
+import { utf8ByteLength } from "@tint/foundation/text/utf8";
 
 import type { NodeBufferEncoding } from "./buffer-encoding.ts";
 export { bufferEncoding, type NodeBufferEncoding } from "./buffer-encoding.ts";
 
-/** Buffer's binary decoders take the low byte of each input code unit.
- * For base64 both alphabets are accepted, other characters are ignored,
- * and anything after the first padding character is outside the input. */
-function baseSource(text: string, hex: boolean): string {
-  const builder = createStringBuilder();
-  const end = hex ? text.length - (text.length % 2) : text.length;
-  for (let index = 0; index < end; index++) {
-    const code = text.charCodeAt(index) & 255;
-    if (hex) appendString(builder, String.fromCharCode(code));
-    else if (code === 61) break;
-    else if (code === 45 || code === 95)
-      appendString(builder, code === 45 ? "+" : "/");
-    else if (
-      (code >= 65 && code <= 90) ||
-      (code >= 97 && code <= 122) ||
-      (code >= 48 && code <= 57) ||
-      code === 43 ||
-      code === 47
-    )
-      appendString(builder, String.fromCharCode(code));
+function buildHexTable(): Int8Array {
+  const table = new Int8Array(256);
+  table.fill(-1);
+  for (let i = 0; i < 10; i++) table[48 + i] = i;
+  for (let i = 0; i < 6; i++) {
+    table[65 + i] = 10 + i;
+    table[97 + i] = 10 + i;
   }
-  return finishString(builder);
+  return table;
+}
+
+function buildBase64Table(): Int8Array {
+  const table = new Int8Array(256);
+  table.fill(-1);
+  for (let i = 0; i < 26; i++) {
+    table[65 + i] = i;
+    table[97 + i] = 26 + i;
+  }
+  for (let i = 0; i < 10; i++) table[48 + i] = 52 + i;
+  table[43] = 62; // '+'
+  table[45] = 62; // '-'
+  table[47] = 63; // '/'
+  table[95] = 63; // '_'
+  table[61] = -2; // '=' terminates input
+  return table;
+}
+
+const hexDecodeTable = buildHexTable();
+const base64DecodeTable = buildBase64Table();
+
+/** Single-pass Node hex decoder: takes low byte of each UTF-16 unit, truncates
+ * an odd tail, and stops at the first non-hex character. */
+function decodeNodeHex(text: string): Uint8Array {
+  const pairs = text.length >>> 1;
+  if (pairs === 0) return new Uint8Array(0);
+  const bytes = new Uint8Array(pairs);
+  for (let i = 0; i < pairs; i++) {
+    const hi = hexDecodeTable[text.charCodeAt(i * 2) & 255] ?? -1;
+    const lo = hexDecodeTable[text.charCodeAt(i * 2 + 1) & 255] ?? -1;
+    if (hi < 0 || lo < 0) return bytes.subarray(0, i);
+    bytes[i] = (hi << 4) | lo;
+  }
+  return bytes;
+}
+
+/** Single-pass Node base64/base64url decoder: takes low byte of each UTF-16
+ * unit, accepts both alphabets, ignores non-alphabet bytes, and stops at '='. */
+function decodeNodeBase64(text: string): Uint8Array {
+  const len = text.length;
+  const capacity = Math.floor((len * 3) / 4);
+  if (capacity === 0) return new Uint8Array(0);
+  const bytes = new Uint8Array(capacity);
+  let written = 0,
+    count = 0,
+    acc = 0;
+  for (let i = 0; i < len; i++) {
+    const digit = base64DecodeTable[text.charCodeAt(i) & 255] ?? -1;
+    if (digit < 0) {
+      if (digit === -2) break;
+      continue;
+    }
+    acc = (acc << 6) | digit;
+    count++;
+    if (count === 4) {
+      bytes[written++] = (acc >>> 16) & 255;
+      bytes[written++] = (acc >>> 8) & 255;
+      bytes[written++] = acc & 255;
+      count = 0;
+      acc = 0;
+    }
+  }
+  if (count === 2) {
+    bytes[written++] = (acc >>> 4) & 255;
+  } else if (count === 3) {
+    bytes[written++] = (acc >>> 10) & 255;
+    bytes[written++] = (acc >>> 2) & 255;
+  }
+  return written === capacity ? bytes : bytes.subarray(0, written);
+}
+
+export function bufferByteLength(
+  text: string,
+  encoding: NodeBufferEncoding,
+): number {
+  switch (encoding) {
+    case "utf8":
+      return utf8ByteLength(text, 0, text.length);
+    case "latin1":
+    case "ascii":
+      return text.length;
+    case "utf16le":
+      return text.length * 2;
+    case "hex":
+      return text.length >>> 1;
+    case "base64":
+    case "base64url": {
+      let length = text.length;
+      if (length > 0 && text.charCodeAt(length - 1) === 61) length--;
+      if (length > 0 && text.charCodeAt(length - 1) === 61) length--;
+      return Math.floor((length * 3) / 4);
+    }
+  }
 }
 
 export function bufferBytes(
@@ -52,18 +123,9 @@ export function bufferBytes(
   encoding: NodeBufferEncoding,
 ): Uint8Array {
   if (encoding === "utf8") return encodeUTF8(text);
-  if (encoding === "hex" || encoding === "base64" || encoding === "base64url") {
-    const hex = encoding === "hex";
-    const input = baseSource(text, hex);
-    const capacity = Math.floor(input.length * (hex ? 0.5 : 0.75));
-    const bytes = new Uint8Array(capacity);
-    const result = hex
-      ? decodeHexInto(input, bytes, 0, capacity)
-      : decodeBase64Into(input, bytes, 0, capacity, "base64", "loose");
-    return result.written === capacity
-      ? bytes
-      : bytes.subarray(0, result.written);
-  }
+  if (encoding === "hex") return decodeNodeHex(text);
+  if (encoding === "base64" || encoding === "base64url")
+    return decodeNodeBase64(text);
   const width = encoding === "utf16le" ? 2 : 1;
   const bytes = new Uint8Array(text.length * width);
   if (width === 1 && copyLatin1(text, 0, text.length, bytes, 0) === text.length)
@@ -76,6 +138,37 @@ export function bufferBytes(
   return bytes;
 }
 
+function decodeUtf16LeTwoByte(bytes: Uint8Array, count: number): string {
+  const full = count & ~7;
+  let out = "";
+  for (let i = 0; i < full; i += 8) {
+    const o = i * 2;
+    const chunk = String.fromCharCode(
+      (bytes[o] ?? 0) | ((bytes[o + 1] ?? 0) << 8),
+      (bytes[o + 2] ?? 0) | ((bytes[o + 3] ?? 0) << 8),
+      (bytes[o + 4] ?? 0) | ((bytes[o + 5] ?? 0) << 8),
+      (bytes[o + 6] ?? 0) | ((bytes[o + 7] ?? 0) << 8),
+      (bytes[o + 8] ?? 0) | ((bytes[o + 9] ?? 0) << 8),
+      (bytes[o + 10] ?? 0) | ((bytes[o + 11] ?? 0) << 8),
+      (bytes[o + 12] ?? 0) | ((bytes[o + 13] ?? 0) << 8),
+      (bytes[o + 14] ?? 0) | ((bytes[o + 15] ?? 0) << 8),
+    );
+    out += chunk;
+  }
+  if (full < count) {
+    let tail = "";
+    for (let i = full; i < count; i++) {
+      const o = i * 2;
+      const ch = String.fromCharCode(
+        (bytes[o] ?? 0) | ((bytes[o + 1] ?? 0) << 8),
+      );
+      tail += ch;
+    }
+    out += tail;
+  }
+  return out;
+}
+
 export function bufferText(
   bytes: Uint8Array,
   encoding: NodeBufferEncoding,
@@ -85,10 +178,13 @@ export function bufferText(
       return decodeUTF8(createUTF8Decoder(false, true), bytes) ?? "";
     case "latin1":
       return latin1Text(bytes, 0, bytes.length);
-    case "ascii":
+    case "ascii": {
       if (asciiEndOfBytes(bytes, 0, bytes.length) === bytes.length)
         return latin1Text(bytes, 0, bytes.length);
-      break;
+      const masked = new Uint8Array(bytes.length);
+      for (let i = 0; i < bytes.length; i++) masked[i] = (bytes[i] ?? 0) & 127;
+      return latin1Text(masked, 0, masked.length);
+    }
     case "hex":
       return encodeHex(bytes, 0, bytes.length) ?? "";
     case "base64":
@@ -102,24 +198,22 @@ export function bufferText(
           encoding === "base64url",
         ) ?? ""
       );
-  }
-  const builder = createStringBuilder();
-  const width = encoding === "utf16le" ? 2 : 1;
-  let chunk = "";
-  for (let index = 0; index + width <= bytes.length; index += width) {
-    const low = bytes[index] ?? 0;
-    const code =
-      width === 2
-        ? low + (bytes[index + 1] ?? 0) * 256
-        : encoding === "ascii"
-          ? low & 127
-          : low;
-    chunk += String.fromCharCode(code);
-    if (chunk.length >= 32) {
-      appendString(builder, chunk);
-      chunk = "";
+    case "utf16le": {
+      const count = bytes.length >>> 1;
+      if (count === 0) return "";
+      let latin1 = true;
+      for (let i = 0; i < count; i++) {
+        if ((bytes[i * 2 + 1] ?? 0) !== 0) {
+          latin1 = false;
+          break;
+        }
+      }
+      if (latin1) {
+        const lowBytes = new Uint8Array(count);
+        for (let i = 0; i < count; i++) lowBytes[i] = bytes[i * 2] ?? 0;
+        return latin1Text(lowBytes, 0, count);
+      }
+      return decodeUtf16LeTwoByte(bytes, count);
     }
   }
-  appendString(builder, chunk);
-  return finishString(builder);
 }

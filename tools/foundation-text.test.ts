@@ -31,11 +31,17 @@ test("foundation text purposes have narrow dependency-free public entries and re
     );
     if (name !== "text-encoding" && name !== "base-encoding")
       assert.equal(modules.length, 1);
-    else
+    else if (name === "text-encoding")
       assert.ok(
         modules.some(
           (module) =>
             module.id === "packages/foundation/src/text/string-builder.ts",
+        ),
+      );
+    else
+      assert.ok(
+        modules.some(
+          (module) => module.id === "packages/foundation/src/text/latin1.ts",
         ),
       );
   }
