@@ -218,9 +218,12 @@ export function zlibFixtureSource(): string {
     "window too small",
   );
   // Option validation (RangeError, as Node), defaults and truncation.
-  check(`throwsRange(() => deflateSync("abc", { level: 10 }))`, "level range");
   check(
-    `throwsRange(() => deflateSync("abc", { chunkSize: 10 }))`,
+    `throwsRange(() => deflateSync("abc", { level: 10 }), "ERR_OUT_OF_RANGE", 'The value of "options.level" is out of range. It must be >= -1 and <= 9. Received 10')`,
+    "level range",
+  );
+  check(
+    `throwsRange(() => deflateSync("abc", { chunkSize: 10 }), "ERR_OUT_OF_RANGE", 'The value of "options.chunkSize" is out of range. It must be >= 64. Received 10')`,
     "chunk range",
   );
   check(
@@ -265,9 +268,10 @@ function throwsZlib(code: string, errno: number, f: () => Uint8Array): boolean {
   }
   return false;
 }
-function throwsRange(f: () => Uint8Array, code: string = "ERR_OUT_OF_RANGE"): boolean {
+function throwsRange(f: () => Uint8Array, code: string = "ERR_OUT_OF_RANGE", message?: string): boolean {
   try { f(); } catch (error) {
-    return error instanceof RangeError && "code" in error && error.code === code;
+    return error instanceof RangeError && "code" in error && error.code === code &&
+      (message === undefined || error.message === message);
   }
   return false;
 }

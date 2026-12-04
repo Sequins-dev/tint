@@ -451,7 +451,9 @@ export function openClassic(
   const inflating = inflateMode(mode);
   const stream = z_stream.view(block);
   try {
-    if (dictionary !== undefined && (!inflating || mode === 6)) {
+    // Node installs dictionaries at init only for DEFLATE, DEFLATERAW and
+    // INFLATERAW; GZIP ignores dictionary and INFLATE/UNZIP install on Z_NEED_DICT.
+    if (dictionary !== undefined && (mode === 1 || mode === 5 || mode === 6)) {
       const value = bytes(dictionary);
       const installed = inflating
         ? inflateSetDictionary(stream, value, value.length)
@@ -477,11 +479,7 @@ export function openCodec(mode: number): number {
     state = mode === 10 ? ZSTD_createCCtx() : ZSTD_createDCtx();
   }
   if (state === 0)
-    throw codedError(
-      "Initialization failed",
-      "ERR_ZLIB_INITIALIZATION_FAILED",
-      0,
-    );
+    throw codedError("Initialization failed", "ERR_ZLIB_INITIALIZATION_FAILED");
   return state;
 }
 export function setCodecParameter(
@@ -490,18 +488,24 @@ export function setCodecParameter(
   name: number,
   value: number,
 ): void {
-  if (mode === 10) zstdStatus(ZSTD_CCtx_setParameter(state, name, value));
-  else if (mode === 11) zstdStatus(ZSTD_DCtx_setParameter(state, name, value));
-  else if (
+  if (mode === 10 || mode === 11) {
+    const status =
+      mode === 10
+        ? ZSTD_CCtx_setParameter(state, name, value)
+        : ZSTD_DCtx_setParameter(state, name, value);
+    if (status.high === 4294967295)
+      throw codedError(
+        "Setting parameter failed",
+        "ERR_ZLIB_INITIALIZATION_FAILED",
+      );
+    return;
+  }
+  if (
     (mode === 8
       ? BrotliEncoderSetParameter(state, name, value)
       : BrotliDecoderSetParameter(state, name, value)) === 0
   )
-    throw codedError(
-      "Invalid Brotli parameter",
-      "ERR_BROTLI_PARAM_SET_FAILED",
-      0,
-    );
+    throw codedError("Initialization failed", "ERR_ZLIB_INITIALIZATION_FAILED");
 }
 export function setZstdInput(
   mode: number,
@@ -998,7 +1002,7 @@ export function oneShotClassic(
     : acquireCachedClassic(host, mode, window, level, memory, strategy);
   let reusable = !hasDict;
   try {
-    if (dictBytes !== undefined && (!inflating || mode === 6)) {
+    if (dictBytes !== undefined && (mode === 1 || mode === 5 || mode === 6)) {
       const stream = z_stream.view(block);
       const installed = inflating
         ? inflateSetDictionary(stream, dictBytes, dictBytes.length)
