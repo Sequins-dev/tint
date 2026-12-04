@@ -107,6 +107,7 @@ import {
   replayCohortSSABudget,
   shouldCollectAfterCohortCommit,
   shouldCollectAfterLowering,
+  shouldCollectBeforeCohortPack,
   writeEffectTableBytes,
 } from "../src/parallel-policy.ts";
 
@@ -2887,4 +2888,153 @@ test("optimizeModule marks only the broad post-IPO ssa-constants cohort with rec
   for (const entry of seen)
     if (entry.pass !== "ssa-constants")
       assert.equal(entry.reclaimAfterCommit, undefined);
+});
+
+test("shouldCollectBeforeCohortPack guards broad array-selection entry and interacts with pre-map policy", () => {
+  const workerHeapBytes = 704 * MiB;
+  const minBudget = minimumWorkerAdmissionBudgetBytes(workerHeapBytes);
+  const base = {
+    passCode: cohortPassArraySelectionLocalBatch,
+    requestedWorkers: 4,
+    selectedCount: 1000,
+    moduleFunctionCount: 1500,
+    entryRssBytes: defaultCohortPreMapGcRssBytes,
+    workerHeapBytes,
+    memoryBudgetBytes: undefined as number | undefined,
+  };
+
+  // Exact default threshold boundary.
+  assert.equal(shouldCollectBeforeCohortPack(base), true);
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      entryRssBytes: defaultCohortPreMapGcRssBytes - 1,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCollectBeforeCohortPack({ ...base, entryRssBytes: 0 }),
+    false,
+  );
+
+  // Skip when workers are disabled or cohort is narrow/ineligible.
+  assert.equal(
+    shouldCollectBeforeCohortPack({ ...base, requestedWorkers: 0 }),
+    false,
+  );
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      selectedCount: 1,
+      moduleFunctionCount: 2,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      selectedCount: 749,
+      moduleFunctionCount: 1500,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      selectedCount: 750,
+      moduleFunctionCount: 1500,
+    }),
+    true,
+  );
+
+  // Do not collect before packing for other cohort passes (including union-reads).
+  for (const otherPass of [
+    cohortPassSSAConstants,
+    cohortPassReuseUnionReads,
+    cohortPassFinalLocalBatch,
+    cohortPassSelectedLocalCleanup,
+  ]) {
+    assert.equal(
+      shouldCollectBeforeCohortPack({
+        ...base,
+        passCode: otherPass,
+        entryRssBytes: 2400 * MiB,
+      }),
+      false,
+    );
+  }
+
+  // Tight explicit budget below minimum worker admission precludes admission -> skip GC.
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      entryRssBytes: 2400 * MiB,
+      memoryBudgetBytes: minBudget - 1,
+    }),
+    false,
+  );
+
+  // Tighter explicit budget above minimum lowers the guard to floor(budget / 2).
+  const tightBudget = 2400 * MiB;
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      entryRssBytes: 1200 * MiB - 1,
+      memoryBudgetBytes: tightBudget,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      entryRssBytes: 1200 * MiB,
+      memoryBudgetBytes: tightBudget,
+    }),
+    true,
+  );
+
+  // Large explicit budget still honors the default pre-map threshold.
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      entryRssBytes: defaultCohortPreMapGcRssBytes - 1,
+      memoryBudgetBytes: 8192 * MiB,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCollectBeforeCohortPack({
+      ...base,
+      entryRssBytes: defaultCohortPreMapGcRssBytes,
+      memoryBudgetBytes: 8192 * MiB,
+    }),
+    true,
+  );
+
+  // Early-versus-pre-map interaction: post-collection after-pack RSS below
+  // ceiling skips redundant preMapGc while retaining postCopyGc, whereas
+  // genuinely high packing residency still triggers preMapGc.
+  const reclaimedPlan = planCohortCollection({
+    isSelectedCleanup: false,
+    selectedCount: base.selectedCount,
+    moduleFunctionCount: base.moduleFunctionCount,
+    cohortWireLen: 56 * MiB,
+    cohortWireRes: 56 * MiB,
+    afterPackRssBytes: 1025 * MiB,
+    memoryBudgetBytes: undefined,
+  });
+  assert.equal(reclaimedPlan.preMapGc, false);
+  assert.equal(reclaimedPlan.postCopyGc, true);
+
+  const highPackPlan = planCohortCollection({
+    isSelectedCleanup: false,
+    selectedCount: base.selectedCount,
+    moduleFunctionCount: base.moduleFunctionCount,
+    cohortWireLen: 56 * MiB,
+    cohortWireRes: 56 * MiB,
+    afterPackRssBytes: 1750 * MiB,
+    memoryBudgetBytes: undefined,
+  });
+  assert.equal(highPackPlan.preMapGc, true);
+  assert.equal(highPackPlan.postCopyGc, true);
 });

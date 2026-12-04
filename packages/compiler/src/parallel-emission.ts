@@ -149,6 +149,7 @@ import {
   replayCohortSSABudget,
   shouldCollectAfterCohortCommit,
   shouldCollectAfterLowering,
+  shouldCollectBeforeCohortPack,
   writeEffectTableBytes,
   type CohortBatchBudgetReplay,
 } from "./parallel-policy.ts";
@@ -794,6 +795,23 @@ export function buildParallelMacOSProgram(
     const passLabel = cohortRequest.pass + "#" + String(occurrenceId);
     lastCohortPassLabel = passLabel;
     const entryRss = hostPlatform.residentSetBytes();
+    let prePackGcMs = 0;
+    let afterPrePackGcRss = entryRss;
+    const prePackGc = shouldCollectBeforeCohortPack({
+      passCode,
+      requestedWorkers: options.workers,
+      selectedCount,
+      moduleFunctionCount,
+      entryRssBytes: entryRss,
+      workerHeapBytes: options.workerHeapBytes,
+      memoryBudgetBytes,
+    });
+    if (prePackGc) {
+      const tPrePackGcStart = monotonicMilliseconds();
+      collectGarbage();
+      prePackGcMs = monotonicMilliseconds() - tPrePackGcStart;
+      afterPrePackGcRss = hostPlatform.residentSetBytes();
+    }
     const tStart = monotonicMilliseconds();
     const retained: (FunctionIR | undefined)[] = [];
     let headers: FunctionIR[] | undefined = isSelectedCleanup ? [] : undefined;
@@ -1123,6 +1141,9 @@ export function buildParallelMacOSProgram(
             String(serialIndices.length) +
             " entry=" +
             formatMiB(entryRss) +
+            (prePackGc
+              ? " after-pre-pack-gc=" + formatMiB(afterPrePackGcRss)
+              : "") +
             " after-pack=" +
             formatMiB(afterPackRss) +
             (isSelectedCleanup
@@ -1140,7 +1161,11 @@ export function buildParallelMacOSProgram(
             String(options.workers) +
             " (" +
             admission.reason +
-            ") pack-ms=" +
+            ")" +
+            (prePackGc
+              ? " pre-pack-gc-ms=" + String(Math.round(prePackGcMs))
+              : "") +
+            " pack-ms=" +
             String(Math.round(tPackDone - tStart)) +
             (isSelectedCleanup
               ? " effects-ms=" +
