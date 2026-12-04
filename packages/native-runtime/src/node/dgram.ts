@@ -14,7 +14,8 @@ import { systemError } from "./fs-common.ts";
 import {
   datagramOpen,
   datagramDisconnect,
-  datagramRead,
+  datagramRecv,
+  datagramTake,
   datagramSend,
   datagramOption,
   datagramBufferSize,
@@ -372,16 +373,16 @@ export class Socket extends EventEmitter {
   }
   #receive(): void {
     for (let i = 0; i < 32 && !this.#closed; i++) {
-      const data = Buffer.alloc(65536);
-      const [length, ip, address, port] = datagramRead(this.#fd, data).split(
-        "|",
-      );
+      const header = datagramRecv(this.#fd);
+      if (header === "") return;
+      const [length, ip, address, port] = header.split("|");
       const size = Number(length);
       if (size < 0) {
         if (size !== again) this.emit("error", systemError(size, "recvmsg"));
         return;
       }
-      this.emit("message", data.subarray(0, size), {
+      const message = datagramTake(size);
+      this.emit("message", message, {
         address: address ?? "",
         port: Number(port),
         size,
