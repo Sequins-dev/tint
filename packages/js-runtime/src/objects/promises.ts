@@ -120,7 +120,7 @@ export function createScriptPromiseHooks(
       if (result.error !== "none") return { kind: "throw", value: typeError() };
       return { kind: "normal", value: result.value };
     } catch (value) {
-      return { kind: "throw", value };
+      return { kind: "throw", value: rejectEngineAbort(currentRealm(), value) };
     }
   }
   return {
@@ -145,7 +145,10 @@ export function createScriptPromiseHooks(
           ),
         };
       } catch (value) {
-        return { kind: "throw", value };
+        return {
+          kind: "throw",
+          value: rejectEngineAbort(currentRealm(), value),
+        };
       }
     },
     callThen: (method, receiver, functions): PromiseCompletion<unknown> => {

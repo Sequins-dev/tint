@@ -79,7 +79,7 @@ test("eval installs standard function metadata and preserves non-string identiti
   assert.equal(realm.unsupported, false);
   assert.throws(
     () => evaluate.internalRareSlots!.internalCall!(undefined, [""]),
-    (error) => error === undefined,
+    (error) => object.isUnsupportedExecutionAbort(error),
   );
   assert.equal(
     realm.unsupported,
@@ -177,7 +177,7 @@ test("direct string eval rejects before invoking the intrinsic", () => {
         0,
         undefined,
       ),
-    (e) => e === undefined,
+    (e) => object.isUnsupportedExecutionAbort(e),
   );
   assert.equal(realm.unsupported, true);
   assert.equal(calls, 0);
@@ -258,7 +258,7 @@ test("another realm eval uses ordinary invocation and its own unsupported state"
         0,
         undefined,
       ),
-    (e) => e === undefined,
+    (e) => object.isUnsupportedExecutionAbort(e),
   );
   assert.equal(a.realm.unsupported, false);
   assert.equal(b.realm.unsupported, true);
@@ -339,7 +339,7 @@ test("installing an indirect compiler never enables the direct string eval path"
         0,
         undefined,
       ),
-    (e) => e === undefined,
+    (e) => object.isUnsupportedExecutionAbort(e),
   );
   assert.equal(calls, 0);
   assert.equal(realm.unsupported, true);
@@ -366,7 +366,7 @@ test("eval compiler and unsupported state belong to the intrinsic realm", () => 
   );
   assert.throws(
     () => evalA.internalRareSlots!.internalCall!(undefined, ["x"]),
-    (e) => e === undefined,
+    (e) => object.isUnsupportedExecutionAbort(e),
   );
   assert.equal(a.realm.unsupported, true);
   assert.equal(b.realm.unsupported, false);
@@ -412,7 +412,7 @@ test("direct-eval metadata stays opaque until string execution is enabled", () =
         0,
         site,
       ),
-    (e) => e === undefined,
+    (e) => object.isUnsupportedExecutionAbort(e),
   );
   assert.equal(realm.unsupported, true);
 });

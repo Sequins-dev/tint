@@ -101,7 +101,7 @@ test("opaque identities set unsupported in the active realm", () => {
     () => {
       assert.throws(
         () => modules.activeModuleReferrer(owner),
-        (error) => error === undefined,
+        (error) => objects.isUnsupportedExecutionAbort(error),
       );
     },
   );

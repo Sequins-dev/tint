@@ -44,7 +44,7 @@ export function verifyAtomicsFixture(): string {
   const source = `
   import {cpuPause} from 'spin';
   import {createNativeSharedBlockService,nativeSharedMemoryHost,nativeSharedAtomicMemoryHost} from 'service';
-  import {createObject,createCallableObject,createErrorRealm,installAtomicsIntrinsics,installTypedArrayIntrinsics,setProperty,bigIntFromString,bigIntToString,viewBigIntValue,installSharedArrayBufferIntrinsics,installDataViewIntrinsics,installArrayBufferIntrinsics,createDataProperty,viewObjectValue,callObjectValue,constructObject,getProperty,detachArrayBuffer,type OrdinaryObject,type ScriptPropertyKey,type ObjectHooks} from 'object';
+  import {createObject,createCallableObject,createErrorRealm,isUnsupportedExecutionAbort,installAtomicsIntrinsics,installTypedArrayIntrinsics,setProperty,bigIntFromString,bigIntToString,viewBigIntValue,installSharedArrayBufferIntrinsics,installDataViewIntrinsics,installArrayBufferIntrinsics,createDataProperty,viewObjectValue,callObjectValue,constructObject,getProperty,detachArrayBuffer,type OrdinaryObject,type ScriptPropertyKey,type ObjectHooks} from 'object';
   export function run():number {
     const created=createNativeSharedBlockService(nativeSharedMemoryHost(),{pageSize:16384,maxBlocks:16,maxReservedBytes:262144},nativeSharedAtomicMemoryHost());
     if(!created.ok)return 1;
@@ -170,7 +170,7 @@ export function verifyAtomicsFixture(): string {
     const sharedWaitable=viewObjectValue(constructObject<ScriptPropertyKey,unknown>(int32Ctor,[buffer],{object:int32Ctor,value:int32Ctor},undefined).value,global);
     if(sharedWaitable===undefined)return 56;
     let unsupported=false;
-    try{invoke(atomics,'notify',[sharedWaitable,0,0]);}catch(error){unsupported=error===undefined&&realm.unsupported;}
+    try{invoke(atomics,'notify',[sharedWaitable,0,0]);}catch(error){unsupported=isUnsupportedExecutionAbort(error)&&realm.unsupported;}
     if(!unsupported)return 57;
     realm.unsupported=false;
     let order=0;
@@ -193,7 +193,7 @@ export function verifyAtomicsFixture(): string {
     const mismatch=viewObjectValue(invoke(atomics,'waitAsync',[sharedWaitable,0,1,10]),global);
     if(mismatch===undefined||getProperty<ScriptPropertyKey,unknown>(mismatch,'value',mismatch,hooks)!=='not-equal')return 62;
     let asyncUnsupported=false;
-    try{invoke(atomics,'waitAsync',[sharedWaitable,0,0,10]);}catch(error){asyncUnsupported=error===undefined&&realm.unsupported;}
+    try{invoke(atomics,'waitAsync',[sharedWaitable,0,0,10]);}catch(error){asyncUnsupported=isUnsupportedExecutionAbort(error)&&realm.unsupported;}
     if(!asyncUnsupported)return 63;
     return 42;
   }

@@ -87,7 +87,7 @@ import {createEngineCodeStorage,type EngineCodeFunction,type EngineCodeStorage} 
 import type {SourceModule} from "module-model";
 import {nativeValueFunctionDescriptor,nativeValueFunctionSignature,currentContextDomain,readMemoryWord,mapExecutableMemory,registerExternalMemory,registerStackMaps,writeExecutableMemory,currentRootHead} from "memory";
 import {argumentCount,argumentByteLength,copyArgument} from "process";
-import {type ScriptPropertyKey,type ScriptRecord,type ErrorRealm,runScriptContext,drainScriptJobs,createSymbolRegistry,installEvalIntrinsic,installEvalCompiler,installDirectEvalCompiler,callEvalCandidate,type ScriptCompletionRecord,type ObjectHooks,createObject,createCallableObject,createDataProperty,callObjectValue,getOwnProperty,viewObjectValue,createErrorRealm,createScriptRecord,installGlobalProperties,scriptSameValue,installErrorIntrinsics,installArrayIntrinsics,installObjectIntrinsics,installFunctionIntrinsics,installPrimitiveIntrinsics,installIteratorConstructor,installMapIntrinsics,installSetIntrinsics,installRegExpIntrinsics,installSymbolIntrinsics,installMathIntrinsics,installPromiseIntrinsics} from "objects";
+import {type ScriptPropertyKey,type ScriptRecord,type ErrorRealm,isUnsupportedExecutionAbort,runScriptContext,drainScriptJobs,createSymbolRegistry,installEvalIntrinsic,installEvalCompiler,installDirectEvalCompiler,callEvalCandidate,type ScriptCompletionRecord,type ObjectHooks,createObject,createCallableObject,createDataProperty,callObjectValue,getOwnProperty,viewObjectValue,createErrorRealm,createScriptRecord,installGlobalProperties,scriptSameValue,installErrorIntrinsics,installArrayIntrinsics,installObjectIntrinsics,installFunctionIntrinsics,installPrimitiveIntrinsics,installIteratorConstructor,installMapIntrinsics,installSetIntrinsics,installRegExpIntrinsics,installSymbolIntrinsics,installMathIntrinsics,installPromiseIntrinsics} from "objects";
 import {type GlobalEnvironment,type DirectEvalSite,createGlobalEnvironment,createGlobalScope,createDeclarativeScope} from "global";
 import {createDeclarativeEnvironment,createMutableBinding,initializeBinding,getBindingValue,hasBinding} from "records";
 interface State{readonly global:GlobalEnvironment<ScriptPropertyKey,unknown>;readonly realm:ErrorRealm;count:number;seen:unknown;bad:boolean;}
@@ -127,8 +127,8 @@ function verifyEvaluator(read:ManagedSurfaceDirectoryRead,table:unknown,runtime:
  if(!syntax||a.realm.unsupported||state.publishes!==before)return 105;
  if(currentRootHead()!==head||a.realm.agent.activeContext!==undefined)return 106;
  if(state.publishes!==3||state.invokes!==3)return 107;
- let unsupported=false;try{evaluate(7);}catch(error){unsupported=error===undefined;}if(!unsupported||!a.realm.unsupported)return 108;
- try{evaluate("40 + 2");return 109;}catch(error){if(error!==undefined)return 110;}
+ let unsupported=false;try{evaluate(7);}catch(error){unsupported=isUnsupportedExecutionAbort(error);}if(!unsupported||!a.realm.unsupported)return 108;
+ try{evaluate("40 + 2");return 109;}catch(error){if(!isUnsupportedExecutionAbort(error))return 110;}
  if(state.publishes!==3||state.invokes!==3||state.fault!==""||state.bad)return 111;
  return 42;
 }
@@ -159,7 +159,7 @@ function verifyIndirect(read:ManagedSurfaceDirectoryRead,table:unknown,runtime:M
  let thrown=false;try{evaluateFromA("throw 7");}catch(error){thrown=error===7;}if(!thrown)return 144;
  const value={};const nonString=callObjectValue(evaluate,undefined,[value],b.global.object);if(nonString.error!=="none"||nonString.value!==value)return 145;
  if(a.realm.agent.activeContext!==undefined||currentRootHead()!==head||b.bad||state.bad||state.fault!==""||b.realm.unsupported)return 146;
- const invocations=state.invokes;let unsupported=false;try{callEvalCandidate(evaluate,undefined,["1"],b.global.object,b.realm,0,undefined);}catch(error){unsupported=error===undefined;}if(!unsupported||!b.realm.unsupported||state.invokes!==invocations||a.realm.unsupported||c.realm.unsupported)return 147;
+ const invocations=state.invokes;let unsupported=false;try{callEvalCandidate(evaluate,undefined,["1"],b.global.object,b.realm,0,undefined);}catch(error){unsupported=isUnsupportedExecutionAbort(error);}if(!unsupported||!b.realm.unsupported||state.invokes!==invocations||a.realm.unsupported||c.realm.unsupported)return 147;
  return 42;
  }catch(error){return state.stage==="profile"?150:state.stage==="prepare"?151:state.stage==="lower"?152:state.stage==="emit"?153:state.stage==="select"?154:state.stage==="link"?155:state.stage==="budget"?156:state.stage==="publish"?157:158;}
 }
@@ -216,13 +216,13 @@ function verifyDirect(read:ManagedSurfaceDirectoryRead,table:unknown,runtime:Man
   phase=184;if(evaluate(${JSON.stringify(directCases.conflict)})!==true)return 184;
   phase=185;if(evaluate(${JSON.stringify(directCases.caught)})!==2)return 185;
   const b=make(a.realm),other=hostFor(b);installEvalCompiler(b.realm,createIndirectEvaluator({realm:b.realm,global:b.global},other));const blocked=createDirectEvaluator({realm:b.realm,global:b.global},other);const before=state.invokes;
-  phase=182;let rejected=false;try{blocked("super.x",16,site);}catch(error){rejected=error===undefined;}if(!rejected||!b.realm.unsupported||state.invokes!==before)return 182;
+  phase=182;let rejected=false;try{blocked("super.x",16,site);}catch(error){rejected=isUnsupportedExecutionAbort(error);}if(!rejected||!b.realm.unsupported||state.invokes!==before)return 182;
  }else{
   phase=186;if(evaluate(${JSON.stringify(directCases.receiver)})!==true)return 186;
   phase=187;evaluate(${JSON.stringify(directCases.closure)});churn();if(evaluate("keep()")!==5)return 187;
   phase=188;if(evaluate(${JSON.stringify(directCases.nested)})!==7)return 188;
   phase=189;if(evaluate(${JSON.stringify(directCases.thrown)})!==true)return 189;
-  phase=190;let rejected=false;try{direct("0 + 1",2,a.global.object);}catch(error){rejected=error===undefined;}if(!rejected||!a.realm.unsupported)return 190;
+  phase=190;let rejected=false;try{direct("0 + 1",2,a.global.object);}catch(error){rejected=isUnsupportedExecutionAbort(error);}if(!rejected||!a.realm.unsupported)return 190;
  }
  if(state.fault!==""||a.realm.agent.activeContext!==undefined||currentRootHead()!==head)return 191;
  return 42;

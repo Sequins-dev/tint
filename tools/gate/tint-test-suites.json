@@ -571,7 +571,8 @@
       "packages/js-engine/test/regexp-exec-recompile.test.ts",
       "packages/js-engine/test/regexp-literal-eval-differential.test.ts",
       "packages/js-engine/test/try-completion-lowering.test.ts",
-      "packages/js-engine/test/typed-array-sort.test.ts"
+      "packages/js-engine/test/typed-array-sort.test.ts",
+      "packages/js-engine/test/unsupported-execution.test.ts"
     ],
     "trustedRuntimeInternals": [
       "packages/native-runtime/test/event-loop.test.ts",

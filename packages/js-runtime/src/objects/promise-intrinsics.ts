@@ -19,6 +19,7 @@ import {
 import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import {
   createRuntimeError,
+  rejectEngineAbort,
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "./errors.ts";
@@ -99,7 +100,7 @@ export function installPromiseIntrinsics(
       try {
         invoke(executor, undefined, [pair.resolve, pair.reject]);
       } catch (error) {
-        functions.reject(error);
+        functions.reject(rejectEngineAbort(realm, error));
       }
       return promise;
     },
@@ -302,8 +303,9 @@ export function installPromiseIntrinsics(
         try {
           value = invoke(args[0], undefined, args.slice(1));
         } catch (reason) {
+          const failure = rejectEngineAbort(realm, reason);
           const capability = newPromiseCapability(receiver, realm, hooks);
-          capability.reject(reason);
+          capability.reject(failure);
           return capability.promise;
         }
         return promiseResolve(receiver, value, realm, hooks);

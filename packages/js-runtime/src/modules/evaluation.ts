@@ -1,5 +1,6 @@
 import {
   createRuntimeError,
+  rejectEngineAbort,
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "../objects/errors.ts";
@@ -124,7 +125,7 @@ function runSynchronousBody(
   } catch (error) {
     const fault = module.executionFault;
     if (fault !== undefined) throw fault.error;
-    return { error };
+    return { error: rejectEngineAbort(module.realm, error) };
   }
 }
 function completeAsync(module: ModuleRecord): void {

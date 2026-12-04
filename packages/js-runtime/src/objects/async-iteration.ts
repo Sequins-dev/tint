@@ -21,6 +21,7 @@ import {
 import { getObjectValueProperty, viewObjectValue } from "./values.ts";
 import {
   createRuntimeError,
+  rejectEngineAbort,
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "./errors.ts";
@@ -120,7 +121,7 @@ export function installAsyncFromSyncIntrinsics(
             );
           }
         } catch (error) {
-          functions.reject(error);
+          functions.reject(rejectEngineAbort(realm, error));
         }
         return promise;
       },
@@ -132,7 +133,7 @@ export function installAsyncFromSyncIntrinsics(
   );
   const hooks: AsyncIteratorHooks<unknown> = {
     undefinedValue: undefined,
-    exceptionValue: (error): unknown => error,
+    exceptionValue: (error): unknown => rejectEngineAbort(realm, error),
     get: iteratorHooks.get,
     call: iteratorHooks.call,
     isObject: iteratorHooks.isObject,

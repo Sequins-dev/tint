@@ -35,6 +35,9 @@ function caught(action: () => unknown): unknown {
   assert.ok(threw, "expected a throw");
   return value;
 }
+function assertUnsupported(action: () => unknown): void {
+  assert.equal(runtime.isUnsupportedExecutionAbort(caught(action)), true);
+}
 function fixture(
   kind: "script" | "indirect-eval" = "script",
   agent?: ScriptAgent,
@@ -138,15 +141,9 @@ for (const source of [undefined, 7, {}])
     "non-string Script input is sticky unsupported: " + String(source),
     () => {
       const f = fixture();
-      assert.equal(
-        caught(() => f.evaluate(source)),
-        undefined,
-      );
+      assertUnsupported(() => f.evaluate(source));
       assert.equal(f.realm.unsupported, true);
-      assert.equal(
-        caught(() => f.evaluate("40 + 2")),
-        undefined,
-      );
+      assertUnsupported(() => f.evaluate("40 + 2"));
       assert.equal(f.modules.length, 0);
     },
   );
@@ -167,10 +164,7 @@ for (const source of ["var", "let a;let a;", "return 1;", "\ud800"])
   );
 test("parser resource limits are unsupported rather than SyntaxError", () => {
   const f = fixture();
-  assert.equal(
-    caught(() => f.evaluate("(".repeat(200) + "0" + ")".repeat(200))),
-    undefined,
-  );
+  assertUnsupported(() => f.evaluate("(".repeat(200) + "0" + ")".repeat(200)));
   assert.equal(f.realm.unsupported, true);
   assert.equal(f.modules.length, 0);
 });
@@ -204,10 +198,7 @@ for (const stage of [
   test("compile failure is unsupported before invoke: " + stage, () => {
     const f = fixture();
     f.state.stage = stage;
-    assert.equal(
-      caught(() => f.evaluate("40 + 2")),
-      undefined,
-    );
+    assertUnsupported(() => f.evaluate("40 + 2"));
     assert.equal(f.realm.unsupported, true);
     assert.equal(f.frames.length, 0);
   });
@@ -240,20 +231,14 @@ test("Script completions preserve result and thrown-value identity", () => {
   );
   assert.equal(f.realm.unsupported, false);
   f.state.result = { error: "unsupported", value: undefined };
-  assert.equal(
-    caught(() => f.evaluate("40 + 2")),
-    undefined,
-  );
+  assertUnsupported(() => f.evaluate("40 + 2"));
   assert.equal(f.realm.unsupported, true);
 });
 test("invalid completion views and kinds are host faults", () => {
   for (const result of [undefined, { error: "unexpected", value: undefined }]) {
     const f = fixture();
     f.state.result = result;
-    assert.equal(
-      caught(() => f.evaluate("40 + 2")),
-      undefined,
-    );
+    assertUnsupported(() => f.evaluate("40 + 2"));
     assert.equal(f.realm.unsupported, true);
     assert.deepEqual(f.faults, [
       result === undefined ? "completion-view" : "completion-kind",
@@ -264,29 +249,20 @@ test("an exception escaping the entry is a host fault rather than a Script throw
   const f = fixture();
   f.state.throws = true;
   f.state.invokeError = {};
-  assert.equal(
-    caught(() => f.evaluate("40 + 2")),
-    undefined,
-  );
+  assertUnsupported(() => f.evaluate("40 + 2"));
   assert.equal(f.realm.unsupported, true);
   assert.deepEqual(f.faults, ["invoke-threw"]);
 });
 test("changed domains reject before parsing and again after compilation", () => {
   const a = fixture();
   a.state.domain = 18;
-  assert.equal(
-    caught(() => a.evaluate("var")),
-    undefined,
-  );
+  assertUnsupported(() => a.evaluate("var"));
   assert.equal(a.modules.length, 0);
   const b = fixture();
   b.state.compileAction = () => {
     b.state.domain = 18;
   };
-  assert.equal(
-    caught(() => b.evaluate("40 + 2")),
-    undefined,
-  );
+  assertUnsupported(() => b.evaluate("40 + 2"));
   assert.equal(b.modules.length, 1);
   assert.equal(b.frames.length, 0);
 });
@@ -298,10 +274,7 @@ test("an entry must restore the outer execution context", () => {
       scriptOrModule: frame.$argument1,
     };
   };
-  assert.equal(
-    caught(() => f.evaluate("40 + 2")),
-    undefined,
-  );
+  assertUnsupported(() => f.evaluate("40 + 2"));
   assert.deepEqual(f.faults, ["context-leak"]);
   assert.equal(f.realm.unsupported, true);
 });
@@ -344,10 +317,7 @@ test("compiler invariant exceptions are host faults rather than Script exception
     // are engine aborts (see the heap exhaustion test below).
     throw "COMPILER_INVARIANT";
   };
-  assert.equal(
-    caught(() => f.evaluate("40 + 2")),
-    undefined,
-  );
+  assertUnsupported(() => f.evaluate("40 + 2"));
   assert.equal(f.realm.unsupported, true);
   assert.deepEqual(f.faults, ["compile-threw"]);
   assert.equal(f.frames.length, 0);
@@ -358,19 +328,13 @@ test("managed heap exhaustion while compiling is the code budget's resource fail
   for (const kind of ["script", "indirect-eval"] as const) {
     const budget = fixture(kind);
     budget.state.stage = "budget";
-    assert.equal(
-      caught(() => budget.evaluate("40 + 2")),
-      undefined,
-    );
+    assertUnsupported(() => budget.evaluate("40 + 2"));
     const exhausted = fixture(kind);
     exhausted.state.compileAction = () => {
       // The allocators throw a raw runtime closure on heap exhaustion.
       throw (): void => {};
     };
-    assert.equal(
-      caught(() => exhausted.evaluate("40 + 2")),
-      undefined,
-    );
+    assertUnsupported(() => exhausted.evaluate("40 + 2"));
     for (const f of [budget, exhausted]) {
       assert.equal(f.realm.unsupported, true);
       assert.deepEqual(f.faults, []);
@@ -514,10 +478,7 @@ for (const stage of [
   test("indirect eval compilation failure stays unsupported: " + stage, () => {
     const f = fixture("indirect-eval");
     f.state.stage = stage;
-    assert.equal(
-      caught(() => f.evaluate("40 + 2")),
-      undefined,
-    );
+    assertUnsupported(() => f.evaluate("40 + 2"));
     assert.equal(f.realm.unsupported, true);
     assert.equal(f.frames.length, 0);
   });
@@ -534,19 +495,13 @@ test("indirect eval shares fault classification, domain checks and thrown comple
   fault.state.compileAction = () => {
     throw "COMPILER_INVARIANT";
   };
-  assert.equal(
-    caught(() => fault.evaluate("40 + 2")),
-    undefined,
-  );
+  assertUnsupported(() => fault.evaluate("40 + 2"));
   assert.deepEqual(fault.faults, ["compile-threw"]);
   const domain = fixture("indirect-eval");
   domain.state.compileAction = () => {
     domain.state.domain = 18;
   };
-  assert.equal(
-    caught(() => domain.evaluate("40 + 2")),
-    undefined,
-  );
+  assertUnsupported(() => domain.evaluate("40 + 2"));
   assert.equal(domain.frames.length, 0);
 });
 test("indirect eval source retains lone UTF-16 surrogates", () => {
@@ -576,10 +531,7 @@ test("indirect eval shares invalid-completion, invocation and context-leak fault
           scriptOrModule: frame.$argument1,
         };
       };
-    assert.equal(
-      caught(() => f.evaluate("40 + 2")),
-      undefined,
-    );
+    assertUnsupported(() => f.evaluate("40 + 2"));
     assert.equal(f.realm.unsupported, true);
     assert.deepEqual(f.faults, [
       mode === "view"
@@ -595,18 +547,12 @@ test("indirect eval shares invalid-completion, invocation and context-leak fault
 test("indirect eval checks domain before syntax and keeps parser limits unsupported", () => {
   const f = fixture("indirect-eval");
   f.state.domain = 18;
-  assert.equal(
-    caught(() => f.evaluate("var")),
-    undefined,
-  );
+  assertUnsupported(() => f.evaluate("var"));
   assert.equal(f.realm.unsupported, true);
   assert.equal(f.modules.length, 0);
   const a = fixture(),
     b = fixture("indirect-eval", a.realm.agent);
-  assert.equal(
-    caught(() => b.evaluate("(".repeat(200) + "0" + ")".repeat(200))),
-    undefined,
-  );
+  assertUnsupported(() => b.evaluate("(".repeat(200) + "0" + ")".repeat(200)));
   assert.equal(b.realm.unsupported, true);
   assert.equal(a.realm.unsupported, false);
   assert.equal(b.modules.length, 0);
@@ -659,10 +605,7 @@ for (const value of [undefined, {}, 7])
         { realm: f.realm, global: f.global },
         f.host,
       );
-      assert.equal(
-        caught(() => compile(dynamicSyntax(), undefined)),
-        undefined,
-      );
+      assertUnsupported(() => compile(dynamicSyntax(), undefined));
       assert.deepEqual(f.faults, ["completion-view"]);
       assert.equal(f.realm.unsupported, true);
     },
@@ -675,10 +618,7 @@ test("dynamic entry throws are host faults rather than user body exceptions", ()
     { realm: f.realm, global: f.global },
     f.host,
   );
-  assert.equal(
-    caught(() => compile(dynamicSyntax(), undefined)),
-    undefined,
-  );
+  assertUnsupported(() => compile(dynamicSyntax(), undefined));
   assert.deepEqual(f.faults, ["completion-kind"]);
 });
 test("decorated dynamic classes reach the native module compiler", () => {
@@ -813,18 +753,12 @@ test("direct eval flags control strict declarations and new.target parsing", () 
 test("direct eval rejects unavailable caller capabilities before syntax errors", () => {
   for (const flags of [4, 8, 16, 20, 24, 32, 10, 46, 64]) {
     const f = directFixture();
-    assert.equal(
-      caught(() => f.direct("super.x", flags, {})),
-      undefined,
-    );
+    assertUnsupported(() => f.direct("super.x", flags, {}));
     assert.equal(f.realm.unsupported, true);
     assert.equal(f.modules.length, 0);
   }
   const f = directFixture();
-  assert.equal(
-    caught(() => f.direct("return 1", 2, undefined)),
-    undefined,
-  );
+  assertUnsupported(() => f.direct("return 1", 2, undefined));
   assert.equal(f.realm.unsupported, true);
   assert.equal(f.modules.length, 0);
 });
@@ -891,10 +825,7 @@ test("direct eval completion and host-fault mapping matches other entries", () =
       f.state.compileAction = () => {
         throw "COMPILER_INVARIANT";
       };
-    assert.equal(
-      caught(() => f.direct("0 + 1", 2, {})),
-      undefined,
-    );
+    assertUnsupported(() => f.direct("0 + 1", 2, {}));
     assert.equal(f.realm.unsupported, true);
     assert.deepEqual(
       f.faults,
@@ -927,10 +858,7 @@ test("every direct eval compile failure is sticky before invocation", () => {
   ] as const) {
     const f = directFixture();
     f.state.stage = stage;
-    assert.equal(
-      caught(() => f.direct("0 + 1", 2, {})),
-      undefined,
-    );
+    assertUnsupported(() => f.direct("0 + 1", 2, {}));
     assert.equal(f.realm.unsupported, true);
     assert.equal(f.frames.length, 0);
   }
@@ -938,18 +866,12 @@ test("every direct eval compile failure is sticky before invocation", () => {
 test("direct eval domain mismatch and parser limits remain unsupported", () => {
   const stale = directFixture();
   stale.state.domain = 18;
-  assert.equal(
-    caught(() => stale.direct("return 1", 2, {})),
-    undefined,
-  );
+  assertUnsupported(() => stale.direct("return 1", 2, {}));
   assert.equal(stale.realm.unsupported, true);
   assert.equal(stale.modules.length, 0);
   const limited = directFixture();
-  assert.equal(
-    caught(() =>
-      limited.direct("(".repeat(200) + "1" + ")".repeat(200), 2, {}),
-    ),
-    undefined,
+  assertUnsupported(() =>
+    limited.direct("(".repeat(200) + "1" + ")".repeat(200), 2, {}),
   );
   assert.equal(limited.realm.unsupported, true);
   assert.equal(limited.modules.length, 0);
@@ -981,10 +903,7 @@ test("direct eval services isolate realms and sticky state", () => {
     runtime.viewObjectValue(error, b.object)?.prototype,
     a.realm.prototypes.get("syntax"),
   );
-  assert.equal(
-    caught(() => b.direct("0 + 1", 16, {})),
-    undefined,
-  );
+  assertUnsupported(() => b.direct("0 + 1", 16, {}));
   assert.equal(a.direct("0 + 1", 2, {}), 42);
   assert.equal(a.realm.unsupported, false);
   assert.equal(b.realm.unsupported, true);

@@ -7,7 +7,7 @@ const objects = "packages/js-runtime/src/objects/index.ts";
 verifyHostedFixture(
   `
 import {createScriptEvaluator,type ScriptEvaluator} from "evaluator";
-import {type ErrorRealm,type ScriptRecord,type ScriptPropertyKey,type ScriptCompletionRecord,type ObjectHooks,createObject,createErrorRealm,installErrorIntrinsics,scriptSameValue,callObjectValue,viewObjectValue,preventExtensions,type OrdinaryObject} from "objects";
+import {type ErrorRealm,isUnsupportedExecutionAbort,type ScriptRecord,type ScriptPropertyKey,type ScriptCompletionRecord,type ObjectHooks,createObject,createErrorRealm,installErrorIntrinsics,scriptSameValue,callObjectValue,viewObjectValue,preventExtensions,type OrdinaryObject} from "objects";
 import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createMutableBinding} from "records";
 interface State{domain:number;compiles:number;invokes:number;fail:boolean;bad:boolean;first:ScriptRecord|undefined;done:ScriptCompletionRecord|undefined;fault:string;}
@@ -30,11 +30,11 @@ export function run():number{
  churn();a.state.done={error:"none",value:19};if(a.evaluate("18 + 1;")!==19||a.state.compiles!==2||a.state.invokes!==2||a.state.bad||a.state.first!==first)return 62;
  a.state.done={error:"throw",value:42};let thrown=false;try{a.evaluate("throw 42;");}catch(error){thrown=error===42;}if(!thrown||a.realm.unsupported)return 63;
  let syntax=false;try{a.evaluate("var");}catch(error){const object=viewObjectValue(error,a.realm.objectPrototype);syntax=object!==undefined&&object.prototype===a.realm.prototypes.get("syntax");}if(!syntax||a.state.compiles!==3||a.realm.unsupported)return 64;
- let unsupported=false;try{a.evaluate(19);}catch(error){unsupported=error===undefined;}if(!unsupported||!a.realm.unsupported)return 65;
- try{a.evaluate("40 + 2;");return 66;}catch(error){if(error!==undefined)return 67;}if(a.state.compiles!==3)return 68;
- const b=make();b.state.fail=true;try{b.evaluate("40 + 2;");return 69;}catch(error){if(error!==undefined)return 70;}if(!b.realm.unsupported||b.state.invokes!==0)return 71;
- const c=make();c.state.domain=18;try{c.evaluate("var");return 72;}catch(error){if(error!==undefined)return 73;}if(c.state.compiles!==0)return 74;
- const d=make();d.state.done={error:"invalid",value:undefined};try{d.evaluate("40 + 2;");return 75;}catch(error){if(error!==undefined)return 76;}if(d.state.fault!=="completion-kind"||!d.realm.unsupported)return 77;
+ let unsupported=false;try{a.evaluate(19);}catch(error){unsupported=isUnsupportedExecutionAbort(error);}if(!unsupported||!a.realm.unsupported)return 65;
+ try{a.evaluate("40 + 2;");return 66;}catch(error){if(!isUnsupportedExecutionAbort(error))return 67;}if(a.state.compiles!==3)return 68;
+ const b=make();b.state.fail=true;try{b.evaluate("40 + 2;");return 69;}catch(error){if(!isUnsupportedExecutionAbort(error))return 70;}if(!b.realm.unsupported||b.state.invokes!==0)return 71;
+ const c=make();c.state.domain=18;try{c.evaluate("var");return 72;}catch(error){if(!isUnsupportedExecutionAbort(error))return 73;}if(c.state.compiles!==0)return 74;
+ const d=make();d.state.done={error:"invalid",value:undefined};try{d.evaluate("40 + 2;");return 75;}catch(error){if(!isUnsupportedExecutionAbort(error))return 76;}if(d.state.fault!=="completion-kind"||!d.realm.unsupported)return 77;
  const e=make();preventExtensions<ScriptPropertyKey,unknown>(e.object);if(!rejects(e,"var fresh;","type"))return 78;if(!rejects(e,"var x; function g() {}","type"))return 79;
  const f=make();createMutableBinding<unknown>(f.global.lexical,"taken",false);if(!rejects(f,"var x; let taken;","syntax"))return 80;if(!rejects(f,"var x; var taken;","syntax"))return 81;
  const g=make();if(g.evaluate("var v; let l; function h() {}")!==42||g.state.compiles!==1||g.state.invokes!==1)return 82;

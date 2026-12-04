@@ -80,7 +80,11 @@ export function installFunctionIntrinsics(
     }
     const compile: DynamicFunctionCompiler | undefined =
       realm.dynamicFunctionCompiler;
-    if (compile === undefined) return rejectUnsupportedExecution(realm);
+    if (compile === undefined)
+      return rejectUnsupportedExecution(
+        realm,
+        "dynamic code evaluation (Function)",
+      );
     return compile(kind, parameters, body, target);
   }
   const constructor: OrdinaryObject<ScriptPropertyKey, unknown> =

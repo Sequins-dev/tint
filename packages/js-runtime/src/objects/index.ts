@@ -399,6 +399,7 @@ export {
   rejectUnsupportedExecution,
   rejectEngineAbort,
   isEngineAbort,
+  isUnsupportedExecutionAbort,
   throwIfRuntimeError,
   finishScriptExecution,
   type ScriptCompletionRecord,

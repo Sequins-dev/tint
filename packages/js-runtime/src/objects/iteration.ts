@@ -24,6 +24,7 @@ import { isCallableObject } from "./call.ts";
 import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import {
   createRuntimeError,
+  rejectEngineAbort,
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "./errors.ts";
@@ -118,6 +119,9 @@ export function createScriptIteratorHooks(
     isNullish: (item): boolean => item === null || item === undefined,
     truthy: (item): boolean => scriptBoolean(item, realm.objectPrototype),
     typeError: (): unknown => createRuntimeError(realm, "type"),
+    checkError: (error): void => {
+      rejectEngineAbort(realm, error);
+    },
   };
 }
 export function getScriptIterator(
