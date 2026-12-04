@@ -74,6 +74,7 @@ export type { NativeForeignMemoryBinding } from "../boundary.ts";
 export const foreignRuntimeModules = {
   nodeFfi: nodeBuiltins.ffi.source,
   nodeBuffer: nodeBuiltins.buffer.source,
+  nodeUtilTypes: nodeBuiltins.utilTypes.source,
   nodeProcess: nodeBuiltins.process.source,
   nodeProcessState: nodeProcessStateSource,
   nodeModuleHost: "packages/native-runtime/src/node/module-host.ts",

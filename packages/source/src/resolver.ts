@@ -125,6 +125,7 @@ export const nodeBuiltins: {
   readonly timersPromises: SourceNodeBuiltin;
   readonly url: SourceNodeBuiltin;
   readonly util: SourceNodeBuiltin;
+  readonly utilTypes: SourceNodeBuiltin;
   readonly vm: NodeBuiltin;
   readonly workers: NodeBuiltin;
 } = {
@@ -345,6 +346,53 @@ export const nodeBuiltins: {
     specifier: "node:util",
     source: "packages/native-runtime/src/node/util.ts",
   },
+  utilTypes: {
+    specifier: "node:util/types",
+    source: "packages/native-runtime/src/node/util-types.ts",
+    realmExports: [
+      "default",
+      "isAnyArrayBuffer",
+      "isArgumentsObject",
+      "isArrayBuffer",
+      "isArrayBufferView",
+      "isAsyncFunction",
+      "isBigInt64Array",
+      "isBigIntObject",
+      "isBigUint64Array",
+      "isBooleanObject",
+      "isBoxedPrimitive",
+      "isDataView",
+      "isDate",
+      "isFloat16Array",
+      "isFloat32Array",
+      "isFloat64Array",
+      "isGeneratorFunction",
+      "isGeneratorObject",
+      "isInt8Array",
+      "isInt16Array",
+      "isInt32Array",
+      "isMap",
+      "isMapIterator",
+      "isModuleNamespaceObject",
+      "isNativeError",
+      "isNumberObject",
+      "isPromise",
+      "isProxy",
+      "isRegExp",
+      "isSet",
+      "isSetIterator",
+      "isSharedArrayBuffer",
+      "isStringObject",
+      "isSymbolObject",
+      "isTypedArray",
+      "isUint8Array",
+      "isUint8ClampedArray",
+      "isUint16Array",
+      "isUint32Array",
+      "isWeakMap",
+      "isWeakSet",
+    ],
+  },
   workers: { specifier: "node:worker_threads" },
 };
 
@@ -393,6 +441,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.timersPromises,
   nodeBuiltins.url,
   nodeBuiltins.util,
+  nodeBuiltins.utilTypes,
   nodeBuiltins.vm,
   nodeBuiltins.workers,
 ];

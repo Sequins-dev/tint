@@ -458,7 +458,11 @@ export function closeGeneralPartition(
   const records = createBoundaryRecords(typeModules);
   const observableCache = new Map<string, boolean>();
   const realmExports = new Map<string, readonly string[]>();
-  for (const builtin of [nodeBuiltins.buffer, nodeBuiltins.ffi])
+  for (const builtin of [
+    nodeBuiltins.buffer,
+    nodeBuiltins.ffi,
+    nodeBuiltins.utilTypes,
+  ])
     if (trustedIds.has(builtin.source) && builtin.realmExports !== undefined)
       realmExports.set(builtin.source, builtin.realmExports);
   /** Whether evaluating a non-trusted module at program startup would have

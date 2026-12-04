@@ -230,11 +230,30 @@ test("node:fs subpaths resolve only exact consumer-scoped grants", () => {
     ok: true,
     value: { importer: "app/main.ts", target: "lib/index.ts", kind: "runtime" },
   });
-  for (const name of ["node:fs/other", "node:unknown", "node:"]) {
+  for (const name of [
+    "node:fs/other",
+    "node:util/other",
+    "node:unknown",
+    "node:",
+  ]) {
     const result = configured.value.resolve(request(name));
     assert.equal(result.ok, false);
     if (!result.ok) assert.equal(result.error.code, "INVALID_SPECIFIER");
   }
+  const utilTypes = setup([
+    {
+      packageId: "app",
+      specifier: "node:util/types",
+      target: "lib/index.ts",
+    },
+  ]).result;
+  assert.ok(utilTypes.ok);
+  assert.deepEqual(utilTypes.value.resolve(request("node:util/types")), {
+    ok: true,
+    value: { importer: "app/main.ts", target: "lib/index.ts", kind: "runtime" },
+  });
+  const bareUtilTypes = utilTypes.value.resolve(request("util/types"));
+  assert.equal(bareUtilTypes.ok, false);
 });
 
 test("network built-ins require exact consumer-scoped grants", () => {

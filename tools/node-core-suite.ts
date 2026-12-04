@@ -231,7 +231,9 @@ export function run(node26 = true) {
 `;
 
 export const m1p5UtilAssertCodecsSource = `
-import util, { callbackify, format, inspect, isDeepStrictEqual, MIMEType, parseArgs, parseEnv, promisify, TextDecoder as UtilDecoder, toUSVString } from "node:util";
+import util, { callbackify, format, inspect, isDeepStrictEqual, MIMEType, parseArgs, parseEnv, promisify, TextDecoder as UtilDecoder, toUSVString, types } from "node:util";
+import utilTypes, * as utilTypesNs from "node:util/types";
+import { isMap, isProxy, isUint8Array } from "node:util/types";
 import assert, { AssertionError, strict } from "node:assert";
 import strictAssert, { equal } from "node:assert/strict";
 import decoder, { StringDecoder } from "node:string_decoder";
@@ -299,6 +301,47 @@ export async function run(): Promise<number> {
   if (reason.code !== "ERR_FALSY_VALUE_REJECTION" || reason.reason !== 0) return 21;
   const separated = parse("x&one&&y&two","&&","&");
   if (separated["x&one"] !== "" || separated["y&two"] !== "") return 22;
+  if (utilTypes !== types || util.types !== types || utilTypesNs.default !== types) return 23;
+  if (isMap !== types.isMap || isProxy !== types.isProxy || isUint8Array !== types.isUint8Array) return 24;
+  const dynamicTypes = await import("node:util/types");
+  if (dynamicTypes.default !== types || dynamicTypes.isMap !== isMap) return 25;
+  if (!types.isModuleNamespaceObject(utilTypesNs) || !types.isModuleNamespaceObject(dynamicTypes)) return 26;
+  const forgedModule = Object.freeze(Object.defineProperty(Object.create(null), Symbol.toStringTag, { value: "Module" }));
+  if (types.isModuleNamespaceObject(forgedModule)) return 27;
+  let tagReads = 0;
+  const tagTrap = Object.defineProperty({}, Symbol.toStringTag, { get() { tagReads++; return "Map"; } });
+  if (types.isMap(tagTrap) || types.isSet(tagTrap) || types.isDate(tagTrap) || types.isRegExp(tagTrap) || types.isPromise(tagTrap) || types.isWeakMap(tagTrap) || types.isWeakSet(tagTrap) || types.isArrayBuffer(tagTrap) || types.isSharedArrayBuffer(tagTrap) || types.isDataView(tagTrap) || types.isTypedArray(tagTrap) || types.isUint8Array(tagTrap) || types.isNativeError(tagTrap) || types.isBoxedPrimitive(tagTrap) || types.isArgumentsObject(tagTrap) || types.isProxy(tagTrap) || tagReads !== 0) return 28;
+  const retag = <T extends object>(obj: T): T => Object.defineProperty(obj, Symbol.toStringTag, { value: "Other", configurable: true });
+  const realMap = retag(new Map());
+  const realSet = retag(new Set());
+  const realWeakMap = retag(new WeakMap());
+  const realWeakSet = retag(new WeakSet());
+  const realDate = retag(new Date(NaN));
+  const realRegExp = retag(/abc/g);
+  const realPromise = retag(Promise.resolve(1));
+  const realAb = retag(new ArrayBuffer(8));
+  const realSab = retag(new SharedArrayBuffer(8));
+  const realDv = retag(new DataView(realAb));
+  const realU8 = retag(new Uint8Array(realAb));
+  const realF16 = retag(new Float16Array(2));
+  if (!types.isMap(realMap) || !types.isSet(realSet) || !types.isWeakMap(realWeakMap) || !types.isWeakSet(realWeakSet)) return 29;
+  if (!types.isDate(realDate) || !types.isRegExp(realRegExp) || !types.isPromise(realPromise)) return 30;
+  if (!types.isArrayBuffer(realAb) || !types.isSharedArrayBuffer(realSab) || !types.isAnyArrayBuffer(realAb) || !types.isAnyArrayBuffer(realSab)) return 31;
+  if (!types.isDataView(realDv) || !types.isArrayBufferView(realDv) || types.isTypedArray(realDv)) return 32;
+  if (!types.isUint8Array(realU8) || !types.isTypedArray(realU8) || !types.isFloat16Array(realF16) || !types.isUint8Array(Buffer.alloc(2))) return 33;
+  if (types.isNativeError(Object.create(Error.prototype)) || !types.isNativeError(new TypeError("x"))) return 34;
+  const mapProxy = new Proxy(new Map(), {});
+  const revocable = Proxy.revocable(new Map(), {});
+  revocable.revoke();
+  if (!types.isProxy(mapProxy) || !types.isProxy(revocable.proxy) || types.isMap(mapProxy) || types.isMap(revocable.proxy)) return 35;
+  if (types.isMap(null) || types.isMap(undefined) || types.isMap(1) || types.isBoxedPrimitive("x") || !types.isBoxedPrimitive(new Number(1)) || !types.isNumberObject(new Number(1)) || !types.isStringObject(new String("a")) || !types.isBooleanObject(new Boolean(false)) || !types.isBigIntObject(Object(1n)) || !types.isSymbolObject(Object(Symbol()))) return 36;
+  async function af() { return 1; }
+  function* gf() { yield 1; }
+  async function* agf() { yield 1; }
+  if (!types.isAsyncFunction(af) || !types.isAsyncFunction(agf) || !types.isGeneratorFunction(gf) || !types.isGeneratorFunction(agf) || !types.isGeneratorObject(gf()) || !types.isGeneratorObject(agf())) return 37;
+  if (!types.isMapIterator(realMap.entries()) || !types.isSetIterator(realSet.values())) return 38;
+  function argsObj() { return arguments; }
+  if (!types.isArgumentsObject(argsObj()) || types.isArgumentsObject({ [Symbol.toStringTag]: "Arguments" })) return 39;
   return 42;
 }
 function strictEqual(): unknown { return strictAssert.strictEqual; }
@@ -1578,6 +1621,7 @@ const coreCases: readonly {
     text: m1p5UtilAssertCodecsSource,
     deps: [
       ["node:util", runtime + "util.ts"],
+      ["node:util/types", runtime + "util-types.ts"],
       ["node:assert", runtime + "assert.ts"],
       ["node:assert/strict", runtime + "assert-strict.ts"],
       ["node:string_decoder", runtime + "string-decoder.ts"],
@@ -1817,6 +1861,10 @@ function nodeM1M2SuiteImage(): string {
       assert.ok(
         !general.includes(runtime + "buffer.ts"),
         "node:buffer must remain typed",
+      );
+      assert.ok(
+        !general.includes(runtime + "util-types.ts"),
+        "node:util/types must remain typed",
       );
       assert.ok(general.includes(runtime + "timers-promises.ts"));
       assert.ok(
