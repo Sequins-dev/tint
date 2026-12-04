@@ -43,8 +43,38 @@ const pem = (name: string): string =>
   );
 
 export const m4p1DnsSource = `
-import dns, { lookup, setDefaultResultOrder, getDefaultResultOrder } from "node:dns";
-import promises, { lookup as lookupAsync, lookupService } from "node:dns/promises";
+import dns, { lookup, Resolver as CallbackResolver, setDefaultResultOrder, getDefaultResultOrder, setServers, getServers } from "node:dns";
+import promises, { lookup as lookupAsync, lookupService, Resolver } from "node:dns/promises";
+import { createSocket } from "node:dgram";
+import { createServer as createTcpServer } from "node:net";
+import { Buffer } from "node:buffer";
+import { once } from "node:events";
+
+function buildDnsPacket(txid: number, flags: number, question: Uint8Array, answers: Uint8Array[]): Uint8Array {
+  const header = Buffer.alloc(12);
+  header[0] = (txid >>> 8) & 0xff;
+  header[1] = txid & 0xff;
+  header[2] = (flags >>> 8) & 0xff;
+  header[3] = flags & 0xff;
+  header[4] = 0;
+  header[5] = 1;
+  header[6] = (answers.length >>> 8) & 0xff;
+  header[7] = answers.length & 0xff;
+  return Buffer.concat([header, question, ...answers]);
+}
+
+function readQuestion(q: Uint8Array): { name: string; qtype: number; raw: Uint8Array } {
+  let pos = 12;
+  const labels: string[] = [];
+  while (pos < q.length && q[pos] !== 0) {
+    const len = q[pos];
+    labels.push(Buffer.from(q.subarray(pos + 1, pos + 1 + len)).toString("utf8"));
+    pos += 1 + len;
+  }
+  const qtype = (q[pos + 1] << 8) | q[pos + 2];
+  return { name: labels.join(".").toLowerCase(), qtype, raw: q.subarray(12, pos + 5) };
+}
+
 export async function run(): Promise<number> {
   if (dns.promises !== promises || (await import("node:dns")).lookup !== lookup) return 1;
   const resolver = new promises.Resolver();
@@ -61,6 +91,207 @@ export async function run(): Promise<number> {
   if (family !== 6) return 4;
   const service = await lookupService("127.0.0.1", 80);
   if (!service.hostname || !service.service) return 5;
+
+  // Argument validation
+  let badOpts = false;
+  try { new Resolver({ tries: 0 }); } catch (e: any) { badOpts = e?.code === "ERR_OUT_OF_RANGE"; }
+  if (!badOpts) return 7;
+  let badRrtype = false;
+  try { resolver.resolve("audit.test", "BAD"); } catch (e: any) { badRrtype = e?.code === "ERR_INVALID_ARG_VALUE"; }
+  if (!badRrtype) return 8;
+
+  // Bind an offline loopback UDP DNS fixture + a decoy UDP socket + a TCP server on a separate port for TC=1 fallback
+  const udp = createSocket("udp4");
+  const decoy = createSocket("udp4");
+  const tcpDns = createTcpServer((socket) => {
+    let chunks: Uint8Array[] = [];
+    let total = 0;
+    socket.on("data", (chunk: Uint8Array) => {
+      chunks.push(chunk);
+      total += chunk.length;
+      if (total < 2) return;
+      const buf = Buffer.concat(chunks);
+      const len = (buf[0] << 8) | buf[1];
+      if (buf.length < 2 + len) return;
+      const q = buf.subarray(2, 2 + len);
+      const txid = (q[0] << 8) | q[1];
+      const parsed = readQuestion(q);
+      const answer = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 75, 0, 4, 203, 0, 113, 8]);
+      const reply = buildDnsPacket(txid, 0x8180, parsed.raw, [answer]);
+      const framed = Buffer.alloc(2 + reply.length);
+      framed[0] = (reply.length >>> 8) & 0xff;
+      framed[1] = reply.length & 0xff;
+      framed.set(reply, 2);
+      socket.end(framed);
+    });
+  });
+  udp.bind(0, "127.0.0.1");
+  decoy.bind(0, "127.0.0.1");
+  await Promise.all([once(udp, "listening"), once(decoy, "listening")]);
+  const udpPort = udp.address().port;
+  tcpDns.listen(0, "127.0.0.1");
+  await once(tcpDns, "listening");
+  const tcpPort = tcpDns.address().port;
+  const udpWithTcp = createSocket("udp4");
+  udpWithTcp.on("message", (q: Uint8Array, peer: { address: string; port: number }) => {
+    const txid = (q[0] << 8) | q[1];
+    const parsed = readQuestion(q);
+    // Reply with TC=1 so client must retry over TCP on the exact same port.
+    udpWithTcp.send(buildDnsPacket(txid, 0x8380, parsed.raw, []), peer.port, peer.address);
+  });
+  udpWithTcp.bind(tcpPort, "127.0.0.1");
+  await once(udpWithTcp, "listening");
+
+  udp.on("message", (q: Uint8Array, peer: { address: string; port: number }) => {
+    const txid = (q[0] << 8) | q[1];
+    const parsed = readQuestion(q);
+    if (parsed.name === "timeout.test") return;
+    if (parsed.name === "nx.test") {
+      udp.send(buildDnsPacket(txid, 0x8183, parsed.raw, []), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "nodata.test") {
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, []), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "servfail.test") {
+      udp.send(buildDnsPacket(txid, 0x8182, parsed.raw, []), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "refused.test") {
+      udp.send(buildDnsPacket(txid, 0x8185, parsed.raw, []), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "tc-notcp.test") {
+      udp.send(buildDnsPacket(txid, 0x8380, parsed.raw, []), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "multi4.test") {
+      // Send a spoofed source packet, a wrong-TXID packet, and a wrong-question packet first; all must be ignored.
+      const fake = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4]);
+      decoy.send(buildDnsPacket(txid, 0x8180, parsed.raw, [fake]), peer.port, peer.address);
+      udp.send(buildDnsPacket((txid + 1) & 0xffff, 0x8180, parsed.raw, [fake]), peer.port, peer.address);
+      const wrongQ = Buffer.from([5, 119, 114, 111, 110, 103, 0, 0, 1, 0, 1]);
+      udp.send(buildDnsPacket(txid, 0x8180, wrongQ, [fake]), peer.port, peer.address);
+      const a1 = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+      const a2 = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 8]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [a1, a2]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "aaaa.test") {
+      const r1 = Buffer.from([0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 120, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+      const r2 = Buffer.from([0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 30, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1]);
+      const r3 = Buffer.from([0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 15, 0, 16, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [r1, r2, r3]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "cname.test") {
+      const target = Buffer.from([6, 116, 97, 114, 103, 101, 116, 4, 116, 101, 115, 116, 0]);
+      const cnameRr = Buffer.concat([Buffer.from([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 90, 0, target.length]), target]);
+      const aRr = Buffer.concat([target, Buffer.from([0, 1, 0, 1, 0, 0, 0, 45, 0, 4, 198, 51, 100, 9])]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [cnameRr, aRr]), peer.port, peer.address);
+      return;
+    }
+  });
+
+  const savedServers = getServers();
+  try {
+    const wire = new Resolver({ timeout: 150, tries: 1 });
+    wire.setServers(["127.0.0.1:" + udpPort]);
+
+    // Multiple A records with and without TTL + spoofed/wrong-TXID filtering
+    const v4Ttl = await wire.resolve4("multi4.test", { ttl: true });
+    if (v4Ttl.length !== 2 || v4Ttl[0].address !== "192.0.2.7" || v4Ttl[0].ttl !== 60 || v4Ttl[1].address !== "192.0.2.8" || v4Ttl[1].ttl !== 300 || typeof v4Ttl[0].ttl !== "number") return 10;
+    const v4Plain = await wire.resolve4("multi4.test");
+    if (v4Plain.join(",") !== "192.0.2.7,192.0.2.8") return 11;
+
+    // AAAA canonical rendering (RFC 5952 + IPv4-mapped)
+    const v6Ttl = await wire.resolve6("aaaa.test", { ttl: true });
+    if (v6Ttl.length !== 3 || v6Ttl[0].address !== "2001:db8::1" || v6Ttl[0].ttl !== 120 || v6Ttl[1].address !== "::ffff:192.0.2.1" || v6Ttl[1].ttl !== 30 || v6Ttl[2].address !== "1:0:2::3:0:4" || v6Ttl[2].ttl !== 15) return 12;
+    const v6Plain = await wire.resolve("aaaa.test", "AAAA");
+    if (v6Plain.join(",") !== "2001:db8::1,::ffff:192.0.2.1,1:0:2::3:0:4") return 13;
+
+    // CNAME chain & resolve default rrtype ("A")
+    const cnameRes = await wire.resolve("cname.test");
+    if (cnameRes.join(",") !== "198.51.100.9") return 14;
+    const cnameA = await wire.resolve("cname.test", "A");
+    if (cnameA.join(",") !== "198.51.100.9") return 15;
+
+    // Error mapping: NXDOMAIN, ENODATA, ESERVFAIL, EREFUSED, ETIMEOUT, EBADNAME, TC=1 without TCP
+    const expectCode = async (p: Promise<unknown>, code: string): Promise<boolean> => {
+      try { await p; return false; } catch (e: any) { return e?.code === code; }
+    };
+    if (!(await expectCode(wire.resolve4("nx.test"), "ENOTFOUND"))) return 16;
+    if (!(await expectCode(wire.resolve4("nodata.test"), "ENODATA"))) return 17;
+    if (!(await expectCode(wire.resolve4("servfail.test"), "ESERVFAIL"))) return 18;
+    if (!(await expectCode(wire.resolve4("refused.test"), "EREFUSED"))) return 19;
+    if (!(await expectCode(wire.resolve4("timeout.test"), "ETIMEOUT"))) return 20;
+    if (!(await expectCode(wire.resolve4("a..b"), "EBADNAME"))) return 21;
+    if (!(await expectCode(wire.resolve4("tc-notcp.test"), "ECONNREFUSED"))) return 22;
+
+    // TC=1 with TCP fallback on same server port
+    const tcpWire = new Resolver({ timeout: 300, tries: 1 });
+    tcpWire.setServers(["127.0.0.1:" + tcpPort]);
+    const tcpRecords = await tcpWire.resolve4("large.test", { ttl: true });
+    if (tcpRecords.length !== 1 || tcpRecords[0].address !== "203.0.113.8" || tcpRecords[0].ttl !== 75) return 23;
+
+    // Cancellation delivers once asynchronously and permits subsequent reuse
+    let cancelCalls = 0;
+    let cancelSync = true;
+    const pendingCancel = wire.resolve4("timeout.test").then(
+      () => { cancelCalls++; return "ok"; },
+      (e: any) => { cancelCalls++; return cancelSync ? "sync" : e?.code; },
+    );
+    wire.cancel();
+    cancelSync = false;
+    if ((await pendingCancel) !== "ECANCELLED" || cancelCalls !== 1) return 24;
+    if ((await wire.resolve4("cname.test")).join(",") !== "198.51.100.9") return 25;
+
+    // Callback Resolver: async turn, TTL, cancel, reuse
+    const cbResolver = new CallbackResolver({ timeout: 150, tries: 1 });
+    cbResolver.setServers(["127.0.0.1:" + udpPort]);
+    let cbSync = true;
+    const cbResult: any = await new Promise((resolve) => {
+      cbResolver.resolve6("aaaa.test", { ttl: true }, (error, records) => {
+        resolve({ sync: cbSync, error, records });
+      });
+      cbSync = false;
+    });
+    if (cbResult.sync || cbResult.error !== null || cbResult.records.length !== 3 || cbResult.records[0].address !== "2001:db8::1") return 26;
+
+    let cbCancelCount = 0;
+    let cbCancelSync = true;
+    const cbCancelled: any = await new Promise((resolve) => {
+      cbResolver.resolve4("timeout.test", (error: any) => {
+        cbCancelCount++;
+        resolve({ sync: cbCancelSync, code: error?.code });
+      });
+      cbResolver.cancel();
+      cbCancelSync = false;
+    });
+    if (cbCancelled.sync || cbCancelled.code !== "ECANCELLED" || cbCancelCount !== 1) return 27;
+    const cbReused: any = await new Promise((resolve) => {
+      cbResolver.resolve("cname.test", "A", (error, records) => resolve({ error, records }));
+    });
+    if (cbReused.error !== null || cbReused.records.join(",") !== "198.51.100.9") return 28;
+
+    // Default module-level setServers shared across dns and dns/promises
+    setServers(["127.0.0.1:" + udpPort]);
+    if (promises.getServers().join(",") !== "127.0.0.1:" + udpPort) return 29;
+    const defaultResolved = await promises.resolve4("cname.test");
+    if (defaultResolved.join(",") !== "198.51.100.9") return 30;
+    const defaultCb: any = await new Promise((resolve) => {
+      dns.resolve4("multi4.test", (error, records) => resolve({ error, records }));
+    });
+    if (defaultCb.error !== null || defaultCb.records.join(",") !== "192.0.2.7,192.0.2.8") return 31;
+  } finally {
+    setServers(savedServers);
+    const c1 = once(udp, "close"); udp.close();
+    const c2 = once(decoy, "close"); decoy.close();
+    const c3 = once(udpWithTcp, "close"); udpWithTcp.close();
+    const c4 = once(tcpDns, "close"); tcpDns.close();
+    await Promise.all([c1, c2, c3, c4]);
+  }
   return 42;
 }
 `;
@@ -704,7 +935,14 @@ const netCases: readonly {
     specifier: "./m4p1-dns.ts",
     id: "fixture:m4p1-dns",
     text: stripTypeScriptTypes(m4p1DnsSource),
-    deps: nodeBuiltinDeps(["dns", "dns/promises"]),
+    deps: nodeBuiltinDeps([
+      "dns",
+      "dns/promises",
+      "dgram",
+      "net",
+      "buffer",
+      "events",
+    ]),
   },
   {
     name: "m4p1-net",

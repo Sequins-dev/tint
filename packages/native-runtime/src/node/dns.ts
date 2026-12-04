@@ -3,6 +3,9 @@ import {
   V4MAPPED,
   ALL,
   checkedHostname,
+  checkedWireHostname,
+  checkedRrtype,
+  readTtlOption,
   lookupOptions,
   resolveLookup,
   checkedService,
@@ -11,9 +14,10 @@ import {
   setDefaultResultOrder,
   getServers,
   setServers,
-  validatedServers,
   netTurn,
   wireUnavailable,
+  WireResolver,
+  defaultWireResolver,
 } from "./dns-core.ts";
 import promises from "./dns-promises.ts";
 import { invalidArgument } from "./coded-errors.ts";
@@ -80,29 +84,68 @@ export function lookupService(
   });
 }
 function wire(operation: string, host: string, done: unknown): void {
+  const name = checkedWireHostname(host);
   const deliver = callback(done);
-  const name = checkedHostname(host);
   netTurn(() => {
     deliver(wireUnavailable(operation, name));
   });
 }
+function resolveWith(
+  wireResolver: WireResolver,
+  host: string,
+  rrtype: unknown,
+  done?: Callback,
+): void {
+  const name = checkedWireHostname(host);
+  const deliver = callback(typeof rrtype === "function" ? rrtype : done);
+  const type = checkedRrtype(typeof rrtype === "function" ? "A" : rrtype);
+  if (type === "A") {
+    wireResolver.queryAddress("queryA", name, false, deliver);
+    return;
+  }
+  if (type === "AAAA") {
+    wireResolver.queryAddress("queryAAAA", name, false, deliver);
+    return;
+  }
+  netTurn(() => {
+    deliver(wireUnavailable("query" + type, name));
+  });
+}
+function resolveAddressWith(
+  wireResolver: WireResolver,
+  operation: "queryA" | "queryAAAA",
+  host: string,
+  options: unknown,
+  done?: Callback,
+): void {
+  const name = checkedWireHostname(host);
+  const hasCallback = typeof options === "function";
+  const deliver = callback(hasCallback ? options : done);
+  const ttl = hasCallback ? false : readTtlOption(options);
+  wireResolver.queryAddress(operation, name, ttl, deliver);
+}
 export class Resolver {
-  #servers: string[] = getServers();
+  readonly #wire: WireResolver;
+  constructor(options?: unknown) {
+    this.#wire = new WireResolver(options);
+  }
   getServers(): string[] {
-    return this.#servers.slice();
+    return this.#wire.getServers();
   }
   setServers(servers: string[]): void {
-    this.#servers = validatedServers(servers);
+    this.#wire.setServers(servers);
   }
-  cancel(): void {}
+  cancel(): void {
+    this.#wire.cancel();
+  }
   resolve(host: string, rrtype: unknown, done?: Callback): void {
-    resolve(host, rrtype, done);
+    resolveWith(this.#wire, host, rrtype, done);
   }
   resolve4(host: string, options: unknown, done?: Callback): void {
-    resolve4(host, options, done);
+    resolveAddressWith(this.#wire, "queryA", host, options, done);
   }
   resolve6(host: string, options: unknown, done?: Callback): void {
-    resolve6(host, options, done);
+    resolveAddressWith(this.#wire, "queryAAAA", host, options, done);
   }
   resolveAny(host: string, done: Callback): void {
     resolveAny(host, done);
@@ -142,25 +185,21 @@ export class Resolver {
   }
 }
 export function resolve(host: string, rrtype: unknown, done?: Callback): void {
-  wire(
-    "query" + (typeof rrtype === "string" ? rrtype : "A"),
-    host,
-    done ?? rrtype,
-  );
+  resolveWith(defaultWireResolver, host, rrtype, done);
 }
 export function resolve4(
   host: string,
   options: unknown,
   done?: Callback,
 ): void {
-  wire("queryA", host, done ?? options);
+  resolveAddressWith(defaultWireResolver, "queryA", host, options, done);
 }
 export function resolve6(
   host: string,
   options: unknown,
   done?: Callback,
 ): void {
-  wire("queryAAAA", host, done ?? options);
+  resolveAddressWith(defaultWireResolver, "queryAAAA", host, options, done);
 }
 export function reverse(host: string, done: Callback): void {
   wire("getHostByAddr", host, done);

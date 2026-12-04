@@ -3,6 +3,9 @@ import {
   V4MAPPED,
   ALL,
   checkedHostname,
+  checkedWireHostname,
+  checkedRrtype,
+  readTtlOption,
   lookupOptions,
   resolveLookup,
   checkedService,
@@ -11,10 +14,12 @@ import {
   setDefaultResultOrder,
   getServers,
   setServers,
-  validatedServers,
   netTurn,
   wireUnavailable,
+  WireResolver,
+  defaultWireResolver,
   type Address,
+  type RecordWithTtl,
   type Service,
 } from "./dns-core.ts";
 
@@ -59,26 +64,64 @@ export async function lookupService(
   const number = checkedService(address, port);
   return turn(() => findService(address, number));
 }
-async function wire(operation: string, host: string): Promise<never> {
-  throw wireUnavailable(operation, checkedHostname(host));
+function wire(operation: string, host: string): Promise<never> {
+  const name = checkedWireHostname(host);
+  return turn(() => {
+    throw wireUnavailable(operation, name);
+  });
+}
+function resolveWith(
+  wireResolver: WireResolver,
+  host: string,
+  rrtype: unknown = "A",
+): Promise<string[]> {
+  const name = checkedWireHostname(host);
+  const type = checkedRrtype(rrtype);
+  if (type === "A") return wireResolver.queryAddressesPromise("queryA", name);
+  if (type === "AAAA")
+    return wireResolver.queryAddressesPromise("queryAAAA", name);
+  return turn(() => {
+    throw wireUnavailable("query" + type, name);
+  });
+}
+function resolveAddressWith(
+  wireResolver: WireResolver,
+  operation: "queryA" | "queryAAAA",
+  host: string,
+  options?: unknown,
+): Promise<string[] | RecordWithTtl[]> {
+  const name = checkedWireHostname(host);
+  const ttl = readTtlOption(options);
+  return wireResolver.queryAddressPromise(operation, name, ttl);
 }
 export class Resolver {
-  #servers: string[] = getServers();
+  readonly #wire: WireResolver;
+  constructor(options?: unknown) {
+    this.#wire = new WireResolver(options);
+  }
   getServers(): string[] {
-    return this.#servers.slice();
+    return this.#wire.getServers();
   }
   setServers(servers: string[]): void {
-    this.#servers = validatedServers(servers);
+    this.#wire.setServers(servers);
   }
-  cancel(): void {}
-  resolve(host: string, rrtype: string = "A"): Promise<never> {
-    return wire("query" + rrtype, host);
+  cancel(): void {
+    this.#wire.cancel();
   }
-  resolve4(host: string): Promise<never> {
-    return wire("queryA", host);
+  resolve(host: string, rrtype: string = "A"): Promise<string[]> {
+    return resolveWith(this.#wire, host, rrtype);
   }
-  resolve6(host: string): Promise<never> {
-    return wire("queryAAAA", host);
+  resolve4(
+    host: string,
+    options?: unknown,
+  ): Promise<string[] | RecordWithTtl[]> {
+    return resolveAddressWith(this.#wire, "queryA", host, options);
+  }
+  resolve6(
+    host: string,
+    options?: unknown,
+  ): Promise<string[] | RecordWithTtl[]> {
+    return resolveAddressWith(this.#wire, "queryAAAA", host, options);
   }
   resolveAny(host: string): Promise<never> {
     return resolveAny(host);
@@ -117,14 +160,20 @@ export class Resolver {
     return wire("getHostByAddr", host);
   }
 }
-export function resolve(host: string, rrtype: string = "A"): Promise<never> {
-  return wire("query" + rrtype, host);
+export function resolve(host: string, rrtype: string = "A"): Promise<string[]> {
+  return resolveWith(defaultWireResolver, host, rrtype);
 }
-export function resolve4(host: string): Promise<never> {
-  return wire("queryA", host);
+export function resolve4(
+  host: string,
+  options?: unknown,
+): Promise<string[] | RecordWithTtl[]> {
+  return resolveAddressWith(defaultWireResolver, "queryA", host, options);
 }
-export function resolve6(host: string): Promise<never> {
-  return wire("queryAAAA", host);
+export function resolve6(
+  host: string,
+  options?: unknown,
+): Promise<string[] | RecordWithTtl[]> {
+  return resolveAddressWith(defaultWireResolver, "queryAAAA", host, options);
 }
 export function reverse(host: string): Promise<never> {
   return wire("getHostByAddr", host);
