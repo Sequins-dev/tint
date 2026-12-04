@@ -479,7 +479,7 @@ test("module preparation accepts async roots and fixtures through the continuati
 });
 
 test("generated syntax limits stay unsupported per module and preserve fixture hashes", () => {
-  const limited = "await 0;".repeat(100);
+  const limited = "try { ".repeat(50) + "await 0;" + " } finally {}".repeat(50);
   const root = native.prepareNativeModuleProgram(
     plan(limited),
     [],
