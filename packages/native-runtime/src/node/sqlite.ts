@@ -3,13 +3,17 @@ import { fileURLToPath } from "./url.ts";
 import {
   sqliteOpen,
   sqliteConfigure,
-  sqlitePrepare,
+  sqlitePrepareStatement,
+  sqliteFinalizeStatement,
+  sqliteStatementHandle,
+  sqliteRun,
+  sqliteAll,
+  sqliteGet,
+  sqliteBeginIterate,
+  sqliteNextRow,
+  sqliteEndIterate,
   sqliteText,
   sqliteNumber,
-  sqliteInteger,
-  sqliteBindText,
-  sqliteBindBlob,
-  sqliteCopyBlob,
 } from "./sqlite-host.ts";
 
 export interface DatabaseOptions {
@@ -25,8 +29,6 @@ export interface DatabaseOptions {
   allowBareNamedParameters?: boolean;
   allowUnknownNamedParameters?: boolean;
 }
-type Value = null | number | bigint | string | Uint8Array;
-type Row = Record<string, Value> | Value[];
 
 function invalidState(message: string): Error {
   return codedError(new Error(message), "ERR_INVALID_STATE");
@@ -70,19 +72,6 @@ function check(db: number, code: number): void {
 }
 function resultPair(result: string): number[] {
   return result.split(",").map((value) => Number(value));
-}
-function exactInteger(value: bigint, bigint: boolean): number | bigint {
-  if (bigint) return value;
-  const number = Number(value);
-  if (!Number.isSafeInteger(number))
-    throw codedError(
-      new RangeError(
-        "Value is too large to be represented as a JavaScript number: " +
-          String(value),
-      ),
-      "ERR_OUT_OF_RANGE",
-    );
-  return number;
 }
 
 export class DatabaseSync {
@@ -197,19 +186,8 @@ export class DatabaseSync {
   prepare(sql: string): StatementSync {
     const db = this.#handle();
     validateString(sql, "sql");
-    const [result, prepared] = resultPair(sqlitePrepare(db, sql));
-    check(db, result ?? 1);
-    if (prepared === undefined || prepared === 0)
-      throw codedError(
-        new TypeError("The SQL query contains no statements."),
-        "ERR_INVALID_ARG_VALUE",
-      );
-    const statement = new StatementSync(
-      db,
-      prepared,
-      this.#options,
-      statementToken,
-    );
+    const state = sqlitePrepareStatement(db, sql);
+    const statement = new StatementSync(state, this.#options, statementToken);
     this.#statements.add(statement);
     return statement;
   }
@@ -224,38 +202,29 @@ export class DatabaseSync {
 
 const statementToken = Symbol("SQLite statement");
 export class StatementSync {
-  readonly #db: number;
-  #address: number;
+  readonly #state: number;
   #readBigInts: boolean;
   #returnArrays: boolean;
   #allowBare: boolean;
   #allowUnknown: boolean;
   #iterating = false;
-  constructor(
-    db: number,
-    statement: number,
-    options: DatabaseOptions,
-    token?: symbol,
-  ) {
+  constructor(state: number, options: DatabaseOptions, token?: symbol) {
     if (token !== statementToken)
       throw codedError(
         new TypeError("Illegal constructor"),
         "ERR_ILLEGAL_CONSTRUCTOR",
       );
-    this.#db = db;
-    this.#address = statement;
+    this.#state = state;
     this.#readBigInts = options.readBigInts === true;
     this.#returnArrays = options.returnArrays === true;
     this.#allowBare = options.allowBareNamedParameters !== false;
     this.#allowUnknown = options.allowUnknownNamedParameters === true;
   }
   #handle(): number {
-    if (this.#address === 0) throw invalidState("statement has been finalized");
-    return this.#address;
+    return sqliteStatementHandle(this.#state);
   }
   disposeStatement(): void {
-    if (this.#address !== 0) status("finalize", this.#address);
-    this.#address = 0;
+    sqliteFinalizeStatement(this.#state);
   }
   get expandedSQL(): string {
     return text("expanded", this.#handle()) ?? "";
@@ -305,216 +274,82 @@ export class StatementSync {
       });
     return output;
   }
-  #integer(stmt: number, index: number, value: bigint): number {
-    if (value < -9223372036854775808n || value > 9223372036854775807n)
-      throw codedError(
-        new TypeError("BigInt value is too large to bind."),
-        "ERR_INVALID_ARG_VALUE",
-      );
-    const word = BigInt.asUintN(64, value);
-    return sqliteInteger(
-      stmt,
-      index,
-      Number(word & 4294967295n),
-      Number(word >> 32n),
+  all(...values: unknown[]): unknown[] {
+    if (this.#iterating) throw invalidState("statement is already in use");
+    const result = sqliteAll(
+      this.#state,
+      values,
+      this.#returnArrays,
+      this.#readBigInts,
+      this.#allowBare,
+      this.#allowUnknown,
+    );
+    if (!Array.isArray(result)) throw new Error("Invalid SQLite result");
+    return result;
+  }
+  get(...values: unknown[]): unknown {
+    if (this.#iterating) throw invalidState("statement is already in use");
+    return sqliteGet(
+      this.#state,
+      values,
+      this.#returnArrays,
+      this.#readBigInts,
+      this.#allowBare,
+      this.#allowUnknown,
     );
   }
-  #bind(stmt: number, index: number, value: unknown): void {
-    let result: number;
-    if (value === null || value === undefined)
-      result = status("null", stmt, index);
-    else if (typeof value === "bigint")
-      result = this.#integer(stmt, index, value);
-    else if (typeof value === "boolean")
-      result = sqliteInteger(stmt, index, value ? 1 : 0, 0);
-    else if (typeof value === "number")
-      result = status("double", stmt, index, value);
-    else if (typeof value === "string")
-      result = sqliteBindText(stmt, index, value);
-    else if (ArrayBuffer.isView(value))
-      result = sqliteBindBlob(
-        stmt,
-        index,
-        new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
-      );
-    else if (value instanceof ArrayBuffer)
-      result = sqliteBindBlob(stmt, index, new Uint8Array(value));
-    else
-      throw codedError(
-        new TypeError("Provided value cannot be bound to SQLite parameter"),
-        "ERR_INVALID_ARG_TYPE",
-      );
-    check(this.#db, result);
-  }
-  #bindings(values: unknown[]): number {
-    const stmt = this.#handle();
+  iterate(...values: unknown[]): IterableIterator<unknown> {
     if (this.#iterating) throw invalidState("statement is already in use");
-    status("reset", stmt);
-    check(this.#db, status("clear", stmt));
-    const count = status("parameters", stmt);
-    const first = values[0];
-    const named =
-      first !== null &&
-      typeof first === "object" &&
-      !ArrayBuffer.isView(first) &&
-      !(first instanceof ArrayBuffer);
-    if (named)
-      for (const key of Object.keys(first)) {
-        let target = 0;
-        for (let index = 1; index <= count; index++) {
-          const match = text("parameter", stmt, index);
-          if (match === key) {
-            target = index;
-            break;
-          }
-          if (
-            this.#allowBare &&
-            match !== undefined &&
-            match.slice(1) === key &&
-            match[0] !== "?"
-          ) {
-            if (target !== 0)
-              throw invalidState("Ambiguous named parameter '" + key + "'");
-            target = index;
-          }
-        }
-        if (target !== 0) this.#bind(stmt, target, Reflect.get(first, key));
-        else if (!this.#allowUnknown)
-          throw invalidState("Unknown named parameter '" + key + "'");
-      }
-    let position = named ? 1 : 0;
-    for (let index = 1; index <= count && position < values.length; index++) {
-      const parameter = text("parameter", stmt, index);
-      if (parameter === undefined || parameter.startsWith("?"))
-        this.#bind(stmt, index, values[position++]);
-    }
-    if (position < values.length) check(0, 25);
-    return stmt;
-  }
-  #field(stmt: number, index: number): Value {
-    switch (status("columnType", stmt, index)) {
-      case 1:
-        return exactInteger(
-          BigInt(text("text", stmt, index) ?? "0"),
-          this.#readBigInts,
-        );
-      case 2:
-        return status("columnDouble", stmt, index);
-      case 3:
-        return text("text", stmt, index) ?? "";
-      case 4: {
-        const result = new Uint8Array(status("columnBytes", stmt, index));
-        sqliteCopyBlob(stmt, index, result);
-        return result;
-      }
-    }
-    return null;
-  }
-  #row(stmt: number): Row {
-    const count = status("columns", stmt);
-    if (this.#returnArrays) {
-      const row: Value[] = [];
-      for (let index = 0; index < count; index++)
-        row.push(this.#field(stmt, index));
-      return row;
-    }
-    const row: Record<string, Value> = Object.create(null);
-    for (let index = 0; index < count; index++)
-      row[text("name", stmt, index) ?? ""] = this.#field(stmt, index);
-    return row;
-  }
-  #step(stmt: number): boolean {
-    const step = status("step", stmt);
-    if (step === 100) return true;
-    if (step !== 101) check(this.#db, step);
-    return false;
-  }
-  #finish(stmt: number): void {
-    if (this.#address !== 0) status("reset", stmt);
-  }
-  all(...values: unknown[]): Row[] {
-    const stmt = this.#bindings(values);
-    const output: Row[] = [];
-    try {
-      while (this.#step(stmt)) output.push(this.#row(stmt));
-      return output;
-    } finally {
-      this.#finish(stmt);
-    }
-  }
-  get(...values: unknown[]): Row | undefined {
-    const stmt = this.#bindings(values);
-    try {
-      return this.#step(stmt) ? this.#row(stmt) : undefined;
-    } finally {
-      this.#finish(stmt);
-    }
-  }
-  iterate(...values: unknown[]): IterableIterator<Row> {
-    const stmt = this.#bindings(values);
+    sqliteBeginIterate(
+      this.#state,
+      values,
+      this.#allowBare,
+      this.#allowUnknown,
+    );
     const statement = this;
     statement.#iterating = true;
     let complete = false;
-    const finish = (): IteratorResult<Row> => {
+    const finish = (): IteratorResult<unknown> => {
       if (!complete) {
         complete = true;
         statement.#iterating = false;
-        statement.#finish(stmt);
+        sqliteEndIterate(statement.#state);
       }
       return { done: true, value: undefined };
     };
     return {
-      [Symbol.iterator](): IterableIterator<Row> {
+      [Symbol.iterator](): IterableIterator<unknown> {
         return this;
       },
-      next(): IteratorResult<Row> {
+      next(): IteratorResult<unknown> {
         if (complete) return { done: true, value: undefined };
         try {
-          statement.#handle();
-          if (statement.#step(stmt))
-            return { done: false, value: statement.#row(stmt) };
+          const row = sqliteNextRow(
+            statement.#state,
+            statement.#returnArrays,
+            statement.#readBigInts,
+          );
+          if (row !== undefined) return { done: false, value: row };
           return finish();
         } catch (error) {
           finish();
           throw error;
         }
       },
-      return(): IteratorResult<Row> {
+      return(): IteratorResult<unknown> {
         return finish();
       },
     };
   }
-  run(...values: unknown[]): {
-    changes: number | bigint;
-    lastInsertRowid: number | bigint;
-  } {
-    const stmt = this.#bindings(values);
-    try {
-      while (this.#step(stmt)) {}
-    } finally {
-      this.#finish(stmt);
-    }
-    const [result, stats] = resultPair(
-      sqlitePrepare(this.#db, "SELECT changes(), last_insert_rowid()"),
+  run(...values: unknown[]): unknown {
+    if (this.#iterating) throw invalidState("statement is already in use");
+    return sqliteRun(
+      this.#state,
+      values,
+      this.#readBigInts,
+      this.#allowBare,
+      this.#allowUnknown,
     );
-    check(this.#db, result ?? 1);
-    const handle = stats ?? 0;
-    try {
-      if (!this.#step(handle))
-        throw invalidState("missing SQLite change counts");
-      return {
-        changes: exactInteger(
-          BigInt(text("text", handle, 0) ?? "0"),
-          this.#readBigInts,
-        ),
-        lastInsertRowid: exactInteger(
-          BigInt(text("text", handle, 1) ?? "0"),
-          this.#readBigInts,
-        ),
-      };
-    } finally {
-      status("finalize", handle);
-    }
   }
 }
 function flag(value: boolean): boolean {
