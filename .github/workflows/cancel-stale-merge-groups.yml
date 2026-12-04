@@ -1,0 +1,81 @@
+name: Cancel stale merge-group runs
+
+# GitHub Actions does not automatically cancel in-progress or queued
+# `merge_group` workflow runs when a pull request is dequeued or invalidated by
+# an earlier failure in the merge queue, and neither `merge_group.destroyed` nor
+# `pull_request.dequeued` is a supported workflow trigger. Whenever queue state
+# changes, compare active `merge_group` CI runs against the live merge queue on
+# `main` and cancel any orphaned runs immediately so scarce runners stay free.
+on:
+  merge_group:
+    types: [checks_requested]
+  pull_request:
+    types: [synchronize, closed]
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: cancel-stale-merge-groups
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Cancel orphaned merge_group CI runs
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Cancel orphaned merge_group CI runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_HEAD_SHA: ${{ github.event.merge_group.head_sha || '' }}
+        run: |
+          set -euo pipefail
+
+          # Query the live merge queue on main for all currently active merge-group SHAs.
+          queue_json="$(gh api graphql \
+            -F owner="${GITHUB_REPOSITORY_OWNER}" \
+            -F name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner:String!, $name:String!) {
+              repository(owner:$owner, name:$name) {
+                mergeQueue(branch:"main") {
+                  entries(first:100) {
+                    nodes { headCommit { oid } }
+                  }
+                }
+              }
+            }')"
+
+          # Guard against partial/error GraphQL responses before cancelling anything.
+          printf '%s' "$queue_json" | jq -e '.errors == null and .data.repository != null' >/dev/null
+
+          active_shas="$(printf '%s' "$queue_json" | jq -r '.data.repository.mergeQueue?.entries?.nodes[]?.headCommit?.oid // empty')"
+          if [ -n "$EVENT_HEAD_SHA" ]; then
+            active_shas="$(printf '%s\n%s\n' "$active_shas" "$EVENT_HEAD_SHA")"
+          fi
+
+          runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?event=merge_group&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed" and .name == "CI") | "\(.id) \(.head_sha) \(.status)"')"
+
+          cancelled=0
+          while read -r id sha status; do
+            [ -n "$id" ] || continue
+            if ! printf '%s\n' "$active_shas" | grep -Fxq "$sha"; then
+              echo "Cancelling orphaned merge_group CI run ${id} (status=${status}, sha=${sha})"
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/cancel" >/dev/null || true
+              cancelled=$((cancelled + 1))
+            fi
+          done <<< "$runs"
+
+          echo "Cancelled ${cancelled} orphaned merge_group CI run(s)."
