@@ -1,6 +1,7 @@
 import { copyLatin1, latin1Text } from "@tint/foundation/text/latin1";
 import { setScriptMap, syncScriptMapNumbers } from "./collection-data.ts";
 import {
+  adoptByteStorage,
   createByteStorage,
   byteStorageData,
   detachByteStorage,
@@ -965,6 +966,13 @@ function serializeWorkerGraph(
   function encode(value: unknown): void {
     if (typeof value === "string") {
       const units = value.length;
+      if (units >= sharedStringUnits) {
+        const grant = attachments?.encodeString?.(value);
+        if (grant !== undefined) {
+          tag(tagSharedString);
+          return varint(grant);
+        }
+      }
       if (units >= 1 && units <= recentStringMaxUnits) {
         const slot =
           ((units << 3) ^
@@ -1001,13 +1009,6 @@ function serializeWorkerGraph(
           position += twoByteNeeded;
         }
         return;
-      }
-      if (units >= sharedStringUnits) {
-        const grant = attachments?.encodeString?.(value);
-        if (grant !== undefined) {
-          tag(tagSharedString);
-          return varint(grant);
-        }
       }
       return taggedString(value, tagOneByteString, tagString);
     }
@@ -2018,6 +2019,7 @@ export function installStructuredClone(
       }
       const float = new Float64Array(1);
       const floatBytes = new Uint8Array(float.buffer);
+      const sideStrings: string[] = [];
       const sink: WorkerCloneSink = {
         bytes: new Uint8Array(128),
         grow: (used, needed): void => {
@@ -2032,28 +2034,113 @@ export function installStructuredClone(
           sink.bytes.set(floatBytes, offset);
         },
         writeString: (offset, value): void => {
-          for (let i = 0; i < value.length; i++) {
-            const unit = value.charCodeAt(i);
-            sink.bytes[offset + i * 2] = unit & 255;
-            sink.bytes[offset + i * 2 + 1] = unit >>> 8;
-          }
+          const index = sideStrings.length;
+          sideStrings.push(value);
+          sink.bytes[offset] = index & 255;
+          sink.bytes[offset + 1] = (index >>> 8) & 255;
+          sink.bytes[offset + 2] = (index >>> 16) & 255;
+          sink.bytes[offset + 3] = (index >>> 24) & 255;
         },
       };
-      const shared: ScriptObject[] = [];
+      const attached: (ScriptObject | undefined)[] = [];
+      const pendingTransfers: {
+        readonly grant: number;
+        readonly storage: ByteStorage;
+      }[] = [];
+      const sharedStrings: string[] = [];
       const attachments: WorkerCloneAttachments = {
-        encode: (object): number | undefined => {
-          const storage = exoticSlots(object).internalSharedArrayBufferData;
-          if (storage === undefined) return undefined;
-          const buffer = createObject<ScriptPropertyKey, unknown>(
-            realm.sharedArrayBufferPrototype,
-          );
-          ensureExoticSlots(buffer).internalSharedArrayBufferData = storage;
-          shared.push(buffer);
-          return shared.length - 1;
+        sharedStringUnits: 0,
+        encodeString: (value): number | undefined => {
+          const index = sharedStrings.length;
+          sharedStrings.push(value);
+          return index;
         },
-        decode: (index): ScriptObject | undefined => shared[index],
+        decodeString: (index): string | undefined => sharedStrings[index],
+        encode: (object): number | undefined => {
+          const slots = exoticSlots(object);
+          const sharedStorage = slots.internalSharedArrayBufferData;
+          if (sharedStorage !== undefined) {
+            const buffer = createObject<ScriptPropertyKey, unknown>(
+              realm.sharedArrayBufferPrototype,
+            );
+            ensureExoticSlots(buffer).internalSharedArrayBufferData =
+              sharedStorage;
+            attached.push(buffer);
+            return attached.length - 1;
+          }
+          const storage = slots.internalArrayBufferData;
+          if (storage === undefined) return undefined;
+          const data = byteStorageData(storage);
+          if (data === undefined)
+            return throwWorkerCloneError(realm, "The ArrayBuffer is detached");
+          if (transfers.length > 0 && transfers.includes(storage)) {
+            const grant = attached.length;
+            attached.push(undefined);
+            pendingTransfers.push({ grant, storage });
+            return grant;
+          }
+          const copied = createByteStorage(
+            data.length,
+            storage.maxByteLength,
+            storage.resizable,
+            realm.bufferMaxBytes,
+            realm.bufferAllocator,
+          );
+          if (!copied.ok)
+            return throwWorkerCloneError(
+              realm,
+              "The ArrayBuffer could not be cloned",
+            );
+          const target = byteStorageData(copied.value);
+          if (target === undefined)
+            return throwWorkerCloneError(
+              realm,
+              "The ArrayBuffer could not be cloned",
+            );
+          target.set(data);
+          const buffer = createObject<ScriptPropertyKey, unknown>(
+            realm.arrayBufferPrototype,
+          );
+          ensureExoticSlots(buffer).internalArrayBufferData = copied.value;
+          attached.push(buffer);
+          return attached.length - 1;
+        },
+        decode: (index): ScriptObject | undefined => attached[index],
       };
       const end = serializeWorkerValue(args[0], realm, sink, 0, attachments);
+      for (const storage of transfers)
+        if (storage.data === undefined)
+          return throwWorkerCloneError(
+            realm,
+            "The ArrayBuffer was detached during cloning",
+          );
+      for (let i = 0; i < pendingTransfers.length; i++) {
+        const item = pendingTransfers[i];
+        if (item === undefined) continue;
+        const data = item.storage.data;
+        if (data === undefined)
+          return throwWorkerCloneError(
+            realm,
+            "The ArrayBuffer was detached during cloning",
+          );
+        const adopted = adoptByteStorage(
+          data,
+          item.storage.maxByteLength,
+          item.storage.resizable,
+          item.storage.allocationLimit,
+          item.storage.allocator,
+        );
+        if (!adopted.ok)
+          return throwWorkerCloneError(
+            realm,
+            "The ArrayBuffer could not be transferred",
+          );
+        const buffer = createObject<ScriptPropertyKey, unknown>(
+          realm.arrayBufferPrototype,
+        );
+        ensureExoticSlots(buffer).internalArrayBufferData = adopted.value;
+        attached[item.grant] = buffer;
+      }
       const source: WorkerCloneSource = {
         bytes: sink.bytes,
         readFloat64: (offset): number => {
@@ -2061,6 +2148,14 @@ export function installStructuredClone(
           return float[0] ?? 0;
         },
         readString: (offset, units): string => {
+          if (units > inlineStringUnits) {
+            const index =
+              (sink.bytes[offset] ?? 0) |
+              ((sink.bytes[offset + 1] ?? 0) << 8) |
+              ((sink.bytes[offset + 2] ?? 0) << 16) |
+              ((sink.bytes[offset + 3] ?? 0) << 24);
+            return sideStrings[index >>> 0] ?? "";
+          }
           let value = "";
           for (let i = 0; i < units; i++)
             value += String.fromCharCode(
@@ -2071,12 +2166,6 @@ export function installStructuredClone(
         },
       };
       const result = deserializeWorkerValue(source, 0, end, realm, attachments);
-      for (const storage of transfers)
-        if (storage.data === undefined)
-          return throwWorkerCloneError(
-            realm,
-            "The ArrayBuffer was detached during cloning",
-          );
       for (const storage of transfers) detachByteStorage(storage);
       return result;
     },

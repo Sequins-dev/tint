@@ -768,3 +768,224 @@ test("repeated short strings share recent-string slots and malformed slots fail 
     );
   }
 });
+
+test("same-realm structuredClone transfers ArrayBuffers zero-copy and keeps sources live on failure", () => {
+  const host = isolate();
+  const global = o.createObject<objects.ScriptPropertyKey, unknown>(host.root);
+  o.installStructuredClone(global, host.realm, host.hooks);
+  const cloneFn = o.getProperty(global, "structuredClone", global, host.hooks);
+  const callClone = (...args: unknown[]): unknown => {
+    const res = o.callObjectValue(cloneFn, undefined, args, global);
+    assert.equal(res.error, "none");
+    return res.value;
+  };
+  const makeBuffer = (
+    length: number,
+    maxByteLength = length,
+    resizable = false,
+  ): {
+    buffer: ObjectValue;
+    storage: NonNullable<
+      ReturnType<typeof o.exoticSlots>["internalArrayBufferData"]
+    >;
+    bytes: Uint8Array;
+  } => {
+    const buffer = o.createObject<objects.ScriptPropertyKey, unknown>(
+      host.realm.arrayBufferPrototype,
+    );
+    const bytes = new Uint8Array(length);
+    for (let i = 0; i < length; i++) bytes[i] = (i * 17 + 3) & 255;
+    const storage = {
+      kind: "ordinary" as const,
+      data: bytes,
+      immutable: false,
+      maxByteLength,
+      resizable,
+      allocationLimit: Math.max(length, maxByteLength),
+    };
+    o.ensureExoticSlots(buffer).internalArrayBufferData = storage;
+    return { buffer, storage, bytes };
+  };
+  const makeTransferOptions = (list: ObjectValue[]): ObjectValue => {
+    const arr = o.createArrayObject(
+      0,
+      host.realm.arrayPrototype,
+      host.realm.arrayHooks,
+      host.hooks,
+    );
+    for (let i = 0; i < list.length; i++)
+      o.createDataProperty(arr, String(i), list[i], host.hooks);
+    const opts = o.createObject<objects.ScriptPropertyKey, unknown>(host.root);
+    o.createDataProperty(opts, "transfer", arr, host.hooks);
+    return opts;
+  };
+
+  // 1. Direct transfer adopts the exact same Uint8Array backing and detaches source.
+  const src1 = makeBuffer(64, 128, true);
+  const moved1 = callClone(
+    src1.buffer,
+    makeTransferOptions([src1.buffer]),
+  ) as ObjectValue;
+  assert.notEqual(moved1, src1.buffer);
+  assert.equal(src1.storage.data, undefined);
+  const moved1Storage = o.exoticSlots(moved1).internalArrayBufferData;
+  assert.equal(moved1Storage?.data, src1.bytes);
+  assert.equal(moved1Storage?.resizable, true);
+  assert.equal(moved1Storage?.maxByteLength, 128);
+
+  // 2. TypedArray view + alias over transferred buffer shares the adopted backing.
+  const src2 = makeBuffer(32);
+  const view2 = o.createTypedArrayView(
+    host.realm.typedArrayPrototypes.get("Uint8"),
+    {
+      buffer: src2.buffer,
+      storage: src2.storage,
+      byteOffset: 4,
+      length: 8,
+      kind: "Uint8",
+      endian: "little",
+    },
+    host.realm,
+    host.hooks,
+  );
+  const container = o.createObject<objects.ScriptPropertyKey, unknown>(
+    host.root,
+  );
+  o.createDataProperty(container, "buf", src2.buffer, host.hooks);
+  o.createDataProperty(container, "view", view2, host.hooks);
+  o.createDataProperty(container, "alias", src2.buffer, host.hooks);
+  const moved2 = callClone(
+    container,
+    makeTransferOptions([src2.buffer]),
+  ) as ObjectValue;
+  assert.equal(src2.storage.data, undefined);
+  const movedBuf = o.getProperty(
+    moved2,
+    "buf",
+    moved2,
+    host.hooks,
+  ) as ObjectValue;
+  const movedAlias = o.getProperty(
+    moved2,
+    "alias",
+    moved2,
+    host.hooks,
+  ) as ObjectValue;
+  const movedView = o.getProperty(
+    moved2,
+    "view",
+    moved2,
+    host.hooks,
+  ) as ObjectValue;
+  assert.equal(movedBuf, movedAlias);
+  const movedViewData = o.exoticSlots(movedView).internalTypedArrayData;
+  assert.equal(movedViewData?.buffer, movedBuf);
+  assert.equal(movedViewData?.byteOffset, 4);
+  assert.equal(movedViewData?.length, 8);
+  assert.equal(
+    o.exoticSlots(movedBuf).internalArrayBufferData?.data,
+    src2.bytes,
+  );
+
+  // 3. Unreferenced buffer in transfer list is still detached.
+  const unused = makeBuffer(16);
+  const emptyObj = o.createObject<objects.ScriptPropertyKey, unknown>(
+    host.root,
+  );
+  callClone(emptyObj, makeTransferOptions([unused.buffer]));
+  assert.equal(unused.storage.data, undefined);
+
+  // 4. Failed clone (unclonable value after buffer) keeps transfer source live.
+  const srcFail = makeBuffer(16);
+  const badGraph = o.createObject<objects.ScriptPropertyKey, unknown>(
+    host.root,
+  );
+  o.createDataProperty(badGraph, "buf", srcFail.buffer, host.hooks);
+  o.createDataProperty(
+    badGraph,
+    "fn",
+    o.createCallableObject(host.realm.functionPrototype, () => undefined),
+    host.hooks,
+  );
+  assert.throws(
+    () => callClone(badGraph, makeTransferOptions([srcFail.buffer])),
+    (err: unknown) =>
+      o.getProperty(
+        err as ObjectValue,
+        "name",
+        err as ObjectValue,
+        host.hooks,
+      ) === "DataCloneError",
+  );
+  assert.equal(srcFail.storage.data, srcFail.bytes);
+
+  // 5. Non-transferred ArrayBuffer makes an independent single-copy snapshot before later getters mutate it.
+  const srcCopy = makeBuffer(16);
+  const snapshotGraph = o.createObject<objects.ScriptPropertyKey, unknown>(
+    host.root,
+  );
+  o.createDataProperty(snapshotGraph, "buf", srcCopy.buffer, host.hooks);
+  o.createDataProperty(snapshotGraph, "alias", srcCopy.buffer, host.hooks);
+  const mutator = o.createCallableObject(host.realm.functionPrototype, () => {
+    srcCopy.bytes[0] = 255;
+    return "mutated";
+  });
+  o.createAccessorProperty(snapshotGraph, "poke", mutator, false, host.hooks);
+  const originalByte0 = srcCopy.bytes[0];
+  const copiedGraph = callClone(snapshotGraph) as ObjectValue;
+  assert.equal(srcCopy.bytes[0], 255);
+  const copiedBuf = o.getProperty(
+    copiedGraph,
+    "buf",
+    copiedGraph,
+    host.hooks,
+  ) as ObjectValue;
+  const copiedAlias = o.getProperty(
+    copiedGraph,
+    "alias",
+    copiedGraph,
+    host.hooks,
+  ) as ObjectValue;
+  assert.equal(copiedBuf, copiedAlias);
+  const copiedData = o.exoticSlots(copiedBuf).internalArrayBufferData?.data;
+  assert(copiedData !== undefined && copiedData !== srcCopy.bytes);
+  assert.equal(copiedData[0], originalByte0);
+
+  // 6. Two-byte strings (short, medium, long) in lone values, object values, keys, Error, and RegExp.
+  const longCjk = "\u4e2d\u6587\ud83c\udf32".repeat(5000);
+  const shortCjk = "\u4e2d\u6587";
+  const medCjk = "\u4e2d".repeat(24);
+  assert.equal(callClone(longCjk), longCjk);
+  assert.equal(callClone(shortCjk), shortCjk);
+  assert.equal(callClone(medCjk), medCjk);
+  const strObj = o.createObject<objects.ScriptPropertyKey, unknown>(host.root);
+  o.createDataProperty(strObj, longCjk, longCjk, host.hooks);
+  o.createDataProperty(strObj, "short", shortCjk, host.hooks);
+  o.createDataProperty(strObj, "med", medCjk, host.hooks);
+  const errObj = o.createRuntimeError(host.realm, "error");
+  o.createDataProperty(errObj, "message", longCjk, host.hooks);
+  o.createDataProperty(strObj, "err", errObj, host.hooks);
+  const clonedStrObj = callClone(strObj) as ObjectValue;
+  assert.equal(
+    o.getProperty(clonedStrObj, longCjk, clonedStrObj, host.hooks),
+    longCjk,
+  );
+  assert.equal(
+    o.getProperty(clonedStrObj, "short", clonedStrObj, host.hooks),
+    shortCjk,
+  );
+  assert.equal(
+    o.getProperty(clonedStrObj, "med", clonedStrObj, host.hooks),
+    medCjk,
+  );
+  const clonedErr = o.getProperty(
+    clonedStrObj,
+    "err",
+    clonedStrObj,
+    host.hooks,
+  ) as ObjectValue;
+  assert.equal(
+    o.getProperty(clonedErr, "message", clonedErr, host.hooks),
+    longCjk,
+  );
+});
