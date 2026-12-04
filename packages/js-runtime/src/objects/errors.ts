@@ -278,6 +278,13 @@ export interface ErrorRealm {
   /** Last propertyEpoch at which arrayPrototype/objectPrototype satisfied the
    * fast packed-append prototype-chain invariant (-1 when unverified). */
   cleanArrayPushEpoch: number;
+  /** Last propertyEpoch at which Array.prototype.constructor and Array[@@species]
+   * satisfied the default-species fast-path invariant (-1 when unverified). */
+  cleanArraySpeciesEpoch: number;
+  /** Last Array.internalPropertyEpoch validated with cleanArraySpeciesEpoch. */
+  cleanArraySpeciesCtorEpoch: number;
+  /** Intrinsic Array[Symbol.species] getter installed at realm creation. */
+  arraySpeciesGetter: unknown;
   /** Shared property structure epoch cell, exposed on the realm so inlineable
    * fast helpers can validate epochs without capturing module globals. */
   readonly propertyEpoch: { value: number };
@@ -692,6 +699,9 @@ export function createErrorRealm(
     arrayChildShape,
     arrayMethods,
     cleanArrayPushEpoch: -1,
+    cleanArraySpeciesEpoch: -1,
+    cleanArraySpeciesCtorEpoch: -1,
+    arraySpeciesGetter: undefined,
     propertyEpoch,
     throwTypeError,
     prototypes,

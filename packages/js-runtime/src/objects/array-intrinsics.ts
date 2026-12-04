@@ -59,6 +59,7 @@ export function installArrayIntrinsics(
     (receiver, args): unknown => receiver,
     hooks,
   );
+  realm.arraySpeciesGetter = species;
   if (
     defineOwnProperty<ScriptPropertyKey, unknown>(
       constructor,

@@ -1,5 +1,12 @@
 import { joinIndexedProperties } from "./join-indexed-properties.ts";
-import { appendPackedElement, popPackedElement } from "./array-append.ts";
+import {
+  appendPackedElement,
+  popPackedElement,
+  shiftPackedElement,
+  slicePackedArray,
+  splicePackedArray,
+  unshiftPackedElements,
+} from "./array-append.ts";
 import { installArraySorting } from "./array-sorting.ts";
 import { scriptBoolean, scriptStrictEqual } from "./values.ts";
 import { installArrayCopying } from "./array-copying.ts";
@@ -83,6 +90,9 @@ export function installArrayPrototype(
     return lengthOfArrayLike(object, realm, hooks);
   }
   function integer(value: unknown): number {
+    if (typeof value === "number")
+      return value !== value ? 0 : Math.trunc(value);
+    if (value === undefined) return 0;
     const converted = numberValue(value, hooks, realm);
     if (converted.error === "unsupported") rejectUnsupportedExecution(realm);
     if (converted.error !== "none") throw createRuntimeError(realm, "type");
@@ -208,10 +218,10 @@ export function installArrayPrototype(
       0,
       (receiver, args): unknown => {
         const object = toObject(receiver);
-        if (!front) {
-          const popped = popPackedElement(object, realm);
-          if (popped !== realm.arrayPopMiss) return popped;
-        }
+        const removed = front
+          ? shiftPackedElement(object, realm)
+          : popPackedElement(object, realm);
+        if (removed !== realm.arrayPopMiss) return removed;
         const length = lengthOf(object);
         if (length === 0) {
           set(object, "length", 0);
@@ -257,8 +267,10 @@ export function installArrayPrototype(
     "unshift",
     1,
     (receiver, args): unknown => {
-      const object = toObject(receiver),
-        length = lengthOf(object),
+      const object = toObject(receiver);
+      const fastLength = unshiftPackedElements(object, args, realm);
+      if (fastLength >= 0) return fastLength;
+      const length = lengthOf(object),
         count = args.length;
       if (count > 9007199254740991 - length)
         throw createRuntimeError(realm, "type");
@@ -305,6 +317,18 @@ export function installArrayPrototype(
             : Math.min(Math.max(integer(args[1]), 0), length - start);
       if (itemCount > 9007199254740991 - length + deleted)
         throw createRuntimeError(realm, "type");
+      const currentElements = object.internalArrayElements;
+      if (currentElements !== undefined && currentElements.length === length) {
+        const fast = splicePackedArray(
+          object,
+          start,
+          deleted,
+          args,
+          itemCount,
+          realm,
+        );
+        if (fast !== undefined) return fast;
+      }
       const result = arraySpeciesCreate(object, deleted, realm, hooks);
       for (let index = 0; index < deleted; index++) {
         const key = String(start + index);
@@ -379,11 +403,21 @@ export function installArrayPrototype(
     "slice",
     2,
     (receiver, args): unknown => {
-      const object = toObject(receiver),
-        length = lengthOf(object);
+      const object = toObject(receiver);
+      const elements = object.internalArrayElements;
+      if (elements !== undefined && args.length === 0) {
+        const fast = slicePackedArray(object, 0, elements.length, realm);
+        if (fast !== undefined) return fast;
+      }
+      const length = lengthOf(object);
       const start = clampedIndex(args[0], length);
       const end =
         args[1] === undefined ? length : clampedIndex(args[1], length);
+      const currentElements = object.internalArrayElements;
+      if (currentElements !== undefined && currentElements.length === length) {
+        const fast = slicePackedArray(object, start, end, realm);
+        if (fast !== undefined) return fast;
+      }
       const count = Math.max(end - start, 0),
         result = arraySpeciesCreate(object, count, realm, hooks);
       for (let index = 0; index < count; index++) {

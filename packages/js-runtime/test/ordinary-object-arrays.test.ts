@@ -14,7 +14,13 @@ import {
   readScriptMapCursorValue,
   setScriptMap,
 } from "../src/objects/collection-data.ts";
-import { emptyUpdate } from "@tint/js-runtime/descriptors";
+import {
+  configurableField,
+  emptyUpdate,
+  enumerableField,
+  valueField,
+  writableField,
+} from "@tint/js-runtime/descriptors";
 const hooks: objects.ObjectHooks<unknown> = {
   undefinedValue: undefined,
   sameValue: Object.is,
@@ -914,4 +920,150 @@ test("flat general arrays preserve all tag kinds, allocate numbers lazily, and c
   assert.equal(elements.generalRefs.slots[8], undefined);
   assert.equal(get(a, "0"), "replaced");
   assert.equal(get(a, "1"), "hello");
+});
+
+test("packed shift/unshift/slice/splice fast paths handle queue mode, compaction, ref clearing, and species guards", async () => {
+  const {
+    appendPackedElement,
+    shiftPackedElement,
+    popPackedElement,
+    slicePackedArray,
+    unshiftPackedElements,
+    splicePackedArray,
+  } = await import("../src/objects/array-append.ts");
+  const { installArrayIntrinsics } =
+    await import("../src/objects/array-intrinsics.ts");
+  const { wellKnownSymbol } = await import("../src/objects/symbols.ts");
+  const globalObj = objects.createObject<ScriptPropertyKey, unknown>(undefined);
+  const realm = objects.createErrorRealm(globalObj, hooks);
+  installArrayIntrinsics(globalObj, realm, hooks);
+
+  // Small array shift stays zero-offset for inline fast paths.
+  const small = objects.createArray2(10, 20, realm);
+  assert.equal(shiftPackedElement(small, realm), 10);
+  assert.equal(small.internalArrayElements?.numberCount, 1);
+  assert.equal(small.internalArrayElements?.queueMode, 0);
+  assert.equal(get(small, "0"), 20);
+  assert.equal(shiftPackedElement(small, realm), 20);
+  assert.equal(shiftPackedElement(small, realm), undefined);
+
+  // Large general array transitions to O(1) head-offset queue mode on shift,
+  // clears shifted-out refs, compacts on push past capacity, and supports
+  // pop, unshift (in-place when queueHead >= add), slice, splice, and unpack.
+  const q = objects.createArray0(realm);
+  const objs = Array.from({ length: 40 }, () =>
+    objects.createObject<ScriptPropertyKey, unknown>(undefined),
+  );
+  for (let i = 0; i < 40; i++)
+    assert.equal(appendPackedElement(q, objs[i], realm), true);
+  const qEl = q.internalArrayElements!;
+  assert.equal(qEl.generalCount, 40);
+  assert.equal(shiftPackedElement(q, realm), objs[0]);
+  assert.equal(qEl.queueMode, 2);
+  assert.equal(qEl.queueHead, 1);
+  assert.equal(qEl.queueCount, 39);
+  assert.equal(qEl.generalCount, 0);
+  assert.equal(qEl.generalRefs.slots[0], undefined);
+  assert.equal(get(q, "0"), objs[1]);
+  assert.equal(get(q, "38"), objs[39]);
+
+  // Pop from queue mode works in O(1) and clears tail ref.
+  assert.equal(popPackedElement(q, realm), objs[39]);
+  assert.equal(qEl.queueCount, 38);
+  assert.equal(qEl.generalRefs.slots[39], undefined);
+
+  // Shift 10 more, then unshift 2 into head slack without reallocating.
+  for (let i = 1; i <= 10; i++)
+    assert.equal(shiftPackedElement(q, realm), objs[i]);
+  assert.equal(qEl.queueHead, 11);
+  assert.equal(unshiftPackedElements(q, [objs[0], 99], realm), 30);
+  assert.equal(qEl.queueHead, 9);
+  assert.equal(qEl.queueCount, 30);
+  assert.equal(get(q, "0"), objs[0]);
+  assert.equal(get(q, "1"), 99);
+  assert.equal(get(q, "2"), objs[11]);
+
+  // Slice from queue mode produces fresh zero-offset packed array.
+  const sliced = slicePackedArray(q, 0, 3, realm);
+  assert.ok(sliced !== undefined);
+  assert.equal(sliced.internalArrayElements?.generalCount, 3);
+  assert.equal(sliced.internalArrayElements?.queueMode, 0);
+  assert.equal(get(sliced, "0"), objs[0]);
+  assert.equal(get(sliced, "1"), 99);
+  assert.equal(get(sliced, "2"), objs[11]);
+
+  // Prefix splice(0, 5) drains O(1) in queue mode and clears refs.
+  const drained = splicePackedArray(q, 0, 5, [0, 5], 0, realm);
+  assert.ok(drained !== undefined);
+  assert.equal(length(drained), 5);
+  assert.equal(get(drained, "0"), objs[0]);
+  assert.equal(get(drained, "1"), 99);
+  assert.equal(qEl.queueHead, 14);
+  assert.equal(qEl.queueCount, 25);
+  assert.equal(qEl.generalRefs.slots[9], undefined);
+
+  // Mid splice with replacement compacts and preserves order.
+  const replaced = splicePackedArray(q, 2, 2, [2, 2, "x"], 1, realm);
+  assert.ok(replaced !== undefined);
+  assert.equal(length(replaced), 2);
+  assert.equal(length(q), 24);
+  assert.equal(get(q, "2"), "x");
+
+  // Unpacking from queue mode preserves every element.
+  const qNum = objects.createArray0(realm);
+  for (let i = 0; i < 30; i++)
+    assert.equal(appendPackedElement(qNum, i, realm), true);
+  assert.equal(shiftPackedElement(qNum, realm), 0);
+  assert.equal(shiftPackedElement(qNum, realm), 1);
+  assert.equal(qNum.internalArrayElements?.queueMode, 1);
+  assert.equal(
+    objects.defineOwnProperty(
+      qNum,
+      "0",
+      {
+        fields: writableField | enumerableField | configurableField,
+        value: undefined,
+        writable: false,
+        enumerable: true,
+        configurable: true,
+        get: undefined,
+        set: undefined,
+      },
+      hooks,
+    ),
+    "accepted",
+  );
+  assert.equal(qNum.internalArrayElements, undefined);
+  assert.equal(get(qNum, "0"), 2);
+  assert.equal(get(qNum, "27"), 29);
+
+  // Species guards fall back when own constructor or Array[@@species] changes.
+  const arr = objects.createArray2(1, 2, realm);
+  assert.ok(slicePackedArray(arr, 0, 2, realm) !== undefined);
+  assert.equal(put(arr, "constructor", 123), true);
+  assert.equal(slicePackedArray(arr, 0, 2, realm), undefined);
+  assert.equal(splicePackedArray(arr, 0, 1, [0, 1], 0, realm), undefined);
+
+  const arr2 = objects.createArray2(1, 2, realm);
+  assert.ok(slicePackedArray(arr2, 0, 2, realm) !== undefined);
+  const ctor = realm.arrayConstructor!;
+  assert.equal(
+    objects.defineOwnProperty(
+      ctor,
+      wellKnownSymbol(realm.symbolRegistry, "species"),
+      {
+        fields: valueField | writableField | configurableField,
+        value: undefined,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        get: undefined,
+        set: undefined,
+      },
+      hooks,
+    ),
+    "accepted",
+  );
+  assert.equal(slicePackedArray(arr2, 0, 2, realm), undefined);
+  assert.equal(splicePackedArray(arr2, 0, 1, [0, 1], 0, realm), undefined);
 });
