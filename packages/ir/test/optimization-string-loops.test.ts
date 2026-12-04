@@ -141,3 +141,27 @@ test("loops that write the string, or are large, stay as they are", () => {
 test("an exhausted budget abandons the pass", () => {
   assert.equal(versionStringLoops(unitLoop(), 3), undefined);
 });
+
+test("debug metadata does not inhibit string loop versioning and keeps value bindings valid", () => {
+  const base = unitLoop();
+  const withDebug: FunctionIR = {
+    ...base,
+    debug: {
+      variables: [
+        { name: "text", start: 0, end: 1, parameter: true },
+        { name: "ch", start: 0, end: 1, parameter: false },
+      ],
+      slots: [{ slot: 0, variable: 0 }],
+      values: [{ variable: 1, value: 9, after: -1 }],
+      inlineSites: [],
+    },
+  };
+  assert.deepEqual(verify(module(withDebug)), { ok: true });
+  const plain = versionStringLoops(base, 100000);
+  const debugged = versionStringLoops(withDebug, 100000);
+  assert.ok(plain !== undefined && debugged !== undefined);
+  assert.equal(debugged.versioned, 1);
+  assert.deepEqual(verify(module(debugged.fn)), { ok: true });
+  assert.deepEqual(debugged.fn.blocks, plain.fn.blocks);
+  assert.equal(debugged.fn.debug?.values.length, 3);
+});

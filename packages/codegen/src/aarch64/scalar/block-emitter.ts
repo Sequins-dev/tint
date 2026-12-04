@@ -579,7 +579,7 @@ export interface BlockEmitContext {
   readonly setBatch: (kind: number, total: number) => void;
   readonly setFrameStart: (v: number) => void;
   readonly setSiteIndex: (v: number) => void;
-  readonly setSpan: (s: Span | undefined) => void;
+  readonly setSpan: (s: Span | undefined, inline?: number) => void;
   readonly setTailExitBlock: (v: number) => void;
 }
 
@@ -1334,7 +1334,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     // loop-carried sums/stencils and redundant GP mov on loop counters).
     directIntAlias.clear();
     directFloatAlias.clear();
-    if (tracker === undefined && scalarRegisters !== undefined) {
+    if (scalarRegisters !== undefined) {
       const regs = scalarRegisters;
       const claimedUntil = new Map<number, number>();
       function directTargetOf(id: number): number {
@@ -1739,26 +1739,25 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         );
       }
     }
-    const directGeneralTarget =
-      hasScriptOps && tracker === undefined
-        ? planDirectGeneralTargets({
-            block: b,
-            slots: fn.slots,
-            slotOffset,
-            valueUses,
-            internValue: (id: number): number => valueIds.intern(id),
-            foldedConstants,
-            ...(fusion === undefined
-              ? {}
-              : {
-                  skippedStores: fusion.skipped,
-                  fusionAccessId: fusion.access,
-                  ...(fusion.test === undefined
-                    ? {}
-                    : { fusionTestId: fusion.test }),
-                }),
-          })
-        : undefined;
+    const directGeneralTarget = hasScriptOps
+      ? planDirectGeneralTargets({
+          block: b,
+          slots: fn.slots,
+          slotOffset,
+          valueUses,
+          internValue: (id: number): number => valueIds.intern(id),
+          foldedConstants,
+          ...(fusion === undefined
+            ? {}
+            : {
+                skippedStores: fusion.skipped,
+                fusionAccessId: fusion.access,
+                ...(fusion.test === undefined
+                  ? {}
+                  : { fusionTestId: fusion.test }),
+              }),
+        })
+      : undefined;
     const loadFloatSelectArm = (arm: SelectArm, scratch: number): number => {
       if (arm.kind === "load") {
         const offset = slotOffset(arm.slot),
@@ -2393,7 +2392,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           op.inline ?? -1,
           instructions.length * 4,
         );
-      setSpan({ start: op.start, end: op.end });
+      setSpan({ start: op.start, end: op.end }, op.inline ?? -1);
       recordInstructionFacts(op);
       // Binary operations keep an immediate operand deferred, and
       // integer slot stores write a deferred constant directly.
@@ -4306,7 +4305,6 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           ) {
             const nextOp = b.instructions[siteIndex + 1];
             if (
-              tracker === undefined &&
               nextOp !== undefined &&
               nextOp.kind === "store" &&
               nextOp.value === op.id &&
@@ -4328,7 +4326,6 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const castSrc = rawRegister(op.value, 9);
           trapIf({ op: "cbz", width: 64, rt: castSrc });
           if (
-            tracker === undefined &&
             (valueUses[valueIds.intern(op.id)] ?? 0) === 1 &&
             homeOf(op.value) >= 32
           ) {
@@ -5678,7 +5675,6 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const optHome = homeOf(op.value),
             dstHome = homeOf(op.id);
           if (
-            tracker === undefined &&
             options.hostABI?.javascriptConversion?.kind === "baseline" &&
             numberConstant(op.fallback) === 0 &&
             (valueUses[valueIds.intern(op.id)] ?? 0) === 1 &&
@@ -6364,7 +6360,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     if (recordOperations) beginTerminator(b.id, t);
     if (tracker !== undefined)
       tracker.operation(b.id, -1, t.inline ?? -1, instructions.length * 4);
-    setSpan({ start: t.start, end: t.end });
+    setSpan({ start: t.start, end: t.end }, t.inline ?? -1);
     if (tailExitBlock === b.id) {
       // The tail call already left this frame.
     } else if (t.kind === "trap") emit({ op: "brk", immediate: 0 });

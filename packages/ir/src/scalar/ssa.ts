@@ -288,14 +288,6 @@ export function lowerSSA(fn: SSAFunction): FunctionIR {
     usedParamEpoch = new Uint32Array(fn.valueCount);
   const debug = fn.source.debug,
     promotion = fn.debug;
-  const debugRetained =
-    debug !== undefined && promotion !== undefined
-      ? new Uint8Array(fn.valueCount)
-      : undefined;
-  if (debugRetained !== undefined && promotion !== undefined)
-    for (const binding of promotion.values)
-      if (binding !== undefined && binding.value < debugRetained.length)
-        debugRetained[binding.value] = 1;
   const blocks: Block[] = [];
   for (const block of fn.blocks) {
     if (block === undefined) throw "SSA block invariant";
@@ -370,11 +362,7 @@ export function lowerSSA(fn: SSAFunction): FunctionIR {
       visitTerminatorOperands(terminator, markUsed);
       for (const param of block.parameters) {
         if (param === undefined) throw "SSA parameter invariant";
-        if (
-          usedParamEpoch[param.id] !== blockEpoch &&
-          (debugRetained === undefined || debugRetained[param.id] !== 1)
-        )
-          continue;
+        if (usedParamEpoch[param.id] !== blockEpoch) continue;
         instructions.push({
           kind: "load",
           id: param.id,

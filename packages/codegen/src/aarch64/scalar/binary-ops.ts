@@ -131,6 +131,7 @@ export function emitBinaryOp(
     start,
     storeBypassCandidate,
     stringLiterals,
+    tracker,
     truncatedSums,
     undefinedValues,
     unsignedTruncateCandidate,
@@ -636,6 +637,8 @@ export function emitBinaryOp(
         else {
           emittedDirectStore[opIdx] = 1;
           if ((valueUses[opIdx] ?? 0) > 1) directIntAlias.set(op.id, target);
+          if (tracker !== undefined && lowWordStoreValues[opIdx] !== 1)
+            tracker.saved(op.id, instructions.length * 4, target + 32);
         }
         markInteger(op.id);
       } else if (integerArithmetic(op) && immediate !== undefined) {
@@ -692,6 +695,8 @@ export function emitBinaryOp(
         else {
           emittedDirectStore[opIdx] = 1;
           if ((valueUses[opIdx] ?? 0) > 1) directIntAlias.set(op.id, target);
+          if (tracker !== undefined && lowWordStoreValues[opIdx] !== 1)
+            tracker.saved(op.id, instructions.length * 4, target + 32);
         }
         markInteger(op.id);
       } else if (integerArithmetic(op)) {
@@ -757,6 +762,8 @@ export function emitBinaryOp(
         else {
           emittedDirectStore[opIdx] = 1;
           if ((valueUses[opIdx] ?? 0) > 1) directIntAlias.set(op.id, target);
+          if (tracker !== undefined && lowWordStoreValues[opIdx] !== 1)
+            tracker.saved(op.id, instructions.length * 4, target + 32);
         }
         markInteger(op.id);
       } else if (["+", "-", "*", "/", "min", "max"].includes(op.operator)) {
@@ -808,6 +815,8 @@ export function emitBinaryOp(
               emittedDirectStore[opIdx] = 1;
               if ((valueUses[opIdx] ?? 0) > 1)
                 directFloatAlias.set(op.id, target);
+              if (tracker !== undefined)
+                tracker.saved(op.id, instructions.length * 4, target);
             }
             break;
           }
@@ -835,6 +844,8 @@ export function emitBinaryOp(
         else {
           emittedDirectStore[opIdx] = 1;
           if ((valueUses[opIdx] ?? 0) > 1) directFloatAlias.set(op.id, target);
+          if (tracker !== undefined)
+            tracker.saved(op.id, instructions.length * 4, target);
         }
       } else if (
         op.operator === "%" &&
@@ -1620,6 +1631,8 @@ export function emitBinaryOp(
           else {
             emittedDirectStore[opIdx] = 1;
             if ((valueUses[opIdx] ?? 0) > 1) directIntAlias.set(op.id, target);
+            if (tracker !== undefined && lowWordStoreValues[opIdx] !== 1)
+              tracker.saved(op.id, instructions.length * 4, target + 32);
           }
           markInteger(op.id);
         } else {

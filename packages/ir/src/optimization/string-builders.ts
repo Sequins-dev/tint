@@ -3,6 +3,7 @@ import {
   instructionResult,
   maximumStringLength,
   naturalLoops,
+  retainDebugValues,
   visitInstructionOperands,
   visitTerminatorOperands,
   type Block,
@@ -172,13 +173,6 @@ function findCandidate(
     visitTerminatorOperands(block.terminator, count);
   }
   if (visited > budget) return undefined;
-  const debugSlots = new Set<number>();
-  const debug = fn.debug;
-  if (debug !== undefined)
-    for (const binding of debug.slots) {
-      if (binding === undefined) throw "string builder debug invariant";
-      debugSlots.add(binding.slot);
-    }
   const loops = forest.loops.slice();
   loops.sort((left, right) => right.body.size - left.body.size);
   for (const loop of loops) {
@@ -210,7 +204,7 @@ function findCandidate(
     }
     if (unsupported) continue;
     for (const slot of loop.writes) {
-      if (fn.slots[slot] !== "string" || debugSlots.has(slot)) continue;
+      if (fn.slots[slot] !== "string") continue;
       const appends = slotAppends(fn, loop, byId, uses, slot);
       visited += loop.body.size;
       if (appends !== undefined && appends.length > 0)
@@ -1223,5 +1217,9 @@ function rewriteLoop(fn: FunctionIR, candidate: Candidate): FunctionIR {
   }
   // Block IDs are dense: new blocks took the next IDs, in creation order.
   blocks.sort((left, right) => left.id - right.id);
-  return { ...fn, slots, blocks };
+  const debug =
+    fn.debug === undefined ? undefined : retainDebugValues(fn, blocks);
+  return debug === undefined
+    ? { ...fn, slots, blocks }
+    : { ...fn, slots, blocks, debug };
 }

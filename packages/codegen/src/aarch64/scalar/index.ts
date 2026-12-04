@@ -109,6 +109,7 @@ import {
 import { promoteStackWords } from "./stack-registers.ts";
 import {
   createDebugTracker,
+  type DebugTracker,
   type NativeFunctionDebug,
 } from "./debug-variables.ts";
 export type {
@@ -526,6 +527,8 @@ export interface NativeSourceRange extends Span {
   readonly function: number;
   readonly offset: number;
   readonly byteLength: number;
+  /** True for out-of-line slow-path/cold stubs (not statement boundaries). */
+  readonly cold?: boolean | undefined;
 }
 /** The instructions one IR operation lowered to, for cost analysis tools.
  * `index` is the instruction's position in its block, or -1 for the
@@ -3083,6 +3086,9 @@ function emitModuleForms(
   let functionId: number | undefined,
     blockId: number | undefined,
     span: Span | undefined,
+    currentInline = -1,
+    inColdStub = false,
+    activeTracker: DebugTracker | undefined,
     failure: Diagnostic | undefined;
   const abort = {};
   let emitting = -1;
@@ -3092,6 +3098,7 @@ function emitModuleForms(
     byteLength: number;
     start: number;
     end: number;
+    cold?: boolean | undefined;
   }[] = [];
   const operationRanges: NativeOperationRange[] = [];
   const instructions = createWordBuffer(),
@@ -3694,26 +3701,48 @@ function emitModuleForms(
    * through. Each stub patches its own entry branch. Functions emitted with
    * trap islands or long branches keep such code inline instead
    * (coldStubsAvailable). */
-  let coldStubs: (() => void)[] = [];
+  let coldStubs: {
+    readonly emit: () => void;
+    readonly span: Span | undefined;
+    readonly inline: number;
+  }[] = [];
   let flushingColdStubs = false;
   function coldStubsAvailable(): boolean {
     const owner = functionId;
     return (
       owner !== undefined &&
-      !debugSpans &&
       !forms.islands.has(owner) &&
       !forms.longBranches.has(owner)
     );
   }
+  function pushColdStub(stub: () => void): void {
+    coldStubs.push({ emit: stub, span, inline: currentInline });
+  }
   function flushColdStubs(): void {
     flushingColdStubs = true;
+    const previousSpan = span,
+      previousInline = currentInline,
+      previousCold = inColdStub;
+    inColdStub = true;
     try {
       while (coldStubs.length !== 0) {
         const stubs = coldStubs;
         coldStubs = [];
-        for (const stub of stubs) stub();
+        for (const entry of stubs) {
+          if (entry === undefined) continue;
+          span = entry.span;
+          currentInline = entry.inline;
+          if (activeTracker !== undefined)
+            activeTracker.coldInline(entry.inline, instructions.length * 4);
+          entry.emit();
+        }
       }
+      if (activeTracker !== undefined)
+        activeTracker.end(instructions.length * 4);
     } finally {
+      span = previousSpan;
+      currentInline = previousInline;
+      inColdStub = previousCold;
       flushingColdStubs = false;
     }
   }
@@ -4101,12 +4130,14 @@ function emitModuleForms(
       span.end > span.start
     ) {
       const offset = instructions.length * 4,
-        previous = sourceRanges.at(-1);
+        previous = sourceRanges.at(-1),
+        cold = inColdStub ? true : undefined;
       if (
         previous !== undefined &&
         previous.function === functionId &&
         previous.start === span.start &&
         previous.end === span.end &&
+        previous.cold === cold &&
         previous.offset + previous.byteLength === offset
       )
         previous.byteLength = previous.byteLength + 4;
@@ -4117,6 +4148,7 @@ function emitModuleForms(
           byteLength: 4,
           start: span.start,
           end: span.end,
+          cold,
         });
     }
     appendWord(instructions, valid.value);
@@ -8180,18 +8212,8 @@ function emitModuleForms(
               }
             }
           }
-          const debugBoundValues = new Uint8Array(
-            debugSpans && fn.debug !== undefined ? resultBound : 0,
-          );
-          if (debugSpans && fn.debug !== undefined)
-            for (const binding of fn.debug.values)
-              if (binding !== undefined) {
-                const idx = valueIds.intern(binding.value);
-                if (idx < debugBoundValues.length) debugBoundValues[idx] = 1;
-              }
           for (let index = 0; index < resultBound; index++)
             if (
-              debugBoundValues[index] !== 1 &&
               (numericConstants[index] === 1 ||
                 undefinedValues[index] === 1 ||
                 noneValues[index] === 1 ||
@@ -8241,6 +8263,8 @@ function emitModuleForms(
         functionId = fn.id;
         // Debug variables and inline scopes; never changes emitted code.
         const tracker = debugSpans ? createDebugTracker(fn) : undefined;
+        activeTracker = tracker;
+        currentInline = -1;
         trapSites = [];
         const deferredAllocSlowPaths: (() => void)[] = [];
         coldStubs = [];
@@ -8292,7 +8316,6 @@ function emitModuleForms(
           coldListReads: ColdListReadStub[] = [],
           coldSlices: ColdSliceStub[] = [],
           allowColdStubs =
-            !debugSpans &&
             !forms.far &&
             (hasScriptOps
               ? !forms.islands.has(fn.id) &&
@@ -10636,7 +10659,7 @@ function emitModuleForms(
               emitFastActualSpills(scriptActualSlotsInFrame);
               const resumeAt = instructions.length;
               stackWords.clear();
-              coldStubs.push((): void => {
+              pushColdStub((): void => {
                 farBranch(
                   branchIndex,
                   useCbz
@@ -10697,7 +10720,7 @@ function emitModuleForms(
               }
               const resumeAt = instructions.length;
               stackWords.clear();
-              coldStubs.push((): void => {
+              pushColdStub((): void => {
                 farBranch(
                   branchIndex,
                   useCbnz
@@ -13305,6 +13328,7 @@ function emitModuleForms(
                   capturedBlock = blockId,
                   capturedSite = siteIndex,
                   capturedSpan = span,
+                  capturedInline = currentInline,
                   capturedBytes = immediateSize,
                   isMiddle = batchKind === 2;
                 clearWordCaches();
@@ -13316,10 +13340,14 @@ function emitModuleForms(
                 deferredAllocSlowPaths.push(() => {
                   const prevBlock = blockId,
                     prevSite = siteIndex,
-                    prevSpan = span;
+                    prevSpan = span,
+                    prevInline = currentInline;
                   blockId = capturedBlock;
                   siteIndex = capturedSite;
                   span = capturedSpan;
+                  currentInline = capturedInline;
+                  if (tracker !== undefined)
+                    tracker.coldInline(capturedInline, instructions.length * 4);
                   clearWordCaches();
                   patchInstruction(batchSlow, {
                     op: "cbz",
@@ -13360,9 +13388,12 @@ function emitModuleForms(
                     op: "b",
                     displacement: (returnAt - instructions.length) * 4,
                   });
+                  if (tracker !== undefined)
+                    tracker.end(instructions.length * 4);
                   blockId = prevBlock;
                   siteIndex = prevSite;
                   span = prevSpan;
+                  currentInline = prevInline;
                 });
                 return;
               }
@@ -13479,6 +13510,7 @@ function emitModuleForms(
                   capturedBlock = blockId,
                   capturedSite = siteIndex,
                   capturedSpan = span,
+                  capturedInline = currentInline,
                   capturedBytes = immediateSize,
                   clearBatch = batchKind === 1;
                 clearWordCaches();
@@ -13487,10 +13519,14 @@ function emitModuleForms(
                 deferredAllocSlowPaths.push(() => {
                   const prevBlock = blockId,
                     prevSite = siteIndex,
-                    prevSpan = span;
+                    prevSpan = span,
+                    prevInline = currentInline;
                   blockId = capturedBlock;
                   siteIndex = capturedSite;
                   span = capturedSpan;
+                  currentInline = capturedInline;
+                  if (tracker !== undefined)
+                    tracker.coldInline(capturedInline, instructions.length * 4);
                   clearWordCaches();
                   const slow = instructions.length;
                   patchInstruction(absent, {
@@ -13533,9 +13569,12 @@ function emitModuleForms(
                     op: "b",
                     displacement: (returnAt - instructions.length) * 4,
                   });
+                  if (tracker !== undefined)
+                    tracker.end(instructions.length * 4);
                   blockId = prevBlock;
                   siteIndex = prevSite;
                   span = prevSpan;
+                  currentInline = prevInline;
                 });
                 return;
               }
@@ -15733,11 +15772,7 @@ function emitModuleForms(
          * pure safepoint-free innermost loop. */
         const hoistedImulConst = new Map<number, number>();
         const loopPreheaderHoists = new Map<number, PreheaderHoistPlan>();
-        if (
-          !hasScriptOps &&
-          fn.scriptEntry !== true &&
-          !(debugSpans && fn.debug !== undefined)
-        ) {
+        if (!hasScriptOps && fn.scriptEntry !== true) {
           const loopForest = naturalLoops(fn, work(100000));
           if (loopForest !== undefined && loopForest.loops.length > 0) {
             const loops = loopForest.loops;
@@ -16738,13 +16773,11 @@ function emitModuleForms(
             instructions,
             valueIds,
             stackWords,
-            coldStubs,
             deferredIntegers,
             hoistedFloatConst,
             offsets,
             forwardable,
             scalarRegisters,
-            tracker,
             contextOffset,
             floatSaveBytes,
             generationalBarriers,
@@ -16766,6 +16799,7 @@ function emitModuleForms(
             allocate,
             branch,
             coldStubsAvailable,
+            pushColdStub,
             descriptorPointer,
             emit,
             exactInteger,
@@ -17168,13 +17202,17 @@ function emitModuleForms(
           setSiteIndex: (v) => {
             siteIndex = v;
           },
-          setSpan: (s) => {
+          setSpan: (s, inline) => {
             span = s;
+            currentInline = inline ?? -1;
           },
           setTailExitBlock: (v) => {
             tailExitBlock = v;
           },
         });
+        span = undefined;
+        currentInline = -1;
+        inColdStub = true;
         for (const emitSlow of deferredAllocSlowPaths)
           if (emitSlow !== undefined) emitSlow();
         if (coldReciprocals.length > 0) {
@@ -17199,6 +17237,14 @@ function emitModuleForms(
             (coldBlock, coldIndex) => {
               blockId = coldBlock;
               siteIndex = coldIndex;
+              const coldOp = fn.blocks[coldBlock]?.instructions[coldIndex];
+              span =
+                coldOp === undefined
+                  ? undefined
+                  : { start: coldOp.start, end: coldOp.end };
+              currentInline = coldOp?.inline ?? -1;
+              if (tracker !== undefined)
+                tracker.coldInline(currentInline, instructions.length * 4);
             },
             safepoint,
             exceptionalBranch,
@@ -17206,6 +17252,9 @@ function emitModuleForms(
             contextOffset,
             coldListReads,
           );
+          if (tracker !== undefined) tracker.end(instructions.length * 4);
+          span = undefined;
+          currentInline = -1;
         }
         if (coldSlices.length > 0) {
           emitColdSliceStubs(
@@ -17221,6 +17270,14 @@ function emitModuleForms(
             (coldBlock, coldIndex) => {
               blockId = coldBlock;
               siteIndex = coldIndex;
+              const coldOp = fn.blocks[coldBlock]?.instructions[coldIndex];
+              span =
+                coldOp === undefined
+                  ? undefined
+                  : { start: coldOp.start, end: coldOp.end };
+              currentInline = coldOp?.inline ?? -1;
+              if (tracker !== undefined)
+                tracker.coldInline(currentInline, instructions.length * 4);
             },
             () => stackWords.clear(),
             instructions,
@@ -17228,7 +17285,11 @@ function emitModuleForms(
             allocationOffset,
             coldSlices,
           );
+          if (tracker !== undefined) tracker.end(instructions.length * 4);
+          span = undefined;
+          currentInline = -1;
         }
+        inColdStub = false;
         for (const block of fn.blocks) {
           if (block === undefined) throw "exception block invariant";
           const handler = block.exception;
@@ -17824,6 +17885,7 @@ function emitModuleForms(
                 }),
               }),
         });
+        activeTracker = undefined;
         // Trap islands patched during the function report their own range
         // failures (and may already have escalated its forms).
         const trapOverflow = compactOverflow && !overflowBefore;

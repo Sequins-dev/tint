@@ -144,7 +144,7 @@ test("values read across an append's split keep the concatenation", () => {
   assert.equal(buildLoopStrings(input, 100000)?.rewritten, 0);
 });
 
-test("exception edges and debug bindings of the slot keep the concatenation", () => {
+test("exception edges keep the concatenation while debug bindings still rewrite identically", () => {
   const base = appendLoop();
   const handler: Block = {
     id: 4,
@@ -174,7 +174,14 @@ test("exception edges and debug bindings of the slot keep the concatenation", ()
       inlineSites: [],
     },
   };
-  assert.equal(buildLoopStrings(debugged, 100000)?.rewritten, 0);
+  const plain = buildLoopStrings(base, 100000);
+  const withDebug = buildLoopStrings(debugged, 100000);
+  assert.ok(plain !== undefined && withDebug !== undefined);
+  assert.equal(withDebug.rewritten, 1);
+  assert.deepEqual(verify(module(withDebug.fn)), { ok: true });
+  assert.deepEqual(withDebug.fn.slots, plain.fn.slots);
+  assert.deepEqual(withDebug.fn.blocks, plain.fn.blocks);
+  assert.deepEqual(withDebug.fn.debug?.slots, [{ slot: 1, variable: 0 }]);
 });
 
 test("an exhausted budget abandons the pass", () => {

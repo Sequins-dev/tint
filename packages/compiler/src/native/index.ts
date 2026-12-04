@@ -425,6 +425,7 @@ export interface SourceLineRange {
   readonly file: string;
   readonly line: number;
   readonly column: number;
+  readonly statement?: boolean | undefined;
 }
 export interface PublishedManagedSurface {
   readonly name: string;
@@ -6152,6 +6153,7 @@ function prepareTypedProgram(
           file: origin.module,
           line: position.line,
           column: position.column,
+          statement: range.cold === true ? false : undefined,
         });
       }
       for (const fn of native.value.functions) {

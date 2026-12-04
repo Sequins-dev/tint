@@ -1,3 +1,4 @@
+import { encodeFloat64 } from "@tint/foundation/binary/bytes";
 import {
   analyzeLiveSlots,
   instructionResult,
@@ -11,11 +12,13 @@ import {
 } from "@tint/ir/scalar";
 
 /** Where one 8-byte word of a variable lives: memory at the frame pointer
- * (x29) plus `offset`, or a general (x0-x30) or FP (d0-d31) register. */
+ * (x29) plus `offset`, a general (x0-x30) or FP (d0-d31) register, or an
+ * implicit 8-byte compile-time constant (little-endian uint32 halves). */
 export type NativeDebugWord =
   | { readonly kind: "frame"; readonly offset: number }
   | { readonly kind: "general"; readonly register: number }
-  | { readonly kind: "float"; readonly register: number };
+  | { readonly kind: "float"; readonly register: number }
+  | { readonly kind: "constant"; readonly low: number; readonly high: number };
 /** A module-relative code range over which the variable's words hold it. */
 export interface NativeDebugLocation {
   readonly offset: number;
@@ -70,9 +73,14 @@ export interface DebugTracker {
     valueHome: (id: number) => number,
   ): void;
   operation(block: number, index: number, inline: number, at: number): void;
+  /** Begins an out-of-line cold stub belonging to inline site `inline` (-1 for
+   * none), without overwriting the hot-path operation record for that block. */
+  coldInline(inline: number, at: number): void;
   end(at: number): void;
-  /** A value's home received its value, ending at `at`. */
-  saved(id: number, at: number): void;
+  /** A value's home received its value, ending at `at`. When `directHome` is
+   * provided, the value was written directly into that register home instead of
+   * its block-initial home. */
+  saved(id: number, at: number, directHome?: number): void;
   /** A frame word a leaf frame keeps in FP register `register` throughout. */
   promoted(byteOffset: number, register: number): void;
   finish(context: DebugFrameContext): NativeFunctionDebug;
@@ -100,6 +108,40 @@ export interface DebugFrameContext {
     readonly byteLength: number;
   }[];
 }
+interface ConstantValue {
+  readonly type: ScalarType;
+  readonly numberValue?: number | undefined;
+  readonly word: NativeDebugWord;
+}
+function constantValueOf(op: Instruction): ConstantValue | undefined {
+  if (op.kind === "constant") {
+    const value = op.value;
+    if (typeof value === "number") {
+      const bits = encodeFloat64(value);
+      return {
+        type: "number",
+        numberValue: value,
+        word: { kind: "constant", low: bits.lo, high: bits.hi },
+      };
+    }
+    if (typeof value === "boolean")
+      return {
+        type: "boolean",
+        word: { kind: "constant", low: value ? 1 : 0, high: 0 },
+      };
+    return undefined;
+  }
+  if (op.kind === "reference-none")
+    return { type: "reference", word: { kind: "constant", low: 0, high: 0 } };
+  if (op.kind === "string-none")
+    return { type: "string", word: { kind: "constant", low: 0, high: 0 } };
+  if (op.kind === "undefined")
+    return {
+      type: "optional-number",
+      word: { kind: "constant", low: 0xffffffff, high: 0xfff7ffff },
+    };
+  return undefined;
+}
 /** A variable held by an SSA value: an explicit ValueBinding, or the value
  * a load of a named slot produced, which holds the variable until the slot
  * is stored again. Positions are instruction indices in the value's block
@@ -114,6 +156,8 @@ interface Holder {
   readonly end: number;
   /** Whether `end` is the value's last use (its home may then be reused). */
   readonly lastUse: boolean;
+  /** Compile-time constant backing `value` when folded/elided from code. */
+  readonly constant?: ConstantValue | undefined;
 }
 /** A slot binding's live interval: the slot holds the variable before each
  * instruction from `from` to `to` (inclusive positions) of `block`. */
@@ -279,6 +323,7 @@ function valueHolders(fn: FunctionIR, out: Holder[]): void {
     if (source === undefined) throw "debug block invariant";
     const length = source.instructions.length,
       defined = new Map<number, number>(),
+      constants = new Map<number, ConstantValue>(),
       lastUse = new Map<number, number>(),
       nextStore: number[] = [],
       // Next store position by slot, filled scanning backwards.
@@ -302,6 +347,8 @@ function valueHolders(fn: FunctionIR, out: Holder[]): void {
       const id = instructionResult(op);
       if (id === undefined) continue;
       defined.set(id, position);
+      const constant = constantValueOf(op);
+      if (constant !== undefined) constants.set(id, constant);
       for (const binding of explicit.get(id) ?? []) {
         if (binding === undefined) throw "debug binding list invariant";
         candidates.push({
@@ -369,6 +416,7 @@ function valueHolders(fn: FunctionIR, out: Holder[]): void {
         start: entry.start,
         end,
         lastUse: end === last,
+        constant: constants.get(candidate.value),
       });
     }
   }
@@ -410,6 +458,7 @@ export function createDebugTracker(fn: FunctionIR): DebugTracker | undefined {
     return undefined;
   const analysis = analyze(fn),
     operations: Operation[] = [],
+    coldInlineRanges: NativeInlineRange[] = [],
     // Sampled homes of live slot bindings' words, by binding and block.
     slotHomes = new Map<number, number[]>(),
     valueHomes = new Map<number, number>(),
@@ -421,12 +470,26 @@ export function createDebugTracker(fn: FunctionIR): DebugTracker | undefined {
     held.add(holder.value);
   }
   let current: Operation | undefined;
+  let currentCold:
+    { readonly site: number; readonly offset: number } | undefined;
   function close(at: number): void {
     const op = current;
-    if (op === undefined) return;
-    current = undefined;
-    op.byteLength = at - op.offset;
-    if (op.byteLength > 0) operations.push(op);
+    if (op !== undefined) {
+      current = undefined;
+      op.byteLength = at - op.offset;
+      if (op.byteLength > 0) operations.push(op);
+    }
+    const cold = currentCold;
+    if (cold !== undefined) {
+      currentCold = undefined;
+      const byteLength = at - cold.offset;
+      if (byteLength > 0)
+        coldInlineRanges.push({
+          site: cold.site,
+          offset: cold.offset,
+          byteLength,
+        });
+    }
   }
   return {
     block(block, slotHome, valueHome) {
@@ -450,11 +513,18 @@ export function createDebugTracker(fn: FunctionIR): DebugTracker | undefined {
       close(at);
       current = { block, index, inline, offset: at, byteLength: 0 };
     },
+    coldInline(inline, at) {
+      close(at);
+      if (inline >= 0) currentCold = { site: inline, offset: at };
+    },
     end(at) {
       close(at);
     },
-    saved(id, at) {
-      if (held.has(id) && !saves.has(id)) saves.set(id, at);
+    saved(id, at, directHome) {
+      if (held.has(id) && !saves.has(id)) {
+        saves.set(id, at);
+        if (directHome !== undefined) valueHomes.set(id, directHome);
+      }
     },
     promoted(byteOffset, register) {
       promotedWords.set(byteOffset, register);
@@ -462,6 +532,7 @@ export function createDebugTracker(fn: FunctionIR): DebugTracker | undefined {
     finish(context) {
       return describe(fn, analysis, {
         operations,
+        coldInlineRanges,
         slotHomes,
         valueHomes,
         saves,
@@ -473,6 +544,7 @@ export function createDebugTracker(fn: FunctionIR): DebugTracker | undefined {
 }
 interface Facts {
   readonly operations: readonly Operation[];
+  readonly coldInlineRanges: readonly NativeInlineRange[];
   readonly slotHomes: ReadonlyMap<number, readonly number[]>;
   readonly valueHomes: ReadonlyMap<number, number>;
   readonly saves: ReadonlyMap<number, number>;
@@ -491,7 +563,12 @@ function sameWords(
     if (left.kind !== right.kind) return false;
     if (left.kind === "frame" && right.kind === "frame") {
       if (left.offset !== right.offset) return false;
-    } else if (left.kind !== "frame" && right.kind !== "frame") {
+    } else if (left.kind === "constant" && right.kind === "constant") {
+      if (left.low !== right.low || left.high !== right.high) return false;
+    } else if (
+      (left.kind === "general" && right.kind === "general") ||
+      (left.kind === "float" && right.kind === "float")
+    ) {
       if (left.register !== right.register) return false;
     }
   }
@@ -724,11 +801,41 @@ function describe(
       saved = facts.saves.get(holder.value),
       home = facts.valueHomes.get(holder.value),
       out = ranges[holder.variable];
+    if (out === undefined) continue;
+    if (storage === undefined || saved === undefined || home === undefined) {
+      const constant = holder.constant;
+      if (constant === undefined) continue;
+      let word: NativeDebugWord = constant.word;
+      let integer = false;
+      const known = encodings[holder.variable],
+        numberValue = constant.numberValue;
+      if (
+        constant.type === "number" &&
+        known !== undefined &&
+        known.type === "number" &&
+        known.integer &&
+        numberValue !== undefined &&
+        Number.isSafeInteger(numberValue)
+      ) {
+        word = {
+          kind: "constant",
+          low: numberValue >>> 0,
+          high: Math.floor(numberValue / 0x100000000) >>> 0,
+        };
+        integer = true;
+      }
+      if (!encoded(holder.variable, constant.type, integer)) continue;
+      const code = span(holder.block, holder.start + 1, holder.end);
+      if (code !== undefined && code.end > code.start)
+        out.push({
+          offset: code.start,
+          byteLength: code.end - code.start,
+          words: [word],
+          priority: 1,
+        });
+      continue;
+    }
     if (
-      storage === undefined ||
-      saved === undefined ||
-      home === undefined ||
-      out === undefined ||
       scalarByteLength(storage.type) !== 8 ||
       !encoded(holder.variable, storage.type, storage.integer)
     )
@@ -781,27 +888,37 @@ function describe(
       locations: normalize(list, context.frameRanges),
     });
   }
-  const inlineRanges: NativeInlineRange[] = [];
+  const rawInlineRanges: NativeInlineRange[] = [];
   for (const op of facts.operations) {
     if (op === undefined) throw "debug operation invariant";
-    if (op.inline < 0) continue;
-    const previous = inlineRanges[inlineRanges.length - 1];
-    if (
-      previous !== undefined &&
-      previous.site === op.inline &&
-      previous.offset + previous.byteLength === op.offset
-    )
-      inlineRanges[inlineRanges.length - 1] = {
-        site: previous.site,
-        offset: previous.offset,
-        byteLength: previous.byteLength + op.byteLength,
-      };
-    else
-      inlineRanges.push({
+    if (op.inline >= 0)
+      rawInlineRanges.push({
         site: op.inline,
         offset: op.offset,
         byteLength: op.byteLength,
       });
+  }
+  for (const range of facts.coldInlineRanges) {
+    if (range === undefined) throw "debug cold inline invariant";
+    if (range.site >= 0 && range.byteLength > 0) rawInlineRanges.push(range);
+  }
+  if (facts.coldInlineRanges.length > 0)
+    rawInlineRanges.sort((a, b) => a.offset - b.offset);
+  const inlineRanges: NativeInlineRange[] = [];
+  for (const range of rawInlineRanges) {
+    if (range === undefined) throw "debug inline range invariant";
+    const previous = inlineRanges[inlineRanges.length - 1];
+    if (
+      previous !== undefined &&
+      previous.site === range.site &&
+      previous.offset + previous.byteLength === range.offset
+    )
+      inlineRanges[inlineRanges.length - 1] = {
+        site: previous.site,
+        offset: previous.offset,
+        byteLength: previous.byteLength + range.byteLength,
+      };
+    else inlineRanges.push(range);
   }
   return {
     variables: result,

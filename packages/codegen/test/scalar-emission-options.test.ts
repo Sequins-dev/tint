@@ -60,7 +60,14 @@ test("emission options preserve default and configured byte images", () => {
   // 8-byte record index. Number
   // constants materialize only their nonzero 16-bit parts. The configured
   // image's inline allocation compares top + size with the limit, and
-  // debugSpans keeps slow paths inline rather than emitting out-of-line stubs.
+  // debugSpans emits the exact same code bytes as the non-debug build.
+  const configured = {
+    maxByteLength: 0xffffffff,
+    hostABI: darwinHostABI(),
+    linearAllocation: true,
+    generationalBarriers: true,
+    closedRoots: [0],
+  };
   for (const [options, length, hash] of [
     [
       {},
@@ -68,16 +75,14 @@ test("emission options preserve default and configured byte images", () => {
       "2a41bd75feedbeeaf8609d35c04e1f9da48f221e208e8889814d465055ae01a6",
     ],
     [
-      {
-        maxByteLength: 0xffffffff,
-        hostABI: darwinHostABI(),
-        debugSpans: true,
-        linearAllocation: true,
-        generationalBarriers: true,
-        closedRoots: [0],
-      },
-      776,
-      "254e98aa8818891875759b982ddf4db35287e3d8694994bf55ae26df78aeb1b0",
+      configured,
+      792,
+      "00d0be85720705b627916057e9e89b611968e895c0b39c6dbfae70566c9497a6",
+    ],
+    [
+      { ...configured, debugSpans: true },
+      792,
+      "00d0be85720705b627916057e9e89b611968e895c0b39c6dbfae70566c9497a6",
     ],
   ] as const) {
     const r = emitModule(fixture(), options);
