@@ -1351,23 +1351,27 @@ export function generatorContinuation(
                   const info = hoistedDefault(simple);
                   if (info === undefined) throw "GENERATOR_HOIST_INVARIANT";
                   runHoistedNames.push(simple.name);
+                  const hoistedDecl: Binding =
+                    simple.capture === "reference"
+                      ? {
+                          ...span,
+                          name: simple.name,
+                          capture: "reference",
+                          type: info.type,
+                          initializer: info.value,
+                        }
+                      : {
+                          ...span,
+                          name: simple.name,
+                          type: info.type,
+                          initializer: info.value,
+                        };
                   runHoisted.push({
                     ...span,
                     kind: "variable",
                     mode: "let",
                     exported: false,
-                    declarations: [
-                      {
-                        ...span,
-                        name: simple.name,
-                        ...(simple.capture === undefined ||
-                        simple.capture === "value"
-                          ? {}
-                          : { capture: simple.capture }),
-                        type: info.type,
-                        initializer: info.value,
-                      },
-                    ],
+                    declarations: [hoistedDecl],
                   });
                   const simpleInit = simple.initializer;
                   if (simpleInit !== undefined) {
