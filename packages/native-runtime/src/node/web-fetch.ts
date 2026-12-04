@@ -4,6 +4,11 @@ import { addAbortListener } from "./events.ts";
 import { ReadableStream } from "./stream-web.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
 import { Socket } from "./net.ts";
+import {
+  constants as zlibConstants,
+  createGunzip,
+  type ZlibBase,
+} from "./zlib-public.ts";
 
 const token = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
@@ -487,6 +492,7 @@ function tee(stream: ByteStream): [ByteStream, ByteStream] {
   const heads: [number, number] = [0, 0];
   const canceled = [false, false];
   let ended = false;
+  let failure: { readonly error: unknown } | null = null;
   let active: Promise<void> | null = null;
   async function next(): Promise<void> {
     try {
@@ -502,6 +508,10 @@ function tee(stream: ByteStream): [ByteStream, ByteStream] {
         } else if (!canceled[0]) pending[0].push(chunk);
         else if (!canceled[1]) pending[1].push(chunk);
       }
+    } catch (error) {
+      failure = { error };
+      ended = true;
+      reader.releaseLock();
     } finally {
       active = null;
     }
@@ -528,7 +538,8 @@ function tee(stream: ByteStream): [ByteStream, ByteStream] {
               heads[index] = 0;
             } else heads[index] = nextHead;
             if (data !== undefined) controller.enqueue(data);
-          } else if (ended) controller.close();
+          } else if (failure !== null) controller.error(failure.error);
+          else if (ended) controller.close();
         },
         async cancel(reason) {
           canceled[index] = true;
@@ -873,6 +884,35 @@ export class Response extends Body {
 }
 const frozenResponses = new WeakSet<Response>();
 
+type SupportedContentCoding = "gzip";
+function parseContentCodings(header: string | null): string[] {
+  if (header === null) return [];
+  const codings: string[] = [];
+  for (const part of header.split(",")) {
+    const coding = part.trim().toLowerCase();
+    if (coding !== "") codings.push(coding);
+  }
+  return codings;
+}
+// Keep decoding selection narrow so future deflate/Brotli/Zstd and chained
+// codings extend cleanly here while unknown codings pass the wire body through.
+function selectContentDecoder(
+  header: string | null,
+): SupportedContentCoding | null {
+  const codings = parseContentCodings(header);
+  if (codings.length !== 1) return null;
+  const coding = codings[0];
+  if (coding === "gzip" || coding === "x-gzip") return "gzip";
+  return null;
+}
+function createContentDecoder(coding: SupportedContentCoding): ZlibBase {
+  if (coding === "gzip")
+    return createGunzip({
+      flush: zlibConstants.Z_SYNC_FLUSH,
+      finishFlush: zlibConstants.Z_SYNC_FLUSH,
+    });
+  throw new TypeError("Unsupported content coding");
+}
 function failure(cause?: unknown): TypeError {
   return new TypeError("fetch failed", { cause });
 }
@@ -900,12 +940,47 @@ function dispatch(
             incoming.rawHeaders[i] ?? "",
             incoming.rawHeaders[i + 1] ?? "",
           ]);
+        const responseHeaders = new Headers(fields);
         const status = incoming.statusCode ?? 0;
         const noBody = method === "HEAD" || [204, 205, 304].includes(status);
-        const iterator = incoming[Symbol.asyncIterator]();
-        const subscription = addAbortListener(signal, () => incoming.destroy());
-        incoming.once("close", () => subscription[Symbol.dispose]?.());
-        // The iterator regulates socket reads through IncomingMessage's own backpressure.
+        const coding = noBody
+          ? null
+          : selectContentDecoder(responseHeaders.get("content-encoding"));
+        const decoder = coding === null ? null : createContentDecoder(coding);
+        const source = decoder ?? incoming;
+        const cleanup = (): void => {
+          if (decoder !== null && !decoder.destroyed) decoder.destroy();
+          if (!incoming.destroyed) incoming.destroy();
+          if (!incoming.complete && !client.destroyed) client.destroy();
+        };
+        if (decoder !== null) {
+          incoming.once("error", (error: unknown) => {
+            if (!decoder.destroyed)
+              decoder.destroy(
+                error instanceof Error ? error : new Error(String(error)),
+              );
+          });
+          decoder.once("error", () => {
+            if (!incoming.destroyed) incoming.destroy();
+          });
+        }
+        const iterator = source[Symbol.asyncIterator]();
+        const subscription = addAbortListener(signal, cleanup);
+        incoming.once("close", () => {
+          subscription[Symbol.dispose]?.();
+          if (
+            decoder !== null &&
+            !decoder.destroyed &&
+            !decoder.writableEnded &&
+            !incoming.complete
+          ) {
+            decoder.destroy(
+              incoming.errored ??
+                Object.assign(new Error("aborted"), { code: "ECONNRESET" }),
+            );
+          }
+        });
+        // The iterator regulates socket reads through the Node stream's backpressure.
         function reason(error: unknown): unknown {
           return signal.aborted
             ? signal.reason
@@ -916,33 +991,49 @@ function dispatch(
           : new ReadableStream<Uint8Array>(
               {
                 start(controller) {
-                  incoming.once("error", (error: unknown) =>
+                  source.once("error", (error: unknown) =>
                     controller.error(reason(error)),
                   );
-                  if (signal.aborted) controller.error(signal.reason);
+                  if (signal.aborted) {
+                    cleanup();
+                    controller.error(signal.reason);
+                    return;
+                  }
+                  if (decoder !== null) incoming.pipe(decoder);
+                  if (source.errored !== null)
+                    controller.error(reason(source.errored));
                 },
                 async pull(controller) {
                   try {
-                    if (signal.aborted) throw signal.reason;
-                    const result = await iterator.next();
-                    if (signal.aborted) throw signal.reason;
-                    if (result.done) controller.close();
-                    else if (result.value instanceof Uint8Array) {
+                    while (true) {
+                      if (signal.aborted) throw signal.reason;
+                      const result = await iterator.next();
+                      if (signal.aborted) throw signal.reason;
+                      if (result.done) {
+                        controller.close();
+                        return;
+                      }
+                      if (!(result.value instanceof Uint8Array))
+                        throw new TypeError("Expected HTTP response bytes");
                       const chunk = result.value;
-                      controller.enqueue(
-                        new Uint8Array(
-                          chunk.buffer,
-                          chunk.byteOffset,
-                          chunk.byteLength,
-                        ),
-                      );
-                    } else throw new TypeError("Expected HTTP response bytes");
+                      if (chunk.byteLength !== 0) {
+                        controller.enqueue(
+                          new Uint8Array(
+                            chunk.buffer,
+                            chunk.byteOffset,
+                            chunk.byteLength,
+                          ),
+                        );
+                        return;
+                      }
+                    }
                   } catch (error) {
+                    cleanup();
                     controller.error(reason(error));
                   }
                 },
                 cancel() {
-                  incoming.destroy();
+                  cleanup();
                 },
               },
               { highWaterMark: 0 },

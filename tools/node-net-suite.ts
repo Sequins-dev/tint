@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { gzipSync } from "node:zlib";
 import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import {
   generalRunDispatcher,
@@ -733,6 +734,17 @@ async function roundtrip(secure: boolean): Promise<boolean> {
 }
 `;
 
+const auditGzip = Array.from(gzipSync("Tint audit"));
+// Two RFC 1952 gzip members transmitted in separate HTTP chunks so chunk 1
+// flushes decoded text immediately before chunk 2 is written.
+const streamedGzip = {
+  first: Array.from(gzipSync("first-gzip-chunk-")),
+  second: Array.from(gzipSync("second-gzip-chunk")),
+};
+const badCrcGzip = auditGzip.slice();
+badCrcGzip[badCrcGzip.length - 5] =
+  (badCrcGzip[badCrcGzip.length - 5] ?? 0) ^ 0xff;
+
 export const m4p4WebNetworkSource = `
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -742,6 +754,14 @@ export async function run() {
   values.append("set-cookie", "a=1");
   values.append("Set-Cookie", "b=2");
   if (values.get("x-a") !== "first, second" || values.getSetCookie().length !== 2) return 1;
+  const auditGzip = Buffer.from(${JSON.stringify(auditGzip)});
+  const chunk1 = Buffer.from(${JSON.stringify(streamedGzip.first)});
+  const chunk2 = Buffer.from(${JSON.stringify(streamedGzip.second)});
+  const badCrcGzip = Buffer.from(${JSON.stringify(badCrcGzip)});
+  let releaseStreamChunk2 = null;
+  let cancelClosed = false;
+  let cancelClosedResolve = null;
+  const cancelClosedPromise = new Promise(resolve => { cancelClosedResolve = resolve; });
   const server = createServer((req, res) => {
     if (req.url === "/redirect") {
       res.writeHead(303, { location: "/answer" });
@@ -756,6 +776,52 @@ export async function run() {
         res.writeHead(200, { "content-type": "application/octet-stream" });
         res.end(Buffer.concat(parts));
       });
+    } else if (req.url === "/gzip") {
+      res.writeHead(200, { "content-encoding": "gzip", "content-length": String(auditGzip.length) });
+      res.end(auditGzip);
+    } else if (req.url === "/xgzip") {
+      res.writeHead(200, { "content-encoding": "X-GZip", "content-length": String(auditGzip.length) });
+      res.end(auditGzip);
+    } else if (req.url === "/gzip-stream") {
+      res.writeHead(200, { "content-encoding": "gzip" });
+      res.write(chunk1);
+      releaseStreamChunk2 = () => {
+        res.end(chunk2);
+      };
+    } else if (req.url === "/gzip-clone") {
+      res.writeHead(200, { "content-encoding": "gzip" });
+      res.write(chunk1);
+      setTimeout(() => res.end(chunk2), 15);
+    } else if (req.url === "/gzip-204") {
+      res.writeHead(204, { "content-encoding": "gzip" });
+      res.end();
+    } else if (req.url === "/gzip-empty") {
+      res.writeHead(200, { "content-encoding": "gzip", "content-length": "0" });
+      res.end();
+    } else if (req.url === "/gzip-unknown") {
+      res.writeHead(200, { "content-encoding": "custom-coding" });
+      res.end("wire-body");
+    } else if (req.url === "/gzip-truncated") {
+      res.writeHead(200, { "content-encoding": "gzip", "content-length": String(auditGzip.length) });
+      res.write(auditGzip.subarray(0, 12));
+      setTimeout(() => res.socket.destroy(), 15);
+    } else if (req.url === "/gzip-corrupt") {
+      res.writeHead(200, { "content-encoding": "gzip" });
+      res.end("not-actually-gzip");
+    } else if (req.url === "/gzip-badcrc") {
+      res.writeHead(200, { "content-encoding": "gzip", "content-length": String(badCrcGzip.length) });
+      res.end(badCrcGzip);
+    } else if (req.url === "/gzip-cancel") {
+      res.writeHead(200, { "content-encoding": "gzip" });
+      res.write(chunk1);
+      const onDisconnect = () => {
+        if (cancelClosed) return;
+        cancelClosed = true;
+        cancelClosedResolve?.();
+        if (!res.destroyed) res.destroy();
+      };
+      res.once("close", onDisconnect);
+      req.socket.once("end", onDisconnect);
     } else {
       res.end(req.method + " " + req.headers["x-a"]);
     }
@@ -856,6 +922,71 @@ export async function run() {
     const message = await new Promise(resolve => { events.onmessage = resolve; });
     events.close();
     if (message.data !== "first\\nsecond" || message.lastEventId !== "7" || events.readyState !== EventSource.CLOSED) return 7;
+
+    stage = "gzip-basic";
+    const gz = await fetch(base + "/gzip");
+    if (gz.headers.get("content-encoding") !== "gzip" || gz.bodyUsed) return 12;
+    if (await gz.text() !== "Tint audit" || !gz.bodyUsed) return 13;
+
+    stage = "gzip-xgzip";
+    const xgz = await fetch(base + "/xgzip");
+    if (xgz.headers.get("content-encoding") !== "X-GZip") return 14;
+    if (await xgz.text() !== "Tint audit") return 15;
+
+    stage = "gzip-stream-two-chunks";
+    const streamed = await fetch(base + "/gzip-stream");
+    if (streamed.headers.get("content-encoding") !== "gzip") return 16;
+    const reader = streamed.body.getReader();
+    const decoder = new TextDecoder();
+    const firstRead = await reader.read();
+    if (firstRead.done || decoder.decode(firstRead.value, { stream: true }) !== "first-gzip-chunk-") return 17;
+    if (typeof releaseStreamChunk2 !== "function") return 18;
+    releaseStreamChunk2();
+    let rest = "";
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      rest += decoder.decode(next.value, { stream: true });
+    }
+    rest += decoder.decode();
+    reader.releaseLock();
+    if (rest !== "second-gzip-chunk") return 19;
+
+    stage = "gzip-clone-after-headers";
+    const clonable = await fetch(base + "/gzip-clone");
+    const cloned = clonable.clone();
+    if (clonable.bodyUsed || cloned.bodyUsed) return 20;
+    const [aText, bText] = await Promise.all([clonable.text(), cloned.text()]);
+    if (aText !== "first-gzip-chunk-second-gzip-chunk" || bText !== aText || !clonable.bodyUsed || !cloned.bodyUsed) return 21;
+
+    stage = "gzip-bodiless-and-unknown";
+    const noContent = await fetch(base + "/gzip-204");
+    if (noContent.status !== 204 || noContent.body !== null || (await noContent.bytes()).length !== 0) return 22;
+    const headResp = await fetch(base + "/gzip", { method: "HEAD" });
+    if (headResp.headers.get("content-encoding") !== "gzip" || headResp.body !== null) return 23;
+    const empty200 = await fetch(base + "/gzip-empty");
+    if ((await empty200.bytes()).length !== 0) return 24;
+    const unknown = await fetch(base + "/gzip-unknown");
+    if (unknown.headers.get("content-encoding") !== "custom-coding" || await unknown.text() !== "wire-body") return 25;
+
+    stage = "gzip-errors";
+    for (const badPath of ["/gzip-truncated", "/gzip-corrupt", "/gzip-badcrc"]) {
+      const badResp = await fetch(base + badPath);
+      let failed = false;
+      try { await badResp.text(); } catch (error) { failed = error instanceof TypeError; }
+      if (!failed) return 26;
+    }
+
+    stage = "gzip-cancel";
+    const cancelResp = await fetch(base + "/gzip-cancel");
+    const cancelReader = cancelResp.body.getReader();
+    const cancelFirst = await cancelReader.read();
+    if (cancelFirst.done || new TextDecoder().decode(cancelFirst.value) !== "first-gzip-chunk-") return 27;
+    await cancelReader.cancel("stop");
+    cancelReader.releaseLock();
+    await cancelClosedPromise;
+    if (!cancelClosed) return 28;
+
     return 42;
   } catch (error) {
     console.error(stage, error instanceof Error ? error.message : String(error));
