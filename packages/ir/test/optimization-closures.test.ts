@@ -2299,3 +2299,419 @@ test("post-prune devirtualization turns inherited calls direct after dead shadow
   );
   assert.equal(protoIndirects.length, 1);
 });
+
+test("cross-epoch slot-fact reuse handles field, param, return invalidation, open records, and exact budgets", () => {
+  // fn 0: leaf target (no env)
+  const leaf: FunctionIR = {
+    id: 0,
+    name: "leaf",
+    exported: false,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: { kind: "return", value: 0, ...span },
+      },
+    ],
+  };
+  // fn 1: factory returning function-new 0 (return fact published in epoch 1)
+  const factory: FunctionIR = {
+    id: 1,
+    name: "factory",
+    exported: false,
+    parameters: [],
+    slots: ["reference"],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "store", slot: 0, value: 0, ...span },
+          { kind: "load", id: 1, slot: 0, ...span },
+        ],
+        terminator: { kind: "return", value: 1, ...span },
+      },
+    ],
+  };
+  // fn 2: calls factory() (return dependency -> invalidated in epoch 1), passes
+  // the returned closure to direct-only helper (fn 3)
+  const producer: FunctionIR = {
+    id: 2,
+    name: "producer",
+    exported: true,
+    parameters: [],
+    slots: ["reference"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "call", id: 0, target: 1, arguments: [], ...span },
+          { kind: "store", slot: 0, value: 0, ...span },
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "call", id: 2, target: 3, arguments: [1], ...span },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+    ],
+  };
+  // fn 3: direct-only internal; param 0 becomes known via producer (param dependency
+  // -> invalidated in epoch 2), writes param 0 into rec0.f0 (so consumer is in
+  // activeRecordWriters), calls param 0 indirectly, and reads rec0.f0 (field
+  // dependency -> invalidated in epoch 3) to call it indirectly too.
+  const consumer: FunctionIR = {
+    id: 3,
+    name: "consumer",
+    exported: false,
+    parameters: [0],
+    slots: ["reference", "reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "constant", id: 1, value: 7, ...span },
+          {
+            kind: "call-indirect",
+            id: 2,
+            target: 0,
+            callee: 0,
+            arguments: [1],
+            ...span,
+          },
+          { kind: "store", slot: 2, value: 2, ...span },
+          { kind: "record-new", id: 3, record: 0, arguments: [0], ...span },
+        ],
+        terminator: {
+          kind: "record",
+          object: 3,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 4, slot: 1, ...span },
+          { kind: "load", id: 5, slot: 2, ...span },
+          {
+            kind: "call-indirect",
+            id: 6,
+            target: 0,
+            callee: 4,
+            arguments: [5],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 6, ...span },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...span } },
+    ],
+  };
+  // fn 4: unchanged across all epochs (reads only rec1.f0 which is never written)
+  const unchangedReader: FunctionIR = {
+    id: 4,
+    name: "unchanged_reader",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "reference"],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 1,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 1, ...span }],
+        terminator: { kind: "return", value: 1, ...span },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...span } },
+    ],
+  };
+  const input: ModuleIR = {
+    records: [
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: false }],
+      },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: false }],
+      },
+    ],
+    functions: [leaf, factory, producer, consumer, unchangedReader],
+  };
+  assert.ok(verify(input).ok, JSON.stringify(verify(input)));
+
+  const full = devirtualizeClosureCalls(input, 100000, true);
+  assert.ok(full);
+  assert.equal(full.rewritten, 2);
+  assert.ok(verify(full.module).ok, JSON.stringify(verify(full.module)));
+
+  // Exact budget boundary across cached and recomputed epochs: every budget
+  // below full.visited must reject cleanly.
+  for (let b = Math.max(0, full.visited - 25); b < full.visited; b++)
+    assert.equal(devirtualizeClosureCalls(input, b, true), undefined);
+  const exact = devirtualizeClosureCalls(input, full.visited, true);
+  assert.ok(exact);
+  assert.equal(exact.visited, full.visited);
+  assert.deepEqual(exact.module, full.module);
+
+  // When record 0 is open, only the direct parameter call devirtualizes (1 rewrite)
+  // while the open record-read stays indirect.
+  const openRes = devirtualizeClosureCalls(
+    input,
+    100000,
+    true,
+    undefined,
+    new Set([0]),
+  );
+  assert.ok(openRes);
+  assert.equal(openRes.rewritten, 1);
+  assert.ok(verify(openRes.module).ok, JSON.stringify(verify(openRes.module)));
+});
+
+test("cross-epoch slot-fact cache invalidates on environment change with same target and handles zero rewrites", () => {
+  // fn 0: closure with closureEnvironment = 0 that reads env field 0
+  const envClosure: FunctionIR = {
+    id: 0,
+    name: "env_closure",
+    exported: false,
+    parameters: [0],
+    slots: ["number", "number"],
+    returnType: "number",
+    closureEnvironment: 0,
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "closure-environment", id: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "load", id: 2, slot: 1, ...span },
+          { kind: "binary", id: 3, operator: "+", left: 1, right: 2, ...span },
+        ],
+        terminator: { kind: "return", value: 3, ...span },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...span } },
+    ],
+  };
+  // fn 1: builds env record + closure with environment and stores into rec1.f0
+  const envBuilder: FunctionIR = {
+    id: 1,
+    name: "env_builder",
+    exported: true,
+    parameters: [0],
+    slots: ["number", "reference"],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "record-new", id: 1, record: 0, arguments: [0], ...span },
+          { kind: "function-new", id: 2, target: 0, environment: 1, ...span },
+          { kind: "store", slot: 1, value: 2, ...span },
+          { kind: "load", id: 3, slot: 1, ...span },
+          { kind: "record-new", id: 4, record: 1, arguments: [3], ...span },
+        ],
+        terminator: { kind: "return", value: 4, ...span },
+      },
+    ],
+  };
+  // fn 2: reads rec1.f0 (unknown in epoch 0, { target: 0, environment: true } in epoch 1)
+  // AND calls helper (fn 3) passing an env-bearing closure read from rec1.f0
+  const relay: FunctionIR = {
+    id: 2,
+    name: "relay",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "reference"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 1,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 1, ...span },
+          { kind: "call", id: 2, target: 3, arguments: [1], ...span },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...span } },
+    ],
+  };
+  // fn 3: direct-only internal calling param 0 indirectly.
+  const invoker: FunctionIR = {
+    id: 3,
+    name: "invoker",
+    exported: false,
+    parameters: [0],
+    slots: ["reference"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "constant", id: 1, value: 5, ...span },
+          {
+            kind: "call-indirect",
+            id: 2,
+            target: 0,
+            callee: 0,
+            arguments: [1],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+    ],
+  };
+  const input: ModuleIR = {
+    records: [
+      {
+        byteLength: 32,
+        fields: [{ offset: 16, type: "number", mutable: false }],
+      },
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "reference", mutable: false }],
+      },
+    ],
+    functions: [envClosure, envBuilder, relay, invoker],
+  };
+  assert.ok(verify(input).ok, JSON.stringify(verify(input)));
+  const res = devirtualizeClosureCalls(input, 100000, true);
+  assert.ok(res);
+  assert.equal(res.rewritten, 1);
+  assert.ok(verify(res.module).ok, JSON.stringify(verify(res.module)));
+  // The rewritten call in invoker must pass the extracted closure environment (2 args).
+  const directCall = res.module.functions[3]!.blocks[0]!.instructions.find(
+    (op) => op.kind === "call",
+  );
+  assert.ok(directCall?.kind === "call");
+  assert.equal(directCall.arguments.length, 2);
+
+  // Zero-rewrite multi-epoch reuse: keep envBuilder + an exported reader with
+  // an unrewritable indirect call on an unknown parameter so propagation and
+  // the final rewrite scan both execute while rewriting zero calls.
+  const zeroInput: ModuleIR = {
+    records: input.records ?? [],
+    functions: [
+      envClosure,
+      envBuilder,
+      {
+        id: 2,
+        name: "pure_reader",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["reference", "reference", "reference"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+            terminator: {
+              kind: "record",
+              object: 0,
+              record: 1,
+              field: 0,
+              operation: "read",
+              slot: 2,
+              consequent: 1,
+              alternate: 2,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [
+              { kind: "load", id: 1, slot: 1, ...span },
+              { kind: "constant", id: 2, value: 5, ...span },
+              {
+                kind: "call-indirect",
+                id: 3,
+                target: 0,
+                callee: 1,
+                arguments: [2],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 3, ...span },
+          },
+          { id: 2, instructions: [], terminator: { kind: "trap", ...span } },
+        ],
+      },
+    ],
+  };
+  assert.ok(verify(zeroInput).ok, JSON.stringify(verify(zeroInput)));
+  const zeroRes = devirtualizeClosureCalls(zeroInput, 100000, true);
+  assert.ok(zeroRes);
+  assert.equal(zeroRes.rewritten, 0);
+  assert.equal(zeroRes.module, zeroInput);
+  assert.ok(zeroRes.visited > 0);
+  assert.equal(
+    devirtualizeClosureCalls(zeroInput, zeroRes.visited - 1, true),
+    undefined,
+  );
+});

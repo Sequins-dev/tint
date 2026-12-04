@@ -40,11 +40,16 @@ interface SlotFacts {
   readonly candidates: boolean;
 }
 
-interface RoundSlotFactsEntry {
+/** Compact dependency triples `[key, target, env]` where `target === -1`
+ * encodes an absent (`undefined`) answer and `env` is `0` or `1`. */
+interface CachedSlotFactsEntry {
   readonly facts: SlotFacts;
   readonly work: number;
-  readonly size: number;
-  remaining: number;
+  readonly weight: number;
+  validatedEpoch: number;
+  readonly params: readonly number[] | undefined;
+  readonly fields: readonly number[] | undefined;
+  readonly returns: readonly number[] | undefined;
 }
 
 interface CachedClosureWrites {
@@ -52,8 +57,22 @@ interface CachedClosureWrites {
   readonly unknown: ReadonlySet<number>;
 }
 
-const maxRoundMemoEntries = 4096;
-const maxRoundMemoSlots = 262144;
+const maxSlotFactsCacheEntries = 4096;
+const maxSlotFactsCacheWeight = 262144;
+const maxSlotFactsEntryWeight = 8192;
+
+function matchesTriple(
+  recordedTarget: number,
+  recordedEnv: number,
+  current: KnownClosure | undefined,
+): boolean {
+  if (recordedTarget < 0) return current === undefined;
+  return (
+    current !== undefined &&
+    recordedTarget === current.target &&
+    (recordedEnv !== 0) === current.environment
+  );
+}
 
 /** Rewrites indirect calls whose callee provably holds a closure created by
  * `function-new F` in the same function (directly, or through a slot every
@@ -951,18 +970,66 @@ export function devirtualizeClosureCalls(
    * (`function-new`, `record`/`record-cell` reads, `record-read`) and
    * slot-to-slot copies (`v = load sA; store sB v`) so environment-captured
    * imports copied into call temporaries devirtualize. */
-  function slotFacts(fn: FunctionIR): SlotFacts | undefined {
+  const slotFactsCache = new Map<number, CachedSlotFactsEntry>();
+  const seenFieldKeys = new Set<number>();
+  const seenReturnTargets = new Set<number>();
+  let slotFactsCacheWeight = 0;
+  let factEpoch = 0;
+  function computeSlotFacts(
+    fn: FunctionIR,
+    recordDeps: boolean,
+  ):
+    | {
+        readonly facts: SlotFacts;
+        readonly params: readonly number[] | undefined;
+        readonly fields: readonly number[] | undefined;
+        readonly returns: readonly number[] | undefined;
+      }
+    | undefined {
     const targets = new Map<number, KnownClosure>(),
       unknown = new Set<number>(),
       // Slot -> slots it is copied from (store of a load).
       copies = new Map<number, number[]>();
+    let paramReads: number[] | undefined;
+    let fieldReads: number[] | undefined;
+    let returnReads: number[] | undefined;
+    if (recordDeps) {
+      if (seenFieldKeys.size > 0) seenFieldKeys.clear();
+      if (seenReturnTargets.size > 0) seenReturnTargets.clear();
+    }
+    const readField = (
+      record: number,
+      field: number,
+    ): KnownClosure | undefined => {
+      if (!isClosedRecord(record)) return undefined;
+      const key = record * 65536 + field;
+      const answer = unknownFields.has(key) ? undefined : fieldTargets.get(key);
+      if (recordDeps && !seenFieldKeys.has(key)) {
+        seenFieldKeys.add(key);
+        if (fieldReads === undefined) fieldReads = [];
+        fieldReads.push(
+          key,
+          answer === undefined ? -1 : answer.target,
+          answer !== undefined && answer.environment ? 1 : 0,
+        );
+      }
+      return answer;
+    };
     for (let pi = 0; pi < fn.parameters.length; pi++) {
       const parameter = fn.parameters[pi];
       if (parameter !== undefined && isClosureSlot(fn.slots[parameter])) {
-        const knownParam =
-          isDirectOnlyInternal[fn.id] === 1
-            ? paramTarget(fn.id, pi)
-            : undefined;
+        let knownParam: KnownClosure | undefined;
+        if (isDirectOnlyInternal[fn.id] === 1) {
+          knownParam = paramTarget(fn.id, pi);
+          if (recordDeps) {
+            if (paramReads === undefined) paramReads = [];
+            paramReads.push(
+              pi,
+              knownParam === undefined ? -1 : knownParam.target,
+              knownParam !== undefined && knownParam.environment ? 1 : 0,
+            );
+          }
+        }
         if (knownParam !== undefined) targets.set(parameter, knownParam);
         else unknown.add(parameter);
       }
@@ -1012,7 +1079,7 @@ export function devirtualizeClosureCalls(
         write(
           term.slot,
           term.kind !== "cell" && fn.slots[term.slot] === "reference"
-            ? fieldTarget(term.record, term.field)
+            ? readField(term.record, term.field)
             : undefined,
         );
       for (const op of block.instructions) {
@@ -1034,12 +1101,21 @@ export function devirtualizeClosureCalls(
           const source = loaded.get(op.value);
           if (source !== undefined) loaded.set(op.id, source);
         } else if (op.kind === "record-read") {
-          const fieldKnown = fieldTarget(op.record, op.field);
+          const fieldKnown = readField(op.record, op.field);
           if (fieldKnown !== undefined) local.set(op.id, fieldKnown);
         } else if (op.kind === "call") {
           const callId = op.id;
           if (callId !== undefined) {
             const retKnown = returnTargets.get(op.target);
+            if (recordDeps && !seenReturnTargets.has(op.target)) {
+              seenReturnTargets.add(op.target);
+              if (returnReads === undefined) returnReads = [];
+              returnReads.push(
+                op.target,
+                retKnown === undefined ? -1 : retKnown.target,
+                retKnown !== undefined && retKnown.environment ? 1 : 0,
+              );
+            }
             if (retKnown !== undefined) local.set(callId, retKnown);
           }
         } else if (op.kind === "load" && isClosureSlot(fn.slots[op.slot]))
@@ -1098,7 +1174,106 @@ export function devirtualizeClosureCalls(
     // A copy of a copy cycle no closure write reaches is unknown too.
     for (const [slot] of copies)
       if (targets.get(slot) === undefined) unknown.add(slot);
-    return { targets, unknown, candidates };
+    return {
+      facts: { targets, unknown, candidates },
+      params: paramReads,
+      fields: fieldReads,
+      returns: returnReads,
+    };
+  }
+  // One unified bounded slot-fact cache serves both same-epoch consumers
+  // (directCallers, activeRecordWriters, closureReturners) and cross-epoch
+  // reuse (subsequent propagation epochs and the final rewrite scan).
+  // Entries store the exact effective param/field/return answers consumed
+  // (including absent answers) and validate both target and environment
+  // before reuse across epochs, charging the original logical work.
+  function slotFacts(fn: FunctionIR, retain: boolean): SlotFacts | undefined {
+    const saved = slotFactsCache.get(fn.id);
+    if (saved !== undefined) {
+      let valid = saved.validatedEpoch === factEpoch;
+      if (!valid) {
+        valid = true;
+        const params = saved.params;
+        if (params !== undefined) {
+          for (let i = 0; i < params.length; i += 3) {
+            const paramIndex = params[i] ?? 0;
+            const recTarget = params[i + 1] ?? -1;
+            const recEnv = params[i + 2] ?? 0;
+            if (
+              !matchesTriple(recTarget, recEnv, paramTarget(fn.id, paramIndex))
+            ) {
+              valid = false;
+              break;
+            }
+          }
+        }
+        const fields = saved.fields;
+        if (valid && fields !== undefined) {
+          for (let i = 0; i < fields.length; i += 3) {
+            const key = fields[i] ?? 0;
+            const recTarget = fields[i + 1] ?? -1;
+            const recEnv = fields[i + 2] ?? 0;
+            const current = unknownFields.has(key)
+              ? undefined
+              : fieldTargets.get(key);
+            if (!matchesTriple(recTarget, recEnv, current)) {
+              valid = false;
+              break;
+            }
+          }
+        }
+        const returns = saved.returns;
+        if (valid && returns !== undefined) {
+          for (let i = 0; i < returns.length; i += 3) {
+            const target = returns[i] ?? 0;
+            const recTarget = returns[i + 1] ?? -1;
+            const recEnv = returns[i + 2] ?? 0;
+            if (!matchesTriple(recTarget, recEnv, returnTargets.get(target))) {
+              valid = false;
+              break;
+            }
+          }
+        }
+      }
+      if (valid) {
+        if (saved.work > budget - visited) return undefined;
+        visited += saved.work;
+        saved.validatedEpoch = factEpoch;
+        return saved.facts;
+      }
+      slotFactsCache.delete(fn.id);
+      slotFactsCacheWeight -= saved.weight;
+    }
+    const shouldRetain = closedRecords && retain;
+    const before = visited;
+    const computed = computeSlotFacts(fn, shouldRetain);
+    if (computed === undefined) return undefined;
+    if (shouldRetain) {
+      const weight =
+        computed.facts.targets.size +
+        computed.facts.unknown.size +
+        (computed.fields === undefined ? 0 : computed.fields.length / 3) +
+        (computed.returns === undefined ? 0 : computed.returns.length / 3) +
+        (computed.params === undefined ? 0 : computed.params.length / 3) +
+        1;
+      if (
+        weight <= maxSlotFactsEntryWeight &&
+        slotFactsCache.size < maxSlotFactsCacheEntries &&
+        slotFactsCacheWeight + weight <= maxSlotFactsCacheWeight
+      ) {
+        slotFactsCache.set(fn.id, {
+          facts: computed.facts,
+          work: visited - before,
+          weight,
+          validatedEpoch: factEpoch,
+          params: computed.params,
+          fields: computed.fields,
+          returns: computed.returns,
+        });
+        slotFactsCacheWeight += weight;
+      }
+    }
+    return computed.facts;
   }
   // With closed records (no foreign code constructs or writes this module's
   // records), fields are written only by record-new arguments and record
@@ -1112,47 +1287,6 @@ export function devirtualizeClosureCalls(
   // slots (whole-function facts) and earlier field facts, so a closure
   // copied from one environment into another (a function declaration
   // captured by value) stays known; facts only grow, to a fixpoint.
-  const roundUses = new Uint8Array(fnCount);
-  // Within one propagation round, directCallers, activeRecordWriters, and
-  // closureReturners read the same published epoch of field/param/return facts
-  // and write only to their per-function cached contributions. Memoize
-  // immutable slotFacts(fn) only for functions visited by >1 consumer in the
-  // current round, releasing after the final consumer and bounding live
-  // retention so RSS stays flat on large modules.
-  const roundMemo = new Map<number, RoundSlotFactsEntry>();
-  let roundMemoSlots = 0;
-  function roundSlotFacts(fn: FunctionIR): SlotFacts | undefined {
-    const uses = roundUses[fn.id] ?? 0;
-    if (uses <= 1) return slotFacts(fn);
-    const cached = roundMemo.get(fn.id);
-    if (cached !== undefined) {
-      if (cached.work > 0 && cached.work > budget - visited) return undefined;
-      visited += cached.work;
-      cached.remaining--;
-      if (cached.remaining <= 0) {
-        roundMemo.delete(fn.id);
-        roundMemoSlots -= cached.size;
-      }
-      return cached.facts;
-    }
-    const before = visited;
-    const facts = slotFacts(fn);
-    if (facts === undefined) return undefined;
-    const size = facts.targets.size + facts.unknown.size + 1;
-    if (
-      roundMemo.size < maxRoundMemoEntries &&
-      roundMemoSlots + size <= maxRoundMemoSlots
-    ) {
-      roundMemo.set(fn.id, {
-        facts,
-        work: visited - before,
-        size,
-        remaining: uses - 1,
-      });
-      roundMemoSlots += size;
-    }
-    return facts;
-  }
   const emptyKnownClosureMap = new Map<number, KnownClosure>();
   const cachedParamWrites = new Map<number, CachedClosureWrites>();
   const cachedFieldWrites = new Map<number, CachedClosureWrites>();
@@ -1223,32 +1357,11 @@ export function devirtualizeClosureCalls(
     }
   }
   for (let round = 0; closedRecords && round < 8; round++) {
-    roundMemo.clear();
-    roundMemoSlots = 0;
-    roundUses.fill(0);
-    for (const fn of directCallers)
-      if (
-        fn !== undefined &&
-        (round === 0 ? hasLocalFnNew[fn.id] === 1 : dirtyFn[fn.id] === 1)
-      )
-        roundUses[fn.id] = (roundUses[fn.id] ?? 0) + 1;
-    for (const fn of activeRecordWriters)
-      if (
-        fn !== undefined &&
-        (round === 0 ? hasLocalFnNew[fn.id] === 1 : dirtyFn[fn.id] === 1)
-      )
-        roundUses[fn.id] = (roundUses[fn.id] ?? 0) + 1;
-    for (const fn of closureReturners)
-      if (
-        fn !== undefined &&
-        (round === 0 ? hasLocalFnNew[fn.id] === 1 : dirtyFn[fn.id] === 1)
-      )
-        roundUses[fn.id] = (roundUses[fn.id] ?? 0) + 1;
     for (const fn of directCallers) {
       if (fn === undefined) throw "closure function invariant";
       if (round === 0 ? hasLocalFnNew[fn.id] !== 1 : dirtyFn[fn.id] !== 1)
         continue;
-      const own = roundSlotFacts(fn);
+      const own = slotFacts(fn, true);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
@@ -1340,7 +1453,7 @@ export function devirtualizeClosureCalls(
       if (fn === undefined) throw "closure function invariant";
       if (round === 0 ? hasLocalFnNew[fn.id] !== 1 : dirtyFn[fn.id] !== 1)
         continue;
-      const own = roundSlotFacts(fn);
+      const own = slotFacts(fn, true);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
@@ -1434,7 +1547,7 @@ export function devirtualizeClosureCalls(
       if (fn === undefined) throw "closure function invariant";
       if (round === 0 ? hasLocalFnNew[fn.id] !== 1 : dirtyFn[fn.id] !== 1)
         continue;
-      const own = roundSlotFacts(fn);
+      const own = slotFacts(fn, true);
       if (own === undefined) return undefined;
       const slotTarget = (slot: number): KnownClosure | undefined =>
         own.unknown.has(slot) ? undefined : own.targets.get(slot);
@@ -1580,15 +1693,15 @@ export function devirtualizeClosureCalls(
     for (const [key] of returnTargets) {
       if (!nextReturnTargets.has(key)) markReturnChanged(key);
     }
-    // Discard any cached slot facts before advancing to the next fact epoch.
-    roundMemo.clear();
-    roundMemoSlots = 0;
+    // Advance to the next fact epoch; cached slot facts validate their
+    // recorded param/field/return dependencies before cross-epoch reuse.
     fieldTargets = nextTargets;
     unknownFields = nextUnknown;
     paramTargets = nextParamTargets;
     unknownParams = nextUnknownParams;
     returnTargets = nextReturnTargets;
     dirtyFn = nextDirty;
+    factEpoch++;
     if (!anyFactChanged) break;
   }
   const liveSourceFn = new Uint8Array(fnCount);
@@ -1624,7 +1737,7 @@ export function devirtualizeClosureCalls(
       functions.push(fn);
       continue;
     }
-    const own = slotFacts(fn);
+    const own = slotFacts(fn, false);
     if (own === undefined) return undefined;
     const slotTargets = own.targets,
       unknown = own.unknown,
@@ -1935,6 +2048,8 @@ export function devirtualizeClosureCalls(
     }
     functions.push(changed ? { ...fn, blocks } : fn);
   }
+  slotFactsCache.clear();
+  slotFactsCacheWeight = 0;
   if (rewritten === 0) return { module, visited, rewritten };
   // Build each twin from its closure's rewritten body, so calls inside the
   // twin are devirtualized as well. Large closure bodies become one-block
