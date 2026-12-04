@@ -25,6 +25,7 @@
     "types/runtime-path-url-typecheck.ts",
     "types/runtime-assert.d.ts",
     "types/runtime-buffer.d.ts",
+    "types/runtime-buffer-typecheck.ts",
     "types/runtime-node-codecs.d.ts",
     "types/runtime-util.d.ts",
     "types/runtime-util-assert-typecheck.ts",
