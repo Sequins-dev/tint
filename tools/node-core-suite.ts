@@ -120,6 +120,31 @@ export async function run(): Promise<number> {
   if (seen.slice(-2).join(",") !== "10,9") return 20;
   listeners.off("mutable", later);
   if (listeners.eventNames().length !== 0) return 21;
+  const shared = new AbortController();
+  let observedReason;
+  (() => {
+    const child = new AbortController();
+    const kept = AbortSignal.any([shared.signal, child.signal]);
+    kept.addEventListener("abort", () => { observedReason = kept.reason; });
+  })();
+  const noop = () => {};
+  for (let i = 0; i < 4000; i++) {
+    const transient = new AbortController();
+    const s = AbortSignal.any([shared.signal, transient.signal]);
+    if (i % 4 === 0) {
+      s.addEventListener("abort", noop);
+      s.removeEventListener("abort", noop);
+    } else if (i % 4 === 1) {
+      addAbortListener(s, noop)[Symbol.dispose]();
+    } else if (i % 4 === 2) {
+      s.onabort = noop;
+      s.onabort = null;
+    }
+  }
+  const emptyComposite = AbortSignal.any([]);
+  if (AbortSignal.any([emptyComposite]).aborted) return 22;
+  shared.abort("weak-ok");
+  if (observedReason !== "weak-ok") return 23;
   return 42;
 }
 `;

@@ -545,6 +545,7 @@
       "packages/js-runtime/test/ordinary-object-typed-array-intrinsics.test.ts",
       "packages/js-runtime/test/ordinary-object-uri.test.ts",
       "packages/js-runtime/test/ordinary-object-weak-collections.test.ts",
+      "packages/js-runtime/test/ordinary-object-web-events.test.ts",
       "packages/js-runtime/test/stack-overflow-conversion.test.ts",
       "packages/js-runtime/test/structured-clone.test.ts"
     ],

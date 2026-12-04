@@ -1157,7 +1157,8 @@ function lowerGeneralProgram(
     options.weakStorage !== undefined &&
     (selectedInstallers.includes("installWeakCollectionIntrinsics") ||
       selectedInstallers.includes("installWeakRefIntrinsics") ||
-      selectedInstallers.includes("installFinalizationRegistryIntrinsics"));
+      selectedInstallers.includes("installFinalizationRegistryIntrinsics") ||
+      selectedInstallers.includes("installWebEventIntrinsics"));
   const useSharedMemory =
     workers === undefined &&
     options.sharedMemory !== undefined &&
@@ -2042,7 +2043,8 @@ function generalHostSource(
       !installedWeakStorage &&
       (installer === "installWeakCollectionIntrinsics" ||
         installer === "installWeakRefIntrinsics" ||
-        installer === "installFinalizationRegistryIntrinsics")
+        installer === "installFinalizationRegistryIntrinsics" ||
+        installer === "installWebEventIntrinsics")
     ) {
       installedWeakStorage = true;
       installs +=
