@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { verify, type FunctionIR, type ModuleIR } from "@tint/ir/scalar";
+import {
+  blockSuccessors,
+  naturalLoops,
+  verify,
+  type FunctionIR,
+  type ModuleIR,
+} from "@tint/ir/scalar";
 import { hoistNumberListLoops } from "@tint/ir/optimization";
 
 const span = { start: 0, end: 0 };
@@ -390,4 +396,186 @@ test("hoistNumberListLoops declines loops that may mutate the NumberList header 
     assert.ok(result);
     assert.equal(result.rewritten, 0);
   }
+});
+
+test("naturalLoops handles sparse/reordered IDs, duplicate targets with exception edges, loopless bodies, irreducible cycles, and exact budgets", () => {
+  // 1. Loopless dense body with exception edge (returns empty forest before predecessor map).
+  const loopless: FunctionIR = {
+    id: 0,
+    name: "loopless",
+    exported: true,
+    parameters: [0],
+    slots: ["boolean", "reference"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        exception: { target: 2, slot: 1 },
+        terminator: {
+          kind: "branch",
+          condition: 0,
+          consequent: 1,
+          alternate: 1,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+      {
+        id: 2,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const looplessFull = naturalLoops(loopless, 1000);
+  assert.ok(looplessFull);
+  assert.deepEqual(looplessFull.loops, []);
+  for (let b = 0; b < looplessFull.visited; b++)
+    assert.equal(naturalLoops(loopless, b), undefined);
+  assert.deepEqual(naturalLoops(loopless, looplessFull.visited), looplessFull);
+
+  // 2. Sparse & reordered block IDs with self-loop, unreachable block, and
+  // duplicate normal targets + exception edge back to header.
+  const sparse: FunctionIR = {
+    id: 1,
+    name: "sparse_and_dup_edges",
+    exported: true,
+    parameters: [0],
+    slots: ["boolean", "number", "reference"],
+    returnType: "void",
+    entry: 10,
+    blocks: [
+      {
+        id: 25,
+        instructions: [
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "constant", id: 2, value: 1, ...span },
+          { kind: "store", slot: 1, value: 2, ...span },
+        ],
+        exception: { target: 3, slot: 2 },
+        terminator: {
+          kind: "branch",
+          condition: 1,
+          consequent: 3,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 10,
+        instructions: [],
+        terminator: { kind: "jump", target: 3, ...span },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: {
+          kind: "branch",
+          condition: 0,
+          consequent: 25,
+          alternate: 40,
+          ...span,
+        },
+      },
+      {
+        id: 40,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+      {
+        id: 99,
+        instructions: [],
+        terminator: { kind: "jump", target: 99, ...span },
+      },
+    ],
+  };
+  // Verify blockSuccessors keeps normal edges (including duplicates) before exception edge.
+  assert.deepEqual(blockSuccessors(sparse.blocks[0]!), [3, 3, 3]);
+  const sparseFull = naturalLoops(sparse, 1000);
+  assert.ok(sparseFull);
+  assert.equal(sparseFull.loops.length, 1);
+  const loop = sparseFull.loops[0]!;
+  assert.equal(loop.header, 3);
+  assert.deepEqual(
+    [...loop.body].sort((a, b) => a - b),
+    [3, 25],
+  );
+  // Two duplicate normal back-edges + one exception back-edge from block 25 to header 3.
+  assert.deepEqual(loop.latches, [25, 25, 25]);
+  assert.deepEqual(
+    [...loop.writes].sort((a, b) => a - b),
+    [1, 2],
+  );
+  for (let b = 0; b < sparseFull.visited; b++)
+    assert.equal(naturalLoops(sparse, b), undefined);
+  assert.deepEqual(naturalLoops(sparse, sparseFull.visited), sparseFull);
+
+  // 3. Dense self-loop + irreducible two-entry cycle.
+  const irreducible: FunctionIR = {
+    id: 2,
+    name: "irreducible",
+    exported: true,
+    parameters: [0],
+    slots: ["boolean"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: {
+          kind: "branch",
+          condition: 0,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 0, ...span }],
+        terminator: {
+          kind: "branch",
+          condition: 1,
+          consequent: 2,
+          alternate: 1,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 2, slot: 0, ...span }],
+        terminator: {
+          kind: "branch",
+          condition: 2,
+          consequent: 1,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 3,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const irrFull = naturalLoops(irreducible, 1000);
+  assert.ok(irrFull);
+  assert.equal(irrFull.loops.length, 1);
+  assert.equal(irrFull.loops[0]!.header, 1);
+  assert.deepEqual(
+    [...irrFull.loops[0]!.body].sort((a, b) => a - b),
+    [0, 1, 2],
+  );
+  assert.deepEqual(irrFull.loops[0]!.latches, [2, 1]);
+  for (let b = 0; b < irrFull.visited; b++)
+    assert.equal(naturalLoops(irreducible, b), undefined);
+  assert.deepEqual(naturalLoops(irreducible, irrFull.visited), irrFull);
 });
