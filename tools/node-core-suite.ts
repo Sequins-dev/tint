@@ -1720,7 +1720,85 @@ export async function run(): Promise<number> {
   try { s2.update("more"); } catch (e) { signStateErr = e.code; }
   if (signStateErr !== "ERR_CRYPTO_INVALID_STATE") return 14;
   if (!createVerify("sha256").update("abc").verify(${JSON.stringify(fixturePublicKey)}, sigHex, "hex")) return 15;
+  const encStatus = checkCipherOutputEncodings();
+  if (encStatus !== 0) return encStatus;
   return 42;
+}
+function checkCipherOutputEncodings(): number {
+  const key = Buffer.alloc(16, 1), iv = Buffer.alloc(16, 2);
+  const cbc = createCipheriv("aes-128-cbc", key, iv);
+  const cbcB64 = String(cbc.update("hello world, this is 20+ bytes", "utf8", "base64")) + String(cbc.final("base64"));
+  if (cbcB64 !== "cds4gQOmY/kIqiRTY0q95YdQcb3N9AQYpc1+jb0L7MY=") return 7;
+  const ctr = createCipheriv("aes-128-ctr", key, iv);
+  const ctrSplit = String(ctr.update("abcde", "utf8", "base64")) + "|" + String(ctr.update("fgh", "utf8", "base64")) + "|" + String(ctr.final("base64"));
+  if (ctrSplit !== "drR3|lxzP|Uvg=") return 8;
+  const euroSrc = Buffer.from("€", "utf8");
+  const euroEnc = createCipheriv("aes-128-ctr", key, iv);
+  const euroCt = Buffer.concat([euroEnc.update(euroSrc), euroEnc.final()]);
+  const euroDec = createDecipheriv("aes-128-ctr", key, iv);
+  const euroOut = String(euroDec.update(euroCt.subarray(0, 1), undefined, "utf8")) +
+    String(euroDec.update(euroCt.subarray(1, 2), undefined, "utf8")) +
+    String(euroDec.update(euroCt.subarray(2, 3), undefined, "utf8")) +
+    String(euroDec.final("utf8"));
+  if (euroOut !== "€") return 9;
+  const suites: readonly [string, Buffer, Buffer][] = [
+    ["aes-128-cbc", key, iv],
+    ["aes-128-ctr", key, iv],
+    ["aes-128-gcm", key, Buffer.alloc(12, 3)],
+    ["chacha20-poly1305", Buffer.alloc(32, 4), Buffer.alloc(12, 5)],
+  ];
+  for (const [alg, k, nonce] of suites) {
+    for (const outEnc of ["base64", "base64url"]) {
+      for (let len = 0; len <= 48; len++) {
+        const plain = Buffer.alloc(len);
+        for (let i = 0; i < len; i++) plain[i] = (i * 37 + 11) & 255;
+        const ref = createCipheriv(alg, k, nonce);
+        const refBuf = Buffer.concat([ref.update(plain), ref.final()]);
+        const streamed = createCipheriv(alg, k, nonce);
+        const mid = len >> 1;
+        const text = String(streamed.update(plain.subarray(0, mid), undefined, outEnc)) +
+          String(streamed.update(plain.subarray(mid), undefined, outEnc)) +
+          String(streamed.final(outEnc));
+        if (!Buffer.from(text, outEnc).equals(refBuf)) return 10;
+      }
+    }
+  }
+  for (let offset = 0; offset <= 16; offset++) {
+    const sample = "a".repeat(offset) + "€€€😀";
+    for (const textEnc of ["utf8", "utf16le"]) {
+      const enc = createCipheriv("aes-128-cbc", key, iv);
+      const b64 = String(enc.update(sample, textEnc, "base64")) + String(enc.final("base64"));
+      const dec = createDecipheriv("aes-128-cbc", key, iv);
+      const raw = Buffer.from(b64, "base64");
+      let roundtrip = "";
+      for (let i = 0; i < raw.length; i++) roundtrip += String(dec.update(raw.subarray(i, i + 1), undefined, textEnc));
+      roundtrip += String(dec.final(textEnc));
+      if (roundtrip !== sample) return 11;
+    }
+    const latin = "a".repeat(offset) + "éñ";
+    const lEnc = createCipheriv("aes-128-cbc", key, iv);
+    const lCt = Buffer.concat([lEnc.update(latin, "latin1"), lEnc.final()]);
+    const lDec = createDecipheriv("aes-128-cbc", key, iv);
+    if (String(lDec.update(lCt, undefined, "latin1")) + String(lDec.final("latin1")) !== latin) return 12;
+  }
+  const mixed = createCipheriv("aes-128-ctr", key, iv);
+  mixed.update("abcde", "utf8", "base64");
+  let mixedErr: unknown;
+  try { mixed.update("fgh", "utf8", "hex"); return 13; } catch (error) { mixedErr = error; }
+  const isNode24 = typeof globalThis.process === "object" && globalThis.process !== null &&
+    typeof Reflect.get(Reflect.get(globalThis.process, "versions") ?? {}, "node") === "string" &&
+    String(Reflect.get(Reflect.get(globalThis.process, "versions"), "node")).startsWith("24.");
+  if (isNode24) {
+    if (!(mixedErr instanceof Error) || Reflect.get(mixedErr, "code") !== "ERR_INTERNAL_ASSERTION") return 14;
+  } else if (!(mixedErr instanceof TypeError) ||
+      Reflect.get(mixedErr, "code") !== "ERR_INVALID_ARG_VALUE" ||
+      mixedErr.message !== "The argument 'outputEncoding' cannot be changed from 'base64'. Received 'hex'") return 14;
+  if (typeof mixed.final("base64") !== "string") return 15;
+  const sameUtf8 = createCipheriv("aes-128-ctr", key, iv);
+  sameUtf8.update("ab", "utf8", "utf8");
+  sameUtf8.update("cd", "utf8", "utf-8");
+  sameUtf8.final("utf8");
+  return 0;
 }
 `;
 
@@ -1742,7 +1820,8 @@ export type NodeCoreSuiteCaseName =
   | "m3p4-node-sqlite"
   | "m3p5-compression"
   | "m3p5-stdio"
-  | "m3p5-crypto";
+  | "m3p5-crypto"
+  | "m3p5-crypto-typed";
 
 const typedEventsHelperId = "fixture:typed-events-helper";
 const capturedModuleFixtureId = "captured-fixture.mjs";
@@ -1966,6 +2045,13 @@ const coreCases: readonly {
     specifier: "./m3p5-crypto.ts",
     id: "fixture:m3p5-crypto",
     text: stripTypeScriptTypes(m3p5CryptoSource),
+    deps: [["node:crypto", runtime + "crypto-streams.ts"], ...streamDeps],
+  },
+  {
+    name: "m3p5-crypto-typed",
+    specifier: "./m3p5-crypto-typed.ts",
+    id: "fixture:m3p5-crypto-typed",
+    text: m3p5CryptoSource,
     deps: [["node:crypto", runtime + "crypto-streams.ts"], ...streamDeps],
   },
 ];
