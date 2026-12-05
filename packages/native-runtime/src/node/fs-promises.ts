@@ -1,5 +1,7 @@
 import sync, {
+  cpAsync,
   type Bytes,
+  type CopyOptions,
   type FileEncoding,
   type FileReadOptions,
   type Position,
@@ -36,7 +38,13 @@ export const rm = asPromise(sync.rmSync);
 export const unlink = asPromise(sync.unlinkSync);
 export const rename = asPromise(sync.renameSync);
 export const copyFile = asPromise(sync.copyFileSync);
-export const cp = asPromise(sync.cpSync);
+export function cp(
+  src: PathLike,
+  dest: PathLike,
+  options?: CopyOptions,
+): Promise<void> {
+  return cpAsync(src, dest, options);
+}
 export const link = asPromise(sync.linkSync);
 export const symlink = asPromise(sync.symlinkSync);
 export const readlink = asPromise(sync.readlinkSync);
