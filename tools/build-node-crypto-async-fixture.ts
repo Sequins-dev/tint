@@ -229,7 +229,7 @@ export async function run() {
       [],
       {
         nodeCrypto: "esm",
-        managedBytes: 33554432,
+        managedBytes: 67108864,
         allocationCapacity: 524288,
       },
     ),
