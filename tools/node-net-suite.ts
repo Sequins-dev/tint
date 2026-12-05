@@ -92,7 +92,6 @@ export async function run(): Promise<number> {
   if (family !== 6) return 4;
   const service = await lookupService("127.0.0.1", 80);
   if (!service.hostname || !service.service) return 5;
-
   // Argument validation
   let badOpts = false;
   try { new Resolver({ tries: 0 }); } catch (e: any) { badOpts = e?.code === "ERR_OUT_OF_RANGE"; }
@@ -293,12 +292,33 @@ export async function run(): Promise<number> {
     const c4 = once(tcpDns, "close"); tcpDns.close();
     await Promise.all([c1, c2, c3, c4]);
   }
+  let dnsErr;
+  try { await lookupAsync("nonexistent.invalid"); } catch (e) { dnsErr = e; }
+  if (
+    !dnsErr ||
+    dnsErr.code !== "ENOTFOUND" ||
+    dnsErr.errno !== -3008 ||
+    dnsErr.syscall !== "getaddrinfo" ||
+    dnsErr.hostname !== "nonexistent.invalid" ||
+    dnsErr.message !== "getaddrinfo ENOTFOUND nonexistent.invalid"
+  ) return 32;
   return 42;
 }
 `;
 
 export const m4p1NetSource = `
-import net, { createServer, connect, isIP } from "node:net";
+import net, {
+  createServer,
+  connect,
+  isIP,
+  getDefaultAutoSelectFamily,
+  setDefaultAutoSelectFamily,
+  getDefaultAutoSelectFamilyAttemptTimeout,
+  setDefaultAutoSelectFamilyAttemptTimeout,
+} from "node:net";
+import { get as httpGet, createServer as createHttpServer } from "node:http";
+import { setDefaultResultOrder } from "node:dns";
+import { lookup as lookupAsync } from "node:dns/promises";
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
 import { argv, pid } from "node:process";
@@ -350,12 +370,28 @@ export async function run(): Promise<number> {
   const duplicate = createServer();
   const occupied = new Promise(resolve => duplicate.once("error", resolve));
   duplicate.listen(endpoint.port, endpoint.address);
-  if ((await occupied).code !== "EADDRINUSE") return 5;
+  const occupiedErr = await occupied;
+  if (
+    occupiedErr.code !== "EADDRINUSE" ||
+    !(occupiedErr.errno < 0) ||
+    occupiedErr.syscall !== "listen" ||
+    occupiedErr.address !== endpoint.address ||
+    occupiedErr.port !== endpoint.port ||
+    occupiedErr.message !== "listen EADDRINUSE: address already in use " + endpoint.address + ":" + endpoint.port
+  ) return 5;
   const closed = once(owner, "close");
   owner.close();
   await closed;
   const refused = new Promise(resolve => connect(endpoint.port, endpoint.address).once("error", resolve));
-  if ((await refused).code !== "ECONNREFUSED") return 6;
+  const refusedErr = await refused;
+  if (
+    refusedErr.code !== "ECONNREFUSED" ||
+    !(refusedErr.errno < 0) ||
+    refusedErr.syscall !== "connect" ||
+    refusedErr.address !== endpoint.address ||
+    refusedErr.port !== endpoint.port ||
+    refusedErr.message !== "connect ECONNREFUSED " + endpoint.address + ":" + endpoint.port
+  ) return 6;
   // Right-sized TCP read chunks (no 64 KiB backing pinning) + scratch isolation + timeout refresh.
   let smallPeer;
   const acceptedSmall = new Promise(resolve => { smallPeer = resolve; });
@@ -372,27 +408,162 @@ export async function run(): Promise<number> {
   const chunk1Promise = once(smallClient, "data");
   peer.write("hi!");
   const [chunk1] = await chunk1Promise;
-  if (!Buffer.isBuffer(chunk1) || chunk1.length !== 3 || chunk1.buffer.byteLength !== 3 || chunk1.toString() !== "hi!") return 7;
+  if (!Buffer.isBuffer(chunk1) || chunk1.length !== 3 || chunk1.buffer.byteLength !== 3 || chunk1.toString() !== "hi!") return 21;
   chunk1[0] = 0x58;
   await new Promise(resolve => setTimeout(resolve, 35));
   const chunk2Promise = once(smallClient, "data");
   peer.write("ok");
   const [chunk2] = await chunk2Promise;
-  if (!Buffer.isBuffer(chunk2) || chunk2.length !== 2 || chunk2.buffer.byteLength !== 2 || chunk2.toString() !== "ok") return 8;
-  if (timeouts !== 0) return 9;
+  if (!Buffer.isBuffer(chunk2) || chunk2.length !== 2 || chunk2.buffer.byteLength !== 2 || chunk2.toString() !== "ok") return 22;
+  if (timeouts !== 0) return 23;
   await new Promise(resolve => setTimeout(resolve, 130));
-  if (timeouts !== 1) return 10;
+  if (timeouts !== 1) return 24;
   let disabledFires = 0;
   smallClient.setTimeout(35, () => { disabledFires++; });
   smallClient.setTimeout(0);
   await new Promise(resolve => setTimeout(resolve, 75));
-  if (disabledFires !== 0) return 11;
+  if (disabledFires !== 0) return 25;
   smallClient.destroy();
   peer.destroy();
   await smallClientClosed;
   const smallServerClosed = once(smallServer, "close");
   smallServer.close();
   await smallServerClosed;
+
+  // EADDRNOTAVAIL on listen(0, "10.255.255.1") omits port 0
+  const unavail = createServer();
+  const unavailErr = await new Promise(resolve => {
+    unavail.once("error", resolve);
+    unavail.listen(0, "10.255.255.1");
+  });
+  if (
+    unavailErr.code !== "EADDRNOTAVAIL" ||
+    !(unavailErr.errno < 0) ||
+    unavailErr.syscall !== "listen" ||
+    unavailErr.address !== "10.255.255.1" ||
+    unavailErr.port !== undefined ||
+    unavailErr.message !== "listen EADDRNOTAVAIL: address not available 10.255.255.1"
+  ) return 7;
+
+  // Unix connect ENOENT
+  const missingSock = "/tmp/tint-does-not-exist-" + pid + ".sock";
+  const enoentErr = await new Promise(resolve => connect(missingSock).once("error", resolve));
+  if (
+    enoentErr.code !== "ENOENT" ||
+    !(enoentErr.errno < 0) ||
+    enoentErr.syscall !== "connect" ||
+    enoentErr.address !== missingSock ||
+    enoentErr.port !== undefined ||
+    enoentErr.message !== "connect ENOENT " + missingSock
+  ) return 8;
+
+  // ENOTFOUND via net.connect and http.get carries errno -3008, syscall, hostname
+  const netNotFound = await new Promise(resolve => connect(80, "nonexistent.invalid").once("error", resolve));
+  if (
+    netNotFound.code !== "ENOTFOUND" ||
+    netNotFound.errno !== -3008 ||
+    netNotFound.syscall !== "getaddrinfo" ||
+    netNotFound.hostname !== "nonexistent.invalid" ||
+    netNotFound.message !== "getaddrinfo ENOTFOUND nonexistent.invalid"
+  ) return 9;
+  const httpNotFound = await new Promise(resolve => httpGet("http://nonexistent.invalid/").once("error", resolve));
+  if (
+    httpNotFound.code !== "ENOTFOUND" ||
+    httpNotFound.errno !== -3008 ||
+    httpNotFound.syscall !== "getaddrinfo" ||
+    httpNotFound.hostname !== "nonexistent.invalid" ||
+    httpNotFound.message !== "getaddrinfo ENOTFOUND nonexistent.invalid"
+  ) return 10;
+
+  // autoSelectFamily default getters/setters & clamping
+  const origAuto = getDefaultAutoSelectFamily();
+  const origTimeout = getDefaultAutoSelectFamilyAttemptTimeout();
+  if (origAuto !== true || origTimeout < 10) return 11;
+  setDefaultAutoSelectFamily(false);
+  if (getDefaultAutoSelectFamily() !== false) return 12;
+  setDefaultAutoSelectFamily(origAuto);
+  setDefaultAutoSelectFamilyAttemptTimeout(5);
+  if (getDefaultAutoSelectFamilyAttemptTimeout() !== 10) return 13;
+  setDefaultAutoSelectFamilyAttemptTimeout(origTimeout);
+
+  // localhost family fallback: 127.0.0.1 server + localhost client (net + http)
+  const localhostAddrs = await lookupAsync("localhost", { all: true });
+  const hasBothFamilies =
+    localhostAddrs.some(a => a.family === 4) && localhostAddrs.some(a => a.family === 6);
+  const v4Server = createServer(sock => { sock.on("error", () => {}); sock.end("v4"); });
+  v4Server.listen(0, "127.0.0.1");
+  await once(v4Server, "listening");
+  const v4Port = v4Server.address().port;
+  const attempts: string[] = [];
+  const v4Client = connect(v4Port, "localhost");
+  v4Client.on("connectionAttempt", (ip, p, fam) => attempts.push(ip + ":" + p + ":" + fam));
+  await once(v4Client, "connect");
+  if (v4Client.remoteAddress !== "127.0.0.1") return 14;
+  if (hasBothFamilies && (attempts.length === 0 || !Array.isArray(v4Client.autoSelectFamilyAttemptedAddresses))) return 15;
+  v4Client.destroy();
+
+  // family: 6 fails fast with plain error against 127.0.0.1-only server
+  if (hasBothFamilies) {
+    const f6 = connect({ port: v4Port, host: "localhost", family: 6 });
+    const f6Err = await new Promise(resolve => f6.once("error", resolve));
+    if (f6Err instanceof AggregateError || f6Err.code !== "ECONNREFUSED" || f6.autoSelectFamilyAttemptedAddresses !== undefined) return 16;
+    if (localhostAddrs[0].family === 6) {
+      const noAuto = connect({ port: v4Port, host: "localhost", autoSelectFamily: false });
+      const noAutoErr = await new Promise(resolve => noAuto.once("error", resolve));
+      if (noAutoErr instanceof AggregateError || noAutoErr.code !== "ECONNREFUSED") return 17;
+    }
+  }
+  const v4Closed = once(v4Server, "close");
+  v4Server.close();
+  await v4Closed;
+
+  // All-refused localhost yields AggregateError when localhost has multiple addresses
+  if (hasBothFamilies) {
+    const allRefused = connect(v4Port, "localhost");
+    const aggErr = await new Promise(resolve => allRefused.once("error", resolve));
+    if (
+      !(aggErr instanceof AggregateError) ||
+      aggErr.code !== "ECONNREFUSED" ||
+      aggErr.message !== "" ||
+      !Array.isArray(aggErr.errors) ||
+      aggErr.errors.length < 2
+    ) return 18;
+  }
+
+  // HTTP localhost against 127.0.0.1 server
+  const httpSrv = createHttpServer((_req, res) => res.end("local-http"));
+  httpSrv.listen(0, "127.0.0.1");
+  await once(httpSrv, "listening");
+  const httpReq = httpGet("http://localhost:" + httpSrv.address().port, { agent: false });
+  const [httpRes] = await once(httpReq, "response");
+  let httpBody = "";
+  httpRes.setEncoding("utf8");
+  for await (const chunk of httpRes) httpBody += chunk;
+  const httpClosed = once(httpSrv, "close");
+  httpSrv.close();
+  await httpClosed;
+  if (httpBody !== "local-http") return 19;
+
+  // ::1 server + localhost with ipv4first order still succeeds via fallback
+  if (hasBothFamilies) {
+    setDefaultResultOrder("ipv4first");
+    try {
+      const v6Server = createServer(sock => { sock.on("error", () => {}); sock.end("v6"); });
+      v6Server.listen(0, "::1");
+      await once(v6Server, "listening");
+      const v6Port = v6Server.address().port;
+      const v6Client = connect(v6Port, "localhost");
+      await once(v6Client, "connect");
+      if (v6Client.remoteAddress !== "::1") return 20;
+      v6Client.destroy();
+      const v6Closed = once(v6Server, "close");
+      v6Server.close();
+      await v6Closed;
+    } finally {
+      setDefaultResultOrder("verbatim");
+    }
+  }
+
   const unreferenced = createServer().unref().listen(0, "127.0.0.1");
   await once(unreferenced, "listening");
   return 42;
@@ -1043,6 +1214,7 @@ export const m4p2HttpUntypedSource = stripTypeScriptTypes(m4p2HttpTypedSource);
 export const m4p3UdpSource = `
 import dgram, { createSocket } from "node:dgram";
 import { once } from "node:events";
+import { Buffer } from "node:buffer";
 export async function run(): Promise<number> {
   if (dgram.createSocket !== createSocket) return 1;
   const server = createSocket("udp4");
@@ -1051,6 +1223,49 @@ export async function run(): Promise<number> {
   server.bind(0, "127.0.0.1");
   await listening;
   const endpoint = server.address();
+  // dgram EADDRINUSE
+  const dup = createSocket("udp4");
+  const dupErr = await new Promise(resolve => {
+    dup.once("error", resolve);
+    dup.bind(endpoint.port, endpoint.address);
+  });
+  if (
+    dupErr.code !== "EADDRINUSE" ||
+    !(dupErr.errno < 0) ||
+    dupErr.syscall !== "bind" ||
+    dupErr.address !== endpoint.address ||
+    dupErr.port !== endpoint.port ||
+    dupErr.message !== "bind EADDRINUSE " + endpoint.address + ":" + endpoint.port
+  ) return 7;
+  dup.close();
+  // dgram EADDRNOTAVAIL
+  const badBind = createSocket("udp4");
+  const badBindErr = await new Promise(resolve => {
+    badBind.once("error", resolve);
+    badBind.bind(0, "10.255.255.1");
+  });
+  if (
+    badBindErr.code !== "EADDRNOTAVAIL" ||
+    !(badBindErr.errno < 0) ||
+    badBindErr.syscall !== "bind" ||
+    badBindErr.address !== "10.255.255.1" ||
+    badBindErr.port !== undefined ||
+    badBindErr.message !== "bind EADDRNOTAVAIL 10.255.255.1"
+  ) return 8;
+  badBind.close();
+  // dgram EMSGSIZE
+  const msgSizeErr = await new Promise(resolve => {
+    server.send(Buffer.alloc(70000), endpoint.port, endpoint.address, resolve);
+  });
+  if (
+    !msgSizeErr ||
+    msgSizeErr.code !== "EMSGSIZE" ||
+    !(msgSizeErr.errno < 0) ||
+    msgSizeErr.syscall !== "send" ||
+    msgSizeErr.address !== endpoint.address ||
+    msgSizeErr.port !== endpoint.port ||
+    msgSizeErr.message !== "send EMSGSIZE " + endpoint.address + ":" + endpoint.port
+  ) return 9;
   const connected = once(client, "connect");
   client.connect(endpoint.port, endpoint.address);
   await connected;
@@ -1123,6 +1338,15 @@ export async function run(): Promise<number> {
   const untrusted = connect({ host: "127.0.0.1", port, servername: "localhost", cert: clientCert, key: clientKey });
   const [problem] = await once(untrusted, "error");
   if (!["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"].includes(problem.code)) return 4;
+  // TLS connect by "localhost" falls back to 127.0.0.1
+  const localTls = connect({ host: "localhost", port, servername: "localhost", ca, cert: clientCert, key: clientKey, ALPNProtocols: ["http/1.1"] });
+  let localData = "";
+  localTls.setEncoding("utf8");
+  localTls.on("data", chunk => { localData += chunk; });
+  const localDone = once(localTls, "close");
+  await once(localTls, "secureConnect");
+  await localDone;
+  if (localData !== "hello") return 5;
   const closed = once(server, "close");
   server.close();
   await closed;
@@ -1172,6 +1396,12 @@ export async function run(): Promise<number> {
   const error = once(canceled, "error");
   aborter.abort();
   if ((await error)[0].code !== "ABORT_ERR") return 4;
+  // HTTPS get by "localhost" falls back to 127.0.0.1
+  const localReq = get("https://localhost:" + address.port, { ca, agent: false });
+  const [localRes] = await once(localReq, "response");
+  let localBody = "";
+  for await (const chunk of localRes) localBody += chunk.toString();
+  if (localBody !== "GET:") return 5;
   agent.destroy();
   const closed = once(server, "close");
   server.close();
@@ -1567,7 +1797,14 @@ const netCases: readonly {
     id: "fixture:m4p1-net",
     text: m4p1NetSource,
     deps: [
-      ...nodeBuiltinDeps(["net", "buffer", "events"]),
+      ...nodeBuiltinDeps([
+        "net",
+        "http",
+        "dns",
+        "dns/promises",
+        "buffer",
+        "events",
+      ]),
       ["node:process", nodeProcessModule],
     ],
   },
@@ -1597,7 +1834,7 @@ const netCases: readonly {
     specifier: "./m4p3-udp.ts",
     id: "fixture:m4p3-udp",
     text: stripTypeScriptTypes(m4p3UdpSource),
-    deps: nodeBuiltinDeps(["dgram", "events"]),
+    deps: nodeBuiltinDeps(["dgram", "events", "buffer"]),
   },
   {
     name: "m4p3-tls",

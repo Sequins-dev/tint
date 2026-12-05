@@ -10,10 +10,15 @@ import {
   watch,
   type Watch,
 } from "./net-readiness.ts";
-import { invalidArgument } from "./coded-errors.ts";
-import { systemError } from "./fs-common.ts";
+import { codedError, invalidArgument } from "./coded-errors.ts";
 import { unlinkSync } from "./fs-sync.ts";
-import { netTurn, findAddresses, getDefaultResultOrder } from "./dns-core.ts";
+import {
+  netTurn,
+  findAddresses,
+  getDefaultResultOrder,
+  socketStatusError,
+  type Address as LookupAddress,
+} from "./dns-core.ts";
 import {
   ipVersion,
   networkNumber,
@@ -39,12 +44,16 @@ interface Endpoint {
   family: number;
   backlog: number;
   ipv6Only: boolean;
+  autoSelectFamily: boolean | undefined;
+  autoSelectFamilyAttemptTimeout: number | undefined;
 }
 interface SocketOptions extends DuplexOptions {
   noDelay?: boolean;
   keepAlive?: boolean;
   keepAliveInitialDelay?: number;
   timeout?: number;
+  autoSelectFamily?: boolean;
+  autoSelectFamilyAttemptTimeout?: number;
 }
 interface ServerOptions {
   allowHalfOpen?: boolean;
@@ -78,6 +87,61 @@ function portNumber(value: unknown): number {
     return invalidPort(value);
   return port;
 }
+let defaultAutoSelectFamily = true;
+let defaultAutoSelectFamilyAttemptTimeout = 250;
+
+function normalizeAttemptTimeout(value: unknown, name: string): number {
+  if (typeof value !== "number") throw invalidArgument(name, "a number", value);
+  if (!Number.isInteger(value) || value < 1)
+    throw codedError(
+      new RangeError(
+        'The value of "' +
+          name +
+          '" is out of range. It must be >= 1. Received ' +
+          String(value),
+      ),
+      "ERR_OUT_OF_RANGE",
+    );
+  return value < 10 ? 10 : value;
+}
+export function getDefaultAutoSelectFamily(): boolean {
+  return defaultAutoSelectFamily;
+}
+export function setDefaultAutoSelectFamily(value: unknown): void {
+  if (typeof value !== "boolean")
+    throw invalidArgument("value", "a boolean", value);
+  defaultAutoSelectFamily = value;
+}
+export function getDefaultAutoSelectFamilyAttemptTimeout(): number {
+  return defaultAutoSelectFamilyAttemptTimeout;
+}
+export function setDefaultAutoSelectFamilyAttemptTimeout(value: unknown): void {
+  defaultAutoSelectFamilyAttemptTimeout = normalizeAttemptTimeout(
+    value,
+    "value",
+  );
+}
+function interleaveAddresses(
+  entries: readonly LookupAddress[],
+): LookupAddress[] {
+  const first = entries[0];
+  if (first === undefined) return [];
+  const primary: LookupAddress[] = [];
+  const secondary: LookupAddress[] = [];
+  for (const entry of entries) {
+    if (entry.family === first.family) primary.push(entry);
+    else secondary.push(entry);
+  }
+  const ordered: LookupAddress[] = [];
+  const max = Math.max(primary.length, secondary.length);
+  for (let i = 0; i < max; i++) {
+    const a = primary[i];
+    if (a !== undefined) ordered.push(a);
+    const b = secondary[i];
+    if (b !== undefined) ordered.push(b);
+  }
+  return ordered;
+}
 function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
   if (first !== null && typeof first === "object") {
     const path = property(first, "path");
@@ -85,6 +149,8 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
     const port = property(first, "port");
     const family = property(first, "family") ?? 0;
     const backlog = property(first, "backlog") ?? 511;
+    const autoSelectFamily = property(first, "autoSelectFamily");
+    const rawAttemptTimeout = property(first, "autoSelectFamilyAttemptTimeout");
     if (path !== undefined && typeof path !== "string")
       throw invalidArgument("path", "a string", path);
     if (host !== undefined && typeof host !== "string")
@@ -93,6 +159,15 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
       throw invalidArgument("family", "0, 4, or 6", family);
     if (typeof backlog !== "number" || !Number.isInteger(backlog))
       throw invalidArgument("backlog", "an integer", backlog);
+    if (autoSelectFamily !== undefined && typeof autoSelectFamily !== "boolean")
+      throw invalidArgument("autoSelectFamily", "a boolean", autoSelectFamily);
+    const autoSelectFamilyAttemptTimeout =
+      rawAttemptTimeout === undefined
+        ? undefined
+        : normalizeAttemptTimeout(
+            rawAttemptTimeout,
+            "autoSelectFamilyAttemptTimeout",
+          );
     return {
       path,
       host,
@@ -100,6 +175,8 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
       family,
       backlog,
       ipv6Only: property(first, "ipv6Only") === true,
+      autoSelectFamily,
+      autoSelectFamilyAttemptTimeout,
     };
   }
   if (
@@ -113,6 +190,8 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
       family: 0,
       backlog: typeof second === "number" ? second : 511,
       ipv6Only: false,
+      autoSelectFamily: undefined,
+      autoSelectFamilyAttemptTimeout: undefined,
     };
   if (first === undefined || typeof first === "function") first = 0;
   return {
@@ -127,6 +206,8 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
           ? second
           : 511,
     ipv6Only: false,
+    autoSelectFamily: undefined,
+    autoSelectFamilyAttemptTimeout: undefined,
   };
 }
 function listener(value: unknown): Listener | undefined {
@@ -134,17 +215,16 @@ function listener(value: unknown): Listener | undefined {
     ? (...args): unknown => value(...args)
     : undefined;
 }
-function resolved(
-  config: Endpoint,
-  server: boolean,
-): { address: string; family: number } {
+function resolvedAll(config: Endpoint, server: boolean): LookupAddress[] {
   const path = config.path;
-  if (path !== undefined) return { address: path, family: 0 };
+  if (path !== undefined) return [{ address: path, family: 0 }];
   if (server && config.host === undefined)
-    return {
-      address: config.family === 4 ? "0.0.0.0" : "::",
-      family: config.family === 4 ? 4 : 6,
-    };
+    return [
+      {
+        address: config.family === 4 ? "0.0.0.0" : "::",
+        family: config.family === 4 ? 4 : 6,
+      },
+    ];
   const host = config.host ?? "localhost";
   const entries = findAddresses(
     host,
@@ -152,12 +232,27 @@ function resolved(
     0,
     getDefaultResultOrder(),
   );
-  const address = entries[0];
-  if (address === undefined)
+  if (entries.length === 0)
     throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
+      errno: -3008,
       code: "ENOTFOUND",
+      syscall: "getaddrinfo",
       hostname: host,
     });
+  return entries;
+}
+function resolved(config: Endpoint, server: boolean): LookupAddress {
+  const entries = resolvedAll(config, server);
+  const address = entries[0];
+  if (address === undefined) {
+    const host = config.host ?? "localhost";
+    throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
+      errno: -3008,
+      code: "ENOTFOUND",
+      syscall: "getaddrinfo",
+      hostname: host,
+    });
+  }
   return address;
 }
 function addressOf(fd: number, peer: boolean): Address | undefined {
@@ -180,38 +275,19 @@ function netError(
   syscall: string,
   address?: string,
   port?: number,
+  withDescription = false,
 ): Error {
-  let code = "";
-  for (const name of ["EADDRINUSE", "ECONNREFUSED", "ECONNRESET", "EPIPE"]) {
-    if (status === networkNumber(name)) {
-      code = name;
-      break;
-    }
-  }
-  const error =
-    code === ""
-      ? systemError(status, syscall)
-      : Object.assign(
-          new Error(
-            syscall +
-              " " +
-              code +
-              (address === undefined ? "" : " " + address) +
-              (port === undefined ? "" : ":" + String(port)),
-          ),
-          { code, errno: status, syscall },
-        );
-  if (address !== undefined) Object.assign(error, { address });
-  if (port !== undefined) Object.assign(error, { port });
-  return error;
+  return socketStatusError(status, syscall, address, port, withDescription);
 }
 function requireStatus(
   status: number,
   syscall: string,
   address?: string,
   port?: number,
+  withDescription = false,
 ): number {
-  if (status < 0) throw netError(status, syscall, address, port);
+  if (status < 0)
+    throw netError(status, syscall, address, port, withDescription);
   return status;
 }
 export function isIP(value: unknown): number {
@@ -230,6 +306,13 @@ interface PendingWrite {
   offset: number;
   done: Completion;
 }
+interface ConnectAttempt {
+  readonly address: string;
+  readonly family: number;
+  fd: number;
+  watch: Watch | undefined;
+  finished: boolean;
+}
 export class Socket extends Duplex {
   #fd = -1;
   #watch: Watch | undefined = undefined;
@@ -240,13 +323,20 @@ export class Socket extends Duplex {
   #ready = false;
   #write: PendingWrite | undefined = undefined;
   #final: Completion | undefined = undefined;
-  #destination: { address: string; family: number } | undefined = undefined;
+  #destination: LookupAddress | undefined = undefined;
   #port = 0;
   #local: Address | undefined = undefined;
   #remote: Address | undefined = undefined;
   #noDelay: boolean;
   #keepAlive: boolean;
   #keepAliveDelay: number;
+  #autoSelectFamily: boolean | undefined;
+  #autoSelectFamilyAttemptTimeout: number | undefined;
+  #attempts: ConnectAttempt[] = [];
+  #attemptQueue: LookupAddress[] = [];
+  #attemptErrors: Error[] = [];
+  #attemptTimer: TintTimerHandle | undefined = undefined;
+  #attemptTimeout = 0;
   #timer: TintTimerHandle | undefined = undefined;
   #timerTimeout = 0;
   timeout = 0;
@@ -254,11 +344,20 @@ export class Socket extends Duplex {
   pending = true;
   bytesRead = 0;
   bytesWritten = 0;
+  autoSelectFamilyAttemptedAddresses: string[] | undefined = undefined;
   constructor(options: SocketOptions = {}) {
     super({ ...options, allowHalfOpen: options.allowHalfOpen === true });
     this.#noDelay = options.noDelay === true;
     this.#keepAlive = options.keepAlive === true;
     this.#keepAliveDelay = options.keepAliveInitialDelay ?? 0;
+    this.#autoSelectFamily = options.autoSelectFamily;
+    this.#autoSelectFamilyAttemptTimeout =
+      options.autoSelectFamilyAttemptTimeout === undefined
+        ? undefined
+        : normalizeAttemptTimeout(
+            options.autoSelectFamilyAttemptTimeout,
+            "autoSelectFamilyAttemptTimeout",
+          );
     if (options.timeout !== undefined) this.setTimeout(options.timeout);
   }
   get readyState(): string {
@@ -306,40 +405,66 @@ export class Socket extends Duplex {
     netTurn(() => {
       if (this.destroyed) return;
       try {
-        let destination: { address: string; family: number };
+        let entries: LookupAddress[];
         const host = config.host ?? "localhost";
         const needsLookup = config.path === undefined && isIP(host) === 0;
         try {
-          destination = resolved(config, false);
+          entries = resolvedAll(config, false);
         } catch (error) {
           if (needsLookup)
             this.emit("lookup", error, undefined, undefined, host);
           throw error;
         }
+        const firstEntry = entries[0];
+        if (firstEntry === undefined)
+          throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
+            errno: -3008,
+            code: "ENOTFOUND",
+            syscall: "getaddrinfo",
+            hostname: host,
+          });
         if (needsLookup)
           this.emit(
             "lookup",
             null,
-            destination.address,
-            destination.family,
+            firstEntry.address,
+            firstEntry.family,
             host,
           );
         if (this.destroyed) return;
-        this.#destination = destination;
         this.#port = config.port;
-        this.#fd = requireStatus(socketOpen(destination.family), "socket");
+        const useAutoSelect =
+          needsLookup &&
+          config.family === 0 &&
+          (config.autoSelectFamily ??
+            this.#autoSelectFamily ??
+            defaultAutoSelectFamily) &&
+          entries.length > 1;
+        if (useAutoSelect) {
+          this.autoSelectFamilyAttemptedAddresses = [];
+          this.#attemptQueue = interleaveAddresses(entries);
+          this.#attemptErrors = [];
+          this.#attemptTimeout =
+            config.autoSelectFamilyAttemptTimeout ??
+            this.#autoSelectFamilyAttemptTimeout ??
+            defaultAutoSelectFamilyAttemptTimeout;
+          this.#startNextAttempt();
+          return;
+        }
+        this.#destination = firstEntry;
+        this.#fd = requireStatus(socketOpen(firstEntry.family), "socket");
         const result = socketAddressAction(
           this.#fd,
-          destination.address,
+          firstEntry.address,
           config.port,
-          destination.family,
+          firstEntry.family,
           false,
         );
         if (result !== progress && result !== already && result !== connected)
           requireStatus(
             result,
             "connect",
-            destination.address,
+            firstEntry.address,
             config.path === undefined ? config.port : undefined,
           );
         this.#register();
@@ -349,6 +474,142 @@ export class Socket extends Duplex {
       }
     });
     return this;
+  }
+  #clearAttemptTimer(): void {
+    if (this.#attemptTimer !== undefined) {
+      clearTimeout(this.#attemptTimer);
+      this.#attemptTimer = undefined;
+    }
+  }
+  #closeAttempts(keep?: ConnectAttempt): void {
+    this.#clearAttemptTimer();
+    for (const attempt of this.#attempts) {
+      attempt.finished = true;
+      attempt.watch?.close();
+      attempt.watch = undefined;
+      if (attempt !== keep && attempt.fd >= 0) {
+        socketClose(attempt.fd);
+        attempt.fd = -1;
+      }
+    }
+    this.#attempts = [];
+    this.#attemptQueue = [];
+  }
+  #finishAllAttemptsFailed(): void {
+    this.#clearAttemptTimer();
+    const errors = this.#attemptErrors;
+    this.#attemptErrors = [];
+    this.#attempts = [];
+    const firstError = errors[0];
+    if (errors.length === 1 && firstError !== undefined) {
+      this.destroy(firstError);
+      return;
+    }
+    const firstCode =
+      firstError !== undefined ? Reflect.get(firstError, "code") : undefined;
+    const sameCode =
+      typeof firstCode === "string" &&
+      errors.every((item) => Reflect.get(item, "code") === firstCode);
+    const aggregate = new AggregateError(errors, "");
+    if (sameCode) Object.assign(aggregate, { code: firstCode });
+    this.destroy(aggregate);
+  }
+  #startNextAttempt(): void {
+    if (this.destroyed || !this.connecting) return;
+    this.#clearAttemptTimer();
+    const next = this.#attemptQueue.shift();
+    if (next === undefined) {
+      if (this.#attempts.every((attempt) => attempt.finished))
+        this.#finishAllAttemptsFailed();
+      return;
+    }
+    const { address, family } = next;
+    this.autoSelectFamilyAttemptedAddresses?.push(
+      address + ":" + String(this.#port),
+    );
+    this.emit("connectionAttempt", address, this.#port, family);
+    if (this.destroyed || !this.connecting) return;
+    const fd = socketOpen(family);
+    if (fd < 0) {
+      const err = netError(fd, "socket");
+      this.#attemptErrors.push(err);
+      this.emit("connectionAttemptFailed", address, this.#port, family, err);
+      this.#startNextAttempt();
+      return;
+    }
+    const result = socketAddressAction(fd, address, this.#port, family, false);
+    if (result === 0 || result === connected) {
+      this.#closeAttempts();
+      this.#fd = fd;
+      this.#destination = next;
+      this.#register();
+      this.#established(true);
+      return;
+    }
+    if (result !== progress && result !== already) {
+      socketClose(fd);
+      const err = netError(result, "connect", address, this.#port);
+      this.#attemptErrors.push(err);
+      this.emit("connectionAttemptFailed", address, this.#port, family, err);
+      this.#startNextAttempt();
+      return;
+    }
+    const attempt: ConnectAttempt = {
+      address,
+      family,
+      fd,
+      watch: undefined,
+      finished: false,
+    };
+    this.#attempts.push(attempt);
+    attempt.watch = watch(fd, writeReady, () => this.#attemptReady(attempt));
+    if (!this.#reference) attempt.watch.unref();
+    if (this.#attemptQueue.length > 0) {
+      this.#attemptTimer = setTimeout(() => {
+        this.#attemptTimer = undefined;
+        if (attempt.finished || this.destroyed || !this.connecting) return;
+        this.emit("connectionAttemptTimeout", address, this.#port, family);
+        this.#startNextAttempt();
+      }, this.#attemptTimeout);
+      if (!this.#reference) this.#attemptTimer.unref();
+    }
+  }
+  #attemptReady(attempt: ConnectAttempt): void {
+    if (attempt.finished || this.destroyed || !this.connecting) return;
+    const result = socketError(attempt.fd);
+    if (result === progress || result === already) return;
+    attempt.finished = true;
+    attempt.watch?.close();
+    attempt.watch = undefined;
+    if (result === 0 || result === connected) {
+      const winnerFd = attempt.fd;
+      attempt.fd = -1;
+      this.#closeAttempts(attempt);
+      this.#fd = winnerFd;
+      this.#destination = {
+        address: attempt.address,
+        family: attempt.family,
+      };
+      this.#register();
+      this.#established(true);
+      return;
+    }
+    if (attempt.fd >= 0) {
+      socketClose(attempt.fd);
+      attempt.fd = -1;
+    }
+    const err = netError(result, "connect", attempt.address, this.#port);
+    this.#attemptErrors.push(err);
+    this.emit(
+      "connectionAttemptFailed",
+      attempt.address,
+      this.#port,
+      attempt.family,
+      err,
+    );
+    if (this.#attemptQueue.length > 0) this.#startNextAttempt();
+    else if (this.#attempts.every((item) => item.finished))
+      this.#finishAllAttemptsFailed();
   }
   /** Takes ownership of an accepted descriptor before publishing the socket. */
   _accept(fd: number): void {
@@ -495,6 +756,7 @@ export class Socket extends Duplex {
     this.#ready = false;
     this.#write = undefined;
     this.#final = undefined;
+    this.#closeAttempts();
     if (this.#timer !== undefined) {
       clearTimeout(this.#timer);
       this.#timer = undefined;
@@ -571,11 +833,15 @@ export class Socket extends Duplex {
   ref(): Socket {
     this.#reference = true;
     this.#watch?.ref();
+    for (const attempt of this.#attempts) attempt.watch?.ref();
+    this.#attemptTimer?.ref();
     return this;
   }
   unref(): Socket {
     this.#reference = false;
     this.#watch?.unref();
+    for (const attempt of this.#attempts) attempt.watch?.unref();
+    this.#attemptTimer?.unref();
     return this;
   }
 }
@@ -651,6 +917,7 @@ export class Server extends EventEmitter {
           "listen",
           target.address,
           port,
+          true,
         );
         bound = true;
         requireStatus(
@@ -658,6 +925,7 @@ export class Server extends EventEmitter {
           "listen",
           target.address,
           port,
+          true,
         );
         this.#watch = watch(fd, readReady, (_ready) => this.#accept());
         if (!this.#reference) this.#watch.unref();
@@ -794,6 +1062,11 @@ export function connect(
   const delay = property(first, "keepAliveInitialDelay");
   const timeout = property(first, "timeout");
   const highWaterMark = property(first, "highWaterMark");
+  const autoSelectFamily = property(first, "autoSelectFamily");
+  const autoSelectFamilyAttemptTimeout = property(
+    first,
+    "autoSelectFamilyAttemptTimeout",
+  );
   const options =
     first !== null && typeof first === "object"
       ? {
@@ -802,6 +1075,12 @@ export function connect(
             : {}),
           ...(typeof timeout === "number" ? { timeout } : {}),
           ...(typeof highWaterMark === "number" ? { highWaterMark } : {}),
+          ...(typeof autoSelectFamily === "boolean"
+            ? { autoSelectFamily }
+            : {}),
+          ...(typeof autoSelectFamilyAttemptTimeout === "number"
+            ? { autoSelectFamilyAttemptTimeout }
+            : {}),
           allowHalfOpen: property(first, "allowHalfOpen") === true,
           noDelay: property(first, "noDelay") === true,
           keepAlive: property(first, "keepAlive") === true,
@@ -869,5 +1148,9 @@ const net = {
   isIP,
   isIPv4,
   isIPv6,
+  getDefaultAutoSelectFamily,
+  setDefaultAutoSelectFamily,
+  getDefaultAutoSelectFamilyAttemptTimeout,
+  setDefaultAutoSelectFamilyAttemptTimeout,
 };
 export { net as default };

@@ -12,6 +12,8 @@ declare module "node:net" {
     keepAlive?: boolean;
     keepAliveInitialDelay?: number;
     timeout?: number;
+    autoSelectFamily?: boolean;
+    autoSelectFamilyAttemptTimeout?: number;
   }
   export interface TcpSocketConnectOpts extends SocketConstructorOpts {
     port: number;
@@ -59,6 +61,7 @@ declare module "node:net" {
     readonly remotePort: number | undefined;
     readonly remoteFamily: "IPv4" | "IPv6" | undefined;
     readonly timeout: number;
+    readonly autoSelectFamilyAttemptedAddresses: string[] | undefined;
     connect(options: SocketConnectOpts, callback?: () => void): this;
     connect(
       port: number,
@@ -89,6 +92,19 @@ declare module "node:net" {
     on(event: "error", listener: (error: Error) => void): this;
     on(event: "close", listener: (hadError: boolean) => void): this;
     on(event: "close", listener: () => void): this;
+    on(
+      event: "connectionAttempt" | "connectionAttemptTimeout",
+      listener: (ip: string, port: number, family: number) => void,
+    ): this;
+    on(
+      event: "connectionAttemptFailed",
+      listener: (
+        ip: string,
+        port: number,
+        family: number,
+        error: Error,
+      ) => void,
+    ): this;
   }
   export class Server<
     Events extends Record<keyof Events, unknown[]> = {},
@@ -137,6 +153,10 @@ declare module "node:net" {
   export function isIP(input: unknown): 0 | 4 | 6;
   export function isIPv4(input: unknown): boolean;
   export function isIPv6(input: unknown): boolean;
+  export function getDefaultAutoSelectFamily(): boolean;
+  export function setDefaultAutoSelectFamily(value: boolean): void;
+  export function getDefaultAutoSelectFamilyAttemptTimeout(): number;
+  export function setDefaultAutoSelectFamilyAttemptTimeout(value: number): void;
   export class SocketAddress {
     constructor(options?: {
       address?: string;

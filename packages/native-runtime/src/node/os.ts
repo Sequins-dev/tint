@@ -40,235 +40,178 @@ export const interfaceUp = 0x1,
 export const familyUnknown = 0,
   familyIPv4 = 4,
   familyIPv6 = 6;
+export interface UvErrnoInfo {
+  readonly code: string;
+  readonly description: string;
+}
 /** libuv's Unix status translation negates positive POSIX errno values.
  * Use the target's errno numbers and libuv's locale-independent descriptions
  * (Node 24.12.0 getSystemErrorMap on Darwin and Linux). */
-export function passwdError(status: number, linux: boolean): NativeSystemError {
-  const call = "uv_os_get_passwd";
-  const errno = status === 0 ? 2 : status;
+export function uvErrno(errno: number, linux: boolean): UvErrnoInfo {
   if (errno === (linux ? 0 : 79))
-    return systemError(
-      call,
-      -errno,
-      "EFTYPE",
-      "inappropriate file type or format",
-    );
+    return {
+      code: "EFTYPE",
+      description: "inappropriate file type or format",
+    };
   if (errno === (linux ? 64 : 0))
-    return systemError(call, -errno, "ENONET", "machine is not on the network");
+    return { code: "ENONET", description: "machine is not on the network" };
   if (errno === (linux ? 121 : 0))
-    return systemError(call, -errno, "EREMOTEIO", "remote I/O error");
+    return { code: "EREMOTEIO", description: "remote I/O error" };
   if (errno === (linux ? 49 : 0))
-    return systemError(call, -errno, "EUNATCH", "protocol driver not attached");
+    return { code: "EUNATCH", description: "protocol driver not attached" };
   if (errno === 1)
-    return systemError(call, -errno, "EPERM", "operation not permitted");
+    return { code: "EPERM", description: "operation not permitted" };
   if (errno === 2)
-    return systemError(call, -errno, "ENOENT", "no such file or directory");
-  if (errno === 3) return systemError(call, -errno, "ESRCH", "no such process");
+    return { code: "ENOENT", description: "no such file or directory" };
+  if (errno === 3) return { code: "ESRCH", description: "no such process" };
   if (errno === 4)
-    return systemError(call, -errno, "EINTR", "interrupted system call");
-  if (errno === 5) return systemError(call, -errno, "EIO", "i/o error");
+    return { code: "EINTR", description: "interrupted system call" };
+  if (errno === 5) return { code: "EIO", description: "i/o error" };
   if (errno === 6)
-    return systemError(call, -errno, "ENXIO", "no such device or address");
+    return { code: "ENXIO", description: "no such device or address" };
   if (errno === 7)
-    return systemError(call, -errno, "E2BIG", "argument list too long");
-  if (errno === 8)
-    return systemError(call, -errno, "ENOEXEC", "exec format error");
-  if (errno === 9)
-    return systemError(call, -errno, "EBADF", "bad file descriptor");
+    return { code: "E2BIG", description: "argument list too long" };
+  if (errno === 8) return { code: "ENOEXEC", description: "exec format error" };
+  if (errno === 9) return { code: "EBADF", description: "bad file descriptor" };
   if (errno === (linux ? 11 : 35))
-    return systemError(
-      call,
-      -errno,
-      "EAGAIN",
-      "resource temporarily unavailable",
-    );
-  if (errno === 12)
-    return systemError(call, -errno, "ENOMEM", "not enough memory");
-  if (errno === 13)
-    return systemError(call, -errno, "EACCES", "permission denied");
+    return { code: "EAGAIN", description: "resource temporarily unavailable" };
+  if (errno === (linux ? 115 : 36))
+    return { code: "EINPROGRESS", description: "operation now in progress" };
+  if (errno === 12) return { code: "ENOMEM", description: "not enough memory" };
+  if (errno === 13) return { code: "EACCES", description: "permission denied" };
   if (errno === 14)
-    return systemError(
-      call,
-      -errno,
-      "EFAULT",
-      "bad address in system call argument",
-    );
+    return {
+      code: "EFAULT",
+      description: "bad address in system call argument",
+    };
   if (errno === 16)
-    return systemError(call, -errno, "EBUSY", "resource busy or locked");
+    return { code: "EBUSY", description: "resource busy or locked" };
   if (errno === 17)
-    return systemError(call, -errno, "EEXIST", "file already exists");
+    return { code: "EEXIST", description: "file already exists" };
   if (errno === 18)
-    return systemError(
-      call,
-      -errno,
-      "EXDEV",
-      "cross-device link not permitted",
-    );
-  if (errno === 19)
-    return systemError(call, -errno, "ENODEV", "no such device");
-  if (errno === 20)
-    return systemError(call, -errno, "ENOTDIR", "not a directory");
+    return { code: "EXDEV", description: "cross-device link not permitted" };
+  if (errno === 19) return { code: "ENODEV", description: "no such device" };
+  if (errno === 20) return { code: "ENOTDIR", description: "not a directory" };
   if (errno === 21)
-    return systemError(
-      call,
-      -errno,
-      "EISDIR",
-      "illegal operation on a directory",
-    );
-  if (errno === 22)
-    return systemError(call, -errno, "EINVAL", "invalid argument");
+    return { code: "EISDIR", description: "illegal operation on a directory" };
+  if (errno === 22) return { code: "EINVAL", description: "invalid argument" };
   if (errno === 23)
-    return systemError(call, -errno, "ENFILE", "file table overflow");
+    return { code: "ENFILE", description: "file table overflow" };
   if (errno === 24)
-    return systemError(call, -errno, "EMFILE", "too many open files");
+    return { code: "EMFILE", description: "too many open files" };
   if (errno === 25)
-    return systemError(
-      call,
-      -errno,
-      "ENOTTY",
-      "inappropriate ioctl for device",
-    );
+    return { code: "ENOTTY", description: "inappropriate ioctl for device" };
   if (errno === 26)
-    return systemError(call, -errno, "ETXTBSY", "text file is busy");
-  if (errno === 27) return systemError(call, -errno, "EFBIG", "file too large");
+    return { code: "ETXTBSY", description: "text file is busy" };
+  if (errno === 27) return { code: "EFBIG", description: "file too large" };
   if (errno === 28)
-    return systemError(call, -errno, "ENOSPC", "no space left on device");
-  if (errno === 29) return systemError(call, -errno, "ESPIPE", "invalid seek");
+    return { code: "ENOSPC", description: "no space left on device" };
+  if (errno === 29) return { code: "ESPIPE", description: "invalid seek" };
   if (errno === 30)
-    return systemError(call, -errno, "EROFS", "read-only file system");
-  if (errno === 31)
-    return systemError(call, -errno, "EMLINK", "too many links");
-  if (errno === 32) return systemError(call, -errno, "EPIPE", "broken pipe");
-  if (errno === 34)
-    return systemError(call, -errno, "ERANGE", "result too large");
+    return { code: "EROFS", description: "read-only file system" };
+  if (errno === 31) return { code: "EMLINK", description: "too many links" };
+  if (errno === 32) return { code: "EPIPE", description: "broken pipe" };
+  if (errno === 34) return { code: "ERANGE", description: "result too large" };
   if (errno === (linux ? 36 : 63))
-    return systemError(call, -errno, "ENAMETOOLONG", "name too long");
+    return { code: "ENAMETOOLONG", description: "name too long" };
   if (errno === (linux ? 114 : 37))
-    return systemError(
-      call,
-      -errno,
-      "EALREADY",
-      "connection already in progress",
-    );
+    return { code: "EALREADY", description: "connection already in progress" };
   if (errno === (linux ? 38 : 78))
-    return systemError(call, -errno, "ENOSYS", "function not implemented");
+    return { code: "ENOSYS", description: "function not implemented" };
   if (errno === (linux ? 88 : 38))
-    return systemError(
-      call,
-      -errno,
-      "ENOTSOCK",
-      "socket operation on non-socket",
-    );
+    return { code: "ENOTSOCK", description: "socket operation on non-socket" };
   if (errno === (linux ? 89 : 39))
-    return systemError(
-      call,
-      -errno,
-      "EDESTADDRREQ",
-      "destination address required",
-    );
+    return {
+      code: "EDESTADDRREQ",
+      description: "destination address required",
+    };
   if (errno === (linux ? 39 : 66))
-    return systemError(call, -errno, "ENOTEMPTY", "directory not empty");
+    return { code: "ENOTEMPTY", description: "directory not empty" };
   if (errno === (linux ? 40 : 62))
-    return systemError(
-      call,
-      -errno,
-      "ELOOP",
-      "too many symbolic links encountered",
-    );
+    return {
+      code: "ELOOP",
+      description: "too many symbolic links encountered",
+    };
   if (errno === (linux ? 90 : 40))
-    return systemError(call, -errno, "EMSGSIZE", "message too long");
+    return { code: "EMSGSIZE", description: "message too long" };
   if (errno === (linux ? 91 : 41))
-    return systemError(
-      call,
-      -errno,
-      "EPROTOTYPE",
-      "protocol wrong type for socket",
-    );
+    return {
+      code: "EPROTOTYPE",
+      description: "protocol wrong type for socket",
+    };
   if (errno === (linux ? 92 : 42))
-    return systemError(call, -errno, "ENOPROTOOPT", "protocol not available");
+    return { code: "ENOPROTOOPT", description: "protocol not available" };
   if (errno === (linux ? 93 : 43))
-    return systemError(
-      call,
-      -errno,
-      "EPROTONOSUPPORT",
-      "protocol not supported",
-    );
+    return { code: "EPROTONOSUPPORT", description: "protocol not supported" };
   if (errno === (linux ? 94 : 44))
-    return systemError(
-      call,
-      -errno,
-      "ESOCKTNOSUPPORT",
-      "socket type not supported",
-    );
+    return {
+      code: "ESOCKTNOSUPPORT",
+      description: "socket type not supported",
+    };
   if (errno === (linux ? 95 : 45))
-    return systemError(
-      call,
-      -errno,
-      "ENOTSUP",
-      "operation not supported on socket",
-    );
+    return {
+      code: "ENOTSUP",
+      description: "operation not supported on socket",
+    };
   if (errno === (linux ? 97 : 47))
-    return systemError(
-      call,
-      -errno,
-      "EAFNOSUPPORT",
-      "address family not supported",
-    );
+    return {
+      code: "EAFNOSUPPORT",
+      description: "address family not supported",
+    };
   if (errno === (linux ? 98 : 48))
-    return systemError(call, -errno, "EADDRINUSE", "address already in use");
+    return { code: "EADDRINUSE", description: "address already in use" };
   if (errno === (linux ? 99 : 49))
-    return systemError(call, -errno, "EADDRNOTAVAIL", "address not available");
+    return { code: "EADDRNOTAVAIL", description: "address not available" };
   if (errno === (linux ? 100 : 50))
-    return systemError(call, -errno, "ENETDOWN", "network is down");
+    return { code: "ENETDOWN", description: "network is down" };
   if (errno === (linux ? 101 : 51))
-    return systemError(call, -errno, "ENETUNREACH", "network is unreachable");
+    return { code: "ENETUNREACH", description: "network is unreachable" };
   if (errno === (linux ? 103 : 53))
-    return systemError(
-      call,
-      -errno,
-      "ECONNABORTED",
-      "software caused connection abort",
-    );
+    return {
+      code: "ECONNABORTED",
+      description: "software caused connection abort",
+    };
   if (errno === (linux ? 104 : 54))
-    return systemError(call, -errno, "ECONNRESET", "connection reset by peer");
+    return { code: "ECONNRESET", description: "connection reset by peer" };
   if (errno === (linux ? 105 : 55))
-    return systemError(call, -errno, "ENOBUFS", "no buffer space available");
+    return { code: "ENOBUFS", description: "no buffer space available" };
   if (errno === (linux ? 106 : 56))
-    return systemError(call, -errno, "EISCONN", "socket is already connected");
+    return { code: "EISCONN", description: "socket is already connected" };
   if (errno === (linux ? 107 : 57))
-    return systemError(call, -errno, "ENOTCONN", "socket is not connected");
+    return { code: "ENOTCONN", description: "socket is not connected" };
   if (errno === (linux ? 108 : 58))
-    return systemError(
-      call,
-      -errno,
-      "ESHUTDOWN",
-      "cannot send after transport endpoint shutdown",
-    );
+    return {
+      code: "ESHUTDOWN",
+      description: "cannot send after transport endpoint shutdown",
+    };
   if (errno === (linux ? 110 : 60))
-    return systemError(call, -errno, "ETIMEDOUT", "connection timed out");
+    return { code: "ETIMEDOUT", description: "connection timed out" };
   if (errno === (linux ? 111 : 61))
-    return systemError(call, -errno, "ECONNREFUSED", "connection refused");
+    return { code: "ECONNREFUSED", description: "connection refused" };
   if (errno === (linux ? 61 : 96))
-    return systemError(call, -errno, "ENODATA", "no data available");
+    return { code: "ENODATA", description: "no data available" };
   if (errno === (linux ? 112 : 64))
-    return systemError(call, -errno, "EHOSTDOWN", "host is down");
+    return { code: "EHOSTDOWN", description: "host is down" };
   if (errno === (linux ? 113 : 65))
-    return systemError(call, -errno, "EHOSTUNREACH", "host is unreachable");
+    return { code: "EHOSTUNREACH", description: "host is unreachable" };
   if (errno === (linux ? 71 : 100))
-    return systemError(call, -errno, "EPROTO", "protocol error");
+    return { code: "EPROTO", description: "protocol error" };
   if (errno === (linux ? 75 : 84))
-    return systemError(
-      call,
-      -errno,
-      "EOVERFLOW",
-      "value too large for defined data type",
-    );
+    return {
+      code: "EOVERFLOW",
+      description: "value too large for defined data type",
+    };
   if (errno === (linux ? 84 : 92))
-    return systemError(call, -errno, "EILSEQ", "illegal byte sequence");
+    return { code: "EILSEQ", description: "illegal byte sequence" };
   if (errno === (linux ? 125 : 89))
-    return systemError(call, -errno, "ECANCELED", "operation canceled");
+    return { code: "ECANCELED", description: "operation canceled" };
   const unknown = "Unknown system error " + String(-errno);
-  return systemError(call, -errno, unknown, unknown);
+  return { code: unknown, description: unknown };
+}
+export function passwdError(status: number, linux: boolean): NativeSystemError {
+  const errno = status === 0 ? 2 : status;
+  const info = uvErrno(errno, linux);
+  return systemError("uv_os_get_passwd", -errno, info.code, info.description);
 }
 const hexDigits = "0123456789abcdef";
 function hex(value: number): string {

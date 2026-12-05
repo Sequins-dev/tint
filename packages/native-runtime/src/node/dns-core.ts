@@ -25,10 +25,43 @@ import {
   type Watch,
 } from "./net-readiness.ts";
 import { readFileSync } from "./fs-sync.ts";
+import { uvErrno } from "./os.ts";
 
 export const ADDRCONFIG: number = networkNumber("ADDRCONFIG");
 export const V4MAPPED: number = networkNumber("V4MAPPED");
 export const ALL: number = networkNumber("ALL");
+const isLinux = networkNumber("IS_LINUX") === 1;
+
+export function socketStatusError(
+  status: number,
+  syscall: string,
+  address?: string,
+  port?: number,
+  withDescription = false,
+): Error {
+  const positive = status < 0 ? -status : status;
+  const info = uvErrno(positive, isLinux);
+  const code = info.code;
+  const includePort = port !== undefined && port > 0;
+  const location =
+    address === undefined
+      ? ""
+      : " " + address + (includePort ? ":" + String(port) : "");
+  const message =
+    syscall +
+    " " +
+    code +
+    (withDescription ? ": " + info.description : "") +
+    location;
+  const error = Object.assign(new Error(message), {
+    errno: status < 0 ? status : -status,
+    code,
+    syscall,
+  });
+  if (address !== undefined) Object.assign(error, { address });
+  if (includePort) Object.assign(error, { port });
+  return error;
+}
 export type ResultOrder = "verbatim" | "ipv4first" | "ipv6first";
 export interface Address {
   address: string;
@@ -131,7 +164,14 @@ export function findAddresses(
   if (host.includes("\0")) throw lookupMissing(host);
   const result: Address[] = [];
   const seen = new Set<string>();
-  const raw = lookupAddresses(host, family, hints);
+  let raw: string;
+  try {
+    raw = lookupAddresses(host, family, hints);
+  } catch (error) {
+    if (error instanceof Error)
+      throw Object.assign(error, { syscall: "getaddrinfo", hostname: host });
+    throw error;
+  }
   for (const line of raw.split("\n")) {
     if (line === "") continue;
     const [ip, address] = line.split("|");
@@ -151,6 +191,7 @@ export function findAddresses(
 }
 function lookupMissing(host: string): Error {
   return Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
+    errno: -3008,
     code: "ENOTFOUND",
     syscall: "getaddrinfo",
     hostname: host,
