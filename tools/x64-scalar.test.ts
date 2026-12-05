@@ -266,6 +266,125 @@ function words(): ModuleIR {
   return { functions: [f.check(checks)] };
 }
 
+function fusedBranchesAndWords(): ModuleIR {
+  const f = new Fixture();
+  const score = f.ir.slot("number");
+  f.ir.save(score, f.constant(0));
+  let expectedScore = 0;
+
+  function expectBranch(
+    makeCondition: () => number,
+    expected: boolean,
+    consequentFirst: boolean,
+  ): void {
+    expectedScore++;
+    const consequent = f.ir.block();
+    const alternate = f.ir.block();
+    const next = f.ir.block();
+    const first = consequentFirst ? consequent : alternate;
+    const second = consequentFirst ? alternate : consequent;
+    // Emit blocks in the requested order so both consequent-fallthrough and
+    // alternate-fallthrough paths of emitBranchOnCc / emitFusedBranch execute.
+    f.branch(makeCondition(), consequent, alternate);
+    for (const block of [first, second]) {
+      f.ir.at(block);
+      if ((block === consequent) === expected)
+        f.ir.save(score, f.binary("+", f.ir.load(score), f.constant(1)));
+      f.ir.end({ ...span, kind: "jump", target: next });
+    }
+    f.ir.at(next);
+  }
+
+  const pairs: readonly (readonly [number, number])[] = [
+    [1, 2],
+    [2, 2],
+    [3, 2],
+    [-0, 0],
+    [NaN, 1],
+    [1, NaN],
+    [NaN, NaN],
+  ];
+  const ops: readonly (readonly [string, (a: number, b: number) => boolean])[] =
+    [
+      ["<", (a, b) => a < b],
+      ["<=", (a, b) => a <= b],
+      [">", (a, b) => a > b],
+      [">=", (a, b) => a >= b],
+      ["===", (a, b) => a === b],
+      ["!==", (a, b) => a !== b],
+    ];
+  for (const [operator, evalOp] of ops) {
+    for (const [a, b] of pairs) {
+      const expected = evalOp(a, b);
+      for (const consequentFirst of [true, false]) {
+        expectBranch(
+          () => f.binary(operator, f.constant(a), f.constant(b)),
+          expected,
+          consequentFirst,
+        );
+      }
+    }
+  }
+  for (const flag of [true, false]) {
+    expectBranch(() => f.unary("!", f.constant(flag)), !flag, true);
+    expectBranch(() => f.unary("truthy", f.constant(flag)), flag, false);
+    expectBranch(
+      () => f.binary("===", f.constant(flag), f.constant(true)),
+      flag,
+      true,
+    );
+    expectBranch(
+      () => f.binary("!==", f.constant(flag), f.constant(true)),
+      !flag,
+      false,
+    );
+  }
+
+  // Exercise wordBinaryImmediate (constant RHS and commutative constant LHS)
+  // and both fast-path and slow-path branches of emitToWord.
+  const dyn = f.ir.slot("number");
+  for (const [operator, value, constant, expected, swap] of [
+    ["&", 0x12345678, 0xff, 0x78, false],
+    ["&", 0x12345678, -1, 0x12345678, false],
+    ["&", 2 ** 32 + 5, 7, 5, true],
+    ["|", -123.9, 0, -123, false],
+    ["|", NaN, 7, 7, false],
+    ["|", -2147483648, 0, -2147483648, false],
+    ["^", 0x55555555, 0x0f0f0f0f, 0x5a5a5a5a, true],
+    ["<<", 1, 31, -2147483648, false],
+    ["<<", 2 ** 32 + 3, 2, 12, false],
+    [">>", -8, 1, -4, false],
+    [">>", 0x80000000, 31, -1, false],
+    [">>>", -1, 0, 0xffffffff, false],
+    [">>>", 2 ** 32 + 5, 0, 5, false],
+    [">>>", 0x80000000, 1, 0x40000000, false],
+    ["imul", 0x7fffffff, 2, -2, false],
+    ["imul", -2147483648, -1, -2147483648, true],
+    ["imul", Infinity, 3, 0, false],
+  ] as const) {
+    f.ir.save(dyn, f.constant(value));
+    const lhs = swap ? f.constant(constant) : f.ir.load(dyn);
+    const rhs = swap ? f.ir.load(dyn) : f.constant(constant);
+    expectBranch(
+      () => f.binary("===", f.binary(operator, lhs, rhs), f.constant(expected)),
+      true,
+      true,
+    );
+  }
+
+  const ok = f.ir.block();
+  const bad = f.ir.block();
+  f.branch(
+    f.binary("===", f.ir.load(score), f.constant(expectedScore)),
+    ok,
+    bad,
+  );
+  f.ir.at(ok);
+  f.ir.end({ ...span, kind: "return", value: f.constant(42) });
+  f.ir.at(bad);
+  return { functions: [f.finish(f.constant(1))] };
+}
+
 function completion(caught: boolean): ModuleIR {
   const entry = new Fixture();
   const relay = new Fixture(1);
@@ -425,6 +544,11 @@ const fixtures = [
   { name: "binary64 and unordered comparisons", module: numbers(), status: 42 },
   { name: "ToInt32 and wrapping arithmetic", module: words(), status: 42 },
   {
+    name: "fused compare-branch and immediate bitwise ops",
+    module: fusedBranchesAndWords(),
+    status: 42,
+  },
+  {
     name: "caught completion across two calls",
     module: completion(true),
     status: 42,
@@ -496,7 +620,7 @@ test("x86-64 byte-PC maps relocate live homes across managed and transition fram
   assert.ok(outer && inner);
   assert.ok([outer, inner].some((map) => map.offset % 4 !== 0));
   for (const [map, roots] of [
-    [outer, 2],
+    [outer, 1],
     [inner, 1],
   ] as const) {
     assert.equal(code[map.offset - 5], 0xe8);
@@ -1081,6 +1205,108 @@ test("x86-64 emits all unboxed word64 instructions cleanly", () => {
   const emitted = emitX64Module(module, linuxX86_64Target.hostABI);
   assert.ok(emitted.ok, JSON.stringify(emitted));
   assert.ok(emitted.value.code.length > 0);
+});
+
+test("x86-64 byte-PC maps keep distinct roots when a slot is overwritten after a load", () => {
+  const entry = new Fixture(0, [
+    "Uint8Array",
+    "general",
+    "Uint8Array",
+    "general",
+  ]);
+  const leaf = new Fixture(1);
+  // Load slots 0 and 1, then overwrite BOTH slots before the call so slot
+  // aliasing must NOT alias these loads; both the overwritten slots (used
+  // after the call) and the loaded temporaries must remain distinct roots.
+  const firstArr = entry.ir.load(0);
+  const firstGen = entry.ir.load(1);
+  entry.ir.save(0, entry.ir.load(2));
+  entry.ir.save(1, entry.ir.load(3));
+  const callResult = entry.call(1, []);
+  const len1 = entry.ir.next();
+  entry.ir.emit({ ...span, kind: "array-length", id: len1, array: firstArr });
+  const len2 = entry.ir.next();
+  entry.ir.emit({
+    ...span,
+    kind: "array-length",
+    id: len2,
+    array: entry.ir.load(0),
+  });
+  const n1 = entry.unboxNumber(firstGen);
+  const n2 = entry.unboxNumber(entry.ir.load(1));
+  const sum = entry.binary(
+    "+",
+    entry.binary("+", callResult, entry.binary("+", len1, len2)),
+    entry.binary("+", n1, n2),
+  );
+  const emitted = emitX64Module(
+    { functions: [entry.finish(sum), leaf.finish(leaf.constant(0))] },
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const maps = decodeStackMaps(emitted.value);
+  assert.equal(maps?.length, 1);
+  const [site] = maps ?? [];
+  assert.ok(site);
+  assert.equal(site.references.length, 2);
+  assert.equal(site.generals.length, 2);
+});
+
+test("x86-64 reuses dead temporary homes and shrinks fused compare-branch code", () => {
+  const chain = new Fixture(0, ["number"]);
+  const leaf = new Fixture(1);
+  let acc = chain.ir.load(0);
+  for (let i = 0; i < 40; i++) {
+    acc = chain.binary("+", acc, chain.constant(i));
+  }
+  const res = chain.binary("+", acc, chain.call(1, []));
+  const emitted = emitX64Module(
+    { functions: [chain.finish(res), leaf.finish(leaf.constant(0))] },
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const maps = decodeStackMaps(emitted.value);
+  assert.equal(maps?.length, 1);
+  const [site] = maps ?? [];
+  assert.ok(site);
+  // Without intra-block home reuse, 80+ temporaries would allocate >1280 bytes.
+  assert.ok(
+    site.frameBytes < 320,
+    "expected bounded frame with temporary home reuse, got " +
+      String(site.frameBytes),
+  );
+
+  // Compare fused vs unfused compare-branch code size.
+  function makeCompareModule(fuse: boolean): ModuleIR {
+    const f = new Fixture(0, ["number", "number"]);
+    const condSlot = f.ir.slot("boolean");
+    const yes = f.ir.block();
+    const no = f.ir.block();
+    const cmp = f.binary("<", f.ir.load(0), f.ir.load(1));
+    if (fuse) {
+      f.branch(cmp, yes, no);
+    } else {
+      f.ir.save(condSlot, cmp);
+      f.branch(f.ir.load(condSlot), yes, no);
+    }
+    f.ir.at(yes);
+    f.ir.end({ ...span, kind: "return", value: f.constant(1) });
+    f.ir.at(no);
+    return { functions: [f.finish(f.constant(0))] };
+  }
+  const fused = emitX64Module(
+    makeCompareModule(true),
+    linuxX86_64Target.hostABI,
+  );
+  const unfused = emitX64Module(
+    makeCompareModule(false),
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(fused.ok && unfused.ok);
+  assert.ok(
+    fused.value.code.length < unfused.value.code.length,
+    `expected fused (${fused.value.code.length}) < unfused (${unfused.value.code.length})`,
+  );
 });
 
 const runner = process.env.TINT_X64_SCALAR_RUNNER;

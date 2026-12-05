@@ -81,6 +81,8 @@ interface NumberEmission {
     operator: string,
     left: Memory<64>,
     right: Memory<64>,
+    leftConstant?: number,
+    rightConstant?: number,
   ) => boolean;
   readonly toWord: (src: Memory<64>) => void;
   readonly toFloat16: (src: Memory<64>) => void;
@@ -206,6 +208,8 @@ export function createNumberEmission(emit: Emit): NumberEmission {
     operator: string,
     left: Memory<64>,
     right: Memory<64>,
+    leftConstant?: number,
+    rightConstant?: number,
   ): boolean {
     switch (operator) {
       case "&":
@@ -215,7 +219,17 @@ export function createNumberEmission(emit: Emit): NumberEmission {
       case ">>":
       case ">>>":
       case "imul":
-        wordBinary(operator, left, right);
+        if (rightConstant !== undefined)
+          wordBinaryImmediate(operator, left, rightConstant);
+        else if (
+          leftConstant !== undefined &&
+          (operator === "&" ||
+            operator === "|" ||
+            operator === "^" ||
+            operator === "imul")
+        )
+          wordBinaryImmediate(operator, right, leftConstant);
+        else wordBinary(operator, left, right);
         return true;
       case "===":
       case "==":
@@ -225,6 +239,14 @@ export function createNumberEmission(emit: Emit): NumberEmission {
       case "<=":
       case ">":
       case ">=": {
+        if (operator === "<" || operator === "<=") {
+          // Swapping operands lets `a` / `ae` reject NaN in one flag check
+          // because UCOMISD sets CF=1 and ZF=1 on unordered inputs.
+          emit({ op: "movsd", dst: x0, src: right });
+          emit({ op: "ucomisd", dst: x0, src: left });
+          compare(emit, operator === "<" ? "a" : "ae", false);
+          return true;
+        }
         emit({ op: "movsd", dst: x0, src: left });
         emit({ op: "ucomisd", dst: x0, src: right });
         if (operator === "!==" || operator === "!=") {
@@ -235,16 +257,8 @@ export function createNumberEmission(emit: Emit): NumberEmission {
           emit({ op: "movzx", dst: eax, src: byte(0) });
         } else {
           const cc: Condition =
-            operator === "<"
-              ? "b"
-              : operator === "<="
-                ? "be"
-                : operator === ">"
-                  ? "a"
-                  : operator === ">="
-                    ? "ae"
-                    : "e";
-          compare(emit, cc, cc === "b" || cc === "be" || cc === "e");
+            operator === ">" ? "a" : operator === ">=" ? "ae" : "e";
+          compare(emit, cc, cc === "e");
         }
         return true;
       }
@@ -306,6 +320,36 @@ export function createNumberEmission(emit: Emit): NumberEmission {
     emit({ op: "label", name: done });
   }
 
+  function wordBinaryImmediate(
+    operator: string,
+    operand: Memory<64>,
+    constant: number,
+  ): void {
+    const imm32 = constant | 0;
+    toWord(operand);
+    if (operator === "<<" || operator === ">>" || operator === ">>>") {
+      const shift = imm32 & 31;
+      if (shift !== 0) {
+        if (operator === "<<") emit({ op: "shl", dst: eax, count: shift });
+        else if (operator === ">>") emit({ op: "sar", dst: eax, count: shift });
+        else emit({ op: "shr", dst: eax, count: shift });
+      } else if (operator === ">>>") {
+        // Ensure zero-extension from EAX to RAX before signed-64bit CVTSI2SD.
+        emit({ op: "mov", dst: eax, src: eax });
+      }
+    } else if (operator === "imul") {
+      emit({ op: "imul-imm", dst: eax, src: eax, immediate: imm(imm32) });
+    } else if (operator === "&") {
+      if (imm32 !== -1) emit({ op: "and", dst: eax, src: imm(imm32) });
+    } else if (operator === "|") {
+      if (imm32 !== 0) emit({ op: "or", dst: eax, src: imm(imm32) });
+    } else if (imm32 !== 0) {
+      emit({ op: "xor", dst: eax, src: imm(imm32) });
+    }
+    emit({ op: "cvtsi2sd", dst: x0, src: operator === ">>>" ? rax : eax });
+    floatBits(emit, rax, x0);
+  }
+
   function wordBinary(
     operator: string,
     left: Memory<64>,
@@ -349,7 +393,16 @@ function emitToWord(emit: Emit): void {
   const sign = toWordLabel + ":sign";
   const done = toWordLabel + ":done";
   emit({ op: "label", name: toWordLabel });
+  // Fast path: hardware CVTTSD2SI truncates every finite double in
+  // (-2^31, 2^31) directly in a few cycles. Only -2^31, out-of-range
+  // values, NaN, and infinities produce the 0x80000000 sentinel and fall
+  // through to the exact IEEE-754 mantissa unpacker below.
   emit({ op: "mov", dst: r11, src: rax });
+  bitsFloat(emit, x0, rax);
+  emit({ op: "cvttsd2si", dst: eax, src: x0 });
+  emit({ op: "cmp", dst: eax, src: imm(-2147483648) });
+  emit({ op: "jcc", cc: "ne", target: label(done) });
+  emit({ op: "mov", dst: rax, src: r11 });
   emit({ op: "mov", dst: rdx, src: rax });
   emit({ op: "shl", dst: rdx, count: 1 });
   emit({ op: "shr", dst: rdx, count: 53 });
