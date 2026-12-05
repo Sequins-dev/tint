@@ -145,6 +145,7 @@ function contextGlobal(
 export function createNodeVm(
   current: ScriptEvaluationContext,
   host: ScriptEvaluationHost,
+  random?: () => number,
 ): VmObject {
   const { realm, global } = current;
   const hooks = global.hooks;
@@ -331,7 +332,7 @@ export function createNodeVm(
       if (group !== undefined) installProgramConstructorGroup(core, group);
     const inner = core.realm;
     const backing = core.object;
-    installMathIntrinsics(backing, inner, core.hooks, undefined);
+    installMathIntrinsics(backing, inner, core.hooks, random);
     installReflectIntrinsics(backing, inner, core.hooks);
     const createGlobal = (
       object: VmObject,

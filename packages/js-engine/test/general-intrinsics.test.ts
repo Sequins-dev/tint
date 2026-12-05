@@ -180,6 +180,7 @@ test("general lowering wires weak, shared-memory, and date capabilities selectiv
       tzif: "tzif-mod",
       timeZonePath: "/etc/localtime",
     },
+    random: "random-mod",
   });
   function lowerOne(source: string) {
     const main = { id: "main", module: parse(source), dependencies: new Map() };
@@ -228,6 +229,17 @@ test("general lowering wires weak, shared-memory, and date capabilities selectiv
       module: "clock-mod",
       name: "wallClockMilliseconds",
       operation: "wall-clock-time",
+    },
+  ]);
+
+  const rand = lowerOne("export function run() { return Math.random(); }");
+  assert.equal(rand.weakBindings, undefined);
+  assert.equal(rand.foreignMemoryBindings, undefined);
+  assert.deepEqual(rand.hostBindings, [
+    {
+      module: "random-mod",
+      name: "randomUint32",
+      operation: "random-word",
     },
   ]);
 });

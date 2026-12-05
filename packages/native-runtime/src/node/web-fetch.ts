@@ -377,6 +377,8 @@ function formSource(form: FormData): Source {
   const boundary = boundaryToken();
   const encode = new TextEncoder();
   const parts: (Uint8Array | File)[] = [];
+  const normalizeLinefeeds = (value: string): string =>
+    value.replace(/\r\n|\r|\n/g, "\r\n");
   const escape = (value: string): string =>
     value.replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
   let length = 0;
@@ -385,7 +387,7 @@ function formSource(form: FormData): Source {
       "--" +
       boundary +
       '\r\nContent-Disposition: form-data; name="' +
-      escape(name) +
+      escape(normalizeLinefeeds(name)) +
       '"';
     if (value instanceof File) {
       line +=
@@ -400,7 +402,7 @@ function formSource(form: FormData): Source {
       length += head.length + value.size + tail.length;
     } else {
       const part = encode.encode(
-        line + "\r\n\r\n" + value.replace(/\r\n|\r|\n/g, "\r\n") + "\r\n",
+        line + "\r\n\r\n" + normalizeLinefeeds(value) + "\r\n",
       );
       parts.push(part);
       length += part.length;
