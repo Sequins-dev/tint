@@ -57,9 +57,9 @@ interface CachedClosureWrites {
   readonly unknown: ReadonlySet<number>;
 }
 
-const maxSlotFactsCacheEntries = 4096;
-const maxSlotFactsCacheWeight = 262144;
-const maxSlotFactsEntryWeight = 8192;
+const maxSlotFactsCacheEntries = 32768;
+const maxSlotFactsCacheWeight = 2097152;
+const maxSlotFactsEntryWeight = 32768;
 
 function matchesTriple(
   recordedTarget: number,

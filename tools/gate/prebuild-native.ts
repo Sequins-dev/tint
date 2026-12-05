@@ -1,8 +1,9 @@
 // Pre-compiles heavy, host-independent sharedFixtureImage suites into
 // TINT_FIXTURE_CACHE_DIRECTORY without executing them. In CI, each target runs
-// this natively via stage1 + tint-js-lower (with m2p2-node-vm serialized on
-// 7 GiB hosts to avoid swap) so downstream native shards reuse every heavy
-// image and execute 100% of native tests natively under LLDB.
+// this natively via stage1 + tint-js-lower (using dedicated heavy/light lanes
+// and serialized m2p2-node-vm on 7 GiB hosts so two 2.5-3.2 GiB builds never
+// overlap in swap) so downstream native shards reuse every heavy image and
+// execute 100% of native tests natively under LLDB.
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -14,8 +15,9 @@ interface PrebuildTask {
   readonly args: readonly string[];
   /** Needs exclusive host memory on 7 GiB runners (e.g. m2p2-node-vm). */
   readonly exclusiveOnSmallHost?: boolean;
-  /** Large 2+ GiB suite; interleaved with lighter suites on 7 GiB hosts to
-   * avoid pairing two peak-RSS builds simultaneously. */
+  /** Large 2.5+ GiB stage1 suite; serialized in its own dedicated heavy lane on
+   * 7 GiB hosts so two heavy builds never overlap and thrash swap while lighter
+   * suites drain concurrently in a second lane. */
   readonly heavyOnSmallHost?: boolean;
 }
 
@@ -126,28 +128,14 @@ async function main(): Promise<void> {
       `No matching prebuild tasks for ${filter.join(", ")} (available: ${allTasks.map((task) => task.name).join(", ")})`,
     );
   }
+  // On 7 GiB hosts (e.g. macOS arm64 CI), each heavy stage1 suite peaks at
+  // 2.5-2.7 GiB RSS and m2p2-node-vm peaks at ~3.2 GiB. Running two heavy
+  // builds concurrently exceeds physical RAM and thrashes swap (1.8-2.2x
+  // slowdown per suite), while serializing all 8 tasks exceeds the 45m budget.
+  // Run heavy stage1 builds strictly one-at-a-time in a dedicated heavy lane
+  // while lighter suites (0.5-1.8 GiB) drain sequentially in a parallel light
+  // lane (combined RSS <= 4.5 GiB, zero swap), then run exclusive tasks alone.
   const smallHost = totalmem() < 10 * 1024 * 1024 * 1024;
-  const exclusive = smallHost
-    ? selected.filter((task) => task.exclusiveOnSmallHost === true)
-    : [];
-  const rawConcurrent = smallHost
-    ? selected.filter((task) => task.exclusiveOnSmallHost !== true)
-    : selected;
-  // On 7 GiB hosts (e.g. macOS arm64 CI), interleave the 2+ GiB suites with
-  // lighter suites so slot 1 runs a heavy suite while slot 2 drains lighter
-  // ones instead of peaking two 2.4 GiB builds together into swap.
-  const concurrent = smallHost
-    ? (() => {
-        const heavy = rawConcurrent.filter(
-          (task) => task.heavyOnSmallHost === true,
-        );
-        const light = rawConcurrent.filter(
-          (task) => task.heavyOnSmallHost !== true,
-        );
-        const firstHeavy = heavy.shift();
-        return [...(firstHeavy ? [firstHeavy] : []), ...light, ...heavy];
-      })()
-    : rawConcurrent;
   const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
   const usedLog =
     filter.length === 0 && cacheDir
@@ -157,19 +145,52 @@ async function main(): Promise<void> {
     rmSync(usedLog, { force: true });
     process.env.TINT_FIXTURE_CACHE_USED_LOG = usedLog;
   }
-  if (concurrent.length > 0) {
-    const concurrency = Math.min(
-      Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
-      concurrent.length,
+  const configuredConcurrency = Number(
+    nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY),
+  );
+  if (smallHost) {
+    const exclusive = selected.filter(
+      (task) => task.exclusiveOnSmallHost === true,
     );
+    const heavy = selected.filter(
+      (task) =>
+        task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost === true,
+    );
+    const light = selected.filter(
+      (task) =>
+        task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost !== true,
+    );
+    let failure: unknown;
+    const runLane = async (tasks: readonly PrebuildTask[]): Promise<void> => {
+      for (const task of tasks) {
+        if (failure !== undefined) return;
+        try {
+          await runTask(task);
+        } catch (error) {
+          failure ??= error;
+          return;
+        }
+      }
+    };
+    if (configuredConcurrency >= 2 && heavy.length > 0 && light.length > 0) {
+      await Promise.all([runLane(heavy), runLane(light)]);
+    } else {
+      await runLane([...heavy, ...light]);
+    }
+    if (failure !== undefined) throw failure;
+    for (const task of exclusive) {
+      await runTask(task);
+    }
+  } else {
+    const concurrency = Math.min(configuredConcurrency, selected.length);
     let nextIndex = 0;
     let failure: unknown;
     const worker = async (): Promise<void> => {
       while (failure === undefined) {
         const index = nextIndex++;
-        if (index >= concurrent.length) return;
+        if (index >= selected.length) return;
         try {
-          await runTask(concurrent[index]!);
+          await runTask(selected[index]!);
         } catch (error) {
           failure ??= error;
           return;
@@ -178,9 +199,6 @@ async function main(): Promise<void> {
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
     if (failure !== undefined) throw failure;
-  }
-  for (const task of exclusive) {
-    await runTask(task);
   }
   if (usedLog && cacheDir && existsSync(usedLog)) {
     const used = new Set(
