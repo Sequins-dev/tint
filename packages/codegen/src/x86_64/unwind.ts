@@ -9,6 +9,11 @@ import type { Instruction } from "./isa.ts";
 export const dwarfStackPointer = 7;
 export const dwarfFramePointer = 6;
 export const dwarfReturnAddress = 16;
+export const dwarfRbx = 3;
+export const dwarfR12 = 12;
+export const dwarfR13 = 13;
+export const dwarfR14 = 14;
+export const dwarfR15 = 15;
 
 export const returnSave: UnwindSave = {
   register: dwarfReturnAddress,

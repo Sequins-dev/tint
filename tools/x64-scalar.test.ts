@@ -443,6 +443,172 @@ function switchAndLoop(): ModuleIR {
   };
 }
 
+function integerSlotLoops(): ModuleIR {
+  // Function 3: callee that also uses an integer slot register (r12) so caller's
+  // callee-saved register preservation across calls is exercised.
+  const idFn = new Fixture(3, ["number"]);
+  const k = idFn.ir.slot("number");
+  const out = idFn.ir.slot("number");
+  const idHead = idFn.ir.block();
+  const idBody = idFn.ir.block();
+  const idDone = idFn.ir.block();
+  idFn.ir.save(k, idFn.constant(0));
+  idFn.ir.save(out, idFn.ir.load(0));
+  idFn.ir.end({ ...span, kind: "jump", target: idHead });
+  idFn.ir.at(idHead);
+  idFn.branch(
+    idFn.binary("<", idFn.ir.load(k), idFn.constant(2)),
+    idBody,
+    idDone,
+  );
+  idFn.ir.at(idBody);
+  idFn.ir.save(out, idFn.binary("+", idFn.ir.load(out), idFn.constant(0)));
+  idFn.ir.save(k, idFn.binary("+", idFn.ir.load(k), idFn.constant(1)));
+  idFn.ir.end({ ...span, kind: "jump", target: idHead });
+  idFn.ir.at(idDone);
+  const idFunction: FunctionIR = {
+    ...idFn.finish(idFn.ir.load(out)),
+    integerSlots: [k, out],
+  };
+
+  // Function 1: 4 hot integer slots (i, limit, acc, mask -> r12..r15), covering
+  // negative values, +, -, &, |, ^, <<, >>, >>>, imul, signed comparisons, and
+  // non-whitelisted fallback materialization via call(idFn, [i]).
+  const loopFn = new Fixture(1, ["number", "number"]);
+  const iSlot = loopFn.ir.slot("number");
+  const limitSlot = loopFn.ir.slot("number");
+  const accSlot = loopFn.ir.slot("number");
+  const maskSlot = loopFn.ir.slot("number");
+  const head = loopFn.ir.block();
+  const body = loopFn.ir.block();
+  const done = loopFn.ir.block();
+  loopFn.ir.save(iSlot, loopFn.ir.load(0));
+  loopFn.ir.save(limitSlot, loopFn.ir.load(1));
+  loopFn.ir.save(accSlot, loopFn.constant(0));
+  loopFn.ir.save(maskSlot, loopFn.constant(0));
+  loopFn.ir.end({ ...span, kind: "jump", target: head });
+  loopFn.ir.at(head);
+  loopFn.branch(
+    loopFn.binary("<", loopFn.ir.load(iSlot), loopFn.ir.load(limitSlot)),
+    body,
+    done,
+  );
+  loopFn.ir.at(body);
+  const echoed = loopFn.call(3, [loopFn.ir.load(iSlot)]);
+  loopFn.ir.save(accSlot, loopFn.binary("+", loopFn.ir.load(accSlot), echoed));
+  const scaled = loopFn.binary(
+    "imul",
+    loopFn.ir.load(iSlot),
+    loopFn.constant(3),
+  );
+  loopFn.ir.save(accSlot, loopFn.binary("+", loopFn.ir.load(accSlot), scaled));
+  const shl = loopFn.binary("<<", loopFn.ir.load(iSlot), loopFn.constant(1));
+  const low = loopFn.binary("&", loopFn.ir.load(iSlot), loopFn.constant(3));
+  loopFn.ir.save(maskSlot, loopFn.binary("^", loopFn.ir.load(maskSlot), shl));
+  loopFn.ir.save(maskSlot, loopFn.binary("|", loopFn.ir.load(maskSlot), low));
+  loopFn.ir.save(
+    maskSlot,
+    loopFn.binary(">>>", loopFn.ir.load(maskSlot), loopFn.constant(1)),
+  );
+  loopFn.ir.save(
+    iSlot,
+    loopFn.binary("+", loopFn.ir.load(iSlot), loopFn.constant(1)),
+  );
+  loopFn.ir.end({ ...span, kind: "jump", target: head });
+  loopFn.ir.at(done);
+  const sarCheck = loopFn.binary(
+    "===",
+    loopFn.binary(">>", loopFn.ir.load(0), loopFn.constant(1)),
+    loopFn.constant(-2),
+  );
+  const geCheck = loopFn.binary(
+    ">=",
+    loopFn.ir.load(iSlot),
+    loopFn.ir.load(limitSlot),
+  );
+  const combined = loopFn.binary(
+    "+",
+    loopFn.binary("+", loopFn.ir.load(accSlot), loopFn.ir.load(maskSlot)),
+    loopFn.binary(
+      "+",
+      loopFn.unary("boolean-number", sarCheck),
+      loopFn.unary("boolean-number", geCheck),
+    ),
+  );
+  const loopFunction: FunctionIR = {
+    ...loopFn.finish(combined),
+    integerSlots: [iSlot, limitSlot, accSlot, maskSlot],
+  };
+
+  // Function 2: bounded safeIntegerSlots (> 2^31, <= 2^48).
+  const safeFn = new Fixture(2, ["number", "number"]);
+  const sIdx = safeFn.ir.slot("number");
+  const sLimit = safeFn.ir.slot("number");
+  const sAcc = safeFn.ir.slot("number");
+  const sHead = safeFn.ir.block();
+  const sBody = safeFn.ir.block();
+  const sDone = safeFn.ir.block();
+  safeFn.ir.save(sIdx, safeFn.constant(0));
+  safeFn.ir.save(sLimit, safeFn.ir.load(1));
+  safeFn.ir.save(sAcc, safeFn.ir.load(0));
+  safeFn.ir.end({ ...span, kind: "jump", target: sHead });
+  safeFn.ir.at(sHead);
+  safeFn.branch(
+    safeFn.binary("<", safeFn.ir.load(sIdx), safeFn.ir.load(sLimit)),
+    sBody,
+    sDone,
+  );
+  safeFn.ir.at(sBody);
+  safeFn.ir.save(
+    sAcc,
+    safeFn.binary("+", safeFn.ir.load(sAcc), safeFn.constant(1000000000)),
+  );
+  safeFn.ir.save(
+    sAcc,
+    safeFn.binary("-", safeFn.ir.load(sAcc), safeFn.constant(100000000)),
+  );
+  safeFn.ir.save(
+    sIdx,
+    safeFn.binary("+", safeFn.ir.load(sIdx), safeFn.constant(1)),
+  );
+  safeFn.ir.end({ ...span, kind: "jump", target: sHead });
+  safeFn.ir.at(sDone);
+  const lowByte = safeFn.binary(
+    "&",
+    safeFn.ir.load(sAcc),
+    safeFn.constant(0xff),
+  );
+  const safeFunction: FunctionIR = {
+    ...safeFn.finish(safeFn.binary("+", safeFn.ir.load(sAcc), lowByte)),
+    safeIntegerSlots: [sIdx, sLimit, sAcc],
+    safeIntegerBounds: [100, 100, 0x100000000000],
+  };
+
+  let expectedAcc = 0;
+  let expectedMask = 0;
+  for (let i = -3; i < 6; i++) {
+    expectedAcc += i + Math.imul(i, 3);
+    expectedMask = ((expectedMask ^ (i << 1)) | (i & 3)) >>> 1;
+  }
+  const expectedLoop = expectedAcc + expectedMask + 2;
+  const expectedSafe = 7700000000 + (7700000000 & 0xff);
+
+  const main = new Fixture(0);
+  const r1 = main.call(1, [main.constant(-3), main.constant(6)]);
+  const r2 = main.call(2, [main.constant(5000000000), main.constant(3)]);
+  return {
+    functions: [
+      main.check([
+        main.binary("===", r1, main.constant(expectedLoop)),
+        main.binary("===", r2, main.constant(expectedSafe)),
+      ]),
+      loopFunction,
+      safeFunction,
+      idFunction,
+    ],
+  };
+}
+
 function gotImportImage(): Uint8Array {
   const eax = { kind: "gpr", width: 32, index: 0 } as const;
   const edi = { kind: "gpr", width: 32, index: 7 } as const;
@@ -546,6 +712,11 @@ const fixtures = [
   {
     name: "fused compare-branch and immediate bitwise ops",
     module: fusedBranchesAndWords(),
+    status: 42,
+  },
+  {
+    name: "callee-saved integer and safe-integer slot loops",
+    module: integerSlotLoops(),
     status: 42,
   },
   {
@@ -822,6 +993,84 @@ function overlappingArrayCopyImage(): Uint8Array {
   });
 }
 
+function integerSlotIndexingImage(): Uint8Array {
+  const f = new Fixture();
+  const arrSlot = f.ir.slot("Uint32Array");
+  const iSlot = f.ir.slot("number");
+  const sumSlot = f.ir.slot("number");
+  const arr = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-new",
+    id: arr,
+    type: "Uint32Array",
+    length: f.constant(4),
+  });
+  f.ir.save(arrSlot, arr);
+  f.ir.save(iSlot, f.constant(0));
+  const wHead = f.ir.block();
+  const wBody = f.ir.block();
+  const rInit = f.ir.block();
+  const rHead = f.ir.block();
+  const rBody = f.ir.block();
+  const done = f.ir.block();
+  f.ir.end({ ...span, kind: "jump", target: wHead });
+  f.ir.at(wHead);
+  f.branch(f.binary("<", f.ir.load(iSlot), f.constant(4)), wBody, rInit);
+  f.ir.at(wBody);
+  const val = f.binary(
+    "+",
+    f.binary("imul", f.ir.load(iSlot), f.constant(10)),
+    f.constant(1),
+  );
+  f.ir.emit({
+    ...span,
+    kind: "array-write",
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(iSlot),
+    value: val,
+  });
+  f.ir.save(iSlot, f.binary("+", f.ir.load(iSlot), f.constant(1)));
+  f.ir.end({ ...span, kind: "jump", target: wHead });
+  f.ir.at(rInit);
+  f.ir.save(iSlot, f.constant(0));
+  f.ir.save(sumSlot, f.constant(0));
+  f.ir.end({ ...span, kind: "jump", target: rHead });
+  f.ir.at(rHead);
+  f.branch(f.binary("<", f.ir.load(iSlot), f.constant(4)), rBody, done);
+  f.ir.at(rBody);
+  const elem = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-element",
+    id: elem,
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(iSlot),
+  });
+  f.ir.save(sumSlot, f.binary("+", f.ir.load(sumSlot), elem));
+  f.ir.save(iSlot, f.binary("+", f.ir.load(iSlot), f.constant(1)));
+  f.ir.end({ ...span, kind: "jump", target: rHead });
+  f.ir.at(done);
+  // Negative integer-slot index must be rejected as out-of-bounds.
+  f.ir.save(iSlot, f.constant(-1));
+  const negValid = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-valid",
+    id: negValid,
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(iSlot),
+  });
+  const fn: FunctionIR = {
+    ...f.check([
+      f.binary("===", f.ir.load(sumSlot), f.constant(64)),
+      f.binary("===", negValid, f.constant(false)),
+    ]),
+    integerSlots: [iSlot, sumSlot],
+  };
+  return hostedFixtureImage({ functions: [fn] });
+}
+
 function hostedFixtureImage(module: ModuleIR): Uint8Array {
   const target = linuxX86_64Target;
   const compiled = emitX64Module(module, target.hostABI);
@@ -1023,6 +1272,11 @@ const runnerFixtures = [
     name: "overlapping hosted typed-array copy",
     status: 42,
     bytes: overlappingArrayCopyImage,
+  },
+  {
+    name: "integer-slot typed-array indexing and negative bounds check",
+    status: 42,
+    bytes: integerSlotIndexingImage,
   },
 ];
 
@@ -1307,6 +1561,61 @@ test("x86-64 reuses dead temporary homes and shrinks fused compare-branch code",
     fused.value.code.length < unfused.value.code.length,
     `expected fused (${fused.value.code.length}) < unfused (${unfused.value.code.length})`,
   );
+});
+
+test("x86-64 allocates rbx context and callee-saved integer slot registers with DWARF CFI", () => {
+  function makeLoopModule(withIntSlots: boolean): ModuleIR {
+    const f = new Fixture(0, ["number"]);
+    const iSlot = f.ir.slot("number");
+    const limitSlot = f.ir.slot("number");
+    const accSlot = f.ir.slot("number");
+    const head = f.ir.block();
+    const body = f.ir.block();
+    const done = f.ir.block();
+    f.ir.save(iSlot, f.constant(0));
+    f.ir.save(limitSlot, f.ir.load(0));
+    f.ir.save(accSlot, f.constant(0));
+    f.ir.end({ ...span, kind: "jump", target: head });
+    f.ir.at(head);
+    f.branch(f.binary("<", f.ir.load(iSlot), f.ir.load(limitSlot)), body, done);
+    f.ir.at(body);
+    f.ir.save(accSlot, f.binary("+", f.ir.load(accSlot), f.ir.load(iSlot)));
+    f.ir.save(iSlot, f.binary("+", f.ir.load(iSlot), f.constant(1)));
+    f.ir.end({ ...span, kind: "jump", target: head });
+    f.ir.at(done);
+    const fn = f.finish(f.ir.load(accSlot));
+    return {
+      functions: [
+        withIntSlots
+          ? { ...fn, integerSlots: [iSlot, limitSlot, accSlot] }
+          : fn,
+      ],
+    };
+  }
+  const withRegs = emitX64Module(
+    makeLoopModule(true),
+    linuxX86_64Target.hostABI,
+  );
+  const withoutRegs = emitX64Module(
+    makeLoopModule(false),
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(withRegs.ok && withoutRegs.ok);
+  assert.ok(
+    withRegs.value.code.length < withoutRegs.value.code.length,
+    `expected int-reg loop (${withRegs.value.code.length}) < double loop (${withoutRegs.value.code.length})`,
+  );
+  const fnOffset = withRegs.value.functions[0]!.offset;
+  const fnUnwind = withRegs.value.unwind.find((u) => u.offset === fnOffset);
+  assert.ok(fnUnwind && fnUnwind.rule.kind === "rows");
+  const bodyRow = fnUnwind.rule.rows.find((r) => r.saves.length > 2);
+  assert.ok(bodyRow);
+  const savedRegs = new Set(bodyRow.saves.map((s) => s.register));
+  // rbx (3) for pinned context + r12 (12), r13 (13), r14 (14) for the 3 hot integer slots.
+  assert.ok(savedRegs.has(3), "expected DWARF CFI save for rbx (3)");
+  assert.ok(savedRegs.has(12), "expected DWARF CFI save for r12 (12)");
+  assert.ok(savedRegs.has(13), "expected DWARF CFI save for r13 (13)");
+  assert.ok(savedRegs.has(14), "expected DWARF CFI save for r14 (14)");
 });
 
 const runner = process.env.TINT_X64_SCALAR_RUNNER;
