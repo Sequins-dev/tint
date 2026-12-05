@@ -1,9 +1,9 @@
 // Pre-compiles heavy, host-independent sharedFixtureImage suites into
 // TINT_FIXTURE_CACHE_DIRECTORY without executing them. In CI, each target runs
-// this natively via stage1 + tint-js-lower (serialized on 7 GiB hosts to avoid
-// swap thrashing when two 2.5-3.3 GiB stage1 builds overlap) so downstream
-// native shards reuse every heavy image and execute 100% of native tests
-// natively under LLDB.
+// this natively via stage1 + tint-js-lower (using dedicated heavy/light lanes
+// and serialized m2p2-node-vm on 7 GiB hosts so two 2.5-3.2 GiB builds never
+// overlap in swap) so downstream native shards reuse every heavy image and
+// execute 100% of native tests natively under LLDB.
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -13,6 +13,12 @@ import { nativeTestConcurrency } from "../check-test-files.ts";
 interface PrebuildTask {
   readonly name: string;
   readonly args: readonly string[];
+  /** Needs exclusive host memory on 7 GiB runners (e.g. m2p2-node-vm). */
+  readonly exclusiveOnSmallHost?: boolean;
+  /** Large 2.5+ GiB stage1 suite; serialized in its own dedicated heavy lane on
+   * 7 GiB hosts so two heavy builds never overlap and thrash swap while lighter
+   * suites drain concurrently in a second lane. */
+  readonly heavyOnSmallHost?: boolean;
 }
 
 // Ordered heaviest-first so concurrent workers finish close together on 16 GiB hosts.
@@ -20,6 +26,7 @@ const allTasks: readonly PrebuildTask[] = [
   {
     name: "m2p2-node-vm",
     args: ["--test", "tools/node-vm-runtime.test.ts"],
+    exclusiveOnSmallHost: true,
   },
   {
     name: "node-m3-suite",
@@ -28,6 +35,7 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { runNodeCoreSuiteCase } from "./tools/node-core-suite.ts"; runNodeCoreSuiteCase("m3p5-compression");',
     ],
+    heavyOnSmallHost: true,
   },
   {
     name: "node-net-core-suite",
@@ -36,6 +44,7 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { runNodeNetSuiteCase } from "./tools/node-net-suite.ts"; runNodeNetSuiteCase("m4p2-http-mixed");',
     ],
+    heavyOnSmallHost: true,
   },
   {
     name: "node-crypto-public",
@@ -44,6 +53,7 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { verifyCryptoPublicFixture } from "./tools/build-node-crypto-async-fixture.ts"; verifyCryptoPublicFixture();',
     ],
+    heavyOnSmallHost: true,
   },
   {
     name: "node-crypto-conformance-suite",
@@ -119,9 +129,12 @@ async function main(): Promise<void> {
     );
   }
   // On 7 GiB hosts (e.g. macOS arm64 CI), each heavy stage1 suite peaks at
-  // 2.5-3.3 GiB RSS; running two concurrently exceeds physical RAM and causes
-  // continuous swap thrashing (4-5x slowdown per suite). Serializing on small
-  // hosts eliminates swap and cuts total wall time roughly in half.
+  // 2.5-2.7 GiB RSS and m2p2-node-vm peaks at ~3.2 GiB. Running two heavy
+  // builds concurrently exceeds physical RAM and thrashes swap (1.8-2.2x
+  // slowdown per suite), while serializing all 8 tasks exceeds the 45m budget.
+  // Run heavy stage1 builds strictly one-at-a-time in a dedicated heavy lane
+  // while lighter suites (0.5-1.8 GiB) drain sequentially in a parallel light
+  // lane (combined RSS <= 4.5 GiB, zero swap), then run exclusive tasks alone.
   const smallHost = totalmem() < 10 * 1024 * 1024 * 1024;
   const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
   const usedLog =
@@ -132,28 +145,61 @@ async function main(): Promise<void> {
     rmSync(usedLog, { force: true });
     process.env.TINT_FIXTURE_CACHE_USED_LOG = usedLog;
   }
-  const concurrency = smallHost
-    ? 1
-    : Math.min(
-        Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
-        selected.length,
-      );
-  let nextIndex = 0;
-  let failure: unknown;
-  const worker = async (): Promise<void> => {
-    while (failure === undefined) {
-      const index = nextIndex++;
-      if (index >= selected.length) return;
-      try {
-        await runTask(selected[index]!);
-      } catch (error) {
-        failure ??= error;
-        return;
+  const configuredConcurrency = Number(
+    nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY),
+  );
+  if (smallHost) {
+    const exclusive = selected.filter(
+      (task) => task.exclusiveOnSmallHost === true,
+    );
+    const heavy = selected.filter(
+      (task) =>
+        task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost === true,
+    );
+    const light = selected.filter(
+      (task) =>
+        task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost !== true,
+    );
+    let failure: unknown;
+    const runLane = async (tasks: readonly PrebuildTask[]): Promise<void> => {
+      for (const task of tasks) {
+        if (failure !== undefined) return;
+        try {
+          await runTask(task);
+        } catch (error) {
+          failure ??= error;
+          return;
+        }
       }
+    };
+    if (configuredConcurrency >= 2 && heavy.length > 0 && light.length > 0) {
+      await Promise.all([runLane(heavy), runLane(light)]);
+    } else {
+      await runLane([...heavy, ...light]);
     }
-  };
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  if (failure !== undefined) throw failure;
+    if (failure !== undefined) throw failure;
+    for (const task of exclusive) {
+      await runTask(task);
+    }
+  } else {
+    const concurrency = Math.min(configuredConcurrency, selected.length);
+    let nextIndex = 0;
+    let failure: unknown;
+    const worker = async (): Promise<void> => {
+      while (failure === undefined) {
+        const index = nextIndex++;
+        if (index >= selected.length) return;
+        try {
+          await runTask(selected[index]!);
+        } catch (error) {
+          failure ??= error;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (failure !== undefined) throw failure;
+  }
   if (usedLog && cacheDir && existsSync(usedLog)) {
     const used = new Set(
       readFileSync(usedLog, "utf8")
