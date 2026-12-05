@@ -174,9 +174,9 @@ declare module "node:buffer" {
     writeBigUInt64BE(value: bigint, offset?: number): number;
     writeBigUint64BE(value: bigint, offset?: number): number;
   }
-
   export interface BufferConstructor {
     readonly prototype: Buffer;
+    poolSize: number;
     alloc(
       size: number,
       fill?: string | Uint8Array | number,
