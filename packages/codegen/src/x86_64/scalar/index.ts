@@ -1305,7 +1305,7 @@ export function emitModule(
       index: number,
       site: string,
       denied?: string,
-      skipClear = false,
+      skipClear: boolean = false,
     ): void {
       pollWorkerStop();
       emit({ op: "mov", dst: rdx, src: frame(savedContext) });
