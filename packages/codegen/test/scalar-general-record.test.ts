@@ -704,3 +704,152 @@ test("knownObjectFacts folds general-record-is and general-is across own loads, 
   const emitted = emitModule(mod);
   assert.ok(emitted.ok, JSON.stringify(emitted));
 });
+
+test("element-store of a general-wrap number skips the tag check without re-reading the dead wrapped operand", () => {
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "optional-reference", mutable: true }],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "number", mutable: true },
+        { offset: 16, type: "Float64Array", mutable: true },
+      ],
+    },
+  ];
+  const helper: FunctionIR = {
+    id: 1,
+    name: "helper",
+    exported: false,
+    parameters: [],
+    slots: [],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const makeModule = (wrapped: boolean): ModuleIR => ({
+    records,
+    functions: [
+      {
+        id: 0,
+        name: wrapped ? "storeWrapped" : "storeGeneral",
+        exported: true,
+        parameters: wrapped ? [0, 2] : [0, 2, 3],
+        slots: wrapped
+          ? ["general", "number", "number"]
+          : ["general", "number", "number", "general"],
+        returnType: "boolean",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              // Non-leaf call enables transient register allocation across SSA temps.
+              {
+                kind: "call",
+                id: undefined,
+                target: 1,
+                arguments: [],
+                ...span,
+              },
+              { kind: "constant", id: 0, value: 0, ...span },
+              { kind: "store", slot: 1, value: 0, ...span },
+            ],
+            terminator: { kind: "jump", target: 1, ...span },
+          },
+          {
+            id: 1,
+            instructions: wrapped
+              ? [
+                  { kind: "load", id: 1, slot: 0, ...span },
+                  { kind: "load", id: 2, slot: 1, ...span },
+                  // Last IR use of v2 (integer-only slot load); v4 below can reuse v2's transient home.
+                  { kind: "general-wrap", id: 3, value: 2, ...span },
+                  { kind: "load", id: 4, slot: 2, ...span },
+                  {
+                    kind: "element-store",
+                    id: 5,
+                    object: 1,
+                    index: 4,
+                    value: 3,
+                    record: 0,
+                    field: 0,
+                    elementsRecord: 1,
+                    countField: 0,
+                    storageField: 1,
+                    ...span,
+                  },
+                ]
+              : [
+                  { kind: "load", id: 1, slot: 0, ...span },
+                  { kind: "load", id: 3, slot: 3, ...span },
+                  { kind: "load", id: 4, slot: 2, ...span },
+                  {
+                    kind: "element-store",
+                    id: 5,
+                    object: 1,
+                    index: 4,
+                    value: 3,
+                    record: 0,
+                    field: 0,
+                    elementsRecord: 1,
+                    countField: 0,
+                    storageField: 1,
+                    ...span,
+                  },
+                ],
+            terminator: { kind: "return", value: 5, ...span },
+          },
+        ],
+      },
+      helper,
+    ],
+  });
+
+  const inspect = (wrapped: boolean) => {
+    const mod = makeModule(wrapped);
+    assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+    const emitted = emitModule(mod);
+    assert.ok(emitted.ok, JSON.stringify(emitted));
+    const fn = emitted.value.functions[0]!;
+    const view = new DataView(emitted.value.code.buffer);
+    let fpIndexedStores = 0,
+      gpIndexedStores = 0,
+      tagChecks = 0,
+      scvtfCount = 0;
+    for (let off = fn.offset; off < fn.offset + fn.byteLength; off += 4) {
+      const word = view.getUint32(off, true);
+      if ((word & 0xffe0fc00) >>> 0 === 0xfc207800) fpIndexedStores++;
+      if (
+        (word & 0xffe0fc00) >>> 0 === 0xf8207800 &&
+        (word & 31) === 13 &&
+        ((word >>> 5) & 31) === 10
+      )
+        gpIndexedStores++;
+      // cmp x13, #1
+      if (word === 0xf10005bf) tagChecks++;
+      // scvtf d*, x*
+      if ((word & 0xfffffc00) >>> 0 === 0x9e620000) scvtfCount++;
+    }
+    return { fpIndexedStores, gpIndexedStores, tagChecks, scvtfCount };
+  };
+
+  const wrappedStats = inspect(true);
+  assert.equal(wrappedStats.fpIndexedStores, 0);
+  assert.equal(wrappedStats.gpIndexedStores, 1);
+  assert.equal(wrappedStats.tagChecks, 0);
+  assert.equal(wrappedStats.scvtfCount, 1);
+
+  const generalStats = inspect(false);
+  assert.equal(generalStats.fpIndexedStores, 0);
+  assert.equal(generalStats.gpIndexedStores, 1);
+  assert.equal(generalStats.tagChecks, 1);
+});

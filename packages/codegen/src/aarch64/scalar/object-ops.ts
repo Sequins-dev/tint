@@ -2394,7 +2394,7 @@ export function emitElementAccess(
   ctx: ObjectOpsEmitContext,
   instruction: IRInstruction,
   fusion: FusedPropertyAccess | undefined,
-  wrappedNumberValues: Map<number, number>,
+  wrappedNumberValues: ReadonlySet<number>,
   initialFusedNumberElement: number,
 ): number {
   const op = instruction;
@@ -2505,11 +2505,9 @@ export function emitElementAccess(
             displacement: (instructions.length - site) * 4,
           });
       }
-      const wrappedNumber =
-        op.kind === "element-store"
-          ? wrappedNumberValues.get(op.value)
-          : undefined;
-      if (op.kind === "element-store" && wrappedNumber === undefined) {
+      const knownWrappedNumber =
+        op.kind === "element-store" && wrappedNumberValues.has(op.value);
+      if (op.kind === "element-store" && !knownWrappedNumber) {
         // Only a Number (tag 1) overwrites a binary64 element.
         rawLoad(13, value(op.value).offset);
         emit({
@@ -2684,29 +2682,19 @@ export function emitElementAccess(
         offset: nativeArrayDataOffset,
       });
       if (op.kind === "element-store") {
-        if (wrappedNumber !== undefined) {
-          const fpVal = floatOperand(wrappedNumber, 0);
-          emit({
-            op: "str-indexed",
-            size: 3,
-            fp: true,
-            rt: fpVal,
-            rn: 10,
-            rm: index,
-            scaled: true,
-          });
-        } else {
-          rawLoad(13, value(op.value).offset + 8);
-          emit({
-            op: "str-indexed",
-            size: 3,
-            fp: false,
-            rt: 13,
-            rn: 10,
-            rm: index,
-            scaled: true,
-          });
-        }
+        // Read the boxed binary64 payload from `op.value` itself, which is live
+        // here; re-reading the operand of an earlier `general-wrap` would reach
+        // past that operand's IR live range after transient register/word reuse.
+        rawLoad(13, value(op.value).offset + 8);
+        emit({
+          op: "str-indexed",
+          size: 3,
+          fp: false,
+          rt: 13,
+          rn: 10,
+          rm: index,
+          scaled: true,
+        });
         if (fusedMiss !== undefined) break;
         const target = rawTarget(op.id, 12);
         imm(target, 1);

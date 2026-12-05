@@ -2341,7 +2341,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     }
     let fusedNumberElement = -1;
     let fusedRecordIsNotId = -1;
-    const wrappedNumberValues = new Map<number, number>();
+    const wrappedNumberValues = new Set<number>();
     const elidedGeneralWrap = new Map<number, number>();
     for (
       let operationIndex = 0;
@@ -3542,7 +3542,6 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         }
         case "general-wrap": {
           const t = value(op.value).type;
-          if (t === "number") wrappedNumberValues.set(op.id, op.value);
           const tag =
             t === "number" ? 1 : t === "boolean" ? 2 : t === "string" ? 3 : 5;
           const directOffset = directGeneralTarget?.get(op.id);
@@ -3585,6 +3584,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           rawStore(9, value(op.id).offset + 8);
           imm(9, tag);
           saveRaw(9, op.id);
+          if (t === "number") wrappedNumberValues.add(op.id);
           break;
         }
         case "general-value": {
