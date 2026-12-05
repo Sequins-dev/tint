@@ -61,8 +61,10 @@ import {
   writeUnsigned,
   writeWord64,
 } from "@tint/foundation/binary/bytes";
+import { createNumberIndex } from "@tint/foundation/collections/key-index";
 import { fromParts, type Word64 } from "@tint/foundation/binary/word64";
 import { scriptEntryCalleeValues } from "../../scalar/property-fusion.ts";
+import { aliasedSlotLoads } from "../../scalar/slot-aliases.ts";
 import {
   cachedListReadPrefix,
   instructionResult,
@@ -80,6 +82,8 @@ import {
   uncheckedListReadPrefix,
   uncheckedListWritePrefix,
   verify,
+  visitInstructionOperands,
+  visitTerminatorOperands,
   type Block,
   type FunctionIR,
   type GeneralTest,
@@ -99,6 +103,7 @@ import {
   patchRelative,
   type RelativeFixup,
   type Address,
+  type Condition,
   type Gpr,
   type Memory,
   type Xmm,
@@ -325,6 +330,8 @@ const scratch = gpr(11);
 const trapLabel = "trap";
 const clearAllocationLabel = "clear-allocation";
 const rememberLabel = "remember-old-object";
+const allocateCallLabel = "allocate-call";
+const allocateFinishLabel = "allocate-finish";
 
 type ElementBytes = 1 | 2 | 4 | 8;
 function arrayWidth(type: ScalarType): ElementBytes {
@@ -746,6 +753,7 @@ export function emitModule(
     const slots: number[] = [];
     const homes = new Map<number, number>();
     const types = new Map<number, ScalarType>();
+    const constantNumbers = new Map<number, number>();
     const savedContext = -8,
       savedResult = -16;
     const callResult = savedResult - resultBytes;
@@ -811,22 +819,100 @@ export function emitModule(
       slots.push(-depth);
       if (group >= 0) groupOffsets[group] = -depth;
     }
+    // Loads whose slot frame word is not overwritten before their last use in
+    // the block alias directly to that slot word instead of copying to a home.
+    const slotStorage = new Uint32Array(fn.slots.length);
+    for (let slot = 0; slot < fn.slots.length; slot++) {
+      const offset = slots[slot];
+      if (offset === undefined) throw "slot layout invariant";
+      slotStorage[slot] = -offset >>> 3;
+    }
+    const valueIds = createNumberIndex();
+    const slotAliases = aliasedSlotLoads(
+      fn,
+      Number.MAX_SAFE_INTEGER,
+      valueIds,
+      slotStorage,
+    );
+    function isAliasedLoad(id: number): boolean {
+      if (slotAliases === undefined) return false;
+      const key = valueIds.lookup(id);
+      return key >= 0 && slotAliases[key] === 1;
+    }
     // Values are local to their block (the verifier requires it), and stack
-    // maps include a value's home only while it is live within its block,
-    // so blocks share one area of value homes, sized by the largest block.
+    // maps include a value's home only while it is live within its block, so
+    // blocks share one area of value homes and reuse dead 16-byte homes within
+    // each block strictly after their last use (`end < i`).
     const homesBase = depth;
     let homesDepth = depth;
+    const lastUse = new Map<number, number>();
+    const freeHomes: number[] = [];
+    const activeByEnd = new Map<number, number[]>();
     for (const block of fn.blocks) {
       if (block === undefined) throw "block invariant";
+      lastUse.clear();
+      for (let i = 0; i < block.instructions.length; i++) {
+        const op = block.instructions[i];
+        if (op === undefined) throw "instruction invariant";
+        visitInstructionOperands(op, (operand) => {
+          lastUse.set(operand, i);
+        });
+      }
+      visitTerminatorOperands(block.terminator, (operand) => {
+        lastUse.set(operand, block.instructions.length);
+      });
       depth = homesBase;
-      for (const op of block.instructions) {
+      freeHomes.length = 0;
+      activeByEnd.clear();
+      for (let i = 0; i < block.instructions.length; i++) {
+        const expired = activeByEnd.get(i - 1);
+        if (expired !== undefined) {
+          for (const offset of expired) {
+            if (offset !== undefined) freeHomes.push(offset);
+          }
+          activeByEnd.delete(i - 1);
+        }
+        const op = block.instructions[i];
         if (op === undefined) throw "instruction invariant";
         const id = instructionResult(op);
         if (id !== undefined) {
-          // Every home can hold a complete two-word scalar.
-          depth += 16;
-          homes.set(id, -depth);
-          if (depth > homesDepth) homesDepth = depth;
+          if (op.kind === "load" && isAliasedLoad(id)) {
+            const target = slots[op.slot];
+            if (target === undefined) throw "load slot invariant";
+            homes.set(id, target);
+          } else {
+            // Every temporary home holds a complete two-word scalar (some ops
+            // use home(id) + 8 as scratch). Prefer the offset closest to RBP
+            // so hot temporaries stay within disp8 (-128..127).
+            let offset: number;
+            if (freeHomes.length > 0) {
+              let best = 0;
+              let bestOffset = freeHomes[0] ?? 0;
+              for (let k = 1; k < freeHomes.length; k++) {
+                const candidate = freeHomes[k] ?? 0;
+                if (candidate > bestOffset) {
+                  best = k;
+                  bestOffset = candidate;
+                }
+              }
+              offset = bestOffset;
+              const last = freeHomes[freeHomes.length - 1] ?? 0;
+              freeHomes[best] = last;
+              freeHomes.pop();
+            } else {
+              depth += 16;
+              offset = -depth;
+              if (depth > homesDepth) homesDepth = depth;
+            }
+            homes.set(id, offset);
+            const end = lastUse.get(id) ?? i;
+            let bucket = activeByEnd.get(end);
+            if (bucket === undefined) {
+              bucket = [];
+              activeByEnd.set(end, bucket);
+            }
+            bucket.push(offset);
+          }
         }
         if (op.kind === "c-call") {
           if (op.call.mayCallback === true) {
@@ -1196,14 +1282,8 @@ export function emitModule(
 
     function callAllocator(block: Block, index: number, site: string): void {
       emit({ op: "mov", dst: context, src: frame(savedContext) });
-      emit({
-        op: "mov",
-        dst: environment,
-        src: mem(7, allocatorEnvironmentOffset),
-      });
-      emit({ op: "xor", dst: receiver, src: receiver });
       emit({ op: "lea", dst: result, src: frame(callResult) });
-      emit({ op: "cvtsi2sd", dst: x0, src: r10 });
+      emit({ op: "call", target: label(allocateCallLabel) });
       if (allocationProbes) probes.interval("alloc.slow", false);
       emit({ op: "call", target: mem(7, allocatorEntryOffset) });
       safepoint(block, index);
@@ -1218,17 +1298,20 @@ export function emitModule(
     }
 
     /** R10 is the aligned allocation size. Only RAX survives, with the
-     * cleared address. Constructors must reload movable arguments from homes. */
+     * allocated address (cleared unless `skipClear` is true). Constructors
+     * must reload movable arguments from homes. */
     function allocate(
       block: Block,
       index: number,
       site: string,
-      denied: string,
+      denied?: string,
+      skipClear = false,
     ): void {
       pollWorkerStop();
       emit({ op: "mov", dst: rdx, src: frame(savedContext) });
       const fits = site + ":fits";
       if (!generational) {
+        const deniedLabel = denied ?? site + ":denied";
         emit({ op: "mov", dst: rax, src: mem(2, heapCursorOffset) });
         emit({
           op: "lea",
@@ -1241,7 +1324,7 @@ export function emitModule(
         });
         emit({ op: "cmp", dst: scratch, src: mem(2, heapEndOffset) });
         branch(emit, "be", fits);
-        emit({ op: "label", name: denied });
+        emit({ op: "label", name: deniedLabel });
         allocationFailure(block);
         emit({ op: "label", name: fits });
         emit({ op: "mov", dst: mem(2, heapCursorOffset), src: scratch });
@@ -1287,28 +1370,26 @@ export function emitModule(
           src: mem(11, nativeGenerationalNurseryAddressOffset),
         });
         emit({ op: "add", dst: rax, src: r9 });
-        emit({ op: "jmp", target: label(clear) });
+        emit({ op: "jmp", target: label(skipClear ? fits : clear) });
       }
       emit({ op: "label", name: slow });
       emit({ op: "mov", dst: frame(savedAllocationSize), src: r10 });
       callAllocator(block, index, site);
-      exactInteger(emit, frame(callResult + resultPayload), rax, trapLabel);
-      emit({ op: "test", dst: rax, src: imm(7) });
-      branch(emit, "ne", trapLabel);
+      emit({ op: "movsd", dst: x0, src: frame(callResult + resultPayload) });
       emit({ op: "mov", dst: r10, src: frame(savedAllocationSize) });
       emit({ op: "mov", dst: rdx, src: frame(savedContext) });
-      emit({ op: "mov", dst: scratch, src: mem(2, managedLengthOffset) });
-      emit({ op: "sub", dst: scratch, src: r10 });
-      branch(emit, "b", trapLabel);
-      emit({ op: "cmp", dst: rax, src: scratch });
-      branch(emit, "a", trapLabel);
-      emit({ op: "add", dst: rax, src: mem(2, managedBaseOffset) });
-      emit({ op: "label", name: clear });
-      emit({ op: "call", target: label(clearAllocationLabel) });
-      emit({ op: "jmp", target: label(fits) });
-      emit({ op: "label", name: denied });
-      allocationFailure(block);
-      emit({ op: "label", name: fits });
+      emit({ op: "call", target: label(allocateFinishLabel) });
+      if (!skipClear) {
+        emit({ op: "label", name: clear });
+        emit({ op: "call", target: label(clearAllocationLabel) });
+      }
+      if (denied !== undefined) {
+        emit({ op: "jmp", target: label(fits) });
+        emit({ op: "label", name: denied });
+        allocationFailure(block);
+      }
+      if (inlineAllocation || denied !== undefined)
+        emit({ op: "label", name: fits });
     }
 
     function remember(): void {
@@ -3262,11 +3343,38 @@ export function emitModule(
       const layout = module.records?.[op.record];
       if (layout === undefined) throw "x86-64 record constructor invariant";
       const site = fnLabel + ":record:" + String(op.id);
+      // Determine which 8-byte words after the header are fully overwritten
+      // by field stores; if at most 2 words remain (e.g. byte state/presence
+      // flags or tail padding), zero only those inline and skip clear-allocation.
+      const wordCount = layout.byteLength >>> 3;
+      const covered = new Uint8Array(wordCount);
+      covered[0] = 1;
+      for (let index = 0; index < layout.fields.length; index++) {
+        const field = recordField(op.record, index);
+        const bytes = scalarByteLength(field.type);
+        if ((field.offset & 7) !== 0 || (bytes & 7) !== 0) continue;
+        for (let offset = 0; offset < bytes; offset += 8) {
+          const wordIndex = (field.offset + offset) >>> 3;
+          if (wordIndex < wordCount) covered[wordIndex] = 1;
+        }
+      }
+      const uncovered: number[] = [];
+      for (let w = 1; w < wordCount; w++) {
+        if (covered[w] !== 1) uncovered.push(w * 8);
+      }
+      const inlineClear =
+        (layout.byteLength & 7) === 0 && uncovered.length <= 2;
       emit({ op: "mov", dst: word(10), src: imm(layout.byteLength) });
-      allocate(block, siteIndex, site, site + ":denied");
+      allocate(block, siteIndex, site, undefined, inlineClear);
       emit({ op: "mov", dst: r9, src: rax });
       address(scratch, descriptor(op.record));
       emit({ op: "mov", dst: mem(9, 0), src: scratch });
+      if (inlineClear) {
+        for (const offset of uncovered) {
+          if (offset !== undefined)
+            emit({ op: "mov", dst: mem(9, offset), src: imm(0) });
+        }
+      }
       for (let index = 0; index < layout.fields.length; index++) {
         const field = recordField(op.record, index);
         const value = op.arguments[index];
@@ -6260,6 +6368,7 @@ export function emitModule(
             emit({ op: "mov", dst: eax, src: imm(value ? 1 : 0) });
             define(op.id, "boolean");
           } else {
+            constantNumbers.set(op.id, value);
             emit({ op: "mov", dst: rax, src: constant(value) });
             define(op.id, "number");
           }
@@ -6268,17 +6377,18 @@ export function emitModule(
         case "load": {
           const type = fn.slots[op.slot];
           if (type === undefined) throw "load slot invariant";
-          copyFrame(slot(op.slot), home(op.id), scalarByteLength(type));
+          if (!isAliasedLoad(op.id))
+            copyFrame(slot(op.slot), home(op.id), scalarByteLength(type));
           types.set(op.id, type);
           return;
         }
-        case "store":
-          copyFrame(
-            home(op.value),
-            slot(op.slot),
-            scalarByteLength(typeOf(op.value)),
-          );
+        case "store": {
+          const source = home(op.value),
+            destination = slot(op.slot);
+          if (source !== destination)
+            copyFrame(source, destination, scalarByteLength(typeOf(op.value)));
           return;
+        }
         case "activation-read": {
           // Records: @tint/abi/host nativeActivationRecordBytes. This target
           // has no script entries yet, so the chain stays empty; the reads
@@ -6383,7 +6493,13 @@ export function emitModule(
             guardRecord(closure, layout, trapLabel);
           }
           emit({ op: "mov", dst: r10, src: imm(nativeFunctionByteLength) });
-          allocate(block, index, site, site + ":denied");
+          allocate(
+            block,
+            index,
+            site,
+            undefined,
+            nativeFunctionReservedOffset + 8 === nativeFunctionByteLength,
+          );
           emit({ op: "mov", dst: r9, src: rax });
           address(rax, descriptor(functionRecord));
           emit({ op: "mov", dst: mem(9, 0), src: rax });
@@ -6594,7 +6710,7 @@ export function emitModule(
           const site = fnLabel + ":weak-slot:" + String(op.id);
           const publishValue = site + ":publish";
           emit({ op: "mov", dst: r10, src: imm(nativeWeakSlotByteLength) });
-          allocate(block, index, site, site + ":denied");
+          allocate(block, index, site);
           emit({ op: "mov", dst: r9, src: rax });
           emit({ op: "mov", dst: scratch, src: frame(home(op.ephemeron)) });
           emit({ op: "shl", dst: scratch, count: nativeHeaderFlagsShift });
@@ -6668,7 +6784,13 @@ export function emitModule(
                   ? 3
                   : 2);
           emit({ op: "mov", dst: r10, src: imm(errorLayout.byteLength) });
-          allocate(block, index, site, site + ":denied");
+          allocate(
+            block,
+            index,
+            site,
+            undefined,
+            errorLayout.byteLength === 16,
+          );
           address(scratch, descriptor(record));
           emit({ op: "mov", dst: mem(0, 0), src: scratch });
           emit({ op: "mov", dst: scratch, src: frame(home(op.message)) });
@@ -7041,7 +7163,13 @@ export function emitModule(
             );
           } else if (
             type !== "number" ||
-            !numbers.binary(op.operator, left, right)
+            !numbers.binary(
+              op.operator,
+              left,
+              right,
+              constantNumbers.get(op.left),
+              constantNumbers.get(op.right),
+            )
           ) {
             fail(
               "UNSUPPORTED",
@@ -7061,7 +7189,181 @@ export function emitModule(
       fail("UNSUPPORTED", "unsupported instruction " + op.kind);
     }
 
-    function terminate(op: Terminator, block: Block): void {
+    function invertCondition(cc: Condition): Condition {
+      switch (cc) {
+        case "e":
+          return "ne";
+        case "ne":
+          return "e";
+        case "b":
+          return "ae";
+        case "ae":
+          return "b";
+        case "be":
+          return "a";
+        case "a":
+          return "be";
+        case "l":
+          return "ge";
+        case "ge":
+          return "l";
+        case "le":
+          return "g";
+        case "g":
+          return "le";
+        case "p":
+          return "np";
+        case "np":
+          return "p";
+        case "o":
+          return "no";
+        case "no":
+          return "o";
+        case "s":
+          return "ns";
+        case "ns":
+          return "s";
+      }
+    }
+
+    function emitBranchOnCc(
+      cc: Condition,
+      consequent: number,
+      alternate: number,
+      nextBlockId: number | undefined,
+    ): void {
+      if (alternate === nextBlockId) {
+        emit({ op: "jcc", cc, target: label(blockLabel(fn.id, consequent)) });
+      } else if (consequent === nextBlockId) {
+        emit({
+          op: "jcc",
+          cc: invertCondition(cc),
+          target: label(blockLabel(fn.id, alternate)),
+        });
+      } else {
+        emit({ op: "jcc", cc, target: label(blockLabel(fn.id, consequent)) });
+        emit({ op: "jmp", target: label(blockLabel(fn.id, alternate)) });
+      }
+    }
+
+    function canFuseBranchCondition(
+      op: Instruction,
+      condition: number,
+    ): boolean {
+      if (instructionResult(op) !== condition) return false;
+      if (op.kind === "binary") {
+        const type = typeOf(op.left);
+        const equal = op.operator === "===" || op.operator === "==";
+        const unequal = op.operator === "!==" || op.operator === "!=";
+        if (
+          (type === "boolean" ||
+            isNativeTypedArray(type) ||
+            type === "reference" ||
+            type === "optional-reference") &&
+          (equal || unequal)
+        )
+          return true;
+        if (
+          type === "number" &&
+          (equal ||
+            unequal ||
+            op.operator === "<" ||
+            op.operator === "<=" ||
+            op.operator === ">" ||
+            op.operator === ">=")
+        )
+          return true;
+        return false;
+      }
+      if (op.kind === "unary") {
+        const type = typeOf(op.operand);
+        return (
+          (op.operator === "!" || op.operator === "truthy") &&
+          (type === "boolean" ||
+            type === "reference" ||
+            type === "optional-reference")
+        );
+      }
+      return false;
+    }
+
+    function emitFusedBranch(
+      op: Instruction,
+      consequent: number,
+      alternate: number,
+      nextBlockId: number | undefined,
+    ): void {
+      if (op.kind === "unary") {
+        emit({ op: "cmp", dst: frame(home(op.operand)), src: imm(0) });
+        emitBranchOnCc(
+          op.operator === "!" ? "e" : "ne",
+          consequent,
+          alternate,
+          nextBlockId,
+        );
+        return;
+      }
+      if (op.kind !== "binary") throw "x86-64 fused branch invariant";
+      const type = typeOf(op.left);
+      const left = frame(home(op.left));
+      const right = frame(home(op.right));
+      const equal = op.operator === "===" || op.operator === "==";
+      const unequal = op.operator === "!==" || op.operator === "!=";
+      if (type !== "number") {
+        emit({ op: "mov", dst: rax, src: left });
+        emit({ op: "cmp", dst: rax, src: right });
+        emitBranchOnCc(equal ? "e" : "ne", consequent, alternate, nextBlockId);
+        return;
+      }
+      if (op.operator === "<" || op.operator === "<=") {
+        emit({ op: "movsd", dst: x0, src: right });
+        emit({ op: "ucomisd", dst: x0, src: left });
+        emitBranchOnCc(
+          op.operator === "<" ? "a" : "ae",
+          consequent,
+          alternate,
+          nextBlockId,
+        );
+        return;
+      }
+      if (op.operator === ">" || op.operator === ">=") {
+        emit({ op: "movsd", dst: x0, src: left });
+        emit({ op: "ucomisd", dst: x0, src: right });
+        emitBranchOnCc(
+          op.operator === ">" ? "a" : "ae",
+          consequent,
+          alternate,
+          nextBlockId,
+        );
+        return;
+      }
+      emit({ op: "movsd", dst: x0, src: left });
+      emit({ op: "ucomisd", dst: x0, src: right });
+      if (equal) {
+        emit({
+          op: "jcc",
+          cc: "p",
+          target: label(blockLabel(fn.id, alternate)),
+        });
+        emitBranchOnCc("e", consequent, alternate, nextBlockId);
+      } else if (unequal) {
+        emit({
+          op: "jcc",
+          cc: "p",
+          target: label(blockLabel(fn.id, consequent)),
+        });
+        emitBranchOnCc("ne", consequent, alternate, nextBlockId);
+      } else {
+        throw "x86-64 fused numeric branch invariant";
+      }
+    }
+
+    function terminate(
+      op: Terminator,
+      block: Block,
+      nextBlockId: number | undefined,
+      fusedCondition: Instruction | undefined,
+    ): void {
       switch (op.kind) {
         case "return": {
           const id = op.value;
@@ -7095,7 +7397,8 @@ export function emitModule(
             op.operation === "write" &&
             !field.mutable
           ) {
-            emit({ op: "jmp", target: label(alternate) });
+            if (op.alternate !== nextBlockId)
+              emit({ op: "jmp", target: label(alternate) });
             return;
           }
           if (op.kind !== "record") {
@@ -7131,7 +7434,11 @@ export function emitModule(
             isRootType(field.type)
           )
             remember();
-          emit({ op: "jmp", target: label(blockLabel(fn.id, op.consequent)) });
+          if (op.consequent !== nextBlockId)
+            emit({
+              op: "jmp",
+              target: label(blockLabel(fn.id, op.consequent)),
+            });
           return;
         }
         case "throw-literal":
@@ -7148,16 +7455,21 @@ export function emitModule(
           emit({ op: "jmp", target: label(trapLabel) });
           return;
         case "jump":
-          emit({ op: "jmp", target: label(blockLabel(fn.id, op.target)) });
+          if (op.target !== nextBlockId)
+            emit({ op: "jmp", target: label(blockLabel(fn.id, op.target)) });
           return;
         case "branch":
+          if (fusedCondition !== undefined) {
+            emitFusedBranch(
+              fusedCondition,
+              op.consequent,
+              op.alternate,
+              nextBlockId,
+            );
+            return;
+          }
           emit({ op: "cmp", dst: frame(home(op.condition)), src: imm(0) });
-          emit({
-            op: "jcc",
-            cc: "ne",
-            target: label(blockLabel(fn.id, op.consequent)),
-          });
-          emit({ op: "jmp", target: label(blockLabel(fn.id, op.alternate)) });
+          emitBranchOnCc("ne", op.consequent, op.alternate, nextBlockId);
           return;
       }
       fail("UNSUPPORTED", "unsupported terminator " + op.kind);
@@ -7291,23 +7603,35 @@ export function emitModule(
       debugFrames.set(fn.id, parameters);
       emit({ op: "label", name: fnLabel + ":debug-body" });
     }
-    for (const block of fn.blocks) {
+    for (let blockIndex = 0; blockIndex < fn.blocks.length; blockIndex++) {
+      const block = fn.blocks[blockIndex];
       if (block === undefined) throw "block invariant";
+      const nextBlockId = fn.blocks[blockIndex + 1]?.id;
       blockId = block.id;
       emit({ op: "label", name: blockLabel(fn.id, block.id) });
       if (pollHeaders.has(block.id) || (pollEntry && block.id === fn.entry))
         workerStopPoll();
+      const term = block.terminator;
+      const lastIndex = block.instructions.length - 1;
+      let fusedCondition: Instruction | undefined = undefined;
       for (let index = 0; index < block.instructions.length; index++) {
         const op = block.instructions[index];
         if (op === undefined) throw "instruction invariant";
+        if (
+          index === lastIndex &&
+          term.kind === "branch" &&
+          canFuseBranchCondition(op, term.condition)
+        ) {
+          fusedCondition = op;
+          break;
+        }
         span = { start: op.start, end: op.end };
         markSource(span);
         instruction(op, block, index);
       }
-      const op = block.terminator;
-      span = { start: op.start, end: op.end };
+      span = { start: term.start, end: term.end };
       markSource(span);
-      terminate(op, block);
+      terminate(term, block, nextBlockId, fusedCondition);
     }
     emit({ op: "label", name: done });
     if (debugSpans) markSource({ start: 0, end: 0 });
@@ -7375,6 +7699,34 @@ export function emitModule(
     emit({ op: "add", dst: context, src: imm(8) });
     emit({ op: "sub", dst: result, src: imm(8) });
     branch(emit, "ne", clear);
+    emit({ op: "ret" });
+
+    // Prepare allocator arguments: RDI = context, RCX = result area, R10 = size.
+    emit({ op: "label", name: allocateCallLabel });
+    emit({
+      op: "mov",
+      dst: environment,
+      src: mem(7, allocatorEnvironmentOffset),
+    });
+    emit({ op: "xor", dst: receiver, src: receiver });
+    emit({ op: "cvtsi2sd", dst: xmm(0), src: gpr(10) });
+    emit({ op: "ret" });
+
+    // Validate allocator return in XMM0, size in R10, context in RDX; return address in RAX.
+    emit({ op: "label", name: allocateFinishLabel });
+    emit({ op: "cvttsd2si", dst: rax, src: xmm(0) });
+    emit({ op: "cvtsi2sd", dst: xmm(1), src: rax });
+    emit({ op: "ucomisd", dst: xmm(0), src: xmm(1) });
+    branch(emit, "p", trapLabel);
+    branch(emit, "ne", trapLabel);
+    emit({ op: "test", dst: rax, src: imm(7) });
+    branch(emit, "ne", trapLabel);
+    emit({ op: "mov", dst: scratch, src: mem(2, managedLengthOffset) });
+    emit({ op: "sub", dst: scratch, src: gpr(10) });
+    branch(emit, "b", trapLabel);
+    emit({ op: "cmp", dst: rax, src: scratch });
+    branch(emit, "a", trapLabel);
+    emit({ op: "add", dst: rax, src: mem(2, managedBaseOffset) });
     emit({ op: "ret" });
 
     // Context in RDI, written object in R9. Only old objects may have an
@@ -7604,6 +7956,8 @@ export function emitModule(
       (name) =>
         name === trapLabel ||
         name === clearAllocationLabel ||
+        name === allocateCallLabel ||
+        name === allocateFinishLabel ||
         name === rememberLabel,
     );
     for (let index = 0; index < module.functions.length; index++) {

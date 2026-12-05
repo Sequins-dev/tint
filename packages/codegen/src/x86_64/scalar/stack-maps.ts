@@ -293,12 +293,24 @@ export function emitFrameStackMaps(
       addRootFallback(defWordArr[d] ?? 0, defGenArr[d] === 1);
     }
     sortUint32(refBuf, refLen);
+    let uniqueRefs = 0;
+    for (let i = 0; i < refLen; i++) {
+      const value = refBuf[i] ?? 0;
+      if (uniqueRefs === 0 || value !== (refBuf[uniqueRefs - 1] ?? 0))
+        refBuf[uniqueRefs++] = value;
+    }
     sortUint32(genBuf, genLen);
+    let uniqueGens = 0;
+    for (let i = 0; i < genLen; i++) {
+      const value = genBuf[i] ?? 0;
+      if (uniqueGens === 0 || value !== (genBuf[uniqueGens - 1] ?? 0))
+        genBuf[uniqueGens++] = value;
+    }
     map.length = 0;
-    map.push(frameBytes, refLen);
-    for (let i = 0; i < refLen; i++) map.push(refBuf[i] ?? 0);
-    map.push(genLen);
-    for (let i = 0; i < genLen; i++) map.push(genBuf[i] ?? 0);
+    map.push(frameBytes, uniqueRefs);
+    for (let i = 0; i < uniqueRefs; i++) map.push(refBuf[i] ?? 0);
+    map.push(uniqueGens);
+    for (let i = 0; i < uniqueGens; i++) map.push(genBuf[i] ?? 0);
     map.push(0);
     onMap(site.label, map);
   }
@@ -369,24 +381,20 @@ export function emitFrameStackMaps(
           mask = 1 << (idx & 31);
         if (slotIsGeneral[slot] === 1) {
           const prev = genBits[w] ?? 0;
-          if ((prev & mask) !== 0) {
-            fallback = true;
-            break;
+          if ((prev & mask) === 0) {
+            genBits[w] = prev | mask;
+            if (w < genMin) genMin = w;
+            if (w > genMax) genMax = w;
+            genCount++;
           }
-          genBits[w] = prev | mask;
-          if (w < genMin) genMin = w;
-          if (w > genMax) genMax = w;
-          genCount++;
         } else {
           const prev = refBits[w] ?? 0;
-          if ((prev & mask) !== 0) {
-            fallback = true;
-            break;
+          if ((prev & mask) === 0) {
+            refBits[w] = prev | mask;
+            if (w < refMin) refMin = w;
+            if (w > refMax) refMax = w;
+            refCount++;
           }
-          refBits[w] = prev | mask;
-          if (w < refMin) refMin = w;
-          if (w > refMax) refMax = w;
-          refCount++;
         }
       }
     }
@@ -404,24 +412,20 @@ export function emitFrameStackMaps(
           mask = 1 << (idx & 31);
         if (defGenArr[d] === 1) {
           const prev = genBits[w] ?? 0;
-          if ((prev & mask) !== 0) {
-            fallback = true;
-            break;
+          if ((prev & mask) === 0) {
+            genBits[w] = prev | mask;
+            if (w < genMin) genMin = w;
+            if (w > genMax) genMax = w;
+            genCount++;
           }
-          genBits[w] = prev | mask;
-          if (w < genMin) genMin = w;
-          if (w > genMax) genMax = w;
-          genCount++;
         } else {
           const prev = refBits[w] ?? 0;
-          if ((prev & mask) !== 0) {
-            fallback = true;
-            break;
+          if ((prev & mask) === 0) {
+            refBits[w] = prev | mask;
+            if (w < refMin) refMin = w;
+            if (w > refMax) refMax = w;
+            refCount++;
           }
-          refBits[w] = prev | mask;
-          if (w < refMin) refMin = w;
-          if (w > refMax) refMax = w;
-          refCount++;
         }
       }
     }
