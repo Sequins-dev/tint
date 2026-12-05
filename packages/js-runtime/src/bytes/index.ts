@@ -120,6 +120,25 @@ export function adoptByteStorage(
   );
   return { ok: true, value };
 }
+/** Maximum byte length of a single managed-heap Uint8Array (below 2^31 - 32 so
+ * header + aligned extent stay inside the allocator's 32-bit size guard). */
+const managedUint8MaxBytes = 2147483616;
+function allocateBytes(
+  length: number,
+  allocator: ByteAllocator | undefined,
+): Uint8Array | undefined {
+  if (allocator !== undefined) return allocator(length);
+  if (length > managedUint8MaxBytes) return undefined;
+  try {
+    return new Uint8Array(length);
+  } catch (error) {
+    // Re-throw engine aborts (e.g. managedHeapExhausted closure) while mapping
+    // oversize allocator rejections (engineRangeError / RangeError) to an
+    // allocation-limit status so callers construct a realm RangeError.
+    if (typeof error === "function") throw error;
+    return undefined;
+  }
+}
 function allocateStorage(
   length: number,
   maxByteLength: number,
@@ -135,8 +154,7 @@ function allocateStorage(
     allocationLimit,
   );
   if (error !== "none") return { ok: false, error };
-  const data =
-    allocator === undefined ? new Uint8Array(length) : allocator(length);
+  const data = allocateBytes(length, allocator);
   if (data === undefined) return { ok: false, error: "allocation-limit" };
   if (data.length !== length) throw "BYTE_STORAGE_ALLOCATION_LENGTH";
   const value = storageWithBytes(
@@ -284,9 +302,7 @@ export function resizeByteStorage(
     return "invalid-length";
   if (length > storage.allocationLimit) return "allocation-limit";
   if (length === current.length) return "none";
-  const allocate = storage.allocator;
-  const replacement =
-    allocate === undefined ? new Uint8Array(length) : allocate(length);
+  const replacement = allocateBytes(length, storage.allocator);
   if (replacement === undefined) return "allocation-limit";
   if (replacement.length !== length) throw "BYTE_STORAGE_ALLOCATION_LENGTH";
   copyPrefix(current, replacement);

@@ -2335,7 +2335,8 @@ export function $tintCallUnit(${signature}):number {
         : `
  const namespace=getModuleNamespace(root);
  const main=getProperty<ScriptPropertyKey,unknown>(namespace,${quoteString(startExport)},namespace,hooks);
- const result=callObjectValue(main,undefined,[],object);
+ let result:{readonly error:string;readonly value:unknown}={error:"none",value:undefined};
+ try{result=callObjectValue(main,undefined,[],object);}catch(error){if(realm.unsupported)return reportUnsupported();report(rejectEngineAbort(realm,error));return 1;}
  if(realm.unsupported)return reportUnsupported();
  if(result.error!=="none"){report(result.value);return 1;}
  ${nodeEventLoop ? 'events.loop.run("callback");' : "drainScriptJobs(realm.agent,report);"}
@@ -2371,7 +2372,7 @@ export function $tintCallUnit(${signature}):number {
       : "");
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
+import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${moduleHooksImport}
@@ -2391,6 +2392,7 @@ let current:ProgramRealm|undefined=undefined;
 export function programRealm():ProgramRealm{
  if(current!==undefined)return current;
  const core=programRealmCore(${workers === undefined ? "" : "true"}),object=core.object,hooks=core.hooks,realm=core.realm;
+ realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;
  const global=createGlobalEnvironment<ScriptPropertyKey,unknown>(object,object,object,(name:string):ScriptPropertyKey=>name,hooks);
  installGlobalProperties(object,object,hooks);
 ${installs} const console=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);
