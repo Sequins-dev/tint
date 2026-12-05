@@ -471,6 +471,7 @@ class OutputPipe extends Readable<Buffer> {
         this.#readWanted = false;
         this.#closeWatch();
         this.push(null);
+        this.read(0);
         return;
       }
       const chunk = Buffer.alloc(read);
