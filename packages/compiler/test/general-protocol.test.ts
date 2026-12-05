@@ -66,6 +66,10 @@ describe("general-lowering binary RPC protocol", () => {
             module: "packages/native-runtime/src/node/perf-hooks.ts",
           },
           {
+            kind: "streams" as const,
+            module: "packages/native-runtime/src/node/stream-web.ts",
+          },
+          {
             kind: "network" as const,
             module: "packages/native-runtime/src/node/web-network.ts",
           },
@@ -94,6 +98,7 @@ describe("general-lowering binary RPC protocol", () => {
       ]),
     };
     assert.equal(preludeNeededByKind("performance", mod), true);
+    assert.equal(preludeNeededByKind("streams", mod), false);
     assert.equal(preludeNeededByKind("network", mod), false);
 
     const req = {

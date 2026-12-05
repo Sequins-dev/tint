@@ -21,25 +21,28 @@ declare function clearTimeout(handle?: TintTimerHandle | number | string): void;
 declare function clearInterval(
   handle?: TintTimerHandle | number | string,
 ): void;
+interface TintImmediateHandle {
+  ref(): this;
+  unref(): this;
+  hasRef(): boolean;
+  [Symbol.dispose](): void;
+}
+declare function setImmediate<Args extends unknown[]>(
+  callback: (...args: Args) => void,
+  ...args: Args
+): TintImmediateHandle;
+declare function clearImmediate(handle?: TintImmediateHandle): void;
 declare function queueMicrotask(callback: () => void): void;
 
 declare module "node:timers" {
   export type Timeout = TintTimerHandle;
-  export interface Immediate {
-    ref(): this;
-    unref(): this;
-    hasRef(): boolean;
-    [Symbol.dispose](): void;
-  }
+  export type Immediate = TintImmediateHandle;
   export const setTimeout: typeof globalThis.setTimeout;
   export const setInterval: typeof globalThis.setInterval;
   export const clearTimeout: typeof globalThis.clearTimeout;
   export const clearInterval: typeof globalThis.clearInterval;
-  export function setImmediate<Args extends unknown[]>(
-    callback: (...args: Args) => void,
-    ...args: Args
-  ): Immediate;
-  export function clearImmediate(handle?: Immediate): void;
+  export const setImmediate: typeof globalThis.setImmediate;
+  export const clearImmediate: typeof globalThis.clearImmediate;
   const timers: {
     setTimeout: typeof setTimeout;
     setInterval: typeof setInterval;

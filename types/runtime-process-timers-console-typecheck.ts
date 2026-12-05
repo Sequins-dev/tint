@@ -18,10 +18,13 @@ new Console({ stdout: { write: (text) => console.log(text) } }).dir({
   current,
 });
 void [timeout, ticks];
+const globalImmediate = globalThis.setImmediate(
+  (v: number) => console.log(v),
+  1,
+);
+globalThis.clearImmediate(globalImmediate);
 // @ts-expect-error The process object is available only via ESM import.
 globalThis.process;
-// @ts-expect-error Node immediates are available only via ESM import.
-globalThis.setImmediate;
 // @ts-expect-error Timer arguments retain the callback's parameter types.
 setTimeout((value: number) => console.log(value), 10, "wrong");
 // @ts-expect-error Timer options expect a standard AbortSignal.

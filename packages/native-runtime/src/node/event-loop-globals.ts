@@ -1169,6 +1169,40 @@ export function installNodeEventLoopGlobals(
     hooks,
   );
   attachPromisifyCustom(setTimeoutFn, "setTimeout", false);
+  const clearImmediateFn = builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "clearImmediate",
+    1,
+    (_receiver, args): unknown => {
+      clear(args[0], true);
+      return undefined;
+    },
+    (_callee, _receiver, _newTarget, count, first, _second): unknown => {
+      clear(count >= 1 ? first : undefined, true);
+      return undefined;
+    },
+    hooks,
+  );
+  realm.scheduleUnrefTimeout = (
+    delayMs: number,
+    callback: () => void,
+  ): (() => void) => {
+    const context = realm.agent.asyncContext;
+    const scheduled = loop.setTimeout((): void => {
+      const previous = realm.agent.asyncContext;
+      realm.agent.asyncContext = context;
+      try {
+        callback();
+      } finally {
+        realm.agent.asyncContext = previous;
+      }
+    }, delayMs);
+    scheduled.unref();
+    return (): void => {
+      scheduled.close();
+    };
+  };
 
   installNodeScheduling({
     watchFD:
@@ -1200,21 +1234,7 @@ export function installNodeEventLoopGlobals(
       return undefined;
     }),
     setImmediate: setImmediateFn,
-    clearImmediate: builtinRegisterFunction(
-      realm.functionPrototype,
-      realm,
-      "clearImmediate",
-      1,
-      (_receiver, args): unknown => {
-        clear(args[0], true);
-        return undefined;
-      },
-      (_callee, _receiver, _newTarget, count, first, _second): unknown => {
-        clear(count >= 1 ? first : undefined, true);
-        return undefined;
-      },
-      hooks,
-    ),
+    clearImmediate: clearImmediateFn,
   });
 
   property(global, "setTimeout", setTimeoutFn);
@@ -1254,6 +1274,8 @@ export function installNodeEventLoopGlobals(
       return undefined;
     },
   );
+  property(global, "setImmediate", setImmediateFn);
+  property(global, "clearImmediate", clearImmediateFn);
   registerGlobal(
     "queueMicrotask",
     1,

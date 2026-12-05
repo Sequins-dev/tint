@@ -1,11 +1,53 @@
 import assert from "node:assert/strict";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
+import { prepareHostedFixture } from "./hosted-fixture.ts";
+import { runNativeSuiteCase } from "./native-suite-runner.ts";
 import {
   m1p3EventsSource,
   m1p3TypedEventsHelper,
   runNodeCoreSuiteCase,
 } from "./node-core-suite.ts";
+
+const noImportWebGlobalsSource = `
+if (typeof setImmediate !== "function" || typeof clearImmediate !== "function") {
+  throw new Error("missing setImmediate/clearImmediate globals");
+}
+if (typeof ReadableStream !== "function" || typeof WritableStream !== "function" ||
+    typeof TransformStream !== "function" || typeof CountQueuingStrategy !== "function" ||
+    typeof ByteLengthQueuingStrategy !== "function") {
+  throw new Error("missing Web Streams globals");
+}
+if (typeof AbortSignal.timeout !== "function") {
+  throw new Error("missing AbortSignal.timeout");
+}
+
+let canceledRan = false;
+const cancelled = setImmediate(() => { canceledRan = true; });
+clearImmediate(cancelled);
+const immediateValue = await new Promise((resolve) => {
+  setImmediate((v) => resolve(v), 19);
+});
+if (canceledRan || immediateValue !== 19) {
+  throw new Error("setImmediate/clearImmediate mismatch");
+}
+
+const stream = new ReadableStream({
+  start(c) { c.enqueue("a"); c.enqueue("b"); c.close(); },
+});
+const chunks = [];
+for await (const chunk of stream) chunks.push(chunk);
+if (chunks.join("") !== "ab") {
+  throw new Error("ReadableStream read mismatch");
+}
+
+// Unref'd timeout must not keep the event loop alive on exit.
+const longTimeout = AbortSignal.timeout(60000);
+if (longTimeout.aborted) {
+  throw new Error("unexpected immediate abort");
+}
+export const ok = 42;
+`;
 
 test("events fixture matches Node", async () => {
   const helper =
@@ -22,6 +64,52 @@ test("events fixture matches Node", async () => {
   assert.equal(await fixture.run(), 42);
 });
 
+test("no-import Web globals fixture matches Node", async () => {
+  const js = stripTypeScriptTypes(noImportWebGlobalsSource);
+  const fixture = (await import(
+    "data:text/javascript," + encodeURIComponent(js)
+  )) as {
+    ok: number;
+  };
+  assert.equal(fixture.ok, 42);
+});
+
 test("node:events and Web event globals share a native realm", () => {
   runNodeCoreSuiteCase("m1p3-events");
+});
+
+test("ambient setImmediate, Web Streams, and unref'd AbortSignal.timeout work without imports", () => {
+  let general: readonly string[] | undefined;
+  const binary = prepareHostedFixture(
+    noImportWebGlobalsSource,
+    "node-no-import-web-globals",
+    [],
+    [],
+    [],
+    [],
+    {
+      nodeEventLoop: true,
+      managedBytes: 67108864,
+      allocationCapacity: 524288,
+      onGeneralFallback(modules) {
+        general = modules;
+      },
+    },
+  );
+  assert.ok(general !== undefined);
+  assert.ok(
+    general.includes("packages/native-runtime/src/node/stream-web.ts"),
+    "expected Web Streams prelude to be included",
+  );
+  assert.ok(
+    !general.includes("packages/native-runtime/src/node/web-network.ts"),
+    "expected web-network.ts to stay excluded when no network globals are used",
+  );
+  const started = Date.now();
+  runNativeSuiteCase(binary, [], { cleanup: true, expectedStatus: 0 });
+  const elapsedMs = Date.now() - started;
+  assert.ok(
+    elapsedMs < 15_000,
+    `expected unref'd AbortSignal.timeout(60000) not to hold event loop open (took ${elapsedMs}ms)`,
+  );
 });
