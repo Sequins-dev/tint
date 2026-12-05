@@ -166,6 +166,7 @@ export function shadowGeneralNumbers(
   const scriptFn = hasScriptOperations(fn);
   const blockCount = fn.blocks.length;
   let nextId = 0;
+  let hasNumericUse = false;
   for (const block of fn.blocks) {
     if (block === undefined) throw "general number block invariant";
     const exception = block.exception;
@@ -182,8 +183,16 @@ export function shadowGeneralNumbers(
       if (++visited > budget) return undefined;
       const id = instructionResult(op);
       if (id !== undefined && id >= nextId) nextId = id + 1;
+      if (
+        !hasNumericUse &&
+        (((op.kind === "general-is" || op.kind === "general-value") &&
+          op.type === "number") ||
+          op.kind === "element-store")
+      )
+        hasNumericUse = true;
     }
   }
+  if (!hasNumericUse) return { fn, visited, shadowed: 0 };
 
   // Loop depth weights, 4 per level as slot homes rank them.
   const depthWeights = [1, 4, 16, 64, 256, 1024, 4096];
@@ -205,15 +214,21 @@ export function shadowGeneralNumbers(
     readonly to: number;
     readonly weight: number;
   }[] = [];
+  const loads = new Map<number, number>(),
+    wrapped = new Map<number, boolean>(),
+    knownNonNumber = new Set<number>(),
+    numbers = new Set<number>(),
+    nonNumbers = new Set<number>(),
+    slotWrapped = new Map<number, boolean>();
   for (const block of fn.blocks) {
     if (block === undefined) throw "general number block invariant";
     const weight = depthWeights[depth[block.id] ?? 0] ?? 4096;
-    const loads = new Map<number, number>(),
-      wrapped = new Map<number, boolean>(),
-      knownNonNumber = new Set<number>(),
-      numbers = new Set<number>(),
-      nonNumbers = new Set<number>(),
-      slotWrapped = new Map<number, boolean>();
+    if (loads.size > 0) loads.clear();
+    if (wrapped.size > 0) wrapped.clear();
+    if (knownNonNumber.size > 0) knownNonNumber.clear();
+    if (numbers.size > 0) numbers.clear();
+    if (nonNumbers.size > 0) nonNumbers.clear();
+    if (slotWrapped.size > 0) slotWrapped.clear();
     for (const op of block.instructions) {
       if (op === undefined) throw "general number instruction invariant";
       if (++visited > budget) return undefined;

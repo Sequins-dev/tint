@@ -1,8 +1,9 @@
 // Pre-compiles heavy, host-independent sharedFixtureImage suites into
 // TINT_FIXTURE_CACHE_DIRECTORY without executing them. In CI, each target runs
-// this natively via stage1 + tint-js-lower (with m2p2-node-vm serialized on
-// 7 GiB hosts to avoid swap) so downstream native shards reuse every heavy
-// image and execute 100% of native tests natively under LLDB.
+// this natively via stage1 + tint-js-lower (serialized on 7 GiB hosts to avoid
+// swap thrashing when two 2.5-3.3 GiB stage1 builds overlap) so downstream
+// native shards reuse every heavy image and execute 100% of native tests
+// natively under LLDB.
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -12,11 +13,6 @@ import { nativeTestConcurrency } from "../check-test-files.ts";
 interface PrebuildTask {
   readonly name: string;
   readonly args: readonly string[];
-  /** Needs exclusive host memory on 7 GiB runners (e.g. m2p2-node-vm). */
-  readonly exclusiveOnSmallHost?: boolean;
-  /** Large 2+ GiB suite; interleaved with lighter suites on 7 GiB hosts to
-   * avoid pairing two peak-RSS builds simultaneously. */
-  readonly heavyOnSmallHost?: boolean;
 }
 
 // Ordered heaviest-first so concurrent workers finish close together on 16 GiB hosts.
@@ -24,7 +20,6 @@ const allTasks: readonly PrebuildTask[] = [
   {
     name: "m2p2-node-vm",
     args: ["--test", "tools/node-vm-runtime.test.ts"],
-    exclusiveOnSmallHost: true,
   },
   {
     name: "node-m3-suite",
@@ -33,7 +28,6 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { runNodeCoreSuiteCase } from "./tools/node-core-suite.ts"; runNodeCoreSuiteCase("m3p5-compression");',
     ],
-    heavyOnSmallHost: true,
   },
   {
     name: "node-net-core-suite",
@@ -42,7 +36,6 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { runNodeNetSuiteCase } from "./tools/node-net-suite.ts"; runNodeNetSuiteCase("m4p2-http-mixed");',
     ],
-    heavyOnSmallHost: true,
   },
   {
     name: "node-crypto-public",
@@ -51,7 +44,6 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { verifyCryptoPublicFixture } from "./tools/build-node-crypto-async-fixture.ts"; verifyCryptoPublicFixture();',
     ],
-    heavyOnSmallHost: true,
   },
   {
     name: "node-crypto-conformance-suite",
@@ -126,28 +118,11 @@ async function main(): Promise<void> {
       `No matching prebuild tasks for ${filter.join(", ")} (available: ${allTasks.map((task) => task.name).join(", ")})`,
     );
   }
+  // On 7 GiB hosts (e.g. macOS arm64 CI), each heavy stage1 suite peaks at
+  // 2.5-3.3 GiB RSS; running two concurrently exceeds physical RAM and causes
+  // continuous swap thrashing (4-5x slowdown per suite). Serializing on small
+  // hosts eliminates swap and cuts total wall time roughly in half.
   const smallHost = totalmem() < 10 * 1024 * 1024 * 1024;
-  const exclusive = smallHost
-    ? selected.filter((task) => task.exclusiveOnSmallHost === true)
-    : [];
-  const rawConcurrent = smallHost
-    ? selected.filter((task) => task.exclusiveOnSmallHost !== true)
-    : selected;
-  // On 7 GiB hosts (e.g. macOS arm64 CI), interleave the 2+ GiB suites with
-  // lighter suites so slot 1 runs a heavy suite while slot 2 drains lighter
-  // ones instead of peaking two 2.4 GiB builds together into swap.
-  const concurrent = smallHost
-    ? (() => {
-        const heavy = rawConcurrent.filter(
-          (task) => task.heavyOnSmallHost === true,
-        );
-        const light = rawConcurrent.filter(
-          (task) => task.heavyOnSmallHost !== true,
-        );
-        const firstHeavy = heavy.shift();
-        return [...(firstHeavy ? [firstHeavy] : []), ...light, ...heavy];
-      })()
-    : rawConcurrent;
   const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
   const usedLog =
     filter.length === 0 && cacheDir
@@ -157,31 +132,28 @@ async function main(): Promise<void> {
     rmSync(usedLog, { force: true });
     process.env.TINT_FIXTURE_CACHE_USED_LOG = usedLog;
   }
-  if (concurrent.length > 0) {
-    const concurrency = Math.min(
-      Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
-      concurrent.length,
-    );
-    let nextIndex = 0;
-    let failure: unknown;
-    const worker = async (): Promise<void> => {
-      while (failure === undefined) {
-        const index = nextIndex++;
-        if (index >= concurrent.length) return;
-        try {
-          await runTask(concurrent[index]!);
-        } catch (error) {
-          failure ??= error;
-          return;
-        }
+  const concurrency = smallHost
+    ? 1
+    : Math.min(
+        Number(nativeTestConcurrency(process.env.TINT_GATE_NATIVE_CONCURRENCY)),
+        selected.length,
+      );
+  let nextIndex = 0;
+  let failure: unknown;
+  const worker = async (): Promise<void> => {
+    while (failure === undefined) {
+      const index = nextIndex++;
+      if (index >= selected.length) return;
+      try {
+        await runTask(selected[index]!);
+      } catch (error) {
+        failure ??= error;
+        return;
       }
-    };
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    if (failure !== undefined) throw failure;
-  }
-  for (const task of exclusive) {
-    await runTask(task);
-  }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (failure !== undefined) throw failure;
   if (usedLog && cacheDir && existsSync(usedLog)) {
     const used = new Set(
       readFileSync(usedLog, "utf8")
