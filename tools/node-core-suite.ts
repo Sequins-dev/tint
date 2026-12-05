@@ -360,7 +360,39 @@ export async function run(): Promise<number> {
   if (!types.isMapIterator(realMap.entries()) || !types.isSetIterator(realSet.values())) return 38;
   function argsObj() { return arguments; }
   if (!types.isArgumentsObject(argsObj()) || types.isArgumentsObject({ [Symbol.toStringTag]: "Arguments" })) return 39;
+  const promisifyStatus = await checkPromisifyAndCallbackify();
+  if (promisifyStatus !== 0) return promisifyStatus;
   return 42;
+}
+async function checkPromisifyAndCallbackify(): Promise<number> {
+  const sleep = promisify(setTimeout);
+  if (await sleep(5, "slept") !== "slept") return 23;
+  const timersPromises = await import("node:timers/promises");
+  if (promisify(setTimeout) !== timersPromises.setTimeout) return 24;
+  const timers = await import("node:timers");
+  if (promisify(timers.setImmediate) !== timersPromises.setImmediate) return 25;
+  const imm = promisify(timers.setImmediate);
+  if (await imm("imm") !== "imm") return 26;
+  const order: string[] = [];
+  const wrappedOrder = callbackify(async function(this: { tag: string }) { return this.tag; });
+  const holder = { tag: "v" };
+  let seenThis: unknown;
+  await new Promise<void>((resolve) => {
+    wrappedOrder.call(holder, function(this: unknown, err: unknown, val: unknown) {
+      seenThis = this;
+      order.push(err ? "err" : "cb:" + String(val));
+      resolve();
+    });
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        queueMicrotask(() => {
+          order.push("after3microtasks");
+        });
+      });
+    });
+  });
+  if (seenThis !== holder || order.join(",") !== "after3microtasks,cb:v") return 27;
+  return 0;
 }
 function strictEqual(): unknown { return strictAssert.strictEqual; }
 `;
@@ -1376,12 +1408,13 @@ export async function run(): Promise<number> {
 `;
 
 export const m3p3ProcessTtySource = String.raw`
-import children, { spawnSync, execFile, execSync, spawn } from "node:child_process";
+import children, { ChildProcess, spawnSync, exec, execFile, execSync, spawn } from "node:child_process";
 import tty, { isatty } from "node:tty";
 import { once } from "node:events";
 import { clearLine, cursorTo, moveCursor } from "node:readline";
 import { Writable } from "node:stream";
 import { openSync, closeSync } from "node:fs";
+import { promisify } from "node:util";
 
 export async function run(): Promise<number> {
   if (children.spawn !== spawn || tty.isatty !== isatty) return 1;
@@ -1425,7 +1458,35 @@ export async function run(): Promise<number> {
   const closed = once(terminated, "close");
   if (!terminated.kill("SIGTERM") || !terminated.killed) return 11;
   const [exit, signal] = await closed;
-  return exit === null && signal === "SIGTERM" ? 42 : 12;
+  if (exit !== null || signal !== "SIGTERM") return 12;
+  const execStatus = await checkPromisifyExec();
+  return execStatus === 0 ? 42 : execStatus;
+}
+async function checkPromisifyExec(): Promise<number> {
+  const execAsync = promisify(exec);
+  const p1 = execAsync("echo hi");
+  if (!(p1.child instanceof ChildProcess)) return 13;
+  const r1 = await p1;
+  if (r1.stdout !== "hi\n" || r1.stderr !== "") return 14;
+  const execFileAsync = promisify(execFile);
+  const p2 = execFileAsync("/bin/echo", ["yo"]);
+  if (!(p2.child instanceof ChildProcess)) return 15;
+  const r2 = await p2;
+  if (r2.stdout !== "yo\n" || r2.stderr !== "") return 16;
+  let caught: unknown;
+  try {
+    await execAsync("printf out; printf err >&2; exit 2");
+    return 17;
+  } catch (error) {
+    caught = error;
+  }
+  if (
+    !(caught instanceof Error) ||
+    caught.code !== 2 ||
+    caught.stdout !== "out" ||
+    caught.stderr !== "err"
+  ) return 18;
+  return 0;
 }
 `;
 
@@ -2065,6 +2126,8 @@ const coreCases: readonly {
       ["node:string_decoder", runtime + "string-decoder.ts"],
       ["node:querystring", runtime + "querystring.ts"],
       ["node:buffer", runtime + "buffer.ts"],
+      ["node:timers", runtime + "timers.ts"],
+      ["node:timers/promises", runtime + "timers-promises.ts"],
     ],
   },
   {
@@ -2170,6 +2233,7 @@ const coreCases: readonly {
       ["node:readline", runtime + "readline.ts"],
       ["node:stream", runtime + "stream.ts"],
       ["node:fs", runtime + "fs.ts"],
+      ["node:util", runtime + "util.ts"],
     ],
   },
   {
