@@ -400,6 +400,43 @@ export function once(
   });
 }
 
+class Deque<T> {
+  #items: (T | undefined)[] = [];
+  #head = 0;
+  get size(): number {
+    return this.#items.length - this.#head;
+  }
+  push(value: T): void {
+    this.#items.push(value);
+  }
+  shift(): T | undefined {
+    if (this.#head >= this.#items.length) return undefined;
+    const value = this.#items[this.#head];
+    this.#items[this.#head] = undefined;
+    this.#head++;
+    if (this.#head >= this.#items.length) {
+      this.#items.length = 0;
+      this.#head = 0;
+    } else if (this.#head >= 64 && this.#head * 2 >= this.#items.length) {
+      this.#items = this.#items.slice(this.#head);
+      this.#head = 0;
+    }
+    return value;
+  }
+  drain(): T[] {
+    const result: T[] = [];
+    while (this.#head < this.#items.length) {
+      const value = this.#items[this.#head];
+      this.#items[this.#head] = undefined;
+      this.#head++;
+      if (value !== undefined) result.push(value);
+    }
+    this.#items.length = 0;
+    this.#head = 0;
+    return result;
+  }
+}
+
 export function on(
   emitter: unknown,
   name: Name,
@@ -420,11 +457,11 @@ export function on(
     1,
     true,
   );
-  const queue: unknown[][] = [];
-  const waiting: {
+  const queue = new Deque<unknown[]>();
+  const waiting = new Deque<{
     resolve: (result: IteratorResult<unknown[]>) => void;
     reject: (reason: unknown) => void;
-  }[] = [];
+  }>();
   const cleanup: (() => void)[] = [];
   let closed = false;
   let failed = false;
@@ -438,7 +475,7 @@ export function on(
     if (closed) return;
     closed = true;
     for (const remove of cleanup.splice(0)) remove();
-    for (const reader of waiting.splice(0))
+    for (const reader of waiting.drain())
       reader.resolve({ done: true, value: undefined });
   }
   function fail(reason: unknown): void {
@@ -458,7 +495,7 @@ export function on(
         if (reader !== undefined) reader.resolve({ value: args, done: false });
         else {
           queue.push(args);
-          if (!paused && queue.length > high && isEmitter(emitter)) {
+          if (!paused && queue.size > high && isEmitter(emitter)) {
             paused = true;
             const pause = methodOf(emitter, "pause");
             if (pause !== undefined) Reflect.apply(pause, emitter, []);
@@ -487,7 +524,7 @@ export function on(
     next(): Promise<IteratorResult<unknown[]>> {
       const value = queue.shift();
       if (value !== undefined) {
-        if (paused && queue.length < low && isEmitter(emitter)) {
+        if (paused && queue.size < low && isEmitter(emitter)) {
           paused = false;
           const resume = methodOf(emitter, "resume");
           if (resume !== undefined) Reflect.apply(resume, emitter, []);
