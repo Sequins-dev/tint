@@ -993,6 +993,7 @@
     "tools/native-typed-classes.test.ts",
     "tools/native-typed-classes-c3.test.ts",
     "tools/native-typed-json-and-bigint.test.ts",
+    "tools/native-shared-buffer-reclamation.test.ts",
     "tools/native-typed-shared-buffer.test.ts",
     "tools/native-unsupported-execution.test.ts",
     "tools/native-utf8-text.test.ts",
