@@ -2335,7 +2335,7 @@ export function $tintCallUnit(${signature}):number {
         : `
  const namespace=getModuleNamespace(root);
  const main=getProperty<ScriptPropertyKey,unknown>(namespace,${quoteString(startExport)},namespace,hooks);
- let result:{readonly error:string;readonly value:unknown};
+ let result:{readonly error:string;readonly value:unknown}={error:"none",value:undefined};
  try{result=callObjectValue(main,undefined,[],object);}catch(error){if(realm.unsupported)return reportUnsupported();report(rejectEngineAbort(realm,error));return 1;}
  if(realm.unsupported)return reportUnsupported();
  if(result.error!=="none"){report(result.value);return 1;}
