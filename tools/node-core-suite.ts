@@ -1506,7 +1506,7 @@ import fs, { openSync, closeSync, writeSync, readSync, writeFileSync, readFileSy
 import { spawnSync } from "node:child_process";
 import { Buffer } from "node:buffer";
 import { pathToFileURL } from "node:url";
-import { argv, platform } from "node:process";
+import process, { argv, platform } from "node:process";
 function check(ok, label) { if (!ok) throw new Error(label); }
 function typedRead(fd: number, buffer: Uint8Array): number {
   return readSync(fd, buffer, { offset: 1, length: 3, position: 0n });
@@ -1635,8 +1635,57 @@ export async function run(): Promise<number> {
       rmSync(longCopy, { recursive: true });
       check(!existsSync(longDir) && !existsSync(longCopy), "long names rmSync");
     }
+    checkCpAndRmSync(dir);
   } finally { rmSync(dir, {recursive:true,force:true}); }
   return 42;
+}
+function checkCpAndRmSync(dir) {
+  const cpSrc = dir + "/cp-src";
+  fs.mkdirSync(cpSrc);
+  fs.chmodSync(cpSrc, 0o777);
+  const f1 = cpSrc + "/f1.txt";
+  const f2 = dir + "/f2.txt";
+  fs.writeFileSync(f1, "a");
+  fs.writeFileSync(f2, "b");
+  const cpDst = dir + "/cp-dst";
+  fs.cpSync(cpSrc, cpDst, { recursive: true });
+  const isNode24 = typeof process.versions?.node === "string" && process.versions.node.startsWith("24.");
+  if (!isNode24) check((fs.statSync(cpDst).mode & 0o777) === 0o777, "cpSync preserves dir mode bypassing umask");
+  try { fs.cpSync(cpSrc, dir + "/no-rec"); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_FS_EISDIR" && e.message === "Recursive option not enabled, cannot copy a directory: " + cpSrc + "/", "cpSync dir no recursive"); }
+  try { fs.cpSync(cpSrc, cpSrc + "/sub", { recursive: true }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_FS_CP_EINVAL" && e.message === "Cannot copy " + cpSrc + "/ to a subdirectory of self " + cpSrc + "/sub", "cpSync into self"); }
+  try { fs.cpSync(f1, f1); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_FS_CP_EINVAL" && e.message === "src and dest cannot be the same " + f1, "cpSync same file"); }
+  try { fs.cpSync(f1, f2, { force: false, errorOnExist: true }); throw new Error("expected"); }
+  catch (e) { check(e.name === "SystemError" && e.code === "ERR_FS_CP_EEXIST" && e.errno === 17 && e.syscall === "cp" && e.path === f2 && e.info && e.info.code === "EEXIST" && e.message === "Target already exists: cp returned EEXIST (" + f2 + " already exists) " + f2, "cpSync errorOnExist"); }
+  try { fs.cpSync(cpSrc, f2, { recursive: true }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_FS_CP_DIR_TO_NON_DIR" && e.message === "Cannot overwrite non-directory " + f2 + " with directory " + cpSrc, "cpSync dir->file"); }
+  try { fs.cpSync(f1, cpSrc, { recursive: true }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_FS_CP_NON_DIR_TO_DIR" && e.message === "Cannot overwrite directory " + cpSrc + " with non-directory " + f1, "cpSync file->dir"); }
+  const symToSrc = dir + "/sym-to-src";
+  fs.symlinkSync(cpSrc, symToSrc);
+  try { fs.cpSync(cpSrc, symToSrc + "/child", { recursive: true }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_FS_CP_EINVAL" && e.message === "Cannot copy " + cpSrc + "/ to a subdirectory of self " + symToSrc + "/child", "cpSync symlink into self"); }
+  try { fs.cpSync(f1, dir + "/async-filter-out", { filter: async () => true }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_INVALID_RETURN_VALUE" && e.message === 'Expected boolean to be returned from the "filter" function but got an instance of Promise.', "cpSync async filter"); }
+  try { fs.cpSync(f1, dir + "/bad-opt", { recursive: 1 }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_INVALID_ARG_TYPE", "cpSync bad recursive option"); }
+  try { fs.rmSync(cpSrc); throw new Error("expected"); }
+  catch (e) { check(e.name === "SystemError" && e.code === "ERR_FS_EISDIR" && e.errno === 21 && e.syscall === "rm" && e.path === cpSrc && e.info && e.info.code === "EISDIR" && e.message === "Path is a directory: rm returned EISDIR (is a directory) " + cpSrc, "rmSync dir no recursive"); }
+  try { fs.rmSync(f2, { maxRetries: -1 }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_OUT_OF_RANGE", "rmSync bad maxRetries"); }
+  try { fs.rmSync(f2, { retryDelay: -1 }); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_OUT_OF_RANGE", "rmSync bad retryDelay"); }
+  let deep = dir + "/deep";
+  fs.mkdirSync(deep);
+  for (let i = 0; i < 40; i++) {
+    deep += "/d" + i;
+    fs.mkdirSync(deep);
+  }
+  fs.writeFileSync(deep + "/leaf.txt", "leaf");
+  fs.rmSync(dir + "/deep", { recursive: true });
+  check(!fs.existsSync(dir + "/deep"), "iterative rmSync deep tree");
 }
 `;
 
@@ -1793,11 +1842,50 @@ export async function run(): Promise<number> {
       clearTimeout(deadline);
       controller.abort();
     }
+    stage = "cp-async";
+    await checkCpAsync(dir);
   } catch (error) {
     console.log(stage + ": " + String(error));
     throw error;
   } finally { fs.rmSync(dir, {recursive:true,force:true}); }
   return 42;
+}
+async function checkCpAsync(dir) {
+  const src = dir + "/cp-async-src";
+  fs.mkdirSync(src + "/skip", { recursive: true });
+  fs.chmodSync(src, 0o777);
+  fs.writeFileSync(src + "/keep.txt", "keep");
+  fs.writeFileSync(src + "/skip/s.txt", "skip");
+  const dst1 = dir + "/cp-async-dst1";
+  await promises.cp(src, dst1, {
+    recursive: true,
+    filter: async (s) => !s.includes("/skip"),
+  });
+  check(fs.existsSync(dst1 + "/keep.txt") && !fs.existsSync(dst1 + "/skip"), "fsp.cp async filter");
+  check((fs.statSync(dst1).mode & 0o777) === 0o777, "fsp.cp preserves dir mode bypassing umask");
+  const dst2 = dir + "/cp-async-dst2";
+  await new Promise((resolve, reject) => {
+    fs.cp(src, dst2, {
+      recursive: true,
+      filter: async (s) => !s.includes("/skip"),
+    }, (err) => err ? reject(err) : resolve());
+  });
+  check(fs.existsSync(dst2 + "/keep.txt") && !fs.existsSync(dst2 + "/skip"), "fs.cp async filter");
+  const fifo = dir + "/pipe";
+  const mk = spawnSync("mkfifo", [fifo]);
+  check(mk.status === 0, "mkfifo top");
+  try { fs.cpSync(fifo, dir + "/pipe-sync"); throw new Error("expected"); }
+  catch (e) { check(e.code === "ERR_FS_CP_FIFO_PIPE", "cpSync top-level fifo"); }
+  try { await promises.cp(fifo, dir + "/pipe-async"); throw new Error("expected"); }
+  catch (e) { check(e.name === "SystemError" && e.code === "ERR_FS_CP_FIFO_PIPE" && e.syscall === "cp", "fsp.cp top-level fifo"); }
+  const dwf = dir + "/dwf";
+  fs.mkdirSync(dwf);
+  fs.writeFileSync(dwf + "/a.txt", "a");
+  check(spawnSync("mkfifo", [dwf + "/p"]).status === 0, "mkfifo child");
+  fs.cpSync(dwf, dir + "/dwf-sync", { recursive: true });
+  check(fs.readdirSync(dir + "/dwf-sync").join(",") === "a.txt", "cpSync dir with fifo skips fifo");
+  try { await promises.cp(dwf, dir + "/dwf-async", { recursive: true }); throw new Error("expected"); }
+  catch (e) { check(e.name === "SystemError" && e.code === "ERR_FS_CP_FIFO_PIPE" && e.syscall === "cp", "fsp.cp dir with fifo rejects"); }
 }
 `;
 
@@ -2629,6 +2717,7 @@ const coreCases: readonly {
       ["node:process", nodeProcessModule],
       ["node:stream/promises", runtime + "stream-promises.ts"],
       ["node:events", runtime + "events.ts"],
+      ["node:child_process", runtime + "child-process.ts"],
     ],
   },
   {
