@@ -8551,6 +8551,7 @@ export function emitModule(
             const callee = module.functions[op.target];
             const resultId = op.id;
             const readMode = listReadModes[op.target] ?? 0;
+            if (readMode === 1 && resultId === undefined) return;
             if (
               readMode !== 0 &&
               resultId !== undefined &&
@@ -8668,7 +8669,8 @@ export function emitModule(
               return;
             }
             const vecHeader = (listVectorHeaders[op.target] ?? 0) - 1;
-            if (vecHeader >= 0 && resultId !== undefined) {
+            if (vecHeader >= 0) {
+              if (resultId === undefined) return;
               const listArg = op.arguments[0];
               const rootField = module.records?.[vecHeader]?.fields[1];
               if (listArg === undefined || rootField === undefined)
@@ -8690,7 +8692,8 @@ export function emitModule(
               return;
             }
             const lenHeader = (listLengthHeaders[op.target] ?? 0) - 1;
-            if (lenHeader >= 0 && resultId !== undefined) {
+            if (lenHeader >= 0) {
+              if (resultId === undefined) return;
               const listArg = op.arguments[0];
               const lengthField = module.records?.[lenHeader]?.fields[0];
               if (listArg === undefined || lengthField === undefined)
@@ -9723,21 +9726,26 @@ export function emitModule(
       if (ir >= 0) {
         if (arg.kind === "float")
           emit({ op: "cvttsd2si", dst: gpr(ir), src: xmm(arg.index) });
-        else
+        else if (arg.kind === "stack")
           emit({ op: "cvttsd2si", dst: gpr(ir), src: frame(16 + arg.index) });
+        else throw "x86-64 int parameter kind invariant";
         continue;
       }
       const gr = slotGprReg[arg.slot] ?? -1;
       if (gr >= 0) {
         if (arg.kind === "integer")
           emit({ op: "mov", dst: gpr(gr), src: gpr(arg.index) });
-        else emit({ op: "mov", dst: gpr(gr), src: frame(16 + arg.index) });
+        else if (arg.kind === "stack")
+          emit({ op: "mov", dst: gpr(gr), src: frame(16 + arg.index) });
+        else throw "x86-64 gpr parameter kind invariant";
         continue;
       }
       const xr = slotXmmReg[arg.slot] ?? -1;
       if (xr >= 0) {
         if (arg.kind === "float")
           emit({ op: "movsd", dst: xmm(xr), src: xmm(arg.index) });
+        else if (arg.kind === "integer")
+          bitsFloat(emit, xmm(xr), gpr(arg.index));
         else emit({ op: "movsd", dst: xmm(xr), src: frame(16 + arg.index) });
         continue;
       }

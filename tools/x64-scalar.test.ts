@@ -1574,6 +1574,161 @@ function stringCodeUnitLoopImage(): Uint8Array {
   });
 }
 
+function optionalNumberParameterXmmImage(): Uint8Array {
+  // Callee 1: leaf function whose optional-number parameters arrive via
+  // integer registers (r8, r9) and stack (3rd non-number parameter) and are
+  // each read multiple times so planSlotHomes assigns them xmm8..xmm15 homes.
+  const callee = new Fixture(1, [
+    "optional-number",
+    "optional-number",
+    "optional-number",
+    "number",
+  ]);
+  const unwrapOr = (slot: number, fallback: number): number => {
+    const present = callee.ir.next();
+    callee.ir.emit({
+      ...span,
+      kind: "optional-present",
+      id: present,
+      value: callee.ir.load(slot),
+    });
+    const value = callee.ir.next();
+    callee.ir.emit({
+      ...span,
+      kind: "optional-value-or",
+      id: value,
+      value: callee.ir.load(slot),
+      fallback: callee.constant(fallback),
+    });
+    const presentNum = callee.ir.next();
+    callee.ir.emit({
+      ...span,
+      kind: "unary",
+      id: presentNum,
+      operator: "boolean-number",
+      operand: present,
+    });
+    // Encode presence in +1000 * present + value so present vs absent is distinct.
+    return callee.binary(
+      "+",
+      callee.binary("*", presentNum, callee.constant(1000)),
+      value,
+    );
+  };
+  const part0 = unwrapOr(0, 11);
+  const part1 = unwrapOr(1, 22);
+  const part2 = unwrapOr(2, 33);
+  const total = callee.binary(
+    "+",
+    callee.binary("+", callee.binary("+", part0, part1), part2),
+    callee.ir.load(3),
+  );
+
+  // Callee 2: checks optional-number parameter arriving in r8 preserves -0 and NaN.
+  const edgeCallee = new Fixture(2, ["optional-number", "optional-number"]);
+  const negZeroVal = edgeCallee.ir.next();
+  edgeCallee.ir.emit({
+    ...span,
+    kind: "optional-value-or",
+    id: negZeroVal,
+    value: edgeCallee.ir.load(0),
+    fallback: edgeCallee.constant(99),
+  });
+  const negZeroPresent = edgeCallee.ir.next();
+  edgeCallee.ir.emit({
+    ...span,
+    kind: "optional-present",
+    id: negZeroPresent,
+    value: edgeCallee.ir.load(0),
+  });
+  const nanPresent = edgeCallee.ir.next();
+  edgeCallee.ir.emit({
+    ...span,
+    kind: "optional-present",
+    id: nanPresent,
+    value: edgeCallee.ir.load(1),
+  });
+  const nanVal = edgeCallee.ir.next();
+  edgeCallee.ir.emit({
+    ...span,
+    kind: "optional-value-or",
+    id: nanVal,
+    value: edgeCallee.ir.load(1),
+    fallback: edgeCallee.constant(0),
+  });
+  const invNegZero = edgeCallee.binary("/", edgeCallee.constant(1), negZeroVal);
+  const b2n = (cond: number): number => {
+    const num = edgeCallee.ir.next();
+    edgeCallee.ir.emit({
+      ...span,
+      kind: "unary",
+      id: num,
+      operator: "boolean-number",
+      operand: cond,
+    });
+    return num;
+  };
+  const edgeScore = edgeCallee.binary(
+    "+",
+    edgeCallee.binary(
+      "+",
+      b2n(
+        edgeCallee.binary(
+          "===",
+          invNegZero,
+          edgeCallee.constant(Number.NEGATIVE_INFINITY),
+        ),
+      ),
+      b2n(negZeroPresent),
+    ),
+    edgeCallee.binary(
+      "+",
+      b2n(nanPresent),
+      b2n(edgeCallee.binary("!==", nanVal, nanVal)),
+    ),
+  );
+
+  const main = new Fixture(0);
+  const undef0 = main.ir.next();
+  main.ir.emit({ ...span, kind: "undefined", id: undef0 });
+  const wrap = (n: number): number => {
+    const w = main.ir.next();
+    main.ir.emit({
+      ...span,
+      kind: "optional-wrap",
+      id: w,
+      value: main.constant(n),
+    });
+    return w;
+  };
+  // All absent: 11 + 22 + 33 + 100 = 166.
+  const allAbsent = main.call(1, [undef0, undef0, undef0, main.constant(100)]);
+  // All present: (1000+3) + (1000+5) + (1000+7) + 10 = 3025.
+  const allPresent = main.call(1, [
+    wrap(3),
+    wrap(5),
+    wrap(7),
+    main.constant(10),
+  ]);
+  // Mixed absent/present: (1000+4) + 22 + (1000+8) + 2 = 2036.
+  const mixed = main.call(1, [wrap(4), undef0, wrap(8), main.constant(2)]);
+  // Edge values: -0 in r8, NaN in r9 (4 checks pass -> score 4).
+  const edgeResult = main.call(2, [wrap(-0), wrap(Number.NaN)]);
+
+  return hostedFixtureImage({
+    functions: [
+      main.check([
+        main.binary("===", allAbsent, main.constant(166)),
+        main.binary("===", allPresent, main.constant(3025)),
+        main.binary("===", mixed, main.constant(2036)),
+        main.binary("===", edgeResult, main.constant(4)),
+      ]),
+      callee.finish(total),
+      edgeCallee.finish(edgeScore),
+    ],
+  });
+}
+
 const runnerFixtures = [
   ...fixtures.map(({ name, module, status }) => ({
     name,
@@ -1623,6 +1778,11 @@ const runnerFixtures = [
     name: "string code-unit loop with automatic induction-word promotion",
     status: 42,
     bytes: stringCodeUnitLoopImage,
+  },
+  {
+    name: "XMM-homed optional-number parameters via r8, r9, and stack",
+    status: 42,
+    bytes: optionalNumberParameterXmmImage,
   },
 ];
 
