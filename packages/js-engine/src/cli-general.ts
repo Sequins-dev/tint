@@ -50,6 +50,7 @@ export function createCliGeneralLowering(
       tzif: "packages/foundation/src/chrono/tzif/index.ts",
       timeZonePath,
     },
+    random: "packages/native-runtime/src/intrinsics/random.ts",
   };
   if (options.functionFallback === true)
     loweringOptions = { ...loweringOptions, functionFallback: true };

@@ -1581,6 +1581,18 @@ export async function run() {
       };
       res.once("close", onDisconnect);
       req.socket.once("end", onDisconnect);
+    } else if (req.url === "/echo-form") {
+      const parts = [];
+      req.on("data", chunk => parts.push(chunk));
+      req.on("end", () => {
+        const raw = Buffer.concat(parts);
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "x-echo-content-type": String(req.headers["content-type"] ?? ""),
+          "x-echo-content-length": String(req.headers["content-length"] ?? ""),
+        });
+        res.end(raw);
+      });
     } else {
       res.end(req.method + " " + req.headers["x-a"]);
     }
@@ -1673,6 +1685,48 @@ export async function run() {
       return kept.length === big.length && kept[1234] === (1234 & 255);
     }
     if (!(await checkBlobAndClone())) return 12;
+    stage = "formdata";
+    async function checkFormData() {
+      const sample = Math.random();
+      if (typeof sample !== "number" || !(sample >= 0 && sample < 1)) return 31;
+      const fd = new FormData();
+      fd.append('a\\nb\\rc\\r\\nd"e', "v\\nw\\rx\\r\\ny");
+      fd.append("b", new Blob(["xyz"], { type: "text/plain" }));
+      fd.append("f", new File(["F"], 'q"\\n\\r caf\\u00e9.txt', { type: "" }), 'ren"\\n\\r caf\\u00e9.txt');
+      const preview = new Response(fd);
+      const previewCt = preview.headers.get("content-type");
+      if (previewCt === null || !previewCt.startsWith("multipart/form-data; boundary=")) return 32;
+      const posted = await fetch(base + "/echo-form", { method: "POST", body: fd });
+      if (!posted.ok) return 33;
+      const sentCt = posted.headers.get("x-echo-content-type") ?? "";
+      const prefix = "multipart/form-data; boundary=";
+      if (!sentCt.startsWith(prefix)) return 34;
+      const boundary = sentCt.slice(prefix.length);
+      const rawBytes = new Uint8Array(await posted.arrayBuffer());
+      const sentLen = posted.headers.get("x-echo-content-length");
+      if (sentLen !== String(rawBytes.length)) return 35;
+      const expectedText =
+        "--" + boundary + "\\r\\n" +
+        'Content-Disposition: form-data; name="a%0D%0Ab%0D%0Ac%0D%0Ad%22e"\\r\\n\\r\\n' +
+        "v\\r\\nw\\r\\nx\\r\\ny\\r\\n" +
+        "--" + boundary + "\\r\\n" +
+        'Content-Disposition: form-data; name="b"; filename="blob"\\r\\n' +
+        "Content-Type: text/plain\\r\\n\\r\\n" +
+        "xyz\\r\\n" +
+        "--" + boundary + "\\r\\n" +
+        'Content-Disposition: form-data; name="f"; filename="ren%22%0A%0D caf\\u00e9.txt"\\r\\n' +
+        "Content-Type: application/octet-stream\\r\\n\\r\\n" +
+        "F\\r\\n" +
+        "--" + boundary + "--\\r\\n";
+      const expectedBytes = new TextEncoder().encode(expectedText);
+      if (rawBytes.length !== expectedBytes.length) return 36;
+      for (let i = 0; i < expectedBytes.length; i++) {
+        if (rawBytes[i] !== expectedBytes[i]) return 37;
+      }
+      return 0;
+    }
+    const formCode = await checkFormData();
+    if (formCode !== 0) return formCode;
     const reason = new Error("cancel");
     try { await fetch(base, { signal: AbortSignal.abort(reason) }); return 5; }
     catch (error) { if (error !== reason) return 6; }
@@ -1748,10 +1802,89 @@ export async function run() {
 
     return 42;
   } catch (error) {
-    console.error(stage, error instanceof Error ? error.message : String(error));
+    const cause =
+      error !== null && typeof error === "object" && "cause" in error
+        ? error.cause
+        : undefined;
+    const detail =
+      cause instanceof Error
+        ? " (" + cause.message + ")"
+        : cause === undefined
+          ? ""
+          : " (" + String(cause) + ")";
+    console.error(
+      stage,
+      (error instanceof Error ? error.message : String(error)) + detail,
+    );
     return 90;
   } finally {
     events?.close();
+    const stopped = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await stopped;
+  }
+}
+`;
+
+export const m4p4WebFormDataTypedSource = `
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { Buffer } from "node:buffer";
+export async function run(): Promise<number> {
+  const server = createServer((req, res) => {
+    const parts: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => parts.push(chunk));
+    req.on("end", () => {
+      const raw: Buffer = Buffer.concat(parts);
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "x-echo-content-type": String(req.headers["content-type"] ?? ""),
+        "x-echo-content-length": String(req.headers["content-length"] ?? ""),
+      });
+      res.end(raw);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base: string = "http://127.0.0.1:" + server.address().port;
+  try {
+    const fd: FormData = new FormData();
+    fd.append('a\\nb\\rc\\r\\nd"e', "v\\nw\\rx\\r\\ny");
+    fd.append("b", new Blob(["xyz"], { type: "text/plain" }));
+    fd.append("f", new File(["F"], 'q"\\n\\r caf\\u00e9.txt', { type: "" }), 'ren"\\n\\r caf\\u00e9.txt');
+    const preview: Response = new Response(fd);
+    const previewCt: string | null = preview.headers.get("content-type");
+    if (previewCt === null || !previewCt.startsWith("multipart/form-data; boundary=")) return 1;
+    const posted: Response = await fetch(base + "/echo", { method: "POST", body: fd });
+    if (!posted.ok) return 2;
+    const sentCt: string = posted.headers.get("x-echo-content-type") ?? "";
+    const prefix: string = "multipart/form-data; boundary=";
+    if (!sentCt.startsWith(prefix)) return 3;
+    const boundary: string = sentCt.slice(prefix.length);
+    const rawBytes: Uint8Array = new Uint8Array(await posted.arrayBuffer());
+    const sentLen: string | null = posted.headers.get("x-echo-content-length");
+    if (sentLen !== String(rawBytes.length)) return 4;
+    const expectedText: string =
+      "--" + boundary + "\\r\\n" +
+      'Content-Disposition: form-data; name="a%0D%0Ab%0D%0Ac%0D%0Ad%22e"\\r\\n\\r\\n' +
+      "v\\r\\nw\\r\\nx\\r\\ny\\r\\n" +
+      "--" + boundary + "\\r\\n" +
+      'Content-Disposition: form-data; name="b"; filename="blob"\\r\\n' +
+      "Content-Type: text/plain\\r\\n\\r\\n" +
+      "xyz\\r\\n" +
+      "--" + boundary + "\\r\\n" +
+      'Content-Disposition: form-data; name="f"; filename="ren%22%0A%0D caf\\u00e9.txt"\\r\\n' +
+      "Content-Type: application/octet-stream\\r\\n\\r\\n" +
+      "F\\r\\n" +
+      "--" + boundary + "--\\r\\n";
+    const expectedBytes: Uint8Array = new TextEncoder().encode(expectedText);
+    if (rawBytes.length !== expectedBytes.length) return 5;
+    for (let i: number = 0; i < expectedBytes.length; i++) {
+      if (rawBytes[i] !== expectedBytes[i]) return 6;
+    }
+    return 42;
+  } finally {
     const stopped = once(server, "close");
     server.close();
     server.closeAllConnections();
@@ -1804,6 +1937,7 @@ export type NodeNetSuiteCaseName =
   | "m4p3-https"
   | "m4p4-http2"
   | "m4p4-http"
+  | "m4p4-http-formdata-typed"
   | "m4p4-http-ws";
 
 const netCases: readonly {
@@ -1909,6 +2043,13 @@ const netCases: readonly {
     deps: nodeBuiltinDeps(["http", "events", "buffer"]),
   },
   {
+    name: "m4p4-http-formdata-typed",
+    specifier: "./m4p4-http-formdata-typed.ts",
+    id: "fixture:m4p4-http-formdata-typed",
+    text: m4p4WebFormDataTypedSource,
+    deps: nodeBuiltinDeps(["http", "events", "buffer"]),
+  },
+  {
     name: "m4p4-http-ws",
     specifier: "./m4p4-http-ws.ts",
     id: "fixture:m4p4-http-ws",
@@ -1921,12 +2062,14 @@ const netCoreCases = netCases.filter(
   (entry) =>
     entry.name !== "m4p4-http2" &&
     entry.name !== "m4p4-http" &&
+    entry.name !== "m4p4-http-formdata-typed" &&
     entry.name !== "m4p4-http-ws",
 );
 const netWebCases = netCases.filter(
   (entry) =>
     entry.name === "m4p4-http2" ||
     entry.name === "m4p4-http" ||
+    entry.name === "m4p4-http-formdata-typed" ||
     entry.name === "m4p4-http-ws",
 );
 
@@ -1968,6 +2111,7 @@ export function runNodeNetSuiteCase(caseName: NodeNetSuiteCaseName): void {
   const isWeb =
     caseName === "m4p4-http2" ||
     caseName === "m4p4-http" ||
+    caseName === "m4p4-http-formdata-typed" ||
     caseName === "m4p4-http-ws";
   const binary = isWeb
     ? buildNetSuiteImage("node-net-web-suite", netWebCases)

@@ -236,6 +236,9 @@ export interface GeneralLoweringOptions {
     readonly tzif: string;
     readonly timeZonePath: string;
   };
+  /** Optional host entropy module (`randomUint32`, `randomNumber`), wired
+   * only when `Math` (or dynamic global access / `node:vm`) is referenced. */
+  readonly random?: string;
 }
 export interface GeneralNodeWorkers {
   readonly host: string;
@@ -331,6 +334,7 @@ export function createGeneralLowering(
       options.dateTime.files,
       options.dateTime.tzif,
     );
+  if (options.random !== undefined) runtimeModules.push(options.random);
   const perfModule = eventLoop?.performance;
   const streamsModule = eventLoop?.webStreams;
   const networkModule = eventLoop?.webNetwork;
@@ -1127,7 +1131,9 @@ function lowerGeneralProgram(
       vmIndex +
       ": return createSyntheticModule(realm," +
       quoteStringArray(vmExportNames) +
-      ",(module:ModuleRecord):void=>{const vm=createNodeVm(program,createProgramScriptService());" +
+      ",(module:ModuleRecord):void=>{const vm=createNodeVm(program,createProgramScriptService()" +
+      (options.random === undefined ? "" : ",():number=>randomNumber()") +
+      ");" +
       'setSyntheticModuleExport(module,"default",vm);' +
       vmSetters +
       "},undefined);\n";
@@ -1192,6 +1198,10 @@ function lowerGeneralProgram(
       selectedInstallers.includes("installWebEventIntrinsics") ||
       useSharedMemory);
   const useDateTime = options.dateTime !== undefined && installers.usesDate();
+  const useRandom =
+    options.random !== undefined &&
+    (selectedInstallers.includes("installMathIntrinsics") ||
+      options.nodeVm !== undefined);
   const perfModule = eventLoop?.performance;
   const perfIndex =
     perfModule === undefined
@@ -1256,6 +1266,7 @@ function lowerGeneralProgram(
     networkIndex,
     hookUrls,
     importMetaUrls,
+    useRandom,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1423,6 +1434,20 @@ function lowerGeneralProgram(
       module: dt.clock,
       name: "wallClockMilliseconds",
       operation: "wall-clock-time",
+    });
+  }
+  if (useRandom && options.random !== undefined) {
+    const rand = options.random;
+    hostDependencies.set("host-random", rand);
+    capabilityRuntimes.push({
+      module: rand,
+      namespace: "general-random",
+      retainedExports: ["randomUint32"],
+    });
+    capabilityHostBindings.push({
+      module: rand,
+      name: "randomUint32",
+      operation: "random-word",
     });
   }
   if (typedBindings !== undefined)
@@ -1939,7 +1964,6 @@ function checkedArgument(value: string, classes: number): string {
 /** Arguments installers take after `(global object, realm, hooks)`. */
 const installerArguments: ReadonlyMap<string, string> = stringMap([
   { key: "installTypedArrayIntrinsics", value: ',"little"' },
-  { key: "installMathIntrinsics", value: ",undefined" },
 ]);
 
 /** The typed host for a general program. Module records are created on
@@ -2032,6 +2056,7 @@ function generalHostSource(
   networkIndex: number = -1,
   hookUrls?: readonly string[],
   importMetaUrls?: readonly string[],
+  useRandom: boolean = false,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2104,11 +2129,17 @@ function generalHostSource(
         ",1048576);if(tzBytes.ok){const tzZone=createTzifZone(tzBytes.value);if(tzZone.ok)installDateTimeZone(realm,tzZone.value);}}\n";
     }
     programInstallers.push(installer);
+    const extraArgs =
+      installer === "installMathIntrinsics"
+        ? useRandom
+          ? ",():number=>randomNumber()"
+          : ",undefined"
+        : (installerArguments.get(installer) ?? "");
     installs +=
       " " +
       installer +
       "(object,realm,hooks" +
-      (installerArguments.get(installer) ?? "") +
+      extraArgs +
       ");\n core.installed.add(" +
       quoteString(installer) +
       ");\n";
@@ -2411,7 +2442,8 @@ export function $tintCallUnit(${signature}):number {
       : "") +
     (dateTimeZonePath !== undefined
       ? 'import {wallClockMilliseconds} from "date-clock";\nimport {createNativeFileHost} from "date-fs";\nimport {readFile} from "date-files";\nimport {createTzifZone} from "date-tzif";\n'
-      : "");
+      : "") +
+    (useRandom ? 'import {randomNumber} from "host-random";\n' : "");
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
 import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";

@@ -59,6 +59,7 @@ interface Ticket {
 }
 interface Idle {
   socket: Socket;
+  expiresAt: number;
   retire(): void;
 }
 export class Agent {
@@ -174,7 +175,14 @@ export class Agent {
           this.scheduling === "fifo" ? idle?.[0] : idle?.[idle.length - 1];
         if (entry !== undefined) {
           entry.retire();
-          if (entry.socket.destroyed || entry.socket.readableEnded) continue;
+          if (
+            entry.socket.destroyed ||
+            entry.socket.readableEnded ||
+            (entry.expiresAt > 0 && Date.now() >= entry.expiresAt)
+          ) {
+            if (!entry.socket.destroyed) entry.socket.destroy();
+            continue;
+          }
           this.#waiting.splice(i, 1);
           this.reuseSocket(entry.socket, request);
           request._attach(entry.socket);
@@ -256,7 +264,8 @@ export class Agent {
       socket.off("close", retire);
       socket.setTimeout(0);
     };
-    idle.push({ socket, retire });
+    const expiresAt = timeout > 0 ? Date.now() + timeout : 0;
+    idle.push({ socket, expiresAt, retire });
     this.#idle.set(key, idle);
     socket.once("close", retire);
     socket.once("end", expire);
