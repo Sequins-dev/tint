@@ -720,6 +720,400 @@ export async function run(): Promise<number> {
 }
 `;
 
+export const m1p8StreamsReadableSource = `
+import { Readable, Writable, Duplex, Transform } from "node:stream";
+import { pipeline, finished } from "node:stream/promises";
+import { EventEmitter } from "node:events";
+import { Buffer } from "node:buffer";
+import { createReadStream, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+function waitMs(ms: number): Promise<void> {
+  return delay(ms);
+}
+
+export async function run(): Promise<number> {
+  // S05: read(size) framing, read(n > length), string mode read(size), HWM growth + 1GiB cap
+  {
+    const r = new Readable({ read(): void {} });
+    r.push("abc");
+    r.push("def");
+    const c1 = r.read(4);
+    const c2 = r.read(10);
+    const c3 = r.read();
+    if (!Buffer.isBuffer(c1) || c1.toString() !== "abcd") return 1;
+    if (c2 !== null) return 2;
+    if (!Buffer.isBuffer(c3) || c3.toString() !== "ef") return 3;
+    r.push("a");
+    r.push("b");
+    const first = r.read();
+    const rest = r.read();
+    const joined = (first ? first.toString() : "") + (rest ? rest.toString() : "");
+    if (joined !== "ab" || r.readableLength !== 0) return 4;
+    if (typeof process === "undefined" || !String(process?.versions?.node ?? "").startsWith("24.")) {
+      if (!Buffer.isBuffer(first) || first.toString() !== "a") return 5;
+      if (!Buffer.isBuffer(rest) || rest.toString() !== "b") return 6;
+    }
+
+    const s = new Readable({ read(): void {} });
+    s.setEncoding("utf8");
+    s.push("abc");
+    s.push("def");
+    if (s.read(4) !== "abcd" || s.read(10) !== null || s.read() !== "ef") return 7;
+
+    const hwm = new Readable({ highWaterMark: 16, read(): void {} });
+    hwm.read(20);
+    if (hwm.readableHighWaterMark !== 32) return 8;
+    let capCode = "";
+    try {
+      hwm.read(0x40000001);
+    } catch (error) {
+      capCode = error?.code ?? "";
+    }
+    if (capCode !== "ERR_OUT_OF_RANGE") return 9;
+  }
+
+  // P04: read(0) never consumes data
+  {
+    const z = new Readable({ read(): void {} });
+    z.push("a");
+    if (z.read(0) !== null) return 10;
+    const after = z.read();
+    if (!Buffer.isBuffer(after) || after.toString() !== "a") return 11;
+  }
+
+  // S01 & S02: Readable.from(string | Buffer | Uint8Array | invalid) + pipeline("text", dest)
+  {
+    const sChunks: unknown[] = [];
+    for await (const c of Readable.from("hello")) sChunks.push(c);
+    if (sChunks.length !== 1 || sChunks[0] !== "hello") return 12;
+
+    const bChunks: unknown[] = [];
+    for await (const c of Readable.from(Buffer.from("hi"))) bChunks.push(c);
+    if (bChunks.length !== 1 || !Buffer.isBuffer(bChunks[0]) || bChunks[0].toString() !== "hi") return 13;
+
+    const uChunks: unknown[] = [];
+    for await (const c of Readable.from(new Uint8Array([65, 66]))) uChunks.push(c);
+    if (uChunks.join(",") !== "65,66") return 14;
+
+    const fromUntyped: any = Readable.from;
+    for (const bad of [123, null, undefined, {}]) {
+      let code = "";
+      try {
+        fromUntyped(bad);
+      } catch (error) {
+        code = error?.code ?? "";
+      }
+      if (code !== "ERR_INVALID_ARG_TYPE") return 15;
+    }
+
+    const pipedText: string[] = [];
+    await pipeline("text", new Writable({
+      write(chunk, _enc, cb): void {
+        pipedText.push(String(chunk));
+        cb();
+      },
+    }));
+    if (pipedText.join("") !== "text") return 16;
+    const pipedFromText: string[] = [];
+    await pipeline(Readable.from("text"), new Writable({
+      write(chunk, _enc, cb): void {
+        pipedFromText.push(String(chunk));
+        cb();
+      },
+    }));
+    if (pipedFromText.length !== 1 || pipedFromText[0] !== "text") return 45;
+  }
+
+  // S06: push(null) defers 'end' until a consumer reads/resumes
+  {
+    const r = new Readable({ read(): void {} });
+    let ended = false;
+    r.push(null);
+    await waitMs(10);
+    if (r.readableEnded || r.destroyed) return 17;
+    const endedPromise = new Promise<void>(resolve => {
+      r.on("end", () => {
+        ended = true;
+        resolve();
+      });
+    });
+    r.resume();
+    await endedPromise;
+    if (!ended || !r.readableEnded) return 18;
+  }
+
+  // P01, P02, P03, P09, P12: once('data'), once('readable'), EventEmitter.once/prependOnceListener routing
+  {
+    const fromStream = Readable.from(["a", "b"]);
+    const got = await new Promise<unknown>(resolve => {
+      fromStream.once("data", chunk => resolve(chunk));
+    });
+    if (got !== "a" || fromStream.readableFlowing !== true) return 19;
+
+    const prepStream = Readable.from(["p1", "p2"]);
+    const prepGot: unknown[] = [];
+    prepStream.prependOnceListener("data", chunk => prepGot.push(chunk));
+    if (prepStream.readableFlowing !== null) return 20;
+    const secondGot = await new Promise<unknown>(resolve => {
+      prepStream.once("data", chunk => resolve(chunk));
+    });
+    if (prepGot.join(",") !== "p1" || secondGot !== "p1") return 46;
+
+    class Counter extends Readable<string> {
+      #count = 0;
+      constructor() {
+        super({ objectMode: true });
+      }
+      override _read(_size: number): void {
+        if (this.#count < 2) this.push("c" + (++this.#count));
+        else this.push(null);
+      }
+    }
+    const counter = new Counter();
+    const typedFirst = await new Promise<string>(resolve => {
+      counter.once("data", (chunk: string) => resolve(chunk));
+    });
+    if (typedFirst !== "c1") return 21;
+    const typedSecond: string | null = counter.read(1);
+    if (typedSecond !== "c2" && typedSecond !== null) return 22;
+
+    let pulls = 0;
+    const pullStream = new Readable({
+      read(): void {
+        if (pulls++ === 0) this.push("z");
+        else this.push(null);
+      },
+    });
+    const pullGot = await new Promise<unknown>(resolve => {
+      pullStream.once("readable", () => resolve(pullStream.read()));
+    });
+    if (!Buffer.isBuffer(pullGot) || pullGot.toString() !== "z") return 23;
+
+    class Counting extends EventEmitter {
+      calls = 0;
+      override on(name: string | symbol, listener: (...args: unknown[]) => unknown): Counting {
+        this.calls++;
+        super.on(name, listener);
+        return this;
+      }
+    }
+    const counting = new Counting();
+    let seenX = 0;
+    counting.once("x", () => { seenX++; });
+    counting.emit("x");
+    counting.emit("x");
+    if (counting.calls !== 1 || seenX !== 1) return 24;
+
+    const custom: any = new EventEmitter();
+    const customLog: string[] = [];
+    const origOn = custom.on.bind(custom);
+    custom.on = function (name: string | symbol, fn: (...args: unknown[]) => unknown) {
+      customLog.push("on:" + String(name));
+      return origOn(name, fn);
+    };
+    custom.once("y", () => customLog.push("fired"));
+    custom.emit("y");
+    if (customLog.join(",") !== "on:y,fired") return 25;
+  }
+
+  // S15 & P11: 'readable' mode disables flowing, read() emits 'data', readable edge coalescing
+  {
+    const r = new Readable({ read(): void {} });
+    let readables = 0;
+    const dataBefore: string[] = [];
+    const dataAfter: string[] = [];
+    let phase = "before";
+    r.on("data", c => (phase === "before" ? dataBefore : dataAfter).push(String(c)));
+    r.on("readable", () => { readables++; });
+    r.push("a");
+    r.push("b");
+    await waitMs(10);
+    phase = "after";
+    const chunk = r.read();
+    if (r.readableFlowing !== false || readables !== 1 || dataBefore.length !== 0) return 26;
+    if (!Buffer.isBuffer(chunk) || dataAfter.length !== 1 || dataAfter[0] !== chunk.toString()) return 27;
+    if (typeof process === "undefined" || !String(process?.versions?.node ?? "").startsWith("24.")) {
+      if (chunk.toString() !== "a") return 28;
+    }
+
+    const r2 = new Readable({ read(): void {} });
+    let events = 0;
+    r2.on("readable", () => { events++; });
+    r2.push("a");
+    r2.push("b");
+    await waitMs(10);
+    r2.push("c");
+    r2.push("d");
+    await waitMs(10);
+    if (events !== 2) return 29;
+  }
+
+  // S13: push(undefined) no-op, push(123) errors via 'error', push("") after EOF ignored
+  {
+    const r = new Readable({ read(): void {} });
+    if (r.push(undefined) !== true) return 30;
+    let errCode = "";
+    let errName = "";
+    const errPromise = new Promise<void>(resolve => {
+      r.on("error", err => {
+        errName = err.name;
+        errCode = err.code ?? "";
+        resolve();
+      });
+    });
+    const rAny: any = r;
+    const ret: boolean = rAny.push(123);
+    if (ret !== false || errCode !== "") return 31;
+    await errPromise;
+    if (errName !== "TypeError" || errCode !== "ERR_INVALID_ARG_TYPE") return 32;
+
+    const r2 = new Readable({ read(): void {} });
+    let eofErr = "";
+    r2.on("error", err => { eofErr = err.code ?? "err"; });
+    r2.push(null);
+    if (r2.push("") !== false) return 33;
+    await waitMs(10);
+    if (eofErr !== "") return 34;
+
+    // push("") inside _read() must continue pulling subsequent chunks
+    let emptySteps = 0;
+    const emptyPull = new Readable({
+      read(): void {
+        emptySteps++;
+        if (emptySteps === 1) this.push("");
+        else if (emptySteps === 2) this.push("ok");
+        else this.push(null);
+      },
+    });
+    const emptyOut: string[] = [];
+    for await (const c of emptyPull) emptyOut.push(String(c));
+    if (emptyOut.join(",") !== "ok" || emptySteps !== 3) return 48;
+  }
+
+  // S14: unpipe() with no pipes does not pause flowing stream
+  {
+    const r = new Readable({ read(): void {} });
+    const seen: string[] = [];
+    r.on("data", c => seen.push(String(c)));
+    r.unpipe();
+    r.push("a");
+    await waitMs(10);
+    if (r.readableFlowing !== true || seen.join(",") !== "a") return 35;
+  }
+
+  // S03 & S04: Duplex write/writev/final options, Writable[Symbol.hasInstance], subclass override, pipe ending Duplex
+  {
+    const got: string[] = [];
+    let finalCalled = false;
+    let writeThisOk = false;
+    let finalThisOk = false;
+    const d = new Duplex({
+      read(): void {},
+      write(chunk, _enc, cb): void {
+        writeThisOk = this === d;
+        got.push(String(chunk));
+        cb();
+      },
+      final(cb): void {
+        finalThisOk = this === d;
+        finalCalled = true;
+        cb();
+      },
+    });
+    let dupErr = "";
+    d.on("error", e => { dupErr = String(e); });
+    const finishPromise = new Promise<void>(resolve => d.once("finish", resolve));
+    d.write("x");
+    d.end();
+    await finishPromise;
+    if (got.join(",") !== "x" || !finalCalled || !writeThisOk || !finalThisOk || dupErr !== "") return 36;
+
+    class MyWritable extends Writable {
+      override _write(_chunk: unknown, _enc: string, cb: (error?: Error | null) => void): void {
+        cb();
+      }
+    }
+    class SubDuplex extends Duplex {
+      seen: string[] = [];
+      override _read(): void {}
+      override _write(chunk: unknown, _enc: string, cb: (error?: Error | null) => void): void {
+        this.seen.push(String(chunk));
+        cb();
+      }
+      override _final(cb: (error?: Error | null) => void): void {
+        this.push(null);
+        cb();
+      }
+    }
+    const t = new Transform({ transform(c, _e, cb): void { cb(null, c); } });
+    const mw = new MyWritable();
+    const sd = new SubDuplex();
+    if (!(d instanceof Writable) || !(t instanceof Writable) || !(sd instanceof Writable)) return 37;
+    if (d instanceof MyWritable || t instanceof MyWritable || !(mw instanceof Writable) || !(mw instanceof MyWritable)) return 38;
+
+    await pipeline(Readable.from(["sub1", "sub2"]), sd);
+    if (sd.seen.join(",") !== "sub1,sub2" || !sd.writableFinished) return 39;
+
+    const pipeDupSeen: string[] = [];
+    const pipeDup = new Duplex({
+      read(): void {},
+      write(chunk, _enc, cb): void {
+        pipeDupSeen.push(String(chunk));
+        cb();
+      },
+    });
+    const pipeDupFinished = new Promise<void>(resolve => pipeDup.once("finish", resolve));
+    Readable.from(["pd1", "pd2"]).pipe(pipeDup);
+    await pipeDupFinished;
+    if (pipeDupSeen.join(",") !== "pd1,pd2" || !pipeDup.writableFinished) return 47;
+
+    const batches: string[][] = [];
+    const dv = new Duplex({
+      read(): void {},
+      writev(chunks, cb): void {
+        batches.push(chunks.map(entry => String(entry.chunk)));
+        cb();
+      },
+    });
+    dv.cork();
+    dv.write("b1");
+    dv.write("b2");
+    dv.uncork();
+    const dvDone = new Promise<void>(resolve => dv.once("finish", resolve));
+    dv.end("b3");
+    await dvDone;
+    if (batches.length < 2 || batches[0].join(",") !== "b1,b2" || batches[1].join(",") !== "b3") return 40;
+  }
+
+  // Consumer regression: fs.createReadStream(...).read(n) & once('data')
+  {
+    const dir = mkdtempSync("/tmp/tint-readable-");
+    const file = join(dir, "sample.txt");
+    writeFileSync(file, "0123456789");
+    try {
+      const fsRead = createReadStream(file);
+      await new Promise<void>(resolve => fsRead.once("readable", resolve));
+      const head = fsRead.read(4);
+      const tail = fsRead.read(6);
+      if (!Buffer.isBuffer(head) || head.toString() !== "0123") return 41;
+      if (!Buffer.isBuffer(tail) || tail.toString() !== "456789") return 43;
+      fsRead.destroy();
+
+      const fsOnce = createReadStream(file);
+      const firstChunk = await new Promise<unknown>(resolve => fsOnce.once("data", resolve));
+      if (!Buffer.isBuffer(firstChunk) || firstChunk.toString() !== "0123456789") return 44;
+      fsOnce.destroy();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  return 42;
+}
+`;
+
 export const m2p1NodeTestSource = `
 import test, { test as namedTest, describe, suite, it, before, after, beforeEach, afterEach, mock, skip, todo, only } from "node:test";
 import { setImmediate } from "node:timers";
@@ -2055,6 +2449,7 @@ export type NodeCoreSuiteCaseName =
   | "m1p5-util-assert-codecs"
   | "m1p6-process-timers-console"
   | "m1p8-streams"
+  | "m1p8-streams-readable"
   | "m2p1-node-test"
   | "m2p3-node-observability"
   | "m2p4-node-module"
@@ -2153,6 +2548,21 @@ const coreCases: readonly {
       ["node:stream/web", runtime + "stream-web.ts"],
       ["node:timers", runtime + "timers.ts"],
       ["node:buffer", runtime + "buffer.ts"],
+    ],
+  },
+  {
+    name: "m1p8-streams-readable",
+    specifier: "./m1p8-streams-readable.ts",
+    id: "fixture:m1p8-streams-readable",
+    text: m1p8StreamsReadableSource,
+    deps: [
+      ["node:stream", runtime + "stream.ts"],
+      ["node:stream/promises", runtime + "stream-promises.ts"],
+      ["node:events", runtime + "events.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:fs", runtime + "fs.ts"],
+      ["node:path", runtime + "path.ts"],
+      ["node:timers/promises", runtime + "timers-promises.ts"],
     ],
   },
   {

@@ -301,6 +301,7 @@ export const m4p1NetSource = `
 import net, { createServer, connect, isIP } from "node:net";
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
+import { Writable } from "node:stream";
 import { argv, pid } from "node:process";
 async function testAddress(options): Promise<boolean> {
   const server = createServer({allowHalfOpen: true}, socket => {
@@ -393,6 +394,36 @@ export async function run(): Promise<number> {
   const smallServerClosed = once(smallServer, "close");
   smallServer.close();
   await smallServerClosed;
+  // Verify Socket instanceof Writable, once('data'), and read(n) after 'readable'
+  class CustomWritable extends Writable {
+    override _write(_chunk: unknown, _enc: string, cb: (error?: Error | null) => void): void { cb(); }
+  }
+  const probeServer = createServer(socket => {
+    socket.once("data", chunk => {
+      socket.end(Buffer.concat([Buffer.from("HDR:"), chunk]));
+    });
+  });
+  probeServer.listen(0, "127.0.0.1");
+  await once(probeServer, "listening");
+  const probeAddr = probeServer.address();
+  const probeClient = connect({ port: probeAddr.port, host: "127.0.0.1" });
+  if (!(probeClient instanceof Writable) || (probeClient instanceof CustomWritable)) return 7;
+  probeClient.write("body");
+  let header = null;
+  while (header === null) {
+    await once(probeClient, "readable");
+    header = probeClient.read(4);
+  }
+  let body = null;
+  while (body === null) {
+    body = probeClient.read(4);
+    if (body === null) await once(probeClient, "readable");
+  }
+  probeClient.destroy();
+  const probeClosed = once(probeServer, "close");
+  probeServer.close();
+  await probeClosed;
+  if (header.toString() !== "HDR:" || body.toString() !== "body") return 8;
   const unreferenced = createServer().unref().listen(0, "127.0.0.1");
   await once(unreferenced, "listening");
   return 42;
@@ -437,6 +468,9 @@ export async function run(): Promise<number> {
     if (req.url === "/headers") res.end(req.headers["x-value"] + "|" + req.headers.cookie);
     else if (req.url === "/head") { res.setHeader("Content-Length", "99"); res.end("ignored"); }
     else if (req.url === "/empty") { res.statusCode = 204; res.end("ignored"); }
+    else if (req.url === "/once-data") {
+      req.once("data", chunk => { res.end("got:" + chunk.toString()); });
+    }
     else {
       let size = 0;
       req.on("data", chunk => { size += chunk.length; });
@@ -519,6 +553,16 @@ export async function run(): Promise<number> {
   if (valueAt < 0 || pipelined.indexOf("HTTP/1.1 204") < valueAt) return 12;
   const oversized = await wire(port, "GET / HTTP/1.1\\r\\nHost: localhost\\r\\nX-Large: " + "a".repeat(20000) + "\\r\\n\\r\\n");
   if (!oversized.startsWith("HTTP/1.1 431")) return 13;
+  const onceReq = request({ ...options, path: "/once-data", method: "POST" });
+  const onceRespPromise = once(onceReq, "response");
+  onceReq.end("ping");
+  const [onceResp] = await onceRespPromise;
+  const onceEnded = once(onceResp, "end");
+  const onceBody = await new Promise<string>(resolve => {
+    onceResp.once("data", chunk => resolve(chunk.toString()));
+  });
+  await onceEnded;
+  if (onceBody !== "got:ping") return 14;
   agent.destroy();
   const closed = once(server, "close");
   server.close();
@@ -1567,7 +1611,7 @@ const netCases: readonly {
     id: "fixture:m4p1-net",
     text: m4p1NetSource,
     deps: [
-      ...nodeBuiltinDeps(["net", "buffer", "events"]),
+      ...nodeBuiltinDeps(["net", "buffer", "events", "stream"]),
       ["node:process", nodeProcessModule],
     ],
   },
