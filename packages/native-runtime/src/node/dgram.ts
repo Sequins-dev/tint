@@ -9,8 +9,7 @@ import {
   watch,
   type Watch,
 } from "./net-readiness.ts";
-import { netTurn, findAddresses } from "./dns-core.ts";
-import { systemError } from "./fs-common.ts";
+import { netTurn, findAddresses, socketStatusError } from "./dns-core.ts";
 import {
   datagramOpen,
   datagramDisconnect,
@@ -56,11 +55,7 @@ function requireStatus(
   address?: string,
   port?: number,
 ): number {
-  if (value < 0) {
-    const failure = systemError(value, syscall);
-    if (address !== undefined) Object.assign(failure, { address, port });
-    throw failure;
-  }
+  if (value < 0) throw socketStatusError(value, syscall, address, port);
   return value;
 }
 function portNumber(value: unknown, zero: boolean): number {
@@ -94,7 +89,12 @@ function hostName(host: unknown, family: number, binding: boolean): string {
   const results = findAddresses(host, family, 0, "verbatim");
   const first = results[0];
   if (first === undefined)
-    throw error("ENOTFOUND", "getaddrinfo ENOTFOUND " + host);
+    throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
+      errno: -3008,
+      code: "ENOTFOUND",
+      syscall: "getaddrinfo",
+      hostname: host,
+    });
   return first.address;
 }
 function payload(value: unknown): Uint8Array {
@@ -187,7 +187,8 @@ export class Socket extends EventEmitter {
     this.#watch = watch(this.#fd, readReady, (flags) => {
       if ((flags & failed) !== 0) {
         const status = socketError(this.#fd);
-        if (status < 0) this.emit("error", systemError(status, "recvmsg"));
+        if (status < 0)
+          this.emit("error", socketStatusError(status, "recvmsg"));
       }
       if ((flags & readReady) !== 0) this.#receive();
       if ((flags & writeReady) !== 0) this.#flush();
@@ -359,7 +360,12 @@ export class Socket extends EventEmitter {
         if (status === again) break;
         this.#queue.shift();
         if (status < 0) {
-          const failure = systemError(status, "send");
+          const failure = socketStatusError(
+            status,
+            "send",
+            item.host === "" ? undefined : item.host,
+            item.host === "" ? undefined : item.port,
+          );
           if (item.done === undefined) this.emit("error", failure);
           else item.done(failure);
         } else item.done?.(null, status);
@@ -378,7 +384,8 @@ export class Socket extends EventEmitter {
       const [length, ip, address, port] = header.split("|");
       const size = Number(length);
       if (size < 0) {
-        if (size !== again) this.emit("error", systemError(size, "recvmsg"));
+        if (size !== again)
+          this.emit("error", socketStatusError(size, "recvmsg"));
         return;
       }
       const message = datagramTake(size);
