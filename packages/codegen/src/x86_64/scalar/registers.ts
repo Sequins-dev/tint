@@ -1,6 +1,7 @@
 import type { NumberIndex } from "@tint/foundation/collections/key-index";
 import {
   effectAllocate,
+  executableHostOperation,
   instructionEffects,
   instructionResult,
   isNativeTypedArray,
@@ -29,6 +30,7 @@ export function inferValueTypes(
   module: ModuleIR,
   out: Map<number, ScalarType>,
 ): void {
+  let unresolved = false;
   for (const block of fn.blocks) {
     if (block === undefined) throw "x86-64 infer block invariant";
     for (const op of block.instructions) {
@@ -37,7 +39,27 @@ export function inferValueTypes(
       if (id === undefined) continue;
       const type = inferOpType(fn, module, op, out);
       if (type !== undefined) out.set(id, type);
+      else if (op.kind === "array-subarray") unresolved = true;
     }
+  }
+  while (unresolved) {
+    unresolved = false;
+    let progress = false;
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "x86-64 infer block invariant";
+      for (const op of block.instructions) {
+        if (op === undefined) throw "x86-64 infer instruction invariant";
+        if (op.kind !== "array-subarray" || out.has(op.id)) continue;
+        const type = out.get(op.array);
+        if (type !== undefined) {
+          out.set(op.id, type);
+          progress = true;
+        } else {
+          unresolved = true;
+        }
+      }
+    }
+    if (!progress) break;
   }
 }
 
@@ -181,24 +203,30 @@ function inferOpType(
       return "general";
     case "c-memory": {
       const access = op.access;
-      const operation = access.operation;
-      if (
-        operation === "available" ||
-        operation === "fits" ||
-        operation === "stable"
-      )
-        return "boolean";
-      if (operation === "adopt" || operation === "adopt-words")
-        return "Uint8Array";
-      if (operation === "load") {
-        const accessType = access.type;
-        return accessType.kind === "scalar" && accessType.scalar === "bool"
-          ? "boolean"
-          : "number";
+      switch (access.operation) {
+        case "available":
+        case "fits":
+        case "stable":
+          return "boolean";
+        case "adopt":
+        case "adopt-words":
+          return "Uint8Array";
+        case "load": {
+          const accessType = access.type;
+          return accessType.kind === "scalar" && accessType.scalar === "bool"
+            ? "boolean"
+            : "number";
+        }
+        case "address":
+        case "callback-key":
+        case "callback-address":
+        case "runtime-callback-address":
+          return "number";
+        case "store":
+        case "address-into":
+        case "retarget":
+          return undefined;
       }
-      if (operation === "address" || operation === "callback-address")
-        return "number";
-      return undefined;
     }
     case "word64-constant":
     case "word64-from-number":
@@ -240,13 +268,15 @@ function inferOpType(
     }
     case "c-call":
       return op.call.result === "boolean" ? "boolean" : "number";
-    case "host-call":
-      if (op.operation === "engine-range-error") return "general";
-      if (op.operation === "memory-read-string" || op.operation === "string-at")
+    case "host-call": {
+      const operation = executableHostOperation(op.operation);
+      if (operation === "engine-range-error") return "general";
+      if (operation === "memory-read-string" || operation === "string-at")
         return "string";
-      if (op.operation === "executable-call-value") return "general";
-      if (op.operation === "executable-call-managed") return "general";
+      if (operation === "executable-call-value") return "general";
+      if (operation === "executable-call-managed") return "general";
       return "number";
+    }
     case "store":
     case "array-write":
     case "record-slot-write":
