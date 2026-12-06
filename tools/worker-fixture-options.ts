@@ -133,6 +133,7 @@ export const sharedBufferFixtureRuntimes = [
       "parkNativeWord",
       "wakeNativeWord",
       "currentContextDomain",
+      "collectGarbage",
     ],
   },
 ];

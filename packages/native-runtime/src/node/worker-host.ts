@@ -31,6 +31,8 @@ import {
   type NativeSharedBlockRegistry,
 } from "../shared-memory-host.ts";
 import type { NativeWaiterParkingHost } from "../shared-waiters.ts";
+import { collectGarbage } from "../intrinsics/memory.ts";
+import { createWeakSlot, weakSlotKey } from "../intrinsics/weak.ts";
 import { installIsolateSharedBlocks } from "../shared-buffers.ts";
 import { nativePacketMemory } from "../packet-memory.ts";
 import {
@@ -74,16 +76,28 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
   const atomic = nativeSharedAtomicMemoryHost();
   let service: NativeSharedBlockService;
   let engine: NativeWorkerEngineGrant;
+  const reclamation = {
+    createWeakSlot: (
+      key: unknown,
+      value: unknown,
+      ephemeron: boolean,
+    ): unknown => createWeakSlot(key, value, ephemeron),
+    weakSlotKey: (cell: unknown): unknown => weakSlotKey(cell),
+    collectGarbage: (): void => {
+      collectGarbage();
+    },
+  };
   if (control === undefined) {
     const created = createNativeSharedBlockService(
       memory,
       {
         pageSize: page,
-        maxBlocks: 65536,
+        maxBlocks: Number.MAX_SAFE_INTEGER,
         maxReservedBytes: Number.MAX_SAFE_INTEGER,
       },
       atomic,
       { parking, now: (): number => host.now(), maxWaiters: 65536 },
+      reclamation,
     );
     if (!created.ok)
       throw new Error("cannot create worker shared block service");
@@ -113,6 +127,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
         wrapWaiting: (waiting): SharedBlockWaiting =>
           active.interruptibleWaiting(waiting),
       },
+      reclamation,
     );
     if (!attached.ok)
       throw new Error("cannot attach worker shared block service");
@@ -300,7 +315,11 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
         reference?.close();
         timeout?.close();
       } finally {
-        threads.close();
+        try {
+          threads.close();
+        } finally {
+          blocks.close();
+        }
       }
     },
   };

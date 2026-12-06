@@ -13,6 +13,7 @@ import {
   nativeWorkerFailureOutOfMemory,
 } from "@tint/abi/host";
 import {
+  createSharedBlockHolds,
   createSharedStringHolds,
   initializeExternalMemory,
 } from "./external-memory.ts";
@@ -253,7 +254,13 @@ export function initializeGenerationalRuntime(
     releasePage,
   );
   const sharedStrings = holds !== undefined ? holds.space : noSharedStrings();
-  const heap = createCheneyCollector(managedBase, managedLength, sharedStrings);
+  const blockHolds = createSharedBlockHolds();
+  const heap = createCheneyCollector(
+    managedBase,
+    managedLength,
+    sharedStrings,
+    blockHolds.space,
+  );
   // Pool evacuation for collections large enough to repay waking workers;
   // smaller ones, and any the pool cannot fit with LAB waste, stay serial.
   // Workspaces and threads are created lazily on the first parallel collection
@@ -270,6 +277,7 @@ export function initializeGenerationalRuntime(
     roots,
     dirty,
     sharedStrings,
+    blockHolds.space,
   );
   // Majors mark and forward on the same pool (inside the pause) when the
   // space is large enough to repay waking it.
@@ -279,6 +287,7 @@ export function initializeGenerationalRuntime(
     parallel,
     parallelMinimum,
     sharedStrings,
+    blockHolds.space,
   );
   // Survivors of a major collection that no longer fit the old prefix would
   // overlap the nursery: the heap is then exhausted for good, and the young
@@ -361,12 +370,14 @@ export function initializeGenerationalRuntime(
     if (oldTop > oldHighWater) oldHighWater = oldTop;
     collecting = true;
     holds?.begin();
+    blockHolds.begin();
     if (youngTop > 0 && youngTop <= oldCapacity - oldTop) {
       evacuateNursery(youngTop, oldTop);
       const promotedTop = readState64(allocation, oldTopWord);
       if (promotedTop > oldHighWater) oldHighWater = promotedTop;
       if (!forceMajor && promotedTop < majorThreshold) {
         holds?.finish(true);
+        blockHolds.finish(true);
         collecting = false;
         return true;
       }
@@ -446,6 +457,7 @@ export function initializeGenerationalRuntime(
     );
     // Compaction marked every live arena reference: a full finish.
     holds?.finish(false);
+    blockHolds.finish(false);
     allocation[0] = exhausted ? youngCapacity : 0;
     clearRemembered();
     collecting = false;
@@ -459,6 +471,7 @@ export function initializeGenerationalRuntime(
   return (bytes) => {
     if (bytes === nativeAllocatorShutdownRequest && !collecting) {
       holds?.shutdown();
+      blockHolds.shutdown();
       if (parallel !== undefined) parallel.dispose();
       return 0;
     }

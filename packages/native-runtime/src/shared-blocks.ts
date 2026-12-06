@@ -23,6 +23,12 @@ import {
   sharedRegistryPublishedCountOffset,
   sharedRegistryReservedBytesOffset,
   sharedRegistryLockOffset,
+  sharedRegistryFreeHeadOffset,
+  sharedRegistryLiveCountOffset,
+  sharedRegistrySegmentCapacityOffset,
+  sharedRegistryNextSegmentOffset,
+  sharedSegmentHeaderBytes,
+  sharedSegmentNextOffset,
   sharedBlockDescriptorBytes,
   sharedBlockStateOffset,
   sharedBlockAddressOffset,
@@ -30,6 +36,10 @@ import {
   sharedBlockMaximumOffset,
   sharedBlockLengthOffset,
   sharedBlockGrowableOffset,
+  sharedBlockRefsOffset,
+  sharedBlockNextFreeOffset,
+  sharedBlockGenerationOffset,
+  sharedBlockFree,
   sharedBlockPublished,
 } from "@tint/abi/shared-block";
 import {
@@ -74,14 +84,34 @@ export interface NativeSharedBlockPolicy {
    * The separately bounded registry mapping is not charged to this budget. */
   readonly maxReservedBytes: number;
 }
+export interface NativeSharedBlockReclamation {
+  createWeakSlot(key: unknown, value: unknown, ephemeron: boolean): unknown;
+  weakSlotKey(cell: unknown): unknown;
+  readonly collectGarbage?: (() => void) | undefined;
+}
 /** Trusted embedding capability for an already owned live mapping. Never accept
  * invented addresses or expose this capability as a Script object property. */
 interface BlockLocation {
+  readonly segment: NativeSharedBlockRegistry;
   readonly offset: number;
   readonly base: number;
+  readonly reservation: number;
   readonly maximum: number;
   readonly growable: boolean;
+  readonly generation: number;
 }
+interface DescriptorSlot {
+  readonly segment: NativeSharedBlockRegistry;
+  readonly offset: number;
+}
+interface LocalBlockHold {
+  readonly cell: unknown;
+  readonly handle: number;
+  readonly reservation: number;
+}
+const defaultSegmentCapacity = 4096;
+const initialCollectBytes = 16777216;
+const initialSweepHolds = 512;
 function orderCode(order: SharedOrder): number {
   return order === "unordered" ? 0 : order === "seq-cst" ? 1 : -1;
 }
@@ -112,6 +142,7 @@ export function createNativeSharedBlockService(
   policy: NativeSharedBlockPolicy,
   atomicHost?: NativeSharedAtomicMemoryHost,
   waitHost?: NativeSharedWaitHost,
+  reclamation?: NativeSharedBlockReclamation,
 ): SharedResult<NativeSharedBlockService> {
   const page = policy.pageSize,
     count = policy.maxBlocks,
@@ -126,8 +157,9 @@ export function createNativeSharedBlockService(
     !integer(limit)
   )
     return { ok: false, error: "invalid-length" };
+  const segmentCapacity = Math.min(count, defaultSegmentCapacity);
   const extent = roundReservation(
-    sharedRegistryHeaderBytes + count * sharedBlockDescriptorBytes,
+    sharedRegistryHeaderBytes + segmentCapacity * sharedBlockDescriptorBytes,
     page,
   );
   if (!integer(extent)) return { ok: false, error: "invalid-length" };
@@ -142,7 +174,14 @@ export function createNativeSharedBlockService(
   writeNumber(host, registry, sharedRegistryBlockLimitOffset, count);
   writeNumber(host, registry, sharedRegistryReservationLimitOffset, limit);
   writeNumber(host, registry, sharedRegistryPageSizeOffset, page);
-  // Zeroed mapping already holds count/quota/lock = 0. Publish the header last.
+  writeNumber(
+    host,
+    registry,
+    sharedRegistrySegmentCapacityOffset,
+    segmentCapacity,
+  );
+  // Zeroed mapping already holds count/quota/lock/freeHead/live/next = 0.
+  // Publish the header last.
   writeNumber(host, registry, sharedRegistryMagicOffset, sharedRegistryMagic);
   let waiters: NativeWaitRegistry | undefined;
   if (waitHost !== undefined) {
@@ -160,7 +199,15 @@ export function createNativeSharedBlockService(
   }
   return {
     ok: true,
-    value: sharedFacade(host, registry, atomicHost, waiters, waitHost?.now),
+    value: sharedFacade(
+      host,
+      registry,
+      atomicHost,
+      waiters,
+      waitHost?.now,
+      undefined,
+      reclamation,
+    ),
   };
 }
 export function attachNativeSharedBlockService(
@@ -168,6 +215,7 @@ export function attachNativeSharedBlockService(
   registry: NativeSharedBlockRegistry,
   atomicHost?: NativeSharedAtomicMemoryHost,
   waitHost?: NativeSharedWaitAttachment,
+  reclamation?: NativeSharedBlockReclamation,
 ): SharedResult<NativeSharedBlockService> {
   // The caller proves this capability came from an owned live registry mapping.
   if (
@@ -208,12 +256,13 @@ export function attachNativeSharedBlockService(
       waiters,
       waitHost?.now,
       waitHost?.wrapWaiting,
+      reclamation,
     ),
   };
 }
 /** Moving managed facade; all mutable authority is scalar native registry data.
- * Successful mappings are retained through engine lifetime. There is deliberately
- * no finalizer/destroy API: shutdown must first exclude every agent/operation. */
+ * Blocks are reference-counted across agents and reclaimed when their last
+ * wrapper, message grant, and waiter release them. */
 export interface NativeSharedBlockService extends SharedBlockService {
   readonly registry: NativeSharedBlockRegistry;
   readonly waitRegistry: NativeSharedBlockRegistry | undefined;
@@ -223,6 +272,18 @@ export interface NativeSharedBlockService extends SharedBlockService {
   address(handle: number): number;
   /** Trusted: the block whose payload starts at `address`, or 0. */
   handleAt(address: number): number;
+  /** Increment the reference count of a published block. */
+  retain(handle: number): boolean;
+  /** Decrement the reference count of a published block; unmaps and recycles
+   * its descriptor slot when the count reaches zero. */
+  release(handle: number): void;
+  /** Track a managed holder weakly so this service releases one reference to
+   * `handle` after the holder is collected or when this isolate closes. */
+  track(handle: number, holder: unknown): void;
+  /** Sweep dead weak holds (optionally forcing a collection first). */
+  sweep(force?: boolean): void;
+  /** Release all remaining holds owned by this isolate (call on worker exit). */
+  close(): void;
 }
 function sharedFacade(
   host: NativeSharedMemoryHost,
@@ -231,13 +292,150 @@ function sharedFacade(
   waiters: NativeWaitRegistry | undefined,
   clock: (() => number) | undefined,
   wrapWaiting?: (waiting: SharedBlockWaiting) => SharedBlockWaiting,
+  reclamation?: NativeSharedBlockReclamation,
 ): NativeSharedBlockService {
-  // A published descriptor never changes and its mapping lives as long as
-  // the engine, so each isolate resolves a handle's location once.
+  const initScratch = new Uint32Array(2);
+  const pageSize = readNumber(
+    host,
+    registry,
+    sharedRegistryPageSizeOffset,
+    initScratch,
+  );
+  const segmentCapacity = readNumber(
+    host,
+    registry,
+    sharedRegistrySegmentCapacityOffset,
+    initScratch,
+  );
+  const overflowSegmentBytes = roundReservation(
+    sharedSegmentHeaderBytes + segmentCapacity * sharedBlockDescriptorBytes,
+    pageSize,
+  );
+  const segments: NativeSharedBlockRegistry[] = [registry];
+  // Reused under the registry lock so locked critical sections perform zero
+  // managed allocations (preventing GC from reentering the registry lock on
+  // the same thread).
+  const lockedSegment = {
+    base: registry.base,
+    byteLength: registry.byteLength,
+    engineId: registry.engineId,
+  };
+  let lockedOffset = 0;
   const locations: (BlockLocation | undefined)[] = [];
   // Reused across non-reentrant read/write/atomic/waiter operations on this
-  // isolate's facade (create and grow keep per-operation scratch).
+  // isolate's facade (create, retain, release, grow keep per-operation scratch).
   const facadeScratch = new Uint32Array(2);
+  const holds: LocalBlockHold[] = [];
+  let heldBytes = 0;
+  let collectAt: number = initialCollectBytes;
+  let sweepAt: number = initialSweepHolds;
+  let closed = false;
+  function lockRegistry(scratch: Uint32Array): void {
+    while (
+      compareNumber(host, registry, sharedRegistryLockOffset, 0, 1, scratch) !==
+      0
+    ) {}
+  }
+  function unlockRegistry(): void {
+    writeNumber(host, registry, sharedRegistryLockOffset, 0);
+  }
+  function resolveLockedSlot(
+    handle: number,
+    allocateOverflow: boolean,
+    scratch: Uint32Array,
+  ): boolean {
+    if (!integer(handle) || handle < 1) return false;
+    const index = handle - 1;
+    const segIndex = Math.floor(index / segmentCapacity);
+    const slotIndex = index - segIndex * segmentCapacity;
+    if (segIndex === 0) {
+      lockedSegment.base = registry.base;
+      lockedSegment.byteLength = registry.byteLength;
+      lockedOffset =
+        sharedRegistryHeaderBytes + slotIndex * sharedBlockDescriptorBytes;
+      return true;
+    }
+    let nextBase = readNumber(
+      host,
+      registry,
+      sharedRegistryNextSegmentOffset,
+      scratch,
+    );
+    if (nextBase <= 0) {
+      if (!allocateOverflow) return false;
+      const mapped = host.mapMemory(overflowSegmentBytes);
+      if (mapped <= 0) return false;
+      if (!ownedWindow(mapped, overflowSegmentBytes, pageSize)) {
+        rollback(host, mapped, overflowSegmentBytes);
+        return false;
+      }
+      writeNumber(host, registry, sharedRegistryNextSegmentOffset, mapped);
+      nextBase = mapped;
+    }
+    lockedSegment.base = nextBase;
+    lockedSegment.byteLength = overflowSegmentBytes;
+    for (let current = 1; current < segIndex; current++) {
+      let stepBase = readNumber(
+        host,
+        lockedSegment,
+        sharedSegmentNextOffset,
+        scratch,
+      );
+      if (stepBase <= 0) {
+        if (!allocateOverflow) return false;
+        const mapped = host.mapMemory(overflowSegmentBytes);
+        if (mapped <= 0) return false;
+        if (!ownedWindow(mapped, overflowSegmentBytes, pageSize)) {
+          rollback(host, mapped, overflowSegmentBytes);
+          return false;
+        }
+        writeNumber(host, lockedSegment, sharedSegmentNextOffset, mapped);
+        stepBase = mapped;
+      }
+      lockedSegment.base = stepBase;
+    }
+    lockedOffset =
+      sharedSegmentHeaderBytes + slotIndex * sharedBlockDescriptorBytes;
+    return true;
+  }
+  function segmentForIndex(
+    segIndex: number,
+    scratch: Uint32Array,
+  ): NativeSharedBlockRegistry | undefined {
+    while (segments.length <= segIndex) {
+      const last = segments[segments.length - 1];
+      if (last === undefined) return undefined;
+      const nextOffset =
+        segments.length === 1
+          ? sharedRegistryNextSegmentOffset
+          : sharedSegmentNextOffset;
+      const nextBase = readNumber(host, last, nextOffset, scratch);
+      if (nextBase <= 0) return undefined;
+      segments.push({
+        base: nextBase,
+        byteLength: overflowSegmentBytes,
+        engineId: registry.engineId,
+      });
+    }
+    return segments[segIndex];
+  }
+  function slotForHandle(
+    handle: number,
+    scratch: Uint32Array,
+  ): DescriptorSlot | undefined {
+    if (!integer(handle) || handle < 1) return undefined;
+    const index = handle - 1;
+    const segIndex = Math.floor(index / segmentCapacity);
+    const slotIndex = index - segIndex * segmentCapacity;
+    const segment = segmentForIndex(segIndex, scratch);
+    if (segment === undefined) return undefined;
+    const header =
+      segIndex === 0 ? sharedRegistryHeaderBytes : sharedSegmentHeaderBytes;
+    return {
+      segment,
+      offset: header + slotIndex * sharedBlockDescriptorBytes,
+    };
+  }
   function blockLength(
     block: BlockLocation,
     order: number,
@@ -246,7 +444,7 @@ function sharedFacade(
     return block.growable
       ? readNumber(
           host,
-          registry,
+          block.segment,
           block.offset + sharedBlockLengthOffset,
           scratch,
           order,
@@ -280,59 +478,281 @@ function sharedFacade(
       scratch,
     );
     if (handle > count) return undefined;
-    const offset =
-      sharedRegistryHeaderBytes + (handle - 1) * sharedBlockDescriptorBytes;
+    const slot = slotForHandle(handle, scratch);
+    if (slot === undefined) return undefined;
+    const { segment, offset } = slot;
     if (
-      readNumber(host, registry, offset + sharedBlockStateOffset, scratch) !==
+      readNumber(host, segment, offset + sharedBlockStateOffset, scratch) !==
       sharedBlockPublished
     )
       return undefined;
     return {
+      segment,
       offset,
       base: readNumber(
         host,
-        registry,
+        segment,
         offset + sharedBlockAddressOffset,
+        scratch,
+      ),
+      reservation: readNumber(
+        host,
+        segment,
+        offset + sharedBlockReservationOffset,
         scratch,
       ),
       maximum: readNumber(
         host,
-        registry,
+        segment,
         offset + sharedBlockMaximumOffset,
         scratch,
       ),
       growable:
         readNumber(
           host,
-          registry,
+          segment,
           offset + sharedBlockGrowableOffset,
           scratch,
         ) === 1,
+      generation: readNumber(
+        host,
+        segment,
+        offset + sharedBlockGenerationOffset,
+        scratch,
+      ),
     };
   }
-  function create(
+  function retain(handle: number): boolean {
+    if (!integer(handle) || handle < 1) return false;
+    const scratch = new Uint32Array(2);
+    lockRegistry(scratch);
+    const count = readNumber(
+      host,
+      registry,
+      sharedRegistryPublishedCountOffset,
+      scratch,
+    );
+    if (handle > count || !resolveLockedSlot(handle, false, scratch)) {
+      unlockRegistry();
+      return false;
+    }
+    const offset = lockedOffset;
+    if (
+      readNumber(
+        host,
+        lockedSegment,
+        offset + sharedBlockStateOffset,
+        scratch,
+      ) !== sharedBlockPublished
+    ) {
+      unlockRegistry();
+      return false;
+    }
+    const refs = readNumber(
+      host,
+      lockedSegment,
+      offset + sharedBlockRefsOffset,
+      scratch,
+    );
+    if (refs <= 0) {
+      unlockRegistry();
+      return false;
+    }
+    writeNumber(host, lockedSegment, offset + sharedBlockRefsOffset, refs + 1);
+    unlockRegistry();
+    return true;
+  }
+  function release(handle: number): void {
+    if (!integer(handle) || handle < 1) return;
+    if (handle < locations.length) locations[handle] = undefined;
+    const scratch = new Uint32Array(2);
+    let unmapBase = 0;
+    let unmapBytes = 0;
+    lockRegistry(scratch);
+    const count = readNumber(
+      host,
+      registry,
+      sharedRegistryPublishedCountOffset,
+      scratch,
+    );
+    if (handle <= count && resolveLockedSlot(handle, false, scratch)) {
+      const offset = lockedOffset;
+      if (
+        readNumber(
+          host,
+          lockedSegment,
+          offset + sharedBlockStateOffset,
+          scratch,
+        ) === sharedBlockPublished
+      ) {
+        const refs = readNumber(
+          host,
+          lockedSegment,
+          offset + sharedBlockRefsOffset,
+          scratch,
+        );
+        if (refs <= 0) {
+          unlockRegistry();
+          throw "NATIVE_SHARED_REFCOUNT_UNDERFLOW";
+        }
+        if (refs > 1) {
+          writeNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockRefsOffset,
+            refs - 1,
+          );
+        } else {
+          unmapBase = readNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockAddressOffset,
+            scratch,
+          );
+          unmapBytes = readNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockReservationOffset,
+            scratch,
+          );
+          const generation = readNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockGenerationOffset,
+            scratch,
+          );
+          const freeHead = readNumber(
+            host,
+            registry,
+            sharedRegistryFreeHeadOffset,
+            scratch,
+          );
+          const reserved = readNumber(
+            host,
+            registry,
+            sharedRegistryReservedBytesOffset,
+            scratch,
+          );
+          const live = readNumber(
+            host,
+            registry,
+            sharedRegistryLiveCountOffset,
+            scratch,
+          );
+          writeNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockStateOffset,
+            sharedBlockFree,
+          );
+          writeNumber(host, lockedSegment, offset + sharedBlockRefsOffset, 0);
+          writeNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockAddressOffset,
+            0,
+          );
+          writeNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockNextFreeOffset,
+            freeHead,
+          );
+          writeNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockGenerationOffset,
+            generation + 1,
+          );
+          writeNumber(host, registry, sharedRegistryFreeHeadOffset, handle);
+          writeNumber(
+            host,
+            registry,
+            sharedRegistryReservedBytesOffset,
+            reserved - unmapBytes,
+          );
+          writeNumber(host, registry, sharedRegistryLiveCountOffset, live - 1);
+        }
+      }
+    }
+    unlockRegistry();
+    if (unmapBase > 0 && unmapBytes > 0) {
+      if (host.unmapMemory(unmapBase, unmapBytes) !== 0)
+        throw "NATIVE_SHARED_UNMAP_FAILED";
+    }
+  }
+  function sweep(force: boolean = false): void {
+    const active = reclamation;
+    if (active === undefined) return;
+    if (force) {
+      const collect = active.collectGarbage;
+      if (collect !== undefined) collect();
+    }
+    const dead: number[] = [];
+    let kept = 0;
+    for (let index = 0; index < holds.length; index++) {
+      const entry = holds[index];
+      if (entry === undefined) continue;
+      if (active.weakSlotKey(entry.cell) === undefined) {
+        heldBytes -= entry.reservation;
+        dead.push(entry.handle);
+      } else {
+        holds[kept] = entry;
+        kept++;
+      }
+    }
+    holds.length = kept;
+    for (let index = 0; index < dead.length; index++) {
+      const handle = dead[index];
+      if (handle !== undefined) release(handle);
+    }
+    sweepAt = Math.max(initialSweepHolds, holds.length * 2);
+    if (force) collectAt = Math.max(initialCollectBytes, heldBytes * 2);
+  }
+  function track(handle: number, holder: unknown): void {
+    const active = reclamation;
+    if (active === undefined || closed) return;
+    const block = location(handle, facadeScratch);
+    const reservation =
+      block !== undefined ? block.reservation : roundReservation(1, pageSize);
+    if (
+      holds.length > 0 &&
+      (heldBytes + reservation > collectAt || holds.length >= sweepAt)
+    ) {
+      sweep(false);
+      if (
+        holds.length > 0 &&
+        (heldBytes + reservation > collectAt || holds.length >= sweepAt)
+      )
+        sweep(true);
+    }
+    holds.push({
+      cell: active.createWeakSlot(holder, undefined, false),
+      handle,
+      reservation,
+    });
+    heldBytes += reservation;
+  }
+  function createOnce(
     initial: number,
     maximum: number,
     growable: boolean,
   ): SharedResult<SharedBlockDescriptor> {
-    if (
-      !integer(initial) ||
-      !integer(maximum) ||
-      initial > maximum ||
-      (!growable && initial !== maximum)
-    )
-      return { ok: false, error: "invalid-length" };
     const scratch = new Uint32Array(2);
     // No managed allocation or callbacks while holding the publication lock.
     // Native CAS owns quota/publication authority, never a managed Map/counter.
-    while (
-      compareNumber(host, registry, sharedRegistryLockOffset, 0, 1, scratch) !==
-      0
-    ) {}
+    lockRegistry(scratch);
     const count = readNumber(
         host,
         registry,
         sharedRegistryPublishedCountOffset,
+        scratch,
+      ),
+      live = readNumber(host, registry, sharedRegistryLiveCountOffset, scratch),
+      freeHead = readNumber(
+        host,
+        registry,
+        sharedRegistryFreeHeadOffset,
         scratch,
       ),
       reserved = readNumber(
@@ -356,43 +776,63 @@ function sharedFacade(
       page = readNumber(host, registry, sharedRegistryPageSizeOffset, scratch),
       reservation = roundReservation(maximum, page);
     if (
-      count >= blocks ||
+      live >= blocks ||
       !integer(reservation) ||
       reservation > limit - reserved
     ) {
-      writeNumber(host, registry, sharedRegistryLockOffset, 0);
+      unlockRegistry();
+      return { ok: false, error: "allocation-limit" };
+    }
+    const handle = freeHead > 0 ? freeHead : count + 1;
+    if (!resolveLockedSlot(handle, true, scratch)) {
+      unlockRegistry();
       return { ok: false, error: "allocation-limit" };
     }
     const base = host.mapMemory(reservation);
     if (base <= 0) {
-      writeNumber(host, registry, sharedRegistryLockOffset, 0);
+      unlockRegistry();
       return { ok: false, error: "allocation-limit" };
     }
     if (!ownedWindow(base, reservation, page)) {
       rollback(host, base, reservation);
-      writeNumber(host, registry, sharedRegistryLockOffset, 0);
+      unlockRegistry();
       return { ok: false, error: "allocation-limit" };
     }
-    const offset =
-      sharedRegistryHeaderBytes + count * sharedBlockDescriptorBytes;
-    writeNumber(host, registry, offset + sharedBlockAddressOffset, base);
+    const offset = lockedOffset;
+    const nextFree =
+      freeHead > 0
+        ? readNumber(
+            host,
+            lockedSegment,
+            offset + sharedBlockNextFreeOffset,
+            scratch,
+          )
+        : 0;
+    writeNumber(host, lockedSegment, offset + sharedBlockAddressOffset, base);
     writeNumber(
       host,
-      registry,
+      lockedSegment,
       offset + sharedBlockReservationOffset,
       reservation,
     );
-    writeNumber(host, registry, offset + sharedBlockMaximumOffset, maximum);
-    writeNumber(host, registry, offset + sharedBlockLengthOffset, initial);
     writeNumber(
       host,
-      registry,
+      lockedSegment,
+      offset + sharedBlockMaximumOffset,
+      maximum,
+    );
+    writeNumber(host, lockedSegment, offset + sharedBlockLengthOffset, initial);
+    writeNumber(
+      host,
+      lockedSegment,
       offset + sharedBlockGrowableOffset,
       growable ? 1 : 0,
     );
+    writeNumber(host, lockedSegment, offset + sharedBlockRefsOffset, 1);
+    writeNumber(host, lockedSegment, offset + sharedBlockNextFreeOffset, 0);
     writeNumber(
       host,
-      registry,
+      lockedSegment,
       offset + sharedBlockStateOffset,
       sharedBlockPublished,
     );
@@ -402,17 +842,61 @@ function sharedFacade(
       sharedRegistryReservedBytesOffset,
       reserved + reservation,
     );
-    writeNumber(host, registry, sharedRegistryPublishedCountOffset, count + 1);
-    writeNumber(host, registry, sharedRegistryLockOffset, 0);
+    writeNumber(host, registry, sharedRegistryLiveCountOffset, live + 1);
+    if (freeHead > 0)
+      writeNumber(host, registry, sharedRegistryFreeHeadOffset, nextFree);
+    else
+      writeNumber(
+        host,
+        registry,
+        sharedRegistryPublishedCountOffset,
+        count + 1,
+      );
+    unlockRegistry();
+    if (handle < locations.length) locations[handle] = undefined;
     return {
       ok: true,
       value: {
-        handle: count + 1,
-        blockId: count + 1,
+        handle,
+        blockId: handle,
         maxByteLength: maximum,
         growable,
       },
     };
+  }
+  function create(
+    initial: number,
+    maximum: number,
+    growable: boolean,
+  ): SharedResult<SharedBlockDescriptor> {
+    if (
+      !integer(initial) ||
+      !integer(maximum) ||
+      initial > maximum ||
+      (!growable && initial !== maximum)
+    )
+      return { ok: false, error: "invalid-length" };
+    if (reclamation !== undefined && holds.length > 0) {
+      const reservation = roundReservation(maximum, pageSize);
+      if (heldBytes + reservation > collectAt || holds.length >= sweepAt) {
+        sweep(false);
+        if (
+          holds.length > 0 &&
+          (heldBytes + reservation > collectAt || holds.length >= sweepAt)
+        )
+          sweep(true);
+      }
+    }
+    const created = createOnce(initial, maximum, growable);
+    if (
+      !created.ok &&
+      created.error === "allocation-limit" &&
+      reclamation !== undefined
+    ) {
+      sweep(true);
+      return createOnce(initial, maximum, growable);
+    }
+    return created;
   }
   function describe(handle: number): SharedResult<SharedBlockDescriptor> {
     const block = location(handle, facadeScratch);
@@ -448,7 +932,7 @@ function sharedFacade(
     if (block === undefined) return { ok: false, error: "invalid-handle" };
     const length = readNumber(
       host,
-      registry,
+      block.segment,
       block.offset + sharedBlockLengthOffset,
       scratch,
       orderCode("seq-cst"),
@@ -471,7 +955,7 @@ function sharedFacade(
     if (!integer(target) || target > block.maximum) return "invalid-length";
     let current = readNumber(
       host,
-      registry,
+      block.segment,
       block.offset + sharedBlockLengthOffset,
       scratch,
     );
@@ -479,7 +963,7 @@ function sharedFacade(
       if (target < current) return "invalid-length";
       const observed = compareNumber(
         host,
-        registry,
+        block.segment,
         block.offset + sharedBlockLengthOffset,
         current,
         target,
@@ -766,18 +1250,49 @@ function sharedFacade(
     active: NativeWaitRegistry,
     now: () => number,
   ): SharedBlockWaiting {
+    const waitTickets: number[] = [];
+    const waitHandles: number[] = [];
     return {
       registryId: active.registry.base,
       register: (handle, offset, width, lo, hi, zeroTimeout) => {
+        if (!retain(handle)) return { ok: false, error: "invalid-handle" };
         const grant = waiterLocation(handle, offset, width);
-        return grant.ok
-          ? active.register(grant.value, lo, hi, zeroTimeout)
-          : grant;
+        if (!grant.ok) {
+          release(handle);
+          return grant;
+        }
+        const registered = active.register(grant.value, lo, hi, zeroTimeout);
+        if (!registered.ok || registered.value.state !== "waiting") {
+          release(handle);
+          return registered;
+        }
+        waitTickets.push(registered.value.ticket);
+        waitHandles.push(handle);
+        return registered;
       },
       poll: (ticket) => active.poll(ticket),
       order: (ticket) => active.order(ticket),
       expire: (ticket) => active.expire(ticket),
-      take: (ticket) => active.take(ticket),
+      take: (ticket) => {
+        const result = active.take(ticket);
+        if (result.ok) {
+          for (let index = 0; index < waitTickets.length; index++) {
+            if (waitTickets[index] === ticket) {
+              const handle = waitHandles[index];
+              const last = waitTickets.length - 1;
+              if (index !== last) {
+                waitTickets[index] = waitTickets[last] ?? 0;
+                waitHandles[index] = waitHandles[last] ?? 0;
+              }
+              waitTickets.pop();
+              waitHandles.pop();
+              if (handle !== undefined) release(handle);
+              break;
+            }
+          }
+        }
+        return result;
+      },
       park: (ticket, timeout) => active.park(ticket, timeout),
       now,
     };
@@ -827,9 +1342,32 @@ function sharedFacade(
     },
     bytes: (handle): Uint8Array | undefined => {
       const block = location(handle, facadeScratch);
-      return block === undefined
-        ? undefined
-        : adoptExternal(new Uint8Array(0), block.base, block.maximum);
+      if (block === undefined) return undefined;
+      if (reclamation !== undefined) {
+        if (!retain(handle)) return undefined;
+        const view = adoptExternal(
+          new Uint8Array(0),
+          block.base,
+          block.maximum,
+        );
+        track(handle, view);
+        return view;
+      }
+      return adoptExternal(new Uint8Array(0), block.base, block.maximum);
+    },
+    retain: (handle): boolean => retain(handle),
+    release: (handle): void => release(handle),
+    track: (handle, holder): void => track(handle, holder),
+    sweep: (force): void => sweep(force),
+    close: (): void => {
+      if (closed) return;
+      closed = true;
+      for (let index = 0; index < holds.length; index++) {
+        const entry = holds[index];
+        if (entry !== undefined) release(entry.handle);
+      }
+      holds.length = 0;
+      heldBytes = 0;
     },
     handleAt: (address): number => {
       if (!integer(address) || address === 0) return 0;

@@ -1153,16 +1153,17 @@ function lowerGeneralProgram(
         ";\n";
     }
   }
+  const useSharedMemory =
+    workers === undefined &&
+    options.sharedMemory !== undefined &&
+    selectedInstallers.includes("installSharedArrayBufferIntrinsics");
   const useWeakStorage =
     options.weakStorage !== undefined &&
     (selectedInstallers.includes("installWeakCollectionIntrinsics") ||
       selectedInstallers.includes("installWeakRefIntrinsics") ||
       selectedInstallers.includes("installFinalizationRegistryIntrinsics") ||
-      selectedInstallers.includes("installWebEventIntrinsics"));
-  const useSharedMemory =
-    workers === undefined &&
-    options.sharedMemory !== undefined &&
-    selectedInstallers.includes("installSharedArrayBufferIntrinsics");
+      selectedInstallers.includes("installWebEventIntrinsics") ||
+      useSharedMemory);
   const useDateTime = options.dateTime !== undefined && installers.usesDate();
   const perfModule = eventLoop?.performance;
   const perfIndex =
@@ -1304,6 +1305,7 @@ function lowerGeneralProgram(
   if (useSharedMemory && options.sharedMemory !== undefined) {
     const sm = options.sharedMemory;
     hostDependencies.set("shared-blocks", sm.sharedBlocks);
+    hostDependencies.set("shared-memory", sm.memory);
     capabilityRuntimes.push(
       {
         module: sm.sharedAtomics,
@@ -1320,7 +1322,7 @@ function lowerGeneralProgram(
       {
         module: sm.memory,
         namespace: "general-shared-memory",
-        retainedExports: ["mapMemory", "unmapMemory"],
+        retainedExports: ["mapMemory", "unmapMemory", "collectGarbage"],
       },
       {
         module: sm.adoptExternal,
@@ -1361,6 +1363,11 @@ function lowerGeneralProgram(
       },
       { module: sm.memory, name: "mapMemory", operation: "memory-map" },
       { module: sm.memory, name: "unmapMemory", operation: "memory-unmap" },
+      {
+        module: sm.memory,
+        name: "collectGarbage",
+        operation: "collect-garbage",
+      },
     );
     capabilityForeignMemoryBindings.push({
       module: sm.adoptExternal,
@@ -2027,8 +2034,9 @@ function generalHostSource(
         "installSharedArrayBufferIntrinsics",
         "rejectUnsupportedExecution",
       );
-      installs +=
-        ' {const shared=createNativeSharedBlockService(nativeSharedMemoryHost(),{pageSize:16384,maxBlocks:65536,maxReservedBytes:Number.MAX_SAFE_INTEGER},nativeSharedAtomicMemoryHost());if(!shared.ok)rejectUnsupportedExecution(realm);else installSharedArrayBufferIntrinsics(object,realm,hooks,shared.value);}\n core.installed.add("installSharedArrayBufferIntrinsics");\n';
+      installs += useWeakStorage
+        ? ' {const shared=createNativeSharedBlockService(nativeSharedMemoryHost(),{pageSize:16384,maxBlocks:Number.MAX_SAFE_INTEGER,maxReservedBytes:Number.MAX_SAFE_INTEGER},nativeSharedAtomicMemoryHost(),undefined,{createWeakSlot:(key:unknown,value:unknown,ephemeron:boolean):unknown=>createWeakSlot(key,value,ephemeron),weakSlotKey:(cell:unknown):unknown=>weakSlotKey(cell),collectGarbage:():void=>{collectGarbage();}});if(!shared.ok)rejectUnsupportedExecution(realm);else installSharedArrayBufferIntrinsics(object,realm,hooks,shared.value);}\n core.installed.add("installSharedArrayBufferIntrinsics");\n'
+        : ' {const shared=createNativeSharedBlockService(nativeSharedMemoryHost(),{pageSize:16384,maxBlocks:Number.MAX_SAFE_INTEGER,maxReservedBytes:Number.MAX_SAFE_INTEGER},nativeSharedAtomicMemoryHost());if(!shared.ok)rejectUnsupportedExecution(realm);else installSharedArrayBufferIntrinsics(object,realm,hooks,shared.value);}\n core.installed.add("installSharedArrayBufferIntrinsics");\n';
       continue;
     }
     if (installer === "installAtomicsIntrinsics") {
@@ -2365,7 +2373,7 @@ export function $tintCallUnit(${signature}):number {
       ? 'import {createWeakSlot,weakSlotKey,weakSlotValue,setWeakSlotValue,clearWeakSlot} from "weak-storage";\n'
       : "") +
     (useSharedMemory
-      ? 'import {createNativeSharedBlockService,nativeSharedMemoryHost,nativeSharedAtomicMemoryHost} from "shared-blocks";\n'
+      ? 'import {createNativeSharedBlockService,nativeSharedMemoryHost,nativeSharedAtomicMemoryHost} from "shared-blocks";\nimport {collectGarbage} from "shared-memory";\n'
       : "") +
     (dateTimeZonePath !== undefined
       ? 'import {wallClockMilliseconds} from "date-clock";\nimport {createNativeFileHost} from "date-fs";\nimport {readFile} from "date-files";\nimport {createTzifZone} from "date-tzif";\n'

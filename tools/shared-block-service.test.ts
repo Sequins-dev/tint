@@ -331,3 +331,156 @@ test("a reservation granule above the kernel page accepts page-aligned mappings"
     error: "allocation-limit",
   });
 });
+
+test("reference-counted release unmaps blocks at zero, reclaims full growable reservations, and recycles slots", async () => {
+  const serviceApi = await api(),
+    host = new NodeSharedMemoryHost();
+  const created = serviceApi.createNativeSharedBlockService(host, {
+    pageSize: 64,
+    maxBlocks: 2,
+    maxReservedBytes: 256,
+  });
+  assert.ok(created.ok);
+  const service = created.value;
+  // Growable block with 8-byte initial length and 128-byte maximum reserves 128 bytes.
+  const first = service.create(8, 128, true);
+  assert.ok(first.ok);
+  assert.equal(first.value.handle, 1);
+  assert.equal(service.grow(1, 64), "none");
+  assert.equal(service.writeUnsigned(1, 0, 4, 0x12345678, "seq-cst"), "none");
+  assert.equal(host.kernel.mappings.size, 2); // registry + block 1
+  // Retain from a second holder: releasing once must keep the block mapped.
+  assert.equal(service.retain(1), true);
+  service.release(1);
+  assert.equal(host.kernel.mappings.size, 2);
+  assert.deepEqual(service.readUnsigned(1, 0, 4, "seq-cst"), {
+    ok: true,
+    value: 0x12345678,
+  });
+  // Second release drops refcount to 0, unmaps the full 128-byte reservation, and frees slot 1.
+  service.release(1);
+  assert.equal(host.kernel.mappings.size, 1);
+  assert.equal(service.retain(1), false);
+  assert.deepEqual(service.describe(1), { ok: false, error: "invalid-handle" });
+  // Creating a new block reuses handle 1 and full quota (256 bytes available again).
+  const reused = service.create(256, 256, false);
+  assert.ok(reused.ok);
+  assert.equal(reused.value.handle, 1);
+  assert.equal(host.kernel.mappings.size, 2);
+  // Quota is full until handle 1 is released.
+  assert.deepEqual(service.create(1, 1, false), {
+    ok: false,
+    error: "allocation-limit",
+  });
+  service.release(1);
+  assert.equal(host.kernel.mappings.size, 1);
+  assert.ok(service.create(1, 1, false).ok);
+});
+
+test("descriptor registry chains overflow segments beyond 4096 live blocks", async () => {
+  const serviceApi = await api(),
+    host = new NodeSharedMemoryHost();
+  const created = serviceApi.createNativeSharedBlockService(host, {
+    pageSize: 64,
+    maxBlocks: Number.MAX_SAFE_INTEGER,
+    maxReservedBytes: Number.MAX_SAFE_INTEGER,
+  });
+  assert.ok(created.ok);
+  const service = created.value;
+  const total = 4150;
+  for (let i = 1; i <= total; i++) {
+    const made = service.create(8, 8, false);
+    assert.ok(made.ok, `failed at ${i}: ${JSON.stringify(made)}`);
+    assert.equal(made.value.handle, i);
+    assert.equal(service.writeUnsigned(i, 0, 4, i * 3, "seq-cst"), "none");
+  }
+  // Verify attached alias can read handles in both segment 0 and overflow segment 1.
+  const attached = serviceApi.attachNativeSharedBlockService(
+    host,
+    service.registry,
+  );
+  assert.ok(attached.ok);
+  assert.deepEqual(attached.value.readUnsigned(1, 0, 4, "seq-cst"), {
+    ok: true,
+    value: 3,
+  });
+  assert.deepEqual(attached.value.readUnsigned(4096, 0, 4, "seq-cst"), {
+    ok: true,
+    value: 4096 * 3,
+  });
+  assert.deepEqual(attached.value.readUnsigned(4097, 0, 4, "seq-cst"), {
+    ok: true,
+    value: 4097 * 3,
+  });
+  assert.deepEqual(attached.value.readUnsigned(total, 0, 4, "seq-cst"), {
+    ok: true,
+    value: total * 3,
+  });
+  // Release every block in overflow segment and verify slot recycling works across segments.
+  for (let i = 4097; i <= total; i++) service.release(i);
+  const recycled = service.create(8, 8, false);
+  assert.ok(recycled.ok);
+  assert.equal(recycled.value.handle, total);
+});
+
+test("weak-hold reclamation sweeps dead holders, retries allocation-limit after GC, and releases all on close", async () => {
+  const serviceApi = await api(),
+    host = new NodeSharedMemoryHost();
+  interface MockCell {
+    alive: boolean;
+    key: unknown;
+  }
+  const cells: MockCell[] = [];
+  let gcCalls = 0;
+  let killOnGc = false;
+  const created = serviceApi.createNativeSharedBlockService(
+    host,
+    {
+      pageSize: 64,
+      maxBlocks: 2,
+      maxReservedBytes: 128,
+    },
+    undefined,
+    undefined,
+    {
+      createWeakSlot: (key: unknown): unknown => {
+        const cell: MockCell = { alive: true, key };
+        cells.push(cell);
+        return cell;
+      },
+      weakSlotKey: (cell: unknown): unknown => {
+        const typed = cell as MockCell;
+        return typed.alive ? typed.key : undefined;
+      },
+      collectGarbage: (): void => {
+        gcCalls++;
+        if (killOnGc) {
+          for (const cell of cells) cell.alive = false;
+        }
+      },
+    },
+  );
+  assert.ok(created.ok);
+  const service = created.value;
+  const a = service.create(64, 64, false);
+  const b = service.create(64, 64, false);
+  assert.ok(a.ok && b.ok);
+  service.track(a.value.handle, { id: "a" });
+  service.track(b.value.handle, { id: "b" });
+  assert.equal(host.kernel.mappings.size, 3);
+  // Quota is full and both holders are alive: create triggers GC retry and still fails.
+  assert.deepEqual(service.create(64, 64, false), {
+    ok: false,
+    error: "allocation-limit",
+  });
+  assert.ok(gcCalls >= 1);
+  // Once GC clears the dead holders, allocation-limit retry sweeps and succeeds.
+  killOnGc = true;
+  const c = service.create(64, 64, false);
+  assert.ok(c.ok);
+  service.track(c.value.handle, { id: "c" });
+  assert.equal(host.kernel.mappings.size, 2); // registry + block c
+  // close() releases all remaining tracked blocks immediately.
+  service.close();
+  assert.equal(host.kernel.mappings.size, 1); // registry only
+});

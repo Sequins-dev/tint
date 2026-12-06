@@ -2,16 +2,47 @@ import {
   createExternalMemoryRegistry,
   type ExternalMemoryRegistry,
 } from "./tracing/external-memory.ts";
-import type { SharedStringSpace } from "./tracing/cheney.ts";
-import { nativeIdentityHoldTableOffset } from "@tint/abi/host";
+import {
+  sharedBlockHoldSlot,
+  type SharedBlockSpace,
+  type SharedStringSpace,
+} from "./tracing/cheney.ts";
+import {
+  nativeIdentityHoldTableOffset,
+  nativeIdentitySharedBlockHoldTableOffset,
+} from "@tint/abi/host";
+import {
+  sharedBlockAddressOffset,
+  sharedBlockDescriptorBytes,
+  sharedBlockFree,
+  sharedBlockGenerationOffset,
+  sharedBlockNextFreeOffset,
+  sharedBlockPublished,
+  sharedBlockRefsOffset,
+  sharedBlockReservationOffset,
+  sharedBlockStateOffset,
+  sharedRegistryFreeHeadOffset,
+  sharedRegistryHeaderBytes,
+  sharedRegistryLiveCountOffset,
+  sharedRegistryLockOffset,
+  sharedRegistryNextSegmentOffset,
+  sharedRegistryPublishedCountOffset,
+  sharedRegistryReservedBytesOffset,
+  sharedRegistrySegmentCapacityOffset,
+  sharedSegmentHeaderBytes,
+  sharedSegmentNextOffset,
+} from "@tint/abi/shared-block";
 import {
   compareExchangeMemoryWord,
   configureExternalMemory,
   currentContextDomain,
   loadAcquireMemoryWord,
   permanentArrayAddress,
+  readMemoryWord,
   releaseMemory,
+  spinPause,
   storeReleaseMemoryWord,
+  unmapMemory,
   writeMemoryWord,
 } from "./intrinsics/memory.ts";
 
@@ -519,6 +550,442 @@ export function createSharedStringHolds(
       takeQueue(false);
       for (let index = 0; index < held; index++) drop(list[index] ?? 0);
       held = 0;
+    },
+  };
+}
+
+// --- Typed SharedArrayBuffer holds ------------------------------------------
+//
+// Typed `new SharedArrayBuffer(length)` allocates a block in the isolate's
+// shared block registry and adopts its payload as a non-moving borrowed
+// Uint8Array (flags === 1). The mutator lazily maps an open-addressed hold
+// table and publishes its address in identity page word 9
+// (`nativeIdentitySharedBlockHoldTableOffset`). Collectors mark live borrowed
+// arrays into the table during stop-the-world pauses (`markSharedBlock`), and
+// `finish(minor)` / `shutdown()` sweep dead entries with zero managed
+// allocations, decrementing descriptor refcounts and unmapping blocks whose
+// last reference drops.
+
+export const sharedBlockHoldMagicValue = 0x54534248;
+export const sharedBlockHoldHeaderBytes = 64;
+export const sharedBlockHoldEntryBytes = 40;
+export const sharedBlockHoldMagicOffset = 0;
+export const sharedBlockHoldCapacityOffset = 8;
+export const sharedBlockHoldCountOffset = 16;
+export const sharedBlockHoldBytesOffset = 24;
+export const sharedBlockHoldCollectAtOffset = 32;
+export const sharedBlockHoldSweepAtOffset = 40;
+export const sharedBlockHoldPendingOffset = 48;
+export const sharedBlockHoldMappingBytesOffset = 56;
+export const sharedBlockHoldEntryAddressOffset = 0;
+export const sharedBlockHoldEntryHandleOffset = 8;
+export const sharedBlockHoldEntryReservationOffset = 16;
+export const sharedBlockHoldEntryStateOffset = 24;
+export const sharedBlockHoldEntryMarkedOffset = 32;
+export const sharedBlockHoldInitialCollectBytes = 16777216;
+export const sharedBlockHoldInitialSweepCount = 512;
+
+function lockSharedRegistry(registryBase: number, registryBytes: number): void {
+  while (
+    compareExchangeMemoryWord(
+      registryBase,
+      registryBytes,
+      sharedRegistryLockOffset,
+      0,
+      1,
+    ) !== 0
+  )
+    spinPause();
+}
+function unlockSharedRegistry(
+  registryBase: number,
+  registryBytes: number,
+): void {
+  storeReleaseMemoryWord(
+    registryBase,
+    registryBytes,
+    sharedRegistryLockOffset,
+    0,
+  );
+}
+function releaseCollectorSharedBlock(
+  registryBase: number,
+  registryBytes: number,
+  handle: number,
+): void {
+  if (
+    registryBase <= 0 ||
+    registryBytes < sharedRegistryHeaderBytes ||
+    handle < 1
+  )
+    return;
+  let unmapBase = 0;
+  let unmapBytes = 0;
+  lockSharedRegistry(registryBase, registryBytes);
+  const count = loadAcquireMemoryWord(
+    registryBase,
+    registryBytes,
+    sharedRegistryPublishedCountOffset,
+  );
+  if (handle <= count) {
+    const segmentCapacity = loadAcquireMemoryWord(
+      registryBase,
+      registryBytes,
+      sharedRegistrySegmentCapacityOffset,
+    );
+    if (segmentCapacity > 0) {
+      const zeroIndex = handle - 1;
+      const segmentIndex = Math.floor(zeroIndex / segmentCapacity);
+      const localIndex = zeroIndex - segmentIndex * segmentCapacity;
+      let descriptor = 0;
+      if (segmentIndex === 0) {
+        descriptor =
+          registryBase +
+          sharedRegistryHeaderBytes +
+          localIndex * sharedBlockDescriptorBytes;
+      } else {
+        let seg = loadAcquireMemoryWord(
+          registryBase,
+          registryBytes,
+          sharedRegistryNextSegmentOffset,
+        );
+        for (let i = 1; i < segmentIndex && seg > 0; i++)
+          seg = loadAcquireMemoryWord(seg + sharedSegmentNextOffset, 8, 0);
+        if (seg > 0)
+          descriptor =
+            seg +
+            sharedSegmentHeaderBytes +
+            localIndex * sharedBlockDescriptorBytes;
+      }
+      if (
+        descriptor > 0 &&
+        loadAcquireMemoryWord(descriptor + sharedBlockStateOffset, 8, 0) ===
+          sharedBlockPublished
+      ) {
+        const refs = loadAcquireMemoryWord(
+          descriptor + sharedBlockRefsOffset,
+          8,
+          0,
+        );
+        if (refs <= 0) {
+          unlockSharedRegistry(registryBase, registryBytes);
+          throw "NATIVE_SHARED_REFCOUNT_UNDERFLOW";
+        }
+        if (refs > 1) {
+          storeReleaseMemoryWord(
+            descriptor + sharedBlockRefsOffset,
+            8,
+            0,
+            refs - 1,
+          );
+        } else {
+          unmapBase = loadAcquireMemoryWord(
+            descriptor + sharedBlockAddressOffset,
+            8,
+            0,
+          );
+          unmapBytes = loadAcquireMemoryWord(
+            descriptor + sharedBlockReservationOffset,
+            8,
+            0,
+          );
+          const generation = loadAcquireMemoryWord(
+            descriptor + sharedBlockGenerationOffset,
+            8,
+            0,
+          );
+          const freeHead = loadAcquireMemoryWord(
+            registryBase,
+            registryBytes,
+            sharedRegistryFreeHeadOffset,
+          );
+          const reserved = loadAcquireMemoryWord(
+            registryBase,
+            registryBytes,
+            sharedRegistryReservedBytesOffset,
+          );
+          const live = loadAcquireMemoryWord(
+            registryBase,
+            registryBytes,
+            sharedRegistryLiveCountOffset,
+          );
+          storeReleaseMemoryWord(
+            descriptor + sharedBlockStateOffset,
+            8,
+            0,
+            sharedBlockFree,
+          );
+          storeReleaseMemoryWord(descriptor + sharedBlockRefsOffset, 8, 0, 0);
+          storeReleaseMemoryWord(
+            descriptor + sharedBlockAddressOffset,
+            8,
+            0,
+            0,
+          );
+          storeReleaseMemoryWord(
+            descriptor + sharedBlockNextFreeOffset,
+            8,
+            0,
+            freeHead,
+          );
+          storeReleaseMemoryWord(
+            descriptor + sharedBlockGenerationOffset,
+            8,
+            0,
+            generation + 1,
+          );
+          storeReleaseMemoryWord(
+            registryBase,
+            registryBytes,
+            sharedRegistryFreeHeadOffset,
+            handle,
+          );
+          storeReleaseMemoryWord(
+            registryBase,
+            registryBytes,
+            sharedRegistryReservedBytesOffset,
+            reserved - unmapBytes,
+          );
+          storeReleaseMemoryWord(
+            registryBase,
+            registryBytes,
+            sharedRegistryLiveCountOffset,
+            live - 1,
+          );
+        }
+      }
+    }
+  }
+  unlockSharedRegistry(registryBase, registryBytes);
+  if (unmapBase > 0 && unmapBytes > 0) {
+    if (unmapMemory(unmapBase, unmapBytes) !== 0)
+      throw "NATIVE_SHARED_UNMAP_FAILED";
+  }
+}
+
+export interface SharedBlockHolds {
+  readonly space: SharedBlockSpace;
+  begin(): void;
+  finish(minor: boolean): void;
+  shutdown(): void;
+}
+
+export function createSharedBlockHolds(): SharedBlockHolds {
+  const space: SharedBlockSpace = { table: 0, mask: 0 };
+  let activeTable = 0;
+  let activeCapacity = 0;
+  function readTable(table: number, offset: number): number {
+    return readMemoryWord(table + offset, 8, 0);
+  }
+  function writeTable(table: number, offset: number, value: number): void {
+    writeMemoryWord(table + offset, 8, 0, value);
+  }
+  function currentTable(): number {
+    const page = currentContextDomain();
+    if (page <= 0) return 0;
+    const table = loadAcquireMemoryWord(
+      page,
+      nativeIdentitySharedBlockHoldTableOffset + 8,
+      nativeIdentitySharedBlockHoldTableOffset,
+    );
+    if (table <= 0) return 0;
+    if (
+      readTable(table, sharedBlockHoldMagicOffset) !== sharedBlockHoldMagicValue
+    )
+      throw "SHARED_BLOCK_HOLD_MAGIC";
+    return table;
+  }
+  function compactDeadSlots(table: number, capacity: number): void {
+    const mask = capacity - 1;
+    for (let slot = 0; slot < capacity; slot++) {
+      const slotOffset =
+        sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+      while (
+        readTable(table, slotOffset + sharedBlockHoldEntryAddressOffset) !==
+          0 &&
+        readTable(table, slotOffset + sharedBlockHoldEntryStateOffset) === 0
+      ) {
+        let hole = slot;
+        let probe = (hole + 1) & mask;
+        for (;;) {
+          const probeOffset =
+            sharedBlockHoldHeaderBytes + probe * sharedBlockHoldEntryBytes;
+          const probeAddress = readTable(
+            table,
+            probeOffset + sharedBlockHoldEntryAddressOffset,
+          );
+          if (probeAddress === 0) break;
+          const ideal = sharedBlockHoldSlot(probeAddress, mask);
+          if (((hole - ideal) & mask) < ((probe - ideal) & mask)) {
+            const holeOffset =
+              sharedBlockHoldHeaderBytes + hole * sharedBlockHoldEntryBytes;
+            writeTable(
+              table,
+              holeOffset + sharedBlockHoldEntryAddressOffset,
+              probeAddress,
+            );
+            writeTable(
+              table,
+              holeOffset + sharedBlockHoldEntryHandleOffset,
+              readTable(table, probeOffset + sharedBlockHoldEntryHandleOffset),
+            );
+            writeTable(
+              table,
+              holeOffset + sharedBlockHoldEntryReservationOffset,
+              readTable(
+                table,
+                probeOffset + sharedBlockHoldEntryReservationOffset,
+              ),
+            );
+            writeTable(
+              table,
+              holeOffset + sharedBlockHoldEntryStateOffset,
+              readTable(table, probeOffset + sharedBlockHoldEntryStateOffset),
+            );
+            writeTable(
+              table,
+              holeOffset + sharedBlockHoldEntryMarkedOffset,
+              readTable(table, probeOffset + sharedBlockHoldEntryMarkedOffset),
+            );
+            hole = probe;
+          }
+          probe = (probe + 1) & mask;
+        }
+        const clearOffset =
+          sharedBlockHoldHeaderBytes + hole * sharedBlockHoldEntryBytes;
+        writeTable(table, clearOffset + sharedBlockHoldEntryAddressOffset, 0);
+        writeTable(table, clearOffset + sharedBlockHoldEntryHandleOffset, 0);
+        writeTable(
+          table,
+          clearOffset + sharedBlockHoldEntryReservationOffset,
+          0,
+        );
+        writeTable(table, clearOffset + sharedBlockHoldEntryStateOffset, 0);
+        writeTable(table, clearOffset + sharedBlockHoldEntryMarkedOffset, 0);
+      }
+    }
+  }
+  return {
+    space,
+    begin(): void {
+      const table = currentTable();
+      if (table === 0) {
+        activeTable = 0;
+        activeCapacity = 0;
+        space.table = 0;
+        space.mask = 0;
+        return;
+      }
+      const capacity = readTable(table, sharedBlockHoldCapacityOffset);
+      if (capacity <= 0 || (capacity & (capacity - 1)) !== 0)
+        throw "SHARED_BLOCK_HOLD_CAPACITY";
+      activeTable = table;
+      activeCapacity = capacity;
+      space.table = table;
+      space.mask = capacity - 1;
+    },
+    finish(minor: boolean): void {
+      const table = activeTable;
+      if (table === 0) return;
+      const page = currentContextDomain();
+      const registryBase = page > 0 ? loadAcquireMemoryWord(page, 16, 0) : 0;
+      const registryBytes = page > 0 ? loadAcquireMemoryWord(page, 16, 8) : 0;
+      const pendingHandle = readTable(table, sharedBlockHoldPendingOffset);
+      let count = readTable(table, sharedBlockHoldCountOffset);
+      let heldBytes = readTable(table, sharedBlockHoldBytesOffset);
+      let freed = 0;
+      for (let slot = 0; slot < activeCapacity; slot++) {
+        const entryOffset =
+          sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+        const address = readTable(
+          table,
+          entryOffset + sharedBlockHoldEntryAddressOffset,
+        );
+        if (address === 0) continue;
+        const handle = readTable(
+          table,
+          entryOffset + sharedBlockHoldEntryHandleOffset,
+        );
+        const reservation = readTable(
+          table,
+          entryOffset + sharedBlockHoldEntryReservationOffset,
+        );
+        const state = readTable(
+          table,
+          entryOffset + sharedBlockHoldEntryStateOffset,
+        );
+        const marked = readTable(
+          table,
+          entryOffset + sharedBlockHoldEntryMarkedOffset,
+        );
+        writeTable(table, entryOffset + sharedBlockHoldEntryMarkedOffset, 0);
+        if (marked !== 0) {
+          writeTable(table, entryOffset + sharedBlockHoldEntryStateOffset, 2);
+          continue;
+        }
+        if (pendingHandle !== 0 && handle === pendingHandle) {
+          // A collection during `new SharedArrayBuffer`'s empty-array allocation
+          // precedes `adopt`: keep it young so the next GC can still collect it.
+          continue;
+        }
+        if (minor && state === 2) continue;
+        writeTable(table, entryOffset + sharedBlockHoldEntryStateOffset, 0);
+        count -= 1;
+        heldBytes -= reservation;
+        freed += 1;
+        releaseCollectorSharedBlock(registryBase, registryBytes, handle);
+      }
+      if (pendingHandle !== 0)
+        writeTable(table, sharedBlockHoldPendingOffset, 0);
+      if (freed > 0) {
+        compactDeadSlots(table, activeCapacity);
+        writeTable(table, sharedBlockHoldCountOffset, count);
+        writeTable(table, sharedBlockHoldBytesOffset, heldBytes);
+      }
+      if (!minor) {
+        const nextCollect = Math.max(
+          sharedBlockHoldInitialCollectBytes,
+          heldBytes * 2,
+        );
+        const nextSweep = Math.max(sharedBlockHoldInitialSweepCount, count * 2);
+        writeTable(table, sharedBlockHoldCollectAtOffset, nextCollect);
+        writeTable(table, sharedBlockHoldSweepAtOffset, nextSweep);
+      }
+    },
+    shutdown(): void {
+      const table = currentTable();
+      if (table === 0) return;
+      const page = currentContextDomain();
+      const registryBase = page > 0 ? loadAcquireMemoryWord(page, 16, 0) : 0;
+      const registryBytes = page > 0 ? loadAcquireMemoryWord(page, 16, 8) : 0;
+      const capacity = readTable(table, sharedBlockHoldCapacityOffset);
+      const mappingBytes = readTable(table, sharedBlockHoldMappingBytesOffset);
+      for (let slot = 0; slot < capacity; slot++) {
+        const entryOffset =
+          sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+        const address = readTable(
+          table,
+          entryOffset + sharedBlockHoldEntryAddressOffset,
+        );
+        if (address === 0) continue;
+        const handle = readTable(
+          table,
+          entryOffset + sharedBlockHoldEntryHandleOffset,
+        );
+        releaseCollectorSharedBlock(registryBase, registryBytes, handle);
+      }
+      if (page > 0)
+        storeReleaseMemoryWord(
+          page,
+          nativeIdentitySharedBlockHoldTableOffset + 8,
+          nativeIdentitySharedBlockHoldTableOffset,
+          0,
+        );
+      if (mappingBytes > 0) unmapMemory(table, mappingBytes);
+      activeTable = 0;
+      activeCapacity = 0;
+      space.table = 0;
+      space.mask = 0;
     },
   };
 }

@@ -74,6 +74,7 @@
   "tools/native-safe-integer-slots.test.ts": 12,
   "tools/native-script-cases.test.ts": 313,
   "tools/native-select-and-closures.test.ts": 14,
+  "tools/native-shared-buffer-reclamation.test.ts": 120,
   "tools/native-short-concat.test.ts": 21,
   "tools/native-slice-bounds.test.ts": 12,
   "tools/native-sliced-strings.test.ts": 13,

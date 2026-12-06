@@ -50,6 +50,10 @@ export const nativeIdentityWaitRegistryEngineOffset = 56;
 /** Identity page word 8: raw address of the current Worker's lifecycle record
  * (holding stop state and active wait ticket), or 0 in the main isolate. */
 export const nativeIdentityWorkerRecordOffset = 64;
+/** Identity page word 9: raw address of the isolate's typed SharedArrayBuffer
+ * hold table (non-moving open-addressed table swept by the generational
+ * collector on collection and shutdown), or 0 until first use. */
+export const nativeIdentitySharedBlockHoldTableOffset = 72;
 /** Hosted context words holding the managed mapping's base and byte length. */
 export const nativeContextManagedBaseOffset = 8;
 export const nativeContextManagedLengthOffset = 32;
