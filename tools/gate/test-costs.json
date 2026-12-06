@@ -128,7 +128,7 @@
   "tools/node-streams.test.ts": 4,
   "tools/node-test-runtime.test.ts": 4,
   "tools/node-util-assert-codecs.test.ts": 3,
-  "tools/node-vm-runtime.test.ts": 40,
+  "tools/node-vm-runtime.test.ts": 900,
   "tools/node-web-network.test.ts": 724,
   "tools/node-websocket.test.ts": 689,
   "tools/number-text-native.test.ts": 4,

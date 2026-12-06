@@ -223,7 +223,6 @@ const fixturePrebuildToolEntries = [
   "tools/build-node-crypto-async-fixture.ts",
   "tools/node-crypto-native-conformance.ts",
   "tools/devtools-fixture.ts",
-  "tools/node-vm-runtime.test.ts",
   "tools/native-general-elements.test.ts",
   "tools/native-realm-array-projection.test.ts",
 ] as const;
