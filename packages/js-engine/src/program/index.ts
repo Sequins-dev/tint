@@ -69,6 +69,19 @@ const performanceGlobals = [
   "PerformanceObserver",
 ];
 
+const streamGlobals = [
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "ReadableStreamDefaultController",
+  "WritableStream",
+  "WritableStreamDefaultWriter",
+  "WritableStreamDefaultController",
+  "TransformStream",
+  "TransformStreamDefaultController",
+  "ByteLengthQueuingStrategy",
+  "CountQueuingStrategy",
+];
+
 const networkGlobals = [
   "fetch",
   "Headers",
@@ -102,7 +115,10 @@ function usesPreludeGlobals(
   });
 }
 
-function usesNetworkGlobals(source: SourceModule): boolean {
+function usesScopedGlobals(
+  source: SourceModule,
+  names: readonly string[],
+): boolean {
   const bound = bindJavaScriptModule(source.module);
   if (!bound.ok) return true;
   const realmReads = new Set<number>();
@@ -110,13 +126,13 @@ function usesNetworkGlobals(source: SourceModule): boolean {
     if (reference === undefined) continue;
     const name = reference.global;
     if (name === undefined) continue;
-    if (networkGlobals.includes(name) || name === "eval" || name === "Function")
+    if (names.includes(name) || name === "eval" || name === "Function")
       return true;
     if (name === "globalThis") realmReads.add(reference.node.start);
   }
   if (realmReads.size === 0) return false;
 
-  let network = false;
+  let needed = false;
   function property(
     object: Expression,
     key: string | undefined,
@@ -127,10 +143,10 @@ function usesNetworkGlobals(source: SourceModule): boolean {
     if (lookup && key === "globalThis") return;
     realmReads.delete(object.start);
     if (
-      networkGlobals.includes(key) ||
+      names.includes(key) ||
       (lookup && (key === "eval" || key === "Function"))
     )
-      network = true;
+      needed = true;
   }
   rewriteModule(source.module, {
     expression: (mapped, original) => {
@@ -144,11 +160,11 @@ function usesNetworkGlobals(source: SourceModule): boolean {
     },
   });
   // Runtime modules already own their realm registrations. A generic realm
-  // operation there (for example installing the Web Streams constructors)
-  // does not request another host library. Preserve conservative selection for
-  // application code that passes the realm object around or indexes it dynamically.
+  // operation there does not request another host library. Preserve
+  // conservative selection for application code that passes the realm object
+  // around or indexes it dynamically.
   return (
-    network ||
+    needed ||
     (realmReads.size !== 0 &&
       !source.id.startsWith("packages/native-runtime/src/"))
   );
@@ -185,6 +201,7 @@ export interface GeneralLoweringOptions {
     readonly reactor: string;
     /** Realm-owned implementation shared by the Web globals and Node module. */
     readonly performance?: string;
+    readonly webStreams?: string;
     readonly webNetwork?: string;
   };
   readonly nodeWorkers?: GeneralNodeWorkers;
@@ -315,6 +332,7 @@ export function createGeneralLowering(
       options.dateTime.tzif,
     );
   const perfModule = eventLoop?.performance;
+  const streamsModule = eventLoop?.webStreams;
   const networkModule = eventLoop?.webNetwork;
   const globalPreludes: {
     readonly module: string;
@@ -328,11 +346,20 @@ export function createGeneralLowering(
         usesPreludeGlobals(source, performanceGlobals),
     });
   }
+  if (streamsModule !== undefined) {
+    runtimeModules.push(streamsModule);
+    globalPreludes.push({
+      module: streamsModule,
+      neededBy: (source: SourceModule) =>
+        usesScopedGlobals(source, streamGlobals),
+    });
+  }
   if (networkModule !== undefined) {
     runtimeModules.push(networkModule);
     globalPreludes.push({
       module: networkModule,
-      neededBy: usesNetworkGlobals,
+      neededBy: (source: SourceModule) =>
+        usesScopedGlobals(source, networkGlobals),
     });
   }
   const syntheticModules: string[] = [];
@@ -1170,6 +1197,11 @@ function lowerGeneralProgram(
     perfModule === undefined
       ? -1
       : request.modules.findIndex((module) => module?.id === perfModule);
+  const streamsModule = eventLoop?.webStreams;
+  const streamsIndex =
+    streamsModule === undefined
+      ? -1
+      : request.modules.findIndex((module) => module?.id === streamsModule);
   const networkModule = eventLoop?.webNetwork;
   const networkIndex =
     networkModule === undefined
@@ -1220,6 +1252,7 @@ function lowerGeneralProgram(
     useDateTime ? options.dateTime?.timeZonePath : undefined,
     options.nodeVm === undefined ? undefined : vmIndex,
     perfIndex,
+    streamsIndex,
     networkIndex,
     hookUrls,
     importMetaUrls,
@@ -1995,6 +2028,7 @@ function generalHostSource(
   dateTimeZonePath?: string,
   vmIndex?: number,
   perfIndex: number = -1,
+  streamsIndex: number = -1,
   networkIndex: number = -1,
   hookUrls?: readonly string[],
   importMetaUrls?: readonly string[],
@@ -2446,6 +2480,7 @@ ${edges}
   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(target)});
  };
  ${globalPreludeSource(perfIndex, performanceGlobals)}
+ ${globalPreludeSource(streamsIndex, streamGlobals)}
  ${globalPreludeSource(networkIndex, networkGlobals)}
  const root=record(${workers === undefined ? String(entry) : "moduleId"});
  const loaded=settledModulePromise(loadRequestedModules(root,hooks,undefined),realm);

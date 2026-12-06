@@ -1,6 +1,11 @@
 import { createArrayFromList } from "./array-like.ts";
 import { isCallableObject } from "./call.ts";
-import { createRuntimeError, type ErrorRealm } from "./errors.ts";
+import {
+  captureErrorStack,
+  createRuntimeError,
+  rejectUnsupportedExecution,
+  type ErrorRealm,
+} from "./errors.ts";
 import { callObjectValueOrThrow, stringValueOrThrow } from "./fused-results.ts";
 import {
   builtinAccessor,
@@ -20,6 +25,7 @@ import {
   ensureExoticSlots,
   exoticSlots,
   getProperty,
+  hasProperty,
   type ObjectCall,
   type ObjectHooks,
   type OrdinaryObject,
@@ -273,9 +279,20 @@ export function installWebEventIntrinsics(
     if (state === undefined) return typeError();
     return state;
   }
+  function codedError(
+    kind: string,
+    code: string,
+    message: string,
+  ): RealmObject {
+    const error = createRuntimeError(realm, kind);
+    builtinProperty(error, "message", message, true, true, hooks);
+    builtinProperty(error, "code", code, true, true, hooks);
+    return error;
+  }
   function domException(message: string, name: string): RealmObject {
     const object = createObject<ScriptPropertyKey, unknown>(exceptionPrototype);
     eventSlots(object).exception = { name, message };
+    captureErrorStack(object, realm.agent, exceptionPrototype, name, message);
     return object;
   }
   const domConstructor = constructor(
@@ -283,10 +300,29 @@ export function installWebEventIntrinsics(
     0,
     exceptionPrototype,
     (object, args): void => {
-      eventSlots(object).exception = {
-        message: args[0] === undefined ? "" : text(args[0]),
-        name: args[1] === undefined ? "Error" : text(args[1]),
-      };
+      const message = args[0] === undefined ? "" : text(args[0]);
+      const second = args[1];
+      let name: string;
+      const options =
+        typeof second === "object" && second !== null
+          ? viewObjectValue(second, global)
+          : undefined;
+      if (options !== undefined) {
+        name = text(property(options, "name"));
+        if (hasProperty<ScriptPropertyKey, unknown>(options, "cause"))
+          builtinProperty(
+            object,
+            "cause",
+            property(options, "cause"),
+            true,
+            true,
+            hooks,
+          );
+      } else {
+        name = second === undefined ? "Error" : text(second);
+      }
+      eventSlots(object).exception = { message, name };
+      captureErrorStack(object, realm.agent, exceptionPrototype, name, message);
     },
   );
   realm.constructors.set("dom-exception", domConstructor);
@@ -644,53 +680,51 @@ export function installWebEventIntrinsics(
     const state = event(value);
     const destination = target(receiver);
     if (state.dispatching)
-      throw domException(
-        "The event is already being dispatched",
-        "InvalidStateError",
+      throw codedError(
+        "error",
+        "ERR_EVENT_RECURSION",
+        'The event "' + state.type + '" is already being dispatched',
       );
     state.target = receiver;
     state.currentTarget = receiver;
     state.dispatching = true;
-    // A target with no parent still has an at-target capture and bubble pass.
+    // Match Node's EventTarget: invoke at-target listeners in registration order.
     const listeners = destination.listeners.slice();
     try {
-      for (let pass = 0; pass < 2; pass++) {
-        for (const entry of listeners) {
-          if (
-            entry === undefined ||
-            (state.immediate && !entry.resistStop) ||
-            entry.removed ||
-            entry.type !== state.type ||
-            entry.capture !== (pass === 0)
-          )
-            continue;
-          if (entry.once) drop(destination, entry);
-          state.passive = entry.passive;
-          try {
-            if (isCallableObject<ScriptPropertyKey, unknown>(entry.callback))
+      for (const entry of listeners) {
+        if (
+          entry === undefined ||
+          (state.immediate && !entry.resistStop) ||
+          entry.removed ||
+          entry.type !== state.type
+        )
+          continue;
+        if (entry.once) drop(destination, entry);
+        state.passive = entry.passive;
+        try {
+          if (isCallableObject<ScriptPropertyKey, unknown>(entry.callback))
+            callObjectValueOrThrow(
+              entry.callback,
+              receiver,
+              [value],
+              global,
+              realm,
+            );
+          else {
+            const callback = property(entry.callback, "handleEvent");
+            if (callback !== undefined)
               callObjectValueOrThrow(
+                callback,
                 entry.callback,
-                receiver,
                 [value],
                 global,
                 realm,
               );
-            else {
-              const callback = property(entry.callback, "handleEvent");
-              if (callback !== undefined)
-                callObjectValueOrThrow(
-                  callback,
-                  entry.callback,
-                  [value],
-                  global,
-                  realm,
-                );
-            }
-          } catch (error) {
-            reportListenerError(error);
           }
-          state.passive = false;
+        } catch (error) {
+          reportListenerError(error);
         }
+        state.passive = false;
       }
     } finally {
       state.dispatching = false;
@@ -1029,6 +1063,43 @@ export function installWebEventIntrinsics(
   method(signalConstructor, "abort", "abort", 0, (_r, a): unknown => {
     const object = newSignal(false);
     abort(object, a[0], false);
+    return object;
+  });
+  method(signalConstructor, "timeout", "timeout", 1, (_r, a): unknown => {
+    const delay = a[0];
+    if (typeof delay !== "number")
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "delay" argument must be of type number.',
+      );
+    if (!Number.isInteger(delay))
+      throw codedError(
+        "range",
+        "ERR_OUT_OF_RANGE",
+        'The value of "delay" is out of range. It must be an integer. Received ' +
+          String(delay),
+      );
+    if (delay < 0 || delay > 4294967295)
+      throw codedError(
+        "range",
+        "ERR_OUT_OF_RANGE",
+        'The value of "delay" is out of range. It must be >= 0 && <= 4294967295. Received ' +
+          String(delay),
+      );
+    const schedule = realm.scheduleUnrefTimeout;
+    if (schedule === undefined) return rejectUnsupportedExecution(realm);
+    const object = newSignal(false);
+    schedule(delay, (): void => {
+      abort(
+        object,
+        domException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+        true,
+      );
+    });
     return object;
   });
   method(signalConstructor, "any", "any", 1, (_r, a): unknown => {

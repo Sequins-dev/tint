@@ -29,4 +29,6 @@ target.addEventListener("update", (event) => event.detail.toFixed());
 // @ts-expect-error A typed target admits only names in its event map.
 target.addEventListener("missing", () => {});
 const update: Promise<[CustomEvent<number>]> = once(target, "update");
-void [pending, messages, update];
+const timedSignal: AbortSignal = AbortSignal.timeout(10);
+const domErr = new DOMException("m", { name: "AbortError", cause: 7 });
+void [pending, messages, update, timedSignal, domErr];

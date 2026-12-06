@@ -126,6 +126,9 @@ export interface ErrorRealm {
   availableTimeZoneIdentifiers: (() => readonly string[]) | undefined;
   /** Embedding wall clock, independent of the monotonic benchmark capability. */
   wallClockMilliseconds: (() => number) | undefined;
+  /** Host-supplied unref'd one-shot timer for AbortSignal.timeout(). */
+  scheduleUnrefTimeout:
+    ((delayMs: number, callback: () => void) => () => void) | undefined;
   /** Host-owned identifier, independent of transition bytes and user-visible methods. */
   systemTimeZoneIdentifier: (() => string) | undefined;
   localTimeOffsetSeconds: ((epochSeconds: number) => number) | undefined;
@@ -526,6 +529,7 @@ export function createErrorRealm(
     namedTimeZones: undefined,
     availableTimeZoneIdentifiers: undefined,
     wallClockMilliseconds: undefined,
+    scheduleUnrefTimeout: undefined,
     systemTimeZoneIdentifier: undefined,
     localTimeOffsetSeconds: undefined,
     localTimeToUTC: undefined,
@@ -1069,25 +1073,35 @@ function initializeSuppressedError(
   builtinProperty(target, "error", error, true, true, hooks);
   builtinProperty(target, "suppressed", suppressed, true, true, hooks);
 }
+export function captureErrorStack(
+  error: OrdinaryObject<ScriptPropertyKey, unknown>,
+  agent: ScriptAgent,
+  prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
+  name: string,
+  message: string = "",
+): void {
+  const slots = ensureExoticSlots(error);
+  slots.internalErrorData = true;
+  let trace =
+    name === "" ? message : message === "" ? name : name + ": " + message;
+  const frames = activeExecutionNames(agent, prototype);
+  for (const frameName of frames)
+    trace += "\n    at " + (frameName || "<anonymous>");
+  const active = agent.activeContext;
+  if (frames.length === 0 && active !== undefined)
+    trace +=
+      active.scriptOrModule === undefined
+        ? "\n    at <runtime>"
+        : "\n    at <script>";
+  slots.internalErrorStack = trace;
+}
 function errorFromPrototype(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
   agent: ScriptAgent,
   name: string,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const error = createObject<ScriptPropertyKey, unknown>(prototype);
-  ensureExoticSlots(error).internalErrorData = true;
-  let trace = name;
-  const frames = activeExecutionNames(agent, prototype);
-  for (const frameName of frames)
-    trace += "\n    at " + (frameName || "<anonymous>");
-  const sourceFrames = frames.length;
-  const active = agent.activeContext;
-  if (sourceFrames === 0 && active !== undefined)
-    trace +=
-      active.scriptOrModule === undefined
-        ? "\n    at <runtime>"
-        : "\n    at <script>";
-  ensureExoticSlots(error).internalErrorStack = trace;
+  captureErrorStack(error, agent, prototype, name);
   return error;
 }
 

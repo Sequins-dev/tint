@@ -199,24 +199,48 @@ test("the Web networking prelude follows network access rather than unrelated re
       driver: "driver",
       clock: "clock",
       reactor: "reactor",
+      webStreams: "streams",
       webNetwork: "network",
     },
   });
+  const streams = lowering.globalPreludes?.find(
+    ({ module }) => module === "streams",
+  );
   const network = lowering.globalPreludes?.find(
     ({ module }) => module === "network",
   );
+  assert.ok(streams);
   assert.ok(network);
-  function needsNetwork(text: string, id = "app/main.ts"): boolean {
+  function needsPrelude(
+    prelude: NonNullable<typeof network>,
+    text: string,
+    id = "app/main.ts",
+  ): boolean {
     const parsed = parseModule(createSourceTextView(text));
     assert.ok(parsed.ok, JSON.stringify(parsed));
-    return network!.neededBy({
+    return prelude.neededBy({
       id,
       module: parsed.value,
       dependencies: new Map(),
     });
   }
+  const needsNetwork = (text: string, id = "app/main.ts"): boolean =>
+    needsPrelude(network!, text, id);
+  const needsStreams = (text: string, id = "app/main.ts"): boolean =>
+    needsPrelude(streams!, text, id);
   assert.equal(
     needsNetwork("globalThis.ReadableStream; 'process' in globalThis;"),
+    false,
+  );
+  assert.equal(needsStreams("ReadableStream;"), true);
+  assert.equal(needsStreams("globalThis.WritableStream;"), true);
+  assert.equal(needsStreams("'TransformStream' in globalThis;"), true);
+  assert.equal(needsStreams("fetch(url);"), false);
+  assert.equal(needsStreams("'process' in globalThis;"), false);
+  assert.equal(
+    needsStreams(
+      "function f(globalThis) { return globalThis.ReadableStream; }",
+    ),
     false,
   );
   assert.equal(

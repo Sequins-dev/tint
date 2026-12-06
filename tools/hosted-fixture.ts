@@ -601,6 +601,7 @@ export function workspaceGeneralLowering(
             driver: "packages/native-runtime/src/event-loop-reactor.ts",
             clock: eventLoopClockModule,
             performance: "packages/native-runtime/src/node/perf-hooks.ts",
+            webStreams: "packages/native-runtime/src/node/stream-web.ts",
             webNetwork: "packages/native-runtime/src/node/web-network.ts",
             reactor:
               "packages/platform/src/" + fixtureTarget.os + "/reactor.ts",
