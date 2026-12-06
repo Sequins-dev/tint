@@ -275,6 +275,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "codegen",
     },
     {
+      id: "packages/codegen/src/scalar/slot-registers.ts",
+      packageId: "codegen",
+    },
+    {
       id: "packages/codegen/src/scalar/slot-sharing.ts",
       packageId: "codegen",
     },
@@ -284,6 +288,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/codegen/src/scalar/string-text.ts",
+      packageId: "codegen",
+    },
+    {
+      id: "packages/codegen/src/scalar/temporary-registers.ts",
       packageId: "codegen",
     },
     {
@@ -324,6 +332,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/codegen/src/x86_64/scalar/numbers.ts",
+      packageId: "codegen",
+    },
+    {
+      id: "packages/codegen/src/x86_64/scalar/registers.ts",
       packageId: "codegen",
     },
     {
