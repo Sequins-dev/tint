@@ -1243,6 +1243,337 @@ function referenceVectorImage(): Uint8Array {
   });
 }
 
+function wordFactsAndInterferenceImage(): Uint8Array {
+  // No explicit `fn.integerSlots`: relies purely on provenInductionWords +
+  // provenWordFacts + interference-shared callee-saved GPRs + XMM slot homes.
+  const f = new Fixture();
+  const arrSlot = f.ir.slot("Float64Array");
+  const i1 = f.ir.slot("number");
+  const lim1 = f.ir.slot("number");
+  const bits = f.ir.slot("number");
+  const i2 = f.ir.slot("number");
+  const lim2 = f.ir.slot("number");
+  const acc = f.ir.slot("number");
+  const optSlot = f.ir.slot("optional-number");
+  const arr = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-new",
+    id: arr,
+    type: "Float64Array",
+    length: f.constant(8),
+  });
+  f.ir.save(arrSlot, arr);
+  const len1 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-length",
+    id: len1,
+    array: f.ir.load(arrSlot),
+  });
+  f.ir.save(lim1, len1);
+  f.ir.save(i1, f.constant(0));
+  f.ir.save(bits, f.constant(0));
+  const wHead = f.ir.block();
+  const wBody = f.ir.block();
+  const rInit = f.ir.block();
+  const rHead = f.ir.block();
+  const rBody = f.ir.block();
+  const done = f.ir.block();
+  f.ir.end({ ...span, kind: "jump", target: wHead });
+  f.ir.at(wHead);
+  f.branch(f.binary("<", f.ir.load(i1), f.ir.load(lim1)), wBody, rInit);
+  f.ir.at(wBody);
+  // Write i * 0.5 and accumulate integer bitwise ops (~, ^, &, >>>, imul).
+  const half = f.binary("*", f.ir.load(i1), f.constant(0.5));
+  f.ir.emit({
+    ...span,
+    kind: "array-store",
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(i1),
+    value: half,
+  });
+  const mix = f.binary(
+    "&",
+    f.binary("^", f.ir.load(i1), f.constant(3)),
+    f.constant(7),
+  );
+  const shifted = f.binary(">>>", f.unary("~", f.ir.load(i1)), f.constant(29));
+  const scaled = f.binary("imul", mix, f.constant(2));
+  f.ir.save(
+    bits,
+    f.binary(
+      "|",
+      f.binary("+", f.ir.load(bits), f.binary("+", scaled, shifted)),
+      f.constant(0),
+    ),
+  );
+  f.ir.save(i1, f.binary("+", f.ir.load(i1), f.constant(1)));
+  f.ir.end({ ...span, kind: "jump", target: wHead });
+  // Second non-overlapping loop reuses the callee-saved GPRs via interference coloring.
+  f.ir.at(rInit);
+  const len2 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-length",
+    id: len2,
+    array: f.ir.load(arrSlot),
+  });
+  f.ir.save(lim2, len2);
+  f.ir.save(i2, f.constant(0));
+  f.ir.save(acc, f.constant(0));
+  f.ir.end({ ...span, kind: "jump", target: rHead });
+  f.ir.at(rHead);
+  f.branch(f.binary("<", f.ir.load(i2), f.ir.load(lim2)), rBody, done);
+  f.ir.at(rBody);
+  const elem = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-element",
+    id: elem,
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(i2),
+  });
+  f.ir.save(acc, f.binary("+", f.ir.load(acc), elem));
+  f.ir.save(i2, f.binary("+", f.ir.load(i2), f.constant(1)));
+  f.ir.end({ ...span, kind: "jump", target: rHead });
+  f.ir.at(done);
+  // Also exercise optional-number in XMM slot home.
+  const undef = f.ir.next();
+  f.ir.emit({ ...span, kind: "undefined", id: undef });
+  f.ir.save(optSlot, undef);
+  const optAbsentEq = f.binary("===", f.ir.load(optSlot), undef);
+  const optFallback = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "optional-value-or",
+    id: optFallback,
+    value: f.ir.load(optSlot),
+    fallback: f.constant(7.5),
+  });
+  const wrapped = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "optional-wrap",
+    id: wrapped,
+    value: f.constant(1.5),
+  });
+  f.ir.save(optSlot, wrapped);
+  const optPresent = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "optional-present",
+    id: optPresent,
+    value: f.ir.load(optSlot),
+  });
+  const optValEq = f.binary("===", f.ir.load(optSlot), wrapped);
+  // Sum of i * 0.5 for i=0..7 = 14.0.
+  // For i=0..7: mix = (i^3)&7 = [3,2,1,0,7,6,5,4], sum(mix*2)=56;
+  // (~i)>>>29 = 7 for all i=0..7, sum = 56; total bits = 112.
+  return hostedFixtureImage({
+    functions: [
+      f.check([
+        f.binary("===", f.ir.load(acc), f.constant(14)),
+        f.binary("===", f.ir.load(bits), f.constant(112)),
+        optAbsentEq,
+        f.binary("===", optFallback, f.constant(7.5)),
+        optPresent,
+        optValEq,
+      ]),
+    ],
+  });
+}
+
+function numericEdgeCasesImage(): Uint8Array {
+  const f = new Fixture();
+  const negZeroSlot = f.ir.slot("number");
+  const nanSlot = f.ir.slot("number");
+  const bigSlot = f.ir.slot("number");
+  const arrSlot = f.ir.slot("Float64Array");
+  f.ir.save(negZeroSlot, f.constant(-0));
+  f.ir.save(nanSlot, f.constant(Number.NaN));
+  // 2^53 - 1 exceeds maxSafeIntRegBound (2^48) and must stay exact in double/XMM.
+  f.ir.save(bigSlot, f.constant(9007199254740991));
+  const arr = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-new",
+    id: arr,
+    type: "Float64Array",
+    length: f.constant(2),
+  });
+  f.ir.save(arrSlot, arr);
+  f.ir.emit({
+    ...span,
+    kind: "array-store",
+    array: f.ir.load(arrSlot),
+    index: f.constant(0),
+    value: f.ir.load(nanSlot),
+  });
+  f.ir.emit({
+    ...span,
+    kind: "array-store",
+    array: f.ir.load(arrSlot),
+    index: f.constant(1),
+    value: f.ir.load(negZeroSlot),
+  });
+  // -0 sign preserved through XMM slot home and min/max.
+  const invNegZero = f.binary("/", f.constant(1), f.ir.load(negZeroSlot));
+  const minZero = f.binary("min", f.ir.load(negZeroSlot), f.constant(0));
+  const invMinZero = f.binary("/", f.constant(1), minZero);
+  const maxZero = f.binary("max", f.ir.load(negZeroSlot), f.constant(0));
+  const invMaxZero = f.binary("/", f.constant(1), maxZero);
+  // NaN comparisons in XMM registers.
+  const nanEq = f.binary("===", f.ir.load(nanSlot), f.ir.load(nanSlot));
+  const nanNe = f.binary("!==", f.ir.load(nanSlot), f.ir.load(nanSlot));
+  const nanLt = f.binary("<", f.ir.load(nanSlot), f.constant(0));
+  const nanGe = f.binary(">=", f.ir.load(nanSlot), f.constant(0));
+  // array-read of stored NaN must be present (not confused with optional absence).
+  const readNan = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-read",
+    id: readNan,
+    array: f.ir.load(arrSlot),
+    index: f.constant(0),
+  });
+  const readNanPresent = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "optional-present",
+    id: readNanPresent,
+    value: readNan,
+  });
+  // Fractional, negative, and NaN indices must fail array-valid.
+  const fracValid = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-valid",
+    id: fracValid,
+    array: f.ir.load(arrSlot),
+    index: f.constant(0.5),
+  });
+  const negValid = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-valid",
+    id: negValid,
+    array: f.ir.load(arrSlot),
+    index: f.constant(-1),
+  });
+  const nanValid = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-valid",
+    id: nanValid,
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(nanSlot),
+  });
+  // uint32 wrap and signed int32 wrap.
+  const u32Wrap = f.binary(">>>", f.constant(-1), f.constant(0));
+  const i32Wrap = f.binary("|", f.constant(2147483648), f.constant(0));
+  // 2^53 - 1 minus 2^48 stays exact.
+  const bigDiff = f.binary(
+    "-",
+    f.ir.load(bigSlot),
+    f.constant(281474976710656),
+  );
+  return hostedFixtureImage({
+    functions: [
+      f.check([
+        f.binary("===", invNegZero, f.constant(-Infinity)),
+        f.binary("===", invMinZero, f.constant(-Infinity)),
+        f.binary("===", invMaxZero, f.constant(Infinity)),
+        f.binary("===", f.ir.load(negZeroSlot), f.constant(0)),
+        f.binary("===", nanEq, f.constant(false)),
+        nanNe,
+        f.binary("===", nanLt, f.constant(false)),
+        f.binary("===", nanGe, f.constant(false)),
+        readNanPresent,
+        f.binary("===", fracValid, f.constant(false)),
+        f.binary("===", negValid, f.constant(false)),
+        f.binary("===", nanValid, f.constant(false)),
+        f.binary("===", u32Wrap, f.constant(4294967295)),
+        f.binary("===", i32Wrap, f.constant(-2147483648)),
+        f.binary(
+          "===",
+          bigDiff,
+          f.constant(9007199254740991 - 281474976710656),
+        ),
+      ]),
+    ],
+  });
+}
+
+function stringCodeUnitLoopImage(): Uint8Array {
+  const f = new Fixture();
+  const strSlot = f.ir.slot("string");
+  const iSlot = f.ir.slot("number");
+  const lenSlot = f.ir.slot("number");
+  const sumSlot = f.ir.slot("number");
+  const lit = f.ir.next();
+  f.ir.emit({ ...span, kind: "string-literal", id: lit, value: "ABCD" });
+  f.ir.save(strSlot, lit);
+  const len = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "string-length",
+    id: len,
+    string: f.ir.load(strSlot),
+  });
+  f.ir.save(lenSlot, len);
+  f.ir.save(iSlot, f.constant(0));
+  f.ir.save(sumSlot, f.constant(0));
+  const head = f.ir.block();
+  const body = f.ir.block();
+  const done = f.ir.block();
+  f.ir.end({ ...span, kind: "jump", target: head });
+  f.ir.at(head);
+  f.branch(f.binary("<", f.ir.load(iSlot), f.ir.load(lenSlot)), body, done);
+  f.ir.at(body);
+  const cu = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "string-code-unit",
+    id: cu,
+    string: f.ir.load(strSlot),
+    index: f.ir.load(iSlot),
+    inBounds: true,
+    unitKind: "one-byte",
+  });
+  f.ir.save(sumSlot, f.binary("+", f.ir.load(sumSlot), cu));
+  f.ir.save(iSlot, f.binary("+", f.ir.load(iSlot), f.constant(1)));
+  f.ir.end({ ...span, kind: "jump", target: head });
+  f.ir.at(done);
+  // Out-of-bounds and NaN indices must yield NaN.
+  const oob = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "string-code-unit",
+    id: oob,
+    string: f.ir.load(strSlot),
+    index: f.constant(99),
+  });
+  const nanIdx = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "string-code-unit",
+    id: nanIdx,
+    string: f.ir.load(strSlot),
+    index: f.constant(Number.NaN),
+  });
+  // 'A' (65) + 'B' (66) + 'C' (67) + 'D' (68) = 266.
+  return hostedFixtureImage({
+    functions: [
+      f.check([
+        f.binary("===", f.ir.load(sumSlot), f.constant(266)),
+        f.binary("!==", oob, oob),
+        f.binary("===", nanIdx, f.constant(65)),
+      ]),
+    ],
+  });
+}
+
 const runnerFixtures = [
   ...fixtures.map(({ name, module, status }) => ({
     name,
@@ -1277,6 +1608,21 @@ const runnerFixtures = [
     name: "integer-slot typed-array indexing and negative bounds check",
     status: 42,
     bytes: integerSlotIndexingImage,
+  },
+  {
+    name: "word-facts induction promotion, interference sharing, and optional-number XMM",
+    status: 42,
+    bytes: wordFactsAndInterferenceImage,
+  },
+  {
+    name: "register-allocated numeric edge cases (NaN, -0, 2^53, uint32, fractional indices)",
+    status: 42,
+    bytes: numericEdgeCasesImage,
+  },
+  {
+    name: "string code-unit loop with automatic induction-word promotion",
+    status: 42,
+    bytes: stringCodeUnitLoopImage,
   },
 ];
 
@@ -1563,9 +1909,10 @@ test("x86-64 reuses dead temporary homes and shrinks fused compare-branch code",
   );
 });
 
-test("x86-64 allocates rbx context and callee-saved integer slot registers with DWARF CFI", () => {
-  function makeLoopModule(withIntSlots: boolean): ModuleIR {
+test("x86-64 allocates rbx context, callee-saved integer slots, and leaf XMM slot homes with DWARF CFI", () => {
+  function makeLoopModule(withIntSlots: boolean, withCall: boolean): ModuleIR {
     const f = new Fixture(0, ["number"]);
+    const helper = new Fixture(1);
     const iSlot = f.ir.slot("number");
     const limitSlot = f.ir.slot("number");
     const accSlot = f.ir.slot("number");
@@ -1579,34 +1926,41 @@ test("x86-64 allocates rbx context and callee-saved integer slot registers with 
     f.ir.at(head);
     f.branch(f.binary("<", f.ir.load(iSlot), f.ir.load(limitSlot)), body, done);
     f.ir.at(body);
+    if (withCall) f.call(1, []);
     f.ir.save(accSlot, f.binary("+", f.ir.load(accSlot), f.ir.load(iSlot)));
     f.ir.save(iSlot, f.binary("+", f.ir.load(iSlot), f.constant(1)));
     f.ir.end({ ...span, kind: "jump", target: head });
     f.ir.at(done);
     const fn = f.finish(f.ir.load(accSlot));
+    const mainFn = withIntSlots
+      ? { ...fn, integerSlots: [iSlot, limitSlot, accSlot] }
+      : fn;
     return {
-      functions: [
-        withIntSlots
-          ? { ...fn, integerSlots: [iSlot, limitSlot, accSlot] }
-          : fn,
-      ],
+      functions: withCall
+        ? [mainFn, helper.finish(helper.constant(0))]
+        : [mainFn],
     };
   }
-  const withRegs = emitX64Module(
-    makeLoopModule(true),
+  // Across a call, caller-saved XMM slot homes are ineligible, so callee-saved
+  // integer slot registers (r12..r14) must shrink the loop vs stack-homed floats.
+  const withIntAcrossCall = emitX64Module(
+    makeLoopModule(true, true),
     linuxX86_64Target.hostABI,
   );
-  const withoutRegs = emitX64Module(
-    makeLoopModule(false),
+  const withoutIntAcrossCall = emitX64Module(
+    makeLoopModule(false, true),
     linuxX86_64Target.hostABI,
   );
-  assert.ok(withRegs.ok && withoutRegs.ok);
+  assert.ok(withIntAcrossCall.ok && withoutIntAcrossCall.ok);
   assert.ok(
-    withRegs.value.code.length < withoutRegs.value.code.length,
-    `expected int-reg loop (${withRegs.value.code.length}) < double loop (${withoutRegs.value.code.length})`,
+    withIntAcrossCall.value.code.length <
+      withoutIntAcrossCall.value.code.length,
+    `expected int-reg loop (${withIntAcrossCall.value.code.length}) < stack-homed loop (${withoutIntAcrossCall.value.code.length})`,
   );
-  const fnOffset = withRegs.value.functions[0]!.offset;
-  const fnUnwind = withRegs.value.unwind.find((u) => u.offset === fnOffset);
+  const fnOffset = withIntAcrossCall.value.functions[0]!.offset;
+  const fnUnwind = withIntAcrossCall.value.unwind.find(
+    (u) => u.offset === fnOffset,
+  );
   assert.ok(fnUnwind && fnUnwind.rule.kind === "rows");
   const bodyRow = fnUnwind.rule.rows.find((r) => r.saves.length > 2);
   assert.ok(bodyRow);
@@ -1616,6 +1970,172 @@ test("x86-64 allocates rbx context and callee-saved integer slot registers with 
   assert.ok(savedRegs.has(12), "expected DWARF CFI save for r12 (12)");
   assert.ok(savedRegs.has(13), "expected DWARF CFI save for r13 (13)");
   assert.ok(savedRegs.has(14), "expected DWARF CFI save for r14 (14)");
+
+  // In a leaf loop without integerSlots, caller-saved XMM slot homes (xmm8..xmm15)
+  // eliminate stack traffic without requiring callee-saved GPR saves in DWARF CFI.
+  const leafXmmLoop = emitX64Module(
+    makeLoopModule(false, false),
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(leafXmmLoop.ok);
+  assert.ok(
+    leafXmmLoop.value.code.length <= 256,
+    `expected compact leaf XMM loop (<= 256 bytes), got ${leafXmmLoop.value.code.length}`,
+  );
+  const leafUnwind = leafXmmLoop.value.unwind.find(
+    (u) => u.offset === leafXmmLoop.value.functions[0]!.offset,
+  );
+  assert.ok(leafUnwind && leafUnwind.rule.kind === "rows");
+  const leafSaves = new Set(
+    leafUnwind.rule.rows.flatMap((r) => r.saves.map((s) => s.register)),
+  );
+  assert.ok(leafSaves.has(3), "expected rbx save in leaf XMM loop");
+  assert.ok(!leafSaves.has(12), "leaf XMM loop should not spill r12");
+});
+
+test("x86-64 promotes induction words without integerSlots and shares r12..r15 across disjoint loops", () => {
+  const f = new Fixture();
+  const arrSlot = f.ir.slot("Float64Array");
+  const i1 = f.ir.slot("number");
+  const lim1 = f.ir.slot("number");
+  const i2 = f.ir.slot("number");
+  const lim2 = f.ir.slot("number");
+  const acc = f.ir.slot("number");
+  const arr = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-new",
+    id: arr,
+    type: "Float64Array",
+    length: f.constant(16),
+  });
+  f.ir.save(arrSlot, arr);
+  const len1 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-length",
+    id: len1,
+    array: f.ir.load(arrSlot),
+  });
+  f.ir.save(lim1, len1);
+  f.ir.save(i1, f.constant(0));
+  const h1 = f.ir.block();
+  const b1 = f.ir.block();
+  const init2 = f.ir.block();
+  const h2 = f.ir.block();
+  const b2 = f.ir.block();
+  const done = f.ir.block();
+  f.ir.end({ ...span, kind: "jump", target: h1 });
+  f.ir.at(h1);
+  f.branch(f.binary("<", f.ir.load(i1), f.ir.load(lim1)), b1, init2);
+  f.ir.at(b1);
+  f.ir.emit({
+    ...span,
+    kind: "array-store",
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(i1),
+    value: f.constant(1.25),
+  });
+  f.ir.save(i1, f.binary("+", f.ir.load(i1), f.constant(1)));
+  f.ir.end({ ...span, kind: "jump", target: h1 });
+  f.ir.at(init2);
+  const len2 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-length",
+    id: len2,
+    array: f.ir.load(arrSlot),
+  });
+  f.ir.save(lim2, len2);
+  f.ir.save(i2, f.constant(0));
+  f.ir.save(acc, f.constant(0));
+  f.ir.end({ ...span, kind: "jump", target: h2 });
+  f.ir.at(h2);
+  f.branch(f.binary("<", f.ir.load(i2), f.ir.load(lim2)), b2, done);
+  f.ir.at(b2);
+  const elem = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "array-element",
+    id: elem,
+    array: f.ir.load(arrSlot),
+    index: f.ir.load(i2),
+  });
+  f.ir.save(acc, f.binary("+", f.ir.load(acc), elem));
+  f.ir.save(i2, f.binary("+", f.ir.load(i2), f.constant(1)));
+  f.ir.end({ ...span, kind: "jump", target: h2 });
+  f.ir.at(done);
+  // No fn.integerSlots: induction-word + word-fact analysis promotes i1, lim1, i2, lim2,
+  // and interference coloring shares 3 GPRs (r12, r13, r14) across (arrSlot, i1/i2, lim1/lim2).
+  const emitted = emitX64Module(
+    { functions: [f.finish(f.ir.load(acc))] },
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const fnUnwind = emitted.value.unwind.find(
+    (u) => u.offset === emitted.value.functions[0]!.offset,
+  );
+  assert.ok(fnUnwind && fnUnwind.rule.kind === "rows");
+  const savedRegs = new Set(
+    fnUnwind.rule.rows.flatMap((r) => r.saves.map((s) => s.register)),
+  );
+  assert.ok(savedRegs.has(12), "expected automatic induction-word GPR r12");
+  assert.ok(savedRegs.has(13), "expected automatic induction-word GPR r13");
+  assert.ok(
+    savedRegs.has(14),
+    "expected automatic non-safepoint ref/int GPR r14",
+  );
+  assert.ok(
+    !savedRegs.has(15),
+    "expected disjoint loops to share r12..r14 without needing r15",
+  );
+});
+
+test("x86-64 block-local temporary registers shrink arithmetic chains and preserve safepoint roots", () => {
+  function makeChainModule(withMidCall: boolean): ModuleIR {
+    const f = new Fixture(0, ["Float64Array", "number", "number"]);
+    const leaf = new Fixture(1);
+    const a = f.ir.load(1);
+    const b = f.ir.load(2);
+    const p1 = f.binary("*", a, b);
+    const p2 = f.binary("+", a, b);
+    const p3 = f.binary("-", a, b);
+    const p4 = f.binary("*", p1, p2);
+    const p5 = f.binary("+", p4, p3);
+    const p6 = f.binary("*", p5, p2);
+    const p7 = f.binary("-", p6, p1);
+    const mid = withMidCall ? f.call(1, []) : f.constant(0);
+    const arrLen = f.ir.next();
+    f.ir.emit({
+      ...span,
+      kind: "array-length",
+      id: arrLen,
+      array: f.ir.load(0),
+    });
+    const res = f.binary("+", f.binary("+", p7, mid), arrLen);
+    return {
+      functions: withMidCall
+        ? [f.finish(res), leaf.finish(leaf.constant(0))]
+        : [f.finish(res)],
+    };
+  }
+  const leafChain = emitX64Module(
+    makeChainModule(false),
+    linuxX86_64Target.hostABI,
+  );
+  const callChain = emitX64Module(
+    makeChainModule(true),
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(leafChain.ok && callChain.ok);
+  assert.ok(
+    leafChain.value.code.length < callChain.value.code.length,
+    `expected leaf temp-reg chain (${leafChain.value.code.length}) < call chain (${callChain.value.code.length})`,
+  );
+  // Across the call, parameter 0 (Float64Array) MUST stay a tracked stack root.
+  const maps = decodeStackMaps(callChain.value);
+  assert.equal(maps?.length, 1);
+  assert.equal(maps?.[0]?.references.length, 1);
 });
 
 const runner = process.env.TINT_X64_SCALAR_RUNNER;

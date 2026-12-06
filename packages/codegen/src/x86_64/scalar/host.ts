@@ -30,7 +30,7 @@ import {
   nativeFunctionEntryOffset,
 } from "@tint/abi/function";
 import type { HostOperation } from "@tint/ir/scalar";
-import type { Condition, Gpr, IntegerWidth, Memory } from "../isa.ts";
+import type { Condition, Gpr, IntegerWidth, Memory, Xmm } from "../isa.ts";
 import {
   allocationStateOffset,
   argumentCountOffset,
@@ -69,14 +69,20 @@ export function branch(emit: Emit, cc: Condition, target: string): void {
 
 export function exactInteger(
   emit: Emit,
-  source: Memory<64>,
+  source: Xmm | Memory<64>,
   target: Gpr<32 | 64>,
   invalid: string,
 ): void {
-  emit({ op: "movsd", dst: x0, src: source });
-  emit({ op: "cvttsd2si", dst: target, src: x0 });
-  emit({ op: "cvtsi2sd", dst: x1, src: target });
-  emit({ op: "ucomisd", dst: x0, src: x1 });
+  if (source.kind === "xmm") {
+    emit({ op: "cvttsd2si", dst: target, src: source });
+    emit({ op: "cvtsi2sd", dst: x1, src: target });
+    emit({ op: "ucomisd", dst: source, src: x1 });
+  } else {
+    emit({ op: "movsd", dst: x0, src: source });
+    emit({ op: "cvttsd2si", dst: target, src: x0 });
+    emit({ op: "cvtsi2sd", dst: x1, src: target });
+    emit({ op: "ucomisd", dst: x0, src: x1 });
+  }
   branch(emit, "p", invalid);
   branch(emit, "ne", invalid);
 }

@@ -74,6 +74,8 @@ import {
   optionalNumberAbsentHigh,
   isNativeTypedArray,
   nativeTypedArray,
+  provenWordReturns,
+  typedArrayIntegerElements,
   typedArrayLayout,
   typedArrayMarker,
   typedArrayScale,
@@ -186,7 +188,16 @@ import {
   createNumberEmission,
   float32Bits,
   floatBits,
+  type FloatOperand,
 } from "./numbers.ts";
+import {
+  inferValueTypes,
+  isSingleWordRefType,
+  maxSafeIntRegBound,
+  x64PlanSlotHomes,
+  x64PlanTemporaryRegisters,
+  x64ProvenIntegerSlots,
+} from "./registers.ts";
 import { nativeSignatureTypeCode } from "../../scalar/signature.ts";
 import { shareFrameSlots } from "../../scalar/slot-sharing.ts";
 import { isOneByteText, stringTextBytes } from "../../scalar/string-text.ts";
@@ -676,6 +687,15 @@ export function emitModule(
   // Header record ID + 1 (0 means not that helper).
   const listVectorHeaders = new Uint32Array(module.functions.length);
   const listLengthHeaders = new Uint32Array(module.functions.length);
+  function inlineListNoCall(target: number): boolean {
+    return (
+      listReadModes[target] === 1 ||
+      listWriteUnchecked[target] === 1 ||
+      (listVectorHeaders[target] ?? 0) > 0 ||
+      (listLengthHeaders[target] ?? 0) > 0
+    );
+  }
+  let wordReturns: Uint8Array | undefined;
   function signature(target: number): Memory<64> {
     const imported = signatureImports.get(target);
     if (imported !== undefined) return importedAddress(imported);
@@ -771,114 +791,58 @@ export function emitModule(
     let depth = -(generational
       ? savedAllocationSize
       : (savedEnvironment ?? callResult));
-    // Allocate callee-saved GPRs (r12..r15) to the hottest proven integer slots
-    // (`integerSlots` and bounded `safeIntegerSlots`). Each register holds the
-    // exact signed 64-bit integer value, eliminating stack and SSE2 traffic in
-    // loops while staying outside GC stack maps (numbers are never roots).
-    const maxSafeIntRegBound = 0x1000000000000; // 2^48: sum/diff stays within 2^49 < 2^53
-    const eligibleIntSlot = new Uint8Array(fn.slots.length);
-    const integerSlots = fn.integerSlots;
-    if (integerSlots !== undefined) {
-      for (const s of integerSlots) {
-        if (s !== undefined && fn.slots[s] === "number") eligibleIntSlot[s] = 1;
-      }
-    }
-    const safeIntegerSlots = fn.safeIntegerSlots;
-    const safeIntegerBounds = fn.safeIntegerBounds;
-    if (safeIntegerSlots !== undefined && safeIntegerBounds !== undefined) {
-      for (let i = 0; i < safeIntegerSlots.length; i++) {
-        const s = safeIntegerSlots[i];
-        const bound = safeIntegerBounds[i];
-        if (
-          s !== undefined &&
-          bound !== undefined &&
-          bound <= maxSafeIntRegBound &&
-          fn.slots[s] === "number"
-        )
-          eligibleIntSlot[s] = 1;
-      }
-    }
-    if (debugSpans) {
-      for (const parameter of fn.parameters) {
-        if (parameter !== undefined) eligibleIntSlot[parameter] = 0;
-      }
-    }
-    if (signpost !== undefined && signpost.metrics === true) {
-      const forceIndex = signpost.force;
-      const forceSlot =
-        forceIndex === undefined ? undefined : fn.parameters[forceIndex];
-      if (forceSlot !== undefined) eligibleIntSlot[forceSlot] = 0;
-    }
-    let anyEligibleIntSlot = false;
-    for (const block of fn.blocks) {
-      if (block === undefined) throw "block invariant";
-      const blockException = block.exception;
-      if (blockException !== undefined)
-        eligibleIntSlot[blockException.slot] = 0;
-      const term = block.terminator;
-      if (
-        term.kind === "record" ||
-        term.kind === "record-cell" ||
-        term.kind === "cell"
-      )
-        eligibleIntSlot[term.slot] = 0;
-    }
-    for (let s = 0; s < fn.slots.length; s++) {
-      if (eligibleIntSlot[s] === 1) {
-        anyEligibleIntSlot = true;
-        break;
-      }
-    }
-    const slotReg = new Int8Array(fn.slots.length);
-    slotReg.fill(-1);
-    const usedIntRegs: number[] = [];
+    // Infer value types up front so slot homing, temporary register allocation,
+    // and XMM/GPR preservation predicates have exact operand/result types.
+    inferValueTypes(fn, module, types);
+    const forceIndex =
+      signpost !== undefined && signpost.metrics === true
+        ? signpost.force
+        : undefined;
+    const forceSlot =
+      forceIndex === undefined ? undefined : fn.parameters[forceIndex];
+    const eligibleIntSlot = x64ProvenIntegerSlots(
+      fn,
+      wordReturns,
+      debugSpans,
+      forceSlot,
+    );
+    const slotHomePlan = x64PlanSlotHomes(
+      fn,
+      eligibleIntSlot,
+      inlineListNoCall,
+      types,
+      debugSpans,
+      forceSlot,
+      signpost === undefined,
+    );
+    const slotIntReg = new Int8Array(fn.slots.length);
+    const slotGprReg = new Int8Array(fn.slots.length);
+    const slotXmmReg = new Int8Array(fn.slots.length);
+    slotIntReg.fill(-1);
+    slotGprReg.fill(-1);
+    slotXmmReg.fill(-1);
+    const usedCalleeRegs: number[] = [];
     const savedCalleeOff: number[] = [];
-    if (anyEligibleIntSlot) {
-      const depthWeights = [1, 4, 16, 64, 256];
-      const blockDepth = new Uint8Array(fn.blocks.length);
-      const loopForest = naturalLoops(fn, 200000);
-      if (loopForest !== undefined) {
-        for (const loop of loopForest.loops) {
-          if (loop === undefined) continue;
-          for (const b of loop.body) {
-            if (b < blockDepth.length && (blockDepth[b] ?? 0) < 4)
-              blockDepth[b] = (blockDepth[b] ?? 0) + 1;
-          }
+    const floatSlotCount =
+      slotHomePlan === undefined ? 0 : slotHomePlan.floatCount;
+    const entryLiveSlots =
+      slotHomePlan === undefined ? undefined : slotHomePlan.entryLive;
+    if (slotHomePlan !== undefined) {
+      const planRegs = slotHomePlan.registers;
+      for (let s = 0; s < fn.slots.length; s++) {
+        const encoded = planRegs[s] ?? 0;
+        if (encoded === 0) continue;
+        if (encoded >= 32) {
+          const gprIndex = encoded - 32;
+          if (eligibleIntSlot[s] === 1) slotIntReg[s] = gprIndex;
+          else slotGprReg[s] = gprIndex;
+        } else {
+          slotXmmReg[s] = encoded;
         }
       }
-      const scores = new Int32Array(fn.slots.length);
-      for (const parameter of fn.parameters) {
-        if (parameter !== undefined && eligibleIntSlot[parameter] === 1)
-          scores[parameter] = (scores[parameter] ?? 0) + 1;
-      }
-      for (const block of fn.blocks) {
-        if (block === undefined) continue;
-        const w = depthWeights[blockDepth[block.id] ?? 0] ?? 256;
-        for (const op of block.instructions) {
-          if (op === undefined) continue;
-          if (
-            (op.kind === "load" || op.kind === "store") &&
-            eligibleIntSlot[op.slot] === 1
-          )
-            scores[op.slot] = (scores[op.slot] ?? 0) + w;
-        }
-      }
-      const intRegBank = [12, 13, 14, 15];
-      for (const reg of intRegBank) {
+      for (const reg of slotHomePlan.saved) {
         if (reg === undefined) continue;
-        let bestSlot = -1;
-        let bestScore = 3; // require score >= 4 to amortize callee save/restore
-        for (let s = 0; s < fn.slots.length; s++) {
-          if (eligibleIntSlot[s] !== 1 || slotReg[s] !== -1) continue;
-          const sc = scores[s] ?? 0;
-          if (sc > bestScore) {
-            bestScore = sc;
-            bestSlot = s;
-          }
-        }
-        if (bestSlot < 0) break;
-        slotReg[bestSlot] = reg;
-        usedIntRegs.push(reg);
+        usedCalleeRegs.push(reg);
         depth += 8;
         savedCalleeOff.push(-depth);
       }
@@ -902,7 +866,12 @@ export function emitModule(
     }
     const privateSlots = new Uint8Array(fn.slots.length);
     for (let s = 0; s < fn.slots.length; s++) {
-      if ((slotReg[s] ?? -1) >= 0) privateSlots[s] = 1;
+      if (
+        (slotIntReg[s] ?? -1) >= 0 ||
+        (slotGprReg[s] ?? -1) >= 0 ||
+        (slotXmmReg[s] ?? -1) >= 0
+      )
+        privateSlots[s] = 1;
     }
     if (fn.receiverSlot !== undefined) privateSlots[fn.receiverSlot] = 1;
     for (const parameter of fn.parameters) {
@@ -928,7 +897,11 @@ export function emitModule(
     for (let slot = 0; slot < fn.slots.length; slot++) {
       const type = fn.slots[slot];
       if (type === undefined) throw "slot layout invariant";
-      if ((slotReg[slot] ?? -1) >= 0) {
+      if (
+        (slotIntReg[slot] ?? -1) >= 0 ||
+        (slotGprReg[slot] ?? -1) >= 0 ||
+        (slotXmmReg[slot] ?? -1) >= 0
+      ) {
         slots.push(0);
         continue;
       }
@@ -942,12 +915,25 @@ export function emitModule(
       slots.push(-depth);
       if (group >= 0) groupOffsets[group] = -depth;
     }
-    // Loads whose slot frame word is not overwritten before their last use in
-    // the block alias directly to that slot word instead of copying to a home.
+    // Loads whose slot storage (frame word or physical register) is not
+    // overwritten before their last use in the block alias directly to it.
+    // Key register-homed slots by physical register so slots sharing one
+    // register via interference coloring never alias across each other's stores.
     const slotStorage = new Uint32Array(fn.slots.length);
     for (let slot = 0; slot < fn.slots.length; slot++) {
-      if ((slotReg[slot] ?? -1) >= 0) {
-        slotStorage[slot] = (0x40000000 | slot) >>> 0;
+      const ir = slotIntReg[slot] ?? -1;
+      if (ir >= 0) {
+        slotStorage[slot] = (0x40000000 | (32 + ir)) >>> 0;
+        continue;
+      }
+      const gr = slotGprReg[slot] ?? -1;
+      if (gr >= 0) {
+        slotStorage[slot] = (0x40000000 | (32 + gr)) >>> 0;
+        continue;
+      }
+      const xr = slotXmmReg[slot] ?? -1;
+      if (xr >= 0) {
+        slotStorage[slot] = (0x40000000 | xr) >>> 0;
         continue;
       }
       const offset = slots[slot];
@@ -966,15 +952,12 @@ export function emitModule(
       const key = valueIds.lookup(id);
       return key >= 0 && slotAliases[key] === 1;
     }
-    // Values are local to their block (the verifier requires it), and stack
-    // maps include a value's home only while it is live within its block, so
-    // blocks share one area of value homes and reuse dead 16-byte homes within
-    // each block strictly after their last use (`end < i`).
     // Pure non-safepoint instructions that write `home(id)` once at `define()`
-    // (never using `home(id) + 8` as scratch) can write directly into the target
-    // slot when immediately followed by a single-use `store(slot, id)`.
+    // (never using `home(id) + 8` as scratch) can write directly into a target
+    // slot when followed by a single-use `store(slot, id)`.
     function isPureDirectStoreOp(op: Instruction): boolean {
-      switch (op.kind) {
+      const kind: string = op.kind;
+      switch (kind) {
         case "constant":
         case "unary":
         case "binary":
@@ -1021,19 +1004,44 @@ export function emitModule(
           return false;
       }
     }
-    const homesBase = depth;
-    let homesDepth = depth;
-    const lastUse = new Map<number, number>();
-    const useCount = new Map<number, number>();
-    const freeHomes: number[] = [];
-    const activeByEnd = new Map<number, number[]>();
-    // Per-function maps for register-homed integer slots (r12..r15).
-    const intRegOf = new Map<number, number>();
-    const intConstOf = new Map<number, number>();
-    const elidedIntLoad = new Set<number>();
-    const elidedIntConst = new Set<number>();
-    const fusedIntStoreTarget = new Map<number, number>();
-    const skipStoreIds = new Set<number>();
+    // Instructions allowed strictly between a direct-store producer `i` and
+    // its single-use `store` at `j > i + 1`: pure, non-trapping, non-calling,
+    // non-allocating operations that cannot observe the early write.
+    function isSafeBetweenFusedStore(op: Instruction): boolean {
+      const kind: string = op.kind;
+      switch (kind) {
+        case "constant":
+        case "load":
+        case "store":
+        case "unary":
+        case "binary":
+        case "undefined":
+        case "optional-wrap":
+        case "optional-present":
+        case "optional-value":
+        case "optional-value-or":
+        case "reference-none":
+        case "string-none":
+        case "general-none":
+        case "general-null":
+        case "general-wrap":
+        case "general-is":
+        case "word64-constant":
+        case "word64-from-number":
+        case "word64-to-number":
+        case "word64-binary":
+        case "word64-unary":
+        case "word64-part":
+        case "word64-from-parts":
+        case "array-element":
+        case "array-store":
+        case "array-length":
+        case "string-length":
+          return true;
+        default:
+          return false;
+      }
+    }
     function isIntCompareOp(operator: string): boolean {
       return (
         operator === "<" ||
@@ -1060,145 +1068,1065 @@ export function emitModule(
     function isFusableIntBinaryOp(operator: string): boolean {
       return operator === "+" || operator === "-" || isIntBitwiseOp(operator);
     }
-    const candIntLoad = new Map<number, number>();
-    const candIntConst = new Map<number, number>();
-    const loadNeedsStack = new Set<number>();
-    const constNeedsStack = new Set<number>();
+    function isIntArrayElementOp(op: Instruction): boolean {
+      if (op.kind !== "array-element" || host === undefined) return false;
+      const arr = nativeTypedArray(types.get(op.array));
+      return arr !== undefined && typedArrayIntegerElements(arr);
+    }
+    function isXmmProducerOp(
+      op: Instruction,
+      type: ScalarType | undefined,
+    ): boolean {
+      if (type !== "number" && type !== "optional-number") return false;
+      const kind: string = op.kind;
+      switch (kind) {
+        case "constant":
+        case "unary":
+        case "binary":
+        case "undefined":
+        case "optional-wrap":
+        case "optional-value":
+        case "optional-value-or":
+        case "word64-to-number":
+        case "word64-part":
+        case "record-read":
+        case "element-count":
+          return true;
+        case "array-element":
+        case "array-read":
+        case "array-length":
+        case "array-byte-length":
+        case "array-byte-offset":
+        case "array-buffer-byte-length":
+        case "string-length":
+        case "string-code-unit":
+        case "reference-vector-length":
+          return host !== undefined;
+        default:
+          return false;
+      }
+    }
+    function isGprProducerOp(
+      op: Instruction,
+      type: ScalarType | undefined,
+    ): boolean {
+      if (type !== "boolean" && type !== "word64" && !isSingleWordRefType(type))
+        return false;
+      if (op.kind === "binary") {
+        const leftType = types.get(op.left);
+        if (leftType === "string" || leftType === "optional-string")
+          return false;
+        return true;
+      }
+      if (op.kind === "call") {
+        return (
+          op.environment === undefined &&
+          (listReadModes[op.target] === 1 ||
+            (listVectorHeaders[op.target] ?? 0) > 0)
+        );
+      }
+      const kind: string = op.kind;
+      switch (kind) {
+        case "constant":
+        case "unary":
+        case "reference-none":
+        case "reference-wrap":
+        case "reference-value":
+        case "string-reference":
+        case "reference-string":
+        case "string-none":
+        case "string-wrap":
+        case "string-value":
+        case "string-present":
+        case "string-two-byte":
+        case "record-read":
+        case "record-has":
+        case "reference-vector-is":
+        case "reference-vector-read":
+        case "array-valid":
+        case "optional-present":
+        case "boolean-present":
+        case "boolean-value":
+        case "word64-constant":
+        case "word64-from-number":
+        case "word64-binary":
+        case "word64-unary":
+        case "word64-from-parts":
+        case "array-word64-element":
+        case "general-value":
+        case "general-is":
+        case "general-record-is":
+        case "error-is":
+        case "error-message":
+        case "closure-environment":
+        case "function-environment":
+        case "array-buffer":
+        case "element-storage":
+          return true;
+        default:
+          return false;
+      }
+    }
+    function isIndexOperandOp(op: Instruction, operand: number): boolean {
+      switch (op.kind) {
+        case "array-element":
+        case "array-read":
+        case "array-valid":
+        case "array-write":
+        case "array-store":
+        case "array-word64-element":
+        case "array-word64-store":
+        case "string-code-unit":
+        case "reference-vector-read":
+        case "reference-vector-write":
+        case "record-slot-read":
+        case "record-slot-write":
+        case "element-load":
+        case "element-store":
+        case "general-element-load":
+        case "general-element-store":
+        case "general-slot-load":
+        case "general-slot-store":
+          return operand === op.index;
+        case "bytes-load":
+        case "bytes-store":
+        case "bytes-word64-load":
+        case "bytes-word64-store":
+          return operand === op.offset;
+        case "call":
+          return (
+            op.environment === undefined &&
+            (listReadModes[op.target] === 1 ||
+              listReadModes[op.target] === 2 ||
+              listWriteUnchecked[op.target] === 1) &&
+            operand === op.arguments[2]
+          );
+        default:
+          return false;
+      }
+    }
+    // Per-function register/value location tables.
+    const intRegOf = new Map<number, number>();
+    const intConstOf = new Map<number, number>();
+    const gprRegOf = new Map<number, number>();
+    const xmmRegOf = new Map<number, number>();
+    const elidedIntLoad = new Set<number>();
+    const elidedIntConst = new Set<number>();
+    const elidedGprLoad = new Set<number>();
+    const elidedXmmLoad = new Set<number>();
+    const fusedIntStoreTarget = new Map<number, number>();
+    const fusedXmmStoreTarget = new Map<number, number>();
+    const fusedGprStoreTarget = new Map<number, number>();
+    const directStackSlotTarget = new Map<number, number>();
+    const skipStoreIds = new Set<number>();
+    const intTempProducers = new Set<number>();
+    const regTempIds = new Set<number>();
+    const registerHomedValues = new Set<number>();
+
+    const allLastUse = new Map<number, number>();
+    const allUseCount = new Map<number, number>();
+    const candIntLoadAll = new Map<number, number>();
+    const candGprLoadAll = new Map<number, number>();
+    const candXmmLoadAll = new Map<number, number>();
+    const candIntConstAll = new Map<number, number>();
+    const candIntTempAll = new Set<number>();
+    // Track per-value integer-add depth (0 for 32-bit/safe-int seeds, <= 2 for
+    // chained +/- so intermediate sums stay well within +/-2^50 < 2^53).
+    const intAddDepth = new Map<number, number>();
+    // Track per-block aliased load storage keys and max lastUse for store fusion.
+    const blockAliasedLoads = new Map<
+      number,
+      { readonly id: number; readonly key: number }[]
+    >();
+    let compactCount = 0;
     for (const block of fn.blocks) {
       if (block === undefined) throw "block invariant";
-      lastUse.clear();
-      useCount.clear();
+      const aliasedList: { readonly id: number; readonly key: number }[] = [];
+      blockAliasedLoads.set(block.id, aliasedList);
       for (let i = 0; i < block.instructions.length; i++) {
         const op = block.instructions[i];
         if (op === undefined) throw "instruction invariant";
+        const id = instructionResult(op);
+        if (id !== undefined) {
+          const dense = valueIds.intern(id);
+          if (dense >= compactCount) compactCount = dense + 1;
+        }
         visitInstructionOperands(op, (operand) => {
-          lastUse.set(operand, i);
-          useCount.set(operand, (useCount.get(operand) ?? 0) + 1);
+          allLastUse.set(operand, i);
+          allUseCount.set(operand, (allUseCount.get(operand) ?? 0) + 1);
         });
       }
       visitTerminatorOperands(block.terminator, (operand) => {
-        lastUse.set(operand, block.instructions.length);
-        useCount.set(operand, (useCount.get(operand) ?? 0) + 1);
+        allLastUse.set(operand, block.instructions.length);
+        allUseCount.set(operand, (allUseCount.get(operand) ?? 0) + 1);
       });
-      if (usedIntRegs.length > 0) {
-        candIntLoad.clear();
-        candIntConst.clear();
-        loadNeedsStack.clear();
-        constNeedsStack.clear();
-        for (let i = 0; i < block.instructions.length; i++) {
-          const op = block.instructions[i];
-          if (op === undefined) throw "instruction invariant";
-          if (op.kind === "load") {
-            const reg = slotReg[op.slot] ?? -1;
-            if (reg >= 0 && isAliasedLoad(op.id)) {
-              candIntLoad.set(op.id, reg);
-              intRegOf.set(op.id, reg);
-            }
-          } else if (op.kind === "constant") {
-            const val = op.value;
-            if (
-              typeof val === "number" &&
-              Number.isSafeInteger(val) &&
-              (val !== 0 || 1 / val > 0) &&
-              Math.abs(val) <= maxSafeIntRegBound
-            ) {
-              candIntConst.set(op.id, val);
-              intConstOf.set(op.id, val);
-            }
+      for (let i = 0; i < block.instructions.length; i++) {
+        const op = block.instructions[i];
+        if (op === undefined) throw "instruction invariant";
+        if (op.kind === "load" && isAliasedLoad(op.id)) {
+          aliasedList.push({ id: op.id, key: slotStorage[op.slot] ?? 0 });
+          const ir = slotIntReg[op.slot] ?? -1;
+          const gr = slotGprReg[op.slot] ?? -1;
+          const xr = slotXmmReg[op.slot] ?? -1;
+          if (ir >= 0) {
+            candIntLoadAll.set(op.id, ir);
+            intRegOf.set(op.id, ir);
+            intAddDepth.set(op.id, 0);
+          } else if (gr >= 0) {
+            candGprLoadAll.set(op.id, gr);
+            gprRegOf.set(op.id, gr);
+          } else if (xr >= 0) {
+            candXmmLoadAll.set(op.id, xr);
+            xmmRegOf.set(op.id, xr);
+          }
+        } else if (op.kind === "constant") {
+          const val = op.value;
+          if (
+            typeof val === "number" &&
+            Number.isSafeInteger(val) &&
+            (val !== 0 || 1 / val > 0) &&
+            Math.abs(val) <= maxSafeIntRegBound
+          ) {
+            candIntConstAll.set(op.id, val);
+            intConstOf.set(op.id, val);
+            intAddDepth.set(op.id, 0);
           }
         }
-        if (candIntLoad.size > 0 || candIntConst.size > 0) {
-          for (let i = 0; i < block.instructions.length; i++) {
-            const op = block.instructions[i];
-            if (op === undefined) throw "instruction invariant";
-            if (op.kind === "binary" && isFusableIntBinaryOp(op.operator)) {
-              const nextOp = block.instructions[i + 1];
-              if (
-                nextOp !== undefined &&
-                nextOp.kind === "store" &&
-                nextOp.value === op.id &&
-                (slotReg[nextOp.slot] ?? -1) >= 0 &&
-                useCount.get(op.id) === 1 &&
-                (candIntLoad.has(op.left) || candIntConst.has(op.left)) &&
-                (candIntLoad.has(op.right) || candIntConst.has(op.right))
-              ) {
-                fusedIntStoreTarget.set(op.id, nextOp.slot);
-                skipStoreIds.add(op.id);
-              }
+      }
+    }
+    // Helper: can instruction `i` write directly into `targetSlot` and skip its
+    // single-use `store` at `j > i`?
+    function canFuseStoreAt(
+      block: Block,
+      i: number,
+      j: number,
+      targetSlot: number,
+    ): boolean {
+      if (j <= i || j >= block.instructions.length) return false;
+      const storeOp = block.instructions[j];
+      if (storeOp === undefined || storeOp.kind !== "store") return false;
+      if (storeOp.slot !== targetSlot) return false;
+      if (j === i + 1) return true;
+      if (block.exception !== undefined) return false;
+      const targetKey = slotStorage[targetSlot] ?? 0;
+      const aliasedList = blockAliasedLoads.get(block.id);
+      if (aliasedList !== undefined) {
+        for (const entry of aliasedList) {
+          if (
+            entry !== undefined &&
+            entry.key === targetKey &&
+            (allLastUse.get(entry.id) ?? -1) > i
+          )
+            return false;
+        }
+      }
+      for (let k = i + 1; k < j; k++) {
+        const mid = block.instructions[k];
+        if (mid === undefined || !isSafeBetweenFusedStore(mid)) return false;
+        if (
+          (mid.kind === "load" || mid.kind === "store") &&
+          (slotStorage[mid.slot] ?? 0) === targetKey
+        )
+          return false;
+      }
+      return true;
+    }
+    // Pass 1: identify block-local unboxed integer temporary candidates (e.g.
+    // `i - 1`, `i + 1`, bitwise chains, lengths, in-bounds code-unit loads)
+    // and non-adjacent direct-to-slot fusions.
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "block invariant";
+      const localIntTemps: number[] = [];
+      for (let i = 0; i < block.instructions.length; i++) {
+        const op = block.instructions[i];
+        if (op === undefined) throw "instruction invariant";
+        const id = instructionResult(op);
+        if (id === undefined) continue;
+        // Check single-use direct store fusion first.
+        const singleUse = allUseCount.get(id) === 1;
+        const j = singleUse ? (allLastUse.get(id) ?? -1) : -1;
+        const storeOp =
+          j > i && j < block.instructions.length
+            ? block.instructions[j]
+            : undefined;
+        if (
+          storeOp !== undefined &&
+          storeOp.kind === "store" &&
+          storeOp.value === id &&
+          canFuseStoreAt(block, i, j, storeOp.slot)
+        ) {
+          const dstInt = slotIntReg[storeOp.slot] ?? -1;
+          const dstXmm = slotXmmReg[storeOp.slot] ?? -1;
+          const dstGpr = slotGprReg[storeOp.slot] ?? -1;
+          if (dstInt >= 0) {
+            const intProducer =
+              (op.kind === "binary" &&
+                isFusableIntBinaryOp(op.operator) &&
+                (candIntLoadAll.has(op.left) ||
+                  candIntConstAll.has(op.left) ||
+                  candIntTempAll.has(op.left)) &&
+                (candIntLoadAll.has(op.right) ||
+                  candIntConstAll.has(op.right) ||
+                  candIntTempAll.has(op.right))) ||
+              (op.kind === "unary" &&
+                (op.operator === "~" || op.operator === "uint32") &&
+                (candIntLoadAll.has(op.operand) ||
+                  candIntConstAll.has(op.operand) ||
+                  candIntTempAll.has(op.operand))) ||
+              (op.kind === "unary" && op.operator === "boolean-number") ||
+              (host !== undefined &&
+                (op.kind === "array-length" ||
+                  op.kind === "string-length" ||
+                  op.kind === "reference-vector-length" ||
+                  (op.kind === "string-code-unit" && op.inBounds === true) ||
+                  isIntArrayElementOp(op)));
+            if (intProducer) {
+              fusedIntStoreTarget.set(id, storeOp.slot);
+              skipStoreIds.add(id);
+              continue;
             }
+          } else if (dstXmm >= 0) {
+            if (isXmmProducerOp(op, types.get(id))) {
+              fusedXmmStoreTarget.set(id, storeOp.slot);
+              skipStoreIds.add(id);
+              continue;
+            }
+          } else if (dstGpr >= 0) {
+            if (isGprProducerOp(op, types.get(id))) {
+              fusedGprStoreTarget.set(id, storeOp.slot);
+              skipStoreIds.add(id);
+              continue;
+            }
+          } else if (isPureDirectStoreOp(op)) {
+            directStackSlotTarget.set(id, storeOp.slot);
+            continue;
           }
-          const markNeedsStack = (operand: number): void => {
-            if (candIntLoad.has(operand)) loadNeedsStack.add(operand);
-            if (candIntConst.has(operand)) constNeedsStack.add(operand);
+        }
+        // Check if `op` can be a block-local unboxed int64 temporary in rsi/rdi.
+        if ((allUseCount.get(id) ?? 0) === 0) continue;
+        if (op.kind === "binary" && isIntBitwiseOp(op.operator)) {
+          if (
+            (candIntLoadAll.has(op.left) ||
+              candIntConstAll.has(op.left) ||
+              candIntTempAll.has(op.left)) &&
+            (candIntLoadAll.has(op.right) ||
+              candIntConstAll.has(op.right) ||
+              candIntTempAll.has(op.right))
+          ) {
+            candIntTempAll.add(id);
+            intAddDepth.set(id, 0);
+            localIntTemps.push(id);
+          }
+        } else if (
+          op.kind === "binary" &&
+          (op.operator === "+" || op.operator === "-")
+        ) {
+          const ld = intAddDepth.get(op.left);
+          const rd = intAddDepth.get(op.right);
+          if (ld !== undefined && rd !== undefined && ld <= 1 && rd <= 1) {
+            candIntTempAll.add(id);
+            intAddDepth.set(id, Math.max(ld, rd) + 1);
+            localIntTemps.push(id);
+          }
+        } else if (
+          op.kind === "unary" &&
+          (op.operator === "~" || op.operator === "uint32") &&
+          (candIntLoadAll.has(op.operand) ||
+            candIntConstAll.has(op.operand) ||
+            candIntTempAll.has(op.operand))
+        ) {
+          candIntTempAll.add(id);
+          intAddDepth.set(id, 0);
+          localIntTemps.push(id);
+        } else if (op.kind === "unary" && op.operator === "boolean-number") {
+          candIntTempAll.add(id);
+          intAddDepth.set(id, 0);
+          localIntTemps.push(id);
+        } else if (
+          host !== undefined &&
+          (op.kind === "array-length" ||
+            op.kind === "string-length" ||
+            op.kind === "reference-vector-length" ||
+            (op.kind === "string-code-unit" && op.inBounds === true) ||
+            isIntArrayElementOp(op))
+        ) {
+          candIntTempAll.add(id);
+          intAddDepth.set(id, 0);
+          localIntTemps.push(id);
+        }
+      }
+      // Prune any `candIntTempAll` value consumed by a non-int operation
+      // (repeat until stable in this block).
+      if (localIntTemps.length > 0) {
+        let changed = true;
+        while (changed) {
+          changed = false;
+          const reject = (operand: number): void => {
+            if (candIntTempAll.delete(operand)) {
+              intAddDepth.delete(operand);
+              changed = true;
+            }
           };
           for (let i = 0; i < block.instructions.length; i++) {
             const op = block.instructions[i];
-            if (op === undefined) throw "instruction invariant";
+            if (op === undefined) continue;
             if (op.kind === "store") {
-              if ((slotReg[op.slot] ?? -1) < 0 && candIntConst.has(op.value))
-                constNeedsStack.add(op.value);
+              if (
+                (slotIntReg[op.slot] ?? -1) < 0 &&
+                (slotXmmReg[op.slot] ?? -1) < 0
+              )
+                reject(op.value);
               continue;
             }
             if (op.kind === "binary") {
               const leftInt =
-                candIntLoad.has(op.left) || candIntConst.has(op.left);
+                candIntLoadAll.has(op.left) ||
+                candIntConstAll.has(op.left) ||
+                candIntTempAll.has(op.left);
               const rightInt =
-                candIntLoad.has(op.right) || candIntConst.has(op.right);
-              const hasReg =
-                candIntLoad.has(op.left) || candIntLoad.has(op.right);
-              if (
+                candIntLoadAll.has(op.right) ||
+                candIntConstAll.has(op.right) ||
+                candIntTempAll.has(op.right);
+              const keepAsInt =
                 fusedIntStoreTarget.has(op.id) ||
+                candIntTempAll.has(op.id) ||
+                (leftInt &&
+                  rightInt &&
+                  (isIntCompareOp(op.operator) || isIntBitwiseOp(op.operator)));
+              if (!keepAsInt) {
+                reject(op.left);
+                reject(op.right);
+              }
+              continue;
+            }
+            if (op.kind === "unary") {
+              if (!(
+                (op.operator === "~" || op.operator === "uint32") &&
+                (fusedIntStoreTarget.has(op.id) || candIntTempAll.has(op.id))
+              ))
+                reject(op.operand);
+              continue;
+            }
+            if (op.kind === "word64-from-number") continue;
+            visitInstructionOperands(op, (operand) => {
+              if (!isIndexOperandOp(op, operand)) reject(operand);
+            });
+          }
+          visitTerminatorOperands(block.terminator, reject);
+          // Also cancel any fusedIntStoreTarget whose operand was pruned.
+          for (let i = 0; i < block.instructions.length; i++) {
+            const op = block.instructions[i];
+            if (op === undefined) continue;
+            const id = instructionResult(op);
+            if (id === undefined) continue;
+            if (fusedIntStoreTarget.has(id)) {
+              let ok = true;
+              if (op.kind === "binary") {
+                ok =
+                  (candIntLoadAll.has(op.left) ||
+                    candIntConstAll.has(op.left) ||
+                    candIntTempAll.has(op.left)) &&
+                  (candIntLoadAll.has(op.right) ||
+                    candIntConstAll.has(op.right) ||
+                    candIntTempAll.has(op.right));
+              } else if (
+                op.kind === "unary" &&
+                (op.operator === "~" || op.operator === "uint32")
+              ) {
+                ok =
+                  candIntLoadAll.has(op.operand) ||
+                  candIntConstAll.has(op.operand) ||
+                  candIntTempAll.has(op.operand);
+              }
+              if (!ok) {
+                fusedIntStoreTarget.delete(id);
+                skipStoreIds.delete(id);
+                changed = true;
+              }
+            }
+            if (candIntTempAll.has(id)) {
+              let ok = true;
+              if (op.kind === "binary") {
+                ok =
+                  (candIntLoadAll.has(op.left) ||
+                    candIntConstAll.has(op.left) ||
+                    candIntTempAll.has(op.left)) &&
+                  (candIntLoadAll.has(op.right) ||
+                    candIntConstAll.has(op.right) ||
+                    candIntTempAll.has(op.right));
+              } else if (
+                op.kind === "unary" &&
+                (op.operator === "~" || op.operator === "uint32")
+              ) {
+                ok =
+                  candIntLoadAll.has(op.operand) ||
+                  candIntConstAll.has(op.operand) ||
+                  candIntTempAll.has(op.operand);
+              }
+              if (!ok) reject(id);
+            }
+          }
+        }
+      }
+    }
+    // Pass 2: check which values have any consumer that cannot accept an XMM or
+    // GPR operand, then run shared `x64PlanTemporaryRegisters`.
+    const xmmUnsupportedConsumer = new Set<number>();
+    const gprUnsupportedConsumer = new Set<number>();
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "block invariant";
+      for (const op of block.instructions) {
+        if (op === undefined) continue;
+        // XMM consumer check
+        switch (op.kind) {
+          case "store":
+          case "unary":
+          case "binary":
+          case "optional-wrap":
+          case "optional-present":
+          case "optional-value":
+          case "optional-value-or":
+          case "word64-from-number":
+            break;
+          case "array-write":
+          case "array-store":
+            xmmUnsupportedConsumer.add(op.array);
+            break;
+          case "bytes-store":
+            xmmUnsupportedConsumer.add(op.array);
+            xmmUnsupportedConsumer.add(op.littleEndian);
+            break;
+          case "general-wrap":
+            if (types.get(op.value) !== "number")
+              xmmUnsupportedConsumer.add(op.value);
+            break;
+          case "element-load":
+            xmmUnsupportedConsumer.add(op.object);
+            if (op.cachedStorage !== undefined)
+              xmmUnsupportedConsumer.add(op.cachedStorage);
+            break;
+          case "element-store":
+            xmmUnsupportedConsumer.add(op.object);
+            xmmUnsupportedConsumer.add(op.value);
+            if (op.cachedStorage !== undefined)
+              xmmUnsupportedConsumer.add(op.cachedStorage);
+            break;
+          case "call": {
+            const inlinedList =
+              op.environment === undefined &&
+              (listReadModes[op.target] === 1 ||
+                listReadModes[op.target] === 2 ||
+                listWriteUnchecked[op.target] === 1);
+            const args = argumentsByFunction[op.target];
+            for (let a = 0; a < op.arguments.length; a++) {
+              const argId = op.arguments[a];
+              if (argId === undefined) continue;
+              if (inlinedList && a === 2) continue;
+              const arg = args?.[a];
+              const isSlotXmm = candXmmLoadAll.has(argId);
+              if (!(
+                isSlotXmm &&
+                arg !== undefined &&
+                (arg.kind === "float" ||
+                  (arg.kind === "stack" && scalarByteLength(arg.type) === 8))
+              ))
+                xmmUnsupportedConsumer.add(argId);
+            }
+            if (op.receiver !== undefined)
+              xmmUnsupportedConsumer.add(op.receiver);
+            break;
+          }
+          case "call-indirect": {
+            xmmUnsupportedConsumer.add(op.callee);
+            const args = argumentsByFunction[op.target];
+            for (let a = 0; a < op.arguments.length; a++) {
+              const argId = op.arguments[a];
+              if (argId === undefined) continue;
+              const arg = args?.[a];
+              const isSlotXmm = candXmmLoadAll.has(argId);
+              if (!(
+                isSlotXmm &&
+                arg !== undefined &&
+                (arg.kind === "float" ||
+                  (arg.kind === "stack" && scalarByteLength(arg.type) === 8))
+              ))
+                xmmUnsupportedConsumer.add(argId);
+            }
+            if (op.receiver !== undefined)
+              xmmUnsupportedConsumer.add(op.receiver);
+            break;
+          }
+          default:
+            visitInstructionOperands(op, (operand) => {
+              if (!isIndexOperandOp(op, operand))
+                xmmUnsupportedConsumer.add(operand);
+            });
+            break;
+        }
+        // GPR consumer check
+        switch (op.kind) {
+          case "store":
+          case "reference-wrap":
+          case "reference-value":
+          case "string-reference":
+          case "reference-string":
+          case "primitive-wrap":
+          case "primitive-reference":
+          case "string-wrap":
+          case "string-value":
+          case "string-present":
+          case "string-two-byte":
+          case "string-flat":
+          case "string-length":
+          case "string-index-cached":
+          case "array-length":
+          case "array-byte-length":
+          case "reference-vector-is":
+          case "reference-vector-length":
+          case "word64-to-number":
+          case "word64-binary":
+          case "word64-unary":
+          case "word64-part":
+          case "record-read":
+          case "record-has":
+            break;
+          case "unary": {
+            const t = types.get(op.operand);
+            if (t === "general" || t === "optional-boolean")
+              gprUnsupportedConsumer.add(op.operand);
+            break;
+          }
+          case "binary": {
+            const lt = types.get(op.left);
+            if (lt === "string" || lt === "optional-string") {
+              gprUnsupportedConsumer.add(op.left);
+              gprUnsupportedConsumer.add(op.right);
+            }
+            break;
+          }
+          case "array-element":
+          case "array-read":
+          case "array-valid":
+          case "array-word64-element":
+            gprUnsupportedConsumer.add(op.index);
+            break;
+          case "array-write":
+          case "array-store":
+            gprUnsupportedConsumer.add(op.index);
+            gprUnsupportedConsumer.add(op.value);
+            break;
+          case "array-word64-store":
+            gprUnsupportedConsumer.add(op.index);
+            break;
+          case "bytes-load":
+            gprUnsupportedConsumer.add(op.offset);
+            break;
+          case "bytes-store":
+            gprUnsupportedConsumer.add(op.offset);
+            gprUnsupportedConsumer.add(op.value);
+            break;
+          case "string-code-unit":
+            gprUnsupportedConsumer.add(op.index);
+            break;
+          case "string-index-cache":
+            gprUnsupportedConsumer.add(op.value);
+            break;
+          case "record-slot-read":
+            gprUnsupportedConsumer.add(op.index);
+            break;
+          case "record-slot-write":
+            gprUnsupportedConsumer.add(op.index);
+            gprUnsupportedConsumer.add(op.value);
+            break;
+          case "reference-vector-read":
+            gprUnsupportedConsumer.add(op.index);
+            break;
+          case "reference-vector-write":
+            gprUnsupportedConsumer.add(op.index);
+            break;
+          case "general-wrap": {
+            const wt = types.get(op.value);
+            if (wt === undefined || scalarByteLength(wt) !== 8)
+              gprUnsupportedConsumer.add(op.value);
+            break;
+          }
+          case "call": {
+            const args = argumentsByFunction[op.target];
+            const mode =
+              op.environment === undefined
+                ? (listReadModes[op.target] ?? 0)
+                : 0;
+            const uncheckedWrite =
+              op.environment === undefined &&
+              (listWriteUnchecked[op.target] ?? 0) === 1;
+            const vecHdr =
+              op.environment === undefined &&
+              ((listVectorHeaders[op.target] ?? 0) > 0 ||
+                (listLengthHeaders[op.target] ?? 0) > 0);
+            for (let a = 0; a < op.arguments.length; a++) {
+              const argId = op.arguments[a];
+              if (argId === undefined) continue;
+              if (mode === 1 && a === 0) continue;
+              if (uncheckedWrite && (a === 0 || a === 3)) continue;
+              if (vecHdr && a === 0) continue;
+              const arg = args?.[a];
+              const isSlotGpr = candGprLoadAll.has(argId);
+              if (!(
+                isSlotGpr &&
+                arg !== undefined &&
+                arg.kind !== "float" &&
+                scalarByteLength(arg.type) === 8
+              ))
+                gprUnsupportedConsumer.add(argId);
+            }
+            if (op.receiver !== undefined)
+              gprUnsupportedConsumer.add(op.receiver);
+            break;
+          }
+          case "call-indirect": {
+            const args = argumentsByFunction[op.target];
+            for (let a = 0; a < op.arguments.length; a++) {
+              const argId = op.arguments[a];
+              if (argId === undefined) continue;
+              const arg = args?.[a];
+              const isSlotGpr = candGprLoadAll.has(argId);
+              if (!(
+                isSlotGpr &&
+                arg !== undefined &&
+                arg.kind !== "float" &&
+                scalarByteLength(arg.type) === 8
+              ))
+                gprUnsupportedConsumer.add(argId);
+            }
+            if (op.receiver !== undefined)
+              gprUnsupportedConsumer.add(op.receiver);
+            break;
+          }
+          default:
+            visitInstructionOperands(op, (operand) => {
+              gprUnsupportedConsumer.add(operand);
+            });
+            break;
+        }
+      }
+      const term = block.terminator;
+      if (term.kind !== "return") {
+        visitTerminatorOperands(term, (operand) => {
+          xmmUnsupportedConsumer.add(operand);
+        });
+      }
+      if (
+        term.kind !== "return" &&
+        term.kind !== "branch" &&
+        term.kind !== "record" &&
+        term.kind !== "record-cell"
+      ) {
+        visitTerminatorOperands(term, (operand) => {
+          gprUnsupportedConsumer.add(operand);
+        });
+      }
+    }
+    // Build candidate vector for shared `x64PlanTemporaryRegisters`.
+    const tempCandidates = new Uint8Array(compactCount);
+    const isIntTempCandidate = new Uint8Array(compactCount);
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "block invariant";
+      for (const op of block.instructions) {
+        if (op === undefined) continue;
+        const id = instructionResult(op);
+        if (id === undefined) continue;
+        if (
+          (allUseCount.get(id) ?? 0) === 0 ||
+          candIntLoadAll.has(id) ||
+          candGprLoadAll.has(id) ||
+          candXmmLoadAll.has(id) ||
+          candIntConstAll.has(id) ||
+          (op.kind === "load" && isAliasedLoad(id)) ||
+          fusedIntStoreTarget.has(id) ||
+          fusedXmmStoreTarget.has(id) ||
+          fusedGprStoreTarget.has(id) ||
+          directStackSlotTarget.has(id)
+        )
+          continue;
+        const compact = valueIds.lookup(id);
+        if (compact < 0 || compact >= compactCount) continue;
+        const type = types.get(id);
+        if (candIntTempAll.has(id)) {
+          tempCandidates[compact] = 2;
+          isIntTempCandidate[compact] = 1;
+        } else if (
+          (type === "number" || type === "optional-number") &&
+          isXmmProducerOp(op, type) &&
+          !xmmUnsupportedConsumer.has(id)
+        ) {
+          tempCandidates[compact] = 1;
+        } else if (
+          (type === "boolean" ||
+            type === "word64" ||
+            isSingleWordRefType(type)) &&
+          isGprProducerOp(op, type) &&
+          !gprUnsupportedConsumer.has(id)
+        ) {
+          tempCandidates[compact] = 2;
+        }
+      }
+    }
+    const plannedTemps =
+      compactCount > 0
+        ? x64PlanTemporaryRegisters(
+            fn,
+            tempCandidates,
+            floatSlotCount,
+            inlineListNoCall,
+            types,
+            valueIds,
+          )
+        : undefined;
+    if (plannedTemps !== undefined) {
+      for (const block of fn.blocks) {
+        if (block === undefined) throw "block invariant";
+        for (const op of block.instructions) {
+          if (op === undefined) continue;
+          const id = instructionResult(op);
+          if (id === undefined) continue;
+          const compact = valueIds.lookup(id);
+          if (compact < 0 || compact >= plannedTemps.length) continue;
+          const reg = plannedTemps[compact] ?? 0;
+          if (reg === 0) continue;
+          if (reg >= 32) {
+            const gprIndex = reg - 32;
+            if (isIntTempCandidate[compact] === 1) {
+              intRegOf.set(id, gprIndex);
+              intTempProducers.add(id);
+              regTempIds.add(id);
+            } else {
+              gprRegOf.set(id, gprIndex);
+              regTempIds.add(id);
+              registerHomedValues.add(id);
+            }
+          } else {
+            xmmRegOf.set(id, reg);
+            regTempIds.add(id);
+          }
+        }
+      }
+    }
+    // Cascade-demote any intTempProducer or fusedIntStoreTarget whose
+    // candIntTemp operand did not receive a volatile GPR register, or whose
+    // consumers became non-int after a downstream demotion (fixpoint).
+    if (candIntTempAll.size > 0) {
+      let demoted = true;
+      const demoteIntTemp = (operand: number): void => {
+        if (intTempProducers.delete(operand)) {
+          intRegOf.delete(operand);
+          regTempIds.delete(operand);
+          demoted = true;
+        }
+      };
+      while (demoted) {
+        demoted = false;
+        for (const block of fn.blocks) {
+          if (block === undefined) continue;
+          for (const op of block.instructions) {
+            if (op === undefined) continue;
+            const id = instructionResult(op);
+            if (id !== undefined) {
+              if (intTempProducers.has(id)) {
+                let ok = true;
+                if (op.kind === "binary") {
+                  ok =
+                    (intRegOf.has(op.left) || intConstOf.has(op.left)) &&
+                    (intRegOf.has(op.right) || intConstOf.has(op.right));
+                } else if (
+                  op.kind === "unary" &&
+                  (op.operator === "~" || op.operator === "uint32")
+                ) {
+                  ok = intRegOf.has(op.operand) || intConstOf.has(op.operand);
+                }
+                if (!ok) demoteIntTemp(id);
+              } else if (fusedIntStoreTarget.has(id)) {
+                let ok = true;
+                if (op.kind === "binary") {
+                  ok =
+                    (intRegOf.has(op.left) || intConstOf.has(op.left)) &&
+                    (intRegOf.has(op.right) || intConstOf.has(op.right));
+                } else if (
+                  op.kind === "unary" &&
+                  (op.operator === "~" || op.operator === "uint32")
+                ) {
+                  ok = intRegOf.has(op.operand) || intConstOf.has(op.operand);
+                }
+                if (!ok) {
+                  fusedIntStoreTarget.delete(id);
+                  skipStoreIds.delete(id);
+                  demoted = true;
+                }
+              }
+            }
+            if (op.kind === "store") {
+              if (
+                (slotIntReg[op.slot] ?? -1) < 0 &&
+                (slotXmmReg[op.slot] ?? -1) < 0
+              )
+                demoteIntTemp(op.value);
+              continue;
+            }
+            if (op.kind === "binary") {
+              const leftInt = intRegOf.has(op.left) || intConstOf.has(op.left);
+              const rightInt =
+                intRegOf.has(op.right) || intConstOf.has(op.right);
+              const hasReg = intRegOf.has(op.left) || intRegOf.has(op.right);
+              if (!(
+                fusedIntStoreTarget.has(op.id) ||
+                intTempProducers.has(op.id) ||
                 (hasReg &&
                   leftInt &&
                   rightInt &&
                   (isIntCompareOp(op.operator) || isIntBitwiseOp(op.operator)))
-              )
-                continue;
-              markNeedsStack(op.left);
-              markNeedsStack(op.right);
+              )) {
+                demoteIntTemp(op.left);
+                demoteIntTemp(op.right);
+              }
               continue;
             }
-            if (
-              op.kind === "array-element" ||
-              op.kind === "array-read" ||
-              op.kind === "array-valid" ||
-              op.kind === "string-code-unit" ||
-              op.kind === "reference-vector-read" ||
-              op.kind === "record-slot-read"
-            ) {
-              visitInstructionOperands(op, (operand) => {
-                if (operand !== op.index || candIntConst.has(operand))
-                  markNeedsStack(operand);
-              });
+            if (op.kind === "unary") {
+              if (!(
+                (op.operator === "~" || op.operator === "uint32") &&
+                (fusedIntStoreTarget.has(op.id) || intTempProducers.has(op.id))
+              ))
+                demoteIntTemp(op.operand);
               continue;
             }
-            if (
-              op.kind === "array-write" ||
-              op.kind === "array-store" ||
-              op.kind === "reference-vector-write" ||
-              op.kind === "record-slot-write"
-            ) {
-              if (candIntConst.has(op.index)) constNeedsStack.add(op.index);
-              markNeedsStack(op.value);
-              if (op.kind === "array-write" || op.kind === "array-store")
-                markNeedsStack(op.array);
-              else if (op.kind === "reference-vector-write")
-                markNeedsStack(op.vector);
-              else markNeedsStack(op.object);
-              continue;
-            }
-            visitInstructionOperands(op, markNeedsStack);
+            if (op.kind === "word64-from-number") continue;
+            visitInstructionOperands(op, (operand) => {
+              if (!isIndexOperandOp(op, operand)) demoteIntTemp(operand);
+            });
           }
-          visitTerminatorOperands(block.terminator, markNeedsStack);
-          for (const [id] of candIntLoad) {
-            if (!loadNeedsStack.has(id)) elidedIntLoad.add(id);
-          }
-          for (const [id] of candIntConst) {
-            if (!constNeedsStack.has(id) && (useCount.get(id) ?? 0) > 0)
-              elidedIntConst.add(id);
-          }
+          visitTerminatorOperands(block.terminator, demoteIntTemp);
         }
       }
+    }
+    for (const [id] of fusedGprStoreTarget) {
+      registerHomedValues.add(id);
+    }
+    // Pass 3: finalize which int loads/consts and xmm/gpr slot loads can elide
+    // their stack homes completely.
+    const loadNeedsStack = new Set<number>();
+    const constNeedsStack = new Set<number>();
+    const markIntNeedsStack = (operand: number): void => {
+      if (candIntLoadAll.has(operand)) loadNeedsStack.add(operand);
+      if (candIntConstAll.has(operand)) constNeedsStack.add(operand);
+    };
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "block invariant";
+      for (const op of block.instructions) {
+        if (op === undefined) continue;
+        if (op.kind === "store") {
+          if (
+            (slotIntReg[op.slot] ?? -1) < 0 &&
+            (slotXmmReg[op.slot] ?? -1) < 0 &&
+            candIntConstAll.has(op.value)
+          )
+            constNeedsStack.add(op.value);
+          continue;
+        }
+        if (op.kind === "binary") {
+          const leftInt = intRegOf.has(op.left) || intConstOf.has(op.left);
+          const rightInt = intRegOf.has(op.right) || intConstOf.has(op.right);
+          const hasReg = intRegOf.has(op.left) || intRegOf.has(op.right);
+          if (
+            fusedIntStoreTarget.has(op.id) ||
+            intTempProducers.has(op.id) ||
+            (hasReg &&
+              leftInt &&
+              rightInt &&
+              (isIntCompareOp(op.operator) || isIntBitwiseOp(op.operator)))
+          )
+            continue;
+          markIntNeedsStack(op.left);
+          markIntNeedsStack(op.right);
+          continue;
+        }
+        if (op.kind === "unary") {
+          if (
+            (op.operator === "~" || op.operator === "uint32") &&
+            (fusedIntStoreTarget.has(op.id) || intTempProducers.has(op.id))
+          )
+            continue;
+          markIntNeedsStack(op.operand);
+          continue;
+        }
+        if (op.kind === "word64-from-number") {
+          if (candIntConstAll.has(op.value)) constNeedsStack.add(op.value);
+          continue;
+        }
+        if (op.kind === "call" || op.kind === "call-indirect") {
+          const inlinedList =
+            op.kind === "call" &&
+            op.environment === undefined &&
+            (listReadModes[op.target] === 1 ||
+              listReadModes[op.target] === 2 ||
+              listWriteUnchecked[op.target] === 1);
+          const args = argumentsByFunction[op.target];
+          for (let a = 0; a < op.arguments.length; a++) {
+            const argId = op.arguments[a];
+            if (argId === undefined) continue;
+            if (inlinedList && a === 2) {
+              if (candIntConstAll.has(argId)) constNeedsStack.add(argId);
+              continue;
+            }
+            const arg = args?.[a];
+            if (
+              candIntLoadAll.has(argId) &&
+              arg !== undefined &&
+              arg.kind === "float"
+            )
+              continue;
+            markIntNeedsStack(argId);
+          }
+          if (op.receiver !== undefined) markIntNeedsStack(op.receiver);
+          if (op.kind === "call-indirect") markIntNeedsStack(op.callee);
+          continue;
+        }
+        visitInstructionOperands(op, (operand) => {
+          if (isIndexOperandOp(op, operand)) {
+            if (candIntConstAll.has(operand)) constNeedsStack.add(operand);
+          } else {
+            markIntNeedsStack(operand);
+          }
+        });
+      }
+      visitTerminatorOperands(block.terminator, markIntNeedsStack);
+    }
+    for (const [id] of candIntLoadAll) {
+      if (!loadNeedsStack.has(id)) elidedIntLoad.add(id);
+    }
+    for (const [id] of candIntConstAll) {
+      if (
+        !constNeedsStack.has(id) &&
+        !fusedXmmStoreTarget.has(id) &&
+        !fusedIntStoreTarget.has(id) &&
+        (allUseCount.get(id) ?? 0) > 0
+      )
+        elidedIntConst.add(id);
+    }
+    for (const [id] of candXmmLoadAll) {
+      if (!xmmUnsupportedConsumer.has(id)) elidedXmmLoad.add(id);
+    }
+    for (const [id] of candGprLoadAll) {
+      if (!gprUnsupportedConsumer.has(id)) {
+        elidedGprLoad.add(id);
+        registerHomedValues.add(id);
+      }
+    }
+    // Pass 4: allocate stack homes ONLY for values that still need one, reusing
+    // dead 16-byte homes strictly after their last use (`end < i`).
+    const homesBase = depth;
+    let homesDepth = depth;
+    const freeHomes: number[] = [];
+    const activeByEnd = new Map<number, number[]>();
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "block invariant";
       depth = homesBase;
       freeHomes.length = 0;
       activeByEnd.clear();
@@ -1215,16 +2143,9 @@ export function emitModule(
         const id = instructionResult(op);
         if (id !== undefined) {
           let directSlotOffset: number | undefined;
-          const nextOp = block.instructions[i + 1];
-          if (
-            nextOp !== undefined &&
-            nextOp.kind === "store" &&
-            nextOp.value === id &&
-            (slotReg[nextOp.slot] ?? -1) < 0 &&
-            useCount.get(id) === 1 &&
-            isPureDirectStoreOp(op)
-          ) {
-            const target = slots[nextOp.slot];
+          const directSlot = directStackSlotTarget.get(id);
+          if (directSlot !== undefined) {
+            const target = slots[directSlot];
             if (target !== undefined) {
               let overlapsOperand = false;
               if (op.kind !== "binary" && op.kind !== "unary") {
@@ -1238,12 +2159,19 @@ export function emitModule(
           if (
             elidedIntLoad.has(id) ||
             elidedIntConst.has(id) ||
-            fusedIntStoreTarget.has(id)
+            elidedGprLoad.has(id) ||
+            elidedXmmLoad.has(id) ||
+            fusedIntStoreTarget.has(id) ||
+            fusedXmmStoreTarget.has(id) ||
+            fusedGprStoreTarget.has(id) ||
+            regTempIds.has(id)
           ) {
-            // Lives solely in an integer register or immediate; needs no stack home.
+            // Lives solely in a register or immediate; needs no stack home.
           } else if (
             op.kind === "load" &&
-            (slotReg[op.slot] ?? -1) < 0 &&
+            (slotIntReg[op.slot] ?? -1) < 0 &&
+            (slotGprReg[op.slot] ?? -1) < 0 &&
+            (slotXmmReg[op.slot] ?? -1) < 0 &&
             isAliasedLoad(id)
           ) {
             const target = slots[op.slot];
@@ -1252,9 +2180,6 @@ export function emitModule(
           } else if (directSlotOffset !== undefined) {
             homes.set(id, directSlotOffset);
           } else {
-            // Every temporary home holds a complete two-word scalar (some ops
-            // use home(id) + 8 as scratch). Prefer the offset closest to RBP
-            // so hot temporaries stay within disp8 (-128..127).
             let offset: number;
             if (freeHomes.length > 0) {
               let best = 0;
@@ -1276,7 +2201,7 @@ export function emitModule(
               if (depth > homesDepth) homesDepth = depth;
             }
             homes.set(id, offset);
-            const end = lastUse.get(id) ?? i;
+            const end = allLastUse.get(id) ?? i;
             let bucket = activeByEnd.get(end);
             if (bucket === undefined) {
               bucket = [];
@@ -1376,7 +2301,9 @@ export function emitModule(
       const useAlternate =
         fnLabel + ":probe-alternate:" + String(instructionCount);
       const next = useAlternate + ":next";
-      emit({ op: "cmp", dst: frame(slot(arg)), src: imm(0) });
+      const gr = slotGprReg[arg] ?? -1;
+      if (gr >= 0) emit({ op: "test", dst: gpr(gr), src: gpr(gr) });
+      else emit({ op: "cmp", dst: frame(slot(arg)), src: imm(0) });
       branch(emit, "e", useAlternate);
       probes.interval(site.interval, ending);
       emit({ op: "jmp", target: label(next) });
@@ -1398,9 +2325,126 @@ export function emitModule(
       for (let offset = 0; offset < bytes; offset += 8)
         copy(emit, frame(from + offset), frame(to + offset));
     }
+    const r10 = gpr(10),
+      rdx = gpr(2),
+      r8 = gpr(8),
+      r9 = gpr(9);
+    const x0 = xmm(0);
+    const absent = bits(optionalNumberAbsentLow, optionalNumberAbsentHigh);
+    function floatOperand(id: number): FloatOperand {
+      const xr = xmmRegOf.get(id);
+      if (xr !== undefined) return xmm(xr);
+      return frame(home(id));
+    }
+    function gprOperand(id: number): Gpr<64> | Memory<64> {
+      const gr = gprRegOf.get(id);
+      if (gr !== undefined) return gpr(gr);
+      return frame(home(id));
+    }
+    function loadGpr(dst: Gpr<64>, id: number): void {
+      const gr = gprRegOf.get(id);
+      if (gr !== undefined) {
+        if (gr !== dst.index) emit({ op: "mov", dst, src: gpr(gr) });
+        return;
+      }
+      emit({ op: "mov", dst, src: frame(home(id)) });
+    }
+    function targetIntReg(id: number): number | undefined {
+      const fusedSlot = fusedIntStoreTarget.get(id);
+      if (fusedSlot !== undefined) {
+        const reg = slotIntReg[fusedSlot] ?? -1;
+        if (reg < 0) throw "x86-64 fused int target invariant";
+        return reg;
+      }
+      if (intTempProducers.has(id)) return intRegOf.get(id);
+      return undefined;
+    }
+    function targetXmmReg(id: number): number | undefined {
+      const fusedSlot = fusedXmmStoreTarget.get(id);
+      if (fusedSlot !== undefined) {
+        const reg = slotXmmReg[fusedSlot] ?? -1;
+        if (reg < 0) throw "x86-64 fused xmm target invariant";
+        return reg;
+      }
+      return xmmRegOf.get(id);
+    }
+    function targetGprReg(id: number): number | undefined {
+      const fusedSlot = fusedGprStoreTarget.get(id);
+      if (fusedSlot !== undefined) {
+        const reg = slotGprReg[fusedSlot] ?? -1;
+        if (reg < 0) throw "x86-64 fused gpr target invariant";
+        return reg;
+      }
+      return gprRegOf.get(id);
+    }
+    function floatTarget(id: number): FloatOperand {
+      const xr = targetXmmReg(id);
+      if (xr !== undefined) return xmm(xr);
+      return frame(home(id));
+    }
     function define(id: number, type: ScalarType): void {
       types.set(id, type);
+      const ir = targetIntReg(id);
+      if (ir !== undefined) {
+        if (ir !== 0) emit({ op: "mov", dst: gpr(ir), src: rax });
+        return;
+      }
+      const xr = targetXmmReg(id);
+      if (xr !== undefined) {
+        bitsFloat(emit, xmm(xr), rax);
+        return;
+      }
+      const gr = targetGprReg(id);
+      if (gr !== undefined) {
+        if (gr !== 0) emit({ op: "mov", dst: gpr(gr), src: rax });
+        return;
+      }
       emit({ op: "mov", dst: frame(home(id)), src: rax });
+    }
+    function defineXmm(id: number, type: ScalarType, src: Xmm = x0): void {
+      types.set(id, type);
+      const xr = targetXmmReg(id);
+      if (xr !== undefined) {
+        if (xr !== src.index) emit({ op: "movsd", dst: xmm(xr), src });
+        return;
+      }
+      emit({ op: "movsd", dst: frame(home(id)), src });
+    }
+    function defineIntFromRax(id: number): void {
+      types.set(id, "number");
+      const ir = targetIntReg(id);
+      if (ir !== undefined) {
+        if (ir !== 0) emit({ op: "mov", dst: gpr(ir), src: rax });
+        return;
+      }
+      const xr = targetXmmReg(id);
+      if (xr !== undefined) {
+        emit({ op: "cvtsi2sd", dst: xmm(xr), src: rax });
+        return;
+      }
+      emit({ op: "cvtsi2sd", dst: x0, src: rax });
+      emit({ op: "movsd", dst: frame(home(id)), src: x0 });
+    }
+    function publishValue(state: number, id: number, type: ScalarType): void {
+      const xr = xmmRegOf.get(id);
+      if (xr !== undefined) {
+        emit({ op: "mov", dst: scratch, src: frame(savedResult) });
+        emit({ op: "movsd", dst: mem(11, resultPayload), src: xmm(xr) });
+        emit({ op: "mov", dst: mem(11, 0), src: imm(state) });
+        emit({ op: "mov", dst: eax, src: imm(state) });
+        emit({ op: "jmp", target: label(done) });
+        return;
+      }
+      const gr = gprRegOf.get(id);
+      if (gr !== undefined) {
+        emit({ op: "mov", dst: scratch, src: frame(savedResult) });
+        emit({ op: "mov", dst: mem(11, resultPayload), src: gpr(gr) });
+        emit({ op: "mov", dst: mem(11, 0), src: imm(state) });
+        emit({ op: "mov", dst: eax, src: imm(state) });
+        emit({ op: "jmp", target: label(done) });
+        return;
+      }
+      publish(state, home(id), scalarByteLength(type));
     }
     function publish(state: number, from: number, bytes: number): void {
       emit({ op: "mov", dst: scratch, src: frame(savedResult) });
@@ -1487,12 +2531,6 @@ export function emitModule(
       });
     }
 
-    const r10 = gpr(10),
-      rdx = gpr(2),
-      r8 = gpr(8),
-      r9 = gpr(9);
-    const x0 = xmm(0);
-    const absent = bits(optionalNumberAbsentLow, optionalNumberAbsentHigh);
     function loadInt64Const(dst: Gpr<64>, value: number): void {
       if (value === 0) {
         emit({ op: "xor", dst: word(dst.index), src: word(dst.index) });
@@ -1513,18 +2551,40 @@ export function emitModule(
     ): void {
       const reg = intRegOf.get(id);
       if (reg !== undefined) {
-        emit({ op: "mov", dst, src: gpr(reg) });
+        if (reg !== dst.index) emit({ op: "mov", dst, src: gpr(reg) });
         return;
       }
-      exactInteger(emit, frame(home(id)), dst, invalid);
+      exactInteger(emit, floatOperand(id), dst, invalid);
     }
     function loadUncheckedIntIndex(id: number, dst: Gpr<64>): void {
       const reg = intRegOf.get(id);
       if (reg !== undefined) {
-        emit({ op: "mov", dst, src: gpr(reg) });
+        if (reg !== dst.index) emit({ op: "mov", dst, src: gpr(reg) });
         return;
       }
-      emit({ op: "cvttsd2si", dst, src: frame(home(id)) });
+      emit({ op: "cvttsd2si", dst, src: floatOperand(id) });
+    }
+    /** Resolves an unchecked integer index to a physical GPR: if already in
+     * `intRegOf`, returns it directly (0 instructions) for SIB addressing;
+     * otherwise converts into `fallback` (`r9`). */
+    function resolveUncheckedIndexReg(id: number, fallback: Gpr<64>): number {
+      const reg = intRegOf.get(id);
+      if (reg !== undefined) return reg;
+      emit({ op: "cvttsd2si", dst: fallback, src: floatOperand(id) });
+      return fallback.index;
+    }
+    /** Resolves a checked integer index to a physical GPR: if already in
+     * `intRegOf`, returns it directly (0 instructions); otherwise validates
+     * via `exactInteger` into `fallback` (`r9`). */
+    function resolveExactIndexReg(
+      id: number,
+      fallback: Gpr<64>,
+      invalid: string,
+    ): number {
+      const reg = intRegOf.get(id);
+      if (reg !== undefined) return reg;
+      exactInteger(emit, floatOperand(id), fallback, invalid);
+      return fallback.index;
     }
     function signedCompareCc(operator: string): Condition {
       switch (operator) {
@@ -1764,7 +2824,7 @@ export function emitModule(
           op.scriptArguments !== undefined &&
           scriptEntryCallees?.has(op.callee) === true
         )
-          emit({ op: "mov", dst: r9, src: frame(home(op.callee)) });
+          loadGpr(r9, op.callee);
         else {
           guardRecord(op.callee, functionRecord, trapLabel);
           emit({
@@ -1806,14 +2866,29 @@ export function emitModule(
         const arg = args[i],
           id = op.arguments[i];
         if (arg === undefined || id === undefined) throw "argument invariant";
-        const source = frame(home(id));
-        if (arg.kind === "float")
-          emit({ op: "movsd", dst: xmm(arg.index), src: source });
-        else {
+        if (arg.kind === "float") {
+          const ir = intRegOf.get(id);
+          if (ir !== undefined) {
+            emit({ op: "cvtsi2sd", dst: xmm(arg.index), src: gpr(ir) });
+          } else {
+            emit({ op: "movsd", dst: xmm(arg.index), src: floatOperand(id) });
+          }
+        } else {
           const dst = arg.kind === "integer" ? gpr(arg.index) : rax;
           if (scalarByteLength(arg.type) === 16)
-            emit({ op: "lea", dst, src: source });
-          else emit({ op: "mov", dst, src: source });
+            emit({ op: "lea", dst, src: frame(home(id)) });
+          else {
+            const xr = xmmRegOf.get(id);
+            if (xr !== undefined) {
+              if (arg.kind === "stack") {
+                emit({ op: "movsd", dst: mem(4, arg.index), src: xmm(xr) });
+                continue;
+              }
+              floatBits(emit, dst, xmm(xr));
+            } else {
+              loadGpr(dst, id);
+            }
+          }
           if (arg.kind === "stack")
             emit({ op: "mov", dst: mem(4, arg.index), src: rax });
         }
@@ -2041,7 +3116,7 @@ export function emitModule(
       register: Gpr<64>,
       invalid: string,
     ): void {
-      emit({ op: "mov", dst: register, src: frame(home(value)) });
+      loadGpr(register, value);
       emit({ op: "test", dst: register, src: register });
       branch(emit, "e", invalid);
       emit({ op: "cmp", dst: mem(register.index, 0), src: imm(6) });
@@ -2331,7 +3406,7 @@ export function emitModule(
     function clampedByte(value: number, site: string): void {
       const done = site + ":clamped";
       const x1 = xmm(1);
-      emit({ op: "movsd", dst: x0, src: frame(home(value)) });
+      emit({ op: "movsd", dst: x0, src: floatOperand(value) });
       emit({ op: "xor", dst: eax, src: eax });
       emit({ op: "xorpd", dst: x1, src: x1 });
       emit({ op: "comisd", dst: x0, src: x1 });
@@ -2510,13 +3585,22 @@ export function emitModule(
     }): void {
       const site = fnLabel + ":bytes-load:" + String(instructionCount);
       const skip = site + ":le";
-      emit({ op: "cvttsd2si", dst: r9, src: frame(home(op.offset)) });
-      emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
-      emit({ op: "mov", dst: scratch, src: mem(11, nativeArrayDataOffset) });
+      const idxReg = resolveUncheckedIndexReg(op.offset, r9);
+      const arrReg = gprRegOf.get(op.array);
+      if (arrReg !== undefined) {
+        emit({
+          op: "mov",
+          dst: scratch,
+          src: mem(arrReg, nativeArrayDataOffset),
+        });
+      } else {
+        emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+        emit({ op: "mov", dst: scratch, src: mem(11, nativeArrayDataOffset) });
+      }
       const address: Address = {
         kind: "base",
         base: 11,
-        index: 9,
+        index: idxReg,
         scale: 1,
         disp: 0,
       };
@@ -2527,21 +3611,23 @@ export function emitModule(
           dst: rax,
           src: { kind: "mem", width: 8, address },
         });
-        numberBits();
+        defineIntFromRax(op.id);
+        return;
       } else if (el === "u8") {
         emit({
           op: "movzx",
           dst: eax,
           src: { kind: "mem", width: 8, address },
         });
-        numberBits();
+        defineIntFromRax(op.id);
+        return;
       } else if (el === "i16" || el === "u16" || el === "f16") {
         emit({
           op: "movzx",
           dst: eax,
           src: { kind: "mem", width: 16, address },
         });
-        emit({ op: "cmp", dst: frame(home(op.littleEndian)), src: imm(0) });
+        emit({ op: "cmp", dst: gprOperand(op.littleEndian), src: imm(0) });
         branch(emit, "ne", skip);
         emit({ op: "bswap", dst: eax });
         emit({ op: "shr", dst: eax, count: 16 });
@@ -2555,11 +3641,12 @@ export function emitModule(
               dst: rax,
               src: { kind: "gpr", width: 16, index: 0 },
             });
-          numberBits();
+          defineIntFromRax(op.id);
+          return;
         }
       } else if (el === "i32" || el === "u32" || el === "f32") {
         emit({ op: "mov", dst: eax, src: { kind: "mem", width: 32, address } });
-        emit({ op: "cmp", dst: frame(home(op.littleEndian)), src: imm(0) });
+        emit({ op: "cmp", dst: gprOperand(op.littleEndian), src: imm(0) });
         branch(emit, "ne", skip);
         emit({ op: "bswap", dst: eax });
         emit({ op: "label", name: skip });
@@ -2571,14 +3658,16 @@ export function emitModule(
           } = { op: "movd", dst: x0, src: eax };
           emit(toXmm);
           emit({ op: "cvtss2sd", dst: x0, src: x0 });
-          floatBits(emit, rax, x0);
+          defineXmm(op.id, "number", x0);
+          return;
         } else {
           if (el === "i32") emit({ op: "movsx", dst: rax, src: eax });
-          numberBits();
+          defineIntFromRax(op.id);
+          return;
         }
       } else {
         emit({ op: "mov", dst: rax, src: { kind: "mem", width: 64, address } });
-        emit({ op: "cmp", dst: frame(home(op.littleEndian)), src: imm(0) });
+        emit({ op: "cmp", dst: gprOperand(op.littleEndian), src: imm(0) });
         branch(emit, "ne", skip);
         emit({ op: "bswap", dst: rax });
         emit({ op: "label", name: skip });
@@ -2596,18 +3685,20 @@ export function emitModule(
       const site = fnLabel + ":bytes-store:" + String(instructionCount);
       const skip = site + ":le";
       const el = op.element;
-      if (el === "f64")
-        emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
-      else if (el === "f32") {
-        emit({ op: "cvtsd2ss", dst: x0, src: frame(home(op.value)) });
+      const valOp = floatOperand(op.value);
+      if (el === "f64") {
+        if (valOp.kind === "xmm") floatBits(emit, rax, valOp);
+        else emit({ op: "mov", dst: rax, src: valOp });
+      } else if (el === "f32") {
+        emit({ op: "cvtsd2ss", dst: x0, src: valOp });
         float32Bits(emit, eax, x0);
       } else if (el === "f16") {
-        numbers.toFloat16(frame(home(op.value)));
+        numbers.toFloat16(valOp);
       } else {
-        numbers.toWord(frame(home(op.value)));
+        numbers.toWord(valOp);
       }
       if (el !== "i8" && el !== "u8") {
-        emit({ op: "cmp", dst: frame(home(op.littleEndian)), src: imm(0) });
+        emit({ op: "cmp", dst: gprOperand(op.littleEndian), src: imm(0) });
         branch(emit, "ne", skip);
         if (el === "f64") emit({ op: "bswap", dst: rax });
         else if (el === "i32" || el === "u32" || el === "f32")
@@ -2618,13 +3709,22 @@ export function emitModule(
         }
         emit({ op: "label", name: skip });
       }
-      emit({ op: "cvttsd2si", dst: r9, src: frame(home(op.offset)) });
-      emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
-      emit({ op: "mov", dst: scratch, src: mem(11, nativeArrayDataOffset) });
+      const idxReg = resolveUncheckedIndexReg(op.offset, r9);
+      const arrReg = gprRegOf.get(op.array);
+      if (arrReg !== undefined) {
+        emit({
+          op: "mov",
+          dst: scratch,
+          src: mem(arrReg, nativeArrayDataOffset),
+        });
+      } else {
+        emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+        emit({ op: "mov", dst: scratch, src: mem(11, nativeArrayDataOffset) });
+      }
       const address: Address = {
         kind: "base",
         base: 11,
-        index: 9,
+        index: idxReg,
         scale: 1,
         disp: 0,
       };
@@ -2653,7 +3753,7 @@ export function emitModule(
     }): void {
       const skip =
         fnLabel + ":bytes-word64-load:" + String(instructionCount) + ":le";
-      emit({ op: "cvttsd2si", dst: r9, src: frame(home(op.offset)) });
+      const idxReg = resolveUncheckedIndexReg(op.offset, r9);
       emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
       emit({ op: "mov", dst: scratch, src: mem(11, nativeArrayDataOffset) });
       emit({
@@ -2662,7 +3762,7 @@ export function emitModule(
         src: {
           kind: "mem",
           width: 64,
-          address: { kind: "base", base: 11, index: 9, scale: 1, disp: 0 },
+          address: { kind: "base", base: 11, index: idxReg, scale: 1, disp: 0 },
         },
       });
       emit({ op: "cmp", dst: frame(home(op.littleEndian)), src: imm(0) });
@@ -2688,7 +3788,7 @@ export function emitModule(
       branch(emit, "ne", skip);
       emit({ op: "bswap", dst: rax });
       emit({ op: "label", name: skip });
-      emit({ op: "cvttsd2si", dst: r9, src: frame(home(op.offset)) });
+      const idxReg = resolveUncheckedIndexReg(op.offset, r9);
       emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
       emit({ op: "mov", dst: scratch, src: mem(11, nativeArrayDataOffset) });
       emit({
@@ -2696,7 +3796,7 @@ export function emitModule(
         dst: {
           kind: "mem",
           width: 64,
-          address: { kind: "base", base: 11, index: 9, scale: 1, disp: 0 },
+          address: { kind: "base", base: 11, index: idxReg, scale: 1, disp: 0 },
         },
         src: rax,
       });
@@ -2819,44 +3919,61 @@ export function emitModule(
       const invalid = fnLabel + ":index:" + String(instructionCount);
       const done = invalid + ":done";
       const checked = op.kind !== "array-element" && op.kind !== "array-store";
-      if (checked) loadExactIntIndex(op.index, r9, invalid);
-      else loadUncheckedIntIndex(op.index, r9);
-      emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+      const idxReg = checked
+        ? resolveExactIndexReg(op.index, r9, invalid)
+        : resolveUncheckedIndexReg(op.index, r9);
+      const arrReg = gprRegOf.get(op.array);
+      const arrBase = arrReg ?? 11;
+      if (arrReg === undefined)
+        emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
       if (checked) {
-        emit({ op: "cmp", dst: r9, src: mem(11, nativeArrayLengthOffset) });
+        emit({
+          op: "cmp",
+          dst: gpr(idxReg),
+          src: mem(arrBase, nativeArrayLengthOffset),
+        });
         branch(emit, "ae", invalid);
       }
       const type = typeOf(op.array),
         width = arrayWidth(type),
         element = typedArrayLayout(typedArrayElements(type)).element;
       const store = op.kind === "array-write" || op.kind === "array-store";
+      let storeXmm: Xmm | undefined;
       if (op.kind === "array-write" || op.kind === "array-store") {
-        if (width === 8)
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
-        else if (element === "float" && width === 2) {
-          numbers.toFloat16(frame(home(op.value)));
-          emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+        const valOp = floatOperand(op.value);
+        if (width === 8) {
+          if (valOp.kind === "xmm") storeXmm = valOp;
+          else emit({ op: "mov", dst: rax, src: valOp });
+        } else if (element === "float" && width === 2) {
+          numbers.toFloat16(valOp);
+          if (arrReg === undefined)
+            emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
         } else if (element === "float") {
           // Float32 conversion rounds to nearest, ties to even (MXCSR).
-          emit({ op: "cvtsd2ss", dst: x0, src: frame(home(op.value)) });
+          emit({ op: "cvtsd2ss", dst: x0, src: valOp });
           float32Bits(emit, eax, x0);
         } else if (element === "clamped") clampedByte(op.value, invalid);
         else {
-          // ToUint32 preserves R9 but clobbers the array register.
-          numbers.toWord(frame(home(op.value)));
-          emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+          // ToUint32 preserves R9, RSI, RDI, R12..R15 but clobbers R11.
+          numbers.toWord(valOp);
+          if (arrReg === undefined)
+            emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
         }
       }
       const address: Address = {
         kind: "base",
         base: 11,
-        index: 9,
+        index: idxReg,
         scale: width,
         disp: 0,
       };
       if (op.kind === "array-valid") emit({ op: "mov", dst: eax, src: imm(1) });
       else {
-        emit({ op: "mov", dst: scratch, src: mem(11, nativeArrayDataOffset) });
+        emit({
+          op: "mov",
+          dst: scratch,
+          src: mem(arrBase, nativeArrayDataOffset),
+        });
         if (store) {
           if (width === 1)
             emit({
@@ -2876,6 +3993,12 @@ export function emitModule(
               dst: { kind: "mem", width: 32, address },
               src: eax,
             });
+          else if (storeXmm !== undefined)
+            emit({
+              op: "movsd",
+              dst: { kind: "mem", width: 64, address },
+              src: storeXmm,
+            });
           else
             emit({
               op: "mov",
@@ -2883,6 +4006,17 @@ export function emitModule(
               src: rax,
             });
         } else if (width === 8) {
+          if (op.kind === "array-element") {
+            const dstX = targetXmmReg(op.id);
+            const target = dstX !== undefined ? xmm(dstX) : x0;
+            emit({
+              op: "movsd",
+              dst: target,
+              src: { kind: "mem", width: 64, address },
+            });
+            defineXmm(op.id, "number", target);
+            return;
+          }
           emit({
             op: "movsd",
             dst: x0,
@@ -2905,6 +4039,17 @@ export function emitModule(
           numbers.fromFloat16();
         } else if (element === "float") {
           // Widening gives a quiet NaN, never optional-number absence.
+          if (op.kind === "array-element") {
+            const dstX = targetXmmReg(op.id);
+            const target = dstX !== undefined ? xmm(dstX) : x0;
+            emit({
+              op: "cvtss2sd",
+              dst: target,
+              src: { kind: "mem", width: 32, address },
+            });
+            defineXmm(op.id, "number", target);
+            return;
+          }
           emit({
             op: "cvtss2sd",
             dst: x0,
@@ -2941,6 +4086,10 @@ export function emitModule(
               dst: eax,
               src: { kind: "mem", width: 32, address },
             });
+          if (op.kind === "array-element") {
+            defineIntFromRax(op.id);
+            return;
+          }
           numberBits();
         }
       }
@@ -4054,7 +5203,7 @@ export function emitModule(
       record: number,
       alternate: string,
     ): void {
-      emit({ op: "mov", dst: r9, src: frame(home(object)) });
+      loadGpr(r9, object);
       emit({ op: "test", dst: r9, src: r9 });
       branch(emit, "e", alternate);
       address(scratch, descriptor(record));
@@ -4077,32 +5226,44 @@ export function emitModule(
 
     function optionalEqual(
       type: ScalarType,
-      leftHome: number,
-      rightHome: number,
+      leftId: number,
+      rightId: number,
       equal: boolean,
       site: string,
     ): void {
-      const left = frame(leftHome),
-        right = frame(rightHome);
       const scalar = site + ":scalar";
       const done = site + ":done";
       if (type === "optional-boolean") {
+        const leftHome = home(leftId),
+          rightHome = home(rightId);
         emit({ op: "mov", dst: rax, src: frame(leftHome + 8) });
         emit({ op: "cmp", dst: rax, src: frame(rightHome + 8) });
         branch(emit, "ne", done);
         emit({ op: "test", dst: rax, src: rax });
         branch(emit, "e", done);
-        emit({ op: "mov", dst: rax, src: left });
-        emit({ op: "cmp", dst: rax, src: right });
+        emit({ op: "mov", dst: rax, src: frame(leftHome) });
+        emit({ op: "cmp", dst: rax, src: frame(rightHome) });
         emit({ op: "label", name: done });
         setBoolean(emit, equal ? "e" : "ne", 0);
         return;
       }
 
+      const left = floatOperand(leftId),
+        right = floatOperand(rightId);
       emit({ op: "mov", dst: scratch, src: absent });
-      emit({ op: "cmp", dst: left, src: scratch });
+      if (left.kind === "xmm") {
+        floatBits(emit, rax, left);
+        emit({ op: "cmp", dst: rax, src: scratch });
+      } else {
+        emit({ op: "cmp", dst: left, src: scratch });
+      }
       branch(emit, "ne", scalar);
-      emit({ op: "cmp", dst: right, src: scratch });
+      if (right.kind === "xmm") {
+        floatBits(emit, rax, right);
+        emit({ op: "cmp", dst: rax, src: scratch });
+      } else {
+        emit({ op: "cmp", dst: right, src: scratch });
+      }
       setBoolean(emit, equal ? "e" : "ne", 0);
       emit({ op: "jmp", target: label(done) });
       emit({ op: "label", name: scalar });
@@ -4603,8 +5764,7 @@ export function emitModule(
         case "reference-vector-length":
           vectorGuard(op.vector, scratch, trapLabel);
           emit({ op: "mov", dst: rax, src: mem(11, nativeArrayLengthOffset) });
-          numberBits();
-          define(op.id, "number");
+          defineIntFromRax(op.id);
           return;
         case "reference-vector-read":
         case "reference-vector-write": {
@@ -4613,8 +5773,12 @@ export function emitModule(
           const invalid = read ? done : trapLabel;
           vectorGuard(op.vector, scratch, trapLabel);
           emit({ op: "xor", dst: eax, src: eax });
-          loadExactIntIndex(op.index, r9, invalid);
-          emit({ op: "cmp", dst: r9, src: mem(11, nativeArrayLengthOffset) });
+          const idxReg = resolveExactIndexReg(op.index, r9, invalid);
+          emit({
+            op: "cmp",
+            dst: gpr(idxReg),
+            src: mem(11, nativeArrayLengthOffset),
+          });
           branch(emit, "ae", invalid);
           const element: Memory<64> = {
             kind: "mem",
@@ -4622,7 +5786,7 @@ export function emitModule(
             address: {
               kind: "base",
               base: 11,
-              index: 9,
+              index: idxReg,
               scale: 8,
               disp: nativeArrayInlineOffset,
             },
@@ -4632,7 +5796,7 @@ export function emitModule(
             emit({ op: "label", name: done });
             define(op.id, "optional-reference");
           } else {
-            emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+            loadGpr(rax, op.value);
             emit({ op: "mov", dst: element, src: rax });
             emit({ op: "mov", dst: r9, src: scratch });
             remember();
@@ -4716,10 +5880,23 @@ export function emitModule(
           define(op.id, "number");
           return;
         case "array-length":
-        case "array-byte-length":
+        case "array-byte-length": {
           if (host === undefined) break;
-          emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
-          emit({ op: "mov", dst: rax, src: mem(11, nativeArrayLengthOffset) });
+          const arrReg = gprRegOf.get(op.array);
+          if (arrReg !== undefined) {
+            emit({
+              op: "mov",
+              dst: rax,
+              src: mem(arrReg, nativeArrayLengthOffset),
+            });
+          } else {
+            emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+            emit({
+              op: "mov",
+              dst: rax,
+              src: mem(11, nativeArrayLengthOffset),
+            });
+          }
           if (op.kind === "array-byte-length") {
             const width = arrayWidth(typeOf(op.array));
             if (width > 1)
@@ -4728,10 +5905,13 @@ export function emitModule(
                 dst: rax,
                 count: width === 2 ? 1 : width === 4 ? 2 : 3,
               });
+            numberBits();
+            define(op.id, "number");
+            return;
           }
-          numberBits();
-          define(op.id, "number");
+          defineIntFromRax(op.id);
           return;
+        }
         case "array-buffer":
         case "array-byte-offset":
           if (host === undefined) break;
@@ -4801,50 +5981,58 @@ export function emitModule(
           define(op.id, "word64");
           return;
         }
-        case "word64-from-number":
-          emit({ op: "cvttsd2si", dst: rax, src: frame(home(op.value)) });
+        case "word64-from-number": {
+          const ir = intRegOf.get(op.value);
+          if (ir !== undefined) {
+            emit({ op: "mov", dst: rax, src: gpr(ir) });
+          } else {
+            emit({ op: "cvttsd2si", dst: rax, src: floatOperand(op.value) });
+          }
           define(op.id, "word64");
           return;
-        case "word64-to-number":
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+        }
+        case "word64-to-number": {
+          loadGpr(rax, op.value);
+          const dstX = targetXmmReg(op.id);
+          const target = dstX !== undefined ? xmm(dstX) : x0;
           if (op.signed) {
-            emit({ op: "cvtsi2sd", dst: x0, src: rax });
+            emit({ op: "cvtsi2sd", dst: target, src: rax });
           } else {
             const hi = fnLabel + ":w64-u2f:" + String(instructionCount),
               doneCvt = hi + ":done";
             emit({ op: "test", dst: rax, src: rax });
             branch(emit, "s", hi);
-            emit({ op: "cvtsi2sd", dst: x0, src: rax });
+            emit({ op: "cvtsi2sd", dst: target, src: rax });
             emit({ op: "jmp", target: label(doneCvt) });
             emit({ op: "label", name: hi });
             emit({ op: "mov", dst: r10, src: rax });
             emit({ op: "shr", dst: rax, count: 1 });
             emit({ op: "and", dst: r10, src: imm(1) });
             emit({ op: "or", dst: rax, src: r10 });
-            emit({ op: "cvtsi2sd", dst: x0, src: rax });
-            emit({ op: "addsd", dst: x0, src: x0 });
+            emit({ op: "cvtsi2sd", dst: target, src: rax });
+            emit({ op: "addsd", dst: target, src: target });
             emit({ op: "label", name: doneCvt });
           }
-          types.set(op.id, "number");
-          emit({ op: "movsd", dst: frame(home(op.id)), src: x0 });
+          defineXmm(op.id, "number", target);
           return;
+        }
         case "word64-binary": {
-          emit({ op: "mov", dst: rax, src: frame(home(op.left)) });
-          if (op.operator === "add")
-            emit({ op: "add", dst: rax, src: frame(home(op.right)) });
+          loadGpr(rax, op.left);
+          const right = gprOperand(op.right);
+          if (op.operator === "add") emit({ op: "add", dst: rax, src: right });
           else if (op.operator === "sub")
-            emit({ op: "sub", dst: rax, src: frame(home(op.right)) });
+            emit({ op: "sub", dst: rax, src: right });
           else if (op.operator === "mul")
-            emit({ op: "imul", dst: rax, src: frame(home(op.right)) });
+            emit({ op: "imul", dst: rax, src: right });
           else if (op.operator === "and")
-            emit({ op: "and", dst: rax, src: frame(home(op.right)) });
+            emit({ op: "and", dst: rax, src: right });
           else if (op.operator === "or")
-            emit({ op: "or", dst: rax, src: frame(home(op.right)) });
+            emit({ op: "or", dst: rax, src: right });
           else if (op.operator === "xor")
-            emit({ op: "xor", dst: rax, src: frame(home(op.right)) });
+            emit({ op: "xor", dst: rax, src: right });
           else {
             const rcx = gpr(1);
-            emit({ op: "mov", dst: rcx, src: frame(home(op.right)) });
+            loadGpr(rcx, op.right);
             if (op.operator === "shl")
               emit({ op: "shl", dst: rax, count: "cl" });
             else if (op.operator === "sar")
@@ -4855,76 +6043,105 @@ export function emitModule(
           return;
         }
         case "word64-unary":
-          emit({ op: "mov", dst: rax, src: frame(home(op.operand)) });
+          loadGpr(rax, op.operand);
           if (op.operator === "neg") emit({ op: "neg", dst: rax });
           else emit({ op: "not", dst: rax });
           define(op.id, "word64");
           return;
-        case "word64-part":
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+        case "word64-part": {
+          loadGpr(rax, op.value);
           if (op.half === "high") emit({ op: "shr", dst: rax, count: 32 });
           else emit({ op: "mov", dst: eax, src: eax });
-          emit({ op: "cvtsi2sd", dst: x0, src: rax });
-          types.set(op.id, "number");
-          emit({ op: "movsd", dst: frame(home(op.id)), src: x0 });
+          const dstX = targetXmmReg(op.id);
+          const target = dstX !== undefined ? xmm(dstX) : x0;
+          emit({ op: "cvtsi2sd", dst: target, src: rax });
+          defineXmm(op.id, "number", target);
           return;
+        }
         case "word64-from-parts":
-          emit({ op: "cvttsd2si", dst: rax, src: frame(home(op.low)) });
+          loadUncheckedIntIndex(op.low, rax);
           emit({ op: "mov", dst: eax, src: eax });
-          emit({ op: "cvttsd2si", dst: r10, src: frame(home(op.high)) });
+          loadUncheckedIntIndex(op.high, r10);
           emit({ op: "shl", dst: r10, count: 32 });
           emit({ op: "or", dst: rax, src: r10 });
           define(op.id, "word64");
           return;
-        case "array-word64-element":
+        case "array-word64-element": {
           if (host === undefined) break;
-          emit({ op: "cvttsd2si", dst: r9, src: frame(home(op.index)) });
-          emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
-          emit({
-            op: "mov",
-            dst: scratch,
-            src: mem(11, nativeArrayDataOffset),
-          });
+          const idxReg = resolveUncheckedIndexReg(op.index, r9);
+          const arrReg = gprRegOf.get(op.array);
+          if (arrReg !== undefined) {
+            emit({
+              op: "mov",
+              dst: scratch,
+              src: mem(arrReg, nativeArrayDataOffset),
+            });
+          } else {
+            emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+            emit({
+              op: "mov",
+              dst: scratch,
+              src: mem(11, nativeArrayDataOffset),
+            });
+          }
           emit({
             op: "mov",
             dst: rax,
             src: {
               kind: "mem",
               width: 64,
-              address: { kind: "base", base: 11, index: 9, scale: 8, disp: 0 },
+              address: {
+                kind: "base",
+                base: 11,
+                index: idxReg,
+                scale: 8,
+                disp: 0,
+              },
             },
           });
           define(op.id, "word64");
           return;
+        }
         case "array-word64-store": {
           if (host === undefined) break;
           const doneStore =
             fnLabel + ":word64-store:" + String(instructionCount);
+          const arrReg = gprRegOf.get(op.array);
+          const arrBase = arrReg ?? 11;
+          let idxReg: number;
           if (op.unchecked === true) {
-            emit({ op: "cvttsd2si", dst: r9, src: frame(home(op.index)) });
-            emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+            idxReg = resolveUncheckedIndexReg(op.index, r9);
+            if (arrReg === undefined)
+              emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
           } else {
-            exactInteger(emit, frame(home(op.index)), r9, doneStore);
-            emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
+            idxReg = resolveExactIndexReg(op.index, r9, doneStore);
+            if (arrReg === undefined)
+              emit({ op: "mov", dst: scratch, src: frame(home(op.array)) });
             emit({
               op: "cmp",
-              dst: r9,
-              src: mem(11, nativeArrayLengthOffset),
+              dst: gpr(idxReg),
+              src: mem(arrBase, nativeArrayLengthOffset),
             });
             branch(emit, "ae", doneStore);
           }
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+          loadGpr(rax, op.value);
           emit({
             op: "mov",
             dst: scratch,
-            src: mem(11, nativeArrayDataOffset),
+            src: mem(arrBase, nativeArrayDataOffset),
           });
           emit({
             op: "mov",
             dst: {
               kind: "mem",
               width: 64,
-              address: { kind: "base", base: 11, index: 9, scale: 8, disp: 0 },
+              address: {
+                kind: "base",
+                base: 11,
+                index: idxReg,
+                scale: 8,
+                disp: 0,
+              },
             },
             src: rax,
           });
@@ -4938,7 +6155,7 @@ export function emitModule(
         case "string-wrap":
         case "string-value":
         case "string-present":
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+          loadGpr(rax, op.value);
           if (op.kind === "string-present") {
             emit({ op: "test", dst: rax, src: rax });
             setBoolean(emit, "ne", 0);
@@ -5303,9 +6520,12 @@ export function emitModule(
         }
         case "string-two-byte": {
           if (host === undefined) break;
-          emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
+          const strReg = gprRegOf.get(op.string);
+          const strBase = strReg ?? 11;
+          if (strReg === undefined)
+            emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
           emit({ op: "xor", dst: eax, src: eax });
-          testTwoByte(11);
+          testTwoByte(strBase);
           emit({ op: "setcc", cc: "e", dst: byte(0) });
           define(op.id, "boolean");
           return;
@@ -5654,7 +6874,7 @@ export function emitModule(
           if (host === undefined) break;
           // 1 unless the sliced kind flag is set (never on x86-64, which
           // copies every slice; the test keeps one contract).
-          emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
+          loadGpr(scratch, op.string);
           emit({ op: "mov", dst: rax, src: mem(11, 0) });
           emit({ op: "shr", dst: rax, count: nativeHeaderFlagsShift + 1 });
           emit({ op: "and", dst: rax, src: imm(1) });
@@ -5874,7 +7094,7 @@ export function emitModule(
           const site = fnLabel + ":index-cached:" + String(op.id),
             none = site + ":none",
             done = site + ":done";
-          emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
+          loadGpr(scratch, op.string);
           emit({ op: "mov", dst: eax, src: indexField32(11) });
           emit({ op: "test", dst: rax, src: imm(1) });
           branch(emit, "e", none);
@@ -5892,7 +7112,7 @@ export function emitModule(
         case "string-index-cache": {
           if (host === undefined) break;
           const set = fnLabel + ":index-cache:" + String(instructionCount);
-          emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
+          loadGpr(scratch, op.string);
           emit({ op: "mov", dst: eax, src: indexField32(11) });
           emit({ op: "test", dst: rax, src: rax });
           branch(emit, "ne", set);
@@ -5903,13 +7123,18 @@ export function emitModule(
           emit({ op: "label", name: set });
           return;
         }
-        case "string-length":
+        case "string-length": {
           if (host === undefined) break;
-          emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
-          emit({ op: "mov", dst: eax, src: length32(11) });
-          numberBits();
-          define(op.id, "number");
+          const strReg = gprRegOf.get(op.string);
+          if (strReg !== undefined) {
+            emit({ op: "mov", dst: eax, src: length32(strReg) });
+          } else {
+            emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
+            emit({ op: "mov", dst: eax, src: length32(11) });
+          }
+          defineIntFromRax(op.id);
           return;
+        }
         case "string-code-unit": {
           if (host === undefined) break;
           const site = fnLabel + ":code-unit:" + String(op.id);
@@ -5917,27 +7142,39 @@ export function emitModule(
           const ready = site + ":ready";
           const invalid = site + ":invalid";
           const done = site + ":done";
-          const idxReg = intRegOf.get(op.index);
-          if (idxReg !== undefined) {
-            emit({ op: "mov", dst: r9, src: gpr(idxReg) });
-          } else {
-            emit({ op: "movsd", dst: x0, src: frame(home(op.index)) });
+          let idxReg = intRegOf.get(op.index);
+          if (idxReg === undefined) {
+            const idxOp = floatOperand(op.index);
             if (op.inBounds !== true) {
-              // ToIntegerOrInfinity converts NaN to zero and truncates toward zero.
-              emit({ op: "ucomisd", dst: x0, src: x0 });
+              if (idxOp.kind === "xmm") {
+                emit({ op: "ucomisd", dst: idxOp, src: idxOp });
+              } else {
+                emit({ op: "movsd", dst: x0, src: idxOp });
+                emit({ op: "ucomisd", dst: x0, src: x0 });
+              }
               branch(emit, "np", ordered);
               emit({ op: "xor", dst: word(9), src: word(9) });
               emit({ op: "jmp", target: label(ready) });
               emit({ op: "label", name: ordered });
+              emit({
+                op: "cvttsd2si",
+                dst: r9,
+                src: idxOp.kind === "xmm" ? idxOp : x0,
+              });
+              emit({ op: "label", name: ready });
+            } else {
+              emit({ op: "cvttsd2si", dst: r9, src: idxOp });
             }
-            emit({ op: "cvttsd2si", dst: r9, src: x0 });
-            emit({ op: "label", name: ready });
+            idxReg = 9;
           }
-          emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
+          const strReg = gprRegOf.get(op.string);
+          const strBase = strReg ?? 11;
+          if (strReg === undefined)
+            emit({ op: "mov", dst: scratch, src: frame(home(op.string)) });
           if (op.inBounds !== true) {
             // The indefinite integer for overflow and Infinity is unsigned out of range.
-            emit({ op: "mov", dst: eax, src: length32(11) });
-            emit({ op: "cmp", dst: r9, src: rax });
+            emit({ op: "mov", dst: eax, src: length32(strBase) });
+            emit({ op: "cmp", dst: gpr(idxReg), src: rax });
             branch(emit, "ae", invalid);
           }
           // A halfword, or a byte from a one-byte string (only the one
@@ -5946,7 +7183,7 @@ export function emitModule(
             loaded = site + ":loaded",
             unitKind = op.unitKind;
           if (unitKind === undefined) {
-            testTwoByte(11);
+            testTwoByte(strBase);
             branch(emit, "ne", oneByte);
           }
           if (unitKind !== "one-byte") {
@@ -5958,8 +7195,8 @@ export function emitModule(
                 width: 16,
                 address: {
                   kind: "base",
-                  base: 11,
-                  index: 9,
+                  base: strBase,
+                  index: idxReg,
                   scale: 2,
                   disp: nativeStringDataOffset,
                 },
@@ -5978,21 +7215,23 @@ export function emitModule(
                 width: 8,
                 address: {
                   kind: "base",
-                  base: 11,
-                  index: 9,
+                  base: strBase,
+                  index: idxReg,
                   scale: 1,
                   disp: nativeStringDataOffset,
                 },
               },
             });
           emit({ op: "label", name: loaded });
-          numberBits();
-          if (op.inBounds !== true) {
-            emit({ op: "jmp", target: label(done) });
-            emit({ op: "label", name: invalid });
-            emit({ op: "mov", dst: rax, src: bits(0, 0x7ff80000) });
-            emit({ op: "label", name: done });
+          if (op.inBounds === true) {
+            defineIntFromRax(op.id);
+            return;
           }
+          numberBits();
+          emit({ op: "jmp", target: label(done) });
+          emit({ op: "label", name: invalid });
+          emit({ op: "mov", dst: rax, src: bits(0, 0x7ff80000) });
+          emit({ op: "label", name: done });
           define(op.id, "number");
           return;
         }
@@ -6002,7 +7241,32 @@ export function emitModule(
           return;
         case "record-read": {
           const field = recordField(op.record, op.field);
-          emit({ op: "mov", dst: r9, src: frame(home(op.object)) });
+          const objReg = gprRegOf.get(op.object);
+          const objBase = objReg ?? 9;
+          if (objReg === undefined)
+            emit({ op: "mov", dst: r9, src: frame(home(op.object)) });
+          const dstX = targetXmmReg(op.id);
+          if (dstX !== undefined) {
+            emit({
+              op: "movsd",
+              dst: xmm(dstX),
+              src: mem(objBase, field.offset),
+            });
+            types.set(op.id, field.type);
+            return;
+          }
+          const dstG = targetGprReg(op.id);
+          if (dstG !== undefined) {
+            emit({
+              op: "mov",
+              dst: gpr(dstG),
+              src: mem(objBase, field.offset),
+            });
+            types.set(op.id, field.type);
+            return;
+          }
+          if (objReg !== undefined)
+            emit({ op: "mov", dst: r9, src: gpr(objReg) });
           transferField(field, home(op.id), true);
           types.set(op.id, field.type);
           return;
@@ -6018,7 +7282,7 @@ export function emitModule(
             dst: r9,
             count: scalarByteLength(field.type) === 16 ? 4 : 3,
           });
-          emit({ op: "add", dst: r9, src: frame(home(op.object)) });
+          emit({ op: "add", dst: r9, src: gprOperand(op.object) });
           transferField(field, home(op.id), true);
           types.set(op.id, field.type);
           return;
@@ -6033,10 +7297,10 @@ export function emitModule(
             dst: r9,
             count: scalarByteLength(field.type) === 16 ? 4 : 3,
           });
-          emit({ op: "add", dst: r9, src: frame(home(op.object)) });
+          emit({ op: "add", dst: r9, src: gprOperand(op.object) });
           transferField(field, home(op.value), false);
           if (field.type !== "number" && field.type !== "boolean") {
-            emit({ op: "mov", dst: r9, src: frame(home(op.object)) });
+            loadGpr(r9, op.object);
             remember();
           }
           return;
@@ -6542,13 +7806,8 @@ export function emitModule(
           const cachedStorage = op.cachedStorage,
             cachedCount = op.cachedCount;
           if (cachedStorage !== undefined && cachedCount !== undefined) {
-            exactInteger(emit, frame(home(op.index)), r9, missed);
-            emit({
-              op: "movsd",
-              dst: xmm(1),
-              src: frame(home(cachedCount)),
-            });
-            emit({ op: "cvttsd2si", dst: rax, src: xmm(1) });
+            loadExactIntIndex(op.index, r9, missed);
+            loadUncheckedIntIndex(cachedCount, rax);
             emit({ op: "cmp", dst: r9, src: rax });
             branch(emit, "ae", missed);
             emit({
@@ -6567,7 +7826,7 @@ export function emitModule(
             emit({ op: "test", dst: gpr(10), src: gpr(10) });
             branch(emit, "e", missed);
             // An exact integer (R9) compares unsigned: negative ones are huge.
-            exactInteger(emit, frame(home(op.index)), r9, missed);
+            loadExactIntIndex(op.index, r9, missed);
             emit({ op: "movsd", dst: xmm(1), src: mem(10, count.offset) });
             emit({ op: "cvttsd2si", dst: rax, src: xmm(1) });
             emit({ op: "cmp", dst: r9, src: rax });
@@ -6648,7 +7907,7 @@ export function emitModule(
             emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
             emit({ op: "test", dst: gpr(10), src: gpr(10) });
             branch(emit, "e", missed);
-            exactInteger(emit, frame(home(op.index)), r9, missed);
+            loadExactIntIndex(op.index, r9, missed);
             if (
               op.kind === "general-element-load" &&
               op.numberCountField !== undefined
@@ -6678,8 +7937,7 @@ export function emitModule(
             slotTags = op.tags;
             slotRefs = op.refs;
             slotNumbers = op.numbers;
-            emit({ op: "movsd", dst: xmm(0), src: frame(home(op.index)) });
-            emit({ op: "cvttsd2si", dst: r9, src: xmm(0) });
+            loadUncheckedIntIndex(op.index, r9);
           }
           function loadSrc(fieldOffset: number, valId: number): Memory<64> {
             return isElement ? mem(10, fieldOffset) : frame(home(valId));
@@ -6901,12 +8159,12 @@ export function emitModule(
             emit({ op: "label", name: done });
             define(op.id, "optional-reference");
           } else {
-            emit({ op: "movsd", dst: xmm(0), src: mem(10, count.offset) });
+            emit({ op: "movsd", dst: x0, src: mem(10, count.offset) });
             emit({ op: "jmp", target: label(done) });
             emit({ op: "label", name: missed });
-            emit({ op: "xorpd", dst: xmm(0), src: xmm(0) });
+            emit({ op: "xorpd", dst: x0, src: x0 });
             emit({ op: "label", name: done });
-            define(op.id, "number");
+            defineXmm(op.id, "number", x0);
           }
           return;
         }
@@ -6935,7 +8193,7 @@ export function emitModule(
           return;
         case "reference-wrap":
         case "reference-value":
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+          loadGpr(rax, op.value);
           emit({ op: "test", dst: rax, src: rax });
           branch(emit, "e", trapLabel);
           define(
@@ -6973,18 +8231,21 @@ export function emitModule(
         case "optional-present":
         case "optional-value":
         case "optional-value-or": {
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+          const valOp = floatOperand(op.value);
+          if (valOp.kind === "xmm") floatBits(emit, rax, valOp);
+          else emit({ op: "mov", dst: rax, src: valOp });
           emit({ op: "mov", dst: scratch, src: absent });
           emit({ op: "cmp", dst: rax, src: scratch });
           if (op.kind === "optional-present") setBoolean(emit, "ne", 0);
-          else if (op.kind === "optional-value-or")
-            emit({
-              op: "cmovcc",
-              cc: "e",
-              dst: rax,
-              src: frame(home(op.fallback)),
-            });
-          else {
+          else if (op.kind === "optional-value-or") {
+            const fbOp = floatOperand(op.fallback);
+            if (fbOp.kind === "xmm") {
+              floatBits(emit, r10, fbOp);
+              emit({ op: "cmovcc", cc: "e", dst: rax, src: r10 });
+            } else {
+              emit({ op: "cmovcc", cc: "e", dst: rax, src: fbOp });
+            }
+          } else {
             // Only the reserved signalling NaN can alias undefined.
             emit({
               op: "mov",
@@ -7006,11 +8267,17 @@ export function emitModule(
         case "constant": {
           const value = op.value;
           if (typeof value === "boolean") {
-            emit({
-              op: "mov",
-              dst: frame(home(op.id)),
-              src: imm(value ? 1 : 0),
-            });
+            const dstG = targetGprReg(op.id);
+            if (dstG !== undefined) {
+              if (value) emit({ op: "mov", dst: word(dstG), src: imm(1) });
+              else emit({ op: "xor", dst: word(dstG), src: word(dstG) });
+            } else {
+              emit({
+                op: "mov",
+                dst: frame(home(op.id)),
+                src: imm(value ? 1 : 0),
+              });
+            }
             types.set(op.id, "boolean");
           } else {
             constantNumbers.set(op.id, value);
@@ -7018,7 +8285,16 @@ export function emitModule(
               types.set(op.id, "number");
               return;
             }
-            if (value === 0 && 1 / value > 0) {
+            const dstX = targetXmmReg(op.id);
+            if (dstX !== undefined) {
+              if (value === 0 && 1 / value > 0) {
+                emit({ op: "xorpd", dst: xmm(dstX), src: xmm(dstX) });
+              } else {
+                emit({ op: "mov", dst: rax, src: constant(value) });
+                bitsFloat(emit, xmm(dstX), rax);
+              }
+              types.set(op.id, "number");
+            } else if (value === 0 && 1 / value > 0) {
               emit({ op: "mov", dst: frame(home(op.id)), src: imm(0) });
               types.set(op.id, "number");
             } else {
@@ -7031,12 +8307,20 @@ export function emitModule(
         case "load": {
           const type = fn.slots[op.slot];
           if (type === undefined) throw "load slot invariant";
-          const reg = slotReg[op.slot] ?? -1;
-          if (reg >= 0) {
+          const ir = slotIntReg[op.slot] ?? -1;
+          const gr = slotGprReg[op.slot] ?? -1;
+          const xr = slotXmmReg[op.slot] ?? -1;
+          if (ir >= 0) {
             if (!elidedIntLoad.has(op.id)) {
-              emit({ op: "cvtsi2sd", dst: x0, src: gpr(reg) });
+              emit({ op: "cvtsi2sd", dst: x0, src: gpr(ir) });
               emit({ op: "movsd", dst: frame(home(op.id)), src: x0 });
             }
+          } else if (gr >= 0) {
+            if (!elidedGprLoad.has(op.id))
+              emit({ op: "mov", dst: frame(home(op.id)), src: gpr(gr) });
+          } else if (xr >= 0) {
+            if (!elidedXmmLoad.has(op.id))
+              emit({ op: "movsd", dst: frame(home(op.id)), src: xmm(xr) });
           } else if (!isAliasedLoad(op.id)) {
             copyFrame(slot(op.slot), home(op.id), scalarByteLength(type));
           }
@@ -7044,31 +8328,76 @@ export function emitModule(
           return;
         }
         case "store": {
-          const dstReg = slotReg[op.slot] ?? -1;
-          if (dstReg >= 0) {
-            if (skipStoreIds.has(op.value)) return;
-            const srcReg = intRegOf.get(op.value);
-            if (srcReg !== undefined) {
-              if (srcReg !== dstReg)
-                emit({ op: "mov", dst: gpr(dstReg), src: gpr(srcReg) });
+          if (skipStoreIds.has(op.value)) return;
+          const dstInt = slotIntReg[op.slot] ?? -1;
+          if (dstInt >= 0) {
+            const srcInt = intRegOf.get(op.value);
+            if (srcInt !== undefined) {
+              if (srcInt !== dstInt)
+                emit({ op: "mov", dst: gpr(dstInt), src: gpr(srcInt) });
               return;
             }
             const srcConst = intConstOf.get(op.value);
             if (srcConst !== undefined) {
-              loadInt64Const(gpr(dstReg), srcConst);
+              loadInt64Const(gpr(dstInt), srcConst);
               return;
             }
             emit({
               op: "cvttsd2si",
-              dst: gpr(dstReg),
+              dst: gpr(dstInt),
+              src: floatOperand(op.value),
+            });
+            return;
+          }
+          const dstXmm = slotXmmReg[op.slot] ?? -1;
+          if (dstXmm >= 0) {
+            const srcXmm = xmmRegOf.get(op.value);
+            if (srcXmm !== undefined) {
+              if (srcXmm !== dstXmm)
+                emit({ op: "movsd", dst: xmm(dstXmm), src: xmm(srcXmm) });
+              return;
+            }
+            const srcInt = intRegOf.get(op.value);
+            if (srcInt !== undefined) {
+              emit({ op: "cvtsi2sd", dst: xmm(dstXmm), src: gpr(srcInt) });
+              return;
+            }
+            const srcConst = intConstOf.get(op.value);
+            if (srcConst !== undefined) {
+              if (srcConst === 0) {
+                emit({ op: "xorpd", dst: xmm(dstXmm), src: xmm(dstXmm) });
+              } else {
+                emit({ op: "mov", dst: rax, src: constant(srcConst) });
+                bitsFloat(emit, xmm(dstXmm), rax);
+              }
+              return;
+            }
+            emit({
+              op: "movsd",
+              dst: xmm(dstXmm),
               src: frame(home(op.value)),
             });
             return;
           }
-          const srcReg = intRegOf.get(op.value);
-          if (srcReg !== undefined) {
-            emit({ op: "cvtsi2sd", dst: x0, src: gpr(srcReg) });
+          const dstGpr = slotGprReg[op.slot] ?? -1;
+          if (dstGpr >= 0) {
+            loadGpr(gpr(dstGpr), op.value);
+            return;
+          }
+          const srcInt = intRegOf.get(op.value);
+          if (srcInt !== undefined) {
+            emit({ op: "cvtsi2sd", dst: x0, src: gpr(srcInt) });
             emit({ op: "movsd", dst: frame(slot(op.slot)), src: x0 });
+            return;
+          }
+          const srcXmm = xmmRegOf.get(op.value);
+          if (srcXmm !== undefined) {
+            emit({ op: "movsd", dst: frame(slot(op.slot)), src: xmm(srcXmm) });
+            return;
+          }
+          const srcGpr = gprRegOf.get(op.value);
+          if (srcGpr !== undefined) {
+            emit({ op: "mov", dst: frame(slot(op.slot)), src: gpr(srcGpr) });
             return;
           }
           const source = home(op.value),
@@ -7238,12 +8567,11 @@ export function emitModule(
                 throw "x86-64 list read argument invariant";
               if (readMode === 1) {
                 // Preheader-guarded unchecked list vector read.
-                emit({ op: "mov", dst: scratch, src: frame(home(vector)) });
-                emit({
-                  op: "cvttsd2si",
-                  dst: r9,
-                  src: frame(home(indexArg)),
-                });
+                const vecReg = gprRegOf.get(vector);
+                const vecBase = vecReg ?? 11;
+                if (vecReg === undefined)
+                  emit({ op: "mov", dst: scratch, src: frame(home(vector)) });
+                const idxReg = resolveUncheckedIndexReg(indexArg, r9);
                 emit({
                   op: "mov",
                   dst: rax,
@@ -7252,15 +8580,15 @@ export function emitModule(
                     width: 64,
                     address: {
                       kind: "base",
-                      base: 11,
-                      index: 9,
+                      base: vecBase,
+                      index: idxReg,
                       scale: 8,
                       disp: nativeArrayInlineOffset,
                     },
                   },
                 });
                 emit({ op: "xor", dst: edx, src: edx });
-                emit({ op: "cmp", dst: rax, src: scratch });
+                emit({ op: "cmp", dst: rax, src: gpr(vecBase) });
                 emit({ op: "cmovcc", cc: "e", dst: rax, src: rdx });
                 define(resultId, resultType);
                 return;
@@ -7270,13 +8598,13 @@ export function emitModule(
                 fnLabel + ":list-read:" + String(instructionCount) + ":slow";
               const done =
                 fnLabel + ":list-read:" + String(instructionCount) + ":done";
-              emit({ op: "mov", dst: scratch, src: frame(home(vector)) });
+              loadGpr(scratch, vector);
               emit({ op: "test", dst: scratch, src: scratch });
               branch(emit, "e", slow);
-              exactInteger(emit, frame(home(indexArg)), r9, slow);
+              const idxReg = resolveExactIndexReg(indexArg, r9, slow);
               emit({
                 op: "cmp",
-                dst: r9,
+                dst: gpr(idxReg),
                 src: mem(11, nativeArrayLengthOffset),
               });
               branch(emit, "ae", slow);
@@ -7289,7 +8617,7 @@ export function emitModule(
                   address: {
                     kind: "base",
                     base: 11,
-                    index: 9,
+                    index: idxReg,
                     scale: 8,
                     disp: nativeArrayInlineOffset,
                   },
@@ -7315,9 +8643,9 @@ export function emitModule(
                 value === undefined
               )
                 throw "x86-64 list write argument invariant";
-              emit({ op: "mov", dst: scratch, src: frame(home(vector)) });
-              emit({ op: "cvttsd2si", dst: r9, src: frame(home(indexArg)) });
-              emit({ op: "mov", dst: rax, src: frame(home(value)) });
+              loadGpr(scratch, vector);
+              const idxReg = resolveUncheckedIndexReg(indexArg, r9);
+              loadGpr(rax, value);
               emit({ op: "test", dst: rax, src: rax });
               emit({ op: "cmovcc", cc: "e", dst: rax, src: scratch });
               emit({
@@ -7328,7 +8656,7 @@ export function emitModule(
                   address: {
                     kind: "base",
                     base: 11,
-                    index: 9,
+                    index: idxReg,
                     scale: 8,
                     disp: nativeArrayInlineOffset,
                   },
@@ -7495,11 +8823,21 @@ export function emitModule(
           });
           define(op.id, "general");
           return;
-        case "general-wrap":
-          copy(emit, frame(home(op.value)), frame(home(op.id) + 8));
-          emit({ op: "mov", dst: eax, src: imm(generalTag(typeOf(op.value))) });
+        case "general-wrap": {
+          const wt = typeOf(op.value);
+          const xr = xmmRegOf.get(op.value);
+          const gr = gprRegOf.get(op.value);
+          if (wt === "number" && xr !== undefined) {
+            emit({ op: "movsd", dst: frame(home(op.id) + 8), src: xmm(xr) });
+          } else if (gr !== undefined) {
+            emit({ op: "mov", dst: frame(home(op.id) + 8), src: gpr(gr) });
+          } else {
+            copy(emit, frame(home(op.value)), frame(home(op.id) + 8));
+          }
+          emit({ op: "mov", dst: eax, src: imm(generalTag(wt)) });
           define(op.id, "general");
           return;
+        }
         case "general-record-is":
         case "general-record-descriptor": {
           const reflection = op.kind === "general-record-descriptor";
@@ -7725,7 +9063,7 @@ export function emitModule(
         case "primitive-reference":
         case "string-reference":
         case "reference-string":
-          emit({ op: "mov", dst: rax, src: frame(home(op.value)) });
+          loadGpr(rax, op.value);
           if (
             op.kind === "primitive-wrap" ||
             op.kind === "primitive-reference"
@@ -7743,8 +9081,40 @@ export function emitModule(
           );
           return;
         case "unary": {
+          const dstInt = targetIntReg(op.id);
+          if (dstInt !== undefined) {
+            if (op.operator === "boolean-number") {
+              loadGpr(gpr(dstInt), op.operand);
+              types.set(op.id, "number");
+              return;
+            }
+            const ir = intRegOf.get(op.operand);
+            if (ir !== undefined) {
+              emit({ op: "mov", dst: eax, src: word(ir) });
+            } else {
+              const ic = intConstOf.get(op.operand);
+              if (ic === undefined) throw "x86-64 int unary invariant";
+              const imm32 = ic | 0;
+              if (imm32 === 0) emit({ op: "xor", dst: eax, src: eax });
+              else emit({ op: "mov", dst: eax, src: imm(imm32) });
+            }
+            if (op.operator === "~") {
+              emit({ op: "not", dst: eax });
+              emit({ op: "movsx", dst: gpr(dstInt), src: eax });
+            } else {
+              emit({ op: "mov", dst: word(dstInt), src: eax });
+            }
+            types.set(op.id, "number");
+            return;
+          }
+          if (op.operator === "boolean-number") {
+            const dstX = targetXmmReg(op.id);
+            const target = dstX !== undefined ? xmm(dstX) : x0;
+            emit({ op: "cvtsi2sd", dst: target, src: gprOperand(op.operand) });
+            defineXmm(op.id, "number", target);
+            return;
+          }
           const type = typeOf(op.operand);
-          const src = frame(home(op.operand));
           const truth = op.operator === "!" || op.operator === "truthy";
           const predicate = truth || op.operator === "is-integer";
           if (type === "general" && truth) {
@@ -7759,26 +9129,36 @@ export function emitModule(
           if (type === "optional-boolean" && predicate) {
             emit({ op: "xor", dst: eax, src: eax });
             if (truth) {
-              emit({ op: "mov", dst: rax, src });
+              emit({ op: "mov", dst: rax, src: frame(home(op.operand)) });
               emit({ op: "and", dst: rax, src: frame(home(op.operand) + 8) });
               if (op.operator === "!")
                 emit({ op: "xor", dst: rax, src: imm(1) });
             }
-          } else if (
-            (type === "string" || type === "optional-string") &&
-            predicate
-          ) {
+            define(op.id, "boolean");
+            return;
+          }
+          if ((type === "string" || type === "optional-string") && predicate) {
             emit({ op: "xor", dst: eax, src: eax });
             if (truth) {
               const absent = fnLabel + ":string-truth:" + String(op.id);
-              emit({ op: "mov", dst: scratch, src });
-              emit({ op: "test", dst: scratch, src: scratch });
+              const strReg = gprRegOf.get(op.operand);
+              const strBase = strReg ?? 11;
+              if (strReg === undefined)
+                emit({
+                  op: "mov",
+                  dst: scratch,
+                  src: frame(home(op.operand)),
+                });
+              emit({ op: "test", dst: gpr(strBase), src: gpr(strBase) });
               branch(emit, "e", absent);
-              emit({ op: "cmp", dst: length32(11), src: imm(0) });
+              emit({ op: "cmp", dst: length32(strBase), src: imm(0) });
               emit({ op: "label", name: absent });
               setBoolean(emit, op.operator === "!" ? "e" : "ne", 0);
             }
-          } else if (
+            define(op.id, "boolean");
+            return;
+          }
+          if (
             (type === "boolean" ||
               type === "reference" ||
               type === "optional-reference") &&
@@ -7787,34 +9167,42 @@ export function emitModule(
             if (op.operator === "is-integer")
               emit({ op: "xor", dst: eax, src: eax });
             else {
-              emit({ op: "cmp", dst: src, src: imm(0) });
+              const gr = gprRegOf.get(op.operand);
+              if (gr !== undefined)
+                emit({ op: "test", dst: gpr(gr), src: gpr(gr) });
+              else
+                emit({
+                  op: "cmp",
+                  dst: frame(home(op.operand)),
+                  src: imm(0),
+                });
               setBoolean(emit, op.operator === "!" ? "e" : "ne", 0);
             }
-          } else if (
-            (type === "number" ||
-              (type === "optional-number" && predicate) ||
-              op.operator === "boolean-number") &&
-            numbers.unary(op.operator, src)
+            define(op.id, "boolean");
+            return;
+          }
+          if (
+            (type === "number" || (type === "optional-number" && predicate)) &&
+            numbers.unary(
+              op.operator,
+              floatOperand(op.operand),
+              predicate ? undefined : floatTarget(op.id),
+            )
           ) {
-            // The numeric selector leaves either the boolean or binary64 bits in RAX.
-          } else
-            fail(
-              "UNSUPPORTED",
-              "unsupported instruction unary " +
-                op.operator +
-                " (" +
-                type +
-                ")",
-            );
-          define(op.id, predicate ? "boolean" : "number");
+            if (predicate) define(op.id, "boolean");
+            else types.set(op.id, "number");
+            return;
+          }
+          fail(
+            "UNSUPPORTED",
+            "unsupported instruction unary " + op.operator + " (" + type + ")",
+          );
           return;
         }
         case "binary": {
-          const fusedSlot = fusedIntStoreTarget.get(op.id);
-          if (fusedSlot !== undefined) {
-            const dstReg = slotReg[fusedSlot] ?? -1;
-            if (dstReg < 0) throw "x86-64 fused int store invariant";
-            emitFusedIntStore(op.operator, op.left, op.right, dstReg);
+          const dstInt = targetIntReg(op.id);
+          if (dstInt !== undefined) {
+            emitFusedIntStore(op.operator, op.left, op.right, dstInt);
             types.set(op.id, "number");
             return;
           }
@@ -7833,61 +9221,86 @@ export function emitModule(
             }
             if (isIntBitwiseOp(op.operator)) {
               emitIntBitwise(op.operator, op.left, op.right);
+              const dstX = targetXmmReg(op.id);
+              const target = dstX !== undefined ? xmm(dstX) : x0;
               emit({
                 op: "cvtsi2sd",
-                dst: x0,
+                dst: target,
                 src: op.operator === ">>>" ? rax : eax,
               });
-              emit({ op: "movsd", dst: frame(home(op.id)), src: x0 });
-              types.set(op.id, "number");
+              defineXmm(op.id, "number", target);
               return;
             }
           }
-          const left = frame(home(op.left)),
-            right = frame(home(op.right));
           const equal = op.operator === "===" || op.operator === "==";
           const unequal = op.operator === "!==" || op.operator === "!=";
+          const abi = host;
           if (
-            host !== undefined &&
+            abi !== undefined &&
             (type === "string" || type === "optional-string") &&
             (equal || unequal)
           ) {
             stringEqual(
-              left,
-              right,
+              frame(home(op.left)),
+              frame(home(op.right)),
               equal,
               fnLabel + ":string-equal:" + String(op.id),
-              host.symbolPrefix + "memcmp",
+              abi.symbolPrefix + "memcmp",
             );
-          } else if (
+            define(op.id, "boolean");
+            return;
+          }
+          if (
             (type === "boolean" ||
               isNativeTypedArray(type) ||
               type === "reference" ||
               type === "optional-reference") &&
             (equal || unequal)
           ) {
-            emit({ op: "mov", dst: rax, src: left });
-            emit({ op: "cmp", dst: rax, src: right });
+            const lr = gprRegOf.get(op.left);
+            const rr = gprRegOf.get(op.right);
+            if (lr !== undefined) {
+              emit({ op: "cmp", dst: gpr(lr), src: gprOperand(op.right) });
+            } else if (rr !== undefined) {
+              emit({ op: "cmp", dst: gpr(rr), src: frame(home(op.left)) });
+            } else {
+              emit({ op: "mov", dst: rax, src: frame(home(op.left)) });
+              emit({ op: "cmp", dst: rax, src: frame(home(op.right)) });
+            }
             setBoolean(emit, equal ? "e" : "ne", 0);
-          } else if (
+            define(op.id, "boolean");
+            return;
+          }
+          if (
             (type === "optional-number" || type === "optional-boolean") &&
             (equal || unequal)
           ) {
             optionalEqual(
               type,
-              home(op.left),
-              home(op.right),
+              op.left,
+              op.right,
               equal,
               fnLabel + ":optional:" + String(op.id),
             );
-          } else if (
+            define(op.id, "boolean");
+            return;
+          }
+          const predicate =
+            equal ||
+            unequal ||
+            op.operator === "<" ||
+            op.operator === "<=" ||
+            op.operator === ">" ||
+            op.operator === ">=";
+          if (
             type !== "number" ||
             !numbers.binary(
               op.operator,
-              left,
-              right,
+              floatOperand(op.left),
+              floatOperand(op.right),
               constantNumbers.get(op.left),
               constantNumbers.get(op.right),
+              predicate ? undefined : floatTarget(op.id),
             )
           ) {
             fail(
@@ -7899,9 +9312,8 @@ export function emitModule(
                 ")",
             );
           }
-          const predicate =
-            equal || unequal || ["<", "<=", ">", ">="].includes(op.operator);
-          define(op.id, predicate ? "boolean" : "number");
+          if (predicate) define(op.id, "boolean");
+          else types.set(op.id, "number");
           return;
         }
       }
@@ -8013,7 +9425,9 @@ export function emitModule(
       nextBlockId: number | undefined,
     ): void {
       if (op.kind === "unary") {
-        emit({ op: "cmp", dst: frame(home(op.operand)), src: imm(0) });
+        const gr = gprRegOf.get(op.operand);
+        if (gr !== undefined) emit({ op: "test", dst: gpr(gr), src: gpr(gr) });
+        else emit({ op: "cmp", dst: frame(home(op.operand)), src: imm(0) });
         emitBranchOnCc(
           op.operator === "!" ? "e" : "ne",
           consequent,
@@ -8034,19 +9448,31 @@ export function emitModule(
         emitBranchOnCc(cc, consequent, alternate, nextBlockId);
         return;
       }
-      const left = frame(home(op.left));
-      const right = frame(home(op.right));
       const equal = op.operator === "===" || op.operator === "==";
       const unequal = op.operator === "!==" || op.operator === "!=";
       if (type !== "number") {
-        emit({ op: "mov", dst: rax, src: left });
-        emit({ op: "cmp", dst: rax, src: right });
+        const lr = gprRegOf.get(op.left);
+        const rr = gprRegOf.get(op.right);
+        if (lr !== undefined) {
+          emit({ op: "cmp", dst: gpr(lr), src: gprOperand(op.right) });
+        } else if (rr !== undefined) {
+          emit({ op: "cmp", dst: gpr(rr), src: frame(home(op.left)) });
+        } else {
+          emit({ op: "mov", dst: rax, src: frame(home(op.left)) });
+          emit({ op: "cmp", dst: rax, src: frame(home(op.right)) });
+        }
         emitBranchOnCc(equal ? "e" : "ne", consequent, alternate, nextBlockId);
         return;
       }
+      const left = floatOperand(op.left);
+      const right = floatOperand(op.right);
       if (op.operator === "<" || op.operator === "<=") {
-        emit({ op: "movsd", dst: x0, src: right });
-        emit({ op: "ucomisd", dst: x0, src: left });
+        if (right.kind === "xmm") {
+          emit({ op: "ucomisd", dst: right, src: left });
+        } else {
+          emit({ op: "movsd", dst: x0, src: right });
+          emit({ op: "ucomisd", dst: x0, src: left });
+        }
         emitBranchOnCc(
           op.operator === "<" ? "a" : "ae",
           consequent,
@@ -8056,8 +9482,12 @@ export function emitModule(
         return;
       }
       if (op.operator === ">" || op.operator === ">=") {
-        emit({ op: "movsd", dst: x0, src: left });
-        emit({ op: "ucomisd", dst: x0, src: right });
+        if (left.kind === "xmm") {
+          emit({ op: "ucomisd", dst: left, src: right });
+        } else {
+          emit({ op: "movsd", dst: x0, src: left });
+          emit({ op: "ucomisd", dst: x0, src: right });
+        }
         emitBranchOnCc(
           op.operator === ">" ? "a" : "ae",
           consequent,
@@ -8066,8 +9496,12 @@ export function emitModule(
         );
         return;
       }
-      emit({ op: "movsd", dst: x0, src: left });
-      emit({ op: "ucomisd", dst: x0, src: right });
+      if (left.kind === "xmm") {
+        emit({ op: "ucomisd", dst: left, src: right });
+      } else {
+        emit({ op: "movsd", dst: x0, src: left });
+        emit({ op: "ucomisd", dst: x0, src: right });
+      }
       if (equal) {
         emit({
           op: "jcc",
@@ -8097,7 +9531,7 @@ export function emitModule(
         case "return": {
           const id = op.value;
           if (id === undefined) publish(normal, 0, 0);
-          else publish(normal, home(id), scalarByteLength(typeOf(id)));
+          else publishValue(normal, id, typeOf(id));
           return;
         }
         case "record":
@@ -8197,7 +9631,13 @@ export function emitModule(
             );
             return;
           }
-          emit({ op: "cmp", dst: frame(home(op.condition)), src: imm(0) });
+          {
+            const gr = gprRegOf.get(op.condition);
+            if (gr !== undefined)
+              emit({ op: "test", dst: gpr(gr), src: gpr(gr) });
+            else
+              emit({ op: "cmp", dst: frame(home(op.condition)), src: imm(0) });
+          }
           emitBranchOnCc("ne", op.consequent, op.alternate, nextBlockId);
           return;
       }
@@ -8248,8 +9688,8 @@ export function emitModule(
       frameSave,
       { register: dwarfRbx, offset: -16 + savedRbx },
     ];
-    for (let k = 0; k < usedIntRegs.length; k++) {
-      const reg = usedIntRegs[k];
+    for (let k = 0; k < usedCalleeRegs.length; k++) {
+      const reg = usedCalleeRegs[k];
       const off = savedCalleeOff[k];
       if (reg === undefined || off === undefined)
         throw "x86-64 callee save invariant";
@@ -8279,12 +9719,26 @@ export function emitModule(
     if (args === undefined) throw "parameter layout invariant";
     for (const arg of args) {
       if (arg === undefined) throw "parameter invariant";
-      const reg = slotReg[arg.slot] ?? -1;
-      if (reg >= 0) {
+      const ir = slotIntReg[arg.slot] ?? -1;
+      if (ir >= 0) {
         if (arg.kind === "float")
-          emit({ op: "cvttsd2si", dst: gpr(reg), src: xmm(arg.index) });
+          emit({ op: "cvttsd2si", dst: gpr(ir), src: xmm(arg.index) });
         else
-          emit({ op: "cvttsd2si", dst: gpr(reg), src: frame(16 + arg.index) });
+          emit({ op: "cvttsd2si", dst: gpr(ir), src: frame(16 + arg.index) });
+        continue;
+      }
+      const gr = slotGprReg[arg.slot] ?? -1;
+      if (gr >= 0) {
+        if (arg.kind === "integer")
+          emit({ op: "mov", dst: gpr(gr), src: gpr(arg.index) });
+        else emit({ op: "mov", dst: gpr(gr), src: frame(16 + arg.index) });
+        continue;
+      }
+      const xr = slotXmmReg[arg.slot] ?? -1;
+      if (xr >= 0) {
+        if (arg.kind === "float")
+          emit({ op: "movsd", dst: xmm(xr), src: xmm(arg.index) });
+        else emit({ op: "movsd", dst: xmm(xr), src: frame(16 + arg.index) });
         continue;
       }
       const offset = slot(arg.slot);
@@ -8302,6 +9756,39 @@ export function emitModule(
         } else {
           emit({ op: "mov", dst: rax, src: source });
           emit({ op: "mov", dst: frame(offset), src: rax });
+        }
+      }
+    }
+    if (entryLiveSlots !== undefined) {
+      const paramSlots = new Uint8Array(fn.slots.length);
+      for (const p of fn.parameters) {
+        if (p !== undefined) paramSlots[p] = 1;
+      }
+      const zeroedGprs = new Uint8Array(16);
+      const zeroedXmms = new Uint8Array(16);
+      for (let s = 0; s < fn.slots.length; s++) {
+        if (entryLiveSlots[s] !== 1 || paramSlots[s] === 1) continue;
+        const ir = slotIntReg[s] ?? -1;
+        if (ir >= 0 && zeroedGprs[ir] === 0) {
+          zeroedGprs[ir] = 1;
+          emit({ op: "xor", dst: word(ir), src: word(ir) });
+          continue;
+        }
+        const gr = slotGprReg[s] ?? -1;
+        if (gr >= 0 && zeroedGprs[gr] === 0) {
+          zeroedGprs[gr] = 1;
+          emit({ op: "xor", dst: word(gr), src: word(gr) });
+          continue;
+        }
+        const xr = slotXmmReg[s] ?? -1;
+        if (xr >= 0 && zeroedXmms[xr] === 0) {
+          zeroedXmms[xr] = 1;
+          if (fn.slots[s] === "optional-number") {
+            emit({ op: "mov", dst: rax, src: absent });
+            bitsFloat(emit, xmm(xr), rax);
+          } else {
+            emit({ op: "xorpd", dst: xmm(xr), src: xmm(xr) });
+          }
         }
       }
     }
@@ -8398,8 +9885,8 @@ export function emitModule(
       }
       interval(signpost, true);
     }
-    for (let k = usedIntRegs.length - 1; k >= 0; k--) {
-      const reg = usedIntRegs[k];
+    for (let k = usedCalleeRegs.length - 1; k >= 0; k--) {
+      const reg = usedCalleeRegs[k];
       const off = savedCalleeOff[k];
       if (reg === undefined || off === undefined)
         throw "x86-64 callee restore invariant";
@@ -8437,6 +9924,7 @@ export function emitModule(
           if (offset === undefined) throw "x86-64 safepoint label invariant";
           fnEntries.push({ start: fnStart, offset, map: map.slice() });
         },
+        registerHomedValues,
       );
       builder.addFunction(fnStart, fnEntries);
     }
@@ -8692,6 +10180,10 @@ export function emitModule(
         }
       }
     }
+    wordReturns =
+      managed === undefined
+        ? provenWordReturns(module, 2000000, 200000)
+        : undefined;
     // Emit the trap target and collector leaves before function bodies so each
     // function's endScope resolves and drops those high-frequency fixups
     // immediately instead of retaining millions of fixup records until finish.
