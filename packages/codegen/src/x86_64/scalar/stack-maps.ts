@@ -99,6 +99,7 @@ export function emitFrameStackMaps(
   sites: readonly LabeledSafepoint[],
   environment: number | undefined,
   onMap: (label: string, map: readonly number[]) => void,
+  registerHomedValues?: ReadonlySet<number>,
 ): void {
   if (sites.length === 0) return;
   const slotCount = fn.slots.length;
@@ -109,10 +110,13 @@ export function emitFrameStackMaps(
   for (let slot = 0; slot < slots.length; slot++) {
     const type = fn.slots[slot];
     if (type !== undefined && isRootType(type)) {
-      tracked[slot] = 1;
-      trackedSlots.push(slot);
       const offset = slots[slot];
       if (offset === undefined) throw "x86-64 live slot home invariant";
+      // Register-homed non-safepoint reference slots have offset 0 and are
+      // proven never live across any safepoint by planSlotHomes.
+      if (offset === 0) continue;
+      tracked[slot] = 1;
+      trackedSlots.push(slot);
       slotWord[slot] = frameBytes + offset;
       if (type === "general") slotIsGeneral[slot] = 1;
     }
@@ -196,12 +200,22 @@ export function emitFrameStackMaps(
         const type = types.get(id);
         if (type !== undefined && isRootType(type)) {
           const offset = homes.get(id);
-          if (offset === undefined)
-            throw "x86-64 temporary root home invariant";
-          rawDefs.push(index);
-          rawIds.push(id);
-          rawWords.push(frameBytes + offset);
-          rawIsGeneral.push(type === "general" ? 1 : 0);
+          if (offset === undefined) {
+            if (
+              registerHomedValues === undefined ||
+              !registerHomedValues.has(id)
+            )
+              throw "x86-64 temporary root home invariant";
+            rawDefs.push(index);
+            rawIds.push(id);
+            rawWords.push(-1);
+            rawIsGeneral.push(0);
+          } else {
+            rawDefs.push(index);
+            rawIds.push(id);
+            rawWords.push(frameBytes + offset);
+            rawIsGeneral.push(type === "general" ? 1 : 0);
+          }
         }
       }
       visitInstructionOperands(op, (operand) => {
@@ -288,9 +302,21 @@ export function emitFrameStackMaps(
       addRootFallback(slotWord[slot] ?? 0, slotIsGeneral[slot] === 1);
     }
     advanceActiveTemporaries(site.index);
+    const siteOp = fn.blocks[site.block]?.instructions[site.index];
+    const callLikeSite =
+      siteOp !== undefined &&
+      (siteOp.kind === "call" ||
+        siteOp.kind === "call-indirect" ||
+        siteOp.kind === "c-call" ||
+        siteOp.kind === "host-call");
     for (let i = 0; i < activeLen; i++) {
       const d = activeList[i] ?? 0;
-      addRootFallback(defWordArr[d] ?? 0, defGenArr[d] === 1);
+      const word = defWordArr[d] ?? 0;
+      if (word < 0) {
+        if (callLikeSite && (defEndIndex[d] ?? -1) === site.index) continue;
+        throw "x86-64 register root crossed safepoint invariant";
+      }
+      addRootFallback(word, defGenArr[d] === 1);
     }
     sortUint32(refBuf, refLen);
     let uniqueRefs = 0;
@@ -400,10 +426,21 @@ export function emitFrameStackMaps(
     }
     if (!fallback) {
       advanceActiveTemporaries(site.index);
+      const siteOp = block.instructions[site.index];
+      const callLikeSite =
+        siteOp !== undefined &&
+        (siteOp.kind === "call" ||
+          siteOp.kind === "call-indirect" ||
+          siteOp.kind === "c-call" ||
+          siteOp.kind === "host-call");
       for (let i = 0; i < activeLen; i++) {
         const d = activeList[i] ?? 0;
         const word = defWordArr[d] ?? 0;
-        if (word < 0 || word >= frameBytes || (word & 7) !== 0) {
+        if (word < 0) {
+          if (callLikeSite && (defEndIndex[d] ?? -1) === site.index) continue;
+          throw "x86-64 register root crossed safepoint invariant";
+        }
+        if (word >= frameBytes || (word & 7) !== 0) {
           fallback = true;
           break;
         }
