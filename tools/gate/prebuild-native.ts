@@ -152,14 +152,29 @@ async function main(): Promise<void> {
     const exclusive = selected.filter(
       (task) => task.exclusiveOnSmallHost === true,
     );
-    const heavy = selected.filter(
-      (task) =>
-        task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost === true,
-    );
-    const light = selected.filter(
-      (task) =>
-        task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost !== true,
-    );
+    const heavy = selected
+      .filter(
+        (task) =>
+          task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost === true,
+      )
+      // Run lighter heavy suites (node-crypto-public, node-net-core-suite)
+      // while the light lane drains, saving the highest-RSS build
+      // (node-m3-suite) for last when it has the 7 GiB host to itself.
+      .reverse();
+    const light = selected
+      .filter(
+        (task) =>
+          task.exclusiveOnSmallHost !== true && task.heavyOnSmallHost !== true,
+      )
+      // Drain the smallest suites first so general-realm-suite runs alongside
+      // node-net-core-suite rather than overlapping node-m3-suite.
+      .sort((a, b) =>
+        a.name === "general-realm-suite"
+          ? 1
+          : b.name === "general-realm-suite"
+            ? -1
+            : 0,
+      );
     let failure: unknown;
     const runLane = async (tasks: readonly PrebuildTask[]): Promise<void> => {
       for (const task of tasks) {

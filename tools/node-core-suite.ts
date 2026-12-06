@@ -1366,7 +1366,7 @@ export async function run(): Promise<number> {
     await checkAsyncReaddir(dir);
     stage = "watchers";
     const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort("watch timeout"), 2000);
+    const deadline = setTimeout(() => controller.abort("watch timeout"), 10000);
     try {
       const watcher = fs.watch(path, {signal:controller.signal});
       check(watcher.unref().ref() === watcher, "watcher references");

@@ -352,7 +352,10 @@ function functionFlows(
   const out: (number[] | undefined)[] = [],
     outSet: (Set<number> | undefined)[] = [],
     sets: (Uint32Array | undefined)[] = [],
+    hasAnywhere: number[] = [],
     watchers: (CallHub[] | undefined)[] = [],
+    anywhereWatchers: CallHub[] = [],
+    anywhereWatchedHub = new Set<number>(),
     hubs: CallHub[] = [],
     hubIndex = new Map<number, number>(),
     classStride = classes.length + 1,
@@ -364,6 +367,7 @@ function functionFlows(
   let visited = 0,
     normalHead = 0,
     hubHead = 0,
+    anywhereOutCursor = 0,
     propagating = false,
     topoDone: Uint8Array | undefined;
   const classMasks: (Uint32Array | undefined)[] = [];
@@ -383,11 +387,13 @@ function functionFlows(
       out.push(undefined);
       outSet.push(undefined);
       sets.push(undefined);
+      hasAnywhere.push(0);
       watchers.push(undefined);
       queued.push(0);
     }
   }
   grow(nodes - 1);
+  hasAnywhere[anywhere] = 1;
   function newNode(): number {
     const node = nodes++;
     grow(node);
@@ -420,15 +426,45 @@ function functionFlows(
   }
   function enqueue(node: number): void {
     if (queued[node] !== 0) return;
-    if (out[node] === undefined && watchers[node] === undefined) return;
+    if (node === anywhere) {
+      if (
+        anywhereWatchers.length === 0 &&
+        (out[anywhere]?.length ?? 0) <= anywhereOutCursor
+      )
+        return;
+    } else if (out[node] === undefined && watchers[node] === undefined) return;
     if (topoDone !== undefined && topoDone[node] === 0) return;
     queued[node] = 1;
-    if ((out[node]?.length ?? 0) > 32 || (watchers[node]?.length ?? 0) > 8)
+    if (
+      node === anywhere ||
+      (out[node]?.length ?? 0) > 32 ||
+      (watchers[node]?.length ?? 0) > 8
+    )
       hubQueue.push(node);
     else normalQueue.push(node);
   }
+  function addAnywhereWatcher(hub: CallHub): void {
+    if (anywhereWatchedHub.has(hub.id)) return;
+    anywhereWatchedHub.add(hub.id);
+    anywhereWatchers.push(hub);
+    if (propagating && sets[anywhere] !== undefined) connect(hub, anywhere);
+  }
+  function markAnywhere(node: number): void {
+    if (node === anywhere || hasAnywhere[node] === 1) return;
+    hasAnywhere[node] = 1;
+    visited++;
+    const list = watchers[node];
+    if (list !== undefined) {
+      for (const hub of list) {
+        if (hub === undefined) throw "call flow hub invariant";
+        addAnywhereWatcher(hub);
+      }
+    }
+    enqueue(node);
+  }
   /** Merges `from`'s set into `to`'s, queueing `to` when it grew. */
   function merge(from: number, to: number): void {
+    if (from === to) return;
     if (from >= tokens && from < resultBase) {
       const index = from - tokens,
         word = index >>> 5,
@@ -447,6 +483,12 @@ function functionFlows(
       }
       return;
     }
+    if (from === anywhere) {
+      markAnywhere(to);
+      return;
+    }
+    if (hasAnywhere[from] === 1 && to !== anywhere && hasAnywhere[to] === 0)
+      markAnywhere(to);
     const source = sets[from];
     if (source === undefined) return;
     let target = sets[to];
@@ -1080,6 +1122,10 @@ function functionFlows(
   const done = new Uint8Array(nodes);
   for (let u = staticNodes; u < nodes; u++) done[u] = 1;
   topoDone = done;
+  for (const hub of watchers[anywhere] ?? []) {
+    if (hub === undefined) throw "call flow hub invariant";
+    addAnywhereWatcher(hub);
+  }
   propagating = true;
   for (let index = 0; index < members.length; index++) {
     if (visited > budget) return undefined;
@@ -1093,20 +1139,43 @@ function functionFlows(
       connect(hub, node);
     }
   }
+  function propagateNode(node: number): void {
+    if (node === anywhere) {
+      const edges = out[anywhere];
+      if (edges !== undefined) {
+        while (anywhereOutCursor < edges.length) {
+          const to = edges[anywhereOutCursor++];
+          if (to === undefined) throw "call flow node invariant";
+          markAnywhere(to);
+        }
+      }
+      if (sets[anywhere] !== undefined) {
+        for (let i = 0; i < anywhereWatchers.length; i++) {
+          const hub = anywhereWatchers[i];
+          if (hub === undefined) throw "call flow hub invariant";
+          connect(hub, anywhere);
+        }
+      }
+      return;
+    }
+    if (sets[node] === undefined && hasAnywhere[node] === 0) return;
+    for (const to of out[node] ?? none) {
+      if (to === undefined) throw "call flow node invariant";
+      merge(node, to);
+    }
+    if (sets[node] !== undefined) {
+      for (const hub of watchers[node] ?? []) {
+        if (hub === undefined) throw "call flow hub invariant";
+        connect(hub, node);
+      }
+    }
+  }
   for (let i = sccOrder.length - 1; i >= 0; i--) {
     if (visited > budget) return undefined;
     const node = sccOrder[i] ?? 0;
     if (rep[node] !== node) continue;
     done[node] = 1;
-    if (sets[node] === undefined) continue;
-    for (const to of out[node] ?? none) {
-      if (to === undefined) throw "call flow node invariant";
-      merge(node, to);
-    }
-    for (const hub of watchers[node] ?? []) {
-      if (hub === undefined) throw "call flow hub invariant";
-      connect(hub, node);
-    }
+    propagateNode(node);
   }
   topoDone = undefined;
   while (normalHead < normalQueue.length || hubHead < hubQueue.length) {
@@ -1127,14 +1196,7 @@ function functionFlows(
     }
     if (node === undefined) break;
     queued[node] = 0;
-    for (const to of out[node] ?? none) {
-      if (to === undefined) throw "call flow node invariant";
-      merge(node, to);
-    }
-    for (const hub of watchers[node] ?? []) {
-      if (hub === undefined) throw "call flow hub invariant";
-      connect(hub, node);
-    }
+    propagateNode(node);
   }
   if (visited > budget) return undefined;
   const result: SiteTargets[] = [],
