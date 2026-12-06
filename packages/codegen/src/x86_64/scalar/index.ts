@@ -64,17 +64,36 @@ import {
 } from "@tint/foundation/binary/bytes";
 import { createNumberIndex } from "@tint/foundation/collections/key-index";
 import { fromParts, type Word64 } from "@tint/foundation/binary/word64";
-import { scriptEntryCalleeValues } from "../../scalar/property-fusion.ts";
+import {
+  planBarrierElision,
+  type BarrierElisionPlan,
+} from "../../scalar/barrier-elision.ts";
+import {
+  fusedPropertyAccesses,
+  knownGeneralEqualTags,
+  knownObjectFacts,
+  scriptEntryCalleeValues,
+  type FusedPropertyAccess,
+} from "../../scalar/property-fusion.ts";
+import {
+  recordDispatchChains,
+  type RecordDispatchGroup,
+} from "../../scalar/record-dispatch.ts";
 import { aliasedSlotLoads } from "../../scalar/slot-aliases.ts";
 import {
   cachedListReadPrefix,
+  dataflowRecordGuards,
   instructionResult,
   listVectorPrefix,
   naturalLoops,
   optionalNumberAbsentHigh,
   isNativeTypedArray,
   nativeTypedArray,
+  provenNoSafepoints,
+  provenRecordFlows,
+  provenRecordGuards,
   provenWordReturns,
+  stableDescriptors,
   typedArrayIntegerElements,
   typedArrayLayout,
   typedArrayMarker,
@@ -346,6 +365,7 @@ const clearAllocationLabel = "clear-allocation";
 const rememberLabel = "remember-old-object";
 const allocateCallLabel = "allocate-call";
 const allocateFinishLabel = "allocate-finish";
+const stringEqualLabel = "tint:string-equal";
 
 type ElementBytes = 1 | 2 | 4 | 8;
 function arrayWidth(type: ScalarType): ElementBytes {
@@ -470,6 +490,44 @@ export function emitModule(
   const stackMapBuilder =
     host === undefined ? undefined : createCompactByteStackMapBuilder();
   const emit: Emit = (insn) => {
+    switch (insn.op) {
+      case "add":
+      case "sub":
+      case "cmp":
+      case "and":
+      case "or":
+      case "xor": {
+        const src = insn.src;
+        if (
+          insn.dst.width !== 8 &&
+          src.kind === "imm32" &&
+          src.value >= -128 &&
+          src.value <= 127
+        ) {
+          const shortSrc: { readonly kind: "imm8"; readonly value: number } = {
+            kind: "imm8",
+            value: src.value,
+          };
+          if (insn.op === "add")
+            assembler.instruction({ op: "add", dst: insn.dst, src: shortSrc });
+          else if (insn.op === "sub")
+            assembler.instruction({ op: "sub", dst: insn.dst, src: shortSrc });
+          else if (insn.op === "cmp")
+            assembler.instruction({ op: "cmp", dst: insn.dst, src: shortSrc });
+          else if (insn.op === "and")
+            assembler.instruction({ op: "and", dst: insn.dst, src: shortSrc });
+          else if (insn.op === "or")
+            assembler.instruction({ op: "or", dst: insn.dst, src: shortSrc });
+          else
+            assembler.instruction({ op: "xor", dst: insn.dst, src: shortSrc });
+          instructionCount++;
+          return;
+        }
+        break;
+      }
+      default:
+        break;
+    }
     assembler.instruction(insn);
     instructionCount++;
   };
@@ -696,6 +754,9 @@ export function emitModule(
     );
   }
   let wordReturns: Uint8Array | undefined;
+  let noSafepoints: Uint8Array | undefined;
+  let stableGuards = false;
+  let recordFlows: readonly Uint8Array[] | undefined;
   function signature(target: number): Memory<64> {
     const imported = signatureImports.get(target);
     if (imported !== undefined) return importedAddress(imported);
@@ -792,8 +853,61 @@ export function emitModule(
       ? savedAllocationSize
       : (savedEnvironment ?? callResult));
     // Infer value types up front so slot homing, temporary register allocation,
-    // and XMM/GPR preservation predicates have exact operand/result types.
+    // barrier elision, and XMM/GPR preservation predicates have exact types.
     inferValueTypes(fn, module, types);
+    const barrierElision: BarrierElisionPlan | undefined = generational
+      ? planBarrierElision(
+          fn,
+          noSafepoints,
+          (id) => {
+            const type = types.get(id);
+            if (type === undefined) throw "value type invariant";
+            return type;
+          },
+          2000000,
+        )
+      : undefined;
+    const flowGuards =
+      recordFlows === undefined ? undefined : recordFlows[fn.id];
+    const chainGuards = provenRecordGuards(
+      fn,
+      Math.min(100000, types.size * 8 + fn.blocks.length * 8 + 256),
+      stableGuards,
+    );
+    const layoutPairs = new Map<number, readonly number[]>();
+    const joinGuards = dataflowRecordGuards(
+      fn,
+      2000000,
+      stableGuards,
+      undefined,
+      undefined,
+      layoutPairs,
+    );
+    if (joinGuards === undefined) layoutPairs.clear();
+    let recordGuards = chainGuards ?? joinGuards;
+    if (chainGuards !== undefined && joinGuards !== undefined) {
+      const merged = new Uint8Array(fn.blocks.length);
+      for (let b = 0; b < merged.length; b++) {
+        merged[b] = chainGuards[b] === 1 || joinGuards[b] === 1 ? 1 : 0;
+      }
+      recordGuards = merged;
+    }
+    const dispatch = recordDispatchChains(fn, module.records, (block) => {
+      if (recordGuards !== undefined && recordGuards[block] === 1) return false;
+      return flowGuards === undefined || ((flowGuards[block] ?? 0) & 1) === 0;
+    });
+    const fusedAccesses = fusedPropertyAccesses(fn);
+    const knownObjects = knownObjectFacts(fn, fusedAccesses);
+    const knownObjectTag = knownObjects?.tagKnown;
+    const knownObjectRecord = knownObjects?.recordKnown;
+    const knownBoolTrue = knownObjects?.boolKnownTrue;
+    const knownBoolFalse = knownObjects?.boolKnownFalse;
+    const knownEqTags = knownGeneralEqualTags(fn, (id) => {
+      const type = types.get(id);
+      if (type === undefined) throw "value type invariant";
+      return type;
+    });
+    let currentFusion: FusedPropertyAccess | undefined = undefined;
     const forceIndex =
       signpost !== undefined && signpost.metrics === true
         ? signpost.force
@@ -1696,14 +1810,8 @@ export function emitModule(
               gprUnsupportedConsumer.add(op.operand);
             break;
           }
-          case "binary": {
-            const lt = types.get(op.left);
-            if (lt === "string" || lt === "optional-string") {
-              gprUnsupportedConsumer.add(op.left);
-              gprUnsupportedConsumer.add(op.right);
-            }
+          case "binary":
             break;
-          }
           case "array-element":
           case "array-read":
           case "array-valid":
@@ -1737,6 +1845,19 @@ export function emitModule(
           case "record-slot-write":
             gprUnsupportedConsumer.add(op.index);
             gprUnsupportedConsumer.add(op.value);
+            break;
+          case "element-load":
+            gprUnsupportedConsumer.add(op.object);
+            gprUnsupportedConsumer.add(op.index);
+            if (op.cachedCount !== undefined)
+              gprUnsupportedConsumer.add(op.cachedCount);
+            break;
+          case "element-store":
+            gprUnsupportedConsumer.add(op.object);
+            gprUnsupportedConsumer.add(op.index);
+            gprUnsupportedConsumer.add(op.value);
+            if (op.cachedCount !== undefined)
+              gprUnsupportedConsumer.add(op.cachedCount);
             break;
           case "reference-vector-read":
             gprUnsupportedConsumer.add(op.index);
@@ -2119,6 +2240,52 @@ export function emitModule(
         registerHomedValues.add(id);
       }
     }
+    const stringLiterals = new Map<number, string>();
+    const stringLitNeedsMaterialize = new Set<number>();
+    if (host !== undefined) {
+      for (const block of fn.blocks) {
+        if (block === undefined) continue;
+        for (const op of block.instructions) {
+          if (op === undefined) continue;
+          if (op.kind === "string-literal" && op.value.length <= 32) {
+            stringLiterals.set(op.id, op.value);
+          }
+        }
+      }
+      if (stringLiterals.size > 0) {
+        for (const block of fn.blocks) {
+          if (block === undefined) continue;
+          for (const op of block.instructions) {
+            if (op === undefined) continue;
+            if (
+              op.kind === "binary" &&
+              (op.operator === "===" ||
+                op.operator === "!==" ||
+                op.operator === "==" ||
+                op.operator === "!=")
+            ) {
+              const lt = types.get(op.left);
+              if (lt === "string" || lt === "optional-string") continue;
+            }
+            visitInstructionOperands(op, (operand) => {
+              if (stringLiterals.has(operand))
+                stringLitNeedsMaterialize.add(operand);
+            });
+          }
+          visitTerminatorOperands(block.terminator, (operand) => {
+            if (stringLiterals.has(operand))
+              stringLitNeedsMaterialize.add(operand);
+          });
+        }
+      }
+    }
+    const elidedStringLiterals = new Set<number>();
+    for (const [id] of stringLiterals) {
+      if (!stringLitNeedsMaterialize.has(id)) {
+        elidedStringLiterals.add(id);
+        registerHomedValues.add(id);
+      }
+    }
     // Pass 4: allocate stack homes ONLY for values that still need one, reusing
     // dead 16-byte homes strictly after their last use (`end < i`).
     const homesBase = depth;
@@ -2161,6 +2328,7 @@ export function emitModule(
             elidedIntConst.has(id) ||
             elidedGprLoad.has(id) ||
             elidedXmmLoad.has(id) ||
+            elidedStringLiterals.has(id) ||
             fusedIntStoreTarget.has(id) ||
             fusedXmmStoreTarget.has(id) ||
             fusedGprStoreTarget.has(id) ||
@@ -2454,27 +2622,94 @@ export function emitModule(
       emit({ op: "mov", dst: eax, src: imm(state) });
       emit({ op: "jmp", target: label(done) });
     }
+    function raiseToHandler(
+      target: number,
+      handlerSlot: number,
+      from: number,
+    ): void {
+      if (interruptible) {
+        const ordinary =
+          fnLabel + ":ordinary-throw:" + String(instructionCount);
+        emit({ op: "cmp", dst: frame(from), src: imm(0) });
+        branch(emit, "ne", ordinary);
+        emit({
+          op: "cmp",
+          dst: frame(from + 8),
+          src: imm(nativeWorkerStopPayload),
+        });
+        branch(emit, "ne", ordinary);
+        publish(thrown, from, 16);
+        emit({ op: "label", name: ordinary });
+      }
+      copyFrame(from, slot(handlerSlot), 16);
+      emit({ op: "jmp", target: label(blockLabel(fn.id, target)) });
+    }
     function raise(block: Block, from: number): void {
       const handler = block.exception;
       if (handler === undefined) publish(thrown, from, 16);
-      else {
-        if (interruptible) {
-          const ordinary =
-            fnLabel + ":ordinary-throw:" + String(instructionCount);
-          emit({ op: "cmp", dst: frame(from), src: imm(0) });
-          branch(emit, "ne", ordinary);
-          emit({
-            op: "cmp",
-            dst: frame(from + 8),
-            src: imm(nativeWorkerStopPayload),
-          });
-          branch(emit, "ne", ordinary);
-          publish(thrown, from, 16);
-          emit({ op: "label", name: ordinary });
-        }
-        copyFrame(from, slot(handler.slot), 16);
-        emit({ op: "jmp", target: label(blockLabel(fn.id, handler.target)) });
+      else raiseToHandler(handler.target, handler.slot, from);
+    }
+    let needsDirectRethrow = false;
+    const directRethrowLabel = fnLabel + ":rethrow-call";
+    const handlerRethrowLabels = new Map<
+      string,
+      {
+        readonly label: string;
+        readonly target: number;
+        readonly slot: number;
       }
+    >();
+    function rethrowCallLabel(block: Block): string {
+      const handler = block.exception;
+      if (handler === undefined) {
+        needsDirectRethrow = true;
+        return directRethrowLabel;
+      }
+      const key = String(handler.target) + ":" + String(handler.slot);
+      const existing = handlerRethrowLabels.get(key);
+      if (existing !== undefined) return existing.label;
+      const name = fnLabel + ":rethrow:" + key;
+      handlerRethrowLabels.set(key, {
+        label: name,
+        target: handler.target,
+        slot: handler.slot,
+      });
+      return name;
+    }
+    function checkCallCompletion(block: Block): void {
+      emit({ op: "cmp", dst: eax, src: imm(normal) });
+      emit({ op: "jcc", cc: "ne", target: label(rethrowCallLabel(block)) });
+    }
+    const coldAllocations: {
+      readonly slow: string;
+      readonly resume: string;
+      readonly block: Block;
+      readonly index: number;
+      readonly site: string;
+      readonly span: Span | undefined;
+    }[] = [];
+    const coldDeniedDirect: string[] = [];
+    const coldDeniedByHandler = new Map<
+      string,
+      {
+        readonly labels: string[];
+        readonly target: number;
+        readonly slot: number;
+      }
+    >();
+    function queueDenied(denied: string, block: Block): void {
+      const handler = block.exception;
+      if (handler === undefined) {
+        coldDeniedDirect.push(denied);
+        return;
+      }
+      const key = String(handler.target) + ":" + String(handler.slot);
+      let entry = coldDeniedByHandler.get(key);
+      if (entry === undefined) {
+        entry = { labels: [], target: handler.target, slot: handler.slot };
+        coldDeniedByHandler.set(key, entry);
+      }
+      entry.labels.push(denied);
     }
     function pollWorkerStop(): void {
       if (callSitePolls) workerStopPoll();
@@ -2911,13 +3146,7 @@ export function emitModule(
       });
       safepoint(block, index);
       pollWorkerStop();
-      const received = fnLabel + ":call:" + String(instructionCount);
-      emit({ op: "cmp", dst: eax, src: imm(normal) });
-      emit({ op: "jcc", cc: "e", target: label(received) });
-      emit({ op: "cmp", dst: eax, src: imm(thrown) });
-      emit({ op: "jcc", cc: "ne", target: label(trapLabel) });
-      raise(block, callResult + resultPayload);
-      emit({ op: "label", name: received });
+      checkCallCompletion(block);
       const returnType = callee.returnType;
       const id = op.id;
       if (id !== undefined && returnType !== "void") {
@@ -2965,14 +3194,7 @@ export function emitModule(
       emit({ op: "call", target: r10 });
       if (operation === "executable-call-managed") {
         safepoint(block, index);
-        const received =
-          fnLabel + ":executable-result:" + String(instructionCount);
-        emit({ op: "cmp", dst: eax, src: imm(normal) });
-        branch(emit, "e", received);
-        emit({ op: "cmp", dst: eax, src: imm(thrown) });
-        branch(emit, "ne", trapLabel);
-        raise(block, callResult + resultPayload);
-        emit({ op: "label", name: received });
+        checkCallCompletion(block);
       } else {
         emit({ op: "cmp", dst: eax, src: imm(normal) });
         branch(emit, "ne", trapLabel);
@@ -2982,7 +3204,9 @@ export function emitModule(
       emit({ op: "mov", dst: rax, src: frame(callResult + resultPayload) });
       define(id, operation === "executable-call-number" ? "number" : "general");
     }
-    function allocationFailure(block: Block): void {
+    function emitAllocationFailure(
+      handler: { readonly target: number; readonly slot: number } | undefined,
+    ): void {
       emit({ op: "mov", dst: frame(callResult), src: imm(0) });
       emit({
         op: "mov",
@@ -2993,23 +3217,18 @@ export function emitModule(
         ),
       });
       emit({ op: "mov", dst: frame(callResult + 8), src: rax });
-      raise(block, callResult);
+      if (handler === undefined) publish(thrown, callResult, 16);
+      else raiseToHandler(handler.target, handler.slot, callResult);
     }
 
-    function callAllocator(block: Block, index: number, site: string): void {
+    function callAllocator(block: Block, index: number, _site: string): void {
       emit({ op: "lea", dst: result, src: frame(callResult) });
       emit({ op: "call", target: label(allocateCallLabel) });
       if (allocationProbes) probes.interval("alloc.slow", false);
       emit({ op: "call", target: mem(3, allocatorEntryOffset) });
       safepoint(block, index);
       if (allocationProbes) probes.interval("alloc.slow", true);
-      const received = site + ":allocator-returned";
-      emit({ op: "cmp", dst: eax, src: imm(normal) });
-      branch(emit, "e", received);
-      emit({ op: "cmp", dst: eax, src: imm(thrown) });
-      branch(emit, "ne", trapLabel);
-      raise(block, callResult + resultPayload);
-      emit({ op: "label", name: received });
+      checkCallCompletion(block);
     }
 
     /** R10 is the aligned allocation size. Only RAX survives, with the
@@ -3037,11 +3256,9 @@ export function emitModule(
           },
         });
         emit({ op: "cmp", dst: scratch, src: mem(3, heapEndOffset) });
-        branch(emit, "be", fits);
-        emit({ op: "label", name: deniedLabel });
-        allocationFailure(block);
-        emit({ op: "label", name: fits });
+        branch(emit, "a", deniedLabel);
         emit({ op: "mov", dst: mem(3, heapCursorOffset), src: scratch });
+        queueDenied(deniedLabel, block);
         return;
       }
       const slow = site + ":slow";
@@ -3084,25 +3301,31 @@ export function emitModule(
           src: mem(11, nativeGenerationalNurseryAddressOffset),
         });
         emit({ op: "add", dst: rax, src: r9 });
-        emit({ op: "jmp", target: label(skipClear ? fits : clear) });
+        if (!skipClear) {
+          emit({ op: "label", name: clear });
+          emit({ op: "call", target: label(clearAllocationLabel) });
+        }
+        emit({ op: "label", name: fits });
+        coldAllocations.push({
+          slow,
+          resume: skipClear ? fits : clear,
+          block,
+          index,
+          site,
+          span,
+        });
+        if (denied !== undefined) queueDenied(denied, block);
+        return;
       }
-      emit({ op: "label", name: slow });
       emit({ op: "mov", dst: frame(savedAllocationSize), src: r10 });
       callAllocator(block, index, site);
       emit({ op: "movsd", dst: x0, src: frame(callResult + resultPayload) });
       emit({ op: "mov", dst: r10, src: frame(savedAllocationSize) });
       emit({ op: "call", target: label(allocateFinishLabel) });
       if (!skipClear) {
-        emit({ op: "label", name: clear });
         emit({ op: "call", target: label(clearAllocationLabel) });
       }
-      if (denied !== undefined) {
-        emit({ op: "jmp", target: label(fits) });
-        emit({ op: "label", name: denied });
-        allocationFailure(block);
-      }
-      if (inlineAllocation || denied !== undefined)
-        emit({ op: "label", name: fits });
+      if (denied !== undefined) queueDenied(denied, block);
     }
 
     function remember(): void {
@@ -4829,47 +5052,328 @@ export function emitModule(
       setBoolean(emit, equal ? "e" : "ne", 0);
     }
 
-    /** Equal strings have equal headers (the canonical kind) and lengths,
-     * then equal data bytes. */
-    function stringEqual(
+    function literalChunk(
+      text: string,
+      oneByte: boolean,
+      byteOffset: number,
+      width: 1 | 2 | 4,
+    ): number {
+      let value = 0;
+      let scale = 1;
+      for (let k = 0; k < width; k++) {
+        const b = byteOffset + k;
+        const unit = oneByte ? b : b >>> 1;
+        const code = text.charCodeAt(unit);
+        const byteVal = oneByte
+          ? code & 0xff
+          : (b & 1) === 0
+            ? code & 0xff
+            : (code >>> 8) & 0xff;
+        value += byteVal * scale;
+        scale *= 256;
+      }
+      return value;
+    }
+
+    /** Inline equality against a compile-time string literal of at most 32
+     * code units (works for both `string` and `optional-string`, and fuses
+     * directly with conditional branches). Preserves rdi/rsi and XMMs. */
+    function emitStringLiteralEqual(
+      otherId: number,
+      text: string,
+      equal: boolean,
+      site: string,
+      branchTargets?: {
+        readonly consequent: number;
+        readonly alternate: number;
+        readonly nextBlockId: number | undefined;
+      },
+    ): void {
+      const existingReg = gprRegOf.get(otherId);
+      const baseReg = existingReg ?? 10;
+      if (existingReg === undefined) {
+        emit({ op: "mov", dst: gpr(10), src: frame(home(otherId)) });
+      }
+      const otherOptional = typeOf(otherId) !== "string";
+      const oneByte = isOneByteText(text);
+      const bytes = oneByte ? text.length : text.length * 2;
+      const done = site + ":done";
+      const matchTarget =
+        branchTargets === undefined
+          ? 0
+          : equal
+            ? branchTargets.consequent
+            : branchTargets.alternate;
+      const missTarget =
+        branchTargets === undefined
+          ? 0
+          : equal
+            ? branchTargets.alternate
+            : branchTargets.consequent;
+      const missLabel =
+        branchTargets === undefined ? done : blockLabel(fn.id, missTarget);
+      const hasMultipleChecks = otherOptional || bytes > 0;
+      const usesPool = bytes > 16;
+      if (branchTargets === undefined && hasMultipleChecks && !usesPool) {
+        if (equal) emit({ op: "xor", dst: eax, src: eax });
+        else emit({ op: "mov", dst: eax, src: imm(1) });
+      }
+      const diffLabel =
+        branchTargets === undefined && usesPool ? site + ":diff" : missLabel;
+      function emitMissJump(cc: Condition): void {
+        emit({ op: "jcc", cc, target: label(diffLabel) });
+      }
+      function finishOnEqualFlags(): void {
+        if (branchTargets !== undefined) {
+          emitBranchOnCc(
+            "e",
+            matchTarget,
+            missTarget,
+            branchTargets.nextBlockId,
+          );
+          return;
+        }
+        setBoolean(emit, equal ? "e" : "ne", 0);
+        if (usesPool) {
+          emit({ op: "jmp", target: label(done) });
+          emit({ op: "label", name: diffLabel });
+          if (equal) emit({ op: "xor", dst: eax, src: eax });
+          else emit({ op: "mov", dst: eax, src: imm(1) });
+          emit({ op: "label", name: done });
+        } else if (hasMultipleChecks) {
+          emit({ op: "label", name: done });
+        }
+      }
+      if (otherOptional) {
+        emit({ op: "test", dst: gpr(baseReg), src: gpr(baseReg) });
+        emitMissJump("e");
+      }
+      emit({ op: "cmp", dst: length32(baseReg), src: imm(text.length) });
+      if (bytes === 0) {
+        finishOnEqualFlags();
+        return;
+      }
+      emitMissJump("ne");
+      emit({
+        op: "cmp",
+        dst: { ...mem(baseReg, 6), width: 8 },
+        src: { kind: "imm8", value: oneByte ? 1 : 0 },
+      });
+      emitMissJump("ne");
+      function emitChunkCmp(
+        byteOff: number,
+        width: 1 | 2 | 4,
+        isLast: boolean,
+      ): void {
+        const chunkVal = literalChunk(text, oneByte, byteOff, width);
+        const addr = mem(baseReg, nativeStringDataOffset + byteOff);
+        if (width === 1) {
+          emit({
+            op: "cmp",
+            dst: { ...addr, width: 8 },
+            src: { kind: "imm8", value: chunkVal },
+          });
+        } else if (width === 2) {
+          emit({
+            op: "cmp",
+            dst: { ...addr, width: 16 },
+            src: { kind: "imm16", value: chunkVal },
+          });
+        } else {
+          emit({
+            op: "cmp",
+            dst: { ...addr, width: 32 },
+            src: imm(chunkVal),
+          });
+        }
+        if (isLast) finishOnEqualFlags();
+        else emitMissJump("ne");
+      }
+      if (bytes === 1) {
+        emitChunkCmp(0, 1, true);
+      } else if (bytes === 2) {
+        emitChunkCmp(0, 2, true);
+      } else if (bytes === 3) {
+        emitChunkCmp(0, 2, false);
+        emitChunkCmp(2, 1, true);
+      } else if (bytes <= 16) {
+        const offsets: number[] = [];
+        for (let at = 0; at + 4 <= bytes; at += 4) offsets.push(at);
+        if ((bytes & 3) !== 0) offsets.push(bytes - 4);
+        for (let i = 0; i < offsets.length; i++) {
+          const off = offsets[i];
+          if (off === undefined) continue;
+          emitChunkCmp(off, 4, i === offsets.length - 1);
+        }
+      } else {
+        emit({ op: "lea", dst: r9, src: literal(text) });
+        const offsets: number[] = [];
+        for (let at = 0; at + 8 <= bytes; at += 8) offsets.push(at);
+        if ((bytes & 7) !== 0) offsets.push(bytes - 8);
+        for (let i = 0; i < offsets.length; i++) {
+          const off = offsets[i];
+          if (off === undefined) continue;
+          emit({
+            op: "mov",
+            dst: rax,
+            src: mem(baseReg, nativeStringDataOffset + off),
+          });
+          emit({
+            op: "cmp",
+            dst: rax,
+            src: mem(9, nativeStringDataOffset + off),
+          });
+          if (i === offsets.length - 1) finishOnEqualFlags();
+          else emitMissJump("ne");
+        }
+      }
+    }
+
+    /** Fast-path general string equality: pointer identity, optional null
+     * checks, 32-bit length check, then shared word-at-a-time leaf helper
+     * (never clobbers rdi/rsi or XMM registers). */
+    function stringEqualRegs(
+      leftPresent: boolean,
+      rightPresent: boolean,
+      equal: boolean,
+      site: string,
+      branchTargets?: {
+        readonly consequent: number;
+        readonly alternate: number;
+        readonly nextBlockId: number | undefined;
+      },
+    ): void {
+      if (branchTargets !== undefined) {
+        const matchTarget = equal
+          ? branchTargets.consequent
+          : branchTargets.alternate;
+        const missTarget = equal
+          ? branchTargets.alternate
+          : branchTargets.consequent;
+        const matchLabel = blockLabel(fn.id, matchTarget);
+        const missLabel = blockLabel(fn.id, missTarget);
+        emit({ op: "cmp", dst: r9, src: r10 });
+        emit({ op: "jcc", cc: "e", target: label(matchLabel) });
+        if (!leftPresent) {
+          emit({ op: "test", dst: r9, src: r9 });
+          emit({ op: "jcc", cc: "e", target: label(missLabel) });
+        }
+        if (!rightPresent) {
+          emit({ op: "test", dst: r10, src: r10 });
+          emit({ op: "jcc", cc: "e", target: label(missLabel) });
+        }
+        emit({ op: "mov", dst: eax, src: length32(9) });
+        emit({ op: "cmp", dst: eax, src: length32(10) });
+        emit({ op: "jcc", cc: "ne", target: label(missLabel) });
+        emit({ op: "call", target: label(stringEqualLabel) });
+        emit({ op: "test", dst: eax, src: eax });
+        emitBranchOnCc(
+          "ne",
+          matchTarget,
+          missTarget,
+          branchTargets.nextBlockId,
+        );
+        return;
+      }
+      const same = site + ":same";
+      const different = site + ":different";
+      const done = site + ":done";
+      emit({ op: "cmp", dst: r9, src: r10 });
+      branch(emit, "e", same);
+      if (!leftPresent) {
+        emit({ op: "test", dst: r9, src: r9 });
+        branch(emit, "e", different);
+      }
+      if (!rightPresent) {
+        emit({ op: "test", dst: r10, src: r10 });
+        branch(emit, "e", different);
+      }
+      emit({ op: "mov", dst: eax, src: length32(9) });
+      emit({ op: "cmp", dst: eax, src: length32(10) });
+      branch(emit, "ne", different);
+      emit({ op: "call", target: label(stringEqualLabel) });
+      if (!equal) emit({ op: "xor", dst: eax, src: imm(1) });
+      emit({ op: "jmp", target: label(done) });
+      emit({ op: "label", name: same });
+      if (equal) emit({ op: "mov", dst: eax, src: imm(1) });
+      else emit({ op: "xor", dst: eax, src: eax });
+      emit({ op: "jmp", target: label(done) });
+      emit({ op: "label", name: different });
+      if (equal) emit({ op: "xor", dst: eax, src: eax });
+      else emit({ op: "mov", dst: eax, src: imm(1) });
+      emit({ op: "label", name: done });
+    }
+
+    function stringEqualValues(
+      leftId: number,
+      rightId: number,
+      equal: boolean,
+      site: string,
+      branchTargets?: {
+        readonly consequent: number;
+        readonly alternate: number;
+        readonly nextBlockId: number | undefined;
+      },
+    ): void {
+      const leftLiteral = stringLiterals.get(leftId);
+      const rightLiteral = stringLiterals.get(rightId);
+      if (leftLiteral !== undefined && rightLiteral !== undefined) {
+        const res = equal
+          ? leftLiteral === rightLiteral
+          : leftLiteral !== rightLiteral;
+        if (branchTargets !== undefined) {
+          const target = res
+            ? branchTargets.consequent
+            : branchTargets.alternate;
+          if (target !== branchTargets.nextBlockId)
+            emit({ op: "jmp", target: label(blockLabel(fn.id, target)) });
+        } else if (res) {
+          emit({ op: "mov", dst: eax, src: imm(1) });
+        } else {
+          emit({ op: "xor", dst: eax, src: eax });
+        }
+        return;
+      }
+      if (rightLiteral !== undefined) {
+        emitStringLiteralEqual(
+          leftId,
+          rightLiteral,
+          equal,
+          site,
+          branchTargets,
+        );
+        return;
+      }
+      if (leftLiteral !== undefined) {
+        emitStringLiteralEqual(
+          rightId,
+          leftLiteral,
+          equal,
+          site,
+          branchTargets,
+        );
+        return;
+      }
+      loadGpr(r9, leftId);
+      loadGpr(r10, rightId);
+      stringEqualRegs(
+        typeOf(leftId) === "string",
+        typeOf(rightId) === "string",
+        equal,
+        site,
+        branchTargets,
+      );
+    }
+
+    function stringEqualMem(
       left: Memory<64>,
       right: Memory<64>,
       equal: boolean,
       site: string,
-      symbol: string,
     ): void {
-      const same = site + ":same";
-      const different = site + ":different";
-      const done = site + ":done";
-      const counted = site + ":counted";
-      const a = gpr(7),
-        b = gpr(6);
-      emit({ op: "mov", dst: a, src: left });
-      emit({ op: "mov", dst: b, src: right });
-      emit({ op: "cmp", dst: a, src: b });
-      branch(emit, "e", same);
-      emit({ op: "test", dst: a, src: a });
-      branch(emit, "e", different);
-      emit({ op: "test", dst: b, src: b });
-      branch(emit, "e", different);
-      emit({ op: "mov", dst: rdx, src: mem(7, 0) });
-      emit({ op: "cmp", dst: rdx, src: mem(6, 0) });
-      branch(emit, "ne", different);
-      emit({ op: "mov", dst: edx, src: length32(7) });
-      emit({ op: "cmp", dst: edx, src: length32(6) });
-      branch(emit, "ne", different);
-      testTwoByte(7);
-      branch(emit, "ne", counted);
-      emit({ op: "shl", dst: rdx, count: 1 });
-      emit({ op: "label", name: counted });
-      compareBytes(symbol, equal);
-      emit({ op: "jmp", target: label(done) });
-      emit({ op: "label", name: same });
-      emit({ op: "mov", dst: eax, src: imm(equal ? 1 : 0) });
-      emit({ op: "jmp", target: label(done) });
-      emit({ op: "label", name: different });
-      emit({ op: "mov", dst: eax, src: imm(equal ? 0 : 1) });
-      emit({ op: "label", name: done });
+      emit({ op: "mov", dst: r9, src: left });
+      emit({ op: "mov", dst: r10, src: right });
+      stringEqualRegs(true, true, equal, site);
     }
 
     /** startsWith at a clamped position. A two-byte search never occurs in
@@ -5180,18 +5684,22 @@ export function emitModule(
         const state = field.stateOffset ?? field.presenceOffset;
         if (state !== undefined) {
           const presence = op.presence?.[index];
-          if (presence === undefined)
+          if (presence === undefined) {
+            if (value !== undefined) {
+              emit({
+                op: "mov",
+                dst: { ...mem(9, state), width: 8 },
+                src: { kind: "imm8", value: 1 },
+              });
+            }
+          } else {
+            emit({ op: "mov", dst: rax, src: frame(home(presence)) });
             emit({
               op: "mov",
-              dst: eax,
-              src: imm(value === undefined ? 0 : 1),
+              dst: { ...mem(9, state), width: 8 },
+              src: byte(0),
             });
-          else emit({ op: "mov", dst: rax, src: frame(home(presence)) });
-          emit({
-            op: "mov",
-            dst: { ...mem(9, state), width: 8 },
-            src: byte(0),
-          });
+          }
         }
       }
       emit({ op: "mov", dst: rax, src: r9 });
@@ -5798,8 +6306,13 @@ export function emitModule(
           } else {
             loadGpr(rax, op.value);
             emit({ op: "mov", dst: element, src: rax });
-            emit({ op: "mov", dst: r9, src: scratch });
-            remember();
+            if (
+              barrierElision === undefined ||
+              !barrierElision.skipInstruction.has(op)
+            ) {
+              emit({ op: "mov", dst: r9, src: scratch });
+              remember();
+            }
           }
           return;
         }
@@ -7018,6 +7531,10 @@ export function emitModule(
         }
         case "string-literal":
           if (host === undefined) break;
+          if (elidedStringLiterals.has(op.id)) {
+            types.set(op.id, "string");
+            return;
+          }
           emit({ op: "lea", dst: rax, src: literal(op.value) });
           define(op.id, "string");
           return;
@@ -7299,7 +7816,12 @@ export function emitModule(
           });
           emit({ op: "add", dst: r9, src: gprOperand(op.object) });
           transferField(field, home(op.value), false);
-          if (field.type !== "number" && field.type !== "boolean") {
+          if (
+            field.type !== "number" &&
+            field.type !== "boolean" &&
+            (barrierElision === undefined ||
+              !barrierElision.skipInstruction.has(op))
+          ) {
             loadGpr(r9, op.object);
             remember();
           }
@@ -7311,58 +7833,94 @@ export function emitModule(
           // site's shape, then the value at the site's raw word index.
           const shape = recordField(op.record, 0);
           const site = fnLabel + ":" + op.kind + ":" + String(op.id);
-          const missed = site + ":miss",
-            done = site + ":done",
+          const fusedMiss =
+            currentFusion !== undefined && currentFusion.access === op.id
+              ? currentFusion.miss
+              : undefined;
+          const missed =
+            fusedMiss !== undefined
+              ? blockLabel(fn.id, fusedMiss)
+              : site + ":miss";
+          const done = site + ":done",
             hit = site + ":hit";
+          const tagKnown = knownObjectTag?.has(op.id) === true;
           if (op.kind === "property-load") {
             const inherited = op.inherited,
               stride = inherited ? 3 : 2,
               loadValue = site + ":load";
             emit({ op: "mov", dst: gpr(10), src: frame(home(op.site)) });
-            emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
-            if (inherited) {
-              const isObject = site + ":obj",
-                shapeReady = site + ":shape";
-              const epoch = recordField(
-                  op.siteRecord,
-                  op.siteField + op.entries * 3,
-                ),
-                epochRecord = recordField(
-                  op.siteRecord,
-                  op.siteField + op.entries * 3 + 1,
-                ),
-                stringShape = recordField(
-                  op.siteRecord,
-                  op.siteField + op.entries * 3 + 2,
-                ),
-                current = recordField(op.epochRecord, op.epochField);
-              branch(emit, "e", isObject);
-              emit({ op: "cmp", dst: frame(home(op.object)), src: imm(3) });
-              branch(emit, "ne", missed);
-              emit({ op: "mov", dst: rax, src: mem(10, stringShape.offset) });
-              emit({ op: "jmp", target: label(shapeReady) });
-              emit({ op: "label", name: isObject });
+            if (tagKnown) {
               emit({ op: "mov", dst: r9, src: frame(home(op.object) + 8) });
               emit({ op: "mov", dst: rax, src: mem(9, shape.offset) });
-              emit({ op: "label", name: shapeReady });
-              // Direct inherited values are current while the epoch they were
-              // found under is the epoch record's value.
-              emit({
-                op: "mov",
-                dst: scratch,
-                src: mem(10, epochRecord.offset),
-              });
-              emit({
-                op: "mov",
-                dst: scratch,
-                src: mem(11, current.offset),
-              });
-              emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
-              branch(emit, "ne", missed);
+              if (inherited) {
+                const epoch = recordField(
+                    op.siteRecord,
+                    op.siteField + op.entries * 3,
+                  ),
+                  epochRecord = recordField(
+                    op.siteRecord,
+                    op.siteField + op.entries * 3 + 1,
+                  ),
+                  current = recordField(op.epochRecord, op.epochField);
+                emit({
+                  op: "mov",
+                  dst: scratch,
+                  src: mem(10, epochRecord.offset),
+                });
+                emit({
+                  op: "mov",
+                  dst: scratch,
+                  src: mem(11, current.offset),
+                });
+                emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
+                branch(emit, "ne", missed);
+              }
             } else {
-              branch(emit, "ne", missed);
-              emit({ op: "mov", dst: r9, src: frame(home(op.object) + 8) });
-              emit({ op: "mov", dst: rax, src: mem(9, shape.offset) });
+              emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
+              if (inherited) {
+                const isObject = site + ":obj",
+                  shapeReady = site + ":shape";
+                const epoch = recordField(
+                    op.siteRecord,
+                    op.siteField + op.entries * 3,
+                  ),
+                  epochRecord = recordField(
+                    op.siteRecord,
+                    op.siteField + op.entries * 3 + 1,
+                  ),
+                  stringShape = recordField(
+                    op.siteRecord,
+                    op.siteField + op.entries * 3 + 2,
+                  ),
+                  current = recordField(op.epochRecord, op.epochField);
+                branch(emit, "e", isObject);
+                emit({ op: "cmp", dst: frame(home(op.object)), src: imm(3) });
+                branch(emit, "ne", missed);
+                emit({ op: "mov", dst: rax, src: mem(10, stringShape.offset) });
+                emit({ op: "jmp", target: label(shapeReady) });
+                emit({ op: "label", name: isObject });
+                emit({ op: "mov", dst: r9, src: frame(home(op.object) + 8) });
+                emit({ op: "mov", dst: rax, src: mem(9, shape.offset) });
+                emit({ op: "label", name: shapeReady });
+                // Direct inherited values are current while the epoch they were
+                // found under is the epoch record's value.
+                emit({
+                  op: "mov",
+                  dst: scratch,
+                  src: mem(10, epochRecord.offset),
+                });
+                emit({
+                  op: "mov",
+                  dst: scratch,
+                  src: mem(11, current.offset),
+                });
+                emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
+                branch(emit, "ne", missed);
+              } else {
+                branch(emit, "ne", missed);
+                emit({ op: "mov", dst: r9, src: frame(home(op.object) + 8) });
+                emit({ op: "mov", dst: rax, src: mem(9, shape.offset) });
+              }
             }
             // Every entry but the last branches to its own hit tail, which
             // loads the word index into rax (and the direct inherited value
@@ -7465,17 +8023,21 @@ export function emitModule(
             emit({ op: "mov", dst: gpr(10), src: mem(11, 8) });
             emit({ op: "mov", dst: frame(home(op.id) + 8), src: gpr(10) });
             emit({ op: "mov", dst: rax, src: mem(11, 0) });
-            emit({ op: "jmp", target: label(done) });
-            emit({ op: "label", name: missed });
-            // The absent value: undefined's tag with payload 1.
-            emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
-            emit({ op: "xor", dst: eax, src: eax });
-            emit({ op: "label", name: done });
+            if (fusedMiss === undefined) {
+              emit({ op: "jmp", target: label(done) });
+              emit({ op: "label", name: missed });
+              // The absent value: undefined's tag with payload 1.
+              emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
+              emit({ op: "xor", dst: eax, src: eax });
+              emit({ op: "label", name: done });
+            }
             define(op.id, "general");
             return;
           }
-          emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
-          branch(emit, "ne", missed);
+          if (!tagKnown) {
+            emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
+            branch(emit, "ne", missed);
+          }
           emit({ op: "mov", dst: r9, src: frame(home(op.object) + 8) });
           emit({ op: "mov", dst: gpr(10), src: frame(home(op.site)) });
           const storeEntries = op.entries ?? 1;
@@ -7555,6 +8117,10 @@ export function emitModule(
           emit({ op: "mov", dst: word(8), src: scratch });
           // An old object may now refer to a young value or shape.
           remember();
+          if (fusedMiss !== undefined) {
+            types.set(op.id, "boolean");
+            return;
+          }
           emit({ op: "mov", dst: eax, src: imm(1) });
           emit({ op: "jmp", target: label(done) });
           emit({ op: "label", name: missed });
@@ -7576,28 +8142,42 @@ export function emitModule(
               op.scriptOrModuleField,
             );
           const site = fnLabel + ":script-entry:" + String(op.id);
+          const fusedMiss =
+            currentFusion !== undefined && currentFusion.access === op.id
+              ? currentFusion.miss
+              : undefined;
           const hit = site + ":hit",
-            miss = site + ":miss",
+            miss =
+              fusedMiss !== undefined
+                ? blockLabel(fn.id, fusedMiss)
+                : site + ":miss",
             done = site + ":done";
-          emit({ op: "xor", dst: eax, src: eax });
-          emit({ op: "cmp", dst: frame(home(op.callee)), src: imm(5) });
-          branch(emit, "ne", done);
+          const earlyMiss = fusedMiss !== undefined ? miss : done;
+          if (fusedMiss === undefined) emit({ op: "xor", dst: eax, src: eax });
+          const recordKnown = knownObjectRecord?.has(op.id) === true;
+          const tagKnown = recordKnown || knownObjectTag?.has(op.id) === true;
+          if (!tagKnown) {
+            emit({ op: "cmp", dst: frame(home(op.callee)), src: imm(5) });
+            branch(emit, "ne", earlyMiss);
+          }
           emit({ op: "mov", dst: r9, src: frame(home(op.callee) + 8) });
-          emit({ op: "test", dst: r9, src: r9 });
-          branch(emit, "e", done);
-          address(scratch, descriptor(op.objectRecord));
-          emit({ op: "cmp", dst: mem(9, 0), src: scratch });
-          branch(emit, "ne", done);
+          if (!recordKnown) {
+            emit({ op: "test", dst: r9, src: r9 });
+            branch(emit, "e", earlyMiss);
+            address(scratch, descriptor(op.objectRecord));
+            emit({ op: "cmp", dst: mem(9, 0), src: scratch });
+            branch(emit, "ne", earlyMiss);
+          }
           emit({ op: "mov", dst: r9, src: mem(9, registerCall.offset) });
           emit({ op: "test", dst: r9, src: r9 });
-          branch(emit, "e", done);
+          branch(emit, "e", earlyMiss);
           if (op.construct) {
             emit({ op: "cmp", dst: mem(9, constructible.offset), src: imm(0) });
-            branch(emit, "e", done);
+            branch(emit, "e", earlyMiss);
           }
           emit({ op: "mov", dst: gpr(10), src: mem(9, invoke.offset) });
           emit({ op: "test", dst: gpr(10), src: gpr(10) });
-          branch(emit, "e", done);
+          branch(emit, "e", earlyMiss);
           emit({ op: "mov", dst: r9, src: mem(9, context.offset) });
           emit({ op: "mov", dst: scratch, src: frame(home(op.realm)) });
           emit({ op: "mov", dst: scratch, src: mem(11, agent.offset) });
@@ -7605,7 +8185,7 @@ export function emitModule(
           emit({ op: "cmp", dst: r9, src: scratch });
           branch(emit, "e", hit);
           emit({ op: "test", dst: scratch, src: scratch });
-          branch(emit, "e", done);
+          branch(emit, "e", earlyMiss);
           emit({ op: "mov", dst: rax, src: mem(9, realm.offset) });
           emit({ op: "cmp", dst: rax, src: mem(11, realm.offset) });
           branch(emit, "ne", miss);
@@ -7625,17 +8205,26 @@ export function emitModule(
           branch(emit, "ne", miss);
           emit({ op: "label", name: hit });
           emit({ op: "mov", dst: rax, src: gpr(10) });
-          emit({ op: "jmp", target: label(done) });
-          emit({ op: "label", name: miss });
-          emit({ op: "xor", dst: eax, src: eax });
-          emit({ op: "label", name: done });
+          if (fusedMiss === undefined) {
+            emit({ op: "jmp", target: label(done) });
+            emit({ op: "label", name: miss });
+            emit({ op: "xor", dst: eax, src: eax });
+            emit({ op: "label", name: done });
+          }
           define(op.id, "optional-reference");
           return;
         }
         case "global-cell": {
           const cacheCell = recordField(op.cacheRecord, op.cacheCellField);
-          const done = fnLabel + ":global-cell:" + String(op.id) + ":done";
-          emit({ op: "xor", dst: eax, src: eax });
+          const fusedMiss =
+            currentFusion !== undefined && currentFusion.access === op.id
+              ? currentFusion.miss
+              : undefined;
+          const done =
+            fusedMiss !== undefined
+              ? blockLabel(fn.id, fusedMiss)
+              : fnLabel + ":global-cell:" + String(op.id) + ":done";
+          if (fusedMiss === undefined) emit({ op: "xor", dst: eax, src: eax });
           const epochBoxRecord = op.epochBoxRecord;
           if (epochBoxRecord !== undefined) {
             const epochRef = recordField(op.cacheRecord, op.epochRefField ?? 0),
@@ -7647,7 +8236,12 @@ export function emitModule(
             emit({ op: "cmp", dst: scratch, src: mem(10, epoch.offset) });
             branch(emit, "ne", done);
             emit({ op: "mov", dst: rax, src: mem(10, cacheCell.offset) });
-            emit({ op: "label", name: done });
+            if (fusedMiss !== undefined) {
+              emit({ op: "test", dst: rax, src: rax });
+              branch(emit, "e", done);
+            } else {
+              emit({ op: "label", name: done });
+            }
             define(op.id, "optional-reference");
             return;
           }
@@ -7694,7 +8288,12 @@ export function emitModule(
           });
           branch(emit, "ne", done);
           emit({ op: "mov", dst: rax, src: mem(10, cacheCell.offset) });
-          emit({ op: "label", name: done });
+          if (fusedMiss !== undefined) {
+            emit({ op: "test", dst: rax, src: rax });
+            branch(emit, "e", done);
+          } else {
+            emit({ op: "label", name: done });
+          }
           define(op.id, "optional-reference");
           return;
         }
@@ -7704,7 +8303,14 @@ export function emitModule(
             epoch = recordField(op.siteRecord, op.epochField),
             valueField = recordField(op.siteRecord, op.valueField);
           const site = fnLabel + ":global-chain:" + String(op.id);
-          const missed = site + ":miss",
+          const fusedMiss =
+            currentFusion !== undefined && currentFusion.access === op.id
+              ? currentFusion.miss
+              : undefined;
+          const missed =
+              fusedMiss !== undefined
+                ? blockLabel(fn.id, fusedMiss)
+                : site + ":miss",
             done = site + ":done";
           emit({ op: "mov", dst: gpr(10), src: frame(home(op.site)) });
           emit({ op: "mov", dst: r9, src: mem(10, epochRef.offset) });
@@ -7718,11 +8324,13 @@ export function emitModule(
           });
           emit({ op: "mov", dst: frame(home(op.id) + 8), src: scratch });
           emit({ op: "mov", dst: rax, src: mem(10, valueField.offset) });
-          emit({ op: "jmp", target: label(done) });
-          emit({ op: "label", name: missed });
-          emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
-          emit({ op: "xor", dst: eax, src: eax });
-          emit({ op: "label", name: done });
+          if (fusedMiss === undefined) {
+            emit({ op: "jmp", target: label(done) });
+            emit({ op: "label", name: missed });
+            emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
+            emit({ op: "xor", dst: eax, src: eax });
+            emit({ op: "label", name: done });
+          }
           define(op.id, "general");
           return;
         }
@@ -7796,7 +8404,14 @@ export function emitModule(
             count = recordField(op.elementsRecord, op.countField),
             storage = recordField(op.elementsRecord, op.storageField);
           const site = fnLabel + ":" + op.kind + ":" + String(op.id);
-          const missed = site + ":miss",
+          const fusedMiss =
+            currentFusion !== undefined && currentFusion.access === op.id
+              ? currentFusion.miss
+              : undefined;
+          const missed =
+              fusedMiss !== undefined
+                ? blockLabel(fn.id, fusedMiss)
+                : site + ":miss",
             done = site + ":done";
           if (op.kind === "element-store") {
             // Only a Number (tag 1) overwrites a binary64 element.
@@ -7810,18 +8425,20 @@ export function emitModule(
             loadUncheckedIntIndex(cachedCount, rax);
             emit({ op: "cmp", dst: r9, src: rax });
             branch(emit, "ae", missed);
-            emit({
-              op: "mov",
-              dst: gpr(10),
-              src: frame(home(cachedStorage)),
-            });
+            loadGpr(gpr(10), cachedStorage);
           } else {
-            emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
-            branch(emit, "ne", missed);
+            const recordKnown = knownObjectRecord?.has(op.id) === true;
+            const tagKnown = recordKnown || knownObjectTag?.has(op.id) === true;
+            if (!tagKnown) {
+              emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
+              branch(emit, "ne", missed);
+            }
             emit({ op: "mov", dst: gpr(10), src: frame(home(op.object) + 8) });
-            address(scratch, descriptor(op.record));
-            emit({ op: "cmp", dst: mem(10, 0), src: scratch });
-            branch(emit, "ne", missed);
+            if (!recordKnown) {
+              address(scratch, descriptor(op.record));
+              emit({ op: "cmp", dst: mem(10, 0), src: scratch });
+              branch(emit, "ne", missed);
+            }
             emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
             emit({ op: "test", dst: gpr(10), src: gpr(10) });
             branch(emit, "e", missed);
@@ -7846,6 +8463,10 @@ export function emitModule(
           if (op.kind === "element-store") {
             emit({ op: "mov", dst: rax, src: frame(home(op.value) + 8) });
             emit({ op: "mov", dst: element, src: rax });
+            if (fusedMiss !== undefined) {
+              types.set(op.id, "boolean");
+              return;
+            }
             emit({ op: "mov", dst: eax, src: imm(1) });
             emit({ op: "jmp", target: label(done) });
             emit({ op: "label", name: missed });
@@ -7858,12 +8479,14 @@ export function emitModule(
           emit({ op: "mov", dst: frame(home(op.id) + 8), src: rax });
           // A Number: tag 1 and the element's bits.
           emit({ op: "mov", dst: eax, src: imm(1) });
-          emit({ op: "jmp", target: label(done) });
-          emit({ op: "label", name: missed });
-          // The absent value: undefined's tag with payload 1.
-          emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
-          emit({ op: "xor", dst: eax, src: eax });
-          emit({ op: "label", name: done });
+          if (fusedMiss === undefined) {
+            emit({ op: "jmp", target: label(done) });
+            emit({ op: "label", name: missed });
+            // The absent value: undefined's tag with payload 1.
+            emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
+            emit({ op: "xor", dst: eax, src: eax });
+            emit({ op: "label", name: done });
+          }
           define(op.id, "general");
           return;
         }
@@ -7874,11 +8497,17 @@ export function emitModule(
           const isElement =
             op.kind === "general-element-load" ||
             op.kind === "general-element-store";
-          const isLoad =
-            op.kind === "general-element-load" ||
-            op.kind === "general-slot-load";
           const site = fnLabel + ":" + op.kind + ":" + String(op.id);
-          const missed = site + ":miss",
+          const fusedMiss =
+            isElement &&
+            currentFusion !== undefined &&
+            currentFusion.access === op.id
+              ? currentFusion.miss
+              : undefined;
+          const missed =
+              fusedMiss !== undefined
+                ? blockLabel(fn.id, fusedMiss)
+                : site + ":miss",
             done = site + ":done";
           let tagsOffset = 0,
             refsOffset = 0,
@@ -7898,12 +8527,18 @@ export function emitModule(
               op.elementsRecord,
               op.numbersField,
             ).offset;
-            emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
-            branch(emit, "ne", missed);
+            const recordKnown = knownObjectRecord?.has(op.id) === true;
+            const tagKnown = recordKnown || knownObjectTag?.has(op.id) === true;
+            if (!tagKnown) {
+              emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
+              branch(emit, "ne", missed);
+            }
             emit({ op: "mov", dst: gpr(10), src: frame(home(op.object) + 8) });
-            address(scratch, descriptor(op.record));
-            emit({ op: "cmp", dst: mem(10, 0), src: scratch });
-            branch(emit, "ne", missed);
+            if (!recordKnown) {
+              address(scratch, descriptor(op.record));
+              emit({ op: "cmp", dst: mem(10, 0), src: scratch });
+              branch(emit, "ne", missed);
+            }
             emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
             emit({ op: "test", dst: gpr(10), src: gpr(10) });
             branch(emit, "e", missed);
@@ -8019,7 +8654,7 @@ export function emitModule(
             };
             emit({ op: "mov", dst: rdx, src: numSlot });
             emit({ op: "mov", dst: frame(home(op.id) + 8), src: rdx });
-            if (isElement) {
+            if (isElement && fusedMiss === undefined) {
               emit({ op: "jmp", target: label(done) });
               emit({ op: "label", name: missed });
               emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
@@ -8100,6 +8735,10 @@ export function emitModule(
           emit({ op: "mov", dst: scratch, src: loadSrc(refsOffset, slotRefs) });
           emit({ op: "mov", dst: refSlotW, src: imm(0) });
           emit({ op: "label", name: hit });
+          if (fusedMiss !== undefined) {
+            types.set(op.id, "boolean");
+            return;
+          }
           emit({ op: "mov", dst: eax, src: imm(1) });
           emit({ op: "jmp", target: label(done) });
           emit({ op: "label", name: missed });
@@ -8112,25 +8751,40 @@ export function emitModule(
           const elements = recordField(op.record, op.field),
             length = recordField(op.elementsRecord, op.lengthField);
           const site = fnLabel + ":element-length:" + String(op.id);
-          const missed = site + ":miss",
+          const fusedMiss =
+            currentFusion !== undefined && currentFusion.access === op.id
+              ? currentFusion.miss
+              : undefined;
+          const missed =
+              fusedMiss !== undefined
+                ? blockLabel(fn.id, fusedMiss)
+                : site + ":miss",
             done = site + ":done";
-          emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
-          branch(emit, "ne", missed);
+          const recordKnown = knownObjectRecord?.has(op.id) === true;
+          const tagKnown = recordKnown || knownObjectTag?.has(op.id) === true;
+          if (!tagKnown) {
+            emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
+            branch(emit, "ne", missed);
+          }
           emit({ op: "mov", dst: gpr(10), src: frame(home(op.object) + 8) });
-          address(scratch, descriptor(op.record));
-          emit({ op: "cmp", dst: mem(10, 0), src: scratch });
-          branch(emit, "ne", missed);
+          if (!recordKnown) {
+            address(scratch, descriptor(op.record));
+            emit({ op: "cmp", dst: mem(10, 0), src: scratch });
+            branch(emit, "ne", missed);
+          }
           emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
           emit({ op: "test", dst: gpr(10), src: gpr(10) });
           branch(emit, "e", missed);
           emit({ op: "mov", dst: rax, src: mem(10, length.offset) });
           emit({ op: "mov", dst: frame(home(op.id) + 8), src: rax });
           emit({ op: "mov", dst: eax, src: imm(1) });
-          emit({ op: "jmp", target: label(done) });
-          emit({ op: "label", name: missed });
-          emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
-          emit({ op: "xor", dst: eax, src: eax });
-          emit({ op: "label", name: done });
+          if (fusedMiss === undefined) {
+            emit({ op: "jmp", target: label(done) });
+            emit({ op: "label", name: missed });
+            emit({ op: "mov", dst: frame(home(op.id) + 8), src: imm(1) });
+            emit({ op: "xor", dst: eax, src: eax });
+            emit({ op: "label", name: done });
+          }
           define(op.id, "general");
           return;
         }
@@ -8844,10 +9498,24 @@ export function emitModule(
         case "general-record-is":
         case "general-record-descriptor": {
           const reflection = op.kind === "general-record-descriptor";
+          if (!reflection) {
+            if (knownBoolTrue?.has(op.id) === true) {
+              emit({ op: "mov", dst: eax, src: imm(1) });
+              define(op.id, "boolean");
+              return;
+            }
+            if (knownBoolFalse?.has(op.id) === true) {
+              emit({ op: "xor", dst: eax, src: eax });
+              define(op.id, "boolean");
+              return;
+            }
+          }
           const done = fnLabel + ":record-test:" + String(op.id);
           emit({ op: "mov", dst: rax, src: imm(reflection ? -1 : 0) });
-          emit({ op: "cmp", dst: frame(home(op.value)), src: imm(5) });
-          branch(emit, "ne", done);
+          if (reflection || knownObjectTag?.has(op.id) !== true) {
+            emit({ op: "cmp", dst: frame(home(op.value)), src: imm(5) });
+            branch(emit, "ne", done);
+          }
           emit({ op: "mov", dst: r9, src: frame(home(op.value) + 8) });
           emit({ op: "test", dst: r9, src: r9 });
           branch(emit, "e", done);
@@ -8877,6 +9545,16 @@ export function emitModule(
           define(op.id, "number");
           return;
         case "general-is": {
+          if (knownBoolTrue?.has(op.id) === true) {
+            emit({ op: "mov", dst: eax, src: imm(1) });
+            define(op.id, "boolean");
+            return;
+          }
+          if (knownBoolFalse?.has(op.id) === true) {
+            emit({ op: "xor", dst: eax, src: eax });
+            define(op.id, "boolean");
+            return;
+          }
           const type = op.type;
           if (type === "absent") {
             // property-load's miss: undefined's tag with payload 1.
@@ -8983,14 +9661,67 @@ export function emitModule(
         }
         case "general-equal": {
           if (host === undefined) break;
-          const compareText = host.symbolPrefix + "memcmp";
           const site = fnLabel + ":general-equal:" + String(op.id);
-          const equal = site + ":equal",
-            numeric = site + ":number",
-            text = site + ":text",
-            done = site + ":done";
+          const done = site + ":done";
           const left = home(op.left),
             right = home(op.right);
+          const leftTag = knownEqTags?.get(op.left);
+          const rightTag = knownEqTags?.get(op.right);
+          if (leftTag !== undefined || rightTag !== undefined) {
+            if (
+              leftTag !== undefined &&
+              rightTag !== undefined &&
+              leftTag !== rightTag
+            ) {
+              emit({ op: "xor", dst: eax, src: eax });
+              define(op.id, "boolean");
+              return;
+            }
+            const knownTag = leftTag ?? rightTag;
+            if (knownTag === undefined)
+              throw "x86-64 general equal tag invariant";
+            const checkOther =
+              leftTag === undefined
+                ? left
+                : rightTag === undefined
+                  ? right
+                  : undefined;
+            if (knownTag === 0 || knownTag === 4) {
+              if (checkOther === undefined) {
+                emit({ op: "mov", dst: eax, src: imm(1) });
+              } else {
+                emit({ op: "cmp", dst: frame(checkOther), src: imm(knownTag) });
+                setBoolean(emit, "e", 0);
+              }
+              define(op.id, "boolean");
+              return;
+            }
+            if (checkOther !== undefined) {
+              emit({ op: "xor", dst: eax, src: eax });
+              emit({ op: "cmp", dst: frame(checkOther), src: imm(knownTag) });
+              branch(emit, "ne", done);
+            }
+            if (knownTag === 1) {
+              numbers.binary("===", frame(left + 8), frame(right + 8));
+            } else if (knownTag === 3) {
+              stringEqualMem(
+                frame(left + 8),
+                frame(right + 8),
+                true,
+                site + ":units",
+              );
+            } else {
+              emit({ op: "mov", dst: scratch, src: frame(left + 8) });
+              emit({ op: "cmp", dst: scratch, src: frame(right + 8) });
+              setBoolean(emit, "e", 0);
+            }
+            if (checkOther !== undefined) emit({ op: "label", name: done });
+            define(op.id, "boolean");
+            return;
+          }
+          const equal = site + ":equal",
+            numeric = site + ":number",
+            text = site + ":text";
           emit({ op: "xor", dst: eax, src: eax });
           emit({ op: "mov", dst: r9, src: frame(left) });
           emit({ op: "cmp", dst: r9, src: frame(right) });
@@ -9013,12 +9744,11 @@ export function emitModule(
           numbers.binary("===", frame(left + 8), frame(right + 8));
           emit({ op: "jmp", target: label(done) });
           emit({ op: "label", name: text });
-          stringEqual(
+          stringEqualMem(
             frame(left + 8),
             frame(right + 8),
             true,
             site + ":units",
-            compareText,
           );
           emit({ op: "jmp", target: label(done) });
           emit({ op: "label", name: equal });
@@ -9243,12 +9973,11 @@ export function emitModule(
             (type === "string" || type === "optional-string") &&
             (equal || unequal)
           ) {
-            stringEqual(
-              frame(home(op.left)),
-              frame(home(op.right)),
+            stringEqualValues(
+              op.left,
+              op.right,
               equal,
               fnLabel + ":string-equal:" + String(op.id),
-              abi.symbolPrefix + "memcmp",
             );
             define(op.id, "boolean");
             return;
@@ -9398,6 +10127,12 @@ export function emitModule(
         )
           return true;
         if (
+          host !== undefined &&
+          (type === "string" || type === "optional-string") &&
+          (equal || unequal)
+        )
+          return true;
+        if (
           type === "number" &&
           (equal ||
             unequal ||
@@ -9453,6 +10188,20 @@ export function emitModule(
       }
       const equal = op.operator === "===" || op.operator === "==";
       const unequal = op.operator === "!==" || op.operator === "!=";
+      if (
+        host !== undefined &&
+        (type === "string" || type === "optional-string") &&
+        (equal || unequal)
+      ) {
+        stringEqualValues(
+          op.left,
+          op.right,
+          equal,
+          fnLabel + ":string-equal:" + String(op.id),
+          { consequent, alternate, nextBlockId },
+        );
+        return;
+      }
       if (type !== "number") {
         const lr = gprRegOf.get(op.left);
         const rr = gprRegOf.get(op.right);
@@ -9541,6 +10290,138 @@ export function emitModule(
         case "record-cell":
         case "cell": {
           const alternate = blockLabel(fn.id, op.alternate);
+          if (op.kind === "record") {
+            const chain = dispatch?.chains.get(block.id);
+            const flowBits =
+              flowGuards === undefined ? 0 : (flowGuards[block.id] ?? 0);
+            const nonNull = (flowBits & 2) !== 0;
+            const guardProven =
+              (recordGuards !== undefined && recordGuards[block.id] === 1) ||
+              (flowBits & 1) !== 0;
+            if (chain !== undefined) {
+              const pair = layoutPairs.get(block.id);
+              let covering: RecordDispatchGroup | undefined;
+              if (pair !== undefined && pair.length > 0) {
+                for (const group of chain.groups) {
+                  if (group === undefined) throw "dispatch group invariant";
+                  let all = true;
+                  for (const rec of pair) {
+                    if (rec === undefined || !group.records.includes(rec)) {
+                      all = false;
+                      break;
+                    }
+                  }
+                  if (all) {
+                    covering = group;
+                    break;
+                  }
+                }
+              }
+              loadGpr(r9, op.object);
+              if (covering !== undefined) {
+                const coveredField = recordField(
+                  covering.record,
+                  covering.field,
+                );
+                transferField(coveredField, slot(op.slot), true);
+                if (op.consequent !== nextBlockId)
+                  emit({
+                    op: "jmp",
+                    target: label(blockLabel(fn.id, op.consequent)),
+                  });
+                return;
+              }
+              const failLabel = blockLabel(fn.id, chain.failure);
+              if (!nonNull) {
+                emit({ op: "test", dst: r9, src: r9 });
+                branch(emit, "e", failLabel);
+              }
+              emit({ op: "mov", dst: r10, src: mem(9, 0) });
+              for (let g = 0; g < chain.groups.length; g++) {
+                const group = chain.groups[g];
+                if (group === undefined) throw "dispatch group invariant";
+                const lastGroup = g === chain.groups.length - 1;
+                const groupField = recordField(group.record, group.field);
+                const groupHit =
+                  fnLabel + ":rd:" + String(block.id) + ":" + String(g);
+                const groupMiss = lastGroup
+                  ? failLabel
+                  : fnLabel + ":rd:" + String(block.id) + ":m" + String(g);
+                if (group.records.length === 1) {
+                  const rec = group.records[0];
+                  if (rec === undefined) throw "dispatch record invariant";
+                  address(scratch, descriptor(rec));
+                  emit({ op: "cmp", dst: r10, src: scratch });
+                  branch(emit, "ne", groupMiss);
+                } else {
+                  for (let r = 0; r < group.records.length; r++) {
+                    const rec = group.records[r];
+                    if (rec === undefined) throw "dispatch record invariant";
+                    address(scratch, descriptor(rec));
+                    emit({ op: "cmp", dst: r10, src: scratch });
+                    if (r === group.records.length - 1)
+                      branch(emit, "ne", groupMiss);
+                    else branch(emit, "e", groupHit);
+                  }
+                  emit({ op: "label", name: groupHit });
+                }
+                transferField(groupField, slot(op.slot), true);
+                if (!lastGroup) {
+                  emit({
+                    op: "jmp",
+                    target: label(blockLabel(fn.id, op.consequent)),
+                  });
+                  emit({ op: "label", name: groupMiss });
+                }
+              }
+              if (op.consequent !== nextBlockId)
+                emit({
+                  op: "jmp",
+                  target: label(blockLabel(fn.id, op.consequent)),
+                });
+              return;
+            }
+            const field = recordField(op.record, op.field);
+            loadGpr(r9, op.object);
+            if (!guardProven) {
+              if (!nonNull) {
+                emit({ op: "test", dst: r9, src: r9 });
+                branch(emit, "e", alternate);
+              }
+              address(scratch, descriptor(op.record));
+              emit({ op: "cmp", dst: mem(9, 0), src: scratch });
+              branch(emit, "ne", alternate);
+            } else if (
+              (recordGuards === undefined || recordGuards[block.id] !== 1) &&
+              !nonNull
+            ) {
+              emit({ op: "test", dst: r9, src: r9 });
+              branch(emit, "e", alternate);
+            }
+            transferField(field, slot(op.slot), op.operation === "read");
+            const publishState = field.presenceOffset;
+            if (op.operation !== "read" && publishState !== undefined)
+              emit({
+                op: "mov",
+                dst: { ...mem(9, publishState), width: 8 },
+                src: {
+                  kind: "imm8",
+                  value: op.operation === "delete" ? 0 : 1,
+                },
+              });
+            if (
+              op.operation !== "read" &&
+              isRootType(field.type) &&
+              barrierElision?.skipTerminator[block.id] !== 1
+            )
+              remember();
+            if (op.consequent !== nextBlockId)
+              emit({
+                op: "jmp",
+                target: label(blockLabel(fn.id, op.consequent)),
+              });
+            return;
+          }
           let field: RecordField;
           if (op.kind === "cell") {
             const cell = fn.environment?.cells[op.cell];
@@ -9555,31 +10436,46 @@ export function emitModule(
             emit({ op: "mov", dst: r9, src: frame(savedEnvironment) });
           } else {
             field = recordField(op.record, op.field);
-            guardRecord(op.object, op.record, alternate);
+            const flowBits =
+              flowGuards === undefined ? 0 : (flowGuards[block.id] ?? 0);
+            const nonNull = (flowBits & 2) !== 0;
+            const guardProven =
+              (recordGuards !== undefined && recordGuards[block.id] === 1) ||
+              (flowBits & 1) !== 0;
+            loadGpr(r9, op.object);
+            if (!guardProven) {
+              if (!nonNull) {
+                emit({ op: "test", dst: r9, src: r9 });
+                branch(emit, "e", alternate);
+              }
+              address(scratch, descriptor(op.record));
+              emit({ op: "cmp", dst: mem(9, 0), src: scratch });
+              branch(emit, "ne", alternate);
+            } else if (
+              (recordGuards === undefined || recordGuards[block.id] !== 1) &&
+              !nonNull
+            ) {
+              emit({ op: "test", dst: r9, src: r9 });
+              branch(emit, "e", alternate);
+            }
           }
           const state = field.stateOffset;
-          if (
-            op.kind !== "record" &&
-            op.operation === "write" &&
-            !field.mutable
-          ) {
+          if (op.operation === "write" && !field.mutable) {
             if (op.alternate !== nextBlockId)
               emit({ op: "jmp", target: label(alternate) });
             return;
           }
-          if (op.kind !== "record") {
-            if (state === undefined) throw "x86-64 record cell state invariant";
-            if (op.kind === "cell" || op.initialized !== true) {
-              emit({
-                op: "cmp",
-                dst: { ...mem(9, state), width: 8 },
-                src: {
-                  kind: "imm8",
-                  value: op.operation === "initialize" ? 0 : 1,
-                },
-              });
-              branch(emit, "ne", alternate);
-            }
+          if (state === undefined) throw "x86-64 record cell state invariant";
+          if (op.kind === "cell" || op.initialized !== true) {
+            emit({
+              op: "cmp",
+              dst: { ...mem(9, state), width: 8 },
+              src: {
+                kind: "imm8",
+                value: op.operation === "initialize" ? 0 : 1,
+              },
+            });
+            branch(emit, "ne", alternate);
           }
           transferField(field, slot(op.slot), op.operation === "read");
           const publishState =
@@ -9590,14 +10486,14 @@ export function emitModule(
               dst: { ...mem(9, publishState), width: 8 },
               src: {
                 kind: "imm8",
-                value:
-                  op.kind === "record" && op.operation === "delete" ? 0 : 1,
+                value: 1,
               },
             });
           if (
             op.kind !== "cell" &&
             op.operation !== "read" &&
-            isRootType(field.type)
+            isRootType(field.type) &&
+            barrierElision?.skipTerminator[block.id] !== 1
           )
             remember();
           if (op.consequent !== nextBlockId)
@@ -9625,6 +10521,30 @@ export function emitModule(
             emit({ op: "jmp", target: label(blockLabel(fn.id, op.target)) });
           return;
         case "branch":
+          if (currentFusion !== undefined && currentFusion.test !== undefined) {
+            if (currentFusion.hit !== nextBlockId)
+              emit({
+                op: "jmp",
+                target: label(blockLabel(fn.id, currentFusion.hit)),
+              });
+            return;
+          }
+          if (knownBoolTrue?.has(op.condition) === true) {
+            if (op.consequent !== nextBlockId)
+              emit({
+                op: "jmp",
+                target: label(blockLabel(fn.id, op.consequent)),
+              });
+            return;
+          }
+          if (knownBoolFalse?.has(op.condition) === true) {
+            if (op.alternate !== nextBlockId)
+              emit({
+                op: "jmp",
+                target: label(blockLabel(fn.id, op.alternate)),
+              });
+            return;
+          }
           if (fusedCondition !== undefined) {
             emitFusedBranch(
               fusedCondition,
@@ -9857,8 +10777,16 @@ export function emitModule(
     for (let blockIndex = 0; blockIndex < fn.blocks.length; blockIndex++) {
       const block = fn.blocks[blockIndex];
       if (block === undefined) throw "block invariant";
-      const nextBlockId = fn.blocks[blockIndex + 1]?.id;
+      if (dispatch?.fused[block.id] === 1) continue;
+      let nextIdx = blockIndex + 1;
+      while (
+        nextIdx < fn.blocks.length &&
+        dispatch?.fused[fn.blocks[nextIdx]?.id ?? -1] === 1
+      )
+        nextIdx++;
+      const nextBlockId = fn.blocks[nextIdx]?.id;
       blockId = block.id;
+      currentFusion = fusedAccesses.get(block.id);
       emit({ op: "label", name: blockLabel(fn.id, block.id) });
       if (pollHeaders.has(block.id) || (pollEntry && block.id === fn.entry))
         workerStopPoll();
@@ -9869,8 +10797,24 @@ export function emitModule(
         const op = block.instructions[index];
         if (op === undefined) throw "instruction invariant";
         if (
+          currentFusion !== undefined &&
+          currentFusion.skipped.indexOf(index) >= 0
+        )
+          continue;
+        const opId = instructionResult(op);
+        if (
+          currentFusion !== undefined &&
+          opId !== undefined &&
+          currentFusion.test === opId &&
+          currentFusion.access !== opId
+        )
+          break;
+        if (
           index === lastIndex &&
           term.kind === "branch" &&
+          (currentFusion === undefined || currentFusion.test === undefined) &&
+          knownBoolTrue?.has(term.condition) !== true &&
+          knownBoolFalse?.has(term.condition) !== true &&
           canFuseBranchCondition(op, term.condition)
         ) {
           fusedCondition = op;
@@ -9883,6 +10827,60 @@ export function emitModule(
       span = { start: term.start, end: term.end };
       markSource(span);
       terminate(term, block, nextBlockId, fusedCondition);
+      currentFusion = undefined;
+    }
+    if (
+      coldAllocations.length > 0 ||
+      coldDeniedDirect.length > 0 ||
+      coldDeniedByHandler.size > 0 ||
+      needsDirectRethrow ||
+      handlerRethrowLabels.size > 0
+    ) {
+      if (debugSpans) markSource({ start: 0, end: 0 });
+      for (const cold of coldAllocations) {
+        if (cold === undefined) continue;
+        blockId = cold.block.id;
+        span = cold.span;
+        if (debugSpans && span !== undefined) markSource(span);
+        emit({ op: "label", name: cold.slow });
+        emit({ op: "mov", dst: frame(savedAllocationSize), src: r10 });
+        callAllocator(cold.block, cold.index, cold.site);
+        emit({ op: "movsd", dst: x0, src: frame(callResult + resultPayload) });
+        emit({ op: "mov", dst: r10, src: frame(savedAllocationSize) });
+        emit({ op: "call", target: label(allocateFinishLabel) });
+        emit({ op: "jmp", target: label(cold.resume) });
+      }
+      if (debugSpans) markSource({ start: 0, end: 0 });
+      if (coldDeniedDirect.length > 0) {
+        for (const deniedName of coldDeniedDirect) {
+          if (deniedName !== undefined) emit({ op: "label", name: deniedName });
+        }
+        emitAllocationFailure(undefined);
+      }
+      for (const [, entry] of coldDeniedByHandler) {
+        if (entry === undefined) continue;
+        for (const deniedName of entry.labels) {
+          if (deniedName !== undefined) emit({ op: "label", name: deniedName });
+        }
+        emitAllocationFailure(entry);
+      }
+      if (needsDirectRethrow) {
+        emit({ op: "label", name: directRethrowLabel });
+        emit({ op: "cmp", dst: eax, src: imm(thrown) });
+        emit({ op: "jcc", cc: "ne", target: label(trapLabel) });
+        publish(thrown, callResult + resultPayload, 16);
+      }
+      for (const [, handler] of handlerRethrowLabels) {
+        if (handler === undefined) continue;
+        emit({ op: "label", name: handler.label });
+        emit({ op: "cmp", dst: eax, src: imm(thrown) });
+        emit({ op: "jcc", cc: "ne", target: label(trapLabel) });
+        raiseToHandler(
+          handler.target,
+          handler.slot,
+          callResult + resultPayload,
+        );
+      }
     }
     emit({ op: "label", name: done });
     if (debugSpans) markSource({ start: 0, end: 0 });
@@ -9945,6 +10943,119 @@ export function emitModule(
         name === done ||
         (debugSpans && name.startsWith("source:")),
     );
+  }
+
+  function stringEqualLeaf(): void {
+    // Inputs: R9 left string, R10 right string (both non-null, distinct),
+    // EAX equal 32-bit length. Returns EAX = 1 if equal, 0 otherwise.
+    // Preserves RDI, RSI, R9, R10, R11, RBX, R12..R15, and all XMMs.
+    const oneByte = stringEqualLabel + ":one-byte";
+    const long = stringEqualLabel + ":long";
+    const loop = stringEqualLabel + ":loop";
+    const equal = stringEqualLabel + ":equal";
+    const diff = stringEqualLabel + ":diff";
+    const tmp = gpr(8);
+    emit({ op: "label", name: stringEqualLabel });
+    emit({ op: "mov", dst: tmp, src: mem(9, 0) });
+    emit({ op: "cmp", dst: tmp, src: mem(10, 0) });
+    branch(emit, "ne", diff);
+    emit({ op: "test", dst: eax, src: eax });
+    branch(emit, "e", equal);
+    emit({ op: "mov", dst: word(1), src: eax });
+    emit({
+      op: "test",
+      dst: { ...mem(9, 6), width: 8 },
+      src: { kind: "imm8", value: 1 },
+    });
+    branch(emit, "ne", oneByte);
+    emit({ op: "shl", dst: result, count: 1 });
+    emit({ op: "label", name: oneByte });
+    emit({ op: "cmp", dst: result, src: imm(8) });
+    branch(emit, "a", long);
+    emit({ op: "mov", dst: tmp, src: mem(9, nativeStringDataOffset) });
+    emit({ op: "xor", dst: tmp, src: mem(10, nativeStringDataOffset) });
+    emit({ op: "neg", dst: word(1) });
+    emit({ op: "shl", dst: word(1), count: 3 });
+    emit({ op: "shl", dst: tmp, count: "cl" });
+    emit({ op: "xor", dst: eax, src: eax });
+    emit({ op: "test", dst: tmp, src: tmp });
+    emit({ op: "setcc", cc: "e", dst: byte(0) });
+    emit({ op: "ret" });
+    emit({ op: "label", name: long });
+    emit({ op: "sub", dst: result, src: imm(8) });
+    emit({ op: "xor", dst: edx, src: edx });
+    emit({ op: "label", name: loop });
+    emit({
+      op: "mov",
+      dst: tmp,
+      src: {
+        kind: "mem",
+        width: 64,
+        address: {
+          kind: "base",
+          base: 9,
+          index: 2,
+          scale: 1,
+          disp: nativeStringDataOffset,
+        },
+      },
+    });
+    emit({
+      op: "cmp",
+      dst: tmp,
+      src: {
+        kind: "mem",
+        width: 64,
+        address: {
+          kind: "base",
+          base: 10,
+          index: 2,
+          scale: 1,
+          disp: nativeStringDataOffset,
+        },
+      },
+    });
+    branch(emit, "ne", diff);
+    emit({ op: "add", dst: receiver, src: imm(8) });
+    emit({ op: "cmp", dst: receiver, src: result });
+    branch(emit, "b", loop);
+    emit({
+      op: "mov",
+      dst: tmp,
+      src: {
+        kind: "mem",
+        width: 64,
+        address: {
+          kind: "base",
+          base: 9,
+          index: 1,
+          scale: 1,
+          disp: nativeStringDataOffset,
+        },
+      },
+    });
+    emit({
+      op: "cmp",
+      dst: tmp,
+      src: {
+        kind: "mem",
+        width: 64,
+        address: {
+          kind: "base",
+          base: 10,
+          index: 1,
+          scale: 1,
+          disp: nativeStringDataOffset,
+        },
+      },
+    });
+    branch(emit, "ne", diff);
+    emit({ op: "label", name: equal });
+    emit({ op: "mov", dst: eax, src: imm(1) });
+    emit({ op: "ret" });
+    emit({ op: "label", name: diff });
+    emit({ op: "xor", dst: eax, src: eax });
+    emit({ op: "ret" });
   }
 
   function collectorLeaves(): void {
@@ -10098,6 +11209,7 @@ export function emitModule(
         if (record !== undefined) descriptor(record);
       for (const fn of published.functions) if (fn !== undefined) signature(fn);
     }
+    let needsStringEqualLeaf = false;
     for (const fn of module.functions) {
       if (fn === undefined) throw "function invariant";
       if (fn.import !== true) {
@@ -10175,7 +11287,28 @@ export function emitModule(
       for (const block of fn.blocks) {
         if (block === undefined) throw "block invariant";
         for (const op of block.instructions) {
-          if (op?.kind !== "function-new") continue;
+          if (op === undefined) continue;
+          if (
+            host !== undefined &&
+            !needsStringEqualLeaf &&
+            (op.kind === "general-equal" ||
+              op.kind === "general-kind" ||
+              op.kind === "general-value" ||
+              op.kind === "error-message" ||
+              op.kind === "string-literal" ||
+              op.kind === "string-allocate" ||
+              op.kind === "string-concat" ||
+              op.kind === "string-slice" ||
+              op.kind === "string-from-code-units" ||
+              op.kind === "string-from-latin1" ||
+              op.kind === "string-from-utf8" ||
+              op.kind === "string-ascii-case" ||
+              op.kind === "string-value" ||
+              op.kind === "string-wrap" ||
+              op.kind === "reference-string")
+          )
+            needsStringEqualLeaf = true;
+          if (op.kind !== "function-new") continue;
           const shape = signatures[op.target];
           if (shape === undefined) throw "function signature invariant";
           signature(op.target);
@@ -10187,10 +11320,30 @@ export function emitModule(
           matches.add(shape.name);
         }
       }
+      if (host !== undefined && !needsStringEqualLeaf) {
+        if (fn.returnType === "string" || fn.returnType === "optional-string") {
+          needsStringEqualLeaf = true;
+        } else {
+          for (const slotType of fn.slots) {
+            if (slotType === "string" || slotType === "optional-string") {
+              needsStringEqualLeaf = true;
+              break;
+            }
+          }
+        }
+      }
     }
     wordReturns =
       managed === undefined
         ? provenWordReturns(module, 2000000, 200000)
+        : undefined;
+    noSafepoints = generational
+      ? provenNoSafepoints(module, 10000000)
+      : undefined;
+    stableGuards = stableDescriptors(module);
+    recordFlows =
+      managed === undefined
+        ? provenRecordFlows(module, 10000000, false)
         : undefined;
     // Emit the trap target and collector leaves before function bodies so each
     // function's endScope resolves and drops those high-frequency fixups
@@ -10202,6 +11355,7 @@ export function emitModule(
     emit({ op: "label", name: trapLabel });
     emit({ op: "ud2" });
     if (generational) collectorLeaves();
+    if (needsStringEqualLeaf) stringEqualLeaf();
     emit({ op: "label", name: leafPrologueEnd });
     if (host !== undefined) {
       for (const range of resolveUnwind(
@@ -10223,7 +11377,8 @@ export function emitModule(
         name === clearAllocationLabel ||
         name === allocateCallLabel ||
         name === allocateFinishLabel ||
-        name === rememberLabel,
+        name === rememberLabel ||
+        name === stringEqualLabel,
     );
     for (let index = 0; index < module.functions.length; index++) {
       const fn = module.functions[index];

@@ -255,6 +255,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "codegen",
     },
     {
+      id: "packages/codegen/src/scalar/barrier-elision.ts",
+      packageId: "codegen",
+    },
+    {
       id: "packages/codegen/src/scalar/executable-memory.ts",
       packageId: "codegen",
     },
@@ -264,6 +268,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/codegen/src/scalar/property-fusion.ts",
+      packageId: "codegen",
+    },
+    {
+      id: "packages/codegen/src/scalar/record-dispatch.ts",
       packageId: "codegen",
     },
     {

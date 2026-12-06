@@ -175,7 +175,31 @@ function inferOpType(
     case "general-record-descriptor":
     case "record-descriptor-address":
     case "function-address":
+    case "script-argument-count":
       return "number";
+    case "script-argument":
+      return "general";
+    case "c-memory": {
+      const access = op.access;
+      const operation = access.operation;
+      if (
+        operation === "available" ||
+        operation === "fits" ||
+        operation === "stable"
+      )
+        return "boolean";
+      if (operation === "adopt" || operation === "adopt-words")
+        return "Uint8Array";
+      if (operation === "load") {
+        const accessType = access.type;
+        return accessType.kind === "scalar" && accessType.scalar === "bool"
+          ? "boolean"
+          : "number";
+      }
+      if (operation === "address" || operation === "callback-address")
+        return "number";
+      return undefined;
+    }
     case "word64-constant":
     case "word64-from-number":
     case "word64-binary":
@@ -223,7 +247,26 @@ function inferOpType(
       if (op.operation === "executable-call-value") return "general";
       if (op.operation === "executable-call-managed") return "general";
       return "number";
-    default:
+    case "store":
+    case "array-write":
+    case "record-slot-write":
+    case "array-store":
+    case "array-fill":
+    case "array-word64-write":
+    case "array-word64-store":
+    case "array-word64-fill":
+    case "array-atomic-word64":
+    case "bytes-store":
+    case "bytes-word64-load":
+    case "bytes-word64-store":
+    case "weak-slot-set-value":
+    case "weak-slot-clear":
+    case "reference-vector-write":
+    case "reference-vector-copy":
+    case "string-write":
+    case "number-string-cache":
+    case "string-index-cache":
+    case "string-split-cache":
       return undefined;
   }
 }
@@ -237,15 +280,6 @@ export function x64PreservesXmm(
   types: ReadonlyMap<number, ScalarType>,
 ): boolean {
   if (op.kind === "binary") {
-    const equal =
-      op.operator === "===" ||
-      op.operator === "==" ||
-      op.operator === "!==" ||
-      op.operator === "!=";
-    if (equal) {
-      const leftType = types.get(op.left);
-      if (leftType === "string" || leftType === "optional-string") return false;
-    }
     return true;
   }
   if (op.kind === "call") {
@@ -279,6 +313,7 @@ export function x64PreservesXmm(
     case "string-present":
     case "string-two-byte":
     case "string-length":
+    case "string-literal":
     case "string-code-unit":
     case "string-index-cache":
     case "string-index-cached":
