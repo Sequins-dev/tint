@@ -1802,7 +1802,20 @@ export async function run() {
 
     return 42;
   } catch (error) {
-    console.error(stage, error instanceof Error ? error.message : String(error));
+    const cause =
+      error !== null && typeof error === "object" && "cause" in error
+        ? error.cause
+        : undefined;
+    const detail =
+      cause instanceof Error
+        ? " (" + cause.message + ")"
+        : cause === undefined
+          ? ""
+          : " (" + String(cause) + ")";
+    console.error(
+      stage,
+      (error instanceof Error ? error.message : String(error)) + detail,
+    );
     return 90;
   } finally {
     events?.close();
