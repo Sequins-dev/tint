@@ -1,9 +1,27 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter, addAbortListener } from "./events.ts";
 import { schedulingFunction } from "./scheduling.ts";
-import { abortError, codedError, invalidArgument } from "./coded-errors.ts";
-import { StreamChange, waterMark } from "./stream-state.ts";
+import {
+  abortError,
+  codedError,
+  invalidArgument,
+  outOfRange,
+} from "./coded-errors.ts";
+import {
+  StreamChange,
+  getDefaultHighWaterMark,
+  setDefaultHighWaterMark,
+  waterMark,
+} from "./stream-state.ts";
 import { StringDecoder } from "./string-decoder.ts";
+import {
+  ReadableStream as WebReadableStream,
+  TransformStream as WebTransformStream,
+  WritableStream as WebWritableStream,
+} from "./stream-web.ts";
+import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
+
+export { getDefaultHighWaterMark, setDefaultHighWaterMark };
 
 export type Completion = (error?: Error | null) => void;
 type Listener = (...args: unknown[]) => unknown;
@@ -14,6 +32,7 @@ interface StreamOptions {
   readonly emitClose?: boolean | undefined;
   readonly autoDestroy?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly construct?: ((callback: Completion) => void) | undefined;
   readonly destroy?:
     ((error: Error | null, done: Completion) => void) | undefined;
 }
@@ -94,6 +113,7 @@ function readStreamOptions(raw: unknown): StreamOptions {
   const obj = optionObject(raw);
   if (obj === undefined) return {};
   const signalVal: unknown = Reflect.get(obj, "signal");
+  const constructFn = optionFn(obj, "construct");
   const destroyFn = optionFn(obj, "destroy");
   return {
     objectMode: optionBool(obj, "objectMode"),
@@ -101,6 +121,12 @@ function readStreamOptions(raw: unknown): StreamOptions {
     emitClose: optionBool(obj, "emitClose"),
     autoDestroy: optionBool(obj, "autoDestroy"),
     signal: signalVal instanceof AbortSignal ? signalVal : undefined,
+    construct:
+      constructFn !== undefined
+        ? function (this: unknown, done: Completion): void {
+            Reflect.apply(constructFn, this, [done]);
+          }
+        : undefined,
     destroy:
       destroyFn !== undefined
         ? function (
@@ -158,6 +184,7 @@ function readReadableOptions(raw: unknown): ReadableOptions {
   const readFn = optionFn(obj, "read");
   return {
     ...readStreamOptions(obj),
+    encoding: optionStr(obj, "encoding"),
     preserveStrings: optionBool(obj, "preserveStrings"),
     read:
       readFn !== undefined
@@ -211,6 +238,69 @@ interface StreamState {
   readonly owner: object;
   readonly closedChange: StreamChange;
   readonly destroyHook: StreamOptions["destroy"];
+  readonly constructHook: StreamOptions["construct"];
+  constructed: boolean;
+  constructing: boolean;
+  pendingDestroy: (() => void) | undefined;
+  readonly onConstructed: (() => void)[];
+}
+function runConstruct(target: StreamBase, state: StreamState): void {
+  let called = false;
+  const done: Completion = (error?: Error | null): void => {
+    if (called) {
+      if (!target.destroyed) target.destroy(multipleCallbackError());
+      return;
+    }
+    called = true;
+    state.constructing = false;
+    state.constructed = true;
+    const pendingDestroy = state.pendingDestroy;
+    state.pendingDestroy = undefined;
+    if (error !== undefined && error !== null) {
+      if (target.errored === null) target.errored = error;
+      if (pendingDestroy !== undefined) pendingDestroy();
+      else target.destroy(error);
+      return;
+    }
+    if (pendingDestroy !== undefined) {
+      pendingDestroy();
+      return;
+    }
+    const callbacks = state.onConstructed.splice(0);
+    for (let i = 0; i < callbacks.length; i++) callbacks[i]?.();
+  };
+  try {
+    if (state.constructHook !== undefined) {
+      state.constructHook.call(target, done);
+    } else {
+      const candidate: unknown = Reflect.get(target, "_construct");
+      if (typeof candidate === "function")
+        Reflect.apply(candidate, target, [done]);
+      else done();
+    }
+  } catch (err) {
+    done(failure(err));
+  }
+}
+function createStreamState(
+  owner: StreamBase,
+  options: StreamOptions,
+): StreamState {
+  const hasConstruct =
+    options.construct !== undefined ||
+    typeof Reflect.get(owner, "_construct") === "function";
+  const state: StreamState = {
+    owner,
+    closedChange: new StreamChange(),
+    destroyHook: options.destroy,
+    constructHook: options.construct,
+    constructed: !hasConstruct,
+    constructing: hasConstruct,
+    pendingDestroy: undefined,
+    onConstructed: [],
+  };
+  if (hasConstruct) turn(() => runConstruct(owner, state));
+  return state;
 }
 function getStreamState(stream: StreamBase): StreamState {
   const existing = stream._tintStream;
@@ -219,7 +309,23 @@ function getStreamState(stream: StreamBase): StreamState {
     owner: stream,
     closedChange: new StreamChange(),
     destroyHook: undefined,
+    constructHook: undefined,
+    constructed: true,
+    constructing: false,
+    pendingDestroy: undefined,
+    onConstructed: [],
   });
+}
+function isStreamConstructed(stream: StreamBase): boolean {
+  return getStreamState(stream).constructed;
+}
+function afterStreamConstructed(
+  stream: StreamBase,
+  callback: () => void,
+): void {
+  const state = getStreamState(stream);
+  if (state.constructed) callback();
+  else state.onConstructed.push(callback);
 }
 function initStreamFields(target: StreamBase, options: StreamOptions): void {
   target.destroyed = false;
@@ -227,11 +333,11 @@ function initStreamFields(target: StreamBase, options: StreamOptions): void {
   target.errored = null;
   setOwnValue(target, "autoDestroy", options.autoDestroy !== false);
   setOwnValue(target, "emitClose", options.emitClose !== false);
-  attachHidden<StreamState>(target, "_tintStream", {
-    owner: target,
-    closedChange: new StreamChange(),
-    destroyHook: options.destroy,
-  });
+  attachHidden<StreamState>(
+    target,
+    "_tintStream",
+    createStreamState(target, options),
+  );
   if (options.signal !== undefined) addAbortSignal(options.signal, target);
 }
 
@@ -246,12 +352,15 @@ class StreamBase extends EventEmitter {
     super();
     this.autoDestroy = options.autoDestroy !== false;
     this.emitClose = options.emitClose !== false;
-    attachHidden<StreamState>(this, "_tintStream", {
-      owner: this,
-      closedChange: new StreamChange(),
-      destroyHook: options.destroy,
-    });
+    attachHidden<StreamState>(
+      this,
+      "_tintStream",
+      createStreamState(this, options),
+    );
     if (options.signal !== undefined) addAbortSignal(options.signal, this);
+  }
+  get constructed(): boolean {
+    return getStreamState(this).constructed;
   }
   _destroy(error: Error | null, done: Completion): void {
     const state = getStreamState(this);
@@ -296,29 +405,35 @@ class StreamBase extends EventEmitter {
     this.destroyed = true;
     this.errored = error ?? null;
     const state = getStreamState(this);
-    let done = false;
-    const complete = (result?: Error | null): void => {
-      if (done) return;
-      done = true;
-      // Record errored before _destroy, but emit 'error' only if the _destroy
-      // callback receives a truthy error (matching Node's onDestroy).
-      const emitError = result !== undefined && result !== null ? result : null;
-      if (emitError !== null && this.errored === null) this.errored = emitError;
-      turn(() => {
-        this.closed = true;
-        try {
-          if (emitError !== null) this.emit("error", emitError);
-          if (this.emitClose) this._emitClose();
-        } finally {
-          state.closedChange.notify();
-        }
-      });
+    const runDestroy = (): void => {
+      let done = false;
+      const complete = (result?: Error | null): void => {
+        if (done) return;
+        done = true;
+        // Record errored before _destroy, but emit 'error' only if the _destroy
+        // callback receives a truthy error (matching Node's onDestroy).
+        const emitError =
+          result !== undefined && result !== null ? result : null;
+        if (emitError !== null && this.errored === null)
+          this.errored = emitError;
+        turn(() => {
+          this.closed = true;
+          try {
+            if (emitError !== null) this.emit("error", emitError);
+            if (this.emitClose) this._emitClose();
+          } finally {
+            state.closedChange.notify();
+          }
+        });
+      };
+      try {
+        this._destroy(this.errored, complete);
+      } catch (err) {
+        complete(failure(err));
+      }
     };
-    try {
-      this._destroy(this.errored, complete);
-    } catch (err) {
-      complete(failure(err));
-    }
+    if (state.constructing) state.pendingDestroy = runDestroy;
+    else runDestroy();
     return this;
   }
 }
@@ -409,6 +524,7 @@ interface WriteEntry extends Buffered {
 
 interface WritableState {
   readonly owner: object;
+  ownerStream: StreamBase;
   readonly writeHook: WritableOptions["write"];
   readonly writevHook: WritableOptions["writev"];
   readonly finalHook: WritableOptions["final"];
@@ -618,6 +734,7 @@ function finishWritable(stream: WritableBase, state: WritableState): void {
 function pumpWritable(stream: WritableBase, state: WritableState): void {
   if (
     stream.destroyed ||
+    !isStreamConstructed(state.ownerStream) ||
     state.writing ||
     state.bufferProcessing ||
     state.finalizing ||
@@ -689,6 +806,7 @@ function createWritableState(
 ): WritableState {
   const state: WritableState = {
     owner: stream,
+    ownerStream: stream,
     writeHook: options.write,
     writevHook: options.writev,
     finalHook: options.final,
@@ -792,7 +910,7 @@ function initWritableFields(
   setOwnValue(
     target,
     "writableHighWaterMark",
-    waterMark(options.highWaterMark, objectMode ? 16 : 65536),
+    waterMark(options.highWaterMark, getDefaultHighWaterMark(objectMode)),
   );
   target.writableLength = 0;
   target.writableNeedDrain = false;
@@ -800,7 +918,13 @@ function initWritableFields(
   target.endOnPipe = true;
   target.writableEnded = false;
   target.writableFinished = false;
-  attachHidden(target, "_tintWritable", createWritableState(target, options));
+  const state = attachHidden(
+    target,
+    "_tintWritable",
+    createWritableState(target, options),
+  );
+  if (!isStreamConstructed(target))
+    afterStreamConstructed(target, () => pumpWritable(target, state));
 }
 
 class WritableBase extends Stream {
@@ -818,9 +942,18 @@ class WritableBase extends Stream {
     this.writableObjectMode = options.objectMode === true;
     this.writableHighWaterMark = waterMark(
       options.highWaterMark,
-      this.writableObjectMode ? 16 : 65536,
+      getDefaultHighWaterMark(this.writableObjectMode),
     );
-    attachHidden(this, "_tintWritable", createWritableState(this, options));
+    const state = attachHidden(
+      this,
+      "_tintWritable",
+      createWritableState(this, options),
+    );
+    if (!isStreamConstructed(this))
+      afterStreamConstructed(this, () => pumpWritable(this, state));
+  }
+  get writableAborted(): boolean {
+    return this.destroyed && !this.writableFinished;
   }
   setDefaultEncoding(encoding: string): WritableBase {
     if (!Buffer.isEncoding(encoding))
@@ -938,6 +1071,7 @@ class WritableBase extends Stream {
     this.writableLength += size;
     const room = this.writableLength < this.writableHighWaterMark;
     if (
+      isStreamConstructed(state.ownerStream) &&
       !state.writing &&
       !state.bufferProcessing &&
       !state.finalizing &&
@@ -1030,6 +1164,170 @@ class WritableBase extends Stream {
     super.destroy(error);
     return this;
   }
+  static fromWeb(
+    writableStream: unknown,
+    options: WritableOptions = {},
+  ): WritableBase {
+    const obj = optionObject(writableStream);
+    const getWriter = optionFn(obj, "getWriter");
+    if (getWriter === undefined)
+      throw invalidArgument(
+        "writableStream",
+        "an instance of WritableStream",
+        writableStream,
+      );
+    const writer: unknown = Reflect.apply(getWriter, writableStream, []);
+    const writerObj = optionObject(writer);
+    const writeFn = optionFn(writerObj, "write");
+    const closeFn = optionFn(writerObj, "close");
+    const abortFn = optionFn(writerObj, "abort");
+    return new Writable({
+      ...options,
+      write(chunk, _encoding, done): void {
+        if (writeFn === undefined) {
+          done();
+          return;
+        }
+        const ready: unknown =
+          writerObj !== undefined ? Reflect.get(writerObj, "ready") : undefined;
+        const doWrite = (): unknown => Reflect.apply(writeFn, writer, [chunk]);
+        const promise = isThenable(ready)
+          ? ready.then(() => doWrite())
+          : Promise.resolve().then(() => doWrite());
+        void promise.then(
+          () => done(),
+          (error: unknown) => done(failure(error)),
+        );
+      },
+      final(done): void {
+        if (closeFn === undefined) {
+          done();
+          return;
+        }
+        void Promise.resolve()
+          .then(() => Reflect.apply(closeFn, writer, []))
+          .then(
+            () => done(),
+            (error: unknown) => done(failure(error)),
+          );
+      },
+      destroy(error, done): void {
+        if (abortFn === undefined) {
+          done(error);
+          return;
+        }
+        void Promise.resolve()
+          .then(() => Reflect.apply(abortFn, writer, [error]))
+          .then(
+            () => done(error),
+            () => done(error),
+          );
+      },
+    });
+  }
+  static toWeb(streamWritable: Writable | Duplex): WebWritableStream<unknown> {
+    if (!(streamWritable instanceof Writable))
+      throw invalidArgument(
+        "streamWritable",
+        "an instance of Writable",
+        streamWritable,
+      );
+    return new WebWritableStream<unknown>({
+      write(chunk): Promise<void> {
+        return new Promise<void>((resolve, reject) => {
+          if (streamWritable.destroyed) {
+            reject(
+              streamWritable.errored ??
+                codedError(
+                  new Error("Stream was destroyed"),
+                  "ERR_STREAM_DESTROYED",
+                ),
+            );
+            return;
+          }
+          let settled = false;
+          const onError = (err: unknown): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(failure(err));
+          };
+          const onDrain = (): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+          };
+          const onClose = (): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (streamWritable.errored !== null) reject(streamWritable.errored);
+            else resolve();
+          };
+          const cleanup = (): void => {
+            streamWritable.off("error", onError);
+            streamWritable.off("drain", onDrain);
+            streamWritable.off("close", onClose);
+          };
+          streamWritable.once("error", onError);
+          streamWritable.once("close", onClose);
+          const ok = streamWritable.write(chunk, (err) => {
+            if (err !== undefined && err !== null) {
+              onError(err);
+              return;
+            }
+            if (ok && !settled) {
+              settled = true;
+              cleanup();
+              resolve();
+            }
+          });
+          if (!ok && !settled) streamWritable.once("drain", onDrain);
+        });
+      },
+      close(): Promise<void> {
+        return new Promise<void>((resolve, reject) => {
+          if (streamWritable.writableFinished) {
+            resolve();
+            return;
+          }
+          if (streamWritable.destroyed) {
+            reject(streamWritable.errored ?? premature());
+            return;
+          }
+          let settled = false;
+          const finish = (err?: Error | null): void => {
+            if (settled) return;
+            settled = true;
+            streamWritable.off("finish", onFinish);
+            streamWritable.off("error", onError);
+            streamWritable.off("close", onClose);
+            if (err !== undefined && err !== null) reject(err);
+            else resolve();
+          };
+          const onFinish = (): void => finish();
+          const onError = (err: unknown): void => finish(failure(err));
+          const onClose = (): void =>
+            finish(
+              streamWritable.errored ??
+                (streamWritable.writableFinished ? undefined : premature()),
+            );
+          streamWritable.once("finish", onFinish);
+          streamWritable.once("error", onError);
+          streamWritable.once("close", onClose);
+          streamWritable.end();
+        });
+      },
+      abort(reason): Promise<void> {
+        if (!streamWritable.destroyed)
+          streamWritable.destroy(
+            reason !== undefined ? failure(reason) : undefined,
+          );
+        return Promise.resolve();
+      },
+    });
+  }
 }
 Object.defineProperty(WritableBase, "name", {
   value: "Writable",
@@ -1049,6 +1347,7 @@ export const Writable: typeof WritableBase = new Proxy(WritableBase, {
 });
 
 export interface ReadableOptions extends StreamOptions {
+  readonly encoding?: string | null | undefined;
   readonly preserveStrings?: boolean | undefined;
   readonly read?: ((size: number) => void) | undefined;
 }
@@ -1068,12 +1367,16 @@ interface ReadableState {
   ended: boolean;
   endEmitted: boolean;
   reading: boolean;
+  pendingRead: boolean;
   sync: boolean;
   needReadable: boolean;
   emittedReadable: boolean;
   readableListening: boolean;
   resumeScheduled: boolean;
   readingMore: boolean;
+  didRead: boolean;
+  disturbed: boolean;
+  encoding: string | null;
   readonly pipes: Pipe[];
   readonly blocked: Set<WritableStream>;
   decoder: StringDecoder | undefined;
@@ -1093,12 +1396,16 @@ function createReadableState(
     ended: false,
     endEmitted: false,
     reading: false,
+    pendingRead: false,
     sync: false,
     needReadable: false,
     emittedReadable: false,
     readableListening: false,
     resumeScheduled: false,
     readingMore: false,
+    didRead: false,
+    disturbed: false,
+    encoding: null,
     pipes: [],
     blocked: new Set<WritableStream>(),
     decoder: undefined,
@@ -1142,6 +1449,10 @@ function requestReadable<T>(
   state: ReadableState,
 ): void {
   if (state.reading || state.ended || stream.destroyed) return;
+  if (!isStreamConstructed(stream)) {
+    state.pendingRead = true;
+    return;
+  }
   state.reading = true;
   state.sync = true;
   try {
@@ -1380,6 +1691,7 @@ function afterAddReadableListener<T>(
   name: string | symbol,
 ): void {
   if (name === "data") {
+    state.disturbed = true;
     if (stream.readableFlowing !== false) stream.resume();
   } else if (name === "readable") {
     state.readableListening = true;
@@ -1414,12 +1726,35 @@ function initReadableFields<T>(
   setOwnValue(target, "readableObjectMode", objectMode);
   target.readableHighWaterMark = waterMark(
     options.highWaterMark,
-    objectMode ? 16 : 65536,
+    getDefaultHighWaterMark(objectMode),
   );
   target.readableLength = 0;
   target.readableEnded = false;
   target.readableFlowing = null;
-  attachHidden(target, "_tintReadable", createReadableState(target, options));
+  const state = attachHidden(
+    target,
+    "_tintReadable",
+    createReadableState(target, options),
+  );
+  if (options.encoding !== undefined && options.encoding !== null) {
+    if (options.preserveStrings === true)
+      state.encoding = options.encoding.toLowerCase();
+    else target.setEncoding(options.encoding);
+  }
+  if (!isStreamConstructed(target)) {
+    afterStreamConstructed(target, () => {
+      if (target.destroyed) return;
+      if (
+        state.pendingRead ||
+        target.readableFlowing === true ||
+        state.readableListening
+      ) {
+        state.pendingRead = false;
+        if (target.readableFlowing === true) scheduleFlow(target, state);
+        else target.read(0);
+      }
+    });
+  }
 }
 
 function readIteratorResult(
@@ -1431,6 +1766,162 @@ function readIteratorResult(
     done: Boolean(Reflect.get(raw, "done")),
     value: Reflect.get(raw, "value"),
   };
+}
+
+export interface ArrayOptions {
+  readonly concurrency?: number | undefined;
+  readonly highWaterMark?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+interface ParsedIteratorOptions {
+  readonly concurrency: number;
+  readonly highWaterMark: number;
+  readonly signal: AbortSignal | undefined;
+}
+function parseIteratorOptions(raw: unknown): ParsedIteratorOptions {
+  if (raw === undefined || raw === null)
+    return { concurrency: 1, highWaterMark: 1, signal: undefined };
+  if (typeof raw !== "object")
+    throw invalidArgument("options", "an object", raw);
+  const rawConcurrency: unknown = Reflect.get(raw, "concurrency");
+  let concurrency = 1;
+  if (rawConcurrency !== undefined) {
+    if (typeof rawConcurrency !== "number")
+      throw invalidArgument(
+        "options.concurrency",
+        "of type number",
+        rawConcurrency,
+      );
+    if (!Number.isSafeInteger(rawConcurrency) || rawConcurrency < 1)
+      throw outOfRange(
+        "options.concurrency",
+        ">= 1 and <= 2^53 - 1",
+        rawConcurrency,
+      );
+    concurrency = rawConcurrency;
+  }
+  const rawHwm: unknown = Reflect.get(raw, "highWaterMark");
+  let highWaterMark = concurrency * 2 - 1;
+  if (rawHwm !== undefined) {
+    if (typeof rawHwm !== "number")
+      throw invalidArgument("options.highWaterMark", "of type number", rawHwm);
+    if (!Number.isSafeInteger(rawHwm) || rawHwm < 1)
+      throw outOfRange("options.highWaterMark", ">= 1", rawHwm);
+    highWaterMark = rawHwm;
+  }
+  const rawSignal: unknown = Reflect.get(raw, "signal");
+  if (rawSignal !== undefined && !(rawSignal instanceof AbortSignal))
+    throw invalidArgument(
+      "options.signal",
+      "an instance of AbortSignal",
+      rawSignal,
+    );
+  return { concurrency, highWaterMark, signal: rawSignal };
+}
+function validateLimit(limit: unknown): number {
+  if (typeof limit !== "number")
+    throw invalidArgument("limit", "of type number", limit);
+  if (Number.isNaN(limit) || limit < 0)
+    throw outOfRange("limit", ">= 0", limit);
+  return Math.floor(limit);
+}
+function createLazyOperatorReadable(
+  source: ReadableBase,
+  generatorFactory: (signal: AbortSignal) => AsyncIterable<unknown>,
+  options: ParsedIteratorOptions,
+): ReadableBase {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  let extSub: Record<symbol, () => void> | undefined;
+  const externalSignal = options.signal;
+  if (externalSignal !== undefined) {
+    if (externalSignal.aborted) controller.abort(externalSignal.reason);
+    else
+      extSub = addAbortListener(externalSignal, () => {
+        controller.abort(externalSignal.reason);
+        if (!out.destroyed) out.destroy(abortError(externalSignal.reason));
+      });
+  }
+  const iterable = generatorFactory(signal);
+  const iterMethod: unknown = Reflect.get(iterable, Symbol.asyncIterator);
+  const iterator: unknown =
+    typeof iterMethod === "function"
+      ? Reflect.apply(iterMethod, iterable, [])
+      : undefined;
+  const nextFn = optionFn(optionObject(iterator), "next");
+  let reading = false;
+  let ended = false;
+  const out = new Readable({
+    objectMode: true,
+    highWaterMark: options.highWaterMark,
+    read(): void {
+      if (reading || ended || out.destroyed) return;
+      if (signal.aborted) {
+        out.destroy(abortError(signal.reason));
+        return;
+      }
+      if (nextFn === undefined) {
+        ended = true;
+        out.push(null);
+        return;
+      }
+      reading = true;
+      void (async (): Promise<void> => {
+        try {
+          for (;;) {
+            if (out.destroyed) return;
+            if (signal.aborted) {
+              out.destroy(abortError(signal.reason));
+              return;
+            }
+            const raw: unknown = await Reflect.apply(nextFn, iterator, []);
+            if (out.destroyed) return;
+            const step = readIteratorResult(raw);
+            if (step === undefined || step.done) {
+              ended = true;
+              extSub?.[Symbol.dispose]?.();
+              out.push(null);
+              return;
+            }
+            if (!out.push(step.value)) return;
+          }
+        } catch (err) {
+          extSub?.[Symbol.dispose]?.();
+          out.destroy(failure(err));
+        } finally {
+          reading = false;
+        }
+      })();
+    },
+    destroy(error, done): void {
+      extSub?.[Symbol.dispose]?.();
+      if (!signal.aborted) controller.abort(error ?? undefined);
+      if (!ended) {
+        ended = true;
+        const retFn = optionFn(optionObject(iterator), "return");
+        if (retFn !== undefined) {
+          void Promise.resolve()
+            .then(() => Reflect.apply(retFn, iterator, []))
+            .then(
+              () => {
+                if (!source.destroyed) source.destroy(error ?? undefined);
+                done(error);
+              },
+              (err: unknown) => {
+                if (!source.destroyed) source.destroy(failure(err));
+                done(failure(err));
+              },
+            );
+          return;
+        }
+      }
+      if (!source.destroyed) source.destroy(error ?? undefined);
+      done(error);
+    },
+  });
+  if (externalSignal !== undefined && externalSignal.aborted)
+    turn(() => out.destroy(abortError(externalSignal.reason)));
+  return out;
 }
 
 class ReadableBase<T = unknown> extends Stream {
@@ -1445,12 +1936,44 @@ class ReadableBase<T = unknown> extends Stream {
     this.readableObjectMode = options.objectMode === true;
     this.readableHighWaterMark = waterMark(
       options.highWaterMark,
-      this.readableObjectMode ? 16 : 65536,
+      getDefaultHighWaterMark(this.readableObjectMode),
     );
-    attachHidden(this, "_tintReadable", createReadableState(this, options));
+    const state = attachHidden(
+      this,
+      "_tintReadable",
+      createReadableState(this, options),
+    );
+    if (options.encoding !== undefined && options.encoding !== null) {
+      if (options.preserveStrings === true)
+        state.encoding = options.encoding.toLowerCase();
+      else this.setEncoding(options.encoding);
+    }
+    if (!isStreamConstructed(this)) {
+      afterStreamConstructed(this, () => {
+        if (this.destroyed) return;
+        if (
+          state.pendingRead ||
+          this.readableFlowing === true ||
+          state.readableListening
+        ) {
+          state.pendingRead = false;
+          if (this.readableFlowing === true) scheduleFlow(this, state);
+          else this.read(0);
+        }
+      });
+    }
   }
   get readable(): boolean {
     return !this.destroyed && !this.readableEnded;
+  }
+  get readableEncoding(): string | null {
+    return getReadableState(this).encoding;
+  }
+  get readableDidRead(): boolean {
+    return getReadableState(this).didRead;
+  }
+  get readableAborted(): boolean {
+    return this.destroyed && !this.readableEnded;
   }
   _read(size: number): void {
     const state = getReadableState(this);
@@ -1467,6 +1990,7 @@ class ReadableBase<T = unknown> extends Stream {
     const state = getReadableState(this);
     const decoder = new StringDecoder(encoding);
     state.decoder = decoder;
+    state.encoding = encoding.toLowerCase();
     const data: Buffered[] = [];
     let length = 0;
     for (let index = state.bufferHead; index < state.buffer.length; index++) {
@@ -1483,6 +2007,64 @@ class ReadableBase<T = unknown> extends Stream {
     for (const entry of data) state.buffer.push(entry);
     this.readableLength = length;
     return this;
+  }
+  unshift(chunk: T | null | undefined, encoding: string = "utf8"): void {
+    if (chunk === undefined || this.destroyed) return;
+    const state = getReadableState(this);
+    if (chunk === null) {
+      onEofChunk(this, state);
+      return;
+    }
+    if (state.endEmitted) {
+      const err = codedError(
+        new Error("stream.unshift() after end event"),
+        "ERR_STREAM_UNSHIFT_AFTER_END_EVENT",
+      );
+      if (this.autoDestroy) this.destroy(err);
+      else {
+        this.errored = err;
+        turn(() => this.emit("error", err));
+      }
+      return;
+    }
+    let item: Buffered;
+    if (this.readableObjectMode) {
+      item = { value: chunk, size: 1 };
+    } else if (typeof chunk === "string") {
+      if (chunk.length === 0) return;
+      if (state.preserveStrings) {
+        item = { value: chunk, size: chunk.length };
+      } else {
+        const bytes = Buffer.from(chunk, encoding);
+        item = { value: bytes, size: bytes.length };
+      }
+    } else if (chunk instanceof Uint8Array) {
+      if (chunk.length === 0) return;
+      const view: Uint8Array = chunk;
+      const bytes = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+      item = { value: bytes, size: bytes.length };
+    } else {
+      this.destroy(invalidArgument("chunk", "a string or Uint8Array", chunk));
+      return;
+    }
+    const decoder = state.decoder;
+    if (decoder !== undefined && item.value instanceof Uint8Array) {
+      const text = decoder.write(item.value);
+      if (text.length === 0) return;
+      item = { value: text, size: text.length };
+    }
+    if (state.bufferHead > 0) {
+      state.bufferHead--;
+      state.buffer[state.bufferHead] = item;
+    } else {
+      state.buffer.unshift(item);
+    }
+    this.readableLength += item.size;
+    state.reading = false;
+    if (state.needReadable) emitReadable(this, state);
+    state.change.notify();
   }
   push(chunk: T | null | undefined, encoding: string = "utf8"): boolean {
     if (this.destroyed) return false;
@@ -1570,6 +2152,8 @@ class ReadableBase<T = unknown> extends Stream {
       this.readableLength === 0 &&
       !state.sync
     ) {
+      state.didRead = true;
+      state.disturbed = true;
       this.emit("data", item.value);
       if (this.destroyed) return false;
       if (this.readableFlowing === true) this.read(0);
@@ -1642,7 +2226,11 @@ class ReadableBase<T = unknown> extends Stream {
       if (!state.ended) state.needReadable = true;
       if (nOrig !== n && state.ended) endReadable(this, state);
     }
-    if (ret !== null && !this.destroyed) this.emit("data", ret);
+    if (ret !== null && !this.destroyed) {
+      state.didRead = true;
+      state.disturbed = true;
+      this.emit("data", ret);
+    }
     return ret;
   }
   override on(name: string | symbol, listener: Listener): ReadableBase<T> {
@@ -1692,6 +2280,7 @@ class ReadableBase<T = unknown> extends Stream {
   }
   resume(): ReadableBase<T> {
     const state = getReadableState(this);
+    state.disturbed = true;
     if (this.readableFlowing !== true) {
       this.readableFlowing = true;
       turn(() => {
@@ -1801,9 +2390,13 @@ class ReadableBase<T = unknown> extends Stream {
     state.change.notify();
     return this;
   }
-  [Symbol.asyncIterator](): AsyncIterableIterator<unknown> {
+  iterator(options?: {
+    readonly destroyOnReturn?: boolean | undefined;
+  }): AsyncIterableIterator<unknown> {
     const stream = this;
     const state = getReadableState(stream);
+    state.disturbed = true;
+    const destroyOnReturn = options?.destroyOnReturn !== false;
     let completed = false;
     let cleanedUp = false;
     const observe = (): void => state.change.notify();
@@ -1811,7 +2404,7 @@ class ReadableBase<T = unknown> extends Stream {
     function cleanup(): void {
       if (cleanedUp) return;
       cleanedUp = true;
-      if (!completed && !stream.destroyed) stream.destroy();
+      if (!completed && destroyOnReturn && !stream.destroyed) stream.destroy();
       if (!stream.destroyed || stream.closed) stream.off("error", observe);
       else
         stream.once("close", () => {
@@ -1871,6 +2464,644 @@ class ReadableBase<T = unknown> extends Stream {
       },
     };
     return iterator;
+  }
+  [Symbol.asyncIterator](): AsyncIterableIterator<unknown> {
+    return this.iterator();
+  }
+  wrap(oldStream: unknown): ReadableBase<T> {
+    const target = optionObject(oldStream);
+    const onFn = optionFn(target, "on");
+    if (target === undefined || onFn === undefined)
+      throw invalidArgument("stream", "an EventEmitter", oldStream);
+    const pauseFn = optionFn(target, "pause");
+    const resumeFn = optionFn(target, "resume");
+    const destroyFn = optionFn(target, "destroy");
+    let paused = false;
+    const state = getReadableState(this);
+    Reflect.apply(onFn, target, [
+      "data",
+      (chunk: unknown): void => {
+        if (!Reflect.apply(this.push, this, [chunk]) && pauseFn !== undefined) {
+          paused = true;
+          Reflect.apply(pauseFn, target, []);
+        }
+      },
+    ]);
+    Reflect.apply(onFn, target, [
+      "end",
+      (): void => {
+        this.push(null);
+      },
+    ]);
+    Reflect.apply(onFn, target, [
+      "error",
+      (err: unknown): void => {
+        this.destroy(failure(err));
+      },
+    ]);
+    Reflect.apply(onFn, target, [
+      "close",
+      (): void => {
+        if (!this.destroyed && !state.ended) this.destroy();
+      },
+    ]);
+    this._read = (): void => {
+      if (paused) {
+        paused = false;
+        if (resumeFn !== undefined) Reflect.apply(resumeFn, target, []);
+      }
+    };
+    if (destroyFn !== undefined) {
+      const prevDestroy = this._destroy;
+      this._destroy = (error: Error | null, done: Completion): void => {
+        try {
+          Reflect.apply(destroyFn, target, [error]);
+        } catch (err) {
+          done(failure(err));
+          return;
+        }
+        prevDestroy.call(this, error, done);
+      };
+    }
+    return this;
+  }
+  map(
+    fn: (data: unknown, options?: { readonly signal: AbortSignal }) => unknown,
+    options?: ArrayOptions,
+  ): ReadableBase {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const parsed = parseIteratorOptions(options);
+    const stream = this;
+    return createLazyOperatorReadable(
+      stream,
+      (signal) => ({
+        async *[Symbol.asyncIterator](): AsyncGenerator<unknown> {
+          if (parsed.concurrency === 1) {
+            for await (const chunk of stream) {
+              if (signal.aborted) throw abortError(signal.reason);
+              yield await fn(chunk, { signal });
+            }
+            return;
+          }
+          const iter = stream.iterator();
+          const pending: Promise<unknown>[] = [];
+          let exhausted = false;
+          const fill = async (): Promise<void> => {
+            while (!exhausted && pending.length < parsed.concurrency) {
+              if (signal.aborted) throw abortError(signal.reason);
+              const step = await iter.next();
+              if (step.done) {
+                exhausted = true;
+                break;
+              }
+              const task = Promise.resolve().then(() =>
+                fn(step.value, { signal }),
+              );
+              void task.catch(() => {});
+              pending.push(task);
+            }
+          };
+          try {
+            await fill();
+            while (pending.length > 0) {
+              const nextTask = pending.shift();
+              if (nextTask === undefined) break;
+              const value = await nextTask;
+              if (signal.aborted) throw abortError(signal.reason);
+              yield value;
+              await fill();
+            }
+          } finally {
+            await iter.return?.();
+          }
+        },
+      }),
+      parsed,
+    );
+  }
+  filter(
+    fn: (data: unknown, options?: { readonly signal: AbortSignal }) => unknown,
+    options?: ArrayOptions,
+  ): ReadableBase {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const parsed = parseIteratorOptions(options);
+    const stream = this;
+    return createLazyOperatorReadable(
+      stream,
+      (signal) => ({
+        async *[Symbol.asyncIterator](): AsyncGenerator<unknown> {
+          if (parsed.concurrency === 1) {
+            for await (const chunk of stream) {
+              if (signal.aborted) throw abortError(signal.reason);
+              if (await fn(chunk, { signal })) yield chunk;
+            }
+            return;
+          }
+          const iter = stream.iterator();
+          const pending: Promise<{ keep: boolean; chunk: unknown }>[] = [];
+          let exhausted = false;
+          const fill = async (): Promise<void> => {
+            while (!exhausted && pending.length < parsed.concurrency) {
+              if (signal.aborted) throw abortError(signal.reason);
+              const step = await iter.next();
+              if (step.done) {
+                exhausted = true;
+                break;
+              }
+              const chunk = step.value;
+              const task = Promise.resolve()
+                .then(() => fn(chunk, { signal }))
+                .then((keep) => ({ keep: Boolean(keep), chunk }));
+              void task.catch(() => {});
+              pending.push(task);
+            }
+          };
+          try {
+            await fill();
+            while (pending.length > 0) {
+              const nextTask = pending.shift();
+              if (nextTask === undefined) break;
+              const entry = await nextTask;
+              if (signal.aborted) throw abortError(signal.reason);
+              if (entry.keep) yield entry.chunk;
+              await fill();
+            }
+          } finally {
+            await iter.return?.();
+          }
+        },
+      }),
+      parsed,
+    );
+  }
+  flatMap(
+    fn: (data: unknown, options?: { readonly signal: AbortSignal }) => unknown,
+    options?: ArrayOptions,
+  ): ReadableBase {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const parsed = parseIteratorOptions(options);
+    const stream = this;
+    return createLazyOperatorReadable(
+      stream,
+      (signal) => ({
+        async *[Symbol.asyncIterator](): AsyncGenerator<unknown> {
+          for await (const chunk of stream) {
+            if (signal.aborted) throw abortError(signal.reason);
+            const mapped: unknown = await fn(chunk, { signal });
+            if (signal.aborted) throw abortError(signal.reason);
+            if (mapped === null || mapped === undefined) continue;
+            if (typeof mapped === "string") {
+              yield mapped;
+              continue;
+            }
+            if (typeof mapped === "object" || typeof mapped === "function") {
+              const asyncIt: unknown = Reflect.get(
+                mapped,
+                Symbol.asyncIterator,
+              );
+              if (typeof asyncIt === "function") {
+                const it: unknown = Reflect.apply(asyncIt, mapped, []);
+                const nextFn = optionFn(optionObject(it), "next");
+                if (nextFn !== undefined) {
+                  for (;;) {
+                    const step = readIteratorResult(
+                      await Reflect.apply(nextFn, it, []),
+                    );
+                    if (step === undefined || step.done) break;
+                    if (signal.aborted) throw abortError(signal.reason);
+                    yield step.value;
+                  }
+                }
+                continue;
+              }
+              const syncIt: unknown = Reflect.get(mapped, Symbol.iterator);
+              if (typeof syncIt === "function") {
+                const it: unknown = Reflect.apply(syncIt, mapped, []);
+                const nextFn = optionFn(optionObject(it), "next");
+                if (nextFn !== undefined) {
+                  for (;;) {
+                    const step = readIteratorResult(
+                      Reflect.apply(nextFn, it, []),
+                    );
+                    if (step === undefined || step.done) break;
+                    if (signal.aborted) throw abortError(signal.reason);
+                    yield step.value;
+                  }
+                }
+                continue;
+              }
+            }
+            yield mapped;
+          }
+        },
+      }),
+      parsed,
+    );
+  }
+  drop(limit: number, options?: ArrayOptions): ReadableBase {
+    const count = validateLimit(limit);
+    const parsed = parseIteratorOptions(options);
+    const stream = this;
+    return createLazyOperatorReadable(
+      stream,
+      (signal) => ({
+        async *[Symbol.asyncIterator](): AsyncGenerator<unknown> {
+          let remaining = count;
+          for await (const chunk of stream) {
+            if (signal.aborted) throw abortError(signal.reason);
+            if (remaining > 0) {
+              remaining--;
+              continue;
+            }
+            yield chunk;
+          }
+        },
+      }),
+      parsed,
+    );
+  }
+  take(limit: number, options?: ArrayOptions): ReadableBase {
+    const count = validateLimit(limit);
+    const parsed = parseIteratorOptions(options);
+    const stream = this;
+    return createLazyOperatorReadable(
+      stream,
+      (signal) => ({
+        async *[Symbol.asyncIterator](): AsyncGenerator<unknown> {
+          if (count === 0) {
+            if (!stream.destroyed) stream.destroy();
+            return;
+          }
+          let remaining = count;
+          for await (const chunk of stream) {
+            if (signal.aborted) throw abortError(signal.reason);
+            yield chunk;
+            remaining--;
+            if (remaining <= 0) break;
+          }
+        },
+      }),
+      parsed,
+    );
+  }
+  async toArray(options?: ArrayOptions): Promise<unknown[]> {
+    const parsed = parseIteratorOptions(options);
+    const signal = parsed.signal;
+    if (signal !== undefined && signal.aborted) {
+      if (!this.destroyed) this.destroy(abortError(signal.reason));
+      throw abortError(signal.reason);
+    }
+    const result: unknown[] = [];
+    for await (const chunk of this) {
+      if (signal !== undefined && signal.aborted)
+        throw abortError(signal.reason);
+      result.push(chunk);
+    }
+    return result;
+  }
+  async forEach(
+    fn: (data: unknown, options?: { readonly signal: AbortSignal }) => unknown,
+    options?: ArrayOptions,
+  ): Promise<void> {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const parsed = parseIteratorOptions(options);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const external = parsed.signal;
+    let sub: Record<symbol, () => void> | undefined;
+    if (external !== undefined) {
+      if (external.aborted) {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+        throw abortError(external.reason);
+      }
+      sub = addAbortListener(external, () => {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+      });
+    }
+    try {
+      if (parsed.concurrency === 1) {
+        for await (const chunk of this) {
+          if (signal.aborted) throw abortError(signal.reason);
+          await fn(chunk, { signal });
+        }
+        return;
+      }
+      const active = new Set<Promise<void>>();
+      for await (const chunk of this) {
+        if (signal.aborted) throw abortError(signal.reason);
+        let task: Promise<void>;
+        task = Promise.resolve()
+          .then(async () => {
+            await fn(chunk, { signal });
+          })
+          .finally(() => {
+            active.delete(task);
+          });
+        active.add(task);
+        if (active.size >= parsed.concurrency) await Promise.race(active);
+      }
+      if (active.size > 0) await Promise.all(active);
+    } finally {
+      sub?.[Symbol.dispose]?.();
+      if (!signal.aborted) controller.abort();
+    }
+  }
+  async some(
+    fn: (data: unknown, options?: { readonly signal: AbortSignal }) => unknown,
+    options?: ArrayOptions,
+  ): Promise<boolean> {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const parsed = parseIteratorOptions(options);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const external = parsed.signal;
+    let sub: Record<symbol, () => void> | undefined;
+    if (external !== undefined) {
+      if (external.aborted) {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+        throw abortError(external.reason);
+      }
+      sub = addAbortListener(external, () => {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+      });
+    }
+    try {
+      for await (const chunk of this) {
+        if (signal.aborted) throw abortError(signal.reason);
+        if (await fn(chunk, { signal })) return true;
+      }
+      return false;
+    } finally {
+      sub?.[Symbol.dispose]?.();
+      if (!signal.aborted) controller.abort();
+    }
+  }
+  async every(
+    fn: (data: unknown, options?: { readonly signal: AbortSignal }) => unknown,
+    options?: ArrayOptions,
+  ): Promise<boolean> {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const parsed = parseIteratorOptions(options);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const external = parsed.signal;
+    let sub: Record<symbol, () => void> | undefined;
+    if (external !== undefined) {
+      if (external.aborted) {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+        throw abortError(external.reason);
+      }
+      sub = addAbortListener(external, () => {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+      });
+    }
+    try {
+      for await (const chunk of this) {
+        if (signal.aborted) throw abortError(signal.reason);
+        if (!(await fn(chunk, { signal }))) return false;
+      }
+      return true;
+    } finally {
+      sub?.[Symbol.dispose]?.();
+      if (!signal.aborted) controller.abort();
+    }
+  }
+  async find(
+    fn: (data: unknown, options?: { readonly signal: AbortSignal }) => unknown,
+    options?: ArrayOptions,
+  ): Promise<unknown> {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const parsed = parseIteratorOptions(options);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const external = parsed.signal;
+    let sub: Record<symbol, () => void> | undefined;
+    if (external !== undefined) {
+      if (external.aborted) {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+        throw abortError(external.reason);
+      }
+      sub = addAbortListener(external, () => {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+      });
+    }
+    try {
+      for await (const chunk of this) {
+        if (signal.aborted) throw abortError(signal.reason);
+        if (await fn(chunk, { signal })) return chunk;
+      }
+      return undefined;
+    } finally {
+      sub?.[Symbol.dispose]?.();
+      if (!signal.aborted) controller.abort();
+    }
+  }
+  async reduce(
+    fn: (
+      previous: unknown,
+      data: unknown,
+      options?: { readonly signal: AbortSignal },
+    ) => unknown,
+    initial?: unknown,
+    options?: ArrayOptions,
+  ): Promise<unknown> {
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    const hasInitial = arguments.length >= 2;
+    const parsed = parseIteratorOptions(options);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const external = parsed.signal;
+    let sub: Record<symbol, () => void> | undefined;
+    if (external !== undefined) {
+      if (external.aborted) {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+        throw abortError(external.reason);
+      }
+      sub = addAbortListener(external, () => {
+        controller.abort(external.reason);
+        if (!this.destroyed) this.destroy(abortError(external.reason));
+      });
+    }
+    try {
+      let hasAcc = hasInitial;
+      let acc: unknown = initial;
+      for await (const chunk of this) {
+        if (signal.aborted) throw abortError(signal.reason);
+        if (!hasAcc) {
+          acc = chunk;
+          hasAcc = true;
+        } else {
+          acc = await fn(acc, chunk, { signal });
+        }
+      }
+      if (!hasAcc)
+        throw codedError(
+          new TypeError("Reduce of an empty stream requires an initial value"),
+          "ERR_MISSING_ARGS",
+        );
+      return acc;
+    } finally {
+      sub?.[Symbol.dispose]?.();
+      if (!signal.aborted) controller.abort();
+    }
+  }
+  compose(
+    stream: unknown,
+    options?: { readonly signal?: AbortSignal },
+  ): Duplex {
+    const composed = compose(this, stream);
+    if (options?.signal !== undefined) addAbortSignal(options.signal, composed);
+    return composed;
+  }
+  static fromWeb(
+    readableStream: unknown,
+    options: ReadableOptions = {},
+  ): ReadableBase {
+    const obj = optionObject(readableStream);
+    const getReader = optionFn(obj, "getReader");
+    if (getReader === undefined)
+      throw invalidArgument(
+        "readableStream",
+        "an instance of ReadableStream",
+        readableStream,
+      );
+    const reader: unknown = Reflect.apply(getReader, readableStream, []);
+    const readerObj = optionObject(reader);
+    const readFn = optionFn(readerObj, "read");
+    const cancelFn = optionFn(readerObj, "cancel");
+    let reading = false;
+    let ended = false;
+    const stream = new Readable({
+      ...options,
+      read(): void {
+        if (reading || ended || stream.destroyed) return;
+        if (readFn === undefined) {
+          ended = true;
+          stream.push(null);
+          return;
+        }
+        reading = true;
+        void (async (): Promise<void> => {
+          try {
+            for (;;) {
+              if (stream.destroyed) return;
+              const raw: unknown = await Reflect.apply(readFn, reader, []);
+              if (stream.destroyed) return;
+              const step = readIteratorResult(raw);
+              if (step === undefined || step.done) {
+                ended = true;
+                stream.push(null);
+                return;
+              }
+              if (!stream.push(step.value)) return;
+            }
+          } catch (error) {
+            stream.destroy(failure(error));
+          } finally {
+            reading = false;
+          }
+        })();
+      },
+      destroy(error, done): void {
+        if (ended || cancelFn === undefined) {
+          ended = true;
+          done(error);
+          return;
+        }
+        ended = true;
+        void Promise.resolve()
+          .then(() => Reflect.apply(cancelFn, reader, [error]))
+          .then(
+            () => done(error),
+            () => done(error),
+          );
+      },
+    });
+    return stream;
+  }
+  static toWeb(
+    streamReadable: ReadableBase,
+    options?: {
+      readonly strategy?: {
+        readonly highWaterMark?: number;
+        readonly size?: (chunk: unknown) => number;
+      };
+    },
+  ): WebReadableStream<unknown> {
+    if (!(streamReadable instanceof Readable))
+      throw invalidArgument(
+        "streamReadable",
+        "an instance of Readable",
+        streamReadable,
+      );
+    let closed = false;
+    let errored = false;
+    return new WebReadableStream<unknown>(
+      {
+        start(controller): void {
+          streamReadable.pause();
+          streamReadable.on("data", (chunk: unknown) => {
+            if (closed || errored) return;
+            controller.enqueue(chunk);
+            if ((controller.desiredSize ?? 0) <= 0) streamReadable.pause();
+          });
+          streamReadable.once("end", () => {
+            if (closed || errored) return;
+            closed = true;
+            controller.close();
+          });
+          streamReadable.once("error", (err: unknown) => {
+            if (closed || errored) return;
+            errored = true;
+            controller.error(failure(err));
+          });
+          streamReadable.once("close", () => {
+            if (closed || errored) return;
+            if (streamReadable.errored !== null) {
+              errored = true;
+              controller.error(streamReadable.errored);
+            } else if (streamReadable.readableEnded) {
+              closed = true;
+              controller.close();
+            } else {
+              errored = true;
+              controller.error(premature());
+            }
+          });
+        },
+        pull(): void {
+          if (!closed && !errored && !streamReadable.destroyed)
+            streamReadable.resume();
+        },
+        cancel(reason): void {
+          if (!closed && !errored) {
+            closed = true;
+            if (!streamReadable.destroyed)
+              streamReadable.destroy(
+                reason !== undefined ? failure(reason) : undefined,
+              );
+          }
+        },
+      },
+      options?.strategy,
+    );
   }
   static from(source: unknown, options: ReadableOptions = {}): ReadableBase {
     // Fast path for plain arrays with unmodified Array.prototype[Symbol.iterator].
@@ -2173,6 +3404,7 @@ export const Readable: typeof ReadableBase = new Proxy(ReadableBase, {
 
 export type TransformCallback = (error?: Error | null, chunk?: unknown) => void;
 export interface DuplexOptions extends StreamOptions {
+  readonly encoding?: string | null | undefined;
   readonly readableHighWaterMark?: number | undefined;
   readonly writableHighWaterMark?: number | undefined;
   readonly readableObjectMode?: boolean | undefined;
@@ -2240,6 +3472,10 @@ function initDuplexFields(target: DuplexBase, options: DuplexOptions): void {
       : {}),
     final: (done): void => target._final(done),
   });
+  const sinkState = getWritableState(sink);
+  sinkState.ownerStream = target;
+  if (!isStreamConstructed(target))
+    afterStreamConstructed(target, () => pumpWritable(sink, sinkState));
   const state: DuplexState = attachHidden(target, "_tintDuplex", {
     owner: target,
     sink,
@@ -2336,6 +3572,9 @@ class DuplexBase extends Readable {
   get writableCorked(): number {
     return getDuplexState(this).sink.writableCorked;
   }
+  get writableAborted(): boolean {
+    return getDuplexState(this).sink.writableAborted;
+  }
   cork(): void {
     getDuplexState(this).sink.cork();
   }
@@ -2366,7 +3605,21 @@ class DuplexBase extends Readable {
     getDuplexState(this).sink.destroy(error);
     return this;
   }
+  static override from(source: unknown): DuplexBase {
+    return duplexFrom(source);
+  }
+  static override fromWeb(
+    pair: unknown,
+    options: DuplexOptions = {},
+  ): DuplexBase {
+    return duplexFromWeb(pair, options);
+  }
 }
+Object.defineProperty(DuplexBase, "toWeb", {
+  value: duplexToWeb,
+  writable: true,
+  configurable: true,
+});
 Object.defineProperty(DuplexBase, "name", {
   value: "Duplex",
   configurable: true,
@@ -2544,9 +3797,731 @@ export const Transform: typeof TransformBase = new Proxy(TransformBase, {
   },
 });
 
+class PassThroughBase extends Transform {
+  constructor(options: TransformOptions = {}) {
+    super(options);
+  }
+  override _transform(
+    chunk: unknown,
+    _encoding: string,
+    done: TransformCallback,
+  ): void {
+    done(null, chunk);
+  }
+}
+Object.defineProperty(PassThroughBase, "name", {
+  value: "PassThrough",
+  configurable: true,
+});
+makePrototypeEnumerable(PassThroughBase.prototype);
+
+export type PassThrough = PassThroughBase;
+export const PassThrough: typeof PassThroughBase = new Proxy(PassThroughBase, {
+  apply(_target, thisArg, argList): PassThroughBase | undefined {
+    const options = readTransformOptions(argList[0]);
+    if (!(thisArg instanceof PassThroughBase))
+      return new PassThroughBase(options);
+    Reflect.apply(Transform, thisArg, [options]);
+    return undefined;
+  },
+});
+
+function isWebReadableStream(value: unknown): boolean {
+  if (value instanceof WebReadableStream) return true;
+  const obj = optionObject(value);
+  return obj !== undefined && optionFn(obj, "getReader") !== undefined;
+}
+function isWebWritableStream(value: unknown): boolean {
+  if (value instanceof WebWritableStream) return true;
+  const obj = optionObject(value);
+  return obj !== undefined && optionFn(obj, "getWriter") !== undefined;
+}
+function isWebTransformStream(value: unknown): boolean {
+  if (value instanceof WebTransformStream) return true;
+  const obj = optionObject(value);
+  if (obj === undefined) return false;
+  return (
+    isWebReadableStream(Reflect.get(obj, "readable")) &&
+    isWebWritableStream(Reflect.get(obj, "writable"))
+  );
+}
+function isDuplexPairObject(value: unknown): boolean {
+  const obj = optionObject(value);
+  if (obj === undefined || value instanceof Stream) return false;
+  const r: unknown = Reflect.get(obj, "readable");
+  const w: unknown = Reflect.get(obj, "writable");
+  const hasR =
+    r !== undefined &&
+    (r instanceof Readable ||
+      isWebReadableStream(r) ||
+      isIterableOrAsyncIterable(r));
+  const hasW =
+    w !== undefined && (w instanceof Writable || isWebWritableStream(w));
+  return hasR || hasW;
+}
+function isIterableOrAsyncIterable(value: unknown): boolean {
+  if (typeof value === "string") return true;
+  if (
+    value === null ||
+    value === undefined ||
+    (typeof value !== "object" && typeof value !== "function")
+  )
+    return false;
+  return (
+    typeof Reflect.get(value, Symbol.asyncIterator) === "function" ||
+    typeof Reflect.get(value, Symbol.iterator) === "function"
+  );
+}
+function isGeneratorLike(value: unknown): boolean {
+  const obj = optionObject(value);
+  if (obj === undefined) return false;
+  return (
+    optionFn(obj, "next") !== undefined &&
+    (typeof Reflect.get(obj, Symbol.asyncIterator) === "function" ||
+      typeof Reflect.get(obj, Symbol.iterator) === "function")
+  );
+}
+function isBlobLike(value: unknown): boolean {
+  const obj = optionObject(value);
+  if (obj === undefined || value instanceof Stream) return false;
+  return (
+    optionFn(obj, "stream") !== undefined &&
+    optionFn(obj, "arrayBuffer") !== undefined
+  );
+}
+
+function readableFromOutput(value: unknown): Readable {
+  if (value instanceof Readable) return value;
+  if (isWebReadableStream(value))
+    return Readable.fromWeb(value, { objectMode: true });
+  if (isIterableOrAsyncIterable(value)) return Readable.from(value);
+  return Readable.from(value === undefined || value === null ? [] : [value]);
+}
+
+function duplexFromPair(
+  readable: Readable | undefined,
+  writable: Writable | Duplex | undefined,
+  options: DuplexOptions = {},
+): DuplexBase {
+  let readWaiting = false;
+  const duplex = new Duplex({
+    readableObjectMode:
+      options.readableObjectMode ??
+      options.objectMode ??
+      (readable !== undefined ? readable.readableObjectMode : true),
+    writableObjectMode:
+      options.writableObjectMode ??
+      options.objectMode ??
+      (writable !== undefined ? writable.writableObjectMode : true),
+    readableHighWaterMark: options.readableHighWaterMark,
+    writableHighWaterMark: options.writableHighWaterMark,
+    allowHalfOpen: options.allowHalfOpen,
+    read(): void {
+      if (readable === undefined) {
+        duplex.push(null);
+        return;
+      }
+      if (readWaiting) {
+        readWaiting = false;
+        readable.resume();
+      } else {
+        readable.resume();
+      }
+    },
+    write(chunk, encoding, done): void {
+      if (writable === undefined) {
+        done(
+          codedError(
+            new Error("Stream is not writable"),
+            "ERR_STREAM_DESTROYED",
+          ),
+        );
+        return;
+      }
+      let settled = false;
+      const finishWrite = (err?: Error | null): void => {
+        if (settled) return;
+        settled = true;
+        done(err);
+      };
+      const ok = writable.write(chunk, encoding, (err) => {
+        if (err !== undefined && err !== null) finishWrite(err);
+        else if (ok) finishWrite();
+      });
+      if (!ok) {
+        writable.once("drain", () => finishWrite());
+      }
+    },
+    final(done): void {
+      if (writable === undefined) {
+        done();
+        return;
+      }
+      if (writable.writableFinished) {
+        done();
+        return;
+      }
+      let settled = false;
+      const finish = (err?: Error | null): void => {
+        if (settled) return;
+        settled = true;
+        writable.off("finish", onFinish);
+        writable.off("error", onError);
+        writable.off("close", onClose);
+        done(err);
+      };
+      const onFinish = (): void => finish();
+      const onError = (err: unknown): void => finish(failure(err));
+      const onClose = (): void =>
+        finish(
+          writable.errored ??
+            (writable.writableFinished ? undefined : premature()),
+        );
+      writable.once("finish", onFinish);
+      writable.once("error", onError);
+      writable.once("close", onClose);
+      writable.end();
+    },
+    destroy(error, done): void {
+      if (readable !== undefined && !readable.destroyed)
+        readable.destroy(error);
+      if (writable !== undefined && !writable.destroyed)
+        writable.destroy(error);
+      done(error);
+    },
+  });
+  if (readable !== undefined) {
+    readable.pause();
+    readable.on("data", (chunk: unknown) => {
+      if (duplex.destroyed) return;
+      if (!duplex.push(chunk)) {
+        readWaiting = true;
+        readable.pause();
+      }
+    });
+    readable.once("end", () => {
+      if (!duplex.destroyed) duplex.push(null);
+    });
+    readable.once("error", (err: unknown) => {
+      duplex.destroy(failure(err));
+    });
+    readable.once("close", () => {
+      if (!duplex.destroyed && !readable.readableEnded)
+        duplex.destroy(readable.errored ?? premature());
+    });
+  } else {
+    duplex.push(null);
+  }
+  if (writable !== undefined) {
+    writable.once("error", (err: unknown) => {
+      duplex.destroy(failure(err));
+    });
+  } else {
+    const sink = getDuplexState(duplex).sink;
+    sink.writableEnded = true;
+    sink.writableFinished = true;
+  }
+  return duplex;
+}
+
+function duplexFromWeb(pair: unknown, options: DuplexOptions = {}): DuplexBase {
+  const obj = optionObject(pair);
+  if (obj === undefined) throw invalidArgument("pair", "an object", pair);
+  const rawReadable: unknown = Reflect.get(obj, "readable");
+  const rawWritable: unknown = Reflect.get(obj, "writable");
+  if (!isWebReadableStream(rawReadable))
+    throw invalidArgument(
+      "pair.readable",
+      "an instance of ReadableStream",
+      rawReadable,
+    );
+  if (!isWebWritableStream(rawWritable))
+    throw invalidArgument(
+      "pair.writable",
+      "an instance of WritableStream",
+      rawWritable,
+    );
+  const r = Readable.fromWeb(rawReadable, {
+    objectMode: options.readableObjectMode ?? options.objectMode,
+    highWaterMark: options.readableHighWaterMark ?? options.highWaterMark,
+    encoding: options.encoding,
+  });
+  const w = Writable.fromWeb(rawWritable, {
+    objectMode: options.writableObjectMode ?? options.objectMode,
+    highWaterMark: options.writableHighWaterMark ?? options.highWaterMark,
+    decodeStrings: options.decodeStrings,
+    defaultEncoding: options.defaultEncoding,
+  });
+  return duplexFromPair(r, w, options);
+}
+
+function duplexToWeb(
+  streamDuplex: DuplexBase,
+  options?: {
+    readonly strategy?: {
+      readonly highWaterMark?: number;
+      readonly size?: (chunk: unknown) => number;
+    };
+  },
+): {
+  readonly readable: WebReadableStream<unknown>;
+  readonly writable: WebWritableStream<unknown>;
+} {
+  if (!(streamDuplex instanceof Duplex))
+    throw invalidArgument(
+      "streamDuplex",
+      "an instance of Duplex",
+      streamDuplex,
+    );
+  return {
+    readable: Readable.toWeb(streamDuplex, options),
+    writable: Writable.toWeb(streamDuplex),
+  };
+}
+
+function duplexFrom(source: unknown): DuplexBase {
+  if (source instanceof Duplex) return source;
+  if (source instanceof Readable) return duplexFromPair(source, undefined);
+  if (source instanceof Writable) return duplexFromPair(undefined, source);
+  if (typeof source === "string" || Buffer.isBuffer(source)) {
+    const bytes =
+      typeof source === "string" ? Buffer.from(source, "utf8") : source;
+    let pushed = false;
+    const d = new Duplex({
+      read(): void {
+        if (!pushed) {
+          pushed = true;
+          d.push(bytes);
+          d.push(null);
+        }
+      },
+    });
+    const sink = getDuplexState(d).sink;
+    sink.writableEnded = true;
+    sink.writableFinished = true;
+    return d;
+  }
+  if (source instanceof Uint8Array) {
+    const bytes = Buffer.from(
+      source.buffer,
+      source.byteOffset,
+      source.byteLength,
+    );
+    return duplexFrom(bytes);
+  }
+  if (isBlobLike(source)) {
+    const streamFn = optionFn(optionObject(source), "stream");
+    if (streamFn !== undefined) {
+      const webR: unknown = Reflect.apply(streamFn, source, []);
+      return duplexFromPair(Readable.fromWeb(webR), undefined);
+    }
+  }
+  if (isWebTransformStream(source)) {
+    return duplexFromWeb(source);
+  }
+  if (isWebReadableStream(source)) {
+    return duplexFromPair(Readable.fromWeb(source), undefined);
+  }
+  if (isWebWritableStream(source)) {
+    return duplexFromPair(undefined, Writable.fromWeb(source));
+  }
+  if (isDuplexPairObject(source)) {
+    const obj = optionObject(source);
+    const rawR: unknown =
+      obj !== undefined ? Reflect.get(obj, "readable") : undefined;
+    const rawW: unknown =
+      obj !== undefined ? Reflect.get(obj, "writable") : undefined;
+    let r: Readable | undefined;
+    if (rawR !== undefined) {
+      if (rawR instanceof Readable) r = rawR;
+      else if (isWebReadableStream(rawR)) r = Readable.fromWeb(rawR);
+      else if (isIterableOrAsyncIterable(rawR)) r = Readable.from(rawR);
+      else throw invalidArgument("body.readable", "a readable stream", rawR);
+    }
+    let w: Writable | Duplex | undefined;
+    if (rawW !== undefined) {
+      if (rawW instanceof Writable) w = rawW;
+      else if (isWebWritableStream(rawW)) w = Writable.fromWeb(rawW);
+      else throw invalidArgument("body.writable", "a writable stream", rawW);
+    }
+    return duplexFromPair(r, w);
+  }
+  if (typeof source === "function") {
+    const input = new PassThrough({ objectMode: true });
+    const ac = new AbortController();
+    let outputReadable: Readable | undefined;
+    let started = false;
+    let ended = false;
+    let reading = false;
+    const out = new Duplex({
+      objectMode: true,
+      write(chunk, encoding, done): void {
+        if (!started) start();
+        const ok = input.write(chunk, encoding, (err) => {
+          if (err !== undefined && err !== null) done(err);
+          else if (ok) done();
+        });
+        if (!ok) input.once("drain", () => done());
+      },
+      final(done): void {
+        if (!started) start();
+        input.end(() => done());
+      },
+      read(): void {
+        if (!started) start();
+        if (outputReadable !== undefined && !reading) {
+          reading = true;
+          outputReadable.resume();
+        }
+      },
+      destroy(error, done): void {
+        if (!ac.signal.aborted) ac.abort(error ?? undefined);
+        if (!input.destroyed) input.destroy(error);
+        if (outputReadable !== undefined && !outputReadable.destroyed)
+          outputReadable.destroy(error);
+        done(error);
+      },
+    });
+    const attachOutput = (r: Readable): void => {
+      outputReadable = r;
+      r.pause();
+      r.on("data", (chunk: unknown) => {
+        if (out.destroyed) return;
+        if (!out.push(chunk)) {
+          reading = false;
+          r.pause();
+        }
+      });
+      r.once("end", () => {
+        ended = true;
+        if (!out.destroyed) out.push(null);
+      });
+      r.once("error", (err: unknown) => {
+        out.destroy(failure(err));
+      });
+      if (!out.destroyed && !ended) {
+        reading = true;
+        r.resume();
+      }
+    };
+    const start = (): void => {
+      if (started) return;
+      started = true;
+      try {
+        const res: unknown = Reflect.apply(source, undefined, [
+          input,
+          { signal: ac.signal },
+        ]);
+        if (isThenable(res)) {
+          void res.then(
+            (resolved) => {
+              if (out.destroyed) return;
+              attachOutput(readableFromOutput(resolved));
+            },
+            (err: unknown) => out.destroy(failure(err)),
+          );
+        } else {
+          attachOutput(readableFromOutput(res));
+        }
+      } catch (err) {
+        out.destroy(failure(err));
+      }
+    };
+    return out;
+  }
+  if (isThenable(source)) {
+    let started = false;
+    const d = new Duplex({
+      objectMode: true,
+      read(): void {
+        if (started) return;
+        started = true;
+        void source.then(
+          (value) => {
+            if (d.destroyed) return;
+            if (value !== undefined && value !== null) d.push(value);
+            d.push(null);
+          },
+          (err: unknown) => d.destroy(failure(err)),
+        );
+      },
+    });
+    const sink = getDuplexState(d).sink;
+    sink.writableEnded = true;
+    sink.writableFinished = true;
+    return d;
+  }
+  if (isIterableOrAsyncIterable(source)) {
+    return duplexFromPair(Readable.from(source), undefined);
+  }
+  throw invalidArgument(
+    "body",
+    "a stream, iterable, async iterable, function, or promise",
+    source,
+  );
+}
+
+export function duplexPair(options: DuplexOptions = {}): [Duplex, Duplex] {
+  let cb0: Completion | undefined;
+  let cb1: Completion | undefined;
+  let peer0: Duplex | undefined;
+  let peer1: Duplex | undefined;
+  const side0 = new Duplex({
+    ...options,
+    read(): void {
+      const done = cb1;
+      cb1 = undefined;
+      done?.();
+    },
+    write(chunk, _encoding, done): void {
+      if (peer1 === undefined || peer1.destroyed) {
+        done(
+          peer1?.errored ??
+            codedError(
+              new Error("Stream was destroyed"),
+              "ERR_STREAM_DESTROYED",
+            ),
+        );
+        return;
+      }
+      if (peer1.push(chunk)) done();
+      else cb0 = done;
+    },
+    final(done): void {
+      if (peer1 !== undefined && !peer1.destroyed) peer1.push(null);
+      done();
+    },
+    destroy(error, done): void {
+      const pending = cb0;
+      cb0 = undefined;
+      pending?.(error);
+      if (error !== null && peer1 !== undefined && !peer1.destroyed)
+        peer1.destroy(error);
+      done(error);
+    },
+  });
+  const side1 = new Duplex({
+    ...options,
+    read(): void {
+      const done = cb0;
+      cb0 = undefined;
+      done?.();
+    },
+    write(chunk, _encoding, done): void {
+      if (peer0 === undefined || peer0.destroyed) {
+        done(
+          peer0?.errored ??
+            codedError(
+              new Error("Stream was destroyed"),
+              "ERR_STREAM_DESTROYED",
+            ),
+        );
+        return;
+      }
+      if (peer0.push(chunk)) done();
+      else cb1 = done;
+    },
+    final(done): void {
+      if (peer0 !== undefined && !peer0.destroyed) peer0.push(null);
+      done();
+    },
+    destroy(error, done): void {
+      const pending = cb1;
+      cb1 = undefined;
+      pending?.(error);
+      if (error !== null && peer0 !== undefined && !peer0.destroyed)
+        peer0.destroy(error);
+      done(error);
+    },
+  });
+  peer0 = side0;
+  peer1 = side1;
+  return [side0, side1];
+}
+
+export function compose(...streams: unknown[]): Duplex {
+  if (streams.length === 0)
+    throw codedError(
+      new TypeError('The "streams" argument must not be empty'),
+      "ERR_MISSING_ARGS",
+    );
+  if (streams.length === 1) return Duplex.from(streams[0]);
+  const ac = new AbortController();
+  const managed: Stream[] = [];
+  const firstStage = streams[0];
+  let headWritable: Writable | Duplex | undefined;
+  let current: Readable;
+  if (firstStage instanceof Duplex) {
+    headWritable = firstStage;
+    current = firstStage;
+    managed.push(firstStage);
+  } else if (
+    isWebTransformStream(firstStage) ||
+    isDuplexPairObject(firstStage)
+  ) {
+    const d = Duplex.from(firstStage);
+    headWritable = d;
+    current = d;
+    managed.push(d);
+  } else if (typeof firstStage === "function") {
+    const d = Duplex.from(firstStage);
+    headWritable = d;
+    current = d;
+    managed.push(d);
+  } else if (firstStage instanceof Readable) {
+    current = firstStage;
+    managed.push(firstStage);
+  } else if (isWebReadableStream(firstStage)) {
+    current = Readable.fromWeb(firstStage, { objectMode: true });
+    managed.push(current);
+  } else if (isIterableOrAsyncIterable(firstStage)) {
+    current = Readable.from(firstStage);
+    managed.push(current);
+  } else {
+    throw invalidArgument("streams[0]", "a stream or function", firstStage);
+  }
+
+  let tailReadable: Readable | undefined;
+  for (let i = 1; i < streams.length; i++) {
+    const stage = streams[i];
+    const isLast = i === streams.length - 1;
+    if (stage instanceof Duplex) {
+      current.pipe(stage);
+      managed.push(stage);
+      current = stage;
+      if (isLast) tailReadable = stage;
+    } else if (isWebTransformStream(stage)) {
+      const d = Duplex.fromWeb(stage, { objectMode: true });
+      current.pipe(d);
+      managed.push(d);
+      current = d;
+      if (isLast) tailReadable = d;
+    } else if (isDuplexPairObject(stage)) {
+      const d = Duplex.from(stage);
+      current.pipe(d);
+      managed.push(d);
+      current = d;
+      if (isLast) tailReadable = d;
+    } else if (typeof stage === "function") {
+      const res: unknown = Reflect.apply(stage, undefined, [
+        current,
+        { signal: ac.signal },
+      ]);
+      const nextR = isThenable(res)
+        ? new Readable({
+            objectMode: true,
+            read(): void {
+              // pumped below
+            },
+          })
+        : readableFromOutput(res);
+      if (isThenable(res)) {
+        void res.then(
+          (resolved) => {
+            const inner = readableFromOutput(resolved);
+            inner.on("data", (c: unknown) => nextR.push(c));
+            inner.once("end", () => nextR.push(null));
+            inner.once("error", (err: unknown) => nextR.destroy(failure(err)));
+          },
+          (err: unknown) => nextR.destroy(failure(err)),
+        );
+      }
+      managed.push(nextR);
+      current = nextR;
+      if (isLast) tailReadable = nextR;
+    } else if (isLast && stage instanceof Writable) {
+      current.pipe(stage);
+      managed.push(stage);
+      tailReadable = undefined;
+    } else if (isLast && isWebWritableStream(stage)) {
+      const w = Writable.fromWeb(stage, { objectMode: true });
+      current.pipe(w);
+      managed.push(w);
+      tailReadable = undefined;
+    } else {
+      throw invalidArgument(
+        "streams[" + String(i) + "]",
+        "a stream or function",
+        stage,
+      );
+    }
+  }
+
+  const out = duplexFromPair(tailReadable, headWritable);
+  const propagateError = (err: unknown): void => {
+    const cause = failure(err);
+    if (!ac.signal.aborted) ac.abort(cause);
+    for (const s of managed) if (!s.destroyed) s.destroy(cause);
+    if (!out.destroyed) out.destroy(cause);
+  };
+  for (const s of managed) {
+    s.on("error", propagateError);
+  }
+  out.once("close", () => {
+    if (!ac.signal.aborted) ac.abort();
+    if (out.errored !== null) {
+      for (const s of managed) if (!s.destroyed) s.destroy(out.errored);
+    }
+  });
+  return out;
+}
+
+export function isDestroyed(stream: unknown): boolean | null {
+  if (stream instanceof Stream) return stream.destroyed;
+  return null;
+}
+export function isReadable(stream: unknown): boolean | null {
+  if (stream instanceof Readable)
+    return !stream.destroyed && stream.readable && !stream.readableEnded;
+  if (stream instanceof WebReadableStream)
+    return !isReadableStreamDisturbed(stream);
+  return null;
+}
+export function isWritable(stream: unknown): boolean | null {
+  if (stream instanceof Writable)
+    return !stream.destroyed && stream.writable && !stream.writableEnded;
+  return null;
+}
+export function isErrored(stream: unknown): boolean {
+  if (stream instanceof Stream) return stream.errored !== null;
+  const obj = optionObject(stream);
+  if (obj === undefined) return false;
+  return Boolean(
+    Reflect.get(obj, "errored") ??
+    Reflect.get(obj, "readableErrored") ??
+    Reflect.get(obj, "writableErrored"),
+  );
+}
+export function isDisturbed(stream: unknown): boolean {
+  if (stream instanceof Readable) {
+    const state = getReadableState(stream);
+    return state.disturbed || stream.readableDidRead || stream.readableEnded;
+  }
+  if (stream instanceof WebReadableStream)
+    return isReadableStreamDisturbed(stream);
+  return false;
+}
+export function destroy(stream: unknown, error?: Error | null): void {
+  if (stream === null || stream === undefined) return;
+  if (stream instanceof Stream) {
+    if (!stream.destroyed) stream.destroy(error);
+    return;
+  }
+  const obj = optionObject(stream);
+  if (obj === undefined) return;
+  const destroyFn = optionFn(obj, "destroy");
+  if (destroyFn !== undefined) {
+    Reflect.apply(destroyFn, obj, [error]);
+    return;
+  }
+  const closeFn = optionFn(obj, "close");
+  if (closeFn !== undefined) Reflect.apply(closeFn, obj, []);
+}
+
 export interface FinishedOptions {
   readonly readable?: boolean;
   readonly writable?: boolean;
+  readonly error?: boolean;
   readonly signal?: AbortSignal | undefined;
   readonly cleanup?: boolean;
 }
@@ -2602,7 +4577,7 @@ export function finished(
   stream.on("end", check);
   stream.on("finish", check);
   stream.on("close", check);
-  stream.on("error", error);
+  if (options.error !== false) stream.on("error", error);
   if (options.signal !== undefined) {
     const signal = options.signal;
     if (signal.aborted) turn(() => settle(abortError(signal.reason)));
@@ -2619,14 +4594,51 @@ export interface PipelineOptions {
   readonly signal?: AbortSignal | undefined;
   readonly end?: boolean;
 }
-export function pump(
+
+function isPipelineOptionsObject(value: unknown): boolean {
+  if (value === null || value === undefined || typeof value !== "object")
+    return false;
+  if (
+    value instanceof Stream ||
+    isWebReadableStream(value) ||
+    isWebWritableStream(value) ||
+    isWebTransformStream(value) ||
+    isDuplexPairObject(value) ||
+    isIterableOrAsyncIterable(value)
+  )
+    return false;
+  return true;
+}
+
+function parsePipelineOptions(raw: unknown): PipelineOptions {
+  if (raw === undefined) return {};
+  if (typeof raw !== "object" || raw === null)
+    throw invalidArgument("options", "an object", raw);
+  const signal: unknown = Reflect.get(raw, "signal");
+  const end: unknown = Reflect.get(raw, "end");
+  if (signal !== undefined && !(signal instanceof AbortSignal))
+    throw invalidArgument(
+      "options.signal",
+      "an instance of AbortSignal",
+      signal,
+    );
+  return {
+    ...(signal === undefined ? {} : { signal }),
+    end: end !== false,
+  };
+}
+
+function pump(
   source: Readable,
   destination: WritableStream,
   options: PipelineOptions = {},
   middle: readonly Duplex[] = [],
+  extraManaged: readonly Stream[] = [],
+  controller?: AbortController,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const stages = [source, ...middle, destination];
+    const allManaged: Stream[] = [...extraManaged, ...stages];
     const endDestination =
       options.end !== false &&
       (!(destination instanceof Writable) || destination.endOnPipe !== false);
@@ -2644,15 +4656,28 @@ export function pump(
       settled = true;
       abort?.[Symbol.dispose]?.();
       if (error !== undefined && error !== null) {
-        for (const stage of stages) stage?.destroy(error);
-        void Promise.all(stages.map((stage) => stage.waitClosed())).then(() => {
-          for (const dispose of cleanup) dispose?.();
-          reject(error);
-        });
+        if (controller !== undefined && !controller.signal.aborted)
+          controller.abort(error);
+        for (const stage of allManaged) stage?.destroy(error);
+        void Promise.all(allManaged.map((stage) => stage.waitClosed())).then(
+          () => {
+            for (const dispose of cleanup) dispose?.();
+            reject(error);
+          },
+        );
       } else {
+        for (const extra of extraManaged) {
+          if (extra !== undefined && !extra.destroyed) extra.destroy();
+        }
         for (const dispose of cleanup) dispose?.();
         resolve();
       }
+    }
+    for (const extra of extraManaged) {
+      const onExtraError = (cause: unknown): void =>
+        finishPipeline(failure(cause));
+      extra.on("error", onExtraError);
+      cleanup.push(() => extra.off("error", onExtraError));
     }
     for (let index = 0; index < stages.length; index++) {
       const stage = stages[index];
@@ -2700,41 +4725,285 @@ export function pump(
   });
 }
 
-type PipelineSource = Readable | Iterable<unknown> | AsyncIterable<unknown>;
-export function pipelineStages(
-  source: PipelineSource,
-  stages: unknown[],
-  options?: PipelineOptions,
-): { stream: WritableStream; completion: Promise<void> } {
-  const destination = stages.pop();
-  if (!(destination instanceof Writable))
-    throw invalidArgument("destination", "a writable stream", destination);
-  const middle: Duplex[] = [];
-  for (const stage of stages) {
-    if (!(stage instanceof Duplex))
-      throw invalidArgument("stream", "a transform stream", stage);
-    middle.push(stage);
+function invokeStageFunctionToReadable(
+  fn: Function,
+  args: unknown[],
+): Readable {
+  const res: unknown = Reflect.apply(fn, undefined, args);
+  if (isThenable(res)) {
+    let inner: Readable | undefined;
+    const out = new Readable({
+      objectMode: true,
+      read(): void {
+        inner?.resume();
+      },
+      destroy(error, done): void {
+        if (inner !== undefined && !inner.destroyed) inner.destroy(error);
+        done(error);
+      },
+    });
+    void res.then(
+      (resolved) => {
+        if (out.destroyed) return;
+        const r = readableFromOutput(resolved);
+        inner = r;
+        r.on("data", (chunk: unknown) => {
+          if (!out.push(chunk)) r.pause();
+        });
+        r.once("end", () => out.push(null));
+        r.once("error", (err: unknown) => out.destroy(failure(err)));
+      },
+      (err: unknown) => out.destroy(failure(err)),
+    );
+    return out;
   }
-  const input = source instanceof Readable ? source : Readable.from(source);
-  return {
-    stream: destination,
-    completion: pump(input, destination, options, middle),
-  };
+  return readableFromOutput(res);
 }
-export function pipeline(
-  source: PipelineSource,
-  ...stages: unknown[]
-): WritableStream {
-  const callback = stages.pop();
+
+function runPipeline(
+  rawStages: unknown[],
+  options: PipelineOptions = {},
+): { stream: WritableStream | undefined; completion: Promise<unknown> } {
+  if (rawStages.length < 2)
+    throw codedError(
+      new TypeError("Pipeline requires at least 2 streams"),
+      "ERR_MISSING_ARGS",
+    );
+
+  const ac = new AbortController();
+  const externalSignal = options.signal;
+  let extAbortSub: Record<symbol, () => void> | undefined;
+  if (externalSignal !== undefined) {
+    if (externalSignal.aborted) ac.abort(externalSignal.reason);
+    else
+      extAbortSub = addAbortListener(externalSignal, () =>
+        ac.abort(externalSignal.reason),
+      );
+  }
+
+  // Fast path: pure Node Readable + Duplex... + Writable
+  const fastFirst = rawStages[0];
+  const fastLast = rawStages[rawStages.length - 1];
+  if (
+    (fastFirst instanceof Readable || isIterableOrAsyncIterable(fastFirst)) &&
+    fastLast instanceof Writable
+  ) {
+    const fastMiddle: Duplex[] = [];
+    let middleOk = true;
+    for (let i = 1; i < rawStages.length - 1; i++) {
+      const s = rawStages[i];
+      if (s instanceof Duplex) {
+        fastMiddle.push(s);
+      } else {
+        middleOk = false;
+        break;
+      }
+    }
+    if (middleOk) {
+      extAbortSub?.[Symbol.dispose]?.();
+      const input =
+        fastFirst instanceof Readable ? fastFirst : Readable.from(fastFirst);
+      return {
+        stream: fastLast,
+        completion: pump(input, fastLast, options, fastMiddle),
+      };
+    }
+  }
+
+  // General path: supports functions, generators, async generators, Web streams, pairs
+  const priorStreams: Stream[] = [];
+  let segmentSource: Readable;
+  let segmentMiddle: Duplex[] = [];
+  const firstStage = rawStages[0];
+  if (typeof firstStage === "function") {
+    segmentSource = invokeStageFunctionToReadable(firstStage, [
+      { signal: ac.signal },
+    ]);
+  } else if (firstStage instanceof Readable) {
+    segmentSource = firstStage;
+  } else if (isWebReadableStream(firstStage)) {
+    segmentSource = Readable.fromWeb(firstStage, { objectMode: true });
+  } else if (isIterableOrAsyncIterable(firstStage)) {
+    segmentSource = Readable.from(firstStage);
+  } else {
+    extAbortSub?.[Symbol.dispose]?.();
+    throw invalidArgument(
+      "source",
+      "a readable stream, iterable, async iterable, or function",
+      firstStage,
+    );
+  }
+
+  const pipeSegment = (): Readable => {
+    let curr: Readable = segmentSource;
+    for (let i = 0; i < segmentMiddle.length; i++) {
+      const m = segmentMiddle[i];
+      if (m === undefined) continue;
+      curr.pipe(m);
+      priorStreams.push(curr);
+      curr = m;
+    }
+    return curr;
+  };
+
+  for (let i = 1; i < rawStages.length - 1; i++) {
+    const stage = rawStages[i];
+    if (stage instanceof Duplex) {
+      segmentMiddle.push(stage);
+    } else if (isWebTransformStream(stage)) {
+      segmentMiddle.push(Duplex.fromWeb(stage, { objectMode: true }));
+    } else if (isDuplexPairObject(stage)) {
+      segmentMiddle.push(Duplex.from(stage));
+    } else if (typeof stage === "function") {
+      const upstream = pipeSegment();
+      priorStreams.push(upstream);
+      segmentSource = invokeStageFunctionToReadable(stage, [
+        upstream,
+        { signal: ac.signal },
+      ]);
+      segmentMiddle = [];
+    } else {
+      extAbortSub?.[Symbol.dispose]?.();
+      throw invalidArgument("stream", "a transform stream or function", stage);
+    }
+  }
+
+  const lastStage = rawStages[rawStages.length - 1];
+  if (typeof lastStage === "function") {
+    const upstream = pipeSegment();
+    const allUpstream: Stream[] = [...priorStreams, upstream];
+    const completion = (async (): Promise<unknown> => {
+      let streamError: Error | undefined;
+      const onErr = (cause: unknown): void => {
+        if (streamError === undefined) streamError = failure(cause);
+        if (!ac.signal.aborted) ac.abort(streamError);
+      };
+      for (const s of allUpstream) s.on("error", onErr);
+      try {
+        if (externalSignal !== undefined && externalSignal.aborted)
+          throw abortError(externalSignal.reason);
+        const result: unknown = await Reflect.apply(lastStage, undefined, [
+          upstream,
+          { signal: ac.signal },
+        ]);
+        if (isGeneratorLike(result)) {
+          const nextFn = optionFn(optionObject(result), "next");
+          if (nextFn !== undefined) {
+            for (;;) {
+              const step = readIteratorResult(
+                await Reflect.apply(nextFn, result, []),
+              );
+              if (step === undefined || step.done) break;
+              if (ac.signal.aborted)
+                throw externalSignal !== undefined && externalSignal.aborted
+                  ? abortError(externalSignal.reason)
+                  : (streamError ?? abortError(ac.signal.reason));
+            }
+          }
+          if (streamError !== undefined) throw streamError;
+          return undefined;
+        }
+        if (streamError !== undefined) throw streamError;
+        if (externalSignal !== undefined && externalSignal.aborted)
+          throw abortError(externalSignal.reason);
+        return result;
+      } catch (err) {
+        const cause = failure(err);
+        if (!ac.signal.aborted) ac.abort(cause);
+        for (const s of allUpstream) if (!s.destroyed) s.destroy(cause);
+        await Promise.all(allUpstream.map((s) => s.waitClosed()));
+        throw cause;
+      } finally {
+        extAbortSub?.[Symbol.dispose]?.();
+        for (const s of allUpstream) {
+          s.off("error", onErr);
+          if (!s.destroyed) s.destroy();
+        }
+      }
+    })();
+    return { stream: undefined, completion };
+  }
+
+  let destination: WritableStream;
+  if (lastStage instanceof Writable) {
+    destination = lastStage;
+  } else if (isWebWritableStream(lastStage)) {
+    destination = Writable.fromWeb(lastStage, { objectMode: true });
+  } else {
+    extAbortSub?.[Symbol.dispose]?.();
+    throw invalidArgument(
+      "destination",
+      "a writable stream or function",
+      lastStage,
+    );
+  }
+
+  const completion = pump(
+    segmentSource,
+    destination,
+    options,
+    segmentMiddle,
+    priorStreams,
+    ac,
+  ).finally(() => {
+    extAbortSub?.[Symbol.dispose]?.();
+  });
+  return { stream: destination, completion };
+}
+
+export function pipeline(...args: unknown[]): WritableStream | undefined {
+  const callback = args.pop();
   if (typeof callback !== "function")
     throw invalidArgument("callback", "of type function", callback);
-  const result = pipelineStages(source, stages);
+  const stages =
+    args.length === 1 && Array.isArray(args[0]) ? args[0].slice() : args;
+  const result = runPipeline(stages);
   void result.completion.then(
-    () => callback(),
+    (value: unknown) => callback(undefined, value),
     (error: unknown) => callback(failure(error)),
   );
   return result.stream;
 }
+
+function finishedPromise(
+  stream: Readable | Writable,
+  options: FinishedOptions = {},
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    finished(stream, options, (error): void => {
+      if (error !== undefined && error !== null) reject(error);
+      else resolve();
+    });
+  });
+}
+
+function pipelinePromise(...args: unknown[]): Promise<unknown> {
+  try {
+    let stages: unknown[];
+    let options: PipelineOptions | undefined;
+    if (args.length >= 1 && Array.isArray(args[0])) {
+      stages = args[0].slice();
+      if (args.length > 1 && args[1] !== undefined)
+        options = parsePipelineOptions(args[1]);
+    } else {
+      stages = args.slice();
+      if (
+        stages.length > 0 &&
+        isPipelineOptionsObject(stages[stages.length - 1])
+      ) {
+        options = parsePipelineOptions(stages.pop());
+      }
+    }
+    return runPipeline(stages, options).completion;
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export const promises = {
+  finished: finishedPromise,
+  pipeline: pipelinePromise,
+};
 
 const streams = Object.assign(Stream, {
   Stream,
@@ -2742,8 +5011,20 @@ const streams = Object.assign(Stream, {
   Writable,
   Duplex,
   Transform,
+  PassThrough,
   finished,
   pipeline,
+  compose,
+  duplexPair,
   addAbortSignal,
+  destroy,
+  isReadable,
+  isWritable,
+  isErrored,
+  isDisturbed,
+  isDestroyed,
+  getDefaultHighWaterMark,
+  setDefaultHighWaterMark,
+  promises,
 });
 export default streams;

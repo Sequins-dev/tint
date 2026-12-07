@@ -3575,6 +3575,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/stream-consumers.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/stream-promises.ts",
       packageId: "native-runtime",
     },
