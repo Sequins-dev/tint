@@ -784,7 +784,9 @@ function lowerGeneralProgram(
     return { ok: false, error: "missing typed Worker entry or module binding" };
   const checkMethodCalls = request.modules.some(
     (module) =>
-      module !== undefined && moduleHasAnnotatedDecoratedMethod(module.module),
+      module !== undefined &&
+      !module.id.startsWith("packages/native-runtime/src/") &&
+      moduleHasAnnotatedDecoratedMethod(module.module),
   );
   let imports = "",
     creates = "",
@@ -824,6 +826,7 @@ function lowerGeneralProgram(
       },
     });
     const checkModuleContracts =
+      !source.id.startsWith("packages/native-runtime/src/") &&
       (mixed === undefined || mixed.ordinaryEntries !== undefined) &&
       moduleHasExplicitAnnotations(source.module);
     const importedTypes: ImportedTypeDeclaration[] = [];
