@@ -106,7 +106,7 @@ export class EventSource extends EventTarget {
       const origin = new URL(response.url).origin;
       const decoder = new TextDecoder();
       const reader = body.getReader();
-      let buffered = "";
+      const bufferedParts: string[] = [];
       let skipLF = false;
       let data: string[] = [];
       let kind = "";
@@ -126,11 +126,11 @@ export class EventSource extends EventTarget {
           kind = "";
           return;
         }
-        if (value.startsWith(":")) return;
+        if (value.charCodeAt(0) === 58) return;
         const split = value.indexOf(":");
         const field = split < 0 ? value : value.slice(0, split);
         let text = split < 0 ? "" : value.slice(split + 1);
-        if (text.startsWith(" ")) text = text.slice(1);
+        if (text.length > 0 && text.charCodeAt(0) === 32) text = text.slice(1);
         if (field === "event") kind = text;
         else if (field === "data") data.push(text);
         else if (field === "id" && !text.includes("\0")) id = text;
@@ -142,17 +142,48 @@ export class EventSource extends EventTarget {
           const chunk = await reader.read();
           if (chunk.done) break;
           const text = decoder.decode(chunk.value, { stream: true });
-          for (let i = 0; i < text.length && !this.#abort.signal.aborted; i++) {
-            const c = text.charAt(i);
-            if (skipLF && c === "\n") {
-              skipLF = false;
-              continue;
+          const len = text.length;
+          if (len === 0) continue;
+          let pos = 0;
+          if (skipLF) {
+            skipLF = false;
+            if (text.charCodeAt(0) === 10) pos = 1;
+          }
+          let nextLF = text.indexOf("\n", pos);
+          let nextCR = text.indexOf("\r", pos);
+          while (pos < len && !this.#abort.signal.aborted) {
+            if (nextLF !== -1 && nextLF < pos) nextLF = text.indexOf("\n", pos);
+            if (nextCR !== -1 && nextCR < pos) nextCR = text.indexOf("\r", pos);
+            const brk =
+              nextLF === -1
+                ? nextCR
+                : nextCR === -1
+                  ? nextLF
+                  : nextLF < nextCR
+                    ? nextLF
+                    : nextCR;
+            if (brk === -1) {
+              bufferedParts.push(pos === 0 ? text : text.slice(pos));
+              break;
             }
-            skipLF = c === "\r";
-            if (skipLF || c === "\n") {
-              line(buffered);
-              buffered = "";
-            } else buffered += c;
+            const piece = text.slice(pos, brk);
+            let full: string;
+            if (bufferedParts.length > 0) {
+              if (piece.length > 0) bufferedParts.push(piece);
+              full = bufferedParts.join("");
+              bufferedParts.length = 0;
+            } else {
+              full = piece;
+            }
+            pos = brk + 1;
+            if (brk === nextCR) {
+              if (pos < len) {
+                if (text.charCodeAt(pos) === 10) pos++;
+              } else {
+                skipLF = true;
+              }
+            }
+            line(full);
           }
         }
       } finally {
@@ -164,3 +195,9 @@ export class EventSource extends EventTarget {
     this.#reconnect();
   }
 }
+Object.defineProperty(EventSource.prototype, Symbol.toStringTag, {
+  value: "EventSource",
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});

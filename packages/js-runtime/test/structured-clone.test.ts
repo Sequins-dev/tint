@@ -989,3 +989,166 @@ test("same-realm structuredClone transfers ArrayBuffers zero-copy and keeps sour
     longCjk,
   );
 });
+
+test("structuredClone round-trips DOMException across realms, accepts iterable transfer, and reports coded errors", () => {
+  const source = isolate();
+  const target = isolate();
+  const srcGlobal = o.createObject<objects.ScriptPropertyKey, unknown>(
+    source.root,
+  );
+  const dstGlobal = o.createObject<objects.ScriptPropertyKey, unknown>(
+    target.root,
+  );
+  o.installWebEventIntrinsics(srcGlobal, source.realm, source.hooks);
+  o.installWebEventIntrinsics(dstGlobal, target.realm, target.hooks);
+  o.installStructuredClone(srcGlobal, source.realm, source.hooks);
+  o.installStructuredClone(dstGlobal, target.realm, target.hooks);
+
+  // 1. Cross-realm DOMException round-trip with aliasing
+  const domCtor = o.getProperty(
+    srcGlobal,
+    "DOMException",
+    srcGlobal,
+    source.hooks,
+  ) as ObjectValue;
+  const created = o.constructObjectValue(
+    domCtor,
+    ["aborted work", "AbortError"],
+    srcGlobal,
+  );
+  assert.equal(created.error, "none");
+  const domEx = created.value as ObjectValue;
+  const wrapper = o.createObject<objects.ScriptPropertyKey, unknown>(
+    source.root,
+  );
+  o.createDataProperty(wrapper, "first", domEx, source.hooks);
+  o.createDataProperty(wrapper, "second", domEx, source.hooks);
+  const clonedWrapper = deserialize(
+    serialize(wrapper, source.realm),
+    target.realm,
+  ) as ObjectValue;
+  const clonedFirst = o.getProperty(
+    clonedWrapper,
+    "first",
+    clonedWrapper,
+    target.hooks,
+  ) as ObjectValue;
+  const clonedSecond = o.getProperty(
+    clonedWrapper,
+    "second",
+    clonedWrapper,
+    target.hooks,
+  ) as ObjectValue;
+  assert.equal(clonedFirst, clonedSecond);
+  assert.notEqual(clonedFirst, domEx);
+  assert.equal(
+    o.getProperty(clonedFirst, "name", clonedFirst, target.hooks),
+    "AbortError",
+  );
+  assert.equal(
+    o.getProperty(clonedFirst, "message", clonedFirst, target.hooks),
+    "aborted work",
+  );
+  assert.equal(
+    o.getProperty(clonedFirst, "code", clonedFirst, target.hooks),
+    20,
+  );
+
+  // 2. Iterable transfer (custom [Symbol.iterator] object)
+  const cloneFn = o.getProperty(
+    srcGlobal,
+    "structuredClone",
+    srcGlobal,
+    source.hooks,
+  );
+  const buffer = o.createObject<objects.ScriptPropertyKey, unknown>(
+    source.realm.arrayBufferPrototype,
+  );
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const storage = {
+    kind: "ordinary" as const,
+    data: bytes,
+    immutable: false,
+    maxByteLength: 4,
+    resizable: false,
+    allocationLimit: 4,
+  };
+  o.ensureExoticSlots(buffer).internalArrayBufferData = storage;
+  const iterableTransfer = o.createObject<objects.ScriptPropertyKey, unknown>(
+    source.root,
+  );
+  const iterSym = o.wellKnownSymbol(source.realm.symbolRegistry, "iterator");
+  o.createDataProperty(
+    iterableTransfer,
+    iterSym,
+    o.createCallableObject(source.realm.functionPrototype, () => {
+      let done = false;
+      const iter = o.createObject<objects.ScriptPropertyKey, unknown>(
+        source.root,
+      );
+      o.createDataProperty(
+        iter,
+        "next",
+        o.createCallableObject(source.realm.functionPrototype, () => {
+          const step = o.createObject<objects.ScriptPropertyKey, unknown>(
+            source.root,
+          );
+          if (done) {
+            o.createDataProperty(step, "done", true, source.hooks);
+            o.createDataProperty(step, "value", undefined, source.hooks);
+          } else {
+            done = true;
+            o.createDataProperty(step, "done", false, source.hooks);
+            o.createDataProperty(step, "value", buffer, source.hooks);
+          }
+          return step;
+        }),
+        source.hooks,
+      );
+      return iter;
+    }),
+    source.hooks,
+  );
+  const opts = o.createObject<objects.ScriptPropertyKey, unknown>(source.root);
+  o.createDataProperty(opts, "transfer", iterableTransfer, source.hooks);
+  const transferred = o.callObjectValue(
+    cloneFn,
+    undefined,
+    [buffer, opts],
+    srcGlobal,
+  );
+  assert.equal(transferred.error, "none");
+  assert.equal(storage.data, undefined);
+  assert.equal(
+    o.exoticSlots(transferred.value as ObjectValue).internalArrayBufferData
+      ?.data,
+    bytes,
+  );
+
+  // 3. Missing-arg and invalid-options error codes/messages
+  assert.throws(
+    () => o.callObjectValue(cloneFn, undefined, [], srcGlobal),
+    (err: unknown) => {
+      const obj = err as ObjectValue;
+      return (
+        o.getProperty(obj, "code", obj, source.hooks) === "ERR_MISSING_ARGS" &&
+        String(o.getProperty(obj, "message", obj, source.hooks)).includes(
+          "value",
+        )
+      );
+    },
+  );
+  assert.throws(
+    () => o.callObjectValue(cloneFn, undefined, [1, 42], srcGlobal),
+    (err: unknown) => {
+      const obj = err as ObjectValue;
+      return (
+        o.getProperty(obj, "code", obj, source.hooks) ===
+          "ERR_INVALID_ARG_TYPE" &&
+        String(o.getProperty(obj, "message", obj, source.hooks)).includes(
+          "dictionary",
+        )
+      );
+    },
+  );
+});

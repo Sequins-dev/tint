@@ -173,6 +173,7 @@ export function installWebEventIntrinsics(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): void {
+  realm.constructors.set("web-global", global);
   function typeError(): never {
     throw createRuntimeError(realm, "type");
   }

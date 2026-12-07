@@ -1028,6 +1028,7 @@
     "tools/node-secure-network.test.ts",
     "tools/node-http2.test.ts",
     "tools/node-web-network.test.ts",
+    "tools/node-web-apis-parity-and-perf.test.ts",
     "tools/node-websocket.test.ts",
 
     "tools/node-vm-runtime.test.ts",

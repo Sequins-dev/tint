@@ -1,6 +1,7 @@
 import { request as httpRequest } from "./http-client.ts";
 import { request as httpsRequest } from "./https.ts";
 import { addAbortListener } from "./events.ts";
+import { codedError } from "./coded-errors.ts";
 import { ReadableStream } from "./stream-web.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
 import { Socket } from "./net.ts";
@@ -11,18 +12,102 @@ import {
 } from "./zlib-public.ts";
 
 const token = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const cloneExportSymbol = Symbol.for("tint.web.cloneExport");
+const cloneBlobSymbol = Symbol.for("tint.web.cloneBlob");
+const cloneFileSymbol = Symbol.for("tint.web.cloneFile");
+const defaultUserAgent = "node";
 
+function defineStringTag(
+  ctor: { readonly prototype: object },
+  tag: string,
+): void {
+  Object.defineProperty(ctor.prototype, Symbol.toStringTag, {
+    value: tag,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+}
+function requireArgs(
+  methodName: string,
+  actual: number,
+  required: number,
+): void {
+  if (actual < required) {
+    const noun = required === 1 ? "argument" : "arguments";
+    const found = actual === 0 ? "0" : "only " + String(actual);
+    throw new TypeError(
+      methodName +
+        ": " +
+        String(required) +
+        " " +
+        noun +
+        " required, but " +
+        found +
+        " found.",
+    );
+  }
+}
+function isIterableObject(value: unknown): value is Iterable<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof Reflect.get(value, Symbol.iterator) === "function"
+  );
+}
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof Reflect.get(value, Symbol.asyncIterator) === "function"
+  );
+}
+function toByteString(input: unknown): string {
+  const value = String(input);
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code > 255)
+      throw new TypeError(
+        "Cannot convert argument to a ByteString because the character at index " +
+          String(i) +
+          " has a value of " +
+          String(code) +
+          " which is greater than 255.",
+      );
+  }
+  return value;
+}
+function toUint16(input: unknown): number {
+  const num = Number(input);
+  if (!Number.isFinite(num) || num === 0) return 0;
+  return Math.trunc(num) & 65535;
+}
+function toLongLong(input: unknown): number {
+  const num = Number(input);
+  if (!Number.isFinite(num) || num === 0) return 0;
+  return Math.trunc(num);
+}
 function nameOf(input: unknown): string {
-  const name = String(input).toLowerCase();
-  if (!token.test(name)) throw new TypeError("Invalid header name");
-  return name;
+  const raw = toByteString(input);
+  if (!token.test(raw)) throw new TypeError("Invalid header name");
+  return raw.toLowerCase();
 }
 function valueOf(input: unknown): string {
-  const value = String(input).replace(/^[\t\r\n ]+|[\t\r\n ]+$/g, "");
+  const raw = toByteString(input);
+  const value = raw.replace(/^[\t\r\n ]+|[\t\r\n ]+$/g, "");
   for (let i = 0; i < value.length; i++) {
     const byte = value.charCodeAt(i);
-    if (byte > 255 || byte === 0 || byte === 10 || byte === 13)
+    if (byte === 0 || byte === 10 || byte === 13)
       throw new TypeError("Invalid header value");
+  }
+  return value;
+}
+function statusTextOf(input: unknown): string {
+  const value = String(input);
+  for (let i = 0; i < value.length; i++) {
+    const byte = value.charCodeAt(i);
+    if ((byte < 0x20 && byte !== 0x09) || byte === 0x7f || byte > 0xff)
+      throw new TypeError("Invalid statusText");
   }
   return value;
 }
@@ -34,21 +119,29 @@ export class Headers implements Iterable<Entry> {
   #immutable = false;
   constructor(init?: HeadersInit) {
     if (init === undefined) return;
-    if (Symbol.iterator in init) {
+    if (typeof init !== "object" || init === null)
+      throw new TypeError(
+        "Headers constructor: Argument 1 cannot be converted to a sequence or record.",
+      );
+    if (isIterableObject(init)) {
       for (const pair of init) {
-        const [name, value, ...rest] = pair;
-        if (name === undefined || value === undefined || rest.length !== 0)
+        if (!isIterableObject(pair))
           throw new TypeError("Expected a header name and value");
-        this.append(name, value);
+        const items = Array.from(pair);
+        if (items.length !== 2)
+          throw new TypeError("Expected a header name and value");
+        this.append(String(items[0]), String(items[1]));
       }
     } else {
-      for (const name of Object.keys(init)) this.append(name, init[name] ?? "");
+      for (const name of Object.keys(init))
+        this.append(name, String(Reflect.get(init, name)));
     }
   }
   #requireMutable(): void {
     if (this.#immutable) throw new TypeError("immutable");
   }
   append(name: string, value: string): void {
+    requireArgs("Headers.append", arguments.length, 2);
     const key = nameOf(name);
     const field = valueOf(value);
     this.#requireMutable();
@@ -57,31 +150,47 @@ export class Headers implements Iterable<Entry> {
     else current.push(field);
   }
   set(name: string, value: string): void {
+    requireArgs("Headers.set", arguments.length, 2);
     const key = nameOf(name);
     const field = valueOf(value);
     this.#requireMutable();
     this.#entries.set(key, [field]);
   }
   delete(name: string): void {
+    requireArgs("Headers.delete", arguments.length, 1);
     const key = nameOf(name);
     this.#requireMutable();
     this.#entries.delete(key);
   }
   has(name: string): boolean {
+    requireArgs("Headers.has", arguments.length, 1);
     return this.#entries.has(nameOf(name));
   }
   get(name: string): string | null {
+    requireArgs("Headers.get", arguments.length, 1);
     return this.#entries.get(nameOf(name))?.join(", ") ?? null;
   }
   getSetCookie(): string[] {
     return this.#entries.get("set-cookie")?.slice() ?? [];
   }
-  *entries(): IterableIterator<Entry> {
+  #valuePairs(): Entry[] {
+    const pairs: Entry[] = [];
     for (const key of Array.from(this.#entries.keys()).sort()) {
       const fields = this.#entries.get(key) ?? [];
       if (key === "set-cookie") {
-        for (const field of fields) yield [key, field];
-      } else yield [key, fields.join(", ")];
+        for (const field of fields) pairs.push([key, field]);
+      } else {
+        pairs.push([key, fields.join(", ")]);
+      }
+    }
+    return pairs;
+  }
+  *entries(): IterableIterator<Entry> {
+    for (let index = 0; ; index++) {
+      const pairs = this.#valuePairs();
+      if (index >= pairs.length) return;
+      const pair = pairs[index];
+      if (pair !== undefined) yield pair;
     }
   }
   *keys(): IterableIterator<string> {
@@ -94,6 +203,7 @@ export class Headers implements Iterable<Entry> {
     fn: (value: string, key: string, headers: Headers) => void,
     receiver?: unknown,
   ): void {
+    requireArgs("Headers.forEach", arguments.length, 1);
     for (const [key, value] of this)
       Reflect.apply(fn, receiver, [value, key, this]);
   }
@@ -105,6 +215,7 @@ export class Headers implements Iterable<Entry> {
     return headers;
   }
 }
+defineStringTag(Headers, "Headers");
 
 function bytes(input: ArrayBuffer | ArrayBufferView): Uint8Array {
   return input instanceof ArrayBuffer
@@ -131,6 +242,11 @@ export class Blob {
       this.#parts = adopted.parts;
       this.#size = adopted.size;
     } else {
+      if (parts !== undefined && !isIterableObject(parts))
+        throw codedError(
+          new TypeError('The "sources" argument must be a sequence.'),
+          "ERR_INVALID_ARG_TYPE",
+        );
       const data: Uint8Array[] = [];
       let size = 0;
       for (const value of parts) {
@@ -153,7 +269,16 @@ export class Blob {
       this.#parts = data;
       this.#size = size;
     }
-    const type = String(options.type ?? "");
+    if (
+      options !== undefined &&
+      options !== null &&
+      typeof options !== "object"
+    )
+      throw codedError(
+        new TypeError('The "options" argument must be of type object.'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    const type = String(options?.type ?? "");
     this.type = /^[\x20-\x7e]*$/.test(type) ? type.toLowerCase() : "";
   }
   static copyBytes(blob: Blob): Uint8Array {
@@ -164,6 +289,20 @@ export class Blob {
       offset += part.byteLength;
     }
     return out;
+  }
+  static fromAdopted(data: Uint8Array, type: string): Blob {
+    pendingBlobParts = {
+      parts: data.byteLength === 0 ? [] : [data],
+      size: data.byteLength,
+    };
+    try {
+      return new Blob([], { type });
+    } finally {
+      pendingBlobParts = undefined;
+    }
+  }
+  static isInstance(value: unknown): value is Blob {
+    return value instanceof Blob;
   }
   get size(): number {
     return this.#size;
@@ -220,6 +359,19 @@ export class Blob {
     return streamFromParts(this.#parts);
   }
 }
+defineStringTag(Blob, "Blob");
+Object.defineProperty(Blob.prototype, cloneExportSymbol, {
+  value: function (this: Blob): [string, string, Uint8Array] | undefined {
+    try {
+      return ["blob", this.type, Blob.copyBytes(this)];
+    } catch {
+      return undefined;
+    }
+  },
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
 export class File extends Blob {
   readonly name: string;
   readonly lastModified: number;
@@ -228,18 +380,90 @@ export class File extends Blob {
     name: string,
     options: { type?: string; lastModified?: number } = {},
   ) {
+    if (pendingBlobParts === undefined && arguments.length < 2)
+      throw codedError(
+        new TypeError(
+          'The "fileBits" and "fileName" arguments must be specified',
+        ),
+        "ERR_MISSING_ARGS",
+      );
     super(parts, options);
     this.name = String(name);
-    this.lastModified = options.lastModified ?? Date.now();
+    this.lastModified =
+      options?.lastModified === undefined
+        ? Date.now()
+        : toLongLong(options.lastModified);
+  }
+  static fromAdoptedFile(
+    data: Uint8Array,
+    name: string,
+    type: string,
+    lastModified: number,
+  ): File {
+    pendingBlobParts = {
+      parts: data.byteLength === 0 ? [] : [data],
+      size: data.byteLength,
+    };
+    try {
+      return new File([], name, { type, lastModified });
+    } finally {
+      pendingBlobParts = undefined;
+    }
   }
 }
+defineStringTag(File, "File");
+Object.defineProperty(File.prototype, cloneExportSymbol, {
+  value: function (
+    this: File,
+  ): [string, string, Uint8Array, string, number] | undefined {
+    try {
+      return [
+        "file",
+        this.type,
+        Blob.copyBytes(this),
+        this.name,
+        this.lastModified,
+      ];
+    } catch {
+      return undefined;
+    }
+  },
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(globalThis, cloneBlobSymbol, {
+  value: (type: string, data: Uint8Array): Blob => Blob.fromAdopted(data, type),
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(globalThis, cloneFileSymbol, {
+  value: (
+    type: string,
+    data: Uint8Array,
+    name: string,
+    lastModified: number,
+  ): File => File.fromAdoptedFile(data, name, type, lastModified),
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
 type FormValue = string | File;
 export class FormData implements Iterable<[string, FormValue]> {
   #entries: [string, FormValue][] = [];
+  constructor(form?: unknown) {
+    if (form !== undefined)
+      throw new TypeError(
+        "FormData constructor: Argument 1 could not be converted to: undefined.",
+      );
+  }
   append(name: string, value: string | Blob, filename?: string): void {
+    requireArgs("FormData.append", arguments.length, 2);
     this.#entries.push([String(name), this.#value(value, filename)]);
   }
   set(name: string, value: string | Blob, filename?: string): void {
+    requireArgs("FormData.set", arguments.length, 2);
     const key = String(name);
     const part = this.#value(value, filename);
     const index = this.#entries.findIndex(([field]) => field === key);
@@ -252,24 +476,38 @@ export class FormData implements Iterable<[string, FormValue]> {
     }
   }
   #value(value: string | Blob, filename?: string): FormValue {
-    if (value instanceof File && filename === undefined) return value;
+    if (value instanceof File) {
+      if (filename === undefined) return value;
+      return new File([value], String(filename), {
+        type: value.type,
+        lastModified: value.lastModified,
+      });
+    }
     if (value instanceof Blob)
-      return new File([value], filename ?? "blob", { type: value.type });
+      return new File(
+        [value],
+        filename === undefined ? "blob" : String(filename),
+        { type: value.type },
+      );
     if (filename !== undefined) throw new TypeError("Expected a Blob");
     return String(value);
   }
   get(name: string): FormValue | null {
+    requireArgs("FormData.get", arguments.length, 1);
     return this.#entries.find(([field]) => field === String(name))?.[1] ?? null;
   }
   getAll(name: string): FormValue[] {
+    requireArgs("FormData.getAll", arguments.length, 1);
     return this.#entries
       .filter(([field]) => field === String(name))
       .map(([, value]) => value);
   }
   has(name: string): boolean {
+    requireArgs("FormData.has", arguments.length, 1);
     return this.get(name) !== null;
   }
   delete(name: string): void {
+    requireArgs("FormData.delete", arguments.length, 1);
     this.#entries = this.#entries.filter(([field]) => field !== String(name));
   }
   *entries(): IterableIterator<[string, FormValue]> {
@@ -285,6 +523,7 @@ export class FormData implements Iterable<[string, FormValue]> {
     fn: (value: FormValue, key: string, form: FormData) => void,
     receiver?: unknown,
   ): void {
+    requireArgs("FormData.forEach", arguments.length, 1);
     for (const [name, value] of this)
       Reflect.apply(fn, receiver, [value, name, this]);
   }
@@ -292,6 +531,7 @@ export class FormData implements Iterable<[string, FormValue]> {
     return this.entries();
   }
 }
+defineStringTag(FormData, "FormData");
 
 type ByteStream = ReadableStream<Uint8Array>;
 export type BodyInit =
@@ -301,7 +541,8 @@ export type BodyInit =
   | URLSearchParams
   | Blob
   | FormData
-  | ByteStream;
+  | ByteStream
+  | AsyncIterable<Uint8Array | ArrayBuffer | ArrayBufferView | string>;
 interface Source {
   readonly stream: () => ByteStream;
   readonly readBytes?: () => Uint8Array;
@@ -453,6 +694,54 @@ function bodySource(value: BodyInit | null | undefined): Source | null {
     );
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value))
     return byteSource(bytes(value), null);
+  if (isAsyncIterable(value)) {
+    const iterable = value;
+    return {
+      type: null,
+      length: null,
+      replayable: false,
+      stream: () => {
+        const iterator = iterable[Symbol.asyncIterator]();
+        const encoder = new TextEncoder();
+        return new ReadableStream<Uint8Array>(
+          {
+            async pull(controller) {
+              const step = await iterator.next();
+              if (step.done) {
+                controller.close();
+                return;
+              }
+              const chunk = step.value;
+              if (typeof chunk === "string") {
+                const encoded = encoder.encode(chunk);
+                if (encoded.byteLength !== 0) controller.enqueue(encoded);
+              } else if (chunk instanceof Uint8Array) {
+                if (chunk.byteLength !== 0) controller.enqueue(chunk);
+              } else if (ArrayBuffer.isView(chunk)) {
+                if (chunk.byteLength !== 0)
+                  controller.enqueue(
+                    new Uint8Array(
+                      chunk.buffer,
+                      chunk.byteOffset,
+                      chunk.byteLength,
+                    ),
+                  );
+              } else if (chunk instanceof ArrayBuffer) {
+                if (chunk.byteLength !== 0)
+                  controller.enqueue(new Uint8Array(chunk));
+              } else {
+                throw new TypeError("Expected Uint8Array or string chunk");
+              }
+            },
+            async cancel(reason) {
+              await iterator.return?.(reason);
+            },
+          },
+          { highWaterMark: 0 },
+        );
+      },
+    };
+  }
   return byteSource(
     new TextEncoder().encode(String(value)),
     "text/plain;charset=UTF-8",
@@ -570,6 +859,211 @@ function closedLockedStream(): ByteStream {
   stream.getReader();
   return stream;
 }
+interface ParsedMime {
+  readonly essence: string;
+  readonly params: Map<string, string>;
+  readonly serialized: string;
+}
+function parseMimeType(input: string): ParsedMime | null {
+  const trimmed = input.replace(/^[\t\r\n ]+|[\t\r\n ]+$/g, "");
+  const semi = trimmed.indexOf(";");
+  const essenceRaw = (semi < 0 ? trimmed : trimmed.slice(0, semi)).replace(
+    /[\t\r\n ]+$/g,
+    "",
+  );
+  const slash = essenceRaw.indexOf("/");
+  if (slash <= 0 || slash === essenceRaw.length - 1) return null;
+  const mainType = essenceRaw.slice(0, slash);
+  const subType = essenceRaw.slice(slash + 1);
+  if (!token.test(mainType) || !token.test(subType)) return null;
+  const essence = mainType.toLowerCase() + "/" + subType.toLowerCase();
+  const params = new Map<string, string>();
+  let pos = semi < 0 ? trimmed.length : semi + 1;
+  while (pos < trimmed.length) {
+    while (
+      pos < trimmed.length &&
+      (trimmed.charCodeAt(pos) === 32 ||
+        trimmed.charCodeAt(pos) === 9 ||
+        trimmed.charCodeAt(pos) === 10 ||
+        trimmed.charCodeAt(pos) === 13)
+    )
+      pos++;
+    if (pos >= trimmed.length) break;
+    const eq = trimmed.indexOf("=", pos);
+    const nextSemi = trimmed.indexOf(";", pos);
+    if (eq < 0 || (nextSemi >= 0 && nextSemi < eq)) {
+      pos = nextSemi < 0 ? trimmed.length : nextSemi + 1;
+      continue;
+    }
+    const name = trimmed.slice(pos, eq).toLowerCase();
+    pos = eq + 1;
+    let value = "";
+    if (pos < trimmed.length && trimmed.charCodeAt(pos) === 34) {
+      pos++;
+      while (pos < trimmed.length) {
+        const ch = trimmed.charAt(pos++);
+        if (ch === '"') break;
+        if (ch === "\\" && pos < trimmed.length) value += trimmed.charAt(pos++);
+        else value += ch;
+      }
+      const after = trimmed.indexOf(";", pos);
+      pos = after < 0 ? trimmed.length : after + 1;
+    } else {
+      const end = trimmed.indexOf(";", pos);
+      value = (end < 0 ? trimmed.slice(pos) : trimmed.slice(pos, end)).replace(
+        /[\t\r\n ]+$/g,
+        "",
+      );
+      pos = end < 0 ? trimmed.length : end + 1;
+    }
+    if (token.test(name) && !params.has(name)) params.set(name, value);
+  }
+  let serialized = essence;
+  for (const [key, val] of params) {
+    const needsQuote = val === "" || !token.test(val);
+    serialized +=
+      ";" +
+      key +
+      "=" +
+      (needsQuote ? '"' + val.replace(/["\\]/g, "\\$&") + '"' : val);
+  }
+  return { essence, params, serialized };
+}
+function indexOfBytes(
+  haystack: Uint8Array,
+  needle: Uint8Array,
+  from: number,
+): number {
+  const nLen = needle.byteLength;
+  if (nLen === 0) return from;
+  const limit = haystack.byteLength - nLen;
+  const first = needle[0];
+  outer: for (let i = from; i <= limit; i++) {
+    if (haystack[i] !== first) continue;
+    for (let j = 1; j < nLen; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+function unescapeMultipartParam(value: string): string {
+  return value
+    .replace(/%0D/gi, "\r")
+    .replace(/%0A/gi, "\n")
+    .replace(/%22/gi, '"');
+}
+function parseContentDisposition(
+  header: string,
+): { readonly name: string; readonly filename: string | undefined } | null {
+  const trimmed = header.trim();
+  const semi = trimmed.indexOf(";");
+  const disp = (semi < 0 ? trimmed : trimmed.slice(0, semi))
+    .trim()
+    .toLowerCase();
+  if (disp !== "form-data") return null;
+  let name: string | undefined;
+  let filename: string | undefined;
+  let pos = semi < 0 ? trimmed.length : semi + 1;
+  while (pos < trimmed.length) {
+    while (
+      pos < trimmed.length &&
+      (trimmed.charCodeAt(pos) === 32 ||
+        trimmed.charCodeAt(pos) === 9 ||
+        trimmed.charCodeAt(pos) === 59)
+    )
+      pos++;
+    if (pos >= trimmed.length) break;
+    const eq = trimmed.indexOf("=", pos);
+    const nextSemi = trimmed.indexOf(";", pos);
+    if (eq < 0 || (nextSemi >= 0 && nextSemi < eq)) {
+      pos = nextSemi < 0 ? trimmed.length : nextSemi + 1;
+      continue;
+    }
+    const key = trimmed.slice(pos, eq).trim().toLowerCase();
+    pos = eq + 1;
+    let val = "";
+    if (pos < trimmed.length && trimmed.charCodeAt(pos) === 34) {
+      pos++;
+      while (pos < trimmed.length) {
+        const ch = trimmed.charAt(pos++);
+        if (ch === '"') break;
+        if (ch === "\\" && pos < trimmed.length) val += trimmed.charAt(pos++);
+        else val += ch;
+      }
+      const after = trimmed.indexOf(";", pos);
+      pos = after < 0 ? trimmed.length : after + 1;
+    } else {
+      const end = trimmed.indexOf(";", pos);
+      val = (end < 0 ? trimmed.slice(pos) : trimmed.slice(pos, end)).trim();
+      pos = end < 0 ? trimmed.length : end + 1;
+    }
+    if (key === "name" && name === undefined)
+      name = unescapeMultipartParam(val);
+    else if (key === "filename" && filename === undefined)
+      filename = unescapeMultipartParam(val);
+  }
+  if (name === undefined) return null;
+  return { name, filename };
+}
+function parseMultipartFormData(data: Uint8Array, boundary: string): FormData {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const dashBoundary = encoder.encode("--" + boundary);
+  const crlfDashBoundary = encoder.encode("\r\n--" + boundary);
+  const headerSep = new Uint8Array([13, 10, 13, 10]);
+  const form = new FormData();
+  let pos = indexOfBytes(data, dashBoundary, 0);
+  if (pos !== 0) throw new TypeError("Failed to parse body as FormData.");
+  pos += dashBoundary.byteLength;
+  for (;;) {
+    if (pos + 1 < data.byteLength && data[pos] === 45 && data[pos + 1] === 45)
+      return form;
+    while (pos < data.byteLength && (data[pos] === 32 || data[pos] === 9))
+      pos++;
+    if (pos + 1 >= data.byteLength || data[pos] !== 13 || data[pos + 1] !== 10)
+      throw new TypeError("Failed to parse body as FormData.");
+    pos += 2;
+    const sepAt = indexOfBytes(data, headerSep, pos);
+    if (sepAt < 0) throw new TypeError("Failed to parse body as FormData.");
+    const headerBlock = decoder.decode(data.subarray(pos, sepAt));
+    const bodyStart = sepAt + 4;
+    const nextBoundary = indexOfBytes(data, crlfDashBoundary, bodyStart);
+    if (nextBoundary < 0)
+      throw new TypeError("Failed to parse body as FormData.");
+    const partBody = data.subarray(bodyStart, nextBoundary);
+    let disposition: string | undefined;
+    let contentType: string | undefined;
+    for (const rawLine of headerBlock.split("\r\n")) {
+      const colon = rawLine.indexOf(":");
+      if (colon <= 0) throw new TypeError("Failed to parse body as FormData.");
+      const hName = rawLine.slice(0, colon).trim().toLowerCase();
+      const hVal = rawLine.slice(colon + 1).trim();
+      if (hName === "content-disposition") disposition = hVal;
+      else if (hName === "content-type") contentType = hVal;
+    }
+    if (disposition === undefined)
+      throw new TypeError("Failed to parse body as FormData.");
+    const parsed = parseContentDisposition(disposition);
+    if (parsed === null)
+      throw new TypeError("Failed to parse body as FormData.");
+    if (parsed.filename !== undefined) {
+      const fileBytes = partBody.slice();
+      form.append(
+        parsed.name,
+        File.fromAdoptedFile(
+          fileBytes,
+          parsed.filename,
+          contentType ?? "text/plain",
+          Date.now(),
+        ),
+      );
+    } else {
+      form.append(parsed.name, decoder.decode(partBody));
+    }
+    pos = nextBoundary + crlfDashBoundary.byteLength;
+  }
+}
 class Body {
   #body: ByteStream | null;
   #direct: Source | null;
@@ -578,6 +1072,9 @@ class Body {
     this.#body = stream;
     this.#direct =
       stream === null && direct?.readBytes !== undefined ? direct : null;
+  }
+  _contentType(): string | null {
+    return null;
   }
   #materialize(): ByteStream | null {
     if (this.#body === null && this.#direct !== null) {
@@ -673,9 +1170,58 @@ class Body {
   async json(): Promise<unknown> {
     return JSON.parse(await this.text());
   }
+  async blob(): Promise<Blob> {
+    const data = await this.bytes();
+    const ct = this._contentType();
+    const parsed = ct !== null ? parseMimeType(ct) : null;
+    const type = parsed !== null ? parsed.serialized : (ct ?? "");
+    return Blob.fromAdopted(data, type);
+  }
+  async formData(): Promise<FormData> {
+    const data = await this.bytes();
+    const ct = this._contentType();
+    const parsed = ct !== null ? parseMimeType(ct) : null;
+    if (parsed === null)
+      throw new TypeError(
+        'Content-Type was not one of "multipart/form-data" or "application/x-www-form-urlencoded".',
+      );
+    if (parsed.essence === "application/x-www-form-urlencoded") {
+      const form = new FormData();
+      const params = new URLSearchParams(new TextDecoder().decode(data));
+      for (const [key, value] of params) form.append(key, value);
+      return form;
+    }
+    if (parsed.essence === "multipart/form-data") {
+      const boundary = parsed.params.get("boundary");
+      if (boundary === undefined || boundary === "")
+        throw new TypeError("Failed to parse body as FormData.");
+      return parseMultipartFormData(data, boundary);
+    }
+    throw new TypeError(
+      'Content-Type was not one of "multipart/form-data" or "application/x-www-form-urlencoded".',
+    );
+  }
 }
 type Redirect = "follow" | "error" | "manual";
 type Credentials = "omit" | "same-origin" | "include";
+type RequestMode = "cors" | "no-cors" | "same-origin" | "navigate";
+type RequestCache =
+  | "default"
+  | "no-store"
+  | "reload"
+  | "no-cache"
+  | "force-cache"
+  | "only-if-cached";
+type ReferrerPolicy =
+  | ""
+  | "no-referrer"
+  | "no-referrer-when-downgrade"
+  | "same-origin"
+  | "origin"
+  | "strict-origin"
+  | "origin-when-cross-origin"
+  | "strict-origin-when-cross-origin"
+  | "unsafe-url";
 export interface RequestInit {
   body?: BodyInit | null;
   method?: string;
@@ -683,6 +1229,12 @@ export interface RequestInit {
   signal?: AbortSignal | null;
   redirect?: Redirect;
   credentials?: Credentials;
+  mode?: RequestMode;
+  cache?: RequestCache;
+  referrer?: string;
+  referrerPolicy?: ReferrerPolicy;
+  integrity?: string;
+  keepalive?: boolean;
   duplex?: "half";
 }
 function webURL(input: string | URL | Request): URL {
@@ -691,6 +1243,52 @@ function webURL(input: string | URL | Request): URL {
     throw new TypeError("URL contains credentials");
   return url;
 }
+function parseReferrer(value: unknown): string {
+  const text = String(value);
+  if (text === "") return "";
+  if (text === "about:client") return "about:client";
+  try {
+    return new URL(text).href;
+  } catch {
+    throw new TypeError('Referrer "' + text + '" is not a valid URL.');
+  }
+}
+function parseRequestMode(value: unknown): RequestMode {
+  if (value === "navigate")
+    throw new TypeError("Request constructor: invalid request mode navigate.");
+  if (value === "cors" || value === "no-cors" || value === "same-origin")
+    return value;
+  throw new TypeError(
+    "Request constructor: invalid request mode " + String(value) + ".",
+  );
+}
+function parseRequestCache(value: unknown): RequestCache {
+  if (
+    value === "default" ||
+    value === "no-store" ||
+    value === "reload" ||
+    value === "no-cache" ||
+    value === "force-cache" ||
+    value === "only-if-cached"
+  )
+    return value;
+  throw new TypeError("Invalid cache mode");
+}
+function parseReferrerPolicy(value: unknown): ReferrerPolicy {
+  if (
+    value === "" ||
+    value === "no-referrer" ||
+    value === "no-referrer-when-downgrade" ||
+    value === "same-origin" ||
+    value === "origin" ||
+    value === "strict-origin" ||
+    value === "origin-when-cross-origin" ||
+    value === "strict-origin-when-cross-origin" ||
+    value === "unsafe-url"
+  )
+    return value;
+  throw new TypeError("Invalid referrerPolicy");
+}
 export class Request extends Body {
   readonly url: string;
   readonly method: string;
@@ -698,6 +1296,13 @@ export class Request extends Body {
   readonly signal: AbortSignal;
   readonly redirect: Redirect;
   readonly credentials: Credentials;
+  readonly mode: RequestMode;
+  readonly cache: RequestCache;
+  readonly destination: string;
+  readonly referrer: string;
+  readonly referrerPolicy: ReferrerPolicy;
+  readonly integrity: string;
+  readonly keepalive: boolean;
   readonly duplex = "half";
   readonly #source: Source | null;
   constructor(
@@ -705,12 +1310,36 @@ export class Request extends Body {
     init: RequestInit = {},
     clone?: ByteStream | null,
   ) {
+    if (arguments.length < 1)
+      requireArgs("Request constructor", arguments.length, 1);
     const url = webURL(input);
     const previous = input instanceof Request ? input : null;
     const method = String(init.method ?? previous?.method ?? "GET");
     const upper = method.toUpperCase();
     if (!token.test(method) || ["CONNECT", "TRACE", "TRACK"].includes(upper))
       throw new TypeError("Invalid request method");
+    const mode = parseRequestMode(init.mode ?? previous?.mode ?? "cors");
+    const cache = parseRequestCache(init.cache ?? previous?.cache ?? "default");
+    if (cache === "only-if-cached" && mode !== "same-origin")
+      throw new TypeError(
+        "'only-if-cached' can be set only with 'same-origin' mode",
+      );
+    const referrer =
+      init.referrer !== undefined
+        ? parseReferrer(init.referrer)
+        : (previous?.referrer ?? "about:client");
+    const referrerPolicy = parseReferrerPolicy(
+      init.referrerPolicy ?? previous?.referrerPolicy ?? "",
+    );
+    const integrity =
+      init.integrity !== undefined
+        ? String(init.integrity)
+        : (previous?.integrity ?? "");
+    const keepalive =
+      init.keepalive !== undefined
+        ? Boolean(init.keepalive)
+        : (previous?.keepalive ?? false);
+    const destination = previous?.destination ?? "";
     const source =
       init.body == null && previous !== null
         ? previous.#source
@@ -726,7 +1355,9 @@ export class Request extends Body {
       if (upper === "GET" || upper === "HEAD")
         throw new TypeError("GET and HEAD requests cannot have a body");
       if (previous === null && !source.replayable && init.duplex !== "half")
-        throw new TypeError("A streaming request body requires duplex: half");
+        throw new TypeError(
+          "RequestInit: duplex option is required when sending a body.",
+        );
     }
     const headers = new Headers(init.headers ?? previous?.headers);
     if (source?.type != null && !headers.has("content-type"))
@@ -760,7 +1391,17 @@ export class Request extends Body {
     this.signal = derived;
     this.redirect = redirect;
     this.credentials = credentials;
+    this.mode = mode;
+    this.cache = cache;
+    this.destination = destination;
+    this.referrer = referrer;
+    this.referrerPolicy = referrerPolicy;
+    this.integrity = integrity;
+    this.keepalive = keepalive;
     this.#source = source;
+  }
+  override _contentType(): string | null {
+    return this.headers.get("content-type");
   }
   clone(): Request {
     return new Request(this, {}, Body.cloneStream(this));
@@ -769,6 +1410,7 @@ export class Request extends Body {
     return request.#source;
   }
 }
+defineStringTag(Request, "Request");
 export interface ResponseInit {
   status?: number;
   statusText?: string;
@@ -793,11 +1435,13 @@ export class Response extends Body {
     init: ResponseInit = {},
     state?: ResponseState,
   ) {
-    const code = Number(init.status ?? 200);
-    const status = state === undefined ? code & 65535 : (state.status ?? 200);
+    const status =
+      state === undefined
+        ? toUint16(init.status ?? 200)
+        : (state.status ?? 200);
     if (state === undefined && (status < 200 || status > 599))
       throw new RangeError("Invalid response status");
-    const reason = valueOf(init.statusText ?? "");
+    const reason = statusTextOf(init.statusText ?? "");
     const source = state === undefined ? bodySource(body) : null;
     if (source !== null && [204, 205, 304].includes(status))
       throw new TypeError("Response status does not allow a body");
@@ -820,6 +1464,9 @@ export class Response extends Body {
     this.url = state?.url ?? "";
     this.redirected = state?.redirected ?? false;
     this.type = state?.type ?? "default";
+  }
+  override _contentType(): string | null {
+    return this.headers.get("content-type");
   }
   get ok(): boolean {
     return this.status >= 200 && this.status < 300;
@@ -865,13 +1512,14 @@ export class Response extends Body {
     return new Response(json, { ...init, headers });
   }
   static redirect(url: string | URL, status = 302): Response {
-    if (![301, 302, 303, 307, 308].includes(status))
-      throw new RangeError("Invalid redirect status");
+    const code = toUint16(status);
+    if (![301, 302, 303, 307, 308].includes(code))
+      throw new RangeError("Invalid status code " + String(code));
     const response = new Response(
       null,
       {},
       {
-        status,
+        status: code,
         url: "",
         redirected: false,
         type: "default",
@@ -884,6 +1532,7 @@ export class Response extends Body {
     return response;
   }
 }
+defineStringTag(Response, "Response");
 const frozenResponses = new WeakSet<Response>();
 
 type SupportedContentCoding = "gzip";
@@ -916,7 +1565,127 @@ function createContentDecoder(coding: SupportedContentCoding): ZlibBase {
   throw new TypeError("Unsupported content coding");
 }
 function failure(cause?: unknown): TypeError {
-  return new TypeError("fetch failed", { cause });
+  return cause === undefined
+    ? new TypeError("fetch failed")
+    : new TypeError("fetch failed", { cause });
+}
+function hexDigit(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+function percentDecodeBytes(input: string): Uint8Array {
+  const utf8 = new TextEncoder().encode(input);
+  const out = new Uint8Array(utf8.byteLength);
+  let write = 0;
+  for (let i = 0; i < utf8.byteLength; i++) {
+    const b = utf8[i] ?? 0;
+    if (b === 37 && i + 2 < utf8.byteLength) {
+      const hi = hexDigit(utf8[i + 1] ?? 0);
+      const lo = hexDigit(utf8[i + 2] ?? 0);
+      if (hi >= 0 && lo >= 0) {
+        out[write++] = (hi << 4) | lo;
+        i += 2;
+        continue;
+      }
+    }
+    out[write++] = b;
+  }
+  return write === out.byteLength ? out : out.subarray(0, write).slice();
+}
+function base64Value(code: number): number {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 43) return 62;
+  if (code === 47) return 63;
+  return -1;
+}
+function forgivingBase64Decode(input: Uint8Array): Uint8Array | null {
+  const clean: number[] = [];
+  for (let i = 0; i < input.byteLength; i++) {
+    const b = input[i] ?? 0;
+    if (b === 9 || b === 10 || b === 12 || b === 13 || b === 32) continue;
+    clean.push(b);
+  }
+  let len = clean.length;
+  if (len % 4 === 0) {
+    if (len > 0 && clean[len - 1] === 61) len--;
+    if (len > 0 && clean[len - 1] === 61) len--;
+  }
+  if (len % 4 === 1) return null;
+  const outLen = Math.floor((len * 3) / 4);
+  const out = new Uint8Array(outLen);
+  let write = 0;
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < len; i++) {
+    const val = base64Value(clean[i] ?? 0);
+    if (val < 0) return null;
+    buffer = (buffer << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[write++] = (buffer >>> bits) & 255;
+    }
+  }
+  return out;
+}
+function fetchDataUrl(url: URL, redirected: boolean): Response {
+  const endpoint = new URL(url.href);
+  endpoint.hash = "";
+  const input = endpoint.href.slice(5);
+  const comma = input.indexOf(",");
+  if (comma < 0) throw failure(new Error("failed to fetch the data URL"));
+  let mimeRaw = input
+    .slice(0, comma)
+    .replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+  const bodyRaw = input.slice(comma + 1);
+  let isBase64 = false;
+  const base64Match = /;[\t\n\f\r ]*base64$/i.exec(mimeRaw);
+  if (base64Match !== null) {
+    isBase64 = true;
+    mimeRaw = mimeRaw.slice(0, base64Match.index);
+  }
+  if (mimeRaw.startsWith(";")) mimeRaw = "text/plain" + mimeRaw;
+  const parsedMime = mimeRaw === "" ? null : parseMimeType(mimeRaw);
+  const contentType =
+    parsedMime !== null ? parsedMime.serialized : "text/plain;charset=US-ASCII";
+  const percentDecoded = percentDecodeBytes(bodyRaw);
+  const decoded = isBase64
+    ? forgivingBase64Decode(percentDecoded)
+    : percentDecoded;
+  if (decoded === null)
+    throw failure(new Error("failed to fetch the data URL"));
+  return new Response(
+    null,
+    {},
+    {
+      status: 200,
+      statusText: "OK",
+      headers: [["content-type", contentType]],
+      url: endpoint.href,
+      redirected,
+      type: "basic",
+      bytes: streamFromBytes(decoded),
+      immutable: true,
+    },
+  );
+}
+function mapTerminatedCause(error: unknown): unknown {
+  if (error instanceof Error) {
+    const code = Reflect.get(error, "code");
+    if (
+      code === "ERR_STREAM_PREMATURE_CLOSE" ||
+      (code === "ECONNRESET" && error.message === "aborted")
+    ) {
+      const socketErr = new Error("other side closed");
+      socketErr.name = "SocketError";
+      return Object.assign(socketErr, { code: "UND_ERR_SOCKET" });
+    }
+  }
+  return error;
 }
 function dispatch(
   url: URL,
@@ -925,12 +1694,17 @@ function dispatch(
   body: ByteStream | null,
   signal: AbortSignal,
   redirected: boolean,
+  mode: RequestMode,
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     const outgoing: Record<string, string | string[]> = Object.create(null);
     for (const [key, value] of headers) outgoing[key] = value;
     if (headers.has("set-cookie"))
       outgoing["set-cookie"] = headers.getSetCookie();
+    if (!headers.has("accept")) outgoing["accept"] = "*/*";
+    if (!headers.has("accept-language")) outgoing["accept-language"] = "*";
+    if (!headers.has("sec-fetch-mode")) outgoing["sec-fetch-mode"] = mode;
+    if (!headers.has("user-agent")) outgoing["user-agent"] = defaultUserAgent;
     const submit = url.protocol === "https:" ? httpsRequest : httpRequest;
     const client = submit(
       url,
@@ -986,7 +1760,7 @@ function dispatch(
         function reason(error: unknown): unknown {
           return signal.aborted
             ? signal.reason
-            : new TypeError("terminated", { cause: error });
+            : new TypeError("terminated", { cause: mapTerminatedCause(error) });
         }
         const stream = noBody
           ? null
@@ -1066,7 +1840,7 @@ function dispatch(
     );
     client.once("upgrade", (_message, socket) => {
       if (socket instanceof Socket) socket.destroy();
-      reject(failure());
+      reject(failure(new Error("unexpected upgrade")));
     });
     if (body === null) {
       client.end();
@@ -1119,7 +1893,9 @@ export async function fetch(
   const headers = new Headers(request.headers);
   for (let count = 0; ; count++) {
     signal.throwIfAborted();
-    if (url.protocol !== "http:" && url.protocol !== "https:") throw failure();
+    if (url.protocol === "data:") return fetchDataUrl(url, count !== 0);
+    if (url.protocol !== "http:" && url.protocol !== "https:")
+      throw failure(new Error("unknown scheme"));
     if (source?.length != null && !headers.has("content-length"))
       headers.set("content-length", String(source.length));
     const response = await dispatch(
@@ -1129,6 +1905,7 @@ export async function fetch(
       stream,
       signal,
       count !== 0,
+      request.mode,
     );
     const location = response.headers.get("location");
     if (
@@ -1138,14 +1915,17 @@ export async function fetch(
     )
       return response;
     void response.body?.cancel().catch(() => {});
-    if (request.redirect === "error" || count === 20) throw failure();
+    if (request.redirect === "error")
+      throw failure(new Error("unexpected redirect"));
+    if (count === 20) throw failure(new Error("redirect count exceeded"));
     let next: URL;
     try {
       next = new URL(location, url);
     } catch (error) {
       throw failure(error);
     }
-    if (next.username !== "" || next.password !== "") throw failure();
+    if (next.username !== "" || next.password !== "")
+      throw failure(new Error("URL contains credentials"));
     if (next.origin !== url.origin) {
       for (const key of [
         "authorization",
@@ -1172,7 +1952,8 @@ export async function fetch(
       ])
         headers.delete(key);
     }
-    if (source !== null && !source.replayable) throw failure();
+    if (source !== null && !source.replayable)
+      throw failure(new Error("Request body cannot be redirected"));
     stream = source?.stream() ?? null;
     url = next;
   }

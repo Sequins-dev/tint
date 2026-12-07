@@ -20,8 +20,33 @@ async function fetchBody(): Promise<Uint8Array> {
     method: "POST",
     body: form,
     headers: new Headers({ accept: "text/plain" }),
+    mode: "same-origin",
+    cache: "only-if-cached",
+    referrer: "about:client",
+    referrerPolicy: "no-referrer",
+    integrity: "",
+    keepalive: false,
   });
+  const mode: string = request.mode;
+  const cache: string = request.cache;
+  const destination: string = request.destination;
+  const referrer: string = request.referrer;
+  const referrerPolicy: string = request.referrerPolicy;
+  const integrity: string = request.integrity;
+  const keepalive: boolean = request.keepalive;
+  void [
+    mode,
+    cache,
+    destination,
+    referrer,
+    referrerPolicy,
+    integrity,
+    keepalive,
+  ];
   const result: Response = await fetch(request);
+  const blob: Blob = await result.clone().blob();
+  const parsedForm: FormData = await result.clone().formData();
+  void [blob, parsedForm];
   return result.bytes();
 }
 void fetchBody;

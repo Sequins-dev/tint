@@ -14,6 +14,9 @@ import {
 
 const protocolToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const maxPayload = 16 * 1024 * 1024;
+const emptyBytes = new Uint8Array(0);
+const maskScratch = new Uint8Array(4);
+const maskScratch32 = new Uint32Array(maskScratch.buffer);
 type Handler<T extends Event> = ((event: T) => unknown) | null;
 type Payload = string | Blob | ArrayBuffer | ArrayBufferView;
 
@@ -25,18 +28,94 @@ function secureBytes(size: number): Buffer {
   if (!Buffer.isBuffer(result)) throw new Error("Missing random bytes");
   return result;
 }
+function toClampedUint16(value: unknown): number {
+  const num = Number(value);
+  if (Number.isNaN(num) || num <= 0) return 0;
+  if (num >= 65535) return 65535;
+  const floor = Math.floor(num);
+  const diff = num - floor;
+  if (diff < 0.5) return floor;
+  if (diff > 0.5) return floor + 1;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
 function maskedFrame(opcode: number, data: Uint8Array): Buffer {
   const size = data.length;
   const lengthBytes = size > 65535 ? 8 : size > 125 ? 2 : 0;
+  const headerLen = 6 + lengthBytes;
+  // Pad the allocation prefix so frame.byteOffset + headerLen is 4-byte aligned,
+  // matching typical 4-byte-aligned payload buffers for word-wide XOR masking.
+  const pad = (4 - (headerLen & 3)) & 3;
   const mask = secureBytes(4);
-  const frame = Buffer.alloc(6 + lengthBytes + size);
+  const raw = Buffer.allocUnsafe(pad + headerLen + size);
+  const frame = pad === 0 ? raw : raw.subarray(pad);
   frame[0] = 128 | opcode;
   frame[1] = 128 | (lengthBytes === 0 ? size : lengthBytes === 2 ? 126 : 127);
-  if (lengthBytes === 2) view(frame).setUint16(2, size);
-  if (lengthBytes === 8) view(frame).setUint32(6, size);
-  frame.set(mask, 2 + lengthBytes);
-  for (let i = 0; i < size; i++)
-    frame[i + 6 + lengthBytes] = (data[i] ?? 0) ^ (mask[i % 4] ?? 0);
+  if (lengthBytes === 2) {
+    frame[2] = (size >>> 8) & 255;
+    frame[3] = size & 255;
+  } else if (lengthBytes === 8) {
+    const high = Math.floor(size / 4294967296);
+    frame[2] = (high >>> 24) & 255;
+    frame[3] = (high >>> 16) & 255;
+    frame[4] = (high >>> 8) & 255;
+    frame[5] = high & 255;
+    frame[6] = (size >>> 24) & 255;
+    frame[7] = (size >>> 16) & 255;
+    frame[8] = (size >>> 8) & 255;
+    frame[9] = size & 255;
+  }
+  const maskOffset = 2 + lengthBytes;
+  const m0 = mask[0] ?? 0;
+  const m1 = mask[1] ?? 0;
+  const m2 = mask[2] ?? 0;
+  const m3 = mask[3] ?? 0;
+  frame[maskOffset] = m0;
+  frame[maskOffset + 1] = m1;
+  frame[maskOffset + 2] = m2;
+  frame[maskOffset + 3] = m3;
+  if (
+    size >= 16 &&
+    (data.byteOffset & 3) === 0 &&
+    ((frame.byteOffset + headerLen) & 3) === 0
+  ) {
+    const words = size >>> 2;
+    maskScratch[0] = m0;
+    maskScratch[1] = m1;
+    maskScratch[2] = m2;
+    maskScratch[3] = m3;
+    const maskWord = maskScratch32[0] ?? 0;
+    const src32 = new Uint32Array(data.buffer, data.byteOffset, words);
+    const dst32 = new Uint32Array(
+      frame.buffer,
+      frame.byteOffset + headerLen,
+      words,
+    );
+    for (let w = 0; w < words; w++) dst32[w] = (src32[w] ?? 0) ^ maskWord;
+    let i = words << 2;
+    let dst = headerLen + i;
+    while (i < size) {
+      const m =
+        (i & 3) === 0 ? m0 : (i & 3) === 1 ? m1 : (i & 3) === 2 ? m2 : m3;
+      frame[dst++] = (data[i++] ?? 0) ^ m;
+    }
+  } else {
+    let i = 0;
+    let dst = headerLen;
+    const limit = size - 3;
+    while (i < limit) {
+      frame[dst] = (data[i] ?? 0) ^ m0;
+      frame[dst + 1] = (data[i + 1] ?? 0) ^ m1;
+      frame[dst + 2] = (data[i + 2] ?? 0) ^ m2;
+      frame[dst + 3] = (data[i + 3] ?? 0) ^ m3;
+      i += 4;
+      dst += 4;
+    }
+    while (i < size) {
+      const m =
+        (i & 3) === 0 ? m0 : (i & 3) === 1 ? m1 : (i & 3) === 2 ? m2 : m3;
+      frame[dst++] = (data[i++] ?? 0) ^ m;
+    }
+  }
   return frame;
 }
 function closeCode(code: number): boolean {
@@ -66,8 +145,12 @@ export class WebSocket extends EventTarget {
   #protocol = "";
   #binaryType: "blob" | "arraybuffer" = "blob";
   #buffered = 0;
-  #bytes = Buffer.alloc(0);
-  #fragments: Buffer[] = [];
+  #chunks: (Uint8Array | undefined)[] = [];
+  #chunkHead = 0;
+  #chunkOffset = 0;
+  #bufferedBytes = 0;
+  readonly #headerScratch = new Uint8Array(10);
+  #fragments: Uint8Array[] = [];
   #length = 0;
   #opcode = 0;
   #closeSent = false;
@@ -76,6 +159,7 @@ export class WebSocket extends EventTarget {
   #reason = "";
   #abort = new AbortController();
   #sendChain: Promise<void> = Promise.resolve();
+  #pendingAsyncSends = 0;
   #closingTimer: TintTimerHandle | null = null;
   constructor(input: string | URL, protocols: string | readonly string[] = []) {
     super();
@@ -142,7 +226,7 @@ export class WebSocket extends EventTarget {
         return;
       }
       const socket = transport;
-      const head = Buffer.from(rest);
+      const head = rest;
       const fields = response.headers;
       const selected = fields["sec-websocket-protocol"];
       this.#socket = socket;
@@ -166,12 +250,12 @@ export class WebSocket extends EventTarget {
       }
       this.#protocol = typeof selected === "string" ? selected : "";
       socket.on("data", (chunk) => {
-        if (chunk instanceof Uint8Array) this.#receive(Buffer.from(chunk));
+        if (chunk instanceof Uint8Array) this.#receive(chunk);
         else this.#fail();
       });
       this.#state = this.OPEN;
       this.dispatchEvent(new Event("open"));
-      if (head.length !== 0) this.#receive(head);
+      if (head.byteLength !== 0) this.#receive(head);
       socket.resume();
     });
     request.end();
@@ -218,40 +302,65 @@ export class WebSocket extends EventTarget {
   send(data: Payload): void {
     if (this.#state === this.CONNECTING)
       throw new DOMException("WebSocket is connecting", "InvalidStateError");
-    const binary =
-      data instanceof Blob ||
-      data instanceof ArrayBuffer ||
-      ArrayBuffer.isView(data);
-    const payload =
-      data instanceof Blob
-        ? data
-        : data instanceof ArrayBuffer
-          ? new Uint8Array(data.slice(0))
-          : ArrayBuffer.isView(data)
-            ? new Uint8Array(
-                data.buffer,
-                data.byteOffset,
-                data.byteLength,
-              ).slice()
-            : new TextEncoder().encode(String(data));
-    const size = payload instanceof Blob ? payload.size : payload.length;
+    if (data instanceof Blob) {
+      const size = data.size;
+      this.#buffered += size;
+      if (this.#state !== this.OPEN) return;
+      this.#pendingAsyncSends++;
+      this.#sendChain = this.#sendChain
+        .then(async () => {
+          const bytes = await data.bytes();
+          if (this.#socket === null || this.#closeSent) {
+            this.#buffered -= size;
+            return;
+          }
+          this.#socket.write(maskedFrame(2, bytes), () => {
+            this.#buffered -= size;
+          });
+        })
+        .catch(() => this.#fail())
+        .finally(() => {
+          this.#pendingAsyncSends--;
+        });
+      return;
+    }
+    const binary = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+    const raw =
+      data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : new TextEncoder().encode(String(data));
+    const size = raw.byteLength;
     this.#buffered += size;
     if (this.#state !== this.OPEN) return;
+    // Mask synchronously into a fresh frame so we snapshot the caller's bytes
+    // in a single pass without an intermediate copy.
+    const frame = maskedFrame(binary ? 2 : 1, raw);
+    if (this.#pendingAsyncSends === 0) {
+      if (this.#socket === null || this.#closeSent) {
+        this.#buffered -= size;
+        return;
+      }
+      this.#socket.write(frame, () => {
+        this.#buffered -= size;
+      });
+      return;
+    }
     this.#sendChain = this.#sendChain
-      .then(async () => {
-        const bytes = payload instanceof Blob ? await payload.bytes() : payload;
+      .then(() => {
         if (this.#socket === null || this.#closeSent) {
           this.#buffered -= size;
           return;
         }
-        this.#socket.write(maskedFrame(binary ? 2 : 1, bytes), () => {
+        this.#socket.write(frame, () => {
           this.#buffered -= size;
         });
       })
       .catch(() => this.#fail());
   }
   close(code?: number, reason = ""): void {
-    const provided = code === undefined ? undefined : Number(code) & 65535;
+    const provided = code === undefined ? undefined : toClampedUint16(code);
     const text = new TextEncoder().encode(String(reason));
     if (
       provided !== undefined &&
@@ -280,7 +389,8 @@ export class WebSocket extends EventTarget {
       view(payload).setUint16(0, provided);
       payload.set(text, 2);
     }
-    void this.#sendChain.then(() => this.#closeFrame(payload));
+    if (this.#pendingAsyncSends === 0) this.#closeFrame(payload);
+    else void this.#sendChain.then(() => this.#closeFrame(payload));
     this.#closingTimer = setTimeout(() => this.#fail(), 30000);
   }
   #closeFrame(payload: Uint8Array): void {
@@ -302,6 +412,11 @@ export class WebSocket extends EventTarget {
     this.#state = this.CLOSED;
     if (this.#closingTimer !== null) clearTimeout(this.#closingTimer);
     this.#socket = null;
+    this.#chunks.length = 0;
+    this.#chunkHead = 0;
+    this.#chunkOffset = 0;
+    this.#bufferedBytes = 0;
+    this.#fragments.length = 0;
     this.dispatchEvent(
       new CloseEvent("close", {
         code: this.#code,
@@ -310,12 +425,132 @@ export class WebSocket extends EventTarget {
       }),
     );
   }
-  #receive(chunk: Buffer): void {
+  #peekHeader(count: number): Uint8Array {
+    const head = this.#chunks[this.#chunkHead];
+    if (head !== undefined && head.byteLength - this.#chunkOffset >= count)
+      return head.subarray(this.#chunkOffset, this.#chunkOffset + count);
+    const out = this.#headerScratch;
+    let filled = 0;
+    let idx = this.#chunkHead;
+    let off = this.#chunkOffset;
+    while (filled < count && idx < this.#chunks.length) {
+      const part = this.#chunks[idx];
+      if (part === undefined) {
+        idx++;
+        off = 0;
+        continue;
+      }
+      const avail = part.byteLength - off;
+      const take = Math.min(avail, count - filled);
+      for (let i = 0; i < take; i++) out[filled + i] = part[off + i] ?? 0;
+      filled += take;
+      idx++;
+      off = 0;
+    }
+    return out;
+  }
+  #consume(count: number): void {
+    let remaining = count;
+    this.#bufferedBytes -= count;
+    while (remaining > 0 && this.#chunkHead < this.#chunks.length) {
+      const head = this.#chunks[this.#chunkHead];
+      if (head === undefined) {
+        this.#chunkHead++;
+        this.#chunkOffset = 0;
+        continue;
+      }
+      const avail = head.byteLength - this.#chunkOffset;
+      if (remaining < avail) {
+        this.#chunkOffset += remaining;
+        remaining = 0;
+      } else {
+        remaining -= avail;
+        this.#chunks[this.#chunkHead] = undefined;
+        this.#chunkHead++;
+        this.#chunkOffset = 0;
+      }
+    }
+    if (this.#chunkHead >= this.#chunks.length) {
+      this.#chunks.length = 0;
+      this.#chunkHead = 0;
+      this.#chunkOffset = 0;
+    } else if (
+      this.#chunkHead >= 32 &&
+      this.#chunkHead * 2 >= this.#chunks.length
+    ) {
+      this.#chunks = this.#chunks.slice(this.#chunkHead);
+      this.#chunkHead = 0;
+    }
+  }
+  #takePayload(length: number): {
+    readonly data: Uint8Array;
+    readonly owned: boolean;
+  } {
+    if (length === 0) return { data: emptyBytes, owned: false };
+    const head = this.#chunks[this.#chunkHead];
+    if (head !== undefined && head.byteLength - this.#chunkOffset >= length) {
+      const start = this.#chunkOffset;
+      const slice =
+        start === 0 && length === head.byteLength
+          ? head
+          : head.subarray(start, start + length);
+      const owned =
+        start === 0 &&
+        length === head.byteLength &&
+        head.byteOffset === 0 &&
+        head.buffer instanceof ArrayBuffer &&
+        head.buffer.byteLength === length;
+      this.#consume(length);
+      return { data: slice, owned };
+    }
+    const out = Buffer.allocUnsafe(length);
+    let copied = 0;
+    this.#bufferedBytes -= length;
+    while (copied < length && this.#chunkHead < this.#chunks.length) {
+      const part = this.#chunks[this.#chunkHead];
+      if (part === undefined) {
+        this.#chunkHead++;
+        this.#chunkOffset = 0;
+        continue;
+      }
+      const avail = part.byteLength - this.#chunkOffset;
+      const take = Math.min(avail, length - copied);
+      out.set(
+        part.subarray(this.#chunkOffset, this.#chunkOffset + take),
+        copied,
+      );
+      copied += take;
+      if (take < avail) {
+        this.#chunkOffset += take;
+      } else {
+        this.#chunks[this.#chunkHead] = undefined;
+        this.#chunkHead++;
+        this.#chunkOffset = 0;
+      }
+    }
+    if (this.#chunkHead >= this.#chunks.length) {
+      this.#chunks.length = 0;
+      this.#chunkHead = 0;
+      this.#chunkOffset = 0;
+    } else if (
+      this.#chunkHead >= 32 &&
+      this.#chunkHead * 2 >= this.#chunks.length
+    ) {
+      this.#chunks = this.#chunks.slice(this.#chunkHead);
+      this.#chunkHead = 0;
+    }
+    return { data: out, owned: true };
+  }
+  #receive(chunk: Uint8Array): void {
     try {
-      this.#bytes = Buffer.concat([this.#bytes, chunk]);
-      while (this.#bytes.length >= 2 && this.#state !== this.CLOSED) {
-        const first = this.#bytes[0] ?? 0;
-        const second = this.#bytes[1] ?? 0;
+      if (chunk.byteLength !== 0) {
+        this.#chunks.push(chunk);
+        this.#bufferedBytes += chunk.byteLength;
+      }
+      while (this.#bufferedBytes >= 2 && this.#state !== this.CLOSED) {
+        const prefix = this.#peekHeader(2);
+        const first = prefix[0] ?? 0;
+        const second = prefix[1] ?? 0;
         const opcode = first & 15;
         const final = (first & 128) !== 0;
         if ((first & 112) !== 0 || (second & 128) !== 0)
@@ -325,29 +560,43 @@ export class WebSocket extends EventTarget {
         if (opcode >= 8 && (!final || length > 125))
           throw new Error("Invalid control frame");
         if (length === 126) {
-          if (this.#bytes.length < 4) return;
-          length = view(this.#bytes).getUint16(2);
+          if (this.#bufferedBytes < 4) return;
+          const hdr = this.#peekHeader(4);
+          length = ((hdr[2] ?? 0) << 8) | (hdr[3] ?? 0);
           if (length < 126) throw new Error("Invalid WebSocket length");
           offset = 4;
         } else if (length === 127) {
-          if (this.#bytes.length < 10) return;
-          if (view(this.#bytes).getUint32(2) !== 0)
+          if (this.#bufferedBytes < 10) return;
+          const hdr = this.#peekHeader(10);
+          if (
+            (hdr[2] ?? 0) !== 0 ||
+            (hdr[3] ?? 0) !== 0 ||
+            (hdr[4] ?? 0) !== 0 ||
+            (hdr[5] ?? 0) !== 0
+          )
             throw new Error("WebSocket payload too large");
-          length = view(this.#bytes).getUint32(6);
+          length =
+            (((hdr[6] ?? 0) << 24) >>> 0) +
+            (((hdr[7] ?? 0) << 16) | ((hdr[8] ?? 0) << 8) | (hdr[9] ?? 0));
           if (length < 65536) throw new Error("Invalid WebSocket length");
           offset = 10;
         }
         if (length > maxPayload) throw new Error("WebSocket payload too large");
-        if (this.#bytes.length < offset + length) return;
-        const payload = this.#bytes.subarray(offset, offset + length);
-        this.#bytes = this.#bytes.subarray(offset + length);
-        this.#frame(opcode, final, payload);
+        if (this.#bufferedBytes < offset + length) return;
+        this.#consume(offset);
+        const { data: payload, owned } = this.#takePayload(length);
+        this.#frame(opcode, final, payload, owned);
       }
     } catch {
       this.#fail();
     }
   }
-  #frame(opcode: number, final: boolean, payload: Buffer): void {
+  #frame(
+    opcode: number,
+    final: boolean,
+    payload: Uint8Array,
+    owned: boolean,
+  ): void {
     if (opcode === 8) {
       if (payload.length === 1) throw new Error("Invalid close payload");
       const code = payload.length === 0 ? 1005 : view(payload).getUint16(0);
@@ -375,9 +624,30 @@ export class WebSocket extends EventTarget {
     this.#length += payload.length;
     if (this.#length > maxPayload)
       throw new Error("WebSocket message too large");
+    if (final && this.#fragments.length === 0) {
+      const kind = this.#opcode;
+      this.#opcode = 0;
+      this.#length = 0;
+      const data =
+        kind === 1
+          ? new TextDecoder("utf-8", { fatal: true }).decode(payload)
+          : this.#binaryType === "blob"
+            ? new Blob([payload])
+            : owned &&
+                payload.buffer instanceof ArrayBuffer &&
+                payload.byteOffset === 0 &&
+                payload.byteLength === payload.buffer.byteLength
+              ? payload.buffer
+              : payload.slice().buffer;
+      this.dispatchEvent(
+        new MessageEvent("message", { data, origin: this.#origin }),
+      );
+      return;
+    }
     this.#fragments.push(payload);
     if (!final) return;
-    const bytes = Buffer.concat(this.#fragments);
+    const total = this.#length;
+    const bytes = Buffer.concat(this.#fragments, total);
     const kind = this.#opcode;
     this.#opcode = 0;
     this.#length = 0;
@@ -387,9 +657,19 @@ export class WebSocket extends EventTarget {
         ? new TextDecoder("utf-8", { fatal: true }).decode(bytes)
         : this.#binaryType === "blob"
           ? new Blob([bytes])
-          : new Uint8Array(bytes).buffer;
+          : bytes.buffer instanceof ArrayBuffer &&
+              bytes.byteOffset === 0 &&
+              bytes.byteLength === bytes.buffer.byteLength
+            ? bytes.buffer
+            : bytes.slice().buffer;
     this.dispatchEvent(
       new MessageEvent("message", { data, origin: this.#origin }),
     );
   }
 }
+Object.defineProperty(WebSocket.prototype, Symbol.toStringTag, {
+  value: "WebSocket",
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});

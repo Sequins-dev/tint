@@ -41,6 +41,26 @@ interface QueueEntry<T> {
   readonly value: T;
   readonly size: number;
 }
+interface ReadRequest<T> {
+  readonly reader: ReadableStreamDefaultReader<T>;
+  readonly resolve: (result: StreamRead<T>) => void;
+  readonly reject: (error: unknown) => void;
+}
+interface WriteRequest<T> {
+  readonly chunk: T | undefined;
+  readonly size: number;
+  readonly resolve: (() => void) | undefined;
+  readonly reject: ((error: unknown) => void) | undefined;
+}
+const resolvedVoid: Promise<void> = Promise.resolve();
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  if (
+    value === null ||
+    (typeof value !== "object" && typeof value !== "function")
+  )
+    return false;
+  return typeof Reflect.get(value, "then") === "function";
+}
 
 export interface UnderlyingSource<T> {
   readonly start?: (controller: ReadableStreamDefaultController<T>) => unknown;
@@ -83,11 +103,11 @@ export class ReadableStream<T = unknown> {
   readonly #mark: number;
   readonly #queue: (QueueEntry<T> | undefined)[] = [];
   #queueHead = 0;
-  readonly #change = new StreamChange();
+  readonly #pendingReads: (ReadRequest<T> | undefined)[] = [];
+  #pendingHead = 0;
   readonly #closed = deferred();
   readonly #controller: ReadableStreamDefaultController<T>;
   #length = 0;
-  #pending = 0;
   #state: "readable" | "closed" | "errored" = "readable";
   #reason: unknown;
   #reader: ReadableStreamDefaultReader<T> | undefined;
@@ -174,7 +194,7 @@ export class ReadableStream<T = unknown> {
   release(reader: ReadableStreamDefaultReader<T>): void {
     if (this.#reader === reader) {
       this.#reader = undefined;
-      this.#change.notify();
+      this.#rejectPendingReads(new TypeError("Reader was released"));
     }
   }
   desiredSize(): number | null {
@@ -183,6 +203,38 @@ export class ReadableStream<T = unknown> {
   }
   #queueLength(): number {
     return this.#queue.length - this.#queueHead;
+  }
+  #pendingCount(): number {
+    return this.#pendingReads.length - this.#pendingHead;
+  }
+  #shiftPendingRead(): ReadRequest<T> | undefined {
+    if (this.#pendingHead >= this.#pendingReads.length) return undefined;
+    const req = this.#pendingReads[this.#pendingHead];
+    this.#pendingReads[this.#pendingHead] = undefined;
+    this.#pendingHead++;
+    if (this.#pendingHead >= this.#pendingReads.length) {
+      this.#pendingReads.length = 0;
+      this.#pendingHead = 0;
+    } else if (
+      this.#pendingHead >= 64 &&
+      this.#pendingHead * 2 >= this.#pendingReads.length
+    ) {
+      this.#pendingReads.splice(0, this.#pendingHead);
+      this.#pendingHead = 0;
+    }
+    return req;
+  }
+  #resolvePendingReadsDone(): void {
+    while (this.#pendingHead < this.#pendingReads.length) {
+      const req = this.#shiftPendingRead();
+      req?.resolve({ value: undefined, done: true });
+    }
+  }
+  #rejectPendingReads(error: unknown): void {
+    while (this.#pendingHead < this.#pendingReads.length) {
+      const req = this.#shiftPendingRead();
+      req?.reject(error);
+    }
   }
   #queueShift(): QueueEntry<T> | undefined {
     if (this.#queueHead >= this.#queue.length) return undefined;
@@ -206,46 +258,63 @@ export class ReadableStream<T = unknown> {
     this.#queueHead = 0;
   }
   #pull(): void {
-    if (
-      !this.#started ||
-      this.#closing ||
-      this.#state !== "readable" ||
-      (this.#pending <= this.#queueLength() && this.#length >= this.#mark) ||
-      this.#source.pull === undefined
-    )
-      return;
     if (this.#pulling) {
       this.#pullAgain = true;
       return;
     }
-    this.#pulling = true;
-    let result: unknown;
-    try {
-      result = this.#source.pull(this.#controller);
-    } catch (error) {
-      this.errorSource(error);
+    for (;;) {
+      if (
+        !this.#started ||
+        this.#closing ||
+        this.#state !== "readable" ||
+        (this.#pendingCount() === 0 && this.#length >= this.#mark) ||
+        this.#source.pull === undefined
+      )
+        return;
+      this.#pulling = true;
+      let result: unknown;
+      try {
+        result = this.#source.pull(this.#controller);
+      } catch (error) {
+        this.#pulling = false;
+        this.errorSource(error);
+        return;
+      }
+      if (!isThenable(result)) {
+        this.#pulling = false;
+        if (!this.#pullAgain) return;
+        this.#pullAgain = false;
+        continue;
+      }
+      void Promise.resolve(result).then(
+        (): void => {
+          this.#pulling = false;
+          if (this.#pullAgain) {
+            this.#pullAgain = false;
+            this.#pull();
+          }
+        },
+        (error: unknown): void => {
+          this.#pulling = false;
+          this.errorSource(error);
+        },
+      );
       return;
     }
-    void Promise.resolve(result).then(
-      (): void => {
-        this.#pulling = false;
-        if (this.#pullAgain) {
-          this.#pullAgain = false;
-          this.#pull();
-        }
-      },
-      (error: unknown): void => this.errorSource(error),
-    );
   }
   enqueue(chunk: T): void {
     if (this.#closing || this.#state !== "readable")
       throw new TypeError("ReadableStream cannot enqueue");
+    const waiter = this.#shiftPendingRead();
+    if (waiter !== undefined) {
+      waiter.resolve({ value: chunk, done: false });
+      this.#pull();
+      return;
+    }
     try {
-      const size =
-        this.#pending > this.#queueLength() ? 0 : sizeOf(chunk, this.#strategy);
+      const size = sizeOf(chunk, this.#strategy);
       this.#queue.push({ value: chunk, size });
       this.#length += size;
-      this.#change.notify();
       this.#pull();
     } catch (error) {
       this.errorSource(error);
@@ -262,7 +331,7 @@ export class ReadableStream<T = unknown> {
     if (!this.#closing || this.#queueLength() !== 0) return;
     this.#state = "closed";
     this.#closed.resolve();
-    this.#change.notify();
+    this.#resolvePendingReadsDone();
   }
   errorSource(error: unknown): void {
     if (this.#state !== "readable") return;
@@ -271,32 +340,38 @@ export class ReadableStream<T = unknown> {
     this.#queueClear();
     this.#length = 0;
     this.#closed.reject(error);
-    this.#change.notify();
+    this.#rejectPendingReads(error);
   }
-  async readFor(
+  _tryReadSync(
     reader: ReadableStreamDefaultReader<T>,
-  ): Promise<StreamRead<T>> {
+  ): { readonly value: T } | undefined {
+    if (this.#reader !== reader || this.#state === "errored") return undefined;
+    const entry = this.#queueShift();
+    if (entry === undefined) return undefined;
     disturbReadableStream(this);
-    this.#pending++;
-    try {
-      for (;;) {
-        if (this.#reader !== reader) throw new TypeError("Reader was released");
-        if (this.#state === "errored") throw this.#reason;
-        const entry = this.#queueShift();
-        if (entry !== undefined) {
-          this.#length -= entry.size;
-          this.#closeIfDrained();
-          return { value: entry.value, done: false };
-        }
-        if (this.#state === "closed") return { value: undefined, done: true };
-        const changed = this.#change.wait();
-        this.#pull();
-        await changed;
-      }
-    } finally {
-      this.#pending--;
+    this.#length -= entry.size;
+    this.#closeIfDrained();
+    this.#pull();
+    return { value: entry.value };
+  }
+  readFor(reader: ReadableStreamDefaultReader<T>): Promise<StreamRead<T>> {
+    disturbReadableStream(this);
+    if (this.#reader !== reader)
+      return Promise.reject(new TypeError("Reader was released"));
+    if (this.#state === "errored") return Promise.reject(this.#reason);
+    const entry = this.#queueShift();
+    if (entry !== undefined) {
+      this.#length -= entry.size;
+      this.#closeIfDrained();
       this.#pull();
+      return Promise.resolve({ value: entry.value, done: false });
     }
+    if (this.#state === "closed")
+      return Promise.resolve({ value: undefined, done: true });
+    return new Promise<StreamRead<T>>((resolve, reject) => {
+      this.#pendingReads.push({ reader, resolve, reject });
+      this.#pull();
+    });
   }
   async cancel(reason?: unknown): Promise<void> {
     if (this.locked) throw new TypeError("ReadableStream is locked");
@@ -405,8 +480,8 @@ export class ReadableStream<T = unknown> {
     const done = deferred();
     let shuttingDown = false;
     let sourceClosed = false;
-    let currentRead: Promise<void> | undefined;
-    let currentWrite: Promise<void> = Promise.resolve();
+    let reading = false;
+    let onReadDone: (() => void) | undefined;
     let subscription: Record<symbol, () => void> | undefined;
     const finalize = (isError: boolean, error?: unknown): void => {
       subscription?.[Symbol.dispose]?.();
@@ -417,7 +492,9 @@ export class ReadableStream<T = unknown> {
       else done.resolve();
     };
     const waitForWrite = (): Promise<void> =>
-      destination._state() === "writable" ? currentWrite : Promise.resolve();
+      destination._state() === "writable"
+        ? destination._waitIdle()
+        : resolvedVoid;
     const shutdownWithAction = (
       action: () => Promise<void>,
       originalIsError: boolean,
@@ -444,13 +521,11 @@ export class ReadableStream<T = unknown> {
         actions.push(() =>
           destination._state() === "writable"
             ? writer.abort(error)
-            : Promise.resolve(),
+            : resolvedVoid,
         );
       if (!preventCancel)
         actions.push(() =>
-          this._state() === "readable"
-            ? reader.cancel(error)
-            : Promise.resolve(),
+          this._state() === "readable" ? reader.cancel(error) : resolvedVoid,
         );
       shutdownWithAction(
         () => Promise.all(actions.map((run) => run())).then(() => {}),
@@ -481,7 +556,7 @@ export class ReadableStream<T = unknown> {
         if (!preventClose) shutdownWithAction(() => writer.close(), false);
         else shutdown(false);
       };
-      if (currentRead !== undefined) void currentRead.then(finish);
+      if (reading) onReadDone = finish;
       else finish();
     };
     const onDestClosed = (): void => {
@@ -505,32 +580,57 @@ export class ReadableStream<T = unknown> {
 
     const pump = async (): Promise<void> => {
       while (!shuttingDown && !sourceClosed) {
-        try {
-          await writer.ready;
-        } catch {
-          return;
+        if (destination._isPressured()) {
+          try {
+            await writer.ready;
+          } catch {
+            return;
+          }
+          if (shuttingDown || sourceClosed) return;
+        }
+        let batched = 0;
+        while (
+          !shuttingDown &&
+          !sourceClosed &&
+          !destination._isPressured() &&
+          batched < 64
+        ) {
+          const syncChunk = this._tryReadSync(reader);
+          if (syncChunk === undefined) break;
+          destination._writeFromPipe(syncChunk.value);
+          batched++;
         }
         if (shuttingDown || sourceClosed) return;
-        const readCycle = deferred();
-        currentRead = readCycle.promise;
+        if (destination._isPressured()) continue;
+        if (batched >= 64) {
+          await resolvedVoid;
+          continue;
+        }
+        reading = true;
         let result: StreamRead<T>;
         try {
           result = await reader.read();
         } catch {
-          currentRead = undefined;
-          readCycle.resolve();
+          reading = false;
+          const finish = onReadDone;
+          onReadDone = undefined;
+          finish?.();
           return;
         }
         if (shuttingDown || result.done) {
-          currentRead = undefined;
-          readCycle.resolve();
+          reading = false;
+          const finish = onReadDone;
+          onReadDone = undefined;
+          finish?.();
           return;
         }
-        const write = writer.write(result.value);
-        currentWrite = write.catch(() => {});
-        void write.catch(() => {});
-        currentRead = undefined;
-        readCycle.resolve();
+        destination._writeFromPipe(result.value);
+        reading = false;
+        if (onReadDone !== undefined) {
+          const finish = onReadDone;
+          onReadDone = undefined;
+          finish();
+        }
       }
     };
     if (!shuttingDown && !sourceClosed) void pump();
@@ -549,9 +649,10 @@ export class ReadableStreamDefaultReader<T = unknown> {
   get closed(): Promise<void> {
     return this.#closed.promise;
   }
-  async read(): Promise<StreamRead<T>> {
+  read(): Promise<StreamRead<T>> {
     const stream = this.#stream;
-    if (stream === undefined) throw new TypeError("Reader was released");
+    if (stream === undefined)
+      return Promise.reject(new TypeError("Reader was released"));
     return stream.readFor(this);
   }
   async cancel(reason?: unknown): Promise<void> {
@@ -604,7 +705,14 @@ export class WritableStream<T = unknown> {
   readonly #mark: number;
   readonly #closed = deferred();
   #ready = deferred();
-  #chain: Promise<void>;
+  readonly #writeQueue: (WriteRequest<T> | undefined)[] = [];
+  #writeHead = 0;
+  readonly #drainWaiters: (() => void)[] = [];
+  #started = false;
+  #inFlight = false;
+  #closePending: Deferred | undefined;
+  #abortPending:
+    { readonly reason: unknown; readonly deferred: Deferred } | undefined;
   #writer: WritableStreamDefaultWriter<T> | undefined;
   #state: "writable" | "closing" | "closed" | "errored" = "writable";
   #reason: unknown;
@@ -617,9 +725,16 @@ export class WritableStream<T = unknown> {
     this.#controller = new WritableStreamDefaultController<T>(this);
     this.#pressured = this.#mark === 0;
     if (!this.#pressured) this.#ready.resolve();
-    this.#chain = Promise.resolve(sink.start?.(this.#controller)).then(
-      (): void => {},
-      (error: unknown): void => this.errorSink(error),
+    void Promise.resolve(sink.start?.(this.#controller)).then(
+      (): void => {
+        this.#started = true;
+        this.#advance();
+      },
+      (error: unknown): void => {
+        this.#started = true;
+        this.errorSink(error);
+        this.#advance();
+      },
     );
   }
   _state(): "writable" | "closing" | "closed" | "errored" {
@@ -627,6 +742,16 @@ export class WritableStream<T = unknown> {
   }
   _reason(): unknown {
     return this.#reason;
+  }
+  _isPressured(): boolean {
+    return this.#pressured;
+  }
+  _waitIdle(): Promise<void> {
+    if (!this.#inFlight && this.#writeHead >= this.#writeQueue.length)
+      return resolvedVoid;
+    return new Promise<void>((resolve) => {
+      this.#drainWaiters.push(resolve);
+    });
   }
   get locked(): boolean {
     return this.#writer !== undefined;
@@ -651,6 +776,190 @@ export class WritableStream<T = unknown> {
     if (this.#state === "errored") return null;
     return this.#state === "closed" ? 0 : this.#mark - this.#length;
   }
+  #shiftWrite(): WriteRequest<T> | undefined {
+    if (this.#writeHead >= this.#writeQueue.length) return undefined;
+    const req = this.#writeQueue[this.#writeHead];
+    this.#writeQueue[this.#writeHead] = undefined;
+    this.#writeHead++;
+    if (this.#writeHead >= this.#writeQueue.length) {
+      this.#writeQueue.length = 0;
+      this.#writeHead = 0;
+    } else if (
+      this.#writeHead >= 64 &&
+      this.#writeHead * 2 >= this.#writeQueue.length
+    ) {
+      this.#writeQueue.splice(0, this.#writeHead);
+      this.#writeHead = 0;
+    }
+    return req;
+  }
+  #failQueuedWrites(error: unknown): void {
+    while (this.#writeHead < this.#writeQueue.length) {
+      const req = this.#shiftWrite();
+      if (req !== undefined) {
+        this.#length -= req.size;
+        req.reject?.(error);
+      }
+    }
+  }
+  #notifyDrained(): void {
+    if (this.#drainWaiters.length === 0) return;
+    const waiters = this.#drainWaiters.slice();
+    this.#drainWaiters.length = 0;
+    for (const wake of waiters) wake();
+  }
+  #completeWriteOk(req: WriteRequest<T>): void {
+    this.#length -= req.size;
+    if (
+      this.#pressured &&
+      this.#length < this.#mark &&
+      this.#state === "writable"
+    ) {
+      this.#pressured = false;
+      this.#ready.resolve();
+    }
+    req.resolve?.();
+  }
+  #completeWriteError(req: WriteRequest<T>, error: unknown): void {
+    this.#length -= req.size;
+    this.errorSink(error);
+    req.reject?.(error);
+    this.#failQueuedWrites(this.#reason);
+    if (this.#closePending !== undefined) {
+      const pending = this.#closePending;
+      this.#closePending = undefined;
+      pending.reject(this.#reason);
+    }
+    this.#notifyDrained();
+  }
+  #finishClose(closeDef: Deferred): void {
+    if (this.#state === "errored") {
+      closeDef.reject(this.#reason);
+      this.#notifyDrained();
+      return;
+    }
+    this.#inFlight = true;
+    let result: unknown;
+    try {
+      result = this.#sink.close?.();
+    } catch (error) {
+      this.#inFlight = false;
+      this.errorSink(error);
+      closeDef.reject(error);
+      this.#notifyDrained();
+      return;
+    }
+    const done = (): void => {
+      this.#inFlight = false;
+      if (this.#state === "errored") {
+        closeDef.reject(this.#reason);
+      } else {
+        this.#state = "closed";
+        this.#closed.resolve();
+        closeDef.resolve();
+      }
+      this.#notifyDrained();
+      this.#advance();
+    };
+    const fail = (error: unknown): void => {
+      this.#inFlight = false;
+      this.errorSink(error);
+      closeDef.reject(error);
+      this.#notifyDrained();
+      this.#advance();
+    };
+    if (isThenable(result)) void Promise.resolve(result).then(done, fail);
+    else done();
+  }
+  #finishAbort(reason: unknown, abortDef: Deferred): void {
+    this.#inFlight = true;
+    let result: unknown;
+    try {
+      result = this.#sink.abort?.(reason);
+    } catch (error) {
+      this.#inFlight = false;
+      abortDef.reject(error);
+      this.#notifyDrained();
+      return;
+    }
+    const done = (): void => {
+      this.#inFlight = false;
+      abortDef.resolve();
+      this.#notifyDrained();
+    };
+    const fail = (error: unknown): void => {
+      this.#inFlight = false;
+      abortDef.reject(error);
+      this.#notifyDrained();
+    };
+    if (isThenable(result)) void Promise.resolve(result).then(done, fail);
+    else done();
+  }
+  #advance(): void {
+    if (!this.#started || this.#inFlight) return;
+    for (;;) {
+      if (this.#abortPending !== undefined) {
+        const pending = this.#abortPending;
+        this.#abortPending = undefined;
+        this.#finishAbort(pending.reason, pending.deferred);
+        return;
+      }
+      if (this.#state === "errored") {
+        this.#failQueuedWrites(this.#reason);
+        if (this.#closePending !== undefined) {
+          const pending = this.#closePending;
+          this.#closePending = undefined;
+          pending.reject(this.#reason);
+        }
+        this.#notifyDrained();
+        return;
+      }
+      const req = this.#shiftWrite();
+      if (req === undefined) {
+        if (this.#closePending !== undefined) {
+          const closeDef = this.#closePending;
+          this.#closePending = undefined;
+          this.#finishClose(closeDef);
+          return;
+        }
+        this.#notifyDrained();
+        return;
+      }
+      this.#inFlight = true;
+      let result: unknown;
+      try {
+        // An omitted write argument is delivered to the underlying sink.
+        result =
+          this.#sink.write === undefined
+            ? undefined
+            : Reflect.apply(this.#sink.write, this.#sink, [
+                req.chunk,
+                this.#controller,
+              ]);
+      } catch (error) {
+        this.#inFlight = false;
+        this.#completeWriteError(req, error);
+        continue;
+      }
+      if (isThenable(result)) {
+        void Promise.resolve(result).then(
+          (): void => {
+            this.#inFlight = false;
+            this.#completeWriteOk(req);
+            this.#advance();
+          },
+          (error: unknown): void => {
+            this.#inFlight = false;
+            this.#completeWriteError(req, error);
+            this.#advance();
+          },
+        );
+        return;
+      }
+      this.#inFlight = false;
+      this.#completeWriteOk(req);
+    }
+  }
   errorSink(error: unknown): void {
     if (this.#state === "errored" || this.#state === "closed") return;
     this.#state = "errored";
@@ -658,85 +967,105 @@ export class WritableStream<T = unknown> {
     this.#closed.reject(error);
     if (!this.#pressured) this.#ready = deferred();
     this.#ready.reject(error);
+    this.#failQueuedWrites(error);
+    if (!this.#inFlight) this.#notifyDrained();
   }
-  async writeSink(chunk: T | undefined): Promise<void> {
-    if (this.#state === "errored") throw this.#reason;
-    if (this.#state !== "writable")
-      throw new TypeError("WritableStream is closing");
+  _writeFromPipe(chunk: T | undefined): void {
+    if (this.#state !== "writable") return;
     let size: number;
     try {
       size = sizeOf(chunk, this.#strategy);
     } catch (error) {
       this.errorSink(error);
-      throw error;
+      return;
     }
     this.#length += size;
     if (!this.#pressured && this.#length >= this.#mark) {
       this.#pressured = true;
       this.#ready = deferred();
     }
-    const write = this.#chain.then(async () => {
-      if (this.#state === "errored") throw this.#reason;
-      try {
-        // An omitted write argument is delivered to the underlying sink.
-        if (this.#sink.write !== undefined)
-          await Reflect.apply(this.#sink.write, this.#sink, [
-            chunk,
-            this.#controller,
-          ]);
-      } catch (error) {
-        this.errorSink(error);
-        throw error;
-      } finally {
-        this.#length -= size;
-        if (
-          this.#pressured &&
-          this.#length < this.#mark &&
-          this.#state === "writable"
-        ) {
-          this.#pressured = false;
-          this.#ready.resolve();
-        }
-      }
+    this.#writeQueue.push({
+      chunk,
+      size,
+      resolve: undefined,
+      reject: undefined,
     });
-    this.#chain = write.catch(() => {});
-    await write;
+    this.#advance();
   }
-  async close(): Promise<void> {
-    if (this.locked) throw new TypeError("WritableStream is locked");
-    await this.closeSink();
-  }
-  async closeSink(): Promise<void> {
-    if (this.#state === "errored") throw this.#reason;
+  writeSink(chunk: T | undefined): Promise<void> {
+    if (this.#state === "errored") return Promise.reject(this.#reason);
     if (this.#state !== "writable")
-      throw new TypeError("WritableStream is closing");
-    this.#state = "closing";
-    this.#ready.resolve();
-    await this.#chain;
-    if (this.#closedStateIsError()) throw this.#reason;
+      return Promise.reject(new TypeError("WritableStream is closing"));
+    let size: number;
     try {
-      await this.#sink.close?.();
-      if (this.#closedStateIsError()) throw this.#reason;
-      this.#state = "closed";
-      this.#closed.resolve();
+      size = sizeOf(chunk, this.#strategy);
     } catch (error) {
       this.errorSink(error);
-      throw error;
+      return Promise.reject(error);
     }
+    this.#length += size;
+    if (!this.#pressured && this.#length >= this.#mark) {
+      this.#pressured = true;
+      this.#ready = deferred();
+    }
+    let settled = false;
+    let failed = false;
+    let failReason: unknown;
+    let resolvePromise: (() => void) | undefined;
+    let rejectPromise: ((error: unknown) => void) | undefined;
+    this.#writeQueue.push({
+      chunk,
+      size,
+      resolve: (): void => {
+        if (resolvePromise !== undefined) resolvePromise();
+        else settled = true;
+      },
+      reject: (error: unknown): void => {
+        if (rejectPromise !== undefined) rejectPromise(error);
+        else {
+          settled = true;
+          failed = true;
+          failReason = error;
+        }
+      },
+    });
+    this.#advance();
+    if (settled) return failed ? Promise.reject(failReason) : resolvedVoid;
+    return new Promise<void>((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
   }
-  #closedStateIsError(): boolean {
-    return this.#state === "errored";
+  close(): Promise<void> {
+    if (this.locked)
+      return Promise.reject(new TypeError("WritableStream is locked"));
+    return this.closeSink();
   }
-  async abort(reason?: unknown): Promise<void> {
-    if (this.locked) throw new TypeError("WritableStream is locked");
-    await this.abortSink(reason);
+  closeSink(): Promise<void> {
+    if (this.#state === "errored") return Promise.reject(this.#reason);
+    if (this.#state !== "writable")
+      return Promise.reject(new TypeError("WritableStream is closing"));
+    this.#state = "closing";
+    this.#ready.resolve();
+    const closeDef = deferred();
+    this.#closePending = closeDef;
+    this.#advance();
+    return closeDef.promise;
   }
-  async abortSink(reason: unknown): Promise<void> {
-    if (this.#state === "closed" || this.#state === "errored") return;
+  abort(reason?: unknown): Promise<void> {
+    if (this.locked)
+      return Promise.reject(new TypeError("WritableStream is locked"));
+    return this.abortSink(reason);
+  }
+  abortSink(reason: unknown): Promise<void> {
+    if (this.#state === "closed" || this.#state === "errored")
+      return resolvedVoid;
     this.#controller.interrupt(reason);
     this.errorSink(reason);
-    await this.#chain;
-    await this.#sink.abort?.(reason);
+    const abortDef = deferred();
+    this.#abortPending = { reason, deferred: abortDef };
+    this.#advance();
+    return abortDef.promise;
   }
 }
 export class WritableStreamDefaultWriter<T = unknown> {
@@ -757,17 +1086,20 @@ export class WritableStreamDefaultWriter<T = unknown> {
     if (stream === undefined) throw new TypeError("Writer was released");
     return stream.desired;
   }
-  async write(chunk?: T): Promise<void> {
-    if (this.#stream === undefined) throw new TypeError("Writer was released");
-    await this.#stream.writeSink(chunk);
+  write(chunk?: T): Promise<void> {
+    if (this.#stream === undefined)
+      return Promise.reject(new TypeError("Writer was released"));
+    return this.#stream.writeSink(chunk);
   }
-  async close(): Promise<void> {
-    if (this.#stream === undefined) throw new TypeError("Writer was released");
-    await this.#stream.closeSink();
+  close(): Promise<void> {
+    if (this.#stream === undefined)
+      return Promise.reject(new TypeError("Writer was released"));
+    return this.#stream.closeSink();
   }
-  async abort(reason?: unknown): Promise<void> {
-    if (this.#stream === undefined) throw new TypeError("Writer was released");
-    await this.#stream.abortSink(reason);
+  abort(reason?: unknown): Promise<void> {
+    if (this.#stream === undefined)
+      return Promise.reject(new TypeError("Writer was released"));
+    return this.#stream.abortSink(reason);
   }
   releaseLock(): void {
     if (this.#stream === undefined) return;
@@ -905,24 +1237,43 @@ export class TransformStream<I = unknown, O = I> {
           );
           return transformer.start?.(controller);
         },
-        async write(chunk): Promise<void> {
-          while (
-            !demanded &&
-            !failed &&
-            !terminated &&
-            (readable.desiredSize ?? 0) <= 0
+        write(chunk): unknown {
+          const runTransform = (): unknown => {
+            if (failed || terminated) throw reason;
+            demanded = false;
+            try {
+              if (transformer.transform === undefined) {
+                Reflect.apply(controller.enqueue, controller, [chunk]);
+                return undefined;
+              }
+              const res = transformer.transform(chunk, controller);
+              if (!isThenable(res)) return undefined;
+              return Promise.resolve(res).catch((error: unknown) => {
+                fail(error);
+                throw error;
+              });
+            } catch (error) {
+              fail(error);
+              throw error;
+            }
+          };
+          if (
+            demanded ||
+            failed ||
+            terminated ||
+            (readable.desiredSize ?? 0) > 0
           )
-            await changed.wait();
-          if (failed || terminated) throw reason;
-          demanded = false;
-          try {
-            if (transformer.transform === undefined)
-              Reflect.apply(controller.enqueue, controller, [chunk]);
-            else await transformer.transform(chunk, controller);
-          } catch (error) {
-            fail(error);
-            throw error;
-          }
+            return runTransform();
+          return (async (): Promise<void> => {
+            while (
+              !demanded &&
+              !failed &&
+              !terminated &&
+              (readable.desiredSize ?? 0) <= 0
+            )
+              await changed.wait();
+            await runTransform();
+          })();
         },
         async close(): Promise<void> {
           try {
