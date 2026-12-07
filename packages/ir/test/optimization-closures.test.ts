@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { verify, type FunctionIR, type ModuleIR } from "@tint/ir/scalar";
+import {
+  verify,
+  type FunctionIR,
+  type Instruction,
+  type ModuleIR,
+} from "@tint/ir/scalar";
 import {
   devirtualizeClosureCalls,
   optimizeModule,
@@ -2713,5 +2718,598 @@ test("cross-epoch slot-fact cache invalidates on environment change with same ta
   assert.equal(
     devirtualizeClosureCalls(zeroInput, zeroRes.visited - 1, true),
     undefined,
+  );
+});
+
+/** Builds a module with a non-inlinable higher-order loop helper `foldBig(n, cb)`
+ * called with 3 distinct lambdas (optionally with captured environments, exported,
+ * escaping via `function-new`, or an extra unknown call site). */
+function closureSpecModule(
+  options: {
+    readonly exportedCallee?: boolean;
+    readonly escapeCallee?: boolean;
+    readonly withEnv?: boolean;
+    readonly unknownCaller?: boolean;
+    readonly selfRecursive?: "unchanged" | "changed";
+  } = {},
+): ModuleIR {
+  const makeEnvLambda = (id: number, name: string, mul: number): FunctionIR =>
+    options.withEnv === true
+      ? {
+          id,
+          name,
+          exported: false,
+          parameters: [0, 1],
+          slots: ["number", "number", "number"],
+          returnType: "number",
+          closureEnvironment: 0,
+          entry: 0,
+          blocks: [
+            {
+              id: 0,
+              instructions: [{ kind: "closure-environment", id: 0, ...span }],
+              terminator: {
+                kind: "record",
+                object: 0,
+                record: 0,
+                field: 0,
+                operation: "read",
+                slot: 2,
+                consequent: 1,
+                alternate: 2,
+                ...span,
+              },
+            },
+            {
+              id: 1,
+              instructions: [
+                { kind: "load", id: 1, slot: 0, ...span },
+                { kind: "load", id: 2, slot: 1, ...span },
+                { kind: "load", id: 3, slot: 2, ...span },
+                { kind: "constant", id: 4, value: mul, ...span },
+                {
+                  kind: "binary",
+                  id: 5,
+                  operator: "*",
+                  left: 2,
+                  right: 4,
+                  ...span,
+                },
+                {
+                  kind: "binary",
+                  id: 6,
+                  operator: "+",
+                  left: 1,
+                  right: 5,
+                  ...span,
+                },
+                {
+                  kind: "binary",
+                  id: 7,
+                  operator: "+",
+                  left: 6,
+                  right: 3,
+                  ...span,
+                },
+              ],
+              terminator: { kind: "return", value: 7, ...span },
+            },
+            { id: 2, instructions: [], terminator: { kind: "trap", ...span } },
+          ],
+        }
+      : {
+          id,
+          name,
+          exported: false,
+          parameters: [0, 1],
+          slots: ["number", "number"],
+          returnType: "number",
+          entry: 0,
+          blocks: [
+            {
+              id: 0,
+              instructions: [
+                { kind: "load", id: 0, slot: 0, ...span },
+                { kind: "load", id: 1, slot: 1, ...span },
+                { kind: "constant", id: 2, value: mul, ...span },
+                {
+                  kind: "binary",
+                  id: 3,
+                  operator: "*",
+                  left: 1,
+                  right: 2,
+                  ...span,
+                },
+                {
+                  kind: "binary",
+                  id: 4,
+                  operator: "+",
+                  left: 0,
+                  right: 3,
+                  ...span,
+                },
+              ],
+              terminator: { kind: "return", value: 4, ...span },
+            },
+          ],
+        };
+
+  const cb0 = makeEnvLambda(0, "cb0", 1);
+  const cb1 = makeEnvLambda(1, "cb1", 2);
+  const cb2 = makeEnvLambda(2, "cb2", 3);
+
+  // Callee (id 3): either loop-based foldBig (with >64 instructions so the
+  // inliner does not inline foldBig itself) or a self-recursive helper.
+  let callee: FunctionIR;
+  if (options.selfRecursive !== undefined) {
+    // foldRec(n, cb): if (n <= 0) return 0; return cb(foldRec(n - 1, nextCb), n)
+    const isUnchanged = options.selfRecursive === "unchanged";
+    callee = {
+      id: 3,
+      name: "foldRec",
+      exported: options.exportedCallee === true,
+      parameters: [0, 1],
+      slots: ["number", "reference"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "load", id: 0, slot: 0, ...span },
+            { kind: "constant", id: 1, value: 0, ...span },
+            {
+              kind: "binary",
+              id: 2,
+              operator: "<=",
+              left: 0,
+              right: 1,
+              ...span,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 2,
+            consequent: 1,
+            alternate: 2,
+            ...span,
+          },
+        },
+        {
+          id: 1,
+          instructions: [{ kind: "constant", id: 3, value: 0, ...span }],
+          terminator: { kind: "return", value: 3, ...span },
+        },
+        {
+          id: 2,
+          instructions: [
+            { kind: "load", id: 4, slot: 0, ...span },
+            { kind: "constant", id: 5, value: 1, ...span },
+            {
+              kind: "binary",
+              id: 6,
+              operator: "-",
+              left: 4,
+              right: 5,
+              ...span,
+            },
+            ...(isUnchanged
+              ? [{ kind: "load" as const, id: 7, slot: 1, ...span }]
+              : [{ kind: "function-new" as const, id: 7, target: 0, ...span }]),
+            { kind: "call", id: 8, target: 3, arguments: [6, 7], ...span },
+            { kind: "load", id: 9, slot: 1, ...span },
+            {
+              kind: "call-indirect",
+              id: 10,
+              target: 0,
+              callee: 9,
+              arguments: [8, 4],
+              ...span,
+            },
+          ],
+          terminator: { kind: "return", value: 10, ...span },
+        },
+      ],
+    };
+  } else {
+    // Non-trivial body (>70 instructions) so foldBig itself exceeds inline limit.
+    const padInsts: Instruction[] = [];
+    let padId = 100;
+    for (let k = 0; k < 20; k++) {
+      const a = padId++,
+        b = padId++,
+        c = padId++;
+      padInsts.push(
+        { kind: "load", id: a, slot: 3, ...span },
+        { kind: "constant", id: b, value: 1, ...span },
+        { kind: "binary", id: c, operator: "^", left: a, right: b, ...span },
+        { kind: "store", slot: 3, value: c, ...span },
+      );
+    }
+    callee = {
+      id: 3,
+      name: "foldBig",
+      exported: options.exportedCallee === true,
+      parameters: [0, 1],
+      slots: ["number", "reference", "number", "number"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "constant", id: 0, value: 0, ...span },
+            { kind: "store", slot: 2, value: 0, ...span },
+            { kind: "store", slot: 3, value: 0, ...span },
+          ],
+          terminator: { kind: "jump", target: 1, ...span },
+        },
+        {
+          id: 1,
+          instructions: [
+            { kind: "load", id: 1, slot: 2, ...span },
+            { kind: "load", id: 2, slot: 0, ...span },
+            {
+              kind: "binary",
+              id: 3,
+              operator: "<",
+              left: 1,
+              right: 2,
+              ...span,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 3,
+            consequent: 2,
+            alternate: 3,
+            ...span,
+          },
+        },
+        {
+          id: 2,
+          instructions: [
+            { kind: "load", id: 4, slot: 1, ...span },
+            { kind: "load", id: 5, slot: 3, ...span },
+            { kind: "load", id: 6, slot: 2, ...span },
+            {
+              kind: "call-indirect",
+              id: 7,
+              target: 0,
+              callee: 4,
+              arguments: [5, 6],
+              ...span,
+            },
+            { kind: "store", slot: 3, value: 7, ...span },
+            ...padInsts,
+            { kind: "load", id: 8, slot: 2, ...span },
+            { kind: "constant", id: 9, value: 1, ...span },
+            {
+              kind: "binary",
+              id: 10,
+              operator: "+",
+              left: 8,
+              right: 9,
+              ...span,
+            },
+            { kind: "store", slot: 2, value: 10, ...span },
+          ],
+          terminator: { kind: "jump", target: 1, ...span },
+        },
+        {
+          id: 3,
+          instructions: [{ kind: "load", id: 11, slot: 3, ...span }],
+          terminator: { kind: "return", value: 11, ...span },
+        },
+      ],
+    };
+  }
+
+  let nextId = 0;
+  const mainInsts: Instruction[] = [];
+  const nId = nextId++;
+  mainInsts.push({ kind: "load", id: nId, slot: 0, ...span });
+  const envVal = options.withEnv === true ? nextId++ : undefined;
+  if (envVal !== undefined) {
+    mainInsts.push({
+      kind: "record-new",
+      id: envVal,
+      record: 0,
+      arguments: [nId],
+      ...span,
+    });
+  }
+  const results: number[] = [];
+  for (const target of [0, 1, 2]) {
+    const fnVal = nextId++;
+    const callVal = nextId++;
+    mainInsts.push(
+      envVal !== undefined
+        ? {
+            kind: "function-new",
+            id: fnVal,
+            target,
+            environment: envVal,
+            ...span,
+          }
+        : { kind: "function-new", id: fnVal, target, ...span },
+      {
+        kind: "call",
+        id: callVal,
+        target: 3,
+        arguments: [nId, fnVal],
+        ...span,
+      },
+    );
+    results.push(callVal);
+  }
+  if (options.escapeCallee === true) {
+    const escId = nextId++;
+    const holderId = nextId++;
+    mainInsts.push(
+      { kind: "function-new", id: escId, target: 3, ...span },
+      {
+        kind: "record-new",
+        id: holderId,
+        record: 1,
+        arguments: [escId],
+        ...span,
+      },
+      { kind: "store", slot: 2, value: holderId, ...span },
+    );
+  }
+  if (options.unknownCaller === true) {
+    const unknownCb = nextId++;
+    const unknownCall = nextId++;
+    mainInsts.push(
+      { kind: "load", id: unknownCb, slot: 1, ...span },
+      {
+        kind: "call",
+        id: unknownCall,
+        target: 3,
+        arguments: [nId, unknownCb],
+        ...span,
+      },
+    );
+    results.push(unknownCall);
+  }
+  let acc = results[0]!;
+  for (let i = 1; i < results.length; i++) {
+    const sum = nextId++;
+    mainInsts.push({
+      kind: "binary",
+      id: sum,
+      operator: "+",
+      left: acc,
+      right: results[i]!,
+      ...span,
+    });
+    acc = sum;
+  }
+  const mainFn: FunctionIR = {
+    id: 4,
+    name: "main",
+    exported: true,
+    parameters: options.unknownCaller === true ? [0, 1] : [0],
+    slots: ["number", "reference", "reference"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: mainInsts,
+        terminator: { kind: "return", value: acc, ...span },
+      },
+    ],
+  };
+
+  return {
+    records: [
+      {
+        byteLength: 32,
+        fields: [{ offset: 16, type: "number", mutable: false }],
+      },
+      {
+        byteLength: 24,
+        fields: [{ offset: 16, type: "reference", mutable: false }],
+      },
+    ],
+    functions: [cb0, cb1, cb2, callee, mainFn],
+  };
+}
+
+test("closure-argument specialization clones hot callees per distinct lambda and inlines them", () => {
+  const input = closureSpecModule();
+  assert.ok(verify(input).ok, JSON.stringify(verify(input)));
+  const res = devirtualizeClosureCalls(input, 1000000, true);
+  assert.ok(res);
+  assert.equal(res.specialized, 3);
+  assert.equal(res.skipped ?? 0, 0);
+  assert.equal(res.rewritten, 6);
+  assert.ok(verify(res.module).ok, JSON.stringify(verify(res.module)));
+  const clones = res.module.functions.filter((f) => f.name.includes("$spec$"));
+  assert.equal(clones.length, 3);
+  for (const clone of clones) {
+    const ops = clone.blocks.flatMap((b) => b.instructions);
+    assert.ok(!ops.some((op) => op.kind === "call-indirect"));
+    assert.ok(ops.some((op) => op.kind === "call"));
+  }
+  // Full optimizeModule inlines the callbacks inside the clones into scalar ops.
+  const optimized = optimizeModule(input, 20000000, {
+    devirtualizeClosures: true,
+    closedRecords: true,
+  });
+  assert.ok(
+    verify(optimized.module).ok,
+    JSON.stringify(verify(optimized.module)),
+  );
+  const mainFn = optimized.module.functions.find((f) => f.name === "main")!;
+  const liveTargets = new Set(
+    mainFn.blocks
+      .flatMap((b) => b.instructions)
+      .filter((op) => op.kind === "call")
+      .map((op) => (op.kind === "call" ? op.target : -1)),
+  );
+  for (const targetId of liveTargets) {
+    const targetFn = optimized.module.functions[targetId]!;
+    const ops = targetFn.blocks.flatMap((b) => b.instructions);
+    assert.ok(
+      !ops.some((op) => op.kind === "call-indirect" || op.kind === "call"),
+      `specialized clone ${targetFn.name} should have inlined callback body`,
+    );
+  }
+});
+
+test("closure-argument specialization handles environment-carrying closures via $direct twins", () => {
+  const input = closureSpecModule({ withEnv: true });
+  assert.ok(verify(input).ok, JSON.stringify(verify(input)));
+  const res = devirtualizeClosureCalls(input, 1000000, true);
+  assert.ok(res);
+  assert.equal(res.specialized, 3);
+  assert.equal(res.rewritten, 6);
+  assert.ok(verify(res.module).ok, JSON.stringify(verify(res.module)));
+  const clones = res.module.functions.filter((f) => f.name.includes("$spec$"));
+  assert.equal(clones.length, 3);
+  const directTwins = res.module.functions.filter((f) =>
+    f.name.endsWith("$direct"),
+  );
+  assert.equal(directTwins.length, 3);
+  for (const clone of clones) {
+    const directCalls = clone.blocks
+      .flatMap((b) => b.instructions)
+      .filter((op) => op.kind === "call");
+    assert.equal(directCalls.length, 1);
+    assert.equal(
+      directCalls[0]!.kind === "call" ? directCalls[0]!.arguments.length : 0,
+      3,
+      "env-carrying $direct twin call passes extracted closure environment",
+    );
+  }
+});
+
+test("closure-argument specialization retargets invariant self-recursion and skips mutating recursion", () => {
+  const unchanged = closureSpecModule({ selfRecursive: "unchanged" });
+  assert.ok(verify(unchanged).ok, JSON.stringify(verify(unchanged)));
+  const resOk = devirtualizeClosureCalls(unchanged, 1000000, true);
+  assert.ok(resOk);
+  assert.equal(resOk.specialized, 3);
+  assert.ok(verify(resOk.module).ok, JSON.stringify(verify(resOk.module)));
+  for (const clone of resOk.module.functions.filter((f) =>
+    f.name.includes("$spec$"),
+  )) {
+    const calls = clone.blocks
+      .flatMap((b) => b.instructions)
+      .filter((op) => op.kind === "call");
+    assert.ok(
+      calls.some((op) => op.kind === "call" && op.target === clone.id),
+      "recursive call in clone should target clone itself",
+    );
+    assert.ok(
+      !clone.blocks.some((b) =>
+        b.instructions.some((op) => op.kind === "call-indirect"),
+      ),
+    );
+  }
+
+  const changed = closureSpecModule({ selfRecursive: "changed" });
+  assert.ok(verify(changed).ok, JSON.stringify(verify(changed)));
+  const resSkip = devirtualizeClosureCalls(changed, 1000000, true);
+  assert.ok(resSkip);
+  assert.equal(resSkip.specialized ?? 0, 0);
+});
+
+test("closure-argument specialization keeps generic callee for unknown callers and honors negative cases and budgets", () => {
+  // Mixed known + unknown call sites: known sites specialize, unknown site keeps original.
+  const mixed = closureSpecModule({ unknownCaller: true });
+  assert.ok(verify(mixed).ok, JSON.stringify(verify(mixed)));
+  const mixedRes = devirtualizeClosureCalls(mixed, 1000000, true);
+  assert.ok(mixedRes);
+  assert.equal(mixedRes.specialized, 3);
+  assert.ok(
+    verify(mixedRes.module).ok,
+    JSON.stringify(verify(mixedRes.module)),
+  );
+  const mainCalls =
+    mixedRes.module.functions[4]!.blocks[0]!.instructions.filter(
+      (op) => op.kind === "call",
+    );
+  assert.equal(mainCalls.length, 4);
+  assert.equal(
+    mainCalls[3]!.kind === "call" ? mainCalls[3]!.target : -1,
+    3,
+    "unknown call site must still target original generic callee",
+  );
+
+  // Exported callee (when closedCalls is false) stays unspecialized.
+  const exported = closureSpecModule({ exportedCallee: true });
+  assert.ok(verify(exported).ok, JSON.stringify(verify(exported)));
+  const expRes = devirtualizeClosureCalls(
+    exported,
+    1000000,
+    true,
+    undefined,
+    undefined,
+    false,
+  );
+  assert.ok(expRes);
+  assert.equal(expRes.specialized ?? 0, 0);
+  assert.equal(expRes.rewritten, 0);
+
+  // Escaping callee (used as function-new target) stays unspecialized.
+  const escaped = closureSpecModule({ escapeCallee: true });
+  assert.ok(verify(escaped).ok, JSON.stringify(verify(escaped)));
+  const escRes = devirtualizeClosureCalls(
+    escaped,
+    1000000,
+    true,
+    undefined,
+    undefined,
+    true,
+  );
+  assert.ok(escRes);
+  assert.equal(escRes.specialized ?? 0, 0);
+
+  // Per-callee clone budget limit reports skipped count and missed remark.
+  const remarksPerCallee: { outcome: string; message: string }[] = [];
+  const capped = devirtualizeClosureCalls(
+    closureSpecModule(),
+    1000000,
+    true,
+    (r) => remarksPerCallee.push(r),
+    undefined,
+    false,
+    { maxClonesPerCallee: 2 },
+  );
+  assert.ok(capped);
+  assert.equal(capped.specialized, 2);
+  assert.equal(capped.skipped, 1);
+  assert.ok(verify(capped.module).ok, JSON.stringify(verify(capped.module)));
+  assert.ok(
+    remarksPerCallee.some(
+      (r) =>
+        r.outcome === "missed" && r.message.includes("per-callee clone limit"),
+    ),
+  );
+
+  // Module-growth budget limit reports skipped count and missed remark.
+  const remarksGrowth: { outcome: string; message: string }[] = [];
+  const growthCapped = devirtualizeClosureCalls(
+    closureSpecModule(),
+    1000000,
+    true,
+    (r) => remarksGrowth.push(r),
+    undefined,
+    false,
+    { maxClonedInstructions: 120 },
+  );
+  assert.ok(growthCapped);
+  assert.equal(growthCapped.specialized, 1);
+  assert.equal(growthCapped.skipped, 2);
+  assert.ok(
+    remarksGrowth.some(
+      (r) =>
+        r.outcome === "missed" &&
+        r.message.includes("module instruction growth budget"),
+    ),
   );
 });

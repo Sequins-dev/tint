@@ -1,9 +1,15 @@
 import {
   analyzeLiveSlotRows,
   analyzeLiveSlots,
+  blockSuccessors,
+  effectInvoke,
   fitsLiveRows,
-  naturalLoops,
+  instructionEffects,
   instructionResult,
+  naturalLoops,
+  recordReadsKept,
+  renumberInstructionResult,
+  retainDebugValues,
   substituteInstructionValues,
   substituteTerminatorValues,
   visitInstructionOperands,
@@ -11,6 +17,7 @@ import {
   type Block,
   type FunctionIR,
   type Instruction,
+  type NaturalLoop,
   type ScalarType,
   type SlotLiveRows,
   type Terminator,
@@ -768,6 +775,7 @@ export function selectArrayAccesses(
   fn: FunctionIR,
   budget: number,
   remarks?: RemarkSink,
+  versionLoops: boolean = true,
 ): ArrayAccessSelection | undefined {
   let visited = 0;
   const slotCount = fn.slots.length;
@@ -1985,8 +1993,900 @@ export function selectArrayAccesses(
       ? {}
       : { nonzeroSlots }),
   };
-  if (rewritten === 0) return { fn: facts, visited, rewritten: 0 };
-  return { fn: { ...facts, blocks }, visited, rewritten };
+  let resultFn = rewritten === 0 ? facts : { ...facts, blocks };
+  if (versionLoops && forest.loops.length > 0 && visited < budget) {
+    const versioned = versionTypedArrayLoops(
+      resultFn,
+      forest.loops,
+      blockValues,
+      nextValue,
+      budget - visited,
+      remarks,
+    );
+    if (versioned === undefined) return undefined;
+    visited += versioned.visited;
+    if (versioned.rewritten > 0) {
+      resultFn = versioned.fn;
+      rewritten += versioned.rewritten;
+    }
+  }
+  return { fn: resultFn, visited, rewritten };
+}
+
+const maxVersionedLoopInstructions = 1000;
+const maxVersionedArraysPerLoop = 4;
+
+/** Whether `op` may detach or retarget a typed array (changing its length). */
+function changesArrayLength(op: Instruction): boolean {
+  if (op.kind === "c-call") return op.call.mayCallback === true;
+  if (op.kind === "c-memory")
+    return (
+      op.access.operation === "adopt" ||
+      op.access.operation === "adopt-words" ||
+      op.access.operation === "retarget"
+    );
+  return (instructionEffects(op) & effectInvoke) !== 0;
+}
+
+type BoundExpr =
+  | { readonly kind: "slot"; readonly slot: number }
+  | { readonly kind: "length"; readonly arraySlot: number }
+  | { readonly kind: "uint32"; readonly inner: BoundExpr }
+  | {
+      readonly kind: "sub";
+      readonly inner: BoundExpr;
+      readonly offset: number;
+    };
+
+function resolveBoundExpr(
+  id: number,
+  defs: ReadonlyMap<number, Instruction>,
+  slotWrites: ReadonlySet<number>,
+  headerStores: ReadonlySet<number>,
+  slots: readonly ScalarType[],
+  depth: number = 0,
+): BoundExpr | undefined {
+  if (depth > 4) return undefined;
+  const op = defs.get(id);
+  if (op === undefined) return undefined;
+  if (op.kind === "load") {
+    if (
+      slotWrites.has(op.slot) ||
+      headerStores.has(op.slot) ||
+      slots[op.slot] !== "number"
+    )
+      return undefined;
+    return { kind: "slot", slot: op.slot };
+  }
+  if (op.kind === "array-length") {
+    const arrOp = defs.get(op.array);
+    if (
+      arrOp === undefined ||
+      arrOp.kind !== "load" ||
+      slotWrites.has(arrOp.slot) ||
+      headerStores.has(arrOp.slot)
+    )
+      return undefined;
+    return { kind: "length", arraySlot: arrOp.slot };
+  }
+  if (op.kind === "unary" && op.operator === "uint32") {
+    const inner = resolveBoundExpr(
+      op.operand,
+      defs,
+      slotWrites,
+      headerStores,
+      slots,
+      depth + 1,
+    );
+    return inner === undefined ? undefined : { kind: "uint32", inner };
+  }
+  if (op.kind === "binary" && op.operator === "-") {
+    const rhs = defs.get(op.right);
+    if (rhs !== undefined && rhs.kind === "constant") {
+      const offset = rhs.value;
+      if (
+        typeof offset === "number" &&
+        Number.isInteger(offset) &&
+        offset >= 0 &&
+        offset <= maximumOffset
+      ) {
+        const inner = resolveBoundExpr(
+          op.left,
+          defs,
+          slotWrites,
+          headerStores,
+          slots,
+          depth + 1,
+        );
+        return inner === undefined ? undefined : { kind: "sub", inner, offset };
+      }
+    }
+  }
+  return undefined;
+}
+
+function emitBoundExpr(
+  expr: BoundExpr,
+  into: Instruction[],
+  newValue: () => number,
+): number {
+  switch (expr.kind) {
+    case "slot": {
+      const id = newValue();
+      into.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
+      return id;
+    }
+    case "length": {
+      const arrId = newValue(),
+        lenId = newValue();
+      into.push(
+        { kind: "load", id: arrId, slot: expr.arraySlot, start: 0, end: 0 },
+        { kind: "array-length", id: lenId, array: arrId, start: 0, end: 0 },
+      );
+      return lenId;
+    }
+    case "uint32": {
+      const inner = emitBoundExpr(expr.inner, into, newValue),
+        id = newValue();
+      into.push({
+        kind: "unary",
+        id,
+        operator: "uint32",
+        operand: inner,
+        start: 0,
+        end: 0,
+      });
+      return id;
+    }
+    case "sub": {
+      const inner = emitBoundExpr(expr.inner, into, newValue),
+        c = newValue(),
+        id = newValue();
+      into.push(
+        { kind: "constant", id: c, value: expr.offset, start: 0, end: 0 },
+        {
+          kind: "binary",
+          id,
+          operator: "-",
+          left: inner,
+          right: c,
+          start: 0,
+          end: 0,
+        },
+      );
+      return id;
+    }
+  }
+}
+
+function retargetBoundsTerminator(
+  term: Terminator,
+  route: (id: number) => number,
+): Terminator {
+  if (term.kind === "jump") return { ...term, target: route(term.target) };
+  if (
+    term.kind === "branch" ||
+    term.kind === "record" ||
+    term.kind === "record-cell" ||
+    term.kind === "cell"
+  )
+    return {
+      ...term,
+      consequent: route(term.consequent),
+      alternate: route(term.alternate),
+    };
+  return term;
+}
+
+/** Versions counted loops that still contain checked typed-array accesses on
+ * loop-invariant arrays indexed by a counter bounded by another invariant
+ * value (`bound <= arr.length - maxDelta`, or `<` for `<=` loops). On guard
+ * success, runs the hot copy with unchecked `array-element`/`array-store` and
+ * folds `?? c` / `!` / `optional-present`; otherwise runs the cold copy. */
+function versionTypedArrayLoops(
+  fn: FunctionIR,
+  rawLoops: readonly NaturalLoop[],
+  blockValues: ReadonlyMap<number, ReadonlyMap<number, Interval>>,
+  startNextValue: number,
+  budget: number,
+  remarks: RemarkSink | undefined,
+):
+  | {
+      readonly fn: FunctionIR;
+      readonly visited: number;
+      readonly rewritten: number;
+    }
+  | undefined {
+  let visited = 0;
+  let hasCheckedAccess = false;
+  const byId = new Map<number, Block>();
+  const predecessors = new Map<number, number[]>();
+  let nextBlockId = 0;
+  for (const block of fn.blocks) {
+    if (block === undefined) throw "bounds version block invariant";
+    byId.set(block.id, block);
+    if (block.id >= nextBlockId) nextBlockId = block.id + 1;
+    for (const op of block.instructions) {
+      if (op === undefined) throw "bounds version instruction invariant";
+      if (++visited > budget) return undefined;
+      if (
+        op.kind === "array-read" ||
+        op.kind === "array-write" ||
+        op.kind === "array-valid" ||
+        (op.kind === "array-word64-store" && op.unchecked !== true)
+      )
+        hasCheckedAccess = true;
+    }
+    for (const succ of blockSuccessors(block)) {
+      if (succ === undefined) continue;
+      let list = predecessors.get(succ);
+      if (list === undefined) {
+        list = [];
+        predecessors.set(succ, list);
+      }
+      list.push(block.id);
+    }
+  }
+  if (!hasCheckedAccess) return { fn, visited, rewritten: 0 };
+
+  // Innermost loops first; each block joins at most one versioned loop.
+  const loops: NaturalLoop[] = [];
+  for (const loop of rawLoops) {
+    if (loop === undefined) continue;
+    let at = loops.length;
+    while (at > 0 && (loops[at - 1]?.body.size ?? 0) > loop.body.size) at--;
+    loops.splice(at, 0, loop);
+  }
+
+  let currentFn = fn,
+    nextValue = startNextValue,
+    rewritten = 0;
+  const touched = new Set<number>();
+
+  for (const loop of loops) {
+    if (loop === undefined || loop.body.has(currentFn.entry)) continue;
+    let overlap = false;
+    for (const id of loop.body) if (touched.has(id)) overlap = true;
+    if (overlap) continue;
+    const outside = (predecessors.get(loop.header) ?? []).filter(
+      (id) => !loop.body.has(id),
+    );
+    const preheaderId = outside[0];
+    if (
+      outside.length !== 1 ||
+      preheaderId === undefined ||
+      touched.has(preheaderId)
+    )
+      continue;
+    const preheader = byId.get(preheaderId);
+    if (preheader === undefined || preheader.exception !== undefined) continue;
+    const preTerm = preheader.terminator;
+    if (preTerm.kind !== "jump" || preTerm.target !== loop.header) continue;
+    let irreducible = false;
+    for (const id of loop.body) {
+      if (id === loop.header) continue;
+      if ((predecessors.get(id) ?? []).some((p) => !loop.body.has(p))) {
+        irreducible = true;
+        break;
+      }
+    }
+    if (irreducible) continue;
+
+    const header = byId.get(loop.header);
+    if (header === undefined || header.exception !== undefined) continue;
+    const hTerm = header.terminator;
+    if (hTerm.kind !== "branch") continue;
+    const consIn = loop.body.has(hTerm.consequent),
+      altIn = loop.body.has(hTerm.alternate);
+    if (consIn === altIn) continue;
+
+    const headerDefs = new Map<number, Instruction>(),
+      headerStores = new Set<number>();
+    for (const op of header.instructions) {
+      if (op === undefined) continue;
+      const r = instructionResult(op);
+      if (r !== undefined) headerDefs.set(r, op);
+      if (op.kind === "store") headerStores.add(op.slot);
+    }
+    const cond = headerDefs.get(hTerm.condition);
+    if (cond === undefined || cond.kind !== "binary") continue;
+
+    let counterId = -1,
+      boundId = -1,
+      strict = false;
+    if (consIn) {
+      if (cond.operator === "<") {
+        counterId = cond.left;
+        boundId = cond.right;
+        strict = true;
+      } else if (cond.operator === "<=") {
+        counterId = cond.left;
+        boundId = cond.right;
+        strict = false;
+      } else if (cond.operator === ">") {
+        counterId = cond.right;
+        boundId = cond.left;
+        strict = true;
+      } else if (cond.operator === ">=") {
+        counterId = cond.right;
+        boundId = cond.left;
+        strict = false;
+      } else continue;
+    } else {
+      if (cond.operator === ">=") {
+        counterId = cond.left;
+        boundId = cond.right;
+        strict = true;
+      } else if (cond.operator === ">") {
+        counterId = cond.left;
+        boundId = cond.right;
+        strict = false;
+      } else if (cond.operator === "<=") {
+        counterId = cond.right;
+        boundId = cond.left;
+        strict = true;
+      } else if (cond.operator === "<") {
+        counterId = cond.right;
+        boundId = cond.left;
+        strict = false;
+      } else continue;
+    }
+
+    const counterDef = headerDefs.get(counterId);
+    if (
+      counterDef === undefined ||
+      counterDef.kind !== "load" ||
+      currentFn.slots[counterDef.slot] !== "number" ||
+      headerStores.has(counterDef.slot)
+    )
+      continue;
+    const counterSlot = counterDef.slot;
+    const boundExpr = resolveBoundExpr(
+      boundId,
+      headerDefs,
+      loop.writes,
+      headerStores,
+      currentFn.slots,
+    );
+    if (boundExpr === undefined) continue;
+
+    // Scan loop body: ensure lengths never change, counter has a single write
+    // `(stepBlock, stepIndex)`, and collect candidate checked accesses.
+    let totalInsts = 0,
+      stepBlock = -1,
+      stepIndex = -1,
+      validLoop = true;
+    const candidates: {
+      readonly blockId: number;
+      readonly index: number;
+      readonly arraySlot: number;
+      readonly delta: number;
+    }[] = [];
+
+    for (const id of loop.body) {
+      const block = byId.get(id);
+      if (block === undefined) {
+        validLoop = false;
+        break;
+      }
+      totalInsts += block.instructions.length;
+      visited += block.instructions.length;
+      if (visited > budget) return undefined;
+      if (totalInsts > maxVersionedLoopInstructions) {
+        validLoop = false;
+        break;
+      }
+      if (
+        block.exception !== undefined &&
+        block.exception.slot === counterSlot
+      ) {
+        validLoop = false;
+        break;
+      }
+      const bt = block.terminator;
+      if (
+        (bt.kind === "record" ||
+          bt.kind === "record-cell" ||
+          bt.kind === "cell") &&
+        bt.operation === "read" &&
+        bt.slot === counterSlot
+      ) {
+        validLoop = false;
+        break;
+      }
+      const vals = blockValues.get(id);
+      const localLoadSlot = new Map<number, number>(),
+        localLoadAt = new Map<number, number>(),
+        lastStore = new Map<number, number>(),
+        localConst = new Map<number, number>(),
+        indexDelta = new Map<
+          number,
+          { readonly loadId: number; readonly delta: number }
+        >();
+      for (let i = 0; i < block.instructions.length; i++) {
+        const op = block.instructions[i];
+        if (op === undefined) continue;
+        if (changesArrayLength(op)) {
+          validLoop = false;
+          break;
+        }
+        if (op.kind === "load") {
+          localLoadSlot.set(op.id, op.slot);
+          localLoadAt.set(op.id, i);
+        } else if (op.kind === "constant") {
+          const val = op.value;
+          if (typeof val === "number") localConst.set(op.id, val);
+        } else if (op.kind === "store") {
+          if (op.slot === counterSlot) {
+            if (id === loop.header || stepBlock >= 0) {
+              validLoop = false;
+              break;
+            }
+            stepBlock = id;
+            stepIndex = i;
+          }
+          lastStore.set(op.slot, i);
+        } else if (
+          op.kind === "binary" &&
+          (op.operator === "+" || op.operator === "-")
+        ) {
+          const rConst = localConst.get(op.right),
+            lConst = localConst.get(op.left);
+          if (
+            rConst !== undefined &&
+            Number.isInteger(rConst) &&
+            Math.abs(rConst) <= maximumOffset &&
+            localLoadSlot.get(op.left) === counterSlot
+          ) {
+            indexDelta.set(op.id, {
+              loadId: op.left,
+              delta: op.operator === "+" ? rConst : -rConst,
+            });
+          } else if (
+            op.operator === "+" &&
+            lConst !== undefined &&
+            Number.isInteger(lConst) &&
+            Math.abs(lConst) <= maximumOffset &&
+            localLoadSlot.get(op.right) === counterSlot
+          ) {
+            indexDelta.set(op.id, { loadId: op.right, delta: lConst });
+          }
+        } else if (
+          id !== loop.header &&
+          (op.kind === "array-read" ||
+            op.kind === "array-write" ||
+            op.kind === "array-valid" ||
+            (op.kind === "array-word64-store" && op.unchecked !== true))
+        ) {
+          const arrSlot = localLoadSlot.get(op.array);
+          const arrAt = localLoadAt.get(op.array);
+          if (
+            arrSlot === undefined ||
+            arrAt === undefined ||
+            loop.writes.has(arrSlot) ||
+            (lastStore.get(arrSlot) ?? -1) > arrAt
+          )
+            continue;
+          const idxInterval = vals?.get(op.index);
+          if (
+            idxInterval === undefined ||
+            !idxInterval.integer ||
+            idxInterval.lo < 0
+          )
+            continue;
+          let delta: number | undefined;
+          if (localLoadSlot.get(op.index) === counterSlot) {
+            const idxAt = localLoadAt.get(op.index) ?? -1;
+            if ((lastStore.get(counterSlot) ?? -1) < idxAt) delta = 0;
+          } else {
+            const d = indexDelta.get(op.index);
+            if (d !== undefined) {
+              const idxAt = localLoadAt.get(d.loadId) ?? -1;
+              if ((lastStore.get(counterSlot) ?? -1) < idxAt) delta = d.delta;
+            }
+          }
+          if (delta !== undefined) {
+            candidates.push({
+              blockId: id,
+              index: i,
+              arraySlot: arrSlot,
+              delta,
+            });
+          }
+        }
+      }
+      if (!validLoop) break;
+    }
+    if (!validLoop || stepBlock < 0 || candidates.length === 0) continue;
+
+    // Exclude any candidate executing after the counter write in the same iteration.
+    const stepB = byId.get(stepBlock);
+    if (stepB === undefined) continue;
+    const seenAfter = new Set<number>(),
+      queue: number[] = [];
+    for (const succ of blockSuccessors(stepB))
+      if (succ !== undefined && succ !== loop.header && loop.body.has(succ)) {
+        seenAfter.add(succ);
+        queue.push(succ);
+      }
+    let stepCycle = false;
+    while (queue.length > 0) {
+      const id = queue.pop();
+      if (id === undefined) break;
+      if (id === stepBlock) {
+        stepCycle = true;
+        break;
+      }
+      const b = byId.get(id);
+      if (b === undefined) {
+        stepCycle = true;
+        break;
+      }
+      for (const succ of blockSuccessors(b))
+        if (
+          succ !== undefined &&
+          succ !== loop.header &&
+          loop.body.has(succ) &&
+          !seenAfter.has(succ)
+        ) {
+          seenAfter.add(succ);
+          queue.push(succ);
+        }
+    }
+    if (stepCycle) continue;
+
+    // Group surviving candidates by array slot (capped at maxVersionedArraysPerLoop).
+    const arrayMaxDelta = new Map<number, number>();
+    const guardedArrays: number[] = [];
+    const matchedByBlock = new Map<number, Set<number>>();
+    let matchedCount = 0;
+    for (const c of candidates) {
+      const afterStep =
+        (c.blockId === stepBlock && c.index > stepIndex) ||
+        seenAfter.has(c.blockId);
+      if (afterStep) continue;
+      let maxDelta = arrayMaxDelta.get(c.arraySlot);
+      if (maxDelta === undefined) {
+        if (guardedArrays.length >= maxVersionedArraysPerLoop) continue;
+        guardedArrays.push(c.arraySlot);
+        maxDelta = Math.max(0, c.delta);
+        arrayMaxDelta.set(c.arraySlot, maxDelta);
+      } else if (c.delta > maxDelta) {
+        arrayMaxDelta.set(c.arraySlot, c.delta);
+      }
+      let set = matchedByBlock.get(c.blockId);
+      if (set === undefined) {
+        set = new Set<number>();
+        matchedByBlock.set(c.blockId, set);
+      }
+      set.add(c.index);
+      matchedCount++;
+    }
+    if (matchedCount === 0 || guardedArrays.length === 0) continue;
+
+    // Clone loop to a cold copy, rewrite matched accesses in hot copy, and
+    // insert preheader `bound <= arr.length - maxDelta` (or `<`) guards.
+    let candNextValue = nextValue,
+      candNextBlock = nextBlockId;
+    const allocVal = (): number => candNextValue++;
+    const copies = new Map<number, number>();
+    const addedBlocks: Block[] = [];
+    for (const id of loop.body) {
+      if (id === undefined) continue;
+      copies.set(id, candNextBlock++);
+    }
+    const coldHeader = copies.get(loop.header);
+    if (coldHeader === undefined) continue;
+    const route = (target: number): number => copies.get(target) ?? target;
+    const cloneSubst = new Uint32Array(candNextValue);
+    const assignedIds: number[] = [];
+    for (const original of loop.body) {
+      if (original === undefined) continue;
+      const block = byId.get(original),
+        copyId = copies.get(original);
+      if (block === undefined || copyId === undefined) continue;
+      for (const prev of assignedIds) cloneSubst[prev] = 0;
+      assignedIds.length = 0;
+      const instructions: Instruction[] = [];
+      for (const op of block.instructions) {
+        if (op === undefined) continue;
+        const substituted = substituteInstructionValues(op, cloneSubst),
+          result = instructionResult(op);
+        let copied = substituted;
+        if (result !== undefined) {
+          const renamed = candNextValue++;
+          cloneSubst[result] = renamed + 1;
+          assignedIds.push(result);
+          copied = renumberInstructionResult(substituted, renamed);
+        }
+        instructions.push(copied);
+      }
+      const copyTerm = retargetBoundsTerminator(
+        substituteTerminatorValues(block.terminator, cloneSubst),
+        route,
+      );
+      addedBlocks.push(
+        block.exception === undefined
+          ? { id: copyId, instructions, terminator: copyTerm }
+          : {
+              id: copyId,
+              instructions,
+              terminator: copyTerm,
+              exception: {
+                ...block.exception,
+                target: route(block.exception.target),
+              },
+            },
+      );
+    }
+
+    const replacedBlocks = new Map<number, Block>();
+    const hotValueLimit = candNextValue;
+    let hotSubst: Uint32Array | undefined;
+    for (const [blockId, indices] of matchedByBlock) {
+      const orig = byId.get(blockId);
+      if (orig === undefined) continue;
+      const uses = new Map<number, number>(),
+        foldable = new Map<number, number>();
+      const countUse = (id: number): void => {
+        uses.set(id, (uses.get(id) ?? 0) + 1);
+      };
+      for (const op of orig.instructions) {
+        if (op === undefined) continue;
+        visitInstructionOperands(op, countUse);
+        if (
+          op.kind === "optional-value-or" ||
+          op.kind === "optional-value" ||
+          op.kind === "optional-present"
+        )
+          foldable.set(op.value, (foldable.get(op.value) ?? 0) + 1);
+      }
+      visitTerminatorOperands(orig.terminator, countUse);
+      const selected = new Map<number, number>(),
+        replaced = new Map<number, number>(),
+        instructions: Instruction[] = [];
+      for (let i = 0; i < orig.instructions.length; i++) {
+        const op = orig.instructions[i];
+        if (op === undefined) continue;
+        if (indices.has(i)) {
+          if (op.kind === "array-read") {
+            const element = candNextValue++;
+            instructions.push({
+              kind: "array-element",
+              id: element,
+              array: op.array,
+              index: op.index,
+              start: op.start,
+              end: op.end,
+              ...(op.inline === undefined ? {} : { inline: op.inline }),
+            });
+            selected.set(op.id, element);
+            if ((uses.get(op.id) ?? 0) !== (foldable.get(op.id) ?? 0))
+              instructions.push({
+                kind: "optional-wrap",
+                id: op.id,
+                value: element,
+                start: op.start,
+                end: op.end,
+                ...(op.inline === undefined ? {} : { inline: op.inline }),
+              });
+            continue;
+          }
+          if (op.kind === "array-write") {
+            instructions.push({
+              kind: "array-store",
+              array: op.array,
+              index: op.index,
+              value: op.value,
+              start: op.start,
+              end: op.end,
+              ...(op.inline === undefined ? {} : { inline: op.inline }),
+            });
+            continue;
+          }
+          if (op.kind === "array-valid") {
+            instructions.push({
+              kind: "constant",
+              id: op.id,
+              value: true,
+              start: op.start,
+              end: op.end,
+              ...(op.inline === undefined ? {} : { inline: op.inline }),
+            });
+            continue;
+          }
+          if (op.kind === "array-word64-store") {
+            instructions.push({ ...op, unchecked: true });
+            continue;
+          }
+        }
+        if (op.kind === "optional-value-or" || op.kind === "optional-value") {
+          const element = selected.get(op.value);
+          if (element !== undefined) {
+            replaced.set(op.id, element);
+            continue;
+          }
+        }
+        if (op.kind === "optional-present" && selected.has(op.value)) {
+          instructions.push({
+            kind: "constant",
+            id: op.id,
+            value: true,
+            start: op.start,
+            end: op.end,
+            ...(op.inline === undefined ? {} : { inline: op.inline }),
+          });
+          continue;
+        }
+        instructions.push(op);
+      }
+      if (replaced.size === 0) {
+        replacedBlocks.set(blockId, { ...orig, instructions });
+      } else {
+        if (hotSubst === undefined) hotSubst = new Uint32Array(hotValueLimit);
+        for (const [from, to] of replaced) hotSubst[from] = to + 1;
+        const substituted: Instruction[] = [];
+        for (const op of instructions)
+          if (op !== undefined)
+            substituted.push(substituteInstructionValues(op, hotSubst));
+        const term = substituteTerminatorValues(orig.terminator, hotSubst);
+        for (const [from] of replaced) hotSubst[from] = 0;
+        replacedBlocks.set(blockId, {
+          ...orig,
+          instructions: substituted,
+          terminator: term,
+        });
+      }
+    }
+
+    // Build preheader guard chain: for each guarded array, verify
+    // `bound <= arr.length - maxDelta` (or `<` for non-strict `<=` header).
+    // Allocate IDs in the exact push order so `blocks[id].id === id` holds.
+    const guardIds: number[] = [];
+    for (let g = 1; g < guardedArrays.length; g++)
+      guardIds.push(candNextBlock++);
+    const hotPreId = candNextBlock++,
+      coldPreId = candNextBlock++;
+    const cmpOp: "<=" | "<" = strict ? "<=" : "<";
+
+    const emitGuard = (
+      into: Instruction[],
+      arrSlot: number,
+      maxDelta: number,
+    ): number => {
+      const vBound = emitBoundExpr(boundExpr, into, allocVal);
+      const vArr = allocVal(),
+        vLen = allocVal();
+      into.push(
+        { kind: "load", id: vArr, slot: arrSlot, start: 0, end: 0 },
+        { kind: "array-length", id: vLen, array: vArr, start: 0, end: 0 },
+      );
+      let vLimit = vLen;
+      if (maxDelta > 0) {
+        const vDelta = allocVal(),
+          vAdj = allocVal();
+        into.push(
+          { kind: "constant", id: vDelta, value: maxDelta, start: 0, end: 0 },
+          {
+            kind: "binary",
+            id: vAdj,
+            operator: "-",
+            left: vLen,
+            right: vDelta,
+            start: 0,
+            end: 0,
+          },
+        );
+        vLimit = vAdj;
+      }
+      const vOk = allocVal();
+      into.push({
+        kind: "binary",
+        id: vOk,
+        operator: cmpOp,
+        left: vBound,
+        right: vLimit,
+        start: 0,
+        end: 0,
+      });
+      return vOk;
+    };
+
+    const firstArrSlot = guardedArrays[0];
+    if (firstArrSlot === undefined) continue;
+    const preInsts = preheader.instructions.slice();
+    const firstCond = emitGuard(
+      preInsts,
+      firstArrSlot,
+      arrayMaxDelta.get(firstArrSlot) ?? 0,
+    );
+    replacedBlocks.set(preheaderId, {
+      ...preheader,
+      instructions: preInsts,
+      terminator: {
+        kind: "branch",
+        condition: firstCond,
+        consequent: guardIds[0] ?? hotPreId,
+        alternate: coldPreId,
+        start: 0,
+        end: 0,
+      },
+    });
+    for (let g = 1; g < guardedArrays.length; g++) {
+      const gId = guardIds[g - 1],
+        arrSlot = guardedArrays[g];
+      if (gId === undefined || arrSlot === undefined) continue;
+      const gInsts: Instruction[] = [];
+      const condId = emitGuard(
+        gInsts,
+        arrSlot,
+        arrayMaxDelta.get(arrSlot) ?? 0,
+      );
+      addedBlocks.push({
+        id: gId,
+        instructions: gInsts,
+        terminator: {
+          kind: "branch",
+          condition: condId,
+          consequent: guardIds[g] ?? hotPreId,
+          alternate: coldPreId,
+          start: 0,
+          end: 0,
+        },
+      });
+    }
+    addedBlocks.push({
+      id: hotPreId,
+      instructions: [],
+      terminator: { kind: "jump", target: loop.header, start: 0, end: 0 },
+    });
+    addedBlocks.push({
+      id: coldPreId,
+      instructions: [],
+      terminator: { kind: "jump", target: coldHeader, start: 0, end: 0 },
+    });
+
+    const candBlocks: Block[] = [];
+    for (const block of currentFn.blocks) {
+      if (block === undefined) throw "bounds version block invariant";
+      candBlocks.push(replacedBlocks.get(block.id) ?? block);
+    }
+    for (const block of addedBlocks) candBlocks.push(block);
+    const debug =
+      currentFn.debug === undefined
+        ? undefined
+        : retainDebugValues(currentFn, candBlocks);
+    const candidate: FunctionIR =
+      debug === undefined
+        ? { ...currentFn, blocks: candBlocks }
+        : { ...currentFn, blocks: candBlocks, debug };
+    if (!recordReadsKept(currentFn, candidate)) continue;
+
+    currentFn = candidate;
+    nextValue = candNextValue;
+    nextBlockId = candNextBlock;
+    rewritten += matchedCount;
+    for (const [id, blk] of replacedBlocks) byId.set(id, blk);
+    for (const blk of addedBlocks) byId.set(blk.id, blk);
+    for (const id of loop.body) touched.add(id);
+    touched.add(preheaderId);
+    remarks?.({
+      pass: "select-array-access",
+      outcome: "applied",
+      function: currentFn.name,
+      start: header.terminator.start,
+      end: header.terminator.end,
+      message:
+        "versioned loop b" +
+        String(loop.header) +
+        " for " +
+        String(guardedArrays.length) +
+        " typed array(s) (" +
+        String(matchedCount) +
+        " accesses)",
+    });
+  }
+  return { fn: currentFn, visited, rewritten };
 }
 
 /** A comparison's outcome when the intervals of its operands decide it.

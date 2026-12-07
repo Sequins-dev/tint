@@ -1613,3 +1613,228 @@ test("bounds folds identity >>> 0 and decided (idx >>> 0) !== idx comparisons", 
     "expected `(idx >>> 0) !== idx` to fold to constant false",
   );
 });
+
+/** `multiTyped(a, b, c)`: `for (let i = 0; i <op> bound; i++) { total += (a[i] ?? 0) * (b[i + offset] ?? 0); c[i] = total; }` */
+function multiTypedArrayLoop(options: {
+  readonly operator?: "<" | "<=";
+  readonly offset?: number;
+  readonly overwriteB?: boolean;
+  readonly callInLoop?: boolean;
+}): FunctionIR {
+  const operator = options.operator ?? "<";
+  const offset = options.offset ?? 0;
+  // Slots: 0=a, 1=b, 2=c, 3=i, 4=total
+  const body: Instruction[] = [
+    { kind: "load", id: 20, slot: 0, ...span },
+    { kind: "load", id: 21, slot: 3, ...span },
+    { kind: "array-read", id: 22, array: 20, index: 21, ...span },
+    { kind: "constant", id: 23, value: 0, ...span },
+    { kind: "optional-value-or", id: 24, value: 22, fallback: 23, ...span },
+    { kind: "load", id: 25, slot: 1, ...span },
+    ...(offset === 0
+      ? [{ kind: "array-read" as const, id: 28, array: 25, index: 21, ...span }]
+      : [
+          { kind: "constant" as const, id: 26, value: offset, ...span },
+          {
+            kind: "binary" as const,
+            id: 27,
+            operator: "+",
+            left: 21,
+            right: 26,
+            ...span,
+          },
+          {
+            kind: "array-read" as const,
+            id: 28,
+            array: 25,
+            index: 27,
+            ...span,
+          },
+        ]),
+    { kind: "optional-value-or", id: 29, value: 28, fallback: 23, ...span },
+    { kind: "binary", id: 30, operator: "*", left: 24, right: 29, ...span },
+    { kind: "load", id: 31, slot: 4, ...span },
+    { kind: "binary", id: 32, operator: "+", left: 31, right: 30, ...span },
+    { kind: "store", slot: 4, value: 32, ...span },
+    { kind: "load", id: 33, slot: 2, ...span },
+    { kind: "array-write", array: 33, index: 21, value: 32, ...span },
+    ...(options.overwriteB === true
+      ? [{ kind: "store" as const, slot: 1, value: 20, ...span }]
+      : []),
+    ...(options.callInLoop === true
+      ? [
+          {
+            kind: "call" as const,
+            id: undefined,
+            target: 1,
+            arguments: [],
+            ...span,
+          },
+        ]
+      : []),
+    { kind: "constant", id: 34, value: 1, ...span },
+    { kind: "binary", id: 35, operator: "+", left: 21, right: 34, ...span },
+    { kind: "store", slot: 3, value: 35, ...span },
+  ];
+  return {
+    id: 0,
+    name: "multiTyped",
+    exported: true,
+    parameters: [0, 1, 2],
+    slots: ["Float64Array", "Float64Array", "Float64Array", "number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...span },
+          { kind: "store", slot: 3, value: 0, ...span },
+          { kind: "store", slot: 4, value: 0, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 10, slot: 0, ...span },
+          { kind: "array-length", id: 11, array: 10, ...span },
+          { kind: "load", id: 12, slot: 3, ...span },
+          {
+            kind: "binary",
+            id: 13,
+            operator,
+            left: 12,
+            right: 11,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 13,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: body,
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 40, slot: 4, ...span }],
+        terminator: { kind: "return", value: 40, ...span },
+      },
+    ],
+  };
+}
+
+test("selectArrayAccesses versions multi-typed-array counted loops with preheader length guards", () => {
+  const fn = multiTypedArrayLoop({});
+  assert.deepEqual(verify({ functions: [fn] }), { ok: true });
+  const remarks: { outcome: string; message: string }[] = [];
+  const res = selectArrayAccesses(fn, 1000000, (r) => remarks.push(r));
+  assert.ok(res);
+  assert.deepEqual(verify({ functions: [res.fn] }), { ok: true });
+  const hotBody = res.fn.blocks[2]!;
+  assert.equal(
+    hotBody.instructions.filter((op) => op.kind === "array-element").length,
+    2,
+  );
+  assert.equal(
+    hotBody.instructions.filter((op) => op.kind === "array-store").length,
+    1,
+  );
+  assert.ok(
+    !hotBody.instructions.some(
+      (op) =>
+        op.kind === "array-read" ||
+        op.kind === "array-write" ||
+        op.kind === "optional-value-or",
+    ),
+  );
+  // Cold copy keeps checked reads/writes for shorter secondary arrays.
+  const coldOps = res.fn.blocks.slice(4).flatMap((b) => b.instructions);
+  assert.ok(coldOps.some((op) => op.kind === "array-read"));
+  assert.ok(coldOps.some((op) => op.kind === "array-write"));
+  assert.ok(
+    remarks.some(
+      (r) => r.outcome === "applied" && r.message.includes("versioned loop"),
+    ),
+  );
+});
+
+test("selectArrayAccesses versions secondary typed arrays with positive offsets and <= bounds", () => {
+  for (const opts of [{ offset: 1 }, { operator: "<=" as const }]) {
+    const fn = multiTypedArrayLoop(opts);
+    assert.deepEqual(verify({ functions: [fn] }), { ok: true });
+    const selected = select(fn);
+    const hotBody = selected.blocks[2]!;
+    assert.equal(
+      hotBody.instructions.filter((op) => op.kind === "array-element").length,
+      opts.operator === "<=" ? 2 : 2,
+    );
+    assert.equal(
+      hotBody.instructions.filter((op) => op.kind === "array-store").length,
+      1,
+    );
+    assert.ok(
+      !hotBody.instructions.some(
+        (op) => op.kind === "array-read" || op.kind === "array-write",
+      ),
+    );
+  }
+});
+
+test("selectArrayAccesses respects versionLoops=false and skips calls or overwritten array slots", () => {
+  const plain = multiTypedArrayLoop({});
+  const noVersion = selectArrayAccesses(plain, 1000000, undefined, false);
+  assert.ok(noVersion);
+  assert.deepEqual(verify({ functions: [noVersion.fn] }), { ok: true });
+  assert.equal(noVersion.fn.blocks.length, plain.blocks.length);
+  assert.ok(
+    noVersion.fn.blocks[2]!.instructions.some((op) => op.kind === "array-read"),
+  );
+
+  // Overwritten secondary array slot stays checked while c still versions.
+  const overwritten = multiTypedArrayLoop({ overwriteB: true });
+  assert.deepEqual(verify({ functions: [overwritten] }), { ok: true });
+  const overRes = select(overwritten);
+  const overHot = overRes.blocks[2]!;
+  assert.equal(
+    overHot.instructions.filter((op) => op.kind === "array-read").length,
+    1,
+    "overwritten array b must remain checked",
+  );
+  assert.equal(
+    overHot.instructions.filter((op) => op.kind === "array-store").length,
+    1,
+    "invariant array c still versions",
+  );
+
+  // Calls inside the loop may detach a typed array buffer: do not version.
+  const helper: FunctionIR = {
+    id: 1,
+    name: "noop",
+    exported: false,
+    parameters: [],
+    slots: [],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const withCall = multiTypedArrayLoop({ callInLoop: true });
+  assert.deepEqual(verify({ functions: [withCall, helper] }), { ok: true });
+  const callRes = selectArrayAccesses(withCall, 1000000);
+  assert.ok(callRes);
+  assert.deepEqual(verify({ functions: [callRes.fn, helper] }), { ok: true });
+  assert.equal(callRes.fn.blocks.length, withCall.blocks.length);
+});

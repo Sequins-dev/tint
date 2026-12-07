@@ -79,7 +79,10 @@ import { scalarizeLoopRecords } from "./loop-records.ts";
 export { scalarizeLoopRecords } from "./loop-records.ts";
 import { dispatchStringChains } from "./string-dispatch.ts";
 import { inlineSmallFunctions } from "./inline.ts";
-import { devirtualizeClosureCalls } from "./closures.ts";
+import {
+  devirtualizeClosureCalls,
+  type ClosureDevirtualization,
+} from "./closures.ts";
 import { selectArrayAccesses } from "./bounds.ts";
 import { scalarizeStencilLoops } from "./stencil-loops.ts";
 import { hoistLoopInvariants } from "./licm.ts";
@@ -91,7 +94,10 @@ export { hoistLoopInvariants } from "./licm.ts";
 export { versionNonzeroDivisors } from "./counted-loops.ts";
 export { selectArrayAccesses } from "./bounds.ts";
 export { scalarizeStencilLoops } from "./stencil-loops.ts";
-export { devirtualizeClosureCalls } from "./closures.ts";
+export {
+  devirtualizeClosureCalls,
+  type ClosureSpecializationLimits,
+} from "./closures.ts";
 
 import type {
   OptimizationObserver,
@@ -1011,7 +1017,7 @@ export function runFinalLocalBatch(
     w3 = 0;
   const reselected = boundChanged;
   if (reselected) {
-    const r3 = selectArrayAccesses(current, budget - spent);
+    const r3 = selectArrayAccesses(current, budget - spent, undefined, false);
     if (r3 === undefined) return undefined;
     spent += r3.visited;
     v3 = r3.visited;
@@ -1386,6 +1392,31 @@ function rewriteModuleVersion(
     visited: result.visited,
     rewritten: result.rewritten,
     skipped: 0,
+    exhausted: false,
+    replaced,
+  };
+}
+/** Runs closure devirtualization/specialization over the version, preserving
+ * visible specialization-budget skip counts. */
+function devirtualizeModuleVersion(
+  version: ModuleVersion,
+  changes: number[] | undefined,
+  run: (module: ModuleIR) => ClosureDevirtualization | undefined,
+): PassStep {
+  const result = run(version.module);
+  if (result === undefined)
+    return {
+      visited: 0,
+      rewritten: 0,
+      skipped: 0,
+      exhausted: true,
+      replaced: false,
+    };
+  const replaced = adoptModule(version, result.module, changes);
+  return {
+    visited: result.visited,
+    rewritten: result.rewritten,
+    skipped: result.skipped ?? 0,
     exhausted: false,
     replaced,
   };
@@ -2018,16 +2049,17 @@ export function optimizeModuleVersion(
       deadVisited -
       recordVisited -
       inlineVisited;
-    const devirtualized = rewriteModuleVersion(
+    const devirtualized = devirtualizeModuleVersion(
       version,
       inlineChanges,
-      (module: ModuleIR): ModuleRewrite | undefined =>
+      (module: ModuleIR): ClosureDevirtualization | undefined =>
         devirtualizeClosureCalls(
           module,
           devirtualizeBudget,
           options.closedRecords === true,
           remarks,
           options.openRecords,
+          options.closedCalls === true,
         ),
     );
     if (devirtualized.exhausted) {
@@ -2037,7 +2069,13 @@ export function optimizeModuleVersion(
       );
       return false;
     }
-    if (completed("devirtualize-closures", devirtualized, false)) {
+    if (
+      completed(
+        "devirtualize-closures",
+        devirtualized,
+        devirtualized.skipped > 0,
+      )
+    ) {
       devirtualizeResult = stop();
       return false;
     }
@@ -2183,21 +2221,25 @@ export function optimizeModuleVersion(
     ) {
       const postDevirtChanges: number[] = [];
       const postDevirtBudget = maxInstructions - spent;
-      const postDevirt = rewriteModuleVersion(
+      const postDevirt = devirtualizeModuleVersion(
         version,
         postDevirtChanges,
-        (module: ModuleIR): ModuleRewrite | undefined =>
+        (module: ModuleIR): ClosureDevirtualization | undefined =>
           devirtualizeClosureCalls(
             module,
             postDevirtBudget,
             true,
             remarks,
             options.openRecords,
+            options.closedCalls === true,
           ),
       );
       if (postDevirt.exhausted)
         return exhausted("devirtualize-closures", postDevirtBudget);
-      if (completed("devirtualize-closures", postDevirt, false)) return stop();
+      if (
+        completed("devirtualize-closures", postDevirt, postDevirt.skipped > 0)
+      )
+        return stop();
       spent += postDevirt.visited;
       if (postDevirt.rewritten > 0) {
         mergeChangedFunctions(inlineChanges, postDevirtChanges);
@@ -2459,22 +2501,29 @@ export function optimizeModuleVersion(
       let postPruneDevirtRewritten = 0;
       if (options.devirtualizeClosures === true) {
         const postPruneDevirtBudget = maxInstructions - used;
-        const devirtAfterPrune = rewriteModuleVersion(
+        const devirtAfterPrune = devirtualizeModuleVersion(
           version,
           postPruneDevirtChanges,
-          (module: ModuleIR): ModuleRewrite | undefined =>
+          (module: ModuleIR): ClosureDevirtualization | undefined =>
             devirtualizeClosureCalls(
               module,
               postPruneDevirtBudget,
               true,
               remarks,
               options.openRecords,
+              options.closedCalls === true,
             ),
         );
         if (devirtAfterPrune.exhausted)
           return exhausted("devirtualize-closures", postPruneDevirtBudget);
         used += devirtAfterPrune.visited;
-        if (completed("devirtualize-closures", devirtAfterPrune, false))
+        if (
+          completed(
+            "devirtualize-closures",
+            devirtAfterPrune,
+            devirtAfterPrune.skipped > 0,
+          )
+        )
           return stop();
         postPruneDevirtRewritten = devirtAfterPrune.rewritten;
         if (devirtAfterPrune.rewritten > 0) {
@@ -3475,7 +3524,7 @@ export function optimizeModuleVersion(
       reboundSelection,
       undefined,
       (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
-        const result = selectArrayAccesses(fn, budget, remarks);
+        const result = selectArrayAccesses(fn, budget, remarks, false);
         // New facts alone are a rewrite here: the module must adopt them.
         return result === undefined
           ? undefined

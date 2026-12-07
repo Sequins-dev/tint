@@ -951,6 +951,7 @@
     "tools/native-number-list-pop.test.ts",
     "tools/native-union-reads.test.ts",
     "tools/native-loop-records.test.ts",
+    "tools/native-loop-versioning-and-closure-spec.test.ts",
     "tools/native-map-set.test.ts",
     "tools/native-module-side-effect-imports.test.ts",
     "tools/native-negative-zero.test.ts",
