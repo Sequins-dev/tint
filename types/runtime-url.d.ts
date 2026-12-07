@@ -19,16 +19,40 @@ declare module "node:url" {
     unicode?: boolean;
   }
   export interface LegacyURLFormat {
-    protocol?: string;
-    slashes?: boolean;
-    auth?: string;
-    host?: string;
-    hostname?: string;
-    port?: string | number;
-    pathname?: string;
-    search?: string;
-    hash?: string;
-    query?: Record<string, unknown>;
+    protocol?: string | null;
+    slashes?: boolean | null;
+    auth?: string | null;
+    host?: string | null;
+    hostname?: string | null;
+    port?: string | number | null;
+    pathname?: string | null;
+    search?: string | null;
+    path?: string | null;
+    hash?: string | null;
+    href?: string | null;
+    query?: string | Record<string, unknown> | null;
+  }
+  export class Url {
+    protocol: string | null;
+    slashes: boolean | null;
+    auth: string | null;
+    host: string | null;
+    port: string | null;
+    hostname: string | null;
+    hash: string | null;
+    search: string | null;
+    query: string | Record<string, string | string[]> | null;
+    pathname: string | null;
+    path: string | null;
+    href: string | null;
+    parse(
+      url: string,
+      parseQueryString?: boolean,
+      slashesDenoteHost?: boolean,
+    ): this;
+    format(): string;
+    resolve(relative: string): string;
+    resolveObject(relative: string | Url): Url;
   }
   export interface HttpOptions {
     protocol: string;
@@ -53,15 +77,29 @@ declare module "node:url" {
     input: URL | string | LegacyURLFormat,
     options?: URLFormatOptions,
   ): string;
+  export function parse(
+    urlString: string,
+    parseQueryString?: boolean,
+    slashesDenoteHost?: boolean,
+  ): Url;
+  export function resolve(from: string, to: string): string;
+  export function resolveObject(
+    source: string | Url,
+    relative: string | Url,
+  ): Url;
   const url: {
     URL: typeof URL;
     URLSearchParams: typeof URLSearchParams;
+    Url: typeof Url;
     fileURLToPath: typeof fileURLToPath;
     pathToFileURL: typeof pathToFileURL;
     urlToHttpOptions: typeof urlToHttpOptions;
     domainToASCII: typeof domainToASCII;
     domainToUnicode: typeof domainToUnicode;
     format: typeof format;
+    parse: typeof parse;
+    resolve: typeof resolve;
+    resolveObject: typeof resolveObject;
   };
   export default url;
 }

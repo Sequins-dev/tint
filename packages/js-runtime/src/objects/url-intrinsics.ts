@@ -1,8 +1,3 @@
-import {
-  encodeUTF8,
-  createUTF8Decoder,
-  decodeUTF8,
-} from "@tint/foundation/text/text-encoding";
 import { createArrayFromList } from "./array-like.ts";
 import { isCallableObject } from "./call.ts";
 import {
@@ -113,9 +108,48 @@ export function installURLIntrinsics(
   function property(object: RealmObject, key: ScriptPropertyKey): unknown {
     return getProperty<ScriptPropertyKey, unknown>(object, key, object, hooks);
   }
+  function toUSVString(text: string): string {
+    const len = text.length;
+    let firstLone = -1;
+    for (let i = 0; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdfff) {
+        if (code <= 0xdbff && i + 1 < len) {
+          const next = text.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            i++;
+            continue;
+          }
+        }
+        firstLone = i;
+        break;
+      }
+    }
+    if (firstLone < 0) return text;
+    const chunks: string[] = [];
+    if (firstLone > 0) chunks.push(text.slice(0, firstLone));
+    chunks.push("\uFFFD");
+    let runStart = firstLone + 1;
+    for (let i = firstLone + 1; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdfff) {
+        if (code <= 0xdbff && i + 1 < len) {
+          const next = text.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            i++;
+            continue;
+          }
+        }
+        if (i > runStart) chunks.push(text.slice(runStart, i));
+        chunks.push("\uFFFD");
+        runStart = i + 1;
+      }
+    }
+    if (runStart < len) chunks.push(text.slice(runStart, len));
+    return chunks.join("");
+  }
   function string(value: unknown): string {
-    const text = stringValueOrThrow(value, hooks, realm);
-    return decodeUTF8(createUTF8Decoder(false, true), encodeUTF8(text)) ?? "";
+    return toUSVString(stringValueOrThrow(value, hooks, realm));
   }
   function requireCount(
     args: readonly unknown[],
@@ -461,8 +495,14 @@ export function installURLIntrinsics(
     (r, _a): unknown => urlState(r).data.port,
     (r, a): unknown => {
       const data = urlState(r).data,
-        value = stripURLTabs(string(a[0]));
-      if (credentials(data)) setPort(data, value);
+        raw = string(a[0]);
+      if (credentials(data)) {
+        if (raw === "") data.port = "";
+        else {
+          const value = stripURLTabs(raw);
+          if (value !== "") setPort(data, value);
+        }
+      }
       return undefined;
     },
   );
@@ -614,17 +654,64 @@ export function installURLIntrinsics(
   method(paramsPrototype, "sort", "sort", 0, (r, _a): unknown => {
     const state = paramsState(r);
     const pairs = state.pairs;
-    for (let i = 1; i < pairs.length; i++) {
-      const item = pairs[i];
-      if (item === undefined) continue;
-      let j = i;
-      while (j > 0) {
-        const previous = pairs[j - 1];
-        if (previous === undefined || previous.name <= item.name) break;
-        pairs[j] = previous;
-        j--;
+    const len = pairs.length;
+    if (len <= 64) {
+      for (let i = 1; i < len; i++) {
+        const item = pairs[i];
+        if (item === undefined) continue;
+        let j = i;
+        while (j > 0) {
+          const previous = pairs[j - 1];
+          if (previous === undefined || previous.name <= item.name) break;
+          pairs[j] = previous;
+          j--;
+        }
+        pairs[j] = item;
       }
-      pairs[j] = item;
+    } else {
+      // Bottom-up stable merge sort (O(n log n)) preserving relative order for equal keys.
+      let src: URLParameter[] = pairs;
+      let dst: URLParameter[] = pairs.slice();
+      for (let width = 1; width < len; width *= 2) {
+        for (let left = 0; left < len; left += width * 2) {
+          const mid = left + width < len ? left + width : len;
+          const right = left + width * 2 < len ? left + width * 2 : len;
+          let i = left,
+            j = mid,
+            k = left;
+          while (i < mid && j < right) {
+            const a = src[i];
+            const b = src[j];
+            if (a !== undefined && (b === undefined || a.name <= b.name)) {
+              dst[k++] = a;
+              i++;
+            } else if (b !== undefined) {
+              dst[k++] = b;
+              j++;
+            } else {
+              i++;
+              j++;
+            }
+          }
+          while (i < mid) {
+            const a = src[i++];
+            if (a !== undefined) dst[k++] = a;
+          }
+          while (j < right) {
+            const b = src[j++];
+            if (b !== undefined) dst[k++] = b;
+          }
+        }
+        const swap = src;
+        src = dst;
+        dst = swap;
+      }
+      if (src !== pairs) {
+        for (let i = 0; i < len; i++) {
+          const item = src[i];
+          if (item !== undefined) pairs[i] = item;
+        }
+      }
     }
     sync(state);
     return undefined;

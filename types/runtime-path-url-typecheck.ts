@@ -4,8 +4,12 @@ import win32 from "node:path/win32";
 import {
   URL as NodeURL,
   URLSearchParams as NodeParams,
+  Url,
   fileURLToPath,
+  format as formatUrl,
+  parse as parseUrl,
   pathToFileURL,
+  resolve as resolveUrl,
 } from "node:url";
 
 const pathname: string = path.join(
@@ -14,10 +18,13 @@ const pathname: string = path.join(
 );
 const url: NodeURL = pathToFileURL(pathname);
 const parsed: URL | null = NodeURL.parse(url.href);
+const legacy: Url = parseUrl("http://example.com:80/a");
+const formattedUrl: string = formatUrl(legacy);
+const resolvedUrl: string = resolveUrl("http://example.com/a/b", "../c");
 const query: NodeParams = new URLSearchParams([["a", "b"]]);
 const pathString: string = fileURLToPath(url, { windows: true });
 const entries: IterableIterator<[string, string]> = query.entries();
-void [parsed, pathString, entries];
+void [parsed, legacy, formattedUrl, resolvedUrl, pathString, entries];
 // @ts-expect-error A URL constructor requires an input.
 new NodeURL();
 // @ts-expect-error Path arguments must be strings.

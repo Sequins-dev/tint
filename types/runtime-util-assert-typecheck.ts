@@ -3,9 +3,20 @@ import strict, { AssertionError } from "node:assert/strict";
 import { StringDecoder } from "node:string_decoder";
 import query from "node:querystring";
 import util, {
+  debug,
+  debuglog,
+  deprecate,
+  diff,
+  getCallSites,
+  getSystemErrorMap,
+  getSystemErrorMessage,
+  getSystemErrorName,
   parseArgs,
   promisify,
+  styleText,
   TextEncoder as NodeEncoder,
+  transferableAbortController,
+  transferableAbortSignal,
 } from "node:util";
 import utilTypes, { isMap, isProxy, isUint8Array } from "node:util/types";
 
@@ -34,7 +45,30 @@ const decoded: string = new StringDecoder("base64").write(
   encoder.encode("abc"),
 );
 const raw: Uint8Array = query.unescapeBuffer("%ff");
-const formatted: string = util.inspect(raw);
+const formatted: string = util.inspect(raw, {
+  compact: 3,
+  breakLength: 80,
+  showProxy: false,
+  numericSeparator: true,
+});
+const deprecatedFn: (n: number) => number = deprecate(
+  (n: number) => n + 1,
+  "old",
+  "DEP0001",
+);
+const log = debuglog("test");
+const logEnabled: boolean = log.enabled;
+const logAlias = debug("test");
+const errName: string = getSystemErrorName(-2);
+const errMsg: string = getSystemErrorMessage(-2);
+const errMap: Map<number, [string, string]> = getSystemErrorMap();
+const diffOut: [-1 | 0 | 1, string][] = diff(["a", "b"], ["a", "c"]);
+const callSites = getCallSites(2);
+const styled: string = styleText(["bold", "red"], "hi", {
+  validateStream: false,
+});
+const ctrl: AbortController = transferableAbortController();
+const sig: AbortSignal = transferableAbortSignal(ctrl.signal);
 const sharedTypes: typeof util.types = utilTypes;
 declare const unknownValue: unknown;
 if (isMap(unknownValue)) {
@@ -53,6 +87,16 @@ void [
   pending,
   decoded,
   formatted,
+  deprecatedFn,
+  logEnabled,
+  logAlias,
+  errName,
+  errMsg,
+  errMap,
+  diffOut,
+  callSites,
+  styled,
+  sig,
   args.tokens,
   sharedTypes,
   proxied,
