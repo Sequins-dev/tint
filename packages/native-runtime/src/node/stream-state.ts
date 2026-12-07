@@ -18,6 +18,7 @@ export class StreamChange {
   }
   notify(): void {
     const waiters = this.#waiters;
+    if (waiters.length === 0) return;
     this.#waiters = [];
     for (const wake of waiters) if (wake !== undefined) wake();
   }
