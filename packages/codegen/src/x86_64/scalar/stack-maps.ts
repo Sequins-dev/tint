@@ -100,6 +100,7 @@ export function emitFrameStackMaps(
   environment: number | undefined,
   onMap: (label: string, map: readonly number[]) => void,
   registerHomedValues?: ReadonlySet<number>,
+  unmaterializedRoots?: ReadonlySet<number>,
 ): void {
   if (sites.length === 0) return;
   const slotCount = fn.slots.length;
@@ -201,6 +202,13 @@ export function emitFrameStackMaps(
         if (type !== undefined && isRootType(type)) {
           const offset = homes.get(id);
           if (offset === undefined) {
+            // Elided constant string literals are compared inline by immediate
+            // bytes and never materialize a heap pointer or occupy a register.
+            if (
+              unmaterializedRoots !== undefined &&
+              unmaterializedRoots.has(id)
+            )
+              continue;
             if (
               registerHomedValues === undefined ||
               !registerHomedValues.has(id)

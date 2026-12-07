@@ -2283,7 +2283,6 @@ export function emitModule(
     for (const [id] of stringLiterals) {
       if (!stringLitNeedsMaterialize.has(id)) {
         elidedStringLiterals.add(id);
-        registerHomedValues.add(id);
       }
     }
     // Pass 4: allocate stack homes ONLY for values that still need one, reusing
@@ -10931,6 +10930,7 @@ export function emitModule(
           fnEntries.push({ start: fnStart, offset, map: map.slice() });
         },
         registerHomedValues,
+        elidedStringLiterals,
       );
       builder.addFunction(fnStart, fnEntries);
     }
