@@ -1071,7 +1071,7 @@ function integerSlotIndexingImage(): Uint8Array {
   return hostedFixtureImage({ functions: [fn] });
 }
 
-function hostedFixtureImage(module: ModuleIR): Uint8Array {
+function hostedFixtureImage(module: ModuleIR, managedBytes = 8192): Uint8Array {
   const target = linuxX86_64Target;
   const compiled = emitX64Module(module, target.hostABI);
   assert.ok(compiled.ok, JSON.stringify(compiled));
@@ -1080,7 +1080,7 @@ function hostedFixtureImage(module: ModuleIR): Uint8Array {
     host: target.hostABI,
     invocation: compiled.value.functions[0]!.offset,
     returnType: "number",
-    managedBytes: 4096,
+    managedBytes,
     stackBytes: 1048576,
     pageBytes: target.memoryPageBytes,
   });
@@ -1729,6 +1729,558 @@ function optionalNumberParameterXmmImage(): Uint8Array {
   });
 }
 
+function stringEqualityImage(): Uint8Array {
+  const f = new Fixture();
+  function lit(value: string): number {
+    const id = f.ir.next();
+    f.ir.emit({ ...span, kind: "string-literal", id, value });
+    return id;
+  }
+  function concat(left: string, right: string): number {
+    const id = f.ir.next();
+    f.ir.emit({
+      ...span,
+      kind: "string-concat",
+      id,
+      left: lit(left),
+      right: lit(right),
+    });
+    return id;
+  }
+  function wrapOpt(strId: number): number {
+    const id = f.ir.next();
+    f.ir.emit({ ...span, kind: "string-wrap", id, value: strId });
+    return id;
+  }
+  function noneOpt(): number {
+    const id = f.ir.next();
+    f.ir.emit({ ...span, kind: "string-none", id });
+    return id;
+  }
+  // Helper: accumulate each boolean check into `passedSlot` across blocks so
+  // fused-branch tests can span multiple blocks without crossing block-local SSA.
+  const passedSlot = f.ir.slot("number");
+  f.ir.save(passedSlot, f.constant(0));
+  let expectedCount = 0;
+  function addCheck(cond: number): void {
+    f.ir.save(
+      passedSlot,
+      f.binary("+", f.ir.load(passedSlot), f.unary("boolean-number", cond)),
+    );
+    expectedCount++;
+  }
+  function addFusedBranchCheck(cond: number): void {
+    const yes = f.ir.block();
+    const join = f.ir.block();
+    f.branch(cond, yes, join);
+    f.ir.at(yes);
+    f.ir.save(passedSlot, f.binary("+", f.ir.load(passedSlot), f.constant(1)));
+    f.ir.end({ ...span, kind: "jump", target: join });
+    f.ir.at(join);
+    expectedCount++;
+  }
+
+  // Dynamically constructed strings across every byte-length tier:
+  // 0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 20 (pool), 40 (>32 -> leaf helper),
+  // Latin-1 high bytes (0xe9), and two-byte UTF-16 (\u0100, \u2603).
+  const s0 = concat("", "");
+  const s1 = concat("a", "");
+  const s2 = concat("a", "b");
+  const s3 = concat("ab", "c");
+  const s4 = concat("ca", "ll");
+  const s5 = concat("he", "llo");
+  const s6 = concat("abc", "def");
+  const s7 = concat("abc", "defg");
+  const s8 = concat("abcd", "efgh");
+  const s11 = concat("record-", "read");
+  const s16 = concat("01234567", "89abcdef");
+  const s20 = concat("0123456789", "abcdefghij");
+  const s40a = concat("0123456789abcdefghij", "0123456789abcdefghij");
+  const s40b = concat("0123456789abcdefghij", "0123456789abcdefghiX");
+  const sLatin1 = concat("caf", "\u00e9");
+  const sUtf16 = concat("caf", "\u0113");
+  const sUtf16Short = concat("\u0100", "\u0203");
+  const sUtf16Long = concat(
+    "\u2603\u2604\u2605\u2606\u2607",
+    "\u2608\u2609\u260a\u260b\u260c",
+  );
+
+  // Store values in slots so they survive across fused-branch blocks.
+  const dynSlot = f.ir.slot("string");
+  f.ir.save(dynSlot, s4);
+  const utf16ShortSlot = f.ir.slot("string");
+  f.ir.save(utf16ShortSlot, sUtf16Short);
+  const s40Slot = f.ir.slot("string");
+  f.ir.save(s40Slot, s40a);
+  const optSlot = f.ir.slot("optional-string");
+  f.ir.save(optSlot, noneOpt());
+  const optPresentSlot = f.ir.slot("optional-string");
+  f.ir.save(optPresentSlot, wrapOpt(s4));
+
+  const block0Checks: number[] = [
+    // Materialized inline literal equality across all byte lengths & sides
+    f.binary("===", s0, lit("")),
+    f.binary("!==", s0, lit("a")),
+    f.binary("===", s1, lit("a")),
+    f.binary("!==", s1, lit("b")),
+    f.binary("===", s2, lit("ab")),
+    f.binary("===", s3, lit("abc")),
+    f.binary("!==", s3, lit("abd")),
+    f.binary("===", s4, lit("call")),
+    f.binary("===", lit("call"), s4),
+    f.binary("!==", s4, lit("calx")),
+    f.binary("===", s5, lit("hello")),
+    f.binary("===", s6, lit("abcdef")),
+    f.binary("===", s7, lit("abcdefg")),
+    f.binary("!==", s7, lit("abcdefX")),
+    f.binary("===", s8, lit("abcdefgh")),
+    f.binary("===", s11, lit("record-read")),
+    f.binary("!==", s11, lit("record-writ")),
+    f.binary("===", s16, lit("0123456789abcdef")),
+    f.binary("===", s20, lit("0123456789abcdefghij")),
+    f.binary("!==", s20, lit("0123456789abcdefghiX")),
+    // >32 units -> general string-equal leaf
+    f.binary("===", s40a, lit("0123456789abcdefghij0123456789abcdefghij")),
+    f.binary("!==", s40b, lit("0123456789abcdefghij0123456789abcdefghij")),
+    f.binary(
+      "===",
+      s40a,
+      concat("0123456789", "abcdefghij0123456789abcdefghij"),
+    ),
+    f.binary("!==", s40a, s40b),
+    // Latin-1 vs UTF-16 (same length, different encoding / bytes)
+    f.binary("===", sLatin1, lit("caf\u00e9")),
+    f.binary("!==", sLatin1, lit("caf\u0113")),
+    f.binary("===", sUtf16, lit("caf\u0113")),
+    f.binary("!==", sUtf16, lit("caf\u00e9")),
+    f.binary("!==", sLatin1, sUtf16),
+    f.binary("===", sUtf16Short, lit("\u0100\u0203")),
+    f.binary("!==", sUtf16Short, lit("ab")),
+    f.binary(
+      "===",
+      sUtf16Long,
+      lit("\u2603\u2604\u2605\u2606\u2607\u2608\u2609\u260a\u260b\u260c"),
+    ),
+    // Both operands literal (compile-time folded)
+    f.binary("===", lit("same"), lit("same")),
+    f.binary("!==", lit("same"), lit("diff")),
+    // Optional strings (null vs literal, null === null, wrapped === literal)
+    f.binary("!==", f.ir.load(optSlot), wrapOpt(lit("call"))),
+    f.binary("===", f.ir.load(optSlot), noneOpt()),
+    f.binary("===", f.ir.load(optPresentSlot), wrapOpt(lit("call"))),
+    f.binary("!==", f.ir.load(optPresentSlot), wrapOpt(lit("jump"))),
+    // general-equal with known string tags
+    (() => {
+      const id = f.ir.next();
+      f.ir.emit({
+        ...span,
+        kind: "general-equal",
+        id,
+        left: f.wrap(s4),
+        right: f.wrap(lit("call")),
+      });
+      return id;
+    })(),
+    (() => {
+      const id = f.ir.next();
+      f.ir.emit({
+        ...span,
+        kind: "general-equal",
+        id,
+        left: f.wrap(sLatin1),
+        right: f.wrap(sUtf16),
+      });
+      return f.unary("!", id);
+    })(),
+  ];
+  for (const c of block0Checks) addCheck(c);
+  // Fused branch checks (each switches to its own join block)
+  addFusedBranchCheck(f.binary("===", f.ir.load(dynSlot), lit("call")));
+  addFusedBranchCheck(f.binary("!==", f.ir.load(dynSlot), lit("jump")));
+  addFusedBranchCheck(
+    f.binary("===", f.ir.load(utf16ShortSlot), lit("\u0100\u0203")),
+  );
+  addFusedBranchCheck(
+    f.binary(
+      "===",
+      f.ir.load(s40Slot),
+      concat("0123456789abcdefghij", "0123456789abcdefghij"),
+    ),
+  );
+  return hostedFixtureImage(
+    {
+      functions: [
+        f.check([
+          f.binary("===", f.ir.load(passedSlot), f.constant(expectedCount)),
+        ]),
+      ],
+    },
+    16384,
+  );
+}
+
+function fusedRecordDispatchImage(): Uint8Array {
+  // Union of 3 records: A (field 0 at offset 8), B (field 0 at offset 8),
+  // C (field 0 at offset 8, field 1 at offset 16). Helper reads field at offset 8
+  // for A/B and offset 16 for C via a 3-block record guard chain that fuses.
+  const records = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number" as const, mutable: true }],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "number" as const, mutable: true },
+        { offset: 16, type: "number" as const, mutable: true },
+      ],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "number" as const, mutable: true },
+        { offset: 16, type: "number" as const, mutable: true },
+      ],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number" as const, mutable: true }],
+    },
+  ];
+  const reader = new Fixture(1, ["reference"]);
+  const outSlot = reader.ir.slot("number");
+  const tryB = reader.ir.block();
+  const tryC = reader.ir.block();
+  const hit = reader.ir.block();
+  const fail = reader.ir.block();
+  reader.ir.end({
+    ...span,
+    kind: "record",
+    operation: "read",
+    object: reader.ir.load(0),
+    record: 0,
+    field: 0,
+    slot: outSlot,
+    consequent: hit,
+    alternate: tryB,
+  });
+  reader.ir.at(tryB);
+  reader.ir.end({
+    ...span,
+    kind: "record",
+    operation: "read",
+    object: reader.ir.load(0),
+    record: 1,
+    field: 0,
+    slot: outSlot,
+    consequent: hit,
+    alternate: tryC,
+  });
+  reader.ir.at(tryC);
+  reader.ir.end({
+    ...span,
+    kind: "record",
+    operation: "read",
+    object: reader.ir.load(0),
+    record: 2,
+    field: 1,
+    slot: outSlot,
+    consequent: hit,
+    alternate: fail,
+  });
+  reader.ir.at(hit);
+  reader.ir.end({ ...span, kind: "return", value: reader.ir.load(outSlot) });
+  reader.ir.at(fail);
+  const readerFn = reader.finish(reader.constant(-1));
+
+  const main = new Fixture(0);
+  function makeRec(rec: number, args: number[]): number {
+    const id = main.ir.next();
+    main.ir.emit({
+      ...span,
+      kind: "record-new",
+      id,
+      record: rec,
+      arguments: args,
+    });
+    return id;
+  }
+  const rA = makeRec(0, [main.constant(10)]);
+  const rB = makeRec(1, [main.constant(20), main.constant(99)]);
+  const rC = makeRec(2, [main.constant(88), main.constant(30)]);
+  const rD = makeRec(3, [main.constant(77)]);
+  return hostedFixtureImage({
+    records,
+    functions: [
+      main.check([
+        main.binary("===", main.call(1, [rA]), main.constant(10)),
+        main.binary("===", main.call(1, [rB]), main.constant(20)),
+        main.binary("===", main.call(1, [rC]), main.constant(30)),
+        main.binary("===", main.call(1, [rD]), main.constant(-1)),
+      ]),
+      readerFn,
+    ],
+  });
+}
+
+function fusedPropertyAccessImage(): Uint8Array {
+  // Layout 0: object with shape (optional-reference at 8) + prop0 (general at 16..31)
+  // Layout 1: load IC site (shape0: reference at 8, wordIndex0: number at 16)
+  // Layout 2: store IC site (shape0: reference at 8, wordIndex0: number at 16,
+  //           newShape0: optional-reference at 24, epoch0: number at 32, epochRec: reference at 40)
+  // Layout 3: epoch box / shape object (value: number at 8)
+  const records = [
+    {
+      byteLength: 32,
+      fields: [
+        { offset: 8, type: "optional-reference" as const, mutable: true },
+        { offset: 16, type: "general" as const, mutable: true },
+      ],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference" as const, mutable: true },
+        { offset: 16, type: "number" as const, mutable: true },
+      ],
+    },
+    {
+      byteLength: 48,
+      fields: [
+        { offset: 8, type: "reference" as const, mutable: true },
+        { offset: 16, type: "number" as const, mutable: true },
+        { offset: 24, type: "optional-reference" as const, mutable: true },
+        { offset: 32, type: "number" as const, mutable: true },
+        { offset: 40, type: "reference" as const, mutable: true },
+      ],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number" as const, mutable: true }],
+    },
+  ];
+  const f = new Fixture();
+  const objSlot = f.ir.slot("general");
+  const loadSiteSlot = f.ir.slot("reference");
+  const storeSiteSlot = f.ir.slot("reference");
+  const resSlot = f.ir.slot("general");
+  const outSlot = f.ir.slot("number");
+
+  const shape1 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "record-new",
+    id: shape1,
+    record: 3,
+    arguments: [f.constant(1)],
+  });
+  const shape1Opt = f.ir.next();
+  f.ir.emit({ ...span, kind: "reference-wrap", id: shape1Opt, value: shape1 });
+  const noneRef = f.ir.next();
+  f.ir.emit({ ...span, kind: "reference-none", id: noneRef });
+  // Raw 64-bit integer 2 encoded as IEEE-754 subnormal bits (offset 16 = 2 * 8).
+  const wordIdx = f.constant(2 * Number.MIN_VALUE);
+  const epochBox = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "record-new",
+    id: epochBox,
+    record: 3,
+    arguments: [f.constant(0)],
+  });
+  const objRaw = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "record-new",
+    id: objRaw,
+    record: 0,
+    arguments: [shape1Opt, f.wrap(f.constant(17))],
+  });
+  f.ir.save(objSlot, f.wrap(objRaw));
+  const loadSite = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "record-new",
+    id: loadSite,
+    record: 1,
+    arguments: [shape1, wordIdx],
+  });
+  f.ir.save(loadSiteSlot, loadSite);
+  const storeSite = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "record-new",
+    id: storeSite,
+    record: 2,
+    arguments: [shape1, wordIdx, noneRef, f.constant(0), epochBox],
+  });
+  f.ir.save(storeSiteSlot, storeSite);
+
+  // 1. Fused property-load hit (reads 17)
+  const hit1 = f.ir.block();
+  const miss1 = f.ir.block();
+  const loaded1 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "property-load",
+    id: loaded1,
+    object: f.ir.load(objSlot),
+    site: f.ir.load(loadSiteSlot),
+    record: 0,
+    field: 1,
+    count: 1,
+    siteRecord: 1,
+    siteField: 0,
+    entries: 1,
+    inherited: false,
+    epochRecord: 3,
+    epochField: 0,
+  });
+  f.ir.save(resSlot, loaded1);
+  const abs1 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "general-is",
+    id: abs1,
+    type: "absent",
+    value: loaded1,
+  });
+  f.branch(abs1, miss1, hit1);
+
+  f.ir.at(miss1);
+  f.ir.end({ ...span, kind: "return", value: f.constant(1) });
+
+  // 2. Fused property-store hit (knownObjectTag proven from hit1!) writing 25
+  f.ir.at(hit1);
+  f.ir.save(outSlot, f.unboxNumber(f.ir.load(resSlot)));
+  const hit2 = f.ir.block();
+  const miss2 = f.ir.block();
+  const stored = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "property-store",
+    id: stored,
+    object: f.ir.load(objSlot),
+    site: f.ir.load(storeSiteSlot),
+    value: f.wrap(f.constant(25)),
+    record: 0,
+    field: 1,
+    count: 1,
+    siteRecord: 2,
+    siteField: 0,
+    entries: 1,
+    epochRecord: 3,
+    epochField: 0,
+  });
+  f.branch(stored, hit2, miss2);
+
+  f.ir.at(miss2);
+  f.ir.end({ ...span, kind: "return", value: f.constant(2) });
+
+  // 3. Fused property-load hit again (reads 25) with a trailing store AFTER
+  // the skipped `general-is` absent test in the same block, then miss on wrong
+  // shape. Storing after the test verifies the emitter continues past the
+  // skipped test instead of breaking out of the block loop.
+  f.ir.at(hit2);
+  const hit3 = f.ir.block();
+  const miss3 = f.ir.block();
+  const loaded2 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "property-load",
+    id: loaded2,
+    object: f.ir.load(objSlot),
+    site: f.ir.load(loadSiteSlot),
+    record: 0,
+    field: 1,
+    count: 1,
+    siteRecord: 1,
+    siteField: 0,
+    entries: 1,
+    inherited: false,
+    epochRecord: 3,
+    epochField: 0,
+  });
+  const abs2 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "general-is",
+    id: abs2,
+    type: "absent",
+    value: loaded2,
+  });
+  f.ir.save(resSlot, loaded2);
+  f.branch(abs2, miss3, hit3);
+
+  f.ir.at(miss3);
+  f.ir.end({ ...span, kind: "return", value: f.constant(3) });
+
+  f.ir.at(hit3);
+  f.ir.save(
+    outSlot,
+    f.binary("+", f.ir.load(outSlot), f.unboxNumber(f.ir.load(resSlot))),
+  );
+  // Create object with shape2 -> must take fused miss path!
+  const shape2 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "record-new",
+    id: shape2,
+    record: 3,
+    arguments: [f.constant(2)],
+  });
+  const shape2Opt = f.ir.next();
+  f.ir.emit({ ...span, kind: "reference-wrap", id: shape2Opt, value: shape2 });
+  const otherRaw = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "record-new",
+    id: otherRaw,
+    record: 0,
+    arguments: [shape2Opt, f.wrap(f.constant(99))],
+  });
+  const otherSlot = f.ir.slot("general");
+  f.ir.save(otherSlot, f.wrap(otherRaw));
+  const hit4 = f.ir.block();
+  const miss4 = f.ir.block();
+  const loaded3 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "property-load",
+    id: loaded3,
+    object: f.ir.load(otherSlot),
+    site: f.ir.load(loadSiteSlot),
+    record: 0,
+    field: 1,
+    count: 1,
+    siteRecord: 1,
+    siteField: 0,
+    entries: 1,
+    inherited: false,
+    epochRecord: 3,
+    epochField: 0,
+  });
+  const abs3 = f.ir.next();
+  f.ir.emit({
+    ...span,
+    kind: "general-is",
+    id: abs3,
+    type: "absent",
+    value: loaded3,
+  });
+  f.branch(abs3, miss4, hit4);
+
+  f.ir.at(hit4);
+  f.ir.end({ ...span, kind: "return", value: f.constant(4) });
+
+  f.ir.at(miss4);
+  // 17 + 25 = 42!
+  return hostedFixtureImage({
+    records,
+    functions: [f.finish(f.ir.load(outSlot))],
+  });
+}
+
 const runnerFixtures = [
   ...fixtures.map(({ name, module, status }) => ({
     name,
@@ -1783,6 +2335,21 @@ const runnerFixtures = [
     name: "XMM-homed optional-number parameters via r8, r9, and stack",
     status: 42,
     bytes: optionalNumberParameterXmmImage,
+  },
+  {
+    name: "inline literal and general string equality (Latin-1, UTF-16, optional, lengths)",
+    status: 42,
+    bytes: stringEqualityImage,
+  },
+  {
+    name: "fused union record-dispatch chains across same and different field offsets",
+    status: 42,
+    bytes: fusedRecordDispatchImage,
+  },
+  {
+    name: "fused property-load and property-store with knownObjectTag",
+    status: 42,
+    bytes: fusedPropertyAccessImage,
   },
 ];
 
@@ -2296,6 +2863,218 @@ test("x86-64 block-local temporary registers shrink arithmetic chains and preser
   const maps = decodeStackMaps(callChain.value);
   assert.equal(maps?.length, 1);
   assert.equal(maps?.[0]?.references.length, 1);
+});
+
+test("x86-64 elides redundant write barriers for fresh objects and non-young values", () => {
+  const records = [
+    {
+      byteLength: 24,
+      fields: [
+        {
+          offset: 8,
+          type: "optional-reference" as const,
+          mutable: true,
+          presenceOffset: 16,
+        },
+      ],
+    },
+  ];
+  function buildBarrierModule(
+    callAfterAlloc: boolean,
+    nullValue: boolean,
+  ): ModuleIR {
+    const f = new Fixture(0, ["optional-reference"]);
+    const allocHelper = new Fixture(1);
+    const tmpRec = allocHelper.ir.next();
+    allocHelper.ir.emit({
+      ...span,
+      kind: "record-new",
+      id: tmpRec,
+      record: 0,
+      arguments: [undefined],
+    });
+    const objSlot = f.ir.slot("reference");
+    const valSlot = f.ir.slot("optional-reference");
+    if (!callAfterAlloc) f.call(1, []);
+    const obj = f.ir.next();
+    f.ir.emit({
+      ...span,
+      kind: "record-new",
+      id: obj,
+      record: 0,
+      arguments: [undefined],
+    });
+    f.ir.save(objSlot, obj);
+    if (callAfterAlloc) f.call(1, []);
+    if (nullValue) {
+      const none = f.ir.next();
+      f.ir.emit({ ...span, kind: "reference-none", id: none });
+      f.ir.save(valSlot, none);
+    } else {
+      f.ir.save(valSlot, f.ir.load(0));
+    }
+    const ok = f.ir.block();
+    const bad = f.ir.block();
+    f.ir.end({
+      ...span,
+      kind: "record",
+      operation: "write",
+      object: f.ir.load(objSlot),
+      record: 0,
+      field: 0,
+      slot: valSlot,
+      consequent: ok,
+      alternate: bad,
+    });
+    f.ir.at(bad);
+    f.ir.end({ ...span, kind: "return", value: f.constant(0) });
+    f.ir.at(ok);
+    return {
+      records,
+      functions: [
+        f.finish(f.constant(42)),
+        allocHelper.finish(allocHelper.constant(1)),
+      ],
+    };
+  }
+  const fresh = emitX64Module(
+    buildBarrierModule(false, false),
+    linuxX86_64Target.hostABI,
+    true,
+    true,
+  );
+  const nonYoung = emitX64Module(
+    buildBarrierModule(true, true),
+    linuxX86_64Target.hostABI,
+    true,
+    true,
+  );
+  const kept = emitX64Module(
+    buildBarrierModule(true, false),
+    linuxX86_64Target.hostABI,
+    true,
+    true,
+  );
+  assert.ok(fresh.ok && nonYoung.ok && kept.ok);
+  const fn0 = (m: {
+    readonly functions: readonly { readonly byteLength: number }[];
+  }) => m.functions[0]!.byteLength;
+  assert.ok(
+    fn0(fresh.value) < fn0(kept.value),
+    `fresh-allocation write (${fn0(fresh.value)}) should elide remember barrier vs post-safepoint write (${fn0(kept.value)})`,
+  );
+  assert.ok(
+    fn0(nonYoung.value) < fn0(kept.value),
+    `non-young value write (${fn0(nonYoung.value)}) should elide remember barrier vs kept write (${fn0(kept.value)})`,
+  );
+});
+
+test("x86-64 inline literal string equality fuses branches and needs no memcmp import", () => {
+  const f = new Fixture(0, ["string"]);
+  const lit = f.ir.next();
+  f.ir.emit({ ...span, kind: "string-literal", id: lit, value: "call" });
+  const eq = f.binary("===", f.ir.load(0), lit);
+  const yes = f.ir.block();
+  const no = f.ir.block();
+  f.branch(eq, yes, no);
+  f.ir.at(yes);
+  f.ir.end({ ...span, kind: "return", value: f.constant(42) });
+  f.ir.at(no);
+  const emitted = emitX64Module(
+    { functions: [f.finish(f.constant(0))] },
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  assert.ok(
+    !emitted.value.imports.includes("memcmp"),
+    `inline literal equality should not import memcmp: ${JSON.stringify(emitted.value.imports)}`,
+  );
+  const fnBytes = emitted.value.functions[0]!.byteLength;
+  assert.ok(
+    fnBytes <= 220,
+    `expected compact fused literal string comparison function (<= 220 bytes), got ${fnBytes}`,
+  );
+});
+
+test("x86-64 fuses union record-dispatch chains into smaller code than unfused guards", () => {
+  const records = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number" as const, mutable: true }],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "number" as const, mutable: true },
+        { offset: 16, type: "number" as const, mutable: true },
+      ],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "number" as const, mutable: true },
+        { offset: 16, type: "number" as const, mutable: true },
+      ],
+    },
+  ];
+  function buildDispatch(preventFusion: boolean): ModuleIR {
+    const f = new Fixture(0, ["reference"]);
+    const out = f.ir.slot("number");
+    const extra = f.ir.slot("number");
+    const b1 = f.ir.block();
+    const b2 = f.ir.block();
+    const hit = f.ir.block();
+    const fail = f.ir.block();
+    f.ir.end({
+      ...span,
+      kind: "record",
+      operation: "read",
+      object: f.ir.load(0),
+      record: 0,
+      field: 0,
+      slot: out,
+      consequent: hit,
+      alternate: b1,
+    });
+    f.ir.at(b1);
+    if (preventFusion) f.ir.save(extra, f.constant(1));
+    f.ir.end({
+      ...span,
+      kind: "record",
+      operation: "read",
+      object: f.ir.load(0),
+      record: 1,
+      field: 0,
+      slot: out,
+      consequent: hit,
+      alternate: b2,
+    });
+    f.ir.at(b2);
+    if (preventFusion) f.ir.save(extra, f.constant(2));
+    f.ir.end({
+      ...span,
+      kind: "record",
+      operation: "read",
+      object: f.ir.load(0),
+      record: 2,
+      field: 1,
+      slot: out,
+      consequent: hit,
+      alternate: fail,
+    });
+    f.ir.at(hit);
+    f.ir.end({ ...span, kind: "return", value: f.ir.load(out) });
+    f.ir.at(fail);
+    return { records, functions: [f.finish(f.constant(0))] };
+  }
+  const fused = emitX64Module(buildDispatch(false), linuxX86_64Target.hostABI);
+  const unfused = emitX64Module(buildDispatch(true), linuxX86_64Target.hostABI);
+  assert.ok(fused.ok && unfused.ok);
+  assert.ok(
+    fused.value.functions[0]!.byteLength <
+      unfused.value.functions[0]!.byteLength,
+    `expected fused dispatch (${fused.value.functions[0]!.byteLength}) < unfused (${unfused.value.functions[0]!.byteLength})`,
+  );
 });
 
 const runner = process.env.TINT_X64_SCALAR_RUNNER;
