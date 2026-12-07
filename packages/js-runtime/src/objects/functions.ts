@@ -339,24 +339,69 @@ export function createRegisterSourceFunction(
   callerPolicy: SourceCallerPolicy,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const agent = realm.agent;
-  const fn = createSourceFunction(
-    (receiver, args, callee, newTarget): unknown =>
-      implementation(
-        callee,
-        receiver,
-        newTarget,
-        args.length,
-        args[0],
-        args[1],
-      ),
-    constructible,
-    realm,
-    hooks,
-    name,
-    length,
-    home,
-    callerPolicy,
-  );
+  let fn: OrdinaryObject<ScriptPropertyKey, unknown>;
+  if (!constructible && callerPolicy !== "legacy") {
+    const identity: { value: unknown } = { value: undefined };
+    const context = createSourceExecutionContext(realm, name, false);
+    const invoke: ObjectCall<unknown> =
+      callerPolicy === "none"
+        ? (receiver, args): unknown =>
+            implementation(
+              identity.value,
+              receiver,
+              undefined,
+              args.length,
+              args[0],
+              args[1],
+            )
+        : (receiver, args): unknown => {
+            const callee = identity.value;
+            const depth = enterSourceCall(
+              agent,
+              callerPolicy === "opaque" ? undefined : callee,
+              undefined,
+            );
+            try {
+              return implementation(
+                callee,
+                receiver,
+                undefined,
+                args.length,
+                args[0],
+                args[1],
+              );
+            } finally {
+              exitSourceCall(agent, depth);
+            }
+          };
+    fn = createCallableObject<ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      invoke,
+      context,
+    );
+    if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
+    identity.value = fn;
+    functionMetadata(fn, name, length, hooks);
+  } else {
+    fn = createSourceFunction(
+      (receiver, args, callee, newTarget): unknown =>
+        implementation(
+          callee,
+          receiver,
+          newTarget,
+          args.length,
+          args[0],
+          args[1],
+        ),
+      constructible,
+      realm,
+      hooks,
+      name,
+      length,
+      home,
+      callerPolicy,
+    );
+  }
   fn.internalRegisterCall = {
     context: functionExecutionContext(realm),
     traceName: name,
@@ -567,75 +612,104 @@ function sourceFunction(
   // Published only after initialization; the cell closes the function identity
   // cycle without relying on a mutable source-level name or ambient call state.
   const identity: { value: unknown } = { value: undefined };
-  const execute: SourceFunctionCall = (receiver, args, callee, newTarget) => {
-    if (callerPolicy === "none")
-      return implementation(receiver, args, callee, newTarget);
-    const agent = realm.agent;
-    const depth = enterSourceCall(
-      agent,
-      callerPolicy === "opaque" ? undefined : callee,
-      callerPolicy === "legacy" ? args : undefined,
-    );
-    try {
-      return implementation(receiver, args, callee, newTarget);
-    } finally {
-      exitSourceCall(agent, depth);
-    }
-  };
   const context = createSourceExecutionContext(realm, name, false);
   const metadata = tailCalls ? createFunctionRealmContext(realm) : context;
-  const invoke: ObjectCall<unknown> = tailCalls
-    ? (receiver, args): unknown =>
-        finishSourceTailCall(
-          runSourceTailCallStep(
-            (): unknown => execute(receiver, args, identity.value, undefined),
-            context,
+  function createFunctionObject(): OrdinaryObject<ScriptPropertyKey, unknown> {
+    if (!constructible && !tailCalls) {
+      const invoke: ObjectCall<unknown> =
+        callerPolicy === "none"
+          ? (receiver, args): unknown =>
+              implementation(receiver, args, identity.value, undefined)
+          : (receiver, args): unknown => {
+              const agent = realm.agent;
+              const callee = identity.value;
+              const depth = enterSourceCall(
+                agent,
+                callerPolicy === "opaque" ? undefined : callee,
+                callerPolicy === "legacy" ? args : undefined,
+              );
+              try {
+                return implementation(receiver, args, callee, undefined);
+              } finally {
+                exitSourceCall(agent, depth);
+              }
+            };
+      return createCallableObject<ScriptPropertyKey, unknown>(
+        realm.functionPrototype,
+        invoke,
+        metadata,
+      );
+    }
+    const execute: SourceFunctionCall = (receiver, args, callee, newTarget) => {
+      if (callerPolicy === "none")
+        return implementation(receiver, args, callee, newTarget);
+      const agent = realm.agent;
+      const depth = enterSourceCall(
+        agent,
+        callerPolicy === "opaque" ? undefined : callee,
+        callerPolicy === "legacy" ? args : undefined,
+      );
+      try {
+        return implementation(receiver, args, callee, newTarget);
+      } finally {
+        exitSourceCall(agent, depth);
+      }
+    };
+    const invoke: ObjectCall<unknown> = tailCalls
+      ? (receiver, args): unknown =>
+          finishSourceTailCall(
+            runSourceTailCallStep(
+              (): unknown => execute(receiver, args, identity.value, undefined),
+              context,
+              realm,
+            ),
             realm,
-          ),
-          realm,
-        )
-    : (receiver, args): unknown =>
-        execute(receiver, args, identity.value, undefined);
-  const fn = constructible
-    ? createConstructorObject<ScriptPropertyKey, unknown>(
-        realm.functionPrototype,
-        invoke,
-        (args, targetValue): unknown => {
-          const instance = createObject<ScriptPropertyKey, unknown>(
-            constructorPrototype(targetValue, "object", realm, hooks),
-          );
-          const returned = tailCalls
-            ? finishSourceTailCall(
-                runSourceTailCallStep(
-                  (): unknown =>
-                    execute(instance, args, identity.value, targetValue),
-                  context,
+          )
+      : (receiver, args): unknown =>
+          execute(receiver, args, identity.value, undefined);
+    const created = constructible
+      ? createConstructorObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          invoke,
+          (args, targetValue): unknown => {
+            const instance = createObject<ScriptPropertyKey, unknown>(
+              constructorPrototype(targetValue, "object", realm, hooks),
+            );
+            const returned = tailCalls
+              ? finishSourceTailCall(
+                  runSourceTailCallStep(
+                    (): unknown =>
+                      execute(instance, args, identity.value, targetValue),
+                    context,
+                    realm,
+                  ),
                   realm,
-                ),
-                realm,
-              )
-            : execute(instance, args, identity.value, targetValue);
-          return viewObjectValue(returned, realm.objectPrototype) === undefined
-            ? instance
-            : returned;
-        },
-        metadata,
-      )
-    : createCallableObject<ScriptPropertyKey, unknown>(
-        realm.functionPrototype,
-        invoke,
-        metadata,
-      );
-  if (tailCalls)
-    ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalTailDispatch = (
-      receiver,
-      args,
-    ) =>
-      runSourceTailCallStep(
-        (): unknown => execute(receiver, args, identity.value, undefined),
-        context,
-        realm,
-      );
+                )
+              : execute(instance, args, identity.value, targetValue);
+            return viewObjectValue(returned, realm.objectPrototype) ===
+              undefined
+              ? instance
+              : returned;
+          },
+          metadata,
+        )
+      : createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          invoke,
+          metadata,
+        );
+    if (tailCalls)
+      ensureRareSlots<ScriptPropertyKey, unknown>(
+        created,
+      ).internalTailDispatch = (receiver, args) =>
+        runSourceTailCallStep(
+          (): unknown => execute(receiver, args, identity.value, undefined),
+          context,
+          realm,
+        );
+    return created;
+  }
+  const fn = createFunctionObject();
   if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
   identity.value = fn;
   functionMetadata(fn, name, length, hooks);

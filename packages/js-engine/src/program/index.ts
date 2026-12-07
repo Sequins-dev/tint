@@ -2324,7 +2324,8 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
  workerHost=session;
  const workers=session.exports;
  ${typedWorkerEntry ? 'initializeWorkerThreads(workers,realm);if(threadId===0){const status=typedStart();events.loop.run("callback");return failed?1:status;}' + typedGuestDispatch(typedGuests) : ""}`;
-  const drainJobs = "drainScriptJobs(realm.agent,rethrowScriptJobError);";
+  const drainJobs =
+    "drainScriptJobs(realm.agent,rethrowScriptJobError,undefined,true);";
   const drainCheckpoint =
     workers === undefined
       ? drainJobs
@@ -2342,13 +2343,45 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
   createReactor:()=>createReactor(),
   now:():number=>monotonicMilliseconds(),
   drainMicrotasks:():void=>{${drainCheckpoint}},
+  processRejections:():boolean=>processRejections(),
   onWake:():void=>{${!hasJobs ? "" : "cryptoJobs?.receive();"}${workers === undefined ? "" : "events.loop.enqueueIO(noopWake);"}},${workers === undefined ? "" : "\n  stopRequested:():boolean=>control?.stopRequested()===true"}
  });
+ function runLoop(entry:"callback"|"microtask"):boolean{
+  for(;;){
+   try{events.loop.run(entry);return true;}
+   catch(error){
+    if(failed)return false;
+    if(isFatalEngineAbort(error))throw error;
+    if(isUnsupportedExecutionAbort(error)||realm.unsupported)throw error;
+    if(!handleUncaught(error,"uncaughtException"))return false;
+   }
+  }
+ }
  try {
   installNodeEventLoopGlobals(events.loop,object,realm,hooks,events);
   ${!hasJobs ? "" : "cryptoJobs=createCryptoJobHost(events);"}
   ${workerRegistry}`
-    : "try {";
+    : `function drainAll():boolean{
+  for(;;){
+   try{
+    drainScriptJobs(realm.agent,(error:unknown):void=>{if(!handleUncaught(error,"uncaughtException"))throw error;},undefined,true);
+   }catch(error){
+    if(failed)return false;
+    if(isFatalEngineAbort(error))throw error;
+    if(isUnsupportedExecutionAbort(error)||realm.unsupported)throw error;
+    if(!handleUncaught(error,"uncaughtException"))return false;
+   }
+   try{
+    if(!processRejections())return !failed;
+   }catch(error){
+    if(failed)return false;
+    if(isFatalEngineAbort(error))throw error;
+    if(isUnsupportedExecutionAbort(error)||realm.unsupported)throw error;
+    if(!handleUncaught(error,"unhandledRejection"))return false;
+   }
+  }
+ }
+ try {`;
   const closeWorkers = workers === undefined ? "" : "workerHost?.close();";
   const closeEventsAndWorkers =
     workers === undefined
@@ -2366,8 +2399,8 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     ? "try{cryptoJobs?.close();}finally{" + closeDigests + "}"
     : closeDigests;
   const eventCleanup = nodeEventLoop
-    ? `} catch(error){if(realm.unsupported)return reportUnsupported();report(error);return 1;} finally{${closeAll}}`
-    : `} catch(error){if(realm.unsupported)return reportUnsupported();throw error;}`;
+    ? `} catch(error){if(failed){notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();handleUncaught(error,"uncaughtException");const s=failed?fatalStatus:1;notifyExit(s);return s;} finally{${closeAll}}`
+    : `} catch(error){if(failed){notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();handleUncaught(error,"uncaughtException");const s=failed?fatalStatus:1;notifyExit(s);return s;}`;
   const supportsAsyncEntry = nodeEventLoop;
   const nodeCryptoImport =
     (crypto === undefined
@@ -2547,58 +2580,101 @@ export function $tintCallUnit(${signature}):number {
  return value;
 }
 `;
-  const exitCodeHelper =
+  const processHelpers =
     processIndex < 0
-      ? ""
-      : `function readProcessExitCode():number{
+      ? `function processListenerCount(_event:string):number{return 0;}
+ function emitProcess1(_event:string,_arg0:unknown):boolean{return false;}
+ function emitProcess2(_event:string,_arg0:unknown,_arg1:unknown):boolean{return false;}
+ function notifyExit(_code:number):void{}
+ function readProcessExitCode():number{return 0;}`
+      : `function processObject():OrdinaryObject<ScriptPropertyKey,unknown>|undefined{
+  const rec=records[${processIndex}];
+  if(rec===undefined)return undefined;
+  if(rec.status!=="evaluated")return undefined;
+  const ns=getModuleNamespace(rec);
+  const def=getProperty<ScriptPropertyKey,unknown>(ns,"default",ns,hooks);
+  return viewObjectValue(def,object);
+ }
+ function processListenerCount(event:string):number{
+  const proc=processObject();
+  if(proc===undefined)return 0;
+  const fn=getProperty<ScriptPropertyKey,unknown>(proc,"listenerCount",proc,hooks);
+  const args:unknown[]=[event];
+  const res=callObjectValue(fn,proc,args,object);
+  const value=res.value;
+  return res.error==="none"&&typeof value==="number"?value:0;
+ }
+ function emitProcess1(event:string,arg0:unknown):boolean{
+  const proc=processObject();
+  if(proc===undefined)return false;
+  const fn=getProperty<ScriptPropertyKey,unknown>(proc,"emit",proc,hooks);
+  const args:unknown[]=[event,arg0];
+  const res=callObjectValue(fn,proc,args,object);
+  if(res.error!=="none")throw res.value;
+  return res.value===true;
+ }
+ function emitProcess2(event:string,arg0:unknown,arg1:unknown):boolean{
+  const proc=processObject();
+  if(proc===undefined)return false;
+  const fn=getProperty<ScriptPropertyKey,unknown>(proc,"emit",proc,hooks);
+  const args:unknown[]=[event,arg0,arg1];
+  const res=callObjectValue(fn,proc,args,object);
+  if(res.error!=="none")throw res.value;
+  return res.value===true;
+ }
+ function notifyExit(code:number):void{
+  if(exitEmitted)return;
+  exitEmitted=true;
+  try{if(processListenerCount("exit")>0)emitProcess1("exit",code);}catch(_ignored){}
+ }
+ function readProcessExitCode():number{
   try{
-   const rec=records[${processIndex}];
-   if(rec===undefined)return 0;
-   if(rec.status!=="evaluated")return 0;
-   const ns=getModuleNamespace(rec);
-   const def=getProperty<ScriptPropertyKey,unknown>(ns,"default",ns,hooks);
-   const proc=viewObjectValue(def,object);
+   const proc=processObject();
    if(proc===undefined)return 0;
    const code=getProperty<ScriptPropertyKey,unknown>(proc,"exitCode",proc,hooks);
    return typeof code==="number"?code|0:0;
-  }catch(error){report(error);return 1;}
+  }catch(error){if(isFatalEngineAbort(error))throw error;report(error);return 1;}
  }`;
   const exitCodeExpr = processIndex < 0 ? "0" : "readProcessExitCode()";
   const invoke =
     mixed === undefined
       ? startExport === undefined
         ? `
- ${nodeEventLoop ? 'events.loop.run("callback");' : "drainScriptJobs(realm.agent,report);"}
- if(failed)return 1;
- return ${exitCodeExpr};
+ ${nodeEventLoop ? 'if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}' : "if(!drainAll()){notifyExit(fatalStatus);return fatalStatus;}"}
+ if(realm.unsupported)return reportUnsupported();
+ if(failed){notifyExit(fatalStatus);return fatalStatus;}
+ {const exitCode=${exitCodeExpr};notifyExit(exitCode);return exitCode;}
 `
         : `
  const namespace=getModuleNamespace(root);
  const main=getProperty<ScriptPropertyKey,unknown>(namespace,${quoteString(startExport)},namespace,hooks);
  let result:{readonly error:string;readonly value:unknown}={error:"none",value:undefined};
- try{result=callObjectValue(main,undefined,[],object);}catch(error){if(realm.unsupported)return reportUnsupported();report(rejectEngineAbort(realm,error));return 1;}
+ try{result=callObjectValue(main,undefined,[],object);}catch(error){if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();if(!handleUncaught(error,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}
  if(realm.unsupported)return reportUnsupported();
- if(result.error!=="none"){report(result.value);return 1;}
- ${nodeEventLoop ? 'events.loop.run("callback");' : "drainScriptJobs(realm.agent,report);"}
+ if(result.error!=="none"){if(!handleUncaught(result.value,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}
+ ignorePromise(result.value);
+ ${nodeEventLoop ? 'if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}' : "if(!drainAll()){notifyExit(fatalStatus);return fatalStatus;}"}
  if(realm.unsupported)return reportUnsupported();
- if(failed)return 1;
+ if(failed){notifyExit(fatalStatus);return fatalStatus;}
  const value=result.value;
- if(typeof value==="number")return value;
+ if(typeof value==="number"){notifyExit(value);return value;}
  const promise=viewObjectValue(value,object)?.internalRareSlots?.internalExoticSlots?.internalPromiseData;
  if(promise!==undefined){
-  if(promise.state==="rejected"){report(promise.result);return 1;}
-  if(promise.state==="pending"){emit(2,"entry promise did not settle\\n");return 1;}
-  const status=promise.result;
-  if(typeof status==="number")return status;
+  if(promise.state==="rejected"){if(!handleUncaught(promise.result,"unhandledRejection")){notifyExit(fatalStatus);return fatalStatus;}}
+  else if(promise.state==="pending"){emit(2,"entry promise did not settle\\n");notifyExit(1);return 1;}
+  else{const status=promise.result;if(typeof status==="number"){notifyExit(status);return status;}}
  }
- return ${exitCodeExpr};
+ {const exitCode=${exitCodeExpr};notifyExit(exitCode);return exitCode;}
 `
       : `
  const namespace=getModuleNamespace(root);
  mixedCallable=getProperty<ScriptPropertyKey,unknown>(namespace,${quoteString(mixed.name)},namespace,hooks);
- const code=$tintTypedStart();
- ${nodeEventLoop ? 'events.loop.run("callback");' : "drainScriptJobs(realm.agent,report);"}
- return failed?1:code;
+ let code=0;
+ try{code=$tintTypedStart();}catch(error){if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();if(!handleUncaught(error,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}
+ ${nodeEventLoop ? 'if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}' : "if(!drainAll()){notifyExit(fatalStatus);return fatalStatus;}"}
+ if(failed){notifyExit(fatalStatus);return fatalStatus;}
+ notifyExit(code);
+ return code;
 `;
   const capabilityImports =
     (useWeakStorage
@@ -2626,7 +2702,7 @@ export function $tintCallUnit(${signature}):number {
       : "";
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
+import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${moduleHooksImport}
@@ -2662,11 +2738,83 @@ ${adapters}${mixedAdapter}${entryWrapper}
  const program=programRealm();
  const global=program.global,realm=program.realm,hooks=program.hooks,object=program.object;
  let failed=false;
- function report(error:unknown):void{failed=true;${workerError}emit(2,"Uncaught "+describe(error,hooks,realm)+"\\n");}
+ let fatalStatus=1;
+ let exitEmitted=false;
+ const records:(ModuleRecord|undefined)[]=[];for(let i=0;i<${count};i++)records.push(undefined);
+ const ignoredRejections=new Set<PromiseRecord<unknown>>();
+ const pendingRejectionSet=new Set<PromiseRecord<unknown>>();
+ const pendingRejectionOrder:PromiseRecord<unknown>[]=[];
+ const reportedRejections=new Set<PromiseRecord<unknown>>();
+ const handledRejectionQueue:PromiseRecord<unknown>[]=[];
+ function ignorePromise(value:unknown):void{
+  const rec=viewObjectValue(value,object)?.internalRareSlots?.internalExoticSlots?.internalPromiseData;
+  if(rec!==undefined){ignoredRejections.add(rec);pendingRejectionSet.delete(rec);}
+ }
+ function isFatalEngineAbort(error:unknown):boolean{
+  return isEngineAbort(realm,error)&&!isUnsupportedExecutionAbort(error);
+ }
+ ${processHelpers}
+ function report(error:unknown):void{if(isFatalEngineAbort(error))throw error;failed=true;${workerError}emit(2,formatUncaughtError(error,hooks,realm));}
  function reportUnsupported():number{failed=true;const reason=realm.unsupportedReason??"unimplemented runtime operation";${workers === undefined ? "" : 'const activeControl=control;if(activeControl!==undefined){if(activeControl.stopRequested())return 70;throw "Unsupported execution: "+reason;}'}emit(2,"Unsupported execution: "+reason+"\\n");return 70;}
+ function handleUncaught(error:unknown,origin:string):boolean{
+  if(isFatalEngineAbort(error))throw error;
+  if(isUnsupportedExecutionAbort(error)||realm.unsupported)throw error;
+  const value=rejectEngineAbort(realm,error);
+  if(processListenerCount("uncaughtException")>0){
+   try{emitProcess2("uncaughtException",value,origin);return true;}
+   catch(handlerError){
+    if(isFatalEngineAbort(handlerError))throw handlerError;
+    if(isUnsupportedExecutionAbort(handlerError)||realm.unsupported)throw handlerError;
+    fatalStatus=7;
+    report(rejectEngineAbort(realm,handlerError));
+    return false;
+   }
+  }
+  report(value);
+  return false;
+ }
+ realm.promiseRejectionTracker=(promise:PromiseRecord<unknown>,operation:"reject"|"handle"):void=>{
+  if(operation==="reject"){
+   if(!ignoredRejections.has(promise)&&!pendingRejectionSet.has(promise)){
+    pendingRejectionSet.add(promise);
+    pendingRejectionOrder.push(promise);
+   }
+  }else{
+   if(pendingRejectionSet.delete(promise))return;
+   if(reportedRejections.delete(promise))handledRejectionQueue.push(promise);
+  }
+ };
+ function processRejections():boolean{
+  let ran=false;
+  while(handledRejectionQueue.length>0){
+   const handled=handledRejectionQueue.slice();
+   handledRejectionQueue.length=0;
+   ran=true;
+   for(let i=0;i<handled.length;i++){
+    const p=handled[i];
+    if(p!==undefined&&processListenerCount("rejectionHandled")>0)
+     emitProcess1("rejectionHandled",p.promise);
+   }
+  }
+  if(pendingRejectionOrder.length===0)return ran;
+  const batch=pendingRejectionOrder.slice();
+  pendingRejectionOrder.length=0;
+  for(let i=0;i<batch.length;i++){
+   const p=batch[i];
+   if(p===undefined||!pendingRejectionSet.delete(p)||p.handled)continue;
+   ran=true;
+   reportedRejections.add(p);
+   if(processListenerCount("unhandledRejection")>0){
+    emitProcess2("unhandledRejection",p.result,p.promise);
+   }else{
+    const err=createUnhandledRejectionError(realm,hooks,p.result);
+    if(!handleUncaught(err,"unhandledRejection"))throw err;
+   }
+  }
+  return ran;
+ }
  ${eventSetup}
  ${nodeCryptoSetup}
- const records:(ModuleRecord|undefined)[]=[];for(let i=0;i<${count};i++)records.push(undefined);
  function create(index:number):ModuleRecord{
   switch(index){
 ${creates}  }
@@ -2696,20 +2844,22 @@ ${edges}
  ${globalPreludeSource(streamsIndex, streamGlobals)}
  ${globalPreludeSource(networkIndex, networkGlobals)}
  const root=record(${workers === undefined ? String(entry) : "moduleId"});
- const loaded=settledModulePromise(loadRequestedModules(root,hooks,undefined),realm);
- if(loaded.kind==="rejected"){report(loaded.error);return 1;}
+ const loadPromise=loadRequestedModules(root,hooks,undefined);
+ ignorePromise(loadPromise);
+ const loaded=settledModulePromise(loadPromise,realm);
+ if(loaded.kind==="rejected"){report(loaded.error);notifyExit(1);return 1;}
  const linked=linkModule(root);
- if(!linked.ok){report(linked.error);return 1;}
+ if(!linked.ok){report(linked.error);notifyExit(1);return 1;}
  const evaluation=evaluateModule(root,hooks);
- ${nodeEventLoop ? 'events.loop.checkpoint("microtask");' : "drainScriptJobs(realm.agent,report);"}
+ ignorePromise(evaluation);
+ ${nodeEventLoop ? 'try{events.loop.checkpoint("microtask");}catch(error){if(failed){notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();if(!handleUncaught(error,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}' : "if(!drainAll()){notifyExit(fatalStatus);return fatalStatus;}"}
  ${supportsAsyncEntry ? "let" : "const"} evaluated=settledModulePromise(evaluation,realm);
- ${supportsAsyncEntry ? 'if(evaluated.kind==="pending"){events.loop.run("microtask");evaluated=settledModulePromise(evaluation,realm);}' : ""}
- if(evaluated.kind==="rejected"){if(realm.unsupported)return reportUnsupported();report(evaluated.error);return 1;}
- if(evaluated.kind==="pending"){emit(2,"module evaluation did not settle\\n");return 1;}
+ ${supportsAsyncEntry ? 'if(evaluated.kind==="pending"){if(!runLoop("microtask")){notifyExit(fatalStatus);return fatalStatus;}evaluated=settledModulePromise(evaluation,realm);}' : ""}
+ if(evaluated.kind==="rejected"){if(realm.unsupported)return reportUnsupported();if(!handleUncaught(evaluated.error,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}
+ if(evaluated.kind==="pending"){emit(2,"module evaluation did not settle\\n");notifyExit(1);return 1;}
  if(realm.unsupported)return reportUnsupported();
- if(failed)return 1;
- ${workers === undefined ? "" : 'if(threadId!==0){events.loop.run("callback");return failed?1:0;}'}
- ${exitCodeHelper}
+ if(failed){notifyExit(fatalStatus);return fatalStatus;}
+ ${workers === undefined ? "" : 'if(threadId!==0){if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}return failed?fatalStatus:0;}'}
  ${invoke}
  ${eventCleanup}
 }
@@ -2720,13 +2870,17 @@ function globalPreludeSource(index: number, names: readonly string[]): string {
   return index < 0
     ? ""
     : `{const prelude=record(${index});
-   const loaded=settledModulePromise(loadRequestedModules(prelude,hooks,undefined),realm);
-   if(loaded.kind==="rejected"){report(loaded.error);return 1;}
+   const loadP=loadRequestedModules(prelude,hooks,undefined);
+   ignorePromise(loadP);
+   const loaded=settledModulePromise(loadP,realm);
+   if(loaded.kind==="rejected"){report(loaded.error);notifyExit(1);return 1;}
    if(loaded.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_LOAD";
    const linked=linkModule(prelude);
-   if(!linked.ok){report(linked.error);return 1;}
-   const evaluated=settledModulePromise(evaluateModule(prelude,hooks),realm);
-   if(evaluated.kind==="rejected"){report(evaluated.error);return 1;}
+   if(!linked.ok){report(linked.error);notifyExit(1);return 1;}
+   const evalP=evaluateModule(prelude,hooks);
+   ignorePromise(evalP);
+   const evaluated=settledModulePromise(evalP,realm);
+   if(evaluated.kind==="rejected"){report(evaluated.error);notifyExit(1);return 1;}
    if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";
    const namespace=getModuleNamespace(prelude);
    for(const name of ${quoteStringArray(names)}) {

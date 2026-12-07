@@ -586,6 +586,9 @@ export interface NativeModule {
   readonly signatures: readonly NativeSignatureDescriptor[];
   /** Explicit synthetic function brand; ordinary matching layouts have no role. */
   readonly functionDescriptor: NativeRecordDescriptor | undefined;
+  /** Code offsets of native typed error descriptors [TypeError, RangeError,
+   * Error, ReferenceError] (-1 when absent), for allocation-free startup reporting. */
+  readonly errorDescriptors?: readonly number[] | undefined;
   readonly records: readonly NativeRecordDescriptor[];
   /** Safepoint tables; one per emission, more after service-unit linking.
    * An emitted module also ends with a footer naming its own table. */
@@ -18589,6 +18592,16 @@ function emitModuleForms(
           hasFunctions && brandImport === undefined
             ? records[functionRecord]
             : undefined,
+        ...(typeErrorRecord < records.length
+          ? {
+              errorDescriptors: records
+                .slice(typeErrorRecord, typeErrorRecord + errorDescriptorCount)
+                .map((record) => {
+                  if (record === undefined) throw "error descriptor invariant";
+                  return record.offset;
+                }),
+            }
+          : {}),
         functionDescriptorImport:
           brandImport === undefined ? undefined : managedImports[brandImport],
         linkage: managedImports.length === 0 ? "local" : "unresolved-managed",

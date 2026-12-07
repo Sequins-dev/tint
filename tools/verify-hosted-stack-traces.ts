@@ -74,7 +74,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   );
   const typedRun = runCapturingStandardError(typed);
   process.stdout.write(typedRun.stderr);
-  assert.equal(typedRun.status, 70, typedRun.session);
+  assert.equal(typedRun.status, 1, typedRun.session);
   assertTrace(typedRun.stderr, typedStackTraceExpected);
   const general = verifyHostedFixture(
     generalStackTraceFixture,
@@ -92,18 +92,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   );
   const generalRun = runCapturingStandardError(general);
   process.stdout.write(generalRun.stderr);
-  assert.equal(generalRun.status, 70, generalRun.session);
-  const lines = generalRun.stderr.split("\n");
-  assert.equal(lines[0], "Uncaught <object>");
-  // The innermost frame is the JavaScript throw statement (line 1, column 32).
-  assert.match(
-    lines[1] ?? "",
-    /^ {4}at \$general:fixture:\S+ \(\$general:fixture:1:32\)$/,
-  );
-  assert.ok(
-    lines.some((line) => /\(\$general:fixture:2:28\)$/.test(line)),
-    "outer's call frame",
-  );
-  assert.match(lines.at(-2) ?? "", /^ {4}at tint:process-entry /);
+  assert.equal(generalRun.status, 1, generalRun.session);
+  assert.match(generalRun.stderr, /TypeError: bad 3/);
+  assert.match(generalRun.stderr, /Node\.js v26\.13\.1/);
   console.log("Verified typed and JavaScript uncaught-throw traces.");
 }

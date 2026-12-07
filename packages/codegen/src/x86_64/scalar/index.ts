@@ -286,6 +286,9 @@ export interface X64Module extends ImageRelocations {
   readonly signatures: readonly X64Signature[];
   readonly records: readonly X64Record[];
   readonly functionDescriptor?: X64Record;
+  /** Data offsets of native typed error descriptors [TypeError, RangeError,
+   * Error, ReferenceError] (-1 when absent), for allocation-free startup reporting. */
+  readonly errorDescriptors?: readonly number[];
   readonly unwind: readonly UnwindRange[];
   readonly sourceRanges: readonly X64SourceRange[];
   readonly probes: readonly X64Probe[];
@@ -637,7 +640,12 @@ export function emitModule(
       for (const offset of generals)
         if (offset !== undefined) words.push(offset);
       poolWords(name, words);
-      if (managed !== undefined) recordNames.set(record, name);
+      if (
+        managed !== undefined ||
+        record === functionRecord ||
+        record >= errorRecord
+      )
+        recordNames.set(record, name);
     }
     return rip(name);
   }
@@ -11835,12 +11843,17 @@ export function emitModule(
     }
     const nativeRecords: X64Record[] = [];
     let functionDescriptor: X64Record | undefined;
+    let errorDescriptors: number[] | undefined;
     for (const [record, name] of recordNames) {
       const item = descriptors.get(name);
       if (item === undefined) throw "managed record invariant";
       const info = { record, offset: poolBase + item.offset };
       if (record === functionRecord) functionDescriptor = info;
-      else if (record < functionRecord) nativeRecords.push(info);
+      else if (record >= errorRecord) {
+        if (errorDescriptors === undefined) errorDescriptors = [-1, -1, -1, -1];
+        const kind = record - errorRecord;
+        if (kind >= 0 && kind < 4) errorDescriptors[kind] = info.offset;
+      } else nativeRecords.push(info);
     }
     const nativeSignatures: X64Signature[] = [];
     for (const [name, members] of signatureMembers) {
@@ -11905,6 +11918,7 @@ export function emitModule(
               },
             }),
         ...(functionDescriptor === undefined ? {} : { functionDescriptor }),
+        ...(errorDescriptors === undefined ? {} : { errorDescriptors }),
         signatures: nativeSignatures,
         records: nativeRecords,
         unwind: resolvedUnwind,

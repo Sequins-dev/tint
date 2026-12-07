@@ -406,7 +406,8 @@ test("Script surface instantiations match the real linked export namespaces and 
   // Declarative environment binding contracts (`EnvironmentRecord.contracts`) add one map anchor.
   // General-path type contract tuple element schemas (`PropertyValueRule.elements`)
   // add one list anchor.
-  assert.equal(census.value.anchors.length, 151);
+  // Fired timeout state (`FiredTimerData.parameters`) adds one list anchor.
+  assert.equal(census.value.anchors.length, 152);
   assert.equal(census.value.collections.length, 64);
   assert.deepEqual(
     ["list", "set", "map"].map(

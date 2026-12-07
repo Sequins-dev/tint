@@ -185,7 +185,7 @@ export function installProgramConstructorGroup(
         object,
         realm,
         hooks,
-        (_promise, _operation): void => {},
+        realm.promiseRejectionTracker,
       );
       break;
     case "installDataViewIntrinsics":

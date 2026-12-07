@@ -30,6 +30,8 @@ export interface ProcessVersions {
   readonly tint: string;
 }
 
+export type ProcessEventListener = (...args: unknown[]) => void;
+
 export interface NativeProcess {
   argv: string[];
   exitCode: number | undefined;
@@ -44,6 +46,132 @@ export interface NativeProcess {
   readonly uptime: () => number;
   readonly threadCpuUsage: (previous?: CpuUsage) => CpuUsage;
   readonly nextTick: unknown;
+  readonly on: (event: string, listener: ProcessEventListener) => NativeProcess;
+  readonly addListener: (
+    event: string,
+    listener: ProcessEventListener,
+  ) => NativeProcess;
+  readonly once: (
+    event: string,
+    listener: ProcessEventListener,
+  ) => NativeProcess;
+  readonly off: (
+    event: string,
+    listener: ProcessEventListener,
+  ) => NativeProcess;
+  readonly removeListener: (
+    event: string,
+    listener: ProcessEventListener,
+  ) => NativeProcess;
+  readonly removeAllListeners: (event?: string) => NativeProcess;
+  readonly listeners: (event: string) => ProcessEventListener[];
+  readonly listenerCount: (event: string) => number;
+  readonly emit: (event: string, ...args: unknown[]) => boolean;
+}
+
+interface ProcessListenerRecord {
+  readonly listener: ProcessEventListener;
+  readonly once: boolean;
+}
+
+const eventListeners = new Map<string, ProcessListenerRecord[]>();
+
+function addProcessListener(
+  event: string,
+  listener: ProcessEventListener,
+  onceFlag: boolean,
+): NativeProcess {
+  let list = eventListeners.get(event);
+  if (list === undefined) {
+    list = [];
+    eventListeners.set(event, list);
+  }
+  list.push({ listener, once: onceFlag });
+  return processObject;
+}
+
+export function on(
+  event: string,
+  listener: ProcessEventListener,
+): NativeProcess {
+  return addProcessListener(event, listener, false);
+}
+
+export function addListener(
+  event: string,
+  listener: ProcessEventListener,
+): NativeProcess {
+  return addProcessListener(event, listener, false);
+}
+
+export function once(
+  event: string,
+  listener: ProcessEventListener,
+): NativeProcess {
+  return addProcessListener(event, listener, true);
+}
+
+export function removeListener(
+  event: string,
+  listener: ProcessEventListener,
+): NativeProcess {
+  const list = eventListeners.get(event);
+  if (list === undefined) return processObject;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const entry = list[i];
+    if (entry !== undefined && entry.listener === listener) {
+      list.splice(i, 1);
+      break;
+    }
+  }
+  if (list.length === 0) eventListeners.delete(event);
+  return processObject;
+}
+
+export function off(
+  event: string,
+  listener: ProcessEventListener,
+): NativeProcess {
+  return removeListener(event, listener);
+}
+
+export function removeAllListeners(event?: string): NativeProcess {
+  if (event === undefined) eventListeners.clear();
+  else eventListeners.delete(event);
+  return processObject;
+}
+
+export function listeners(event: string): ProcessEventListener[] {
+  const list = eventListeners.get(event);
+  const out: ProcessEventListener[] = [];
+  if (list === undefined) return out;
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (entry !== undefined) out.push(entry.listener);
+  }
+  return out;
+}
+
+export function listenerCount(event: string): number {
+  const list = eventListeners.get(event);
+  return list === undefined ? 0 : list.length;
+}
+
+export function emit(event: string, ...args: unknown[]): boolean {
+  const list = eventListeners.get(event);
+  if (list === undefined || list.length === 0) return false;
+  const snapshot: ProcessListenerRecord[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (entry !== undefined) snapshot.push(entry);
+  }
+  for (let i = 0; i < snapshot.length; i++) {
+    const entry = snapshot[i];
+    if (entry === undefined) continue;
+    if (entry.once) removeListener(event, entry.listener);
+    entry.listener(...args);
+  }
+  return true;
 }
 
 function readProcessArgv(): string[] {
@@ -91,5 +219,14 @@ const processObject: NativeProcess = {
   uptime,
   threadCpuUsage,
   nextTick,
+  on,
+  addListener,
+  once,
+  off,
+  removeListener,
+  removeAllListeners,
+  listeners,
+  listenerCount,
+  emit,
 };
 export { processObject as default };

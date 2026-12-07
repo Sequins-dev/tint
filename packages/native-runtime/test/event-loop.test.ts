@@ -521,3 +521,87 @@ test("Timeout and Immediate handles share prototypes, preserve tags under freeze
   loop.run("callback");
   assert.deepEqual(trace, ["fire:payload:1", "fire:payload:2"]);
 });
+
+test("compact typed-array timers preserve FIFO ordering with legacy timers, refresh, interval and ref/unref", () => {
+  const { loop } = fixture();
+  const order: string[] = [];
+  const dispatch = (tag: number): void => {
+    order.push("c:" + tag);
+  };
+  loop.setTimeout(() => order.push("l:1"), 5);
+  const c1 = loop.scheduleCompactTimeout(dispatch, 1, 5);
+  loop.setTimeout(() => order.push("l:2"), 5);
+  const c2 = loop.scheduleCompactTimeout(dispatch, 2, 5);
+  const c3 = loop.scheduleCompactTimeout(dispatch, 3, 2);
+  const cancelled = loop.scheduleCompactTimeout(dispatch, 99, 1);
+  loop.releaseCompactTimer(cancelled);
+  assert.equal(loop.isCompactTimerInHeap(cancelled), false);
+  assert.equal(loop.isCompactTimerInHeap(c1), true);
+  assert.equal(loop.isCompactTimerInHeap(c2), true);
+  let ticks = 0;
+  let intervalId = 0;
+  intervalId = loop.scheduleCompactInterval(
+    () => {
+      ticks++;
+      order.push("iv:" + ticks);
+      if (ticks === 2) loop.releaseCompactTimer(intervalId);
+    },
+    0,
+    3,
+  );
+  const unreffed = loop.scheduleCompactTimeout(dispatch, 100, 500);
+  loop.unrefCompactTimer(unreffed);
+  loop.run("callback");
+  assert.deepEqual(order, ["c:3", "iv:1", "l:1", "c:1", "l:2", "c:2", "iv:2"]);
+  assert.equal(loop.refreshCompactTimer(c1), true);
+  loop.run("callback");
+  assert.deepEqual(order, [
+    "c:3",
+    "iv:1",
+    "l:1",
+    "c:1",
+    "l:2",
+    "c:2",
+    "iv:2",
+    "c:1",
+  ]);
+  loop.releaseCompactTimer(c1);
+  loop.releaseCompactTimer(c2);
+  loop.releaseCompactTimer(c3);
+  loop.releaseCompactTimer(unreffed);
+  assert.equal(loop.refreshCompactTimer(c1), false);
+});
+
+test("checkpoint runs processRejections after ticks and microtasks drain and loops if handlers enqueue work", () => {
+  const trace: string[] = [];
+  let pending = true;
+  const microtasks: (() => void)[] = [];
+  const loop = createEventLoop({
+    now: () => 0,
+    poll: () => {},
+    drainMicrotasks: () => {
+      while (microtasks.length > 0) {
+        const fn = microtasks.shift();
+        fn?.();
+      }
+    },
+    processRejections: () => {
+      if (!pending) return false;
+      pending = false;
+      trace.push("rejections");
+      loop.nextTick(() => trace.push("tick-from-rejection"));
+      microtasks.push(() => trace.push("microtask-from-rejection"));
+      return true;
+    },
+  });
+  loop.nextTick(() => trace.push("initial-tick"));
+  microtasks.push(() => trace.push("initial-microtask"));
+  loop.checkpoint("callback");
+  assert.deepEqual(trace, [
+    "initial-tick",
+    "initial-microtask",
+    "rejections",
+    "tick-from-rejection",
+    "microtask-from-rejection",
+  ]);
+});

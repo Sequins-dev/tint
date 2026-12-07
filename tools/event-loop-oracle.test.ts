@@ -99,3 +99,63 @@ new Promise(() => {});
     ["true false", "true false"],
   );
 });
+
+function runRaw(mode: "commonjs" | "module", script: string) {
+  const result = spawnSync(oracle, ["--input-type=" + mode, "-e", script], {
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+test("Node exits 1 on unhandled rejection, suppresses same-tick catch, and rejects before delayed timer catch", () => {
+  const unhandled = runRaw(
+    "module",
+    `Promise.reject(new Error("oracle-unhandled"));
+setTimeout(() => console.log("timer-ran"), 10);`,
+  );
+  assert.equal(unhandled.status, 1);
+  assert.equal(unhandled.stdout, "");
+  assert.match(unhandled.stderr, /Error: oracle-unhandled/);
+
+  const sameTick = runRaw(
+    "module",
+    `const p = Promise.reject(new Error("caught-same-tick"));
+p.catch(() => console.log("caught"));`,
+  );
+  assert.equal(sameTick.status, 0, sameTick.stderr);
+  assert.equal(sameTick.stdout.trim(), "caught");
+
+  const delayedCatch = runRaw(
+    "module",
+    `const p = Promise.reject(new Error("delayed-catch"));
+setTimeout(() => { p.catch(() => console.log("late-catch")); }, 10);`,
+  );
+  assert.equal(delayedCatch.status, 1);
+  assert.equal(delayedCatch.stdout, "");
+  assert.match(delayedCatch.stderr, /Error: delayed-catch/);
+
+  const nonError = runRaw("module", `Promise.reject("plain-reason");`);
+  assert.equal(nonError.status, 1);
+  assert.match(nonError.stderr, /ERR_UNHANDLED_REJECTION/);
+  assert.match(nonError.stderr, /plain-reason/);
+
+  const timerThrow = runRaw(
+    "module",
+    `setTimeout(() => { throw new TypeError("timer-boom"); }, 1);
+setTimeout(() => console.log("after-timer"), 20);`,
+  );
+  assert.equal(timerThrow.status, 1);
+  assert.equal(timerThrow.stdout, "");
+  assert.match(timerThrow.stderr, /TypeError: timer-boom/);
+
+  const tickThrow = runRaw(
+    "module",
+    `process.nextTick(() => { throw new Error("tick-boom"); });
+setTimeout(() => console.log("after-tick"), 10);`,
+  );
+  assert.equal(tickThrow.status, 1);
+  assert.equal(tickThrow.stdout, "");
+  assert.match(tickThrow.stderr, /Error: tick-boom/);
+});

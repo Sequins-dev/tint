@@ -219,7 +219,16 @@ export interface OrdinaryRareSlots<Key, Value> {
   internalCryptoDigest: unknown;
   /** Host-owned timer slot (> 0 active slot, < 0 negated public timer ID after close/fire, 0 none). */
   internalTimerId: number;
+  /** Host-owned state retained on a fired/closed timeout handle for refresh/unref. */
+  internalFiredTimer: FiredTimerData<Key, Value> | undefined;
   readonly internalExecutionContext: ObjectExecutionContext<Value> | undefined;
+}
+export interface FiredTimerData<Key, Value> {
+  fn: OrdinaryObject<Key, Value> | undefined;
+  delay: number;
+  parameters: readonly Value[];
+  context: { readonly value: unknown } | undefined;
+  unreffed: boolean;
 }
 /** Internal slots present only on specific builtin, exotic, error or host
  * objects. Kept out of OrdinaryObject so ordinary instances stay compact. */
@@ -856,6 +865,7 @@ export function ensureRareSlots<Key, Value>(
     internalArrayChildShape: undefined,
     internalCryptoDigest: undefined,
     internalTimerId: 0,
+    internalFiredTimer: undefined,
     internalExecutionContext: undefined,
   };
   object.internalRareSlots = created;
@@ -1251,6 +1261,7 @@ function allocateObject<Key, Value>(
           internalArrayChildShape: undefined,
           internalCryptoDigest: undefined,
           internalTimerId: 0,
+          internalFiredTimer: undefined,
           internalExecutionContext,
         };
   return {

@@ -9,6 +9,7 @@ import {
   nativeArrayDataOffset,
   nativeContextDomainOffset,
   nativeEngineThrowOffset,
+  nativeIdentityExhaustionReasonOffset,
   nativeStackHeadroomBytes,
   nativeStackLimitOffset,
   nativeStackMapRegistryEntryBytes,
@@ -57,6 +58,7 @@ import type { UnwindRange, UnwindRow, UnwindSave } from "@tint/abi/unwind";
 import { dwarfStackPointer } from "./unwind.ts";
 import {
   emitDiagnostics,
+  emitFailureReporter,
   type DiagnosticsBlock,
   type DiagnosticProbe,
   type SignpostClassification,
@@ -437,6 +439,11 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
       register: number;
       entry: string;
     }[] = [],
+    failureReferences: {
+      offset: number;
+      register: number;
+      entry: string;
+    }[] = [],
     dataReferences: {
       offset: number;
       rd: number;
@@ -589,6 +596,15 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
   /** Address of a diagnostics routine (resolved after module placement). */
   function diagnostic(register: number, entry: string): void {
     diagnosticReferences.push({
+      offset: instructions.length * 4,
+      register,
+      entry,
+    });
+    pointer(register);
+  }
+  /** Address of an always-on failure reporter routine. */
+  function failureRoutine(register: number, entry: string): void {
+    failureReferences.push({
       offset: instructions.length * 4,
       register,
       entry,
@@ -1137,29 +1153,78 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     load(9, 144);
     emit({ op: "scvtf-d-x", rd: 1, rn: 9 });
   }
+  stackAddress(0, 96);
+  imm(1, 0);
+  imm(2, 0);
+  stackAddress(3, 64);
+  local(16, 2, main.offset);
+  emit({ op: "blr", rn: 16 });
+  imm(9, 1);
+  compare(0, 9);
+  branch("main-returned", "eq");
+  imm(9, 2);
+  compare(0, 9);
+  branch("runtime-failure", "ne");
+  if (request.threaded === true) {
+    // Raw worker threads report uncaught throws to their joiner as status 70.
+    imm(9, 0);
+    compare(27, 9);
+    branch("runtime-failure", "ne");
+  }
+  // Distinguish managed heap exhaustion (written to the identity page before
+  // throwing the runtime's preallocated OOM closure) from ordinary uncaught throws.
+  load(10, 96 + nativeContextDomainOffset);
+  emit({
+    op: "ldr",
+    width: 64,
+    rt: 11,
+    rn: 10,
+    offset: nativeIdentityExhaustionReasonOffset,
+  });
+  imm(9, 0);
+  compare(11, 9);
+  branch("uncaught-exception", "eq");
+  load(10, 80);
+  imm(9, 5);
+  compare(10, 9);
+  branch("uncaught-exception", "ne");
+  load(12, 88);
+  imm(9, 0);
+  compare(12, 9);
+  branch("uncaught-exception", "eq");
+  const runtimeFnDesc = runtime.functionDescriptor;
+  if (runtimeFnDesc !== undefined) {
+    emit({ op: "ldr", width: 64, rt: 10, rn: 12, offset: 0 });
+    local(9, 1, runtimeFnDesc.offset);
+    compare(10, 9);
+    branch("uncaught-exception", "ne");
+  }
+  move(0, 11);
+  failureRoutine(16, "report-exhausted");
+  emit({ op: "blr", rn: 16 });
   if (diagnostics?.stackTraces === true) {
-    // An uncaught throw reports its value and recorded trace, then exits as
-    // any runtime failure does.
-    stackAddress(0, 96);
-    imm(1, 0);
-    imm(2, 0);
-    stackAddress(3, 64);
-    local(16, 2, main.offset);
-    emit({ op: "blr", rn: 16 });
-    imm(9, 2);
-    compare(0, 9);
-    branch("main-returned", "ne");
     load(0, 80);
     load(1, 88);
+    imm(2, 0);
+    diagnostic(16, "trace-report");
+    emit({ op: "blr", rn: 16 });
+  }
+  imm(25, 134);
+  branch("cleanup");
+  label("uncaught-exception");
+  load(0, 80);
+  load(1, 88);
+  if (diagnostics?.stackTraces === true) {
     imm(2, 1);
     diagnostic(16, "trace-report");
     emit({ op: "blr", rn: 16 });
-    branch("runtime-failure");
-    label("main-returned");
-    imm(9, 1);
-    compare(0, 9);
-    branch("runtime-failure", "ne");
-  } else privateCall(2, main.offset, false);
+  } else {
+    failureRoutine(16, "report-uncaught");
+    emit({ op: "blr", rn: 16 });
+  }
+  imm(25, 1);
+  branch("cleanup");
+  label("main-returned");
   emit({ op: "ldr-d", rt: 0, rn: "sp", offset: 80 });
   emit({ op: "fcvtzs-w-d", rd: 25, rn: 0 });
   emit({ op: "scvtf-d-w", rd: 1, rn: 25 });
@@ -1496,8 +1561,29 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     programBase = align(runtimeBase + runtime.code.length, 4096);
   const bases = [prefix, runtimeBase, programBase];
   let codeLength = programBase + programLength;
-  // Diagnostics routines follow the program; the trace table, when present,
-  // is appended after them by the image composition.
+  const programErrorDescriptors =
+    program.errorDescriptors === undefined
+      ? undefined
+      : program.errorDescriptors.map((offset) =>
+          offset < 0 ? -1 : programBase + offset,
+        );
+  // Always-on allocation-free failure reporting (heap exhaustion + default
+  // uncaught-throw formatting when stackTraces is false).
+  const failureBase = align(codeLength, 16);
+  const emittedFailure = emitFailureReporter({
+    base: failureBase,
+    farAddresses: far,
+    symbolPrefix: abi.symbolPrefix,
+    managedBytes: request.managedBytes,
+    allocationCapacity: request.allocationCapacity,
+    includeUncaughtValue: diagnostics?.stackTraces !== true,
+    errorDescriptors: programErrorDescriptors,
+  });
+  if (!emittedFailure.ok) return { ok: false, error: emittedFailure.error };
+  const failureBlock = emittedFailure.value;
+  codeLength = failureBase + failureBlock.code.length;
+  // Diagnostics routines follow the failure block; the trace table, when
+  // present, is appended after them by the image composition.
   const diagnosticsBase = align(codeLength, 16);
   let block: DiagnosticsBlock | undefined;
   if (diagnostics !== undefined) {
@@ -1521,6 +1607,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
       farAddresses: far,
       wideTrace: far,
       stackTraces: diagnostics.stackTraces,
+      errorDescriptors: programErrorDescriptors,
       signposts: sites,
       allocationSignposts: diagnostics.allocationSignposts,
       jitDebug: diagnostics.jitDebug,
@@ -1861,6 +1948,38 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
       probes,
     };
   }
+  for (const fixup of failureBlock.codeReferences) {
+    if (fixup === undefined) throw "failure reporter reference invariant";
+    relative(
+      failureBase + fixup.offset,
+      fixup.rd,
+      17,
+      fixup.target,
+      "failure reporter address",
+    );
+  }
+  for (const fixup of failureBlock.imports) {
+    if (fixup === undefined) throw "failure reporter import invariant";
+    imports.push({
+      offset: failureBase + fixup.offset,
+      rd: fixup.rd,
+      scratch: 17,
+      target: { kind: "import", name: fixup.name },
+      far: farReference,
+    });
+  }
+  for (const fixup of failureReferences) {
+    if (fixup === undefined) throw "failure routine reference invariant";
+    const entry = failureBlock.entries.get(fixup.entry);
+    if (entry === undefined) throw "failure routine invariant";
+    relative(
+      fixup.offset,
+      fixup.register,
+      17,
+      failureBase + entry,
+      "failure routine",
+    );
+  }
   for (const fixup of diagnosticReferences) {
     if (fixup === undefined) throw "diagnostic routine reference invariant";
     const entry = block?.entries.get(fixup.entry);
@@ -1902,6 +2021,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
         const error = programCode.write(output, base + programBase);
         if (error !== undefined) return error;
       }
+      output.write(failureBlock.code, base + failureBase);
       if (composed !== undefined)
         output.write(composed.code, base + diagnosticsBase);
       for (const patch of patches) {

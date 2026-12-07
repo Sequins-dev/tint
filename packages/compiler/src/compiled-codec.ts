@@ -1335,6 +1335,16 @@ function writeNativeModule(w: Writer, mod: NativeModule): boolean {
       w.uvar(t.offset);
     }
   }
+  const errorDescriptors = mod.errorDescriptors;
+  if (errorDescriptors === undefined) {
+    w.u8(0);
+  } else {
+    w.u8(errorDescriptors.length);
+    for (const offset of errorDescriptors) {
+      if (offset === undefined) throw "compiled-codec: error descriptor";
+      w.uvar(offset < 0 ? 0 : offset + 1);
+    }
+  }
   return true;
 }
 
@@ -1609,6 +1619,16 @@ function readNativeModule(r: Reader): NativeModule {
     callbackThunks = { offset, byteLength, thunks };
   }
 
+  let errorDescriptors: number[] | undefined;
+  const errDescLen = r.u8();
+  if (errDescLen > 0) {
+    errorDescriptors = [];
+    for (let i = 0; i < errDescLen; i++) {
+      const encoded = r.uvar();
+      errorDescriptors.push(encoded === 0 ? -1 : encoded - 1);
+    }
+  }
+
   let mod: NativeModule = {
     sourceRanges,
     imports,
@@ -1632,6 +1652,7 @@ function readNativeModule(r: Reader): NativeModule {
     mod = { ...mod, generationalBarriers };
   if (managedReferences !== undefined) mod = { ...mod, managedReferences };
   if (callbackThunks !== undefined) mod = { ...mod, callbackThunks };
+  if (errorDescriptors !== undefined) mod = { ...mod, errorDescriptors };
   return mod;
 }
 
@@ -1895,6 +1916,16 @@ function writeX64Module(w: Writer, mod: X64Module): boolean {
     w.uvar(sm.codeLength);
     w.uvar(sm.tableOffset);
   }
+  const errorDescriptors = mod.errorDescriptors;
+  if (errorDescriptors === undefined) {
+    w.u8(0);
+  } else {
+    w.u8(errorDescriptors.length);
+    for (const offset of errorDescriptors) {
+      if (offset === undefined) throw "compiled-codec: x64 error descriptor";
+      w.uvar(offset < 0 ? 0 : offset + 1);
+    }
+  }
   return true;
 }
 
@@ -2076,6 +2107,16 @@ function readX64Module(r: Reader): X64Module {
     stackMaps.push({ codeOffset, codeLength, tableOffset });
   }
 
+  const errDescLen = r.u8();
+  let errorDescriptors: number[] | undefined;
+  if (errDescLen > 0) {
+    errorDescriptors = [];
+    for (let i = 0; i < errDescLen; i++) {
+      const encoded = r.uvar();
+      errorDescriptors.push(encoded === 0 ? -1 : encoded - 1);
+    }
+  }
+
   let mod: X64Module = {
     code,
     data,
@@ -2099,6 +2140,7 @@ function readX64Module(r: Reader): X64Module {
   if (liveSlotOffset !== undefined) mod = { ...mod, liveSlotOffset };
   if (jitDebug !== undefined) mod = { ...mod, jitDebug };
   if (functionDescriptor !== undefined) mod = { ...mod, functionDescriptor };
+  if (errorDescriptors !== undefined) mod = { ...mod, errorDescriptors };
   if (callbackKeyOffset !== undefined) mod = { ...mod, callbackKeyOffset };
   return mod;
 }

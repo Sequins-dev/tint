@@ -23,6 +23,7 @@ export interface ReactorEventLoopOptions {
   createReactor(): NativeReactor;
   now(): number;
   drainMicrotasks(): void;
+  processRejections?(): boolean;
   /** Ingest raw records and enqueue turns. No user callback runs here. */
   onWake(): void;
   stopRequested?(): boolean;
@@ -143,6 +144,10 @@ export function createReactorEventLoop(
   const loop: EventLoop = createEventLoop({
     now: (): number => options.now(),
     drainMicrotasks: (): void => options.drainMicrotasks(),
+    processRejections: (): boolean => {
+      const fn = options.processRejections;
+      return fn !== undefined && fn();
+    },
     stopRequested: (): boolean => {
       const requested = options.stopRequested;
       return requested !== undefined && requested();
