@@ -8,11 +8,39 @@ import {
 import * as operations from "../src/objects/operations.ts";
 
 import { createArrayObject } from "../src/objects/arrays.ts";
+import {
+  createScriptMap,
+  scriptMapSetFast,
+  scriptSetAddFast,
+  setScriptMap,
+  addScriptSet,
+  deleteScriptMap,
+  clearScriptMap,
+  getScriptMap,
+  hasScriptMap,
+} from "../src/objects/collection-data.ts";
 import { createErrorRealm } from "../src/objects/errors.ts";
 import {
+  attachClassFieldContract,
   enrollObjectPropertyContract,
   type ObjectShapeContract,
 } from "../src/objects/property-contracts.ts";
+import { createRecordView } from "../src/objects/record-views.ts";
+import {
+  enterDerivedReadonlyScope,
+  exitDerivedReadonlyScope,
+  finishReadonlyClassFields,
+  freezeReadonlyClassFields,
+  initializeClassFields,
+  verifyDerivedDeferredFields,
+  type ClassField,
+} from "../src/objects/classes.ts";
+import {
+  createPrivateName,
+  getPrivateElement,
+  setPrivateElement,
+} from "../src/objects/private-elements.ts";
+import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
 import type { ScriptPropertyKey } from "../src/objects/symbols.ts";
 
 const hooks: operations.ObjectHooks<unknown> = {
@@ -367,6 +395,826 @@ test("contracted shapes and packed arrays defer dictionary unpacking until mutat
       ),
     isRealmTypeError,
   );
-  assert.equal(arr.internalRareSlots?.internalContractedElements, undefined);
+  // Valid and rejected packed-element writes keep contracted arrays packed.
+  assert.ok(arr.internalRareSlots?.internalContractedElements);
   assert.equal(operations.getOwnProperty(arr, "0")?.value, 10);
+  operations.setProperty(arr, "2", 30, { object: arr, value: arr }, hooks);
+  assert.ok(arr.internalRareSlots?.internalContractedElements);
+  assert.equal(operations.getOwnProperty(arr, "2")?.value, 30);
+  assert.equal(operations.getOwnProperty(arr, "length")?.value, 3);
+});
+
+test("tuple, map and set contracts validate existing entries and guard writes", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "prototype" in error &&
+    error.prototype === realm.prototypes.get("type");
+
+  // Tuple contract: length, positional types, delete denial, out-of-bounds denial
+  const tupleSchema: ObjectShapeContract = {
+    root: 2,
+    types: [
+      { kind: "number" },
+      { kind: "string" },
+      { kind: "tuple", elements: [0, 1], readonly: false },
+    ],
+  };
+  const pair = createArrayObject(
+    0,
+    realm.arrayPrototype,
+    realm.arrayHooks,
+    hooks,
+  );
+  operations.createDataProperty(pair, "0", 1, hooks);
+  assert.throws(
+    () => enrollObjectPropertyContract(pair, tupleSchema, realm),
+    isRealmTypeError,
+  );
+  operations.createDataProperty(pair, "1", "ok", hooks);
+  enrollObjectPropertyContract(pair, tupleSchema, realm);
+  assert.throws(
+    () =>
+      operations.setProperty(
+        pair,
+        "0",
+        "bad",
+        { object: pair, value: pair },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.throws(
+    () =>
+      operations.setProperty(
+        pair,
+        "2",
+        99,
+        { object: pair, value: pair },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.equal(operations.deleteProperty(pair, "0"), false);
+  assert.equal(
+    operations.setProperty(pair, "0", 42, { object: pair, value: pair }, hooks),
+    true,
+  );
+
+  // Map<string, number> contract
+  const mapSchema: ObjectShapeContract = {
+    root: 2,
+    types: [
+      { kind: "string" },
+      { kind: "number" },
+      { kind: "map", key: 0, value: 1, readonly: false },
+    ],
+  };
+  const mapObj = operations.createObject<ScriptPropertyKey, unknown>(
+    realm.mapPrototype,
+  );
+  const mapData = createScriptMap();
+  operations.ensureExoticSlots(mapObj).internalMapData = mapData;
+  setScriptMap(mapData, "a", 1);
+  enrollObjectPropertyContract(mapObj, mapSchema, realm);
+  assert.throws(() => setScriptMap(mapData, "b", "bad"), isRealmTypeError);
+  assert.throws(() => setScriptMap(mapData, 99, 2), isRealmTypeError);
+  assert.equal(scriptMapSetFast(mapData, 1, 2), false);
+  setScriptMap(mapData, "b", 2);
+  assert.equal(getScriptMap(mapData, "b"), 2);
+  assert.equal(hasScriptMap(mapData, 99), false);
+
+  // ReadonlyMap rejects writes, deletes, and clears
+  const roMapSchema: ObjectShapeContract = {
+    root: 2,
+    types: [
+      { kind: "string" },
+      { kind: "number" },
+      { kind: "map", key: 0, value: 1, readonly: true },
+    ],
+  };
+  enrollObjectPropertyContract(mapObj, roMapSchema, realm);
+  assert.throws(() => setScriptMap(mapData, "c", 3), isRealmTypeError);
+  assert.throws(() => deleteScriptMap(mapData, "a"), isRealmTypeError);
+  assert.throws(() => clearScriptMap(mapData), isRealmTypeError);
+
+  // Set<number> contract
+  const setSchema: ObjectShapeContract = {
+    root: 1,
+    types: [{ kind: "number" }, { kind: "set", element: 0, readonly: false }],
+  };
+  const setObj = operations.createObject<ScriptPropertyKey, unknown>(
+    realm.setPrototype,
+  );
+  const setData = createScriptMap();
+  operations.ensureExoticSlots(setObj).internalSetData = setData;
+  addScriptSet(setData, 1);
+  enrollObjectPropertyContract(setObj, setSchema, realm);
+  assert.throws(() => addScriptSet(setData, "bad"), isRealmTypeError);
+  assert.equal(scriptSetAddFast(setData, 1), false);
+  addScriptSet(setData, 2);
+  assert.equal(hasScriptMap(setData, 2), true);
+});
+
+test("class-field schema contracts guard literal unions, optional deletes, readonly and private fields", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "prototype" in error &&
+    error.prototype === realm.prototypes.get("type");
+
+  const holder = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  const kindSchema: ObjectShapeContract = {
+    root: 2,
+    types: [
+      { kind: "literal", value: "a" },
+      { kind: "literal", value: "b" },
+      { kind: "union", members: [0, 1] },
+    ],
+  };
+  const privateKind = createPrivateName("#kind");
+  const fields: ClassField[] = [
+    {
+      name: "count",
+      initialize: () => 0,
+      contract: primitiveContractBit("number"),
+    },
+    {
+      name: "label",
+      initialize: () => undefined,
+      contract: primitiveContractBit("string"),
+      optional: true,
+      deferred: true,
+    },
+    {
+      name: "kind",
+      initialize: () => "a",
+      schema: kindSchema,
+    },
+    {
+      name: "fixed",
+      initialize: () => 7,
+      contract: primitiveContractBit("number"),
+      readonly: true,
+    },
+    {
+      name: "#kind",
+      privateName: privateKind,
+      initialize: () => "a",
+      schema: kindSchema,
+    },
+  ];
+  initializeClassFields(holder, fields, realm, hooks);
+
+  // Readonly field is still writable during construction, frozen afterwards.
+  assert.equal(
+    operations.setProperty(
+      holder,
+      "fixed",
+      9,
+      { object: holder, value: holder },
+      hooks,
+    ),
+    true,
+  );
+  freezeReadonlyClassFields(holder, fields, realm);
+  assert.throws(
+    () =>
+      operations.setProperty(
+        holder,
+        "fixed",
+        10,
+        { object: holder, value: holder },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.equal(operations.deleteProperty(holder, "fixed"), false);
+
+  // Required field cannot be deleted; optional field CAN be deleted and stays contracted.
+  assert.equal(operations.deleteProperty(holder, "count"), false);
+  assert.equal(
+    operations.setProperty(
+      holder,
+      "label",
+      "q",
+      { object: holder, value: holder },
+      hooks,
+    ),
+    true,
+  );
+  assert.equal(operations.deleteProperty(holder, "label"), true);
+  assert.equal(operations.getOwnProperty(holder, "label"), undefined);
+  assert.throws(
+    () =>
+      operations.setProperty(
+        holder,
+        "label",
+        123,
+        { object: holder, value: holder },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.equal(
+    operations.setProperty(
+      holder,
+      "label",
+      "again",
+      { object: holder, value: holder },
+      hooks,
+    ),
+    true,
+  );
+
+  // Literal union field rejects foreign literals and accepts valid ones.
+  assert.throws(
+    () =>
+      operations.setProperty(
+        holder,
+        "kind",
+        "zzz",
+        { object: holder, value: holder },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.equal(operations.getOwnProperty(holder, "kind")?.value, "a");
+  assert.equal(
+    operations.setProperty(
+      holder,
+      "kind",
+      "b",
+      { object: holder, value: holder },
+      hooks,
+    ),
+    true,
+  );
+
+  // Private field schema predicate validates writes.
+  const got = getPrivateElement(
+    { object: holder, value: holder },
+    privateKind,
+    hooks,
+  );
+  assert.equal(got.error, "none");
+  assert.equal(got.value, "a");
+  assert.equal(
+    setPrivateElement(
+      { object: holder, value: holder },
+      privateKind,
+      "zzz",
+      hooks,
+    ),
+    "type",
+  );
+  assert.equal(
+    setPrivateElement(
+      { object: holder, value: holder },
+      privateKind,
+      "b",
+      hooks,
+    ),
+    "none",
+  );
+
+  // Direct attachClassFieldContract rejects accessor redefinition.
+  const target = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  operations.createDataProperty(target, "v", "a", hooks);
+  attachClassFieldContract(target, "v", 0, realm, kindSchema, false);
+  assert.throws(
+    () =>
+      operations.defineOwnProperty(
+        target,
+        "v",
+        { ...emptyUpdate(undefined), fields: getField },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+});
+
+test("contracted packed arrays remain readable via readableArrayElements and getProperty", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const strings = createArrayObject<ScriptPropertyKey, unknown>(
+    0,
+    realm.arrayPrototype,
+    realm.arrayHooks,
+    hooks,
+  );
+  operations.createDataProperty(strings, "0", "--flag", hooks);
+  operations.createDataProperty(strings, "1", "value", hooks);
+  const readonlyStrings: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "string" },
+      { kind: "array-elements", element: 0, readonly: true },
+    ],
+  };
+  enrollObjectPropertyContract(strings, readonlyStrings, realm);
+  assert.equal(strings.internalArrayElements, undefined);
+  assert.notEqual(
+    strings.internalRareSlots?.internalContractedElements,
+    undefined,
+  );
+  assert.equal(
+    operations.readableArrayElements(strings),
+    strings.internalRareSlots?.internalContractedElements,
+  );
+  assert.equal(operations.getProperty(strings, "0", strings, hooks), "--flag");
+  assert.equal(operations.getProperty(strings, "1", strings, hooks), "value");
+  assert.equal(operations.getProperty(strings, "length", strings, hooks), 2);
+});
+
+test("derived construction defers readonly freeze and re-verifies deferred override fields", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "prototype" in error &&
+    error.prototype === realm.prototypes.get("type");
+
+  const boolOrUndef: ObjectShapeContract = {
+    root: 2,
+    types: [
+      { kind: "literal", value: true },
+      { kind: "undefined" },
+      { kind: "union", members: [0, 1] },
+    ],
+  };
+  const baseFields: ClassField[] = [
+    {
+      name: "isTTY",
+      initialize: () => undefined,
+      schema: boolOrUndef,
+      readonly: true,
+    },
+    {
+      name: "mode",
+      initialize: () => 42,
+      contract: primitiveContractBit("number"),
+      readonly: true,
+    },
+  ];
+  const subFields: ClassField[] = [
+    { name: "isTTY", initialize: () => true, readonly: true },
+    {
+      name: "mode",
+      initialize: () => undefined,
+      deferred: true,
+      readonly: true,
+    },
+  ];
+  const baseCtor = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  const subCtor = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+
+  // Derived overrides readonly isTTY with `true` and redeclares deferred `mode`
+  // assigned in the derived constructor body.
+  const inst = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  const frame = enterDerivedReadonlyScope(subCtor, subCtor);
+  try {
+    initializeClassFields(inst, baseFields, realm, hooks);
+    finishReadonlyClassFields(inst, baseFields, realm, subCtor, baseCtor);
+    initializeClassFields(inst, subFields, realm, hooks);
+    operations.setProperty(
+      inst,
+      "mode",
+      99,
+      { object: inst, value: inst },
+      hooks,
+    );
+    verifyDerivedDeferredFields(frame, inst);
+    finishReadonlyClassFields(inst, subFields, realm, subCtor, subCtor);
+  } finally {
+    exitDerivedReadonlyScope(frame, inst);
+  }
+  assert.equal(operations.getOwnProperty(inst, "isTTY")?.value, true);
+  assert.equal(operations.getOwnProperty(inst, "mode")?.value, 99);
+  assert.throws(
+    () =>
+      operations.setProperty(
+        inst,
+        "isTTY",
+        undefined,
+        { object: inst, value: inst },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.throws(
+    () =>
+      operations.setProperty(
+        inst,
+        "mode",
+        100,
+        { object: inst, value: inst },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+
+  // A derived class that declares a deferred override field but fails to
+  // assign it before finishing construction MUST fail contract verification.
+  const badInst = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  const badFrame = enterDerivedReadonlyScope(subCtor, subCtor);
+  assert.throws(() => {
+    try {
+      initializeClassFields(badInst, baseFields, realm, hooks);
+      finishReadonlyClassFields(badInst, baseFields, realm, subCtor, baseCtor);
+      initializeClassFields(
+        badInst,
+        [{ name: "mode", initialize: () => undefined, deferred: true }],
+        realm,
+        hooks,
+      );
+      verifyDerivedDeferredFields(badFrame, badInst);
+    } finally {
+      exitDerivedReadonlyScope(badFrame, undefined);
+    }
+  }, isRealmTypeError);
+});
+
+test("contracted packed arrays stay packed across writes/pop/shrink, optional fields accept undefined, and prototype getters are not invoked", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "prototype" in error &&
+    error.prototype === realm.prototypes.get("type");
+
+  // 1. Mutable contracted packed array stays packed across push, pop, and length shrink.
+  const arraySchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      { kind: "array-elements", element: 0, readonly: false },
+    ],
+  };
+  const list = createArrayObject(
+    0,
+    realm.arrayPrototype,
+    realm.arrayHooks,
+    hooks,
+  );
+  operations.createDataProperty(list, "0", 1, hooks);
+  enrollObjectPropertyContract(list, arraySchema, realm);
+  assert.ok(list.internalRareSlots?.internalContractedElements);
+  operations.setProperty(list, "1", 2, { object: list, value: list }, hooks);
+  operations.setProperty(list, "2", 3, { object: list, value: list }, hooks);
+  assert.ok(list.internalRareSlots?.internalContractedElements);
+  assert.equal(operations.getOwnProperty(list, "2")?.value, 3);
+  assert.throws(
+    () =>
+      operations.setProperty(
+        list,
+        "2",
+        "bad",
+        { object: list, value: list },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.equal(operations.deleteProperty(list, "2"), true);
+  operations.setProperty(
+    list,
+    "length",
+    2,
+    { object: list, value: list },
+    hooks,
+  );
+  assert.ok(list.internalRareSlots?.internalContractedElements);
+  assert.equal(operations.getOwnProperty(list, "length")?.value, 2);
+
+  // 2. Optional object field accepts explicit undefined.
+  const optSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "opt", value: 0, required: false, readonly: false }],
+      },
+    ],
+  };
+  const withUndef = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  operations.createDataProperty(withUndef, "opt", undefined, hooks);
+  enrollObjectPropertyContract(withUndef, optSchema, realm);
+  operations.setProperty(
+    withUndef,
+    "opt",
+    undefined,
+    { object: withUndef, value: withUndef },
+    hooks,
+  );
+  assert.throws(
+    () =>
+      operations.setProperty(
+        withUndef,
+        "opt",
+        "bad",
+        { object: withUndef, value: withUndef },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+
+  // 3. Prototype getters satisfy required interface fields without invoking getters.
+  let getterCalls = 0;
+  const protoWithGetter = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  const getterFn = operations.createCallableObject<ScriptPropertyKey, unknown>(
+    prototype,
+    () => {
+      getterCalls++;
+      return 123;
+    },
+  );
+  operations.createAccessorProperty(
+    protoWithGetter,
+    "size",
+    getterFn,
+    false,
+    hooks,
+  );
+  const inst = operations.createObject<ScriptPropertyKey, unknown>(
+    protoWithGetter,
+  );
+  const ifaceSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "size", value: 0, required: true, readonly: true }],
+      },
+    ],
+  };
+  enrollObjectPropertyContract(inst, ifaceSchema, realm);
+  assert.equal(getterCalls, 0);
+});
+
+test("Proxy targets validate without invoking traps and observed objects invalidate cache on mutation", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "prototype" in error &&
+    error.prototype === realm.prototypes.get("type");
+
+  // 1. Proxy wrapper unwraps to its target without invoking traps; revoked proxy rejects.
+  const numbers = createArrayObject<ScriptPropertyKey, unknown>(
+    0,
+    realm.arrayPrototype,
+    realm.arrayHooks,
+    hooks,
+  );
+  operations.createDataProperty(numbers, "0", 10, hooks);
+  operations.createDataProperty(numbers, "1", 20, hooks);
+  const handler = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  const proxied = operations.createExoticObject<ScriptPropertyKey, unknown>(
+    undefined,
+    {},
+  );
+  const proxyState: operations.ProxyState<ScriptPropertyKey, unknown> = {
+    target: numbers,
+    handler,
+  };
+  operations.ensureExoticSlots(proxied).internalProxyData = proxyState;
+  const numArraySchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      { kind: "array-elements", element: 0, readonly: true },
+    ],
+  };
+  enrollObjectPropertyContract(proxied, numArraySchema, realm);
+  // Revoking the proxy causes validation to throw TypeError.
+  proxyState.handler = undefined;
+  assert.throws(
+    () => enrollObjectPropertyContract(proxied, numArraySchema, realm),
+    isRealmTypeError,
+  );
+
+  // 2. Observed-only object restores fast mode on first write and bumps epoch only when observed as child.
+  const rootObj = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  operations.createDataProperty(rootObj, "x", 1, hooks);
+  const originalShape = rootObj.internalShape;
+  assert.ok(originalShape);
+  operations.observeObjectForContractCache(rootObj, false);
+  assert.notEqual(
+    rootObj.internalFlags & operations.objectFlagContractObserved,
+    0,
+  );
+  assert.notEqual(rootObj.internalShape, originalShape);
+  const epochBeforeRoot = operations.contractObservationEpoch.value;
+  operations.setProperty(
+    rootObj,
+    "x",
+    "any-value",
+    { object: rootObj, value: rootObj },
+    hooks,
+  );
+  assert.equal(operations.contractObservationEpoch.value, epochBeforeRoot);
+  assert.equal(
+    rootObj.internalFlags &
+      (operations.objectFlagContracted | operations.objectFlagContractObserved),
+    0,
+  );
+  assert.equal(rootObj.internalShape, originalShape);
+
+  const childObj = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  operations.createDataProperty(childObj, "x", 1, hooks);
+  operations.observeObjectForContractCache(childObj, true);
+  const epochBeforeChild = operations.contractObservationEpoch.value;
+  operations.setProperty(
+    childObj,
+    "x",
+    "mutated",
+    { object: childObj, value: childObj },
+    hooks,
+  );
+  assert.equal(operations.contractObservationEpoch.value, epochBeforeChild + 1);
+
+  // 3. Root-only observed Set invalidates itself on add without bumping global epoch,
+  //    while child-observed Set bumps global epoch.
+  const rootSet = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  const rootSetData = createScriptMap();
+  operations.ensureExoticSlots(rootSet).internalSetData = rootSetData;
+  addScriptSet(rootSetData, "a");
+  operations.observeObjectForContractCache(rootSet, false);
+  const epochBeforeSet = operations.contractObservationEpoch.value;
+  addScriptSet(rootSetData, "b");
+  assert.equal(operations.contractObservationEpoch.value, epochBeforeSet);
+
+  const childSet = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  const childSetData = createScriptMap();
+  operations.ensureExoticSlots(childSet).internalSetData = childSetData;
+  operations.observeObjectForContractCache(childSet, true);
+  addScriptSet(childSetData, "c");
+  assert.equal(operations.contractObservationEpoch.value, epochBeforeSet + 1);
+});
+
+test("typed record views accept object contracts and enforce them on JS writes without stale caching", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "prototype" in error &&
+    error.prototype === realm.prototypes.get("type");
+  const backing: { address: unknown; hmac: boolean } = {
+    address: 42,
+    hmac: false,
+  };
+  const view = createRecordView(prototype, backing, {
+    keys: ["address", "hmac"],
+    writable: [true, false],
+    read(field) {
+      return field === 0 ? backing.address : backing.hmac;
+    },
+    write(field, value) {
+      if (field === 0) backing.address = value;
+    },
+  });
+  const schema: ObjectShapeContract = {
+    types: [
+      { kind: "number" },
+      { kind: "boolean" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [
+          { name: "address", value: 0, required: true, readonly: false },
+          { name: "hmac", value: 1, required: true, readonly: true },
+        ],
+      },
+    ],
+    root: 2,
+  };
+
+  // Enrolling validates initial fields and attaches the contract to guard JS writes.
+  backing.address = "bad-initial";
+  assert.throws(
+    () => enrollObjectPropertyContract(view, schema, realm),
+    isRealmTypeError,
+  );
+  backing.address = 99;
+  enrollObjectPropertyContract(view, schema, realm);
+  assert.equal(
+    operations.setProperty(
+      view,
+      "address",
+      123,
+      { object: view, value: view },
+      hooks,
+    ),
+    true,
+  );
+  assert.equal(backing.address, 123);
+  assert.throws(
+    () =>
+      operations.setProperty(
+        view,
+        "address",
+        "bad",
+        { object: view, value: view },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.equal(backing.address, 123);
+});
+
+test("enrolled objects preserve observation epoch across valid writes and invalidate on setPrototypeOf", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const leafSchema: ObjectShapeContract = {
+    types: [
+      { kind: "literal", value: true },
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [
+          { name: "leaf", value: 0, required: true, readonly: true },
+          { name: "present", value: 1, required: true, readonly: false },
+        ],
+      },
+    ],
+    root: 2,
+  };
+
+  const leaf = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  operations.createDataProperty(leaf, "leaf", true, hooks);
+  operations.createDataProperty(leaf, "present", 1, hooks);
+  enrollObjectPropertyContract(leaf, leafSchema, realm);
+
+  const epochBeforeWrite = operations.contractObservationEpoch.value;
+  assert.equal(
+    operations.setProperty(
+      leaf,
+      "present",
+      7,
+      { object: leaf, value: leaf },
+      hooks,
+    ),
+    true,
+  );
+  assert.equal(operations.contractObservationEpoch.value, epochBeforeWrite);
+
+  // Changing the prototype of an enrolled object invalidates the observation epoch.
+  const otherProto = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  assert.equal(operations.setPrototype(leaf, otherProto), true);
+  assert.equal(operations.contractObservationEpoch.value, epochBeforeWrite + 1);
 });

@@ -66,31 +66,42 @@ test("IR verification rejects unknown host operations and mismatched arguments",
   const input = stub();
   const fn = input.functions[0]!;
   for (const operation of ["not-a-host-operation", "read"]) {
-    const invalid: ModuleIR = {
-      functions: [
-        {
-          ...fn,
-          blocks: [
-            {
-              id: 0,
-              instructions: [
-                { kind: "load", id: 0, slot: 0, start: 0, end: 0 },
-                {
-                  kind: "host-call",
-                  operation: operation as never,
-                  id: 1,
-                  arguments: [0],
-                  start: 0,
-                  end: 0,
-                },
-              ],
-              terminator: { kind: "return", value: 1, start: 0, end: 0 },
-            },
-          ],
-        },
-      ],
-    };
-    assert.equal(verify(invalid).ok, false);
+    let rejectedByContract = false;
+    let verificationOk = true;
+    try {
+      const invalid: ModuleIR = {
+        functions: [
+          {
+            ...fn,
+            blocks: [
+              {
+                id: 0,
+                instructions: [
+                  { kind: "load", id: 0, slot: 0, start: 0, end: 0 },
+                  {
+                    kind: "host-call",
+                    operation: operation as never,
+                    id: 1,
+                    arguments: [0],
+                    start: 0,
+                    end: 0,
+                  },
+                ],
+                terminator: { kind: "return", value: 1, start: 0, end: 0 },
+              },
+            ],
+          },
+        ],
+      };
+      verificationOk = verify(invalid).ok;
+    } catch (error) {
+      if (operation === "not-a-host-operation" && error instanceof TypeError) {
+        rejectedByContract = true;
+      } else {
+        throw error;
+      }
+    }
+    assert.equal(rejectedByContract || !verificationOk, true);
   }
 });
 

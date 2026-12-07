@@ -42,6 +42,10 @@ export interface Construct {
 const untypedHelper = {
   "untyped.ts": `export function write(target, key, value) { target[key] = value; }
 export function call(fn, value) { return fn(value); }
+export function push(list, value) { list.push(value); }
+export function remove(target, key) { return delete target[key]; }
+export function mapSet(map, key, value) { map.set(key, value); }
+export function setAdd(set, value) { set.add(value); }
 `,
 };
 
@@ -2503,6 +2507,184 @@ export function run(): number {
 export function run() {
   const key = Symbol("k");
   return readTagged(key);
+}`,
+  },
+  {
+    name: "explicit-binding-shapes-contract",
+    helpers: untypedHelper,
+    node: { typed: 1 },
+    typed: `import { call, push } from "./untyped.ts";
+type Kind = "a" | "b";
+export function run(): number {
+  let kind: Kind = "a";
+  let list: number[] = [1];
+  let fn: (x: number) => number = (x: number): number => x + 1;
+  let rejected = 0;
+  try { call((v: unknown): void => { kind = v as Kind; }, "zzz"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { call((v: unknown): void => { list = v as number[]; }, "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { push(list, "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { call((v: unknown): void => { fn = v as (x: number) => number; }, "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  list = [20, 21];
+  try { push(list, "bad"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  kind = "b";
+  return rejected === 5 && kind === "b" && list.length === 2 && fn(41) === 42 ? 42 : 1;
+}`,
+    untyped: `import { call, push } from "./untyped.ts";
+export function run() {
+  let kind = "a";
+  let list = [1];
+  let fn = (x) => x + 1;
+  call((v) => { kind = v; }, "zzz");
+  push(list, "s");
+  call((v) => { list = v; }, "s");
+  call((v) => { fn = v; }, "s");
+  return kind === "zzz" && list === "s" && fn === "s" ? 42 : 1;
+}`,
+  },
+  {
+    name: "explicit-extends-generic-collection-contract",
+    helpers: untypedHelper,
+    node: { typed: 1 },
+    typed: `import { write, mapSet, setAdd } from "./untyped.ts";
+interface Named { name: string }
+interface Labeled extends Named { label: string }
+type Box<T> = { value: T };
+export function run(): number {
+  const named: Labeled = { name: "n", label: "l" };
+  const boxed: Box<number> = { value: 40 };
+  const map: Map<string, number> = new Map();
+  const set: Set<number> = new Set();
+  let rejected = 0;
+  try { write(named, "name", 5); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { write(boxed, "value", "bad"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { mapSet(map, "k", "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { mapSet(map, 1, 2); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { setAdd(set, "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  map.set("ok", 2);
+  set.add(1);
+  return rejected === 5 && named.name === "n" && boxed.value + (map.get("ok") ?? 0) === 42 && set.has(1) ? 42 : 1;
+}`,
+    untyped: `import { write, mapSet, setAdd } from "./untyped.ts";
+export function run() {
+  const named = { name: "n", label: "l" };
+  const boxed = { value: 40 };
+  const map = new Map();
+  const set = new Set();
+  write(named, "name", 5);
+  write(boxed, "value", "bad");
+  mapSet(map, "k", "s");
+  setAdd(set, "s");
+  return named.name === 5 && boxed.value === "bad" && map.get("k") === "s" && set.has("s") ? 42 : 1;
+}`,
+  },
+  {
+    name: "explicit-destructured-binding-contract",
+    helpers: untypedHelper,
+    node: { typed: 1 },
+    typed: `import { call } from "./untyped.ts";
+export function run(): number {
+  let { a }: { a: number } = { a: 40 };
+  let [x]: [number] = [2];
+  let rejected = 0;
+  try { call((v: unknown): void => { a = v as number; }, "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { call((v: unknown): void => { x = v as number; }, "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  return rejected === 2 && a + x === 42 ? 42 : 1;
+}`,
+    untyped: `import { call } from "./untyped.ts";
+export function run() {
+  let { a } = { a: 40 };
+  let [x] = [2];
+  call((v) => { a = v; }, "s");
+  call((v) => { x = v; }, "s");
+  return a === "s" && x === "s" ? 42 : 1;
+}`,
+  },
+  {
+    name: "explicit-class-field-shapes",
+    helpers: untypedHelper,
+    node: { typed: 1 },
+    typed: `import { write, push, mapSet } from "./untyped.ts";
+type Kind = "a" | "b";
+interface Point { x: number }
+class Tag { id: number = 1; }
+class Holder {
+  count: number = 0;
+  items: number[] = [];
+  kind: Kind = "a";
+  origin: Point = { x: 0 };
+  callback: (n: number) => number = (n: number): number => n;
+  tag: Tag = new Tag();
+  scores: Map<string, number> = new Map();
+}
+export function run(): number {
+  const h = new Holder();
+  let rejected = 0;
+  try { write(h, "count", "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { push(h.items, "s"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { write(h, "kind", "zzz"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { write(h, "origin", "notapoint"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { write(h, "callback", "notafunction"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { write(h, "tag", {}); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { mapSet(h.scores, "k", "bad"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  h.items = [40];
+  try { push(h.items, "bad"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  h.items.push(2);
+  return rejected === 8 && h.kind === "a" && (h.items[0] ?? 0) + (h.items[1] ?? 0) === 42 ? 42 : 1;
+}`,
+    untyped: `import { write, push, mapSet } from "./untyped.ts";
+class Tag { id = 1; }
+class Holder {
+  count = 0;
+  items = [];
+  kind = "a";
+  origin = { x: 0 };
+  callback = (n) => n;
+  tag = new Tag();
+  scores = new Map();
+}
+export function run() {
+  const h = new Holder();
+  write(h, "count", "s");
+  push(h.items, "s");
+  write(h, "kind", "zzz");
+  write(h, "origin", "notapoint");
+  write(h, "callback", "notafunction");
+  write(h, "tag", {});
+  mapSet(h.scores, "k", "bad");
+  return h.count === "s" && h.items[0] === "s" && h.kind === "zzz" && h.origin === "notapoint" && h.callback === "notafunction" && h.scores.get("k") === "bad" ? 42 : 1;
+}`,
+  },
+  {
+    name: "optional-class-field-delete",
+    helpers: untypedHelper,
+    node: { typed: 1 },
+    typed: `import { write, remove } from "./untyped.ts";
+class Holder {
+  count: number = 42;
+  label?: string;
+}
+export function run(): number {
+  const h = new Holder();
+  h.label = "q";
+  const deleted = remove(h, "label");
+  let rejected = 0;
+  try { remove(h, "count"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { write(h, "label", 123); } catch (e) { if (e instanceof TypeError) rejected++; }
+  h.label = "ok";
+  return deleted === true && rejected === 2 && h.count === 42 && h.label === "ok" ? 42 : 1;
+}`,
+    untyped: `import { write, remove } from "./untyped.ts";
+class Holder {
+  count = 42;
+  label;
+}
+export function run() {
+  const h = new Holder();
+  h.label = "q";
+  const deletedLabel = remove(h, "label");
+  const deletedCount = remove(h, "count");
+  write(h, "label", 123);
+  return deletedLabel === true && deletedCount === true && h.label === 123 ? 42 : 1;
 }`,
   },
 ];

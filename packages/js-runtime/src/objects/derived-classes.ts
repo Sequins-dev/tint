@@ -11,8 +11,12 @@ import {
 import { viewObjectValue } from "./values.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
 import {
+  enterDerivedReadonlyScope,
+  exitDerivedReadonlyScope,
+  finishReadonlyClassFields,
   initializeClassFields,
   initializeClassPrivateMethods,
+  verifyDerivedDeferredFields,
   type ClassPrivateMethod,
   initializeClassConstructor,
   classConstructorContext,
@@ -55,50 +59,76 @@ export function createDerivedClass(
       },
       (args, newTarget): unknown => {
         const target = viewObjectValue(newTarget, realm.objectPrototype);
-        const context = createDerivedConstruction<ScriptPropertyKey, unknown>(
-          { value: newTarget, object: target },
-          undefined,
-          (receiver): void => {
-            const instance = viewObjectValue(receiver, realm.objectPrototype);
-            if (instance === undefined)
-              throw "DERIVED_CONSTRUCT_RESULT_INVARIANT";
-            initializeClassPrivateMethods(instance, privateMethods, realm);
-            runClassInitializers(initializers, instance, realm);
-            initializeClassFields(instance, fields, realm, hooks);
-          },
-        );
-        const returned = execution.run((): unknown => {
-          if (body === undefined) {
-            // The implicit constructor forwards its argument list without invoking
-            // a user-visible iterator. Resolve the current constructor parent each time.
-            const made = constructSuper<ScriptPropertyKey, unknown>(
-              context,
-              getPrototype<ScriptPropertyKey, unknown>(constructor),
-              args,
-              undefined,
+        const readonlyFrame = enterDerivedReadonlyScope(target, constructor);
+        let completedResult: unknown = undefined;
+        let completed = false;
+        try {
+          let initializedInstance:
+            OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined;
+          const context = createDerivedConstruction<ScriptPropertyKey, unknown>(
+            { value: newTarget, object: target },
+            undefined,
+            (receiver): void => {
+              const instance = viewObjectValue(receiver, realm.objectPrototype);
+              if (instance === undefined)
+                throw "DERIVED_CONSTRUCT_RESULT_INVARIANT";
+              initializeClassPrivateMethods(instance, privateMethods, realm);
+              runClassInitializers(initializers, instance, realm);
+              initializeClassFields(instance, fields, realm, hooks);
+              initializedInstance = instance;
+            },
+          );
+          const returned = execution.run((): unknown => {
+            if (body === undefined) {
+              // The implicit constructor forwards its argument list without invoking
+              // a user-visible iterator. Resolve the current constructor parent each time.
+              const made = constructSuper<ScriptPropertyKey, unknown>(
+                context,
+                getPrototype<ScriptPropertyKey, unknown>(constructor),
+                args,
+                undefined,
+              );
+              if (made.error !== "none")
+                throw createRuntimeError(realm, made.error);
+              return made.value;
+            }
+            return body(context, args, constructor);
+          });
+          const result = finishDerivedConstruction<ScriptPropertyKey, unknown>(
+            context,
+            {
+              value: returned,
+              object: viewObjectValue(returned, realm.objectPrototype),
+            },
+            hooks,
+          );
+          if (result.error !== "none") {
+            const active = realm.agent.activeContext;
+            throw createRuntimeError(
+              active === undefined ? realm : active.realm,
+              result.error,
             );
-            if (made.error !== "none")
-              throw createRuntimeError(realm, made.error);
-            return made.value;
           }
-          return body(context, args, constructor);
-        });
-        const result = finishDerivedConstruction<ScriptPropertyKey, unknown>(
-          context,
-          {
-            value: returned,
-            object: viewObjectValue(returned, realm.objectPrototype),
-          },
-          hooks,
-        );
-        if (result.error !== "none") {
-          const active = realm.agent.activeContext;
-          throw createRuntimeError(
-            active === undefined ? realm : active.realm,
-            result.error,
+          const initialized = initializedInstance;
+          if (initialized !== undefined && result.value === initialized) {
+            verifyDerivedDeferredFields(readonlyFrame, initialized);
+            finishReadonlyClassFields(
+              initialized,
+              fields,
+              realm,
+              target,
+              constructor,
+            );
+          }
+          completedResult = result.value;
+          completed = true;
+          return result.value;
+        } finally {
+          exitDerivedReadonlyScope(
+            readonlyFrame,
+            completed ? completedResult : undefined,
           );
         }
-        return result.value;
       },
       classConstructorContext(realm),
     );

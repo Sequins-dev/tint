@@ -16,6 +16,7 @@ import {
   type PropertyDefinitionResult,
 } from "./operations.ts";
 import {
+  arrayElementCount,
   createArrayElements,
   truncateArrayElements,
   type ArrayElements,
@@ -210,6 +211,45 @@ function setArrayLength<Key, Value>(
   const elements = object.internalArrayElements;
   if (elements !== undefined) {
     truncateArrayElements<Key, Value>(elements, length);
+    if (makeReadOnly)
+      requireLengthUpdate<Key, Value>(
+        object,
+        {
+          ...emptyUpdate<Value>(hooks.undefinedValue),
+          fields: writableField,
+          writable: false,
+        },
+        array,
+        hooks,
+      );
+    return "accepted";
+  }
+  const rare = object.internalRareSlots;
+  const contracted =
+    rare === undefined ? undefined : rare.internalContractedElements;
+  if (contracted !== undefined) {
+    const contract =
+      rare === undefined ? undefined : rare.internalPropertyContract;
+    const count = arrayElementCount<Key, Value>(contracted);
+    if (contract !== undefined && count > length) {
+      for (let index = count - 1; index >= length; index--) {
+        if (!contract.canDelete(array.indexKey(index))) {
+          truncateArrayElements<Key, Value>(contracted, index + 1);
+          requireLengthUpdate<Key, Value>(
+            object,
+            {
+              ...applied,
+              value: array.fromNumber(index + 1),
+              writable: !makeReadOnly,
+            },
+            array,
+            hooks,
+          );
+          return "rejected";
+        }
+      }
+    }
+    truncateArrayElements<Key, Value>(contracted, length);
     if (makeReadOnly)
       requireLengthUpdate<Key, Value>(
         object,

@@ -404,7 +404,9 @@ test("Script surface instantiations match the real linked export namespaces and 
   // add one list anchor.
   // Weak dependent signal links (`AbortSignalState.weakDependents`) add one list anchor.
   // Declarative environment binding contracts (`EnvironmentRecord.contracts`) add one map anchor.
-  assert.equal(census.value.anchors.length, 150);
+  // General-path type contract tuple element schemas (`PropertyValueRule.elements`)
+  // add one list anchor.
+  assert.equal(census.value.anchors.length, 151);
   assert.equal(census.value.collections.length, 64);
   assert.deepEqual(
     ["list", "set", "map"].map(

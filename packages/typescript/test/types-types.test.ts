@@ -1368,7 +1368,8 @@ test("relation memoization scales with appended types instead of retaining a tin
   let reads = 0;
   // Observe copied literal definitions without exposing optimizer counters in the API.
   Array.prototype.push = function (...items: unknown[]) {
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       if (
         typeof item === "object" &&
         item !== null &&
@@ -1378,11 +1379,10 @@ test("relation memoization scales with appended types instead of retaining a tin
         typeof item.value === "string" &&
         item.value.startsWith("cache-growth-")
       ) {
-        Object.defineProperty(item, "kind", {
-          configurable: true,
-          get() {
-            reads++;
-            return "literal";
+        items[i] = new Proxy(item, {
+          get(target, key, receiver) {
+            if (key === "kind") reads++;
+            return Reflect.get(target, key, receiver);
           },
         });
       }
@@ -1447,7 +1447,8 @@ test("field proofs reuse completed scalar relations across distinct outer object
   const originalPush = Array.prototype.push;
   let reads = 0;
   Array.prototype.push = function (...items: unknown[]) {
-    for (const item of items)
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       if (
         typeof item === "object" &&
         item !== null &&
@@ -1456,13 +1457,13 @@ test("field proofs reuse completed scalar relations across distinct outer object
         "value" in item &&
         item.value === "shared-field"
       )
-        Object.defineProperty(item, "kind", {
-          configurable: true,
-          get() {
-            reads++;
-            return "literal";
+        items[i] = new Proxy(item, {
+          get(target, key, receiver) {
+            if (key === "kind") reads++;
+            return Reflect.get(target, key, receiver);
           },
         });
+    }
     return Reflect.apply(originalPush, this, items);
   };
   try {

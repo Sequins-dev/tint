@@ -96,7 +96,7 @@ const carried: FunctionIR = {
  * returns the result and the final slot contents. */
 function run(
   fn: FunctionIR,
-  args: readonly number[],
+  args: readonly (number | boolean)[],
 ): { result: unknown; slots: unknown[] } {
   const slots: unknown[] = fn.slots.map((_, index) => args[index]);
   let block = fn.blocks[fn.entry]!;
@@ -179,7 +179,7 @@ test("undecided thin blocks, writes and exhausted budgets are left alone", () =>
   assert.ok(result);
   for (const x of [0, 1])
     for (const y of [false, true]) {
-      const args = [x, 0, y as unknown as number];
+      const args = [x, 0, y];
       assert.deepEqual(run(result.fn, args), run(undecided, args));
     }
   assert.equal(threadBranches(carried, 3), undefined);

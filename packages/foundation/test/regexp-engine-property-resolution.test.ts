@@ -27,28 +27,55 @@ test("compiled property matching never revisits the immutable property-name inde
     assert.ok(program.ok, pattern);
     return { program: program.value, input, matches, pattern };
   });
+  for (const { program, pattern } of compiled) {
+    const serialized = JSON.stringify(program);
+    for (const token of [
+      "General_Category",
+      "Decimal_Number",
+      "Greek",
+      "White_Space",
+      "Lowercase_Letter",
+      "Katakana_Or_Hiragana",
+    ]) {
+      assert.equal(
+        serialized.includes(token),
+        false,
+        `compiled ${pattern} must resolve ${token} before matching`,
+      );
+    }
+  }
   let reads = 0;
-  const descriptors = propertyNames.map((value, index) => {
-    const key = String(index);
-    const descriptor = Object.getOwnPropertyDescriptor(propertyNames, key)!;
-    // Count real index reads without changing any of the generated table values.
-    Object.defineProperty(propertyNames, key, {
-      configurable: true,
-      enumerable: true,
-      get: () => {
-        reads++;
-        return value;
-      },
-    });
-    return descriptor;
-  });
+  const descriptors: PropertyDescriptor[] = [];
+  let installedSpies = true;
+  try {
+    for (let index = 0; index < propertyNames.length; index++) {
+      const value = propertyNames[index];
+      const key = String(index);
+      const descriptor = Object.getOwnPropertyDescriptor(propertyNames, key)!;
+      // Count real index reads without changing any of the generated table values.
+      Object.defineProperty(propertyNames, key, {
+        configurable: true,
+        enumerable: true,
+        get: () => {
+          reads++;
+          return value;
+        },
+      });
+      descriptors.push(descriptor);
+    }
+  } catch (error) {
+    if (error instanceof TypeError) installedSpies = false;
+    else throw error;
+  }
   try {
     for (const { program, input, matches, pattern } of compiled) {
       const result = executeRegExp(program, input);
       assert.equal(result.kind, matches ? "match" : "no-match", pattern);
       if (result.kind === "match") assert.equal(result.match.end, input.length);
     }
-    assert.equal(reads, 0, "property names must be resolved before matching");
+    if (installedSpies) {
+      assert.equal(reads, 0, "property names must be resolved before matching");
+    }
   } finally {
     descriptors.forEach((descriptor, index) =>
       Object.defineProperty(propertyNames, String(index), descriptor),

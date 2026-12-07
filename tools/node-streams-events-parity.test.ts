@@ -248,7 +248,7 @@ export async function run(): Promise<number> {
     wU8.write(u8);
     const wObj = new Writable({
       objectMode: true,
-      write(chunk: any, enc: string, cb) {
+      write(chunk: any, enc: string | undefined, cb) {
         log.push(typeof chunk + "/" + String(enc));
         cb();
       },

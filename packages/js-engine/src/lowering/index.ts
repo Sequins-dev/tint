@@ -48,6 +48,17 @@ export {
   type ScriptRuntimeSurfaceEntry,
 } from "./runtime-imports.ts";
 import { generatorContinuation } from "./generators.ts";
+import {
+  buildContractTypeEnvironment,
+  buildSubstitution,
+  derivePatternContracts,
+  isBuiltinContractClass,
+  isIntrinsicContractClass,
+  resolveObjectShape,
+  resolvePrimitiveContractMask,
+  substituteTypeNode,
+  type ImportedTypeDeclaration,
+} from "./type-contracts.ts";
 import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
 import {
   isOptionalChain,
@@ -71,6 +82,7 @@ import {
   type Expression,
   type Span,
   type TypeNode,
+  type TypeParameters,
   type PropertySignature,
   type ObjectProperty,
   type ClassDefinition,
@@ -707,6 +719,7 @@ interface ScriptResourceScope {
 }
 interface CallableOptions {
   readonly resultType?: TypeNode | undefined;
+  readonly typeParameters?: TypeParameters | undefined;
   readonly sourceStart?: number | undefined;
   readonly generator?: boolean | undefined;
   readonly async?: boolean | undefined;
@@ -1563,6 +1576,8 @@ export function lowerSourceTextModule(
   nativeScriptCalls: boolean = false,
   htmlDDAObjects: boolean = true,
   allowDirectEvalContracts: boolean = false,
+  importedTypes?: readonly ImportedTypeDeclaration[],
+  importedClasses?: readonly string[],
 ): ScriptLoweringResult {
   return lowerScriptEntry(
     module,
@@ -1578,6 +1593,8 @@ export function lowerSourceTextModule(
     nativeScriptCalls,
     htmlDDAObjects,
     allowDirectEvalContracts,
+    importedTypes,
+    importedClasses,
   );
 }
 /** Indirect eval uses fresh lexical storage and eval declaration admission. */
@@ -2318,6 +2335,8 @@ function lowerScriptEntry(
   nativeScriptCalls: boolean = false,
   htmlDDAObjects: boolean = true,
   allowDirectEvalContracts: boolean = false,
+  importedTypes?: readonly ImportedTypeDeclaration[],
+  importedClasses?: readonly string[],
 ): ScriptLoweringResult {
   const bound =
     entryKind === "module"
@@ -2371,8 +2390,23 @@ function lowerScriptEntry(
   const bindingWrites = new Map<number, number>();
   const bindingContracts = new Map<number, number>();
   const bindingRecordContracts = new Map<number, TypeNode>();
-  const recordTypes = new Map<string, TypeNode>();
+  const typeEnv = checkContracts
+    ? buildContractTypeEnvironment(
+        sourceTypes ?? script,
+        importedTypes,
+        importedClasses,
+      )
+    : buildContractTypeEnvironment(undefined);
+  const activeTypeParameters = new Set<string>();
+  let currentClassConstructor:
+    { readonly name: string; readonly expr: Expression } | undefined =
+    undefined;
   const boundBindings = bound.value.bindings;
+  const declaredBindingNames = new Set<string>();
+  for (let i = 0; i < boundBindings.length; i++) {
+    const b = boundBindings[i];
+    if (b !== undefined) declaredBindingNames.add(b.name);
+  }
   const containsWith = bound.value.containsWith;
   const dynamicBindings = directEvalOwners.length !== 0 || containsWith;
   // A closure created by eval can outlive each visible activation, even in
@@ -2871,48 +2905,136 @@ function lowerScriptEntry(
   const slotInitialization = new Map<number, Expression>();
   const numericLeaves = new Map<number, NumericLeaf>();
   if (checkContracts) {
-    for (const declaration of sourceTypes?.statements ?? []) {
-      if (declaration === undefined) throw "SOURCE_TYPE_DECLARATION_INVARIANT";
-      if (declaration.kind === "type-alias") {
-        if (typeParameterCount(declaration.typeParameters) !== 0) continue;
-        recordTypes.set(declaration.name, declaration.type);
-      } else if (declaration.kind === "interface") {
-        const bases = declaration.bases;
-        if (
-          typeParameterCount(declaration.typeParameters) !== 0 ||
-          (bases !== undefined && bases.length !== 0) ||
-          declaration.call !== undefined ||
-          declaration.construct !== undefined
-        )
-          continue;
-        const index = declaration.indexSignature;
-        const annotated: TypeNode = {
-          kind: "object",
-          properties: declaration.properties,
-          start: declaration.start,
-          end: declaration.end,
-          ...(index === undefined ? {} : { indexSignature: index }),
-        };
-        recordTypes.set(declaration.name, annotated);
+    const genericParamNames = new Set<string>();
+    function collectTypeParams(params: TypeParameters | undefined): void {
+      if (params === undefined) return;
+      for (const p of params) {
+        if (p !== undefined) genericParamNames.add(p.name);
       }
     }
     rewriteModule(script, {
       statement: (node, _original) => {
-        if (node.kind === "variable")
+        if (node.kind === "function") collectTypeParams(node.typeParameters);
+        else if (node.kind === "class") {
+          collectTypeParams(node.definition.typeParameters);
+          for (const el of node.definition.elements) {
+            if (
+              el !== undefined &&
+              el.kind !== "static-block" &&
+              el.kind !== "field" &&
+              el.ambient === undefined
+            )
+              collectTypeParams(el.typeParameters);
+          }
+        }
+        return node;
+      },
+      expression: (node, _original) => {
+        if (node.kind === "arrow" || node.kind === "function-expression")
+          collectTypeParams(node.typeParameters);
+        else if (node.kind === "class-expression") {
+          collectTypeParams(node.definition.typeParameters);
+          for (const el of node.definition.elements) {
+            if (
+              el !== undefined &&
+              el.kind !== "static-block" &&
+              el.kind !== "field" &&
+              el.ambient === undefined
+            )
+              collectTypeParams(el.typeParameters);
+          }
+        }
+        return node;
+      },
+    });
+    function isOpenTopType(type: TypeNode): boolean {
+      let current = type;
+      while (current.kind === "group") current = current.type;
+      return (
+        current.kind === "named" &&
+        (current.arguments?.length ?? 0) === 0 &&
+        (current.name === "any" ||
+          current.name === "unknown" ||
+          current.name === "void")
+      );
+    }
+    function registerBindingType(span: Span, type: TypeNode): void {
+      if (isOpenTopType(type)) return;
+      const mask = resolvePrimitiveContractMask(
+        type,
+        typeEnv,
+        genericParamNames,
+      );
+      if (mask !== 0) bindingContracts.set(span.start, mask);
+      else bindingRecordContracts.set(span.start, type);
+    }
+    function registerPatternParameters(params: readonly Parameter[]): void {
+      for (const parameter of params) {
+        if (parameter === undefined) continue;
+        if (
+          parameter.kind === "pattern-parameter" &&
+          parameter.type !== undefined
+        ) {
+          derivePatternContracts(
+            parameter.pattern,
+            parameter.type,
+            typeEnv,
+            (binding, bindingType) => registerBindingType(binding, bindingType),
+          );
+        }
+      }
+    }
+    rewriteModule(script, {
+      statement: (node, _original) => {
+        if (node.kind === "variable") {
           for (const declaration of node.declarations) {
             if (declaration === undefined) throw "SCRIPT_DECLARATION_INVARIANT";
+            const type = declaration.type;
+            if (type === undefined) continue;
             if (
               declaration.kind === "object-binding" ||
               declaration.kind === "array-binding"
-            )
+            ) {
+              derivePatternContracts(
+                declaration,
+                type,
+                typeEnv,
+                (binding, bindingType) =>
+                  registerBindingType(binding, bindingType),
+              );
               continue;
-            const type = declaration.type;
-            if (type === undefined) continue;
-            const mask = contract(type);
-            if (mask !== 0) bindingContracts.set(declaration.start, mask);
-            else if (recordType(type) !== undefined)
-              bindingRecordContracts.set(declaration.start, type);
+            }
+            registerBindingType(declaration, type);
           }
+        } else if (node.kind === "function") {
+          registerPatternParameters(node.parameters);
+        } else if (node.kind === "class") {
+          for (const el of node.definition.elements) {
+            if (
+              el !== undefined &&
+              el.kind !== "static-block" &&
+              el.kind !== "field" &&
+              el.ambient === undefined
+            )
+              registerPatternParameters(el.parameters);
+          }
+        }
+        return node;
+      },
+      expression: (node, _original) => {
+        if (node.kind === "arrow" || node.kind === "function-expression")
+          registerPatternParameters(node.parameters);
+        else if (node.kind === "class-expression") {
+          for (const el of node.definition.elements) {
+            if (
+              el !== undefined &&
+              el.kind !== "static-block" &&
+              el.kind !== "field" &&
+              el.ambient === undefined
+            )
+              registerPatternParameters(el.parameters);
+          }
+        }
         return node;
       },
     });
@@ -3620,6 +3742,8 @@ function lowerScriptEntry(
   let usesUnaryFallback = false;
   let usesLooseEqualityFallback = false;
   let usesPrimitiveContracts = false;
+  const hoistedSchemas = new Map<string, string>();
+  const hoistedSchemaStatements: Statement[] = [];
   let suspensionInput: string | undefined =
     entryKind === "module" ? "$moduleInput" : undefined;
   let moduleSuspends = false;
@@ -3980,21 +4104,109 @@ function lowerScriptEntry(
   }
   function hasBindingContract(span: Span): boolean {
     const declaration = bindingWrites.get(span.start) ?? span.start;
+    if (bindingContracts.has(declaration)) return true;
+    const type = bindingRecordContracts.get(declaration);
     return (
-      bindingContracts.has(declaration) ||
-      bindingRecordContracts.has(declaration)
+      type !== undefined &&
+      (contract(type) !== 0 ||
+        buildValueContractSchema(type, span, false) !== undefined)
     );
   }
-  function bindingWriteValue(assigned: Expression, span: Span): Expression {
+  function isDeeplyFreshValue(
+    expr: Expression | undefined,
+    depth: number,
+  ): boolean {
+    if (depth > 8) return false;
+    let cur = expr;
+    while (cur !== undefined) {
+      if (cur.kind === "group" || cur.kind === "satisfies") {
+        cur = cur.expression;
+        continue;
+      }
+      break;
+    }
+    if (cur === undefined) return true;
+    switch (cur.kind) {
+      case "number":
+      case "string":
+      case "boolean":
+      case "null":
+      case "bigint":
+        return true;
+      case "identifier":
+        return cur.name === "undefined";
+      case "unary":
+        return (
+          (cur.operator === "-" ||
+            cur.operator === "+" ||
+            cur.operator === "!" ||
+            cur.operator === "~" ||
+            cur.operator === "void") &&
+          isDeeplyFreshValue(cur.operand, depth + 1)
+        );
+      case "object": {
+        for (const prop of cur.properties) {
+          if (prop === undefined) continue;
+          if (prop.kind !== "property" || prop.accessor !== undefined)
+            return false;
+          if (!isDeeplyFreshValue(prop.value, depth + 1)) return false;
+        }
+        return true;
+      }
+      case "array": {
+        for (const el of cur.elements) {
+          if (el === undefined) continue;
+          if (el.kind === "spread") return false;
+          if (!isDeeplyFreshValue(el, depth + 1)) return false;
+        }
+        return true;
+      }
+      case "new": {
+        const callee = cur.callee;
+        if (
+          callee.kind !== "identifier" ||
+          (callee.name !== "Map" && callee.name !== "Set")
+        )
+          return false;
+        for (const arg of cur.arguments) {
+          if (arg === undefined || arg.kind === "spread") return false;
+          if (!isDeeplyFreshValue(arg, depth + 1)) return false;
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+  function isFreshBindingAllocation(expr: Expression | undefined): boolean {
+    let cur = expr;
+    while (cur !== undefined) {
+      if (cur.kind === "group" || cur.kind === "satisfies") {
+        cur = cur.expression;
+        continue;
+      }
+      break;
+    }
+    if (cur === undefined) return false;
+    if (cur.kind === "object" || cur.kind === "array" || cur.kind === "new")
+      return isDeeplyFreshValue(cur, 0);
+    return false;
+  }
+  function bindingWriteValue(
+    assigned: Expression,
+    span: Span,
+    freshAllocation: boolean = false,
+  ): Expression {
     const declaration = bindingWrites.get(span.start) ?? span.start;
     const mask = bindingContracts.get(declaration);
-    return mask === undefined
-      ? (recordContract(
-          assigned,
-          bindingRecordContracts.get(declaration),
-          span,
-        ) ?? assigned)
-      : checkedContract(assigned, mask, span);
+    if (mask !== undefined) return checkedContract(assigned, mask, span);
+    const type = bindingRecordContracts.get(declaration);
+    if (type === undefined) return assigned;
+    const dynamicMask = contract(type);
+    if (dynamicMask !== 0) return checkedContract(assigned, dynamicMask, span);
+    return (
+      recordContract(assigned, type, span, true, freshAllocation) ?? assigned
+    );
   }
   function read(
     target: Expression,
@@ -11404,36 +11616,20 @@ function lowerScriptEntry(
   /** The first executable contracts use the built-in primitive categories. */
   function contract(type: TypeNode | undefined): number {
     if (!checkContracts || type === undefined) return 0;
-    if (type.kind === "group") return contract(type.type);
-    if (type.kind === "named" && (type.arguments?.length ?? 0) === 0)
-      return primitiveContractBit(type.name);
-    if (type.kind !== "union") return 0;
-    let mask = 0;
-    for (const member of type.members) {
-      const bit = contract(member);
-      if (bit === 0) return 0;
-      mask |= bit;
-    }
-    return mask;
+    return resolvePrimitiveContractMask(type, typeEnv, activeTypeParameters);
   }
-  function recordType(type: TypeNode): TypeNode | undefined {
-    if (type.kind === "group") return recordType(type.type);
-    if (type.kind === "object") return type;
-    if (type.kind !== "named" || (type.arguments?.length ?? 0) !== 0)
-      return undefined;
-    const named = recordTypes.get(type.name);
-    return named?.kind === "object" ? named : undefined;
-  }
-  function recordContract(
-    value: Expression,
+  function buildValueContractSchema(
     annotation: TypeNode | undefined,
     span: Span,
+    markUsed: boolean = true,
   ): Expression | undefined {
     if (!checkContracts || annotation === undefined) return undefined;
-    const root = recordType(annotation);
-    if (root === undefined) return undefined;
     const types: Expression[] = [];
-    const seen = new Map<TypeNode, number>();
+    const ruleKinds: string[] = [];
+    const unionMembers = new Map<number, number[]>();
+    const seenNodes = new Map<TypeNode, number>();
+    const seenKeys = new Map<string, number>();
+    let usesLocalScope = false;
     function index(value: number): Expression {
       return { ...at(span), kind: "number", value, raw: String(value) };
     }
@@ -11443,49 +11639,164 @@ function lowerScriptEntry(
     function array(elements: readonly Expression[]): Expression {
       return { ...at(span), kind: "array", elements };
     }
-    function rule(type: TypeNode): number | undefined {
-      if (type.kind === "group") return rule(type.type);
-      const resolved = recordType(type);
-      if (resolved !== undefined && resolved !== type) return rule(resolved);
-      const known = seen.get(type);
-      if (known !== undefined) return known;
-      const id_ = types.length;
-      seen.set(type, id_);
-      types.push(object(["kind"], [text("unknown", span)], span));
-      let entry: Expression;
-      if (
-        type.kind === "object" &&
-        type.call === undefined &&
-        type.construct === undefined
-      ) {
-        const fields: Expression[] = [];
-        for (const field of type.properties) {
-          if (field === undefined || field.computed || field.method)
-            return undefined;
-          const fieldType = rule(field.type);
-          if (fieldType === undefined) return undefined;
-          fields.push(
-            object(
-              ["name", "value", "required", "readonly"],
-              [
-                text(field.name, span),
-                index(fieldType),
-                flag(!field.optional),
-                flag(field.readonly),
-              ],
-              span,
-            ),
+    let keyUncacheable = false;
+    function typeKey(node: TypeNode, depth: number = 0): string {
+      if (depth > 8) {
+        keyUncacheable = true;
+        return "?";
+      }
+      switch (node.kind) {
+        case "group":
+          return typeKey(node.type, depth + 1);
+        case "named": {
+          const args = node.arguments;
+          if (
+            (args === undefined || args.length === 0) &&
+            activeTypeParameters.has(node.name)
+          )
+            return "N:unknown";
+          if (args === undefined || args.length === 0) return "N:" + node.name;
+          const parts: string[] = [];
+          for (const a of args) {
+            if (a !== undefined) parts.push(typeKey(a, depth + 1));
+          }
+          return "N:" + node.name + "<" + parts.join(",") + ">";
+        }
+        case "literal": {
+          const v = node.value;
+          return typeof v === "string"
+            ? "L:s:" + String(v.length) + ":" + v
+            : typeof v === "number"
+              ? "L:n:" + String(v)
+              : v
+                ? "L:b:1"
+                : "L:b:0";
+        }
+        case "array":
+          return (
+            (node.readonly ? "RA:" : "A:") + typeKey(node.element, depth + 1)
+          );
+        case "tuple": {
+          const parts: string[] = [];
+          for (const e of node.elements) {
+            if (e !== undefined) parts.push(typeKey(e, depth + 1));
+          }
+          return (node.readonly ? "RT:[" : "T:[") + parts.join(",") + "]";
+        }
+        case "union":
+        case "intersection": {
+          const parts: string[] = [];
+          for (const m of node.members) {
+            if (m !== undefined) parts.push(typeKey(m, depth + 1));
+          }
+          return (
+            (node.kind === "union" ? "U:(" : "I:(") + parts.join("|") + ")"
           );
         }
-        const key = type.indexSignature;
-        if (key !== undefined) {
-          const keyType = key.keyType;
-          if (keyType.kind !== "named" || keyType.name !== "string")
-            return undefined;
-        }
-        const valueType = key === undefined ? -1 : rule(key.valueType);
-        if (valueType === undefined) return undefined;
-        entry = object(
+        case "type-operator":
+          return "OP:" + node.operator + ":" + typeKey(node.type, depth + 1);
+        case "indexed-access":
+          return (
+            "IX:" +
+            typeKey(node.object, depth + 1) +
+            "[" +
+            typeKey(node.index, depth + 1) +
+            "]"
+          );
+        case "function":
+          return "FN";
+        default:
+          if (node.start === node.end) {
+            keyUncacheable = true;
+            return "K:" + node.kind + "@?";
+          }
+          return (
+            "K:" + node.kind + "@" + String(node.start) + ":" + String(node.end)
+          );
+      }
+    }
+    function classTargetArrow(name: string): Expression {
+      usesLocalScope = true;
+      const activeClass = currentClassConstructor;
+      const body: Expression =
+        activeClass !== undefined && activeClass.name === name
+          ? { ...activeClass.expr }
+          : call(
+              "getIdentifierValue",
+              [
+                id("$scope", span),
+                text(name, span),
+                flag(true),
+                id("$errors", span),
+                flag(true),
+              ],
+              span,
+            );
+      return {
+        ...at(span),
+        kind: "arrow",
+        parameters: [],
+        returnType: named("unknown"),
+        body,
+      };
+    }
+    function buildObjectRule(
+      shape: {
+        readonly properties: readonly PropertySignature[];
+        readonly indexSignature:
+          | {
+              readonly keyType: TypeNode;
+              readonly valueType: TypeNode;
+              readonly readonly: boolean;
+            }
+          | undefined;
+        readonly call: TypeNode | undefined;
+        readonly construct: TypeNode | undefined;
+      },
+      depth: number,
+    ): { readonly kind: string; readonly expr: Expression } | undefined {
+      if (
+        shape.call !== undefined &&
+        shape.properties.length === 0 &&
+        shape.indexSignature === undefined
+      ) {
+        return {
+          kind: "function",
+          expr: object(["kind"], [text("function", span)], span),
+        };
+      }
+      if (shape.call !== undefined || shape.construct !== undefined)
+        return undefined;
+      const fields: Expression[] = [];
+      for (const field of shape.properties) {
+        if (field === undefined || field.computed || field.method)
+          return undefined;
+        const fieldType = rule(field.type, depth + 1);
+        if (fieldType === undefined) return undefined;
+        fields.push(
+          object(
+            ["name", "value", "required", "readonly"],
+            [
+              text(field.name, span),
+              index(fieldType),
+              flag(!field.optional),
+              flag(field.readonly),
+            ],
+            span,
+          ),
+        );
+      }
+      const key = shape.indexSignature;
+      if (key !== undefined) {
+        const keyType = key.keyType;
+        if (keyType.kind !== "named" || keyType.name !== "string")
+          return undefined;
+      }
+      const valueType = key === undefined ? -1 : rule(key.valueType, depth + 1);
+      if (valueType === undefined) return undefined;
+      return {
+        kind: "object",
+        expr: object(
           ["kind", "stringIndex", "readonlyIndex", "fields"],
           [
             text("object", span),
@@ -11494,37 +11805,38 @@ function lowerScriptEntry(
             array(fields),
           ],
           span,
-        );
-      } else if (type.kind === "array") {
-        const element = rule(type.element);
-        if (element === undefined) return undefined;
-        entry = object(
-          ["kind", "element", "readonly"],
-          [
-            text("array-elements", span),
-            index(element),
-            flag(type.readonly === true),
-          ],
+        ),
+      };
+    }
+    function emitInto(id_: number, type: TypeNode, depth: number): boolean {
+      if (depth > 24) return false;
+      if (type.kind === "group") return emitInto(id_, type.type, depth + 1);
+      if (type.kind === "type-predicate") {
+        const kind = type.asserts === true ? "unknown" : "boolean";
+        ruleKinds[id_] = kind;
+        types[id_] = object(["kind"], [text(kind, span)], span);
+        return true;
+      }
+      if (type.kind === "this-type") {
+        const activeClass = currentClassConstructor;
+        if (activeClass === undefined) return false;
+        ruleKinds[id_] = "instance";
+        types[id_] = object(
+          ["kind", "target"],
+          [text("instance", span), classTargetArrow(activeClass.name)],
           span,
         );
-      } else if (type.kind === "union") {
-        const members: Expression[] = [];
-        for (const part of type.members) {
-          if (part === undefined) return undefined;
-          const member = rule(part);
-          if (member === undefined) return undefined;
-          members.push(index(member));
-        }
-        entry = object(
-          ["kind", "members"],
-          [text("union", span), array(members)],
-          span,
-        );
-      } else if (type.kind === "literal") {
-        // A literal type (a discriminant such as `kind: "one"`) admits
-        // exactly its value; without this rule the record had no contract.
+        return true;
+      }
+      if (type.kind === "function") {
+        ruleKinds[id_] = "function";
+        types[id_] = object(["kind"], [text("function", span)], span);
+        return true;
+      }
+      if (type.kind === "literal") {
         const literal = type.value;
-        entry = object(
+        ruleKinds[id_] = "literal";
+        types[id_] = object(
           ["kind", "value"],
           [
             text("literal", span),
@@ -11536,38 +11848,460 @@ function lowerScriptEntry(
           ],
           span,
         );
-      } else if (
-        type.kind === "named" &&
-        (type.arguments?.length ?? 0) === 0 &&
-        [
-          "number",
-          "string",
-          "boolean",
-          "undefined",
-          "null",
-          "bigint",
-          "unknown",
-          "never",
-        ].includes(type.name)
+        return true;
+      }
+      if (type.kind === "array") {
+        const element = rule(type.element, depth + 1);
+        if (element === undefined) return false;
+        ruleKinds[id_] = "array-elements";
+        types[id_] = object(
+          ["kind", "element", "readonly"],
+          [
+            text("array-elements", span),
+            index(element),
+            flag(type.readonly === true),
+          ],
+          span,
+        );
+        return true;
+      }
+      if (type.kind === "tuple") {
+        const elements: Expression[] = [];
+        for (const el of type.elements) {
+          if (el === undefined) return false;
+          const elemId = rule(el, depth + 1);
+          if (elemId === undefined) return false;
+          elements.push(index(elemId));
+        }
+        ruleKinds[id_] = "tuple";
+        types[id_] = object(
+          ["kind", "elements", "readonly"],
+          [text("tuple", span), array(elements), flag(type.readonly === true)],
+          span,
+        );
+        return true;
+      }
+      if (type.kind === "union") {
+        const memberIds: number[] = [];
+        const memberSeen = new Set<number>();
+        for (const part of type.members) {
+          if (part === undefined) return false;
+          const memberId = rule(part, depth + 1);
+          if (memberId === undefined) return false;
+          if (ruleKinds[memberId] === "unknown") {
+            ruleKinds[id_] = "unknown";
+            types[id_] = object(["kind"], [text("unknown", span)], span);
+            return true;
+          }
+          const nested =
+            memberId !== id_ ? unionMembers.get(memberId) : undefined;
+          if (nested !== undefined) {
+            for (const sub of nested) {
+              if (sub !== undefined && !memberSeen.has(sub)) {
+                memberSeen.add(sub);
+                memberIds.push(sub);
+              }
+            }
+          } else if (!memberSeen.has(memberId)) {
+            memberSeen.add(memberId);
+            memberIds.push(memberId);
+          }
+        }
+        unionMembers.set(id_, memberIds);
+        const members: Expression[] = [];
+        for (const memberId of memberIds) members.push(index(memberId));
+        ruleKinds[id_] = "union";
+        types[id_] = object(
+          ["kind", "members"],
+          [text("union", span), array(members)],
+          span,
+        );
+        return true;
+      }
+      if (type.kind === "object" || type.kind === "intersection") {
+        const shape = resolveObjectShape(type, typeEnv);
+        if (shape === undefined) return false;
+        const built = buildObjectRule(shape, depth);
+        if (built === undefined) return false;
+        ruleKinds[id_] = built.kind;
+        types[id_] = built.expr;
+        return true;
+      }
+      if (type.kind === "indexed-access") {
+        let indexNode = type.index;
+        while (indexNode.kind === "group") indexNode = indexNode.type;
+        if (indexNode.kind === "literal") {
+          const indexVal = indexNode.value;
+          if (typeof indexVal === "string") {
+            const shape = resolveObjectShape(type.object, typeEnv);
+            if (shape !== undefined) {
+              for (const prop of shape.properties) {
+                if (prop !== undefined && prop.name === indexVal) {
+                  const target: TypeNode =
+                    prop.optional === true
+                      ? {
+                          kind: "union",
+                          members: [
+                            prop.type,
+                            {
+                              kind: "named",
+                              name: "undefined",
+                              start: type.start,
+                              end: type.end,
+                            },
+                          ],
+                          start: type.start,
+                          end: type.end,
+                        }
+                      : prop.type;
+                  return emitInto(id_, target, depth + 1);
+                }
+              }
+            }
+          }
+        }
+        return false;
+      }
+      if (type.kind === "type-operator" && type.operator === "keyof") {
+        const shape = resolveObjectShape(type.type, typeEnv);
+        if (
+          shape !== undefined &&
+          shape.indexSignature === undefined &&
+          shape.properties.length > 0
+        ) {
+          const members: Expression[] = [];
+          for (const prop of shape.properties) {
+            if (prop === undefined || prop.computed) return false;
+            const litId = types.length;
+            ruleKinds.push("literal");
+            types.push(
+              object(
+                ["kind", "value"],
+                [text("literal", span), text(prop.name, span)],
+                span,
+              ),
+            );
+            members.push(index(litId));
+          }
+          ruleKinds[id_] = "union";
+          types[id_] = object(
+            ["kind", "members"],
+            [text("union", span), array(members)],
+            span,
+          );
+          return true;
+        }
+        return false;
+      }
+      if (type.kind !== "named") return false;
+      if (activeTypeParameters.has(type.name)) {
+        ruleKinds[id_] = "unknown";
+        types[id_] = object(["kind"], [text("unknown", span)], span);
+        return true;
+      }
+      const argCount = type.arguments?.length ?? 0;
+      if (argCount === 0) {
+        if (
+          type.name === "any" ||
+          type.name === "unknown" ||
+          type.name === "void"
+        ) {
+          ruleKinds[id_] = "unknown";
+          types[id_] = object(["kind"], [text("unknown", span)], span);
+          return true;
+        }
+        if (
+          type.name === "number" ||
+          type.name === "string" ||
+          type.name === "boolean" ||
+          type.name === "undefined" ||
+          type.name === "null" ||
+          type.name === "bigint" ||
+          type.name === "symbol" ||
+          type.name === "never"
+        ) {
+          ruleKinds[id_] = type.name;
+          types[id_] = object(["kind"], [text(type.name, span)], span);
+          return true;
+        }
+        if (type.name === "object") {
+          ruleKinds[id_] = "non-primitive";
+          types[id_] = object(["kind"], [text("non-primitive", span)], span);
+          return true;
+        }
+        if (type.name === "Function") {
+          ruleKinds[id_] = "function";
+          types[id_] = object(["kind"], [text("function", span)], span);
+          return true;
+        }
+      }
+      if (
+        (type.name === "Array" || type.name === "ReadonlyArray") &&
+        argCount === 1
       ) {
-        entry = object(["kind"], [text(type.name, span)], span);
-      } else return undefined;
-      types[id_] = entry;
+        const elemArg = type.arguments?.[0];
+        if (elemArg === undefined) return false;
+        const element = rule(elemArg, depth + 1);
+        if (element === undefined) return false;
+        ruleKinds[id_] = "array-elements";
+        types[id_] = object(
+          ["kind", "element", "readonly"],
+          [
+            text("array-elements", span),
+            index(element),
+            flag(type.name === "ReadonlyArray"),
+          ],
+          span,
+        );
+        return true;
+      }
+      if (
+        (type.name === "Map" || type.name === "ReadonlyMap") &&
+        argCount === 2
+      ) {
+        const keyArg = type.arguments?.[0];
+        const valueArg = type.arguments?.[1];
+        if (keyArg === undefined || valueArg === undefined) return false;
+        const keyId = rule(keyArg, depth + 1);
+        if (keyId === undefined) return false;
+        const valueId = rule(valueArg, depth + 1);
+        if (valueId === undefined) return false;
+        ruleKinds[id_] = "map";
+        types[id_] = object(
+          ["kind", "key", "value", "readonly"],
+          [
+            text("map", span),
+            index(keyId),
+            index(valueId),
+            flag(type.name === "ReadonlyMap"),
+          ],
+          span,
+        );
+        return true;
+      }
+      if (
+        (type.name === "Set" || type.name === "ReadonlySet") &&
+        argCount === 1
+      ) {
+        const elemArg = type.arguments?.[0];
+        if (elemArg === undefined) return false;
+        const elemId = rule(elemArg, depth + 1);
+        if (elemId === undefined) return false;
+        ruleKinds[id_] = "set";
+        types[id_] = object(
+          ["kind", "element", "readonly"],
+          [text("set", span), index(elemId), flag(type.name === "ReadonlySet")],
+          span,
+        );
+        return true;
+      }
+      if (type.name === "Readonly" && argCount === 1) {
+        const inner = type.arguments?.[0];
+        if (inner !== undefined) {
+          let unwrapped = inner;
+          while (unwrapped.kind === "group") unwrapped = unwrapped.type;
+          if (unwrapped.kind === "array")
+            return emitInto(id_, { ...unwrapped, readonly: true }, depth + 1);
+          if (unwrapped.kind === "tuple")
+            return emitInto(id_, { ...unwrapped, readonly: true }, depth + 1);
+        }
+      }
+      if (type.name === "NonNullable" && argCount === 1) {
+        const inner = type.arguments?.[0];
+        if (inner === undefined) return false;
+        let unwrapped = inner;
+        while (unwrapped.kind === "group") unwrapped = unwrapped.type;
+        if (unwrapped.kind === "union") {
+          const kept: TypeNode[] = [];
+          for (const m of unwrapped.members) {
+            if (m === undefined) continue;
+            let u = m;
+            while (u.kind === "group") u = u.type;
+            if (
+              u.kind === "named" &&
+              (u.arguments?.length ?? 0) === 0 &&
+              (u.name === "null" || u.name === "undefined")
+            )
+              continue;
+            kept.push(m);
+          }
+          if (kept.length === 0) {
+            ruleKinds[id_] = "never";
+            types[id_] = object(["kind"], [text("never", span)], span);
+            return true;
+          }
+          const single = kept[0];
+          if (kept.length === 1 && single !== undefined)
+            return emitInto(id_, single, depth + 1);
+          return emitInto(id_, { ...unwrapped, members: kept }, depth + 1);
+        }
+        return emitInto(id_, unwrapped, depth + 1);
+      }
+      if (
+        type.name === "Record" ||
+        type.name === "Readonly" ||
+        type.name === "Partial" ||
+        type.name === "Required" ||
+        type.name === "Pick" ||
+        type.name === "Omit"
+      ) {
+        const shape = resolveObjectShape(type, typeEnv);
+        if (shape === undefined) return false;
+        const built = buildObjectRule(shape, depth);
+        if (built === undefined) return false;
+        ruleKinds[id_] = built.kind;
+        types[id_] = built.expr;
+        return true;
+      }
+      const alias = typeEnv.aliases.get(type.name);
+      if (alias !== undefined) {
+        let target = alias.type;
+        if (alias.typeParameters.length !== 0) {
+          const subst = buildSubstitution(alias.typeParameters, type.arguments);
+          if (subst === undefined) return false;
+          target = substituteTypeNode(target, subst);
+        } else if (argCount !== 0) {
+          return false;
+        }
+        return emitInto(id_, target, depth + 1);
+      }
+      const iface = typeEnv.interfaces.get(type.name);
+      if (iface !== undefined) {
+        const shape = resolveObjectShape(type, typeEnv);
+        if (shape === undefined) return false;
+        const built = buildObjectRule(shape, depth);
+        if (built === undefined) return false;
+        ruleKinds[id_] = built.kind;
+        types[id_] = built.expr;
+        return true;
+      }
+      if (
+        isIntrinsicContractClass(type.name) &&
+        !typeEnv.classes.has(type.name) &&
+        !containsWith &&
+        !dynamicBindings &&
+        !declaredBindingNames.has(type.name)
+      ) {
+        ruleKinds[id_] = "builtin-instance";
+        types[id_] = object(
+          ["kind", "name"],
+          [text("builtin-instance", span), text(type.name, span)],
+          span,
+        );
+        return true;
+      }
+      if (typeEnv.classes.has(type.name) || isBuiltinContractClass(type.name)) {
+        ruleKinds[id_] = "instance";
+        types[id_] = object(
+          ["kind", "target"],
+          [text("instance", span), classTargetArrow(type.name)],
+          span,
+        );
+        return true;
+      }
+      return false;
+    }
+    function rule(type: TypeNode, depth: number = 0): number | undefined {
+      if (depth > 24) return undefined;
+      if (type.kind === "group") return rule(type.type, depth + 1);
+      if (
+        type.kind === "named" &&
+        (typeEnv.aliases.has(type.name) || typeEnv.interfaces.has(type.name))
+      ) {
+        const key = typeKey(type);
+        const existing = seenKeys.get(key);
+        if (existing !== undefined) return existing;
+        const id_ = types.length;
+        seenKeys.set(key, id_);
+        ruleKinds.push("pending");
+        types.push(object(["kind"], [text("unknown", span)], span));
+        if (!emitInto(id_, type, depth)) return undefined;
+        return id_;
+      }
+      const known = seenNodes.get(type);
+      if (known !== undefined) return known;
+      const id_ = types.length;
+      seenNodes.set(type, id_);
+      ruleKinds.push("pending");
+      types.push(object(["kind"], [text("unknown", span)], span));
+      if (!emitInto(id_, type, depth)) return undefined;
       return id_;
     }
-    const first = rule(root);
-    if (first === undefined) return undefined;
-    const schema = object(
+    keyUncacheable = false;
+    let shadowedTypeParam = false;
+    if (activeTypeParameters.size > 0) {
+      for (const tp of activeTypeParameters) {
+        if (
+          typeEnv.aliases.has(tp) ||
+          typeEnv.interfaces.has(tp) ||
+          typeEnv.classes.has(tp) ||
+          isIntrinsicContractClass(tp) ||
+          isBuiltinContractClass(tp)
+        ) {
+          shadowedTypeParam = true;
+          break;
+        }
+      }
+    }
+    const rawCacheKey =
+      markUsed && !shadowedTypeParam ? typeKey(annotation) : undefined;
+    const cacheKey =
+      rawCacheKey !== undefined && !keyUncacheable ? rawCacheKey : undefined;
+    if (cacheKey !== undefined) {
+      const cached = hoistedSchemas.get(cacheKey);
+      if (cached !== undefined) {
+        usesPrimitiveContracts = true;
+        return id(cached, span);
+      }
+    }
+    const first = rule(annotation, 0);
+    if (first === undefined || ruleKinds[first] === "unknown") return undefined;
+    if (markUsed) usesPrimitiveContracts = true;
+    const schemaExpr = object(
       ["types", "root"],
       [array(types), index(first)],
       span,
     );
-    usesPrimitiveContracts = true;
-    return runtimeCall(
-      "projectPropertyContract",
-      [value, schema, id("$errors"), flag(true)],
-      span,
-    );
+    if (markUsed && !usesLocalScope && cacheKey !== undefined) {
+      const schemaName = "$cs" + String(hoistedSchemaStatements.length);
+      hoistedSchemas.set(cacheKey, schemaName);
+      hoistedSchemaStatements.push({
+        ...generated,
+        kind: "variable",
+        mode: "const",
+        exported: false,
+        declarations: [
+          {
+            ...generated,
+            name: schemaName,
+            type: named("ObjectShapeContract"),
+            initializer: schemaExpr,
+          },
+        ],
+      });
+      return id(schemaName, span);
+    }
+    return schemaExpr;
+  }
+  function recordContract(
+    value: Expression,
+    annotation: TypeNode | undefined,
+    span: Span,
+    enroll: boolean = true,
+    enrollReadonly: boolean = true,
+  ): Expression | undefined {
+    const schema = buildValueContractSchema(annotation, span, true);
+    if (schema === undefined) return undefined;
+    const args: Expression[] = [
+      value,
+      schema,
+      id("$errors"),
+      { ...at(span), kind: "boolean", value: enroll },
+    ];
+    if (enroll && !enrollReadonly) {
+      args.push({ ...at(span), kind: "boolean", value: false });
+    }
+    return runtimeCall("projectPropertyContract", args, span);
   }
   function contractValue(mask: number, span: Span): Expression {
     usesPrimitiveContracts = true;
@@ -11624,10 +12358,23 @@ function lowerScriptEntry(
     span: Span,
     options: CallableOptions = {},
   ): Expression {
+    const addedTypeParams: string[] = [];
+    for (const tp of options.typeParameters ?? []) {
+      if (tp !== undefined && !activeTypeParameters.has(tp.name)) {
+        activeTypeParameters.add(tp.name);
+        addedTypeParams.push(tp.name);
+      }
+    }
     const derived = options.derived ?? false;
     const generator = options.generator ?? false;
     const suspending = generator || (options.async ?? false);
     const resultContract = suspending ? 0 : contract(options.resultType);
+    const resultSchema =
+      !suspending && resultContract === 0
+        ? buildValueContractSchema(options.resultType, span, true)
+        : undefined;
+    const hasResultContract =
+      resultContract !== 0 || resultSchema !== undefined;
     const outerSuspensionInput = suspensionInput;
     const outerAsyncGeneratorBody = asyncGeneratorBody;
     const outerDisposalScope = disposalScope;
@@ -11672,7 +12419,7 @@ function lowerScriptEntry(
     const addedInlineSpan = !activeInlineSpans.has(span.start);
     if (addedInlineSpan) activeInlineSpans.add(span.start);
     const localTailEnds = new Map<number, number>();
-    if (!raw && !suspending && resultContract === 0)
+    if (!raw && !suspending && !hasResultContract)
       for (const candidate of collectTailCalls(body, { strict: codeStrict })) {
         if (candidate === undefined) throw "TAIL_POSITION_CALL_INVARIANT";
         if (numericCallAt(candidate) === undefined)
@@ -11704,7 +12451,7 @@ function lowerScriptEntry(
       !derived &&
       !suspending &&
       !options.packed &&
-      resultContract === 0;
+      !hasResultContract;
     const forwardingSites =
       nativeEntry && hasArguments && !arrow && body.kind === "block"
         ? argumentsForwardingSites(parameters, body)
@@ -11731,7 +12478,7 @@ function lowerScriptEntry(
       !options.packed &&
       !tailEnabled &&
       !hasArguments &&
-      resultContract === 0 &&
+      !hasResultContract &&
       numericImplementation === undefined &&
       parameters.length <= (wideRegister ? 6 : 2) &&
       !hasRest;
@@ -12570,6 +13317,25 @@ function lowerScriptEntry(
               ? mask | primitiveContractBit("undefined")
               : mask,
           );
+        else if (parameter.type !== undefined) {
+          const paramType: TypeNode = parameter.optional
+            ? {
+                kind: "union",
+                members: [
+                  parameter.type,
+                  {
+                    kind: "named",
+                    name: "undefined",
+                    start: parameter.type.start,
+                    end: parameter.type.end,
+                  },
+                ],
+                start: parameter.type.start,
+                end: parameter.type.end,
+              }
+            : parameter.type;
+          bindingRecordContracts.set(parameter.start, paramType);
+        }
       }
       for (const identifier of parameterIdentifiers(parameter)) {
         if (identifier === undefined)
@@ -12755,8 +13521,9 @@ function lowerScriptEntry(
         raw: "" + i,
       };
       const annotation = parameter.type;
-      if (parameter.rest && annotation?.kind === "array") {
-        const mask = contract(annotation.element);
+      if (parameter.rest && annotation !== undefined) {
+        const mask =
+          annotation.kind === "array" ? contract(annotation.element) : 0;
         if (mask !== 0)
           expression(
             runtimeCall(
@@ -12770,6 +13537,8 @@ function lowerScriptEntry(
               parameter,
             ),
           );
+        else if (parameter.kind !== "pattern-parameter")
+          bindingRecordContracts.set(parameter.start, annotation);
       }
       const preExtracted = preExtractedArguments?.[i];
       const argumentValue: Expression = register
@@ -12872,6 +13641,13 @@ function lowerScriptEntry(
       const mask = bindingContracts.get(parameter.start);
       if (mask !== undefined)
         initialized = checkedContract(initialized, mask, parameter);
+      else {
+        const paramSchemaType = bindingRecordContracts.get(parameter.start);
+        if (paramSchemaType !== undefined)
+          initialized =
+            recordContract(initialized, paramSchemaType, parameter, false) ??
+            initialized;
+      }
       if (initializedParameters.has(parameter.name)) {
         write(reference(parameter.name, parameter), initialized, parameter);
       } else {
@@ -13044,6 +13820,7 @@ function lowerScriptEntry(
           {
             generator: declaration.generator,
             resultType: declaration.returnType,
+            typeParameters: declaration.typeParameters,
             async: declaration.async,
             codeStrict: declaration.strict ?? strict,
             functionName: text(declaration.name, declaration),
@@ -13444,6 +14221,7 @@ function lowerScriptEntry(
     currentInlineNodes = outerInlineNodes;
     currentFunctionStart = outerFunctionStart;
     if (addedInlineSpan) activeInlineSpans.delete(span.start);
+    for (const tp of addedTypeParams) activeTypeParameters.delete(tp);
     nativeListName = outerNativeListName;
     argumentsForwarding = outerArgumentsForwarding;
     loopIntrinsics = outerLoopIntrinsics;
@@ -13531,14 +14309,21 @@ function lowerScriptEntry(
         callbackParameters.push({ ...at(span), name, type: named("unknown") });
       }
     }
-    if (raw)
-      return resultContract === 0
-        ? callback
-        : runtimeCall(
-            "checkClassMethodResult",
-            [callback, id("$errors"), contractValue(resultContract, span)],
-            span,
-          );
+    if (raw) {
+      if (resultContract !== 0)
+        return runtimeCall(
+          "checkClassMethodResult",
+          [callback, id("$errors"), contractValue(resultContract, span)],
+          span,
+        );
+      if (resultSchema !== undefined)
+        return runtimeCall(
+          "checkClassMethodResult",
+          [callback, id("$errors"), contractValue(0, span), resultSchema],
+          span,
+        );
+      return callback;
+    }
     const retainedSpan: Span =
       options.sourceStart === undefined
         ? span
@@ -13711,7 +14496,7 @@ function lowerScriptEntry(
       compactResults &&
       sourceText !== undefined &&
       !tailEnabled &&
-      resultContract === 0
+      !hasResultContract
     )
       return runtimeCall(
         "createRetainedSourceFunction",
@@ -13744,12 +14529,16 @@ function lowerScriptEntry(
     ];
     if (resultContract !== 0)
       functionArguments.push(contractValue(resultContract, span));
+    else if (resultSchema !== undefined) {
+      functionArguments.push(contractValue(0, span));
+      functionArguments.push(resultSchema);
+    }
     return retainSource(
       {
         ...at(span),
         kind: "call",
         callee: id(
-          resultContract !== 0
+          hasResultContract
             ? "createCheckedSourceFunction"
             : tailEnabled
               ? "createTailSourceFunction"
@@ -13769,6 +14558,14 @@ function lowerScriptEntry(
     node: ClassDefinition,
     inferredName: Expression | undefined,
   ): Expression {
+    const addedClassTypeParams: string[] = [];
+    for (const tp of node.typeParameters ?? []) {
+      if (tp !== undefined && !activeTypeParameters.has(tp.name)) {
+        activeTypeParameters.add(tp.name);
+        addedClassTypeParams.push(tp.name);
+      }
+    }
+    const outerClassConstructor = currentClassConstructor;
     const decorated =
       (node.decorators?.length ?? 0) !== 0 ||
       node.elements.some(
@@ -14094,6 +14891,79 @@ function lowerScriptEntry(
       ),
     );
     const staticReceiver = decorated ? temporary(result, false, true) : result;
+    if (className !== undefined)
+      currentClassConstructor = { name: className, expr: result };
+    const staticReadonlyFields: Expression[] = [];
+    if (
+      checkContracts &&
+      constructor !== undefined &&
+      constructor.kind === "method"
+    ) {
+      for (const param of constructor.parameters) {
+        if (param === undefined || param.kind === "pattern-parameter") continue;
+        const propName = param.parameterProperty;
+        if (propName === undefined) continue;
+        const paramContract = contract(param.type);
+        const paramSchema =
+          paramContract === 0
+            ? buildValueContractSchema(param.type, param, true)
+            : undefined;
+        if (
+          paramContract === 0 &&
+          paramSchema === undefined &&
+          param.parameterReadonly !== true
+        )
+          continue;
+        const noopInit: Expression = {
+          ...at(param),
+          kind: "arrow",
+          parameters: [
+            { ...at(param), name: "$r", type: named("unknown") },
+            {
+              ...at(param),
+              name: "$a",
+              type: {
+                ...at(param),
+                kind: "array",
+                element: named("unknown"),
+                readonly: true,
+              },
+            },
+          ],
+          returnType: named("unknown"),
+          body: id("undefined", param),
+        };
+        const pNames = ["name", "initialize", "contractOnly"];
+        const pValues: Expression[] = [
+          text(propName, param),
+          noopInit,
+          { ...at(param), kind: "boolean", value: true },
+        ];
+        if (paramContract !== 0) {
+          pNames.push("contract");
+          pValues.push(contractValue(paramContract, param));
+        } else if (paramSchema !== undefined) {
+          pNames.push("schema");
+          pValues.push(paramSchema);
+        }
+        if (param.optional === true) {
+          pNames.push("optional");
+          pValues.push({ ...at(param), kind: "boolean", value: true });
+        }
+        if (param.parameterReadonly === true) {
+          usesPrimitiveContracts = true;
+          pNames.push("readonly");
+          pValues.push({ ...at(param), kind: "boolean", value: true });
+        }
+        expression({
+          ...at(param),
+          kind: "call",
+          callee: member(instanceFields, "push", param),
+          arguments: [object(pNames, pValues, param)],
+          typeArguments: [],
+        });
+      }
+    }
     for (const element of node.elements) {
       if (element === undefined) throw "CLASS_ELEMENT_INVARIANT";
       if (element === constructor) continue;
@@ -14143,6 +15013,7 @@ function lowerScriptEntry(
             callable(element.parameters, elementBody, false, methodSpan, {
               generator: element.generator,
               resultType: element.returnType,
+              typeParameters: element.typeParameters,
               async: element.async,
               method: true,
               codeStrict: true,
@@ -14162,6 +15033,7 @@ function lowerScriptEntry(
               codeStrict: true,
               homeObject: home,
               resultType: element.returnType,
+              typeParameters: element.typeParameters,
             },
           );
           const name = runtimeCall("propertyFunctionName", [key], element);
@@ -14272,6 +15144,7 @@ function lowerScriptEntry(
             callable(element.parameters, elementBody, false, methodSpan, {
               generator: element.generator,
               resultType: element.returnType,
+              typeParameters: element.typeParameters,
               async: element.async,
               method: true,
               codeStrict: true,
@@ -14317,6 +15190,7 @@ function lowerScriptEntry(
             method: true,
             raw: true,
             resultType: element.returnType,
+            typeParameters: element.typeParameters,
             codeStrict: true,
             homeObject: element.static ? result : prototype,
           },
@@ -14433,13 +15307,32 @@ function lowerScriptEntry(
         const fieldNames = ["name", "initialize"];
         const fieldValues: Expression[] = [key, implementation];
         const fieldContract = contract(element.type);
+        const fieldSchema =
+          fieldContract === 0
+            ? buildValueContractSchema(element.type, element, true)
+            : undefined;
         if (fieldContract !== 0) {
           fieldNames.push("contract");
           fieldValues.push(contractValue(fieldContract, element));
-          if (element.initializer === undefined) {
-            fieldNames.push("deferred");
-            fieldValues.push({ ...at(element), kind: "boolean", value: true });
-          }
+        } else if (fieldSchema !== undefined) {
+          fieldNames.push("schema");
+          fieldValues.push(fieldSchema);
+        }
+        if (element.initializer === undefined) {
+          fieldNames.push("deferred");
+          fieldValues.push({ ...at(element), kind: "boolean", value: true });
+        }
+        if (
+          (fieldContract !== 0 || fieldSchema !== undefined) &&
+          element.optional === true
+        ) {
+          fieldNames.push("optional");
+          fieldValues.push({ ...at(element), kind: "boolean", value: true });
+        }
+        if (checkContracts && element.readonly === true) {
+          usesPrimitiveContracts = true;
+          fieldNames.push("readonly");
+          fieldValues.push({ ...at(element), kind: "boolean", value: true });
         }
         if (element.accessor) {
           usesAutoAccessors = true;
@@ -14513,6 +15406,8 @@ function lowerScriptEntry(
         const field = object(fieldNames, fieldValues, element);
         if (element.static) {
           const prepared = temporary(field, false, false, named("ClassField"));
+          if (checkContracts && element.readonly === true && !element.private)
+            staticReadonlyFields.push(prepared);
           staticSteps.push(
             runtimeCall(
               "initializeClassFields",
@@ -14625,6 +15520,19 @@ function lowerScriptEntry(
       if (step === undefined) throw "CLASS_STATIC_STEP_INVARIANT";
       expression(step);
     }
+    if (staticReadonlyFields.length !== 0) {
+      expression(
+        runtimeCall(
+          "freezeReadonlyClassFields",
+          [
+            staticReceiver,
+            { ...at(node), kind: "array", elements: staticReadonlyFields },
+            id("$errors"),
+          ],
+          node,
+        ),
+      );
+    }
     if (decorated)
       expression(
         runtimeCall(
@@ -14642,6 +15550,8 @@ function lowerScriptEntry(
     scope = outerScope;
     lexical = outerLexical;
     strict = outerStrict;
+    currentClassConstructor = outerClassConstructor;
+    for (const tp of addedClassTypeParams) activeTypeParameters.delete(tp);
     return staticReceiver;
   }
   function value(
@@ -15089,6 +15999,7 @@ function lowerScriptEntry(
           return callable(node.parameters, node.body, false, node, {
             generator: node.generator,
             resultType: node.returnType,
+            typeParameters: node.typeParameters,
             async: node.async,
             codeStrict: node.strict ?? strict,
             functionName: inferredName,
@@ -15123,6 +16034,7 @@ function lowerScriptEntry(
           callable(node.parameters, node.body, false, node, {
             generator: node.generator,
             resultType: node.returnType,
+            typeParameters: node.typeParameters,
             async: node.async,
             codeStrict: node.strict ?? strict,
             functionName: text(selfName, node),
@@ -15145,6 +16057,7 @@ function lowerScriptEntry(
       case "arrow":
         return callable(node.parameters, node.body, true, node, {
           resultType: node.returnType,
+          typeParameters: node.typeParameters,
           async: node.async,
           codeStrict: node.strict ?? strict,
           functionName: inferredName,
@@ -16747,6 +17660,7 @@ function lowerScriptEntry(
     return callable(declaration.parameters, body, false, declaration, {
       sourceStart: declaration.sourceStart,
       resultType: declaration.returnType,
+      typeParameters: declaration.typeParameters,
       generator: declaration.generator,
       async: declaration.async,
       codeStrict: declaration.strict ?? strict,
@@ -16760,6 +17674,7 @@ function lowerScriptEntry(
     return callable(node.parameters, node.body, false, node, {
       generator: node.generator,
       resultType: node.returnType,
+      typeParameters: node.typeParameters,
       async: node.async,
       codeStrict: node.strict ?? true,
       functionName: text(
@@ -17190,14 +18105,17 @@ function lowerScriptEntry(
       if (mode === "var") {
         if (target === undefined) throw "SCRIPT_PATTERN_REFERENCE_INVARIANT";
         writeAssignment(target, initialized);
-      } else if (!initializeLexicalSlot(initialized, binding))
-        expression(
-          call(
-            "initializeBinding",
-            [lexical, text(binding.name, binding), initialized],
-            binding,
-          ),
-        );
+      } else {
+        const checked = bindingWriteValue(initialized, binding);
+        if (!initializeLexicalSlot(checked, binding))
+          expression(
+            call(
+              "initializeBinding",
+              [lexical, text(binding.name, binding), checked],
+              binding,
+            ),
+          );
+      }
       return;
     }
     expression(
@@ -19242,15 +20160,11 @@ function lowerScriptEntry(
               ? id("undefined")
               : value(initializer, text(declaration.name, declaration));
           if (initializer !== undefined) {
-            const mask = bindingContracts.get(declaration.start);
-            initialized =
-              mask === undefined
-                ? (recordContract(
-                    initialized,
-                    bindingRecordContracts.get(declaration.start),
-                    declaration,
-                  ) ?? initialized)
-                : checkedContract(initialized, mask, declaration);
+            initialized = bindingWriteValue(
+              initialized,
+              declaration,
+              isFreshBindingAllocation(initializer),
+            );
           }
           if (node.disposal !== undefined) {
             const resource = disposalScope;
@@ -19952,6 +20866,8 @@ function lowerScriptEntry(
     // reuses a compiled factory for equal source text at different specifiers.
     for (const site of templateSites)
       if (site !== undefined) factoryStatements.push(site);
+    for (const schemaStmt of hoistedSchemaStatements)
+      if (schemaStmt !== undefined) factoryStatements.push(schemaStmt);
     factoryStatements.push({
       ...generated,
       kind: "variable",
@@ -20036,6 +20952,9 @@ function lowerScriptEntry(
   }
   for (const site of templateSites) {
     if (site !== undefined) output.push(site);
+  }
+  for (const schemaStmt of hoistedSchemaStatements) {
+    if (schemaStmt !== undefined) output.push(schemaStmt);
   }
   for (const helper of specLoopHelpers) {
     if (helper !== undefined) output.push(helper);

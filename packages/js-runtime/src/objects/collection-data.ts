@@ -66,6 +66,12 @@ export interface ScriptMapEntry {
   readonly order: number;
 }
 
+export interface ObservedValidationTarget {
+  internalValidatedEpoch: number;
+  internalValidatedSchema0: number;
+  internalValidatedSchema1: number;
+}
+
 export interface ScriptMap {
   /** Bucket heads once the collection outgrows a linear walk; length is a
    * power of two. */
@@ -91,6 +97,10 @@ export interface ScriptMap {
   tail: ScriptMapEntry | undefined;
   size: number;
   order: number;
+  beforeSet: ((key: unknown, value: unknown) => void) | undefined;
+  beforeMutate: (() => void) | undefined;
+  observedTarget: ObservedValidationTarget | undefined;
+  observedEpochCell: { value: number } | undefined;
 }
 
 const linearLimit = 2;
@@ -114,7 +124,25 @@ export function createScriptMap(): ScriptMap {
     tail: undefined,
     size: 0,
     order: 0,
+    beforeSet: undefined,
+    beforeMutate: undefined,
+    observedTarget: undefined,
+    observedEpochCell: undefined,
   };
+}
+
+function invalidateObservedCollection(map: ScriptMap): void {
+  const target = map.observedTarget;
+  if (target === undefined) return;
+  map.observedTarget = undefined;
+  target.internalValidatedEpoch = 0;
+  target.internalValidatedSchema0 = 0;
+  target.internalValidatedSchema1 = 0;
+  const cell = map.observedEpochCell;
+  if (cell !== undefined) {
+    map.observedEpochCell = undefined;
+    cell.value++;
+  }
 }
 
 export function syncScriptMapNumbers(map: ScriptMap): void {
@@ -522,6 +550,9 @@ export function setScriptMap(
   key: unknown,
   value: unknown,
 ): boolean {
+  const beforeSet = map.beforeSet;
+  if (beforeSet !== undefined) beforeSet(key, value);
+  if (map.observedTarget !== undefined) invalidateObservedCollection(map);
   const mask = map.mask;
   if (
     mask > 0 &&
@@ -619,6 +650,9 @@ function addScriptSetSlow(map: ScriptMap, value: unknown): void {
 }
 
 export function addScriptSet(map: ScriptMap, value: unknown): void {
+  const beforeSet = map.beforeSet;
+  if (beforeSet !== undefined) beforeSet(value, value);
+  if (map.observedTarget !== undefined) invalidateObservedCollection(map);
   const mask = map.mask;
   if (mask > 0 && typeof value === "number" && value === value) {
     const slot = (Math.imul(value >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -628,6 +662,9 @@ export function addScriptSet(map: ScriptMap, value: unknown): void {
 }
 
 export function deleteScriptMap(map: ScriptMap, key: unknown): boolean {
+  const beforeMutate = map.beforeMutate;
+  if (beforeMutate !== undefined) beforeMutate();
+  if (map.observedTarget !== undefined) invalidateObservedCollection(map);
   if (map.size === 0) return false;
   if (map.numDirty) syncScriptMapNumbers(map);
   const buckets = map.buckets;
@@ -717,6 +754,9 @@ export function deleteScriptMap(map: ScriptMap, key: unknown): boolean {
 }
 
 export function clearScriptMap(map: ScriptMap): void {
+  const beforeMutate = map.beforeMutate;
+  if (beforeMutate !== undefined) beforeMutate();
+  if (map.observedTarget !== undefined) invalidateObservedCollection(map);
   map.buckets = undefined;
   map.mask = 0;
   map.numKeys = noNumKeys;
@@ -820,6 +860,7 @@ export function scriptMapSetFast(
   key: number,
   value: number,
 ): boolean {
+  if (map.beforeSet !== undefined) return false;
   const mask = map.mask;
   if (mask > 0 && key === key) {
     const slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -833,6 +874,7 @@ export function scriptMapSetFast(
 }
 
 export function scriptSetAddFast(map: ScriptMap, value: number): boolean {
+  if (map.beforeSet !== undefined) return false;
   const mask = map.mask;
   if (mask > 0 && value === value) {
     const slot = (Math.imul(value >>> 0, 0x9e3779b1) >>> 0) & mask;

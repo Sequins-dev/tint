@@ -86,7 +86,7 @@ test("unit fallback requires successful original source validation", () => {
   assert.equal(lower(text, false).functions, undefined);
 });
 
-test("validated general functions carry primitive parameter and result contracts", () => {
+test("annotated general functions carry primitive parameter and result contracts regardless of source validation", () => {
   const source = `function read(value: number = 21): number {
   if (arguments.length > 1) throw { value };
   return value * 2;
@@ -98,8 +98,8 @@ export function run(): number { return read(); }`;
     const helpers = general?.module.imports.flatMap(({ bindings }) =>
       bindings.map(({ imported }) => imported),
     );
-    assert.equal(helpers?.includes("checkPrimitiveContract"), validated);
-    assert.equal(helpers?.includes("createCheckedSourceFunction"), validated);
+    assert.equal(helpers?.includes("checkPrimitiveContract"), true);
+    assert.equal(helpers?.includes("createCheckedSourceFunction"), true);
   }
 });
 
@@ -263,4 +263,73 @@ test("the Web networking prelude follows network access rather than unrelated re
   assert.equal(needsNetwork("globalThis.eval(source);"), true);
   assert.equal(needsNetwork("globalThis.globalThis.fetch;"), true);
   assert.equal(needsNetwork("'eval' in globalThis;"), false);
+});
+
+test("built-in native-runtime modules skip general-path contract injection while user modules enforce theirs", () => {
+  const builtin = parseModule(
+    createSourceTextView(
+      `export function join(...paths: string[]): string { return paths.join("/"); }`,
+    ),
+  );
+  const user = parseModule(
+    createSourceTextView(
+      `import { join } from "node:path";
+export function run(x: string): string { return join(x); }`,
+    ),
+  );
+  assert.ok(builtin.ok && user.ok);
+  const builtinId = "packages/native-runtime/src/node/path-core.ts";
+  const builtinModule = {
+    id: builtinId,
+    module: builtin.value,
+    dependencies: new Map(),
+  };
+  const userModule = {
+    id: "main",
+    module: user.value,
+    dependencies: new Map([["node:path", builtinId]]),
+  };
+  const lowering = createGeneralLowering({
+    runtime: {
+      objects: "objects",
+      modules: "modules",
+      globalEnvironment: "global",
+      environmentRecords: "records",
+    },
+  });
+  const result = lowering.lower({
+    modules: [builtinModule, userModule],
+    available: [builtinModule, userModule],
+    entry: "main",
+    start: "run",
+    boundaries: [],
+    sourceValidated: false,
+  });
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  const loweredBuiltin = result.value.modules.find(
+    ({ id }) => id === "$general:" + builtinId,
+  );
+  const loweredUser = result.value.modules.find(
+    ({ id }) => id === "$general:main",
+  );
+  const importedHelpers = (mod: typeof loweredUser) =>
+    mod?.module.imports.flatMap(({ bindings }) =>
+      bindings.map(({ imported }) => imported),
+    ) ?? [];
+  assert.equal(
+    importedHelpers(loweredBuiltin).includes("checkPrimitiveContract"),
+    false,
+  );
+  assert.equal(
+    importedHelpers(loweredBuiltin).includes("createCheckedSourceFunction"),
+    false,
+  );
+  assert.equal(
+    importedHelpers(loweredUser).includes("checkPrimitiveContract"),
+    true,
+  );
+  assert.equal(
+    importedHelpers(loweredUser).includes("createCheckedSourceFunction"),
+    true,
+  );
 });

@@ -10,8 +10,12 @@ import type { ScriptPropertyKey } from "./symbols.ts";
 import {
   getProperty,
   indexedPropertyCell,
+  noteObservedObjectMutation,
+  objectFlagContractObserved,
   objectFlagUsedAsPrototype,
   propertyEpoch,
+  readableArrayElements,
+  restoreObservedPackedArray,
   writePropertyCell,
   type ObjectHooks,
 } from "./operations.ts";
@@ -68,7 +72,9 @@ export function readObjectValuePropertyKey(
     // are own writable data properties with no prototype lookup or coercion.
     let object = viewObjectValue(base, realm.objectPrototype);
     if (object !== undefined) {
-      const elements = object.internalArrayElements;
+      const elements = readableArrayElements<ScriptPropertyKey, unknown>(
+        object,
+      );
       if (elements !== undefined && key >= 0 && (key | 0) === key) {
         const general = elements.generalCount;
         if (general > 0) {
@@ -128,7 +134,9 @@ export function readObjectValuePropertyKey(
             base,
             hooks,
           );
-        const elements = object.internalArrayElements;
+        const elements = readableArrayElements<ScriptPropertyKey, unknown>(
+          object,
+        );
         if (
           elements !== undefined &&
           key >= 0 &&
@@ -196,12 +204,9 @@ export function writeObjectValuePropertyKey(
         }
       }
       const rare = object.internalRareSlots;
-      if (
-        Number.isSafeInteger(key) &&
-        (rare === undefined || rare.internalPropertyContract === undefined)
-      ) {
+      if (Number.isSafeInteger(key) && key >= 0) {
         const elements = object.internalArrayElements;
-        if (elements !== undefined && key >= 0) {
+        if (elements !== undefined) {
           const count = arrayElementCount<ScriptPropertyKey, unknown>(elements);
           if (key < count) {
             writeArrayElement<ScriptPropertyKey, unknown>(elements, key, value);
@@ -211,7 +216,54 @@ export function writeObjectValuePropertyKey(
           }
           if (key === count && appendPackedElement(object, value, realm, true))
             return;
+        } else if (rare !== undefined) {
+          const contracted = rare.internalContractedElements;
+          if (contracted !== undefined) {
+            const count = arrayElementCount<ScriptPropertyKey, unknown>(
+              contracted,
+            );
+            const contract = rare.internalPropertyContract;
+            if (key < count) {
+              if (contract === undefined) {
+                writeArrayElement<ScriptPropertyKey, unknown>(
+                  contracted,
+                  key,
+                  value,
+                );
+                restoreObservedPackedArray<ScriptPropertyKey, unknown>(object);
+                if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
+                  propertyEpoch.value++;
+                return;
+              }
+              const beforeElementWrite = contract.beforeElementWrite;
+              if (beforeElementWrite !== undefined) {
+                beforeElementWrite(value);
+                writeArrayElement<ScriptPropertyKey, unknown>(
+                  contracted,
+                  key,
+                  value,
+                );
+                if ((object.internalFlags & objectFlagContractObserved) !== 0)
+                  noteObservedObjectMutation<ScriptPropertyKey, unknown>(
+                    object,
+                  );
+                if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
+                  propertyEpoch.value++;
+                return;
+              }
+            } else if (
+              key === count &&
+              appendPackedElement(object, value, realm, true)
+            ) {
+              return;
+            }
+          }
         }
+      }
+      if (
+        Number.isSafeInteger(key) &&
+        (rare === undefined || rare.internalPropertyContract === undefined)
+      ) {
         if (
           object.internalMethods === undefined &&
           (rare === undefined || rare.internalDataAliases === undefined)

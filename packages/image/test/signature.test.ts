@@ -90,14 +90,19 @@ test("rejects invalid metadata before publication", () => {
     { executableOffset: 0, executableLength: NaN },
   ])
     assert.equal(signCode(bytes, { ...options, ...range }).ok, false);
-  assert.equal(
-    signCode(bytes, {
+  let rejectedByContract = false;
+  let invalidFlagOk = true;
+  try {
+    invalidFlagOk = signCode(bytes, {
       ...options,
       executableLength: 8,
       mainExecutable: 1,
-    } as never).ok,
-    false,
-  );
+    } as never).ok;
+  } catch (error) {
+    if (error instanceof TypeError) rejectedByContract = true;
+    else throw error;
+  }
+  assert.equal(rejectedByContract || !invalidFlagOk, true);
 });
 
 function embeddedBlob(magic: number, payload: Uint8Array): Uint8Array {

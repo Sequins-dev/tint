@@ -382,6 +382,7 @@ export {
   defineClassMethod,
   defineClassMethodValue,
   defineClassAccessor,
+  freezeReadonlyClassFields,
   initializeClassFields,
   type ClassField,
   type BaseClassBody,
@@ -683,6 +684,8 @@ export {
   type ProgramRealmCore,
 } from "./program-realm.ts";
 export {
+  acceptsPropertyContractValue,
+  attachClassFieldContract,
   beginObjectPropertyContract,
   enrollObjectPropertyContract,
   finishObjectPropertyContract,
