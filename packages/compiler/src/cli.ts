@@ -1949,7 +1949,16 @@ function buildEntryFile(
     loaded.value.usesNodeWorkers;
   const needsCrypto = syntheticCrypto || loaded.value.usesNodeCrypto;
   const managedBytes =
-    parsed.managedBytes ?? overrides?.managedBytes ?? 67108864;
+    parsed.managedBytes ?? overrides?.managedBytes ?? 4294967296;
+  const capacity = Math.floor(managedBytes / 1024) * 512;
+  const requiredWords = Math.ceil(capacity / 8 / 32);
+  const youngCapacity = Math.min(
+    268435456,
+    Math.max(512, Math.floor(capacity / 2048) * 512),
+  );
+  const requiredMarks = Math.ceil((capacity - youngCapacity) / 64);
+  const defaultAllocationCapacity =
+    Math.ceil(Math.max(1048576, requiredMarks, requiredWords) / 65536) * 65536;
   const stackBytes =
     parsed.stackBytes ??
     overrides?.stackBytes ??
@@ -1985,7 +1994,9 @@ function buildEntryFile(
     serviceSlots: [],
     managedBytes,
     allocationCapacity:
-      parsed.allocationCapacity ?? overrides?.allocationCapacity ?? 1048576,
+      parsed.allocationCapacity ??
+      overrides?.allocationCapacity ??
+      defaultAllocationCapacity,
     rootCapacity: parsed.rootCapacity ?? overrides?.rootCapacity ?? 65536,
     stackBytes,
     optimization: parsed.optimization ?? overrides?.optimization,

@@ -14,6 +14,7 @@ export function parseHostOperation(name: string): HostOperation | undefined {
     case "thread-join":
     case "cpu-pause":
     case "collect-garbage":
+    case "idle-collect":
     case "monotonic-time":
     case "wall-clock-time":
     case "random-word":

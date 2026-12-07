@@ -338,3 +338,37 @@ test("process exit and signal watches use separate namespaces from fd watches", 
     { id: 7, mask: 64 },
   ]);
 });
+
+test("reactor onIdle fires for waits >= 20ms and skips short timer polls", () => {
+  let time = 0;
+  let idleCount = 0;
+  const pollWaits: number[] = [];
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 1,
+      register: () => {},
+      unregister: () => {},
+      poll: (wait) => {
+        pollWaits.push(wait);
+        if (wait !== Infinity) time += wait;
+      },
+      close: () => {},
+    }),
+    now: () => time,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+    onIdle: () => {
+      idleCount++;
+      time += 5;
+    },
+  });
+  // Short 5ms timer: must not trigger onIdle.
+  runtime.loop.setTimeout(() => {
+    // Long 50ms timer: must trigger onIdle and deduct the 5ms spent in onIdle.
+    runtime.loop.setTimeout(() => {}, 50);
+  }, 5);
+  runtime.loop.run("callback");
+  runtime.close();
+  assert.equal(idleCount, 1);
+  assert.deepEqual(pollWaits, [5, 45]);
+});

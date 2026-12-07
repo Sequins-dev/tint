@@ -561,6 +561,7 @@ export function compilerBuildRequest(
     entry: override?.entry ?? base.entry,
     start: override?.start ?? base.start,
     identifier: override?.identifier ?? base.identifier,
+    nurseryPolicy: "fixed",
     requireTyped: true,
   };
   const clock = "packages/native-runtime/src/intrinsics/clock.ts";

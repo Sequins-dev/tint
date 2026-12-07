@@ -97,4 +97,7 @@ export function initializeRuntime(
   return heap.allocate;
 }
 
-export { initializeGenerationalRuntime } from "./generational.ts";
+export {
+  initializeFixedGenerationalRuntime,
+  initializeGenerationalRuntime,
+} from "./generational.ts";

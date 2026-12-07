@@ -267,6 +267,11 @@ export interface BuildRequest extends ModuleRequest {
   readonly runtimeModule: string;
   /** Linux x86-64 selects its bounded, non-collecting runtime when omitted. */
   readonly runtimeEntry?: "initializeRuntime" | "initializeGenerationalRuntime";
+  /** Generational nursery & heap growth policy: "dynamic" (default for apps
+   * and workers: small starting nursery, adaptive growth/shrink and page
+   * release) or "fixed" (pins the full 256 MiB nursery and 512 MiB initial
+   * major threshold for throughput-oriented workloads like the compiler). */
+  readonly nurseryPolicy?: "dynamic" | "fixed";
   readonly memoryModule: string;
   readonly identifier: string;
   readonly managedBytes: number;
@@ -513,6 +518,8 @@ function x64RuntimeUnitKey(
     "\n" +
     (forceFarReach ? "far-reach" : "") +
     "\n" +
+    (request.nurseryPolicy ?? "dynamic") +
+    "\n" +
     String(request.maxSpecializations ?? 4096)
   );
 }
@@ -523,6 +530,7 @@ function compileX64RuntimeUnit(
   modules: readonly SourceModule[],
 ): CompiledX64RuntimeUnitResult {
   request.report("runtime");
+  const entryName = runtimeEntryExportName(request);
   const hostBindings = x64CollectorBindings(request.memoryModule);
   for (const binding of parallelCollectorBindings(request)) {
     if (binding === undefined) throw "collector binding invariant";
@@ -532,8 +540,8 @@ function compileX64RuntimeUnit(
     {
       modules,
       entry: request.runtimeModule,
-      start: "initializeGenerationalRuntime",
-      exports: ["initializeGenerationalRuntime"],
+      start: entryName,
+      exports: [entryName],
       runtimes: [{ module: request.memoryModule, namespace: "native-memory" }],
       hostBindings,
       closedProgram: true,
@@ -1102,6 +1110,44 @@ function sourceFunctionNames(request: ModuleRequest, id: string): Set<string> {
   return names;
 }
 
+/** Resolves the generational runtime initializer export name for `request`,
+ * selecting `initializeFixedGenerationalRuntime` when `nurseryPolicy: "fixed"`
+ * is requested and supported by the source graph (falling back gracefully for
+ * older frozen snapshots). */
+function runtimeEntryExportName(request: BuildRequest): string {
+  const requested = request.runtimeEntry ?? "initializeRuntime";
+  if (
+    requested !== "initializeGenerationalRuntime" ||
+    request.nurseryPolicy !== "fixed"
+  )
+    return requested;
+  const source = requestModules(request, [request.runtimeModule])[0];
+  if (source !== undefined) {
+    for (const statement of source.module.statements) {
+      if (statement === undefined) continue;
+      if (
+        statement.kind === "function" &&
+        statement.name === "initializeFixedGenerationalRuntime"
+      )
+        return "initializeFixedGenerationalRuntime";
+      if (statement.kind === "export") {
+        const bindings = statement.declaration.bindings;
+        if (bindings !== undefined) {
+          for (const binding of bindings) {
+            if (
+              binding !== undefined &&
+              !binding.typeOnly &&
+              binding.exported === "initializeFixedGenerationalRuntime"
+            )
+              return "initializeFixedGenerationalRuntime";
+          }
+        }
+      }
+    }
+  }
+  return requested;
+}
+
 function x64CollectorBindings(module: string): NativeHostBinding[] {
   return [
     {
@@ -1153,6 +1199,11 @@ function parallelCollectorBindings(request: BuildRequest): NativeHostBinding[] {
         module: request.memoryModule,
         name: "processorCount",
         operation: "processor-count",
+      },
+      {
+        module: request.memoryModule,
+        name: "monotonicTime",
+        operation: "monotonic-time",
       },
       {
         module: request.memoryModule,
@@ -1773,6 +1824,7 @@ function compileRuntimeUnits(
     if (binding === undefined) throw "collector binding invariant";
     runtimeBindings.push(binding);
   }
+  const entryName = runtimeEntryExportName(request);
   const runtime = compileNativeProgram(
     {
       pageAlignedCode: true,
@@ -1784,8 +1836,8 @@ function compileRuntimeUnits(
       maxSpecializations: request.maxSpecializations ?? 4096,
       modules: runtimeModules(request),
       entry: request.runtimeModule,
-      exports: [request.runtimeEntry ?? "initializeRuntime"],
-      start: request.runtimeEntry ?? "initializeRuntime",
+      exports: [entryName],
+      start: entryName,
       runtimes: [{ module: request.memoryModule, namespace: "native-memory" }],
       hostBindings: runtimeBindings,
     },
@@ -1827,6 +1879,8 @@ function runtimeUnitKey(request: BuildRequest, target: AArch64Target): string {
     request.memoryModule +
     "\n" +
     (request.runtimeEntry ?? "initializeRuntime") +
+    "\n" +
+    (request.nurseryPolicy ?? "dynamic") +
     "\n" +
     (request.optimization ?? "basic") +
     "\n" +

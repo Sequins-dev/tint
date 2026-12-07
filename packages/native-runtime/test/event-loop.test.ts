@@ -605,3 +605,34 @@ test("checkpoint runs processRejections after ticks and microtasks drain and loo
     "microtask-from-rejection",
   ]);
 });
+
+test("onIdle runs only before blocking polls and deducts its elapsed time from finite waits", () => {
+  let time = 0;
+  const idleTimeouts: number[] = [];
+  const pollTimeouts: number[] = [];
+  const loop = createEventLoop({
+    now: () => time,
+    drainMicrotasks: () => {},
+    onIdle: (timeout) => {
+      idleTimeouts.push(timeout);
+      // Simulate 10ms spent in an idle collection.
+      time += 10;
+    },
+    poll: (timeout) => {
+      pollTimeouts.push(timeout);
+      if (timeout !== Infinity) time += timeout;
+    },
+  });
+  // An immediate callback forces a non-blocking poll (timeout === 0): onIdle must not run.
+  let fired = 0;
+  loop.setImmediate(() => {
+    fired++;
+    loop.setTimeout(() => {
+      fired++;
+    }, 50);
+  });
+  loop.run("callback");
+  assert.equal(fired, 2);
+  assert.deepEqual(idleTimeouts, [50]);
+  assert.deepEqual(pollTimeouts, [0, 40]);
+});

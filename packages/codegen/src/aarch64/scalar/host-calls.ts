@@ -1,4 +1,5 @@
 import {
+  nativeAllocatorIdleRequest,
   nativeArrayDataOffset,
   nativeArrayLengthOffset,
   nativeArrayOwnerOffset,
@@ -552,16 +553,17 @@ function emitHostCallVoid(
     sha256Rounds(argument(0), argument(1), argument(2));
     return true;
   }
-  if (operation === "collect-garbage") {
+  if (operation === "collect-garbage" || operation === "idle-collect") {
     pollWorkerStop();
-    // Allocation slow-path ABI with request size 0, which the
-    // runtime allocators reserve for a forced full collection
-    // (no allocation producer passes 0). Exhaustion throws through
-    // the exceptional edge; any other result is an invariant trap.
+    // Allocation slow-path ABI with request size 0 (collect-garbage) or
+    // nativeAllocatorIdleRequest (-2, idle-collect); no allocation producer
+    // passes <= 0. Exhaustion throws through the exceptional edge; any other
+    // result is an invariant trap.
     rawLoad(0, contextOffset);
     address(3, resultOffset);
-    imm(9, 0);
+    imm(9, operation === "idle-collect" ? -nativeAllocatorIdleRequest : 0);
     callHelper("allocate-call");
+    if (operation === "idle-collect") emit({ op: "fneg", rd: 0, rn: 0 });
     emit({ op: "blr", rn: 16 });
     safepoint();
     emit({

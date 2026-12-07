@@ -19,6 +19,9 @@ export interface EventLoopHost {
   /** Once requested, the isolate may finish its current callback or host
    * microtask drain and must then leave the loop. */
   stopRequested?(): boolean;
+  /** Called right before blocking with no ready work (`timeoutMilliseconds > 0`)
+   * so the runtime can run an advisory idle memory reduction. */
+  onIdle?(timeoutMilliseconds: number): void;
 }
 
 export interface EventLoopHandle {
@@ -884,9 +887,17 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
               : Math.max(0, earliest - now());
         if (timeout === 0) host.poll(timeout);
         else {
+          let wait = timeout;
+          const onIdle = host.onIdle;
+          if (onIdle !== undefined) {
+            const beforeIdle = now();
+            onIdle(wait);
+            if (wait !== Infinity)
+              wait = Math.max(0, wait - (now() - beforeIdle));
+          }
           const before = now();
           try {
-            host.poll(timeout);
+            host.poll(wait);
           } finally {
             idleTime += now() - before;
           }

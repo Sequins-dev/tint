@@ -27,6 +27,9 @@ export interface ReactorEventLoopOptions {
   /** Ingest raw records and enqueue turns. No user callback runs here. */
   onWake(): void;
   stopRequested?(): boolean;
+  /** Advisory idle memory-reduction hook invoked right before blocking when
+   * no ready work or shared-memory idle source woke the loop. */
+  onIdle?(): void;
 }
 
 /** Work that arrives through shared memory, such as a message queue, which
@@ -69,6 +72,9 @@ const idleSpinMilliseconds = 0.05;
 /** The longest a loop that keeps finding shared-memory work goes without
  * checking its descriptors. */
 const readinessMilliseconds = 1;
+/** Minimum blocking poll timeout (ms) before running the advisory idle memory
+ * reducer, so high-frequency 1ms timers do not trigger idle collections. */
+const idleReduceMinimumTimeoutMs = 20;
 
 interface ReadWatch {
   readonly callback: (mask: number) => void;
@@ -158,8 +164,16 @@ export function createReactorEventLoop(
       const wait =
         timeout !== 0 && idleSources.length !== 0 ? idleWait(timeout) : timeout;
       if (wait === undefined) return;
+      let pollWait = wait;
+      const onIdle = options.onIdle;
+      if (onIdle !== undefined && pollWait >= idleReduceMinimumTimeoutMs) {
+        const beforeIdle = options.now();
+        onIdle();
+        if (pollWait !== Infinity)
+          pollWait = Math.max(0, pollWait - (options.now() - beforeIdle));
+      }
       polled = options.now();
-      activeReactor().poll(wait, onToken);
+      activeReactor().poll(pollWait, onToken);
     },
   });
 

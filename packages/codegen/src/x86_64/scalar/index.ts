@@ -18,6 +18,7 @@ import {
   nativeActivationCountOffset,
   nativeActivationFrameOffset,
   nativeActivationTopOffset,
+  nativeAllocatorIdleRequest,
   nativeArrayDataOffset,
   nativeArrayInlineOffset,
   nativeArrayLengthOffset,
@@ -5931,10 +5932,21 @@ export function emitModule(
           return;
         }
         case "host-call": {
-          if (generational && op.operation === "collect-garbage") {
+          if (op.operation === "idle-collect" && !generational) return;
+          if (
+            generational &&
+            (op.operation === "collect-garbage" ||
+              op.operation === "idle-collect")
+          ) {
             pollWorkerStop();
             const site = fnLabel + ":collect:" + String(instructionCount);
-            emit({ op: "xor", dst: word(10), src: word(10) });
+            if (op.operation === "idle-collect")
+              emit({
+                op: "mov",
+                dst: gpr(10),
+                src: imm(nativeAllocatorIdleRequest),
+              });
+            else emit({ op: "xor", dst: word(10), src: word(10) });
             callAllocator(block, index, site);
             return;
           }

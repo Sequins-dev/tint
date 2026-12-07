@@ -637,6 +637,7 @@ export function workspaceGeneralLowering(
             globals: "packages/native-runtime/src/node/event-loop-globals.ts",
             driver: "packages/native-runtime/src/event-loop-reactor.ts",
             clock: eventLoopClockModule,
+            memory: "packages/native-runtime/src/intrinsics/memory.ts",
             performance: "packages/native-runtime/src/node/perf-hooks.ts",
             webStreams: "packages/native-runtime/src/node/stream-web.ts",
             webNetwork: "packages/native-runtime/src/node/web-network.ts",
@@ -773,6 +774,7 @@ function buildHostedFixture(
     };
     readonly runtimeModule?: string;
     readonly runtimeEntry?: Exclude<BuildRequest["runtimeEntry"], undefined>;
+    readonly nurseryPolicy?: BuildRequest["nurseryPolicy"];
     readonly managedBytes: number;
     readonly allocationCapacity: number;
     readonly stackBytes?: number;
@@ -1668,6 +1670,9 @@ function buildHostedFixture(
           },
         }),
     managedBytes: options.managedBytes,
+    ...(options.nurseryPolicy === undefined
+      ? {}
+      : { nurseryPolicy: options.nurseryPolicy }),
     // Copying GC metadata needs a forwarding word per semispace allocation unit.
     allocationCapacity: options.allocationCapacity,
     rootCapacity: options.rootCapacity ?? 4096,

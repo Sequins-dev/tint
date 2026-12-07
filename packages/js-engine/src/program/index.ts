@@ -204,6 +204,10 @@ export interface GeneralLoweringOptions {
     readonly driver: string;
     readonly clock: string;
     readonly reactor: string;
+    /** Optional memory intrinsic module (`idleCollectGarbage`) wired to
+     * `idle-collect` so the event loop runs advisory idle memory reduction
+     * before blocking. */
+    readonly memory?: string;
     /** Realm-owned implementation shared by the Web globals and Node module. */
     readonly performance?: string;
     readonly webStreams?: string;
@@ -1340,6 +1344,8 @@ function lowerGeneralProgram(
           digestCleanup: crypto !== undefined || usesCryptoStreams,
         }
       : undefined;
+  const useIdleMemory =
+    eventLoop !== undefined && eventLoop.memory !== undefined;
   const text = generalHostSource(
     imports,
     creates,
@@ -1375,6 +1381,7 @@ function lowerGeneralProgram(
     useRandom,
     useEvalService,
     blockingJobs,
+    useIdleMemory,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1431,6 +1438,8 @@ function lowerGeneralProgram(
     hostDependencies.set("node-event-driver", eventLoop.driver);
     hostDependencies.set("node-event-clock", eventLoop.clock);
     hostDependencies.set("node-event-reactor", eventLoop.reactor);
+    if (eventLoop.memory !== undefined)
+      hostDependencies.set("node-event-memory", eventLoop.memory);
   }
   if (workers !== undefined) {
     hostDependencies.set("worker-host", workers.host);
@@ -1569,6 +1578,49 @@ function lowerGeneralProgram(
       module: dt.clock,
       name: "wallClockMilliseconds",
       operation: "wall-clock-time",
+    });
+  }
+  if (
+    useIdleMemory &&
+    eventLoop !== undefined &&
+    eventLoop.memory !== undefined
+  ) {
+    const memoryModule = eventLoop.memory;
+    const existing = capabilityRuntimes.findIndex(
+      (entry) => entry !== undefined && entry.module === memoryModule,
+    );
+    if (existing >= 0) {
+      const prior = capabilityRuntimes[existing];
+      if (prior !== undefined) {
+        const priorExports = prior.retainedExports;
+        const exports: string[] = [];
+        let hasIdle = false;
+        if (priorExports !== undefined) {
+          for (let i = 0; i < priorExports.length; i++) {
+            const name = priorExports[i];
+            if (name === undefined) continue;
+            exports.push(name);
+            if (name === "idleCollectGarbage") hasIdle = true;
+          }
+        }
+        if (!hasIdle) exports.push("idleCollectGarbage");
+        capabilityRuntimes[existing] = {
+          module: prior.module,
+          namespace: prior.namespace,
+          retainedExports: exports,
+        };
+      }
+    } else {
+      capabilityRuntimes.push({
+        module: memoryModule,
+        namespace: "node-event-memory",
+        retainedExports: ["idleCollectGarbage"],
+      });
+    }
+    capabilityHostBindings.push({
+      module: memoryModule,
+      name: "idleCollectGarbage",
+      operation: "idle-collect",
     });
   }
   if (useRandom && options.random !== undefined) {
@@ -2199,6 +2251,7 @@ function generalHostSource(
     readonly cipherCleanup: boolean;
     readonly digestCleanup: boolean;
   },
+  useIdleMemory: boolean = false,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2292,7 +2345,7 @@ function generalHostSource(
   const eventImports = nodeEventLoop
     ? `import {installNodeEventLoopGlobals} from "node-event-globals";
 import {createReactorEventLoop,type ReactorEventLoop} from "node-event-driver";
-import {monotonicMilliseconds} from "node-event-clock";
+import {monotonicMilliseconds} from "node-event-clock";${useIdleMemory ? '\nimport {idleCollectGarbage} from "node-event-memory";' : ""}
 import {createReactor${workers === undefined && blockingJobs === undefined ? "" : ",signalReactor"}} from "node-event-reactor";`
     : "";
   const hostedByNode = workers?.nodeHosted === true;
@@ -2344,7 +2397,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
   now:():number=>monotonicMilliseconds(),
   drainMicrotasks:():void=>{${drainCheckpoint}},
   processRejections:():boolean=>processRejections(),
-  onWake:():void=>{${!hasJobs ? "" : "cryptoJobs?.receive();"}${workers === undefined ? "" : "events.loop.enqueueIO(noopWake);"}},${workers === undefined ? "" : "\n  stopRequested:():boolean=>control?.stopRequested()===true"}
+  onWake:():void=>{${!hasJobs ? "" : "cryptoJobs?.receive();"}${workers === undefined ? "" : "events.loop.enqueueIO(noopWake);"}},${useIdleMemory ? "\n  onIdle:():void=>{idleCollectGarbage();}," : ""}${workers === undefined ? "" : "\n  stopRequested:():boolean=>control?.stopRequested()===true"}
  });
  function runLoop(entry:"callback"|"microtask"):boolean{
   for(;;){

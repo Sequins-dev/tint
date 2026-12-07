@@ -1,4 +1,5 @@
 import {
+  nativeAllocatorIdleRequest,
   nativeAllocatorShutdownRequest,
   nativeExhaustionHeapBytes,
   nativeGcEpochWord,
@@ -13,12 +14,26 @@ import {
   nativeStringSplitCacheWord,
   nativeWorkerFailureCodeOffset,
   nativeWorkerFailureOutOfMemory,
+  nativeWorkerYoungBytesOffset,
 } from "@tint/abi/host";
 import {
   createSharedBlockHolds,
   createSharedStringHolds,
   initializeExternalMemory,
 } from "./external-memory.ts";
+import {
+  adaptiveGrowthFactor,
+  adaptiveMinGrowthFactor,
+  computeDynamicInitialSoftOldLimit,
+  computeDynamicSoftOldLimit,
+  dynamicLargeObjectThreshold,
+  dynamicMaxYoungCapacity,
+  dynamicMinYoungCapacity,
+  fixedInitialMajorBytes,
+  nextDynamicNurseryAfterMajor,
+  nextDynamicNurseryAfterMinor,
+  shouldRunIdleReduction,
+} from "./gc-policy.ts";
 import {
   clearBytes,
   createCheneyCollector,
@@ -35,6 +50,7 @@ import {
   engineRangeError,
   loadAcquireMemoryWord,
   memoryPageBytes,
+  monotonicTime,
   processorCount,
   releaseMemory,
   storeReleaseMemoryWord,
@@ -118,7 +134,7 @@ function writeState64(state: Uint32Array, word: number, value: number): void {
   state[word + 1] = Math.floor(value / 4294967296);
 }
 
-export function initializeGenerationalRuntime(
+function createGenerationalRuntime(
   managedBase: number,
   managedLength: number,
   controlBase: number,
@@ -134,9 +150,10 @@ export function initializeGenerationalRuntime(
   marks: Uint8Array,
   pending: Uint32Array,
   roots: Float64Array,
+  fixedNursery: boolean,
 ): (bytes: number) => number | undefined {
   const capacity = Math.floor(managedLength / 1024) * 512,
-    youngCapacity = Math.min(
+    maxYoungCapacity = Math.min(
       // A larger nursery amortizes root/remembered-set scans and lets more
       // objects die young, but every byte of it is taken from the old prefix
       // (measured when majors were whole-space copies). With parallel collection, frozen v2
@@ -148,7 +165,7 @@ export function initializeGenerationalRuntime(
       268435456,
       Math.max(512, Math.floor(capacity / 2048) * 512),
     ),
-    oldCapacity = capacity - youngCapacity,
+    oldCapacity = capacity - maxYoungCapacity,
     // One start bit per 8-byte allocation granule.
     units = capacity / 8,
     words = Math.ceil(units / 32),
@@ -172,21 +189,30 @@ export function initializeGenerationalRuntime(
     chunkOffsets = metadata.subarray(2 * words, 3 * words),
     youngBits = bits.subarray(oldCapacity / 256),
     // One dirty bit per granule, eight per 64-byte card byte.
-    dirty = marks.subarray(0, Math.ceil(oldCapacity / 64)),
+    dirty = marks.subarray(0, Math.ceil(oldCapacity / 64));
+  let effectiveMaxYoung = fixedNursery
+      ? maxYoungCapacity
+      : dynamicMaxYoungCapacity(maxYoungCapacity, 0),
+    minYoungCapacity = fixedNursery
+      ? maxYoungCapacity
+      : dynamicMinYoungCapacity(capacity, effectiveMaxYoung),
+    activeYoungCapacity = minYoungCapacity,
+    publishedYoungLimit = activeYoungCapacity,
     // Requests of at least this size go directly to old space.
-    largeObjectBytes = Math.max(128, youngCapacity / 4),
-    // Adaptive major-GC threshold: large virtual reservations stay demand-paged
-    // at a small working set until the live set grows, while small heaps keep
-    // their full old prefix before compacting.
-    initialMajorThreshold = Math.min(
-      oldCapacity,
-      Math.max(youngCapacity * 2, 536870912),
-    ),
+    largeObjectBytes = fixedNursery
+      ? Math.max(128, Math.floor(maxYoungCapacity / 4))
+      : dynamicLargeObjectThreshold(activeYoungCapacity);
+  const initialMajorThreshold = fixedNursery
+      ? Math.min(
+          oldCapacity,
+          Math.max(maxYoungCapacity * 2, fixedInitialMajorBytes),
+        )
+      : computeDynamicInitialSoftOldLimit(activeYoungCapacity, oldCapacity),
     // The allocation/barrier block, then the nursery's absolute address
     // (words 16/17), large-object threshold (word 18), and 64-bit old-space
     // top/capacity/young-base (words 22..27).
     allocation = new Uint32Array(nativeGenerationalStateWords);
-  allocation[1] = youngCapacity;
+  allocation[1] = activeYoungCapacity;
   writeState64(allocation, oldCapacityWord, oldCapacity);
   writeState64(allocation, youngBaseWord, oldCapacity);
   const nursery = managedBase + oldCapacity;
@@ -196,6 +222,15 @@ export function initializeGenerationalRuntime(
   let collecting = false;
   let majorThreshold = initialMajorThreshold;
   let oldHighWater = 0;
+  let nurseryHighWater = 0;
+  let workerYoungCapApplied = false;
+  let lastMinorEndMs = -1;
+  let lastMajorEndMs = fixedNursery ? 0 : monotonicTime();
+  let gcTimeSinceMajorMs = 0;
+  let lastIdleOldTop = -1;
+  let lastIdleGcEpoch = -1;
+  let lastIdleMs = -1;
+  let lastIdleReclaimedRatio = 1;
   /** The space's base: majors compact in place, so the second half of the
    * managed region (a former copy reserve) stays untouched. */
   function activeBase(): number {
@@ -257,6 +292,57 @@ export function initializeGenerationalRuntime(
     (releasePage & (releasePage - 1)) !== 0
   )
     throw "GENERATIONAL_PAGE_SIZE";
+  /** Publish a new active nursery limit unless a debugger has armed allocation
+   * sampling by lowering `allocation[1]` below `publishedYoungLimit`. */
+  function setActiveYoungCapacity(next: number): void {
+    if ((allocation[1] ?? 0) !== publishedYoungLimit) return;
+    if (next === activeYoungCapacity) return;
+    activeYoungCapacity = next;
+    publishedYoungLimit = next;
+    allocation[1] = next;
+    if (!fixedNursery) {
+      largeObjectBytes = dynamicLargeObjectThreshold(next);
+      allocation[18] = largeObjectBytes;
+    }
+  }
+  /** Return touched nursery pages beyond `activeYoungCapacity` to the OS. */
+  function releaseExcessNursery(): void {
+    if (nurseryHighWater <= activeYoungCapacity) return;
+    const releaseStart =
+        Math.ceil((nursery + activeYoungCapacity) / releasePage) * releasePage,
+      releaseEnd =
+        Math.floor((nursery + nurseryHighWater) / releasePage) * releasePage;
+    if (releaseEnd > releaseStart) {
+      if (releaseMemory(releaseStart, releaseEnd - releaseStart) !== 0)
+        throw "GENERATIONAL_RELEASE";
+      const remaining = releaseStart - nursery;
+      if (remaining < nurseryHighWater) nurseryHighWater = remaining;
+    }
+  }
+  /** Adopt an explicit Worker `maxYoungGenerationSizeMb` cap once published on
+   * the isolate's identity page. */
+  function applyWorkerYoungCap(): void {
+    if (fixedNursery || workerYoungCapApplied) return;
+    const domain = currentContextDomain();
+    if (domain <= 0) return;
+    const workerRecord = loadAcquireMemoryWord(
+      domain,
+      nativeIdentityWorkerRecordOffset + 8,
+      nativeIdentityWorkerRecordOffset,
+    );
+    if (workerRecord <= 0) return;
+    workerYoungCapApplied = true;
+    const cap = loadAcquireMemoryWord(
+      workerRecord,
+      nativeWorkerYoungBytesOffset + 8,
+      nativeWorkerYoungBytesOffset,
+    );
+    if (cap > 0) {
+      effectiveMaxYoung = dynamicMaxYoungCapacity(maxYoungCapacity, cap);
+      if (minYoungCapacity > effectiveMaxYoung)
+        minYoungCapacity = effectiveMaxYoung;
+    }
+  }
   // Holds on the process's shared string bodies, in workspaces this runtime
   // does not otherwise use: the collecting runtime's `sizes` (the mutator's
   // table) and `offsets`, and `marks` past the dirty cards.
@@ -378,6 +464,8 @@ export function initializeGenerationalRuntime(
   }
   function collect(forceMajor: boolean): boolean {
     if (exhausted) return false;
+    applyWorkerYoungCap();
+    const startMs = fixedNursery ? 0 : monotonicTime();
     // The number-string and string-split caches are never traced: drop them.
     writeState64(allocation, nativeNumberStringCacheWord, 0);
     writeState64(allocation, nativeStringSplitCacheWord, 0);
@@ -386,6 +474,7 @@ export function initializeGenerationalRuntime(
     const youngTop = allocation[0] ?? 0,
       oldTop = readState64(allocation, oldTopWord);
     if (oldTop > oldHighWater) oldHighWater = oldTop;
+    if (youngTop > nurseryHighWater) nurseryHighWater = youngTop;
     collecting = true;
     holds?.begin();
     blockHolds.begin();
@@ -393,11 +482,42 @@ export function initializeGenerationalRuntime(
       evacuateNursery(youngTop, oldTop);
       const promotedTop = readState64(allocation, oldTopWord);
       if (promotedTop > oldHighWater) oldHighWater = promotedTop;
-      if (!forceMajor && promotedTop < majorThreshold) {
-        holds?.finish(true);
-        blockHolds.finish(true);
-        collecting = false;
-        return true;
+      if (fixedNursery) {
+        if (!forceMajor && promotedTop < majorThreshold) {
+          holds?.finish(true);
+          blockHolds.finish(true);
+          collecting = false;
+          return true;
+        }
+      } else {
+        const promoted = promotedTop - oldTop,
+          minorEndMs = monotonicTime(),
+          minorIntervalMs =
+            lastMinorEndMs >= 0 ? minorEndMs - lastMinorEndMs : -1;
+        gcTimeSinceMajorMs += Math.max(0, minorEndMs - startMs);
+        lastMinorEndMs = minorEndMs;
+        const nextActive = Math.min(
+          effectiveMaxYoung,
+          nextDynamicNurseryAfterMinor(
+            activeYoungCapacity,
+            minYoungCapacity,
+            effectiveMaxYoung,
+            youngTop,
+            promoted,
+            minorIntervalMs,
+          ),
+        );
+        if (!forceMajor && promotedTop < majorThreshold) {
+          setActiveYoungCapacity(nextActive);
+          releaseExcessNursery();
+          holds?.finish(true);
+          blockHolds.finish(true);
+          collecting = false;
+          return true;
+        }
+        // Apply any worker cap before the major computes its post-major floor.
+        if (activeYoungCapacity > effectiveMaxYoung)
+          setActiveYoungCapacity(effectiveMaxYoung);
       }
       // A major collection then compacts only the packed old prefix, not
       // the whole capacity up to the nursery's top.
@@ -408,8 +528,8 @@ export function initializeGenerationalRuntime(
     // residency is the space's fill plus metadata.
     const base = activeBase(),
       young = allocation[0] ?? 0,
-      used =
-        young > 0 ? oldCapacity + young : readState64(allocation, oldTopWord);
+      beforeMajorOldTop = readState64(allocation, oldTopWord),
+      used = young > 0 ? oldCapacity + young : beforeMajorOldTop;
     // The nursery keeps no start bits (it is bump-allocated without gaps); a
     // compaction that covers it, because its survivors could not fit the old
     // prefix, records them by walking it. Compaction clears every start bit
@@ -433,13 +553,15 @@ export function initializeGenerationalRuntime(
     writeState64(allocation, oldTopWord, bytes);
     if (bytes > oldCapacity) exhausted = true;
     // Nothing above the packed prefix is live: return only the ranges that
-    // actually held pages (dead old tail and used nursery) so large virtual
-    // reservations never madvise across gigabytes of untouched gap.
+    // actually held pages (dead old tail and touched nursery high water) so
+    // large virtual reservations never madvise/remap across untouched gaps.
     const oldStartRelease =
-      Math.ceil((base + bytes) / releasePage) * releasePage;
-    if (youngTop > 0 && oldHighWater + releasePage >= oldCapacity) {
+        Math.ceil((base + bytes) / releasePage) * releasePage,
+      touchedNursery = nurseryHighWater;
+    if (touchedNursery > 0 && oldHighWater + releasePage >= oldCapacity) {
       const end =
-        Math.floor((base + oldCapacity + youngTop) / releasePage) * releasePage;
+        Math.floor((base + oldCapacity + touchedNursery) / releasePage) *
+        releasePage;
       if (
         end > oldStartRelease &&
         releaseMemory(oldStartRelease, end - oldStartRelease) !== 0
@@ -453,13 +575,13 @@ export function initializeGenerationalRuntime(
         releaseMemory(oldStartRelease, oldEndRelease - oldStartRelease) !== 0
       )
         throw "GENERATIONAL_RELEASE";
-      if (youngTop > 0) {
+      if (touchedNursery > 0) {
         const nurseryStart = Math.max(
             oldStartRelease,
             Math.ceil((base + oldCapacity) / releasePage) * releasePage,
           ),
           nurseryEnd =
-            Math.floor((base + oldCapacity + youngTop) / releasePage) *
+            Math.floor((base + oldCapacity + touchedNursery) / releasePage) *
             releasePage;
         if (
           nurseryEnd > nurseryStart &&
@@ -469,28 +591,141 @@ export function initializeGenerationalRuntime(
       }
     }
     oldHighWater = bytes;
-    majorThreshold = Math.min(
-      oldCapacity,
-      Math.max(initialMajorThreshold, bytes * 2, bytes + youngCapacity),
-    );
+    nurseryHighWater = 0;
+    if (fixedNursery) {
+      majorThreshold = Math.min(
+        oldCapacity,
+        Math.max(initialMajorThreshold, bytes * 2, bytes + maxYoungCapacity),
+      );
+    } else {
+      const majorEndMs = monotonicTime(),
+        totalGcMs = gcTimeSinceMajorMs + Math.max(0, majorEndMs - startMs),
+        majorIntervalMs = majorEndMs - lastMajorEndMs,
+        factor = adaptiveGrowthFactor(
+          totalGcMs,
+          majorIntervalMs,
+          beforeMajorOldTop + young,
+          bytes,
+        );
+      lastMajorEndMs = majorEndMs;
+      gcTimeSinceMajorMs = 0;
+      const nextActive = Math.min(
+        effectiveMaxYoung,
+        nextDynamicNurseryAfterMajor(
+          activeYoungCapacity,
+          minYoungCapacity,
+          beforeMajorOldTop + young,
+          bytes,
+        ),
+      );
+      setActiveYoungCapacity(nextActive);
+      majorThreshold = computeDynamicSoftOldLimit(
+        bytes,
+        activeYoungCapacity,
+        oldCapacity,
+        factor,
+      );
+    }
     // Compaction marked every live arena reference: a full finish.
     holds?.finish(false);
     blockHolds.finish(false);
-    allocation[0] = exhausted ? youngCapacity : 0;
+    allocation[0] = exhausted
+      ? Math.max(activeYoungCapacity, allocation[1] ?? 0)
+      : 0;
     clearRemembered();
     collecting = false;
     return !exhausted;
+  }
+  function allocateLarge(size: number): number {
+    const currentOldTop = readState64(allocation, oldTopWord);
+    if (
+      (size > oldCapacity - currentOldTop ||
+        (currentOldTop > 0 && currentOldTop + size >= majorThreshold)) &&
+      !collect(true)
+    )
+      failExhausted();
+    const top = readState64(allocation, oldTopWord);
+    if (size > oldCapacity - top) failExhausted();
+    const unit = top / 8,
+      word = unit >>> 5;
+    bits[word] = (bits[word] ?? 0) | (1 << (unit & 31));
+    const nextOldTop = top + size;
+    writeState64(allocation, oldTopWord, nextOldTop);
+    if (nextOldTop > oldHighWater) oldHighWater = nextOldTop;
+    if (nextOldTop >= majorThreshold)
+      majorThreshold = fixedNursery
+        ? Math.min(
+            oldCapacity,
+            Math.max(
+              initialMajorThreshold,
+              nextOldTop * 2,
+              nextOldTop + maxYoungCapacity,
+            ),
+          )
+        : computeDynamicSoftOldLimit(
+            nextOldTop,
+            activeYoungCapacity,
+            oldCapacity,
+            adaptiveMinGrowthFactor,
+          );
+    // Constructor stores need no separate barrier: every directly old allocation
+    // is remembered before initialization, which has no intervening safepoint.
+    remember(top);
+    if (exhaustionRecorded) {
+      exhaustionRecorded = false;
+      recordHeapExhaustion(0);
+    }
+    return top;
   }
   // Exhaustion throws, so compiled callers unwind through their exceptional
   // edges (an embedded compilation fails instead of trapping). Reentrant or
   // malformed requests remain invariant failures (undefined traps).
   // Request size 0 is reserved for a forced full collection (the Test262
-  // host's $262.gc); it returns +0 and allocates nothing.
+  // host's $262.gc); nativeAllocatorIdleRequest (-2) is an advisory idle
+  // memory reduction; both return +0 and allocate nothing.
   return (bytes) => {
     if (bytes === nativeAllocatorShutdownRequest && !collecting) {
       holds?.shutdown();
       blockHolds.shutdown();
       if (parallel !== undefined) parallel.dispose();
+      return 0;
+    }
+    if (bytes === nativeAllocatorIdleRequest && !collecting) {
+      if (exhausted || fixedNursery) return 0;
+      applyWorkerYoungCap();
+      const youngTop = allocation[0] ?? 0;
+      if (youngTop > nurseryHighWater) nurseryHighWater = youngTop;
+      const oldTop = readState64(allocation, oldTopWord),
+        nowMs = monotonicTime(),
+        msSinceLastIdle = lastIdleMs >= 0 ? nowMs - lastIdleMs : -1,
+        currentEpoch = allocation[nativeGcEpochWord] ?? 0;
+      if (
+        !shouldRunIdleReduction(
+          oldTop,
+          youngTop,
+          nurseryHighWater,
+          activeYoungCapacity,
+          minYoungCapacity,
+          lastIdleOldTop,
+          lastIdleGcEpoch,
+          currentEpoch,
+          msSinceLastIdle,
+          lastIdleReclaimedRatio,
+        )
+      )
+        return 0;
+      if (!collect(true)) failExhausted();
+      if (exhaustionRecorded) {
+        exhaustionRecorded = false;
+        recordHeapExhaustion(0);
+      }
+      setActiveYoungCapacity(minYoungCapacity);
+      const afterOldTop = readState64(allocation, oldTopWord);
+      lastIdleOldTop = afterOldTop;
+      lastIdleGcEpoch = allocation[nativeGcEpochWord] ?? 0;
+      lastIdleMs = monotonicTime();
+      lastIdleReclaimedRatio =
+        oldTop > 0 ? Math.max(0, oldTop - afterOldTop) / oldTop : 1;
       return 0;
     }
     if (bytes === 0 && !collecting) {
@@ -509,50 +744,99 @@ export function initializeGenerationalRuntime(
     // fast path's limit check adds without wrapping.
     if (bytes >= 2147483648 || bytes > oldCapacity) throw engineRangeError();
     const size = Math.ceil(bytes / 8) * 8;
-    if (size >= largeObjectBytes) {
-      const currentOldTop = readState64(allocation, oldTopWord);
-      if (
-        (size > oldCapacity - currentOldTop ||
-          (currentOldTop > 0 && currentOldTop + size >= majorThreshold)) &&
-        !collect(true)
-      )
-        failExhausted();
-      const top = readState64(allocation, oldTopWord);
-      if (size > oldCapacity - top) failExhausted();
-      const unit = top / 8,
-        word = unit >>> 5;
-      bits[word] = (bits[word] ?? 0) | (1 << (unit & 31));
-      const nextOldTop = top + size;
-      writeState64(allocation, oldTopWord, nextOldTop);
-      if (nextOldTop > oldHighWater) oldHighWater = nextOldTop;
-      if (nextOldTop >= majorThreshold)
-        majorThreshold = Math.min(
-          oldCapacity,
-          Math.max(
-            initialMajorThreshold,
-            nextOldTop * 2,
-            nextOldTop + youngCapacity,
-          ),
-        );
-      // Constructor stores need no separate barrier: every directly old allocation
-      // is remembered before initialization, which has no intervening safepoint.
-      remember(top);
-      if (exhaustionRecorded) {
-        exhaustionRecorded = false;
-        recordHeapExhaustion(0);
-      }
-      return top;
-    }
-    if (size > youngCapacity - (allocation[0] ?? 0) && !collect(false))
+    if (size >= largeObjectBytes) return allocateLarge(size);
+    if (size > activeYoungCapacity - (allocation[0] ?? 0) && !collect(false))
       failExhausted();
+    // If a worker young-cap shrink lowered activeYoungCapacity during collect,
+    // promote requests that now exceed the active large-object threshold directly.
+    if (size >= largeObjectBytes) return allocateLarge(size);
     const top = allocation[0] ?? 0;
-    if (size > youngCapacity - top) failExhausted();
+    if (size > activeYoungCapacity - top) failExhausted();
     // Nursery objects keep no start bits (see recordObjectStarts).
-    allocation[0] = top + size;
+    const nextYoungTop = top + size;
+    allocation[0] = nextYoungTop;
+    if (nextYoungTop > nurseryHighWater) nurseryHighWater = nextYoungTop;
     if (exhaustionRecorded) {
       exhaustionRecorded = false;
       recordHeapExhaustion(0);
     }
     return oldCapacity + top;
   };
+}
+
+export function initializeGenerationalRuntime(
+  managedBase: number,
+  managedLength: number,
+  controlBase: number,
+  controlLength: number,
+  imageBase: number,
+  imageLength: number,
+  stackBase: number,
+  stackLength: number,
+  metadata: Uint32Array,
+  offsets: Uint32Array,
+  sizes: Uint32Array,
+  starts: Float64Array,
+  marks: Uint8Array,
+  pending: Uint32Array,
+  roots: Float64Array,
+): (bytes: number) => number | undefined {
+  return createGenerationalRuntime(
+    managedBase,
+    managedLength,
+    controlBase,
+    controlLength,
+    imageBase,
+    imageLength,
+    stackBase,
+    stackLength,
+    metadata,
+    offsets,
+    sizes,
+    starts,
+    marks,
+    pending,
+    roots,
+    false,
+  );
+}
+
+/** Fixed-nursery generational runtime entry for throughput-oriented workloads
+ * (such as the self-hosted compiler) that pin the full 256 MiB active nursery
+ * and 512 MiB initial major threshold. */
+export function initializeFixedGenerationalRuntime(
+  managedBase: number,
+  managedLength: number,
+  controlBase: number,
+  controlLength: number,
+  imageBase: number,
+  imageLength: number,
+  stackBase: number,
+  stackLength: number,
+  metadata: Uint32Array,
+  offsets: Uint32Array,
+  sizes: Uint32Array,
+  starts: Float64Array,
+  marks: Uint8Array,
+  pending: Uint32Array,
+  roots: Float64Array,
+): (bytes: number) => number | undefined {
+  return createGenerationalRuntime(
+    managedBase,
+    managedLength,
+    controlBase,
+    controlLength,
+    imageBase,
+    imageLength,
+    stackBase,
+    stackLength,
+    metadata,
+    offsets,
+    sizes,
+    starts,
+    marks,
+    pending,
+    roots,
+    true,
+  );
 }

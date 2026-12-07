@@ -19,6 +19,7 @@ import type {
 export function closedWorldHostOperation(operation: string): boolean {
   switch (operation) {
     case "collect-garbage":
+    case "idle-collect":
     case "cpu-pause":
     case "sha256-rounds":
     case "monotonic-time":

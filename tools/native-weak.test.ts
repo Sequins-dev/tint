@@ -442,6 +442,12 @@ test("weak cells take the parallel collector paths in a large generational heap"
   verify("weak-cells-generational-large", 67108864, 8);
 });
 test("weak slots, chains and cycles across parallel workers", () => {
+  // Pin the full nursery so minors exceed the 4 MiB parallel threshold even
+  // under optimization: "none" hit-counting.
+  const parallelOptions = {
+    ...fixtureOptions(134217728),
+    nurseryPolicy: "fixed" as const,
+  };
   verifyHostedFixture(
     parallelSource,
     "weak-cells-parallel",
@@ -449,7 +455,7 @@ test("weak slots, chains and cycles across parallel workers", () => {
     [],
     [],
     fixtureNamespaces,
-    fixtureOptions(134217728),
+    parallelOptions,
   );
   // A debug build of the same program, run with its weak paths counted:
   // parallel minors and majors met weak slots and ran ephemeron rounds.
@@ -472,7 +478,7 @@ test("weak slots, chains and cycles across parallel workers", () => {
       [],
       [],
       fixtureNamespaces,
-      { ...fixtureOptions(134217728), optimization: "none" as const },
+      { ...parallelOptions, optimization: "none" as const },
     );
   } finally {
     if (saved.build === undefined) delete process.env.TINT_BUILD_ONLY;

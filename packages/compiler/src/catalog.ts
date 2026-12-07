@@ -3187,6 +3187,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/gc-policy.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/generational.ts",
       packageId: "native-runtime",
     },

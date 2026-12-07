@@ -218,7 +218,8 @@ export function instructionMayThrow(op: Instruction): boolean {
     case "host-call":
       return (
         op.operation === "executable-call-managed" ||
-        op.operation === "collect-garbage"
+        op.operation === "collect-garbage" ||
+        op.operation === "idle-collect"
       );
     case "call":
     case "call-indirect":
