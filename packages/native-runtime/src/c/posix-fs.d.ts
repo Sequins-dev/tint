@@ -108,6 +108,11 @@ declare module "tint:c/posix-fs" {
     "linux-arm64": 0x1000;
     "linux-x86_64": 0x1000;
   }>;
+  export const TINT_IS_DARWIN: ByTarget<{
+    "darwin-arm64": 1;
+    "linux-arm64": 0;
+    "linux-x86_64": 0;
+  }>;
   export const TINT_CWD_FD: ByTarget<{
     "darwin-arm64": 2;
     "linux-arm64": 100;
@@ -120,23 +125,60 @@ declare module "tint:c/posix-fs" {
   }>;
   export const EPERM: 1;
   export const ENOENT: 2;
+  export const ESRCH: 3;
   export const EINTR: 4;
   export const EIO: 5;
+  export const ENXIO: 6;
+  export const E2BIG: 7;
+  export const ENOEXEC: 8;
   export const EBADF: 9;
+  export const ECHILD: 10;
   export const ENOMEM: 12;
   export const EACCES: 13;
+  export const EFAULT: 14;
+  export const EBUSY: 16;
   export const EEXIST: 17;
   export const EXDEV: 18;
+  export const ENODEV: 19;
   export const ENOTDIR: 20;
   export const EISDIR: 21;
   export const EINVAL: 22;
+  export const ENFILE: 23;
+  export const EMFILE: 24;
+  export const ENOTTY: 25;
+  export const ETXTBSY: 26;
   export const EFBIG: 27;
   export const ENOSPC: 28;
+  export const ESPIPE: 29;
   export const EROFS: 30;
+  export const EMLINK: 31;
+  export const EPIPE: 32;
+  export const EDOM: 33;
+  export const ERANGE: 34;
+  export const EAGAIN: ByTarget<{
+    "darwin-arm64": 35;
+    "linux-arm64": 11;
+    "linux-x86_64": 11;
+  }>;
+  export const EDEADLK: ByTarget<{
+    "darwin-arm64": 11;
+    "linux-arm64": 35;
+    "linux-x86_64": 35;
+  }>;
   export const ENAMETOOLONG: ByTarget<{
     "darwin-arm64": 63;
     "linux-arm64": 36;
     "linux-x86_64": 36;
+  }>;
+  export const ENOLCK: ByTarget<{
+    "darwin-arm64": 77;
+    "linux-arm64": 37;
+    "linux-x86_64": 37;
+  }>;
+  export const ENOSYS: ByTarget<{
+    "darwin-arm64": 78;
+    "linux-arm64": 38;
+    "linux-x86_64": 38;
   }>;
   export const ENOTEMPTY: ByTarget<{
     "darwin-arm64": 66;
@@ -148,30 +190,170 @@ declare module "tint:c/posix-fs" {
     "linux-arm64": 40;
     "linux-x86_64": 40;
   }>;
-  export const EMFILE: 24;
-  export const ENFILE: 23;
-  export const ENOSYS: ByTarget<{
-    "darwin-arm64": 78;
-    "linux-arm64": 38;
-    "linux-x86_64": 38;
+  export const ENODATA: ByTarget<{
+    "darwin-arm64": 96;
+    "linux-arm64": 61;
+    "linux-x86_64": 61;
+  }>;
+  export const EPROTO: ByTarget<{
+    "darwin-arm64": 100;
+    "linux-arm64": 71;
+    "linux-x86_64": 71;
+  }>;
+  export const EOVERFLOW: ByTarget<{
+    "darwin-arm64": 84;
+    "linux-arm64": 75;
+    "linux-x86_64": 75;
+  }>;
+  export const EILSEQ: ByTarget<{
+    "darwin-arm64": 92;
+    "linux-arm64": 84;
+    "linux-x86_64": 84;
+  }>;
+  export const ENOTSOCK: ByTarget<{
+    "darwin-arm64": 38;
+    "linux-arm64": 88;
+    "linux-x86_64": 88;
+  }>;
+  export const EDESTADDRREQ: ByTarget<{
+    "darwin-arm64": 39;
+    "linux-arm64": 89;
+    "linux-x86_64": 89;
+  }>;
+  export const EMSGSIZE: ByTarget<{
+    "darwin-arm64": 40;
+    "linux-arm64": 90;
+    "linux-x86_64": 90;
+  }>;
+  export const EPROTOTYPE: ByTarget<{
+    "darwin-arm64": 41;
+    "linux-arm64": 91;
+    "linux-x86_64": 91;
+  }>;
+  export const ENOPROTOOPT: ByTarget<{
+    "darwin-arm64": 42;
+    "linux-arm64": 92;
+    "linux-x86_64": 92;
+  }>;
+  export const EPROTONOSUPPORT: ByTarget<{
+    "darwin-arm64": 43;
+    "linux-arm64": 93;
+    "linux-x86_64": 93;
+  }>;
+  export const ESOCKTNOSUPPORT: ByTarget<{
+    "darwin-arm64": 44;
+    "linux-arm64": 94;
+    "linux-x86_64": 94;
   }>;
   export const ENOTSUP: ByTarget<{
     "darwin-arm64": 45;
     "linux-arm64": 95;
     "linux-x86_64": 95;
   }>;
-  export const ENXIO: 6;
-  export const EBUSY: 16;
-  export const EAGAIN: ByTarget<{
-    "darwin-arm64": 35;
-    "linux-arm64": 11;
-    "linux-x86_64": 11;
+  export const EAFNOSUPPORT: ByTarget<{
+    "darwin-arm64": 47;
+    "linux-arm64": 97;
+    "linux-x86_64": 97;
   }>;
-  export const EFAULT: 14;
-  export const EOVERFLOW: ByTarget<{
-    "darwin-arm64": 84;
-    "linux-arm64": 75;
-    "linux-x86_64": 75;
+  export const EADDRINUSE: ByTarget<{
+    "darwin-arm64": 48;
+    "linux-arm64": 98;
+    "linux-x86_64": 98;
+  }>;
+  export const EADDRNOTAVAIL: ByTarget<{
+    "darwin-arm64": 49;
+    "linux-arm64": 99;
+    "linux-x86_64": 99;
+  }>;
+  export const ENETDOWN: ByTarget<{
+    "darwin-arm64": 50;
+    "linux-arm64": 100;
+    "linux-x86_64": 100;
+  }>;
+  export const ENETUNREACH: ByTarget<{
+    "darwin-arm64": 51;
+    "linux-arm64": 101;
+    "linux-x86_64": 101;
+  }>;
+  export const ECONNABORTED: ByTarget<{
+    "darwin-arm64": 53;
+    "linux-arm64": 103;
+    "linux-x86_64": 103;
+  }>;
+  export const ECONNRESET: ByTarget<{
+    "darwin-arm64": 54;
+    "linux-arm64": 104;
+    "linux-x86_64": 104;
+  }>;
+  export const ENOBUFS: ByTarget<{
+    "darwin-arm64": 55;
+    "linux-arm64": 105;
+    "linux-x86_64": 105;
+  }>;
+  export const EISCONN: ByTarget<{
+    "darwin-arm64": 56;
+    "linux-arm64": 106;
+    "linux-x86_64": 106;
+  }>;
+  export const ENOTCONN: ByTarget<{
+    "darwin-arm64": 57;
+    "linux-arm64": 107;
+    "linux-x86_64": 107;
+  }>;
+  export const ESHUTDOWN: ByTarget<{
+    "darwin-arm64": 58;
+    "linux-arm64": 108;
+    "linux-x86_64": 108;
+  }>;
+  export const ETIMEDOUT: ByTarget<{
+    "darwin-arm64": 60;
+    "linux-arm64": 110;
+    "linux-x86_64": 110;
+  }>;
+  export const ECONNREFUSED: ByTarget<{
+    "darwin-arm64": 61;
+    "linux-arm64": 111;
+    "linux-x86_64": 111;
+  }>;
+  export const EHOSTDOWN: ByTarget<{
+    "darwin-arm64": 64;
+    "linux-arm64": 112;
+    "linux-x86_64": 112;
+  }>;
+  export const EHOSTUNREACH: ByTarget<{
+    "darwin-arm64": 65;
+    "linux-arm64": 113;
+    "linux-x86_64": 113;
+  }>;
+  export const EALREADY: ByTarget<{
+    "darwin-arm64": 37;
+    "linux-arm64": 114;
+    "linux-x86_64": 114;
+  }>;
+  export const EINPROGRESS: ByTarget<{
+    "darwin-arm64": 36;
+    "linux-arm64": 115;
+    "linux-x86_64": 115;
+  }>;
+  export const ESTALE: ByTarget<{
+    "darwin-arm64": 70;
+    "linux-arm64": 116;
+    "linux-x86_64": 116;
+  }>;
+  export const EDQUOT: ByTarget<{
+    "darwin-arm64": 69;
+    "linux-arm64": 122;
+    "linux-x86_64": 122;
+  }>;
+  export const ECANCELED: ByTarget<{
+    "darwin-arm64": 89;
+    "linux-arm64": 125;
+    "linux-x86_64": 125;
+  }>;
+  export const TINT_EFTYPE: ByTarget<{
+    "darwin-arm64": 79;
+    "linux-arm64": 0;
+    "linux-x86_64": 0;
   }>;
   export const DT_UNKNOWN: 0;
   export const DT_REG: 8;
@@ -349,6 +531,16 @@ declare module "tint:c/posix-fs" {
     "linux-x86_64": 48;
   }>;
   export const TINT_STATFS_FFREE_WIDTH: 8;
+  export const TINT_STATFS_FRSIZE: ByTarget<{
+    "darwin-arm64": 0;
+    "linux-arm64": 72;
+    "linux-x86_64": 72;
+  }>;
+  export const TINT_STATFS_FRSIZE_WIDTH: ByTarget<{
+    "darwin-arm64": 4;
+    "linux-arm64": 8;
+    "linux-x86_64": 8;
+  }>;
   export interface ErrnoSlot {
     value: i32;
   }

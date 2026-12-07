@@ -1,5 +1,7 @@
 declare module "node:fs/promises" {
   import type { Buffer } from "node:buffer";
+  import { EventEmitter } from "node:events";
+  import type { Interface } from "node:readline";
   import type {
     AsyncFileOptions,
     BigIntStats,
@@ -27,6 +29,10 @@ declare module "node:fs/promises" {
   } from "node:fs";
   import type { ReadableStream } from "node:stream/web";
   type FileOptions = AsyncFileOptions | string | null;
+  type PromiseFileData =
+    | FileData
+    | Iterable<string | ArrayBufferView>
+    | AsyncIterable<string | ArrayBufferView>;
   interface ReadResult<T> {
     bytesRead: number;
     buffer: T;
@@ -43,7 +49,7 @@ declare module "node:fs/promises" {
     bytesWritten: number;
     buffers: T;
   }
-  class FileHandle {
+  class FileHandle extends EventEmitter<{ close: [] }> {
     private constructor();
     readonly fd: number;
     read(): Promise<ReadResult<Buffer>>;
@@ -88,8 +94,8 @@ declare module "node:fs/promises" {
       options: string | (AsyncFileOptions & { encoding: string }),
     ): Promise<string>;
     readFile(options: FileOptions): Promise<Buffer | string>;
-    writeFile(data: FileData, options?: FileOptions): Promise<void>;
-    appendFile(data: FileData, options?: FileOptions): Promise<void>;
+    writeFile(data: PromiseFileData, options?: FileOptions): Promise<void>;
+    appendFile(data: PromiseFileData, options?: FileOptions): Promise<void>;
     stat(options?: { bigint?: false }): Promise<Stats>;
     stat(options: { bigint: true }): Promise<BigIntStats>;
     truncate(length?: number): Promise<void>;
@@ -100,6 +106,7 @@ declare module "node:fs/promises" {
     utimes(atime: TimeLike, mtime: TimeLike): Promise<void>;
     createReadStream(options?: FileStreamOptions): ReadStream;
     createWriteStream(options?: FileStreamOptions): WriteStream;
+    readLines(options?: FileStreamOptions): Interface;
     readableWebStream(options?: {
       type?: "bytes";
       autoClose?: boolean;
@@ -128,12 +135,12 @@ declare module "node:fs/promises" {
   ): Promise<Buffer | string>;
   export function writeFile(
     path: PathLike | FileHandle,
-    data: FileData,
+    data: PromiseFileData,
     options?: FileOptions,
   ): Promise<void>;
   export function appendFile(
     path: PathLike | FileHandle,
-    data: FileData,
+    data: PromiseFileData,
     options?: FileOptions,
   ): Promise<void>;
   export function access(path: PathLike, mode?: number): Promise<void>;

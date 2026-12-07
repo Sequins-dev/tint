@@ -1,36 +1,52 @@
 import { Buffer } from "node:buffer";
+import { codedError, fsSystemError } from "./coded-errors.ts";
 import {
-  codedError,
-  fsSystemError,
-  invalidArgument,
-  outOfRange,
-} from "./coded-errors.ts";
-import {
-  c,
   call,
   checked,
   constants,
+  ERR_EEXIST,
+  ERR_EIO,
+  ERR_EISDIR,
+  ERR_ELOOP,
+  ERR_ENAMETOOLONG,
+  ERR_ENOENT,
+  ERR_ENOSYS,
+  ERR_ENOTDIR,
+  ERR_ENOTSUP,
+  ERR_EINVAL,
   fd,
   FileKind,
+  fsFileTooLarge,
+  fsInvalidArgType,
+  fsInvalidArgValue,
+  fsInvalidPropType,
+  fsOutOfRange,
   integer,
+  IS_DARWIN,
   joinBytes,
   mode,
   openFlags,
+  PATH_MAX,
   pathArgument,
+  utf8Decoder,
+  type PathArgument,
   type PathLike,
 } from "./fs-common.ts";
-import { fsScan, fsVector } from "./fs-syscalls.ts";
+import { fsScan, fsScanNames, fsVector } from "./fs-syscalls.ts";
 import { fsPromise } from "./fs-turn.ts";
 import {
+  fstatFdSync,
   fstatSync,
   lstatSync,
-  statSync,
+  statfsPathSync,
   statfsSync,
+  statPathSync,
+  statSync,
+  validateStatOptions,
   Stats,
   BigIntStats,
   StatFs,
 } from "./fs-stats.ts";
-import { currentDirectory } from "./path-cwd.ts";
 import { dirname, resolve, sep } from "./path.ts";
 
 export {
@@ -44,6 +60,9 @@ export {
   StatFs,
 };
 
+const K_IO_MAX_LENGTH = 0x7fffffff;
+const K_READ_FILE_UNKNOWN_BUFFER_LENGTH = 8192;
+
 export type Position = number | bigint | null;
 export type Bytes = ArrayBufferView;
 export interface ReadOptions {
@@ -54,7 +73,7 @@ export interface ReadOptions {
 export interface FileReadOptions extends ReadOptions {
   buffer?: Bytes;
 }
-interface FileOptions {
+export interface FileOptions {
   encoding?: string | null;
   flag?: string | number;
   mode?: string | number;
@@ -68,62 +87,299 @@ export interface DirectoryOptions {
   recursive?: boolean | undefined;
 }
 
-function position(value: Position | undefined): number {
+export function validatePosition(value: unknown): number {
   if (value === null || value === undefined) return -1;
-  const offset = typeof value === "bigint" ? Number(value) : value;
-  return integer(offset, "position", -1, Number.MAX_SAFE_INTEGER);
+  if (typeof value === "bigint") {
+    const offset = Number(value);
+    return integer(offset, "position", -1, Number.MAX_SAFE_INTEGER);
+  }
+  return integer(value, "position", -1, Number.MAX_SAFE_INTEGER);
 }
-function window(view: Bytes): Uint8Array {
-  if (!ArrayBuffer.isView(view))
-    throw invalidArgument("buffer", "an ArrayBuffer view", view);
-  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+
+export function byteWindow(view: unknown, name = "buffer"): Uint8Array {
+  if (view instanceof Uint8Array) return view;
+  if (ArrayBuffer.isView(view))
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  throw fsInvalidArgType(
+    name,
+    "an instance of Buffer, TypedArray, or DataView",
+    view,
+  );
 }
-function range(buffer: Bytes, settings: ReadOptions): Uint8Array {
-  const bytes = window(buffer);
-  const start = integer(settings.offset ?? 0, "offset", 0, bytes.length);
+
+export function validateFileData(data: unknown, selected?: string): Uint8Array {
+  if (typeof data === "string") return Buffer.from(data, selected);
+  if (data instanceof Uint8Array) return data;
+  if (ArrayBuffer.isView(data))
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  throw fsInvalidArgType(
+    "data",
+    "of type string or an instance of Buffer, TypedArray, or DataView",
+    data,
+  );
+}
+
+function rangeFromObject(bytes: Uint8Array, settings: object): Uint8Array {
+  const rawOffset: unknown = Reflect.get(settings, "offset");
+  const rawLength: unknown = Reflect.get(settings, "length");
+  const start = integer(rawOffset ?? 0, "offset", 0, bytes.length);
   const length = integer(
-    settings.length ?? bytes.length - start,
+    rawLength ?? bytes.length - start,
     "length",
     0,
     bytes.length - start,
   );
-  return bytes.subarray(start, start + length);
+  return start === 0 && length === bytes.length
+    ? bytes
+    : bytes.subarray(start, start + length);
 }
-function fileOptions(options: FileEncoding | undefined): FileOptions {
-  if (options == null) return {};
-  if (typeof options === "string") return { encoding: options };
+
+export function validateReadRange(
+  buffer: unknown,
+  offset: unknown,
+  length: unknown,
+  at: unknown,
+  argCount: number,
+): { readonly slice: Uint8Array; readonly where: number } {
+  const bytes = byteWindow(buffer);
+  if (typeof offset === "object" && offset !== null) {
+    const slice = rangeFromObject(bytes, offset);
+    return {
+      slice,
+      where: validatePosition(Reflect.get(offset, "position")),
+    };
+  }
+  if (argCount <= 3) {
+    if (offset === undefined || offset === null)
+      return { slice: bytes, where: -1 };
+    throw fsInvalidArgType("options", "of type object", offset);
+  }
+  const start =
+    offset === undefined || offset === null
+      ? 0
+      : integer(offset, "offset", 0, bytes.length);
+  const len =
+    length === undefined || length === null
+      ? 0
+      : integer(length, "length", 0, bytes.length - start);
+  const where = validatePosition(at);
+  const slice =
+    start === 0 && len === bytes.length
+      ? bytes
+      : bytes.subarray(start, start + len);
+  return { slice, where };
+}
+
+export function validateWriteArgs(
+  data: unknown,
+  offset: unknown,
+  length: unknown,
+  at: unknown,
+): { readonly slice: Uint8Array; readonly where: number } {
+  if (typeof data === "string") {
+    const enc =
+      typeof length === "string" ? validateEncoding(length) : undefined;
+    const bytes = Buffer.from(data, enc);
+    const rawWhere: unknown =
+      typeof offset === "object" && offset !== null
+        ? Reflect.get(offset, "position")
+        : offset;
+    return { slice: bytes, where: validatePosition(rawWhere) };
+  }
+  const bytes = byteWindow(data);
+  if (typeof offset === "object" && offset !== null) {
+    const slice = rangeFromObject(bytes, offset);
+    return {
+      slice,
+      where: validatePosition(Reflect.get(offset, "position")),
+    };
+  }
+  const start =
+    offset === undefined || offset === null
+      ? 0
+      : integer(offset, "offset", 0, bytes.length);
+  const len =
+    length === undefined || length === null
+      ? bytes.length - start
+      : integer(length, "length", 0, bytes.length - start);
+  const slice =
+    start === 0 && len === bytes.length
+      ? bytes
+      : bytes.subarray(start, start + len);
+  return { slice, where: validatePosition(at) };
+}
+
+export function validateFileOptions(options: unknown): {
+  readonly encoding: unknown;
+  readonly flag: unknown;
+  readonly mode: unknown;
+  readonly flush: boolean;
+  readonly signal: unknown;
+} {
+  if (options == null)
+    return {
+      encoding: undefined,
+      flag: undefined,
+      mode: undefined,
+      flush: false,
+      signal: undefined,
+    };
+  if (typeof options === "string")
+    return {
+      encoding: options,
+      flag: undefined,
+      mode: undefined,
+      flush: false,
+      signal: undefined,
+    };
   if (typeof options !== "object" || Array.isArray(options))
-    throw invalidArgument("options", "an object or string", options);
-  if (options.flush !== undefined && typeof options.flush !== "boolean")
-    throw invalidArgument("options.flush", "a boolean", options.flush);
-  return options;
+    throw fsInvalidArgType("options", "of type object or string", options);
+  const flush: unknown = Reflect.get(options, "flush");
+  if (flush !== undefined && typeof flush !== "boolean")
+    throw fsInvalidPropType("options.flush", "of type boolean", flush);
+  return {
+    encoding: Reflect.get(options, "encoding"),
+    flag: Reflect.get(options, "flag"),
+    mode: Reflect.get(options, "mode"),
+    flush: flush === true,
+    signal: Reflect.get(options, "signal"),
+  };
 }
-function encoding(
-  value: string | null | undefined,
+
+export function validateEncoding(
+  value: unknown,
   allowBuffer = false,
 ): string | undefined {
   if (value == null) return undefined;
   if (typeof value !== "string")
-    throw invalidArgument("encoding", "a string", value);
-  if (!(allowBuffer && value === "buffer") && !Buffer.isEncoding(value))
+    throw fsInvalidArgValue("encoding", value, "is invalid encoding");
+  if (value === "buffer") {
+    if (allowBuffer) return value;
     throw codedError(
-      new TypeError("Unknown encoding: " + value),
+      new TypeError("Unknown encoding: buffer"),
       "ERR_UNKNOWN_ENCODING",
     );
+  }
+  if (!Buffer.isEncoding(value))
+    throw fsInvalidArgValue("encoding", value, "is invalid encoding");
   return value;
 }
+
+export function validateDirectoryOptions(options: unknown): {
+  readonly encoding: unknown;
+  readonly withFileTypes: boolean;
+  readonly recursive: boolean;
+} {
+  if (options === undefined || options === null)
+    return { encoding: undefined, withFileTypes: false, recursive: false };
+  if (typeof options === "string")
+    return { encoding: options, withFileTypes: false, recursive: false };
+  if (typeof options !== "object" || Array.isArray(options))
+    throw fsInvalidArgType("options", "of type object or string", options);
+  return {
+    encoding: Reflect.get(options, "encoding"),
+    withFileTypes: Reflect.get(options, "withFileTypes") === true,
+    recursive: Reflect.get(options, "recursive") === true,
+  };
+}
+
+export function validateSymlinkType(type: unknown): void {
+  if (
+    type === undefined ||
+    type === null ||
+    type === "dir" ||
+    type === "file" ||
+    type === "junction"
+  )
+    return;
+  throw fsInvalidArgValue(
+    "type",
+    type,
+    "must be one of: 'dir', 'file', 'junction', null, undefined",
+  );
+}
+
+export function validateMkdirOptions(options: unknown): {
+  readonly recursive: boolean;
+  readonly permissions: number;
+} {
+  if (options === undefined || options === null)
+    return { recursive: false, permissions: 0o777 };
+  if (typeof options === "number" || typeof options === "string")
+    return { recursive: false, permissions: mode(options, 0o777, "mode") };
+  if (typeof options !== "object" || Array.isArray(options))
+    throw fsInvalidArgType("options", "of type object", options);
+  const recursive = validateBooleanProperty(
+    Reflect.get(options, "recursive"),
+    "options.recursive",
+    false,
+  );
+  const permissions = mode(Reflect.get(options, "mode"), 0o777, "options.mode");
+  return { recursive, permissions };
+}
+
+export function validateTruncateLength(length: unknown): number {
+  if (length === undefined || length === null) return 0;
+  return Math.max(
+    0,
+    integer(length, "len", -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
+  );
+}
+
+export function validateOwner(value: unknown, key: string): number {
+  const parsed = integer(value, key, -1, 0xffffffff);
+  return parsed === -1 ? 0xffffffff : parsed;
+}
+
+export function validateTimeSeconds(value: unknown, name: string): number {
+  const time =
+    value instanceof Date
+      ? value.getTime() / 1000
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value)
+        : value;
+  if (typeof time !== "number" || !Number.isFinite(time))
+    throw fsInvalidArgType(
+      name,
+      "of type number or string or an instance of Date",
+      value,
+    );
+  return time < 0 && !(value instanceof Date) ? Date.now() / 1000 : time;
+}
+
+export function validateVectorViews(views: unknown): Uint8Array[] {
+  if (!Array.isArray(views))
+    throw fsInvalidArgType("buffers", "an instance of Array", views);
+  const windows: Uint8Array[] = [];
+  for (let i = 0; i < views.length; i++)
+    windows.push(byteWindow(views[i], "buffers[" + String(i) + "]"));
+  return windows;
+}
+
 function encoded(
   bytes: Uint8Array,
   selected: string | undefined,
   defaultEncoding?: string,
 ): string | Buffer {
-  const buffer = Buffer.from(bytes);
   if (
     selected === "buffer" ||
     (selected === undefined && defaultEncoding === undefined)
   )
-    return buffer;
-  return buffer.toString(selected ?? defaultEncoding);
+    return Buffer.from(bytes);
+  const effective = selected ?? defaultEncoding;
+  if (effective === "utf8" || effective === "utf-8")
+    return utf8Decoder.decode(bytes);
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+    effective,
+  );
+}
+
+export function performOpenSync(
+  file: PathArgument,
+  flags: number,
+  permissions: number,
+): number {
+  return checked(call("open", file.bytes, flags, permissions), "open", file);
 }
 
 export function openSync(
@@ -132,26 +388,32 @@ export function openSync(
   permissions?: string | number,
 ): number {
   const file = pathArgument(path);
-  return checked(
-    call("open", file.bytes, openFlags(flags), mode(permissions, 0o666)),
-    "open",
-    file,
-  );
+  const parsedFlags = openFlags(flags);
+  const parsedMode = mode(permissions, 0o666, "mode");
+  return performOpenSync(file, parsedFlags, parsedMode);
 }
+
+export function performCloseSync(handle: number): void {
+  checked(call("close", handle), "close");
+}
+
 export function closeSync(handle: number): void {
-  checked(call("close", fd(handle)), "close");
+  performCloseSync(fd(handle));
 }
+
+export function performAccessSync(file: PathArgument, flags: number): void {
+  checked(call("access", file.bytes, flags), "access", file);
+}
+
 export function accessSync(
   path: PathLike,
   flags: number = constants.F_OK,
 ): void {
   const file = pathArgument(path);
-  checked(
-    call("access", file.bytes, integer(flags, "mode", 0, 7)),
-    "access",
-    file,
-  );
+  const parsed = integer(flags, "mode", 0, 7);
+  performAccessSync(file, parsed);
 }
+
 export function existsSync(path: PathLike): boolean {
   try {
     accessSync(path);
@@ -160,6 +422,16 @@ export function existsSync(path: PathLike): boolean {
     return false;
   }
 }
+
+export function performReadSync(
+  handle: number,
+  slice: Uint8Array,
+  where: number,
+): number {
+  if (slice.length === 0) return 0;
+  return checked(call("read", handle, slice, where), "read");
+}
+
 export function readSync(
   handle: number,
   buffer: Bytes,
@@ -167,16 +439,25 @@ export function readSync(
   length?: number,
   at?: Position,
 ): number {
-  const settings: ReadOptions =
-    typeof offset === "object" && offset !== null
-      ? offset
-      : { offset, length, position: at };
-  const bytes = range(buffer, settings);
-  return checked(
-    call("read", fd(handle), bytes, position(settings.position)),
-    "read",
+  const descriptor = fd(handle);
+  const { slice, where } = validateReadRange(
+    buffer,
+    offset,
+    length,
+    at,
+    arguments.length,
   );
+  return performReadSync(descriptor, slice, where);
 }
+
+export function performWriteSync(
+  handle: number,
+  slice: Uint8Array,
+  where: number,
+): number {
+  return checked(call("write", handle, slice, where), "write");
+}
+
 export function writeSync(
   handle: number,
   data: Bytes | string,
@@ -184,188 +465,207 @@ export function writeSync(
   length?: number | string,
   at?: Position,
 ): number {
-  if (typeof data === "string") {
-    const bytes = Buffer.from(
-      data,
-      encoding(typeof length === "string" ? length : undefined),
-    );
-    const where =
-      typeof offset === "object" && offset !== null ? offset.position : offset;
-    return checked(call("write", fd(handle), bytes, position(where)), "write");
-  }
-  const settings: ReadOptions =
-    typeof offset === "object" && offset !== null
-      ? offset
-      : {
-          offset: typeof offset === "number" ? offset : undefined,
-          length: typeof length === "number" ? length : undefined,
-          position: at,
-        };
-  return checked(
-    call(
-      "write",
-      fd(handle),
-      range(data, settings),
-      position(settings.position),
-    ),
-    "write",
-  );
+  const descriptor = fd(handle);
+  const { slice, where } = validateWriteArgs(data, offset, length, at);
+  return performWriteSync(descriptor, slice, where);
 }
-function vector(
-  handle: number,
-  views: readonly Bytes[],
-  at: Position | undefined,
+
+export function performVectorSync(
+  descriptor: number,
+  windows: readonly Uint8Array[],
+  where: number,
   writing: boolean,
 ): number {
-  const descriptor = fd(handle);
-  const where = position(at);
-  if (!Array.isArray(views))
-    throw invalidArgument("buffers", "an array", views);
-  const windows = views.map(window);
   if (windows.length === 0) return 0;
-  const lengths = windows.map((item) => item.length);
-  const flat = new Uint8Array(
-    lengths.reduce((total, length) => total + length, 0),
-  );
-  if (writing) {
-    let offset = 0;
-    for (const item of windows) {
-      flat.set(item, offset);
-      offset += item.length;
-    }
-  }
-  const count = checked(
-    fsVector(descriptor, flat, lengths.join(","), where, writing),
+  return checked(
+    fsVector(descriptor, windows, where, writing),
     writing ? "writev" : "readv",
   );
-  if (!writing) {
-    let offset = 0;
-    for (const item of windows) {
-      if (offset === count) break;
-      const copied = Math.min(item.length, count - offset);
-      item.set(flat.subarray(offset, offset + copied));
-      offset += copied;
-    }
-  }
-  return count;
 }
+
 export function readvSync(
   handle: number,
   buffers: readonly Bytes[],
   at?: Position,
 ): number {
-  return vector(handle, buffers, at, false);
+  const descriptor = fd(handle);
+  const windows = validateVectorViews(buffers);
+  const where = validatePosition(at);
+  return performVectorSync(descriptor, windows, where, false);
 }
+
 export function writevSync(
   handle: number,
   buffers: readonly Bytes[],
   at?: Position,
 ): number {
-  return vector(handle, buffers, at, true);
+  const descriptor = fd(handle);
+  const windows = validateVectorViews(buffers);
+  const where = validatePosition(at);
+  return performVectorSync(descriptor, windows, where, true);
 }
+
 export function fsyncSync(handle: number): void {
   checked(call("fsync", fd(handle)), "fsync");
 }
+
 export function fdatasyncSync(handle: number): void {
   checked(call("fdatasync", fd(handle)), "fdatasync");
 }
-export function ftruncateSync(handle: number, length = 0): void {
-  checked(
-    call(
-      "ftruncate",
-      fd(handle),
-      Math.max(
-        0,
-        integer(
-          length,
-          "len",
-          -Number.MAX_SAFE_INTEGER,
-          Number.MAX_SAFE_INTEGER,
-        ),
-      ),
-    ),
-    "ftruncate",
-  );
+
+export function performFtruncateSync(handle: number, length: number): void {
+  checked(call("ftruncate", handle, length), "ftruncate");
 }
-export function truncateSync(path: PathLike | number, length = 0): void {
-  if (typeof path === "number") {
-    ftruncateSync(path, length);
+
+export function ftruncateSync(handle: number, length = 0): void {
+  performFtruncateSync(fd(handle), validateTruncateLength(length));
+}
+
+export function performTruncateSync(
+  target: PathArgument | number,
+  length: number,
+): void {
+  if (typeof target === "number") {
+    performFtruncateSync(target, length);
     return;
   }
-  const file = pathArgument(path);
-  checked(
-    call(
-      "truncate",
-      file.bytes,
-      Math.max(
-        0,
-        integer(
-          length,
-          "len",
-          -Number.MAX_SAFE_INTEGER,
-          Number.MAX_SAFE_INTEGER,
-        ),
-      ),
-    ),
-    "truncate",
-    file,
-  );
+  checked(call("truncate", target.bytes, length), "truncate", target);
+}
+
+export function truncateSync(path: PathLike | number, length = 0): void {
+  const target = typeof path === "number" ? fd(path) : pathArgument(path);
+  const parsed = validateTruncateLength(length);
+  performTruncateSync(target, parsed);
+}
+
+export function readFileDescriptorSync(
+  handle: number,
+  selected: string | undefined,
+): string | Buffer {
+  const info = fstatFdSync(handle, false);
+  if (info.isDirectory()) checked(-ERR_EISDIR, "read");
+  const size = Number(info.size);
+  if (info.isFile() && size > 0) {
+    if (size > K_IO_MAX_LENGTH) throw fsFileTooLarge(size);
+    const buffer = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const target = offset === 0 ? buffer : buffer.subarray(offset);
+      const count = checked(call("read", handle, target, -1), "read");
+      if (count === 0) break;
+      offset += count;
+    }
+    const result = offset < size ? buffer.subarray(0, offset) : buffer;
+    return selected === undefined ? result : result.toString(selected);
+  }
+  const first = Buffer.allocUnsafe(K_READ_FILE_UNKNOWN_BUFFER_LENGTH);
+  const firstCount = checked(call("read", handle, first, -1), "read");
+  if (firstCount === 0) return selected === undefined ? Buffer.alloc(0) : "";
+  const second = Buffer.allocUnsafe(65536);
+  const secondCount = checked(call("read", handle, second, -1), "read");
+  if (secondCount === 0) {
+    let result: Buffer;
+    if (firstCount === first.length) result = first;
+    else {
+      result = Buffer.allocUnsafe(firstCount);
+      result.set(first.subarray(0, firstCount));
+    }
+    return selected === undefined ? result : result.toString(selected);
+  }
+  const blocks: Uint8Array[] = [
+    first.subarray(0, firstCount),
+    second.subarray(0, secondCount),
+  ];
+  let total = firstCount + secondCount;
+  for (;;) {
+    const chunk = Buffer.allocUnsafe(65536);
+    const count = checked(call("read", handle, chunk, -1), "read");
+    if (count === 0) break;
+    total += count;
+    if (total > K_IO_MAX_LENGTH) throw fsFileTooLarge(total);
+    blocks.push(chunk.subarray(0, count));
+  }
+  const result = Buffer.concat(blocks, total);
+  return selected === undefined ? result : result.toString(selected);
+}
+
+export function performReadFileSync(
+  target: PathArgument | number,
+  flags: number,
+  selected: string | undefined,
+): string | Buffer {
+  const opened = typeof target !== "number";
+  const handle =
+    typeof target === "number" ? target : performOpenSync(target, flags, 0o666);
+  try {
+    return readFileDescriptorSync(handle, selected);
+  } finally {
+    if (opened) performCloseSync(handle);
+  }
 }
 
 export function readFileSync(
   path: PathLike | number,
   options?: FileEncoding,
 ): string | Buffer {
-  const settings = fileOptions(options);
-  const selected = encoding(settings.encoding);
-  const opened = typeof path !== "number";
-  const handle =
-    typeof path === "number" ? fd(path) : openSync(path, settings.flag ?? "r");
-  try {
-    if (fstatSync(handle).isDirectory()) checked(-c("EISDIR"), "read");
-    const blocks: Uint8Array[] = [];
-    for (;;) {
-      const chunk = new Uint8Array(65536);
-      const bytes = readSync(handle, chunk);
-      if (bytes === 0) break;
-      blocks.push(chunk.subarray(0, bytes));
-    }
-    const result = Buffer.concat(blocks);
-    return selected === undefined ? result : result.toString(selected);
-  } finally {
-    if (opened) closeSync(handle);
-  }
+  const settings = validateFileOptions(options);
+  const selected = validateEncoding(settings.encoding);
+  const flags = openFlags(settings.flag ?? "r");
+  const target = typeof path === "number" ? fd(path) : pathArgument(path);
+  return performReadFileSync(target, flags, selected);
 }
-function writeAll(handle: number, bytes: Uint8Array): void {
+
+export function writeAllBytesSync(handle: number, bytes: Uint8Array): void {
   let offset = 0;
   while (offset < bytes.length) {
-    const count = writeSync(handle, bytes, offset);
-    if (count === 0) checked(-c("EIO"), "write");
+    const slice = offset === 0 ? bytes : bytes.subarray(offset);
+    const count = checked(call("write", handle, slice, -1), "write");
+    if (count === 0) checked(-ERR_EIO, "write");
     offset += count;
   }
 }
+
+export function performWriteFileSync(
+  target: PathArgument | number,
+  bytes: Uint8Array,
+  flags: number,
+  permissions: number,
+  flush: boolean,
+): void {
+  const opened = typeof target !== "number";
+  const handle =
+    typeof target === "number"
+      ? target
+      : performOpenSync(target, flags, permissions);
+  try {
+    writeAllBytesSync(handle, bytes);
+    if (flush) checked(call("fsync", handle), "fsync");
+  } finally {
+    if (opened) performCloseSync(handle);
+  }
+}
+
 function writeFile(
   path: PathLike | number,
   data: Bytes | string,
   options: FileEncoding | undefined,
   append: boolean,
 ): void {
-  const settings = fileOptions(options);
-  const selected = encoding(settings.encoding);
-  const bytes =
-    typeof data === "string" ? Buffer.from(data, selected) : window(data);
-  const opened = typeof path !== "number";
-  const handle =
-    typeof path === "number"
-      ? fd(path)
-      : openSync(path, settings.flag ?? (append ? "a" : "w"), settings.mode);
-  try {
-    writeAll(handle, bytes);
-    if (settings.flush === true) fsyncSync(handle);
-  } finally {
-    if (opened) closeSync(handle);
-  }
+  const settings = validateFileOptions(options);
+  const selected = validateEncoding(settings.encoding);
+  const bytes = validateFileData(data, selected);
+  const flags = openFlags(settings.flag ?? (append ? "a" : "w"));
+  const permissions = mode(settings.mode, 0o666, "options.mode");
+  const target = typeof path === "number" ? fd(path) : pathArgument(path);
+  performWriteFileSync(
+    target,
+    bytes,
+    flags,
+    permissions,
+    settings.flush === true,
+  );
 }
+
 export function writeFileSync(
   path: PathLike | number,
   data: Bytes | string,
@@ -373,6 +673,7 @@ export function writeFileSync(
 ): void {
   writeFile(path, data, options, false);
 }
+
 export function appendFileSync(
   path: PathLike | number,
   data: Bytes | string,
@@ -381,39 +682,59 @@ export function appendFileSync(
   writeFile(path, data, options, true);
 }
 
-export function mkdirSync(
-  path: PathLike,
-  options?: { recursive?: boolean; mode?: string | number } | number | string,
+export function performMkdirSync(
+  source: PathArgument,
+  recursive: boolean,
+  permissions: number,
 ): string | undefined {
-  const source = pathArgument(path);
-  const settings =
-    typeof options === "object" && options !== null
-      ? options
-      : { mode: options, recursive: false };
-  const permissions = mode(settings.mode, 0o777);
   const status = call("mkdir", source.bytes, permissions);
-  if (settings.recursive !== true) {
+  if (!recursive) {
     checked(status, "mkdir", source);
     return undefined;
   }
   if (status >= 0) return source.text;
   if (
-    status === -c("EEXIST") &&
-    statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
+    status === -ERR_EEXIST &&
+    statPathSync("stat", source, false, false)?.isDirectory() === true
   )
     return undefined;
-  if (status !== -c("ENOENT")) checked(status, "mkdir", source);
+  if (status !== -ERR_ENOENT) checked(status, "mkdir", source);
   const parent = dirname(source.text);
   if (parent === source.text) checked(status, "mkdir", source);
-  const first = mkdirSync(parent, { recursive: true, mode: permissions });
+  const first = performMkdirSync(pathArgument(parent), true, permissions);
   const retried = call("mkdir", source.bytes, permissions);
   if (
-    retried === -c("EEXIST") &&
-    statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
+    retried === -ERR_EEXIST &&
+    statPathSync("stat", source, false, false)?.isDirectory() === true
   )
     return first;
   checked(retried, "mkdir", source);
   return first ?? source.text;
+}
+
+export function mkdirSync(
+  path: PathLike,
+  options?: { recursive?: boolean; mode?: string | number } | number | string,
+): string | undefined {
+  const source = pathArgument(path);
+  const { recursive, permissions } = validateMkdirOptions(options);
+  return performMkdirSync(source, recursive, permissions);
+}
+
+export function performMkdtempSync(
+  source: PathArgument,
+  selected: string | undefined,
+): string | Buffer {
+  const template = new Uint8Array(source.bytes.length + 6);
+  const length = source.bytes.length - 1;
+  template.set(source.bytes.subarray(0, length));
+  template.fill(88, length, length + 6);
+  const templateArg: PathArgument = {
+    bytes: template,
+    text: source.text + "XXXXXX",
+  };
+  checked(call("mkdtemp", template), "mkdtemp", templateArg);
+  return encoded(template.subarray(0, -1), selected, "utf8");
 }
 
 export function mkdtempSync(
@@ -421,16 +742,9 @@ export function mkdtempSync(
   options?: string | { encoding?: string | null },
 ): string | Buffer {
   const source = pathArgument(prefix, "prefix");
-  const selected = encoding(
-    typeof options === "string" ? options : options?.encoding,
-    true,
-  );
-  const template = new Uint8Array(source.bytes.length + 6);
-  const length = source.bytes.length - 1;
-  template.set(source.bytes.subarray(0, length));
-  template.fill(88, length, length + 6);
-  checked(call("mkdtemp", template), "mkdtemp", source);
-  return encoded(template.subarray(0, -1), selected, "utf8");
+  const settings = validateDirectoryOptions(options);
+  const selected = validateEncoding(settings.encoding, true);
+  return performMkdtempSync(source, selected);
 }
 
 function directoryMode(kind: number): number {
@@ -453,39 +767,41 @@ function directoryMode(kind: number): number {
       return 0;
   }
 }
+
 interface Entry {
   readonly name: Uint8Array;
   readonly mode: number;
 }
-function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  const limit = a.length < b.length ? a.length : b.length;
-  for (let i = 0; i < limit; i++) {
-    const diff = (a[i] ?? 0) - (b[i] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  return a.length - b.length;
-}
-function scan(path: PathLike): Entry[] {
-  const source = pathArgument(path);
-  let bytes: Uint8Array;
-  let length = 4096;
-  for (;;) {
+
+const scanScratch = new Uint8Array(65536);
+const scanNameScratch = new Uint8Array(65536);
+
+function scanPath(
+  source: PathArgument,
+  syscall = "scandir",
+  includePath = true,
+): Entry[] {
+  let bytes: Uint8Array = scanScratch;
+  let length = checked(
+    fsScan(source.bytes, bytes),
+    syscall,
+    includePath ? source : undefined,
+  );
+  if (length > bytes.length) {
     bytes = new Uint8Array(length);
-    length = checked(fsScan(source.bytes, bytes), "scandir", source);
-    if (length <= bytes.length) break;
+    length = checked(
+      fsScan(source.bytes, bytes),
+      syscall,
+      includePath ? source : undefined,
+    );
   }
   const result: Entry[] = [];
   const bare = source.bytes.subarray(0, -1);
   for (let i = 0; i < length;) {
     const kind = bytes[i] ?? 0;
-    const width = (bytes[i + 1] ?? 0) + (bytes[i + 2] ?? 0) * 256;
+    const width = (bytes[i + 1] ?? 0) + ((bytes[i + 2] ?? 0) << 8);
     const name = bytes.subarray(i + 3, i + 3 + width);
     i += 3 + width;
-    if (
-      name[0] === 46 &&
-      (name.length === 1 || (name.length === 2 && name[1] === 46))
-    )
-      continue;
     const known = directoryMode(kind);
     result.push({
       name,
@@ -495,20 +811,105 @@ function scan(path: PathLike): Entry[] {
           : known,
     });
   }
-  // Match libuv's uv__fs_scandir_sort (strcmp byte order).
-  result.sort((a, b) => compareBytes(a.name, b.name));
   return result;
 }
 
+function scanUtf8Names(
+  source: PathArgument,
+  syscall = "scandir",
+  includePath = true,
+): string[] {
+  let bytes: Uint8Array = scanScratch;
+  let length = checked(
+    fsScanNames(source.bytes, bytes),
+    syscall,
+    includePath ? source : undefined,
+  );
+  if (length === 0) return [];
+  if (length > bytes.length) {
+    bytes = new Uint8Array(length);
+    length = checked(
+      fsScanNames(source.bytes, bytes),
+      syscall,
+      includePath ? source : undefined,
+    );
+    if (length === 0) return [];
+  }
+  return utf8Decoder.decode(bytes.subarray(0, length)).split("\0");
+}
+
+function scanUtf8Dirents(
+  source: PathArgument,
+  syscall = "scandir",
+  includePath = true,
+): Dirent[] {
+  let bytes: Uint8Array = scanScratch;
+  let length = checked(
+    fsScan(source.bytes, bytes),
+    syscall,
+    includePath ? source : undefined,
+  );
+  if (length === 0) return [];
+  if (length > bytes.length) {
+    bytes = new Uint8Array(length);
+    length = checked(
+      fsScan(source.bytes, bytes),
+      syscall,
+      includePath ? source : undefined,
+    );
+    if (length === 0) return [];
+  }
+  const kinds: number[] = [];
+  const bare = source.bytes.subarray(0, -1);
+  let nameBuf: Uint8Array =
+    length <= scanNameScratch.length ? scanNameScratch : new Uint8Array(length);
+  let nameOffset = 0;
+  for (let i = 0; i < length;) {
+    const kind = bytes[i] ?? 0;
+    const width = (bytes[i + 1] ?? 0) + ((bytes[i + 2] ?? 0) << 8);
+    const nameStart = i + 3;
+    const nameEnd = nameStart + width;
+    i = nameEnd;
+    if (kinds.length > 0) nameBuf[nameOffset++] = 0;
+    nameBuf.set(bytes.subarray(nameStart, nameEnd), nameOffset);
+    nameOffset += width;
+    const known = directoryMode(kind);
+    kinds.push(
+      known === 0
+        ? Number(
+            lstatSync(joinBytes(bare, bytes.subarray(nameStart, nameEnd)))
+              ?.mode ?? 0,
+          )
+        : known,
+    );
+  }
+  const names = utf8Decoder.decode(nameBuf.subarray(0, nameOffset)).split("\0");
+  const parent = source.text;
+  const items: Dirent[] = [];
+  for (let i = 0; i < kinds.length; i++) {
+    const name = names[i];
+    const modeValue = kinds[i];
+    if (name !== undefined && modeValue !== undefined)
+      items.push(new Dirent(name, parent, modeValue));
+  }
+  return items;
+}
+
 export class Dirent extends FileKind {
-  constructor(
-    readonly name: string | Buffer,
-    readonly parentPath: string,
-    kind: number,
-  ) {
-    super(kind);
+  readonly name: string | Buffer;
+  readonly parentPath: string;
+  readonly #kind: number;
+  constructor(name: string | Buffer, parentPath: string, kind: number) {
+    super();
+    this.name = name;
+    this.parentPath = parentPath;
+    this.#kind = kind;
+  }
+  protected override _kindMode(): number {
+    return this.#kind;
   }
 }
+
 export class Dir {
   readonly path: string;
   readonly #entries: readonly Dirent[];
@@ -542,7 +943,7 @@ export class Dir {
     callback?: (error: unknown, entry?: Dirent | null) => void,
   ): Promise<Dirent | null> | void {
     if (callback !== undefined && typeof callback !== "function")
-      throw invalidArgument("callback", "a function", callback);
+      throw fsInvalidArgType("callback", "of type function", callback);
     const result = fsPromise(() => this.readSync());
     if (callback === undefined) return result;
     result.then(
@@ -554,10 +955,13 @@ export class Dir {
   close(callback: (error: unknown) => void): void;
   close(callback?: (error: unknown) => void): Promise<void> | void {
     if (callback !== undefined && typeof callback !== "function")
-      throw invalidArgument("callback", "a function", callback);
+      throw fsInvalidArgType("callback", "of type function", callback);
     const result = fsPromise(() => this.closeSync());
     if (callback === undefined) return result;
     result.then(() => callback(null), callback);
+  }
+  [Symbol.dispose](): void {
+    if (!this.#closed) this.closeSync();
   }
   async [Symbol.asyncDispose](): Promise<void> {
     if (!this.#closed) await this.close();
@@ -573,38 +977,79 @@ export class Dir {
       await this[Symbol.asyncDispose]();
     }
   }
-  *[Symbol.iterator](): IterableIterator<Dirent> {
-    for (;;) {
-      const entry = this.readSync();
-      if (entry === null) return;
-      yield entry;
-    }
-  }
 }
+
 type DirectoryResult = string | Buffer | Dirent;
 interface QueueItem {
-  readonly path: PathLike;
+  readonly source: PathArgument;
   readonly relative: Uint8Array | undefined;
 }
-function list(
-  root: PathLike,
-  options: DirectoryOptions,
+
+interface ListFlags {
+  readonly withFileTypes?: boolean;
+  readonly recursive?: boolean | undefined;
+}
+
+function listPath(
+  root: PathArgument,
+  options: ListFlags,
   selected: string | undefined,
   followSymlinks: boolean,
+  syscall = "scandir",
+  includePath = true,
 ): DirectoryResult[] {
+  const withFileTypes = options.withFileTypes === true;
+  const recursive = options.recursive === true;
+  const isUtf8 =
+    selected === undefined || selected === "utf8" || selected === "utf-8";
+
+  if (!recursive) {
+    if (isUtf8) {
+      return withFileTypes
+        ? scanUtf8Dirents(root, syscall, includePath)
+        : scanUtf8Names(root, syscall, includePath);
+    }
+    const entries = scanPath(root, syscall, includePath);
+    const items: DirectoryResult[] = [];
+    if (withFileTypes) {
+      const parent = root.text;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry === undefined) continue;
+        items.push(
+          new Dirent(encoded(entry.name, selected, "utf8"), parent, entry.mode),
+        );
+      }
+    } else {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry !== undefined)
+          items.push(encoded(entry.name, selected, "utf8"));
+      }
+    }
+    return items;
+  }
+
   const items: DirectoryResult[] = [];
-  const queue: QueueItem[] = [{ path: root, relative: undefined }];
+  const queue: QueueItem[] = [{ source: root, relative: undefined }];
   for (let head = 0; head < queue.length; head++) {
     const current = queue[head];
     if (current === undefined) break;
-    const source = pathArgument(current.path);
+    const source = current.source;
     const bare = source.bytes.subarray(0, -1);
-    for (const entry of scan(current.path)) {
+    const entries = scanPath(
+      source,
+      head === 0 ? syscall : "scandir",
+      head === 0 ? includePath : true,
+    );
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry === undefined) continue;
       const complete =
         current.relative === undefined
           ? entry.name
           : joinBytes(current.relative, entry.name);
-      if (options.withFileTypes === true)
+      if (withFileTypes)
         items.push(
           new Dirent(
             encoded(entry.name, selected, "utf8"),
@@ -613,47 +1058,81 @@ function list(
           ),
         );
       else items.push(encoded(complete, selected, "utf8"));
-      if (options.recursive === true) {
-        const child = joinBytes(bare, entry.name);
-        let recurse = entry.mode === constants.S_IFDIR;
-        if (!recurse && followSymlinks && entry.mode === constants.S_IFLNK) {
-          try {
-            const target = statSync(child, { throwIfNoEntry: false });
-            recurse = target !== undefined && target.isDirectory();
-          } catch {
-            recurse = false;
-          }
+      const child = joinBytes(bare, entry.name);
+      let recurse = entry.mode === constants.S_IFDIR;
+      if (!recurse && followSymlinks && entry.mode === constants.S_IFLNK) {
+        try {
+          const target = statSync(child, { throwIfNoEntry: false });
+          recurse = target !== undefined && target.isDirectory();
+        } catch {
+          recurse = false;
         }
-        if (recurse) queue.push({ path: child, relative: complete });
+      }
+      if (recurse) {
+        // Copy entry.name out of scanScratch before the next scan overwrites it.
+        const savedRelative =
+          current.relative === undefined
+            ? new Uint8Array(entry.name)
+            : complete;
+        queue.push({ source: pathArgument(child), relative: savedRelative });
       }
     }
   }
   return items;
 }
+
+export function performReaddirSync(
+  source: PathArgument,
+  settings: ListFlags,
+  selected: string | undefined,
+): DirectoryResult[] {
+  return listPath(source, settings, selected, true);
+}
+
 export function readdirSync(
   path: PathLike,
   options?: DirectoryOptions | string | null,
 ): DirectoryResult[] {
-  const settings =
-    typeof options === "string" ? { encoding: options } : (options ?? {});
-  return list(path, settings, encoding(settings.encoding, true), true);
-}
-export function opendirSync(
-  path: PathLike,
-  options?: DirectoryOptions & { bufferSize?: number },
-): Dir {
   const source = pathArgument(path);
-  if (options?.bufferSize !== undefined)
-    integer(options.bufferSize, "bufferSize", 1, 0xffffffff);
-  const selected = encoding(options?.encoding, true);
-  const entries = list(
-    path,
+  const settings = validateDirectoryOptions(options);
+  const selected = validateEncoding(settings.encoding, true);
+  return performReaddirSync(source, settings, selected);
+}
+
+export function validateOpendirOptions(options: unknown): {
+  readonly encoding: string | undefined;
+  readonly recursive: boolean;
+} {
+  if (options === undefined || options === null)
+    return { encoding: undefined, recursive: false };
+  if (typeof options !== "object" || Array.isArray(options))
+    throw fsInvalidArgType("options", "of type object", options);
+  const bufferSize: unknown = Reflect.get(options, "bufferSize");
+  if (bufferSize !== undefined)
+    integer(bufferSize, "options.bufferSize", 1, 0xffffffff);
+  const selected = validateEncoding(Reflect.get(options, "encoding"), true);
+  const recursive = validateBooleanProperty(
+    Reflect.get(options, "recursive"),
+    "options.recursive",
+    false,
+  );
+  return { encoding: selected, recursive };
+}
+
+export function performOpendirSync(
+  source: PathArgument,
+  selected: string | undefined,
+  recursive: boolean,
+): Dir {
+  const entries = listPath(
+    source,
     {
-      encoding: selected,
       withFileTypes: true,
-      recursive: options?.recursive,
+      recursive,
     },
     selected,
+    false,
+    "opendir",
     false,
   );
   return new Dir(
@@ -661,48 +1140,55 @@ export function opendirSync(
     entries.filter((entry) => entry instanceof Dirent),
   );
 }
-export function rmdirSync(path: PathLike): void {
+
+export function opendirSync(
+  path: PathLike,
+  options?: DirectoryOptions & { bufferSize?: number },
+): Dir {
   const source = pathArgument(path);
+  const validated = validateOpendirOptions(options);
+  return performOpendirSync(source, validated.encoding, validated.recursive);
+}
+
+export function performRmdirSync(source: PathArgument): void {
   checked(call("rmdir", source.bytes), "rmdir", source);
 }
-export function unlinkSync(path: PathLike): void {
-  const source = pathArgument(path);
+
+export function rmdirSync(path: PathLike): void {
+  performRmdirSync(pathArgument(path));
+}
+
+export function performUnlinkSync(source: PathArgument): void {
   checked(call("unlink", source.bytes), "unlink", source);
 }
+
+export function unlinkSync(path: PathLike): void {
+  performUnlinkSync(pathArgument(path));
+}
+
 function validateBooleanProperty(
   value: unknown,
   name: string,
   fallback: boolean,
 ): boolean {
   if (value === undefined) return fallback;
-  if (typeof value !== "boolean") {
-    let received: string;
-    if (value === null) received = "null";
-    else if (typeof value === "object") received = "an instance of Object";
-    else received = "type " + typeof value + " (" + String(value) + ")";
-    throw codedError(
-      new TypeError(
-        'The "' +
-          name +
-          '" property must be of type boolean. Received ' +
-          received,
-      ),
-      "ERR_INVALID_ARG_TYPE",
-    );
-  }
+  if (typeof value !== "boolean")
+    throw fsInvalidPropType(name, "of type boolean", value);
   return value;
 }
 
-function validateRmOptions(options: unknown): {
+export interface ValidatedRmOptions {
   readonly force: boolean;
   readonly recursive: boolean;
   readonly maxRetries: number;
   readonly retryDelay: number;
-} {
+}
+
+export function validateRmOptions(options: unknown): ValidatedRmOptions {
   if (options === undefined)
     return { force: false, recursive: false, maxRetries: 0, retryDelay: 100 };
   if (options === null || typeof options !== "object" || Array.isArray(options))
-    throw invalidArgument("options", "of type object", options);
+    throw fsInvalidArgType("options", "of type object", options);
   const force = validateBooleanProperty(
     Reflect.get(options, "force"),
     "options.force",
@@ -717,13 +1203,17 @@ function validateRmOptions(options: unknown): {
   let maxRetries = 0;
   if (rawRetries !== undefined) {
     if (typeof rawRetries !== "number")
-      throw invalidArgument("options.maxRetries", "of type number", rawRetries);
+      throw fsInvalidArgType(
+        "options.maxRetries",
+        "of type number",
+        rawRetries,
+      );
     if (
       !Number.isInteger(rawRetries) ||
       rawRetries < 0 ||
       rawRetries > 4294967295
     )
-      throw outOfRange(
+      throw fsOutOfRange(
         "options.maxRetries",
         ">= 0 && <= 4294967295",
         rawRetries,
@@ -734,12 +1224,76 @@ function validateRmOptions(options: unknown): {
   let retryDelay = 100;
   if (rawDelay !== undefined) {
     if (typeof rawDelay !== "number")
-      throw invalidArgument("options.retryDelay", "of type number", rawDelay);
+      throw fsInvalidArgType("options.retryDelay", "of type number", rawDelay);
     if (!Number.isInteger(rawDelay) || rawDelay < 0 || rawDelay > 2147483647)
-      throw outOfRange("options.retryDelay", ">= 0 && <= 2147483647", rawDelay);
+      throw fsOutOfRange(
+        "options.retryDelay",
+        ">= 0 && <= 2147483647",
+        rawDelay,
+      );
     retryDelay = rawDelay;
   }
   return { force, recursive, maxRetries, retryDelay };
+}
+
+export function performRmSync(
+  source: PathArgument,
+  validated: ValidatedRmOptions,
+): void {
+  const info = statPathSync("lstat", source, false, false);
+  if (info === undefined) {
+    if (validated.force) return;
+    checked(-ERR_ENOENT, "lstat", source);
+    return;
+  }
+  if (!info.isDirectory()) {
+    performUnlinkSync(source);
+    return;
+  }
+  if (!validated.recursive)
+    throw fsSystemError("ERR_FS_EISDIR", "Path is a directory", {
+      code: "EISDIR",
+      message: "is a directory",
+      path: source.text,
+      syscall: "rm",
+      errno: ERR_EISDIR,
+    });
+  interface RmFrame {
+    readonly source: PathArgument;
+    readonly bare: Uint8Array;
+    readonly entered: boolean;
+  }
+  const stack: RmFrame[] = [
+    { source, bare: source.bytes.subarray(0, -1), entered: false },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+    if (frame.entered) {
+      performRmdirSync(frame.source);
+      continue;
+    }
+    stack.push({ source: frame.source, bare: frame.bare, entered: true });
+    for (const child of scanPath(frame.source)) {
+      const childBytes = joinBytes(frame.bare, child.name);
+      const childArg = pathArgument(childBytes);
+      const childInfo = statPathSync("lstat", childArg, false, false);
+      if (childInfo === undefined) {
+        if (validated.force) continue;
+        checked(-ERR_ENOENT, "lstat", childArg);
+        return;
+      }
+      if (childInfo.isDirectory()) {
+        stack.push({
+          source: childArg,
+          bare: childBytes,
+          entered: false,
+        });
+      } else {
+        performUnlinkSync(childArg);
+      }
+    }
+  }
 }
 
 export function rmSync(
@@ -753,88 +1307,48 @@ export function rmSync(
 ): void {
   const source = pathArgument(path);
   const validated = validateRmOptions(options);
-  const info = lstatSync(path, { throwIfNoEntry: false });
-  if (info === undefined) {
-    if (validated.force) return;
-    checked(-c("ENOENT"), "lstat", source);
-    return;
-  }
-  if (!info.isDirectory()) {
-    unlinkSync(path);
-    return;
-  }
-  if (!validated.recursive)
-    throw fsSystemError("ERR_FS_EISDIR", "Path is a directory", {
-      code: "EISDIR",
-      message: "is a directory",
-      path: source.text,
-      syscall: "rm",
-      errno: c("EISDIR"),
-    });
-  interface RmFrame {
-    readonly target: PathLike;
-    readonly bare: Uint8Array;
-    readonly entered: boolean;
-  }
-  const stack: RmFrame[] = [
-    { target: path, bare: source.bytes.subarray(0, -1), entered: false },
-  ];
-  while (stack.length > 0) {
-    const frame = stack.pop();
-    if (frame === undefined) break;
-    if (frame.entered) {
-      rmdirSync(frame.target);
-      continue;
-    }
-    stack.push({ target: frame.target, bare: frame.bare, entered: true });
-    for (const child of scan(frame.target)) {
-      const childBytes = joinBytes(frame.bare, child.name);
-      const childInfo = lstatSync(childBytes, { throwIfNoEntry: false });
-      if (childInfo === undefined) {
-        if (validated.force) continue;
-        checked(-c("ENOENT"), "lstat", pathArgument(childBytes));
-        return;
-      }
-      if (childInfo.isDirectory()) {
-        stack.push({
-          target: childBytes,
-          bare: childBytes,
-          entered: false,
-        });
-      } else {
-        unlinkSync(childBytes);
-      }
-    }
-  }
+  performRmSync(source, validated);
 }
 
-function twoPaths(operation: string, path: PathLike, dest: PathLike): void {
-  const from = pathArgument(path);
-  const to = pathArgument(dest, "dest");
+export function performTwoPathsSync(
+  operation: string,
+  from: PathArgument,
+  to: PathArgument,
+): void {
   checked(call(operation, from.bytes, to.bytes), operation, from, to);
 }
+
 export function renameSync(oldPath: PathLike, newPath: PathLike): void {
-  twoPaths("rename", oldPath, newPath);
+  performTwoPathsSync(
+    "rename",
+    pathArgument(oldPath, "oldPath"),
+    pathArgument(newPath, "newPath"),
+  );
 }
+
 export function linkSync(existingPath: PathLike, newPath: PathLike): void {
-  twoPaths("link", existingPath, newPath);
+  performTwoPathsSync(
+    "link",
+    pathArgument(existingPath, "existingPath"),
+    pathArgument(newPath, "newPath"),
+  );
 }
+
 export function symlinkSync(
   target: PathLike,
   path: PathLike,
-  _type?: "file" | "dir" | "junction",
+  type?: "file" | "dir" | "junction" | null,
 ): void {
-  twoPaths("symlink", target, path);
+  const from = pathArgument(target, "target");
+  const to = pathArgument(path, "path");
+  validateSymlinkType(type);
+  performTwoPathsSync("symlink", from, to);
 }
-export function readlinkSync(
-  path: PathLike,
-  options?: string | { encoding?: string | null },
+
+export function performReadlinkSync(
+  source: PathArgument,
+  selected: string | undefined,
 ): string | Buffer {
-  const source = pathArgument(path);
-  const selected = encoding(
-    typeof options === "string" ? options : options?.encoding,
-    true,
-  );
   for (let size = 256; size <= 1048576; size *= 2) {
     const buffer = new Uint8Array(size);
     const count = checked(
@@ -845,23 +1359,27 @@ export function readlinkSync(
     if (count < size)
       return encoded(buffer.subarray(0, count), selected, "utf8");
   }
-  checked(-c("ENAMETOOLONG"), "readlink", source);
+  checked(-ERR_ENAMETOOLONG, "readlink", source);
   throw new Error("Invalid readlink result");
 }
 
-function realpath(
+export function readlinkSync(
   path: PathLike,
   options?: string | { encoding?: string | null },
 ): string | Buffer {
-  const input = pathArgument(path);
-  const selected = encoding(
-    typeof options === "string" ? options : options?.encoding,
-    true,
-  );
-  const absolute = input.text.startsWith("/")
-    ? input.text
-    : currentDirectory() + "/" + input.text;
-  if (input.text === "") checked(-c("ENOENT"), "realpath", input);
+  const source = pathArgument(path);
+  const settings = validateDirectoryOptions(options);
+  const selected = validateEncoding(settings.encoding, true);
+  return performReadlinkSync(source, selected);
+}
+
+export function performRealpathSync(
+  input: PathArgument,
+  selected: string | undefined,
+): string | Buffer {
+  if (input.text === "") checked(-ERR_ENOENT, "realpath", input);
+  // Node's JS realpath resolves '.' and '..' lexically before symlink walking.
+  const absolute = resolve(input.text);
   let pending = absolute.split("/");
   const resolved: string[] = [];
   let links = 0;
@@ -875,114 +1393,173 @@ function realpath(
     const next = "/" + [...resolved, part].join("/");
     const info = lstatSync(next);
     if (info?.isSymbolicLink() === true) {
-      if (++links > 40) checked(-c("ELOOP"), "realpath", input);
+      if (++links > 40) checked(-ERR_ELOOP, "realpath", input);
       const target = readlinkSync(next);
       if (typeof target !== "string") throw new Error("Invalid symbolic link");
       if (target.startsWith("/")) resolved.length = 0;
       pending = [...target.split("/"), ...pending];
     } else {
       if (pending.length > 0 && info?.isDirectory() !== true)
-        checked(-c("ENOTDIR"), "realpath", input);
+        checked(-ERR_ENOTDIR, "realpath", input);
       resolved.push(part);
     }
   }
-  return encoded(Buffer.from("/" + resolved.join("/")), selected, "utf8");
+  const finalPath = "/" + resolved.join("/");
+  if (selected === undefined || selected === "utf8" || selected === "utf-8")
+    return finalPath;
+  return encoded(Buffer.from(finalPath), selected, "utf8");
 }
+
+export function performRealpathNativeSync(
+  source: PathArgument,
+  selected: string | undefined,
+): string | Buffer {
+  const output = new Uint8Array(PATH_MAX);
+  checked(call("realpath", source.bytes, output), "realpath", source);
+  const end = output.indexOf(0);
+  return encoded(
+    output.subarray(0, end < 0 ? output.length : end),
+    selected,
+    "utf8",
+  );
+}
+
+function realpath(
+  path: PathLike,
+  options?: string | { encoding?: string | null },
+): string | Buffer {
+  const input = pathArgument(path);
+  const settings = validateDirectoryOptions(options);
+  const selected = validateEncoding(settings.encoding, true);
+  return performRealpathSync(input, selected);
+}
+
 export const realpathSync = Object.assign(realpath, {
   native(
     path: PathLike,
     options?: string | { encoding?: string | null },
   ): string | Buffer {
     const source = pathArgument(path);
-    const selected = encoding(
-      typeof options === "string" ? options : options?.encoding,
-      true,
-    );
-    const output = new Uint8Array(c("PATH_MAX"));
-    checked(call("realpath", source.bytes, output), "realpath", source);
-    const end = output.indexOf(0);
-    return encoded(
-      output.subarray(0, end < 0 ? output.length : end),
-      selected,
-      "utf8",
-    );
+    const settings = validateDirectoryOptions(options);
+    const selected = validateEncoding(settings.encoding, true);
+    return performRealpathNativeSync(source, selected);
   },
 });
 
+export function performChmodSync(
+  source: PathArgument,
+  permissions: number,
+): void {
+  checked(call("chmod", source.bytes, permissions), "chmod", source);
+}
+
 export function chmodSync(path: PathLike, permissions: string | number): void {
   const source = pathArgument(path);
-  checked(call("chmod", source.bytes, mode(permissions, 0)), "chmod", source);
+  const parsed = mode(permissions, undefined, "mode");
+  performChmodSync(source, parsed);
 }
+
+export function performFchmodSync(handle: number, permissions: number): void {
+  checked(call("fchmod", handle, permissions), "fchmod");
+}
+
 export function fchmodSync(handle: number, permissions: string | number): void {
-  checked(call("fchmod", fd(handle), mode(permissions, 0)), "fchmod");
+  const descriptor = fd(handle);
+  const parsed = mode(permissions, undefined, "mode");
+  performFchmodSync(descriptor, parsed);
 }
-function owner(value: number, key: string): number {
-  return integer(value, key, -1, 0xffffffff) === -1 ? 0xffffffff : value;
-}
-function ownership(
-  operation: string,
-  path: PathLike,
+
+export function performOwnershipSync(
+  operation: "chown" | "lchown",
+  source: PathArgument,
   uid: number,
   gid: number,
 ): void {
-  const source = pathArgument(path);
-  checked(
-    call(operation, source.bytes, owner(uid, "uid"), owner(gid, "gid")),
-    operation,
-    source,
-  );
+  checked(call(operation, source.bytes, uid, gid), operation, source);
 }
+
 export function chownSync(path: PathLike, uid: number, gid: number): void {
-  ownership("chown", path, uid, gid);
-}
-export function lchownSync(path: PathLike, uid: number, gid: number): void {
-  ownership("lchown", path, uid, gid);
-}
-export function fchownSync(handle: number, uid: number, gid: number): void {
-  checked(
-    call("fchown", fd(handle), owner(uid, "uid"), owner(gid, "gid")),
-    "fchown",
-  );
-}
-export type Time = Date | string | number;
-function seconds(value: Time, name: string): number {
-  const time =
-    value instanceof Date
-      ? value.getTime() / 1000
-      : typeof value === "string" && value.trim() !== ""
-        ? Number(value)
-        : value;
-  if (typeof time !== "number" || !Number.isFinite(time))
-    throw invalidArgument(name, "a Date or timestamp", value);
-  return time < 0 && !(value instanceof Date) ? Date.now() / 1000 : time;
-}
-function times(operation: string, path: PathLike, a: Time, m: Time): void {
-  const source = pathArgument(path);
-  checked(
-    call(operation, source.bytes, seconds(a, "atime"), seconds(m, "mtime")),
-    operation,
-    source,
-  );
-}
-export function utimesSync(path: PathLike, a: Time, m: Time): void {
-  times("utimes", path, a, m);
-}
-export function lutimesSync(path: PathLike, a: Time, m: Time): void {
-  times("lutimes", path, a, m);
-}
-export function futimesSync(handle: number, a: Time, m: Time): void {
-  checked(
-    call("futimes", fd(handle), seconds(a, "atime"), seconds(m, "mtime")),
-    "futimes",
+  performOwnershipSync(
+    "chown",
+    pathArgument(path),
+    validateOwner(uid, "uid"),
+    validateOwner(gid, "gid"),
   );
 }
 
-export function copyFileSync(src: PathLike, dest: PathLike, flags = 0): void {
-  const source = pathArgument(src);
-  const target = pathArgument(dest, "dest");
-  integer(flags, "mode", 0, 7);
+export function lchownSync(path: PathLike, uid: number, gid: number): void {
+  performOwnershipSync(
+    "lchown",
+    pathArgument(path),
+    validateOwner(uid, "uid"),
+    validateOwner(gid, "gid"),
+  );
+}
+
+export function performFchownSync(
+  handle: number,
+  uid: number,
+  gid: number,
+): void {
+  checked(call("fchown", handle, uid, gid), "fchown");
+}
+
+export function fchownSync(handle: number, uid: number, gid: number): void {
+  performFchownSync(
+    fd(handle),
+    validateOwner(uid, "uid"),
+    validateOwner(gid, "gid"),
+  );
+}
+
+export type Time = Date | string | number;
+
+export function performTimesSync(
+  operation: "utimes" | "lutimes",
+  source: PathArgument,
+  a: number,
+  m: number,
+): void {
+  checked(call(operation, source.bytes, a, m), operation, source);
+}
+
+export function utimesSync(path: PathLike, a: Time, m: Time): void {
+  performTimesSync(
+    "utimes",
+    pathArgument(path),
+    validateTimeSeconds(a, "atime"),
+    validateTimeSeconds(m, "mtime"),
+  );
+}
+
+export function lutimesSync(path: PathLike, a: Time, m: Time): void {
+  performTimesSync(
+    "lutimes",
+    pathArgument(path),
+    validateTimeSeconds(a, "atime"),
+    validateTimeSeconds(m, "mtime"),
+  );
+}
+
+export function performFutimesSync(handle: number, a: number, m: number): void {
+  checked(call("futimes", handle, a, m), "futimes");
+}
+
+export function futimesSync(handle: number, a: Time, m: Time): void {
+  performFutimesSync(
+    fd(handle),
+    validateTimeSeconds(a, "atime"),
+    validateTimeSeconds(m, "mtime"),
+  );
+}
+
+export function performCopyFileSync(
+  source: PathArgument,
+  target: PathArgument,
+  flags: number,
+): void {
   if ((flags & constants.COPYFILE_FICLONE_FORCE) !== 0)
-    checked(-c("ENOTSUP"), "copyfile", source, target);
+    checked(IS_DARWIN ? -ERR_ENOSYS : -ERR_ENOTSUP, "copyfile", source, target);
   const input = checked(
     call("open", source.bytes, constants.O_RDONLY, 0),
     "copyfile",
@@ -990,31 +1567,37 @@ export function copyFileSync(src: PathLike, dest: PathLike, flags = 0): void {
     target,
   );
   try {
-    const before = fstatSync(input, { bigint: true });
-    if (before.isDirectory()) checked(-c("EISDIR"), "copyfile", source, target);
-    const mode =
+    const before = fstatFdSync(input, true);
+    if (before.isDirectory())
+      checked(
+        IS_DARWIN ? -ERR_ENOTSUP : -ERR_EISDIR,
+        "copyfile",
+        source,
+        target,
+      );
+    const openMode =
       constants.O_WRONLY |
       constants.O_CREAT |
       ((flags & constants.COPYFILE_EXCL) !== 0 ? constants.O_EXCL : 0);
     const output = checked(
-      call("open", target.bytes, mode, Number(before.mode) & 0o777),
+      call("open", target.bytes, openMode, Number(before.mode) & 0o777),
       "copyfile",
       source,
       target,
     );
     try {
-      const after = fstatSync(output, { bigint: true });
+      const after = fstatFdSync(output, true);
       if (before.dev === after.dev && before.ino === after.ino) return;
-      ftruncateSync(output);
-      const buffer = new Uint8Array(65536);
+      performFtruncateSync(output, 0);
+      const buffer = Buffer.allocUnsafe(65536);
       for (;;) {
-        const count = readSync(input, buffer);
+        const count = checked(call("read", input, buffer, -1), "read");
         if (count === 0) break;
-        writeAll(output, buffer.subarray(0, count));
+        writeAllBytesSync(output, buffer.subarray(0, count));
       }
-      fchmodSync(output, Number(before.mode) & 0o777);
+      performFchmodSync(output, Number(before.mode) & 0o777);
     } finally {
-      closeSync(output);
+      performCloseSync(output);
     }
   } catch (error) {
     if (
@@ -1026,9 +1609,17 @@ export function copyFileSync(src: PathLike, dest: PathLike, flags = 0): void {
       checked(error.errno, "copyfile", source, target);
     throw error;
   } finally {
-    closeSync(input);
+    performCloseSync(input);
   }
 }
+
+export function copyFileSync(src: PathLike, dest: PathLike, flags = 0): void {
+  const source = pathArgument(src, "src");
+  const target = pathArgument(dest, "dest");
+  const parsedFlags = integer(flags, "mode", 0, 7);
+  performCopyFileSync(source, target, parsedFlags);
+}
+
 export interface CopyOptions {
   recursive?: boolean;
   dereference?: boolean;
@@ -1040,7 +1631,7 @@ export interface CopyOptions {
   filter?: (source: string, destination: string) => boolean | Promise<boolean>;
 }
 
-interface ValidatedCopyOptions {
+export interface ValidatedCopyOptions {
   readonly recursive: boolean;
   readonly dereference: boolean;
   readonly force: boolean;
@@ -1052,7 +1643,7 @@ interface ValidatedCopyOptions {
     ((source: string, destination: string) => unknown) | undefined;
 }
 
-function validateCopyOptions(options: unknown): ValidatedCopyOptions {
+export function validateCopyOptions(options: unknown): ValidatedCopyOptions {
   if (options === undefined)
     return {
       recursive: false,
@@ -1065,7 +1656,7 @@ function validateCopyOptions(options: unknown): ValidatedCopyOptions {
       filter: undefined,
     };
   if (options === null || typeof options !== "object" || Array.isArray(options))
-    throw invalidArgument("options", "of type object", options);
+    throw fsInvalidArgType("options", "of type object", options);
   const recursive = validateBooleanProperty(
     Reflect.get(options, "recursive"),
     "options.recursive",
@@ -1100,12 +1691,12 @@ function validateCopyOptions(options: unknown): ValidatedCopyOptions {
   let copyMode = 0;
   if (rawMode !== undefined) {
     if (typeof rawMode !== "number")
-      throw invalidArgument("options.mode", "of type number", rawMode);
+      throw fsInvalidArgType("options.mode", "of type number", rawMode);
     copyMode = integer(rawMode, "options.mode", 0, 7);
   }
   const rawFilter: unknown = Reflect.get(options, "filter");
   if (rawFilter !== undefined && typeof rawFilter !== "function")
-    throw invalidArgument("options.filter", "of type function", rawFilter);
+    throw fsInvalidArgType("options.filter", "of type function", rawFilter);
   const filter =
     typeof rawFilter === "function"
       ? (s: string, d: string): unknown =>
@@ -1148,7 +1739,7 @@ function cpErrorEexist(dest: string): Error {
     message: dest + " already exists",
     path: dest,
     syscall: "cp",
-    errno: c("EEXIST"),
+    errno: ERR_EEXIST,
     code: "EEXIST",
   });
 }
@@ -1159,7 +1750,7 @@ function cpErrorSame(src: string, asyncMode: boolean): Error {
       message: "src and dest cannot be the same",
       path: src,
       syscall: "cp",
-      errno: c("EINVAL"),
+      errno: ERR_EINVAL,
       code: "EINVAL",
     });
   return codedError(
@@ -1174,7 +1765,7 @@ function cpErrorSubdir(src: string, dest: string, asyncMode: boolean): Error {
       message: "cannot copy " + src + " to a subdirectory of self " + dest,
       path: dest,
       syscall: "cp",
-      errno: c("EINVAL"),
+      errno: ERR_EINVAL,
       code: "EINVAL",
     });
   return codedError(
@@ -1194,7 +1785,7 @@ function cpErrorIsDir(src: string, asyncMode: boolean): Error {
       message: src + " is a directory (not copied)",
       path: src,
       syscall: "cp",
-      errno: c("EISDIR"),
+      errno: ERR_EISDIR,
       code: "EISDIR",
     });
   return codedError(
@@ -1220,7 +1811,7 @@ function cpErrorDirToNonDir(
           "cannot overwrite non-directory " + dest + " with directory " + src,
         path: dest,
         syscall: "cp",
-        errno: c("EISDIR"),
+        errno: ERR_EISDIR,
         code: "EISDIR",
       },
     );
@@ -1246,7 +1837,7 @@ function cpErrorNonDirToDir(
           "cannot overwrite directory " + dest + " with non-directory " + src,
         path: dest,
         syscall: "cp",
-        errno: c("ENOTDIR"),
+        errno: ERR_ENOTDIR,
         code: "ENOTDIR",
       },
     );
@@ -1271,7 +1862,7 @@ function cpErrorSymlinkToSubdir(
         message: "cannot overwrite " + dest + " with " + src,
         path: dest,
         syscall: "cp",
-        errno: c("EINVAL"),
+        errno: ERR_EINVAL,
         code: "EINVAL",
       },
     );
@@ -1292,7 +1883,7 @@ function cpErrorSpecial(
         message: "cannot copy a FIFO pipe: " + dest,
         path: dest,
         syscall: "cp",
-        errno: c("EINVAL"),
+        errno: ERR_EINVAL,
         code: "EINVAL",
       });
     return codedError(
@@ -1306,7 +1897,7 @@ function cpErrorSpecial(
         message: "cannot copy a socket file: " + dest,
         path: dest,
         syscall: "cp",
-        errno: c("EINVAL"),
+        errno: ERR_EINVAL,
         code: "EINVAL",
       });
     return codedError(
@@ -1322,7 +1913,7 @@ function cpErrorSpecial(
         message: "cannot copy " + dest,
         path: dest,
         syscall: "cp",
-        errno: c("EINVAL"),
+        errno: ERR_EINVAL,
         code: "EINVAL",
       },
     );
@@ -1368,7 +1959,7 @@ function checkCpPaths(
   const srcStat = statForCp(src, options.dereference, true);
   if (srcStat === undefined)
     checked(
-      -c("ENOENT"),
+      -ERR_ENOENT,
       options.dereference ? "stat" : "lstat",
       pathArgument(src),
     );
@@ -1517,7 +2108,7 @@ export function cpSync(
   dest: PathLike,
   options?: CopyOptions,
 ): void {
-  const source = pathArgument(src).text;
+  const source = pathArgument(src, "src").text;
   const destination = pathArgument(dest, "dest").text;
   const validated = validateCopyOptions(options);
   if (
@@ -1593,9 +2184,17 @@ export async function cpAsync(
   dest: PathLike,
   options?: CopyOptions,
 ): Promise<void> {
-  const source = pathArgument(src).text;
+  const source = pathArgument(src, "src").text;
   const destination = pathArgument(dest, "dest").text;
   const validated = validateCopyOptions(options);
+  return performCpAsync(source, destination, validated);
+}
+
+export async function performCpAsync(
+  source: string,
+  destination: string,
+  validated: ValidatedCopyOptions,
+): Promise<void> {
   if (validated.filter !== undefined) {
     const include = await validated.filter(source, destination);
     if (!include) return;
@@ -1610,6 +2209,8 @@ export async function cpAsync(
   });
   await copyEntryAsync(srcStat, destStat, source, destination, validated);
 }
+
+export { validateStatOptions, statPathSync, fstatFdSync, statfsPathSync };
 
 export default {
   constants,
