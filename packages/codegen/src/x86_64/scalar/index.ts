@@ -10808,7 +10808,7 @@ export function emitModule(
           currentFusion.test === opId &&
           currentFusion.access !== opId
         )
-          break;
+          continue;
         if (
           index === lastIndex &&
           term.kind === "branch" &&

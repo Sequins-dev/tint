@@ -2177,7 +2177,10 @@ function fusedPropertyAccessImage(): Uint8Array {
   f.ir.at(miss2);
   f.ir.end({ ...span, kind: "return", value: f.constant(2) });
 
-  // 3. Fused property-load hit again (reads 25), then miss on wrong shape!
+  // 3. Fused property-load hit again (reads 25) with a trailing store AFTER
+  // the skipped `general-is` absent test in the same block, then miss on wrong
+  // shape. Storing after the test verifies the emitter continues past the
+  // skipped test instead of breaking out of the block loop.
   f.ir.at(hit2);
   const hit3 = f.ir.block();
   const miss3 = f.ir.block();
@@ -2198,7 +2201,6 @@ function fusedPropertyAccessImage(): Uint8Array {
     epochRecord: 3,
     epochField: 0,
   });
-  f.ir.save(resSlot, loaded2);
   const abs2 = f.ir.next();
   f.ir.emit({
     ...span,
@@ -2207,6 +2209,7 @@ function fusedPropertyAccessImage(): Uint8Array {
     type: "absent",
     value: loaded2,
   });
+  f.ir.save(resSlot, loaded2);
   f.branch(abs2, miss3, hit3);
 
   f.ir.at(miss3);
