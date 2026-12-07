@@ -1129,7 +1129,8 @@ export function createTextDecoderState(
   ignoreBOM: boolean = false,
 ): TextDecoderState {
   const state = tryCreateTextDecoderState(label, fatal, ignoreBOM);
-  if (state === undefined) throw new RangeError("Unsupported encoding label");
+  if (state === undefined)
+    throw new RangeError('The "' + label + '" encoding is not supported');
   return state;
 }
 
@@ -1180,7 +1181,10 @@ export function createNativeTextDecoder(
     ): string => {
       const stream = decodeOptions?.stream ?? false;
       const value = decodeTextWithState(state, input, stream);
-      if (value === undefined) throw new TypeError("Invalid encoded text");
+      if (value === undefined)
+        throw new TypeError(
+          "The encoded data was not valid for encoding " + state.encoding,
+        );
       return value;
     },
   };

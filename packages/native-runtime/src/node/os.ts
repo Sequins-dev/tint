@@ -8,7 +8,55 @@
  *
  * `userInfo` takes no options (Node's `encoding` option re-encodes each string). */
 
-import { systemError, type NativeSystemError } from "./errors.ts";
+import {
+  codedRangeError,
+  systemError,
+  type NativeCodedRangeError,
+  type NativeSystemError,
+} from "./errors.ts";
+import { codedTypeError, type NativeCodedTypeError } from "./type-error.ts";
+
+/** `os.cpus()` per-CPU tick times in milliseconds. */
+export interface CpuTimes {
+  user: number;
+  nice: number;
+  sys: number;
+  idle: number;
+  irq: number;
+}
+/** One entry of `os.cpus()`, in Node's property order. */
+export interface CpuInfo {
+  model: string;
+  speed: number;
+  times: CpuTimes;
+}
+/** Flat typed-to-general snapshot for one CPU entry. */
+export interface CpuSnapshot {
+  readonly model: string;
+  readonly speed: number;
+  readonly user: number;
+  readonly nice: number;
+  readonly sys: number;
+  readonly idle: number;
+  readonly irq: number;
+}
+export interface OsPriorityConstants {
+  readonly PRIORITY_LOW: number;
+  readonly PRIORITY_BELOW_NORMAL: number;
+  readonly PRIORITY_NORMAL: number;
+  readonly PRIORITY_ABOVE_NORMAL: number;
+  readonly PRIORITY_HIGH: number;
+  readonly PRIORITY_HIGHEST: number;
+}
+export const priorityConstants: OsPriorityConstants = {
+  PRIORITY_LOW: 19,
+  PRIORITY_BELOW_NORMAL: 10,
+  PRIORITY_NORMAL: 0,
+  PRIORITY_ABOVE_NORMAL: -7,
+  PRIORITY_HIGH: -14,
+  PRIORITY_HIGHEST: -20,
+};
+export const uvUdpReuseAddr = 4;
 
 /** `os.userInfo()`'s result, in Node's property order. */
 export interface UserInfo {
@@ -212,6 +260,172 @@ export function passwdError(status: number, linux: boolean): NativeSystemError {
   const errno = status === 0 ? 2 : status;
   const info = uvErrno(errno, linux);
   return systemError("uv_os_get_passwd", -errno, info.code, info.description);
+}
+export function prioritySystemError(
+  syscall: string,
+  errno: number,
+  linux: boolean,
+): NativeSystemError {
+  const info = uvErrno(errno, linux);
+  return systemError(syscall, -errno, info.code, info.description);
+}
+export function osInvalidArgType(
+  name: string,
+  expected: string,
+  received: string,
+): NativeCodedTypeError {
+  return codedTypeError(
+    'The "' +
+      name +
+      '" argument must be ' +
+      expected +
+      ". Received " +
+      received,
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+export function osOutOfRange(
+  name: string,
+  range: string,
+  received: string,
+): NativeCodedRangeError {
+  return codedRangeError(
+    'The value of "' +
+      name +
+      '" is out of range. It must be ' +
+      range +
+      ". Received " +
+      received,
+    "ERR_OUT_OF_RANGE",
+  );
+}
+export function describeOsArg(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") return "type string ('" + value + "')";
+  if (typeof value === "number")
+    return (
+      "type number (" +
+      (value === 0 && 1 / value === -Infinity ? "-0" : String(value)) +
+      ")"
+    );
+  if (typeof value === "boolean") return "type boolean (" + String(value) + ")";
+  if (typeof value === "bigint") return "type bigint (" + String(value) + "n)";
+  if (typeof value === "symbol") return "type symbol (" + String(value) + ")";
+  if (typeof value === "function") return "type function";
+  return "an instance of Object";
+}
+export function normalizeTmpdir(
+  tmpdirEnv: string,
+  tmpEnv: string,
+  tempEnv: string,
+): string {
+  const raw =
+    tmpdirEnv.length > 0
+      ? tmpdirEnv
+      : tmpEnv.length > 0
+        ? tmpEnv
+        : tempEnv.length > 0
+          ? tempEnv
+          : "/tmp";
+  return raw.length > 1 && raw.endsWith("/")
+    ? raw.slice(0, raw.length - 1)
+    : raw;
+}
+export function readU32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset] ?? 0) +
+    (bytes[offset + 1] ?? 0) * 256 +
+    (bytes[offset + 2] ?? 0) * 65536 +
+    (bytes[offset + 3] ?? 0) * 16777216
+  );
+}
+export function readI32LE(bytes: Uint8Array, offset: number): number {
+  const u = readU32LE(bytes, offset);
+  return u >= 2147483648 ? u - 4294967296 : u;
+}
+export function readU64LE(bytes: Uint8Array, offset: number): number {
+  return readU32LE(bytes, offset) + readU32LE(bytes, offset + 4) * 4294967296;
+}
+export function writeU32LE(
+  bytes: Uint8Array,
+  offset: number,
+  value: number,
+): void {
+  const v = value >>> 0;
+  bytes[offset] = v & 255;
+  bytes[offset + 1] = (v >>> 8) & 255;
+  bytes[offset + 2] = (v >>> 16) & 255;
+  bytes[offset + 3] = (v >>> 24) & 255;
+}
+export function writeU64LE(
+  bytes: Uint8Array,
+  offset: number,
+  value: number,
+): void {
+  const low = value % 4294967296;
+  const high = Math.floor(value / 4294967296);
+  writeU32LE(bytes, offset, low);
+  writeU32LE(bytes, offset + 4, high);
+}
+export function decodeCStringBytes(
+  bytes: Uint8Array,
+  offset: number,
+  maxLen: number,
+): string {
+  let end = offset;
+  const limit = Math.min(bytes.length, offset + maxLen);
+  while (end < limit && (bytes[end] ?? 0) !== 0) end++;
+  return new TextDecoder("utf-8").decode(bytes.subarray(offset, end));
+}
+export function parseUnsignedDecimal(text: string): number {
+  let start = 0;
+  while (start < text.length) {
+    const ch = text.charCodeAt(start);
+    if (ch !== 32 && ch !== 9) break;
+    start++;
+  }
+  let value = 0;
+  let count = 0;
+  for (let i = start; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch < 48 || ch > 57) break;
+    value = value * 10 + (ch - 48);
+    count++;
+  }
+  return count === 0 ? 0 : value;
+}
+export function parseProcMemInfoBytes(text: string, key: string): number {
+  const prefix = key + ":";
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line !== undefined && line.startsWith(prefix)) {
+      return parseUnsignedDecimal(line.slice(prefix.length)) * 1024;
+    }
+  }
+  return 0;
+}
+export function parseProcUptimeSeconds(text: string): number {
+  let end = 0;
+  while (end < text.length) {
+    const ch = text.charCodeAt(end);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) break;
+    end++;
+  }
+  const value = Number(text.slice(0, end));
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+export function countSetBits(bytes: Uint8Array): number {
+  let count = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    let b = bytes[i] ?? 0;
+    while (b !== 0) {
+      b &= b - 1;
+      count++;
+    }
+  }
+  return count;
 }
 const hexDigits = "0123456789abcdef";
 function hex(value: number): string {

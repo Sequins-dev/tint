@@ -15,7 +15,13 @@ import {
   bufferStorageByteLength,
   type BufferStorage,
 } from "./buffer-storage.ts";
-import { createRuntimeError, type ErrorRealm } from "./errors.ts";
+import { bigIntToString, viewBigIntValue } from "./bigints.ts";
+import { isCallableObject } from "./call.ts";
+import {
+  createCodedRuntimeError,
+  createRuntimeError,
+  type ErrorRealm,
+} from "./errors.ts";
 import { stringValueOrThrow } from "./fused-results.ts";
 import {
   builtinAccessor,
@@ -34,7 +40,11 @@ import {
   type ObjectHooks,
   type OrdinaryObject,
 } from "./operations.ts";
-import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
+import {
+  viewSymbolValue,
+  wellKnownSymbol,
+  type ScriptPropertyKey,
+} from "./symbols.ts";
 import { createTypedArrayView } from "./typed-array-data.ts";
 import { scriptBoolean, viewObjectValue } from "./values.ts";
 
@@ -78,18 +88,91 @@ export function installTextEncodingIntrinsics(
   function property(object: RealmObject, key: ScriptPropertyKey): unknown {
     return getProperty<ScriptPropertyKey, unknown>(object, key, object, hooks);
   }
+  function codedError(
+    kind: string,
+    code: string,
+    message: string,
+  ): RealmObject {
+    return createCodedRuntimeError(
+      realm,
+      hooks,
+      kind,
+      message,
+      code,
+      undefined,
+      false,
+    );
+  }
+  function plainError(kind: string, message: string): RealmObject {
+    const error = createRuntimeError(realm, kind);
+    builtinProperty(error, "message", message, true, true, hooks);
+    return error;
+  }
+  function describeReceived(value: unknown): string {
+    if (value === null) return "null";
+    if (value === undefined) return "undefined";
+    if (typeof value === "boolean")
+      return "type boolean (" + String(value) + ")";
+    if (typeof value === "number")
+      return (
+        "type number (" +
+        (value === 0 && 1 / value === -Infinity ? "-0" : String(value)) +
+        ")"
+      );
+    if (typeof value === "string") {
+      const sample = value.length > 25 ? value.slice(0, 25) + "..." : value;
+      const quote = sample.includes("'") && !sample.includes('"') ? '"' : "'";
+      return "type string (" + quote + sample + quote + ")";
+    }
+    const symbol = viewSymbolValue(value);
+    if (symbol !== undefined)
+      return "type symbol (Symbol(" + (symbol.description ?? "") + "))";
+    const big = viewBigIntValue(value);
+    if (big !== undefined)
+      return "type bigint (" + (bigIntToString(big, 10) ?? "0") + "n)";
+    const object = viewObjectValue(value, global);
+    if (object !== undefined) {
+      if (isCallableObject<ScriptPropertyKey, unknown>(object)) {
+        const fnName = property(object, "name");
+        return "function " + (typeof fnName === "string" ? fnName : "");
+      }
+      if (object.prototype === undefined) return "[Object: null prototype] {}";
+      const ctor = viewObjectValue(property(object, "constructor"), global);
+      if (ctor !== undefined) {
+        const ctorName = property(ctor, "name");
+        if (typeof ctorName === "string" && ctorName.length > 0)
+          return "an instance of " + ctorName;
+      }
+      return "an instance of Object";
+    }
+    return "type " + typeof value;
+  }
   function objectOf(value: unknown): RealmObject {
     const object = viewObjectValue(value, global);
     if (object === undefined) throw createRuntimeError(realm, "type");
     return object;
   }
-  function option(value: unknown, key: string): boolean {
+  function optionsObject(value: unknown): RealmObject | undefined {
+    if (value === undefined || value === null) return undefined;
     const object = viewObjectValue(value, global);
-    return object !== undefined && scriptBoolean(property(object, key), global);
+    if (object === undefined)
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "options" argument must be of type object. Received ' +
+          describeReceived(value),
+      );
+    return object;
   }
   function inputBytes(value: unknown): Uint8Array {
     if (value === undefined) return emptyBytes;
-    const object = objectOf(value);
+    const object = viewObjectValue(value, global);
+    if (object === undefined)
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.',
+      );
     const range = projectArrayBufferViewRange(object, "seq-cst");
     if (range !== undefined)
       return copyBytes(
@@ -101,7 +184,12 @@ export function installTextEncodingIntrinsics(
     const slots = exoticSlots(object);
     const storage =
       slots.internalArrayBufferData ?? slots.internalSharedArrayBufferData;
-    if (storage === undefined) throw createRuntimeError(realm, "type");
+    if (storage === undefined)
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.',
+      );
     const length = bufferStorageByteLength(storage) ?? 0;
     return copyBytes(storage, 0, length, emptyBytes);
   }
@@ -116,7 +204,10 @@ export function installTextEncodingIntrinsics(
     >(
       realm.functionPrototype,
       (_receiver, _args): unknown => {
-        throw createRuntimeError(realm, "type");
+        throw plainError(
+          "type",
+          "Class constructor " + name + " cannot be invoked without 'new'",
+        );
       },
       (args, newTarget): unknown => {
         const parent =
@@ -173,20 +264,45 @@ export function installTextEncodingIntrinsics(
     );
   }
   function encoder(receiver: unknown): void {
-    if (!exoticSlots(objectOf(receiver)).internalTextEncoder)
-      throw createRuntimeError(realm, "type");
+    const object = viewObjectValue(receiver, global);
+    if (object === undefined || !exoticSlots(object).internalTextEncoder)
+      throw plainError(
+        "type",
+        "Receiver must be an instance of class TextEncoder",
+      );
   }
   function decoder(receiver: unknown): TextDecoderState {
-    const state = exoticSlots(objectOf(receiver)).internalTextDecoder;
-    if (state === undefined) throw createRuntimeError(realm, "type");
+    const object = viewObjectValue(receiver, global);
+    const state =
+      object === undefined
+        ? undefined
+        : exoticSlots(object).internalTextDecoder;
+    if (state === undefined)
+      throw codedError(
+        "type",
+        "ERR_INVALID_THIS",
+        'Value of "this" must be of type TextDecoder',
+      );
     return state;
   }
   function destination(value: unknown): ArrayBufferViewRange {
-    const object = objectOf(value);
+    const object = viewObjectValue(value, global);
+    if (object === undefined)
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "dest" argument must be an instance of Uint8Array. Received ' +
+          describeReceived(value),
+      );
     const data = exoticSlots(object).internalTypedArrayData;
     const range = projectArrayBufferViewRange(object);
     if (data?.kind !== "Uint8" || range === undefined || !range.writable)
-      throw createRuntimeError(realm, "type");
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "dest" argument must be an instance of Uint8Array. Received ' +
+          describeReceived(value),
+      );
     return range;
   }
   const encodePrototype = createObject<ScriptPropertyKey, unknown>(
@@ -223,8 +339,15 @@ export function installTextEncodingIntrinsics(
   });
   method(encodePrototype, "encodeInto", 2, (receiver, args): unknown => {
     encoder(receiver);
-    if (args.length < 2) throw createRuntimeError(realm, "type");
-    const text = stringValueOrThrow(args[0], hooks, realm);
+    const src = args[0];
+    if (typeof src !== "string")
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "src" argument must be of type string. Received ' +
+          describeReceived(src),
+      );
+    const text = src;
     const range = destination(args[1]);
     const target = range.bytes;
     const bytes =
@@ -297,29 +420,37 @@ export function installTextEncodingIntrinsics(
   );
   method(decodePrototype, "decode", 0, (receiver, args): unknown => {
     const state = decoder(receiver);
-    const opt = args[1];
-    const stream = opt !== undefined && option(opt, "stream");
     const bytes = inputBytes(args[0]);
+    const optObj = optionsObject(args[1]);
+    const stream =
+      optObj !== undefined && scriptBoolean(property(optObj, "stream"), global);
     const text = decodeTextWithState(state, bytes, stream);
-    if (text === undefined) throw createRuntimeError(realm, "type");
+    if (text === undefined)
+      throw codedError(
+        "type",
+        "ERR_ENCODING_INVALID_ENCODED_DATA",
+        "The encoded data was not valid for encoding " + state.encoding,
+      );
     return text;
   });
   construct("TextDecoder", decodePrototype, (object, args): void => {
     const label = args[0];
     const name =
       label === undefined ? "utf-8" : stringValueOrThrow(label, hooks, realm);
-    const opt = args[1];
+    const optObj = optionsObject(args[1]);
     let fatal = false;
     let ignoreBOM = false;
-    if (opt !== undefined) {
-      const optObj = viewObjectValue(opt, global);
-      if (optObj !== undefined) {
-        fatal = scriptBoolean(property(optObj, "fatal"), global);
-        ignoreBOM = scriptBoolean(property(optObj, "ignoreBOM"), global);
-      }
+    if (optObj !== undefined) {
+      fatal = scriptBoolean(property(optObj, "fatal"), global);
+      ignoreBOM = scriptBoolean(property(optObj, "ignoreBOM"), global);
     }
     const state = tryCreateTextDecoderState(name, fatal, ignoreBOM);
-    if (state === undefined) throw createRuntimeError(realm, "range");
+    if (state === undefined)
+      throw codedError(
+        "range",
+        "ERR_ENCODING_NOT_SUPPORTED",
+        'The "' + name + '" encoding is not supported',
+      );
     ensureExoticSlots(object).internalTextDecoder = state;
   });
 }
