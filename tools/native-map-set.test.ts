@@ -447,6 +447,67 @@ function numberLists(): void {
     mix(popped === undefined ? 69 : popped);
   }
 }
+function nestedAndNullableCollections(): void {
+  const nullableMap = new Map<number, string | null>();
+  for (let i = 0; i < 600; i++)
+    nullableMap.set(i, i % 5 === 0 ? null : key(i));
+  mix(nullableMap.size);
+  churn(1500);
+  // Delete past 1/4 capacity to exercise shrinking and live-cursor resync.
+  let steps = 0;
+  for (const [k, v] of nullableMap) {
+    steps++;
+    mix(k);
+    if (v === null) mix(701);
+    else text(v);
+    if (steps === 5) {
+      for (let i = 10; i < 520; i++) nullableMap.delete(i);
+      nullableMap.set(42, "readded");
+      nullableMap.set(43, null);
+      churn(1000);
+    }
+  }
+  mix(steps);
+  mix(nullableMap.size);
+  // Nested Map<number, Map<number, number>> and Map<string, Set<Item>>.
+  const nested = new Map<number, Map<number, number>>();
+  for (let i = 0; i < 120; i++) {
+    const inner = new Map<number, number>();
+    inner.set(i, i * 3 + 1);
+    inner.set(i + 1000, i * 5 + 2);
+    nested.set(i, inner);
+  }
+  churn(1500);
+  for (let i = 0; i < 100; i++) nested.delete(i);
+  mix(nested.size);
+  for (const [k, inner] of nested) {
+    mix(k);
+    mix(inner.get(k) ?? -1);
+    mix(inner.get(k + 1000) ?? -1);
+  }
+  const byTag = new Map<string, Set<Item>>();
+  for (let i = 0; i < 60; i++) {
+    const s = new Set<Item>();
+    s.add({ value: i });
+    s.add({ value: i + 100 });
+    byTag.set(key(i), s);
+  }
+  churn(1500);
+  for (const [tag, s] of byTag) {
+    text(tag);
+    for (const item of s) mix(item.value);
+  }
+  const nullableSet = new Set<string | null>();
+  for (let i = 0; i < 400; i++) nullableSet.add(i === 17 ? null : key(i));
+  for (let i = 0; i < 360; i++) nullableSet.delete(key(i));
+  nullableSet.add(null);
+  churn(1000);
+  mix(nullableSet.size);
+  for (const entry of nullableSet) {
+    if (entry === null) mix(809);
+    else text(entry);
+  }
+}
 export function checksum(): number {
   total = 0;
   numberLists();
@@ -460,6 +521,7 @@ export function checksum(): number {
   objectMaps();
   bigIntMapsAndSets();
   mixedUnknownMaps();
+  nestedAndNullableCollections();
   return total;
 }
 `;

@@ -10,18 +10,12 @@ test("cloning visits each live member once and owns independent links", () => {
   for (let i = 0; i < 128; i++) runtime.addSet(source, i);
   runtime.deleteSet(source, 40);
   runtime.addSet(source, 40);
-  let reads = 0;
-  for (let entry = source.head; entry !== undefined; entry = entry.next) {
-    const value = entry.value;
-    Object.defineProperty(entry, "value", {
-      get: () => {
-        reads++;
-        return value;
-      },
-    });
-  }
   const copy = runtime.cloneSet(source);
-  assert.equal(reads, source.size);
+  assert.equal(copy.size, source.size);
+  assert.equal(copy.length, source.size);
+  assert.notEqual(copy.members, source.members);
+  assert.notEqual(copy.chains, source.chains);
+  assert.notEqual(copy.buckets, source.buckets);
   const expected = [...Array(128).keys()].filter((n) => n !== 40).concat(40);
   const values: number[] = [];
   const cursor = runtime.createSetCursor(copy);

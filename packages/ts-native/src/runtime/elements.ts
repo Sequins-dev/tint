@@ -29,9 +29,20 @@ export function supportsCompactMapValue(
       t.kind === "boolean" ||
       t.kind === "bigint" ||
       t.kind === "undefined" ||
+      t.kind === "null" ||
       t.kind === "literal" ||
       t.kind === "object" ||
       t.kind === "function" ||
+      t.kind === "set" ||
+      t.kind === "map" ||
+      t.kind === "Error" ||
+      t.kind === "TypeError" ||
+      t.kind === "RangeError" ||
+      t.kind === "ArrayBuffer" ||
+      t.kind === "SharedArrayBuffer" ||
+      t.kind === "DataView" ||
+      t.kind === "realm-callable" ||
+      t.kind === "dynamic-result" ||
       isNativeTypedArrayKind(t.kind)
     )
       return true;
@@ -39,10 +50,6 @@ export function supportsCompactMapValue(
     path.add(id);
     if (t.kind === "array")
       return t.realmArray !== true && check(t.element, path);
-    if (t.kind === "set") {
-      const element = types[t.element];
-      return element?.kind === "number" || element?.kind === "string";
-    }
     if (t.kind === "union") {
       if (t.members.length === 0) return false;
       for (const m of t.members)

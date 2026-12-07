@@ -104,7 +104,7 @@ test("cursor state distinguishes stored undefined and bounds sequence exhaustion
   assert.equal(runtime.readSetCursor(cursor), undefined);
   assert.equal(runtime.advanceSetCursor(cursor), false);
   assert.equal(cursor.set, undefined);
-  assert.equal(cursor.current, undefined);
+  assert.equal(cursor.hasCurrent, false);
   // Seed the internal counter to exercise the otherwise impractical resource boundary.
   set.order = Number.MAX_SAFE_INTEGER;
   assert.equal(runtime.addSet(set, undefined), false);
@@ -114,30 +114,61 @@ test("cursor state distinguishes stored undefined and bounds sequence exhaustion
     (error) => error === "SET_ORDER_LIMIT",
   );
   assert.equal(set.size, 0);
-  assert.equal(set.head, undefined);
+  assert.equal(set.members, undefined);
 });
 
-test("unchanged insertion-order traversal performs linear entry work", () => {
+test("unchanged insertion-order traversal performs linear entry work without orders array", () => {
   const count = 512,
     set = runtime.createSet<number>();
   for (let i = 0; i < count; i++) runtime.addSet(set, i);
-  let reads = 0,
-    entry = set.head;
-  while (entry !== undefined) {
-    const order = entry.order;
-    Object.defineProperty(entry, "order", {
-      get() {
-        reads++;
-        return order;
-      },
-    });
-    entry = entry.next;
-  }
+  assert.equal(set.orders, undefined);
+  assert.equal(set.compactions, 0);
   const cursor = runtime.createSetCursor(set);
   for (let i = 0; i < count; i++) {
     assert.ok(runtime.advanceSetCursor(cursor));
     assert.equal(runtime.readSetCursor(cursor), i);
+    assert.equal(cursor.index, i + 1);
   }
   assert.equal(runtime.advanceSetCursor(cursor), false);
-  assert.ok(reads <= count * 3, `traversal read ${reads} sequence numbers`);
+});
+
+test("set deletions shrink buckets below quarter load and preserve live cursors", () => {
+  const set = runtime.createSet<number>();
+  const expected = new Set<number>();
+  for (let i = 0; i < 1024; i++) {
+    runtime.addSet(set, i);
+    expected.add(i);
+  }
+  const peakBuckets = set.buckets?.length ?? 0;
+  const peakChains = set.chains?.length ?? 0;
+  assert.ok(peakBuckets >= 512);
+  assert.ok(peakChains >= 1024);
+  const cursor = runtime.createSetCursor(set);
+  const iter = expected.values();
+  for (let i = 0; i < 10; i++) {
+    assert.equal(runtime.advanceSetCursor(cursor), true);
+    const want = iter.next();
+    assert.equal(want.done, false);
+    assert.equal(runtime.readSetCursor(cursor), want.value);
+  }
+  for (let i = 20; i < 940; i++) {
+    assert.equal(runtime.deleteSet(set, i), true);
+    expected.delete(i);
+  }
+  assert.ok((set.buckets?.length ?? 0) < peakBuckets);
+  assert.ok((set.chains?.length ?? 0) < peakChains);
+  runtime.addSet(set, 50);
+  expected.add(50);
+  while (true) {
+    const want = iter.next();
+    const ok = runtime.advanceSetCursor(cursor);
+    assert.equal(ok, !want.done);
+    if (!ok) break;
+    assert.equal(runtime.readSetCursor(cursor), want.value);
+  }
+  for (const v of [...expected]) assert.equal(runtime.deleteSet(set, v), true);
+  assert.equal(runtime.sizeSet(set), 0);
+  assert.equal(set.buckets, undefined);
+  assert.equal(set.chains, undefined);
+  assert.equal(set.members, undefined);
 });

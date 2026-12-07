@@ -20,9 +20,9 @@ interface StoredUndefined<T> {
 
 export interface CompactMap<K, V> {
   /** Dense insertion-order keys; allocated lazily on first insertion. */
-  entryKeys: K[] | undefined;
+  entryKeys: (K | undefined)[] | undefined;
   /** Parallel insertion-order values; length always equals `length`. */
-  entryValues: V[] | undefined;
+  entryValues: (V | undefined)[] | undefined;
   /** Mixed hashes per entry; `removedHash` marks a deleted entry. */
   hashes: Uint32Array | undefined;
   /** Open-addressed table: 0 empty, 0xffffffff deleted, entry + 1 live. */
@@ -73,7 +73,7 @@ function keyHash<K>(key: K): number {
 }
 
 function readKeyAt<K>(
-  keys: K[],
+  keys: (K | undefined)[],
   index: number,
   undefinedKey: StoredUndefined<K> | undefined,
 ): K {
@@ -84,7 +84,7 @@ function readKeyAt<K>(
 }
 
 function readValueAt<V>(
-  values: V[],
+  values: (V | undefined)[],
   index: number,
   undefinedValue: StoredUndefined<V> | undefined,
 ): V {
@@ -95,7 +95,7 @@ function readValueAt<V>(
 }
 
 function sameKeySlow<K>(
-  keys: K[],
+  keys: (K | undefined)[],
   entry: number,
   key: K,
   undefKey: StoredUndefined<K> | undefined,
@@ -209,7 +209,7 @@ function rebuild<K, V>(map: CompactMap<K, V>, capacity: number): void {
       break;
     }
   }
-  if (map.size === length) {
+  if (map.size === length && oldHashes.length <= nextCapacity) {
     const epoch = rehash ? gcEpoch() : map.hashEpoch;
     if (rehash) {
       for (let entry = 0; entry < length; entry++) {
@@ -242,8 +242,8 @@ function rebuild<K, V>(map: CompactMap<K, V>, capacity: number): void {
     map.hashEpoch = epoch;
     return;
   }
-  const nextKeys: K[] = [],
-    nextValues: V[] = [],
+  const nextKeys: (K | undefined)[] = [],
+    nextValues: (V | undefined)[] = [],
     nextOrders = new Float64Array(nextCapacity),
     baseOrder = map.baseOrder;
   const epoch = rehash ? gcEpoch() : map.hashEpoch;
@@ -561,10 +561,17 @@ export function deleteMap<K, V>(map: CompactMap<K, V>, key: K): boolean {
           map.fastLimit = 0;
           slots[at] = deletedSlot;
           hashes[entry] = removedHash;
+          if (typeof key !== "number") keys[entry] = undefined;
+          const values = map.entryValues;
+          if (values !== undefined && typeof values[entry] !== "number")
+            values[entry] = undefined;
           map.size = map.size - 1;
           if (map.size === 0) {
             clearMap<K, V>(map);
-          } else if (map.size * 4 < map.length && map.length > initialSlots) {
+          } else if (
+            map.size * 4 < capacity >>> 1 &&
+            capacity > initialSlots * 2
+          ) {
             let nextCapacity = initialSlots;
             while (nextCapacity < map.size * 4) nextCapacity *= 2;
             rebuild<K, V>(map, nextCapacity);

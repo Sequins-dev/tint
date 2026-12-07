@@ -52,7 +52,7 @@ test("map cursors match live JavaScript iteration across deletion, reinsertion a
   put("after exhaustion", 4);
   next();
   assert.equal(cursor.map, undefined);
-  assert.equal(cursor.current, undefined);
+  assert.equal(cursor.hasCurrent, false);
   assert.throws(() => readMapCursorKey(cursor));
   assert.throws(() => readMapCursorValue(cursor));
 });
@@ -134,30 +134,72 @@ test("deterministic map mutations match JavaScript Map", () => {
   }
 });
 
-test("unchanged map traversal performs linear entry work", () => {
+test("unchanged map traversal performs linear entry work without orders array", () => {
   const count = 512,
     map = createMap<number, number>();
   for (let index = 0; index < count; index++) setMap(map, index, index * 2);
-  let reads = 0,
-    entry = map.head;
-  while (entry !== undefined) {
-    const order = entry.order;
-    Object.defineProperty(entry, "order", {
-      get() {
-        reads++;
-        return order;
-      },
-    });
-    entry = entry.next;
-  }
+  assert.equal(map.orders, undefined);
+  assert.equal(map.compactions, 0);
   const cursor = createMapCursor(map);
   for (let index = 0; index < count; index++) {
     assert.ok(advanceMapCursor(cursor));
     assert.equal(readMapCursorKey(cursor), index);
     assert.equal(readMapCursorValue(cursor), index * 2);
+    assert.equal(cursor.index, index + 1);
   }
   assert.equal(advanceMapCursor(cursor), false);
-  assert.ok(reads <= count * 3, `traversal read ${reads} sequence numbers`);
+});
+
+test("deletions shrink buckets below quarter load and preserve live cursors", () => {
+  const map = createMap<number, string>();
+  const expected = new Map<number, string>();
+  for (let i = 0; i < 1024; i++) {
+    setMap(map, i, "v" + i);
+    expected.set(i, "v" + i);
+  }
+  const peakBuckets = map.buckets?.length ?? 0;
+  const peakChains = map.chains?.length ?? 0;
+  assert.ok(peakBuckets >= 512);
+  assert.ok(peakChains >= 1024);
+  const cursor = createMapCursor(map);
+  const iter = expected.entries();
+  for (let i = 0; i < 10; i++) {
+    assert.equal(advanceMapCursor(cursor), true);
+    const want = iter.next();
+    assert.equal(want.done, false);
+    assert.deepEqual(
+      [readMapCursorKey(cursor), readMapCursorValue(cursor)],
+      want.value,
+    );
+  }
+  // Delete 90% of entries (below 1/4 capacity): buckets and chains must shrink.
+  for (let i = 20; i < 940; i++) {
+    assert.equal(deleteMap(map, i), true);
+    expected.delete(i);
+  }
+  assert.ok((map.buckets?.length ?? 0) < peakBuckets);
+  assert.ok((map.chains?.length ?? 0) < peakChains);
+  assert.equal(sizeMap(map), expected.size);
+  // Re-add a deleted key; live cursor must see it at the end.
+  setMap(map, 50, "readded");
+  expected.set(50, "readded");
+  while (true) {
+    const want = iter.next();
+    const ok = advanceMapCursor(cursor);
+    assert.equal(ok, !want.done);
+    if (!ok) break;
+    assert.deepEqual(
+      [readMapCursorKey(cursor), readMapCursorValue(cursor)],
+      want.value,
+    );
+  }
+  // Deleting all remaining entries releases all backing arrays.
+  for (const k of expected.keys()) assert.equal(deleteMap(map, k), true);
+  assert.equal(sizeMap(map), 0);
+  assert.equal(map.buckets, undefined);
+  assert.equal(map.chains, undefined);
+  assert.equal(map.entryKeys, undefined);
+  assert.equal(map.entryValues, undefined);
 });
 
 test("mixed keys retain identity and live insertion order through growth and reinsertion", () => {

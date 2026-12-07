@@ -5,7 +5,7 @@
 // 0xffffffff deleted). Zero per-entry heap records and zero NumberList wrapper.
 export interface StringNumberMap {
   /** Dense insertion-order keys; allocated lazily on first insertion. */
-  strKeys: string[] | undefined;
+  strKeys: (string | undefined)[] | undefined;
   /** Parallel insertion-order numeric values. */
   numValues: Float64Array | undefined;
   /** Mixed hashes per entry; `removedHash` marks a deleted entry. */
@@ -103,7 +103,7 @@ function rebuild(map: StringNumberMap, capacity: number): void {
       map.baseOrder + nextCapacity <= maxSafeOrder ? nextCapacity : 0;
     return;
   }
-  if (map.size === length) {
+  if (map.size === length && oldHashes.length <= nextCapacity) {
     nextValues.set(oldValues);
     nextHashes.set(oldHashes);
     if (oldOrders !== undefined) {
@@ -126,7 +126,7 @@ function rebuild(map: StringNumberMap, capacity: number): void {
         : 0;
     return;
   }
-  const nextKeys: string[] = [],
+  const nextKeys: (string | undefined)[] = [],
     nextOrders = new Float64Array(nextCapacity),
     baseOrder = map.baseOrder;
   let write = 0;
@@ -394,11 +394,17 @@ export function deleteMap(map: StringNumberMap, key: string): boolean {
         map.fastLimit = 0;
         slots[at] = deletedSlot;
         hashes[entry] = removedHash;
+        keys[entry] = undefined;
         map.size = map.size - 1;
-        if (map.size * 4 < map.length && map.length > initialSlots) {
-          let capacity = initialSlots;
-          while (capacity < map.size * 4) capacity *= 2;
-          rebuild(map, capacity);
+        if (map.size === 0) {
+          clearMap(map);
+        } else if (
+          map.size * 4 < capacity >>> 1 &&
+          capacity > initialSlots * 2
+        ) {
+          let nextCapacity = initialSlots;
+          while (nextCapacity < map.size * 4) nextCapacity *= 2;
+          rebuild(map, nextCapacity);
         }
         return true;
       }

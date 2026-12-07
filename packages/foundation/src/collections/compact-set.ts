@@ -21,7 +21,7 @@ interface StoredUndefined<T> {
  * managed references hash by epoch-scoped address and rehash in place on GC. */
 export interface CompactSet<T> {
   /** Dense insertion-order members; allocated lazily on first insertion. */
-  members: T[] | undefined;
+  members: (T | undefined)[] | undefined;
   /** Mixed hashes per entry; `removedHash` marks a deleted entry. */
   hashes: Uint32Array | undefined;
   /** Open-addressed table: 0 empty, 0xffffffff deleted, entry + 1 live. */
@@ -68,7 +68,7 @@ function memberHash<T>(value: T): number {
 }
 
 function readMemberAt<T>(
-  members: T[],
+  members: (T | undefined)[],
   index: number,
   undefinedMember: StoredUndefined<T> | undefined,
 ): T {
@@ -79,7 +79,7 @@ function readMemberAt<T>(
 }
 
 function sameValueSlow<T>(
-  members: T[],
+  members: (T | undefined)[],
   entry: number,
   value: T,
   undefMember: StoredUndefined<T> | undefined,
@@ -182,7 +182,7 @@ function rebuild<T>(set: CompactSet<T>, capacity: number): void {
       break;
     }
   }
-  if (set.size === length) {
+  if (set.size === length && oldHashes.length <= nextCapacity) {
     const epoch = rehash ? gcEpoch() : set.hashEpoch;
     if (rehash) {
       for (let entry = 0; entry < length; entry++) {
@@ -217,7 +217,7 @@ function rebuild<T>(set: CompactSet<T>, capacity: number): void {
     set.hashEpoch = epoch;
     return;
   }
-  const nextMembers: T[] = [],
+  const nextMembers: (T | undefined)[] = [],
     nextOrders = new Float64Array(nextCapacity),
     baseOrder = set.baseOrder;
   const epoch = rehash ? gcEpoch() : set.hashEpoch;
@@ -448,7 +448,7 @@ export function cloneSet<T>(source: CompactSet<T>): CompactSet<T> {
   while (capacity < srcSize * 2) capacity *= 2;
   if (capacity > maximumSlots) throw "SET_CAPACITY_LIMIT";
   const nextCapacity = capacity >>> 1,
-    nextMembers: T[] = [],
+    nextMembers: (T | undefined)[] = [],
     nextHashes = new Uint32Array(nextCapacity),
     nextSlots = new Uint32Array(capacity),
     mask = capacity - 1,
@@ -524,10 +524,14 @@ export function deleteSet<T>(set: CompactSet<T>, value: T): boolean {
           set.fastLimit = 0;
           slots[at] = deletedSlot;
           hashes[entry] = removedHash;
+          if (typeof value !== "number") members[entry] = undefined;
           set.size = set.size - 1;
           if (set.size === 0) {
             clearSet<T>(set);
-          } else if (set.size * 4 < set.length && set.length > initialSlots) {
+          } else if (
+            set.size * 4 < capacity >>> 1 &&
+            capacity > initialSlots * 2
+          ) {
             let nextCapacity = initialSlots;
             while (nextCapacity < set.size * 4) nextCapacity *= 2;
             rebuild<T>(set, nextCapacity);
