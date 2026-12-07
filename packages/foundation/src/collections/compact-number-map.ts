@@ -19,7 +19,7 @@ interface StoredUndefined<K> {
 
 export interface CompactNumberMap<K> {
   /** Dense insertion-order keys; allocated lazily on first insertion. */
-  entryKeys: K[] | undefined;
+  entryKeys: (K | undefined)[] | undefined;
   /** Parallel insertion-order numeric values. */
   numValues: Float64Array | undefined;
   /** Mixed hashes per entry; `removedHash` marks a deleted entry. */
@@ -70,7 +70,7 @@ function keyHash<K>(key: K): number {
 }
 
 function readKeyAt<K>(
-  keys: K[],
+  keys: (K | undefined)[],
   index: number,
   undefinedKey: StoredUndefined<K> | undefined,
 ): K {
@@ -81,7 +81,7 @@ function readKeyAt<K>(
 }
 
 function sameKeySlow<K>(
-  keys: K[],
+  keys: (K | undefined)[],
   entry: number,
   key: K,
   undefKey: StoredUndefined<K> | undefined,
@@ -193,7 +193,7 @@ function rebuild<K>(map: CompactNumberMap<K>, capacity: number): void {
       break;
     }
   }
-  if (map.size === length) {
+  if (map.size === length && oldHashes.length <= nextCapacity) {
     const epoch = rehash ? gcEpoch() : map.hashEpoch;
     nextValues.set(oldValues);
     if (rehash) {
@@ -228,7 +228,7 @@ function rebuild<K>(map: CompactNumberMap<K>, capacity: number): void {
     map.hashEpoch = epoch;
     return;
   }
-  const nextKeys: K[] = [],
+  const nextKeys: (K | undefined)[] = [],
     nextOrders = new Float64Array(nextCapacity),
     baseOrder = map.baseOrder;
   const epoch = rehash ? gcEpoch() : map.hashEpoch;
@@ -548,10 +548,14 @@ export function deleteMap<K>(map: CompactNumberMap<K>, key: K): boolean {
           map.fastLimit = 0;
           slots[at] = deletedSlot;
           hashes[entry] = removedHash;
+          if (typeof key !== "number") keys[entry] = undefined;
           map.size = map.size - 1;
           if (map.size === 0) {
             clearMap<K>(map);
-          } else if (map.size * 4 < map.length && map.length > initialSlots) {
+          } else if (
+            map.size * 4 < capacity >>> 1 &&
+            capacity > initialSlots * 2
+          ) {
             let nextCapacity = initialSlots;
             while (nextCapacity < map.size * 4) nextCapacity *= 2;
             rebuild<K>(map, nextCapacity);

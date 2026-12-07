@@ -457,6 +457,8 @@ function prepareCollectionPass(
         ),
       );
     }
+    const hasNumberKeyMap = helpers.has("number-key-map:createMap");
+    const hasStringKeyMap = helpers.has("string-key-map:createMap");
     const hasNumberNumberMap = helpers.has("number-number-map:createMap");
     const hasStringNumberMap = helpers.has("string-number-map:createMap");
     const hasCompactMap = helpers.has("compact-map:createMap");
@@ -470,39 +472,44 @@ function prepareCollectionPass(
           (map.key === "string" && hasStringNumberMap))
       )
         continue;
+      // Number and string keys use compact key-specialized providers when their
+      // value type fits a parallel list; other keys with numeric values use
+      // compact-number-map (direct Float64Array values) and general list-fitting
+      // pairs use compact-map, falling back to linked-map otherwise.
+      const provider =
+        ((map.key === "number" && hasNumberKeyMap) ||
+          (map.key === "string" && hasStringKeyMap)) &&
+        supportsCompactMapValue(types, map.value)
+          ? map.key === "number"
+            ? "number-key-map"
+            : "string-key-map"
+          : map.value === "number" &&
+              hasCompactNumberMap &&
+              supportsCompactMapValue(types, map.key)
+            ? "compact-number-map"
+            : hasCompactMap &&
+                supportsCompactMapValue(types, map.key) &&
+                supportsCompactMapValue(types, map.value)
+              ? "compact-map"
+              : "linked-map";
       const erasure =
         eraseRecordLists && observed !== undefined
           ? mapEncodingClass(observed, map.key, map.value)
           : undefined;
       if (erasure !== undefined) {
-        if (erasedMaps.has(erasure)) continue;
-        erasedMaps.add(erasure);
+        const erasureKey = provider + "|" + erasure;
+        if (erasedMaps.has(erasureKey)) continue;
+        erasedMaps.add(erasureKey);
       }
-      // Number and string keys use compact key-specialized providers when their
-      // value type fits a parallel list; other keys with numeric values use
-      // compact-number-map (direct Float64Array values) and general list-fitting
-      // pairs use compact-map, falling back to linked-map otherwise.
       mapStarts.push(
-        (map.key === "number" || map.key === "string") &&
-          supportsCompactMapValue(types, map.value)
-          ? request(
-              map.key === "number" ? "number-key-map" : "string-key-map",
-              mapNames,
-              [elementType(map.value)],
-            )
-          : map.value === "number" &&
-              hasCompactNumberMap &&
-              supportsCompactMapValue(types, map.key)
-            ? request("compact-number-map", mapNames, [elementType(map.key)])
-            : request(
-                hasCompactMap &&
-                  supportsCompactMapValue(types, map.key) &&
-                  supportsCompactMapValue(types, map.value)
-                  ? "compact-map"
-                  : "linked-map",
-                mapNames,
-                [elementType(map.key), elementType(map.value)],
-              ),
+        provider === "number-key-map" || provider === "string-key-map"
+          ? request(provider, mapNames, [elementType(map.value)])
+          : provider === "compact-number-map"
+            ? request(provider, mapNames, [elementType(map.key)])
+            : request(provider, mapNames, [
+                elementType(map.key),
+                elementType(map.value),
+              ]),
       );
     }
     for (const sort of demand.sorts) {

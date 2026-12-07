@@ -11,9 +11,9 @@ interface StoredUndefined<V> {
 
 export interface StringKeyMap<V> {
   /** Dense insertion-order keys; allocated lazily on first insertion. */
-  keys: string[] | undefined;
+  keys: (string | undefined)[] | undefined;
   /** Parallel insertion-order values; length always equals `length`. */
-  values: V[] | undefined;
+  values: (V | undefined)[] | undefined;
   /** Mixed hashes per entry; `removedHash` marks a deleted entry. */
   hashes: Uint32Array | undefined;
   /** Open-addressed table: 0 empty, 0xffffffff deleted, entry + 1 live. */
@@ -68,7 +68,7 @@ export function createMap<V>(): StringKeyMap<V> {
 }
 
 function readValueAt<V>(
-  values: V[],
+  values: (V | undefined)[],
   index: number,
   undefinedValue: StoredUndefined<V> | undefined,
 ): V {
@@ -107,7 +107,7 @@ function rebuild<V>(map: StringKeyMap<V>, capacity: number): void {
     map.used = 0;
     return;
   }
-  if (map.size === length) {
+  if (map.size === length && oldHashes.length <= nextCapacity) {
     nextHashes.set(oldHashes);
     if (oldOrders !== undefined) {
       const nextOrders = new Float64Array(nextCapacity);
@@ -124,8 +124,8 @@ function rebuild<V>(map: StringKeyMap<V>, capacity: number): void {
     map.used = length;
     return;
   }
-  const nextKeys: string[] = [],
-    nextValues: V[] = [],
+  const nextKeys: (string | undefined)[] = [],
+    nextValues: (V | undefined)[] = [],
     nextOrders = new Float64Array(nextCapacity),
     baseOrder = map.baseOrder,
     undefinedValue = map.undefinedValue;
@@ -325,11 +325,20 @@ export function deleteMap<V>(map: StringKeyMap<V>, key: string): boolean {
       if (hashes[entry] === hash && keys[entry] === key) {
         slots[at] = deletedSlot;
         hashes[entry] = removedHash;
+        keys[entry] = undefined;
+        const values = map.values;
+        if (values !== undefined && typeof values[entry] !== "number")
+          values[entry] = undefined;
         map.size = map.size - 1;
-        if (map.size * 4 < map.length && map.length > initialSlots) {
-          let capacity = initialSlots;
-          while (capacity < map.size * 4) capacity *= 2;
-          rebuild<V>(map, capacity);
+        if (map.size === 0) {
+          clearMap<V>(map);
+        } else if (
+          map.size * 4 < capacity >>> 1 &&
+          capacity > initialSlots * 2
+        ) {
+          let nextCapacity = initialSlots;
+          while (nextCapacity < map.size * 4) nextCapacity *= 2;
+          rebuild<V>(map, nextCapacity);
         }
         return true;
       }

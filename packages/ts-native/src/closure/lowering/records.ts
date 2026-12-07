@@ -138,6 +138,13 @@ function collectionElement(
     checked.types[id]?.kind === "array" ||
     checked.types[id]?.kind === "set" ||
     checked.types[id]?.kind === "map" ||
+    checked.types[id]?.kind === "null" ||
+    checked.types[id]?.kind === "Error" ||
+    checked.types[id]?.kind === "TypeError" ||
+    checked.types[id]?.kind === "RangeError" ||
+    checked.types[id]?.kind === "ArrayBuffer" ||
+    checked.types[id]?.kind === "SharedArrayBuffer" ||
+    checked.types[id]?.kind === "DataView" ||
     generalType(checked, id) ||
     scalarType(checked, id) === "boolean" ||
     scalarType(checked, id) === "optional-boolean" ||

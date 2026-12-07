@@ -20,8 +20,8 @@ interface StoredValue<V> {
   readonly value: V;
 }
 interface IndexState<K, V> {
-  keys: K[];
-  values: V[];
+  keys: (K | undefined)[];
+  values: (V | undefined)[];
   /** Witness when `undefined` has been stored as a value (zero-cost in the
    * common non-undefined case, avoids closure allocation in `rebuild`/`traverse`). */
   undefinedValue: StoredValue<V> | undefined;
@@ -112,7 +112,7 @@ export function createKeyIndex<K, V>(
     state.found = -1;
     return deleted < 0 ? at : deleted;
   }
-  function readValue(values: V[], entry: number): V {
+  function readValue(values: (V | undefined)[], entry: number): V {
     const value = values[entry];
     if (value !== undefined) return value;
     const witness = state.undefinedValue;
@@ -126,8 +126,8 @@ export function createKeyIndex<K, V>(
       values = state.values,
       hashes = state.hashes,
       length = state.length,
-      nextKeys: K[] = [],
-      nextValues: V[] = [],
+      nextKeys: (K | undefined)[] = [],
+      nextValues: (V | undefined)[] = [],
       nextHashes = new Uint32Array(capacity / 2),
       nextSlots = new Uint32Array(capacity),
       mask = capacity - 1;
@@ -224,11 +224,29 @@ export function createKeyIndex<K, V>(
         entry = state.found;
       if (entry < 0) return false;
       if (state.traversals !== 0) throw "INDEX_ITERATION_MUTATION";
-      // The key and value stay referenced until the next rebuild compacts.
       state.hashes[entry] = removedHash;
       state.slots[at] = 0xffffffff;
+      if (typeof key !== "number") state.keys[entry] = undefined;
+      const existingValue = state.values[entry];
+      if (typeof existingValue !== "number") state.values[entry] = undefined;
       state.count--;
       state.found = -1;
+      const capacity = state.slots.length;
+      if (state.count === 0 && capacity > initialSlots) {
+        state.keys = [];
+        state.values = [];
+        state.hashes = new Uint32Array(initialSlots / 2);
+        state.slots = new Uint32Array(initialSlots);
+        state.length = 0;
+        state.used = 0;
+      } else if (
+        state.count * 4 < capacity >>> 1 &&
+        capacity > initialSlots * 2
+      ) {
+        let nextCapacity = initialSlots;
+        while (nextCapacity < state.count * 4) nextCapacity *= 2;
+        rebuild(nextCapacity);
+      }
       return true;
     },
     clear() {

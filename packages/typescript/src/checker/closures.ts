@@ -2381,13 +2381,19 @@ function checkClosureModuleLayout(
       return true;
     if (seen.has(type)) return false;
     const value = types[type];
-    if (value?.kind === "function") return true;
+    if (
+      value?.kind === "function" ||
+      value?.kind === "set" ||
+      value?.kind === "map" ||
+      value?.kind === "Error" ||
+      value?.kind === "TypeError" ||
+      value?.kind === "RangeError" ||
+      value?.kind === "ArrayBuffer" ||
+      value?.kind === "SharedArrayBuffer" ||
+      value?.kind === "DataView"
+    )
+      return true;
     if (value?.kind === "array") return isList(type, seen);
-    if (value?.kind === "set")
-      return (
-        system.assignable(value.element, number) ||
-        system.assignable(value.element, string)
-      );
     if (value?.kind !== "union") return false;
     const path = new Set(seen);
     path.add(type);
@@ -2412,7 +2418,10 @@ function checkClosureModuleLayout(
       value.kind === "boolean" ||
       value.kind === "bigint" ||
       value.kind === "undefined" ||
-      value.kind === "literal"
+      value.kind === "null" ||
+      value.kind === "literal" ||
+      value.kind === "realm-callable" ||
+      value.kind === "dynamic-result"
     )
       return true;
     if (value.kind !== "union") return listReferenceElement(type, seen);

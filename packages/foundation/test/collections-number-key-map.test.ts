@@ -144,3 +144,26 @@ test("number-key-map deterministic mutations and cursors match JavaScript Map", 
     }
   }
 });
+
+test("number-key-map clears deleted value slots, shrinks below quarter entry capacity, and releases on empty", () => {
+  const map = createMap<string>();
+  // 520 entries grow entry capacity to 1024 (slots.length = 2048).
+  for (let i = 0; i < 520; i++) setMap(map, i, "v" + i);
+  const peakSlots = map.slots?.length ?? 0;
+  assert.equal(peakSlots, 2048);
+  assert.equal(deleteMap(map, 10), true);
+  assert.equal(map.values?.[10], undefined);
+  // Deleting down to 250 entries (< 1/4 of 1024 entry capacity) must shrink even
+  // though length was only 520.
+  for (let i = 0; i < 270; i++) deleteMap(map, i);
+  assert.equal(sizeMap(map), 250);
+  assert.ok((map.slots?.length ?? 0) < peakSlots);
+  assert.equal(getMap(map, 519), "v519");
+  // Deleting every remaining entry releases all backing storage.
+  for (let i = 270; i < 520; i++) assert.equal(deleteMap(map, i), true);
+  assert.equal(sizeMap(map), 0);
+  assert.equal(map.slots, undefined);
+  assert.equal(map.keys, undefined);
+  assert.equal(map.values, undefined);
+  assert.equal(map.deleted, undefined);
+});

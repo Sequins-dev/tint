@@ -12,7 +12,7 @@ export interface NumberKeyMap<V> {
   /** Dense insertion-order keys; allocated lazily on first insertion. */
   keys: Float64Array | undefined;
   /** Parallel insertion-order values; length always equals `length`. */
-  values: V[] | undefined;
+  values: (V | undefined)[] | undefined;
   /** Open-addressed table: 0 empty, 0xffffffff deleted, entry + 1 live. */
   slots: Uint32Array | undefined;
   /** Allocated lazily on first deletion: 1 marks a deleted entry. */
@@ -71,7 +71,7 @@ export function createMap<V>(): NumberKeyMap<V> {
 }
 
 function readValueAt<V>(
-  values: V[],
+  values: (V | undefined)[],
   index: number,
   undefinedValue: StoredUndefined<V> | undefined,
 ): V {
@@ -104,7 +104,7 @@ function rebuild<V>(map: NumberKeyMap<V>, capacity: number): void {
     map.used = 0;
     return;
   }
-  if (oldDeleted === undefined) {
+  if (oldDeleted === undefined && oldKeys.length <= nextCapacity) {
     nextKeys.set(oldKeys);
     if (oldOrders !== undefined) {
       const nextOrders = new Float64Array(nextCapacity);
@@ -121,13 +121,13 @@ function rebuild<V>(map: NumberKeyMap<V>, capacity: number): void {
     map.used = length;
     return;
   }
-  const nextValues: V[] = [],
+  const nextValues: (V | undefined)[] = [],
     nextOrders = new Float64Array(nextCapacity),
     baseOrder = map.baseOrder,
     undefinedValue = map.undefinedValue;
   let write = 0;
   for (let entry = 0; entry < length; entry++) {
-    if (oldDeleted[entry] === 1) continue;
+    if (oldDeleted !== undefined && oldDeleted[entry] === 1) continue;
     const key = oldKeys[entry] ?? 0,
       ord =
         oldOrders === undefined
@@ -301,18 +301,25 @@ export function deleteMap<V>(map: NumberKeyMap<V>, key: number): boolean {
         candidate = keys[entry] ?? 0;
       if (candidate === key || (key !== key && candidate !== candidate)) {
         slots[at] = deletedSlot;
-        const existingDeleted = map.deleted;
-        const deleted =
-          existingDeleted !== undefined
-            ? existingDeleted
-            : new Uint8Array(keys.length);
-        if (existingDeleted === undefined) map.deleted = deleted;
-        deleted[entry] = 1;
+        const values = map.values;
+        if (values !== undefined && typeof values[entry] !== "number")
+          values[entry] = undefined;
         map.size = map.size - 1;
-        if (map.size * 4 < map.length && map.length > initialSlots) {
-          let capacity = initialSlots;
-          while (capacity < map.size * 4) capacity *= 2;
-          rebuild<V>(map, capacity);
+        if (map.size === 0) {
+          clearMap<V>(map);
+        } else {
+          const existingDeleted = map.deleted;
+          const deleted =
+            existingDeleted !== undefined
+              ? existingDeleted
+              : new Uint8Array(keys.length);
+          if (existingDeleted === undefined) map.deleted = deleted;
+          deleted[entry] = 1;
+          if (map.size * 4 < capacity >>> 1 && capacity > initialSlots * 2) {
+            let nextCapacity = initialSlots;
+            while (nextCapacity < map.size * 4) nextCapacity *= 2;
+            rebuild<V>(map, nextCapacity);
+          }
         }
         return true;
       }

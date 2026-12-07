@@ -1161,3 +1161,91 @@ test("prepareObservedCollectionRuntimes rejects both context and context-free tr
   assert.equal(both.ok, false);
   assert.match(both.error, /context transform or a context-free transform/);
 });
+
+test("widened dense Map and Set selection covers nullable and nested collection values", () => {
+  const names = [
+    "key-index",
+    "number-list",
+    "linked-map",
+    "compact-map",
+    "compact-number-map",
+    "number-key-map",
+    "number-number-map",
+    "string-key-map",
+    "string-number-map",
+    "sparse-list",
+    "linked-set",
+    "compact-set",
+    "number-key-set",
+    "primitive-value",
+    "number-text",
+  ];
+  const modules = testWorkspaceModules(
+    names,
+    (text) => text,
+    new Map([...collectionFixtureLocations, ...numericFixtureLocations]),
+  );
+  const body = `
+    interface Item { value: number }
+    export function run(): number {
+      const m1 = new Map<number, string | null>();
+      m1.set(1, "a");
+      m1.set(2, null);
+      const m2 = new Map<number, Map<number, number>>();
+      const inner = new Map<number, number>();
+      inner.set(3, 4);
+      m2.set(1, inner);
+      const m3 = new Map<string, Set<Item>>();
+      const items = new Set<Item>();
+      items.add({ value: 5 });
+      m3.set("k", items);
+      const s1 = new Set<string | null>();
+      s1.add("x");
+      s1.add(null);
+      return m1.size + m2.size + m3.size + s1.size;
+    }
+  `;
+  modules.push({
+    id: "main",
+    module: parse(names.map((n) => `import "${n}";`).join("") + body),
+    dependencies: new Map(names.map((n) => [n, n])),
+  });
+  const linked = linkModules(modules, "main", globals, {
+    evaluation: "instance",
+  });
+  assert.ok(linked.ok, JSON.stringify(linked));
+  const bound = bindModule(linked.value.module, globals);
+  assert.ok(bound.ok);
+  const source = specializeModule(linked.value.module, bound.value);
+  assert.ok(source.ok, JSON.stringify(source));
+  const checked = checkClosureModule(source.value.module);
+  assert.ok(checked.ok, JSON.stringify(checked));
+  const helpers = new Map(
+    linked.value.exports
+      .filter((e) => e.namespace === "value")
+      .map((e) => [e.module + ":" + e.name, e.linkedName]),
+  );
+  const prepared = prepareCollectionRuntimes(
+    linked.value.module,
+    checked.value,
+    helpers,
+    globals,
+    undefined,
+    8192,
+    undefined,
+    undefined,
+    true,
+  );
+  assert.ok(prepared.ok, JSON.stringify(prepared));
+  const mapProviders = prepared.value.plan.mapStarts.map(
+    (start) => prepared.value.plan.roots[start]?.helper,
+  );
+  const setProviders = prepared.value.plan.setStarts.map(
+    (start) => prepared.value.plan.roots[start]?.helper,
+  );
+  assert.ok(mapProviders.includes("number-key-map:createMap"));
+  assert.ok(mapProviders.includes("string-key-map:createMap"));
+  assert.ok(!mapProviders.includes("linked-map:createMap"));
+  assert.ok(setProviders.includes("compact-set:createSet"));
+  assert.ok(!setProviders.includes("linked-set:createSet"));
+});

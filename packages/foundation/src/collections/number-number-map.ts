@@ -100,7 +100,7 @@ function rebuild(map: NumberNumberMap, capacity: number): void {
       map.baseOrder + nextCapacity <= maxSafeOrder ? nextCapacity : 0;
     return;
   }
-  if (oldDeleted === undefined) {
+  if (oldDeleted === undefined && oldKeys.length <= nextCapacity) {
     nextKeys.set(oldKeys);
     nextValues.set(oldValues);
     if (oldOrders !== undefined) {
@@ -127,7 +127,7 @@ function rebuild(map: NumberNumberMap, capacity: number): void {
     baseOrder = map.baseOrder;
   let write = 0;
   for (let entry = 0; entry < length; entry++) {
-    if (oldDeleted[entry] === 1) continue;
+    if (oldDeleted !== undefined && oldDeleted[entry] === 1) continue;
     const key = oldKeys[entry] ?? 0,
       val = oldValues[entry] ?? 0,
       ord =
@@ -342,18 +342,22 @@ export function deleteMap(map: NumberNumberMap, key: number): boolean {
           syncFast(map);
           map.fastLimit = 0;
           slots[at] = deletedSlot;
-          const existingDeleted = map.deleted;
-          const deleted =
-            existingDeleted !== undefined
-              ? existingDeleted
-              : new Uint8Array(keys.length);
-          if (existingDeleted === undefined) map.deleted = deleted;
-          deleted[entry] = 1;
           map.size = map.size - 1;
-          if (map.size * 4 < map.length && map.length > initialSlots) {
-            let capacity = initialSlots;
-            while (capacity < map.size * 4) capacity *= 2;
-            rebuild(map, capacity);
+          if (map.size === 0) {
+            clearMap(map);
+          } else {
+            const existingDeleted = map.deleted;
+            const deleted =
+              existingDeleted !== undefined
+                ? existingDeleted
+                : new Uint8Array(keys.length);
+            if (existingDeleted === undefined) map.deleted = deleted;
+            deleted[entry] = 1;
+            if (map.size * 4 < capacity >>> 1 && capacity > initialSlots * 2) {
+              let nextCapacity = initialSlots;
+              while (nextCapacity < map.size * 4) nextCapacity *= 2;
+              rebuild(map, nextCapacity);
+            }
           }
           return true;
         }

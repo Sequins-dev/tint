@@ -94,7 +94,7 @@ function rebuild(set: NumberKeySet, capacity: number): void {
       set.baseOrder + nextCapacity <= maxSafeOrder ? nextCapacity : 0;
     return;
   }
-  if (oldDeleted === undefined) {
+  if (oldDeleted === undefined && oldMembers.length <= nextCapacity) {
     nextMembers.set(oldMembers);
     if (oldOrders !== undefined) {
       const nextOrders = new Float64Array(nextCapacity);
@@ -119,7 +119,7 @@ function rebuild(set: NumberKeySet, capacity: number): void {
     baseOrder = set.baseOrder;
   let write = 0;
   for (let entry = 0; entry < length; entry++) {
-    if (oldDeleted[entry] === 1) continue;
+    if (oldDeleted !== undefined && oldDeleted[entry] === 1) continue;
     const key = oldMembers[entry] ?? 0,
       ord =
         oldOrders === undefined
@@ -285,18 +285,22 @@ export function deleteSet(set: NumberKeySet, value: number): boolean {
           syncFast(set);
           set.fastLimit = 0;
           slots[at] = deletedSlot;
-          const existingDeleted = set.deleted;
-          const deleted =
-            existingDeleted !== undefined
-              ? existingDeleted
-              : new Uint8Array(members.length);
-          if (existingDeleted === undefined) set.deleted = deleted;
-          deleted[entry] = 1;
           set.size = set.size - 1;
-          if (set.size * 4 < set.length && set.length > initialSlots) {
-            let capacity = initialSlots;
-            while (capacity < set.size * 4) capacity *= 2;
-            rebuild(set, capacity);
+          if (set.size === 0) {
+            clearSet(set);
+          } else {
+            const existingDeleted = set.deleted;
+            const deleted =
+              existingDeleted !== undefined
+                ? existingDeleted
+                : new Uint8Array(members.length);
+            if (existingDeleted === undefined) set.deleted = deleted;
+            deleted[entry] = 1;
+            if (set.size * 4 < capacity >>> 1 && capacity > initialSlots * 2) {
+              let nextCapacity = initialSlots;
+              while (nextCapacity < set.size * 4) nextCapacity *= 2;
+              rebuild(set, nextCapacity);
+            }
           }
           return true;
         }
