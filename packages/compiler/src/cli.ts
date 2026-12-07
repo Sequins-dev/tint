@@ -1120,7 +1120,27 @@ function prepareProgramSpecRequest(
       if (id !== undefined) pushRoot(id);
     }
   }
-  if (generalSpec?.nodeCrypto === true) pushRoot(cryptoSharedModule);
+  const cryptoHostModule = "packages/native-runtime/src/node/crypto-host.ts";
+  const usesBlockingJobs =
+    generalSpec?.nodeCrypto === true ||
+    (eventLoop &&
+      spec.threaded !== false &&
+      (allLocalDependencies.includes(
+        "packages/native-runtime/src/node/crypto-streams.ts",
+      ) ||
+        allLocalDependencies.includes(
+          "packages/native-runtime/src/node/zlib-public.ts",
+        ) ||
+        allLocalDependencies.includes(
+          "packages/native-runtime/src/node/web-fetch.ts",
+        ) ||
+        allLocalDependencies.includes(
+          "packages/native-runtime/src/node/web-socket.ts",
+        )));
+  if (usesBlockingJobs) {
+    pushRoot(cryptoSharedModule);
+    pushRoot(cryptoHostModule);
+  }
   if (eventLoop) pushRoot(eventLoopClockModule);
   for (const runtime of spec.runtimes) {
     if (runtime !== undefined && !localModuleIds.has(runtime.module))
@@ -1412,7 +1432,7 @@ function prepareProgramSpecRequest(
   for (const rt of base.runtimes) if (rt !== undefined) allRuntimes.push(rt);
   for (const rt of spec.runtimes) if (rt !== undefined) allRuntimes.push(rt);
   for (const rt of ffi.runtimes) if (rt !== undefined) allRuntimes.push(rt);
-  if (generalSpec?.nodeCrypto === true) {
+  if (usesBlockingJobs) {
     for (const rt of cryptoHostRuntimes)
       if (rt !== undefined) allRuntimes.push(rt);
   }
@@ -1450,7 +1470,7 @@ function prepareProgramSpecRequest(
     )
       pushHostBinding(binding);
   }
-  if (generalSpec?.nodeCrypto === true) {
+  if (usesBlockingJobs) {
     for (const binding of cryptoHostBindings) {
       if (binding !== undefined) pushHostBinding(binding);
     }
@@ -1608,7 +1628,7 @@ function prepareProgramSpecRequest(
   const stackBytes =
     parsed.stackBytes ??
     spec.stackBytes ??
-    (generalSpec?.nodeCrypto === true
+    (usesBlockingJobs
       ? nodeIsolateStackBytes
       : buildTarget.arch === "x86_64"
         ? 4194304
@@ -1619,8 +1639,7 @@ function prepareProgramSpecRequest(
     target: buildTarget,
     threaded:
       spec.threaded ??
-      (generalSpec?.nodeCrypto === true ||
-        generalSpec?.nodeWorkers !== undefined),
+      (usesBlockingJobs || generalSpec?.nodeWorkers !== undefined),
     nodeWorkerLibrary: spec.nodeWorkerLibrary === true,
     threadExitPipe: spec.threadExitPipe ?? false,
     forceFarReach: parsed.forceFarReach || spec.forceFarReach === true,

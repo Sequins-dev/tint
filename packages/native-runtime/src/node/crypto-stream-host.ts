@@ -20,6 +20,7 @@ import {
   EVP_PKEY_get_size,
   EVP_get_digestbyname,
   PKCS5_PBKDF2_HMAC,
+  RAND_bytes_ex,
 } from "tint:c/openssl3";
 import { allocate, release, address } from "tint:ffi";
 import { memcpy$into } from "tint:c/memory";
@@ -28,15 +29,26 @@ import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
 import { writeUTF8Bytes } from "@tint/foundation/text/utf8";
 import { byteStorageData } from "@tint/js-runtime/bytes";
 import {
+  adoptArrayBuffer,
+  builtinProperty,
+  callObjectValue,
+  createArrayFromList,
   createCodedRuntimeError,
+  createDataProperty,
+  createRuntimeError,
   exoticSlots,
+  getProperty,
+  isArrayValue,
+  isCallableObject,
   programRealmCore,
   projectArrayBufferViewRange,
   typedArrayElementWidth,
   viewObjectValue,
   type OrdinaryObject,
+  type ProgramRealmCore,
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
+import { createWeakSlot, weakSlotKey } from "../intrinsics/weak.ts";
 import {
   bufferBytes,
   bufferEncoding,
@@ -44,20 +56,42 @@ import {
   type NodeBufferEncoding,
 } from "./buffer-codecs.ts";
 import { adoptNodeBuffer } from "./buffer.ts";
-import { codedError } from "./errors.ts";
-import { signFinal, systemOpenSSL, verifyFinal } from "./openssl.ts";
 import {
+  deriveHkdfBytes,
+  deriveScryptBytes,
+  digestName,
+  digestSize,
+  disposeAddress,
+  fetchDigest,
+  readOpenSSLError,
+  readPublicKeyFallback,
+  resetBio,
+  signFinal,
+  systemOpenSSL,
+  timingSafeCompare,
+  verifyFinal,
+} from "./openssl.ts";
+import {
+  consumeLastCryptoError,
+  copyDigest,
   digestFinished,
   finishDigestAs,
   freeDigest,
-  openDigest,
-  openDigestWithKey,
+  openDigestWithOptions,
   randomBytes as nativeRandom,
   recycleDigest,
+  resolveDigest,
   trackDigest,
   updateDigest,
   type DigestLifetime,
 } from "./crypto.ts";
+import {
+  hasBlockingJobs,
+  submitHkdfJob,
+  submitPbkdf2Job,
+  submitRandomBytesJob,
+  submitScryptJob,
+} from "./crypto-jobs.ts";
 
 type RealmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 
@@ -74,22 +108,278 @@ let cipherParamBase = 0;
 let recentCipherName: string | undefined = undefined;
 let recentCipher = 0;
 
-function typeError(message: string, code: string): never {
+/** Tracked native EVP_CIPHER_CTX lifetime so abandoned ciphers are swept and
+ * freed on GC as well as at isolate exit. */
+export interface CipherLifetime {
+  address: number;
+  owner: unknown;
+}
+
+let cipherLifetimes: CipherLifetime[] = [];
+let cipherSweepAt = 256;
+let pendingCipher: CipherLifetime | undefined = undefined;
+let pendingCipherOwner: unknown = undefined;
+
+function settlePendingCipher(): void {
+  const lifetime = pendingCipher;
+  if (lifetime === undefined) return;
+  const owner = pendingCipherOwner;
+  pendingCipher = undefined;
+  pendingCipherOwner = undefined;
+  if (lifetime.address === 0) return;
+  lifetime.owner = createWeakSlot(owner, undefined, false);
+  const last = cipherLifetimes.length - 1;
+  const previous = last < 0 ? undefined : cipherLifetimes[last];
+  if (previous !== undefined && previous.address === 0)
+    cipherLifetimes[last] = lifetime;
+  else cipherLifetimes.push(lifetime);
+}
+
+function sweepCiphers(force: boolean = false): void {
+  if (!force && cipherLifetimes.length < cipherSweepAt) return;
+  const live: CipherLifetime[] = [];
+  for (const lifetime of cipherLifetimes) {
+    if (lifetime === undefined) throw "cipher lifetime invariant";
+    if (lifetime.address === 0) continue;
+    if (weakSlotKey(lifetime.owner) === undefined) {
+      EVP_CIPHER_CTX_free(lifetime.address);
+      lifetime.address = 0;
+    } else live.push(lifetime);
+  }
+  cipherLifetimes = live;
+  cipherSweepAt = Math.max(256, live.length * 2);
+}
+
+function trackCipher(lifetime: CipherLifetime, owner: unknown): void {
+  settlePendingCipher();
+  pendingCipher = lifetime;
+  pendingCipherOwner = owner;
+}
+
+export function closeCipherContexts(): void {
+  const pending = pendingCipher;
+  pendingCipher = undefined;
+  pendingCipherOwner = undefined;
+  if (pending !== undefined && pending.address !== 0) {
+    EVP_CIPHER_CTX_free(pending.address);
+    pending.address = 0;
+  }
+  for (const lifetime of cipherLifetimes) {
+    if (lifetime === undefined) throw "cipher lifetime invariant";
+    if (lifetime.address === 0) continue;
+    EVP_CIPHER_CTX_free(lifetime.address);
+    lifetime.address = 0;
+  }
+  cipherLifetimes = [];
+  cipherSweepAt = 256;
+}
+
+export function liveCipherContextCount(): number {
+  settlePendingCipher();
+  sweepCiphers(true);
+  let count = 0;
+  for (const lifetime of cipherLifetimes) {
+    if (lifetime !== undefined && lifetime.address !== 0) count++;
+  }
+  return count;
+}
+
+function throwKindError(
+  kind: "error" | "type" | "range",
+  message: string,
+  code: string,
+): never {
   const core = programRealmCore();
   throw createCodedRuntimeError(
     core.realm,
     core.hooks,
-    "type",
+    kind,
     message,
     code,
     undefined,
-    false,
+    kind === "range" && code === "ERR_OUT_OF_RANGE",
   );
 }
 
-function cryptoError(message: string, code: string): never {
+function typeError(message: string, code: string): never {
+  return throwKindError("type", message, code);
+}
+
+function rangeError(message: string, code: string): never {
+  return throwKindError("range", message, code);
+}
+
+function plainCodedError(message: string, code: string): never {
+  return throwKindError("error", message, code);
+}
+
+function buildOpenSSLRealmError(
+  core: ProgramRealmCore,
+  message: string,
+  code: string,
+  library: string | undefined,
+  reason: string | undefined,
+): RealmObject {
+  const error = createRuntimeError(core.realm, "error");
+  builtinProperty(error, "message", message, true, true, core.hooks);
+  if (library !== undefined)
+    createDataProperty<ScriptPropertyKey, unknown>(
+      error,
+      "library",
+      library,
+      core.hooks,
+    );
+  if (reason !== undefined)
+    createDataProperty<ScriptPropertyKey, unknown>(
+      error,
+      "reason",
+      reason,
+      core.hooks,
+    );
+  createDataProperty<ScriptPropertyKey, unknown>(
+    error,
+    "code",
+    code,
+    core.hooks,
+  );
+  return error;
+}
+
+function throwOpenSSLError(
+  fallbackMessage: string,
+  fallbackCode: string,
+  fallbackLib?: string,
+  fallbackReason?: string,
+): never {
+  const core = programRealmCore();
+  const info = readOpenSSLError(systemOpenSSL());
+  if (info !== undefined) {
+    throw buildOpenSSLRealmError(
+      core,
+      info.message,
+      info.code,
+      info.library,
+      info.reason,
+    );
+  }
   ERR_clear_error();
-  throw codedError(message, code, 0);
+  throw buildOpenSSLRealmError(
+    core,
+    fallbackMessage,
+    fallbackCode,
+    fallbackLib,
+    fallbackReason,
+  );
+}
+
+function describeReceivedValue(core: ProgramRealmCore, value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") return "type string ('" + value + "')";
+  if (typeof value === "number") return "type number (" + String(value) + ")";
+  if (typeof value === "boolean")
+    return value ? "type boolean (true)" : "type boolean (false)";
+  if (typeof value === "bigint") return "type bigint (" + String(value) + "n)";
+  if (typeof value === "symbol") return "type symbol (" + String(value) + ")";
+  const view = viewObjectValue(value, core.object);
+  if (view !== undefined) {
+    if (isCallableObject<ScriptPropertyKey, unknown>(view)) {
+      const name = getProperty<ScriptPropertyKey, unknown>(
+        view,
+        "name",
+        view,
+        core.hooks,
+      );
+      return typeof name === "string" && name.length > 0
+        ? "[function " + name + "]"
+        : "type function";
+    }
+    if (isArrayValue(value, core.realm)) return "an instance of Array";
+    const slots = exoticSlots(view);
+    if (slots.internalArrayBufferData !== undefined)
+      return "an instance of ArrayBuffer";
+    if (slots.internalSharedArrayBufferData !== undefined)
+      return "an instance of SharedArrayBuffer";
+    if (slots.internalDataViewData !== undefined)
+      return "an instance of DataView";
+    const ctor = getProperty<ScriptPropertyKey, unknown>(
+      view,
+      "constructor",
+      view,
+      core.hooks,
+    );
+    const ctorObj = viewObjectValue(ctor, core.object);
+    if (ctorObj !== undefined) {
+      const ctorName = getProperty<ScriptPropertyKey, unknown>(
+        ctorObj,
+        "name",
+        ctorObj,
+        core.hooks,
+      );
+      if (typeof ctorName === "string" && ctorName.length > 0)
+        return "an instance of " + ctorName;
+    }
+  }
+  return "an instance of Object";
+}
+
+function invalidArgType(
+  core: ProgramRealmCore,
+  argument: string,
+  expected: string,
+  value: unknown,
+): never {
+  return typeError(
+    'The "' +
+      argument +
+      '" argument must be ' +
+      expected +
+      ". Received " +
+      describeReceivedValue(core, value),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+
+function invokeRealmCallback(
+  callback: unknown,
+  args: readonly unknown[],
+): void {
+  const core = programRealmCore();
+  const called = callObjectValue(callback, undefined, args, core.object);
+  if (called.error !== "none") throw called.value;
+}
+
+function adaptCryptoFailure(error: unknown): never {
+  const last = consumeLastCryptoError();
+  if (last !== undefined) {
+    const code = last.code;
+    const message = last.message;
+    const core = programRealmCore();
+    if (code === "ERR_CRYPTO_INVALID_DIGEST")
+      typeError(message, "ERR_CRYPTO_INVALID_DIGEST");
+    if (code === "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH")
+      throw buildOpenSSLRealmError(
+        core,
+        message,
+        code,
+        "digital envelope routines",
+        "not XOF or invalid length",
+      );
+    if (code === "ERR_OSSL_EVP_UNSUPPORTED")
+      throw buildOpenSSLRealmError(
+        core,
+        message,
+        code,
+        "digital envelope routines",
+        "unsupported",
+      );
+    if (code === "ERR_CRYPTO_HASH_FINALIZED")
+      plainCodedError(message, "ERR_CRYPTO_HASH_FINALIZED");
+    if (code === "ERR_OUT_OF_RANGE") rangeError(message, "ERR_OUT_OF_RANGE");
+    if (code === "ERR_INVALID_ARG_VALUE")
+      typeError(message, "ERR_INVALID_ARG_VALUE");
+  }
+  throw error;
 }
 
 function typedArrayBytes(object: RealmObject): Uint8Array | undefined {
@@ -115,6 +405,7 @@ function typedArrayBytes(object: RealmObject): Uint8Array | undefined {
 function borrowInput(
   value: unknown,
   allowArrayBuffer: boolean,
+  argName: string = "data",
 ): string | Uint8Array {
   if (typeof value === "string") return value;
   const core = programRealmCore();
@@ -142,10 +433,10 @@ function borrowInput(
       }
     }
   }
-  return typeError(
-    'The "data" argument must be of type a string, Buffer, TypedArray or DataView',
-    "ERR_INVALID_ARG_TYPE",
-  );
+  const expected = allowArrayBuffer
+    ? "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView"
+    : "of type string or an instance of Buffer, TypedArray, or DataView";
+  return invalidArgType(core, argName, expected, value);
 }
 
 interface ByteSlice {
@@ -190,11 +481,59 @@ function borrowByteSlice(
   encoding: string | undefined,
   allowArrayBuffer: boolean,
   scratch: Uint8Array,
+  argName: string = "data",
 ): ByteSlice {
-  const input = borrowInput(value, allowArrayBuffer);
+  const input = borrowInput(value, allowArrayBuffer, argName);
   if (typeof input === "string")
     return encodeStringWindow(input, encoding, scratch);
   return { bytes: input, length: input.length };
+}
+
+function copyToBytes(
+  value: unknown,
+  allowArrayBuffer: boolean,
+  argName: string,
+): Uint8Array {
+  const input = borrowInput(value, allowArrayBuffer, argName);
+  if (typeof input === "string") return encodeUTF8(input);
+  return input;
+}
+
+function borrowWritableBuffer(
+  value: unknown,
+  argName: string,
+  allowArrayBuffer: boolean,
+): Uint8Array {
+  const core = programRealmCore();
+  const view = viewObjectValue(value, core.object);
+  if (view !== undefined) {
+    const direct = typedArrayBytes(view);
+    if (direct !== undefined) return direct;
+    const range = projectArrayBufferViewRange(view);
+    if (range !== undefined) {
+      const raw = range.bytes;
+      if (raw !== undefined) {
+        return range.byteOffset === 0 && range.byteLength === raw.length
+          ? raw
+          : raw.subarray(range.byteOffset, range.byteOffset + range.byteLength);
+      }
+    }
+    if (allowArrayBuffer) {
+      const storage = exoticSlots(view).internalArrayBufferData;
+      if (storage !== undefined) {
+        const raw = byteStorageData(storage);
+        if (raw !== undefined) return raw;
+      }
+    }
+  }
+  return invalidArgType(
+    core,
+    argName,
+    allowArrayBuffer
+      ? "an instance of ArrayBuffer or ArrayBufferView"
+      : "an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
+    value,
+  );
 }
 
 function formatBufferOutput(
@@ -214,11 +553,148 @@ export function randomBytes(length: number): unknown {
   return adoptNodeBuffer(programRealmCore(), nativeRandom(length));
 }
 
+export function randomBytesAsync(size: number, callback: unknown): boolean {
+  if (!hasBlockingJobs()) return false;
+  return submitRandomBytesJob(
+    size,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      result: Uint8Array | undefined,
+    ): void => {
+      const core = programRealmCore();
+      if (errorCode !== null) {
+        const err = createCodedRuntimeError(
+          core.realm,
+          core.hooks,
+          "error",
+          errorMessage ?? "Random generation failed",
+          errorCode,
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      invokeRealmCallback(callback, [
+        null,
+        adoptNodeBuffer(core, result ?? new Uint8Array(0)),
+      ]);
+    },
+  );
+}
+
+export function randomFillSyncHost(
+  target: unknown,
+  byteOffset: number,
+  byteLength: number,
+): void {
+  const buf = borrowWritableBuffer(target, "buf", true);
+  if (byteLength === 0) return;
+  const ffi = systemOpenSSL();
+  const slice =
+    byteOffset === 0 && byteLength === buf.length
+      ? buf
+      : buf.subarray(byteOffset, byteOffset + byteLength);
+  if (RAND_bytes_ex(ffi.libraryContext, slice, byteLength, 0) !== 1)
+    throwOpenSSLError(
+      "Random generation failed",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+}
+
+export function randomFillAsyncHost(
+  target: unknown,
+  byteOffset: number,
+  byteLength: number,
+  callback: unknown,
+): boolean {
+  const buf = borrowWritableBuffer(target, "buf", true);
+  if (!hasBlockingJobs()) return false;
+  return submitRandomBytesJob(
+    byteLength,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      result: Uint8Array | undefined,
+    ): void => {
+      const core = programRealmCore();
+      if (errorCode !== null) {
+        const err = createCodedRuntimeError(
+          core.realm,
+          core.hooks,
+          "error",
+          errorMessage ?? "Random generation failed",
+          errorCode,
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      if (result !== undefined && byteLength > 0)
+        buf.set(result.subarray(0, byteLength), byteOffset);
+      invokeRealmCallback(callback, [null, target]);
+    },
+  );
+}
+
+function tryBorrowBytes(
+  core: ProgramRealmCore,
+  value: unknown,
+  allowArrayBuffer: boolean,
+): Uint8Array | undefined {
+  const view = viewObjectValue(value, core.object);
+  if (view === undefined) return undefined;
+  const direct = typedArrayBytes(view);
+  if (direct !== undefined) return direct;
+  const range = projectArrayBufferViewRange(view);
+  if (range !== undefined) {
+    const raw = range.bytes;
+    if (raw !== undefined) {
+      return range.byteOffset === 0 && range.byteLength === raw.length
+        ? raw
+        : raw.subarray(range.byteOffset, range.byteOffset + range.byteLength);
+    }
+  }
+  if (allowArrayBuffer) {
+    const storage = exoticSlots(view).internalArrayBufferData;
+    if (storage !== undefined) return byteStorageData(storage);
+  }
+  return undefined;
+}
+
+export function timingSafeEqualHost(a: unknown, b: unknown): boolean {
+  const core = programRealmCore();
+  const bytesA = tryBorrowBytes(core, a, true);
+  if (bytesA === undefined)
+    typeError(
+      'The "buf1" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.',
+      "ERR_INVALID_ARG_TYPE",
+    );
+  const bytesB = tryBorrowBytes(core, b, true);
+  if (bytesB === undefined)
+    typeError(
+      'The "buf2" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.',
+      "ERR_INVALID_ARG_TYPE",
+    );
+  if (bytesA.length !== bytesB.length)
+    rangeError(
+      "Input buffers must have the same byte length",
+      "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH",
+    );
+  return (
+    timingSafeCompare(systemOpenSSL(), bytesA, bytesB, bytesA.length) === 0
+  );
+}
+
 function requireAlgorithm(algorithm: unknown): string {
   if (typeof algorithm !== "string")
-    return typeError(
-      'The "algorithm" argument must be of type a string',
-      "ERR_INVALID_ARG_TYPE",
+    return invalidArgType(
+      programRealmCore(),
+      "algorithm",
+      "of type string",
+      algorithm,
     );
   return algorithm;
 }
@@ -227,6 +703,7 @@ export function oneShotHash(
   algorithm: unknown,
   data: unknown,
   encoding: string | undefined,
+  outputLength?: number,
 ): unknown {
   const name = requireAlgorithm(algorithm);
   const outEncoding =
@@ -234,7 +711,19 @@ export function oneShotHash(
   if (outEncoding !== undefined && bufferEncoding(outEncoding) === undefined)
     typeError("Unknown encoding: " + outEncoding, "ERR_UNKNOWN_ENCODING");
   const input = borrowInput(data, false);
-  const state = openDigest(name, undefined);
+  let state: DigestLifetime;
+  try {
+    state = openDigestWithOptions(
+      name,
+      undefined,
+      0,
+      false,
+      true,
+      outputLength,
+    );
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
   try {
     updateDigest(state, input, undefined);
     const result = finishDigestAs(state, outEncoding);
@@ -243,7 +732,7 @@ export function oneShotHash(
       : adoptNodeBuffer(programRealmCore(), result);
   } catch (error) {
     freeDigest(state);
-    throw error;
+    adaptCryptoFailure(error);
   }
 }
 
@@ -251,18 +740,55 @@ export function createStreamDigest(
   algorithm: unknown,
   key: unknown,
   keyEncoding: string | undefined,
+  outputLength: number | undefined,
   owner: unknown,
 ): DigestLifetime {
   const name = requireAlgorithm(algorithm);
-  if (key === undefined) {
-    const result = openDigest(name, undefined);
+  try {
+    if (key === undefined) {
+      const result = openDigestWithOptions(
+        name,
+        undefined,
+        0,
+        false,
+        true,
+        outputLength,
+      );
+      trackDigest(result, owner);
+      return result;
+    }
+    const slice = borrowByteSlice(key, keyEncoding, true, keyScratch, "key");
+    const result = openDigestWithOptions(
+      name,
+      slice.bytes,
+      slice.length,
+      true,
+      false,
+      undefined,
+    );
     trackDigest(result, owner);
     return result;
+  } catch (error) {
+    adaptCryptoFailure(error);
   }
-  const slice = borrowByteSlice(key, keyEncoding, true, keyScratch);
-  const result = openDigestWithKey(name, slice.bytes, slice.length, true);
-  trackDigest(result, owner);
-  return result;
+}
+
+export function isStreamDigestXof(state: DigestLifetime): boolean {
+  return state.xof;
+}
+
+export function copyStreamDigest(
+  state: DigestLifetime,
+  outputLength: number | undefined,
+  owner: unknown,
+): DigestLifetime {
+  try {
+    const copied = copyDigest(state, outputLength);
+    trackDigest(copied, owner);
+    return copied;
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
 }
 
 export function writeStreamDigest(
@@ -271,17 +797,26 @@ export function writeStreamDigest(
   encoding: string | undefined,
 ): void {
   const input = borrowInput(data, false);
-  updateDigest(state, input, encoding);
+  try {
+    updateDigest(state, input, encoding);
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
 }
 
 export function finishStreamDigest(
   state: DigestLifetime,
   encoding: string | undefined,
 ): unknown {
-  const result = finishDigestAs(
-    state,
-    encoding === "buffer" ? undefined : encoding,
-  );
+  let result: string | Uint8Array;
+  try {
+    result = finishDigestAs(
+      state,
+      encoding === "buffer" ? undefined : encoding,
+    );
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
   return typeof result === "string"
     ? result
     : adoptNodeBuffer(programRealmCore(), result);
@@ -295,7 +830,8 @@ function resolveCipher(algorithm: string): number {
   if (algorithm === recentCipherName) return recentCipher;
   systemOpenSSL();
   const cipher = EVP_get_cipherbyname(algorithm);
-  if (cipher === 0) cryptoError("Unknown cipher", "ERR_CRYPTO_UNKNOWN_CIPHER");
+  if (cipher === 0)
+    plainCodedError("Unknown cipher", "ERR_CRYPTO_UNKNOWN_CIPHER");
   recentCipherName = algorithm;
   recentCipher = cipher;
   return cipher;
@@ -318,15 +854,23 @@ export function createCipherState(
   ivValue: unknown,
   encrypt: boolean,
   variableIV: boolean,
-): number {
+  owner: unknown,
+): CipherLifetime {
+  sweepCiphers();
   const cipher = resolveCipher(algorithm);
-  const keySlice = borrowByteSlice(keyValue, keyEncoding, true, keyScratch);
+  const keySlice = borrowByteSlice(
+    keyValue,
+    keyEncoding,
+    true,
+    keyScratch,
+    "key",
+  );
   const key = keySlice.bytes;
   const keyLen = keySlice.length;
   let iv: Uint8Array = emptyBytes;
   let ivLen = 0;
   if (ivValue !== null && ivValue !== undefined) {
-    const ivInput = borrowInput(ivValue, true);
+    const ivInput = borrowInput(ivValue, true, "iv");
     if (typeof ivInput === "string") {
       const encoded = encodeUTF8(ivInput);
       iv = encoded;
@@ -337,15 +881,18 @@ export function createCipherState(
     }
   }
   if (keyLen !== EVP_CIPHER_get_key_length(cipher))
-    cryptoError("Invalid key length", "ERR_CRYPTO_INVALID_KEYLEN");
+    rangeError("Invalid key length", "ERR_CRYPTO_INVALID_KEYLEN");
   if (
     (!variableIV && ivLen !== EVP_CIPHER_get_iv_length(cipher)) ||
     (variableIV && ivLen === 0)
   )
-    cryptoError("Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
+    typeError("Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
   const ctx: number = EVP_CIPHER_CTX_new();
   if (ctx === 0)
-    cryptoError("Cipher context allocation failed", "ERR_CRYPTO_INVALID_STATE");
+    plainCodedError(
+      "Cipher context allocation failed",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
   const total = keyLen + ivLen;
   const reuse = total <= 128;
   const block = reuse ? cipherScratchBlock() : allocate(Math.max(1, total));
@@ -366,8 +913,13 @@ export function createCipherState(
         0,
       ) !== 1
     )
-      cryptoError("Cipher initialization failed", "ERR_CRYPTO_INVALID_STATE");
-    return ctx;
+      throwOpenSSLError(
+        "Cipher initialization failed",
+        "ERR_CRYPTO_INVALID_STATE",
+      );
+    const lifetime: CipherLifetime = { address: ctx, owner: undefined };
+    trackCipher(lifetime, owner);
+    return lifetime;
   } catch (error) {
     EVP_CIPHER_CTX_free(ctx);
     throw error;
@@ -380,18 +932,23 @@ export function createCipherState(
   }
 }
 
-export function closeCipherState(ctx: number): void {
-  EVP_CIPHER_CTX_free(ctx);
+export function closeCipherState(state: CipherLifetime): void {
+  const ctx = state.address;
+  if (ctx !== 0) {
+    state.address = 0;
+    EVP_CIPHER_CTX_free(ctx);
+  }
 }
 
 export function cipherData(
-  ctx: number,
+  state: CipherLifetime,
   value: unknown,
   inputEncoding: string | undefined,
   final: boolean,
   aead: boolean,
   outputEncoding: string | undefined,
 ): unknown {
+  const ctx = state.address;
   let data: Uint8Array = emptyBytes;
   let dataLen = 0;
   if (!final) {
@@ -401,18 +958,27 @@ export function cipherData(
   }
   const useScratch = dataLen <= 4096;
   const out = useScratch ? cipherOutScratch : new Uint8Array(dataLen + 64);
+  ERR_clear_error();
   const status = final
     ? EVP_CipherFinal_ex(ctx, out, cipherOutLen)
     : EVP_CipherUpdate(ctx, out, cipherOutLen, data, dataLen);
-  if (status !== 1)
-    cryptoError(
+  if (status !== 1) {
+    if (final && aead)
+      throwOpenSSLError(
+        "error:1C800064:Provider routines::bad decrypt",
+        "ERR_OSSL_BAD_DECRYPT",
+        "Provider routines",
+        "bad decrypt",
+      );
+    throwOpenSSLError(
       final
-        ? aead
-          ? "Unsupported state or unable to authenticate data"
-          : "bad decrypt"
+        ? "error:1C800064:Provider routines::bad decrypt"
         : "Cipher update failed",
-      final && !aead ? "ERR_OSSL_BAD_DECRYPT" : "ERR_CRYPTO_INVALID_STATE",
+      final ? "ERR_OSSL_BAD_DECRYPT" : "ERR_CRYPTO_INVALID_STATE",
+      final ? "Provider routines" : undefined,
+      final ? "bad decrypt" : undefined,
     );
+  }
   const written = cipherOutLenView.getUint32(0, true);
   if (outputEncoding !== undefined && outputEncoding !== "buffer") {
     const enc = bufferEncoding(outputEncoding);
@@ -428,49 +994,78 @@ export function cipherData(
   return adoptNodeBuffer(programRealmCore(), out.subarray(0, written));
 }
 
-export function cipherPadding(ctx: number, enabled: boolean): void {
-  if (EVP_CIPHER_CTX_set_padding(ctx, enabled ? 1 : 0) !== 1)
-    cryptoError("Cannot set auto padding", "ERR_CRYPTO_INVALID_STATE");
+export function cipherPadding(state: CipherLifetime, enabled: boolean): void {
+  if (EVP_CIPHER_CTX_set_padding(state.address, enabled ? 1 : 0) !== 1)
+    throwOpenSSLError("Cannot set auto padding", "ERR_CRYPTO_INVALID_STATE");
 }
 
 export function cipherAAD(
-  ctx: number,
+  state: CipherLifetime,
   value: unknown,
   encoding: string | undefined,
 ): void {
   const slice = borrowByteSlice(value, encoding, false, keyScratch);
   if (
-    EVP_CipherUpdate$aad(ctx, 0, cipherOutLen, slice.bytes, slice.length) !== 1
+    EVP_CipherUpdate$aad(
+      state.address,
+      0,
+      cipherOutLen,
+      slice.bytes,
+      slice.length,
+    ) !== 1
   )
-    cryptoError(
+    throwOpenSSLError(
       "Invalid state for operation setAAD",
       "ERR_CRYPTO_INVALID_STATE",
     );
 }
 
-export function cipherGetTag(ctx: number, size: number): unknown {
+export function cipherGetTag(state: CipherLifetime, size: number): unknown {
   const tag = new Uint8Array(size);
-  if (EVP_CIPHER_CTX_ctrl(ctx, 16, size, tag) !== 1)
-    cryptoError("Invalid authentication tag", "ERR_CRYPTO_INVALID_AUTH_TAG");
+  if (EVP_CIPHER_CTX_ctrl(state.address, 16, size, tag) !== 1)
+    plainCodedError(
+      "Invalid state for operation getAuthTag",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
   return adoptNodeBuffer(programRealmCore(), tag);
 }
 
-export function cipherSetTag(ctx: number, value: unknown): void {
-  const slice = borrowByteSlice(value, undefined, false, keyScratch);
-  if (EVP_CIPHER_CTX_ctrl(ctx, 17, slice.length, slice.bytes) !== 1)
-    cryptoError("Invalid authentication tag", "ERR_CRYPTO_INVALID_AUTH_TAG");
-}
-
-function digestForSignature(algorithm: string): number {
-  systemOpenSSL();
-  const digest = EVP_get_digestbyname(encodeUTF8(algorithm + "\0"));
-  if (digest === 0)
-    cryptoError("Invalid digest: " + algorithm, "ERR_CRYPTO_INVALID_DIGEST");
-  return digest;
+export function cipherSetTag(
+  state: CipherLifetime,
+  value: unknown,
+  gcm: boolean,
+  expectedLength: number | undefined,
+): void {
+  const slice = borrowByteSlice(value, undefined, false, keyScratch, "buffer");
+  const len = slice.length;
+  if (expectedLength !== undefined) {
+    if (len !== expectedLength)
+      typeError(
+        "Invalid authentication tag length: " + String(len),
+        "ERR_CRYPTO_INVALID_AUTH_TAG",
+      );
+  } else if (gcm) {
+    if (len !== 4 && len !== 8 && (len < 12 || len > 16))
+      typeError(
+        "Invalid authentication tag length: " + String(len),
+        "ERR_CRYPTO_INVALID_AUTH_TAG",
+      );
+  } else if (len !== 16) {
+    typeError(
+      "Invalid authentication tag length: " + String(len),
+      "ERR_CRYPTO_INVALID_AUTH_TAG",
+    );
+  }
+  if (EVP_CIPHER_CTX_ctrl(state.address, 17, len, slice.bytes) !== 1)
+    typeError(
+      "Invalid authentication tag length: " + String(len),
+      "ERR_CRYPTO_INVALID_AUTH_TAG",
+    );
 }
 
 function pem(value: unknown, privateKey: boolean): number {
-  const slice = borrowByteSlice(value, undefined, true, keyScratch);
+  const ffi = systemOpenSSL();
+  const slice = borrowByteSlice(value, undefined, true, keyScratch, "key");
   const keyLen = slice.length;
   const block = allocate(Math.max(1, keyLen));
   const base: number = address(block);
@@ -478,13 +1073,26 @@ function pem(value: unknown, privateKey: boolean): number {
   try {
     if (keyLen > 0) memcpy$into(base, slice.bytes, keyLen);
     bio = BIO_new_mem_buf(base, keyLen);
-    if (bio === 0) cryptoError("Cannot read key", "ERR_OSSL_UNSUPPORTED");
-    const result = privateKey
-      ? PEM_read_bio_PrivateKey(bio, 0, 0, 0)
-      : PEM_read_bio_PUBKEY(bio, 0, 0, 0);
-    if (result === 0)
-      cryptoError("Cannot read PEM key", "ERR_OSSL_UNSUPPORTED");
-    return result;
+    if (bio === 0) throwOpenSSLError("Cannot read key", "ERR_OSSL_UNSUPPORTED");
+    ERR_clear_error();
+    if (privateKey) {
+      const result = PEM_read_bio_PrivateKey(bio, 0, 0, 0);
+      if (result === 0)
+        throwOpenSSLError("Cannot read PEM key", "ERR_OSSL_UNSUPPORTED");
+      return result;
+    }
+    // Node's preparePublicOrPrivateKey order for verification:
+    // 1. SPKI PUBLIC KEY, 2. Private key (derives public key),
+    // 3. PKCS#1 RSA PUBLIC KEY, 4. X.509 CERTIFICATE.
+    let result = PEM_read_bio_PUBKEY(bio, 0, 0, 0);
+    if (result !== 0) return result;
+    ERR_clear_error();
+    resetBio(ffi, bio);
+    result = PEM_read_bio_PrivateKey(bio, 0, 0, 0);
+    if (result !== 0) return result;
+    result = readPublicKeyFallback(ffi, bio);
+    if (result !== 0) return result;
+    return throwOpenSSLError("Cannot read PEM key", "ERR_OSSL_UNSUPPORTED");
   } finally {
     if (bio !== 0) BIO_free(bio);
     block.fill(0);
@@ -496,9 +1104,20 @@ export function createSignatureState(
   algorithm: string,
   owner: unknown,
 ): DigestLifetime {
-  const result = openDigestWithKey(algorithm, undefined, 0, true);
-  trackDigest(result, owner);
-  return result;
+  try {
+    const result = openDigestWithOptions(
+      algorithm,
+      undefined,
+      0,
+      true,
+      false,
+      undefined,
+    );
+    trackDigest(result, owner);
+    return result;
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
 }
 
 export function writeSignatureState(
@@ -507,12 +1126,16 @@ export function writeSignatureState(
   encoding: string | undefined,
 ): void {
   if (digestFinished(state))
-    cryptoError(
+    plainCodedError(
       "Invalid state for operation update",
       "ERR_CRYPTO_INVALID_STATE",
     );
   const input = borrowInput(data, false);
-  updateDigest(state, input, encoding);
+  try {
+    updateDigest(state, input, encoding);
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
 }
 
 export function finishSignState(
@@ -521,7 +1144,7 @@ export function finishSignState(
   outputEncoding: string | undefined,
 ): unknown {
   if (digestFinished(state))
-    cryptoError(
+    plainCodedError(
       "Invalid state for operation signature",
       "ERR_CRYPTO_INVALID_STATE",
     );
@@ -531,10 +1154,11 @@ export function finishSignState(
     const size = EVP_PKEY_get_size(key);
     const out = new Uint8Array(size);
     signatureOutLenView.setUint32(0, size, true);
+    ERR_clear_error();
     if (
       signFinal(systemOpenSSL(), state.address, out, signatureOutLen, key) !== 1
     )
-      cryptoError("Signing failed", "ERR_CRYPTO_INVALID_STATE");
+      throwOpenSSLError("Signing failed", "ERR_CRYPTO_INVALID_STATE");
     const written = signatureOutLenView.getUint32(0, true);
     const result = written === out.length ? out : out.subarray(0, written);
     return formatBufferOutput(result, outputEncoding);
@@ -551,7 +1175,7 @@ export function finishVerifyState(
   signatureEncoding: string | undefined,
 ): boolean {
   if (digestFinished(state))
-    cryptoError(
+    plainCodedError(
       "Invalid state for operation signature",
       "ERR_CRYPTO_INVALID_STATE",
     );
@@ -563,6 +1187,7 @@ export function finishVerifyState(
       signatureEncoding,
       false,
       keyScratch,
+      "signature",
     );
     const status = verifyFinal(
       systemOpenSSL(),
@@ -583,6 +1208,17 @@ export function destroySignatureState(state: DigestLifetime): void {
   freeDigest(state);
 }
 
+export function validateDigestAlgorithm(algorithm: string): number {
+  const ffi = systemOpenSSL();
+  let md: number;
+  try {
+    md = resolveDigest(algorithm, true, false);
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
+  return digestSize(ffi, md);
+}
+
 export function deriveKey(
   passwordValue: unknown,
   saltValue: unknown,
@@ -590,16 +1226,16 @@ export function deriveKey(
   size: number,
   algorithm: string,
 ): unknown {
-  const digest = digestForSignature(algorithm);
-  const passwordInput = borrowInput(passwordValue, true);
-  const password =
-    typeof passwordInput === "string"
-      ? encodeUTF8(passwordInput)
-      : passwordInput;
-  const saltInput = borrowInput(saltValue, true);
-  const salt =
-    typeof saltInput === "string" ? encodeUTF8(saltInput) : saltInput;
+  let digest: number;
+  try {
+    digest = resolveDigest(algorithm, true, false);
+  } catch (error) {
+    adaptCryptoFailure(error);
+  }
+  const password = copyToBytes(passwordValue, true, "password");
+  const salt = copyToBytes(saltValue, true, "salt");
   const result = new Uint8Array(size);
+  ERR_clear_error();
   if (
     PKCS5_PBKDF2_HMAC(
       password,
@@ -612,6 +1248,532 @@ export function deriveKey(
       result,
     ) !== 1
   )
-    cryptoError("PBKDF2 failed", "ERR_CRYPTO_INVALID_STATE");
+    throwOpenSSLError("PBKDF2 failed", "ERR_CRYPTO_OPERATION_FAILED");
   return adoptNodeBuffer(programRealmCore(), result);
+}
+
+export function deriveKeyAsync(
+  passwordValue: unknown,
+  saltValue: unknown,
+  iterations: number,
+  size: number,
+  algorithm: string,
+  callback: unknown,
+): boolean {
+  validateDigestAlgorithm(algorithm);
+  const password = copyToBytes(passwordValue, true, "password");
+  const salt = copyToBytes(saltValue, true, "salt");
+  if (!hasBlockingJobs()) return false;
+  return submitPbkdf2Job(
+    password,
+    salt,
+    iterations,
+    size,
+    algorithm,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      result: Uint8Array | undefined,
+    ): void => {
+      const core = programRealmCore();
+      if (errorCode !== null) {
+        const err = createCodedRuntimeError(
+          core.realm,
+          core.hooks,
+          "error",
+          errorMessage ?? "PBKDF2 failed",
+          errorCode,
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      invokeRealmCallback(callback, [
+        null,
+        adoptNodeBuffer(core, result ?? new Uint8Array(0)),
+      ]);
+    },
+  );
+}
+
+export function deriveScryptSync(
+  passwordValue: unknown,
+  saltValue: unknown,
+  keylen: number,
+  N: number,
+  r: number,
+  p: number,
+  maxmem: number,
+): unknown {
+  const password = copyToBytes(passwordValue, true, "password");
+  const salt = copyToBytes(saltValue, true, "salt");
+  const out = new Uint8Array(keylen);
+  const ffi = systemOpenSSL();
+  ERR_clear_error();
+  const status = deriveScryptBytes(
+    ffi,
+    password,
+    password.length,
+    salt,
+    salt.length,
+    N,
+    r,
+    p,
+    maxmem,
+    out,
+    keylen,
+  );
+  if (status !== 1) {
+    const info = readOpenSSLError(ffi);
+    rangeError(
+      info !== undefined
+        ? "Invalid scrypt params: " + info.message
+        : "Invalid scrypt params",
+      "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+    );
+  }
+  return adoptNodeBuffer(programRealmCore(), out);
+}
+
+export function deriveScryptAsync(
+  passwordValue: unknown,
+  saltValue: unknown,
+  keylen: number,
+  N: number,
+  r: number,
+  p: number,
+  maxmem: number,
+  callback: unknown,
+): boolean {
+  const password = copyToBytes(passwordValue, true, "password");
+  const salt = copyToBytes(saltValue, true, "salt");
+  if (!hasBlockingJobs()) return false;
+  return submitScryptJob(
+    password,
+    salt,
+    keylen,
+    N,
+    r,
+    p,
+    maxmem,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      result: Uint8Array | undefined,
+    ): void => {
+      const core = programRealmCore();
+      if (errorCode !== null) {
+        const err = createCodedRuntimeError(
+          core.realm,
+          core.hooks,
+          "range",
+          errorMessage ?? "Invalid scrypt params",
+          errorCode,
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      invokeRealmCallback(callback, [
+        null,
+        adoptNodeBuffer(core, result ?? new Uint8Array(0)),
+      ]);
+    },
+  );
+}
+
+export function deriveHkdfSync(
+  algorithm: string,
+  ikmValue: unknown,
+  saltValue: unknown,
+  infoValue: unknown,
+  keylen: number,
+): unknown {
+  const ffi = systemOpenSSL();
+  const hashLen = validateDigestAlgorithm(algorithm);
+  if (keylen > hashLen * 255)
+    rangeError("Invalid key length", "ERR_CRYPTO_INVALID_KEYLEN");
+  const ikm = copyToBytes(ikmValue, true, "ikm");
+  const salt = copyToBytes(saltValue, true, "salt");
+  const info = copyToBytes(infoValue, true, "info");
+  const out = new Uint8Array(keylen);
+  const digest = resolveDigest(algorithm, true, false);
+  if (
+    !deriveHkdfBytes(
+      ffi,
+      digest,
+      ikm,
+      ikm.length,
+      salt,
+      salt.length,
+      info,
+      info.length,
+      out,
+      keylen,
+    )
+  )
+    throwOpenSSLError("HKDF failed", "ERR_CRYPTO_OPERATION_FAILED");
+  return adoptArrayBuffer(out, programRealmCore().realm);
+}
+
+export function deriveHkdfAsync(
+  algorithm: string,
+  ikmValue: unknown,
+  saltValue: unknown,
+  infoValue: unknown,
+  keylen: number,
+  callback: unknown,
+): boolean {
+  const hashLen = validateDigestAlgorithm(algorithm);
+  if (keylen > hashLen * 255)
+    rangeError("Invalid key length", "ERR_CRYPTO_INVALID_KEYLEN");
+  const ikm = copyToBytes(ikmValue, true, "ikm");
+  const salt = copyToBytes(saltValue, true, "salt");
+  const info = copyToBytes(infoValue, true, "info");
+  if (!hasBlockingJobs()) return false;
+  return submitHkdfJob(
+    algorithm,
+    ikm,
+    salt,
+    info,
+    keylen,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      result: Uint8Array | undefined,
+    ): void => {
+      const core = programRealmCore();
+      if (errorCode !== null) {
+        const err = createCodedRuntimeError(
+          core.realm,
+          core.hooks,
+          "error",
+          errorMessage ?? "HKDF failed",
+          errorCode,
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      invokeRealmCallback(callback, [
+        null,
+        adoptArrayBuffer(result ?? new Uint8Array(0), core.realm),
+      ]);
+    },
+  );
+}
+
+const candidateHashes: readonly string[] = [
+  "RSA-MD5",
+  "RSA-RIPEMD160",
+  "RSA-SHA1",
+  "RSA-SHA1-2",
+  "RSA-SHA224",
+  "RSA-SHA256",
+  "RSA-SHA3-224",
+  "RSA-SHA3-256",
+  "RSA-SHA3-384",
+  "RSA-SHA3-512",
+  "RSA-SHA384",
+  "RSA-SHA512",
+  "RSA-SHA512/224",
+  "RSA-SHA512/256",
+  "RSA-SM3",
+  "blake2b-512",
+  "blake2b512",
+  "blake2s-256",
+  "blake2s256",
+  "cshake-128",
+  "cshake-256",
+  "cshake-keccak-128",
+  "cshake-keccak-256",
+  "cshake128",
+  "cshake256",
+  "id-rsassa-pkcs1-v1_5-with-sha3-224",
+  "id-rsassa-pkcs1-v1_5-with-sha3-256",
+  "id-rsassa-pkcs1-v1_5-with-sha3-384",
+  "id-rsassa-pkcs1-v1_5-with-sha3-512",
+  "keccak-224",
+  "keccak-256",
+  "keccak-384",
+  "keccak-512",
+  "keccak-kmac-128",
+  "keccak-kmac-256",
+  "keccak-kmac128",
+  "keccak-kmac256",
+  "md5",
+  "md5-sha1",
+  "md5WithRSAEncryption",
+  "ripemd",
+  "ripemd-160",
+  "ripemd160",
+  "ripemd160WithRSA",
+  "rmd160",
+  "sha-1",
+  "sha-224",
+  "sha-256",
+  "sha-256/192",
+  "sha-384",
+  "sha-512",
+  "sha-512/224",
+  "sha-512/256",
+  "sha1",
+  "sha1WithRSAEncryption",
+  "sha2-224",
+  "sha2-256",
+  "sha2-256/192",
+  "sha2-384",
+  "sha2-512",
+  "sha2-512/224",
+  "sha2-512/256",
+  "sha224",
+  "sha224WithRSAEncryption",
+  "sha256",
+  "sha256-192",
+  "sha256WithRSAEncryption",
+  "sha3-224",
+  "sha3-256",
+  "sha3-384",
+  "sha3-512",
+  "sha384",
+  "sha384WithRSAEncryption",
+  "sha512",
+  "sha512-224",
+  "sha512-224WithRSAEncryption",
+  "sha512-256",
+  "sha512-256WithRSAEncryption",
+  "sha512WithRSAEncryption",
+  "shake-128",
+  "shake-256",
+  "shake128",
+  "shake256",
+  "sm3",
+  "sm3WithRSAEncryption",
+  "ssl3-md5",
+  "ssl3-sha1",
+];
+
+const candidateCiphers: readonly string[] = [
+  "aes-128-cbc",
+  "aes-128-cbc-cts",
+  "aes-128-ccm",
+  "aes-128-cfb",
+  "aes-128-cfb1",
+  "aes-128-cfb8",
+  "aes-128-ctr",
+  "aes-128-ecb",
+  "aes-128-gcm",
+  "aes-128-gcm-siv",
+  "aes-128-ocb",
+  "aes-128-ofb",
+  "aes-128-siv",
+  "aes-128-wrap",
+  "aes-128-wrap-inv",
+  "aes-128-wrap-pad",
+  "aes-128-wrap-pad-inv",
+  "aes-128-xts",
+  "aes-192-cbc",
+  "aes-192-cbc-cts",
+  "aes-192-ccm",
+  "aes-192-cfb",
+  "aes-192-cfb1",
+  "aes-192-cfb8",
+  "aes-192-ctr",
+  "aes-192-ecb",
+  "aes-192-gcm",
+  "aes-192-gcm-siv",
+  "aes-192-ocb",
+  "aes-192-ofb",
+  "aes-192-siv",
+  "aes-192-wrap",
+  "aes-192-wrap-inv",
+  "aes-192-wrap-pad",
+  "aes-192-wrap-pad-inv",
+  "aes-256-cbc",
+  "aes-256-cbc-cts",
+  "aes-256-ccm",
+  "aes-256-cfb",
+  "aes-256-cfb1",
+  "aes-256-cfb8",
+  "aes-256-ctr",
+  "aes-256-ecb",
+  "aes-256-gcm",
+  "aes-256-gcm-siv",
+  "aes-256-ocb",
+  "aes-256-ofb",
+  "aes-256-siv",
+  "aes-256-wrap",
+  "aes-256-wrap-inv",
+  "aes-256-wrap-pad",
+  "aes-256-wrap-pad-inv",
+  "aes-256-xts",
+  "aes128",
+  "aes128-wrap",
+  "aes128-wrap-inv",
+  "aes128-wrap-pad",
+  "aes128-wrap-pad-inv",
+  "aes192",
+  "aes192-wrap",
+  "aes192-wrap-inv",
+  "aes192-wrap-pad",
+  "aes192-wrap-pad-inv",
+  "aes256",
+  "aes256-wrap",
+  "aes256-wrap-inv",
+  "aes256-wrap-pad",
+  "aes256-wrap-pad-inv",
+  "aria-128-cbc",
+  "aria-128-ccm",
+  "aria-128-cfb",
+  "aria-128-cfb1",
+  "aria-128-cfb8",
+  "aria-128-ctr",
+  "aria-128-ecb",
+  "aria-128-gcm",
+  "aria-128-ofb",
+  "aria-192-cbc",
+  "aria-192-ccm",
+  "aria-192-cfb",
+  "aria-192-cfb1",
+  "aria-192-cfb8",
+  "aria-192-ctr",
+  "aria-192-ecb",
+  "aria-192-gcm",
+  "aria-192-ofb",
+  "aria-256-cbc",
+  "aria-256-ccm",
+  "aria-256-cfb",
+  "aria-256-cfb1",
+  "aria-256-cfb8",
+  "aria-256-ctr",
+  "aria-256-ecb",
+  "aria-256-gcm",
+  "aria-256-ofb",
+  "aria128",
+  "aria192",
+  "aria256",
+  "camellia-128-cbc",
+  "camellia-128-cbc-cts",
+  "camellia-128-cfb",
+  "camellia-128-cfb1",
+  "camellia-128-cfb8",
+  "camellia-128-ctr",
+  "camellia-128-ecb",
+  "camellia-128-ofb",
+  "camellia-192-cbc",
+  "camellia-192-cbc-cts",
+  "camellia-192-cfb",
+  "camellia-192-cfb1",
+  "camellia-192-cfb8",
+  "camellia-192-ctr",
+  "camellia-192-ecb",
+  "camellia-192-ofb",
+  "camellia-256-cbc",
+  "camellia-256-cbc-cts",
+  "camellia-256-cfb",
+  "camellia-256-cfb1",
+  "camellia-256-cfb8",
+  "camellia-256-ctr",
+  "camellia-256-ecb",
+  "camellia-256-ofb",
+  "camellia128",
+  "camellia192",
+  "camellia256",
+  "chacha20",
+  "chacha20-poly1305",
+  "des-ede",
+  "des-ede-cbc",
+  "des-ede-cfb",
+  "des-ede-ecb",
+  "des-ede-ofb",
+  "des-ede3",
+  "des-ede3-cbc",
+  "des-ede3-cfb",
+  "des-ede3-cfb1",
+  "des-ede3-cfb8",
+  "des-ede3-ecb",
+  "des-ede3-ofb",
+  "des3",
+  "des3-wrap",
+  "id-aes128-ccm",
+  "id-aes128-gcm",
+  "id-aes128-wrap",
+  "id-aes128-wrap-pad",
+  "id-aes192-ccm",
+  "id-aes192-gcm",
+  "id-aes192-wrap",
+  "id-aes192-wrap-pad",
+  "id-aes256-ccm",
+  "id-aes256-gcm",
+  "id-aes256-wrap",
+  "id-aes256-wrap-pad",
+  "id-smime-alg-cms3deswrap",
+  "sm4",
+  "sm4-cbc",
+  "sm4-ccm",
+  "sm4-cfb",
+  "sm4-cfb128",
+  "sm4-ctr",
+  "sm4-ecb",
+  "sm4-gcm",
+  "sm4-ofb",
+  "sm4-ofb128",
+  "sm4-xts",
+];
+
+let cachedHashes: readonly unknown[] | undefined = undefined;
+let cachedCiphers: readonly unknown[] | undefined = undefined;
+
+export function supportedHashes(): unknown {
+  const core = programRealmCore();
+  if (cachedHashes === undefined) {
+    const ffi = systemOpenSSL();
+    const list: unknown[] = [];
+    for (let i = 0; i < candidateHashes.length; i++) {
+      const name = candidateHashes[i];
+      if (name === undefined) continue;
+      const byName = EVP_get_digestbyname(encodeUTF8(name + "\0"));
+      if (byName !== 0) {
+        list.push(name);
+      } else {
+        const fetched = fetchDigest(ffi, digestName(name));
+        if (fetched !== 0) {
+          disposeAddress(ffi.digestFree, fetched);
+          list.push(name);
+        }
+      }
+    }
+    cachedHashes = list;
+  }
+  return createArrayFromList(
+    cachedHashes,
+    0,
+    core.realm.arrayPrototype,
+    core.realm,
+    core.hooks,
+  );
+}
+
+export function supportedCiphers(): unknown {
+  const core = programRealmCore();
+  if (cachedCiphers === undefined) {
+    systemOpenSSL();
+    const list: unknown[] = [];
+    for (let i = 0; i < candidateCiphers.length; i++) {
+      const name = candidateCiphers[i];
+      if (name === undefined) continue;
+      if (EVP_get_cipherbyname(name) !== 0) list.push(name);
+    }
+    cachedCiphers = list;
+  }
+  return createArrayFromList(
+    cachedCiphers,
+    0,
+    core.realm.arrayPrototype,
+    core.realm,
+    core.hooks,
+  );
 }

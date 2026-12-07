@@ -248,6 +248,7 @@ const eventLoopNodeBuiltins: readonly string[] = [
   "node:readline",
   "node:readline/promises",
   "node:crypto",
+  "node:zlib",
   "node:worker_threads",
   "node:perf_hooks",
   "node:test",

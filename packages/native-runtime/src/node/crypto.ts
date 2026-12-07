@@ -26,10 +26,13 @@ import {
   RAND_bytes_ex,
 } from "tint:c/openssl3";
 import {
+  copyDigestContext,
   digestName,
+  digestSize,
   disposeAddress,
   fetchDigest,
   findDigestAlias,
+  finishDigestXOF,
   registeredDigestName,
   systemOpenSSL,
 } from "./openssl.ts";
@@ -55,6 +58,8 @@ export interface DigestLifetime {
   address: number;
   readonly hmac: boolean;
   readonly digest: number;
+  readonly xof: boolean;
+  readonly outputLength: number;
   owner: unknown;
 }
 
@@ -75,6 +80,24 @@ const emptyHmacKey = new Uint8Array(1);
 let spareHash = 0;
 let spareHashDigest = 0;
 let spareHmac = 0;
+
+export interface LastCryptoError {
+  readonly code: string;
+  readonly message: string;
+}
+
+let lastCryptoError: LastCryptoError | undefined = undefined;
+
+export function consumeLastCryptoError(): LastCryptoError | undefined {
+  const err = lastCryptoError;
+  lastCryptoError = undefined;
+  return err;
+}
+
+function throwCryptoCoded(message: string, code: string): never {
+  lastCryptoError = { code, message };
+  throw codedError(message, code);
+}
 
 function disposeContext(address: number, hmac: boolean): void {
   if (hmac) HMAC_CTX_free(address);
@@ -242,7 +265,7 @@ function updateString(
     return;
   }
   if (name === "hex" && data.length % 2 !== 0)
-    throw codedError(
+    throwCryptoCoded(
       "The argument 'encoding' is invalid for data of length " +
         String(data.length) +
         ". Received '" +
@@ -458,7 +481,7 @@ function digestHex(bytes: Uint8Array, length: number): string {
 function activeContext(lifetime: DigestLifetime): number {
   const address = lifetime.address;
   if (address === 0)
-    throw codedError("Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
+    throwCryptoCoded("Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
   return address;
 }
 
@@ -466,20 +489,31 @@ function finishDigest(lifetime: DigestLifetime, bytes: Uint8Array): number {
   const address = lifetime.address;
   const hmac = lifetime.hmac;
   try {
+    if (lifetime.xof) {
+      const length = lifetime.outputLength;
+      const status = finishDigestXOF(systemOpenSSL(), address, bytes, length);
+      if (status !== 1) throw failure("Hash digest failed");
+      return length;
+    }
     const status = hmac
       ? HMAC_Final(address, bytes, finalizedSize)
       : EVP_DigestFinal_ex(address, bytes, finalizedSize);
     if (status !== 1) throw failure("Hash digest failed");
     return finalizedSize[0] ?? 0;
   } finally {
-    recycleContext(address, hmac, lifetime.digest);
+    if (lifetime.xof) disposeContext(address, hmac);
+    else recycleContext(address, hmac, lifetime.digest);
     lifetime.address = 0;
   }
 }
 
-function resolveDigest(algorithm: string, hmac: boolean): number {
-  if (algorithm === recentAlgorithm) return recentDigest;
-  let digest = digests.get(algorithm);
+export function resolveDigest(
+  algorithm: string,
+  hmac: boolean,
+  allowXof: boolean = false,
+): number {
+  let digest =
+    algorithm === recentAlgorithm ? recentDigest : digests.get(algorithm);
   if (digest === undefined) {
     const name = asciiLowercase(digestName(algorithm));
     digest = digests.get(name);
@@ -487,6 +521,12 @@ function resolveDigest(algorithm: string, hmac: boolean): number {
       digest = loadDigest(algorithm, name, hmac);
       digests.set(name, digest);
     }
+  }
+  if (!allowXof && (EVP_MD_get_flags(digest) & EVP_MD_FLAG_XOF) !== 0) {
+    throwCryptoCoded(
+      "node:crypto XOF hashing is outside Tint's crypto proof of concept",
+      "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+    );
   }
   recentAlgorithm = algorithm;
   recentDigest = digest;
@@ -517,26 +557,23 @@ function loadDigest(algorithm: string, name: string, hmac: boolean): number {
   const digest = fetchDigest(ffi, canonical);
   if (digest === 0) {
     if (registered)
-      throw codedError(
+      throwCryptoCoded(
         "error:0308010C:digital envelope routines::unsupported",
         "ERR_OSSL_EVP_UNSUPPORTED",
       );
     if (hmac)
-      throw codedError(
+      throwCryptoCoded(
         "Invalid digest: " + algorithm,
         "ERR_CRYPTO_INVALID_DIGEST",
       );
     throw new Error("Digest method not supported");
   }
-  if ((EVP_MD_get_flags(digest) & EVP_MD_FLAG_XOF) !== 0) {
-    disposeAddress(ffi.digestFree, digest);
-    throw codedError(
-      "node:crypto XOF hashing is outside Tint's crypto proof of concept",
-      "ERR_CRYPTO_UNSUPPORTED_OPERATION",
-    );
-  }
   fetchedDigests.push(digest);
   return digest;
+}
+
+export function isXofDigest(digest: number): boolean {
+  return (EVP_MD_get_flags(digest) & EVP_MD_FLAG_XOF) !== 0;
 }
 
 /** Open a context for `algorithm`, keyed for HMAC. The caller must hand the
@@ -561,13 +598,53 @@ export function openDigestWithKey(
   keyLength: number,
   invalidDigestCode: boolean,
 ): DigestLifetime {
+  return openDigestWithOptions(
+    algorithm,
+    key,
+    keyLength,
+    invalidDigestCode,
+    false,
+    undefined,
+  );
+}
+
+function defaultXofLength(digest: number, algorithm: string): number {
+  const ffi = systemOpenSSL();
+  const size = digestSize(ffi, digest);
+  if (size > 0) return size;
+  const canonical = registeredDigestName(ffi, digest) ?? algorithm;
+  const lower = asciiLowercase(canonical);
+  if (lower.includes("128")) return 16;
+  return 32;
+}
+
+/** Open a context with full XOF / outputLength support for `node:crypto`. */
+export function openDigestWithOptions(
+  algorithm: string,
+  key: Uint8Array | undefined,
+  keyLength: number,
+  invalidDigestCode: boolean,
+  allowXof: boolean,
+  outputLength: number | undefined,
+): DigestLifetime {
   sweepDigests();
   const hmac = key !== undefined;
-  const digest = resolveDigest(algorithm, invalidDigestCode);
+  const digest = resolveDigest(algorithm, invalidDigestCode, allowXof);
+  const xof = !hmac && isXofDigest(digest);
+  if (!xof && outputLength !== undefined) {
+    throwCryptoCoded(
+      "error:030000B2:digital envelope routines::not XOF or invalid length",
+      "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH",
+    );
+  }
+  const resolvedLength = xof
+    ? (outputLength ?? defaultXofLength(digest, algorithm))
+    : -1;
   let context = 0;
   try {
-    const ready = !hmac && spareHash !== 0 && spareHashDigest === digest;
-    context = borrowContext(hmac);
+    const ready =
+      !hmac && !xof && spareHash !== 0 && spareHashDigest === digest;
+    context = xof ? EVP_MD_CTX_new() : borrowContext(hmac);
     if (context === 0) throw failure("Failed to allocate digest context");
     const initialized =
       key === undefined
@@ -587,7 +664,43 @@ export function openDigestWithKey(
     if (context !== 0) disposeContext(context, hmac);
     throw error;
   }
-  return { address: context, hmac, digest, owner: undefined };
+  return {
+    address: context,
+    hmac,
+    digest,
+    xof,
+    outputLength: resolvedLength,
+    owner: undefined,
+  };
+}
+
+/** Clone an active Hash context (for `Hash.prototype.copy`). */
+export function copyDigest(
+  source: DigestLifetime,
+  outputLength: number | undefined,
+): DigestLifetime {
+  const srcAddress = activeContext(source);
+  if (!source.xof && outputLength !== undefined) {
+    throwCryptoCoded(
+      "error:030000B2:digital envelope routines::not XOF or invalid length",
+      "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH",
+    );
+  }
+  sweepDigests();
+  const next = EVP_MD_CTX_new();
+  if (next === 0) throw failure("Failed to allocate digest context");
+  if (copyDigestContext(systemOpenSSL(), next, srcAddress) !== 1) {
+    EVP_MD_CTX_free(next);
+    throw failure("Digest copy failed");
+  }
+  return {
+    address: next,
+    hmac: false,
+    digest: source.digest,
+    xof: source.xof,
+    outputLength: source.xof ? (outputLength ?? source.outputLength) : -1,
+    owner: undefined,
+  };
 }
 
 /** Free the context with `owner` if the owner is collected before digest().
@@ -652,19 +765,27 @@ export function finishDigestAs(
   encoding: string | undefined,
 ): string | Uint8Array {
   if (!lifetime.hmac) activeContext(lifetime);
+  const target =
+    lifetime.xof && lifetime.outputLength > encodedDigest.length
+      ? new Uint8Array(lifetime.outputLength)
+      : encodedDigest;
   if (encoding === "hex") {
     if (lifetime.address === 0) return "";
     // Leaf calls cannot re-enter JavaScript. The string owns its data.
-    return digestHex(encodedDigest, finishDigest(lifetime, encodedDigest));
+    return digestHex(target, finishDigest(lifetime, target));
   }
   const name = encoding === undefined ? undefined : bufferEncoding(encoding);
   if (lifetime.address === 0)
     return name === undefined ? new Uint8Array(0) : "";
-  const size = finishDigest(lifetime, encodedDigest);
+  const size = finishDigest(lifetime, target);
   if (name !== undefined)
-    return bufferText(encodedDigest.subarray(0, size), name);
+    return bufferText(
+      size === target.length ? target : target.subarray(0, size),
+      name,
+    );
+  if (target !== encodedDigest && size === target.length) return target;
   const output = new Uint8Array(size);
-  output.set(encodedDigest.subarray(0, size));
+  output.set(target.subarray(0, size));
   return output;
 }
 

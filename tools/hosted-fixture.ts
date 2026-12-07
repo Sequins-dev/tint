@@ -1220,9 +1220,33 @@ function buildHostedFixture(
           target === foreignRuntimeModules.index,
       ));
 
+  const usesBlockingJobs =
+    options.nodeCrypto !== undefined ||
+    (eventLoop &&
+      options.threaded !== false &&
+      (allFixtureDependencies.includes(
+        "packages/native-runtime/src/node/crypto-streams.ts",
+      ) ||
+        allFixtureDependencies.includes(
+          "packages/native-runtime/src/node/zlib-public.ts",
+        ) ||
+        allFixtureDependencies.includes(
+          "packages/native-runtime/src/node/web-fetch.ts",
+        ) ||
+        allFixtureDependencies.includes(
+          "packages/native-runtime/src/node/web-socket.ts",
+        ) ||
+        /\b(?:fetch|WebSocket)\b/.test(text)));
+
   const roots = [
     ...projectRoots(),
     ...(general?.runtimeModules ?? []),
+    ...(usesBlockingJobs
+      ? [
+          "packages/native-runtime/src/node/crypto-host.ts",
+          "packages/native-runtime/src/intrinsics/shared-atomics.ts",
+        ]
+      : []),
     // Requested runtimes load even when no application module imports them.
     ...additionalRuntimes
       .map((runtime) => runtime.module)
@@ -1330,6 +1354,7 @@ function buildHostedFixture(
   // GeneralProgram.foreignMemoryBindings.
   const ffiRoots =
     workerImage !== undefined ||
+    usesBlockingJobs ||
     allFixtureDependencies.includes(sharedBlocksModule) ||
     additionalRuntimes.some((runtime) => runtime.module === sharedBlocksModule)
       ? undefined
@@ -1373,7 +1398,7 @@ function buildHostedFixture(
     ...(options.optimization === undefined
       ? {}
       : { optimization: options.optimization }),
-    threaded: options.threaded ?? options.nodeCrypto !== undefined,
+    threaded: options.threaded ?? usesBlockingJobs,
     nodeWorkerLibrary: options.nodeWorkerLibrary === true,
     threadExitPipe: options.threadExitPipe ?? false,
     ...(options.workerModules === undefined
@@ -1392,7 +1417,7 @@ function buildHostedFixture(
       ...request.runtimes,
       ...additionalRuntimes,
       ...ffi.runtimes,
-      ...(options.nodeCrypto === undefined ? [] : cryptoHostRuntimes),
+      ...(usesBlockingJobs ? cryptoHostRuntimes : []),
       ...(eventLoop
         ? [
             {
@@ -1433,7 +1458,7 @@ function buildHostedFixture(
           options.allowJit === true ||
           !binding.operation.startsWith("executable-"),
       ),
-      ...(options.nodeCrypto === undefined
+      ...(!usesBlockingJobs
         ? []
         : cryptoHostBindings.filter(
             (binding) =>
@@ -1510,7 +1535,7 @@ function buildHostedFixture(
     // initializer uses the Node isolate stack budget.
     stackBytes:
       options.stackBytes ??
-      (options.nodeCrypto !== undefined
+      (usesBlockingJobs
         ? nodeIsolateStackBytes
         : fixtureTarget.arch === "x86_64"
           ? 4194304

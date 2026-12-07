@@ -1021,6 +1021,7 @@
     "tools/node-readline-runtime.test.ts",
     "tools/node-sqlite-runtime.test.ts",
     "tools/node-compression-streams.test.ts",
+    "tools/node-crypto-zlib-parity.test.ts",
     "tools/node-http.test.ts",
     "tools/node-http-tls-perf.test.ts",
     "tools/node-network.test.ts",

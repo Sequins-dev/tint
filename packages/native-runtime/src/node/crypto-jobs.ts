@@ -1,11 +1,13 @@
-// PBKDF2 runs on the existing blocking pool. The request mailbox carries a
-// decimal address, while the isolate retains ownership of the native payload.
+// Blocking helper pool jobs for node:crypto (PBKDF2, scrypt, HKDF, randomBytes)
+// and node:zlib. The request mailbox carries a tagged decimal address, while
+// the owner isolate retains ownership of every native payload allocation.
 import { address, allocate, release } from "tint:ffi";
 import {
   bytesAt,
   cStringAt,
   invoke,
   resultNumber,
+  setBytes,
   setNumber,
 } from "tint:ffi/unsafe";
 import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
@@ -13,29 +15,45 @@ import type { NativeBlockingPool } from "../blocking-pool.ts";
 import type { EventLoop, EventLoopHandle } from "../event-loop.ts";
 import { codedError, codedRangeError } from "./errors.ts";
 import {
+  deriveHkdfBytes,
+  deriveScryptBytes,
   digestName,
   disposeAddress,
   fetchDigest,
+  readOpenSSLError,
   systemOpenSSL,
 } from "./openssl.ts";
 
 type Callback = (error: unknown, result: Uint8Array | undefined) => void;
-interface Job {
-  readonly payload: Uint8Array;
-  readonly resultOffset: number;
-  readonly keyLength: number;
-  readonly callback: Callback;
-  readonly hold: EventLoopHandle;
+export type JobCallback = (
+  errorCode: string | null,
+  errorMessage: string | null,
+  result: Uint8Array | undefined,
+) => void;
+
+export interface RawBlockingCompletion {
+  onComplete(failed: boolean, result: string): void;
+  onAbort(): void;
 }
+
+interface PendingEntry {
+  readonly hold: EventLoopHandle;
+  readonly completion: RawBlockingCompletion;
+}
+
 export interface CryptoJobs {
   readonly pool: NativeBlockingPool;
   readonly loop: EventLoop;
-  readonly pending: Map<number, Job>;
+  readonly pending: Map<number, PendingEntry>;
   receive(): void;
   close(): void;
 }
 
-const headerSize = 16;
+const pbkdf2HeaderSize = 16;
+const scryptHeaderSize = 56;
+const hkdfHeaderSize = 32;
+const randomHeaderSize = 8;
+
 let active: CryptoJobs | undefined = undefined;
 
 function readWord(bytes: Uint8Array, at: number): number {
@@ -54,14 +72,26 @@ function writeWord(bytes: Uint8Array, at: number, value: number): void {
   bytes[at + 3] = value >>> 24;
 }
 
+function readWord64(bytes: Uint8Array, at: number): number {
+  const low = readWord(bytes, at);
+  const high = readWord(bytes, at + 4);
+  return low + high * 4294967296;
+}
+
+function writeWord64(bytes: Uint8Array, at: number, value: number): void {
+  const low = value >>> 0;
+  const high = Math.floor(value / 4294967296) >>> 0;
+  writeWord(bytes, at, low);
+  writeWord(bytes, at + 4, high);
+}
+
 function wipeAndRelease(bytes: Uint8Array): void {
   for (let i = 0; i < bytes.length; i++) bytes[i] = 0;
   release(bytes);
 }
 
-function releaseJob(job: Job): void {
-  job.hold.close();
-  wipeAndRelease(job.payload);
+export function hasBlockingJobs(): boolean {
+  return active !== undefined;
 }
 
 export function initializeCryptoJobs(
@@ -70,7 +100,7 @@ export function initializeCryptoJobs(
 ): CryptoJobs {
   if (active !== undefined)
     throw new Error("crypto jobs are already initialized");
-  const pending = new Map<number, Job>();
+  const pending = new Map<number, PendingEntry>();
   const jobs: CryptoJobs = {
     pool,
     loop,
@@ -80,27 +110,13 @@ export function initializeCryptoJobs(
         const reply = pool.receive();
         if (reply === undefined) return;
         loop.enqueuePending((): void => {
-          const job = pending.get(reply.id);
-          if (job === undefined) return; // Session closed before delivery.
+          const entry = pending.get(reply.id);
+          if (entry === undefined) return; // Session closed before delivery.
           pending.delete(reply.id);
           try {
-            if (reply.failed) {
-              job.callback(
-                codedError(reply.result, "ERR_CRYPTO_OPERATION_FAILED"),
-                undefined,
-              );
-              return;
-            }
-            const output = new Uint8Array(job.keyLength);
-            output.set(
-              job.payload.subarray(
-                job.resultOffset,
-                job.resultOffset + job.keyLength,
-              ),
-            );
-            job.callback(null, output);
+            entry.completion.onComplete(reply.failed, reply.result);
           } finally {
-            releaseJob(job);
+            entry.hold.close();
           }
         });
       }
@@ -109,14 +125,41 @@ export function initializeCryptoJobs(
       if (active !== jobs) return;
       pool.abort();
       active = undefined;
-      for (const [id, job] of pending) {
-        releaseJob(job);
+      for (const [id, entry] of pending) {
         pending.delete(id);
+        try {
+          entry.completion.onAbort();
+        } finally {
+          entry.hold.close();
+        }
       }
     },
   };
   active = jobs;
   return jobs;
+}
+
+export function submitRawBlockingJob(
+  request: string,
+  completion: RawBlockingCompletion,
+): boolean {
+  const jobs = active;
+  if (jobs === undefined) return false;
+  const hold = jobs.loop.retain();
+  let submitted = false;
+  try {
+    const result = jobs.pool.submit(request);
+    if (!result.ok)
+      throw codedError(
+        "crypto helper pool is full",
+        "ERR_CRYPTO_OPERATION_FAILED",
+      );
+    submitted = true;
+    jobs.pending.set(result.value, { hold, completion });
+    return true;
+  } finally {
+    if (!submitted) hold.close();
+  }
 }
 
 function requireInteger(value: number, minimum: number, name: string): void {
@@ -142,14 +185,13 @@ export function pbkdf2(
 ): void {
   requireInteger(iterations, 1, "iterations");
   requireInteger(keyLength, 0, "keylen");
-  const jobs = active;
-  if (jobs === undefined)
+  if (active === undefined)
     throw codedError(
       "node:crypto pbkdf2 requires the Node blocking pool",
       "ERR_CRYPTO_UNSUPPORTED_OPERATION",
     );
   const ffi = systemOpenSSL();
-  const digestHandle = fetchDigest(ffi, digest);
+  const digestHandle = fetchDigest(ffi, digestName(digest));
   if (digestHandle === 0)
     throw codedError("Invalid digest: " + digest, "ERR_CRYPTO_INVALID_DIGEST");
   disposeAddress(ffi.digestFree, digestHandle);
@@ -158,52 +200,262 @@ export function pbkdf2(
     typeof password === "string" ? encodeUTF8(password) : password;
   const saltBytes = typeof salt === "string" ? encodeUTF8(salt) : salt;
   const digestBytes = encodeUTF8(digestName(digest) + String.fromCharCode(0));
-  const saltOffset = headerSize + digestBytes.length + passBytes.length;
+  const saltOffset = pbkdf2HeaderSize + digestBytes.length + passBytes.length;
   const resultOffset = saltOffset + saltBytes.length;
-  const payload = allocate(resultOffset + keyLength);
+  const payload = allocate(Math.max(1, resultOffset + keyLength));
   let submitted = false;
   try {
     writeWord(payload, 0, iterations);
     writeWord(payload, 4, keyLength);
     writeWord(payload, 8, saltOffset);
     writeWord(payload, 12, resultOffset);
-    payload.set(digestBytes, headerSize);
-    payload.set(passBytes, headerSize + digestBytes.length);
+    payload.set(digestBytes, pbkdf2HeaderSize);
+    payload.set(passBytes, pbkdf2HeaderSize + digestBytes.length);
     payload.set(saltBytes, saltOffset);
-    const hold = jobs.loop.retain();
-    try {
-      const result = jobs.pool.submit(String(address(payload)));
-      if (!result.ok)
-        throw codedError(
-          "crypto helper pool is full",
-          "ERR_CRYPTO_OPERATION_FAILED",
-        );
-      // The owner cannot drain the inbox during this synchronous submission.
-      submitted = true;
-      jobs.pending.set(result.value, {
-        payload,
-        resultOffset,
-        keyLength,
-        callback,
-        hold,
-      });
-    } finally {
-      if (!submitted) hold.close();
-    }
+    submitted = submitRawBlockingJob(String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            callback(
+              codedError(result, "ERR_CRYPTO_OPERATION_FAILED"),
+              undefined,
+            );
+            return;
+          }
+          const output = new Uint8Array(keyLength);
+          if (keyLength > 0)
+            output.set(
+              payload.subarray(resultOffset, resultOffset + keyLength),
+            );
+          callback(null, output);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        wipeAndRelease(payload);
+      },
+    });
   } finally {
     if (!submitted) wipeAndRelease(payload);
   }
 }
 
-export function performCryptoJob(request: string): string {
-  const base = Number(request);
-  const header = bytesAt(base, headerSize);
+export function submitPbkdf2Job(
+  passBytes: Uint8Array,
+  saltBytes: Uint8Array,
+  iterations: number,
+  keyLength: number,
+  digest: string,
+  callback: JobCallback,
+): boolean {
+  if (active === undefined) return false;
+  const digestBytes = encodeUTF8(digestName(digest) + String.fromCharCode(0));
+  const saltOffset = pbkdf2HeaderSize + digestBytes.length + passBytes.length;
+  const resultOffset = saltOffset + saltBytes.length;
+  const payload = allocate(Math.max(1, resultOffset + keyLength));
+  let submitted = false;
+  try {
+    writeWord(payload, 0, iterations);
+    writeWord(payload, 4, keyLength);
+    writeWord(payload, 8, saltOffset);
+    writeWord(payload, 12, resultOffset);
+    payload.set(digestBytes, pbkdf2HeaderSize);
+    payload.set(passBytes, pbkdf2HeaderSize + digestBytes.length);
+    payload.set(saltBytes, saltOffset);
+    submitted = submitRawBlockingJob(String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            callback("ERR_CRYPTO_OPERATION_FAILED", result, undefined);
+            return;
+          }
+          const output = new Uint8Array(keyLength);
+          if (keyLength > 0)
+            output.set(
+              payload.subarray(resultOffset, resultOffset + keyLength),
+            );
+          callback(null, null, output);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        wipeAndRelease(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) wipeAndRelease(payload);
+  }
+}
+
+export function submitScryptJob(
+  passBytes: Uint8Array,
+  saltBytes: Uint8Array,
+  keyLength: number,
+  N: number,
+  r: number,
+  p: number,
+  maxmem: number,
+  callback: JobCallback,
+): boolean {
+  if (active === undefined) return false;
+  const passOffset = scryptHeaderSize;
+  const saltOffset = passOffset + passBytes.length;
+  const resultOffset = saltOffset + saltBytes.length;
+  const payload = allocate(Math.max(1, resultOffset + keyLength));
+  let submitted = false;
+  try {
+    writeWord(payload, 0, passOffset);
+    writeWord(payload, 4, passBytes.length);
+    writeWord(payload, 8, saltOffset);
+    writeWord(payload, 12, saltBytes.length);
+    writeWord(payload, 16, resultOffset);
+    writeWord(payload, 20, keyLength);
+    writeWord64(payload, 24, N);
+    writeWord64(payload, 32, r);
+    writeWord64(payload, 40, p);
+    writeWord64(payload, 48, maxmem);
+    if (passBytes.length > 0) payload.set(passBytes, passOffset);
+    if (saltBytes.length > 0) payload.set(saltBytes, saltOffset);
+    submitted = submitRawBlockingJob("s:" + String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            const sep = result.indexOf("\x00");
+            const code =
+              sep > 0
+                ? result.slice(0, sep)
+                : "ERR_CRYPTO_INVALID_SCRYPT_PARAMS";
+            const msg = sep > 0 ? result.slice(sep + 1) : result;
+            callback(code, msg, undefined);
+            return;
+          }
+          const output = new Uint8Array(keyLength);
+          if (keyLength > 0)
+            output.set(
+              payload.subarray(resultOffset, resultOffset + keyLength),
+            );
+          callback(null, null, output);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        wipeAndRelease(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) wipeAndRelease(payload);
+  }
+}
+
+export function submitHkdfJob(
+  digest: string,
+  ikmBytes: Uint8Array,
+  saltBytes: Uint8Array,
+  infoBytes: Uint8Array,
+  keyLength: number,
+  callback: JobCallback,
+): boolean {
+  if (active === undefined) return false;
+  const digestBytes = encodeUTF8(digestName(digest) + String.fromCharCode(0));
+  const ikmOffset = hkdfHeaderSize + digestBytes.length;
+  const saltOffset = ikmOffset + ikmBytes.length;
+  const infoOffset = saltOffset + saltBytes.length;
+  const resultOffset = infoOffset + infoBytes.length;
+  const payload = allocate(Math.max(1, resultOffset + keyLength));
+  let submitted = false;
+  try {
+    writeWord(payload, 0, ikmOffset);
+    writeWord(payload, 4, ikmBytes.length);
+    writeWord(payload, 8, saltOffset);
+    writeWord(payload, 12, saltBytes.length);
+    writeWord(payload, 16, infoOffset);
+    writeWord(payload, 20, infoBytes.length);
+    writeWord(payload, 24, resultOffset);
+    writeWord(payload, 28, keyLength);
+    payload.set(digestBytes, hkdfHeaderSize);
+    if (ikmBytes.length > 0) payload.set(ikmBytes, ikmOffset);
+    if (saltBytes.length > 0) payload.set(saltBytes, saltOffset);
+    if (infoBytes.length > 0) payload.set(infoBytes, infoOffset);
+    submitted = submitRawBlockingJob("h:" + String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            callback("ERR_CRYPTO_OPERATION_FAILED", result, undefined);
+            return;
+          }
+          const output = new Uint8Array(keyLength);
+          if (keyLength > 0)
+            output.set(
+              payload.subarray(resultOffset, resultOffset + keyLength),
+            );
+          callback(null, null, output);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        wipeAndRelease(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) wipeAndRelease(payload);
+  }
+}
+
+export function submitRandomBytesJob(
+  size: number,
+  callback: JobCallback,
+): boolean {
+  if (active === undefined) return false;
+  const length = Math.floor(size);
+  const payload = allocate(
+    Math.max(randomHeaderSize, randomHeaderSize + length),
+  );
+  let submitted = false;
+  try {
+    writeWord(payload, 0, length);
+    writeWord(payload, 4, 0);
+    submitted = submitRawBlockingJob("r:" + String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            callback("ERR_CRYPTO_OPERATION_FAILED", result, undefined);
+            return;
+          }
+          const output = new Uint8Array(length);
+          if (length > 0)
+            output.set(
+              payload.subarray(randomHeaderSize, randomHeaderSize + length),
+            );
+          callback(null, null, output);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        wipeAndRelease(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) wipeAndRelease(payload);
+  }
+}
+
+function performPbkdf2Job(base: number): string {
+  const header = bytesAt(base, pbkdf2HeaderSize);
   const iterations = readWord(header, 0);
   const keyLength = readWord(header, 4);
   const saltOffset = readWord(header, 8);
   const resultOffset = readWord(header, 12);
-  const name = cStringAt(base + headerSize);
-  const passOffset = headerSize + encodeUTF8(name).length + 1;
+  const name = cStringAt(base + pbkdf2HeaderSize);
+  const passOffset = pbkdf2HeaderSize + encodeUTF8(name).length + 1;
   const ffi = systemOpenSSL();
   const digest = fetchDigest(ffi, name);
   if (digest === 0) throw "PBKDF2 digest is unavailable";
@@ -228,4 +480,116 @@ export function performCryptoJob(request: string): string {
     disposeAddress(ffi.digestFree, digest);
     invoke(ffi.clearErrors);
   }
+}
+
+function performScryptJob(base: number): string {
+  const header = bytesAt(base, scryptHeaderSize);
+  const passOffset = readWord(header, 0);
+  const passLen = readWord(header, 4);
+  const saltOffset = readWord(header, 8);
+  const saltLen = readWord(header, 12);
+  const resultOffset = readWord(header, 16);
+  const keyLen = readWord(header, 20);
+  const N = readWord64(header, 24);
+  const r = readWord64(header, 32);
+  const p = readWord64(header, 40);
+  const maxmem = readWord64(header, 48);
+  const ffi = systemOpenSSL();
+  const empty = new Uint8Array(0);
+  const pass = passLen > 0 ? bytesAt(base + passOffset, passLen) : empty;
+  const salt = saltLen > 0 ? bytesAt(base + saltOffset, saltLen) : empty;
+  const out = keyLen > 0 ? bytesAt(base + resultOffset, keyLen) : empty;
+  const status = deriveScryptBytes(
+    ffi,
+    pass,
+    passLen,
+    salt,
+    saltLen,
+    N,
+    r,
+    p,
+    maxmem,
+    out,
+    keyLen,
+  );
+  if (status !== 1) {
+    const info = readOpenSSLError(ffi);
+    const msg =
+      info !== undefined
+        ? "Invalid scrypt params: " + info.message
+        : "Invalid scrypt params";
+    throw "ERR_CRYPTO_INVALID_SCRYPT_PARAMS\0" + msg;
+  }
+  return "";
+}
+
+function performHkdfJob(base: number): string {
+  const header = bytesAt(base, hkdfHeaderSize);
+  const ikmOffset = readWord(header, 0);
+  const ikmLen = readWord(header, 4);
+  const saltOffset = readWord(header, 8);
+  const saltLen = readWord(header, 12);
+  const infoOffset = readWord(header, 16);
+  const infoLen = readWord(header, 20);
+  const resultOffset = readWord(header, 24);
+  const keyLen = readWord(header, 28);
+  const name = cStringAt(base + hkdfHeaderSize);
+  const ffi = systemOpenSSL();
+  const digest = fetchDigest(ffi, name);
+  if (digest === 0) throw "HKDF digest is unavailable";
+  try {
+    const empty = new Uint8Array(0);
+    const ikm = ikmLen > 0 ? bytesAt(base + ikmOffset, ikmLen) : empty;
+    const salt = saltLen > 0 ? bytesAt(base + saltOffset, saltLen) : empty;
+    const info = infoLen > 0 ? bytesAt(base + infoOffset, infoLen) : empty;
+    const out = keyLen > 0 ? bytesAt(base + resultOffset, keyLen) : empty;
+    if (
+      !deriveHkdfBytes(
+        ffi,
+        digest,
+        ikm,
+        ikmLen,
+        salt,
+        saltLen,
+        info,
+        infoLen,
+        out,
+        keyLen,
+      )
+    )
+      throw "HKDF failed";
+    return "";
+  } finally {
+    disposeAddress(ffi.digestFree, digest);
+    invoke(ffi.clearErrors);
+  }
+}
+
+function performRandomBytesJob(base: number): string {
+  const header = bytesAt(base, randomHeaderSize);
+  const length = readWord(header, 0);
+  if (length === 0) return "";
+  const ffi = systemOpenSSL();
+  const out = bytesAt(base + randomHeaderSize, length);
+  setNumber(ffi.randBytesEx, 0, ffi.libraryContext);
+  setBytes(ffi.randBytesEx, 1, out);
+  setNumber(ffi.randBytesEx, 2, length);
+  setNumber(ffi.randBytesEx, 3, 0);
+  try {
+    invoke(ffi.randBytesEx);
+    if (resultNumber(ffi.randBytesEx) !== 1) throw "Random generation failed";
+    return "";
+  } finally {
+    setNumber(ffi.randBytesEx, 1, 0);
+    invoke(ffi.clearErrors);
+  }
+}
+
+export function performCryptoJob(request: string): string {
+  if (request.startsWith("s:"))
+    return performScryptJob(Number(request.slice(2)));
+  if (request.startsWith("h:")) return performHkdfJob(Number(request.slice(2)));
+  if (request.startsWith("r:"))
+    return performRandomBytesJob(Number(request.slice(2)));
+  return performPbkdf2Job(Number(request));
 }

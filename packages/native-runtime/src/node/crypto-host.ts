@@ -39,12 +39,26 @@ export function createCryptoJobHost(events: ReactorEventLoop): CryptoJobs {
 export function runCryptoBlockingHelper(
   address: number,
   signal: (owner: number) => void,
+  performCompression?: (request: string) => string,
 ): number {
+  const compression = performCompression;
+  if (compression === undefined) {
+    return runNativeBlockingHelper(
+      nativeSharedMemoryHost(),
+      nativeWaiterParkingHost(),
+      address,
+      performCryptoJob,
+      signal,
+    );
+  }
   return runNativeBlockingHelper(
     nativeSharedMemoryHost(),
     nativeWaiterParkingHost(),
     address,
-    performCryptoJob,
+    (request: string): string =>
+      request.startsWith("z:")
+        ? compression(request.slice(2))
+        : performCryptoJob(request),
     signal,
   );
 }
