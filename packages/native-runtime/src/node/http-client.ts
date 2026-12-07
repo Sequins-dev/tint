@@ -228,13 +228,28 @@ export class Agent {
     const key = this.#active.get(socket);
     if (key === undefined) return;
     let timeout = this.options.timeout ?? 0;
-    const advertised = /(?:^|[,;])[ \t]*timeout=(\d+)/i.exec(
-      String(hint ?? ""),
-    );
-    if (advertised !== null) {
-      const budget = Number(advertised[1]) * 1000 - 1000;
-      if (budget <= 0) reusable = false;
-      else timeout = timeout === 0 ? budget : Math.min(timeout, budget);
+    if (hint !== undefined) {
+      const text = typeof hint === "string" ? hint : String(hint);
+      let seconds = -1;
+      if (text.startsWith("timeout=")) {
+        let value = 0;
+        let i = 8;
+        while (i < text.length) {
+          const c = text.charCodeAt(i);
+          if (c < 48 || c > 57) break;
+          value = value * 10 + (c - 48);
+          i++;
+        }
+        if (i > 8) seconds = value;
+      } else {
+        const advertised = /(?:^|[,;])[ \t]*timeout=(\d+)/i.exec(text);
+        if (advertised !== null) seconds = Number(advertised[1]);
+      }
+      if (seconds >= 0) {
+        const budget = seconds * 1000 - 1000;
+        if (budget <= 0) reusable = false;
+        else timeout = timeout === 0 ? budget : Math.min(timeout, budget);
+      }
     }
     const waiting = this.#waiting.some((ticket) => ticket.name === key);
     const idle = this.#idle.get(key) ?? [];
@@ -372,11 +387,14 @@ export class ClientRequest extends OutgoingMessage {
     this.method = (config.method ?? "GET").toUpperCase();
     validateHeaderName(this.method, "Method");
     this.path = config.path || "/";
-    if (/[^\x21-\xff]/.test(this.path))
-      throw codedError(
-        new TypeError("Request path contains unescaped characters"),
-        "ERR_UNESCAPED_CHARACTERS",
-      );
+    for (let i = 0; i < this.path.length; i++) {
+      const c = this.path.charCodeAt(i);
+      if (c < 0x21 || c > 0xff)
+        throw codedError(
+          new TypeError("Request path contains unescaped characters"),
+          "ERR_UNESCAPED_CHARACTERS",
+        );
+    }
     this.host = config.hostname ?? config.host ?? "localhost";
     const port = Number(config.port ?? this.#pool.defaultPort);
     this.shouldKeepAlive =
@@ -437,8 +455,14 @@ export class ClientRequest extends OutgoingMessage {
     return this.method + " " + this.path + " HTTP/1.1";
   }
   override _defaultsToChunked(): boolean {
-    return !["GET", "HEAD", "DELETE", "OPTIONS", "TRACE", "CONNECT"].includes(
-      this.method,
+    const method = this.method;
+    return (
+      method !== "GET" &&
+      method !== "HEAD" &&
+      method !== "DELETE" &&
+      method !== "OPTIONS" &&
+      method !== "TRACE" &&
+      method !== "CONNECT"
     );
   }
   abort(): void {

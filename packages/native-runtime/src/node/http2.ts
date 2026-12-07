@@ -70,19 +70,44 @@ const pseudoHeaders = [
 function view(bytes: Uint8Array): DataView {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
+function readU32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) * 16777216 +
+      (((bytes[offset + 1] ?? 0) << 16) |
+        ((bytes[offset + 2] ?? 0) << 8) |
+        (bytes[offset + 3] ?? 0))) >>>
+    0
+  );
+}
+function writeU32BE(out: Uint8Array, offset: number, value: number): void {
+  out[offset] = (value >>> 24) & 0xff;
+  out[offset + 1] = (value >>> 16) & 0xff;
+  out[offset + 2] = (value >>> 8) & 0xff;
+  out[offset + 3] = value & 0xff;
+}
+function writeFrameHeader(
+  out: Uint8Array,
+  length: number,
+  type: number,
+  flags: number,
+  id: number,
+): void {
+  out[0] = (length >>> 16) & 0xff;
+  out[1] = (length >>> 8) & 0xff;
+  out[2] = length & 0xff;
+  out[3] = type & 0xff;
+  out[4] = flags & 0xff;
+  writeU32BE(out, 5, id);
+}
 function payload(...words: number[]): Buffer {
-  const data = Buffer.alloc(words.length * 4);
-  const fields = view(data);
-  for (let i = 0; i < words.length; i++) fields.setUint32(i * 4, words[i] ?? 0);
+  const data = Buffer.allocUnsafe(words.length * 4);
+  for (let i = 0; i < words.length; i++) writeU32BE(data, i * 4, words[i] ?? 0);
   return data;
 }
 function frame(type: number, flags: number, id: number, data: Buffer): Buffer {
-  const out = Buffer.alloc(9 + data.length);
-  const wire = view(out);
-  wire.setUint32(0, data.length * 256 + type);
-  out[4] = flags;
-  wire.setUint32(5, id);
-  out.set(data, 9);
+  const out = Buffer.allocUnsafe(9 + data.length);
+  writeFrameHeader(out, data.length, type, flags, id);
+  if (data.length !== 0) data.copy(out, 9);
   return out;
 }
 type HeaderValue = string | number | readonly string[];
@@ -303,6 +328,7 @@ export class Http2Stream extends Duplex {
   #remoteClosed = false;
   #localClosed = false;
   #rstCode = 0;
+  #initialReadWindow = initialWindow;
   #readWindow = initialWindow;
   #credit = 0;
   #write: PendingWrite | undefined;
@@ -314,7 +340,9 @@ export class Http2Stream extends Duplex {
     this.#server = server;
     this._sendWindow =
       session.remoteSettings.initialWindowSize ?? initialWindow;
-    this.#readWindow = session.localSettings.initialWindowSize ?? initialWindow;
+    this.#initialReadWindow =
+      session.localSettings.initialWindowSize ?? initialWindow;
+    this.#readWindow = this.#initialReadWindow;
   }
   get headersSent(): boolean {
     return this.#sentHeaders !== false;
@@ -399,7 +427,8 @@ export class Http2Stream extends Duplex {
     this.push(null);
   }
   override _read(_size: number): void {
-    if (this.#credit === 0) return;
+    const threshold = Math.max(1, this.#initialReadWindow >>> 1);
+    if (this.#credit < threshold) return;
     const credit = this.#credit;
     this.#credit = 0;
     this.#readWindow += credit;
@@ -415,7 +444,10 @@ export class Http2Stream extends Duplex {
       done(new TypeError("Expected HTTP/2 stream bytes"));
       return;
     }
-    this.#write = { data: Buffer.from(chunk), offset: 0, done };
+    const data = Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    this.#write = { data, offset: 0, done };
     this._flushData();
   }
   _flushData(): void {
@@ -427,25 +459,50 @@ export class Http2Stream extends Duplex {
       job.done();
       return;
     }
-    const size = this.session._takeSendWindow(
-      Math.min(remaining, this._sendWindow),
-    );
-    if (size <= 0) return;
-    const at = job.offset;
-    job.offset += size;
-    this._sendWindow -= size;
-    this.session._send(
-      0,
-      0,
-      this.id,
-      job.data.subarray(at, at + size),
-      (error) => {
-        if (error) {
-          this.#write = undefined;
-          job.done(error);
-        } else this._flushData();
-      },
-    );
+    // Batch up to 4 frames per turn while window allows to avoid per-frame
+    // nextTick stalls while keeping stream multiplexing fair.
+    const frames: Buffer[] = [];
+    for (let count = 0; count < 4; count++) {
+      const left = job.data.length - job.offset;
+      if (left === 0) break;
+      const size = this.session._takeSendWindow(
+        Math.min(left, this._sendWindow),
+      );
+      if (size <= 0) break;
+      const at = job.offset;
+      job.offset += size;
+      this._sendWindow -= size;
+      frames.push(
+        at === 0 && size === job.data.length
+          ? job.data
+          : job.data.subarray(at, at + size),
+      );
+    }
+    if (frames.length === 0) return;
+    const last = frames.length - 1;
+    const onDone: Completion = (error) => {
+      if (error) {
+        this.#write = undefined;
+        job.done(error);
+      } else this._flushData();
+    };
+    const corked = frames.length > 1 && !this.session.connecting;
+    if (corked) this.session.socket.cork();
+    try {
+      for (let i = 0; i < frames.length; i++) {
+        const chunk = frames[i];
+        if (chunk === undefined) continue;
+        this.session._send(
+          0,
+          0,
+          this.id,
+          chunk,
+          i === last ? onDone : undefined,
+        );
+      }
+    } finally {
+      if (corked) this.session.socket.uncork();
+    }
   }
   override _final(done: Completion): void {
     if (this.#localClosed) {
@@ -502,7 +559,10 @@ export class Http2Session extends EventEmitter {
     (error: Error | null, settings: Settings, duration: number) => void
   > = [];
   readonly #outgoing: Buffer[] = [];
-  #bytes = empty;
+  readonly #chunks: Buffer[] = [];
+  #chunkIndex = 0;
+  #headOffset = 0;
+  #bufferedBytes = 0;
   #header: HeaderBlock | null = null;
   #prefaceOffset = 0;
   #peerSettings = false;
@@ -513,6 +573,7 @@ export class Http2Session extends EventEmitter {
   #connecting: boolean;
   #sendWindow = initialWindow;
   #receiveWindow = initialWindow;
+  #receiveConsumed = 0;
   #shutdownStarted = false;
   #localSettings: Settings;
   #remoteSettings = getDefaultSettings();
@@ -539,7 +600,12 @@ export class Http2Session extends EventEmitter {
     else delete settings.enablePush;
     const initial = getPackedSettings(settings);
     socket.on("data", (chunk) => {
-      if (chunk instanceof Uint8Array) this.#receive(Buffer.from(chunk));
+      if (chunk instanceof Uint8Array)
+        this.#receive(
+          Buffer.isBuffer(chunk)
+            ? chunk
+            : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+        );
       else this.destroy(new TypeError("Expected HTTP/2 transport bytes"));
     });
     socket.on("error", (error) =>
@@ -662,12 +728,22 @@ export class Http2Session extends EventEmitter {
       done?.(new Error("HTTP/2 session destroyed"));
       return;
     }
-    const data = frame(type, flags, id, bytes);
+    if (bytes.length <= 64) {
+      const data = frame(type, flags, id, bytes);
+      if (this.#connecting) {
+        this.#outgoing.push(data);
+        done?.();
+      } else this.socket._writeParts(data, undefined, undefined, done);
+      return;
+    }
+    const header = Buffer.allocUnsafe(9);
+    writeFrameHeader(header, bytes.length, type, flags, id);
     if (this.#connecting) {
-      this.#outgoing.push(data);
+      this.#outgoing.push(header, bytes);
       done?.();
-    } else if (done === undefined) this.socket.write(data);
-    else this.socket.write(data, done);
+      return;
+    }
+    this.socket._writeParts(header, bytes, undefined, done);
   }
   _headerFrame(id: number, fields: Field[], end: boolean): void {
     const encoded = encodeHpack(fields);
@@ -811,35 +887,164 @@ export class Http2Session extends EventEmitter {
       this.socket.end();
     }
   }
+  #peekByte(offset: number): number {
+    let remaining = offset;
+    for (let i = this.#chunkIndex; i < this.#chunks.length; i++) {
+      const chunk = this.#chunks[i];
+      if (chunk === undefined) break;
+      const base = i === this.#chunkIndex ? this.#headOffset : 0;
+      const avail = chunk.length - base;
+      if (remaining < avail) return chunk[base + remaining] ?? 0;
+      remaining -= avail;
+    }
+    return 0;
+  }
+  #consume(count: number): void {
+    let remaining = count;
+    this.#bufferedBytes -= count;
+    while (remaining > 0 && this.#chunkIndex < this.#chunks.length) {
+      const chunk = this.#chunks[this.#chunkIndex];
+      if (chunk === undefined) break;
+      const avail = chunk.length - this.#headOffset;
+      if (remaining < avail) {
+        this.#headOffset += remaining;
+        return;
+      }
+      remaining -= avail;
+      this.#chunkIndex++;
+      this.#headOffset = 0;
+    }
+    if (this.#chunkIndex >= this.#chunks.length) {
+      this.#chunks.length = 0;
+      this.#chunkIndex = 0;
+      this.#headOffset = 0;
+    } else if (
+      this.#chunkIndex >= 32 &&
+      this.#chunkIndex * 2 >= this.#chunks.length
+    ) {
+      this.#chunks.splice(0, this.#chunkIndex);
+      this.#chunkIndex = 0;
+    }
+  }
+  #takeBytes(count: number): Buffer {
+    if (count === 0) return empty;
+    const head = this.#chunks[this.#chunkIndex];
+    if (head === undefined) return empty;
+    const start = this.#headOffset;
+    const avail = head.length - start;
+    if (count <= avail) {
+      const out =
+        start === 0 && count === head.length
+          ? head
+          : head.subarray(start, start + count);
+      this.#consume(count);
+      return out;
+    }
+    const out = Buffer.allocUnsafe(count);
+    let written = 0;
+    let remaining = count;
+    this.#bufferedBytes -= count;
+    while (remaining > 0 && this.#chunkIndex < this.#chunks.length) {
+      const chunk = this.#chunks[this.#chunkIndex];
+      if (chunk === undefined) break;
+      const offset = this.#headOffset;
+      const chunkAvail = chunk.length - offset;
+      const take = remaining < chunkAvail ? remaining : chunkAvail;
+      chunk.copy(out, written, offset, offset + take);
+      written += take;
+      remaining -= take;
+      if (take < chunkAvail) {
+        this.#headOffset = offset + take;
+        return out;
+      }
+      this.#chunkIndex++;
+      this.#headOffset = 0;
+    }
+    if (this.#chunkIndex >= this.#chunks.length) {
+      this.#chunks.length = 0;
+      this.#chunkIndex = 0;
+      this.#headOffset = 0;
+    } else if (
+      this.#chunkIndex >= 32 &&
+      this.#chunkIndex * 2 >= this.#chunks.length
+    ) {
+      this.#chunks.splice(0, this.#chunkIndex);
+      this.#chunkIndex = 0;
+    }
+    return out;
+  }
   #receive(chunk: Buffer): void {
     try {
       if (this.#destroyed) return;
-      this.#bytes = Buffer.concat([this.#bytes, chunk]);
+      if (chunk.length > 0) {
+        this.#chunks.push(chunk);
+        this.#bufferedBytes += chunk.length;
+      }
       if (this.#authority === null && this.#prefaceOffset < preface.length) {
         const length = Math.min(
-          this.#bytes.length,
+          this.#bufferedBytes,
           preface.length - this.#prefaceOffset,
         );
+        const bytes = this.#takeBytes(length);
         if (
-          this.#bytes.toString("latin1", 0, length) !==
+          bytes.toString("latin1") !==
           preface.slice(this.#prefaceOffset, this.#prefaceOffset + length)
         )
           throw new Error("Invalid HTTP/2 client preface");
         this.#prefaceOffset += length;
-        this.#bytes = this.#bytes.subarray(length);
         if (this.#prefaceOffset < preface.length) return;
       }
-      while (this.#bytes.length >= 9 && !this.#destroyed) {
-        const wire = view(this.#bytes);
-        const length = wire.getUint32(0) >>> 8;
-        if (length > (this.#localSettings.maxFrameSize ?? maxFrame))
-          throw new Error("HTTP/2 frame exceeds maximum size");
-        if (this.#bytes.length < 9 + length) return;
-        const type = this.#bytes[3] ?? 0;
-        const flags = this.#bytes[4] ?? 0;
-        const id = wire.getUint32(5) & maxWindow;
-        const data = this.#bytes.subarray(9, 9 + length);
-        this.#bytes = this.#bytes.subarray(9 + length);
+      const maxFrameSize = this.#localSettings.maxFrameSize ?? maxFrame;
+      while (this.#bufferedBytes >= 9 && !this.#destroyed) {
+        const head = this.#chunks[this.#chunkIndex];
+        if (head === undefined) break;
+        const start = this.#headOffset;
+        let length: number;
+        let type: number;
+        let flags: number;
+        let id: number;
+        let data: Buffer;
+        if (head.length - start >= 9) {
+          length =
+            ((head[start] ?? 0) << 16) |
+            ((head[start + 1] ?? 0) << 8) |
+            (head[start + 2] ?? 0);
+          if (length > maxFrameSize)
+            throw new Error("HTTP/2 frame exceeds maximum size");
+          if (this.#bufferedBytes < 9 + length) return;
+          type = head[start + 3] ?? 0;
+          flags = head[start + 4] ?? 0;
+          id = readU32BE(head, start + 5) & maxWindow;
+          if (start + 9 + length <= head.length) {
+            data =
+              length === 0
+                ? empty
+                : head.subarray(start + 9, start + 9 + length);
+            this.#consume(9 + length);
+          } else {
+            this.#consume(9);
+            data = this.#takeBytes(length);
+          }
+        } else {
+          length =
+            (this.#peekByte(0) << 16) |
+            (this.#peekByte(1) << 8) |
+            this.#peekByte(2);
+          if (length > maxFrameSize)
+            throw new Error("HTTP/2 frame exceeds maximum size");
+          if (this.#bufferedBytes < 9 + length) return;
+          type = this.#peekByte(3);
+          flags = this.#peekByte(4);
+          id =
+            (((this.#peekByte(5) & 0x7f) * 16777216 +
+              ((this.#peekByte(6) << 16) |
+                (this.#peekByte(7) << 8) |
+                this.#peekByte(8))) >>>
+              0) &
+            maxWindow;
+          this.#consume(9);
+          data = this.#takeBytes(length);
+        }
         if (!this.#peerSettings && (type !== 4 || (flags & 1) !== 0))
           throw new Error("Expected initial HTTP/2 SETTINGS");
         if (this.#header !== null && (type !== 9 || id !== this.#header.id))
@@ -858,7 +1063,6 @@ export class Http2Session extends EventEmitter {
   }
   #frame(type: number, flags: number, id: number, data: Buffer): void {
     const stream = this.#streams.get(id);
-    const wire = view(data);
     if (type === 4) {
       if (id !== 0) throw new Error("SETTINGS frame on a stream");
       if ((flags & 1) !== 0) {
@@ -894,8 +1098,13 @@ export class Http2Session extends EventEmitter {
         if ((flags & 1) !== 0) stream._receiveEnd();
       } else this._send(3, 0, id, payload(constants.NGHTTP2_STREAM_CLOSED));
       if (data.length !== 0) {
-        this.#receiveWindow += data.length;
-        this._send(8, 0, 0, payload(data.length));
+        this.#receiveConsumed += data.length;
+        if (this.#receiveConsumed >= initialWindow >>> 1) {
+          const increment = this.#receiveConsumed;
+          this.#receiveConsumed = 0;
+          this.#receiveWindow += increment;
+          this._send(8, 0, 0, payload(increment));
+        }
       }
     } else if (type === 1) {
       if (id === 0) throw new Error("HEADERS frame requires a stream");
@@ -917,7 +1126,7 @@ export class Http2Session extends EventEmitter {
     } else if (type === 8) {
       if (data.length !== 4)
         throw new Error("Invalid WINDOW_UPDATE frame size");
-      const increment = wire.getUint32(0) & maxWindow;
+      const increment = readU32BE(data, 0) & maxWindow;
       if (increment === 0) throw new Error("Invalid WINDOW_UPDATE increment");
       if (id === 0) {
         this.#sendWindow += increment;
@@ -933,7 +1142,7 @@ export class Http2Session extends EventEmitter {
     } else if (type === 3) {
       if (id === 0 || data.length !== 4)
         throw new Error("Invalid RST_STREAM frame");
-      stream?._reset(wire.getUint32(0));
+      stream?._reset(readU32BE(data, 0));
     } else if (type === 6) {
       if (id !== 0 || data.length !== 8) throw new Error("Invalid PING frame");
       if ((flags & 1) === 0) {
@@ -951,8 +1160,8 @@ export class Http2Session extends EventEmitter {
       }
     } else if (type === 7) {
       if (id !== 0 || data.length < 8) throw new Error("Invalid GOAWAY frame");
-      const last = wire.getUint32(0) & maxWindow;
-      const code = wire.getUint32(4);
+      const last = readU32BE(data, 0) & maxWindow;
+      const code = readU32BE(data, 4);
       this.#closed = true;
       this.emit("goaway", code, last, data.subarray(8));
       for (const item of this.#streams.values())

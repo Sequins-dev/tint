@@ -117,8 +117,10 @@ export class ServerResponse extends OutgoingMessage {
         "ERR_HTTP_INVALID_STATUS_CODE",
       );
     this.statusCode = status;
-    const reason = this.statusMessage ?? STATUS_CODES[status] ?? "unknown";
-    validateHeaderValue("statusMessage", reason);
+    const custom = this.statusMessage;
+    const reason =
+      custom === undefined ? (STATUS_CODES[status] ?? "unknown") : custom;
+    if (custom !== undefined) validateHeaderValue("statusMessage", reason);
     this.statusMessage = reason;
     return "HTTP/1.1 " + status + " " + reason;
   }
@@ -166,6 +168,7 @@ export interface ServerOptions {
   requestTimeout?: number;
   keepAliveTimeout?: number;
   keepAliveTimeoutBuffer?: number;
+  connectionsCheckingInterval?: number;
   maxHeaderSize?: number;
   highWaterMark?: number;
   joinDuplicateHeaders?: boolean;
@@ -184,6 +187,9 @@ interface Connection {
   idle: boolean;
   request: IncomingMessage | undefined;
   response: ServerResponse | undefined;
+  headersDeadline: number;
+  requestDeadline: number;
+  expire(): void;
 }
 function deadline(
   value: number | undefined,
@@ -200,11 +206,13 @@ export class Server extends NetServer {
   requestTimeout: number;
   keepAliveTimeout: number;
   keepAliveTimeoutBuffer: number;
+  connectionsCheckingInterval: number;
   timeout = 0;
   maxHeadersCount: number | null = null;
   maxRequestsPerSocket = 0;
   readonly #options: ServerOptions;
   readonly #sessions = new Map<Socket, Connection>();
+  #checkTimer: TintTimerHandle | undefined = undefined;
   #closing = false;
   constructor(
     options?: ServerOptions | RequestListener,
@@ -244,6 +252,11 @@ export class Server extends NetServer {
       1000,
       "keepAliveTimeoutBuffer",
     );
+    this.connectionsCheckingInterval = deadline(
+      settings.connectionsCheckingInterval,
+      30000,
+      "connectionsCheckingInterval",
+    );
     const callback = typeof options === "function" ? options : listener;
     if (callback !== undefined)
       this.on("request", (req, res) => {
@@ -257,39 +270,84 @@ export class Server extends NetServer {
     this.on("listening", () => {
       this.#closing = false;
     });
+    this.on("close", () => {
+      this.#stopChecking();
+    });
+  }
+  #startChecking(): void {
+    if (
+      this.#checkTimer !== undefined ||
+      this.connectionsCheckingInterval === 0 ||
+      this.#sessions.size === 0
+    )
+      return;
+    this.#checkTimer = setInterval(() => {
+      this.#checkConnections();
+    }, this.connectionsCheckingInterval).unref();
+  }
+  #stopChecking(): void {
+    if (this.#checkTimer !== undefined) {
+      clearInterval(this.#checkTimer);
+      this.#checkTimer = undefined;
+    }
+  }
+  #checkConnections(): void {
+    if (this.#sessions.size === 0) {
+      this.#stopChecking();
+      return;
+    }
+    const headersTimeout = this.headersTimeout;
+    const requestTimeout = this.requestTimeout;
+    if (headersTimeout === 0 && requestTimeout === 0) return;
+    const now = Date.now();
+    for (const connection of this.#sessions.values()) {
+      if (
+        (headersTimeout > 0 &&
+          connection.headersDeadline !== 0 &&
+          now >= connection.headersDeadline) ||
+        (requestTimeout > 0 &&
+          connection.requestDeadline !== 0 &&
+          now >= connection.requestDeadline)
+      ) {
+        connection.expire();
+      }
+    }
   }
   _acceptTransport(socket: Socket, accept: (socket: Socket) => void): void {
     accept(socket);
   }
   #accept(socket: Socket): void {
     if (this.#options.noDelay !== false) socket.setNoDelay();
+    const expire = (): void => {
+      reject(
+        408,
+        Object.assign(new Error("Request timeout"), {
+          code: "ERR_HTTP_REQUEST_TIMEOUT",
+        }),
+      );
+    };
     const connection: Connection = {
       idle: true,
       request: undefined,
       response: undefined,
+      headersDeadline: 0,
+      requestDeadline: 0,
+      expire,
     };
     const join = this.#options.joinDuplicateHeaders === true;
     const Message = this.#options.IncomingMessage ?? IncomingMessage;
     const Response = this.#options.ServerResponse ?? ServerResponse;
     this.#sessions.set(socket, connection);
+    this.#startChecking();
     let responseDone = false;
     let handoff: "connect" | "upgrade" | undefined;
     let count = 0;
     let failed = false;
-    let headerTimer: TintTimerHandle | undefined;
-    let requestTimer: TintTimerHandle | undefined;
-    const stopHeader = (): void => {
-      if (headerTimer !== undefined) clearTimeout(headerTimer);
-      headerTimer = undefined;
-    };
-    const stopRequest = (): void => {
-      if (requestTimer !== undefined) clearTimeout(requestTimer);
-      requestTimer = undefined;
-    };
     const detach = (): void => {
-      stopHeader();
-      stopRequest();
+      connection.headersDeadline = 0;
+      connection.requestDeadline = 0;
       this.#sessions.delete(socket);
+      if (this.#sessions.size === 0) this.#stopChecking();
       socket.off("close", onClose);
       socket.off("error", onError);
       socket.off("timeout", onTimeout);
@@ -318,8 +376,8 @@ export class Server extends NetServer {
       if (failed || socket.destroyed) return;
       failed = true;
       parser.stop();
-      stopHeader();
-      stopRequest();
+      connection.headersDeadline = 0;
+      connection.requestDeadline = 0;
       if (!this.emit("clientError", error, socket)) {
         if (connection.response?.headersSent === true) socket.destroy();
         else {
@@ -356,23 +414,18 @@ export class Server extends NetServer {
     const onEnd = (): void => {
       if (connection.idle && !socket.writableEnded) socket.end();
     };
-    const expire = (): void => {
-      reject(
-        408,
-        Object.assign(new Error("Request timeout"), {
-          code: "ERR_HTTP_REQUEST_TIMEOUT",
-        }),
-      );
-    };
     let receivingHead = false;
     const onData = (): void => {
       if (!connection.idle || receivingHead) return;
       receivingHead = true;
-      socket.setTimeout(this.timeout);
-      if (this.headersTimeout > 0)
-        headerTimer = setTimeout(expire, this.headersTimeout).unref();
-      if (this.requestTimeout > 0)
-        requestTimer = setTimeout(expire, this.requestTimeout).unref();
+      if (socket.timeout !== this.timeout) socket.setTimeout(this.timeout);
+      if (this.headersTimeout > 0 || this.requestTimeout > 0) {
+        const now = Date.now();
+        connection.headersDeadline =
+          this.headersTimeout > 0 ? now + this.headersTimeout : 0;
+        connection.requestDeadline =
+          this.requestTimeout > 0 ? now + this.requestTimeout : 0;
+      }
     };
     const advance = (): void => {
       if (!responseDone || !connection.request?.complete) return;
@@ -387,11 +440,12 @@ export class Server extends NetServer {
         socket.end();
         if (!socket.readableEnded && !socket.destroyed) socket.resume();
       } else {
-        socket.setTimeout(
+        const keepAlive =
           this.keepAliveTimeout === 0
             ? 0
-            : this.keepAliveTimeout + this.keepAliveTimeoutBuffer,
-        );
+            : this.keepAliveTimeout + this.keepAliveTimeoutBuffer;
+        if (socket.timeout !== keepAlive || keepAlive !== 0)
+          socket.setTimeout(keepAlive);
         parser.resume();
       }
     };
@@ -400,6 +454,9 @@ export class Server extends NetServer {
     socket.on("timeout", onTimeout);
     socket.on("data", onData);
     onData();
+    const resumeParser = (): void => {
+      parser.resume();
+    };
     const parser = new HttpParser(
       socket,
       true,
@@ -408,11 +465,11 @@ export class Server extends NetServer {
       {
         head: (head: Head) => {
           onData();
-          stopHeader();
+          connection.headersDeadline = 0;
           receivingHead = false;
           connection.idle = false;
           const message = new Message(socket);
-          message._initialize(head, join, () => parser.resume(), true);
+          message._initialize(head, join, resumeParser, true);
           connection.request = message;
           if (
             head.version === "1.1" &&
@@ -420,7 +477,7 @@ export class Server extends NetServer {
             head.headers.host === undefined
           ) {
             failed = true;
-            stopRequest();
+            connection.requestDeadline = 0;
             socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
             return "handoff";
           }
@@ -470,24 +527,27 @@ export class Server extends NetServer {
             advance();
             response._closeClean();
           });
-          const expect = String(head.headers.expect ?? "").toLowerCase();
-          if (expect === "100-continue" && head.version === "1.1") {
-            if (!this.emit("checkContinue", message, response)) {
-              response.writeContinue();
-              this.emit("request", message, response);
-            }
-          } else if (expect !== "" && head.version === "1.1") {
-            if (!this.emit("checkExpectation", message, response)) {
-              response.statusCode = 417;
-              response.shouldKeepAlive = false;
-              response.end();
-            }
+          const rawExpect = head.headers.expect;
+          if (rawExpect !== undefined && head.version === "1.1") {
+            const expect = String(rawExpect).toLowerCase();
+            if (expect === "100-continue") {
+              if (!this.emit("checkContinue", message, response)) {
+                response.writeContinue();
+                this.emit("request", message, response);
+              }
+            } else if (expect !== "") {
+              if (!this.emit("checkExpectation", message, response)) {
+                response.statusCode = 417;
+                response.shouldKeepAlive = false;
+                response.end();
+              }
+            } else this.emit("request", message, response);
           } else this.emit("request", message, response);
           return "body";
         },
         body: (bytes) => connection.request?.push(bytes) ?? false,
         end: (trailers) => {
-          stopRequest();
+          connection.requestDeadline = 0;
           parser.pause();
           connection.request?._complete(trailers);
           advance();

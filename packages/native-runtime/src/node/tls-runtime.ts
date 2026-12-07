@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { Socket, Server as NetServer, connect as tcp, isIP } from "./net.ts";
 import { EventEmitter, addAbortListener } from "./events.ts";
-import type { Completion } from "./stream.ts";
+import type { Completion, WritevChunk } from "./stream.ts";
 import { abortError, invalidArgument } from "./coded-errors.ts";
 import {
   SecureContext,
@@ -60,10 +60,69 @@ export function createSecureContext(
 ): SecureContext {
   return new SecureContext(options);
 }
+interface CachedContextEntry {
+  readonly minVersion: string | undefined;
+  readonly maxVersion: string | undefined;
+  readonly ca: string | undefined;
+  readonly cert: string | undefined;
+  readonly key: string | undefined;
+  readonly context: SecureContext;
+}
+const maxCachedContexts = 32;
+const contextCache: CachedContextEntry[] = [];
+
+function acquireSecureContext(options: SecureContextOptions): {
+  context: SecureContext;
+  ephemeral: boolean;
+} {
+  const { minVersion, maxVersion, ca, cert, key } = options;
+  const cacheable =
+    (ca === undefined || typeof ca === "string") &&
+    (cert === undefined || typeof cert === "string") &&
+    (key === undefined || typeof key === "string");
+  if (!cacheable) {
+    return { context: createSecureContext(options), ephemeral: true };
+  }
+  for (let i = 0; i < contextCache.length; i++) {
+    const entry = contextCache[i];
+    if (entry === undefined) continue;
+    if (
+      entry.minVersion === minVersion &&
+      entry.maxVersion === maxVersion &&
+      entry.ca === ca &&
+      entry.cert === cert &&
+      entry.key === key
+    ) {
+      if (i > 0) {
+        contextCache.splice(i, 1);
+        contextCache.unshift(entry);
+      }
+      return { context: entry.context, ephemeral: false };
+    }
+  }
+  const context = createSecureContext(options);
+  contextCache.unshift({
+    minVersion,
+    maxVersion,
+    ca,
+    cert,
+    key,
+    context,
+  });
+  if (contextCache.length > maxCachedContexts) {
+    contextCache.pop()?.context._unpin();
+  }
+  return { context, ephemeral: false };
+}
+
+const emptyAlpn = new Uint8Array(0);
+const http11Alpn = Buffer.from("\x08http/1.1", "latin1");
+const h2Alpn = Buffer.from("\x02h2", "latin1");
+
 function wireProtocols(
   input: readonly string[] | Uint8Array | undefined,
 ): Uint8Array {
-  if (input === undefined) return new Uint8Array(0);
+  if (input === undefined) return emptyAlpn;
   if (input instanceof Uint8Array) {
     for (let i = 0; i < input.length;) {
       const size = input[i] ?? 0;
@@ -72,6 +131,11 @@ function wireProtocols(
       i += size + 1;
     }
     return Buffer.from(input);
+  }
+  if (input.length === 0) return emptyAlpn;
+  if (input.length === 1) {
+    if (input[0] === "http/1.1") return http11Alpn;
+    if (input[0] === "h2") return h2Alpn;
   }
   const entries: Uint8Array[] = [];
   for (const item of input) {
@@ -106,6 +170,8 @@ function select(protocols: Uint8Array, offered: Uint8Array): number {
 interface Pending {
   data: Uint8Array;
   offset: number;
+  chunks: readonly Uint8Array[] | undefined;
+  index: number;
   done: Completion;
 }
 interface Address {
@@ -192,30 +258,40 @@ export class TLSSocket extends Socket {
     this.#options = options;
     const server = options.isServer === true;
     const protocols = wireProtocols(options.ALPNProtocols);
-    const context = options.secureContext ?? createSecureContext(options);
+    const acquired =
+      options.secureContext !== undefined
+        ? { context: options.secureContext, ephemeral: false }
+        : acquireSecureContext(options);
+    const context = acquired.context;
     const verify = !server || options.requestCert === true;
     const strict = !server
       ? options.rejectUnauthorized !== false
       : options.rejectUnauthorized === true;
     const name = options.servername ?? "";
-    if (name.includes("\0"))
+    if (name.includes("\0")) {
+      if (acquired.ephemeral) context._unpin();
       throw invalidArgument("servername", "a DNS name", name);
-    this.#security = new NativeTLS(
-      context,
-      server,
-      name,
-      verify,
-      server && verify,
-      strict,
-      protocols,
-      {
-        selectALPN: (offer) => select(protocols, offer),
-        serverName: (value) => this.#selectContext(value),
-        session: (id, data) => {
-          if (!this.destroyed) this.emit("session", data, id);
+    }
+    try {
+      this.#security = new NativeTLS(
+        context,
+        server,
+        name,
+        verify,
+        server && verify,
+        strict,
+        protocols,
+        {
+          selectALPN: (offer) => select(protocols, offer),
+          serverName: (value) => this.#selectContext(value),
+          session: (id, data) => {
+            if (!this.destroyed) this.emit("session", data, id);
+          },
         },
-      },
-    );
+      );
+    } finally {
+      if (acquired.ephemeral) context._unpin();
+    }
     // TLS must write close_notify after the TCP peer half-closes.
     socket.allowHalfOpen = true;
     this.connecting = !server;
@@ -267,23 +343,32 @@ export class TLSSocket extends Socket {
     const options = this.#options;
     const server = options.isServer === true;
     const wantsPeer = !server || options.requestCert === true;
-    const certificate = this.getPeerCertificate();
     let failure = wantsPeer ? this.#security.verifyError() : undefined;
-    if (wantsPeer && certificate.raw === undefined && failure === undefined)
-      failure = error(
-        "ERR_TLS_PEER_DID_NOT_RETURN_A_CERTIFICATE",
-        "Peer did not return a certificate",
-      );
-    if (!server && failure === undefined) {
-      const name =
-        options.servername ||
-        options.host ||
-        this.#transport.remoteAddress ||
-        "localhost";
-      failure = (options.checkServerIdentity ?? checkServerIdentity)(
-        name,
-        certificate,
-      );
+    if (wantsPeer && failure === undefined) {
+      if (server) {
+        if (!this.#security.hasPeerCertificate())
+          failure = error(
+            "ERR_TLS_PEER_DID_NOT_RETURN_A_CERTIFICATE",
+            "Peer did not return a certificate",
+          );
+      } else {
+        const name =
+          options.servername ||
+          options.host ||
+          this.#transport.remoteAddress ||
+          "localhost";
+        if (options.checkServerIdentity === undefined) {
+          failure = this.#security.verifyPeerIdentity(name);
+        } else {
+          const certificate = this.getPeerCertificate();
+          if (certificate.raw === undefined)
+            failure = error(
+              "ERR_TLS_PEER_DID_NOT_RETURN_A_CERTIFICATE",
+              "Peer did not return a certificate",
+            );
+          else failure = options.checkServerIdentity(name, certificate);
+        }
+      }
     }
     if (failure !== undefined) {
       this.authorizationError = String(
@@ -364,30 +449,72 @@ export class TLSSocket extends Socket {
           }
           this.bytesRead += data.length;
           this.#blockedRead = !this.push(data);
-          this.#flush();
         }
+        if (!this.destroyed && !this.#blockedWrite) this.#flush();
         const pending = this.#pendingWrite;
         if (pending !== undefined) {
-          while (
-            !this.destroyed &&
-            !this.#blockedWrite &&
-            pending.offset < pending.data.length
-          ) {
-            const count = this.#security.write(
-              pending.data.subarray(pending.offset),
-            );
-            this.#flush();
-            if (count < 0) break;
-            pending.offset += count;
-            this.bytesWritten += count;
-          }
-          if (
-            pending.offset === pending.data.length &&
-            !this.#blockedWrite &&
-            !this.destroyed
-          ) {
-            this.#pendingWrite = undefined;
-            pending.done();
+          const chunks = pending.chunks;
+          if (chunks !== undefined) {
+            while (
+              !this.destroyed &&
+              !this.#blockedWrite &&
+              pending.index < chunks.length
+            ) {
+              const count = this.#security.writeBatch(
+                chunks,
+                pending.index,
+                pending.offset,
+              );
+              this.#flush();
+              if (count < 0) break;
+              this.bytesWritten += count;
+              let advance = count;
+              while (advance > 0 && pending.index < chunks.length) {
+                const part = chunks[pending.index];
+                if (part === undefined) break;
+                const avail = part.length - pending.offset;
+                if (advance < avail) {
+                  pending.offset += advance;
+                  advance = 0;
+                } else {
+                  advance -= avail;
+                  pending.index++;
+                  pending.offset = 0;
+                }
+              }
+            }
+            if (
+              pending.index >= chunks.length &&
+              !this.#blockedWrite &&
+              !this.destroyed
+            ) {
+              this.#pendingWrite = undefined;
+              pending.done();
+            }
+          } else {
+            while (
+              !this.destroyed &&
+              !this.#blockedWrite &&
+              pending.offset < pending.data.length
+            ) {
+              const count = this.#security.write(
+                pending.data,
+                pending.offset,
+                pending.data.length - pending.offset,
+              );
+              this.#flush();
+              if (count < 0) break;
+              pending.offset += count;
+              this.bytesWritten += count;
+            }
+            if (
+              pending.offset === pending.data.length &&
+              !this.#blockedWrite &&
+              !this.destroyed
+            ) {
+              this.#pendingWrite = undefined;
+              pending.done();
+            }
           }
         }
         if (
@@ -421,12 +548,73 @@ export class TLSSocket extends Socket {
     this.#blockedRead = false;
     this.#pump();
   }
+  override _writeParts(
+    first: Uint8Array,
+    second: Uint8Array | undefined,
+    third: Uint8Array | undefined,
+    done?: Completion,
+  ): void {
+    if (second === undefined && third === undefined) {
+      this.write(first, done);
+      return;
+    }
+    this.cork();
+    try {
+      this.write(first);
+      if (third === undefined) {
+        if (second !== undefined) this.write(second, done);
+      } else {
+        if (second !== undefined) this.write(second);
+        this.write(third, done);
+      }
+    } finally {
+      this.uncork();
+    }
+  }
   override _write(chunk: unknown, _encoding: string, done: Completion): void {
     if (!(chunk instanceof Uint8Array)) {
       done(invalidArgument("chunk", "a Uint8Array", chunk));
       return;
     }
-    this.#pendingWrite = { data: chunk, offset: 0, done };
+    this.#pendingWrite = {
+      data: chunk,
+      offset: 0,
+      chunks: undefined,
+      index: 0,
+      done,
+    };
+    this.#pump();
+  }
+  override _writev(entries: readonly WritevChunk[], done: Completion): void {
+    const list: Uint8Array[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const chunk = entries[i]?.chunk;
+      if (!(chunk instanceof Uint8Array)) {
+        done(invalidArgument("chunk", "a Uint8Array", chunk));
+        return;
+      }
+      if (chunk.length > 0) list.push(chunk);
+    }
+    if (list.length === 0) {
+      done();
+      return;
+    }
+    const first = list[0];
+    if (first === undefined) {
+      done();
+      return;
+    }
+    if (list.length === 1) {
+      this._write(first, "buffer", done);
+      return;
+    }
+    this.#pendingWrite = {
+      data: first,
+      offset: 0,
+      chunks: list,
+      index: 0,
+      done,
+    };
     this.#pump();
   }
   override _final(done: Completion): void {

@@ -1,6 +1,11 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "./events.ts";
-import { Duplex, type DuplexOptions, type Completion } from "./stream.ts";
+import {
+  Duplex,
+  type DuplexOptions,
+  type Completion,
+  type WritevChunk,
+} from "./stream.ts";
 import {
   readReady,
   writeReady,
@@ -65,6 +70,11 @@ const progress = networkNumber("EINPROGRESS");
 const already = networkNumber("EALREADY");
 const connected = networkNumber("EISCONN");
 const maxReadSize = 65536;
+// Large enough to coalesce 64 KiB HTTP/1 chunked frames (65545 B) and
+// 4x16 KiB HTTP/2 DATA batches (65572 B) into a single send() without copying
+// multi-megabyte bodies.
+const writeCoalesceLimit = 73728;
+let writeCoalesceScratch: Buffer | undefined = undefined;
 
 function property(object: unknown, name: string): unknown {
   return object !== null && typeof object === "object"
@@ -304,6 +314,8 @@ export function isIPv6(value: unknown): boolean {
 interface PendingWrite {
   bytes: Uint8Array;
   offset: number;
+  chunks: readonly Uint8Array[] | undefined;
+  index: number;
   done: Completion;
 }
 interface ConnectAttempt {
@@ -316,6 +328,7 @@ interface ConnectAttempt {
 export class Socket extends Duplex {
   #fd = -1;
   #watch: Watch | undefined = undefined;
+  #interestMask = -1;
   #reference = true;
   #readWanted = false;
   #readSize = 65536;
@@ -338,7 +351,8 @@ export class Socket extends Duplex {
   #attemptTimer: TintTimerHandle | undefined = undefined;
   #attemptTimeout = 0;
   #timer: TintTimerHandle | undefined = undefined;
-  #timerTimeout = 0;
+  #timerDeadline = 0;
+  #lastActivity = 0;
   timeout = 0;
   connecting = false;
   pending = true;
@@ -618,9 +632,9 @@ export class Socket extends Duplex {
     this.#established(false);
   }
   #register(): void {
-    this.#watch = watch(this.#fd, this.connecting ? writeReady : 0, (ready) =>
-      this.#readyEvent(ready),
-    );
+    const initial = this.connecting ? writeReady : 0;
+    this.#interestMask = initial;
+    this.#watch = watch(this.#fd, initial, (ready) => this.#readyEvent(ready));
     if (!this.#reference) this.#watch.unref();
   }
   #established(emit: boolean): void {
@@ -648,11 +662,15 @@ export class Socket extends Duplex {
     }
   }
   #interest(): void {
+    const watchHandle = this.#watch;
+    if (watchHandle === undefined) return;
     const mask = this.connecting
       ? writeReady
       : (this.#readWanted && !this.#peerEnded ? readReady : 0) |
         (this.#write !== undefined ? writeReady : 0);
-    this.#watch?.update(mask);
+    if (mask === this.#interestMask) return;
+    this.#interestMask = mask;
+    watchHandle.update(mask);
   }
   #readyEvent(mask: number): void {
     if (this.destroyed) return;
@@ -705,12 +723,259 @@ export class Socket extends Duplex {
     }
     this.#interest();
   }
+  /** Fast synchronous write path for internal HTTP/1 and HTTP/2 callers when
+   * the socket is idle and ready; falls back to cork/write/uncork on
+   * backpressure, partial writes, or large batches so Writable ordering and
+   * drain semantics are preserved. */
+  _writeParts(
+    first: Uint8Array,
+    second: Uint8Array | undefined,
+    third: Uint8Array | undefined,
+    done?: Completion,
+  ): void {
+    const fallback = (): void => {
+      if (second === undefined && third === undefined) {
+        this.write(first, done);
+        return;
+      }
+      this.cork();
+      try {
+        this.write(first);
+        if (third === undefined) {
+          if (second !== undefined) this.write(second, done);
+        } else {
+          if (second !== undefined) this.write(second);
+          this.write(third, done);
+        }
+      } finally {
+        this.uncork();
+      }
+    };
+    if (
+      !this.#ready ||
+      this.destroyed ||
+      this.writableEnded ||
+      this.writableLength !== 0 ||
+      this.writableCorked !== 0 ||
+      this.#write !== undefined
+    ) {
+      fallback();
+      return;
+    }
+    const len1 = first.length;
+    const len2 = second === undefined ? 0 : second.length;
+    const len3 = third === undefined ? 0 : third.length;
+    const total = len1 + len2 + len3;
+    if (total === 0) {
+      done?.();
+      return;
+    }
+    if (len2 === 0 && len3 === 0) {
+      const result = socketWrite(this.#fd, first);
+      if (result === len1) {
+        this.bytesWritten += result;
+        this.#touch();
+        done?.();
+        return;
+      }
+      if (result === again || result === 0) {
+        this.write(first, done);
+        return;
+      }
+      if (result < 0) {
+        const err = netError(result, "write");
+        done?.(err);
+        this.destroy(err);
+        return;
+      }
+      this.bytesWritten += result;
+      this.#touch();
+      this.write(first.subarray(result), done);
+      return;
+    }
+    if (total > writeCoalesceLimit) {
+      fallback();
+      return;
+    }
+    let scratch = writeCoalesceScratch;
+    if (scratch === undefined) {
+      scratch = Buffer.allocUnsafe(writeCoalesceLimit);
+      writeCoalesceScratch = scratch;
+    }
+    let pos = 0;
+    if (len1 > 0) {
+      if (Buffer.isBuffer(first)) first.copy(scratch, pos);
+      else scratch.set(first, pos);
+      pos += len1;
+    }
+    if (second !== undefined && len2 > 0) {
+      if (Buffer.isBuffer(second)) second.copy(scratch, pos);
+      else scratch.set(second, pos);
+      pos += len2;
+    }
+    if (third !== undefined && len3 > 0) {
+      if (Buffer.isBuffer(third)) third.copy(scratch, pos);
+      else scratch.set(third, pos);
+      pos += len3;
+    }
+    const result = socketWrite(this.#fd, scratch.subarray(0, total));
+    if (result === total) {
+      this.bytesWritten += total;
+      this.#touch();
+      done?.();
+      return;
+    }
+    if (result === again || result === 0) {
+      fallback();
+      return;
+    }
+    if (result < 0) {
+      const err = netError(result, "write");
+      done?.(err);
+      this.destroy(err);
+      return;
+    }
+    this.bytesWritten += result;
+    this.#touch();
+    let skip = result;
+    const rem: Uint8Array[] = [];
+    if (skip < len1) {
+      rem.push(skip === 0 ? first : first.subarray(skip));
+      skip = 0;
+    } else skip -= len1;
+    if (second !== undefined && len2 > 0) {
+      if (skip < len2) {
+        rem.push(skip === 0 ? second : second.subarray(skip));
+        skip = 0;
+      } else skip -= len2;
+    }
+    if (third !== undefined && len3 > 0) {
+      if (skip < len3) rem.push(skip === 0 ? third : third.subarray(skip));
+    }
+    if (rem.length === 0) {
+      done?.();
+      return;
+    }
+    if (rem.length === 1) {
+      this.write(rem[0], done);
+      return;
+    }
+    this.cork();
+    try {
+      for (let i = 0; i < rem.length - 1; i++) this.write(rem[i]);
+      this.write(rem[rem.length - 1], done);
+    } finally {
+      this.uncork();
+    }
+  }
   override _write(chunk: unknown, _encoding: string, done: Completion): void {
     if (!(chunk instanceof Uint8Array)) {
       done(invalidArgument("chunk", "a byte buffer", chunk));
       return;
     }
-    this.#write = { bytes: chunk, offset: 0, done };
+    this.#write = {
+      bytes: chunk,
+      offset: 0,
+      chunks: undefined,
+      index: 0,
+      done,
+    };
+    try {
+      this.#send();
+    } catch (error) {
+      this.#write = undefined;
+      done(errorValue(error));
+    }
+  }
+  _writev(entries: readonly WritevChunk[], done: Completion): void {
+    const list: Uint8Array[] = [];
+    let total = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const chunk = entries[i]?.chunk;
+      if (!(chunk instanceof Uint8Array)) {
+        done(invalidArgument("chunk", "a byte buffer", chunk));
+        return;
+      }
+      if (chunk.length > 0) {
+        list.push(chunk);
+        total += chunk.length;
+      }
+    }
+    const first = list[0];
+    if (total === 0 || first === undefined) {
+      done();
+      return;
+    }
+    if (list.length === 1) {
+      this._write(first, "buffer", done);
+      return;
+    }
+    if (
+      total <= writeCoalesceLimit &&
+      this.#ready &&
+      !this.destroyed &&
+      this.#write === undefined
+    ) {
+      let scratch = writeCoalesceScratch;
+      if (scratch === undefined) {
+        scratch = Buffer.allocUnsafe(writeCoalesceLimit);
+        writeCoalesceScratch = scratch;
+      }
+      let pos = 0;
+      for (let i = 0; i < list.length; i++) {
+        const part = list[i];
+        if (part === undefined) continue;
+        if (Buffer.isBuffer(part)) part.copy(scratch, pos);
+        else scratch.set(part, pos);
+        pos += part.length;
+      }
+      try {
+        const result = socketWrite(this.#fd, scratch.subarray(0, total));
+        if (result === total) {
+          this.bytesWritten += total;
+          this.#touch();
+          done();
+          return;
+        }
+        if (result !== again && result !== 0) {
+          requireStatus(result, "write");
+          this.bytesWritten += result;
+          this.#touch();
+          let skip = result;
+          let idx = 0;
+          while (idx < list.length) {
+            const current = list[idx];
+            if (current === undefined || skip < current.length) break;
+            skip -= current.length;
+            idx++;
+          }
+          const next = list[idx];
+          if (next === undefined) {
+            done();
+            return;
+          }
+          this.#write = {
+            bytes: next,
+            offset: skip,
+            chunks: list,
+            index: idx,
+            done,
+          };
+          this.#send();
+          return;
+        }
+      } catch (error) {
+        done(errorValue(error));
+        return;
+      }
+    }
+    this.#write = {
+      bytes: first,
+      offset: 0,
+      chunks: list,
+      index: 0,
+      done,
+    };
     try {
       this.#send();
     } catch (error) {
@@ -721,19 +986,33 @@ export class Socket extends Duplex {
   #send(): void {
     const write = this.#write;
     if (write === undefined || !this.#ready || this.destroyed) return;
-    while (write.offset < write.bytes.length) {
-      const slice =
-        write.offset === 0 ? write.bytes : write.bytes.subarray(write.offset);
-      const result = socketWrite(this.#fd, slice);
-      if (result === again || result === 0) {
-        this.#interest();
-        return;
+    let wrote = false;
+    while (true) {
+      while (write.offset < write.bytes.length) {
+        const slice =
+          write.offset === 0 ? write.bytes : write.bytes.subarray(write.offset);
+        const result = socketWrite(this.#fd, slice);
+        if (result === again || result === 0) {
+          if (wrote) this.#touch();
+          this.#interest();
+          return;
+        }
+        requireStatus(result, "write");
+        this.bytesWritten += result;
+        write.offset += result;
+        wrote = true;
       }
-      requireStatus(result, "write");
-      this.bytesWritten += result;
-      write.offset += result;
-      this.#touch();
+      const chunks = write.chunks;
+      const next = chunks !== undefined ? chunks[write.index + 1] : undefined;
+      if (next !== undefined) {
+        write.index++;
+        write.bytes = next;
+        write.offset = 0;
+        continue;
+      }
+      break;
     }
+    if (wrote) this.#touch();
     this.#write = undefined;
     this.#interest();
     write.done();
@@ -753,6 +1032,7 @@ export class Socket extends Duplex {
   override _destroy(error: Error | null, done: Completion): void {
     const fd = this.#fd;
     this.#fd = -1;
+    this.#interestMask = -1;
     this.connecting = false;
     this.#ready = false;
     this.#write = undefined;
@@ -761,7 +1041,7 @@ export class Socket extends Duplex {
     if (this.#timer !== undefined) {
       clearTimeout(this.#timer);
       this.#timer = undefined;
-      this.#timerTimeout = 0;
+      this.#timerDeadline = 0;
     }
     try {
       this.#watch?.close();
@@ -771,27 +1051,27 @@ export class Socket extends Duplex {
     }
     done(error);
   }
-  #touch(): void {
-    if (this.timeout === 0 || this.destroyed) {
-      if (this.#timer !== undefined) {
-        clearTimeout(this.#timer);
-        this.#timer = undefined;
-        this.#timerTimeout = 0;
-      }
-      return;
-    }
-    if (this.#timer !== undefined && this.#timerTimeout === this.timeout) {
-      this.#timer.refresh();
-      return;
-    }
+  #scheduleTimer(delay: number): void {
+    const target = Date.now() + delay;
     if (this.#timer !== undefined) clearTimeout(this.#timer);
-    this.#timerTimeout = this.timeout;
+    this.#timerDeadline = target;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
-      this.#timerTimeout = 0;
+      this.#timerDeadline = 0;
+      if (this.timeout === 0 || this.destroyed) return;
+      const remaining = this.timeout - (Date.now() - this.#lastActivity);
+      if (remaining > 0) {
+        this.#scheduleTimer(remaining);
+        return;
+      }
       this.emit("timeout");
-    }, this.timeout);
+    }, delay);
     this.#timer.unref();
+  }
+  #touch(): void {
+    if (this.timeout === 0 || this.destroyed) return;
+    this.#lastActivity = Date.now();
+    if (this.#timer === undefined) this.#scheduleTimer(this.timeout);
   }
   setTimeout(milliseconds: number, callback?: Listener): Socket {
     if (
@@ -809,7 +1089,12 @@ export class Socket extends Duplex {
       if (milliseconds === 0) this.off("timeout", callback);
       else this.once("timeout", callback);
     }
-    this.#touch();
+    if (milliseconds === 0 || this.destroyed) return this;
+    const now = Date.now();
+    this.#lastActivity = now;
+    if (this.#timer === undefined || this.#timerDeadline > now + milliseconds) {
+      this.#scheduleTimer(milliseconds);
+    }
     return this;
   }
   setNoDelay(enable: boolean = true): Socket {

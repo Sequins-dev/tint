@@ -258,38 +258,52 @@ function integer(
   }
   result.push(tail);
 }
+const staticNameIndex = new Map<string, number>();
+const staticExactIndex = new Map<string, Map<string, number>>();
+for (let i = 1; i < fixed.length; i++) {
+  const entry = fixed[i];
+  if (entry === undefined) continue;
+  const [name, value] = entry;
+  if (!staticNameIndex.has(name)) staticNameIndex.set(name, i);
+  if (value !== "") {
+    let byValue = staticExactIndex.get(name);
+    if (byValue === undefined) {
+      byValue = new Map<string, number>();
+      staticExactIndex.set(name, byValue);
+    }
+    byValue.set(value, i);
+  }
+}
+
 function string(result: number[], value: string): void {
-  const field = Buffer.from(value, "latin1");
-  integer(result, field.length, 7, 0);
-  for (const byte of field) result.push(byte);
+  const length = value.length;
+  integer(result, length, 7, 0);
+  for (let i = 0; i < length; i++) result.push(value.charCodeAt(i) & 0xff);
 }
 export function encodeHpack(fields: readonly Field[]): Buffer {
   const result: number[] = [];
-  for (const [key, value] of fields) {
-    let name = 0;
-    let exact = 0;
-    for (let i = 1; i < fixed.length; i++) {
-      const entry = fixed[i];
-      if (entry?.[0] !== key) continue;
-      if (name === 0) name = i;
-      if (entry[1] === value) {
-        exact = i;
-        break;
-      }
+  for (let i = 0; i < fields.length; i++) {
+    const entry = fields[i];
+    if (entry === undefined) continue;
+    const key = entry[0];
+    const value = entry[1];
+    const exact =
+      value !== "" ? (staticExactIndex.get(key)?.get(value) ?? 0) : 0;
+    if (exact !== 0) {
+      integer(result, exact, 7, 128);
+      continue;
     }
-    if (exact !== 0) integer(result, exact, 7, 128);
-    else {
-      integer(
-        result,
-        name,
-        4,
-        key === "authorization" || key === "cookie" || key === "set-cookie"
-          ? 16
-          : 0,
-      );
-      if (name === 0) string(result, key);
-      string(result, value);
-    }
+    const name = staticNameIndex.get(key) ?? 0;
+    integer(
+      result,
+      name,
+      4,
+      key === "authorization" || key === "cookie" || key === "set-cookie"
+        ? 16
+        : 0,
+    );
+    if (name === 0) string(result, key);
+    string(result, value);
   }
   return Buffer.from(result);
 }
