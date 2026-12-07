@@ -4,10 +4,13 @@ import {
   invalidArgument,
   outOfRange,
 } from "./coded-errors.ts";
+import { schedulingFunction } from "./scheduling.ts";
+import { inspect } from "./util-inspect.ts";
 
 type Name = string | symbol;
 type Listener = (...args: unknown[]) => unknown;
 type RegisteredListener = Listener & { listener?: Listener };
+type ListenerSlot = RegisteredListener | RegisteredListener[];
 
 interface WaitOptions {
   readonly signal?: AbortSignal;
@@ -18,6 +21,13 @@ interface IteratorOptions extends WaitOptions {
   readonly lowWaterMark?: number;
   readonly highWatermark?: number;
   readonly lowWatermark?: number;
+}
+interface EmitterState {
+  readonly owner: object;
+  listeners: Record<Name, ListenerSlot | undefined>;
+  limit: number | undefined;
+  capture: boolean;
+  warned: Record<Name, boolean | undefined> | undefined;
 }
 const dispose = Symbol.dispose;
 
@@ -45,8 +55,481 @@ function checkedLimit(
   return value;
 }
 
-export class EventEmitter<Events = unknown> {
-  static EventEmitter = EventEmitter;
+function scheduleWarningTurn(callback: () => void): void {
+  const nextTick = schedulingFunction("nextTick");
+  if (typeof nextTick === "function") nextTick(callback);
+  else void Promise.resolve().then(callback);
+}
+
+/** Route warnings through `globalThis.process.emitWarning` when available,
+ * falling back to `process.emit("warning", ...)` or stderr formatting so this
+ * composes cleanly once `node:process` exposes EventEmitter + emitWarning. */
+function emitWarningObject(warning: Error): void {
+  const proc: unknown = Reflect.get(globalThis, "process");
+  const emitWarning = methodOf(proc, "emitWarning");
+  if (emitWarning !== undefined) {
+    Reflect.apply(emitWarning, proc, [warning]);
+    return;
+  }
+  const emitProc = methodOf(proc, "emit");
+  const pidValue: unknown =
+    proc !== null && proc !== undefined && typeof proc === "object"
+      ? Reflect.get(proc, "pid")
+      : undefined;
+  const pid = typeof pidValue === "number" ? pidValue : 0;
+  scheduleWarningTurn(() => {
+    if (emitProc !== undefined) {
+      const handled = Boolean(
+        Reflect.apply(emitProc, proc, ["warning", warning]),
+      );
+      if (handled) return;
+    }
+    const consoleObj: unknown = Reflect.get(globalThis, "console");
+    const errFn = methodOf(consoleObj, "error");
+    if (errFn !== undefined) {
+      Reflect.apply(errFn, consoleObj, [
+        "(node:" + pid + ") " + warning.name + ": " + warning.message,
+      ]);
+    }
+  });
+}
+
+function emitEmitterMaxListenersWarning(
+  emitter: object,
+  name: Name,
+  count: number,
+  limit: number,
+): void {
+  const ctor: unknown = Reflect.get(emitter, "constructor");
+  const ctorName: unknown =
+    typeof ctor === "function" ? Reflect.get(ctor, "name") : undefined;
+  const label =
+    typeof ctorName === "string" && ctorName.length > 0
+      ? "[" + ctorName + "]"
+      : "[Object]";
+  const warning = Object.assign(
+    new Error(
+      "Possible EventEmitter memory leak detected. " +
+        count +
+        " " +
+        String(name) +
+        " listeners added to " +
+        label +
+        ". MaxListeners is " +
+        limit +
+        ". Use emitter.setMaxListeners() to increase limit",
+    ),
+    {
+      name: "MaxListenersExceededWarning",
+      emitter,
+      type: name,
+      count,
+    },
+  );
+  emitWarningObject(warning);
+}
+
+function emitTargetMaxListenersWarning(
+  target: object,
+  type: string,
+  count: number,
+  limit: number,
+): void {
+  const warning = Object.assign(
+    new Error(
+      "Possible EventTarget memory leak detected. " +
+        count +
+        " " +
+        type +
+        " listeners added to EventTarget. MaxListeners is " +
+        limit +
+        ". Use events.setMaxListeners() to increase limit",
+    ),
+    {
+      name: "MaxListenersExceededWarning",
+      target,
+      type,
+      count,
+    },
+  );
+  emitWarningObject(warning);
+}
+
+function createState(owner: object, capture: boolean): EmitterState {
+  const listeners: Record<Name, ListenerSlot | undefined> = Object.create(null);
+  return {
+    owner,
+    listeners,
+    limit: undefined,
+    capture,
+    warned: undefined,
+  };
+}
+
+function attachState(target: object, state: EmitterState): EmitterState {
+  Object.defineProperty(target, "_tintEvents", {
+    value: state,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+  return state;
+}
+
+function initEventEmitter(
+  target: unknown,
+  options?: { readonly captureRejections?: boolean },
+): EmitterState {
+  const obj = objectValue(target);
+  if (obj === undefined)
+    throw new TypeError(
+      "Cannot read properties of " + String(target) + " (reading '_events')",
+    );
+  const capture = options?.captureRejections;
+  if (capture !== undefined && typeof capture !== "boolean")
+    throw invalidArgument(
+      "options.captureRejections",
+      "of type boolean",
+      capture,
+    );
+  return attachState(obj, createState(obj, capture || defaultCapture));
+}
+
+function ensureState<Events>(emitter: EventEmitterBase<Events>): EmitterState {
+  const existing = emitter._tintEvents;
+  if (existing !== undefined && existing.owner === emitter) return existing;
+  return attachState(emitter, createState(emitter, defaultCapture));
+}
+
+function throwUnhandledError(reason: unknown): never {
+  if (reason instanceof Error) throw reason;
+  const error = codedError(
+    new Error("Unhandled error. (" + inspect(reason) + ")"),
+    "ERR_UNHANDLED_ERROR",
+  );
+  throw Object.assign(error, { context: reason });
+}
+
+function observeRejection<Events>(
+  emitter: EventEmitterBase<Events>,
+  state: EmitterState,
+  result: unknown,
+  name: Name,
+  args: unknown[],
+): void {
+  try {
+    const then = methodOf(Object(result), "then");
+    if (then !== undefined)
+      Reflect.apply(then, result, [
+        undefined,
+        (reason: unknown): void => {
+          void Promise.resolve().then(() => {
+            const handle = methodOf(emitter, captureRejectionSymbol);
+            if (handle !== undefined)
+              Reflect.apply(handle, emitter, [reason, name, ...args]);
+            else {
+              const saved = state.capture;
+              state.capture = false;
+              try {
+                emit1(emitter, state, "error", reason);
+              } finally {
+                state.capture = saved;
+              }
+            }
+          });
+        },
+      ]);
+  } catch (error) {
+    emit1(emitter, state, "error", error);
+  }
+}
+
+function emit0<Events>(
+  emitter: EventEmitterBase<Events>,
+  state: EmitterState,
+  name: Name,
+): boolean {
+  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+    emit0(emitter, state, errorMonitor);
+  const slot = state.listeners[name];
+  if (slot === undefined) {
+    if (name !== "error") return false;
+    throwUnhandledError(undefined);
+  }
+  const capture = state.capture;
+  if (typeof slot === "function") {
+    const result: unknown = slot.call(emitter);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, []);
+    return true;
+  }
+  const copy = slot.slice();
+  for (let i = 0; i < copy.length; i++) {
+    const entry = copy[i];
+    if (entry === undefined) continue;
+    const result: unknown = entry.call(emitter);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, []);
+  }
+  return true;
+}
+
+function emit1<Events>(
+  emitter: EventEmitterBase<Events>,
+  state: EmitterState,
+  name: Name,
+  a0: unknown,
+): boolean {
+  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+    emit1(emitter, state, errorMonitor, a0);
+  const slot = state.listeners[name];
+  if (slot === undefined) {
+    if (name !== "error") return false;
+    throwUnhandledError(a0);
+  }
+  const capture = state.capture;
+  if (typeof slot === "function") {
+    const result: unknown = slot.call(emitter, a0);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, [a0]);
+    return true;
+  }
+  const copy = slot.slice();
+  for (let i = 0; i < copy.length; i++) {
+    const entry = copy[i];
+    if (entry === undefined) continue;
+    const result: unknown = entry.call(emitter, a0);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, [a0]);
+  }
+  return true;
+}
+
+function emit2<Events>(
+  emitter: EventEmitterBase<Events>,
+  state: EmitterState,
+  name: Name,
+  a0: unknown,
+  a1: unknown,
+): boolean {
+  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+    emit2(emitter, state, errorMonitor, a0, a1);
+  const slot = state.listeners[name];
+  if (slot === undefined) {
+    if (name !== "error") return false;
+    throwUnhandledError(a0);
+  }
+  const capture = state.capture;
+  if (typeof slot === "function") {
+    const result: unknown = slot.call(emitter, a0, a1);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, [a0, a1]);
+    return true;
+  }
+  const copy = slot.slice();
+  for (let i = 0; i < copy.length; i++) {
+    const entry = copy[i];
+    if (entry === undefined) continue;
+    const result: unknown = entry.call(emitter, a0, a1);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, [a0, a1]);
+  }
+  return true;
+}
+
+function emit3<Events>(
+  emitter: EventEmitterBase<Events>,
+  state: EmitterState,
+  name: Name,
+  a0: unknown,
+  a1: unknown,
+  a2: unknown,
+): boolean {
+  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+    emit3(emitter, state, errorMonitor, a0, a1, a2);
+  const slot = state.listeners[name];
+  if (slot === undefined) {
+    if (name !== "error") return false;
+    throwUnhandledError(a0);
+  }
+  const capture = state.capture;
+  if (typeof slot === "function") {
+    const result: unknown = slot.call(emitter, a0, a1, a2);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, [a0, a1, a2]);
+    return true;
+  }
+  const copy = slot.slice();
+  for (let i = 0; i < copy.length; i++) {
+    const entry = copy[i];
+    if (entry === undefined) continue;
+    const result: unknown = entry.call(emitter, a0, a1, a2);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, [a0, a1, a2]);
+  }
+  return true;
+}
+
+function emitMany<Events>(
+  emitter: EventEmitterBase<Events>,
+  state: EmitterState,
+  name: Name,
+  args: unknown[],
+): boolean {
+  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+    emitMany(emitter, state, errorMonitor, args);
+  const slot = state.listeners[name];
+  if (slot === undefined) {
+    if (name !== "error") return false;
+    throwUnhandledError(args[0]);
+  }
+  const capture = state.capture;
+  if (typeof slot === "function") {
+    const result: unknown = slot.apply(emitter, args);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, args);
+    return true;
+  }
+  const copy = slot.slice();
+  for (let i = 0; i < copy.length; i++) {
+    const entry = copy[i];
+    if (entry === undefined) continue;
+    const result: unknown = entry.apply(emitter, args);
+    if (capture && result !== undefined && result !== null)
+      observeRejection(emitter, state, result, name, args);
+  }
+  return true;
+}
+
+function onceWrap<Events>(
+  emitter: EventEmitterBase<Events>,
+  name: Name,
+  listener: Listener,
+): RegisteredListener {
+  let fired = false;
+  const entry: RegisteredListener = function onceWrapper(
+    a0?: unknown,
+    a1?: unknown,
+    a2?: unknown,
+  ): unknown {
+    if (fired) return undefined;
+    fired = true;
+    emitter.removeListener(name, entry);
+    const argc = arguments.length;
+    if (argc === 0) return listener.call(emitter);
+    if (argc === 1) return listener.call(emitter, a0);
+    if (argc === 2) return listener.call(emitter, a0, a1);
+    if (argc === 3) return listener.call(emitter, a0, a1, a2);
+    const rest: unknown[] = [];
+    for (let i = 0; i < argc; i++) rest.push(arguments[i]);
+    return listener.apply(emitter, rest);
+  };
+  entry.listener = listener;
+  return entry;
+}
+
+function addListenerImpl<Events>(
+  emitter: EventEmitterBase<Events>,
+  name: Name,
+  listener: RegisteredListener,
+  prepend: boolean,
+): EventEmitterBase<Events> {
+  if (typeof listener !== "function")
+    throw invalidArgument("listener", "of type function", listener);
+  const state = ensureState(emitter);
+  if (state.listeners.newListener !== undefined)
+    emit2(emitter, state, "newListener", name, listener.listener ?? listener);
+  const existing = state.listeners[name];
+  let count: number;
+  if (existing === undefined) {
+    state.listeners[name] = listener;
+    count = 1;
+  } else if (typeof existing === "function") {
+    state.listeners[name] = prepend
+      ? [listener, existing]
+      : [existing, listener];
+    count = 2;
+  } else {
+    if (prepend) existing.unshift(listener);
+    else existing.push(listener);
+    count = existing.length;
+  }
+  const limit = state.limit ?? defaultLimit;
+  if (limit > 0 && count > limit) {
+    let warned = state.warned;
+    if (warned === undefined) {
+      const table: Record<Name, boolean | undefined> = Object.create(null);
+      warned = table;
+      state.warned = warned;
+    }
+    if (!warned[name]) {
+      warned[name] = true;
+      emitEmitterMaxListenersWarning(emitter, name, count, limit);
+    }
+  }
+  return emitter;
+}
+
+function removeListenerImpl<Events>(
+  emitter: EventEmitterBase<Events>,
+  name: Name,
+  listener: Listener,
+): EventEmitterBase<Events> {
+  if (typeof listener !== "function")
+    throw invalidArgument("listener", "of type function", listener);
+  const state = ensureState(emitter);
+  const slot = state.listeners[name];
+  if (slot === undefined) return emitter;
+  if (typeof slot === "function") {
+    if (slot === listener || slot.listener === listener) {
+      delete state.listeners[name];
+      if (state.listeners.removeListener !== undefined)
+        emit2(emitter, state, "removeListener", name, slot.listener ?? slot);
+    }
+    return emitter;
+  }
+  for (let index = slot.length - 1; index >= 0; index--) {
+    const entry = slot[index];
+    if (
+      entry !== undefined &&
+      (entry === listener || entry.listener === listener)
+    ) {
+      if (slot.length === 1) delete state.listeners[name];
+      else if (slot.length === 2)
+        state.listeners[name] = slot[index === 0 ? 1 : 0];
+      else slot.splice(index, 1);
+      if (state.listeners.removeListener !== undefined)
+        emit2(emitter, state, "removeListener", name, entry.listener ?? entry);
+      break;
+    }
+  }
+  return emitter;
+}
+
+function removeAllForName<Events>(
+  emitter: EventEmitterBase<Events>,
+  state: EmitterState,
+  name: Name,
+): void {
+  const slot = state.listeners[name];
+  if (slot === undefined) return;
+  if (state.listeners.removeListener === undefined) {
+    delete state.listeners[name];
+    return;
+  }
+  if (typeof slot === "function") {
+    removeListenerImpl(emitter, name, slot);
+    return;
+  }
+  const list = slot.slice();
+  for (let index = list.length - 1; index >= 0; index--) {
+    const entry = list[index];
+    if (entry !== undefined) removeListenerImpl(emitter, name, entry);
+  }
+}
+
+class EventEmitterBase<Events = unknown> {
+  static EventEmitter: typeof EventEmitterBase = EventEmitterBase;
   static once = once;
   static on = on;
   static addAbortListener = addAbortListener;
@@ -75,204 +558,186 @@ export class EventEmitter<Events = unknown> {
     defaultCapture = value;
   }
 
-  readonly #listeners: Record<Name, RegisteredListener[]> = Object.create(null);
-  #limit: number | undefined;
-  #capture: boolean;
+  _tintEvents?: EmitterState | undefined;
+  readonly __eventsBrand?: Events;
 
   constructor(options?: { readonly captureRejections?: boolean }) {
-    const capture = options?.captureRejections;
-    if (capture !== undefined && typeof capture !== "boolean")
-      throw invalidArgument(
-        "options.captureRejections",
-        "of type boolean",
-        capture,
-      );
-    this.#capture = capture || defaultCapture;
+    initEventEmitter(this, options);
   }
 
-  #onceWrap(name: Name, listener: Listener): RegisteredListener {
-    const emitter = this;
-    let fired = false;
-    const entry: RegisteredListener = function onceWrapper(
-      ...args: unknown[]
-    ): unknown {
-      if (fired) return undefined;
-      fired = true;
-      emitter.removeListener(name, entry);
-      return listener.apply(emitter, args);
-    };
-    entry.listener = listener;
-    return entry;
+  addListener(name: Name, listener: Listener): EventEmitterBase<Events> {
+    return addListenerImpl(this, name, listener, false);
   }
-
-  #add(
-    name: Name,
-    listener: RegisteredListener,
-    prepend: boolean,
-  ): EventEmitter<Events> {
+  on(name: Name, listener: Listener): EventEmitterBase<Events> {
+    return addListenerImpl(this, name, listener, false);
+  }
+  once(name: Name, listener: Listener): EventEmitterBase<Events> {
     if (typeof listener !== "function")
       throw invalidArgument("listener", "of type function", listener);
-    this.#emit("newListener", [name, listener.listener ?? listener]);
-    const list = this.#listeners[name] ?? (this.#listeners[name] = []);
-    if (prepend) list.unshift(listener);
-    else list.push(listener);
+    return this.on(name, onceWrap(this, name, listener));
+  }
+  prependListener(name: Name, listener: Listener): EventEmitterBase<Events> {
+    return addListenerImpl(this, name, listener, true);
+  }
+  prependOnceListener(
+    name: Name,
+    listener: Listener,
+  ): EventEmitterBase<Events> {
+    if (typeof listener !== "function")
+      throw invalidArgument("listener", "of type function", listener);
+    return this.prependListener(name, onceWrap(this, name, listener));
+  }
+  removeListener(name: Name, listener: Listener): EventEmitterBase<Events> {
+    return removeListenerImpl(this, name, listener);
+  }
+  off(name: Name, listener: Listener): EventEmitterBase<Events> {
+    return this.removeListener(name, listener);
+  }
+  removeAllListeners(name?: Name): EventEmitterBase<Events> {
+    const state = ensureState(this);
+    if (arguments.length === 0) {
+      for (const key of Reflect.ownKeys(state.listeners)) {
+        if (key !== "removeListener") removeAllForName(this, state, key);
+      }
+      removeAllForName(this, state, "removeListener");
+    } else
+      removeAllForName(this, state, name === undefined ? "undefined" : name);
     return this;
   }
-
-  addListener(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, false);
+  emit(name: Name, ...args: unknown[]): boolean;
+  emit(name: Name, a0?: unknown, a1?: unknown, a2?: unknown): boolean {
+    const state = ensureState(this);
+    const argc = arguments.length;
+    if (argc === 2) {
+      if (name !== "error") {
+        const slot = state.listeners[name];
+        if (slot === undefined) return false;
+        if (typeof slot === "function") {
+          const result: unknown = slot.call(this, a0);
+          if (state.capture && result !== undefined && result !== null)
+            observeRejection(this, state, result, name, [a0]);
+          return true;
+        }
+      }
+      return emit1(this, state, name, a0);
+    }
+    if (argc === 1) {
+      if (name !== "error") {
+        const slot = state.listeners[name];
+        if (slot === undefined) return false;
+        if (typeof slot === "function") {
+          const result: unknown = slot.call(this);
+          if (state.capture && result !== undefined && result !== null)
+            observeRejection(this, state, result, name, []);
+          return true;
+        }
+      }
+      return emit0(this, state, name);
+    }
+    if (argc === 3) return emit2(this, state, name, a0, a1);
+    if (argc === 4) return emit3(this, state, name, a0, a1, a2);
+    const rest: unknown[] = [];
+    for (let i = 1; i < argc; i++) rest.push(arguments[i]);
+    return emitMany(this, state, name, rest);
   }
-  on(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, false);
+  rawListeners(name: Name): Listener[] {
+    const state = ensureState(this);
+    const slot = state.listeners[name];
+    if (slot === undefined) return [];
+    return typeof slot === "function" ? [slot] : slot.slice();
   }
-  once(name: Name, listener: Listener): EventEmitter<Events> {
-    if (typeof listener !== "function")
-      throw invalidArgument("listener", "of type function", listener);
-    return this.on(name, this.#onceWrap(name, listener));
+  listeners(name: Name): Listener[] {
+    const state = ensureState(this);
+    const slot = state.listeners[name];
+    if (slot === undefined) return [];
+    if (typeof slot === "function") return [slot.listener ?? slot];
+    return slot.map((entry: RegisteredListener) => entry.listener ?? entry);
   }
-  prependListener(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#add(name, listener, true);
-  }
-  prependOnceListener(name: Name, listener: Listener): EventEmitter<Events> {
-    if (typeof listener !== "function")
-      throw invalidArgument("listener", "of type function", listener);
-    return this.prependListener(name, this.#onceWrap(name, listener));
-  }
-
-  #remove(name: Name, listener: Listener): EventEmitter<Events> {
-    if (typeof listener !== "function")
-      throw invalidArgument("listener", "of type function", listener);
-    const list = this.#listeners[name];
-    if (list === undefined) return this;
-    for (let index = list.length - 1; index >= 0; index--) {
-      const entry = list[index];
+  listenerCount(name: Name, listener?: Listener): number {
+    const state = ensureState(this);
+    const slot = state.listeners[name];
+    if (slot === undefined) return 0;
+    if (typeof slot === "function") {
+      if (listener === undefined) return 1;
+      return slot === listener || slot.listener === listener ? 1 : 0;
+    }
+    if (listener === undefined) return slot.length;
+    let count = 0;
+    for (let i = 0; i < slot.length; i++) {
+      const entry = slot[i];
       if (
         entry !== undefined &&
         (entry === listener || entry.listener === listener)
-      ) {
-        list.splice(index, 1);
-        if (list.length === 0) delete this.#listeners[name];
-        this.#emit("removeListener", [name, entry.listener ?? entry]);
-        break;
-      }
+      )
+        count++;
     }
-    return this;
-  }
-
-  removeListener(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.#remove(name, listener);
-  }
-  off(name: Name, listener: Listener): EventEmitter<Events> {
-    return this.removeListener(name, listener);
-  }
-  removeAllListeners(name?: Name): EventEmitter<Events> {
-    if (arguments.length === 0) {
-      for (const key of Reflect.ownKeys(this.#listeners)) {
-        if (key !== "removeListener") this.#removeAll(key);
-      }
-      this.#removeAll("removeListener");
-    } else this.#removeAll(name === undefined ? "undefined" : name);
-    return this;
-  }
-  #removeAll(name: Name): void {
-    if (this.#listeners.removeListener === undefined) {
-      delete this.#listeners[name];
-      return;
-    }
-    const list = this.#listeners[name]?.slice();
-    if (list !== undefined) {
-      for (let index = list.length - 1; index >= 0; index--) {
-        const entry = list[index];
-        if (entry !== undefined) this.#remove(name, entry);
-      }
-    }
-  }
-
-  emit(name: Name, ...args: unknown[]): boolean {
-    return this.#emit(name, args);
-  }
-  #emit(name: Name, args: unknown[]): boolean {
-    if (name === "error") this.#emit(errorMonitor, args);
-    const list = this.#listeners[name];
-    if (list === undefined) {
-      if (name !== "error") return false;
-      const reason = args[0];
-      if (reason instanceof Error) throw reason;
-      const error = codedError(
-        new Error("Unhandled error. (" + String(reason) + ")"),
-        "ERR_UNHANDLED_ERROR",
-      );
-      throw Object.assign(error, { context: reason });
-    }
-    for (const entry of list.slice()) {
-      const result: unknown = entry.apply(this, args);
-      if (this.#capture && result !== undefined && result !== null)
-        this.#observeRejection(result, name, args);
-    }
-    return true;
-  }
-
-  #observeRejection(result: unknown, name: Name, args: unknown[]): void {
-    try {
-      const then = methodOf(Object(result), "then");
-      if (then !== undefined)
-        Reflect.apply(then, result, [
-          undefined,
-          (reason: unknown): void => {
-            void Promise.resolve().then(() => {
-              const handle = methodOf(this, captureRejectionSymbol);
-              if (handle !== undefined)
-                Reflect.apply(handle, this, [reason, name, ...args]);
-              else {
-                const saved = this.#capture;
-                this.#capture = false;
-                try {
-                  this.#emit("error", [reason]);
-                } finally {
-                  this.#capture = saved;
-                }
-              }
-            });
-          },
-        ]);
-    } catch (error) {
-      this.#emit("error", [error]);
-    }
-  }
-
-  rawListeners(name: Name): Listener[] {
-    return this.#listeners[name]?.slice() ?? [];
-  }
-  listeners(name: Name): Listener[] {
-    return (
-      this.#listeners[name]?.map(
-        (entry: RegisteredListener) => entry.listener ?? entry,
-      ) ?? []
-    );
-  }
-  listenerCount(name: Name, listener?: Listener): number {
-    const list = this.#listeners[name];
-    if (list === undefined) return 0;
-    return listener === undefined
-      ? list.length
-      : list.filter(
-          (entry: RegisteredListener) =>
-            entry === listener || entry.listener === listener,
-        ).length;
+    return count;
   }
   eventNames(): Name[] {
-    return Reflect.ownKeys(this.#listeners);
+    const state = ensureState(this);
+    return Reflect.ownKeys(state.listeners);
   }
-  setMaxListeners(value: number): EventEmitter<Events> {
-    this.#limit = checkedLimit(value, "n", 0, false);
+  setMaxListeners(value: number): EventEmitterBase<Events> {
+    const state = ensureState(this);
+    state.limit = checkedLimit(value, "setMaxListeners", 0, false);
     return this;
   }
   getMaxListeners(): number {
-    return this.#limit ?? defaultLimit;
+    const state = ensureState(this);
+    return state.limit ?? defaultLimit;
   }
 }
 
+Object.defineProperty(EventEmitterBase, "name", {
+  value: "EventEmitter",
+  configurable: true,
+});
+EventEmitterBase.prototype.on = EventEmitterBase.prototype.addListener;
+for (const key of Reflect.ownKeys(EventEmitterBase.prototype)) {
+  if (key !== "constructor")
+    Object.defineProperty(EventEmitterBase.prototype, key, {
+      enumerable: true,
+    });
+}
+
+export type EventEmitter<Events = unknown> = EventEmitterBase<Events>;
+export const EventEmitter: typeof EventEmitterBase = new Proxy(
+  EventEmitterBase,
+  {
+    apply(_target, thisArg, argList): undefined {
+      const rawOptions: unknown = argList[0];
+      const options =
+        rawOptions !== null &&
+        rawOptions !== undefined &&
+        typeof rawOptions === "object"
+          ? {
+              captureRejections: Reflect.get(rawOptions, "captureRejections"),
+            }
+          : undefined;
+      if (
+        options !== undefined &&
+        options.captureRejections !== undefined &&
+        typeof options.captureRejections !== "boolean"
+      )
+        throw invalidArgument(
+          "options.captureRejections",
+          "of type boolean",
+          options.captureRejections,
+        );
+      initEventEmitter(
+        thisArg,
+        options !== undefined && typeof options.captureRejections === "boolean"
+          ? { captureRejections: options.captureRejections }
+          : undefined,
+      );
+      return undefined;
+    },
+  },
+);
+EventEmitterBase.EventEmitter = EventEmitter;
+
 const targetLimit = new WeakMap<object, number>();
+const targetWarned = new WeakMap<object, Set<string>>();
 
 function objectValue(value: unknown): object | undefined {
   if (
@@ -558,6 +1023,69 @@ export function on(
 }
 
 const targetListeners = Symbol.for("tint.web.eventTargetListeners");
+const targetHookInstalled = Symbol.for("tint.events.targetMaxListenersHook");
+
+function installEventTargetMaxListenersHook(): void {
+  const ctor: unknown = Reflect.get(globalThis, "EventTarget");
+  if (typeof ctor !== "function") return;
+  const proto: unknown = Reflect.get(ctor, "prototype");
+  const protoObj = objectValue(proto);
+  if (protoObj === undefined) return;
+  if (Reflect.get(protoObj, targetHookInstalled) === true) return;
+  const origAdd = methodOf(protoObj, "addEventListener");
+  if (origAdd === undefined) return;
+  Object.defineProperty(protoObj, targetHookInstalled, {
+    value: true,
+    configurable: true,
+    enumerable: false,
+  });
+  Object.defineProperty(protoObj, "addEventListener", {
+    value: function addEventListenerWithLimit(
+      this: unknown,
+      type: unknown,
+      callback: unknown,
+      options?: unknown,
+    ): unknown {
+      const result: unknown =
+        arguments.length === 0
+          ? Reflect.apply(origAdd, this, [])
+          : arguments.length === 1
+            ? Reflect.apply(origAdd, this, [type])
+            : arguments.length === 2
+              ? Reflect.apply(origAdd, this, [type, callback])
+              : Reflect.apply(origAdd, this, [type, callback, options]);
+      const obj = objectValue(this);
+      if (obj !== undefined && callback !== null && callback !== undefined) {
+        const limit = targetLimit.get(obj) ?? defaultLimit;
+        if (limit > 0) {
+          const lookup = methodOf(obj, targetListeners);
+          if (lookup !== undefined) {
+            const key = String(type);
+            const list: unknown = Reflect.apply(lookup, obj, [key]);
+            if (Array.isArray(list) && list.length > limit) {
+              let warned = targetWarned.get(obj);
+              if (warned === undefined) {
+                warned = new Set<string>();
+                targetWarned.set(obj, warned);
+              }
+              if (!warned.has(key)) {
+                warned.add(key);
+                emitTargetMaxListenersWarning(obj, key, list.length, limit);
+              }
+            }
+          }
+        }
+      }
+      return result;
+    },
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+}
+
+installEventTargetMaxListenersHook();
+
 export function getEventListeners(emitter: unknown, name: Name): unknown[] {
   const lookup =
     methodOf(emitter, "listeners") ?? methodOf(emitter, targetListeners);
@@ -580,7 +1108,7 @@ export function getMaxListeners(emitter: unknown): number {
   );
 }
 export function setMaxListeners(n = defaultLimit, ...targets: unknown[]): void {
-  checkedLimit(n, "n", 0, false);
+  checkedLimit(n, "setMaxListeners", 0, false);
   if (targets.length === 0) defaultLimit = n;
   for (const value of targets) {
     if (value instanceof EventEmitter) value.setMaxListeners(n);

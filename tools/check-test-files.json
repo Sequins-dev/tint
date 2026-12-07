@@ -1008,6 +1008,7 @@
     "tools/node-path-url.test.ts",
     "tools/node-process-timers-console.test.ts",
     "tools/node-streams.test.ts",
+    "tools/node-streams-events-parity.test.ts",
     "tools/node-test-runtime.test.ts",
     "tools/node-observability.test.ts",
     "tools/node-module-runtime.test.ts",

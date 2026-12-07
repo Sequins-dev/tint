@@ -81,7 +81,8 @@ export class ReadableStream<T = unknown> {
   readonly #source: UnderlyingSource<T>;
   readonly #strategy: Strategy<T>;
   readonly #mark: number;
-  readonly #queue: QueueEntry<T>[] = [];
+  readonly #queue: (QueueEntry<T> | undefined)[] = [];
+  #queueHead = 0;
   readonly #change = new StreamChange();
   readonly #closed = deferred();
   readonly #controller: ReadableStreamDefaultController<T>;
@@ -180,12 +181,36 @@ export class ReadableStream<T = unknown> {
     if (this.#state === "errored") return null;
     return this.#state === "closed" ? 0 : this.#mark - this.#length;
   }
+  #queueLength(): number {
+    return this.#queue.length - this.#queueHead;
+  }
+  #queueShift(): QueueEntry<T> | undefined {
+    if (this.#queueHead >= this.#queue.length) return undefined;
+    const entry = this.#queue[this.#queueHead];
+    this.#queue[this.#queueHead] = undefined;
+    this.#queueHead++;
+    if (this.#queueHead >= this.#queue.length) {
+      this.#queue.length = 0;
+      this.#queueHead = 0;
+    } else if (
+      this.#queueHead >= 64 &&
+      this.#queueHead * 2 >= this.#queue.length
+    ) {
+      this.#queue.splice(0, this.#queueHead);
+      this.#queueHead = 0;
+    }
+    return entry;
+  }
+  #queueClear(): void {
+    this.#queue.length = 0;
+    this.#queueHead = 0;
+  }
   #pull(): void {
     if (
       !this.#started ||
       this.#closing ||
       this.#state !== "readable" ||
-      (this.#pending <= this.#queue.length && this.#length >= this.#mark) ||
+      (this.#pending <= this.#queueLength() && this.#length >= this.#mark) ||
       this.#source.pull === undefined
     )
       return;
@@ -217,7 +242,7 @@ export class ReadableStream<T = unknown> {
       throw new TypeError("ReadableStream cannot enqueue");
     try {
       const size =
-        this.#pending > this.#queue.length ? 0 : sizeOf(chunk, this.#strategy);
+        this.#pending > this.#queueLength() ? 0 : sizeOf(chunk, this.#strategy);
       this.#queue.push({ value: chunk, size });
       this.#length += size;
       this.#change.notify();
@@ -234,7 +259,7 @@ export class ReadableStream<T = unknown> {
     this.#closeIfDrained();
   }
   #closeIfDrained(): void {
-    if (!this.#closing || this.#queue.length !== 0) return;
+    if (!this.#closing || this.#queueLength() !== 0) return;
     this.#state = "closed";
     this.#closed.resolve();
     this.#change.notify();
@@ -243,7 +268,7 @@ export class ReadableStream<T = unknown> {
     if (this.#state !== "readable") return;
     this.#state = "errored";
     this.#reason = error;
-    this.#queue.length = 0;
+    this.#queueClear();
     this.#length = 0;
     this.#closed.reject(error);
     this.#change.notify();
@@ -257,7 +282,7 @@ export class ReadableStream<T = unknown> {
       for (;;) {
         if (this.#reader !== reader) throw new TypeError("Reader was released");
         if (this.#state === "errored") throw this.#reason;
-        const entry = this.#queue.shift();
+        const entry = this.#queueShift();
         if (entry !== undefined) {
           this.#length -= entry.size;
           this.#closeIfDrained();
@@ -282,7 +307,7 @@ export class ReadableStream<T = unknown> {
     if (this.#state === "closed") return;
     if (this.#state === "errored") throw this.#reason;
     this.#closing = true;
-    this.#queue.length = 0;
+    this.#queueClear();
     this.#length = 0;
     this.#closeIfDrained();
     await this.#source.cancel?.(reason);
