@@ -5,12 +5,21 @@
 
 /** Default starting active nursery for dynamic application heaps (4 MiB). */
 export const dynamicDefaultMinYoungBytes = 4194304;
-/** Default ceiling on active nursery growth for dynamic application heaps
- * (16 MiB, matching V8's default 64-bit semi-space cap). */
+/** Default ceiling on active nursery growth for small/low-old-space dynamic
+ * application heaps (16 MiB, matching V8's default 64-bit semi-space cap). */
 export const dynamicDefaultMaxYoungBytes = 16777216;
-/** Maximum large-object threshold under dynamic nursery sizing (512 KiB) so
- * large arrays go straight to old space instead of copying through the nursery. */
+/** Upper ceiling on active nursery growth for dynamic heaps with a large live
+ * old space (128 MiB), amortizing object-granularity remembered-set scans and
+ * single-generation promotions without inflating small-app footprints. */
+export const dynamicLargeHeapMaxYoungBytes = 134217728;
+/** Maximum large-object threshold for small nurseries (<= 16 MiB) under
+ * dynamic sizing (512 KiB) so large arrays go straight to old space instead of
+ * copying through a small nursery. */
 export const dynamicMaxLargeObjectBytes = 524288;
+/** Maximum large-object threshold once a dynamic nursery has scaled above
+ * 16 MiB for a large live heap (4 MiB), keeping medium growing arrays out of
+ * old-space remembered-set scans. */
+export const dynamicLargeHeapMaxLargeObjectBytes = 4194304;
 /** Minimum soft old-space major threshold after a major collection measures
  * the live set under dynamic policy (32 MiB). */
 export const dynamicMinOldBytes = 33554432;
@@ -25,6 +34,10 @@ export const fixedInitialMajorBytes = 536870912;
  * (up to effectiveMaxYoung) to amortize minor scans and avoid premature
  * promotion of medium-sized temporary object graphs. */
 export const nurseryGrowIntervalMs = 100;
+/** Minor GC time fraction above which the nursery grows even if mutator time
+ * between minors exceeded `nurseryGrowIntervalMs`, preventing a small nursery
+ * from getting trapped in remembered-set scan thrashing. */
+export const nurseryGrowGcFraction = 0.08;
 /** Minor survival ratio above which a nursery already at/above 8 MiB avoids
  * growing further on purely long-lived data. */
 export const nurseryGrowSurvivalMax = 0.85;
@@ -34,8 +47,11 @@ export const nurseryGrowFillMin = 0.75;
 export const nurseryShrinkSurvivalMin = 0.75;
 /** Minor interval at or above which low churn shrinks the nursery and releases pages. */
 export const nurseryShrinkIntervalMs = 500;
-/** Major reclaim fraction below which the nursery shrinks after a major. */
+/** Major reclaim fraction below which the nursery shrinks after a quiet major. */
 export const majorShrinkReclaimMax = 0.25;
+/** Major-cycle GC time fraction above which a low-reclaim major does not shrink
+ * the nursery (active working-set growth under GC pressure). */
+export const majorShrinkMaxGcFraction = 0.05;
 
 /** Adaptive old-space growth factor bounds (V8 MemoryController style). */
 export const adaptiveMinGrowthFactor = 1.5;
@@ -66,6 +82,26 @@ export function dynamicMaxYoungCapacity(
   return Math.max(512, Math.min(maxYoungCapacity, cap));
 }
 
+/** Maximum active nursery allowed under dynamic policy for the current old
+ * space size `oldTop`. An explicit positive `workerCapBytes` always takes
+ * precedence; otherwise small heaps stay capped at 16 MiB while large live
+ * heaps may scale up to `min(maxYoungCapacity, 128 MiB, oldTop / 2)` so
+ * remembered-set scans stay amortized. */
+export function dynamicEffectiveMaxYoungCapacity(
+  maxYoungCapacity: number,
+  workerCapBytes: number,
+  oldTop: number,
+): number {
+  if (workerCapBytes > 0)
+    return dynamicMaxYoungCapacity(maxYoungCapacity, workerCapBytes);
+  const scaled = oldTop > 0 ? alignDown512(oldTop / 2) : 0;
+  const cap = Math.min(
+    dynamicLargeHeapMaxYoungBytes,
+    Math.max(dynamicDefaultMaxYoungBytes, scaled),
+  );
+  return Math.max(512, Math.min(maxYoungCapacity, cap));
+}
+
 /** Starting active nursery under dynamic policy: min(4 MiB, capacity / 32),
  * clamped to [512, effectiveMaxYoung] and 512-byte aligned. */
 export function dynamicMinYoungCapacity(
@@ -86,11 +122,20 @@ export function dynamicMinYoungCapacity(
 export function dynamicLargeObjectThreshold(
   activeYoungCapacity: number,
 ): number {
-  const quarter = Math.max(128, Math.floor(activeYoungCapacity / 4));
-  return Math.min(dynamicMaxLargeObjectBytes, quarter);
+  if (activeYoungCapacity <= dynamicDefaultMaxYoungBytes) {
+    const quarter = Math.max(128, Math.floor(activeYoungCapacity / 4));
+    return Math.min(dynamicMaxLargeObjectBytes, quarter);
+  }
+  const sixteenth = Math.max(
+    dynamicMaxLargeObjectBytes,
+    Math.floor(activeYoungCapacity / 16),
+  );
+  return Math.min(dynamicLargeHeapMaxLargeObjectBytes, sixteenth);
 }
 
-/** Next active nursery limit after a minor collection under dynamic policy. */
+/** Next active nursery limit after a minor collection under dynamic policy.
+ * `intervalMs` is mutator wall time since the previous minor ended (or -1 on
+ * the first minor), and `minorDurationMs` is this minor pause's duration. */
 export function nextDynamicNurseryAfterMinor(
   activeYoungCapacity: number,
   minYoungCapacity: number,
@@ -98,19 +143,29 @@ export function nextDynamicNurseryAfterMinor(
   youngTop: number,
   promoted: number,
   intervalMs: number,
+  minorDurationMs: number = 0,
 ): number {
   const survival = youngTop > 0 ? promoted / youngTop : 0;
+  const totalWindowMs =
+    intervalMs >= 0 ? intervalMs + Math.max(0, minorDurationMs) : 0;
+  const highGcOverhead =
+    intervalMs >= 0 &&
+    minorDurationMs > 0 &&
+    totalWindowMs > 0 &&
+    minorDurationMs / totalWindowMs >= nurseryGrowGcFraction;
   if (
     activeYoungCapacity < effectiveMaxYoung &&
     youngTop >= activeYoungCapacity * nurseryGrowFillMin &&
-    intervalMs >= 0 &&
-    intervalMs < nurseryGrowIntervalMs &&
-    survival < nurseryGrowSurvivalMax
+    (highGcOverhead ||
+      (intervalMs >= 0 &&
+        intervalMs < nurseryGrowIntervalMs &&
+        survival < nurseryGrowSurvivalMax))
   ) {
     const grown = alignDown512(activeYoungCapacity * 2);
     return Math.min(effectiveMaxYoung, Math.max(minYoungCapacity, grown));
   }
   if (
+    !highGcOverhead &&
     activeYoungCapacity > minYoungCapacity &&
     (intervalMs >= nurseryShrinkIntervalMs ||
       (survival > nurseryShrinkSurvivalMin &&
@@ -123,14 +178,19 @@ export function nextDynamicNurseryAfterMinor(
 }
 
 /** Next active nursery limit after a major collection under dynamic policy:
- * shrinks when the major reclaimed little garbage. */
+ * shrinks when the major reclaimed little garbage and GC pressure is low. */
 export function nextDynamicNurseryAfterMajor(
   activeYoungCapacity: number,
   minYoungCapacity: number,
   beforeOldTop: number,
   afterOldTop: number,
+  gcFraction: number = 0,
 ): number {
-  if (activeYoungCapacity <= minYoungCapacity || beforeOldTop <= 0)
+  if (
+    activeYoungCapacity <= minYoungCapacity ||
+    beforeOldTop <= 0 ||
+    gcFraction >= majorShrinkMaxGcFraction
+  )
     return activeYoungCapacity;
   const reclaimed = Math.max(0, beforeOldTop - afterOldTop) / beforeOldTop;
   if (reclaimed < majorShrinkReclaimMax) {

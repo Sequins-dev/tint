@@ -8,7 +8,10 @@ import {
   computeDynamicSoftOldLimit,
   dynamicDefaultMaxYoungBytes,
   dynamicDefaultMinYoungBytes,
+  dynamicEffectiveMaxYoungCapacity,
   dynamicInitialOldBytes,
+  dynamicLargeHeapMaxLargeObjectBytes,
+  dynamicLargeHeapMaxYoungBytes,
   dynamicLargeObjectThreshold,
   dynamicMaxLargeObjectBytes,
   dynamicMaxYoungCapacity,
@@ -44,9 +47,33 @@ test("dynamic nursery sizing starts modest and respects heap and worker bounds",
   // Small heaps use capacity / 32 floored to 512 bytes (minimum 512)
   assert.equal(dynamicMinYoungCapacity(8 * MiB, 2 * MiB), 256 * KiB);
   assert.equal(dynamicMinYoungCapacity(8 * KiB, 2 * KiB), 512);
+
+  // Effective nursery ceiling stays 16 MiB for small live old spaces, scales
+  // with oldTop / 2 up to 128 MiB for large live heaps, and always respects
+  // explicit worker caps.
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(max256, 0, 8 * MiB),
+    dynamicDefaultMaxYoungBytes,
+  );
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(max256, 0, 128 * MiB),
+    64 * MiB,
+  );
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(max256, 0, 512 * MiB),
+    dynamicLargeHeapMaxYoungBytes,
+  );
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(64 * MiB, 0, 512 * MiB),
+    64 * MiB,
+  );
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(max256, 8 * MiB, 512 * MiB),
+    8 * MiB,
+  );
 });
 
-test("dynamic large-object threshold caps at 512 KiB and stays within a quarter of active nursery", () => {
+test("dynamic large-object threshold caps at 512 KiB for small nurseries and scales up to 4 MiB for large nurseries", () => {
   assert.equal(dynamicLargeObjectThreshold(512), 128);
   assert.equal(dynamicLargeObjectThreshold(128 * KiB), 32 * KiB);
   assert.equal(dynamicLargeObjectThreshold(1 * MiB), 256 * KiB);
@@ -58,7 +85,26 @@ test("dynamic large-object threshold caps at 512 KiB and stays within a quarter 
     dynamicLargeObjectThreshold(16 * MiB),
     dynamicMaxLargeObjectBytes,
   );
-  for (const active of [512, 4096, 65536, 512 * KiB, 4 * MiB, 16 * MiB]) {
+  assert.equal(dynamicLargeObjectThreshold(32 * MiB), 2 * MiB);
+  assert.equal(
+    dynamicLargeObjectThreshold(64 * MiB),
+    dynamicLargeHeapMaxLargeObjectBytes,
+  );
+  assert.equal(
+    dynamicLargeObjectThreshold(128 * MiB),
+    dynamicLargeHeapMaxLargeObjectBytes,
+  );
+  for (const active of [
+    512,
+    4096,
+    65536,
+    512 * KiB,
+    4 * MiB,
+    16 * MiB,
+    32 * MiB,
+    64 * MiB,
+    128 * MiB,
+  ]) {
     const threshold = dynamicLargeObjectThreshold(active);
     assert.ok(threshold >= 128);
     assert.ok(threshold <= Math.floor(active / 4));
@@ -107,19 +153,52 @@ test("dynamic nursery doubles on fast low-survival minors and shrinks on high su
     4 * MiB,
   );
 
-  // Slow churn (>= 500ms since last minor) shrinks by half
+  // Slow churn (>= 500ms since last minor) with low GC overhead shrinks by half
   assert.equal(
-    nextDynamicNurseryAfterMinor(16 * MiB, minY, maxY, 16 * MiB, 0, 600),
+    nextDynamicNurseryAfterMinor(16 * MiB, minY, maxY, 16 * MiB, 0, 600, 1),
     8 * MiB,
+  );
+
+  // High minor GC time fraction (>= 8%) grows the nursery instead of stalling
+  // or shrinking, breaking remembered-set scan thrashing even when mutator
+  // interval exceeds 100ms or 500ms.
+  assert.equal(
+    nextDynamicNurseryAfterMinor(
+      4 * MiB,
+      minY,
+      64 * MiB,
+      4 * MiB,
+      200 * KiB,
+      200,
+      40,
+    ),
+    8 * MiB,
+  );
+  assert.equal(
+    nextDynamicNurseryAfterMinor(
+      16 * MiB,
+      minY,
+      64 * MiB,
+      16 * MiB,
+      14 * MiB,
+      600,
+      100,
+    ),
+    32 * MiB,
   );
 });
 
-test("dynamic nursery shrinks after a major that reclaimed little garbage", () => {
+test("dynamic nursery shrinks after a quiet major that reclaimed little garbage, but not under GC pressure", () => {
   const minY = 4 * MiB;
-  // Reclaimed 10% (< 25%) -> shrink 16 -> 8
+  // Reclaimed 10% (< 25%) with low GC fraction -> shrink 16 -> 8
   assert.equal(
-    nextDynamicNurseryAfterMajor(16 * MiB, minY, 100 * MiB, 90 * MiB),
+    nextDynamicNurseryAfterMajor(16 * MiB, minY, 100 * MiB, 90 * MiB, 0.01),
     8 * MiB,
+  );
+  // Reclaimed 10% (< 25%) under active GC pressure (>= 5%) -> stay at 16
+  assert.equal(
+    nextDynamicNurseryAfterMajor(16 * MiB, minY, 100 * MiB, 90 * MiB, 0.15),
+    16 * MiB,
   );
   // Reclaimed 60% (>= 25%) -> stay at 16
   assert.equal(

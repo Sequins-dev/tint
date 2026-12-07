@@ -26,6 +26,7 @@ import {
   adaptiveMinGrowthFactor,
   computeDynamicInitialSoftOldLimit,
   computeDynamicSoftOldLimit,
+  dynamicEffectiveMaxYoungCapacity,
   dynamicLargeObjectThreshold,
   dynamicMaxYoungCapacity,
   dynamicMinYoungCapacity,
@@ -224,6 +225,7 @@ function createGenerationalRuntime(
   let oldHighWater = 0;
   let nurseryHighWater = 0;
   let workerYoungCapApplied = false;
+  let workerYoungCapBytes = 0;
   let lastMinorEndMs = -1;
   let lastMajorEndMs = fixedNursery ? 0 : monotonicTime();
   let gcTimeSinceMajorMs = 0;
@@ -338,6 +340,7 @@ function createGenerationalRuntime(
       nativeWorkerYoungBytesOffset,
     );
     if (cap > 0) {
+      workerYoungCapBytes = cap;
       effectiveMaxYoung = dynamicMaxYoungCapacity(maxYoungCapacity, cap);
       if (minYoungCapacity > effectiveMaxYoung)
         minYoungCapacity = effectiveMaxYoung;
@@ -428,8 +431,13 @@ function createGenerationalRuntime(
    * edges. */
   function evacuateNursery(youngTop: number, oldTop: number): void {
     const base = activeBase();
+    const rememberedOverflow = (allocation[14] ?? 0) !== 0;
+    const rememberedCount = allocation[12] ?? 0;
     const top =
-      parallel !== undefined && youngTop >= parallelMinimum
+      parallel !== undefined &&
+      (youngTop >= parallelMinimum ||
+        rememberedOverflow ||
+        rememberedCount >= 256)
         ? parallel.collect(
             base + oldCapacity,
             youngTop,
@@ -440,7 +448,7 @@ function createGenerationalRuntime(
             currentRootHead(),
             base,
             true,
-            (allocation[14] ?? 0) !== 0 ? -1 : (allocation[12] ?? 0),
+            rememberedOverflow ? -1 : rememberedCount,
             oldTop,
           )
         : -1;
@@ -492,10 +500,16 @@ function createGenerationalRuntime(
       } else {
         const promoted = promotedTop - oldTop,
           minorEndMs = monotonicTime(),
-          minorIntervalMs =
-            lastMinorEndMs >= 0 ? minorEndMs - lastMinorEndMs : -1;
-        gcTimeSinceMajorMs += Math.max(0, minorEndMs - startMs);
+          minorDurationMs = Math.max(0, minorEndMs - startMs),
+          mutatorIntervalMs =
+            lastMinorEndMs >= 0 ? Math.max(0, startMs - lastMinorEndMs) : -1;
+        gcTimeSinceMajorMs += minorDurationMs;
         lastMinorEndMs = minorEndMs;
+        effectiveMaxYoung = dynamicEffectiveMaxYoungCapacity(
+          maxYoungCapacity,
+          workerYoungCapBytes,
+          promotedTop,
+        );
         const nextActive = Math.min(
           effectiveMaxYoung,
           nextDynamicNurseryAfterMinor(
@@ -504,7 +518,8 @@ function createGenerationalRuntime(
             effectiveMaxYoung,
             youngTop,
             promoted,
-            minorIntervalMs,
+            mutatorIntervalMs,
+            minorDurationMs,
           ),
         );
         if (!forceMajor && promotedTop < majorThreshold) {
@@ -601,6 +616,10 @@ function createGenerationalRuntime(
       const majorEndMs = monotonicTime(),
         totalGcMs = gcTimeSinceMajorMs + Math.max(0, majorEndMs - startMs),
         majorIntervalMs = majorEndMs - lastMajorEndMs,
+        majorGcFraction =
+          majorIntervalMs > 0
+            ? Math.max(0, Math.min(1, totalGcMs / majorIntervalMs))
+            : 0,
         factor = adaptiveGrowthFactor(
           totalGcMs,
           majorIntervalMs,
@@ -609,6 +628,11 @@ function createGenerationalRuntime(
         );
       lastMajorEndMs = majorEndMs;
       gcTimeSinceMajorMs = 0;
+      effectiveMaxYoung = dynamicEffectiveMaxYoungCapacity(
+        maxYoungCapacity,
+        workerYoungCapBytes,
+        bytes,
+      );
       const nextActive = Math.min(
         effectiveMaxYoung,
         nextDynamicNurseryAfterMajor(
@@ -616,6 +640,7 @@ function createGenerationalRuntime(
           minYoungCapacity,
           beforeMajorOldTop + young,
           bytes,
+          majorGcFraction,
         ),
       );
       setActiveYoungCapacity(nextActive);
