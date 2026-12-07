@@ -31,6 +31,8 @@ export interface DeclarativeEnvironment<Value> {
   readonly undefinedValue: Value;
   /** Importers share target cells, but writes are immutable in this environment. */
   importNames: Set<string> | undefined;
+  /** Optional write validators for explicitly typed bindings reachable by dynamic eval. */
+  contracts: Map<string, (value: Value) => Value> | undefined;
 }
 /** Convert reference/type errors to the corresponding realm's exceptions. */
 export type BindingError = "none" | "reference" | "type";
@@ -53,6 +55,7 @@ export function createDeclarativeEnvironment<Value>(
     overflow: undefined,
     undefinedValue,
     importNames: undefined,
+    contracts: undefined,
   };
 }
 /** The binding cell for `name`, or undefined when this record has none. */
@@ -110,28 +113,32 @@ function removeBinding<Value>(
   record: DeclarativeEnvironment<Value>,
   name: string,
 ): boolean {
+  let removed = false;
   if (record.name0 === name) {
     record.name0 = undefined;
     record.binding0 = undefined;
-    return true;
-  }
-  if (record.name1 === name) {
+    removed = true;
+  } else if (record.name1 === name) {
     record.name1 = undefined;
     record.binding1 = undefined;
-    return true;
-  }
-  if (record.name2 === name) {
+    removed = true;
+  } else if (record.name2 === name) {
     record.name2 = undefined;
     record.binding2 = undefined;
-    return true;
-  }
-  if (record.name3 === name) {
+    removed = true;
+  } else if (record.name3 === name) {
     record.name3 = undefined;
     record.binding3 = undefined;
-    return true;
+    removed = true;
+  } else {
+    const overflow = record.overflow;
+    removed = overflow === undefined ? false : overflow.delete(name);
   }
-  const overflow = record.overflow;
-  return overflow === undefined ? false : overflow.delete(name);
+  if (removed) {
+    const contracts = record.contracts;
+    if (contracts !== undefined) contracts.delete(name);
+  }
+  return removed;
 }
 export function hasBinding<Value>(
   record: DeclarativeEnvironment<Value>,
@@ -205,6 +212,20 @@ export function initializeBinding<Value>(
   binding.value = value;
   binding.initialized = true;
 }
+/** Attach a write validator to a declarative binding so dynamic writes (such as
+ * direct eval) enforce explicit TypeScript annotations before mutating the cell. */
+export function setBindingContract<Value>(
+  record: DeclarativeEnvironment<Value>,
+  name: string,
+  contract: (value: Value) => Value,
+): void {
+  let contracts = record.contracts;
+  if (contracts === undefined) {
+    contracts = new Map<string, (value: Value) => Value>();
+    record.contracts = contracts;
+  }
+  contracts.set(name, contract);
+}
 export function setMutableBinding<Value>(
   record: DeclarativeEnvironment<Value>,
   name: string,
@@ -220,8 +241,10 @@ export function setMutableBinding<Value>(
     return "none";
   }
   if (!binding.initialized) return "reference";
-  if (binding.mutable) binding.value = value;
-  else if (strict || binding.strict) return "type";
+  if (binding.mutable) {
+    const contract = record.contracts?.get(name);
+    binding.value = contract === undefined ? value : contract(value);
+  } else if (strict || binding.strict) return "type";
   return "none";
 }
 /** Missing names are reported as reference errors; resolution normally checks HasBinding first. */

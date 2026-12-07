@@ -141,15 +141,166 @@ test("parameter properties assign after super in derived constructors", () => {
   assert.deepEqual(body, ["super", "this.a", "this.b", "call"]);
 });
 
-test("enums become objects built by an immediately invoked arrow", () => {
+test("enums emit var/let declarations and tsc-compatible IIFE initializers", () => {
   const module = parse("export enum E { A, B = 5, C }");
-  const statement = module.statements[0];
-  assert.ok(statement?.kind === "variable" && statement.exported);
-  const value = initializer(statement);
+  assert.equal(module.statements.length, 2);
+  const decl = module.statements[0];
   assert.ok(
-    value.kind === "call" &&
-      value.callee.kind === "group" &&
-      value.callee.expression.kind === "arrow",
+    decl?.kind === "variable" &&
+      decl.mode === "var" &&
+      decl.exported &&
+      decl.declarations.length === 1 &&
+      decl.declarations[0]?.kind !== "object-binding" &&
+      decl.declarations[0]?.kind !== "array-binding" &&
+      decl.declarations[0]?.name === "E" &&
+      decl.declarations[0]?.initializer === undefined,
+  );
+  const iife = module.statements[1];
+  assert.ok(
+    iife?.kind === "expression" &&
+      iife.expression.kind === "call" &&
+      iife.expression.callee.kind === "group" &&
+      iife.expression.callee.expression.kind === "function-expression",
+  );
+});
+
+test("enum emission handles string constants, member-first scoping, merging, unicode, and edge cases", () => {
+  // String-valued constant members must not emit reverse mappings.
+  const strMod = parse(
+    `enum S { A = "a", B = A, C = "x" + "y", D = \`hi\`, E = "a" + 1 }`,
+  );
+  assert.equal(strMod.statements.length, 2);
+  const strIife = strMod.statements[1];
+  assert.ok(
+    strIife?.kind === "expression" &&
+      strIife.expression.kind === "call" &&
+      strIife.expression.callee.kind === "group" &&
+      strIife.expression.callee.expression.kind === "function-expression",
+  );
+  const strBody = strIife.expression.callee.expression.body.statements;
+  assert.equal(strBody.length, 5);
+  for (let i = 0; i < strBody.length; i++) {
+    const stmt = strBody[i];
+    assert.ok(
+      stmt?.kind === "expression" &&
+        stmt.expression.kind === "assignment" &&
+        stmt.expression.target.kind === "index" &&
+        stmt.expression.target.index.kind === "string" &&
+        stmt.expression.value.kind === "string",
+      `expected plain string assignment at index ${i}`,
+    );
+  }
+  const values = strBody.map((s) =>
+    s.kind === "expression" &&
+    s.expression.kind === "assignment" &&
+    s.expression.value.kind === "string"
+      ? s.expression.value.value
+      : "",
+  );
+  assert.deepEqual(values, ["a", "a", "xy", "hi", "a1"]);
+
+  // Member sharing the enum's name resolves to the member before the enum object.
+  const sameName = parse(`enum M { M = 3, P = M, Q = M + 1 }`);
+  const mIife = sameName.statements[1];
+  assert.ok(
+    mIife?.kind === "expression" &&
+      mIife.expression.kind === "call" &&
+      mIife.expression.callee.kind === "group" &&
+      mIife.expression.callee.expression.kind === "function-expression",
+  );
+  const mBody = mIife.expression.callee.expression.body.statements;
+  const mValues = mBody.map((s) =>
+    s.kind === "expression" &&
+    s.expression.kind === "assignment" &&
+    s.expression.target.kind === "index" &&
+    s.expression.target.index.kind === "assignment" &&
+    s.expression.target.index.value.kind === "number"
+      ? s.expression.target.index.value.value
+      : -1,
+  );
+  assert.deepEqual(mValues, [3, 3, 4]);
+
+  // Computed member sharing the enum's name rewrites bare M to M["M"].
+  const sameNameComputed = parse(
+    `function f() { return 7; } enum M { M = f(), P = M }`,
+  );
+  const mcIife = sameNameComputed.statements[2];
+  assert.ok(
+    mcIife?.kind === "expression" &&
+      mcIife.expression.kind === "call" &&
+      mcIife.expression.callee.kind === "group" &&
+      mcIife.expression.callee.expression.kind === "function-expression",
+  );
+  const mcBody = mcIife.expression.callee.expression.body.statements;
+  const pStmt = mcBody[1];
+  assert.ok(
+    pStmt?.kind === "expression" &&
+      pStmt.expression.kind === "assignment" &&
+      pStmt.expression.target.kind === "index" &&
+      pStmt.expression.target.index.kind === "assignment" &&
+      pStmt.expression.target.index.value.kind === "index" &&
+      pStmt.expression.target.index.value.object.kind === "identifier" &&
+      pStmt.expression.target.index.value.object.name === "M" &&
+      pStmt.expression.target.index.value.index.kind === "string" &&
+      pStmt.expression.target.index.value.index.value === "M",
+  );
+
+  // Declaration merging emits one `var E` and two IIFEs; cross-block member reference resolves.
+  const merged = parse(
+    `export enum E { A = "a" }\nexport enum E { B = A, C = 2 }`,
+  );
+  assert.equal(merged.statements.length, 3);
+  assert.ok(
+    merged.statements[0]?.kind === "variable" &&
+      merged.statements[0].mode === "var" &&
+      merged.statements[0].exported,
+  );
+  assert.equal(merged.statements[1]?.kind, "expression");
+  assert.equal(merged.statements[2]?.kind, "expression");
+
+  // Block-scoped enums use `let` and merge only within the same block.
+  const blockEnum = parse(
+    `export function f() { { enum B { X = 1 } enum B { Y = X + 1 } } { enum B { Z = 3 } } }`,
+  );
+  const fn = blockEnum.statements[0];
+  assert.ok(fn?.kind === "function" && fn.body.kind === "block");
+  const firstBlock = fn.body.statements[0];
+  const secondBlock = fn.body.statements[1];
+  assert.ok(firstBlock?.kind === "block" && secondBlock?.kind === "block");
+  assert.equal(firstBlock.statements.length, 3);
+  assert.ok(
+    firstBlock.statements[0]?.kind === "variable" &&
+      firstBlock.statements[0].mode === "let",
+  );
+  assert.equal(secondBlock.statements.length, 2);
+  assert.ok(
+    secondBlock.statements[0]?.kind === "variable" &&
+      secondBlock.statements[0].mode === "let",
+  );
+
+  // Unicode member names, non-identifier names, cross-enum string refs, and declare enum erasure.
+  const cross = parse(
+    `declare enum Ignored { X = 1 }
+     const enum CE { K = "k" }
+     enum U { "a-b" = 1, π = 3, τ = π, FromCE = CE.K }`,
+  );
+  assert.equal(cross.statements[0]?.kind, "empty");
+  const uIife = cross.statements[4];
+  assert.ok(
+    uIife?.kind === "expression" &&
+      uIife.expression.kind === "call" &&
+      uIife.expression.callee.kind === "group" &&
+      uIife.expression.callee.expression.kind === "function-expression",
+  );
+  const fromCeStmt = uIife.expression.callee.expression.body.statements[3];
+  assert.ok(
+    fromCeStmt?.kind === "expression" &&
+      fromCeStmt.expression.kind === "assignment" &&
+      fromCeStmt.expression.target.kind === "index" &&
+      fromCeStmt.expression.target.index.kind === "string" &&
+      fromCeStmt.expression.target.index.value === "FromCE" &&
+      fromCeStmt.expression.value.kind === "string" &&
+      fromCeStmt.expression.value.value === "k",
   );
 });
 

@@ -1562,6 +1562,7 @@ export function lowerSourceTextModule(
   sourceTypes?: Module,
   nativeScriptCalls: boolean = false,
   htmlDDAObjects: boolean = true,
+  allowDirectEvalContracts: boolean = false,
 ): ScriptLoweringResult {
   return lowerScriptEntry(
     module,
@@ -1576,6 +1577,7 @@ export function lowerSourceTextModule(
     sourceTypes,
     nativeScriptCalls,
     htmlDDAObjects,
+    allowDirectEvalContracts,
   );
 }
 /** Indirect eval uses fresh lexical storage and eval declaration admission. */
@@ -2315,6 +2317,7 @@ function lowerScriptEntry(
   sourceTypes?: Module,
   nativeScriptCalls: boolean = false,
   htmlDDAObjects: boolean = true,
+  allowDirectEvalContracts: boolean = false,
 ): ScriptLoweringResult {
   const bound =
     entryKind === "module"
@@ -2347,7 +2350,11 @@ function lowerScriptEntry(
   if (moduleShape !== undefined && !moduleShape.ok)
     return { ok: false, error: { ...moduleShape.error, code: "UNSUPPORTED" } };
   const directEvalOwners = bound.value.directEvalOwners ?? [];
-  if (checkContracts && directEvalOwners.length !== 0) {
+  if (
+    checkContracts &&
+    !allowDirectEvalContracts &&
+    directEvalOwners.length !== 0
+  ) {
     const first = directEvalOwners[0];
     if (first === undefined) throw "DIRECT_EVAL_OWNER_INVARIANT";
     const site = first.owner ?? script;
@@ -11577,6 +11584,39 @@ function lowerScriptEntry(
       span,
     );
   }
+  function attachBindingContract(
+    recordExpr: Expression,
+    name: string,
+    declaration: number,
+    span: Span,
+  ): void {
+    if (!checkContracts || directEvalOwners.length === 0) return;
+    const mask = bindingContracts.get(declaration);
+    const recordAnnotation =
+      mask === undefined ? bindingRecordContracts.get(declaration) : undefined;
+    if (mask === undefined && recordAnnotation === undefined) return;
+    const parameter = "$v" + serial++;
+    const paramRef: Expression = {
+      ...at(span),
+      kind: "identifier",
+      name: parameter,
+    };
+    const checked =
+      mask !== undefined
+        ? checkedContract(paramRef, mask, span)
+        : recordContract(paramRef, recordAnnotation, span);
+    if (checked === undefined) return;
+    const guard: Expression = {
+      ...at(span),
+      kind: "arrow",
+      parameters: [{ ...at(span), name: parameter, type: named("unknown") }],
+      returnType: named("unknown"),
+      body: checked,
+    };
+    expression(
+      call("setBindingContract", [recordExpr, text(name, span), guard], span),
+    );
+  }
   function callable(
     parameters: readonly Parameter[],
     body: Expression | BlockStatement,
@@ -12842,6 +12882,12 @@ function lowerScriptEntry(
             [parameterRecord, text(parameter.name, parameter), initialized],
             parameter,
           ),
+        );
+        attachBindingContract(
+          parameterRecord,
+          parameter.name,
+          parameter.start,
+          parameter,
         );
       }
     }
@@ -19222,7 +19268,7 @@ function lowerScriptEntry(
               declaration,
             );
           }
-          if (!initializeLexicalSlot(initialized, declaration))
+          if (!initializeLexicalSlot(initialized, declaration)) {
             expression(
               call(
                 "initializeBinding",
@@ -19230,6 +19276,14 @@ function lowerScriptEntry(
                 declaration,
               ),
             );
+            if (node.mode === "let")
+              attachBindingContract(
+                lexical,
+                declaration.name,
+                declaration.start,
+                declaration,
+              );
+          }
         }
       }
     } else

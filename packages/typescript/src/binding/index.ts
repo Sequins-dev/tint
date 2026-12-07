@@ -151,7 +151,8 @@ export interface BindingFallback {
     | "resource-disposal"
     | "iteration-assignment"
     | "default-export"
-    | "catch-var-initialization";
+    | "catch-var-initialization"
+    | "direct-eval";
   readonly ownerKind: "function" | "class" | "module";
   readonly owner: Span;
 }
@@ -1149,7 +1150,7 @@ function bindProgram(
         case "call":
           if (isDirectEvalCandidate(node)) {
             if (!javascript && localBinding("eval", s) === undefined)
-              fail(node, "UNSUPPORTED", directEvalUnavailable);
+              unsupported(node, s, "direct-eval", directEvalUnavailable);
             observeArguments(s);
             recordDynamicScope(s.id);
             const parameters =

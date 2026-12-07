@@ -101,3 +101,44 @@ test("the checked AOT composition diagnoses direct eval explicitly", () => {
   assert.equal(lowered.ok, false);
   if (!lowered.ok) assert.equal(lowered.error.message, directEvalUnavailable);
 });
+
+test("direct eval with binding contracts lowers and registers setBindingContract when hosted eval is enabled", () => {
+  const parsed = parseModule(
+    createSourceTextView(
+      'export function run(): number { let count: number = 1; eval("count = 2"); return count; }',
+    ),
+  );
+  assert.ok(parsed.ok);
+  const lowered = lowerSourceTextModule(
+    parsed.value,
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+    false,
+    true,
+    true,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let setContracts = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (
+        node.kind === "call" &&
+        node.callee.kind === "identifier" &&
+        node.callee.name === "setBindingContract"
+      )
+        setContracts++;
+      return node;
+    },
+  });
+  assert.equal(setContracts, 1);
+  assert.ok(
+    lowered.value.imports.some((entry) =>
+      entry.bindings.some(
+        (binding) => binding.imported === "setBindingContract",
+      ),
+    ),
+  );
+});

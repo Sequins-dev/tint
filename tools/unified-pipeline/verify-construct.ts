@@ -93,6 +93,7 @@ const validateSource =
           console.error("SOURCE_ADVISORY " + JSON.stringify(advisory)),
       )
     : undefined;
+const usesEval = /\beval\s*\(/.test(construct[form]);
 verifyHostedFixture(
   construct[form],
   "construct-" + construct.name + "-" + form,
@@ -101,8 +102,19 @@ verifyHostedFixture(
   [],
   workerModules === undefined ? [] : workerFixtureRuntimes,
   {
-    managedBytes: 67108864,
-    allocationCapacity: 1048576,
+    managedBytes: usesEval ? 268435456 : 67108864,
+    allocationCapacity: usesEval ? 8388608 : 1048576,
+    ...(usesEval
+      ? {
+          allowJit: true,
+          trustedExecutableCode: true,
+          evalService: true,
+          optimization: "compact" as const,
+          runtimeEntry: "initializeGenerationalRuntime",
+          rootCapacity: 16384,
+          stackBytes: 16777216,
+        }
+      : {}),
     ...(workerModules === undefined ? {} : workerFixtureOptions(workerModules)),
     ...(validateSource === undefined
       ? {}

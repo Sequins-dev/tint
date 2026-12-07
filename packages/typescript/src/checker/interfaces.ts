@@ -211,6 +211,8 @@ export interface InterfaceFallback {
     | "this-type"
     | "mapped-type"
     | "type-predicate"
+    | "unmodelled-type"
+    | "type-limit"
     | DynamicPayloadRejection["capability"];
   readonly ownerKind: "class" | "module";
   readonly owner: Span;
@@ -941,8 +943,58 @@ export function resolveInterfaceTypes(
     }
     // Linked classes have distinct outer and inner names, but one instance type.
     if (declaration?.kind === "class") name = declaration.name;
-    const formals =
-      declaration === undefined ? [] : declarationParameters(declaration);
+    if (declaration === undefined) {
+      if (args.length === 0) {
+        const known = names.get(name);
+        if (known !== undefined) return known;
+        if (name === "unknown" || name === "never") {
+          const id = add(
+            name === "unknown" ? { kind: "unknown" } : { kind: "never" },
+            node,
+          );
+          names.set(name, id);
+          return id;
+        }
+        if (realmOnlyTypedArrays.includes(name)) {
+          const brand = add({ kind: "literal", value: name }, node);
+          const id = add(realmArrayInstance(name, brand), node);
+          names.set(name, id);
+          return id;
+        }
+        if (name === "TemplateStringsArray")
+          unsupportedContract(
+            node,
+            "template-call",
+            "template strings require the realm template-site object",
+          );
+        fail(node, "UNKNOWN_TYPE", "unknown type: " + name, {
+          capability: "unmodelled-type",
+          ownerKind: "module",
+          owner: { start: node.start, end: node.end },
+        });
+      }
+      if (
+        names.has(name) ||
+        name === "unknown" ||
+        name === "never" ||
+        realmOnlyTypedArrays.includes(name) ||
+        name === "TemplateStringsArray"
+      )
+        fail(node, "INVALID_TYPE", "incorrect type argument count for " + name);
+      fail(
+        node,
+        "UNKNOWN_TYPE",
+        "unsupported library type " +
+          name +
+          (args.length === 1 ? "<T>" : "<...>"),
+        {
+          capability: "unmodelled-type",
+          ownerKind: "module",
+          owner: { start: node.start, end: node.end },
+        },
+      );
+    }
+    const formals = declarationParameters(declaration);
     const effectiveArgs =
       args.length < formals.length
         ? defaultArguments(name, node, formals, args)
@@ -959,28 +1011,6 @@ export function resolveInterfaceTypes(
     }
     const known = generic ? instances.get(key) : names.get(name);
     if (known !== undefined) return known;
-    if ((name === "unknown" || name === "never") && declaration === undefined) {
-      const id = add(
-        name === "unknown" ? { kind: "unknown" } : { kind: "never" },
-        node,
-      );
-      names.set(name, id);
-      return id;
-    }
-    if (declaration === undefined && realmOnlyTypedArrays.includes(name)) {
-      const brand = add({ kind: "literal", value: name }, node);
-      const id = add(realmArrayInstance(name, brand), node);
-      names.set(name, id);
-      return id;
-    }
-    if (declaration === undefined && name === "TemplateStringsArray")
-      unsupportedContract(
-        node,
-        "template-call",
-        "template strings require the realm template-site object",
-      );
-    if (declaration === undefined)
-      fail(node, "UNKNOWN_TYPE", "unknown type: " + name);
     const resolvedDeclaration = declaration;
     const reserved = add(
       { kind: "object", properties: [] },
@@ -2315,7 +2345,11 @@ export function resolveInterfaceTypes(
   ): number {
     if (level === 0) intersectionSteps = 0;
     if (level >= 64 || ++intersectionSteps > 4096)
-      fail(node, "LIMIT", "intersection expansion limit exceeded");
+      fail(node, "LIMIT", "intersection expansion limit exceeded", {
+        capability: "type-limit",
+        ownerKind: "module",
+        owner: { start: node.start, end: node.end },
+      });
     left = canonical(left);
     right = canonical(right);
     if (pending.has(left) || pending.has(right))
@@ -2336,7 +2370,11 @@ export function resolveInterfaceTypes(
           if (x === undefined || y === undefined)
             throw "missing intersection operand";
           if (members.length >= 4096)
-            fail(node, "LIMIT", "intersection expansion limit exceeded");
+            fail(node, "LIMIT", "intersection expansion limit exceeded", {
+              capability: "type-limit",
+              ownerKind: "module",
+              owner: { start: node.start, end: node.end },
+            });
           const id = intersect(x, y, node, level + 1);
           if (types[id]?.kind !== "never" && !members.includes(id))
             members.push(id);
@@ -2441,7 +2479,11 @@ export function resolveInterfaceTypes(
     level: number = 0,
   ): number {
     if (level > 64)
-      fail(node, "LIMIT", "indexed access nesting limit exceeded");
+      fail(node, "LIMIT", "indexed access nesting limit exceeded", {
+        capability: "type-limit",
+        ownerKind: "module",
+        owner: { start: node.start, end: node.end },
+      });
     objectId = canonical(objectId);
     indexId = canonical(indexId);
     if (pending.has(objectId) || pending.has(indexId))
@@ -2533,7 +2575,11 @@ export function resolveInterfaceTypes(
   }
   function resolve(node: TypeNode): number {
     if (++depth > 64)
-      fail(node, "LIMIT", "type resolution nesting limit exceeded");
+      fail(node, "LIMIT", "type resolution nesting limit exceeded", {
+        capability: "type-limit",
+        ownerKind: "module",
+        owner: { start: node.start, end: node.end },
+      });
     try {
       switch (node.kind) {
         case "literal": {
