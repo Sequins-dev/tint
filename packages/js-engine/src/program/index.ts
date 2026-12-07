@@ -214,6 +214,11 @@ export interface GeneralLoweringOptions {
     readonly module: string;
     readonly service: string;
   };
+  /** Optional managed Script service for runtime `eval` in the program realm. */
+  readonly evalService?: {
+    readonly evaluator: string;
+    readonly service: string;
+  };
   /** Optional host weak-slot module (`createWeakSlot`, `weakSlotKey`,
    * `weakSlotValue`, `setWeakSlotValue`, `clearWeakSlot`), wired only when
    * `WeakMap`/`WeakSet` (or dynamic global access) is referenced. */
@@ -376,6 +381,10 @@ export function createGeneralLowering(
     runtimeModules.push(optNodeVm.module);
     syntheticModules.push(nodeBuiltins.vm.specifier);
   }
+  const optEvalService = options.evalService;
+  if (optEvalService !== undefined) {
+    runtimeModules.push(optEvalService.evaluator);
+  }
   const objectViews = [
       "viewObjectValue",
       "viewSymbolValue",
@@ -396,6 +405,12 @@ export function createGeneralLowering(
   // Cached global identifier reads check epochs inline.
   for (const binding of globalCellBindings(runtime.globalEnvironment))
     recordBindings.push(binding);
+  if (optEvalService !== undefined || optNodeVm !== undefined)
+    recordBindings.push({
+      module: runtime.globalEnvironment,
+      name: "viewDirectEvalSite",
+      operation: "view",
+    });
   for (const name of referrerViews)
     recordBindings.push({ module: runtime.modules, name, operation: "view" });
   // node:crypto objects hold their OpenSSL state as a checked record view.
@@ -826,6 +841,7 @@ function lowerGeneralProgram(
       source.module,
       options.nativeScriptCalls === true,
       options.htmlDDAObjects === true,
+      options.evalService !== undefined,
     );
     if (!lowered.ok)
       return {
@@ -1234,6 +1250,9 @@ function lowerGeneralProgram(
         request.modules.length,
       )
     : undefined;
+  const useEvalService =
+    options.evalService !== undefined &&
+    selectedInstallers.includes("installEvalIntrinsic");
   const text = generalHostSource(
     imports,
     creates,
@@ -1267,6 +1286,7 @@ function lowerGeneralProgram(
     hookUrls,
     importMetaUrls,
     useRandom,
+    useEvalService,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1298,6 +1318,11 @@ function lowerGeneralProgram(
     hostDependencies.set("node-vm", optNodeVm.module);
     hostDependencies.set("script-service", optNodeVm.service);
   }
+  const optEvalService = options.evalService;
+  if (useEvalService && optEvalService !== undefined) {
+    hostDependencies.set("evaluator", optEvalService.evaluator);
+    hostDependencies.set("script-service", optEvalService.service);
+  }
   if (eventLoop !== undefined) {
     hostDependencies.set("node-event-globals", eventLoop.globals);
     hostDependencies.set("node-event-driver", eventLoop.driver);
@@ -1311,6 +1336,13 @@ function lowerGeneralProgram(
     hostDependencies.set("worker-shared", workers.shared);
   }
   const capabilityRuntimes: RuntimeSource[] = [];
+  if (useEvalService || optNodeVm !== undefined) {
+    capabilityRuntimes.push({
+      module: runtime.globalEnvironment,
+      namespace: "general-direct-eval-site",
+      retainedExports: ["viewDirectEvalSite"],
+    });
+  }
   const capabilityHostBindings: NativeHostBinding[] = [];
   const capabilityWeakBindings: NativeWeakBinding[] = [];
   const capabilityForeignMemoryBindings: NativeForeignMemoryBinding[] = [];
@@ -2057,6 +2089,7 @@ function generalHostSource(
   hookUrls?: readonly string[],
   importMetaUrls?: readonly string[],
   useRandom: boolean = false,
+  useEvalService: boolean = false,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2444,16 +2477,30 @@ export function $tintCallUnit(${signature}):number {
       ? 'import {wallClockMilliseconds} from "date-clock";\nimport {createNativeFileHost} from "date-fs";\nimport {readFile} from "date-files";\nimport {createTzifZone} from "date-tzif";\n'
       : "") +
     (useRandom ? 'import {randomNumber} from "host-random";\n' : "");
+  const evalImports = useEvalService
+    ? 'import {createIndirectEvaluator,createDirectEvaluator} from "evaluator";\n'
+    : "";
+  const evalObjectImports = useEvalService
+    ? ",installEvalCompiler,installDirectEvalCompiler"
+    : "";
+  const evalSetup = useEvalService
+    ? " const evalService=createProgramScriptService();\n installEvalCompiler(realm,createIndirectEvaluator({realm,global},evalService));\n installDirectEvalCompiler(realm,createDirectEvaluator({realm,global},evalService));\n"
+    : "";
+  const scriptServiceImport =
+    vmIndex !== undefined || useEvalService
+      ? 'import {createProgramScriptService} from "script-service";'
+      : "";
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
+import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${moduleHooksImport}
 ${workerImports}
 ${nodeCryptoImport}
-${vmIndex === undefined ? "" : 'import {createNodeVm} from "node-vm";\nimport {createProgramScriptService} from "script-service";'}
-${write}
+${vmIndex === undefined ? "" : 'import {createNodeVm} from "node-vm";'}
+${scriptServiceImport}
+${evalImports}${write}
 function rejectArgument(realm:ErrorRealm):never{throw createRuntimeError(realm,"type");}
 function describe(value:unknown,hooks:ObjectHooks<unknown>,realm:ErrorRealm):string{
  try{const converted=stringValue(value,hooks,realm);if(converted.error==="none")return converted.value;}catch(error){}
@@ -2469,7 +2516,7 @@ export function programRealm():ProgramRealm{
  realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;
  const global=createGlobalEnvironment<ScriptPropertyKey,unknown>(object,object,object,(name:string):ScriptPropertyKey=>name,hooks);
  installGlobalProperties(object,object,hooks);
-${installs} const console=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);
+${installs}${evalSetup} const console=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);
  function printer(fd:number):unknown{return createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(receiver:unknown,args:readonly unknown[]):unknown=>{let line="";for(let i=0;i<args.length;i++){if(i>0)line+=" ";line+=describe(args[i],hooks,realm);}emit(fd,line+"\\n");return undefined;},realm.executionContext);}
  createDataProperty<ScriptPropertyKey,unknown>(console,"log",printer(1),hooks);createDataProperty<ScriptPropertyKey,unknown>(console,"error",printer(2),hooks);
  createDataProperty<ScriptPropertyKey,unknown>(object,"console",console,hooks);

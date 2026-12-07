@@ -493,6 +493,11 @@ interface CompilationError {
   readonly message: string;
   /** The module the failure is attributed to, when known. */
   readonly module?: string;
+  readonly location?: {
+    readonly module: string;
+    readonly start: number;
+    readonly end: number;
+  };
   readonly diagnostic?: string;
   readonly sourceDiagnostics?: readonly SourceDiagnostic[];
   readonly fallback?: FallbackTrigger;
@@ -2366,6 +2371,59 @@ type GeneralCompilation<T> =
     }
   | CompilationFailure;
 
+function synthesizeValidatedTrigger(
+  error: CompilationError,
+  byId: Map<string, SourceModule>,
+  fallbackModule: string,
+): FallbackTrigger {
+  const phase: FallbackTrigger["phase"] =
+    error.stage === "link" ||
+    error.stage === "check" ||
+    error.stage === "specialize" ||
+    error.stage === "runtime" ||
+    error.stage === "lower"
+      ? error.stage
+      : "check";
+  const moduleName = error.location?.module ?? error.module ?? fallbackModule;
+  const source = byId.get(moduleName)?.module;
+  const location = error.location ?? {
+    module: moduleName,
+    start: source?.start ?? 0,
+    end: source?.end ?? 0,
+  };
+  let ownerKind: "function" | "class" | "module" = "module";
+  let ownerStart = source?.start ?? location.start;
+  let ownerEnd = source?.end ?? location.end;
+  if (source !== undefined) {
+    let bestWidth = -1;
+    for (const statement of source.statements) {
+      if (statement === undefined) continue;
+      if (statement.kind !== "function" && statement.kind !== "class") continue;
+      if (statement.start <= location.start && statement.end >= location.end) {
+        const width = statement.end - statement.start;
+        if (bestWidth < 0 || width < bestWidth) {
+          bestWidth = width;
+          ownerKind = statement.kind;
+          ownerStart = statement.start;
+          ownerEnd = statement.end;
+        }
+      }
+    }
+  }
+  return {
+    phase,
+    code: error.diagnostic ?? "UNSUPPORTED",
+    capability: "typed-rejection",
+    location,
+    owner: {
+      kind: ownerKind,
+      module: moduleName,
+      start: ownerStart,
+      end: ownerEnd,
+    },
+  };
+}
+
 function compileGeneralProgram<T>(
   original: CompileRequest,
   lowering: GeneralLowering,
@@ -2381,9 +2439,9 @@ function compileGeneralProgram<T>(
       typedError.message + " (typed compilation required)",
       typedError.module,
     );
-  const validateSource = lowering.validateSource;
-  if (validateSource !== undefined && typedError.fallback === undefined)
+  if (typedError.preventsFallback === true)
     return { ok: false, error: typedError };
+  const validateSource = lowering.validateSource;
   const reason = typedError.stage + ": " + typedError.message;
   const start = original.start;
   if (start === undefined && original.closedProgram !== true)
@@ -2443,10 +2501,11 @@ function compileGeneralProgram<T>(
       if (lowering.syntheticModules?.includes(dependency) === true)
         seed.add(module.id);
   }
-  const owner = typedError.fallback?.owner;
+  const ownerModule = typedError.fallback?.owner.module ?? typedError.module;
   if (
     validateSource !== undefined &&
-    (owner === undefined || !applicationIds.has(owner.module))
+    ownerModule !== undefined &&
+    !applicationIds.has(ownerModule)
   )
     return { ok: false, error: typedError };
   // The general runtime's representation views and retained exports join
@@ -2566,6 +2625,11 @@ function compileGeneralProgram<T>(
       );
     for (const module of partition.general)
       if (module !== undefined) seed.add(module.id);
+    const trigger =
+      error.fallback ??
+      (validateSource !== undefined
+        ? synthesizeValidatedTrigger(error, byId, request.entry)
+        : undefined);
     const lowered = lowering.lower({
       modules: partition.general,
       available,
@@ -2574,7 +2638,7 @@ function compileGeneralProgram<T>(
       ...(start === undefined ? {} : { start }),
       boundaries: partition.boundaries,
       sourceValidated: validateSource !== undefined,
-      ...(error.fallback === undefined ? {} : { trigger: error.fallback }),
+      ...(trigger === undefined ? {} : { trigger }),
       ...(partition.records === undefined
         ? {}
         : { records: partition.records }),
@@ -2689,11 +2753,12 @@ function compileGeneralProgram<T>(
     }
     if (compiled.error.preventsFallback === true) return compiled;
     if (validateSource !== undefined) {
-      const trigger = compiled.error.fallback;
+      const culprit =
+        compiled.error.fallback?.owner.module ?? compiled.error.module;
       if (
-        trigger === undefined ||
-        !applicationIds.has(trigger.owner.module) ||
-        seed.has(trigger.owner.module)
+        culprit === undefined ||
+        !applicationIds.has(culprit) ||
+        seed.has(culprit)
       )
         return compiled;
     }
@@ -3054,7 +3119,22 @@ function linkTypedProgram(request: CompileRequest): TypedLinking {
       }
     }
     if (fallback === undefined)
-      return stageFailure("link", diagnostic.message, diagnostic.module);
+      return {
+        ok: false,
+        error: {
+          stage: "link",
+          message: diagnostic.message,
+          module: diagnostic.module,
+          ...(diagnostic.code === undefined
+            ? {}
+            : { diagnostic: diagnostic.code }),
+          location: {
+            module: diagnostic.module,
+            start: diagnostic.start,
+            end: diagnostic.end,
+          },
+        },
+      };
     return {
       ok: false,
       error: {
@@ -3332,7 +3412,16 @@ function specializeApplication(
         ? undefined
         : locateSourceRange(ranges, fallback.owner);
     if (fallback === undefined || location === undefined || owner === undefined)
-      return stageFailure("specialize", diagnostic.message, location?.module);
+      return {
+        ok: false,
+        error: {
+          stage: "specialize",
+          message: diagnostic.message,
+          ...(location === undefined
+            ? {}
+            : { module: location.module, location }),
+        },
+      };
     return {
       ok: false,
       error: {
@@ -3456,10 +3545,13 @@ function checkApplication(
       error: {
         stage: "check",
         message,
-        ...(location === undefined ? {} : { module: location.module }),
+        diagnostic: checked.error.code,
+        ...(location === undefined
+          ? {}
+          : { module: location.module, location }),
         ...(trigger === undefined ? {} : { fallback: trigger }),
         ...(checked.error.preventsFallback === true
-          ? { diagnostic: checked.error.code, preventsFallback: true }
+          ? { preventsFallback: true }
           : {}),
       },
     };
@@ -4384,7 +4476,14 @@ function lowerTypedProgram(
       };
     }
     let message = lowered.error,
-      culprit: string | undefined;
+      culprit: string | undefined,
+      errorLocation:
+        | {
+            readonly module: string;
+            readonly start: number;
+            readonly end: number;
+          }
+        | undefined;
     const marker = message.lastIndexOf("(source "),
       colon = message.indexOf(":", marker),
       close = message.indexOf(")", colon);
@@ -4398,8 +4497,9 @@ function lowerTypedProgram(
         end >= start
       ) {
         const location = locateSourceRange(ranges, { start, end });
-        if (location !== undefined) culprit = location.module;
-        if (location !== undefined)
+        if (location !== undefined) {
+          culprit = location.module;
+          errorLocation = location;
           message =
             location.module +
             ":" +
@@ -4408,9 +4508,18 @@ function lowerTypedProgram(
             String(location.end) +
             ": " +
             message;
+        }
       }
     }
-    return stageFailure("lower", message, culprit);
+    return {
+      ok: false,
+      error: {
+        stage: "lower",
+        message,
+        ...(culprit === undefined ? {} : { module: culprit }),
+        ...(errorLocation === undefined ? {} : { location: errorLocation }),
+      },
+    };
   }
   const serviceImports: ManagedFunctionEntryBinding[] = [];
   for (const source of serviceSources) {

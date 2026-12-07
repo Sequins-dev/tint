@@ -4147,6 +4147,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "typescript",
     },
     {
+      id: "packages/typescript/src/syntax/enum.ts",
+      packageId: "typescript",
+    },
+    {
       id: "packages/typescript/src/syntax/erase-types.ts",
       packageId: "typescript",
     },

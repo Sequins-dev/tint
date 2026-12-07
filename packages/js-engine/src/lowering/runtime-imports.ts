@@ -492,6 +492,9 @@ export function scriptRuntimeImports(
         "createDeclarativeEnvironment",
         "createMutableBinding",
         "createImmutableBinding",
+        ...(usesPrimitiveContracts && usesDirectEval
+          ? ["setBindingContract"]
+          : []),
         ...(usesFixedCells || declarations === "all"
           ? ["Binding", "findBinding"]
           : []),
@@ -569,6 +572,7 @@ export function scriptRuntimeTypeArguments(name: string): readonly string[] {
     case "Binding":
     case "findBinding":
     case "initializeBinding":
+    case "setBindingContract":
     case "setMutableBinding":
     case "getBindingValue":
     case "createDeclarativeEnvironment":

@@ -174,3 +174,21 @@ test("small environments keep bindings inline and spill extra names to an overfl
   env.createMutableBinding(fresh, "only", false);
   assert.equal(fresh.overflow, undefined);
 });
+test("binding contracts validate mutable writes and clear on deletion", () => {
+  const record = env.createDeclarativeEnvironment<unknown>(undefined);
+  env.createMutableBinding(record, "count", true);
+  env.initializeBinding(record, "count", 1);
+  env.setBindingContract(record, "count", (value) => {
+    if (typeof value !== "number") throw new TypeError("expected number");
+    return value;
+  });
+  assert.equal(env.setMutableBinding(record, "count", 2, true), "none");
+  assert.equal(env.getBindingValue(record, "count").value, 2);
+  assert.throws(
+    () => env.setMutableBinding(record, "count", "x", true),
+    TypeError,
+  );
+  assert.equal(env.getBindingValue(record, "count").value, 2);
+  assert.equal(env.deleteBinding(record, "count"), true);
+  assert.equal(record.contracts?.has("count"), false);
+});

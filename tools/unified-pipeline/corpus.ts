@@ -2377,4 +2377,132 @@ export function run() {
   return box.baseVal + box.value === 42 && optBefore === undefined && box.opt === 5 ? 42 : 1;
 }`,
   },
+  {
+    name: "enum-string-members",
+    typed: `enum S { A = "a", B = A, C = "x" + "y", D = \`hi\`, E = "n" + 1 }
+enum M { M = 3, P = M, Q = M + 1 }
+enum U { "a-b" = 10, π = 20, τ = π, FromS = S.A }
+function compute(): number { return 5; }
+enum Dyn { A = compute(), B = A + 1 }
+export function run(): number {
+  const sKeys = Object.keys(S).join(",");
+  const noReverse =
+    (S as Record<string, unknown>)["a"] === undefined &&
+    (S as Record<string, unknown>)["xy"] === undefined &&
+    (S as Record<string, unknown>)["hi"] === undefined &&
+    (S as Record<string, unknown>)["n1"] === undefined;
+  const okM = M.M === 3 && M.P === 3 && M.Q === 4 && M[3] === "P" && M[4] === "Q";
+  const okU = U["a-b"] === 10 && U[10] === "a-b" && U.τ === 20 && U.FromS === "a" && (U as Record<string, unknown>)["a"] === undefined;
+  const okDyn = Dyn.A === 5 && Dyn.B === 6 && Dyn[5] === "A" && Dyn[6] === "B";
+  return sKeys === "A,B,C,D,E" && noReverse && okM && okU && okDyn ? 42 : 1;
+}`,
+    untyped: `const S = { A: "a", B: "a", C: "xy", D: "hi", E: "n1" };
+const M = { M: 3, P: 3, Q: 4, 3: "P", 4: "Q" };
+const U = { "a-b": 10, 10: "a-b", π: 20, 20: "τ", τ: 20, FromS: "a" };
+const Dyn = { A: 5, 5: "A", B: 6, 6: "B" };
+export function run() {
+  const sKeys = Object.keys(S).join(",");
+  const noReverse =
+    S["a"] === undefined &&
+    S["xy"] === undefined &&
+    S["hi"] === undefined &&
+    S["n1"] === undefined;
+  const okM = M.M === 3 && M.P === 3 && M.Q === 4 && M[3] === "P" && M[4] === "Q";
+  const okU = U["a-b"] === 10 && U[10] === "a-b" && U.τ === 20 && U.FromS === "a" && U["a"] === undefined;
+  const okDyn = Dyn.A === 5 && Dyn.B === 6 && Dyn[5] === "A" && Dyn[6] === "B";
+  return sKeys === "A,B,C,D,E" && noReverse && okM && okU && okDyn ? 42 : 1;
+}`,
+  },
+  {
+    name: "enum-merging",
+    typed: `function peek(): unknown { return E; }
+const before = peek();
+export enum E { A = 10, Tag = "t" }
+export enum E { B = 20, C = A + 12, TagCopy = Tag }
+export { E as Alias };
+export function run(): number {
+  let blockSum = 0;
+  {
+    enum Local { X = 1 }
+    enum Local { Y = X + 2 }
+    blockSum = Local.X + Local.Y;
+  }
+  const noTagReverse = (E as Record<string, unknown>)["t"] === undefined;
+  return before === undefined && E.A === 10 && E.B === 20 && E.C === 22 && E.TagCopy === "t" && noTagReverse && blockSum === 4 && E.B + E.C === 42 ? 42 : 1;
+}`,
+    untyped: `function peek() { return E; }
+const before = peek();
+var E;
+(function (E) { E[E["A"] = 10] = "A"; E["Tag"] = "t"; })(E || (E = {}));
+(function (E) { E[E["B"] = 20] = "B"; E[E["C"] = 22] = "C"; E["TagCopy"] = "t"; })(E || (E = {}));
+export { E, E as Alias };
+export function run() {
+  let blockSum = 0;
+  {
+    let Local;
+    (function (Local) { Local[Local["X"] = 1] = "X"; })(Local || (Local = {}));
+    (function (Local) { Local[Local["Y"] = 3] = "Y"; })(Local || (Local = {}));
+    blockSum = Local.X + Local.Y;
+  }
+  const noTagReverse = E["t"] === undefined;
+  return before === undefined && E.A === 10 && E.B === 20 && E.C === 22 && E.TagCopy === "t" && noTagReverse && blockSum === 4 && E.B + E.C === 42 ? 42 : 1;
+}`,
+  },
+  {
+    name: "object-parameter",
+    typed: `function keys(o: object): number { return Object.keys(o).length; }
+export function run(): number { return keys({ a: 1, b: 2 }) === 2 ? 42 : 1; }`,
+    untyped: `function keys(o) { return Object.keys(o).length; }
+export function run() { return keys({ a: 1, b: 2 }) === 2 ? 42 : 1; }`,
+  },
+  {
+    name: "utility-types",
+    typed: `interface Config { readonly a: number; b: number; }
+function merge(base: Readonly<Config>, patch: Partial<Config>, extra: Record<string, number>): number {
+  return (patch.a ?? base.a) + (patch.b ?? base.b) + (extra["c"] ?? 0);
+}
+export function run(): number {
+  return merge({ a: 10, b: 20 }, { b: 22 }, { c: 10 }) === 42 ? 42 : 1;
+}`,
+    untyped: `function merge(base, patch, extra) {
+  return (patch.a ?? base.a) + (patch.b ?? base.b) + (extra["c"] ?? 0);
+}
+export function run() {
+  return merge({ a: 10, b: 20 }, { b: 22 }, { c: 10 }) === 42 ? 42 : 1;
+}`,
+  },
+  {
+    name: "promise-annotation",
+    typed: `function wrap(n: number): Promise<number> { return Promise.resolve(n); }
+export function run(): number {
+  let seen = 0;
+  wrap(42).then((v: number) => { seen = v; });
+  return typeof wrap(1).then === "function" && seen === 0 ? 42 : 1;
+}`,
+    untyped: `function wrap(n) { return Promise.resolve(n); }
+export function run() {
+  let seen = 0;
+  wrap(42).then((v) => { seen = v; });
+  return typeof wrap(1).then === "function" && seen === 0 ? 42 : 1;
+}`,
+  },
+  {
+    name: "symbol-annotation",
+    typed: `function readTagged(s: symbol): number {
+  const bag: Record<symbol, number> = { [s]: 42 };
+  return bag[s] ?? 1;
+}
+export function run(): number {
+  const key: symbol = Symbol("k");
+  return readTagged(key);
+}`,
+    untyped: `function readTagged(s) {
+  const bag = { [s]: 42 };
+  return bag[s] ?? 1;
+}
+export function run() {
+  const key = Symbol("k");
+  return readTagged(key);
+}`,
+  },
 ];

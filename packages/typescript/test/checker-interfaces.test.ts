@@ -497,3 +497,65 @@ test("defaulted constraints and string index contracts coexist", () => {
   assert.equal(invalid.ok, false);
   assert.match(invalid.error.message, /does not satisfy constraint/);
 });
+
+test("unmodelled and generic library types report unmodelled-type fallback capabilities", () => {
+  for (const name of ["object", "symbol", "any", "PropertyKey"]) {
+    const result = resolve(`type T = ${name};`);
+    assert.equal(result.ok, false, name);
+    assert.equal(result.error.code, "UNKNOWN_TYPE", name);
+    assert.equal(result.error.fallback?.capability, "unmodelled-type", name);
+  }
+  for (const [text, expectedName] of [
+    ["type T = Promise<number>;", "Promise<T>"],
+    ["interface Box { a: number } type T = Readonly<Box>;", "Readonly<T>"],
+    ["interface Box { a: number } type T = Partial<Box>;", "Partial<T>"],
+    ["interface Box { a: number } type T = Required<Box>;", "Required<T>"],
+    [
+      'interface Box { a: number; b: string } type T = Pick<Box, "a">;',
+      "Pick<...>",
+    ],
+    [
+      'interface Box { a: number; b: string } type T = Omit<Box, "a">;',
+      "Omit<...>",
+    ],
+    ['type T = Exclude<"a" | "b", "a">;', "Exclude<...>"],
+    ['type T = Extract<"a" | "b", "a">;', "Extract<...>"],
+    ["type T = NonNullable<number | undefined>;", "NonNullable<T>"],
+    ["type T = ReturnType<() => number>;", "ReturnType<T>"],
+    ["type T = Awaited<number>;", "Awaited<T>"],
+    ['type T = Lowercase<"A">;', "Lowercase<T>"],
+    ["type T = Iterator<number>;", "Iterator<T>"],
+    ["type T = IterableIterator<number>;", "IterableIterator<T>"],
+    ["type T = Generator<number>;", "Generator<T>"],
+    ["type T = AsyncIterable<number>;", "AsyncIterable<T>"],
+    ["type T = ArrayLike<number>;", "ArrayLike<T>"],
+    [
+      "interface Key { id: number } type T = WeakMap<Key, number>;",
+      "WeakMap<...>",
+    ],
+  ] as const) {
+    const result = resolve(text);
+    assert.equal(result.ok, false, text);
+    assert.equal(result.error.code, "UNKNOWN_TYPE", text);
+    assert.equal(result.error.fallback?.capability, "unmodelled-type", text);
+    assert.equal(
+      result.error.message,
+      "unsupported library type " + expectedName,
+      text,
+    );
+  }
+  // Known built-in non-generic types still diagnose incorrect type argument count.
+  const badPrimitive = resolve("type T = number<string>;");
+  assert.equal(badPrimitive.ok, false);
+  assert.equal(badPrimitive.error.code, "INVALID_TYPE");
+  assert.match(badPrimitive.error.message, /incorrect type argument count/);
+});
+
+test("interface resolution limits carry a type-limit fallback capability", () => {
+  let nested = "number";
+  for (let i = 0; i < 70; i++) nested = `(${nested})`;
+  const result = resolve(`type Deep = ${nested};`);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "LIMIT");
+  assert.equal(result.error.fallback?.capability, "type-limit");
+});

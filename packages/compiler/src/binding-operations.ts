@@ -231,6 +231,8 @@ export function parseFallbackCapability(
     case "this-type":
     case "mapped-type":
     case "type-predicate":
+    case "unmodelled-type":
+    case "type-limit":
     case "function-signature-inference":
     case "open-binding-write":
     case "checked-index-read":
@@ -262,6 +264,7 @@ export function parseFallbackCapability(
     case "iteration-assignment":
     case "default-export":
     case "catch-var-initialization":
+    case "direct-eval":
     case "module-evaluation":
     case "nested-type-declaration":
     case "generic-inference":
@@ -271,6 +274,7 @@ export function parseFallbackCapability(
     case "module-class-construction":
     case "module-uninitialized-binding":
     case "native-callable-view":
+    case "typed-rejection":
       return name;
     default:
       return undefined;

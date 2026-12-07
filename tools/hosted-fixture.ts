@@ -533,6 +533,7 @@ export function workspaceGeneralLowering(
   },
   nodeCrypto?: "esm",
   nodeVm = false,
+  evalService = false,
 ): GeneralLowering | undefined {
   if (process.env.TINT_GENERAL_FALLBACK === "0" && workerImage === undefined)
     return undefined;
@@ -546,6 +547,7 @@ export function workspaceGeneralLowering(
     workerImage === undefined &&
     nodeCrypto === undefined &&
     !nodeVm &&
+    !evalService &&
     cached !== undefined &&
     cachedTimeZone === timeZonePath
   )
@@ -556,6 +558,14 @@ export function workspaceGeneralLowering(
       ? {
           nodeVm: {
             module: "packages/js-engine/src/node-vm.ts",
+            service: programScriptServiceModule,
+          },
+        }
+      : {}),
+    ...(evalService
+      ? {
+          evalService: {
+            evaluator: "packages/js-engine/src/script-evaluation.ts",
             service: programScriptServiceModule,
           },
         }
@@ -629,7 +639,8 @@ export function workspaceGeneralLowering(
     !functionFallback &&
     workerImage === undefined &&
     nodeCrypto === undefined &&
-    !nodeVm
+    !nodeVm &&
+    !evalService
   ) {
     if (nodeEventLoop) {
       nodeGeneralLowering = lowering;
@@ -747,6 +758,7 @@ function buildHostedFixture(
     readonly nodeWorkers?: boolean;
     readonly nodeCrypto?: "esm";
     readonly nodeVm?: boolean;
+    readonly evalService?: boolean;
     readonly nodeWorkerLibrary?: boolean;
     /** Host validation over captured application sources, when supplied. */
     readonly validateSource?: GeneralLowering["validateSource"];
@@ -809,6 +821,7 @@ function buildHostedFixture(
     workerImage,
     options.nodeCrypto,
     options.nodeVm,
+    options.evalService,
   );
   const eventLoop = needsNodeLoop && general !== undefined;
   /** The general fallback's reason, when the program took it. */
@@ -845,11 +858,12 @@ function buildHostedFixture(
       options.heapIntrospection ??
       (heapVariable === undefined ? undefined : heapVariable === "1");
   const { snapshot: captured, identity: sourceSnapshot } = captureWorkspace();
-  if (options.nodeVm && !options.allowJit)
-    throw Error("node:vm requires executable-code support");
-  const scriptService = options.nodeVm
-    ? prepareProgramScriptService(captured, fixtureTarget.arch)
-    : undefined;
+  if ((options.nodeVm || options.evalService) && !options.allowJit)
+    throw Error("node:vm/evalService requires executable-code support");
+  const scriptService =
+    options.nodeVm || options.evalService
+      ? prepareProgramScriptService(captured, fixtureTarget.arch)
+      : undefined;
   const serviceMode = process.env.TINT_HOSTED_NATIVE_SERVICES;
   if (
     serviceMode !== undefined &&
@@ -869,6 +883,7 @@ function buildHostedFixture(
     // faster than serial stage1 (~26% faster with the widerProperty Bloom
     // filter), and it is prebuilt once into fixture-cache and reused by shards.
     options.nodeVm !== true &&
+    options.evalService !== true &&
     options.validateSource === undefined &&
     options.onFallbackTrigger === undefined &&
     (options.nativeServices === undefined ||

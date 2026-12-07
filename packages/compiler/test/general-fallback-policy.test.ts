@@ -346,21 +346,57 @@ test("replay closes known arguments capabilities before generating a retry", () 
   assert.deepEqual(requests[0]?.boundaries, []);
 });
 
-test("validated source cannot turn an unclassified compiler rejection into fallback", () => {
+test("validated source falls back on unclassified typed rejections without preventsFallback", () => {
+  const { lowering, requests } = recordingLowering();
+  const text = "export function run(): number { return unknownGlobal(); }";
+  const result = compileArm64Program({
+    ...generatorProgram({ ...lowering, validateSource: () => [] }),
+    modules: [source("main", text)],
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.trigger?.capability, "typed-rejection");
+  assert.equal(requests[0]?.trigger?.phase, "link");
+  assert.equal(requests[0]?.trigger?.owner.kind, "function");
+  assert.equal(requests[0]?.trigger?.owner.start, 0);
+  assert.equal(requests[0]?.trigger?.owner.end, text.length);
+  assert.ok(!result.ok);
+  assert.equal(result.error.stage, "general");
+});
+
+test("validated source refuses fallback when a typed rejection sets preventsFallback", () => {
   const { lowering, requests } = recordingLowering();
   const result = compileArm64Program({
     ...generatorProgram({ ...lowering, validateSource: () => [] }),
     modules: [
       source(
         "main",
-        "export function run(): number { return unknownGlobal(); }",
+        "abstract class Base { abstract value(): number; }\nexport function run(): number { new Base(); return 42; }",
       ),
     ],
   });
   assert.equal(requests.length, 0);
   assert.ok(!result.ok);
-  assert.equal(result.error.stage, "link");
-  assert.match(result.error.message, /unknown value name: unknownGlobal/);
+  assert.equal(result.error.stage, "check");
+  assert.equal(result.error.preventsFallback, true);
+});
+
+test("validated source falls back with unmodelled-type for object, symbol, and library generic types", () => {
+  for (const text of [
+    "function keys(o: object): number { return 1; }\nexport function run(): number { return keys({}); }",
+    "function tag(s: symbol): number { return 1; }\nexport function run(): number { return tag(Symbol('k')); }",
+    "export function run(p: Promise<number>): number { return 1; }",
+    "interface Box { a: number } export function run(b: Partial<Box>): number { return 1; }",
+    "interface Box { a: number } export function run(b: Readonly<Box>): number { return 1; }",
+  ]) {
+    const { lowering, requests } = recordingLowering();
+    const result = compileArm64Program({
+      ...generatorProgram({ ...lowering, validateSource: () => [] }),
+      modules: [source("main", text)],
+    });
+    assert.equal(result.ok, false);
+    assert.equal(requests.length, 1, text);
+    assert.equal(requests[0]?.trigger?.capability, "unmodelled-type", text);
+  }
 });
 
 test("validated source can retry an explicitly classified capability", () => {

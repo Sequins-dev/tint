@@ -1,6 +1,16 @@
 import { parseRegExp } from "@tint/foundation/regexp/syntax";
 import { isOptionalChain } from "./chains.ts";
 import { bindingIdentifiers, isSimpleParameter } from "./bindings.ts";
+import {
+  evaluateEnumConstant,
+  enumConstantExpression,
+  isImportedEnumReference,
+  rewriteEnumMemberExpression,
+  type EnumInfo,
+  type EnumMemberConst,
+  type EnumMemberInfo,
+  type EnumScope,
+} from "./enum.ts";
 import type { SourceTextView } from "@tint/source/text";
 import { createTokenScanner } from "./lexer.ts";
 import { literalPropertyName, bigintLiteralValue } from "./literals.ts";
@@ -352,11 +362,39 @@ function parseSource(
     }
     if (stale !== 0) slashStarts.splice(0, stale);
   }
+  const enumScopes: EnumScope[] = [
+    { enums: new Map<string, EnumInfo | undefined>() },
+  ];
+  const importedNames = new Set<string>();
+  let anyEnumsSeen = false;
+  let pendingListStatements: Statement[] = [];
+  let pendingEnumDecl: EnumInfo | undefined = undefined;
+  function shadowEnumName(name: string): void {
+    if (!anyEnumsSeen) return;
+    const scope = enumScopes[enumScopes.length - 1];
+    if (scope !== undefined && !scope.enums.has(name))
+      scope.enums.set(name, undefined);
+  }
   /** An empty block in a statement list binds nothing, evaluates to an empty
    * completion and has no early errors, so the list omits it (millions of
    * them must not cost a node each). Directives are recognized from tokens. */
   function listStatement(list: Statement[], node: Statement): void {
-    if (node.kind !== "block" || node.statements.length !== 0) list.push(node);
+    if (node.kind !== "block" || node.statements.length !== 0) {
+      list.push(node);
+      const decl = pendingEnumDecl;
+      if (decl !== undefined) {
+        decl.declList = list;
+        decl.declIndex = list.length - 1;
+        pendingEnumDecl = undefined;
+      }
+    }
+    if (pendingListStatements.length !== 0) {
+      for (let i = 0; i < pendingListStatements.length; i++) {
+        const extra = pendingListStatements[i];
+        if (extra !== undefined) list.push(extra);
+      }
+      pendingListStatements = [];
+    }
   }
   function pushMark(position: number): void {
     marks.push(position);
@@ -2150,20 +2188,6 @@ function parseSource(
     }
     return { ...body, statements };
   }
-  /** ASCII identifier names (enum members bindable as constants). */
-  function identifierName(text: string): boolean {
-    if (text.length === 0) return false;
-    for (let i = 0; i < text.length; i++) {
-      const unit = text.charCodeAt(i);
-      const letter =
-        (unit >= 65 && unit <= 90) ||
-        (unit >= 97 && unit <= 122) ||
-        unit === 36 ||
-        unit === 95;
-      if (!letter && !(i > 0 && unit >= 48 && unit <= 57)) return false;
-    }
-    return true;
-  }
   /** Ambient (`declare`) declarations describe types only: skip them,
    * including their bodies, leaving no runtime statement. */
   function ambientDeclaration(begin: number): Statement {
@@ -2206,121 +2230,100 @@ function parseSource(
     }
     return { kind: "empty", start: begin, end: end() };
   }
-  /** `enum E { A, B = 2, C = "c" }` (and `const enum`) as the object
-   * TypeScript emits: `const E = (() => { const E = {}; const A = (E["A"] =
-   * 0); E[A] = "A"; ...; return E; })()`. Members may refer to earlier
-   * members by name; numeric members get reverse mappings. */
-  function enumDeclaration(begin: number, exported: boolean): Statement {
+  /** `enum E { A, B = 2, C = "c" }` (and `const enum`, emitted as a runtime
+   * object in isolatedModules/preserveConstEnums style) matching TypeScript
+   * 6.0.3's `var E; (function (E) { ... })(E || (E = {}))` shape (block-scoped
+   * `let E` inside nested blocks/functions). Evaluates constant members per TS
+   * rules so string-valued constants omit reverse mappings, resolves bare
+   * member names before outer scope (including a member sharing the enum's
+   * name), and merges repeated declarations in the same scope. */
+  function enumDeclaration(
+    begin: number,
+    exported: boolean,
+    top: boolean,
+  ): Statement {
     typescriptSyntax();
     eat("const");
     expect("enum");
     const id = bindingName();
-    const span = { start: id.start, end: id.end };
+    const paramSpan: Span = { start: id.start, end: id.end };
+    const declSpan: Span = { start: begin, end: id.end };
+    const argReadSpan: Span = { start: begin + 1, end: begin + 2 };
+    const argWriteSpan: Span = { start: begin + 2, end: begin + 3 };
     const enumName = id.value;
-    const objectRef = (): Expression => ({
+    anyEnumsSeen = true;
+    const currentScope = enumScopes[enumScopes.length - 1];
+    if (currentScope === undefined) throw "enum scope invariant";
+    const existing = currentScope.enums.get(enumName);
+    const isMerged = existing !== undefined;
+    const info: EnumInfo = existing ?? {
+      name: enumName,
+      members: new Map<string, EnumMemberInfo>(),
+      exported: top && exported,
+      declList: undefined,
+      declIndex: -1,
+    };
+    if (!isMerged) {
+      currentScope.enums.set(enumName, info);
+    } else if (top && exported && !info.exported && info.declIndex >= 0) {
+      const declList = info.declList;
+      if (declList !== undefined) {
+        const prior = declList[info.declIndex];
+        if (prior !== undefined && prior.kind === "variable") {
+          declList[info.declIndex] = { ...prior, exported: true };
+          info.exported = true;
+        }
+      }
+    }
+    const objectRef = (refSpan: Span): Expression => ({
       kind: "identifier",
       name: enumName,
-      ...span,
+      ...refSpan,
     });
-    const body: Statement[] = [
-      {
-        kind: "variable",
-        mode: "const",
-        exported: false,
-        declarations: [
-          {
-            name: enumName,
-            type: undefined,
-            initializer: { kind: "object", properties: [], ...span },
-            ...span,
-          },
-        ],
-        ...span,
-      },
-    ];
+    const body: Statement[] = [];
     expect("{");
-    let previous: Expression | undefined;
+    let previousConst: EnumMemberConst | undefined = undefined;
+    let hasPrevious = false;
     while (!at("}")) {
       const token = current();
-      let memberName: string;
+      let memberName = "";
       if (token.kind === "string") {
         take();
         memberName = token.value;
+      } else if (eat("[")) {
+        const keyToken = current();
+        if (keyToken.kind !== "string")
+          fail("computed enum member name requires a string literal");
+        take();
+        memberName = keyToken.value;
+        expect("]");
       } else memberName = name(false).value;
-      const memberSpan = { start: token.start, end: end() };
+      const memberSpan: Span = { start: token.start, end: end() };
       const key: Expression = {
         kind: "string",
         value: memberName,
         ...memberSpan,
       };
-      let value: Expression;
-      if (eat("=")) value = expression(1);
-      else if (previous === undefined)
-        value = { kind: "number", value: 0, raw: "0", ...memberSpan };
-      else
-        value = {
-          kind: "binary",
-          operator: "+",
-          left: previous,
-          right: { kind: "number", value: 1, raw: "1", ...memberSpan },
+      const emitNumeric = (rhs: Expression): void => {
+        const assignment: Expression = {
+          kind: "assignment",
+          target: {
+            kind: "index",
+            object: objectRef(memberSpan),
+            index: key,
+            ...memberSpan,
+          },
+          value: rhs,
           ...memberSpan,
         };
-      const textual =
-        value.kind === "string" || value.kind === "template-expression";
-      const assignment: Expression = {
-        kind: "assignment",
-        target: {
-          kind: "index",
-          object: objectRef(),
-          index: key,
-          ...memberSpan,
-        },
-        value,
-        ...memberSpan,
-      };
-      const bindable =
-        identifierName(memberName) &&
-        memberName !== enumName &&
-        !reservedName(memberName);
-      let reference: Expression;
-      if (bindable) {
-        body.push({
-          kind: "variable",
-          mode: "const",
-          exported: false,
-          declarations: [
-            {
-              name: memberName,
-              type: undefined,
-              initializer: assignment,
-              ...memberSpan,
-            },
-          ],
-          ...memberSpan,
-        });
-        reference = { kind: "identifier", name: memberName, ...memberSpan };
-      } else {
-        body.push({
-          kind: "expression",
-          expression: assignment,
-          ...memberSpan,
-        });
-        reference = {
-          kind: "index",
-          object: objectRef(),
-          index: key,
-          ...memberSpan,
-        };
-      }
-      if (!textual)
         body.push({
           kind: "expression",
           expression: {
             kind: "assignment",
             target: {
               kind: "index",
-              object: objectRef(),
-              index: reference,
+              object: objectRef(memberSpan),
+              index: assignment,
               ...memberSpan,
             },
             value: { kind: "string", value: memberName, ...memberSpan },
@@ -2328,50 +2331,224 @@ function parseSource(
           },
           ...memberSpan,
         });
-      previous = reference;
+      };
+      const emitString = (rhs: Expression): void => {
+        body.push({
+          kind: "expression",
+          expression: {
+            kind: "assignment",
+            target: {
+              kind: "index",
+              object: objectRef(memberSpan),
+              index: key,
+              ...memberSpan,
+            },
+            value: rhs,
+            ...memberSpan,
+          },
+          ...memberSpan,
+        });
+      };
+      if (eat("=")) {
+        const raw = expression(1);
+        const evaluated = evaluateEnumConstant(raw, info, enumScopes);
+        if (evaluated !== undefined) {
+          info.members.set(memberName, { constant: evaluated });
+          previousConst = evaluated;
+          const rhs = enumConstantExpression(evaluated, memberSpan);
+          if (evaluated.kind === "string") emitString(rhs);
+          else emitNumeric(rhs);
+        } else {
+          const rewritten = rewriteEnumMemberExpression(
+            raw,
+            enumName,
+            info.members,
+          );
+          const importedRef = isImportedEnumReference(raw, info, importedNames);
+          info.members.set(memberName, { constant: undefined });
+          previousConst = undefined;
+          let unwrapped = raw;
+          while (unwrapped.kind === "group" || unwrapped.kind === "satisfies")
+            unwrapped = unwrapped.expression;
+          if (unwrapped.kind === "template-expression") {
+            emitString(rewritten);
+          } else if (importedRef) {
+            const tempName =
+              enumName === "$tintEnumValue"
+                ? "$tintEnumValue_"
+                : "$tintEnumValue";
+            const tempRef: Expression = {
+              kind: "identifier",
+              name: tempName,
+              ...memberSpan,
+            };
+            body.push({
+              kind: "block",
+              statements: [
+                {
+                  kind: "variable",
+                  mode: "const",
+                  exported: false,
+                  declarations: [
+                    {
+                      name: tempName,
+                      type: undefined,
+                      initializer: {
+                        kind: "assignment",
+                        target: {
+                          kind: "index",
+                          object: objectRef(memberSpan),
+                          index: key,
+                          ...memberSpan,
+                        },
+                        value: rewritten,
+                        ...memberSpan,
+                      },
+                      ...memberSpan,
+                    },
+                  ],
+                  ...memberSpan,
+                },
+                {
+                  kind: "if",
+                  test: {
+                    kind: "binary",
+                    operator: "!==",
+                    left: {
+                      kind: "unary",
+                      operator: "typeof",
+                      operand: tempRef,
+                      ...memberSpan,
+                    },
+                    right: { kind: "string", value: "string", ...memberSpan },
+                    ...memberSpan,
+                  },
+                  consequent: {
+                    kind: "expression",
+                    expression: {
+                      kind: "assignment",
+                      target: {
+                        kind: "index",
+                        object: objectRef(memberSpan),
+                        index: tempRef,
+                        ...memberSpan,
+                      },
+                      value: {
+                        kind: "string",
+                        value: memberName,
+                        ...memberSpan,
+                      },
+                      ...memberSpan,
+                    },
+                    ...memberSpan,
+                  },
+                  alternate: undefined,
+                  ...memberSpan,
+                },
+              ],
+              ...memberSpan,
+            });
+          } else {
+            emitNumeric(rewritten);
+          }
+        }
+      } else if (!hasPrevious) {
+        const zero: EnumMemberConst = { kind: "number", value: 0 };
+        info.members.set(memberName, { constant: zero });
+        previousConst = zero;
+        emitNumeric(enumConstantExpression(zero, memberSpan));
+      } else if (
+        previousConst !== undefined &&
+        previousConst.kind === "number"
+      ) {
+        const next: EnumMemberConst = {
+          kind: "number",
+          value: previousConst.value + 1,
+        };
+        info.members.set(memberName, { constant: next });
+        previousConst = next;
+        emitNumeric(enumConstantExpression(next, memberSpan));
+      } else {
+        info.members.set(memberName, { constant: undefined });
+        previousConst = undefined;
+        emitNumeric({
+          kind: "unary",
+          operator: "void",
+          operand: { kind: "number", value: 0, raw: "0", ...memberSpan },
+          ...memberSpan,
+        });
+      }
+      hasPrevious = true;
       if (!eat(",")) break;
     }
     expect("}");
-    body.push({ kind: "return", expression: objectRef(), ...span });
+    const finish = end();
     const statements: BlockStatement = {
       kind: "block",
       statements: body,
       start: begin,
-      end: end(),
+      end: finish,
     };
-    return {
+    const iife: Statement = {
+      kind: "expression",
+      expression: {
+        kind: "call",
+        callee: {
+          kind: "group",
+          expression: {
+            kind: "function-expression",
+            parameters: [{ name: enumName, type: undefined, ...paramSpan }],
+            returnType: undefined,
+            body: statements,
+            start: begin,
+            end: finish,
+          },
+          start: begin,
+          end: finish,
+        },
+        arguments: [
+          {
+            kind: "binary",
+            operator: "||",
+            left: objectRef(argReadSpan),
+            right: {
+              kind: "group",
+              expression: {
+                kind: "assignment",
+                target: objectRef(argWriteSpan),
+                value: { kind: "object", properties: [], ...argWriteSpan },
+                ...argWriteSpan,
+              },
+              ...argWriteSpan,
+            },
+            ...argReadSpan,
+          },
+        ],
+        start: begin,
+        end: finish,
+      },
+      start: begin,
+      end: finish,
+    };
+    if (isMerged) return iife;
+    const declaration: Statement = {
       kind: "variable",
-      mode: "const",
-      exported,
+      mode: top ? "var" : "let",
+      exported: top && exported,
       declarations: [
         {
           name: enumName,
           type: undefined,
-          initializer: {
-            kind: "call",
-            callee: {
-              kind: "group",
-              expression: {
-                kind: "arrow",
-                parameters: [],
-                returnType: undefined,
-                body: statements,
-                start: begin,
-                end: end(),
-              },
-              start: begin,
-              end: end(),
-            },
-            arguments: [],
-            start: begin,
-            end: end(),
-          },
-          ...span,
+          initializer: undefined,
+          ...declSpan,
         },
       ],
       start: begin,
-      end: end(),
+      end: finish,
     };
+    pendingEnumDecl = info;
+    pendingListStatements.push(iife);
+    return declaration;
   }
   function asyncMethodPrefix(): boolean {
     if (!at("async") || current(1).lineBreakBefore) return false;
@@ -3662,6 +3839,11 @@ function parseSource(
       bindings,
     };
     imports.push(declaration);
+    if (!typeOnly)
+      for (let i = 0; i < bindings.length; i++) {
+        const b = bindings[i];
+        if (b !== undefined && !b.typeOnly) importedNames.add(b.local);
+      }
     return { kind: "import", declaration, start: begin, end: end() };
   }
   function exportDeclaration(begin: number): Statement {
@@ -3764,6 +3946,13 @@ function parseSource(
         binding.initializer === undefined
       )
         fail("declaration requires initializer");
+      if (anyEnumsSeen) {
+        const ids = bindingIdentifiers(binding);
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          if (id !== undefined) shadowEnumName(id.name);
+        }
+      }
       declarations.push(binding);
       binding = undefined;
     } while (eat(","));
@@ -3946,8 +4135,9 @@ function parseSource(
         language !== "javascript" &&
         (at("enum") || (at("const") && at("enum", 1)))
       ) {
-        if (!allowDeclaration) fail("enum declaration requires a block");
-        return enumDeclaration(begin, exported);
+        if (!allowDeclaration || forInitializer)
+          fail("enum declaration requires a block");
+        return enumDeclaration(begin, exported, top);
       }
       let isAbstract = false;
       if (
@@ -4012,11 +4202,16 @@ function parseSource(
       }
       if (eat("{")) {
         const statements: Statement[] = [];
-        while (!at("}")) {
-          if (current().kind === "eof") fail("unterminated block");
-          listStatement(statements, statement(false));
+        enumScopes.push({ enums: new Map<string, EnumInfo | undefined>() });
+        try {
+          while (!at("}")) {
+            if (current().kind === "eof") fail("unterminated block");
+            listStatement(statements, statement(false));
+          }
+          expect("}");
+        } finally {
+          enumScopes.pop();
         }
-        expect("}");
         return { kind: "block", statements, start: begin, end: end() };
       }
       // In a Statement-only position, sloppy `let` can be an identifier
@@ -4049,6 +4244,13 @@ function parseSource(
           const binding = variableBinding("const", true, !forInitializer);
           if (binding.initializer === undefined)
             fail("resource declaration requires an initializer");
+          if (anyEnumsSeen) {
+            const ids = bindingIdentifiers(binding);
+            for (let i = 0; i < ids.length; i++) {
+              const id = ids[i];
+              if (id !== undefined) shadowEnumName(id.name);
+            }
+          }
           declarations.push(binding);
         } while (eat(","));
         if (forInitializer) expect(";");
@@ -4217,6 +4419,7 @@ function parseSource(
         const clauses: SwitchClause[] = [];
         let hasDefault = false;
         switches++;
+        enumScopes.push({ enums: new Map<string, EnumInfo | undefined>() });
         try {
           while (!at("}")) {
             const start = current().start;
@@ -4243,6 +4446,7 @@ function parseSource(
           }
           expect("}");
         } finally {
+          enumScopes.pop();
           switches--;
         }
         return {

@@ -162,7 +162,8 @@ export interface FallbackTrigger {
     | LinkFallback["capability"]
     | SpecializationCapability
     | ModuleInstanceFallback["capability"]
-    | "native-callable-view";
+    | "native-callable-view"
+    | "typed-rejection";
   readonly location: {
     readonly module: string;
     readonly start: number;

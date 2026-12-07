@@ -916,6 +916,7 @@
     "tools/devtools-profiler.test.ts",
     "tools/devtools-tint-plugin.test.ts",
     "tools/devtools-tint.test.ts",
+    "tools/enum-semantics.test.ts",
     "tools/large-image.test.ts",
     "tools/native-allocation-temporaries.test.ts",
     "tools/native-atomics.test.ts",
