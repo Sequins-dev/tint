@@ -3,11 +3,29 @@ declare module "node:child_process" {
   import { EventEmitter } from "node:events";
   import type { Readable, Writable } from "node:stream";
 
-  export type Stdio = "pipe" | "ignore" | "inherit" | number | null | undefined;
+  export interface StdioStream {
+    readonly fd: number;
+  }
+  export type Stdio =
+    | "pipe"
+    | "ignore"
+    | "inherit"
+    | "ipc"
+    | number
+    | StdioStream
+    | null
+    | undefined;
   export interface SpawnOptions {
     cwd?: string | URL;
     env?: Record<string, string | undefined>;
+    argv0?: string;
     stdio?: Stdio | readonly Stdio[];
+    detached?: boolean;
+    uid?: number;
+    gid?: number;
+    serialization?: "json" | "advanced";
+    windowsVerbatimArguments?: boolean;
+    windowsHide?: boolean;
     input?: string | ArrayBufferView;
     encoding?: string;
     timeout?: number;
@@ -28,9 +46,18 @@ declare module "node:child_process" {
     readonly exitCode: number | null;
     readonly signalCode: string | null;
     readonly killed: boolean;
+    readonly connected: boolean;
+    readonly spawnfile: string;
+    readonly spawnargs: string[];
     readonly stdin: Writable | null;
     readonly stdout: Readable<Buffer> | null;
     readonly stderr: Readable<Buffer> | null;
+    readonly stdio: [
+      Writable | null,
+      Readable<Buffer> | null,
+      Readable<Buffer> | null,
+      ...(Writable | Readable<Buffer> | null)[],
+    ];
     kill(signal?: number | string): boolean;
     ref(): this;
     unref(): this;
@@ -40,7 +67,7 @@ declare module "node:child_process" {
     pid: number;
     status: number | null;
     signal: string | null;
-    output: (T | null)[];
+    output: (T | null)[] | null;
     stdout: T | null;
     stderr: T | null;
     error?: Error;
