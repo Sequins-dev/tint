@@ -16,7 +16,7 @@ interface TintConsole {
   timeLog(label?: unknown, ...args: unknown[]): void;
   timeEnd(label?: unknown): void;
   trace(...args: unknown[]): void;
-  table(value: unknown): void;
+  table(tabularData: unknown, properties?: readonly string[]): void;
   clear(): void;
 }
 declare const console: TintConsole;

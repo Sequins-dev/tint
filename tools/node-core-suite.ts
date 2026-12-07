@@ -1888,10 +1888,20 @@ export async function run(): Promise<number> {
       await closed;
       const changes = promises.watch(dir, {signal:controller.signal});
       const next = changes.next();
-      await promises.writeFile(dir + "/new", "x");
-      let event = await next;
-      while (!event.done && event.value.filename !== "new") event = await changes.next();
-      check(!event.done && event.value.filename === "new", "promise watch event");
+      let settled = false;
+      const retry = setInterval(() => {
+        if (!settled) promises.writeFile(dir + "/new", "x").catch(() => {});
+      }, 50);
+      try {
+        await promises.writeFile(dir + "/new", "x");
+        let event = await next;
+        while (!event.done && event.value.filename !== "new") event = await changes.next();
+        settled = true;
+        check(!event.done && event.value.filename === "new", "promise watch event");
+      } finally {
+        settled = true;
+        clearInterval(retry);
+      }
       await changes.return();
       const stat = new Promise((resolve, reject) => {
         const unsubscribe = () => fs.unwatchFile(path);

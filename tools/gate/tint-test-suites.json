@@ -542,6 +542,7 @@
       "packages/js-runtime/test/ordinary-object-temporal-zoned-format.test.ts",
       "packages/js-runtime/test/ordinary-object-time-zone-identifiers.test.ts",
       "packages/js-runtime/test/ordinary-object-typed-array-data.test.ts",
+      "packages/js-runtime/test/ordinary-object-text-encoding.test.ts",
       "packages/js-runtime/test/ordinary-object-typed-array-intrinsics.test.ts",
       "packages/js-runtime/test/ordinary-object-uri.test.ts",
       "packages/js-runtime/test/ordinary-object-weak-collections.test.ts",
