@@ -20,12 +20,16 @@ import {
 } from "./array-elements.ts";
 import {
   getOwnProperty,
+  noteObservedObjectMutation,
+  objectFlagContractObserved,
   objectFlagDictionary,
   objectFlagExtensible,
   objectFlagsPackedArray,
   objectFlagUsedAsPrototype,
   propertyEpoch,
+  restoreObservedPackedArray,
   type OrdinaryObject,
+  type PropertyWriteContract,
 } from "./operations.ts";
 import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import type { ErrorRealm } from "./errors.ts";
@@ -283,12 +287,22 @@ export function appendPackedElement(
   realm: ErrorRealm,
   allowPreallocated: boolean = false,
 ): boolean {
-  const elements = object.internalArrayElements;
-  if (
-    elements === undefined ||
-    (object.internalFlags & objectFlagExtensible) === 0
-  )
-    return false;
+  if ((object.internalFlags & objectFlagExtensible) === 0) return false;
+  let elements = object.internalArrayElements;
+  let contract: PropertyWriteContract<ScriptPropertyKey, unknown> | undefined =
+    undefined;
+  let observedOnly = false;
+  if (elements === undefined) {
+    const rare = object.internalRareSlots;
+    const contracted =
+      rare === undefined ? undefined : rare.internalContractedElements;
+    if (contracted === undefined) return false;
+    contract = rare === undefined ? undefined : rare.internalPropertyContract;
+    if (contract !== undefined && contract.beforeElementWrite === undefined)
+      return false;
+    observedOnly = contract === undefined;
+    elements = contracted;
+  }
   const count = arrayElementCount<ScriptPropertyKey, unknown>(elements);
   const growing = elements.length === count;
   if (growing) {
@@ -300,8 +314,20 @@ export function appendPackedElement(
   if (arrayPrototype === undefined || arrayPrototype !== realm.arrayPrototype)
     return false;
   if (!hasCleanArrayPushPrototypes(realm)) return false;
+  if (contract !== undefined) {
+    const check = contract.beforeElementWrite;
+    if (check === undefined) return false;
+    check(value);
+  }
   writeArrayElement<ScriptPropertyKey, unknown>(elements, count, value);
   if (growing) elements.length = count + 1;
+  if (observedOnly) {
+    restoreObservedPackedArray<ScriptPropertyKey, unknown>(object);
+  } else if ((object.internalFlags & objectFlagContractObserved) !== 0) {
+    noteObservedObjectMutation<ScriptPropertyKey, unknown>(object);
+  }
+  if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
+    propertyEpoch.value++;
   return true;
 }
 
@@ -814,8 +840,16 @@ export function scriptArrayPush(
   const object = viewTypeofObject(value);
   if (object === undefined) return -1;
   const elements = object.internalArrayElements;
+  if (elements === undefined) {
+    if (appendPackedElement(object, item, realm)) {
+      const next =
+        object.internalArrayElements ??
+        object.internalRareSlots?.internalContractedElements;
+      if (next !== undefined) return next.length;
+    }
+    return -1;
+  }
   if (
-    elements === undefined ||
     (object.internalFlags & objectFlagExtensible) === 0 ||
     !elements.lengthWritable
   )

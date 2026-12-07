@@ -29,12 +29,20 @@ import {
   type ObjectExecutionContext,
 } from "./operations.ts";
 import {
+  acceptsPrimitiveContract,
   checkPrimitiveContract,
   primitiveContractPredicate,
   viewObjectValue,
   callObjectValue,
 } from "./values.ts";
-import { attachClassFieldContract } from "./property-contracts.ts";
+import {
+  acceptsPropertyContractValue,
+  attachClassFieldContract,
+  defineDeferredClassFieldPlaceholder,
+  projectPropertyContract,
+  verifyClassFieldContracts,
+  type ObjectShapeContract,
+} from "./property-contracts.ts";
 import { makeMethod } from "./methods.ts";
 import { constructorPrototype } from "./functions.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
@@ -52,7 +60,11 @@ export interface ClassField {
   readonly initialize: ObjectCall<unknown>;
   readonly decoration?: ClassFieldDecoration;
   readonly contract?: number;
+  readonly schema?: ObjectShapeContract;
+  readonly optional?: boolean;
+  readonly readonly?: boolean;
   readonly deferred?: boolean;
+  readonly contractOnly?: boolean;
 }
 
 export type ClassPrivateMethod = PrivateMethod<unknown>;
@@ -61,7 +73,18 @@ export function checkClassMethodResult(
   implementation: ObjectCall<unknown>,
   realm: ErrorRealm,
   allowed: number,
+  schema?: ObjectShapeContract,
 ): ObjectCall<unknown> {
+  if (schema !== undefined) {
+    const activeSchema: ObjectShapeContract = schema;
+    return (receiver: unknown, args: readonly unknown[]): unknown =>
+      projectPropertyContract(
+        implementation(receiver, args),
+        activeSchema,
+        realm,
+        false,
+      );
+  }
   return (receiver: unknown, args: readonly unknown[]): unknown =>
     checkPrimitiveContract(realm, implementation(receiver, args), allowed);
 }
@@ -186,6 +209,21 @@ export function initializeClassFields(
 ): void {
   for (const field of fields) {
     if (field === undefined) throw "CLASS_FIELD_INVARIANT";
+    const privateName = field.privateName;
+    const contract = field.contract ?? 0;
+    const schema = field.schema;
+    if (field.contractOnly === true) {
+      if (privateName === undefined && (contract !== 0 || schema !== undefined))
+        attachClassFieldContract(
+          receiver,
+          field.name,
+          contract,
+          realm,
+          schema,
+          field.optional,
+        );
+      continue;
+    }
     let value = field.initialize(receiver, []);
     const decoration = field.decoration;
     if (decoration !== undefined) {
@@ -201,20 +239,56 @@ export function initializeClassFields(
         value = result.value;
       }
     }
-    const privateName = field.privateName;
-    const contract = field.contract ?? 0;
-    if (contract !== 0 && !(field.deferred === true && value === undefined))
-      checkPrimitiveContract(realm, value, contract);
+    const skipInitial =
+      (field.deferred === true || field.optional === true) &&
+      value === undefined;
+    if (!skipInitial) {
+      if (schema !== undefined)
+        projectPropertyContract(value, schema, realm, true, false);
+      else if (contract !== 0) checkPrimitiveContract(realm, value, contract);
+    }
     if (privateName !== undefined) {
+      let accepts: ((candidate: unknown) => boolean) | undefined = undefined;
+      if (schema !== undefined) {
+        const activeSchema: ObjectShapeContract = schema;
+        const isOptional = field.optional === true;
+        accepts = (candidate: unknown): boolean =>
+          (isOptional && candidate === undefined) ||
+          acceptsPropertyContractValue(candidate, activeSchema, realm, true);
+      } else if (contract !== 0) {
+        accepts =
+          field.optional === true
+            ? (candidate: unknown): boolean =>
+                candidate === undefined ||
+                acceptsPrimitiveContract(candidate, contract)
+            : primitiveContractPredicate(contract);
+      }
       if (
         addPrivateField<ScriptPropertyKey, unknown>(
           receiver,
           privateName,
           value,
-          primitiveContractPredicate(contract),
+          accepts,
         ) !== "none"
       )
         throw createRuntimeError(realm, "type");
+    } else if (
+      field.deferred === true &&
+      value === undefined &&
+      receiver.internalRareSlots?.internalPropertyContract !== undefined &&
+      pendingReadonlyFrames.length > 0
+    ) {
+      if (!defineDeferredClassFieldPlaceholder(receiver, field.name, hooks))
+        throw createRuntimeError(realm, "type");
+      const frame = pendingReadonlyFrames[pendingReadonlyFrames.length - 1];
+      if (frame !== undefined) {
+        let checks = frame.deferredChecks;
+        if (checks === undefined) {
+          checks = [];
+          frame.deferredChecks = checks;
+        }
+        checks.push({ object: receiver, name: field.name, realm });
+      }
     } else if (
       !createDataProperty<ScriptPropertyKey, unknown>(
         receiver,
@@ -224,11 +298,141 @@ export function initializeClassFields(
       )
     )
       throw createRuntimeError(realm, "type");
-    if (privateName === undefined && contract !== 0)
-      attachClassFieldContract(receiver, field.name, contract, realm);
+    if (privateName === undefined && (contract !== 0 || schema !== undefined))
+      attachClassFieldContract(
+        receiver,
+        field.name,
+        contract,
+        realm,
+        schema,
+        field.optional,
+      );
     if (decoration !== undefined)
       runClassInitializers(decoration.extraInitializers, receiver, realm);
   }
+}
+
+export function freezeReadonlyClassFields(
+  receiver: OrdinaryObject<ScriptPropertyKey, unknown>,
+  fields: readonly ClassField[],
+  realm: ErrorRealm,
+): void {
+  for (const field of fields) {
+    if (field === undefined) throw "CLASS_FIELD_INVARIANT";
+    if (field.readonly !== true || field.privateName !== undefined) continue;
+    attachClassFieldContract(
+      receiver,
+      field.name,
+      0,
+      realm,
+      undefined,
+      field.optional,
+      true,
+    );
+  }
+}
+
+interface PendingReadonlyEntry {
+  readonly object: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly fields: readonly ClassField[];
+  readonly realm: ErrorRealm;
+}
+interface PendingDeferredCheck {
+  readonly object: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly name: ScriptPropertyKey;
+  readonly realm: ErrorRealm;
+}
+export interface PendingReadonlyFrame {
+  readonly target: OrdinaryObject<ScriptPropertyKey, unknown>;
+  entries: PendingReadonlyEntry[] | undefined;
+  deferredChecks: PendingDeferredCheck[] | undefined;
+}
+const pendingReadonlyFrames: PendingReadonlyFrame[] = [];
+
+/** Open a deferred contract scope for the outermost derived constructor so base
+ * and intermediate constructors called via super() do not freeze readonly
+ * fields before derived `override readonly` fields initialize, and so deferred
+ * uninitialized overrides are re-verified after construction completes. */
+export function enterDerivedReadonlyScope(
+  target: OrdinaryObject<ScriptPropertyKey, unknown> | undefined,
+  constructor: OrdinaryObject<ScriptPropertyKey, unknown>,
+): PendingReadonlyFrame | undefined {
+  if (target !== constructor) return undefined;
+  const frame: PendingReadonlyFrame = {
+    target: constructor,
+    entries: undefined,
+    deferredChecks: undefined,
+  };
+  pendingReadonlyFrames.push(frame);
+  return frame;
+}
+
+export function verifyDerivedDeferredFields(
+  frame: PendingReadonlyFrame | undefined,
+  resultValue: unknown,
+): void {
+  if (frame === undefined) return;
+  const checks = frame.deferredChecks;
+  if (checks === undefined) return;
+  for (let i = 0; i < checks.length; i++) {
+    const check = checks[i];
+    if (check !== undefined && check.object === resultValue) {
+      verifyClassFieldContracts(check.object, check.name, check.realm);
+    }
+  }
+}
+
+export function exitDerivedReadonlyScope(
+  frame: PendingReadonlyFrame | undefined,
+  resultValue: unknown,
+): void {
+  if (frame === undefined) return;
+  pendingReadonlyFrames.pop();
+  const entries = frame.entries;
+  if (entries === undefined) return;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry !== undefined && entry.object === resultValue) {
+      freezeReadonlyClassFields(entry.object, entry.fields, entry.realm);
+    }
+  }
+}
+
+export function finishReadonlyClassFields(
+  receiver: OrdinaryObject<ScriptPropertyKey, unknown>,
+  fields: readonly ClassField[],
+  realm: ErrorRealm,
+  newTarget: OrdinaryObject<ScriptPropertyKey, unknown> | undefined,
+  constructor: OrdinaryObject<ScriptPropertyKey, unknown>,
+): void {
+  let hasReadonly = false;
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    if (
+      field !== undefined &&
+      field.readonly === true &&
+      field.privateName === undefined
+    ) {
+      hasReadonly = true;
+      break;
+    }
+  }
+  if (!hasReadonly) return;
+  if (newTarget !== undefined && newTarget !== constructor) {
+    for (let i = pendingReadonlyFrames.length - 1; i >= 0; i--) {
+      const frame = pendingReadonlyFrames[i];
+      if (frame !== undefined && frame.target === newTarget) {
+        let entries = frame.entries;
+        if (entries === undefined) {
+          entries = [];
+          frame.entries = entries;
+        }
+        entries.push({ object: receiver, fields, realm });
+        return;
+      }
+    }
+  }
+  freezeReadonlyClassFields(receiver, fields, realm);
 }
 
 /** Constructor execution receives the original construction target. */
@@ -264,32 +468,41 @@ export function createBaseClass(
   if (prototype === undefined)
     prototype = createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
   const execution = createSourceExecutionContext(realm);
-  const constructor = createConstructorObject<ScriptPropertyKey, unknown>(
-    realm.functionPrototype,
-    (receiver, args): unknown => {
-      throw createRuntimeError(realm, "type");
-    },
-    (args, newTarget): unknown => {
-      // OrdinaryCreateFromConstructor precedes PrepareForOrdinaryCall, so its
-      // abrupt completions (such as GetFunctionRealm of a revoked proxy
-      // newTarget) are created in the caller's realm, not the class realm.
-      const instance = createObject<ScriptPropertyKey, unknown>(
-        constructorPrototype(newTarget, "object", realm, hooks),
-      );
-      return execution.run((): unknown => {
-        // InitializeInstanceElements precedes parameter defaults and the body.
-        initializeClassPrivateMethods(instance, privateMethods, realm);
-        runClassInitializers(initializers, instance, realm);
-        initializeClassFields(instance, fields, realm, hooks);
-        const returned =
-          body === undefined ? undefined : body(instance, args, newTarget);
-        return viewObjectValue(returned, realm.objectPrototype) === undefined
-          ? instance
-          : returned;
-      });
-    },
-    classConstructorContext(realm),
-  );
+  const constructor: OrdinaryObject<ScriptPropertyKey, unknown> =
+    createConstructorObject<ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      (receiver, args): unknown => {
+        throw createRuntimeError(realm, "type");
+      },
+      (args, newTarget): unknown => {
+        // OrdinaryCreateFromConstructor precedes PrepareForOrdinaryCall, so its
+        // abrupt completions (such as GetFunctionRealm of a revoked proxy
+        // newTarget) are created in the caller's realm, not the class realm.
+        const instance = createObject<ScriptPropertyKey, unknown>(
+          constructorPrototype(newTarget, "object", realm, hooks),
+        );
+        return execution.run((): unknown => {
+          // InitializeInstanceElements precedes parameter defaults and the body.
+          initializeClassPrivateMethods(instance, privateMethods, realm);
+          runClassInitializers(initializers, instance, realm);
+          initializeClassFields(instance, fields, realm, hooks);
+          const returned =
+            body === undefined ? undefined : body(instance, args, newTarget);
+          if (viewObjectValue(returned, realm.objectPrototype) === undefined) {
+            finishReadonlyClassFields(
+              instance,
+              fields,
+              realm,
+              viewObjectValue(newTarget, realm.objectPrototype),
+              constructor,
+            );
+            return instance;
+          }
+          return returned;
+        });
+      },
+      classConstructorContext(realm),
+    );
   initializeClassConstructor(constructor, prototype, name, length, hooks);
   return constructor;
 }

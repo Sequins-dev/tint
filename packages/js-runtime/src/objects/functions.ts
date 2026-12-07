@@ -2,6 +2,10 @@ import type { TypedArrayElementKind } from "./typed-array-data.ts";
 import { getFunctionRealm } from "./function-realms.ts";
 import { checkPrimitiveContract, scriptBoolean } from "./values.ts";
 import {
+  projectPropertyContract,
+  type ObjectShapeContract,
+} from "./property-contracts.ts";
+import {
   createSourceExecutionContext,
   createFunctionRealmContext,
   functionExecutionContext,
@@ -492,13 +496,26 @@ export function createCheckedSourceFunction(
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined,
   callerPolicy: SourceCallerPolicy,
   contract: number,
+  schema?: ObjectShapeContract,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const checked: SourceFunctionCall = (receiver, args, callee, newTarget) =>
-    checkPrimitiveContract(
-      realm,
-      implementation(receiver, args, callee, newTarget),
-      contract,
-    );
+  let checked: SourceFunctionCall;
+  if (schema !== undefined) {
+    const activeSchema: ObjectShapeContract = schema;
+    checked = (receiver, args, callee, newTarget) =>
+      projectPropertyContract(
+        implementation(receiver, args, callee, newTarget),
+        activeSchema,
+        realm,
+        false,
+      );
+  } else {
+    checked = (receiver, args, callee, newTarget) =>
+      checkPrimitiveContract(
+        realm,
+        implementation(receiver, args, callee, newTarget),
+        contract,
+      );
+  }
   return createSourceFunction(
     checked,
     constructible,

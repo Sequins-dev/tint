@@ -167,13 +167,11 @@ export function installArrayPrototype(
     (receiver, args): unknown => {
       const object = toObject(receiver);
       // A packed array's own append, when nothing else can observe it.
-      if (args.length === 1) {
-        const elements = object.internalArrayElements;
-        if (
-          elements !== undefined &&
-          appendPackedElement(object, args[0], realm)
-        )
-          return elements.length;
+      if (args.length === 1 && appendPackedElement(object, args[0], realm)) {
+        const elements =
+          object.internalArrayElements ??
+          object.internalRareSlots?.internalContractedElements;
+        if (elements !== undefined) return elements.length;
       }
       let length = lengthOf(object);
       if (args.length > 9007199254740991 - length)

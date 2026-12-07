@@ -13,6 +13,7 @@ import {
   type Module,
 } from "@tint/typescript/syntax";
 import * as lowering from "../src/lowering/index.ts";
+import { createGeneralLowering } from "../src/program/index.ts";
 
 /** Lowers a source-validated module and returns, for each
  * projectPropertyContract call, its schema's rule kinds (a literal rule with
@@ -29,6 +30,27 @@ function contractRules(source: string): string[][] {
     parsed.value,
   );
   assert.ok(lowered.ok, JSON.stringify(lowered));
+  const hoistedSchemas = new Map<string, SchemaNode>();
+  rewriteModule(lowered.value as Module, {
+    statement(node) {
+      if (node.kind === "variable") {
+        for (const decl of node.declarations) {
+          if (
+            "name" in decl &&
+            typeof decl.name === "string" &&
+            decl.name.startsWith("$cs") &&
+            decl.initializer !== undefined
+          ) {
+            hoistedSchemas.set(
+              decl.name,
+              decl.initializer as unknown as SchemaNode,
+            );
+          }
+        }
+      }
+      return node;
+    },
+  });
   const contracts: string[][] = [];
   rewriteModule(lowered.value as Module, {
     expression(node) {
@@ -37,7 +59,13 @@ function contractRules(source: string): string[][] {
         node.callee.kind === "identifier" &&
         node.callee.name === "projectPropertyContract"
       ) {
-        const schema = node.arguments[1] as unknown as SchemaNode;
+        const arg = node.arguments[1] as unknown as SchemaNode & {
+          readonly name?: string;
+        };
+        const schema =
+          arg?.kind === "identifier" && arg.name !== undefined
+            ? hoistedSchemas.get(arg.name)
+            : arg;
         const types = field(schema, "types");
         contracts.push(
           (types?.elements ?? []).map((rule) => {
@@ -92,4 +120,267 @@ test("records without literal fields keep their contracts", () => {
   );
   assert.ok(plain !== undefined);
   assert.ok(plain.includes("string") && plain.includes("number"));
+});
+
+test("literal unions, arrays, tuples, functions, extends, generics, collections and classes emit contracts", () => {
+  const rules = contractRules(`
+    type Kind = "a" | "b";
+    interface Named { name: string }
+    interface Labeled extends Named { label: string }
+    type Box<T> = { value: T };
+    class Counter { count: number = 0; }
+    let kind: Kind = "a";
+    let list: number[] = [1];
+    let pair: [number, string] = [1, "x"];
+    let fn: (x: number) => number = (x: number): number => x;
+    const named: Labeled = { name: "n", label: "l" };
+    const boxed: Box<number> = { value: 1 };
+    const m: Map<string, number> = new Map();
+    const s: Set<number> = new Set();
+    let c: Counter = new Counter();
+    export function f(): number { return boxed.value + c.count + list.length + pair.length + fn(1) + m.size + s.size + kind.length + named.name.length; }
+  `);
+  const flat = rules.flat();
+  for (const expected of [
+    "literal:a",
+    "literal:b",
+    "array-elements",
+    "tuple",
+    "function",
+    "object",
+    "map",
+    "set",
+    "instance",
+  ])
+    assert.ok(
+      flat.includes(expected),
+      expected + " missing from " + JSON.stringify(rules),
+    );
+});
+
+test("destructured annotated declarations emit per-binding contracts on writes", () => {
+  const parsed = parseModule(
+    createSourceTextView(
+      "export function f(): number { let { a }: { a: number } = { a: 1 }; let [x]: [number] = [2]; a = 3; x = 4; return a + x; }",
+    ),
+  );
+  assert.ok(parsed.ok);
+  const lowered = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parsed.value, { typeExport: () => false }),
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let checkCalls = 0;
+  rewriteModule(lowered.value as Module, {
+    expression(node) {
+      if (
+        node.kind === "call" &&
+        node.callee.kind === "identifier" &&
+        node.callee.name === "checkPrimitiveContract"
+      )
+        checkCalls++;
+      return node;
+    },
+  });
+  // 2 initializations (a, x) + 2 reassignments (a = 3, x = 4) + return contract
+  assert.ok(checkCalls >= 4, "expected >=4 contract checks, got " + checkCalls);
+});
+
+test("createGeneralLowering enforces contracts without sourceValidated for annotated modules while leaving untyped eval untouched", () => {
+  const runtime = {
+    objects: "objects",
+    modules: "modules",
+    globalEnvironment: "global",
+    environmentRecords: "records",
+  };
+  const annotatedParsed = parseModule(
+    createSourceTextView(
+      "interface Point { x: number } export function run(): number { const p: Point = { x: 1 }; return p.x; }",
+    ),
+  );
+  assert.ok(annotatedParsed.ok);
+  const untypedEvalParsed = parseModule(
+    createSourceTextView(
+      'export function run() { let x = 1; eval("x = 2"); return x; }',
+    ),
+  );
+  assert.ok(untypedEvalParsed.ok);
+  const gen = createGeneralLowering({ runtime });
+
+  // Annotated module with sourceValidated: false MUST still emit contracts.
+  const annotatedRes = gen.lower({
+    modules: [
+      { id: "main", module: annotatedParsed.value, dependencies: new Map() },
+    ],
+    available: [
+      { id: "main", module: annotatedParsed.value, dependencies: new Map() },
+    ],
+    entry: "main",
+    start: "run",
+    boundaries: [],
+    sourceValidated: false,
+  });
+  assert.ok(annotatedRes.ok, JSON.stringify(annotatedRes));
+  const generalMod = annotatedRes.value.modules.find(
+    ({ id }) => id === "$general:main",
+  );
+  const imports = generalMod?.module.imports.flatMap(({ bindings }) =>
+    bindings.map(({ imported }) => imported),
+  );
+  assert.ok(imports?.includes("projectPropertyContract"));
+  assert.ok(imports?.includes("createCheckedSourceFunction"));
+
+  // Pure untyped module with direct eval MUST still lower cleanly.
+  const untypedRes = gen.lower({
+    modules: [
+      { id: "main", module: untypedEvalParsed.value, dependencies: new Map() },
+    ],
+    available: [
+      { id: "main", module: untypedEvalParsed.value, dependencies: new Map() },
+    ],
+    entry: "main",
+    start: "run",
+    boundaries: [],
+    sourceValidated: false,
+  });
+  assert.ok(untypedRes.ok, JSON.stringify(untypedRes));
+});
+
+test("indexed-access on optional properties includes undefined while required properties do not", () => {
+  const optRules = contractRules(`
+    interface Opts {
+      readonly hook?: () => void;
+      readonly req: () => void;
+    }
+    let h: Opts["hook"] = undefined;
+    let p: Partial<Opts>["req"] = undefined;
+    export function f(): unknown { return h ?? p; }
+  `);
+  assert.equal(optRules.length, 2);
+  for (const ruleList of optRules) {
+    assert.ok(
+      ruleList.includes("function") && ruleList.includes("undefined"),
+      "optional indexed-access must admit undefined: " +
+        JSON.stringify(ruleList),
+    );
+  }
+  const reqRules = contractRules(`
+    interface Opts {
+      readonly req: () => void;
+    }
+    let r: Opts["req"] = () => {};
+    export function f(): unknown { return r; }
+  `);
+  assert.equal(reqRules.length, 1);
+  assert.ok(
+    reqRules[0]?.includes("function") && !reqRules[0]?.includes("undefined"),
+    "required indexed-access must not admit undefined: " +
+      JSON.stringify(reqRules),
+  );
+});
+
+test("uninitialized generic override class fields still emit deferred: true", () => {
+  const parsed = parseModule(
+    createSourceTextView(`
+      class Base {
+        constructor(readonly mode: number | bigint) {}
+      }
+      class Sub<T extends number | bigint> extends Base {
+        override readonly mode: T;
+        constructor(m: T) {
+          super(m);
+          this.mode = m;
+        }
+      }
+      export function run(): number { return new Sub<number>(1).mode; }
+    `),
+  );
+  assert.ok(parsed.ok);
+  const lowered = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parsed.value, { typeExport: () => false }),
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let sawDeferredModeField = false;
+  rewriteModule(lowered.value as Module, {
+    expression(node) {
+      if (node.kind === "object") {
+        let hasModeName = false;
+        let hasDeferredTrue = false;
+        for (const prop of node.properties) {
+          if (prop === undefined || prop.kind === "spread") continue;
+          if (
+            prop.name === "deferred" &&
+            prop.value.kind === "boolean" &&
+            prop.value.value === true
+          )
+            hasDeferredTrue = true;
+          if (prop.name === "readonly") hasModeName = true;
+        }
+        if (hasModeName && hasDeferredTrue) sawDeferredModeField = true;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    sawDeferredModeField,
+    "expected uninitialized generic override readonly field to emit deferred: true",
+  );
+});
+
+test("union contract schemas flatten nested union aliases like (A | B) | undefined", () => {
+  const parsed = parseModule(
+    createSourceTextView(`
+      interface Leaf { readonly leaf: true; value: number; }
+      interface Branch { readonly leaf: false; child: Node | undefined; }
+      type Node = Leaf | Branch;
+      export function read(node: Node | undefined): number {
+        return node === undefined ? 0 : node.leaf ? node.value : 1;
+      }
+    `),
+  );
+  assert.ok(parsed.ok);
+  const lowered = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parsed.value, { typeExport: () => false }),
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let sawFlatOptionalUnion = false;
+  rewriteModule(lowered.value as Module, {
+    expression(node) {
+      if (node.kind === "object") {
+        let isUnion = false;
+        let memberCount = 0;
+        for (const prop of node.properties) {
+          if (prop === undefined || prop.kind === "spread") continue;
+          if (
+            prop.name === "kind" &&
+            prop.value.kind === "string" &&
+            prop.value.value === "union"
+          )
+            isUnion = true;
+          if (prop.name === "members" && prop.value.kind === "array")
+            memberCount = prop.value.elements.length;
+        }
+        if (isUnion && memberCount === 3) sawFlatOptionalUnion = true;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    sawFlatOptionalUnion,
+    "expected Node | undefined to flatten to a 3-member union [Leaf, Branch, undefined]",
+  );
 });

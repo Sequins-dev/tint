@@ -163,6 +163,8 @@ function recordViewDefineOwnProperty(
   const mask = methods.recordViewWritableMask ?? 0;
   const writable = ((mask >>> field) & 1) !== 0;
   return defineField(
+    object,
+    key,
     access.read,
     methods.recordViewWrite,
     field,
@@ -314,6 +316,8 @@ export function createRecordView(
           hooks,
         );
       return defineField(
+        object,
+        key,
         access.read,
         access.write,
         field,
@@ -332,6 +336,8 @@ export function createRecordView(
  * data property with its writability, and stores a supplied value through
  * the field (a read-only field accepts only its current value). */
 function defineField(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  key: ScriptPropertyKey,
   read: (field: number) => unknown,
   write: ((field: number, value: unknown) => void) | undefined,
   field: number,
@@ -349,6 +355,29 @@ function defineField(
   if ((update.fields & valueField) !== 0) {
     if (writable) {
       if (write === undefined) return "rejected";
+      const rare = object.internalRareSlots;
+      const contract =
+        rare === undefined ? undefined : rare.internalPropertyContract;
+      if (contract !== undefined) {
+        const beforeSetValue = contract.beforeSetValue;
+        if (beforeSetValue !== undefined) {
+          beforeSetValue(key, update.value);
+        } else {
+          contract.beforeDefine(
+            key,
+            {
+              accessor: false,
+              value: update.value,
+              writable,
+              get: hooks.undefinedValue,
+              set: hooks.undefinedValue,
+              enumerable: true,
+              configurable: true,
+            },
+            true,
+          );
+        }
+      }
       write(field, update.value);
     } else if (!hooks.sameValue(update.value, read(field))) return "rejected";
   }

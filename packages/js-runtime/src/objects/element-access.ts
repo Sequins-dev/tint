@@ -164,10 +164,12 @@ export function readCachedLengthValue(
   realm: ErrorRealm,
   cache: ScriptPropertyCache,
 ): unknown {
-  const elements = viewObjectValue(
-    base,
-    realm.objectPrototype,
-  )?.internalArrayElements;
+  const object = viewObjectValue(base, realm.objectPrototype);
+  const elements =
+    object === undefined
+      ? undefined
+      : (object.internalArrayElements ??
+        object.internalRareSlots?.internalContractedElements);
   if (elements !== undefined) return elements.length;
   return readCachedObjectValueProperty(base, key, hooks, realm, cache);
 }

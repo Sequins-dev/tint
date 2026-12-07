@@ -305,6 +305,8 @@ export function scriptRuntimeImports(
               "attachClassMethodContract",
               "findClassMethodContract",
               "callWithClassMethodContract",
+              "freezeReadonlyClassFields",
+              "ObjectShapeContract",
             ]
           : []),
         "objectValueTypeof",
@@ -414,7 +416,8 @@ export function scriptRuntimeImports(
             name === "ClassPrivateMethod" ||
             name === "ClassDecorator" ||
             name === "ClassFieldDecoration" ||
-            name === "ClassElementDecoration",
+            name === "ClassElementDecoration" ||
+            name === "ObjectShapeContract",
         ),
       ),
     },

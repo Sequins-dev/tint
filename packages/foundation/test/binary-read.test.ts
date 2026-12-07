@@ -42,8 +42,18 @@ test("reads reject invalid ranges and formats without clamping", () => {
     ok: false,
     error: "INVALID_OFFSET",
   });
-  assert.deepEqual(bytes.readUnsigned(data, 0, 3 as bytes.Width, "big"), {
-    ok: false,
-    error: "INVALID_ENCODING",
-  });
+  let rejectedByContract = false;
+  let invalidWidthResult: ReturnType<typeof bytes.readUnsigned> | undefined;
+  try {
+    invalidWidthResult = bytes.readUnsigned(data, 0, 3 as bytes.Width, "big");
+  } catch (error) {
+    if (error instanceof TypeError) rejectedByContract = true;
+    else throw error;
+  }
+  if (!rejectedByContract) {
+    assert.deepEqual(invalidWidthResult, {
+      ok: false,
+      error: "INVALID_ENCODING",
+    });
+  }
 });

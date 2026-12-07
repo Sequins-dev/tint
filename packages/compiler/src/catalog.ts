@@ -1483,6 +1483,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-engine",
     },
     {
+      id: "packages/js-engine/src/lowering/type-contracts.ts",
+      packageId: "js-engine",
+    },
+    {
       id: "packages/js-engine/src/native/code-storage.ts",
       packageId: "js-engine",
     },

@@ -43,6 +43,11 @@ import {
   globalCellBindings,
   globalCellNames,
 } from "../lowering/index.ts";
+import {
+  moduleHasAnnotatedDecoratedMethod,
+  moduleHasExplicitAnnotations,
+  type ImportedTypeDeclaration,
+} from "../lowering/type-contracts.ts";
 import { createGeneralIntrinsicPlan } from "./intrinsics.ts";
 import {
   planFunctionFallback,
@@ -777,23 +782,10 @@ function lowerGeneralProgram(
     (typedEntry === undefined || typedBindings === undefined)
   )
     return { ok: false, error: "missing typed Worker entry or module binding" };
-  const checkMethodCalls =
-    request.sourceValidated === true &&
-    request.modules.some(
-      (module) =>
-        module !== undefined &&
-        module.module.statements.some(
-          (statement) =>
-            statement !== undefined &&
-            statement.kind === "class" &&
-            statement.definition.elements.some(
-              (element) =>
-                element !== undefined &&
-                element.kind === "method" &&
-                (element.decorators?.length ?? 0) !== 0,
-            ),
-        ),
-    );
+  const checkMethodCalls = request.modules.some(
+    (module) =>
+      module !== undefined && moduleHasAnnotatedDecoratedMethod(module.module),
+  );
   let imports = "",
     creates = "",
     edges = "",
@@ -831,17 +823,81 @@ function lowerGeneralProgram(
         return typeNames(target)?.has(name) ?? false;
       },
     });
+    const checkModuleContracts =
+      (mixed === undefined || mixed.ordinaryEntries !== undefined) &&
+      moduleHasExplicitAnnotations(source.module);
+    const importedTypes: ImportedTypeDeclaration[] = [];
+    const importedClasses: string[] = [];
+    if (checkModuleContracts) {
+      const seenImportedModules = new Set<string>();
+      for (const declaration of source.module.imports) {
+        if (declaration === undefined) continue;
+        const targetId = source.dependencies.get(declaration.specifier);
+        if (targetId === undefined) continue;
+        const targetModule = available.get(targetId);
+        if (targetModule === undefined) continue;
+        const localByExport = new Map<string, string>();
+        for (const stmt of targetModule.module.statements) {
+          if (stmt === undefined) continue;
+          if (stmt.kind === "export" && stmt.declaration.source === undefined) {
+            for (const b of stmt.declaration.bindings ?? []) {
+              if (b !== undefined) localByExport.set(b.exported, b.local);
+            }
+          }
+        }
+        let importedTypeFromTarget = false;
+        for (const binding of declaration.bindings) {
+          if (binding === undefined || binding.namespace) continue;
+          const targetName =
+            localByExport.get(binding.imported) ?? binding.imported;
+          for (const stmt of targetModule.module.statements) {
+            if (stmt === undefined) continue;
+            if (
+              (stmt.kind === "interface" || stmt.kind === "type-alias") &&
+              stmt.name === targetName
+            ) {
+              importedTypes.push({ local: binding.local, statement: stmt });
+              importedTypeFromTarget = true;
+            } else if (
+              stmt.kind === "class" &&
+              stmt.name === targetName &&
+              !declaration.typeOnly &&
+              !binding.typeOnly
+            ) {
+              importedClasses.push(binding.local);
+            }
+          }
+        }
+        if (importedTypeFromTarget && !seenImportedModules.has(targetId)) {
+          seenImportedModules.add(targetId);
+          const alreadyLocal = new Set<string>();
+          for (const entry of importedTypes) {
+            if (entry !== undefined) alreadyLocal.add(entry.local);
+          }
+          for (const stmt of targetModule.module.statements) {
+            if (
+              stmt !== undefined &&
+              (stmt.kind === "interface" || stmt.kind === "type-alias") &&
+              !alreadyLocal.has(stmt.name)
+            ) {
+              importedTypes.push({ local: stmt.name, statement: stmt });
+            }
+          }
+        }
+      }
+    }
     const lowered = lowerSourceTextModule(
       erased,
       undefined,
       mixed?.numericCalls,
-      request.sourceValidated === true &&
-        (mixed === undefined || mixed.ordinaryEntries !== undefined),
+      checkModuleContracts,
       checkMethodCalls,
       source.module,
       options.nativeScriptCalls === true,
       options.htmlDDAObjects === true,
       options.evalService !== undefined,
+      importedTypes.length === 0 ? undefined : importedTypes,
+      importedClasses.length === 0 ? undefined : importedClasses,
     );
     if (!lowered.ok)
       return {

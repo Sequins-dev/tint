@@ -86,7 +86,7 @@ test("unit fallback requires successful original source validation", () => {
   assert.equal(lower(text, false).functions, undefined);
 });
 
-test("validated general functions carry primitive parameter and result contracts", () => {
+test("annotated general functions carry primitive parameter and result contracts regardless of source validation", () => {
   const source = `function read(value: number = 21): number {
   if (arguments.length > 1) throw { value };
   return value * 2;
@@ -98,8 +98,8 @@ export function run(): number { return read(); }`;
     const helpers = general?.module.imports.flatMap(({ bindings }) =>
       bindings.map(({ imported }) => imported),
     );
-    assert.equal(helpers?.includes("checkPrimitiveContract"), validated);
-    assert.equal(helpers?.includes("createCheckedSourceFunction"), validated);
+    assert.equal(helpers?.includes("checkPrimitiveContract"), true);
+    assert.equal(helpers?.includes("createCheckedSourceFunction"), true);
   }
 });
 

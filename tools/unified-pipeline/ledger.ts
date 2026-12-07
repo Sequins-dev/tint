@@ -68,7 +68,7 @@ const args = process.argv.slice(2);
 const label = args[0];
 if (label === undefined || label.startsWith("--"))
   throw Error(
-    "usage: ledger.ts <label> [--jobs N] [--only a,b] [--baseline file]",
+    "usage: ledger.ts <label> [--jobs N] [--only a,b] [--baseline file] [--unvalidated]",
   );
 function option(name: string): string | undefined {
   const at = args.indexOf(name);
@@ -77,6 +77,7 @@ function option(name: string): string | undefined {
 const jobs = Number(option("--jobs") ?? "3");
 const only = option("--only")?.split(",");
 const baselinePath = option("--baseline");
+const unvalidated = args.includes("--unvalidated");
 const output = resolve(
   "docs/results/unified-pipeline-ledger-" + label + ".json",
 );
@@ -101,6 +102,10 @@ function verify(construct: string, form: Form): Promise<Entry> {
   };
   delete environment.TINT_GENERAL_FALLBACK;
   delete environment.TINT_BUILD_ONLY;
+  if (unvalidated) {
+    delete environment.TINT_SOURCE_VALIDATION;
+    delete environment.TINT_FUNCTION_FALLBACK;
+  }
   return new Promise((done) => {
     const child = spawn(
       process.execPath,
