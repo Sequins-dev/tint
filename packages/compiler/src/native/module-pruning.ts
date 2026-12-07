@@ -201,7 +201,11 @@ export function pruneUnusedModules(
         case "class":
         case "interface":
         case "type-alias":
+        case "namespace":
           if (statement.exported) names.add(statement.name);
+          break;
+        case "import-equals":
+          if (statement.exported) names.add(statement.local);
           break;
         case "variable":
           if (statement.exported)

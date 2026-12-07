@@ -2,9 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSourceTextView } from "@tint/source/text";
 import {
+  decodeModule,
+  encodeModule,
   eraseTypeSyntax,
   parseModule,
   parseScript,
+  rewriteModule,
+  syntaxKey,
   type Expression,
   type Module,
   type Statement,
@@ -312,4 +316,238 @@ test("ambient declarations leave no runtime statements", () => {
     module.statements.map((s) => s.kind),
     ["empty", "empty", "empty", "empty", "variable"],
   );
+});
+
+function assertRoundTrips(text: string): Module {
+  const mod = parse(text);
+  assert.deepEqual(rewriteModule(mod, {}), mod, text);
+  const encoded = encodeModule(mod);
+  const decoded = decodeModule(encoded);
+  assert.equal(syntaxKey(decoded), syntaxKey(mod), text);
+  assert.deepEqual(decodeModule(encodeModule(decoded)), decoded, text);
+  return mod;
+}
+
+test("function overload signatures parse, round-trip, erase, and enforce TS2391", () => {
+  const mod = assertRoundTrips(`
+    function f(a: string): string;
+    function f(a: number): number;
+    function f(a: string | number): string | number { return a; }
+
+    export function g(x: string): string;
+    export function g(x: any) { return x; }
+
+    export default function h(x: number): number;
+    export default function h(x: any) { return x; }
+  `);
+  const s0 = mod.statements[0];
+  assert.ok(s0?.kind === "function" && s0.overloads?.length === 2);
+  const s1 = mod.statements[1];
+  assert.ok(
+    s1?.kind === "function" && s1.exported && s1.overloads?.length === 1,
+  );
+  const s2 = mod.statements[2];
+  assert.ok(s2?.kind === "export-default" && s2.overloads?.length === 1);
+  const erased = eraseTypeSyntax(mod);
+  assert.ok(
+    erased.statements[0]?.kind === "function" &&
+      erased.statements[0].overloads === undefined,
+  );
+  assert.ok(
+    erased.statements[2]?.kind === "export-default" &&
+      erased.statements[2].overloads === undefined,
+  );
+
+  // Anonymous export default function overloads and block-scoped overloads.
+  assertRoundTrips(`
+    export default function (a: string): string;
+    export default function (a: any) { return a; }
+  `);
+  assertRoundTrips(`
+    function outer() {
+      function inner(x: string): string;
+      function inner(x: any) { return x; }
+      return inner("ok");
+    }
+  `);
+
+  // TS2391 negative cases: missing or mismatched implementation.
+  for (const bad of [
+    "function f(a: string): string;",
+    "function f(a: string): string;\nconst x = 1;",
+    "function f(a: string): string;\nfunction g(a: any) { return a; }",
+    "export function f(a: string): string;\nfunction f(a: any) { return a; }",
+    "export default function f(a: string): string;\nexport default function g(a: any) { return a; }",
+    "export default function (a: string): string;\nconst x = 1;",
+  ]) {
+    const res = parseModule(createSourceTextView(bad));
+    assert.equal(res.ok, false, bad);
+    if (!res.ok)
+      assert.match(res.error.message, /Function implementation is missing/);
+  }
+});
+
+test("namespaces, dotted namespaces, module keyword, and import aliases parse, round-trip, and erase", () => {
+  const mod = assertRoundTrips(`
+    namespace TypesOnly {
+      export interface Foo { a: number }
+      export type Bar = string;
+    }
+    namespace N {
+      export let count = 0;
+      export function inc() { count++; return count; }
+      export class Box { v = count; }
+    }
+    namespace A.B {
+      export const x = 10;
+    }
+    module M {
+      export const y = 20;
+    }
+    import X = A.B.x;
+    import T = TypesOnly.Foo;
+    export const out = X + M.y + N.inc();
+  `);
+  const erased = eraseTypeSyntax(mod);
+  // TypesOnly and import T = TypesOnly.Foo are erased completely.
+  assert.ok(!JSON.stringify(erased).includes('"TypesOnly"'));
+  assert.ok(!JSON.stringify(erased).includes('"name":"T"'));
+  // Instantiated namespaces lower to var + IIFE; no raw namespace/import-equals remains.
+  assert.ok(
+    !erased.statements.some(
+      (s) => s.kind === "namespace" || s.kind === "import-equals",
+    ),
+  );
+
+  // CommonJS and UMD forms fail explicitly as UNSUPPORTED_SYNTAX with ESM guidance.
+  for (const [src, pattern] of [
+    ['import fs = require("fs");', /ESM/],
+    ['export import fs = require("fs");', /ESM/],
+    ["export = value;", /ESM/],
+    ["export as namespace MyLib;", /ESM/],
+  ] as const) {
+    const res = parseModule(createSourceTextView(src));
+    assert.equal(res.ok, false, src);
+    if (!res.ok) {
+      assert.equal(res.error.code, "UNSUPPORTED_SYNTAX", src);
+      assert.match(res.error.message, pattern, src);
+    }
+  }
+});
+
+test("angle-bracket assertions, instantiation expressions, and definite variable bindings parse and erase", () => {
+  const mod = assertRoundTrips(`
+    let q!: number;
+    var r!: string;
+    const a = <number>(1 as unknown);
+    const b = <string>r;
+    const c = <const>[1, 2];
+    const arrow = <T>(x: T) => x;
+    const constArrow = <const T>(x: T) => x;
+    const f = id<number>;
+    const g = obj.id<number>;
+    const h = id<number>.bind(null);
+    const arr = [id<number>, id<string>];
+    const eq = id<number> === id<string>;
+    const cmp1 = a < b > c;
+    const cmp2 = a < b >= c;
+    const cmp3 = a < b > -1;
+  `);
+  const erased = eraseTypeSyntax(mod);
+  // All assertions and instantiation expressions erase to their underlying expression.
+  const hasSatisfies = JSON.stringify(erased).includes('"kind":"satisfies"');
+  assert.equal(hasSatisfies, false);
+
+  // Invalid definite assignment forms reject cleanly.
+  assert.equal(
+    parseModule(createSourceTextView("let q!: number = 1;")).ok,
+    false,
+  );
+  assert.equal(
+    parseModule(createSourceTextView("const q!: number = 1;")).ok,
+    false,
+  );
+});
+
+test("full TypeScript 6.0.3 type grammar parses, round-trips through rewrite/codec/key, and erases", () => {
+  const mod = assertRoundTrips(`
+    type Cond<X> = X extends string ? 1 : 2;
+    type CondNested<X> = X extends string ? 1 : X extends number ? 2 : 3;
+    type Unwrap<X> = X extends Array<infer E> ? E : never;
+    type UnwrapStr<X> = X extends Array<infer E extends string> ? E : never;
+    type FnRet<F> = F extends (...args: any[]) => infer R ? R : never;
+    type MappedBasic<T> = { [K in keyof T]: T[K] };
+    type MappedFull<T> = { -readonly [K in keyof T as \`get_\${string & K}\`]-?: T[K] };
+    type KeyofObj = keyof { a: 1 };
+    const o = { a: 1 };
+    type TypeofObj = typeof o;
+    type Tpl = \`a\${string}\${number}z\`;
+    type TplPlain = \`abc\`;
+    type TupleNamed = [a: number, b?: string];
+    type TupleOpt = [number, string?];
+    type TupleRest = [number, ...string[]];
+    type TupleNamedRest = [a: number, ...rest: string[]];
+    type ImpType = import("./x").Y;
+    type ImpAttr = import("./x", { with: { "resolution-mode": "import" } }).Y;
+    type TypeofImp = typeof import("./x");
+    type AbsCtor = abstract new () => object;
+    type AbsCtorUnion = (abstract new <T>(x: T) => T) | null;
+    type ObjAccessors = {
+      m(): void;
+      new (): ObjAccessors;
+      (): void;
+      get x(): number;
+      set x(v: number);
+      get: number;
+    };
+    type BigLit = 1n | -1n | 0n;
+    function isS(x: unknown): x is string { return typeof x === "string"; }
+    const isN = (x: unknown): x is number => typeof x === "number";
+    class Guard {
+      m(): this { return this; }
+      isG(): this is Guard { return true; }
+      assertG(): asserts this is Guard {}
+    }
+    function assertStr(x: unknown): asserts x is string {}
+    function assertTruthy(x: unknown): asserts x {}
+    function withConst<const T>(x: T) { return x; }
+    interface Variance<in out T, in U, out V, out> {
+      t: T;
+      u(x: U): void;
+      v(): V;
+      o: out;
+    }
+    declare const multi: number
+      | string
+      & { tag: true };
+    declare function multiFn(
+      a: number,
+      b: string
+    ): number | string;
+    declare module "shorthand-ambient";
+    export const ok = isS("a") && isN(1) && withConst(o).a === 1;
+  `);
+  const kinds = new Set<string>();
+  rewriteModule(mod, {
+    type(mapped) {
+      kinds.add(mapped.kind);
+      return mapped;
+    },
+  });
+  for (const expected of [
+    "conditional",
+    "infer",
+    "mapped",
+    "type-operator",
+    "type-query",
+    "template-literal",
+    "tuple",
+    "import-type",
+    "this-type",
+    "bigint-literal",
+    "type-predicate",
+  ])
+    assert.ok(kinds.has(expected), `missing type kind ${expected}`);
+  const erased = eraseTypeSyntax(mod);
+  assert.ok(erased.statements.length > 0);
 });

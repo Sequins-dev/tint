@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { createSourceText } from "@tint/source/text";
 import { parseModule } from "@tint/typescript/syntax";
 import { linkModules } from "@tint/ts-native/modules";
-import { resolveInterfaceTypes } from "../src/checker/index.ts";
+import {
+  checkClosureModule,
+  resolveInterfaceTypes,
+} from "../src/checker/index.ts";
 
 function parse(text: string) {
   const bytes = new TextEncoder().encode(text);
@@ -288,5 +291,97 @@ test("class contract extraction rejects unavailable inference and inheritance ex
     const resolved = resolveInterfaceTypes(parse(source));
     assert.ok(!resolved.ok, source);
     assert.match(resolved.error.message, pattern);
+  }
+});
+
+test("polymorphic this types resolve in non-static class and interface members and substitute across inheritance", () => {
+  const checked = checkClosureModule(
+    parse(`
+      interface Chain {
+        next(): this;
+      }
+      interface SubChain extends Chain {
+        value: number;
+      }
+      class Base {
+        total: number = 0;
+        add(n: number): this {
+          const self: this = this;
+          self.total = self.total + n;
+          return self;
+        }
+        maybe(): this | undefined {
+          return this;
+        }
+        list(): readonly this[] {
+          return [this];
+        }
+        get self(): this {
+          return this;
+        }
+      }
+      class Standalone {
+        all(): this[] {
+          return [this];
+        }
+      }
+      class Derived extends Base {
+        extra: number = 10;
+        bump(): this {
+          this.extra = this.extra + 1;
+          return this;
+        }
+        override add(n: number): this {
+          super.add(n);
+          return this;
+        }
+      }
+      class GrandChild extends Derived {
+        label: string = "ok";
+        tag(): string {
+          return this.label;
+        }
+      }
+      export function run(s: SubChain): number {
+        const d: Derived = new Derived().add(5).bump().self;
+        const g: GrandChild = new GrandChild().add(2).bump();
+        const maybeD: Derived | undefined = d.maybe();
+        const arr: readonly Derived[] = d.list();
+        const own: Standalone[] = new Standalone().all();
+        const chained: SubChain = s.next();
+        if (maybeD === undefined || arr.length !== 1 || own.length !== 1) return 0;
+        return d.total + d.extra + g.total + chained.value + g.tag().length;
+      }
+    `),
+  );
+  assert.ok(checked.ok, JSON.stringify(checked));
+});
+
+test("polymorphic this type outside non-static class or interface members fails with TS2526 and preventsFallback", () => {
+  for (const source of [
+    "class C { static bad(): this { return new C(); } }",
+    "class C { static bad: this; }",
+    "function bad(): this { return 1; }",
+    "type Bad = this;",
+    "class C { static run(): number { const x: this = 1; return 1; } }",
+  ]) {
+    const resolved = resolveInterfaceTypes(parse(source));
+    if (resolved.ok) {
+      const checked = checkClosureModule(parse(source));
+      assert.equal(checked.ok, false, source);
+      if (!checked.ok) {
+        assert.match(
+          checked.error.message,
+          /A 'this' type is available only in a non-static member of a class or interface/,
+        );
+        assert.equal(checked.error.preventsFallback, true, source);
+      }
+    } else {
+      assert.match(
+        resolved.error.message,
+        /A 'this' type is available only in a non-static member of a class or interface/,
+      );
+      assert.equal(resolved.error.preventsFallback, true, source);
+    }
   }
 });

@@ -298,6 +298,8 @@ function collectStatementIdentifiers(stmt: Statement, out: Set<string>): void {
       return;
     case "interface":
     case "type-alias":
+    case "namespace":
+    case "import-equals":
     case "break":
     case "continue":
     case "empty":

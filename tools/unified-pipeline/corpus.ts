@@ -2687,4 +2687,56 @@ export function run() {
   return deletedLabel === true && deletedCount === true && h.label === 123 ? 42 : 1;
 }`,
   },
+  {
+    name: "function-overloads",
+    typed: `function combine(a: number, b: number): number;
+function combine(a: string, b: string): string;
+function combine(a: number | string, b: number | string): number | string {
+  if (typeof a === "number" && typeof b === "number") return a + b;
+  return String(a) + String(b);
+}
+export function run(): number {
+  const n = combine(20, 22);
+  const s = combine("o", "k");
+  return n === 42 && s === "ok" ? 42 : 1;
+}`,
+    untyped: `function combine(a, b) {
+  if (typeof a === "number" && typeof b === "number") return a + b;
+  return String(a) + String(b);
+}
+export function run() {
+  const n = combine(20, 22);
+  const s = combine("o", "k");
+  return n === 42 && s === "ok" ? 42 : 1;
+}`,
+  },
+  {
+    name: "namespaces",
+    typed: `namespace MathBox {
+  export let factor = 2;
+  export function scale(n: number): number {
+    return n * factor;
+  }
+}
+namespace MathBox {
+  export const offset = 2;
+}
+namespace Deep.Inner {
+  export const base = 20;
+}
+import base = Deep.Inner.base;
+export function run(): number {
+  return MathBox.scale(base) + MathBox.offset;
+}`,
+    untyped: `const MathBox = {
+  factor: 2,
+  offset: 2,
+  scale(n) { return n * MathBox.factor; },
+};
+const Deep = { Inner: { base: 20 } };
+const base = Deep.Inner.base;
+export function run() {
+  return MathBox.scale(base) + MathBox.offset;
+}`,
+  },
 ];

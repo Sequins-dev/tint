@@ -44,12 +44,26 @@ interface ObjectTypeNode extends Span {
 }
 interface FunctionTypeNode extends Span {
   readonly kind: "function";
+  readonly abstract?: boolean | undefined;
   readonly typeParameters?: TypeParameters | undefined;
   readonly async?: boolean | undefined;
   readonly parameters: readonly Parameter[];
   readonly returnType: TypeNode;
   readonly instancePredicate?: TypeNode;
   readonly receiver?: TypeNode;
+}
+interface TupleTypeNode extends Span {
+  readonly kind: "tuple";
+  readonly elements: readonly TypeNode[];
+  readonly readonly?: boolean;
+  readonly variadic?: boolean;
+}
+interface SatisfiesExpressionNode extends Span {
+  readonly kind: "satisfies";
+  readonly assertion?: "as" | "non-null" | "instantiation";
+  readonly typeArguments?: readonly TypeNode[];
+  readonly expression: Expression;
+  readonly type: TypeNode;
 }
 interface QualifiedNameTypeNode extends Span {
   readonly kind: "qualified-name";
@@ -179,12 +193,19 @@ interface FunctionStatementNode extends Span {
   readonly generator?: boolean | undefined;
   readonly strict?: boolean;
   readonly typeParameters?: TypeParameters;
+  readonly overloads?: readonly Span[] | undefined;
   readonly name: string;
   readonly exported: boolean;
   readonly receiver?: TypeNode;
   readonly parameters: readonly Parameter[];
   readonly returnType: TypeNode | undefined;
   readonly body: Statement;
+}
+interface ExportDefaultStatementNode extends Span {
+  readonly kind: "export-default";
+  readonly declaration: boolean;
+  readonly overloads?: readonly Span[] | undefined;
+  readonly value: Expression;
 }
 interface ForIterStatementNode extends Span {
   readonly kind: "for-of" | "for-in";
@@ -504,12 +525,41 @@ function readIndexSignature(r: SyntaxBinaryReader): IndexSignature {
   return { ...span, name, keyType, valueType, readonly };
 }
 
+function writeOptSpanList(
+  w: SyntaxBinaryWriter,
+  spans: readonly Span[] | undefined,
+): void {
+  if (spans === undefined) {
+    writeByte(w, 0);
+    return;
+  }
+  writeByte(w, 1);
+  writeUint(w, spans.length);
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i];
+    if (s === undefined) throw "syntax codec span list invariant";
+    writeSpan(w, s);
+  }
+}
+
+function readOptSpanList(r: SyntaxBinaryReader): Span[] | undefined {
+  if (readByte(r) === 0) return undefined;
+  const count = readUint(r);
+  const out: Span[] = [];
+  for (let i = 0; i < count; i++) out.push(readSpan(r));
+  return out;
+}
+
 function writePropertySignature(
   w: SyntaxBinaryWriter,
   prop: PropertySignature,
 ): void {
   writeSpan(w, prop);
   writeOptBool(w, prop.hasInstanceSymbol);
+  writeByte(
+    w,
+    prop.accessor === undefined ? 0 : prop.accessor === "get" ? 1 : 2,
+  );
   writeOptBool(w, prop.computed);
   writeOptBool(w, prop.method);
   writeOptBool(w, prop.optional);
@@ -521,6 +571,7 @@ function writePropertySignature(
 function readPropertySignature(r: SyntaxBinaryReader): PropertySignature {
   const span = readSpan(r);
   const hasInstanceSymbol = readOptBool(r);
+  const accessorTag = readByte(r);
   const computed = readOptBool(r);
   const method = readOptBool(r);
   const optional = readOptBool(r);
@@ -529,6 +580,8 @@ function readPropertySignature(r: SyntaxBinaryReader): PropertySignature {
   const type = readTypeNode(r);
   let out: PropertySignature = { ...span, name, readonly, type };
   if (hasInstanceSymbol !== undefined) out = { ...out, hasInstanceSymbol };
+  if (accessorTag === 1) out = { ...out, accessor: "get" };
+  else if (accessorTag === 2) out = { ...out, accessor: "set" };
   if (computed !== undefined) out = { ...out, computed };
   if (method !== undefined) out = { ...out, method };
   if (optional !== undefined) out = { ...out, optional };
@@ -549,6 +602,17 @@ function writeTypeParameters(
     const param = params[i];
     if (param === undefined) throw "syntax codec type parameter invariant";
     writeSpan(w, param);
+    writeOptBool(w, param.const);
+    writeByte(
+      w,
+      param.variance === undefined
+        ? 0
+        : param.variance === "in"
+          ? 1
+          : param.variance === "out"
+            ? 2
+            : 3,
+    );
     writeStr(w, param.name);
     writeOptTypeNode(w, param.constraint);
     writeOptTypeNode(w, param.defaultType);
@@ -561,10 +625,16 @@ function readTypeParameters(r: SyntaxBinaryReader): TypeParameters | undefined {
   const out: TypeParameter[] = [];
   for (let i = 0; i < count; i++) {
     const span = readSpan(r);
+    const isConst = readOptBool(r);
+    const varTag = readByte(r);
     const name = readStr(r);
     const constraint = readOptTypeNode(r);
     const defaultType = readOptTypeNode(r);
     let item: TypeParameter = { ...span, name };
+    if (isConst !== undefined) item = { ...item, const: isConst };
+    if (varTag === 1) item = { ...item, variance: "in" };
+    else if (varTag === 2) item = { ...item, variance: "out" };
+    else if (varTag === 3) item = { ...item, variance: "in-out" };
     if (constraint !== undefined) item = { ...item, constraint };
     if (defaultType !== undefined) item = { ...item, defaultType };
     out.push(item);
@@ -676,6 +746,7 @@ function writeTypeNode(w: SyntaxBinaryWriter, node: TypeNode): void {
       return;
     case "function":
       writeByte(w, 6);
+      writeOptBool(w, node.abstract);
       writeTypeParameters(w, node.typeParameters);
       writeOptBool(w, node.async);
       writeParameterList(w, node.parameters);
@@ -687,6 +758,7 @@ function writeTypeNode(w: SyntaxBinaryWriter, node: TypeNode): void {
       writeByte(w, 7);
       writeTypeNodeList(w, node.elements);
       writeOptBool(w, node.readonly);
+      writeOptBool(w, node.variadic);
       return;
     case "array":
       writeByte(w, 8);
@@ -780,6 +852,32 @@ function writeTypeNode(w: SyntaxBinaryWriter, node: TypeNode): void {
       writeStr(w, node.parameter);
       writeOptTypeNode(w, node.type);
       return;
+    case "bigint-literal":
+      writeByte(w, 18);
+      writeStr(w, node.value);
+      return;
+    case "template-literal":
+      writeByte(w, 19);
+      writeUint(w, node.parts.length);
+      for (let i = 0; i < node.parts.length; i++) {
+        const part = node.parts[i];
+        if (part === undefined) throw "syntax codec template-literal invariant";
+        writeStr(w, part);
+      }
+      writeTypeNodeList(w, node.types);
+      return;
+    case "conditional":
+      writeByte(w, 20);
+      writeTypeNode(w, node.check);
+      writeTypeNode(w, node.extendsType);
+      writeTypeNode(w, node.trueType);
+      writeTypeNode(w, node.falseType);
+      return;
+    case "infer":
+      writeByte(w, 21);
+      writeStr(w, node.name);
+      writeOptTypeNode(w, node.constraint);
+      return;
   }
 }
 
@@ -829,6 +927,7 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
       return { ...span, kind: "group", type };
     }
     case 6: {
+      const isAbstract = readOptBool(r);
       const typeParameters = readTypeParameters(r);
       const asyncFlag = readOptBool(r);
       const parameters = readParameterList(r);
@@ -841,6 +940,7 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
         parameters,
         returnType,
       };
+      if (isAbstract !== undefined) out = { ...out, abstract: isAbstract };
       if (typeParameters !== undefined) out = { ...out, typeParameters };
       if (asyncFlag !== undefined) out = { ...out, async: asyncFlag };
       if (instancePredicate !== undefined) out = { ...out, instancePredicate };
@@ -850,9 +950,11 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
     case 7: {
       const elements = readTypeNodeList(r);
       const readonly = readOptBool(r);
-      return readonly === undefined
-        ? { ...span, kind: "tuple", elements }
-        : { ...span, kind: "tuple", elements, readonly };
+      const variadic = readOptBool(r);
+      let out: TupleTypeNode = { ...span, kind: "tuple", elements };
+      if (readonly !== undefined) out = { ...out, readonly };
+      if (variadic !== undefined) out = { ...out, variadic };
+      return out;
     }
     case 8: {
       const element = readTypeNode(r);
@@ -947,6 +1049,36 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
       if (assertsFlag !== undefined) out = { ...out, asserts: assertsFlag };
       if (type !== undefined) out = { ...out, type };
       return out;
+    }
+    case 18:
+      return { ...span, kind: "bigint-literal", value: readStr(r) };
+    case 19: {
+      const count = readUint(r);
+      const parts: string[] = [];
+      for (let i = 0; i < count; i++) parts.push(readStr(r));
+      const types = readTypeNodeList(r);
+      return { ...span, kind: "template-literal", parts, types };
+    }
+    case 20: {
+      const check = readTypeNode(r);
+      const extendsType = readTypeNode(r);
+      const trueType = readTypeNode(r);
+      const falseType = readTypeNode(r);
+      return {
+        ...span,
+        kind: "conditional",
+        check,
+        extendsType,
+        trueType,
+        falseType,
+      };
+    }
+    case 21: {
+      const name = readStr(r);
+      const constraint = readOptTypeNode(r);
+      return constraint === undefined
+        ? { ...span, kind: "infer", name }
+        : { ...span, kind: "infer", name, constraint };
     }
     default:
       throw "syntax codec invalid type node tag";
@@ -1748,8 +1880,15 @@ function writeExpression(w: SyntaxBinaryWriter, expr: Expression): void {
       writeSpan(w, expr);
       writeByte(
         w,
-        expr.assertion === undefined ? 0 : expr.assertion === "as" ? 1 : 2,
+        expr.assertion === undefined
+          ? 0
+          : expr.assertion === "as"
+            ? 1
+            : expr.assertion === "non-null"
+              ? 2
+              : 3,
       );
+      writeOptTypeNodeList(w, expr.typeArguments);
       writeExpression(w, expr.expression);
       writeTypeNode(w, expr.type);
       return;
@@ -1982,25 +2121,20 @@ function readExpression(r: SyntaxBinaryReader): Expression {
       return { ...span, kind: "group", expression: readExpression(r) };
     case 36: {
       const assertionTag = readByte(r);
+      const typeArguments = readOptTypeNodeList(r);
       const expression = readExpression(r);
       const type = readTypeNode(r);
-      if (assertionTag === 1)
-        return {
-          ...span,
-          kind: "satisfies",
-          assertion: "as",
-          expression,
-          type,
-        };
-      if (assertionTag === 2)
-        return {
-          ...span,
-          kind: "satisfies",
-          assertion: "non-null",
-          expression,
-          type,
-        };
-      return { ...span, kind: "satisfies", expression, type };
+      let out: SatisfiesExpressionNode = {
+        ...span,
+        kind: "satisfies",
+        expression,
+        type,
+      };
+      if (assertionTag === 1) out = { ...out, assertion: "as" };
+      else if (assertionTag === 2) out = { ...out, assertion: "non-null" };
+      else if (assertionTag === 3) out = { ...out, assertion: "instantiation" };
+      if (typeArguments !== undefined) out = { ...out, typeArguments };
+      return out;
     }
     default:
       throw "syntax codec invalid expression tag";
@@ -2285,6 +2419,7 @@ function writeStatement(w: SyntaxBinaryWriter, stmt: Statement): void {
       writeOptBool(w, stmt.generator);
       writeOptBool(w, stmt.strict);
       writeTypeParameters(w, stmt.typeParameters);
+      writeOptSpanList(w, stmt.overloads);
       writeStr(w, stmt.name);
       writeBool(w, stmt.exported);
       writeOptTypeNode(w, stmt.receiver);
@@ -2415,7 +2550,27 @@ function writeStatement(w: SyntaxBinaryWriter, stmt: Statement): void {
       writeByte(w, 28);
       writeSpan(w, stmt);
       writeBool(w, stmt.declaration);
+      writeOptSpanList(w, stmt.overloads);
       writeExpression(w, stmt.value);
+      return;
+    case "namespace":
+      writeByte(w, 29);
+      writeSpan(w, stmt);
+      writeStr(w, stmt.name);
+      writeBool(w, stmt.exported);
+      writeStatementList(w, stmt.body);
+      return;
+    case "import-equals":
+      writeByte(w, 30);
+      writeSpan(w, stmt);
+      writeBool(w, stmt.exported);
+      writeStr(w, stmt.local);
+      writeUint(w, stmt.parts.length);
+      for (let i = 0; i < stmt.parts.length; i++) {
+        const part = stmt.parts[i];
+        if (part === undefined) throw "syntax codec import-equals invariant";
+        writeStr(w, part);
+      }
       return;
   }
 }
@@ -2520,6 +2675,7 @@ function readStatement(r: SyntaxBinaryReader): Statement {
       const generator = readOptBool(r);
       const strict = readOptBool(r);
       const typeParameters = readTypeParameters(r);
+      const overloads = readOptSpanList(r);
       const name = readStr(r);
       const exported = readBool(r);
       const receiver = readOptTypeNode(r);
@@ -2540,6 +2696,7 @@ function readStatement(r: SyntaxBinaryReader): Statement {
       if (generator !== undefined) out = { ...out, generator };
       if (strict !== undefined) out = { ...out, strict };
       if (typeParameters !== undefined) out = { ...out, typeParameters };
+      if (overloads !== undefined) out = { ...out, overloads };
       if (receiver !== undefined) out = { ...out, receiver };
       return out;
     }
@@ -2638,8 +2795,30 @@ function readStatement(r: SyntaxBinaryReader): Statement {
       return { ...span, kind: "export", declaration: readExportDeclaration(r) };
     case 28: {
       const declaration = readBool(r);
+      const overloads = readOptSpanList(r);
       const value = readExpression(r);
-      return { ...span, kind: "export-default", declaration, value };
+      let out: ExportDefaultStatementNode = {
+        ...span,
+        kind: "export-default",
+        declaration,
+        value,
+      };
+      if (overloads !== undefined) out = { ...out, overloads };
+      return out;
+    }
+    case 29: {
+      const name = readStr(r);
+      const exported = readBool(r);
+      const body = readStatementList(r);
+      return { ...span, kind: "namespace", name, exported, body };
+    }
+    case 30: {
+      const exported = readBool(r);
+      const local = readStr(r);
+      const count = readUint(r);
+      const parts: string[] = [];
+      for (let i = 0; i < count; i++) parts.push(readStr(r));
+      return { ...span, kind: "import-equals", exported, local, parts };
     }
     default:
       throw "syntax codec invalid statement tag";

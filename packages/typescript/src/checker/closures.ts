@@ -524,7 +524,11 @@ export interface ClosureFallback {
     | "general-result-projection"
     | "operator-layout"
     | "class-erasure"
-    | "class-heritage";
+    | "class-heritage"
+    | "function-overloads"
+    | "instantiation-expression"
+    | "namespace"
+    | "import-equals";
   readonly ownerKind: "function" | "class" | "module";
   readonly owner: Span;
 }
@@ -987,6 +991,18 @@ function checkClosureModuleLayout(
           }
           break;
         case "function":
+          if (node.overloads !== undefined && node.overloads.length !== 0)
+            fail(
+              node.overloads[0] ?? node,
+              "UNSUPPORTED",
+              "function overload signatures are not typed yet",
+              false,
+              {
+                capability: "function-overloads",
+                ownerKind: "function",
+                owner: node,
+              },
+            );
           if (node.async)
             fail(
               node,
@@ -6564,6 +6580,12 @@ function checkClosureModuleLayout(
           break;
         }
         case "satisfies": {
+          if (node.assertion === "instantiation")
+            unsupported(
+              node,
+              "instantiation-expression",
+              "instantiation expressions are not typed yet",
+            );
           const constraint = typeOf(node.type);
           result = expression(
             node.expression,
@@ -12631,6 +12653,18 @@ function checkClosureModuleLayout(
         case "debugger":
         case "empty":
           return 1;
+        case "namespace":
+          return unsupported(
+            node,
+            "namespace",
+            "TypeScript namespaces are not typed yet",
+          );
+        case "import-equals":
+          return unsupported(
+            node,
+            "import-equals",
+            "TypeScript import aliases are not typed yet",
+          );
         default:
           return fail(
             node,

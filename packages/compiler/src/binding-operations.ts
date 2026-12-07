@@ -233,6 +233,16 @@ export function parseFallbackCapability(
     case "type-predicate":
     case "unmodelled-type":
     case "type-limit":
+    case "conditional-type":
+    case "infer-type":
+    case "template-literal-type":
+    case "bigint-literal-type":
+    case "abstract-constructor-type":
+    case "accessor-signature":
+    case "function-overloads":
+    case "instantiation-expression":
+    case "namespace":
+    case "import-equals":
     case "function-signature-inference":
     case "open-binding-write":
     case "checked-index-read":

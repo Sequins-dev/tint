@@ -19,7 +19,7 @@ import {
   type ScriptPropertyKey,
 } from "../objects/symbols.ts";
 import { activeModuleReferrer } from "./referrer.ts";
-import { builtinFunction } from "../objects/intrinsics.ts";
+import { builtinFunction, builtinProperty } from "../objects/intrinsics.ts";
 import { createScriptPromiseHooks } from "../objects/promises.ts";
 import { performPromiseThen } from "../promises/index.ts";
 import {
@@ -101,11 +101,19 @@ export function continueDynamicImport(
   }
   if (state.phase === "source") {
     const source = completion.module.moduleSource;
-    if (source === undefined)
-      state.capability.functions.reject(
-        createRuntimeError(state.realm ?? realm, "syntax"),
+    if (source === undefined) {
+      const targetRealm = state.realm ?? realm;
+      const error = createRuntimeError(targetRealm, "syntax");
+      builtinProperty(
+        error,
+        "message",
+        "The requested module does not provide a module source",
+        true,
+        true,
+        targetRealm.objectHooks,
       );
-    else state.capability.functions.resolve(source);
+      state.capability.functions.reject(error);
+    } else state.capability.functions.resolve(source);
     return;
   }
   const active = realm.agent.activeContext,

@@ -309,7 +309,8 @@ function parseSource(
     depth = 0,
     functions = 0,
     loops = 0,
-    switches = 0;
+    switches = 0,
+    namespaceDepth = 0;
   const abort = {},
     imports: ImportDeclaration[] = [];
   let failure: Diagnostic | undefined;
@@ -617,6 +618,7 @@ function parseSource(
       savedFunctions = functions,
       savedLoops = loops,
       savedSwitches = switches,
+      savedNamespaceDepth = namespaceDepth,
       savedDepth = depth,
       savedLabels = labels.slice(),
       savedImports = imports.length;
@@ -639,6 +641,7 @@ function parseSource(
       functions = savedFunctions;
       loops = savedLoops;
       switches = savedSwitches;
+      namespaceDepth = savedNamespaceDepth;
       depth = savedDepth;
       labels = savedLabels;
       imports.length = savedImports;
@@ -828,9 +831,11 @@ function parseSource(
     start: number,
     generics: readonly TypeParameter[] = [],
     instancePredicate?: TypeNode,
+    isAbstract?: boolean,
   ): TypeNode {
     return {
       kind: "function",
+      ...(isAbstract ? { abstract: true } : {}),
       ...genericSyntax(generics),
       ...(instancePredicate === undefined ? {} : { instancePredicate }),
       ...functionParameters(params),
@@ -867,17 +872,53 @@ function parseSource(
     typescriptSyntax();
     const names = new Set<string>();
     do {
+      const paramStart = current().start;
+      let isConst = false;
+      let varianceIn = false;
+      let varianceOut = false;
+      for (;;) {
+        if (at("const")) {
+          if (isConst)
+            fail("duplicate const modifier on type parameter", "SYNTAX_ERROR");
+          take();
+          isConst = true;
+        } else if (at("in")) {
+          if (varianceIn)
+            fail("duplicate in modifier on type parameter", "SYNTAX_ERROR");
+          take();
+          varianceIn = true;
+        } else if (
+          at("out") &&
+          current(1).kind === "identifier" &&
+          !at("extends", 1)
+        ) {
+          if (varianceOut)
+            fail("duplicate out modifier on type parameter", "SYNTAX_ERROR");
+          take();
+          varianceOut = true;
+        } else break;
+      }
       const parameter = name();
       if (unique && names.has(parameter.value))
         fail("duplicate type parameter", "SYNTAX_ERROR", parameter);
       names.add(parameter.value);
       const constraint = eat("extends") ? type() : undefined;
       const defaultType = eat("=") ? type() : undefined;
+      const variance: "in" | "out" | "in-out" | undefined =
+        varianceIn && varianceOut
+          ? "in-out"
+          : varianceIn
+            ? "in"
+            : varianceOut
+              ? "out"
+              : undefined;
       parameters.push({
+        ...(isConst ? { const: true } : {}),
+        ...(variance === undefined ? {} : { variance }),
         name: parameter.value,
         constraint,
         defaultType,
-        start: parameter.start,
+        start: paramStart,
         end: end(),
       });
     } while (
@@ -899,6 +940,16 @@ function parseSource(
     if (specifierToken.kind !== "string")
       fail("import type requires a string literal module specifier");
     take();
+    if (eat(",") && at("{")) {
+      let braceDepth = 0;
+      do {
+        if (at("{")) braceDepth++;
+        else if (at("}")) braceDepth--;
+        else if (current().kind === "eof")
+          fail("unterminated import type attributes");
+        take();
+      } while (braceDepth > 0);
+    }
     expect(")");
     const parts: string[] = [];
     while (eat(".")) parts.push(name(false).value);
@@ -1224,6 +1275,15 @@ function parseSource(
           fail("expected property separator");
         continue;
       }
+      const accessor: "get" | "set" | undefined =
+        (at("get") || at("set")) &&
+        !["(", "<", ":", "?", ";", ",", "}"].includes(current(1).value)
+          ? take().value === "get"
+            ? "get"
+            : "set"
+          : undefined;
+      if (accessor !== undefined && readonly)
+        fail("readonly modifiers cannot appear on accessors", "SYNTAX_ERROR");
       const key = propertyName(true);
       const computed = key.keyExpression;
       const receiver =
@@ -1241,6 +1301,43 @@ function parseSource(
           computed,
           "computed-property-names",
         );
+      if (accessor !== undefined) {
+        const params = parameters(true);
+        let annotation: TypeNode;
+        if (accessor === "get") {
+          annotation = eat(":")
+            ? returnTypeAnnotation()
+            : { kind: "named", name: "unknown", start: key.start, end: end() };
+        } else {
+          let valueParam: Parameter | undefined;
+          for (const p of params) {
+            if (p === undefined) continue;
+            if (p.kind === "pattern-parameter" || p.name !== "this") {
+              valueParam = p;
+              break;
+            }
+          }
+          annotation = valueParam?.type ?? {
+            kind: "named",
+            name: "unknown",
+            start: key.start,
+            end: end(),
+          };
+        }
+        properties.push({
+          name: hasInstance ? "[Symbol.hasInstance]" : key.value,
+          ...(hasInstance ? { hasInstanceSymbol: true } : {}),
+          accessor,
+          ...(key.computed ? { computed: true } : {}),
+          readonly: accessor === "get",
+          type: annotation,
+          start,
+          end: end(),
+        });
+        if (!eat(";") && !eat(",") && !at("}") && !current().lineBreakBefore)
+          fail("expected property separator");
+        continue;
+      }
       const optional = eat("?");
       const method = at("(") || at("<");
       let annotation: TypeNode;
@@ -1305,7 +1402,7 @@ function parseSource(
         : { construct: constructSignature }),
     };
   }
-  function returnTypeAnnotation(): TypeNode {
+  function returnTypeAnnotation(allowConditional: boolean = true): TypeNode {
     const begin = current().start;
     if (
       at("asserts") &&
@@ -1319,7 +1416,7 @@ function parseSource(
     ) {
       take();
       const param = at("this") ? take() : name(false);
-      const narrowed = eat("is") ? type() : undefined;
+      const narrowed = eat("is") ? type(allowConditional) : undefined;
       return {
         kind: "type-predicate",
         asserts: true,
@@ -1336,7 +1433,7 @@ function parseSource(
     ) {
       const param = take();
       expect("is");
-      const narrowed = type();
+      const narrowed = type(allowConditional);
       return {
         kind: "type-predicate",
         parameter: param.value,
@@ -1345,7 +1442,7 @@ function parseSource(
         end: end(),
       };
     }
-    return type();
+    return type(allowConditional);
   }
   function isMappedTypeStart(): boolean {
     let offset = 0;
@@ -1395,7 +1492,7 @@ function parseSource(
       end: end(),
     };
   }
-  function type(): TypeNode {
+  function type(allowConditional: boolean = true): TypeNode {
     typescriptSyntax();
     enter();
     try {
@@ -1433,44 +1530,136 @@ function parseSource(
           if (
             token.kind === "string" ||
             token.kind === "number" ||
+            token.kind === "bigint" ||
+            token.kind === "template" ||
             at("true") ||
             at("false") ||
             at("-")
           ) {
             take();
-            let value: string | number | boolean;
-            if (token.kind === "punctuation" && token.value === "-") {
+            if (token.kind === "template") {
+              if (token.invalidEscape === true)
+                fail("invalid template escape", "SYNTAX_ERROR", token);
+              node = {
+                kind: "literal",
+                value: token.value,
+                start: token.start,
+                end: token.end,
+              };
+            } else if (token.kind === "bigint") {
+              node = {
+                kind: "bigint-literal",
+                value: bigintLiteralValue(token.value),
+                start: token.start,
+                end: token.end,
+              };
+            } else if (token.kind === "punctuation" && token.value === "-") {
               const numeric = current();
-              if (numeric.kind !== "number")
-                fail("negative literal type requires a number");
-              take();
-              value = -Number(numeric.value.split("_").join(""));
-            } else
-              value =
+              if (numeric.kind === "bigint") {
+                take();
+                const value = bigintLiteralValue(numeric.value);
+                node = {
+                  kind: "bigint-literal",
+                  value: value === "0" ? "0" : "-" + value,
+                  start: token.start,
+                  end: end(),
+                };
+              } else {
+                if (numeric.kind !== "number")
+                  fail("negative literal type requires a number");
+                take();
+                node = {
+                  kind: "literal",
+                  value: -Number(numeric.value.split("_").join("")),
+                  start: token.start,
+                  end: end(),
+                };
+              }
+            } else {
+              const value: string | number | boolean =
                 token.kind === "string"
                   ? token.value
                   : token.kind === "number"
                     ? Number(token.value.split("_").join(""))
                     : token.value === "true";
-            node = { kind: "literal", value, start: token.start, end: end() };
+              node = { kind: "literal", value, start: token.start, end: end() };
+            }
+          } else if (token.kind === "template-head") {
+            take();
+            if (token.invalidEscape === true)
+              fail("invalid template escape", "SYNTAX_ERROR", token);
+            const templateParts: string[] = [token.value];
+            const templateTypes: TypeNode[] = [];
+            for (;;) {
+              templateTypes.push(type());
+              const segment = take();
+              if (
+                segment.kind !== "template-middle" &&
+                segment.kind !== "template-tail"
+              )
+                fail(
+                  "expected template type continuation",
+                  "SYNTAX_ERROR",
+                  segment,
+                );
+              if (segment.invalidEscape === true)
+                fail("invalid template escape", "SYNTAX_ERROR", segment);
+              templateParts.push(segment.value);
+              if (segment.kind === "template-tail") break;
+            }
+            node = {
+              kind: "template-literal",
+              parts: templateParts,
+              types: templateTypes,
+              start: token.start,
+              end: end(),
+            };
+          } else if (
+            at("infer") &&
+            !current(1).lineBreakBefore &&
+            current(1).kind === "identifier" &&
+            !at(".", 1) &&
+            !at("<", 1) &&
+            !at("[", 1)
+          ) {
+            take();
+            const inferred = name();
+            const constraint = eat("extends") ? type(false) : undefined;
+            node = {
+              kind: "infer",
+              name: inferred.value,
+              ...(constraint === undefined ? {} : { constraint }),
+              start: token.start,
+              end: end(),
+            };
           } else if (eat("[")) {
             const elements: TypeNode[] = [];
+            let variadic = false;
             while (!at("]")) {
-              eat("...");
+              if (eat("...")) variadic = true;
               if (
                 current().kind === "identifier" &&
                 (at(":", 1) || (at("?", 1) && at(":", 2)))
               ) {
                 take();
-                eat("?");
+                if (eat("?")) variadic = true;
                 expect(":");
               }
               elements.push(type());
-              if (at("?") && (at(",", 1) || at("]", 1))) take();
+              if (at("?") && (at(",", 1) || at("]", 1))) {
+                take();
+                variadic = true;
+              }
               if (!eat(",")) break;
             }
             expect("]");
-            node = { kind: "tuple", elements, start: token.start, end: end() };
+            node = {
+              kind: "tuple",
+              elements,
+              ...(variadic ? { variadic: true } : {}),
+              start: token.start,
+              end: end(),
+            };
           } else if (eat("{"))
             node = isMappedTypeStart()
               ? parseMappedType(token.start)
@@ -1480,7 +1669,12 @@ function parseSource(
                   start: token.start,
                   end: end(),
                 };
-          else if (eat("new")) {
+          else if (
+            at("new") ||
+            (at("abstract") && at("new", 1) && !current(1).lineBreakBefore)
+          ) {
+            const isAbstract = eat("abstract");
+            expect("new");
             if (
               members.length !== 0 ||
               leading ||
@@ -1500,7 +1694,14 @@ function parseSource(
             node = {
               kind: "object",
               properties: [],
-              construct: functionType(params, type(), token.start, generics),
+              construct: functionType(
+                params,
+                type(allowConditional),
+                token.start,
+                generics,
+                undefined,
+                isAbstract,
+              ),
               start: token.start,
               end: end(),
             };
@@ -1518,7 +1719,7 @@ function parseSource(
               expect("=>");
               node = functionType(
                 params,
-                returnTypeAnnotation(),
+                returnTypeAnnotation(allowConditional),
                 token.start,
                 generics,
               );
@@ -1584,9 +1785,27 @@ function parseSource(
       } while (eat("|"));
       const first = members[0];
       if (first === undefined) throw "type invariant";
-      return members.length === 1 && !leading
-        ? first
-        : { kind: "union", members, start: begin, end: end() };
+      const result: TypeNode =
+        members.length === 1 && !leading
+          ? first
+          : { kind: "union", members, start: begin, end: end() };
+      if (allowConditional && eat("extends")) {
+        const extendsType = type(false);
+        expect("?");
+        const trueType = type(true);
+        expect(":");
+        const falseType = type(true);
+        return {
+          kind: "conditional",
+          check: result,
+          extendsType,
+          trueType,
+          falseType,
+          start: begin,
+          end: falseType.end,
+        };
+      }
+      return result;
     } finally {
       depth--;
     }
@@ -2188,47 +2407,110 @@ function parseSource(
     }
     return { ...body, statements };
   }
-  /** Ambient (`declare`) declarations describe types only: skip them,
-   * including their bodies, leaving no runtime statement. */
-  function ambientDeclaration(begin: number): Statement {
-    typescriptSyntax();
-    let depth = 0;
-    for (;;) {
+  /** Ambient (`declare`) declarations describe types only: parse and discard
+   * them, leaving no runtime statement. */
+  function skipBalancedBraces(): void {
+    expect("{");
+    let braceDepth = 1;
+    while (braceDepth > 0) {
       const token = current();
       if (token.kind === "eof") fail("unterminated ambient declaration");
-      if (depth === 0 && token.value === ";") {
-        take();
-        break;
-      }
-      if (
-        depth === 0 &&
-        token.lineBreakBefore &&
-        token.start > begin &&
-        token.value !== "{" &&
-        previousValue() !== "," &&
-        previousValue() !== ":" &&
-        previousValue() !== "=>" &&
-        previousValue() !== "|" &&
-        previousValue() !== "&" &&
-        previousValue() !== "("
-      )
-        break;
       take();
-      if (token.value === "{" || token.value === "(" || token.value === "[")
-        depth++;
-      else if (
-        token.value === "}" ||
-        token.value === ")" ||
-        token.value === "]"
-      ) {
-        depth--;
-        if (depth === 0 && token.value === "}") {
-          eat(";");
-          break;
-        }
-      }
+      if (token.value === "{") braceDepth++;
+      else if (token.value === "}") braceDepth--;
     }
-    return { kind: "empty", start: begin, end: end() };
+    eat(";");
+  }
+  function ambientDeclaration(begin: number): Statement {
+    typescriptSyntax();
+    expect("declare");
+    if ((at("const") && !at("enum", 1)) || at("let") || at("var")) {
+      const modeToken = take();
+      const mode: "const" | "let" | "var" =
+        modeToken.value === "const"
+          ? "const"
+          : modeToken.value === "var"
+            ? "var"
+            : "let";
+      do {
+        variableBinding(mode, true, true);
+      } while (eat(","));
+      semi();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    if (at("type") && current(1).kind === "identifier") {
+      take();
+      name();
+      typeParameters(false);
+      expect("=");
+      type();
+      semi();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    if (at("interface")) {
+      take();
+      name();
+      typeParameters(false);
+      if (eat("extends"))
+        do {
+          typeReference();
+        } while (eat(","));
+      expect("{");
+      propertiesBody();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    if (at("function") || (at("async") && at("function", 1))) {
+      eat("async");
+      expect("function");
+      name(false);
+      typeParameters();
+      parameters(false, true, false);
+      if (eat(":")) returnTypeAnnotation();
+      semi();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    if (at("class") || (at("abstract") && at("class", 1))) {
+      eat("abstract");
+      expect("class");
+      name(false);
+      typeParameters(false);
+      if (eat("extends")) typeReference();
+      if (eat("implements"))
+        do {
+          typeReference();
+        } while (eat(","));
+      skipBalancedBraces();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    if (at("enum") || (at("const") && at("enum", 1))) {
+      eat("const");
+      expect("enum");
+      name(false);
+      skipBalancedBraces();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    if (at("global")) {
+      take();
+      skipBalancedBraces();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    if (at("namespace") || at("module")) {
+      const kw = take();
+      if (kw.value === "module" && current().kind === "string") {
+        take();
+        if (!at("{")) {
+          semi();
+          return { kind: "empty", start: begin, end: end() };
+        }
+        skipBalancedBraces();
+        return { kind: "empty", start: begin, end: end() };
+      }
+      name(false);
+      while (eat(".")) name(false);
+      skipBalancedBraces();
+      return { kind: "empty", start: begin, end: end() };
+    }
+    fail("unsupported ambient declaration", "UNSUPPORTED_SYNTAX");
   }
   /** `enum E { A, B = 2, C = "c" }` (and `const enum`, emitted as a runtime
    * object in isolatedModules/preserveConstEnums style) matching TypeScript
@@ -2832,8 +3114,8 @@ function parseSource(
   }
   // Recognize actual types, not merely a later closing angle in an expression.
   // Type parsing may split shift tokens; speculative reads must undo those edits.
-  function typeArgumentCall(): boolean {
-    if (language === "javascript" || !at("<")) return false;
+  function typeArgumentKind(): "none" | "call" | "template" | "instantiation" {
+    if (language === "javascript" || !at("<")) return "none";
     const savedIndex = index,
       savedFailure = failure,
       savedSplits = splits.length,
@@ -2845,14 +3127,58 @@ function parseSource(
         type();
       } while (eat(",") && !at(">"));
       typeClose();
-      return (
-        at("(") ||
-        (current().lineBreakBefore &&
-          !["<", ">", "+", "-"].includes(current().value))
-      );
+      if (at("(")) return "call";
+      if (current().kind === "template" || current().kind === "template-head")
+        return "template";
+      const next = current();
+      if (
+        next.kind === "eof" ||
+        at(";") ||
+        at(",") ||
+        at(")") ||
+        at("]") ||
+        at("}") ||
+        at(":") ||
+        at("?") ||
+        at(".") ||
+        at("?.") ||
+        at("??") ||
+        at("&&") ||
+        at("||") ||
+        at("==") ||
+        at("===") ||
+        at("!=") ||
+        at("!==") ||
+        at("instanceof") ||
+        at("in") ||
+        (!next.lineBreakBefore && (at("as") || at("satisfies"))) ||
+        (next.lineBreakBefore &&
+          ![
+            "<",
+            ">",
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "**",
+            "&",
+            "|",
+            "^",
+            "<<",
+            ">>",
+            ">>>",
+            "!",
+            "~",
+            "(",
+            "[",
+          ].includes(next.value))
+      )
+        return "instantiation";
+      return "none";
     } catch (error) {
       if (error !== abort || failure?.code === "LIMIT") throw error;
-      return false;
+      return "none";
     } finally {
       popMark(savedIndex);
       index = savedIndex;
@@ -3002,8 +3328,10 @@ function parseSource(
         };
       }
       if (min <= 2) {
-        if (language === "typescript" && at("<"))
-          return arrow(conditionalConsequent, allowIn);
+        if (language === "typescript" && at("<")) {
+          const parsed = annotatedArrow(conditionalConsequent, allowIn, false);
+          if (parsed !== undefined) return parsed;
+        }
         if (at("async") && !current(1).lineBreakBefore) {
           if (current(1).kind === "identifier" && at("=>", 2))
             return arrow(conditionalConsequent, allowIn, true);
@@ -3247,7 +3575,8 @@ function parseSource(
           typeArguments: TypeNode[] = [];
         if (callee.kind === "unary" || callee.kind === "update")
           fail("invalid constructor expression");
-        if (language === "typescript" && eat("<")) {
+        if (language === "typescript" && typeArgumentKind() !== "none") {
+          expect("<");
           do {
             typeArguments.push(type());
           } while (eat(",") && !at(">"));
@@ -3294,6 +3623,28 @@ function parseSource(
           kind: "unary",
           operator: token.value,
           operand,
+          start: token.start,
+          end: operand.end,
+        };
+      } else if (language === "typescript" && token.value === "<") {
+        typescriptSyntax();
+        let assertion: TypeNode;
+        if (at("const") && at(">", 1)) {
+          const constToken = take();
+          assertion = {
+            kind: "named",
+            name: "unknown",
+            start: constToken.start,
+            end: constToken.end,
+          };
+        } else assertion = type();
+        typeClose();
+        const operand = expression(14);
+        left = {
+          kind: "satisfies",
+          assertion: "as",
+          expression: operand,
+          type: assertion,
           start: token.start,
           end: operand.end,
         };
@@ -3476,7 +3827,7 @@ function parseSource(
           };
           continue;
         }
-        if (!allowCalls && typeArgumentCall()) break;
+        if (!allowCalls && typeArgumentKind() !== "none") break;
         if (at("satisfies")) {
           if (current().lineBreakBefore) fail("line break before satisfies");
           if (min > 9) break;
@@ -3542,7 +3893,8 @@ function parseSource(
         const optional = eat("?.");
         if (optional && !allowCalls)
           fail("optional chain cannot be a constructor target");
-        if (at("(") || typeArgumentCall()) {
+        const typeArgKind = typeArgumentKind();
+        if (at("(") || typeArgKind === "call") {
           if (!allowCalls) break;
           const typeArguments: TypeNode[] = [];
           if (eat("<")) {
@@ -3558,6 +3910,35 @@ function parseSource(
             typeArguments,
             callee: left,
             arguments: args,
+            start: left.start,
+            end: end(),
+          };
+          continue;
+        }
+        if (
+          !optional &&
+          (typeArgKind === "instantiation" ||
+            (allowCalls && typeArgKind === "template"))
+        ) {
+          typescriptSyntax();
+          const argStart = current().start;
+          expect("<");
+          const typeArguments: TypeNode[] = [];
+          do {
+            typeArguments.push(type());
+          } while (eat(",") && !at(">"));
+          typeClose();
+          left = {
+            kind: "satisfies",
+            assertion: "instantiation",
+            typeArguments,
+            expression: left,
+            type: {
+              kind: "named",
+              name: "unknown",
+              start: argStart,
+              end: end(),
+            },
             start: left.start,
             end: end(),
           };
@@ -3748,6 +4129,364 @@ function parseSource(
     }
     expect("}");
     return attributes;
+  }
+  function importEqualsDeclaration(
+    begin: number,
+    exported: boolean,
+  ): Statement {
+    typescriptSyntax();
+    expect("import");
+    const typeOnly =
+      at("type") && current(1).kind === "identifier" && at("=", 2);
+    if (typeOnly) take();
+    const local = typeOnly ? name() : bindingName();
+    expect("=");
+    if (at("require") && at("(", 1))
+      fail(
+        "CommonJS 'import x = require(...)' is not supported in ESM; use 'import ... from \"...\"' instead",
+        "UNSUPPORTED_SYNTAX",
+      );
+    const first = name(false);
+    const parts: string[] = [first.value];
+    while (eat(".")) parts.push(name(false).value);
+    semi();
+    return {
+      kind: "import-equals",
+      exported,
+      local: local.value,
+      parts,
+      start: begin,
+      end: end(),
+    };
+  }
+  function isImportEqualsStart(): boolean {
+    return (
+      language !== "javascript" &&
+      at("import") &&
+      ((current(1).kind === "identifier" && at("=", 2)) ||
+        (at("type", 1) && current(2).kind === "identifier" && at("=", 3)))
+    );
+  }
+  function isNamespaceStart(): boolean {
+    if (
+      language === "javascript" ||
+      (!at("namespace") && !at("module")) ||
+      current(1).lineBreakBefore ||
+      current(1).kind !== "identifier"
+    )
+      return false;
+    let offset = 2;
+    while (at(".", offset) && current(offset + 1).kind === "identifier")
+      offset += 2;
+    return at("{", offset);
+  }
+  function namespaceDeclaration(begin: number, exported: boolean): Statement {
+    typescriptSyntax();
+    take();
+    const first = bindingName();
+    const names: string[] = [first.value];
+    const starts: number[] = [begin];
+    while (eat(".")) {
+      const part = name(false);
+      names.push(part.value);
+      starts.push(part.start);
+    }
+    expect("{");
+    const body: Statement[] = [];
+    namespaceDepth++;
+    try {
+      while (!at("}")) {
+        if (current().kind === "eof") fail("unterminated namespace");
+        listStatement(body, statement(false));
+      }
+    } finally {
+      namespaceDepth--;
+    }
+    expect("}");
+    const endPos = end();
+    const lastIndex = names.length - 1;
+    let inner: Statement = {
+      kind: "namespace",
+      name: names[lastIndex] ?? "",
+      exported: names.length === 1 ? exported : true,
+      body,
+      start: starts[lastIndex] ?? begin,
+      end: endPos,
+    };
+    for (let i = names.length - 2; i >= 0; i--) {
+      const outerName = names[i];
+      if (outerName === undefined) throw "namespace name invariant";
+      inner = {
+        kind: "namespace",
+        name: outerName,
+        exported: i === 0 ? exported : true,
+        body: [inner],
+        start: starts[i] ?? begin,
+        end: endPos,
+      };
+    }
+    return inner;
+  }
+  function exportDefaultFunction(
+    begin: number,
+    start: number,
+    asynchronous: boolean,
+  ): Statement {
+    if (asynchronous) take();
+    expect("function");
+    if (language === "javascript") {
+      const value = functionExpression(start, false, false, asynchronous);
+      return {
+        kind: "export-default",
+        declaration: true,
+        value,
+        start: begin,
+        end: end(),
+      };
+    }
+    let overloads: Span[] | undefined;
+    let expectedName: string | undefined;
+    let hasExpectedName = false;
+    let currentBegin = begin;
+    let currentStart = start;
+    let currentAsync = asynchronous;
+    for (;;) {
+      const generator = eat("*");
+      const previousAwaitContext = awaitContext,
+        previousYieldContext = yieldContext,
+        previousYieldAllowed = yieldAllowed,
+        previousStaticAwait = staticAwait,
+        previousStrict = strict,
+        previousSuper = superProperty,
+        previousSuperCall = superCall,
+        previousNewTarget = newTargetAllowed;
+      awaitContext = currentAsync ? 1 : 0;
+      yieldContext = generator;
+      yieldAllowed = false;
+      staticAwait = false;
+      const functionName =
+        current().kind === "identifier" ? bindingName() : undefined;
+      if (hasExpectedName && functionName?.value !== expectedName)
+        fail(
+          "Function implementation is missing or not immediately following the declaration.",
+          "SYNTAX_ERROR",
+          functionName,
+        );
+      const generics = typeParameters();
+      newTargetAllowed = true;
+      superProperty = false;
+      superCall = false;
+      strict = functionStrict();
+      if (
+        functionName !== undefined &&
+        (reservedName(functionName.value) ||
+          restrictedIdentifier(functionName.value))
+      )
+        fail("invalid strict function name", "SYNTAX_ERROR", functionName);
+      const params = parameters(false, true, false);
+      const returnType = eat(":") ? returnTypeAnnotation() : undefined;
+      if (at("{")) {
+        const previousLoops = loops,
+          previousLabels = labels,
+          previousSwitches = switches;
+        loops = 0;
+        switches = 0;
+        labels = [];
+        functions++;
+        yieldAllowed = generator;
+        awaitContext = currentAsync ? 2 : 0;
+        try {
+          const body = requiredBlock();
+          functionDirectives(params, body);
+          const value: Expression = {
+            kind: "function-expression",
+            ...genericSyntax(generics),
+            generator,
+            async: currentAsync,
+            ...(functionName === undefined ? {} : { name: functionName.value }),
+            strict,
+            ...functionParameters(params),
+            returnType,
+            body,
+            start: currentStart,
+            end: end(),
+          };
+          return {
+            kind: "export-default",
+            declaration: true,
+            ...(overloads === undefined ? {} : { overloads }),
+            value,
+            start: currentBegin,
+            end: end(),
+          };
+        } finally {
+          awaitContext = previousAwaitContext;
+          yieldContext = previousYieldContext;
+          yieldAllowed = previousYieldAllowed;
+          strict = previousStrict;
+          superProperty = previousSuper;
+          superCall = previousSuperCall;
+          newTargetAllowed = previousNewTarget;
+          staticAwait = previousStaticAwait;
+          functions--;
+          loops = previousLoops;
+          switches = previousSwitches;
+          labels = previousLabels;
+        }
+      }
+      awaitContext = previousAwaitContext;
+      yieldContext = previousYieldContext;
+      yieldAllowed = previousYieldAllowed;
+      strict = previousStrict;
+      superProperty = previousSuper;
+      superCall = previousSuperCall;
+      newTargetAllowed = previousNewTarget;
+      staticAwait = previousStaticAwait;
+      typescriptSyntax();
+      semi();
+      if (overloads === undefined) {
+        overloads = [];
+        expectedName = functionName?.value;
+        hasExpectedName = true;
+      }
+      overloads.push({ start: currentBegin, end: end() });
+      currentBegin = current().start;
+      if (!eat("export") || !eat("default"))
+        fail(
+          "Function implementation is missing or not immediately following the declaration.",
+          "SYNTAX_ERROR",
+        );
+      currentStart = current().start;
+      currentAsync =
+        at("async") && at("function", 1) && !current(1).lineBreakBefore;
+      if (currentAsync) take();
+      if (!eat("function"))
+        fail(
+          "Function implementation is missing or not immediately following the declaration.",
+          "SYNTAX_ERROR",
+        );
+    }
+  }
+  function functionDeclaration(
+    begin: number,
+    exported: boolean,
+    functionStart: number,
+    asyncFunction: boolean,
+  ): Statement {
+    let overloads: Span[] | undefined;
+    let expectedName: string | undefined;
+    let currentBegin = begin;
+    let currentFunctionStart = functionStart;
+    let currentAsync = asyncFunction;
+    for (;;) {
+      const generator = eat("*");
+      const id = bindingName();
+      if (expectedName !== undefined && id.value !== expectedName)
+        fail(
+          "Function implementation is missing or not immediately following the declaration.",
+          "SYNTAX_ERROR",
+          id,
+        );
+      const generics = typeParameters();
+      const previousStrict = strict;
+      const previousSuper = superProperty;
+      const previousSuperCall = superCall;
+      const previousNewTarget = newTargetAllowed;
+      const previousStaticAwait = staticAwait;
+      const previousAwaitContext = awaitContext,
+        previousYieldContext = yieldContext,
+        previousYieldAllowed = yieldAllowed;
+      staticAwait = false;
+      newTargetAllowed = true;
+      superProperty = false;
+      superCall = false;
+      strict = functionStrict();
+      const bodyStrict = strict;
+      if (reservedName(id.value) || restrictedIdentifier(id.value))
+        fail("invalid strict function name", "SYNTAX_ERROR", id);
+      awaitContext = currentAsync ? 1 : 0;
+      yieldContext = generator;
+      yieldAllowed = false;
+      const params = parameters(false, true, false);
+      const returnType = eat(":") ? returnTypeAnnotation() : undefined;
+      if (at("{")) {
+        const previousLoops = loops,
+          previousLabels = labels,
+          previousSwitches = switches;
+        loops = 0;
+        switches = 0;
+        labels = [];
+        functions++;
+        let body: Statement;
+        yieldAllowed = generator;
+        awaitContext = currentAsync ? 2 : 0;
+        try {
+          body = statement(false);
+        } finally {
+          awaitContext = previousAwaitContext;
+          yieldContext = previousYieldContext;
+          yieldAllowed = previousYieldAllowed;
+          strict = previousStrict;
+          superProperty = previousSuper;
+          superCall = previousSuperCall;
+          newTargetAllowed = previousNewTarget;
+          staticAwait = previousStaticAwait;
+          functions--;
+          loops = previousLoops;
+          switches = previousSwitches;
+          labels = previousLabels;
+        }
+        if (body.kind !== "block") throw "function block invariant";
+        functionDirectives(params, body);
+        return {
+          kind: "function",
+          generator,
+          async: currentAsync,
+          strict: bodyStrict,
+          typeParameters: generics,
+          ...(overloads === undefined ? {} : { overloads }),
+          name: id.value,
+          ...functionParameters(params),
+          returnType,
+          body,
+          exported,
+          sourceStart: exported ? currentFunctionStart : undefined,
+          start: currentBegin,
+          end: end(),
+        };
+      }
+      awaitContext = previousAwaitContext;
+      yieldContext = previousYieldContext;
+      yieldAllowed = previousYieldAllowed;
+      strict = previousStrict;
+      superProperty = previousSuper;
+      superCall = previousSuperCall;
+      newTargetAllowed = previousNewTarget;
+      staticAwait = previousStaticAwait;
+      if (language === "javascript") fail("expected function body");
+      typescriptSyntax();
+      semi();
+      if (overloads === undefined) {
+        overloads = [];
+        expectedName = id.value;
+      }
+      overloads.push({ start: currentBegin, end: end() });
+      currentBegin = current().start;
+      if (exported && !eat("export"))
+        fail(
+          "Function implementation is missing or not immediately following the declaration.",
+          "SYNTAX_ERROR",
+        );
+      currentFunctionStart = current().start;
+      currentAsync =
+        at("async") && at("function", 1) && !current(1).lineBreakBefore;
+      if (currentAsync) take();
+      if (!eat("function"))
+        fail(
+          "Function implementation is missing or not immediately following the declaration.",
+          "SYNTAX_ERROR",
+        );
+    }
   }
   function importDeclaration(): Statement {
     const begin = expect("import").start;
@@ -4039,17 +4778,40 @@ function parseSource(
         return ambientDeclaration(begin);
       }
       if (at("import") && !at("(", 1) && !at(".", 1)) {
+        if (isImportEqualsStart()) {
+          if (!top && namespaceDepth === 0)
+            fail(
+              "import alias declarations must be top-level or in a namespace",
+            );
+          return importEqualsDeclaration(begin, false);
+        }
         if (goal !== "module")
           fail("import declarations require module source", "SYNTAX_ERROR");
         if (!top) fail("imports must be top-level");
         return importDeclaration();
       }
       if (eat("export")) {
-        if (goal !== "module")
+        if (goal !== "module" && namespaceDepth === 0)
           fail("export declarations require module source", "SYNTAX_ERROR");
-        if (!top) fail("exports must be top-level");
+        if (!top && namespaceDepth === 0) fail("exports must be top-level");
         exported = true;
+        if (language !== "javascript" && at("="))
+          fail(
+            "CommonJS 'export =' is not supported in ESM; use 'export default' or named exports instead",
+            "UNSUPPORTED_SYNTAX",
+          );
+        if (language !== "javascript" && at("as") && at("namespace", 1))
+          fail(
+            "UMD 'export as namespace' is not supported in ESM; use standard ES module exports instead",
+            "UNSUPPORTED_SYNTAX",
+          );
+        if (isImportEqualsStart()) return importEqualsDeclaration(begin, true);
         if (eat("default")) {
+          if (namespaceDepth > 0)
+            fail(
+              "default exports are not allowed in a namespace",
+              "SYNTAX_ERROR",
+            );
           const start = current().start;
           const asynchronous =
             at("async") && at("function", 1) && !current(1).lineBreakBefore;
@@ -4070,9 +4832,7 @@ function parseSource(
             );
             value = { kind: "class-expression", definition, start, end: end() };
           } else if (asynchronous || at("function")) {
-            if (asynchronous) take();
-            expect("function");
-            value = functionExpression(start, false, false, asynchronous);
+            return exportDefaultFunction(begin, start, asynchronous);
           } else {
             declaration = false;
             value = expression(1);
@@ -4086,8 +4846,14 @@ function parseSource(
             end: end(),
           };
         }
-        if (at("{") || at("*") || (at("type") && (at("{", 1) || at("*", 1))))
+        if (at("{") || at("*") || (at("type") && (at("{", 1) || at("*", 1)))) {
+          if (namespaceDepth > 0)
+            fail(
+              "export lists and re-exports are not allowed in a namespace",
+              "SYNTAX_ERROR",
+            );
           return exportDeclaration(begin);
+        }
         if (at("declare") && language !== "javascript")
           return ambientDeclaration(begin);
         if (
@@ -4097,6 +4863,7 @@ function parseSource(
           !(language !== "javascript" && at("abstract") && at("class", 1)) &&
           !(language !== "javascript" && at("enum")) &&
           !(language !== "javascript" && at("const") && at("enum", 1)) &&
+          !isNamespaceStart() &&
           !at("const") &&
           !at("let") &&
           !at("var") &&
@@ -4107,6 +4874,10 @@ function parseSource(
             "invalid or unsupported export form",
             language === "javascript" ? "SYNTAX_ERROR" : "UNSUPPORTED_SYNTAX",
           );
+      }
+      if (isNamespaceStart()) {
+        if (!allowDeclaration) fail("namespace declaration requires a block");
+        return namespaceDeclaration(begin, exported);
       }
       if (
         at("type") &&
@@ -4298,74 +5069,12 @@ function parseSource(
           )
         )
           fail("function declaration requires a block");
-        const generator = eat("*");
-        const id = bindingName();
-        const generics = typeParameters();
-        const previousStrict = strict;
-        const previousSuper = superProperty;
-        const previousSuperCall = superCall;
-        const previousNewTarget = newTargetAllowed;
-        const previousStaticAwait = staticAwait;
-        const previousAwaitContext = awaitContext,
-          previousYieldContext = yieldContext,
-          previousYieldAllowed = yieldAllowed;
-        staticAwait = false;
-        newTargetAllowed = true;
-        superProperty = false;
-        superCall = false;
-        strict = functionStrict();
-        const bodyStrict = strict;
-        if (reservedName(id.value) || restrictedIdentifier(id.value))
-          fail("invalid strict function name", "SYNTAX_ERROR", id);
-        awaitContext = asyncFunction ? 1 : 0;
-        yieldContext = generator;
-        yieldAllowed = false;
-        const params = parameters(false, true, false);
-        const returnType = eat(":") ? returnTypeAnnotation() : undefined;
-        if (!at("{")) fail("expected function body");
-        const previousLoops = loops,
-          previousLabels = labels,
-          previousSwitches = switches;
-        loops = 0;
-        switches = 0;
-        labels = [];
-        functions++;
-        let body: Statement;
-        yieldAllowed = generator;
-        awaitContext = asyncFunction ? 2 : 0;
-        try {
-          body = statement(false);
-        } finally {
-          awaitContext = previousAwaitContext;
-          yieldContext = previousYieldContext;
-          yieldAllowed = previousYieldAllowed;
-          strict = previousStrict;
-          superProperty = previousSuper;
-          superCall = previousSuperCall;
-          newTargetAllowed = previousNewTarget;
-          staticAwait = previousStaticAwait;
-          functions--;
-          loops = previousLoops;
-          switches = previousSwitches;
-          labels = previousLabels;
-        }
-        if (body.kind !== "block") throw "function block invariant";
-        functionDirectives(params, body);
-        return {
-          kind: "function",
-          generator,
-          async: asyncFunction,
-          strict: bodyStrict,
-          typeParameters: generics,
-          name: id.value,
-          ...functionParameters(params),
-          returnType,
-          body,
+        return functionDeclaration(
+          begin,
           exported,
-          sourceStart: exported ? functionStart : undefined,
-          start: begin,
-          end: end(),
-        };
+          functionStart,
+          asyncFunction,
+        );
       }
       if (eat("try")) {
         const body = requiredBlock();

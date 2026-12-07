@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import ts from "typescript";
 import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import {
   cleanupNativeBinary,
@@ -398,3 +399,162 @@ for (const entry of cases)
   test(entry.title, () => {
     runNativeSuiteCase(sideEffectSuiteBinary(), [entry.name]);
   });
+
+const tsSyntaxAndTypesFixture = `
+// Function overloads (top-level & exported)
+function format(x: number): string;
+function format(x: string): string;
+function format(x: number | string): string {
+  return typeof x === "number" ? "n:" + x : "s:" + x;
+}
+export function double(x: number): number;
+export function double(x: string): string;
+export function double(x: number | string): number | string {
+  return typeof x === "number" ? x * 2 : x + x;
+}
+
+// Non-instantiated namespace (pure types, erased)
+namespace TypesOnly {
+  export interface Box { v: number }
+  export type Pair = [first: number, second?: string];
+}
+import BoxAlias = TypesOnly.Box;
+
+// Instantiated namespaces, dotted namespaces, module keyword, merging
+namespace Counter {
+  export let value = 0;
+  export function inc(step: number): number {
+    value += step;
+    return value;
+  }
+  export function snapshot(): { value: number } {
+    return { value };
+  }
+}
+namespace Counter {
+  export const offset = 3;
+}
+namespace Deep.Leaf {
+  export const factor = 4;
+}
+module LegacyMod {
+  export const bonus = 5;
+}
+function greet(name: string): string {
+  return greet.prefix + name;
+}
+namespace greet {
+  export const prefix = "hi-";
+}
+class Tagged {
+  id: number;
+  constructor(id: number) { this.id = id; }
+}
+namespace Tagged {
+  export const kind = "T";
+}
+enum Color { Red = 1, Blue = 2 }
+namespace Color {
+  export function describe(c: Color): string {
+    return Color[c] + ":" + c;
+  }
+}
+import factor = Deep.Leaf.factor;
+
+// Definite assignment, angle-bracket assertions, instantiation expressions
+let deferred!: number;
+function initDeferred(): void { deferred = 7; }
+initDeferred();
+const castNum = <number>(11 as unknown);
+function identity<const T>(x: T): T { return x; }
+const numId = identity<number>;
+
+// Full TS 6.0.3 type grammar in annotations only
+type Cond<X> = X extends string ? 1 : 2;
+type Elem<X> = X extends Array<infer E extends number> ? E : never;
+type Mapped<T> = { -readonly [K in keyof T as \`k_\${string & K}\`]-?: T[K] };
+type Tpl = \`v_\${number}\`;
+type Big = 1n | -1n;
+type AbsCtor = abstract new () => object;
+type ObjSig = { get x(): number; set x(v: number); (): void };
+interface Variance<in out T> { value: T }
+declare const ambientMulti: number
+  | string;
+function isStr(x: unknown): x is string { return typeof x === "string"; }
+function assertNum(x: unknown): asserts x is number {
+  if (typeof x !== "number") throw new Error("not number");
+}
+const arrowGuard = (x: unknown): x is number => typeof x === "number";
+
+const box: BoxAlias = { v: 1 };
+assertNum(castNum);
+const summary = [
+  format(1),
+  format("a"),
+  double(6),
+  double("x"),
+  Counter.inc(2),
+  Counter.snapshot().value,
+  Counter.offset,
+  factor,
+  LegacyMod.bonus,
+  greet("tint"),
+  new Tagged(9).id + Tagged.kind,
+  Color.describe(Color.Blue),
+  deferred,
+  castNum,
+  numId(13),
+  isStr("ok"),
+  arrowGuard(box.v),
+].join("|");
+console.log(summary);
+`;
+
+test("TS declaration syntax, namespaces, overloads, assertions, instantiation expressions, and type grammar match tsc 6.0.3 natively", () => {
+  const transpiled = ts.transpileModule(tsSyntaxAndTypesFixture, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+    },
+  });
+  assert.equal(transpiled.diagnostics?.length ?? 0, 0);
+  const directory = mkdtempSync(join(tmpdir(), "tint-ts-syntax-diff-"));
+  let nodeOutput = "";
+  try {
+    const file = join(directory, "fixture.mjs");
+    writeFileSync(file, transpiled.outputText);
+    const run = spawnSync(process.execPath, [file], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    nodeOutput = run.stdout.trim();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+  assert.equal(
+    nodeOutput,
+    "n:1|s:a|12|xx|2|2|3|4|5|hi-tint|9T|Blue:2|7|11|13|true|true",
+  );
+
+  const binary = prepareHostedFixture(
+    tsSyntaxAndTypesFixture,
+    "ts-syntax-and-types-diff",
+    [],
+    [],
+    [],
+    [],
+    {
+      managedBytes: 67108864,
+      allocationCapacity: 524288,
+    },
+  );
+  const results = runNativeSuiteCase(binary, [], {
+    cleanup: true,
+    expectedStatus: 0,
+    runs: 1,
+  });
+  for (const res of results) {
+    assert.equal(res.kind, "exited");
+    if (res.kind === "exited") {
+      assert.equal(res.stdout.trim(), nodeOutput);
+    }
+  }
+});

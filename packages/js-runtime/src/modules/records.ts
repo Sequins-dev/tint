@@ -15,6 +15,7 @@ import {
   type DeclarativeEnvironment,
 } from "../environments/records/index.ts";
 import { createRuntimeError, type ErrorRealm } from "../objects/errors.ts";
+import { builtinProperty } from "../objects/intrinsics.ts";
 import type { OrdinaryObject } from "../objects/operations.ts";
 import type { ScriptPropertyKey } from "../objects/symbols.ts";
 import type { ScriptExecutionContext } from "../objects/jobs.ts";
@@ -213,8 +214,15 @@ export function getModuleSource(
   const source = module.moduleSource;
   if (source !== undefined) return source;
   const active = module.realm.agent.activeContext;
-  throw createRuntimeError(
-    active === undefined ? module.realm : active.realm,
-    "syntax",
+  const targetRealm = active === undefined ? module.realm : active.realm;
+  const error = createRuntimeError(targetRealm, "syntax");
+  builtinProperty(
+    error,
+    "message",
+    "The requested module does not provide a module source",
+    true,
+    true,
+    targetRealm.objectHooks,
   );
+  throw error;
 }

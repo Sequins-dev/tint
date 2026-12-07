@@ -793,7 +793,37 @@ export function linkModules(
                 node,
               );
             case "this-type":
+            case "bigint-literal":
               return mark<TypeNode>({ ...node }, node);
+            case "template-literal":
+              return mark<TypeNode>(
+                {
+                  ...node,
+                  types: node.types.map((t) => type(t, parameters)),
+                },
+                node,
+              );
+            case "conditional":
+              return mark<TypeNode>(
+                {
+                  ...node,
+                  check: type(node.check, parameters),
+                  extendsType: type(node.extendsType, parameters),
+                  trueType: type(node.trueType, parameters),
+                  falseType: type(node.falseType, parameters),
+                },
+                node,
+              );
+            case "infer":
+              return mark<TypeNode>(
+                {
+                  ...node,
+                  ...(node.constraint === undefined
+                    ? {}
+                    : { constraint: type(node.constraint, parameters) }),
+                },
+                node,
+              );
             case "mapped": {
               const innerParameters = new Set<string>(parameters);
               innerParameters.add(node.parameter);
@@ -1161,6 +1191,13 @@ export function linkModules(
               return mark<Expression>(
                 {
                   ...node,
+                  ...(node.typeArguments === undefined
+                    ? {}
+                    : {
+                        typeArguments: node.typeArguments.map((t) =>
+                          type(t, noParameters),
+                        ),
+                      }),
                   expression: expression(node.expression),
                   type: type(node.type, noParameters),
                 },
@@ -1649,7 +1686,13 @@ export function linkModules(
             case "continue":
             case "debugger":
             case "empty":
+            case "import-equals":
               return mark<Statement>({ ...node }, node);
+            case "namespace":
+              return mark<Statement>(
+                { ...node, body: node.body.map(statement) },
+                node,
+              );
             case "export":
             case "import":
               return fail(source.id, node, "nested import is not supported");

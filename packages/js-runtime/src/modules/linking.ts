@@ -4,6 +4,7 @@ import {
   initializeBinding,
 } from "../environments/records/index.ts";
 import { createRuntimeError } from "../objects/errors.ts";
+import { builtinProperty } from "../objects/intrinsics.ts";
 import { runScriptContext } from "../objects/jobs.ts";
 import {
   loadedModule,
@@ -27,15 +28,42 @@ interface ImportBindingPlan {
   readonly resolution: ResolvedBinding;
   readonly sourceValue: unknown;
 }
-function syntaxFailure(module: ModuleRecord): ModuleLinkResult {
+function syntaxFailure(
+  module: ModuleRecord,
+  message: string,
+): ModuleLinkResult {
   const active = module.realm.agent.activeContext;
+  const targetRealm = active === undefined ? module.realm : active.realm;
+  const error = createRuntimeError(targetRealm, "syntax");
+  builtinProperty(
+    error,
+    "message",
+    message,
+    true,
+    true,
+    targetRealm.objectHooks,
+  );
   return {
     ok: false,
-    error: createRuntimeError(
-      active === undefined ? module.realm : active.realm,
-      "syntax",
-    ),
+    error,
   };
+}
+function missingExportMessage(
+  specifier: string,
+  name: string,
+  ambiguous: boolean,
+): string {
+  return ambiguous
+    ? "The requested module '" +
+        specifier +
+        "' contains conflicting star exports for name '" +
+        name +
+        "'"
+    : "The requested module '" +
+        specifier +
+        "' does not provide an export named '" +
+        name +
+        "'";
 }
 function initializeEnvironment(module: ModuleRecord): ModuleLinkResult {
   // A failed ancestor can leave this environment committed. Loaded identities
@@ -44,28 +72,47 @@ function initializeEnvironment(module: ModuleRecord): ModuleLinkResult {
   for (const entry of module.shape.indirectExports) {
     if (entry === undefined) throw "MODULE_SHAPE_INVARIANT";
     const resolved = resolveExport(module, entry.exportName);
-    if (resolved === undefined || typeof resolved === "string")
-      return syntaxFailure(module);
+    if (resolved === undefined || typeof resolved === "string") {
+      const specifier = module.shape.requests[entry.request]?.specifier ?? "";
+      const exportName = entry.importName ?? entry.exportName;
+      return syntaxFailure(
+        module,
+        missingExportMessage(specifier, exportName, resolved === "ambiguous"),
+      );
+    }
   }
   const imports: ImportBindingPlan[] = [];
   for (const entry of module.shape.imports) {
     if (entry === undefined) throw "MODULE_SHAPE_INVARIANT";
     const target = loadedModule(module, entry.request);
     let resolution: ResolvedBinding;
+    const importName = entry.importName;
     if (module.shape.requests[entry.request]?.phase === "source")
       resolution = { module: target, bindingName: undefined, source: true };
-    else if (entry.importName === undefined) {
+    else if (importName === undefined) {
       if (module.shape.requests[entry.request]?.phase === "defer")
         resolution = { module: target, bindingName: undefined, deferred: true };
       else resolution = { module: target, bindingName: undefined };
     } else {
-      const resolved = resolveExport(target, entry.importName);
-      if (resolved === undefined || typeof resolved === "string")
-        return syntaxFailure(module);
+      const resolved = resolveExport(target, importName);
+      if (resolved === undefined || typeof resolved === "string") {
+        const specifier = module.shape.requests[entry.request]?.specifier ?? "";
+        return syntaxFailure(
+          module,
+          missingExportMessage(specifier, importName, resolved === "ambiguous"),
+        );
+      }
       resolution = resolved;
     }
-    if (resolution.source && resolution.module.moduleSource === undefined)
-      return syntaxFailure(module);
+    if (resolution.source && resolution.module.moduleSource === undefined) {
+      const specifier = module.shape.requests[entry.request]?.specifier ?? "";
+      return syntaxFailure(
+        module,
+        "The requested module '" +
+          specifier +
+          "' does not provide a module source",
+      );
+    }
     const plan: ImportBindingPlan = {
       name: entry.localName,
       resolution,

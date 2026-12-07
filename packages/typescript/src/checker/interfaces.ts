@@ -213,6 +213,12 @@ export interface InterfaceFallback {
     | "type-predicate"
     | "unmodelled-type"
     | "type-limit"
+    | "conditional-type"
+    | "infer-type"
+    | "template-literal-type"
+    | "bigint-literal-type"
+    | "abstract-constructor-type"
+    | "accessor-signature"
     | DynamicPayloadRejection["capability"];
   readonly ownerKind: "class" | "module";
   readonly owner: Span;
@@ -702,6 +708,100 @@ export function resolveInterfaceTypes(
   }[] = [];
   const instances = createStringIndex<number>();
   let parameters = createStringIndex<number>();
+  let currentThisType: number | undefined = undefined;
+  const scopedThisTypes: {
+    readonly instance: number | undefined;
+    readonly start: number;
+    readonly end: number;
+  }[] = [];
+  const classThisElements = new Map<
+    number,
+    readonly { readonly name: string; readonly element: ClassElement }[]
+  >();
+  const interfaceThisProperties = new Map<
+    number,
+    readonly PropertySignature[]
+  >();
+  function typeContainsThis(node: TypeNode | undefined): boolean {
+    if (node === undefined) return false;
+    switch (node.kind) {
+      case "this-type":
+        return true;
+      case "literal":
+      case "bigint-literal":
+        return false;
+      case "named":
+      case "qualified-name":
+      case "type-query":
+      case "import-type":
+        return (
+          node.arguments !== undefined && node.arguments.some(typeContainsThis)
+        );
+      case "group":
+      case "type-operator":
+        return typeContainsThis(node.type);
+      case "array":
+        return typeContainsThis(node.element);
+      case "tuple":
+        return node.elements.some(typeContainsThis);
+      case "union":
+      case "intersection":
+        return node.members.some(typeContainsThis);
+      case "indexed-access":
+        return typeContainsThis(node.object) || typeContainsThis(node.index);
+      case "template-literal":
+        return node.types.some(typeContainsThis);
+      case "conditional":
+        return (
+          typeContainsThis(node.check) ||
+          typeContainsThis(node.extendsType) ||
+          typeContainsThis(node.trueType) ||
+          typeContainsThis(node.falseType)
+        );
+      case "infer":
+        return typeContainsThis(node.constraint);
+      case "mapped":
+        return (
+          typeContainsThis(node.constraint) ||
+          typeContainsThis(node.nameType) ||
+          typeContainsThis(node.type)
+        );
+      case "type-predicate":
+        return node.parameter === "this" || typeContainsThis(node.type);
+      case "object": {
+        const idxSig = node.indexSignature;
+        return (
+          typeContainsThis(node.call) ||
+          typeContainsThis(node.construct) ||
+          (idxSig !== undefined &&
+            (typeContainsThis(idxSig.keyType) ||
+              typeContainsThis(idxSig.valueType))) ||
+          node.properties.some(
+            (p) => p !== undefined && typeContainsThis(p.type),
+          )
+        );
+      }
+      case "function":
+        return (
+          typeContainsThis(node.returnType) ||
+          typeContainsThis(node.receiver) ||
+          typeContainsThis(node.instancePredicate) ||
+          node.parameters.some(
+            (p) => p !== undefined && typeContainsThis(p.type),
+          )
+        );
+    }
+  }
+  function elementContainsThis(element: ClassElement): boolean {
+    if (element.kind === "static-block") return false;
+    if (element.kind === "field") return typeContainsThis(element.type);
+    return (
+      typeContainsThis(element.returnType) ||
+      element.parameters.some(
+        (p) => p !== undefined && typeContainsThis(p.type),
+      )
+    );
+  }
   /** Whether a body class's statement or inner name is already declared. */
   function bodyClassCollides(node: TypeDeclaration): boolean {
     if (names.has(node.name) || declarations.has(node.name)) return true;
@@ -1020,7 +1120,9 @@ export function resolveInterfaceTypes(
     else names.set(name, reserved);
     pending.add(reserved);
     const outer = parameters;
+    const outerThis = currentThisType;
     parameters = createStringIndex<number>();
+    currentThisType = undefined;
     for (let i = 0; i < formals.length; i++) {
       const formal = formals[i],
         argument = effectiveArgs[i];
@@ -1046,22 +1148,26 @@ export function resolveInterfaceTypes(
             node,
           });
       }
-      id =
-        resolvedDeclaration.kind === "class"
-          ? classType(resolvedDeclaration.definition, reserved, effectiveArgs)
-          : resolvedDeclaration.kind === "type-alias"
-            ? resolve(resolvedDeclaration.type)
-            : object(
-                resolvedDeclaration.properties,
-                resolvedDeclaration,
-                resolvedDeclaration.bases,
-                resolvedDeclaration.call,
-                resolvedDeclaration.construct,
-                resolvedDeclaration.indexSignature,
-                true,
-              );
+      if (resolvedDeclaration.kind === "class") {
+        id = classType(resolvedDeclaration.definition, reserved, effectiveArgs);
+      } else if (resolvedDeclaration.kind === "type-alias") {
+        id = resolve(resolvedDeclaration.type);
+      } else {
+        currentThisType = reserved;
+        id = object(
+          resolvedDeclaration.properties,
+          resolvedDeclaration,
+          resolvedDeclaration.bases,
+          resolvedDeclaration.call,
+          resolvedDeclaration.construct,
+          resolvedDeclaration.indexSignature,
+          true,
+          reserved,
+        );
+      }
     } finally {
       parameters = outer;
+      currentThisType = outerThis;
     }
     if (id === reserved)
       fail(resolvedDeclaration, "INVALID_TYPE", "unproductive recursive alias");
@@ -1276,9 +1382,61 @@ export function resolveInterfaceTypes(
         inherited.add(property.name);
       }
     }
+    const ownThisElements: {
+      readonly name: string;
+      readonly element: ClassElement;
+    }[] = [];
+    if (base !== undefined) {
+      const baseThis =
+        classThisElements.get(canonical(base.instance)) ??
+        classThisElements.get(base.instance);
+      if (baseThis !== undefined && baseThis.length > 0) {
+        const savedThis = currentThisType;
+        currentThisType = instance;
+        try {
+          for (const entry of baseThis) {
+            if (entry === undefined) continue;
+            ownThisElements.push(entry);
+            const el = entry.element;
+            if (el.kind === "static-block") continue;
+            let reResolved: number | undefined;
+            if (el.kind === "field" && el.type !== undefined) {
+              reResolved = resolve(el.type);
+              if (el.optional === true && canonical(reResolved) !== 2)
+                reResolved = add(
+                  { kind: "union", members: [reResolved, 2] },
+                  el,
+                );
+            } else if (el.kind === "method" && el.returnType !== undefined) {
+              reResolved = methodSignature(
+                signature(el.parameters, resolve(el.returnType), instance, el),
+                el,
+              );
+            } else if (el.kind === "get" && el.returnType !== undefined) {
+              reResolved = resolve(el.returnType);
+            }
+            if (reResolved !== undefined) {
+              for (let idx = 0; idx < fields.length; idx++) {
+                const existing = fields[idx];
+                if (existing !== undefined && existing.name === entry.name) {
+                  fields[idx] = { ...existing, type: reResolved };
+                }
+              }
+            }
+          }
+        } finally {
+          currentThisType = savedThis;
+        }
+      }
+    }
     for (const member of definition.elements) {
       if (member === undefined) throw "class member invariant";
       if (member.kind === "static-block") {
+        scopedThisTypes.push({
+          instance: undefined,
+          start: member.start,
+          end: member.end,
+        });
         members.push({
           node: member,
           type: signature([], 5, constructor, member),
@@ -1286,6 +1444,11 @@ export function resolveInterfaceTypes(
         });
         continue;
       }
+      scopedThisTypes.push({
+        instance: member.static ? undefined : instance,
+        start: member.start,
+        end: member.end,
+      });
       if (member.ambient === "abstract") {
         if (definition.abstract !== true)
           fail(
@@ -1332,6 +1495,8 @@ export function resolveInterfaceTypes(
           isStatic = member.static;
         const receiver = isStatic ? constructor : instance;
         const outer = parameters;
+        const outerMemberThis = currentThisType;
+        currentThisType = isStatic ? undefined : instance;
         if (isStatic) {
           parameters = createStringIndex<number>();
           for (const parameter of definition.typeParameters) {
@@ -1469,6 +1634,7 @@ export function resolveInterfaceTypes(
           }
         } finally {
           parameters = outer;
+          currentThisType = outerMemberThis;
         }
         continue;
       }
@@ -1484,6 +1650,16 @@ export function resolveInterfaceTypes(
       const receiver = isStatic ? constructor : instance;
       const properties = isStatic ? statics : fields;
       const outer = parameters;
+      const outerMemberThis = currentThisType;
+      currentThisType = isStatic ? undefined : instance;
+      if (!isStatic && name !== "constructor") {
+        for (let idx = ownThisElements.length - 1; idx >= 0; idx--) {
+          if (ownThisElements[idx]?.name === name)
+            ownThisElements.splice(idx, 1);
+        }
+        if (elementContainsThis(member))
+          ownThisElements.push({ name, element: member });
+      }
       if (isStatic) {
         parameters = createStringIndex<number>();
         // Keep forbidden class parameters visible rather than falling through to
@@ -1591,6 +1767,7 @@ export function resolveInterfaceTypes(
           }
           members.push({ node: member, type: construct, receiver: instance });
           parameters = outer;
+          currentThisType = outerMemberThis;
           continue;
         }
         const result = member.returnType;
@@ -1623,6 +1800,7 @@ export function resolveInterfaceTypes(
           ? signature([], value, receiver, member)
           : signature(member.parameters, 5, receiver, member);
         parameters = outer;
+        currentThisType = outerMemberThis;
         let index = -1;
         for (let position = 0; position < properties.length; position++)
           if (properties[position]?.name === name) index = position;
@@ -1677,6 +1855,7 @@ export function resolveInterfaceTypes(
         continue;
       }
       parameters = outer;
+      currentThisType = outerMemberThis;
       const property: Property = {
         name,
         type,
@@ -1845,6 +2024,10 @@ export function resolveInterfaceTypes(
       },
       definition,
     );
+    if (ownThisElements.length !== 0) {
+      classThisElements.set(id, ownThisElements);
+      classThisElements.set(instance, ownThisElements);
+    }
     if (base !== undefined) {
       // Overrides must relate to the members they replace (TypeScript's
       // TS2415/TS2416). Methods relate bivariantly, as method syntax does,
@@ -2230,10 +2413,14 @@ export function resolveInterfaceTypes(
     constructSyntax: TypeNode | undefined = undefined,
     indexSyntax: IndexSignature | undefined = undefined,
     interfaceDeclaration: boolean = false,
+    interfaceThisType: number | undefined = undefined,
   ): number {
     const fields: Property[] = [],
       baseIds: number[] = [],
-      own = new Set<string>();
+      own = new Set<string>(),
+      accessorGetters = new Set<string>(),
+      accessorSetters = new Set<string>(),
+      thisProps: PropertySignature[] = [];
     let callSignature: number | undefined,
       constructSignature: number | undefined,
       stringIndex: StringIndex | undefined;
@@ -2267,17 +2454,82 @@ export function resolveInterfaceTypes(
           );
         stringIndex = inherited;
       }
+      const baseThis = interfaceThisProperties.get(id);
       for (const field of type.properties) {
         if (field === undefined) throw "missing inherited property";
-        if (!fields.some((p) => p !== undefined && p.name === field.name))
-          fields.push({ ...field });
+        if (!fields.some((p) => p !== undefined && p.name === field.name)) {
+          const polyProp =
+            interfaceThisType !== undefined && baseThis !== undefined
+              ? baseThis.find((p) => p !== undefined && p.name === field.name)
+              : undefined;
+          if (polyProp !== undefined) {
+            thisProps.push(polyProp);
+            const savedThis = currentThisType;
+            currentThisType = interfaceThisType;
+            try {
+              fields.push({
+                ...field,
+                type:
+                  polyProp.method === true
+                    ? methodSignature(resolve(polyProp.type), polyProp)
+                    : resolve(polyProp.type),
+              });
+            } finally {
+              currentThisType = savedThis;
+            }
+          } else fields.push({ ...field });
+        }
       }
     }
     for (const p of properties) {
       if (p === undefined) throw "missing property signature";
+      if (p.accessor !== undefined) {
+        const isGetter = p.accessor === "get";
+        const same = isGetter ? accessorGetters : accessorSetters;
+        const other = isGetter ? accessorSetters : accessorGetters;
+        if (same.has(p.name) || (own.has(p.name) && !other.has(p.name)))
+          fail(p, "INVALID_TYPE", "duplicate property: " + p.name);
+        same.add(p.name);
+        own.add(p.name);
+        const resolvedType = resolve(p.type);
+        const existingIndex = fields.findIndex(
+          (f) => f !== undefined && f.name === p.name,
+        );
+        if (other.has(p.name) && existingIndex >= 0) {
+          const existing = fields[existingIndex];
+          if (existing === undefined) throw "accessor property invariant";
+          if (canonical(existing.type) !== canonical(resolvedType))
+            unsupportedContract(
+              p,
+              "accessor-signature",
+              "object type getters and setters of different types are not typed yet",
+            );
+          fields[existingIndex] = { ...existing, readonly: false };
+        } else {
+          const field: Property = {
+            name: p.hasInstanceSymbol === true ? "@@hasInstance" : p.name,
+            ...(p.hasInstanceSymbol === true
+              ? { hasInstanceSymbol: true }
+              : {}),
+            type: resolvedType,
+            readonly: isGetter,
+          };
+          if (existingIndex < 0) fields.push(field);
+          else fields[existingIndex] = field;
+        }
+        if (interfaceThisType !== undefined && typeContainsThis(p.type))
+          thisProps.push(p);
+        continue;
+      }
       if (own.has(p.name))
         fail(p, "INVALID_TYPE", "duplicate property: " + p.name);
       own.add(p.name);
+      if (interfaceThisType !== undefined) {
+        for (let idx = thisProps.length - 1; idx >= 0; idx--) {
+          if (thisProps[idx]?.name === p.name) thisProps.splice(idx, 1);
+        }
+        if (typeContainsThis(p.type)) thisProps.push(p);
+      }
       const field: Property = {
           name: p.hasInstanceSymbol === true ? "@@hasInstance" : p.name,
           ...(p.hasInstanceSymbol === true ? { hasInstanceSymbol: true } : {}),
@@ -2295,6 +2547,14 @@ export function resolveInterfaceTypes(
         add({ kind: "union", members: [field.type, 2] }, p);
       if (index < 0) fields.push(field);
       else fields[index] = field;
+    }
+    for (const setterName of accessorSetters) {
+      if (!accessorGetters.has(setterName))
+        unsupportedContract(
+          node,
+          "accessor-signature",
+          "setter-only signatures are not typed yet: " + setterName,
+        );
     }
     if (callSyntax !== undefined) callSignature = resolve(callSyntax);
     if (constructSyntax !== undefined)
@@ -2327,6 +2587,7 @@ export function resolveInterfaceTypes(
       },
       node,
     );
+    if (thisProps.length !== 0) interfaceThisProperties.set(id, thisProps);
     for (const base of baseIds) {
       if (base === undefined) throw "missing resolved base";
       heritage.push({ derived: id, base, node });
@@ -2613,6 +2874,12 @@ export function resolveInterfaceTypes(
         case "indexed-access":
           return indexed(resolve(node.object), resolve(node.index), node);
         case "tuple": {
+          if (node.variadic === true)
+            unsupportedContract(
+              node,
+              "tuple-layout",
+              "variadic and optional tuple types are not implemented on the typed path",
+            );
           const key = node.elements[0],
             value = node.elements[1];
           if (
@@ -2685,6 +2952,12 @@ export function resolveInterfaceTypes(
             : add({ kind: "union", members }, node);
         }
         case "function":
+          if (node.abstract === true)
+            unsupportedContract(
+              node,
+              "abstract-constructor-type",
+              "abstract constructor types are not implemented on the typed path",
+            );
           if (typeParameterCount(node.typeParameters))
             unsupportedContract(
               node,
@@ -2727,11 +3000,15 @@ export function resolveInterfaceTypes(
               "' is not implemented on the typed path",
           );
         case "this-type":
-          return unsupportedContract(
-            node,
-            "this-type",
-            "polymorphic 'this' types are not implemented on the typed path",
-          );
+          if (currentThisType === undefined)
+            fail(
+              node,
+              "INVALID_TYPE",
+              "A 'this' type is available only in a non-static member of a class or interface.",
+              undefined,
+              true,
+            );
+          return currentThisType;
         case "mapped":
           return unsupportedContract(
             node,
@@ -2743,6 +3020,30 @@ export function resolveInterfaceTypes(
             node,
             "type-predicate",
             "type predicate return types are not implemented on the typed path",
+          );
+        case "bigint-literal":
+          return unsupportedContract(
+            node,
+            "bigint-literal-type",
+            "bigint literal types are not implemented on the typed path",
+          );
+        case "template-literal":
+          return unsupportedContract(
+            node,
+            "template-literal-type",
+            "template literal types are not implemented on the typed path",
+          );
+        case "conditional":
+          return unsupportedContract(
+            node,
+            "conditional-type",
+            "conditional types are not implemented on the typed path",
+          );
+        case "infer":
+          return unsupportedContract(
+            node,
+            "infer-type",
+            "infer types are not implemented on the typed path",
           );
       }
       throw "unhandled type syntax";
@@ -2937,7 +3238,8 @@ export function resolveInterfaceTypes(
         keyed !== undefined &&
         pending.size === 0 &&
         constraints.length === 0 &&
-        indexedContracts.length === 0
+        indexedContracts.length === 0 &&
+        interfaceThisProperties.size === 0
       ) {
         const captured = capture(syntaxKey(keyed));
         if (memo.snapshots.length < cachedSnapshots)
@@ -2953,7 +3255,28 @@ export function resolveInterfaceTypes(
     }
     for (const node of requested) {
       if (node === undefined) throw "missing requested type";
-      annotations.set(node, resolve(node));
+      let matchedThis: number | undefined = undefined;
+      let matchedWidth = Number.MAX_SAFE_INTEGER;
+      for (const scopeEntry of scopedThisTypes) {
+        if (
+          scopeEntry !== undefined &&
+          scopeEntry.start <= node.start &&
+          node.end <= scopeEntry.end
+        ) {
+          const width = scopeEntry.end - scopeEntry.start;
+          if (width <= matchedWidth) {
+            matchedWidth = width;
+            matchedThis = scopeEntry.instance;
+          }
+        }
+      }
+      const savedThis: number | undefined = currentThisType;
+      currentThisType = matchedThis;
+      try {
+        annotations.set(node, resolve(node));
+      } finally {
+        currentThisType = savedThis;
+      }
     }
   } catch (e) {
     if (e !== abort) throw e;

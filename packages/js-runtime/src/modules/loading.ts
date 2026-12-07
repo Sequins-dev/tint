@@ -6,6 +6,7 @@ import {
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "../objects/errors.ts";
+import { builtinProperty } from "../objects/intrinsics.ts";
 import {
   createPromiseObject,
   createScriptPromiseHooks,
@@ -110,12 +111,18 @@ function innerLoading(
       if (request === undefined) throw "MODULE_REQUEST_INVARIANT";
       const active = module.realm.agent.activeContext,
         realm = active === undefined ? module.realm : active.realm;
-      if (!allImportAttributesSupported(realm, request.attributes))
-        continueLoading(state, {
-          ok: false,
-          error: createRuntimeError(realm, "syntax"),
-        });
-      else {
+      if (!allImportAttributesSupported(realm, request.attributes)) {
+        const error = createRuntimeError(realm, "syntax");
+        builtinProperty(
+          error,
+          "message",
+          "Unsupported import attribute for module '" + request.specifier + "'",
+          true,
+          true,
+          realm.objectHooks,
+        );
+        continueLoading(state, { ok: false, error });
+      } else {
         const loaded = module.loaded[index];
         if (loaded !== undefined)
           continueLoading(

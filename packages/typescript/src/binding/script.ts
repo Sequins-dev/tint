@@ -163,6 +163,8 @@ function collectDeclarations(
       }
       case "interface":
       case "type-alias":
+      case "namespace":
+      case "import-equals":
         throw "STRICT_SCRIPT_INPUT_INVARIANT";
       case "expression":
       case "throw":

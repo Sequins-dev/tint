@@ -613,16 +613,40 @@ test("qualified type names, typeof queries, import() types, and keyof trigger ex
       "type-operator",
     ],
     [
-      "class C { add(): this { return this; } } export function run(): number { return 1; }",
-      "this-type",
-    ],
-    [
       "type M = { readonly [K in 'a' | 'b']: true }; export function run(m: M): number { return 1; }",
       "mapped-type",
     ],
     [
       "export function run(x: unknown): x is string { return typeof x === 'string'; }",
       "type-predicate",
+    ],
+    [
+      "type Cond<T> = T extends string ? 1 : 2; export function run(x: Cond<string>): number { return 1; }",
+      "conditional-type",
+    ],
+    [
+      "type Tpl = `a_${string}`; export function run(x: Tpl): number { return 1; }",
+      "template-literal-type",
+    ],
+    [
+      "type Big = 1n | -1n; export function run(x: Big): number { return 1; }",
+      "bigint-literal-type",
+    ],
+    [
+      "type AbsCtor = abstract new () => object; export function run(x: AbsCtor): number { return 1; }",
+      "abstract-constructor-type",
+    ],
+    [
+      "export function run(x: number): number;\nexport function run(x: number): number { return x; }",
+      "function-overloads",
+    ],
+    [
+      "namespace N { export const x = 1; } export function run(): number { return N.x; }",
+      "namespace",
+    ],
+    [
+      "function id<T>(x: T): T { return x; } export function run(): number { const f = id<number>; return 1; }",
+      "generic-function-value",
     ],
   ] as const;
   for (const [text, capability] of cases) {
@@ -634,13 +658,35 @@ test("qualified type names, typeof queries, import() types, and keyof trigger ex
     assert.equal(compiled.ok, false);
     assert.equal(requests.length, 1, text);
     assert.equal(requests[0]?.trigger?.capability, capability, text);
-    // requireTyped refuses fallback with an explicit check error.
+    // requireTyped refuses fallback with an explicit check/link error.
     const typed = compileArm64Program({
       ...generatorProgram(lowering),
       modules: [source("main", text)],
       requireTyped: true,
     });
     assert.equal(typed.ok, false);
-    if (!typed.ok) assert.equal(typed.error.stage, "check");
+    if (!typed.ok)
+      assert.ok(
+        typed.error.stage === "check" ||
+          typed.error.stage === "link" ||
+          typed.error.stage === "specialize",
+        typed.error.stage,
+      );
+  }
+  // Polymorphic `this` in a non-static class member compiles on the typed path without fallback.
+  {
+    const { lowering, requests } = recordingLowering();
+    const compiled = compileArm64Program({
+      ...generatorProgram(lowering),
+      modules: [
+        source(
+          "main",
+          "class C { add(): this { return this; } } export function run(): number { const c = new C(); c.add(); return 1; }",
+        ),
+      ],
+      requireTyped: true,
+    });
+    assert.equal(compiled.ok, true, JSON.stringify(compiled));
+    assert.equal(requests.length, 0);
   }
 });

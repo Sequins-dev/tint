@@ -174,6 +174,17 @@ test("missing and ambiguous imports return SyntaxErrors before committing any bi
       ).prototype,
       realm.prototypes.get("syntax"),
     );
+    const errorObj = result.error as objects.OrdinaryObject<
+      objects.ScriptPropertyKey,
+      unknown
+    >;
+    const message = objects.getProperty(errorObj, "message", errorObj, hooks);
+    assert.equal(
+      message,
+      name === "missing"
+        ? "The requested module 'star' does not provide an export named 'missing'"
+        : "The requested module 'star' contains conflicting star exports for name 'x'",
+    );
     assert.equal(root.status, "unlinked");
     assert.equal(hasBinding(root.environment, "first"), false);
     assert.equal(root.environmentInitialized, false);
@@ -194,8 +205,38 @@ test("unresolved explicit re-exports fail while ambiguous stars alone can link",
     indirectExports: [{ exportName: "x", request: 0, importName: "x" }],
   });
   root.loaded[0] = star;
-  assert.equal(modules.linkModule(root).ok, false);
+  const ambiguous = modules.linkModule(root);
+  assert.equal(ambiguous.ok, false);
+  if (!ambiguous.ok) {
+    const errObj = ambiguous.error as objects.OrdinaryObject<
+      objects.ScriptPropertyKey,
+      unknown
+    >;
+    assert.equal(
+      objects.getProperty(errObj, "message", errObj, hooks),
+      "The requested module 'star' contains conflicting star exports for name 'x'",
+    );
+  }
   assert.equal(root.status, "unlinked");
+  const missingRoot = record([], {
+    requests: [request("a")],
+    indirectExports: [
+      { exportName: "y", request: 0, importName: "doesNotExist" },
+    ],
+  });
+  missingRoot.loaded[0] = a;
+  const missing = modules.linkModule(missingRoot);
+  assert.equal(missing.ok, false);
+  if (!missing.ok) {
+    const errObj = missing.error as objects.OrdinaryObject<
+      objects.ScriptPropertyKey,
+      unknown
+    >;
+    assert.equal(
+      objects.getProperty(errObj, "message", errObj, hooks),
+      "The requested module 'a' does not provide an export named 'doesNotExist'",
+    );
+  }
 });
 test("failed retries preserve completed child groups and do not repeat committed initialization", () => {
   const log: string[] = [];

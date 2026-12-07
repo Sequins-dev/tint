@@ -187,6 +187,35 @@ export function specializeModule(
           return "op[" + t.operator + ":" + key(t.type) + "]";
         case "this-type":
           return "this";
+        case "bigint-literal":
+          return "bi[" + t.value + "]";
+        case "template-literal":
+          return (
+            "tpl[" +
+            t.parts.map((p) => String(p.length) + ":" + p).join(",") +
+            "][" +
+            t.types.map(key).join(",") +
+            "]"
+          );
+        case "conditional":
+          return (
+            "cond[" +
+            key(t.check) +
+            ":" +
+            key(t.extendsType) +
+            "?" +
+            key(t.trueType) +
+            ":" +
+            key(t.falseType) +
+            "]"
+          );
+        case "infer":
+          return (
+            "infer[" +
+            t.name +
+            (t.constraint === undefined ? "" : ":" + key(t.constraint)) +
+            "]"
+          );
         case "mapped":
           return (
             "map[" +
