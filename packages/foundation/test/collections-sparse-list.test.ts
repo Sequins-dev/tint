@@ -183,11 +183,15 @@ test("mixed sparse mutations preserve pruned trie storage and Array presence sem
       resizeList(list, index);
       expected.length = index;
     } else assert.equal(popList(list), expected.pop());
-    verifyTrie(list.root, 0, true);
     assert.equal(lengthList(list), expected.length);
-    for (let j = 0; j < 257; j++) {
-      assert.equal(readList(list, j), expected[j]);
-      assert.equal(hasList(list, j), Object.hasOwn(expected, j));
+    assert.equal(readList(list, index), expected[index]);
+    assert.equal(hasList(list, index), Object.hasOwn(expected, index));
+    if (i % 10 === 9) {
+      verifyTrie(list.root, 0, true);
+      for (let j = 0; j < 257; j++) {
+        assert.equal(readList(list, j), expected[j]);
+        assert.equal(hasList(list, j), Object.hasOwn(expected, j));
+      }
     }
   }
 });

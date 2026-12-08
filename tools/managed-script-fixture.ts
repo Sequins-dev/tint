@@ -31,12 +31,31 @@ import {
 } from "@tint/js-engine/lowering";
 import { workspaceModules } from "./workspace-sources.ts";
 export { scriptRuntimeGlobals as managedScriptGlobals } from "./script-runtime-request.ts";
+const managedScriptFixtures = new Map<
+  boolean,
+  ReturnType<typeof buildManagedScriptFixture>
+>();
+
 /** Node-only fixture. Its numeric leaves model an issued directory for emission
  * and selection tests; they are never dereferenced or executed. Native fixtures
  * obtain the same declarations and directory from their image's bind stub. */
 export function createManagedScriptFixture(
   generationalBarriers: boolean = false,
 ) {
+  let cached = managedScriptFixtures.get(generationalBarriers);
+  if (cached === undefined) {
+    cached = buildManagedScriptFixture(generationalBarriers);
+    managedScriptFixtures.set(generationalBarriers, cached);
+  }
+  return {
+    read: cached.read,
+    runtime: cached.runtime,
+    specifiers: new Set(cached.specifiers),
+    instantiations: new Map(cached.instantiations),
+  };
+}
+
+function buildManagedScriptFixture(generationalBarriers: boolean) {
   const dependencies = new Map([
     ["@tint/js-runtime/modules", "packages/js-runtime/src/modules/index.ts"],
     ["@tint/js-runtime/objects", "packages/js-runtime/src/objects/index.ts"],

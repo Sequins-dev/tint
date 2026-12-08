@@ -308,8 +308,9 @@ export class CpuProfiler implements BridgePlugin {
     while (!running.stop && bridge.state() !== "exited") {
       if (bridge.state() === "running") {
         try {
-          const locations = await bridge.internal((operation) =>
-            stack(operation.threadId),
+          const locations = await bridge.internal(
+            (operation) => stack(operation.threadId),
+            backend.inspectableStop,
           );
           running.samples.push({
             stack: locations.map((location) => ({

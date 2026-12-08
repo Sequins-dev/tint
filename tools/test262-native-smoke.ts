@@ -3,7 +3,7 @@
 // and harnesses across strict + sloppy Scripts, runtime-negative TDZ errors,
 // and parse-negative SyntaxErrors (never evaluated).
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -125,7 +125,10 @@ function serializeSpecModules(
   });
 }
 
-function compileWithStage1(specPath: string, outputPath: string): number {
+function compileWithStage1Async(
+  specPath: string,
+  outputPath: string,
+): Promise<number> {
   const started = performance.now();
   const cliArgs = [
     "--spec",
@@ -140,23 +143,51 @@ function compileWithStage1(specPath: string, outputPath: string): number {
     mkdirSync(runtimeCacheDir, { recursive: true });
     cliArgs.push("--runtime-cache-dir", runtimeCacheDir);
   }
-  const compiled = spawnSync(resolvedStage1, cliArgs, {
-    env: { ...process.env, TZ: "UTC" },
-    encoding: "utf8",
-    timeout: 600000,
-    killSignal: "SIGKILL",
+  return new Promise<number>((resolveCompile, rejectCompile) => {
+    const child = spawn(resolvedStage1, cliArgs, {
+      env: { ...process.env, TZ: "UTC" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, 600000);
+    child.stdout?.on("data", (chunk: unknown) => {
+      stdoutChunks.push(String(chunk));
+    });
+    child.stderr?.on("data", (chunk: unknown) => {
+      stderrChunks.push(String(chunk));
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      rejectCompile(
+        Error(`stage1 launch failed (${resolvedStage1}): ${error.message}`),
+      );
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        rejectCompile(
+          Error(
+            `stage1 compile timed out after 600000ms:\n${stdoutChunks.join("")}${stderrChunks.join("")}`,
+          ),
+        );
+        return;
+      }
+      if (status !== 0) {
+        rejectCompile(
+          Error(
+            `stage1 compile failed (status=${String(status)} signal=${String(signal)}):\n${stdoutChunks.join("")}${stderrChunks.join("")}`,
+          ),
+        );
+        return;
+      }
+      resolveCompile(Math.round(performance.now() - started));
+    });
   });
-  if (compiled.error !== undefined) {
-    throw Error(
-      `stage1 launch failed (${resolvedStage1}): ${compiled.error.message}`,
-    );
-  }
-  if (compiled.status !== 0) {
-    throw Error(
-      `stage1 compile failed (status=${String(compiled.status)} signal=${String(compiled.signal)}):\n${compiled.stdout}${compiled.stderr}`,
-    );
-  }
-  return Math.round(performance.now() - started);
 }
 
 function runNativeCaseDirectly(
@@ -245,6 +276,8 @@ try {
   let syntaxCompileMs = 0;
   let runMs = 0;
 
+  let execBinary: string | undefined;
+  let execSpecPath: string | undefined;
   if (executionCases.length > 0) {
     const config = nativeBatchConfiguration(snapshot, false, false);
     const batchInputs = prepareConfiguredBatch(
@@ -277,8 +310,8 @@ try {
       (binding) => !presetForeignKeys.has(binding.module + "\0" + binding.name),
     );
 
-    const execSpecPath = join(scratch, "smoke-exec.spec.json");
-    const execBinary = join(scratch, "smoke-exec");
+    execSpecPath = join(scratch, "smoke-exec.spec.json");
+    execBinary = join(scratch, "smoke-exec");
     const execSpec = {
       preset: "program",
       runtimeRoot: repoRoot,
@@ -304,8 +337,42 @@ try {
       extraModules: serializeSpecModules(batchModules, "exec"),
     };
     writeFileSync(execSpecPath, JSON.stringify(execSpec));
-    execCompileMs = compileWithStage1(execSpecPath, execBinary);
+  }
 
+  let syntaxBinary: string | undefined;
+  let syntaxSpecPath: string | undefined;
+  if (syntaxCases.length > 0) {
+    const syntaxModules = nativeSyntaxBatchModules(
+      syntaxCases.map((entry) => entry.plan),
+    );
+    syntaxSpecPath = join(scratch, "smoke-syntax.spec.json");
+    syntaxBinary = join(scratch, "smoke-syntax");
+    const syntaxSpec = {
+      preset: "program",
+      runtimeRoot: repoRoot,
+      target: target.name,
+      entry: "test262-syntax-host",
+      start: "run",
+      identifier: "tint-test262-smoke-syntax",
+      requireTyped: true,
+      general: null,
+      managedBytes: 16777216,
+      allocationCapacity: 262144,
+      extraModules: serializeSpecModules(syntaxModules, "syntax"),
+    };
+    writeFileSync(syntaxSpecPath, JSON.stringify(syntaxSpec));
+  }
+
+  [execCompileMs, syntaxCompileMs] = await Promise.all([
+    execSpecPath !== undefined && execBinary !== undefined
+      ? compileWithStage1Async(execSpecPath, execBinary)
+      : Promise.resolve(0),
+    syntaxSpecPath !== undefined && syntaxBinary !== undefined
+      ? compileWithStage1Async(syntaxSpecPath, syntaxBinary)
+      : Promise.resolve(0),
+  ]);
+
+  if (executionCases.length > 0 && execBinary !== undefined) {
     const runStarted = performance.now();
     for (let i = 0; i < executionCases.length; i++) {
       const entry = executionCases[i]!;
@@ -322,28 +389,7 @@ try {
     runMs += Math.round(performance.now() - runStarted);
   }
 
-  if (syntaxCases.length > 0) {
-    const syntaxModules = nativeSyntaxBatchModules(
-      syntaxCases.map((entry) => entry.plan),
-    );
-    const syntaxSpecPath = join(scratch, "smoke-syntax.spec.json");
-    const syntaxBinary = join(scratch, "smoke-syntax");
-    const syntaxSpec = {
-      preset: "program",
-      runtimeRoot: repoRoot,
-      target: target.name,
-      entry: "test262-syntax-host",
-      start: "run",
-      identifier: "tint-test262-smoke-syntax",
-      requireTyped: true,
-      general: null,
-      managedBytes: 16777216,
-      allocationCapacity: 262144,
-      extraModules: serializeSpecModules(syntaxModules, "syntax"),
-    };
-    writeFileSync(syntaxSpecPath, JSON.stringify(syntaxSpec));
-    syntaxCompileMs = compileWithStage1(syntaxSpecPath, syntaxBinary);
-
+  if (syntaxCases.length > 0 && syntaxBinary !== undefined) {
     const runStarted = performance.now();
     for (let i = 0; i < syntaxCases.length; i++) {
       const entry = syntaxCases[i]!;

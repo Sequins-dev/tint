@@ -127,6 +127,8 @@ tint_native_tests() {
   mkdir -p "$tint_rt_cache" "$tint_bundle_cache"
   tint_workers=0
   case "$(uname -m)" in aarch64|arm64) tint_workers=4 ;; esac
+  tint_compile_only=
+  if [ "${TINT_CI_COMPILE_ONLY:-0}" = 1 ]; then tint_compile_only=--compile-only; fi
   run_step "tint-standard-$(echo "$tint_shard" | tr / -)" unlocked env TZ=UTC \
     "$tint_runner" \
     --stage1 "$TINT_NATIVE_COMPILER" \
@@ -143,7 +145,8 @@ tint_native_tests() {
     --compile-concurrency 1 \
     --workers "$tint_workers" \
     --concurrency 4 \
-    --timeout-ms 480000
+    --timeout-ms 480000 \
+    ${tint_compile_only:+"$tint_compile_only"}
 }
 
 # Host-dependent unit tests (C ABI clang layouts, DWARF/ELF tools, host tzdata,

@@ -65,6 +65,10 @@ on:
         description: Run the full target gate (bootstrap, fixpoint, native, test262). When false on pull_request, portable tests still run if run-portable-tests is true while native/fixpoint/test262 defer to GitHub Merge Queue (merge_group).
         default: true
         type: boolean
+      warm-cache-only:
+        description: Build and save only the cross-run caches (compiler, tint-test-runner, fixture-cache, tint-test bundles) without running test execution jobs.
+        default: false
+        type: boolean
       build-artifact:
         description: Shared workspace-build artifact name produced by Static checks.
         default: workspace-build
@@ -157,14 +161,14 @@ jobs:
           TINT_CI_TEST_RUNNER_SHA256: ${{ inputs.tint-test-runner-sha256 }}
           TINT_CI_TEST_RUNNER_CACHE_DIR: ${{ runner.temp }}/tint-test-runner-cache
       - name: Save native compiler cache
-        if: inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true'
+        if: inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-compiler-cache
           key: native-compiler-v2-${{ inputs.id }}-${{ inputs.compiler-sha256 }}
       - name: Save native tint-test-runner cache
-        if: inputs.run-portable-tests && inputs.compiler-sha256 != '' && inputs.tint-test-runner-sha256 != '' && steps.gate.outputs.test-runner-cache-hit != 'true'
+        if: inputs.run-portable-tests && inputs.compiler-sha256 != '' && inputs.tint-test-runner-sha256 != '' && steps.gate.outputs.test-runner-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -197,7 +201,7 @@ jobs:
     needs: [bootstrap]
     if: inputs.run-portable-tests
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -241,8 +245,9 @@ jobs:
           TINT_CI_TEST_RUNNER_BINARY_SHA256: ${{ needs.bootstrap.outputs.test-runner-sha256 }}
           TINT_CI_RUNTIME_CACHE_DIR: ${{ runner.temp }}/tint-test-cache/rt-cache
           TINT_CI_BUNDLE_CACHE_DIR: ${{ runner.temp }}/tint-test-cache/bundles
+          TINT_CI_COMPILE_ONLY: ${{ inputs.warm-cache-only && '1' || '0' }}
       - name: Save Tint test bundle cache
-        if: always() && inputs.workspace-sources-sha256 != '' && steps.tint-bundle-cache.outputs.cache-hit != 'true'
+        if: inputs.workspace-sources-sha256 != '' && steps.tint-bundle-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -257,7 +262,7 @@ jobs:
   # trusted-internal, compiler-heavy, and host-tooling tests (exact complement
   # of tint-tests in tools/gate/tint-test-suites.json).
   node-oracles:
-    if: inputs.run-portable-tests
+    if: inputs.run-portable-tests && inputs.warm-cache-only != true
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     strategy:
@@ -314,8 +319,9 @@ jobs:
         with:
           name: ${{ inputs.id }}-native-compiler
           path: ${{ runner.temp }}/tint-bundles
-      - name: Cache pinned Node source archive
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - name: Restore pinned Node source archive
+        id: node-source-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/node-source
           key: node-source-v26.13.1-${{ env.NODE_SOURCE_SHA256 }}
@@ -331,6 +337,13 @@ jobs:
           for suite in hash hmac pbkdf2 random; do
             tar -xzf "$archive" -C "$RUNNER_TEMP" "node-v26.13.1/test/parallel/test-crypto-$suite.js"
           done
+      - name: Save pinned Node source archive
+        if: steps.node-source-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/node-source
+          key: node-source-v26.13.1-${{ env.NODE_SOURCE_SHA256 }}
       - name: Restore fixture and runtime-unit cache
         if: inputs.fixture-cache-sha256 != ''
         id: fixture-cache
@@ -354,13 +367,14 @@ jobs:
           TINT_CI_FIXTURE_CACHE_STATUS: ${{ steps.fixture-cache.outputs.cache-hit == 'true' && 'exact-hit' || (steps.fixture-cache.outputs.cache-matched-key != '' && 'partial-hit' || 'miss') }}
           TINT_CI_NODE_SOURCE_ROOT: ${{ runner.temp }}/node-v26.13.1
       - name: Save fixture and runtime-unit cache
-        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true'
+        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
           key: fixture-cache-v1-${{ inputs.id }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - if: inputs.warm-cache-only != true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.id }}-fixture-cache
           path: ${{ runner.temp }}/tint-bundles/fixture-cache.tar
@@ -375,6 +389,7 @@ jobs:
     needs: [bootstrap, native-prebuild]
     if: >-
       inputs.full &&
+      inputs.warm-cache-only != true &&
       !failure() && !cancelled() &&
       needs.bootstrap.result == 'success' &&
       (needs.native-prebuild.result == 'success' ||
@@ -419,9 +434,9 @@ jobs:
           TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
           TINT_CI_JS_LOWER_SHA256: ${{ needs.bootstrap.outputs.js-lower-sha256 }}
           TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256: ${{ needs.native-prebuild.outputs.fixture-cache-bundle-sha256 }}
-      - name: Cache pinned Node source archive
+      - name: Restore pinned Node source archive
         if: matrix.shard == 1
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/node-source
           key: node-source-v26.13.1-${{ env.NODE_SOURCE_SHA256 }}
@@ -457,7 +472,7 @@ jobs:
   # the target's host-dependent unit test subset (C ABI clang layouts,
   # DWARF/ELF tools, host tzdata, gate locks, target detection, fixture cache).
   test262:
-    if: inputs.full
+    if: inputs.full && inputs.warm-cache-only != true
     needs: [bootstrap]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 40
@@ -487,7 +502,7 @@ jobs:
           TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.native-compiler-bundle-sha256 }}
           TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
           TINT_CI_JS_LOWER_SHA256: ${{ needs.bootstrap.outputs.js-lower-sha256 }}
-          TINT_CI_RUN_HOST_TESTS: "1"
+          TINT_CI_RUN_HOST_TESTS: ${{ inputs.run-portable-tests && '0' || '1' }}
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
@@ -506,6 +521,7 @@ jobs:
     steps:
       - env:
           FULL: ${{ inputs.full }}
+          WARM_CACHE_ONLY: ${{ inputs.warm-cache-only }}
           PREBUILD_ENABLED: ${{ inputs.native-prebuild-runner != '' }}
           PREBUILD_RESULT: ${{ needs.native-prebuild.result }}
           PORTABLE_TESTS_ENABLED: ${{ inputs.run-portable-tests }}
@@ -515,6 +531,13 @@ jobs:
           COMPILER_CACHE_HIT: ${{ needs.bootstrap.outputs.cache-hit }}
           RESULTS: ${{ needs.bootstrap.result }} ${{ needs.native.result }} ${{ needs.test262.result }}
         run: |
+          if [ "$WARM_CACHE_ONLY" = true ]; then
+            echo "warm-cache-only bootstrap=$BOOTSTRAP_RESULT native-prebuild=$PREBUILD_RESULT tint-tests=$TINT_TESTS_RESULT (portable=$PORTABLE_TESTS_ENABLED)"
+            test "$BOOTSTRAP_RESULT" = success
+            if [ "$PREBUILD_ENABLED" = true ]; then test "$PREBUILD_RESULT" = success; else test "$PREBUILD_RESULT" = skipped; fi
+            if [ "$PORTABLE_TESTS_ENABLED" = true ]; then test "$TINT_TESTS_RESULT" = success; else test "$TINT_TESTS_RESULT" = skipped; fi
+            exit 0
+          fi
           echo "tint-tests=$TINT_TESTS_RESULT node-oracles=$NODE_ORACLES_RESULT (enabled=$PORTABLE_TESTS_ENABLED)"
           if [ "$PORTABLE_TESTS_ENABLED" = true ]; then
             test "$BOOTSTRAP_RESULT" = success

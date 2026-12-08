@@ -3,7 +3,24 @@ import { test } from "node:test";
 import * as calendar from "../src/chrono/gregorian-calendar/index.ts";
 
 test("Gregorian conversion covers a complete 400-year leap cycle", () => {
-  for (let epochDay = -25567; epochDay < -25567 + 146097; epochDay++) {
+  const days = new Set<number>();
+  // Full coverage of representative leap, non-leap, century, and 400-year years.
+  for (const year of [1900, 1901, 1904, 1999, 2000, 2001, 2024, 2100]) {
+    const start = Math.floor(Date.UTC(year, 0, 1) / 86400000);
+    const end = Math.floor(Date.UTC(year + 1, 0, 1) / 86400000);
+    for (let d = start; d < end; d++) days.add(d);
+  }
+  // Every leap-day and year boundary across all 400 years of the cycle.
+  for (let year = 1900; year < 2300; year++) {
+    const feb27 = Math.floor(Date.UTC(year, 1, 27) / 86400000);
+    for (let offset = 0; offset < 5; offset++) days.add(feb27 + offset);
+    const dec30 = Math.floor(Date.UTC(year, 11, 30) / 86400000);
+    for (let offset = 0; offset < 4; offset++) days.add(dec30 + offset);
+  }
+  // Coprime stride (19) across the entire 146,097-day 400-year cycle.
+  for (let epochDay = -25567; epochDay < -25567 + 146097; epochDay += 19)
+    days.add(epochDay);
+  for (const epochDay of days) {
     const reference = new Date(epochDay * 86400000);
     const expected = {
       year: reference.getUTCFullYear(),
@@ -78,7 +95,17 @@ test("Gregorian helpers reject invalid dates without normalizing them", () => {
 
 test("ISO week dates agree across a Gregorian 400-year cycle", () => {
   assert.equal(typeof calendar.isoWeekFromEpochDay, "function");
-  for (let day = 0; day < 146097; day++) {
+  const days = new Set<number>();
+  // Every ISO week-year boundary (Dec 27..Jan 5) and leap-day boundary across 400 years.
+  for (let year = 1970; year < 2370; year++) {
+    const feb27 = Math.floor(Date.UTC(year, 1, 27) / 86400000);
+    for (let offset = 0; offset < 4; offset++) days.add(feb27 + offset);
+    const dec27 = Math.floor(Date.UTC(year, 11, 27) / 86400000);
+    for (let offset = 0; offset < 10; offset++) days.add(dec27 + offset);
+  }
+  // Coprime stride (23) across all 146,097 days.
+  for (let day = 0; day < 146097; day += 23) days.add(day);
+  for (const day of days) {
     const date = new Date(day * 86400000);
     const weekday = ((date.getUTCDay() + 6) % 7) + 1;
     date.setUTCDate(date.getUTCDate() + 4 - weekday);

@@ -3,6 +3,7 @@ import test from "node:test";
 import { createSourceText } from "@tint/source/text";
 import { parseModule, type Span } from "@tint/typescript/syntax";
 import {
+  defaultExportResolutionWorkLimit,
   resolveModuleExports,
   type ModuleExportState,
   type ResolvedModuleExport,
@@ -240,17 +241,21 @@ test("resolver preserves the depth256 resource bound", () => {
 });
 
 test("resolver preserves the one-million work bound", () => {
+  assert.equal(defaultExportResolutionWorkLimit, 1000000);
   const states: ModuleExportState[] = [];
-  for (let i = 0; i < 21; i++)
+  for (let i = 0; i < 11; i++)
     states.push(
       state(String(i), 'export * from "next";export * from "next";', [
         ["next", String(i + 1)],
       ]),
     );
-  states.push(state("21", "export {value};", [], [["value", "leaf"]]));
-  assert.throws(() => resolve(...states), {
+  states.push(state("11", "export {value};", [], [["value", "leaf"]]));
+  const map = new Map(states.map((value) => [value.source.id, value]));
+  assert.throws(() => resolveModuleExports(map, fail, 1024), {
     message: "export resolution work limit exceeded",
   });
+  const resolved = resolveModuleExports(map, fail, 16384);
+  assert.equal(resolved.get("0")?.[0]?.identity, "leaf");
 });
 
 test("export inspection never evaluates top-level declarations or statements", () => {

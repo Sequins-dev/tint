@@ -13,6 +13,7 @@ import { testNativeLaunch } from "./gate/native-launch-test.ts";
 import { compileDebugProgram, findLlvmTool } from "./host-tools.ts";
 import { findLldbDap } from "./devtools/backend.ts";
 import { startDevTools } from "./devtools/cli.ts";
+import { DapError } from "./devtools/dap-client.ts";
 import {
   CpuProfiler,
   findPprofessor,
@@ -90,11 +91,14 @@ async function profileC(
   sampler: "pprofessor" | "perf" | "backend",
   interval: number,
   onAdmitted: () => void,
+  options?: { readonly failContinueOnceAfterFirstSample?: boolean },
 ): Promise<{
   profile: CpuProfile;
   url: string;
   scriptId: string;
   paused: boolean;
+  logs: string[];
+  simulatedContinueFailures: number;
 }> {
   const dir = stableScratchDirectory("devtools-cpu");
   const file = join(dir, "spin.c"),
@@ -105,6 +109,8 @@ async function profileC(
     assert.equal(built.status, 0, built.stderr);
     return program;
   });
+  const logs: string[] = [];
+  let simulatedContinueFailures = 0;
   const profiler = new CpuProfiler(sampler);
   const session = await startDevTools(
     {
@@ -112,7 +118,9 @@ async function profileC(
       port: 0,
       wait: true,
       plugins: [profiler],
-      log: () => {},
+      log: (text) => {
+        logs.push(text);
+      },
     },
     onAdmitted,
   );
@@ -123,14 +131,38 @@ async function profileC(
       const stack = backend.stack?.bind(backend);
       assert.ok(stack);
       let first = true;
+      let sampledOnce = false;
       backend.stack = async (threadId) => {
         // One slow debugger round trip can consume the old two-second window.
         if (first) {
           first = false;
-          await delay(2100);
+          if (!options?.failContinueOnceAfterFirstSample) await delay(2100);
         }
-        return stack(threadId);
+        const frames = await stack(threadId);
+        sampledOnce = true;
+        return frames;
       };
+      if (options?.failContinueOnceAfterFirstSample) {
+        const dap = backend.dap;
+        const originalRequest = dap.request.bind(dap);
+        dap.request = (<T = Record<string, unknown>>(
+          command: string,
+          args?: object,
+          timeoutMs?: number,
+        ): Promise<T> => {
+          if (
+            command === "continue" &&
+            sampledOnce &&
+            simulatedContinueFailures === 0
+          ) {
+            simulatedContinueFailures++;
+            return Promise.reject(
+              new DapError("continue", "Resume timed out."),
+            );
+          }
+          return originalRequest<T>(command, args, timeoutMs);
+        }) as typeof dap.request;
+      }
     }
     await client.send("Runtime.enable");
     await client.send("Debugger.enable");
@@ -165,6 +197,8 @@ async function profileC(
       paused: client.events
         .slice(mark)
         .some((event) => event.method === "Debugger.paused"),
+      logs,
+      simulatedContinueFailures,
     };
   } finally {
     client.close();
@@ -231,14 +265,41 @@ testNativeLaunch(
   "CPU profiles from backend stack sampling",
   { skip: !debuggable && "needs clang and lldb-dap", timeout: 180000 },
   async (onAdmitted) => {
-    const { profile, url, paused } = await profileC(
+    const { profile, url, paused, logs } = await profileC(
       "backend",
       20000,
       onAdmitted,
     );
     assert.ok(!paused, "sampling stops are internal");
     const { total, under } = checkProfile(profile, "spin");
-    assert.ok(total >= minimumBackendSamples, `${total} samples`);
+    assert.ok(
+      total >= minimumBackendSamples,
+      `${total} samples${logs.length > 0 ? "\n" + logs.join("\n") : ""}`,
+    );
+    assert.ok(under > total * 0.6, `${under} of ${total} under spin`);
+    assert.equal(
+      profile.nodes.find((node) => node.callFrame.functionName === "spin")
+        ?.callFrame.url,
+      url,
+    );
+  },
+);
+
+testNativeLaunch(
+  "backend stack sampling recovers when continue rejects with Resume timed out.",
+  { skip: !debuggable && "needs clang and lldb-dap", timeout: 180000 },
+  async (onAdmitted) => {
+    const { profile, url, paused, logs, simulatedContinueFailures } =
+      await profileC("backend", 20000, onAdmitted, {
+        failContinueOnceAfterFirstSample: true,
+      });
+    assert.equal(simulatedContinueFailures, 1);
+    assert.ok(!paused, "sampling stops are internal");
+    const { total, under } = checkProfile(profile, "spin");
+    assert.ok(
+      total >= minimumBackendSamples,
+      `${total} samples${logs.length > 0 ? "\n" + logs.join("\n") : ""}`,
+    );
     assert.ok(under > total * 0.6, `${under} of ${total} under spin`);
     assert.equal(
       profile.nodes.find((node) => node.callFrame.functionName === "spin")

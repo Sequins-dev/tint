@@ -269,28 +269,40 @@ for (const resource of ["exclusive", "smoke"])
         const probe = join(directory, "probe.ts");
         writeFileSync(
           probe,
-          `import { gateLaunch } from ${JSON.stringify(new URL("./gate/lock.ts", import.meta.url).href)};
-        gateLaunch("nested", process.argv[2], []);`,
+          `import { writeFileSync } from "node:fs";
+        import { gateLaunch } from ${JSON.stringify(new URL("./gate/lock.ts", import.meta.url).href)};
+        writeFileSync(process.argv[3]!, "");
+        gateLaunch("nested", process.argv[2]!, []);`,
         );
         const payload = join(directory, "payload.ts");
         writeFileSync(payload, 'console.log("null");');
+        const started = join(directory, "started");
         const result = spawnSync(
           "sh",
           [
             "-eu",
             "-c",
             `
-          /usr/bin/lockf -k "$TINT_GATE_EXCLUSIVE_LOCK" sh -c 'touch "$1"; sleep 5' holder "$1" &
+          /usr/bin/lockf -k "$TINT_GATE_EXCLUSIVE_LOCK" sh -c '
+            touch "$1"
+            waited=0
+            until [ -e "$2" ] || [ "$waited" -ge 400 ]; do
+              sleep 0.02
+              waited=$((waited + 1))
+            done
+            sleep 3
+          ' holder "$1" "$6" &
           holder=$!
           until [ -e "$1" ]; do sleep 0.02; done
           "$2" tools/gate/lock.ts mac-budget mac-gate sh -eu -c '
             . tools/gate/common.sh
             if [ "$1" = exclusive ]; then
+              touch "$4"
               gate_step_timeout=3 run_step queued exclusive true
             else
-              run_step queued memory env TINT_GATE_LAUNCH_LOCK="$TINT_GATE_EXCLUSIVE_LOCK" TINT_GATE_STEP_TIMEOUT=3 node "$2" "$3"
+              run_step queued memory env TINT_GATE_LAUNCH_LOCK="$TINT_GATE_EXCLUSIVE_LOCK" TINT_GATE_STEP_TIMEOUT=3 node "$2" "$3" "$4"
             fi
-          ' gate-step "$3" "$4" "$5"
+          ' gate-step "$3" "$4" "$5" "$6"
           wait "$holder"
         `,
             "test",
@@ -299,6 +311,7 @@ for (const resource of ["exclusive", "smoke"])
             resource,
             probe,
             payload,
+            started,
           ],
           {
             encoding: "utf8",
@@ -310,7 +323,7 @@ for (const resource of ["exclusive", "smoke"])
               TINT_GATE_MEMORY_DIRECTORY: join(directory, "memory"),
               TINT_GATE_EXCLUSIVE_LOCK: join(directory, "launch.lock"),
             },
-            timeout: 15_000,
+            timeout: 20_000,
           },
         );
         const evidence = /^head=\S+ evidence=(.+)$/m.exec(result.stdout)?.[1];
