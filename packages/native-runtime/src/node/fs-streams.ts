@@ -1,13 +1,41 @@
 import { Buffer } from "node:buffer";
-import { invalidArgument, outOfRange } from "./coded-errors.ts";
-import sync from "./fs-sync.ts";
-import { fsTurn } from "./fs-turn.ts";
-import { Readable, Writable, type Completion } from "./stream.ts";
+import {
+  fd as validateFd,
+  fsInvalidArgType,
+  fsOutOfRange,
+  mode as validateMode,
+  normalizePathValue,
+  openFlags,
+  pathArgument,
+  type PathArgument,
+  type PathLike,
+} from "./fs-common.ts";
+import sync, {
+  performCloseSync,
+  performOpenSync,
+  performReadSync,
+  performVectorSync,
+  performWriteSync,
+  validateEncoding,
+} from "./fs-sync.ts";
+import { fsNextTick, fsTurn } from "./fs-turn.ts";
+import {
+  finished,
+  Readable,
+  Writable,
+  type Completion,
+  type WritevChunk,
+} from "./stream.ts";
 import { StringDecoder } from "./string-decoder.ts";
 
-import type { PathLike } from "./fs-common.ts";
+export interface FileHandleLike {
+  readonly fd: number;
+  close(): Promise<void>;
+  _attachStream?(): (autoClose: boolean) => Promise<void>;
+}
+
 export interface FileStreamOptions {
-  readonly fd?: number;
+  readonly fd?: number | FileHandleLike;
   readonly flags?: string | number;
   readonly mode?: string | number;
   readonly start?: number;
@@ -19,19 +47,29 @@ export interface FileStreamOptions {
   readonly signal?: AbortSignal;
   readonly flush?: boolean;
 }
+
 interface FileStream {
   emit(event: string, ...values: unknown[]): boolean;
   destroy(error?: Error | null): unknown;
   readonly destroyed: boolean;
-  pending: boolean;
   fd: number | null;
 }
 
-function offset(value: number | undefined, name: string): number | undefined {
+function isFileHandleLike(value: unknown): value is FileHandleLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof Reflect.get(value, "fd") === "number" &&
+    typeof Reflect.get(value, "close") === "function"
+  );
+}
+
+function offset(value: unknown, name: string): number | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "number") throw invalidArgument(name, "a number", value);
+  if (typeof value !== "number")
+    throw fsInvalidArgType(name, "of type number", value);
   if (!Number.isSafeInteger(value) || value < 0)
-    throw outOfRange(name, "a nonnegative safe integer", value);
+    throw fsOutOfRange(name, ">= 0 && <= 9007199254740991", value);
   return value;
 }
 
@@ -39,31 +77,60 @@ function fileError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+function normalizeStreamOptions(
+  value: FileStreamOptions | string | undefined,
+): FileStreamOptions {
+  if (value === undefined || value === null) return {};
+  if (typeof value === "string") return { encoding: value };
+  if (typeof value !== "object" || Array.isArray(value))
+    throw fsInvalidArgType("options", "of type string or object", value);
+  return value;
+}
+
 class StreamFile {
   readonly config: FileStreamOptions;
+  readonly #handle: FileHandleLike | undefined;
+  #releaseHandle: ((autoClose: boolean) => Promise<void>) | undefined;
+  #opening: boolean;
   #opened: (() => void)[] = [];
   #error: Error | undefined;
   constructor(
     stream: FileStream,
-    path: PathLike | undefined,
+    pathArg: PathArgument | undefined,
     config: FileStreamOptions,
-    flags: string,
+    flags: number,
+    permissions: number,
   ) {
     this.config = config;
-    stream.fd = config.fd ?? null;
-    stream.pending = stream.fd === null;
-    if (!stream.pending) return;
+    if (config.fd !== undefined && config.fd !== null) {
+      if (isFileHandleLike(config.fd)) {
+        this.#handle = config.fd;
+        if (typeof config.fd._attachStream === "function")
+          this.#releaseHandle = config.fd._attachStream();
+        stream.fd = config.fd.fd;
+      } else {
+        stream.fd = validateFd(config.fd);
+      }
+      this.#opening = false;
+      return;
+    }
+    stream.fd = null;
+    this.#opening = true;
     fsTurn(() => {
       if (!stream.destroyed) {
         try {
-          if (path === undefined)
-            throw invalidArgument("path", "a string, Buffer, or URL", path);
-          stream.fd = sync.openSync(path, config.flags ?? flags, config.mode);
+          if (pathArg === undefined)
+            throw fsInvalidArgType(
+              "path",
+              "of type string or an instance of Buffer or URL",
+              pathArg,
+            );
+          stream.fd = performOpenSync(pathArg, flags, permissions);
         } catch (error) {
           this.#error = fileError(error);
         }
       }
-      stream.pending = false;
+      this.#opening = false;
       if (this.#error !== undefined) stream.destroy(this.#error);
       else if (stream.fd !== null) {
         stream.emit("open", stream.fd);
@@ -73,21 +140,43 @@ class StreamFile {
       this.#opened = [];
     });
   }
-  whenReady(stream: FileStream, ready: () => void): void {
-    if (stream.pending) this.#opened.push(ready);
+  whenReady(ready: () => void): void {
+    if (this.#opening) this.#opened.push(ready);
     else ready();
   }
   close(stream: FileStream, error: Error | null, done: Completion): void {
-    this.whenReady(stream, () => {
+    this.whenReady(() => {
       const descriptor = stream.fd;
-      if (descriptor === null || this.config.autoClose === false) {
+      const autoClose = this.config.autoClose !== false;
+      const releaseHandle = this.#releaseHandle;
+      this.#releaseHandle = undefined;
+      if (this.#handle !== undefined) {
+        stream.fd = null;
+        if (releaseHandle !== undefined) {
+          void releaseHandle(autoClose).then(
+            () => done(error ?? this.#error),
+            (failure) => done(error ?? fileError(failure)),
+          );
+          return;
+        }
+        if (autoClose) {
+          void this.#handle.close().then(
+            () => done(error ?? this.#error),
+            (failure) => done(error ?? fileError(failure)),
+          );
+          return;
+        }
+        done(error ?? this.#error);
+        return;
+      }
+      if (descriptor === null || !autoClose) {
         done(error ?? this.#error);
         return;
       }
       stream.fd = null;
       fsTurn(() => {
         try {
-          sync.closeSync(descriptor);
+          performCloseSync(descriptor);
         } catch (failure) {
           done(error ?? fileError(failure));
           return;
@@ -98,49 +187,72 @@ class StreamFile {
   }
 }
 
-function options(
-  value: FileStreamOptions | string | undefined,
-): FileStreamOptions {
-  return typeof value === "string" ? { encoding: value } : (value ?? {});
-}
-
 export class ReadStream extends Readable<Buffer | string> {
   fd: number | null = null;
-  pending = true;
   bytesRead = 0;
-  readonly path: PathLike | undefined;
+  readonly path: string | Uint8Array | undefined;
   readonly #file: StreamFile;
   #position: number | undefined;
   readonly #end: number;
   readonly #decoder: StringDecoder | undefined;
-  constructor(path?: PathLike, settings?: FileStreamOptions | string) {
-    const config = options(settings);
-    super({ ...config, preserveStrings: config.encoding != null });
-    this.path = config.fd === undefined ? path : undefined;
+  constructor(path?: PathLike | null, settings?: FileStreamOptions | string) {
+    const config = normalizeStreamOptions(settings);
+    const hasFd = config.fd !== undefined && config.fd !== null;
+    const validatedPath = hasFd ? undefined : pathArgument(path);
+    const flags = openFlags(config.flags ?? "r");
+    const permissions = validateMode(config.mode, 0o666, "options.mode");
+    const selectedEncoding = validateEncoding(config.encoding);
     const start = offset(config.start, "start");
-    this.#end =
+    const end =
       config.end === Infinity
         ? Infinity
         : (offset(config.end, "end") ?? Infinity);
-    if (start !== undefined && start > this.#end)
-      throw outOfRange("start", "<= end", start);
+    if (start !== undefined && start > end)
+      throw fsOutOfRange("start", "<= end", start);
+    super({ ...config, preserveStrings: selectedEncoding !== undefined });
+    if (hasFd) {
+      this.path = undefined;
+    } else {
+      const normalized = normalizePathValue(path);
+      this.path =
+        typeof normalized === "string" || normalized instanceof Uint8Array
+          ? normalized
+          : validatedPath?.text;
+    }
+    this.#end = end;
     this.#position = start;
     this.#decoder =
-      config.encoding == null ? undefined : new StringDecoder(config.encoding);
-    this.#file = new StreamFile(this, path, config, "r");
+      selectedEncoding === undefined
+        ? undefined
+        : new StringDecoder(selectedEncoding);
+    this.#file = new StreamFile(
+      this,
+      validatedPath,
+      config,
+      flags,
+      permissions,
+    );
+  }
+  get pending(): boolean {
+    return this.fd === null;
   }
   override _read(size: number): void {
-    this.#file.whenReady(this, () =>
+    this.#file.whenReady(() =>
       fsTurn(() => {
         if (this.destroyed || this.fd === null) return;
         try {
           const available = this.#end - (this.#position ?? this.bytesRead) + 1;
           const length = Math.min(Math.max(1, size), available);
-          const chunk = Buffer.alloc(Math.max(0, length));
-          const count =
-            length <= 0
-              ? 0
-              : sync.readSync(this.fd, chunk, 0, length, this.#position);
+          if (length <= 0) {
+            if (this.#decoder !== undefined) {
+              const tail = this.#decoder.end();
+              if (tail !== "") this.push(tail);
+            }
+            this.push(null);
+            return;
+          }
+          const chunk = Buffer.allocUnsafeSlow(length);
+          const count = performReadSync(this.fd, chunk, this.#position ?? -1);
           if (count === 0) {
             if (this.#decoder !== undefined) {
               const tail = this.#decoder.end();
@@ -151,7 +263,14 @@ export class ReadStream extends Readable<Buffer | string> {
           }
           this.bytesRead += count;
           if (this.#position !== undefined) this.#position += count;
-          const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, count);
+          let bytes: Buffer;
+          if (count === length) {
+            bytes = chunk;
+          } else {
+            // Copy short reads into a right-sized buffer so we don't retain large slabs.
+            bytes = Buffer.allocUnsafe(count);
+            bytes.set(chunk.subarray(0, count));
+          }
           this.push(
             this.#decoder === undefined ? bytes : this.#decoder.write(bytes),
           );
@@ -164,28 +283,54 @@ export class ReadStream extends Readable<Buffer | string> {
   override _destroy(error: Error | null, done: Completion): void {
     this.#file.close(this, error, done);
   }
-  close(callback?: () => void): void {
-    if (callback !== undefined) this.once("close", callback);
+  close(callback?: (error?: Error | null) => void): void {
+    if (callback !== undefined) {
+      if (typeof callback !== "function")
+        throw fsInvalidArgType("callback", "of type function", callback);
+      finished(this, callback);
+    }
     this.destroy();
   }
 }
 
 export class WriteStream extends Writable {
   fd: number | null = null;
-  pending = true;
   bytesWritten = 0;
-  readonly path: PathLike | undefined;
+  readonly path: string | Uint8Array | undefined;
   readonly #file: StreamFile;
   #position: number | undefined;
-  constructor(path?: PathLike, settings?: FileStreamOptions | string) {
-    const config = options(settings);
-    super({ ...config, defaultEncoding: config.encoding ?? undefined });
-    this.path = config.fd === undefined ? path : undefined;
-    this.#position = offset(config.start, "start");
-    this.#file = new StreamFile(this, path, config, "w");
+  constructor(path?: PathLike | null, settings?: FileStreamOptions | string) {
+    const config = normalizeStreamOptions(settings);
+    const hasFd = config.fd !== undefined && config.fd !== null;
+    const validatedPath = hasFd ? undefined : pathArgument(path);
+    const flags = openFlags(config.flags ?? "w");
+    const permissions = validateMode(config.mode, 0o666, "options.mode");
+    const selectedEncoding = validateEncoding(config.encoding);
+    const start = offset(config.start, "start");
+    super({ ...config, defaultEncoding: selectedEncoding });
+    if (hasFd) {
+      this.path = undefined;
+    } else {
+      const normalized = normalizePathValue(path);
+      this.path =
+        typeof normalized === "string" || normalized instanceof Uint8Array
+          ? normalized
+          : validatedPath?.text;
+    }
+    this.#position = start;
+    this.#file = new StreamFile(
+      this,
+      validatedPath,
+      config,
+      flags,
+      permissions,
+    );
+  }
+  get pending(): boolean {
+    return this.fd === null;
   }
   override _write(chunk: unknown, encoding: string, done: Completion): void {
-    this.#file.whenReady(this, () =>
+    this.#file.whenReady(() =>
       fsTurn(() => {
         if (this.fd === null) {
           done(this.errored);
@@ -195,15 +340,18 @@ export class WriteStream extends Writable {
           const bytes =
             typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
           if (!(bytes instanceof Uint8Array))
-            throw invalidArgument("chunk", "a Uint8Array", chunk);
+            throw fsInvalidArgType(
+              "chunk",
+              "of type string or an instance of Buffer or Uint8Array",
+              chunk,
+            );
           let cursor = 0;
           while (cursor < bytes.length) {
-            const count = sync.writeSync(
+            const slice = cursor === 0 ? bytes : bytes.subarray(cursor);
+            const count = performWriteSync(
               this.fd,
-              bytes,
-              cursor,
-              bytes.length - cursor,
-              this.#position,
+              slice,
+              this.#position ?? -1,
             );
             if (count === 0)
               throw new Error("Filesystem write made no progress");
@@ -219,8 +367,70 @@ export class WriteStream extends Writable {
       }),
     );
   }
+  _writev(chunks: WritevChunk[], done: Completion): void {
+    this.#file.whenReady(() =>
+      fsTurn(() => {
+        if (this.fd === null) {
+          done(this.errored);
+          return;
+        }
+        try {
+          const buffers: Uint8Array[] = [];
+          let remaining = 0;
+          for (let i = 0; i < chunks.length; i++) {
+            const entry = chunks[i];
+            if (entry === undefined) continue;
+            const raw = entry.chunk;
+            const bytes =
+              typeof raw === "string" ? Buffer.from(raw, entry.encoding) : raw;
+            if (!(bytes instanceof Uint8Array))
+              throw fsInvalidArgType(
+                "chunk",
+                "of type string or an instance of Buffer or Uint8Array",
+                raw,
+              );
+            if (bytes.length > 0) {
+              buffers.push(bytes);
+              remaining += bytes.length;
+            }
+          }
+          let index = 0;
+          while (remaining > 0) {
+            const active = index === 0 ? buffers : buffers.slice(index);
+            const count = performVectorSync(
+              this.fd,
+              active,
+              this.#position ?? -1,
+              true,
+            );
+            if (count === 0)
+              throw new Error("Filesystem write made no progress");
+            this.bytesWritten += count;
+            if (this.#position !== undefined) this.#position += count;
+            remaining -= count;
+            let advance = count;
+            while (advance > 0 && index < buffers.length) {
+              const current = buffers[index];
+              if (current === undefined) break;
+              if (advance >= current.length) {
+                advance -= current.length;
+                index++;
+              } else {
+                buffers[index] = current.subarray(advance);
+                advance = 0;
+              }
+            }
+          }
+        } catch (error) {
+          done(fileError(error));
+          return;
+        }
+        done();
+      }),
+    );
+  }
   override _final(done: Completion): void {
-    this.#file.whenReady(this, () => {
+    this.#file.whenReady(() => {
       if (this.fd !== null && this.#file.config.flush === true) {
         try {
           sync.fsyncSync(this.fd);
@@ -235,21 +445,29 @@ export class WriteStream extends Writable {
   override _destroy(error: Error | null, done: Completion): void {
     this.#file.close(this, error, done);
   }
-  close(callback?: () => void): void {
-    if (callback !== undefined) this.once("close", callback);
+  close(callback?: (error?: Error | null) => void): void {
+    if (callback !== undefined) {
+      if (typeof callback !== "function")
+        throw fsInvalidArgType("callback", "of type function", callback);
+      if (this.closed) {
+        fsNextTick(() => callback(null));
+        return;
+      }
+      this.once("close", () => callback(null));
+    }
     this.end();
   }
 }
 
 export function createReadStream(
-  path?: PathLike,
+  path?: PathLike | null,
   settings?: FileStreamOptions | string,
 ): ReadStream {
   return new ReadStream(path, settings);
 }
 
 export function createWriteStream(
-  path?: PathLike,
+  path?: PathLike | null,
   settings?: FileStreamOptions | string,
 ): WriteStream {
   return new WriteStream(path, settings);

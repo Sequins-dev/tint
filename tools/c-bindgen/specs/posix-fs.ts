@@ -119,17 +119,28 @@ typedef struct PointerSlot { void *value; } PointerSlot;
 typedef struct TimePair { struct timespec first; struct timespec second; } TimePair;
 #if defined(__APPLE__)
 extern int fdatasync(int fd);
+#define TINT_IS_DARWIN 1
 #define TINT_STAT_ATIME offsetof(struct stat, st_atimespec)
 #define TINT_STAT_MTIME offsetof(struct stat, st_mtimespec)
 #define TINT_STAT_CTIME offsetof(struct stat, st_ctimespec)
 #define TINT_STAT_BIRTHTIME offsetof(struct stat, st_birthtimespec)
 #define TINT_DIRENT_NAMLEN offsetof(struct dirent, d_namlen)
+#define TINT_STATFS_FRSIZE offsetof(struct statfs, f_bsize)
+#define TINT_STATFS_FRSIZE_WIDTH sizeof(((struct statfs *)0)->f_bsize)
 #else
+#define TINT_IS_DARWIN 0
 #define TINT_STAT_ATIME offsetof(struct stat, st_atim)
 #define TINT_STAT_MTIME offsetof(struct stat, st_mtim)
 #define TINT_STAT_CTIME offsetof(struct stat, st_ctim)
 #define TINT_STAT_BIRTHTIME 0
 #define TINT_DIRENT_NAMLEN 0
+#define TINT_STATFS_FRSIZE offsetof(struct statfs, f_frsize)
+#define TINT_STATFS_FRSIZE_WIDTH sizeof(((struct statfs *)0)->f_frsize)
+#endif
+#ifdef EFTYPE
+#define TINT_EFTYPE EFTYPE
+#else
+#define TINT_EFTYPE 0
 #endif
 #define TINT_CWD_FD (-AT_FDCWD)
 #define TINT_STAT_SIZEOF sizeof(struct stat)
@@ -223,35 +234,81 @@ ${fields("f", "STATFS", fsFields)}
     "S_IWOTH",
     "S_IXOTH",
     "PATH_MAX",
+    "TINT_IS_DARWIN",
     "TINT_CWD_FD",
     "AT_SYMLINK_NOFOLLOW",
     "EPERM",
     "ENOENT",
+    "ESRCH",
     "EINTR",
     "EIO",
+    "ENXIO",
+    "E2BIG",
+    "ENOEXEC",
     "EBADF",
+    "ECHILD",
     "ENOMEM",
     "EACCES",
+    "EFAULT",
+    "EBUSY",
     "EEXIST",
     "EXDEV",
+    "ENODEV",
     "ENOTDIR",
     "EISDIR",
     "EINVAL",
+    "ENFILE",
+    "EMFILE",
+    "ENOTTY",
+    "ETXTBSY",
     "EFBIG",
     "ENOSPC",
+    "ESPIPE",
     "EROFS",
+    "EMLINK",
+    "EPIPE",
+    "EDOM",
+    "ERANGE",
+    "EAGAIN",
+    "EDEADLK",
     "ENAMETOOLONG",
+    "ENOLCK",
+    "ENOSYS",
     "ENOTEMPTY",
     "ELOOP",
-    "EMFILE",
-    "ENFILE",
-    "ENOSYS",
-    "ENOTSUP",
-    "ENXIO",
-    "EBUSY",
-    "EAGAIN",
-    "EFAULT",
+    "ENODATA",
+    "EPROTO",
     "EOVERFLOW",
+    "EILSEQ",
+    "ENOTSOCK",
+    "EDESTADDRREQ",
+    "EMSGSIZE",
+    "EPROTOTYPE",
+    "ENOPROTOOPT",
+    "EPROTONOSUPPORT",
+    "ESOCKTNOSUPPORT",
+    "ENOTSUP",
+    "EAFNOSUPPORT",
+    "EADDRINUSE",
+    "EADDRNOTAVAIL",
+    "ENETDOWN",
+    "ENETUNREACH",
+    "ECONNABORTED",
+    "ECONNRESET",
+    "ENOBUFS",
+    "EISCONN",
+    "ENOTCONN",
+    "ESHUTDOWN",
+    "ETIMEDOUT",
+    "ECONNREFUSED",
+    "EHOSTDOWN",
+    "EHOSTUNREACH",
+    "EALREADY",
+    "EINPROGRESS",
+    "ESTALE",
+    "EDQUOT",
+    "ECANCELED",
+    "TINT_EFTYPE",
     "DT_UNKNOWN",
     "DT_REG",
     "DT_DIR",
@@ -275,5 +332,7 @@ ${fields("f", "STATFS", fsFields)}
       "TINT_STATFS_" + key,
       "TINT_STATFS_" + key + "_WIDTH",
     ]),
+    "TINT_STATFS_FRSIZE",
+    "TINT_STATFS_FRSIZE_WIDTH",
   ],
 } satisfies BindingSpec;

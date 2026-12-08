@@ -118,6 +118,7 @@
   "tools/node-events.test.ts": 1198,
   "tools/node-ffi.test.ts": 459,
   "tools/node-fs-async.test.ts": 8,
+  "tools/node-fs-parity-and-perf.test.ts": 8,
   "tools/node-fs-sync.test.ts": 504,
   "tools/node-http.test.ts": 7,
   "tools/node-http2.test.ts": 1213,

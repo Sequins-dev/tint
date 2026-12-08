@@ -1,13 +1,19 @@
 import { Buffer } from "node:buffer";
-import { abortError, invalidArgument } from "./coded-errors.ts";
+import { abortError } from "./coded-errors.ts";
 import { EventEmitter, addAbortListener, on } from "./events.ts";
-import sync from "./fs-sync.ts";
-import { pathArgument, type PathLike } from "./fs-common.ts";
-import { checkFsSignal, fsTurn } from "./fs-turn.ts";
+import {
+  checked,
+  fsInvalidArgType,
+  fsInvalidPropType,
+  pathArgument,
+  type PathLike,
+} from "./fs-common.ts";
+import sync, { statPathSync, validateEncoding } from "./fs-sync.ts";
+import { checkFsSignal, fsNextTick, fsTurn } from "./fs-turn.ts";
 import { basename, join } from "./path.ts";
 import { setInterval, clearInterval } from "./timers.ts";
-
 import { Stats, BigIntStats } from "./fs-stats.ts";
+
 type WatchEvent = "rename" | "change";
 type WatchName = string | Buffer;
 interface WatchOptions {
@@ -17,8 +23,12 @@ interface WatchOptions {
   signal?: AbortSignal | undefined;
 }
 type WatchListener = (eventType: WatchEvent, filename: WatchName) => void;
-type StatListener = (current: Stats, previous: Stats) => void;
+type StatListener = (
+  current: Stats | BigIntStats,
+  previous: Stats | BigIntStats,
+) => void;
 interface StatWatchOptions {
+  bigint?: boolean;
   persistent?: boolean;
   interval?: number;
 }
@@ -70,11 +80,31 @@ export class FSWatcher extends EventEmitter<{
   #closed = false;
   constructor(path: PathLike, options: WatchOptions = {}) {
     super();
-    const pathname = pathArgument(path).text;
-    const watched = sync.statSync(pathname);
+    const source = pathArgument(path);
+    const pathname = source.text;
+    const selected = validateEncoding(options.encoding, true) ?? "utf8";
+    const signal = options.signal;
+    if (signal !== undefined && !(signal instanceof AbortSignal))
+      throw fsInvalidPropType(
+        "options.signal",
+        "an instance of AbortSignal",
+        signal,
+      );
+    let watched: Stats | BigIntStats | undefined;
+    try {
+      watched = statPathSync("stat", source, false, true);
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "errno" in error &&
+        typeof error.errno === "number"
+      )
+        checked(error.errno, "watch", source);
+      throw error;
+    }
     const directory = watched?.isDirectory() === true;
     const rootName = basename(pathname);
-    const selected = options.encoding ?? "utf8";
     const read = (): Map<string, WatchEntry> => {
       const result = new Map<string, WatchEntry>();
       const current = entry(pathname);
@@ -93,15 +123,8 @@ export class FSWatcher extends EventEmitter<{
         selected === "buffer" ? bytes : bytes.toString(selected),
       );
     };
-    const signal = options.signal;
-    if (signal !== undefined && !(signal instanceof AbortSignal))
-      throw invalidArgument(
-        "options.signal",
-        "an instance of AbortSignal",
-        signal,
-      );
     if (signal?.aborted === true) {
-      fsTurn(() => this.close());
+      fsNextTick(() => this.close());
       return;
     }
     this.#timer = setInterval(() => {
@@ -145,7 +168,7 @@ export class FSWatcher extends EventEmitter<{
     this.#timer = undefined;
     this.#cleanup?.();
     this.#cleanup = undefined;
-    fsTurn(() => {
+    fsNextTick(() => {
       this.emit("close");
     });
   }
@@ -201,33 +224,86 @@ export async function* watchEvents(
   }
 }
 
+function statsEqual(a: Stats | BigIntStats, b: Stats | BigIntStats): boolean {
+  if (
+    a.ctimeMs !== b.ctimeMs ||
+    a.mtimeMs !== b.mtimeMs ||
+    a.birthtimeMs !== b.birthtimeMs ||
+    a.size !== b.size ||
+    a.mode !== b.mode ||
+    a.uid !== b.uid ||
+    a.gid !== b.gid ||
+    a.ino !== b.ino ||
+    a.dev !== b.dev ||
+    a.nlink !== b.nlink
+  )
+    return false;
+  if (a instanceof BigIntStats && b instanceof BigIntStats) {
+    return (
+      a.ctimeNs === b.ctimeNs &&
+      a.mtimeNs === b.mtimeNs &&
+      a.birthtimeNs === b.birthtimeNs
+    );
+  }
+  return true;
+}
+
+interface StatSample {
+  readonly ok: boolean;
+  readonly stat: Stats | BigIntStats;
+}
+
 export class StatWatcher extends EventEmitter<{
-  change: [Stats, Stats];
+  change: [Stats | BigIntStats, Stats | BigIntStats];
   stop: [];
 }> {
   #timer: TintTimerHandle | undefined;
+  readonly #bigint: boolean;
   constructor(path: string, options: StatWatchOptions) {
     super();
-    let previous = this.#sample(path);
+    this.#bigint = options.bigint === true;
+    const initial = this.#sample(path);
+    let previous = initial.stat;
+    let prevOk = initial.ok;
     this.#timer = setInterval(() => {
       const current = this.#sample(path);
-      if (
-        current.mtimeMs === previous.mtimeMs &&
-        current.ctimeMs === previous.ctimeMs &&
-        current.size === previous.size &&
-        current.ino === previous.ino &&
-        current.nlink === previous.nlink
-      )
+      if (!current.ok) {
+        if (prevOk) {
+          const old = previous;
+          previous = current.stat;
+          prevOk = false;
+          this.emit("change", current.stat, old);
+        }
         return;
-      const old = previous;
-      previous = current;
-      this.emit("change", current, old);
+      }
+      if (!prevOk || !statsEqual(current.stat, previous)) {
+        const old = previous;
+        previous = current.stat;
+        prevOk = true;
+        this.emit("change", current.stat, old);
+      }
     }, options.interval ?? 5007);
     if (options.persistent === false) this.#timer.unref();
+    if (!initial.ok) {
+      fsTurn(() => {
+        if (this.#timer !== undefined) this.emit("change", previous, previous);
+      });
+    }
   }
-  #sample(path: string): Stats {
-    const found = sync.statSync(path, { throwIfNoEntry: false });
-    return found instanceof Stats ? found : new Stats();
+  #sample(path: string): StatSample {
+    try {
+      const found = sync.statSync(path, {
+        bigint: this.#bigint,
+        throwIfNoEntry: false,
+      });
+      if (found !== undefined) return { ok: true, stat: found };
+    } catch {
+      // StatWatcher never throws on stat errors (EACCES, ELOOP, ENAMETOOLONG, etc.).
+    }
+    return {
+      ok: false,
+      stat: this.#bigint ? new BigIntStats() : new Stats(),
+    };
   }
   ref(): StatWatcher {
     this.#timer?.ref();
@@ -255,13 +331,13 @@ export function watchFile(
 ): StatWatcher {
   const callback = typeof options === "function" ? options : listener;
   if (typeof callback !== "function")
-    throw invalidArgument("listener", "a function", callback);
+    throw fsInvalidArgType("listener", "of type function", callback);
   const key = pathArgument(path).text;
   let watcher = watchedPaths.get(key);
   if (watcher === undefined) {
     watcher = new StatWatcher(
       key,
-      typeof options === "function" ? {} : options,
+      typeof options === "function" ? {} : (options ?? {}),
     );
     watchedPaths.set(key, watcher);
   }

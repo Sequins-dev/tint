@@ -171,6 +171,7 @@ const sharedFixtureGroups: readonly (readonly string[])[] = [
   [
     "tools/node-compression-streams.test.ts",
     "tools/node-fs-async.test.ts",
+    "tools/node-fs-parity-and-perf.test.ts",
     "tools/node-fs-sync.test.ts",
     "tools/node-process-tty-runtime.test.ts",
     "tools/node-readline-runtime.test.ts",

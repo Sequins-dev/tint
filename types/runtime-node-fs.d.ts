@@ -71,6 +71,7 @@ declare module "node:fs" {
     readonly bavail: T;
     readonly files: T;
     readonly ffree: T;
+    readonly frsize: T;
   }
   export class Dirent<
     Name extends string | Buffer = string,
@@ -86,9 +87,7 @@ declare module "node:fs" {
     isFIFO(): boolean;
     isSocket(): boolean;
   }
-  export class Dir<Name extends string | Buffer = string> implements Iterable<
-    Dirent<Name>
-  > {
+  export class Dir<Name extends string | Buffer = string> {
     private constructor();
     readonly path: string;
     readSync(): Dirent<Name> | null;
@@ -97,9 +96,9 @@ declare module "node:fs" {
     read(callback: ResultCallback<Dirent<Name> | null>): void;
     close(): Promise<void>;
     close(callback: VoidCallback): void;
+    [Symbol.dispose](): void;
     [Symbol.asyncIterator](): AsyncIterableIterator<Dirent<Name>>;
     [Symbol.asyncDispose](): Promise<void>;
-    [Symbol.iterator](): IterableIterator<Dirent<Name>>;
   }
   export const constants: Readonly<{
     F_OK: number;
@@ -424,7 +423,7 @@ declare module "node:fs" {
     mode: FileMode,
     callback: ResultCallback<number>,
   ): void;
-  export function close(fd: number, callback: VoidCallback): void;
+  export function close(fd: number, callback?: VoidCallback): void;
   export function access(path: PathLike, callback: VoidCallback): void;
   export function access(
     path: PathLike,
@@ -766,7 +765,7 @@ declare module "node:fs" {
   };
 
   export interface FileStreamOptions {
-    fd?: number;
+    fd?: number | import("node:fs/promises").FileHandle;
     flags?: FileMode;
     mode?: FileMode;
     start?: number;
@@ -779,27 +778,27 @@ declare module "node:fs" {
     flush?: boolean;
   }
   export class ReadStream extends Readable<Buffer | string> {
-    constructor(path?: PathLike, options?: FileStreamOptions | string);
+    constructor(path?: PathLike | null, options?: FileStreamOptions | string);
     readonly fd: number | null;
-    readonly path: PathLike | undefined;
+    readonly path: string | Buffer | Uint8Array | undefined;
     readonly pending: boolean;
     readonly bytesRead: number;
     close(callback?: VoidCallback): void;
   }
   export class WriteStream extends Writable {
-    constructor(path?: PathLike, options?: FileStreamOptions | string);
+    constructor(path?: PathLike | null, options?: FileStreamOptions | string);
     readonly fd: number | null;
-    readonly path: PathLike | undefined;
+    readonly path: string | Buffer | Uint8Array | undefined;
     readonly pending: boolean;
     readonly bytesWritten: number;
     close(callback?: VoidCallback): void;
   }
   export function createReadStream(
-    path?: PathLike,
+    path?: PathLike | null,
     options?: FileStreamOptions | string,
   ): ReadStream;
   export function createWriteStream(
-    path?: PathLike,
+    path?: PathLike | null,
     options?: FileStreamOptions | string,
   ): WriteStream;
 
@@ -839,12 +838,17 @@ declare module "node:fs" {
     listener?: WatchListener,
   ): FSWatcher;
   export interface StatWatchOptions {
+    bigint?: boolean;
     persistent?: boolean;
     interval?: number;
   }
   export type StatListener = (current: Stats, previous: Stats) => void;
+  export type BigIntStatListener = (
+    current: BigIntStats,
+    previous: BigIntStats,
+  ) => void;
   export class StatWatcher extends EventEmitter<{
-    change: Parameters<StatListener>;
+    change: [Stats | BigIntStats, Stats | BigIntStats];
     stop: [];
   }> {
     private constructor();
@@ -857,10 +861,23 @@ declare module "node:fs" {
   ): StatWatcher;
   export function watchFile(
     path: PathLike,
-    options: StatWatchOptions,
+    options: StatWatchOptions & { bigint: true },
+    listener: BigIntStatListener,
+  ): StatWatcher;
+  export function watchFile(
+    path: PathLike,
+    options: StatWatchOptions & { bigint?: false },
     listener: StatListener,
   ): StatWatcher;
-  export function unwatchFile(path: PathLike, listener?: StatListener): void;
+  export function watchFile(
+    path: PathLike,
+    options: StatWatchOptions,
+    listener: StatListener | BigIntStatListener,
+  ): StatWatcher;
+  export function unwatchFile(
+    path: PathLike,
+    listener?: StatListener | BigIntStatListener,
+  ): void;
   export const promises: typeof import("node:fs/promises").default;
   const fs: Omit<typeof import("node:fs"), "default">;
   export default fs;

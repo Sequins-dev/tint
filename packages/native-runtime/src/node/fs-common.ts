@@ -1,10 +1,10 @@
-import { codedError, invalidArgument, outOfRange } from "./coded-errors.ts";
+import { codedError } from "./coded-errors.ts";
 import { fsCall, fsConfiguration } from "./fs-syscalls.ts";
 import { fileURLToPath } from "./url.ts";
 
 export type PathLike = string | Uint8Array | URL;
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+export const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const target = new Map<string, number>();
 const errno = new Map<number, string>();
 for (const line of fsConfiguration().split("\n")) {
@@ -13,6 +13,7 @@ for (const line of fsConfiguration().split("\n")) {
   const value = Number(line.slice(index + 1));
   target.set(name, value);
   if (name.startsWith("E")) errno.set(value, name);
+  else if (name === "TINT_EFTYPE" && value > 0) errno.set(value, "EFTYPE");
 }
 
 export function c(name: string): number {
@@ -21,6 +22,20 @@ export function c(name: string): number {
     throw new Error("Missing filesystem constant " + name);
   return value;
 }
+
+export const IS_DARWIN = c("TINT_IS_DARWIN") !== 0;
+export const PATH_MAX = c("PATH_MAX");
+export const ERR_ENOENT = c("ENOENT");
+export const ERR_ENOTDIR = c("ENOTDIR");
+export const ERR_EISDIR = c("EISDIR");
+export const ERR_EEXIST = c("EEXIST");
+export const ERR_EIO = c("EIO");
+export const ERR_ELOOP = c("ELOOP");
+export const ERR_ENAMETOOLONG = c("ENAMETOOLONG");
+export const ERR_ENOTSUP = c("ENOTSUP");
+export const ERR_ENOSYS = c("ENOSYS");
+export const ERR_EBADF = c("EBADF");
+export const ERR_EINVAL = c("EINVAL");
 
 export const constants = Object.freeze({
   F_OK: c("F_OK"),
@@ -68,51 +83,294 @@ export const constants = Object.freeze({
 const messages: Readonly<Record<string, string>> = {
   EPERM: "operation not permitted",
   ENOENT: "no such file or directory",
+  ESRCH: "no such process",
   EINTR: "interrupted system call",
   EIO: "i/o error",
+  ENXIO: "no such device or address",
+  E2BIG: "argument list too long",
+  ENOEXEC: "exec format error",
   EBADF: "bad file descriptor",
+  ECHILD: "no child processes",
   ENOMEM: "not enough memory",
   EACCES: "permission denied",
+  EFAULT: "bad address in system call argument",
+  EBUSY: "resource busy or locked",
   EEXIST: "file already exists",
   EXDEV: "cross-device link not permitted",
+  ENODEV: "no such device",
   ENOTDIR: "not a directory",
   EISDIR: "illegal operation on a directory",
   EINVAL: "invalid argument",
+  ENFILE: "file table overflow",
+  EMFILE: "too many open files",
+  ENOTTY: "inappropriate ioctl for device",
+  ETXTBSY: "text file is busy",
   EFBIG: "file too large",
   ENOSPC: "no space left on device",
+  ESPIPE: "invalid seek",
   EROFS: "read-only file system",
+  EMLINK: "too many links",
+  EPIPE: "broken pipe",
+  EDOM: "argument out of domain",
+  ERANGE: "result too large",
+  EAGAIN: "resource temporarily unavailable",
+  EDEADLK: "resource deadlock avoided",
   ENAMETOOLONG: "name too long",
+  ENOLCK: "no locks available",
+  ENOSYS: "function not implemented",
   ENOTEMPTY: "directory not empty",
   ELOOP: "too many symbolic links encountered",
-  EMFILE: "too many open files",
-  ENFILE: "file table overflow",
-  ENOSYS: "function not implemented",
+  ENODATA: "no data available",
+  EPROTO: "protocol error",
+  EOVERFLOW: "value too large for defined data type",
+  EILSEQ: "illegal byte sequence",
+  ENOTSOCK: "socket operation on non-socket",
+  EDESTADDRREQ: "destination address required",
+  EMSGSIZE: "message too long",
+  EPROTOTYPE: "protocol wrong type for socket",
+  ENOPROTOOPT: "protocol not available",
+  EPROTONOSUPPORT: "protocol not supported",
+  ESOCKTNOSUPPORT: "socket type not supported",
   ENOTSUP: "operation not supported on socket",
-  ENXIO: "no such device or address",
-  EBUSY: "resource busy or locked",
-  EAGAIN: "resource temporarily unavailable",
+  EAFNOSUPPORT: "address family not supported",
+  EADDRINUSE: "address already in use",
+  EADDRNOTAVAIL: "address not available",
+  ENETDOWN: "network is down",
+  ENETUNREACH: "network is unreachable",
+  ECONNABORTED: "software caused connection abort",
+  ECONNRESET: "connection reset by peer",
+  ENOBUFS: "no buffer space available",
+  EISCONN: "socket is already connected",
+  ENOTCONN: "socket is not connected",
+  ESHUTDOWN: "cannot send after transport endpoint shutdown",
+  ETIMEDOUT: "connection timed out",
+  ECONNREFUSED: "connection refused",
+  EHOSTDOWN: "host is down",
+  EHOSTUNREACH: "host is unreachable",
+  EALREADY: "connection already in progress",
+  EINPROGRESS: "operation now in progress",
+  ESTALE: "stale file handle",
+  EDQUOT: "disk quota exceeded",
+  ECANCELED: "operation canceled",
+  EFTYPE: "inappropriate file type or format",
 };
+
+function escapeNullBytes(text: string): string {
+  return text.includes("\0") ? text.replace(/\0/g, "\\x00") : text;
+}
+
+export function describeFsReceived(
+  value: unknown,
+  withTypePrefix = true,
+): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") {
+    const quoted = "'" + escapeNullBytes(value) + "'";
+    return withTypePrefix ? "type string (" + quoted + ")" : quoted;
+  }
+  if (typeof value === "number")
+    return withTypePrefix
+      ? "type number (" + String(value) + ")"
+      : String(value);
+  if (typeof value === "boolean")
+    return withTypePrefix
+      ? "type boolean (" + String(value) + ")"
+      : String(value);
+  if (typeof value === "bigint")
+    return withTypePrefix
+      ? "type bigint (" + String(value) + "n)"
+      : String(value) + "n";
+  if (typeof value === "symbol")
+    return withTypePrefix ? "type symbol" : String(value);
+  if (typeof value === "function") {
+    const fnName = value.name;
+    if (withTypePrefix) return fnName ? "function " + fnName : "function";
+    return fnName ? "[Function: " + fnName + "]" : "[Function]";
+  }
+  if (Array.isArray(value)) return "an instance of Array";
+  if (typeof value === "object") {
+    const ctor: unknown = Reflect.get(value, "constructor");
+    if (typeof ctor === "function" && ctor.name !== "")
+      return "an instance of " + ctor.name;
+    return "an instance of Object";
+  }
+  return String(value);
+}
+
+export function fsInvalidArgType(
+  name: string,
+  expected: string,
+  value: unknown,
+) {
+  return codedError(
+    new TypeError(
+      'The "' +
+        name +
+        '" argument must be ' +
+        expected +
+        ". Received " +
+        describeFsReceived(value, true),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+
+export function fsInvalidPropType(
+  name: string,
+  expected: string,
+  value: unknown,
+) {
+  return codedError(
+    new TypeError(
+      'The "' +
+        name +
+        '" property must be ' +
+        expected +
+        ". Received " +
+        describeFsReceived(value, true),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+
+export function fsInvalidArgValue(
+  name: string,
+  value: unknown,
+  reason = "is invalid",
+) {
+  const prefix = name.includes(".")
+    ? "The property '" + name + "' "
+    : "The argument '" + name + "' ";
+  return codedError(
+    new TypeError(
+      prefix + reason + ". Received " + describeFsReceived(value, false),
+    ),
+    "ERR_INVALID_ARG_VALUE",
+  );
+}
+
+export function fsOutOfRange(name: string, range: string, value: number) {
+  return codedError(
+    new RangeError(
+      'The value of "' +
+        name +
+        '" is out of range. It must be ' +
+        range +
+        ". Received " +
+        String(value),
+    ),
+    "ERR_OUT_OF_RANGE",
+  );
+}
+
+export function fsFileTooLarge(size: number): RangeError & {
+  code: string;
+} {
+  return Object.assign(
+    new RangeError("File size (" + String(size) + ") is greater than 2 GiB"),
+    { code: "ERR_FS_FILE_TOO_LARGE" },
+  );
+}
 
 export interface PathArgument {
   readonly bytes: Uint8Array;
   readonly text: string;
 }
+
+export function normalizePathValue(value: unknown): unknown {
+  return value instanceof URL ? fileURLToPath(value) : value;
+}
+
+const pathScratch = new Uint8Array(4096);
+
+/** Encode a path straight into a reusable scratch byte window for immediate
+ * synchronous syscalls (avoiding heap allocation on the hot ASCII path). */
+export function pathBytesScratch(value: unknown, name = "path"): Uint8Array {
+  if (typeof value === "string") {
+    const length = value.length;
+    if (length < pathScratch.length) {
+      let ascii = true;
+      for (let i = 0; i < length; i++) {
+        const code = value.charCodeAt(i);
+        if (code === 0)
+          throw fsInvalidArgValue(
+            name,
+            value,
+            "must be a string, Uint8Array, or URL without null bytes",
+          );
+        if (code > 127) {
+          ascii = false;
+          break;
+        }
+        pathScratch[i] = code;
+      }
+      if (ascii) {
+        pathScratch[length] = 0;
+        return pathScratch.subarray(0, length + 1);
+      }
+    }
+    return pathArgument(value, name).bytes;
+  }
+  return pathArgument(value, name).bytes;
+}
+
 export function pathArgument(value: unknown, name = "path"): PathArgument {
-  const path = value instanceof URL ? fileURLToPath(value) : value;
-  if (typeof path !== "string" && !(path instanceof Uint8Array))
-    throw invalidArgument(name, "a string, Buffer, or URL", value);
-  const source = typeof path === "string" ? encoder.encode(path) : path;
-  if (source.includes(0))
-    throw codedError(
-      new TypeError("The " + name + " argument must be without null bytes"),
-      "ERR_INVALID_ARG_VALUE",
-    );
-  const bytes = new Uint8Array(source.length + 1);
-  bytes.set(source);
-  return {
-    bytes,
-    text: typeof path === "string" ? path : decoder.decode(path),
-  };
+  const path =
+    typeof value === "string"
+      ? value
+      : value instanceof URL
+        ? fileURLToPath(value)
+        : value;
+  if (typeof path === "string") {
+    const length = path.length;
+    const bytes = new Uint8Array(length + 1);
+    let ascii = true;
+    for (let i = 0; i < length; i++) {
+      const code = path.charCodeAt(i);
+      if (code === 0)
+        throw fsInvalidArgValue(
+          name,
+          path,
+          "must be a string, Uint8Array, or URL without null bytes",
+        );
+      if (code > 127) {
+        ascii = false;
+        break;
+      }
+      bytes[i] = code;
+    }
+    if (ascii) return { bytes, text: path };
+    if (path.indexOf("\0") !== -1)
+      throw fsInvalidArgValue(
+        name,
+        path,
+        "must be a string, Uint8Array, or URL without null bytes",
+      );
+    const buffer = new Uint8Array(length * 3 + 1);
+    const result = encoder.encodeInto(path, buffer);
+    const written = result.written ?? 0;
+    return {
+      bytes: buffer.subarray(0, written + 1),
+      text: path,
+    };
+  }
+  if (path instanceof Uint8Array) {
+    if (path.includes(0))
+      throw fsInvalidArgValue(
+        name,
+        utf8Decoder.decode(path),
+        "must be a string, Uint8Array, or URL without null bytes",
+      );
+    const bytes = new Uint8Array(path.length + 1);
+    bytes.set(path);
+    return { bytes, text: utf8Decoder.decode(path) };
+  }
+  throw fsInvalidArgType(
+    name,
+    "of type string or an instance of Buffer or URL",
+    value,
+  );
 }
 
 export function call(
@@ -138,19 +396,16 @@ export function systemError(
   path?: PathArgument,
   dest?: PathArgument,
 ) {
-  const code = errno.get(-status) ?? "UNKNOWN";
+  const known = errno.get(-status);
+  const code = known ?? "UNKNOWN";
+  const detail =
+    known !== undefined
+      ? (messages[known] ?? "unknown error")
+      : "Unknown system error " + String(status);
   const location = path === undefined ? "" : " '" + path.text + "'";
   const destination = dest === undefined ? "" : " -> '" + dest.text + "'";
   const error = Object.assign(
-    new Error(
-      code +
-        ": " +
-        (messages[code] ?? "unknown error") +
-        ", " +
-        syscall +
-        location +
-        destination,
-    ),
+    new Error(code + ": " + detail + ", " + syscall + location + destination),
     {
       errno: status,
       code,
@@ -163,42 +418,56 @@ export function systemError(
 }
 
 export function fd(value: unknown): number {
-  if (typeof value !== "number") throw invalidArgument("fd", "a number", value);
+  if (typeof value !== "number")
+    throw fsInvalidArgType("fd", "of type number", value);
   if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647)
-    throw outOfRange("fd", "a signed 32-bit integer", value);
+    throw fsOutOfRange("fd", ">= -2147483648 && <= 2147483647", value);
   return value;
 }
 
-export function mode(
-  value: string | number | undefined,
-  fallback: number,
-): number {
-  if (value === undefined) return fallback;
-  if (
-    typeof value !== "number" &&
-    (typeof value !== "string" || !/^[0-7]+$/.test(value))
-  )
-    throw invalidArgument("mode", "an octal string or an integer", value);
-  const numeric = typeof value === "string" ? parseInt(value, 8) : value;
-  if (!Number.isInteger(numeric) || numeric < 0 || numeric > 0xffffffff)
-    throw outOfRange("mode", "an unsigned 32-bit integer", numeric);
-  return numeric & 0xffff;
+export function mode(value: unknown, fallback?: number, name = "mode"): number {
+  if (value === undefined) {
+    if (fallback !== undefined) return fallback;
+    throw fsInvalidArgType(name, "of type number", value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff)
+      throw fsOutOfRange(name, ">= 0 && <= 4294967295", value);
+    return value;
+  }
+  if (typeof value === "string") {
+    if (!/^[0-7]+$/.test(value))
+      throw fsInvalidArgValue(
+        name,
+        value,
+        "must be a 32-bit unsigned integer or an octal string",
+      );
+    const numeric = parseInt(value, 8);
+    if (!Number.isInteger(numeric) || numeric < 0 || numeric > 0xffffffff)
+      throw fsOutOfRange(name, ">= 0 && <= 4294967295", numeric);
+    return numeric;
+  }
+  throw fsInvalidArgType(name, "of type number", value);
 }
 
 export function integer(
-  value: number,
+  value: unknown,
   name: string,
   min: number,
   max: number,
 ): number {
-  if (typeof value !== "number") throw invalidArgument(name, "a number", value);
+  if (typeof value !== "number")
+    throw fsInvalidArgType(name, "of type number", value);
   if (!Number.isInteger(value) || value < min || value > max)
-    throw outOfRange(name, "an integer between " + min + " and " + max, value);
+    throw fsOutOfRange(name, ">= " + min + " && <= " + max, value);
   return value;
 }
-export function openFlags(value: string | number): number {
+
+export function openFlags(value: unknown): number {
+  if (value === null || value === undefined) return constants.O_RDONLY;
   if (typeof value === "number")
     return integer(value, "flags", -0x80000000, 0x7fffffff);
+  if (typeof value !== "string") throw fsInvalidArgValue("flags", value);
   const {
     O_RDONLY: r,
     O_RDWR: rw,
@@ -247,10 +516,7 @@ export function openFlags(value: string | number): number {
     case "sa+":
       return rw | cr | a | s;
     default:
-      throw codedError(
-        new TypeError("Unknown file open flag: " + String(value)),
-        "ERR_INVALID_ARG_VALUE",
-      );
+      throw fsInvalidArgValue("flags", value);
   }
 }
 
@@ -263,46 +529,28 @@ export function joinBytes(parent: Uint8Array, child: Uint8Array): Uint8Array {
 }
 
 export class FileKind {
-  constructor(readonly mode: number | bigint) {}
+  protected _kindMode(): number {
+    return 0;
+  }
   isFile(): boolean {
-    return this.isType(constants.S_IFREG);
+    return (this._kindMode() & constants.S_IFMT) === constants.S_IFREG;
   }
   isDirectory(): boolean {
-    return this.isType(constants.S_IFDIR);
+    return (this._kindMode() & constants.S_IFMT) === constants.S_IFDIR;
   }
   isBlockDevice(): boolean {
-    return this.isType(constants.S_IFBLK);
+    return (this._kindMode() & constants.S_IFMT) === constants.S_IFBLK;
   }
   isCharacterDevice(): boolean {
-    return this.isType(constants.S_IFCHR);
+    return (this._kindMode() & constants.S_IFMT) === constants.S_IFCHR;
   }
   isSymbolicLink(): boolean {
-    return this.isType(constants.S_IFLNK);
+    return (this._kindMode() & constants.S_IFMT) === constants.S_IFLNK;
   }
   isFIFO(): boolean {
-    return this.isType(constants.S_IFIFO);
+    return (this._kindMode() & constants.S_IFMT) === constants.S_IFIFO;
   }
   isSocket(): boolean {
-    return this.isType(constants.S_IFSOCK);
+    return (this._kindMode() & constants.S_IFMT) === constants.S_IFSOCK;
   }
-  private isType(type: number): boolean {
-    return (Number(this.mode) & constants.S_IFMT) === type;
-  }
-}
-
-export function posixWord(
-  view: DataView,
-  namespace: string,
-  key: string,
-  signed = false,
-): bigint {
-  const name = "TINT_" + namespace + "_" + key;
-  const at = c(name);
-  const width = c(name + "_WIDTH");
-  if (width === 8)
-    return signed ? view.getBigInt64(at, true) : view.getBigUint64(at, true);
-  if (width === 4)
-    return BigInt(signed ? view.getInt32(at, true) : view.getUint32(at, true));
-  if (width === 2) return BigInt(view.getUint16(at, true));
-  throw new Error("Invalid filesystem field width");
 }

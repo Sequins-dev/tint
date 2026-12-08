@@ -1,102 +1,357 @@
-import { invalidArgument } from "./coded-errors.ts";
 import {
   c,
   call,
   checked,
+  ERR_ENOENT,
+  ERR_ENOTDIR,
   fd,
   FileKind,
+  fsInvalidArgType,
   pathArgument,
-  posixWord,
+  pathBytesScratch,
+  type PathArgument,
   type PathLike,
 } from "./fs-common.ts";
 
-function timestamp(view: DataView, field: string): bigint {
-  const at = c("TINT_STAT_" + field);
+const STAT_SIZEOF = c("TINT_STAT_SIZEOF");
+const STATFS_SIZEOF = c("TINT_STATFS_SIZEOF");
+
+const STAT_DEV = c("TINT_STAT_DEV");
+const STAT_DEV_WIDTH = c("TINT_STAT_DEV_WIDTH");
+const STAT_MODE = c("TINT_STAT_MODE");
+const STAT_MODE_WIDTH = c("TINT_STAT_MODE_WIDTH");
+const STAT_NLINK = c("TINT_STAT_NLINK");
+const STAT_NLINK_WIDTH = c("TINT_STAT_NLINK_WIDTH");
+const STAT_INO = c("TINT_STAT_INO");
+const STAT_INO_WIDTH = c("TINT_STAT_INO_WIDTH");
+const STAT_UID = c("TINT_STAT_UID");
+const STAT_UID_WIDTH = c("TINT_STAT_UID_WIDTH");
+const STAT_GID = c("TINT_STAT_GID");
+const STAT_GID_WIDTH = c("TINT_STAT_GID_WIDTH");
+const STAT_RDEV = c("TINT_STAT_RDEV");
+const STAT_RDEV_WIDTH = c("TINT_STAT_RDEV_WIDTH");
+const STAT_SIZE = c("TINT_STAT_SIZE");
+const STAT_SIZE_WIDTH = c("TINT_STAT_SIZE_WIDTH");
+const STAT_BLKSIZE = c("TINT_STAT_BLKSIZE");
+const STAT_BLKSIZE_WIDTH = c("TINT_STAT_BLKSIZE_WIDTH");
+const STAT_BLOCKS = c("TINT_STAT_BLOCKS");
+const STAT_BLOCKS_WIDTH = c("TINT_STAT_BLOCKS_WIDTH");
+const STAT_ATIME = c("TINT_STAT_ATIME");
+const STAT_MTIME = c("TINT_STAT_MTIME");
+const STAT_CTIME = c("TINT_STAT_CTIME");
+const STAT_BIRTHTIME = c("TINT_STAT_BIRTHTIME");
+
+const STATFS_TYPE = c("TINT_STATFS_TYPE");
+const STATFS_TYPE_WIDTH = c("TINT_STATFS_TYPE_WIDTH");
+const STATFS_BSIZE = c("TINT_STATFS_BSIZE");
+const STATFS_BSIZE_WIDTH = c("TINT_STATFS_BSIZE_WIDTH");
+const STATFS_BLOCKS = c("TINT_STATFS_BLOCKS");
+const STATFS_BLOCKS_WIDTH = c("TINT_STATFS_BLOCKS_WIDTH");
+const STATFS_BFREE = c("TINT_STATFS_BFREE");
+const STATFS_BFREE_WIDTH = c("TINT_STATFS_BFREE_WIDTH");
+const STATFS_BAVAIL = c("TINT_STATFS_BAVAIL");
+const STATFS_BAVAIL_WIDTH = c("TINT_STATFS_BAVAIL_WIDTH");
+const STATFS_FILES = c("TINT_STATFS_FILES");
+const STATFS_FILES_WIDTH = c("TINT_STATFS_FILES_WIDTH");
+const STATFS_FFREE = c("TINT_STATFS_FFREE");
+const STATFS_FFREE_WIDTH = c("TINT_STATFS_FFREE_WIDTH");
+const STATFS_FRSIZE = c("TINT_STATFS_FRSIZE");
+const STATFS_FRSIZE_WIDTH = c("TINT_STATFS_FRSIZE_WIDTH");
+
+const statScratch = new Uint8Array(STAT_SIZEOF);
+const statScratchView = new DataView(statScratch.buffer);
+const statU16 = new Uint16Array(statScratch.buffer);
+const statU32 = new Uint32Array(statScratch.buffer);
+const statI32 = new Int32Array(statScratch.buffer);
+const statfsScratch = new Uint8Array(STATFS_SIZEOF);
+const statfsScratchView = new DataView(statfsScratch.buffer);
+
+function readScratchUnsigned(at: number, width: number): number {
+  if (width === 4) return statU32[at >>> 2] ?? 0;
+  if (width === 2) return statU16[at >>> 1] ?? 0;
+  const idx = at >>> 2;
+  const lo = statU32[idx] ?? 0;
+  const hi = statU32[idx + 1] ?? 0;
+  if (hi === 0) return lo;
+  if (hi < 0x200000) return hi * 4294967296 + lo;
+  return Number(statScratchView.getBigUint64(at, true));
+}
+
+function readScratchSigned(at: number, width: number): number {
+  if (width === 4) return statI32[at >>> 2] ?? 0;
+  const idx = at >>> 2;
+  const lo = statU32[idx] ?? 0;
+  const hi = statI32[idx + 1] ?? 0;
+  if (hi === 0) return lo;
+  if (hi >= -0x200000 && hi < 0x200000) return hi * 4294967296 + lo;
+  return Number(statScratchView.getBigInt64(at, true));
+}
+
+function readScratchTimeMs(at: number): number {
+  if (at === 0) return 0;
+  const idx = at >>> 2;
+  const secLo = statU32[idx] ?? 0;
+  const secHi = statI32[idx + 1] ?? 0;
+  const sec = secHi === 0 ? secLo : secHi * 4294967296 + secLo;
+  const nsecLo = statU32[idx + 2] ?? 0;
+  const nsecHi = statI32[idx + 3] ?? 0;
+  const nsec = nsecHi === 0 ? nsecLo : nsecHi * 4294967296 + nsecLo;
+  return sec * 1e3 + nsec / 1e6;
+}
+
+const STAT_FROM_SCRATCH = {};
+
+function statsFromScratch(): Stats {
+  return new Stats(STAT_FROM_SCRATCH);
+}
+
+function readSigned64Num(view: DataView, at: number): number {
+  const lo = view.getUint32(at, true);
+  const hi = view.getInt32(at + 4, true);
+  if (hi === 0) return lo;
+  if (hi >= -0x200000 && hi < 0x200000) return hi * 4294967296 + lo;
+  return Number(view.getBigInt64(at, true));
+}
+
+function readUnsignedNum(view: DataView, at: number, width: number): number {
+  if (width === 4) return view.getUint32(at, true);
+  if (width === 2) return view.getUint16(at, true);
+  if (width === 8) {
+    const lo = view.getUint32(at, true);
+    const hi = view.getUint32(at + 4, true);
+    if (hi === 0) return lo;
+    if (hi < 0x200000) return hi * 4294967296 + lo;
+    return Number(view.getBigUint64(at, true));
+  }
+  throw new Error("Invalid filesystem field width");
+}
+
+function readSignedNum(view: DataView, at: number, width: number): number {
+  if (width === 8) return readSigned64Num(view, at);
+  if (width === 4) return view.getInt32(at, true);
+  if (width === 2) return view.getInt16(at, true);
+  throw new Error("Invalid filesystem field width");
+}
+
+function readUnsignedBig(view: DataView, at: number, width: number): bigint {
+  if (width === 8) return view.getBigUint64(at, true);
+  if (width === 4) return BigInt(view.getUint32(at, true));
+  if (width === 2) return BigInt(view.getUint16(at, true));
+  throw new Error("Invalid filesystem field width");
+}
+
+function readSignedBig(view: DataView, at: number, width: number): bigint {
+  if (width === 8) return view.getBigInt64(at, true);
+  if (width === 4) return BigInt(view.getInt32(at, true));
+  if (width === 2) return BigInt(view.getInt16(at, true));
+  throw new Error("Invalid filesystem field width");
+}
+
+function readTimeMs(view: DataView, at: number): number {
+  if (at === 0) return 0;
+  const sec = readSigned64Num(view, at);
+  const nsec = readSigned64Num(view, at + 8);
+  return sec * 1e3 + nsec / 1e6;
+}
+
+function readTimeNs(view: DataView, at: number): bigint {
   if (at === 0) return 0n;
   return (
     view.getBigInt64(at, true) * 1000000000n + view.getBigInt64(at + 8, true)
   );
 }
 
+function defineDateProp(target: object, name: string, value: Date): Date {
+  Object.defineProperty(target, name, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  return value;
+}
+
 class StatResult<T extends number | bigint> extends FileKind {
-  override readonly mode: T;
   readonly dev: T;
-  readonly ino: T;
+  readonly mode: T;
   readonly nlink: T;
   readonly uid: T;
   readonly gid: T;
   readonly rdev: T;
-  readonly size: T;
   readonly blksize: T;
+  readonly ino: T;
+  readonly size: T;
   readonly blocks: T;
   readonly atimeMs: T;
   readonly mtimeMs: T;
   readonly ctimeMs: T;
   readonly birthtimeMs: T;
-  readonly atime: Date;
-  readonly mtime: Date;
-  readonly ctime: Date;
-  readonly birthtime: Date;
 
   constructor(
-    view: DataView,
-    toField: (v: bigint) => T,
-    toTime: (v: bigint) => T,
+    dev: T,
+    mode: T,
+    nlink: T,
+    uid: T,
+    gid: T,
+    rdev: T,
+    blksize: T,
+    ino: T,
+    size: T,
+    blocks: T,
+    atimeMs: T,
+    mtimeMs: T,
+    ctimeMs: T,
+    birthtimeMs: T,
   ) {
-    const mode = toField(posixWord(view, "STAT", "MODE"));
-    super(mode);
+    super();
+    this.dev = dev;
     this.mode = mode;
-    this.dev = toField(posixWord(view, "STAT", "DEV"));
-    this.ino = toField(posixWord(view, "STAT", "INO"));
-    this.nlink = toField(posixWord(view, "STAT", "NLINK"));
-    this.uid = toField(posixWord(view, "STAT", "UID"));
-    this.gid = toField(posixWord(view, "STAT", "GID"));
-    this.rdev = toField(posixWord(view, "STAT", "RDEV"));
-    this.size = toField(posixWord(view, "STAT", "SIZE", true));
-    this.blksize = toField(posixWord(view, "STAT", "BLKSIZE", true));
-    this.blocks = toField(posixWord(view, "STAT", "BLOCKS", true));
-    const a = timestamp(view, "ATIME"),
-      m = timestamp(view, "MTIME");
-    const ctime = timestamp(view, "CTIME"),
-      birth = timestamp(view, "BIRTHTIME");
-    this.atimeMs = toTime(a);
-    this.mtimeMs = toTime(m);
-    this.ctimeMs = toTime(ctime);
-    this.birthtimeMs = toTime(birth);
-    this.atime = new Date(Math.round(Number(a) / 1e6));
-    this.mtime = new Date(Math.round(Number(m) / 1e6));
-    this.ctime = new Date(Math.round(Number(ctime) / 1e6));
-    this.birthtime = new Date(Math.round(Number(birth) / 1e6));
+    this.nlink = nlink;
+    this.uid = uid;
+    this.gid = gid;
+    this.rdev = rdev;
+    this.blksize = blksize;
+    this.ino = ino;
+    this.size = size;
+    this.blocks = blocks;
+    this.atimeMs = atimeMs;
+    this.mtimeMs = mtimeMs;
+    this.ctimeMs = ctimeMs;
+    this.birthtimeMs = birthtimeMs;
+  }
+
+  protected override _kindMode(): number {
+    return Number(this.mode);
+  }
+
+  get atime(): Date {
+    return defineDateProp(
+      this,
+      "atime",
+      new Date(Math.round(Number(this.atimeMs))),
+    );
+  }
+  set atime(value: Date) {
+    defineDateProp(this, "atime", value);
+  }
+
+  get mtime(): Date {
+    return defineDateProp(
+      this,
+      "mtime",
+      new Date(Math.round(Number(this.mtimeMs))),
+    );
+  }
+  set mtime(value: Date) {
+    defineDateProp(this, "mtime", value);
+  }
+
+  get ctime(): Date {
+    return defineDateProp(
+      this,
+      "ctime",
+      new Date(Math.round(Number(this.ctimeMs))),
+    );
+  }
+  set ctime(value: Date) {
+    defineDateProp(this, "ctime", value);
+  }
+
+  get birthtime(): Date {
+    return defineDateProp(
+      this,
+      "birthtime",
+      new Date(Math.round(Number(this.birthtimeMs))),
+    );
+  }
+  set birthtime(value: Date) {
+    defineDateProp(this, "birthtime", value);
   }
 }
+
 export class Stats extends StatResult<number> {
-  constructor(
-    view: DataView = new DataView(new ArrayBuffer(c("TINT_STAT_SIZEOF"))),
-  ) {
+  constructor(view?: DataView | object) {
+    if (view === STAT_FROM_SCRATCH) {
+      super(
+        readScratchUnsigned(STAT_DEV, STAT_DEV_WIDTH),
+        readScratchUnsigned(STAT_MODE, STAT_MODE_WIDTH),
+        readScratchUnsigned(STAT_NLINK, STAT_NLINK_WIDTH),
+        readScratchUnsigned(STAT_UID, STAT_UID_WIDTH),
+        readScratchUnsigned(STAT_GID, STAT_GID_WIDTH),
+        readScratchUnsigned(STAT_RDEV, STAT_RDEV_WIDTH),
+        readScratchSigned(STAT_BLKSIZE, STAT_BLKSIZE_WIDTH),
+        readScratchUnsigned(STAT_INO, STAT_INO_WIDTH),
+        readScratchSigned(STAT_SIZE, STAT_SIZE_WIDTH),
+        readScratchSigned(STAT_BLOCKS, STAT_BLOCKS_WIDTH),
+        readScratchTimeMs(STAT_ATIME),
+        readScratchTimeMs(STAT_MTIME),
+        readScratchTimeMs(STAT_CTIME),
+        readScratchTimeMs(STAT_BIRTHTIME),
+      );
+      return;
+    }
+    if (view === undefined || !(view instanceof DataView)) {
+      super(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+      return;
+    }
     super(
-      view,
-      (value) => Number(value),
-      (value) => Number(value) / 1e6,
+      readUnsignedNum(view, STAT_DEV, STAT_DEV_WIDTH),
+      readUnsignedNum(view, STAT_MODE, STAT_MODE_WIDTH),
+      readUnsignedNum(view, STAT_NLINK, STAT_NLINK_WIDTH),
+      readUnsignedNum(view, STAT_UID, STAT_UID_WIDTH),
+      readUnsignedNum(view, STAT_GID, STAT_GID_WIDTH),
+      readUnsignedNum(view, STAT_RDEV, STAT_RDEV_WIDTH),
+      readSignedNum(view, STAT_BLKSIZE, STAT_BLKSIZE_WIDTH),
+      readUnsignedNum(view, STAT_INO, STAT_INO_WIDTH),
+      readSignedNum(view, STAT_SIZE, STAT_SIZE_WIDTH),
+      readSignedNum(view, STAT_BLOCKS, STAT_BLOCKS_WIDTH),
+      readTimeMs(view, STAT_ATIME),
+      readTimeMs(view, STAT_MTIME),
+      readTimeMs(view, STAT_CTIME),
+      readTimeMs(view, STAT_BIRTHTIME),
     );
   }
 }
+
 export class BigIntStats extends StatResult<bigint> {
   readonly atimeNs: bigint;
   readonly mtimeNs: bigint;
   readonly ctimeNs: bigint;
   readonly birthtimeNs: bigint;
-  constructor(
-    view: DataView = new DataView(new ArrayBuffer(c("TINT_STAT_SIZEOF"))),
-  ) {
+
+  constructor(view?: DataView) {
+    if (view === undefined) {
+      super(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n);
+      this.atimeNs = 0n;
+      this.mtimeNs = 0n;
+      this.ctimeNs = 0n;
+      this.birthtimeNs = 0n;
+      return;
+    }
+    const atimeNs = readTimeNs(view, STAT_ATIME);
+    const mtimeNs = readTimeNs(view, STAT_MTIME);
+    const ctimeNs = readTimeNs(view, STAT_CTIME);
+    const birthtimeNs = readTimeNs(view, STAT_BIRTHTIME);
     super(
-      view,
-      (value) => value,
-      (value) => value / 1000000n,
+      readUnsignedBig(view, STAT_DEV, STAT_DEV_WIDTH),
+      readUnsignedBig(view, STAT_MODE, STAT_MODE_WIDTH),
+      readUnsignedBig(view, STAT_NLINK, STAT_NLINK_WIDTH),
+      readUnsignedBig(view, STAT_UID, STAT_UID_WIDTH),
+      readUnsignedBig(view, STAT_GID, STAT_GID_WIDTH),
+      readUnsignedBig(view, STAT_RDEV, STAT_RDEV_WIDTH),
+      readSignedBig(view, STAT_BLKSIZE, STAT_BLKSIZE_WIDTH),
+      readUnsignedBig(view, STAT_INO, STAT_INO_WIDTH),
+      readSignedBig(view, STAT_SIZE, STAT_SIZE_WIDTH),
+      readSignedBig(view, STAT_BLOCKS, STAT_BLOCKS_WIDTH),
+      atimeNs / 1000000n,
+      mtimeNs / 1000000n,
+      ctimeNs / 1000000n,
+      birthtimeNs / 1000000n,
     );
-    this.atimeNs = timestamp(view, "ATIME");
-    this.mtimeNs = timestamp(view, "MTIME");
-    this.ctimeNs = timestamp(view, "CTIME");
-    this.birthtimeNs = timestamp(view, "BIRTHTIME");
+    this.atimeNs = atimeNs;
+    this.mtimeNs = mtimeNs;
+    this.ctimeNs = ctimeNs;
+    this.birthtimeNs = birthtimeNs;
   }
 }
 
@@ -108,76 +363,159 @@ export class StatFs<T extends bigint | number = number> {
   readonly bavail: T;
   readonly files: T;
   readonly ffree: T;
-  constructor(view: DataView, convert: (word: bigint) => T) {
-    this.type = convert(posixWord(view, "STATFS", "TYPE"));
-    this.bsize = convert(posixWord(view, "STATFS", "BSIZE"));
-    this.blocks = convert(posixWord(view, "STATFS", "BLOCKS"));
-    this.bfree = convert(posixWord(view, "STATFS", "BFREE"));
-    this.bavail = convert(posixWord(view, "STATFS", "BAVAIL"));
-    this.files = convert(posixWord(view, "STATFS", "FILES"));
-    this.ffree = convert(posixWord(view, "STATFS", "FFREE"));
+  readonly frsize: T;
+
+  constructor(
+    type: T,
+    bsize: T,
+    blocks: T,
+    bfree: T,
+    bavail: T,
+    files: T,
+    ffree: T,
+    frsize: T,
+  ) {
+    this.type = type;
+    this.bsize = bsize;
+    this.blocks = blocks;
+    this.bfree = bfree;
+    this.bavail = bavail;
+    this.files = files;
+    this.ffree = ffree;
+    this.frsize = frsize;
   }
+}
+
+function readStatFsNumber(view: DataView): StatFs<number> {
+  return new StatFs<number>(
+    readUnsignedNum(view, STATFS_TYPE, STATFS_TYPE_WIDTH),
+    readUnsignedNum(view, STATFS_BSIZE, STATFS_BSIZE_WIDTH),
+    readUnsignedNum(view, STATFS_BLOCKS, STATFS_BLOCKS_WIDTH),
+    readUnsignedNum(view, STATFS_BFREE, STATFS_BFREE_WIDTH),
+    readUnsignedNum(view, STATFS_BAVAIL, STATFS_BAVAIL_WIDTH),
+    readUnsignedNum(view, STATFS_FILES, STATFS_FILES_WIDTH),
+    readUnsignedNum(view, STATFS_FFREE, STATFS_FFREE_WIDTH),
+    readUnsignedNum(view, STATFS_FRSIZE, STATFS_FRSIZE_WIDTH),
+  );
+}
+
+function readStatFsBigInt(view: DataView): StatFs<bigint> {
+  return new StatFs<bigint>(
+    readUnsignedBig(view, STATFS_TYPE, STATFS_TYPE_WIDTH),
+    readUnsignedBig(view, STATFS_BSIZE, STATFS_BSIZE_WIDTH),
+    readUnsignedBig(view, STATFS_BLOCKS, STATFS_BLOCKS_WIDTH),
+    readUnsignedBig(view, STATFS_BFREE, STATFS_BFREE_WIDTH),
+    readUnsignedBig(view, STATFS_BAVAIL, STATFS_BAVAIL_WIDTH),
+    readUnsignedBig(view, STATFS_FILES, STATFS_FILES_WIDTH),
+    readUnsignedBig(view, STATFS_FFREE, STATFS_FFREE_WIDTH),
+    readUnsignedBig(view, STATFS_FRSIZE, STATFS_FRSIZE_WIDTH),
+  );
 }
 
 export interface StatOptions {
   bigint?: boolean;
   throwIfNoEntry?: boolean;
 }
-function stats(
-  operation: string,
-  value: PathLike | number,
-  options?: StatOptions,
+
+export function validateStatOptions(options: unknown): {
+  readonly bigint: boolean;
+  readonly throwIfNoEntry: boolean;
+} {
+  if (options === undefined || options === null)
+    return { bigint: false, throwIfNoEntry: true };
+  if (typeof options !== "object" || Array.isArray(options))
+    throw fsInvalidArgType("options", "of type object", options);
+  return {
+    bigint: Reflect.get(options, "bigint") === true,
+    throwIfNoEntry: Reflect.get(options, "throwIfNoEntry") !== false,
+  };
+}
+
+export function statPathSync(
+  operation: "stat" | "lstat",
+  path: PathArgument,
+  bigint: boolean,
+  throwIfNoEntry: boolean,
 ): Stats | BigIntStats | undefined {
-  const bytes = new Uint8Array(c("TINT_STAT_SIZEOF"));
-  let status: number;
-  if (operation === "fstat" && typeof value === "number") {
-    status = call(operation, fd(value), bytes);
-    checked(status, operation);
-  } else {
-    if (typeof value === "number")
-      throw invalidArgument("path", "a string, Buffer, or URL", value);
-    const path = pathArgument(value);
-    status = call(operation, path.bytes, bytes);
-    if (
-      (status === -c("ENOENT") || status === -c("ENOTDIR")) &&
-      options?.throwIfNoEntry === false
-    )
-      return undefined;
-    checked(status, operation, path);
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return options?.bigint === true ? new BigIntStats(view) : new Stats(view);
+  const status = call(operation, path.bytes, statScratch);
+  if ((status === -ERR_ENOENT || status === -ERR_ENOTDIR) && !throwIfNoEntry)
+    return undefined;
+  checked(status, operation, path);
+  return bigint ? new BigIntStats(statScratchView) : statsFromScratch();
+}
+
+export function fstatFdSync(
+  handle: number,
+  bigint: boolean,
+): Stats | BigIntStats {
+  checked(call("fstat", handle, statScratch), "fstat");
+  return bigint ? new BigIntStats(statScratchView) : statsFromScratch();
+}
+
+export function statfsPathSync(
+  source: PathArgument,
+  bigint: boolean,
+): StatFs<number> | StatFs<bigint> {
+  checked(call("statfs", source.bytes, statfsScratch), "statfs", source);
+  return bigint
+    ? readStatFsBigInt(statfsScratchView)
+    : readStatFsNumber(statfsScratchView);
 }
 
 export function statSync(
   path: PathLike,
   options?: StatOptions,
 ): Stats | BigIntStats | undefined {
-  return stats("stat", path, options);
+  if (options === undefined) {
+    const rawBytes = pathBytesScratch(path);
+    const status = call("stat", rawBytes, statScratch);
+    if (status >= 0) return statsFromScratch();
+    checked(status, "stat", pathArgument(path));
+  }
+  const source = pathArgument(path);
+  const validated = validateStatOptions(options);
+  return statPathSync(
+    "stat",
+    source,
+    validated.bigint,
+    validated.throwIfNoEntry,
+  );
 }
+
 export function lstatSync(
   path: PathLike,
   options?: StatOptions,
 ): Stats | BigIntStats | undefined {
-  return stats("lstat", path, options);
+  if (options === undefined) {
+    const rawBytes = pathBytesScratch(path);
+    const status = call("lstat", rawBytes, statScratch);
+    if (status >= 0) return statsFromScratch();
+    checked(status, "lstat", pathArgument(path));
+  }
+  const source = pathArgument(path);
+  const validated = validateStatOptions(options);
+  return statPathSync(
+    "lstat",
+    source,
+    validated.bigint,
+    validated.throwIfNoEntry,
+  );
 }
+
 export function fstatSync(
   handle: number,
   options?: StatOptions,
 ): Stats | BigIntStats {
-  const result = stats("fstat", fd(handle), options);
-  if (result === undefined) throw new Error("Invalid fstat result");
-  return result;
+  const descriptor = fd(handle);
+  const validated = validateStatOptions(options);
+  return fstatFdSync(descriptor, validated.bigint);
 }
+
 export function statfsSync(
   path: PathLike,
   options?: { bigint?: boolean },
 ): StatFs<number> | StatFs<bigint> {
   const source = pathArgument(path);
-  const bytes = new Uint8Array(c("TINT_STATFS_SIZEOF"));
-  checked(call("statfs", source.bytes, bytes), "statfs", source);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return options?.bigint === true
-    ? new StatFs<bigint>(view, (value) => value)
-    : new StatFs<number>(view, (value) => Number(value));
+  const validated = validateStatOptions(options);
+  return statfsPathSync(source, validated.bigint);
 }
