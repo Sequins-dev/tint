@@ -203,13 +203,22 @@ native_checks() {
 # compilation) and executed directly (zero LLDB). Runs unchanged Test262 files
 # and harnesses across strict + sloppy Scripts, runtime-negative TDZ errors,
 # and parse-negative SyntaxErrors (never evaluated).
+# Optional $2: path to a prebuilt smoke bundle directory (`--run-only`).
 test262_smoke() {
   smoke_json="$gate_output/smoke-stage1.json"
   smoke_status=0
-  run_step_logged smoke-stage1 "$1" "$smoke_json" "$gate_output/smoke-stage1.err" \
-    env TZ=UTC node tools/test262-native-smoke.ts "$test262" \
-    --stage1 "$TINT_NATIVE_COMPILER" \
-    ${TINT_NATIVE_TARGET:+--target "$TINT_NATIVE_TARGET"} || smoke_status=$?
+  smoke_bundle=${2:-}
+  if [ -n "$smoke_bundle" ]; then
+    run_step_logged smoke-stage1 "$1" "$smoke_json" "$gate_output/smoke-stage1.err" \
+      env TZ=UTC node tools/test262-native-smoke.ts \
+      --run-only "$smoke_bundle" \
+      ${TINT_NATIVE_TARGET:+--target "$TINT_NATIVE_TARGET"} || smoke_status=$?
+  else
+    run_step_logged smoke-stage1 "$1" "$smoke_json" "$gate_output/smoke-stage1.err" \
+      env TZ=UTC node tools/test262-native-smoke.ts "$test262" \
+      --stage1 "$TINT_NATIVE_COMPILER" \
+      ${TINT_NATIVE_TARGET:+--target "$TINT_NATIVE_TARGET"} || smoke_status=$?
+  fi
   if [ "$smoke_status" -eq 0 ]; then
     result=$(node --input-type=module -e '
       import { readFileSync } from "node:fs";

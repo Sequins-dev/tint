@@ -404,6 +404,25 @@ function copyFixtureImage(from: string, to: string): void {
 }
 /** Images of fixed fixtures, built once per process (see sharedFixtureImage). */
 const sharedImages = new Map<string, string>();
+/** Nesting depth inside `sharedFixtureImage`'s build callback so
+ * `buildHostedFixture` does not duplicate shared-suite images under `spec-*`. */
+let sharedFixtureBuildDepth = 0;
+
+function recordFixtureCacheEvent(
+  envVar: "TINT_FIXTURE_CACHE_USED_LOG" | "TINT_FIXTURE_CACHE_CREATED_LOG",
+  entryName: string,
+): void {
+  const logPath = process.env[envVar];
+  if (logPath) appendFileSync(logPath, entryName + "\n");
+}
+
+function sha256FileBytes(filePath: string): string {
+  const bytes = readFileSync(filePath);
+  const hash = createHash("sha256");
+  for (let offset = 0; offset < bytes.length; offset += 0x4000000)
+    hash.update(bytes.subarray(offset, offset + 0x4000000));
+  return hash.digest("hex");
+}
 /** Build a fixture whose program and options never vary (`key`) once per
  * process, and once per native batch through its cache directory. Every
  * call returns a private copy of the image and its build records, which the
@@ -453,7 +472,13 @@ export function sharedFixtureImage(
     const prepare = (): string => {
       if (stored !== undefined && existsSync(stored + ".manifest.json"))
         return stored;
-      const built = build();
+      sharedFixtureBuildDepth++;
+      let built: string;
+      try {
+        built = build();
+      } finally {
+        sharedFixtureBuildDepth--;
+      }
       const staging = mkdtempSync(
         join(
           cache ?? process.env.TINT_FIXTURE_TMPDIR ?? tmpdir(),
@@ -467,6 +492,10 @@ export function sharedFixtureImage(
         try {
           renameSync(staging, dirname(stored));
           location = stored;
+          recordFixtureCacheEvent(
+            "TINT_FIXTURE_CACHE_CREATED_LOG",
+            "image-" + id,
+          );
         } catch {
           // Another process stored the same image first; keep this copy.
         }
@@ -487,10 +516,7 @@ export function sharedFixtureImage(
     } else kept = prepare();
     sharedImages.set(id, kept);
   }
-  const usedLog = process.env.TINT_FIXTURE_CACHE_USED_LOG;
-  if (usedLog) {
-    appendFileSync(usedLog, "image-" + id + "\n");
-  }
+  recordFixtureCacheEvent("TINT_FIXTURE_CACHE_USED_LOG", "image-" + id);
   const copy = join(
     mkdtempSync(
       join(
@@ -1019,6 +1045,67 @@ function buildHostedFixture(
               timeZonePath: nativeTimeZonePath(),
             },
       };
+      const cacheDir =
+        fixtureCache() && sharedFixtureBuildDepth === 0
+          ? fixtureCacheDirectory()
+          : undefined;
+      const specCacheId =
+        cacheDir === undefined
+          ? undefined
+          : createHash("sha256")
+              .update(
+                JSON.stringify([
+                  "tint-hosted-spec-v1",
+                  sourceSnapshot.sha256,
+                  spec,
+                ]),
+              )
+              .digest("hex");
+      const specStored =
+        cacheDir !== undefined && specCacheId !== undefined
+          ? join(cacheDir, "spec-" + specCacheId, name)
+          : undefined;
+      const replayGeneralMeta = (metaFile: string): void => {
+        if (!existsSync(metaFile)) return;
+        const meta = JSON.parse(readFileSync(metaFile, "utf8")) as {
+          readonly generalFallback?: string;
+          readonly generalModules?: readonly string[];
+        };
+        if (meta.generalFallback !== undefined) {
+          generalFallback = meta.generalFallback;
+          const fallbackModules = meta.generalModules ?? [];
+          options.onGeneralFallback?.(fallbackModules, meta.generalFallback);
+          process.stderr.write(
+            "general fallback for " +
+              fallbackModules.join(", ") +
+              " (" +
+              meta.generalFallback +
+              ")\n",
+          );
+        }
+      };
+      if (
+        specStored !== undefined &&
+        specCacheId !== undefined &&
+        existsSync(specStored + ".manifest.json")
+      ) {
+        const hitDir = mkdtempSync(
+          join(
+            process.env.TINT_FIXTURE_TMPDIR ?? tmpdir(),
+            "tint-hosted-" + name + "-",
+          ),
+        );
+        const hitPath = join(hitDir, name);
+        copyFixtureImage(specStored, hitPath);
+        replayGeneralMeta(specStored + ".meta.json");
+        recordFixtureCacheEvent(
+          "TINT_FIXTURE_CACHE_USED_LOG",
+          "spec-" + specCacheId,
+        );
+        return generalFallback === undefined
+          ? hitPath
+          : { path: hitPath, generalFallback };
+      }
       const directory = mkdtempSync(
         join(
           process.env.TINT_FIXTURE_TMPDIR ?? tmpdir(),
@@ -1070,30 +1157,13 @@ function buildHostedFixture(
           `native compiler (${nativeCompiler}) failed for ${name} (status=${String(run.status)} signal=${String(run.signal)}):\n${run.stderr}${run.stdout}`,
         );
       }
-      if (existsSync(metaPath)) {
-        const meta = JSON.parse(readFileSync(metaPath, "utf8")) as {
-          readonly generalFallback?: string;
-          readonly generalModules?: readonly string[];
-        };
-        if (meta.generalFallback !== undefined) {
-          generalFallback = meta.generalFallback;
-          const fallbackModules = meta.generalModules ?? [];
-          options.onGeneralFallback?.(fallbackModules, meta.generalFallback);
-          process.stderr.write(
-            "general fallback for " +
-              fallbackModules.join(", ") +
-              " (" +
-              meta.generalFallback +
-              ")\n",
-          );
-        }
-      }
+      const savedMeta = existsSync(metaPath)
+        ? readFileSync(metaPath, "utf8")
+        : undefined;
+      replayGeneralMeta(metaPath);
       rmSync(specPath, { force: true });
       rmSync(metaPath, { force: true });
-      const builtBytes = readFileSync(path);
-      const imageHash = createHash("sha256");
-      for (let offset = 0; offset < builtBytes.length; offset += 0x4000000)
-        imageHash.update(builtBytes.subarray(offset, offset + 0x4000000));
+      const imageDigest = sha256FileBytes(path);
       const fixturePath = path + ".source.ts";
       writeFileSync(fixturePath, bytes, { flag: "wx" });
       const generated = generatedModules.map((module) => ({
@@ -1111,7 +1181,7 @@ function buildHostedFixture(
             compiler: "native",
             target: fixtureTarget.name,
             sourceSnapshot,
-            imageSha256: imageHash.digest("hex"),
+            imageSha256: imageDigest,
             fixture: fixturePath,
             fixtureSha256: createHash("sha256").update(bytes).digest("hex"),
             generatorArguments: process.argv.slice(1),
@@ -1130,6 +1200,41 @@ function buildHostedFixture(
         ) + "\n",
         { flag: "wx" },
       );
+      if (
+        cacheDir !== undefined &&
+        specCacheId !== undefined &&
+        specStored !== undefined
+      ) {
+        mkdirSync(cacheDir, { recursive: true });
+        withGateLock(
+          [join(cacheDir, "lock-spec-" + specCacheId)],
+          "spec-fixture",
+          undefined,
+          () => {
+            if (existsSync(specStored + ".manifest.json")) return;
+            const staging = mkdtempSync(
+              join(cacheDir, "tint-spec-" + name + "-"),
+            );
+            copyFixtureImage(path, join(staging, name));
+            if (savedMeta !== undefined) {
+              writeFileSync(join(staging, name + ".meta.json"), savedMeta);
+            }
+            try {
+              renameSync(staging, dirname(specStored));
+              recordFixtureCacheEvent(
+                "TINT_FIXTURE_CACHE_CREATED_LOG",
+                "spec-" + specCacheId,
+              );
+            } catch {
+              rmSync(staging, { recursive: true, force: true });
+            }
+          },
+        );
+        recordFixtureCacheEvent(
+          "TINT_FIXTURE_CACHE_USED_LOG",
+          "spec-" + specCacheId,
+        );
+      }
       return generalFallback === undefined ? path : { path, generalFallback };
     }
   }
