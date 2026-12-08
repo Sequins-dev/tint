@@ -136,6 +136,7 @@
   "tools/node-test-runtime.test.ts": 1,
   "tools/node-util-assert-codecs.test.ts": 8,
   "tools/node-vm-runtime.test.ts": 1143,
+  "tools/node-web-apis-parity-and-perf.test.ts": 480,
   "tools/node-web-network.test.ts": 11,
   "tools/node-websocket.test.ts": 1,
   "tools/number-text-native.test.ts": 4,
