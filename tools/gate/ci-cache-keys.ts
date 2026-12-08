@@ -216,6 +216,7 @@ const compilerBootstrapToolEntries = [
 
 const fixturePrebuildToolEntries = [
   "tools/gate/prebuild-native.ts",
+  "tools/gate/cross-build-native.ts",
   "tools/hosted-fixture.ts",
   "tools/native-suite-runner.ts",
   "tools/node-core-suite.ts",
@@ -223,6 +224,8 @@ const fixturePrebuildToolEntries = [
   "tools/build-node-crypto-async-fixture.ts",
   "tools/node-crypto-native-conformance.ts",
   "tools/devtools-fixture.ts",
+  "tools/test262-native-smoke.ts",
+  "tools/verify-hosted-jit-debug.ts",
   "tools/native-general-elements.test.ts",
   "tools/native-realm-array-projection.test.ts",
 ] as const;

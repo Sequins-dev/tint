@@ -10,14 +10,20 @@ import { runDarwinFixture } from "./native-admission.ts";
 // backtrace and source line, and the process must still exit 42. On Linux,
 // GDB must do the same when it is installed.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
   mkdirSync,
+  mkdtempSync,
+  renameSync,
   writeFileSync,
   readFileSync,
   existsSync,
   rmSync,
 } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createSourceText } from "@tint/source/text";
 import { parseModule } from "@tint/typescript/syntax";
@@ -170,6 +176,49 @@ const path = buildNativeFixture("jit-debug", () => {
     },
     { module: diagnostics, name: "processId", operation: "process-id" },
   ];
+  const sourceSnapshot = workspaceSourceIdentity(snapshot);
+  const cacheDir =
+    process.env.TINT_FIXTURE_CACHE !== "0"
+      ? process.env.TINT_FIXTURE_CACHE_DIRECTORY
+      : undefined;
+  const cacheId =
+    cacheDir === undefined
+      ? undefined
+      : createHash("sha256")
+          .update(
+            JSON.stringify([
+              "tint-jit-debug-v1",
+              target.name,
+              sourceSnapshot.sha256,
+              text,
+            ]),
+          )
+          .digest("hex");
+  const cachedDir =
+    cacheDir !== undefined && cacheId !== undefined
+      ? join(cacheDir, "jit-debug-" + cacheId)
+      : undefined;
+  const cachedBinary =
+    cachedDir === undefined ? undefined : join(cachedDir, "jit-debug");
+  if (cachedBinary !== undefined && existsSync(cachedBinary)) {
+    mkdirSync(output);
+    const path = resolve(output, "jit-debug");
+    copyFileSync(cachedBinary, path);
+    chmodSync(path, 0o755);
+    if (existsSync(join(cachedDir!, "build.json"))) {
+      copyFileSync(
+        join(cachedDir!, "build.json"),
+        resolve(output, "build.json"),
+      );
+    }
+    if (process.env.TINT_FIXTURE_CACHE_USED_LOG) {
+      appendFileSync(
+        process.env.TINT_FIXTURE_CACHE_USED_LOG,
+        "jit-debug-" + cacheId! + "\n",
+      );
+    }
+    return path;
+  }
   const storage = functionStorageFromEnvironment();
   const built = buildMacOSProgram({
     ...request,
@@ -206,21 +255,48 @@ const path = buildNativeFixture("jit-debug", () => {
   mkdirSync(output);
   const path = resolve(output, "jit-debug");
   writeFileSync(path, built.value, { flag: "wx", mode: 0o755 });
-  writeFileSync(
-    resolve(output, "build.json"),
+  const buildRecord =
     JSON.stringify(
       {
         kind: "native-jit-debug-fixture",
-        sourceSnapshot: workspaceSourceIdentity(snapshot),
+        sourceSnapshot,
         path,
         expectedExitStatus: 42,
         source: text,
       },
       null,
       2,
-    ) + "\n",
-    { flag: "wx" },
-  );
+    ) + "\n";
+  writeFileSync(resolve(output, "build.json"), buildRecord, { flag: "wx" });
+  if (
+    cacheDir !== undefined &&
+    cacheId !== undefined &&
+    cachedDir !== undefined &&
+    !existsSync(join(cachedDir, "jit-debug"))
+  ) {
+    mkdirSync(cacheDir, { recursive: true });
+    const staging = mkdtempSync(join(cacheDir, "tint-jit-debug-"));
+    copyFileSync(path, join(staging, "jit-debug"));
+    chmodSync(join(staging, "jit-debug"), 0o755);
+    writeFileSync(join(staging, "build.json"), buildRecord);
+    try {
+      renameSync(staging, cachedDir);
+      if (process.env.TINT_FIXTURE_CACHE_CREATED_LOG) {
+        appendFileSync(
+          process.env.TINT_FIXTURE_CACHE_CREATED_LOG,
+          "jit-debug-" + cacheId + "\n",
+        );
+      }
+    } catch {
+      rmSync(staging, { recursive: true, force: true });
+    }
+    if (process.env.TINT_FIXTURE_CACHE_USED_LOG) {
+      appendFileSync(
+        process.env.TINT_FIXTURE_CACHE_USED_LOG,
+        "jit-debug-" + cacheId + "\n",
+      );
+    }
+  }
   return path;
 });
 console.log(path);
