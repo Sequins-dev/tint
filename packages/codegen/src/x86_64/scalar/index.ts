@@ -1286,35 +1286,47 @@ export function emitModule(
         case "array-element":
         case "array-read":
         case "array-valid":
-        case "array-write":
-        case "array-store":
         case "array-word64-element":
-        case "array-word64-store":
         case "string-code-unit":
         case "reference-vector-read":
-        case "reference-vector-write":
         case "record-slot-read":
-        case "record-slot-write":
         case "element-load":
-        case "element-store":
         case "general-element-load":
-        case "general-element-store":
         case "general-slot-load":
-        case "general-slot-store":
           return operand === op.index;
+        case "array-write":
+        case "array-store":
+        case "array-word64-store":
+        case "reference-vector-write":
+        case "record-slot-write":
+        case "element-store":
+        case "general-element-store":
+        case "general-slot-store":
+          // A store like `arr[i] = i` uses `i` as both index and value;
+          // only treat `operand` as an index-only use when it is not also
+          // consumed as the stored value.
+          return operand === op.index && operand !== op.value;
         case "bytes-load":
-        case "bytes-store":
         case "bytes-word64-load":
         case "bytes-word64-store":
           return operand === op.offset;
-        case "call":
-          return (
-            op.environment === undefined &&
-            (listReadModes[op.target] === 1 ||
-              listReadModes[op.target] === 2 ||
-              listWriteUnchecked[op.target] === 1) &&
-            operand === op.arguments[2]
-          );
+        case "bytes-store":
+          return operand === op.offset && operand !== op.value;
+        case "call": {
+          if (
+            op.environment !== undefined ||
+            (listReadModes[op.target] !== 1 &&
+              listReadModes[op.target] !== 2 &&
+              listWriteUnchecked[op.target] !== 1) ||
+            operand !== op.arguments[2] ||
+            op.receiver === operand
+          )
+            return false;
+          for (let i = 0; i < op.arguments.length; i++) {
+            if (i !== 2 && op.arguments[i] === operand) return false;
+          }
+          return true;
+        }
         default:
           return false;
       }
