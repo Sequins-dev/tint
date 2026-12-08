@@ -6,6 +6,7 @@ import { nativeFixtureBuildOnlyMode } from "./gate/native-fixture.ts";
 import { verifyHostedFixture } from "./hosted-fixture.ts";
 import { runCapturingStandardError } from "./verify-hosted-stack-traces.ts";
 
+const buildOnly = process.env.TINT_BUILD_ONLY === "1";
 process.env.TINT_BUILD_ONLY = nativeFixtureBuildOnlyMode();
 
 const directEvalCatchFixture = `export function run() {
@@ -46,6 +47,7 @@ test("native hosted program reports unsupported eval instead of letting catch sw
     { managedBytes: 67108864, allocationCapacity: 1048576 },
   );
   try {
+    if (buildOnly) return;
     const run = runCapturingStandardError(image);
     assert.equal(run.status, 70, run.session + "\nstderr=" + run.stderr);
     assert.match(
@@ -74,6 +76,7 @@ test("native event-loop program reports unsupported Function constructor with de
     },
   );
   try {
+    if (buildOnly) return;
     const run = runCapturingStandardError(image);
     assert.equal(run.status, 70, run.session + "\nstderr=" + run.stderr);
     assert.match(

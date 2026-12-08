@@ -361,7 +361,7 @@ test(
   "the processor count follows the affinity mask",
   {
     skip:
-      platform() !== "linux"
+      platform() !== "linux" || nativeFixtureTarget().os !== "linux"
         ? "affinity masks are Linux-only"
         : spawnSync("taskset", ["--version"]).status !== 0
           ? "taskset is not installed"
