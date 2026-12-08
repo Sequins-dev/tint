@@ -54,12 +54,20 @@ test("the check rejects an unclassified file before starting any test", () => {
 });
 
 test("native and standalone exclusive checks pass the configured Node test concurrency", () => {
-  const { native, exclusive, memory, concurrent, host } =
+  const { native, nativeDarwin, exclusive, memory, concurrent, host } =
     classifiedCheckTests();
   assert.deepEqual(checkTestArguments("native", "2"), [
     "--test",
     "--test-concurrency=2",
     ...native,
+  ]);
+  assert.ok(nativeDarwin.length > 0);
+  const nativePool = new Set(native);
+  for (const file of nativeDarwin) assert.ok(nativePool.has(file));
+  assert.deepEqual(checkTestArguments("native-darwin", "2"), [
+    "--test",
+    "--test-concurrency=2",
+    ...nativeDarwin,
   ]);
   assert.deepEqual(checkTestArguments("exclusive", "4"), [
     "--test",
@@ -164,6 +172,11 @@ test("shards keep shared-image suites on the same shard", () => {
     [
       "tools/native-typed-classes.test.ts",
       "tools/native-typed-classes-c3.test.ts",
+    ],
+    [
+      "tools/devtools-tint.test.ts",
+      "tools/devtools-tint-plugin.test.ts",
+      "tools/devtools-profiler.test.ts",
     ],
   ];
   for (const group of groups)

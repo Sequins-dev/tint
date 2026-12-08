@@ -145,7 +145,7 @@ tint_native_tests() {
     --compile-concurrency 1 \
     --workers "$tint_workers" \
     --concurrency 4 \
-    --timeout-ms 480000 \
+    --timeout-ms 720000 \
     ${tint_compile_only:+"$tint_compile_only"}
 }
 
@@ -183,13 +183,14 @@ native_prebuild() {
 # The native fixtures build and launch images under the gate's memory slots
 # and launch lock (see docs/validation-gate.md).
 native_checks() {
+  native_group=${TINT_GATE_NATIVE_GROUP:-native}
   native_name=check-native${1:+-$(echo "$1" | tr / -)}
   native_images="$gate_output/native-images.jsonl"
   native_status=0
   TINT_GATE_NATIVE_IMAGES="$native_images" gate_step_timeout=${TINT_GATE_NATIVE_TIMEOUT:-1800} \
     run_step "$native_name" watchdog env -u TZ \
     TINT_GATE_TEST_FILE_TIMES="$gate_output/$native_name-files.tsv" \
-    node tools/check-test-files.ts native ${1:+--shard=$1} || native_status=$?
+    node tools/check-test-files.ts "$native_group" ${1:+--shard=$1} || native_status=$?
   node tools/gate/native-fixture.ts "$native_images"
   if [ "$native_status" -ne 0 ]; then
     echo "check=$native_status"

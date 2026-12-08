@@ -8,6 +8,7 @@ const manifest = JSON.parse(
   concurrent: string[];
   memory: string[];
   native: string[];
+  nativeDarwin: string[];
   host: string[];
 };
 
@@ -35,7 +36,7 @@ export function checkTestFiles(): string[] {
 }
 
 export function classifiedCheckTests(files = checkTestFiles()) {
-  const { concurrent, memory, native, host } = manifest;
+  const { concurrent, memory, native, nativeDarwin, host } = manifest;
   const exclusive = [...memory, ...native].sort();
   const classified = new Set<string>();
   for (const file of [...concurrent, ...exclusive]) {
@@ -50,6 +51,15 @@ export function classifiedCheckTests(files = checkTestFiles()) {
       throw Error("Host check test must be in concurrent or memory: " + file);
     hostSeen.add(file);
   }
+  const nativePool = new Set<string>(native);
+  const nativeDarwinSeen = new Set<string>();
+  for (const file of nativeDarwin) {
+    if (nativeDarwinSeen.has(file))
+      throw Error("Duplicate nativeDarwin check test: " + file);
+    if (!nativePool.has(file))
+      throw Error("nativeDarwin check test must be in native: " + file);
+    nativeDarwinSeen.add(file);
+  }
   const found = new Set(files);
   const unclassified = files.filter((file) => !classified.has(file));
   const stale = [...classified].filter((file) => !found.has(file));
@@ -60,7 +70,7 @@ export function classifiedCheckTests(files = checkTestFiles()) {
         ...stale.map((file) => "Missing classified check test: " + file),
       ].join("\n"),
     );
-  return { concurrent, exclusive, memory, native, host };
+  return { concurrent, exclusive, memory, native, nativeDarwin, host };
 }
 
 export function classifiedTintTestSuites(files = checkTestFiles()) {
@@ -191,6 +201,11 @@ const sharedFixtureGroups: readonly (readonly string[])[] = [
     "tools/native-typed-classes.test.ts",
     "tools/native-typed-classes-c3.test.ts",
   ],
+  [
+    "tools/devtools-tint.test.ts",
+    "tools/devtools-tint-plugin.test.ts",
+    "tools/devtools-profiler.test.ts",
+  ],
 ];
 
 export interface NativeExecutionUnit {
@@ -313,6 +328,7 @@ export function checkTestArguments(
   const tintSuites = classifiedTintTestSuites();
   const groups: Record<string, readonly string[]> = {
     ...tests,
+    "native-darwin": tests.nativeDarwin,
     "node-oracles": tintSuites.nodeOracles,
     "node-oracles-concurrent": tintSuites.nodeOraclesConcurrent,
     "node-oracles-memory": tintSuites.nodeOraclesMemory,
@@ -323,7 +339,11 @@ export function checkTestArguments(
   const files = shard === undefined ? all : shardCheckTests(all, shard);
   if (files.length === 0) throw Error("Empty check test group: " + group);
   const args = ["--test"];
-  if (group === "native" || group === "exclusive") {
+  if (
+    group === "native" ||
+    group === "native-darwin" ||
+    group === "exclusive"
+  ) {
     args.push("--test-concurrency=" + nativeTestConcurrency(concurrency));
   }
   return [...args, ...files];
@@ -460,7 +480,11 @@ if (import.meta.main) {
     }
     const args = checkTestArguments(group, undefined, shard);
     const times = process.env.TINT_GATE_TEST_FILE_TIMES;
-    if (group === "native" || group === "exclusive") {
+    if (
+      group === "native" ||
+      group === "native-darwin" ||
+      group === "exclusive"
+    ) {
       // `node --test` executes test files alphabetically, which can delay a
       // heavy file like node-vm-runtime until the tail of the shard. Dispatch
       // files heaviest-first via our own pool, separating heavy builds into a
@@ -474,7 +498,8 @@ if (import.meta.main) {
         totalmem() < 10 * 1024 * 1024 * 1024 ||
         (Number.isSafeInteger(memorySlots) && memorySlots <= 2);
       const preloadNativeWorker =
-        group === "native" && Boolean(process.env.TINT_GATE_NATIVE_IMAGES);
+        (group === "native" || group === "native-darwin") &&
+        Boolean(process.env.TINT_GATE_NATIVE_IMAGES);
       process.exitCode = await runNativeTestPool(
         files,
         concurrency,
