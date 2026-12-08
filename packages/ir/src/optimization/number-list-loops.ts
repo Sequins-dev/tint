@@ -28,6 +28,13 @@ export interface NumberListLoopHoisting {
 }
 
 const maxHoistedLoopInstructions = 2000;
+const maxSecondaryReadLists = 4;
+
+interface SecondaryDenseGuard {
+  readonly listSlot: number;
+  readonly header: number;
+  readonly valuesSlot: number;
+}
 
 interface NumberListHelpers {
   readonly header: number;
@@ -1010,6 +1017,7 @@ export function hoistNumberListLoops(
   const headerIndex = new Map<number, number>(),
     lengthToHelper = new Map<number, NumberListHelpers>(),
     readToHelper = new Map<number, NumberListHelpers>(),
+    hasToHelper = new Map<number, NumberListHelpers>(),
     popToHelper = new Map<number, NumberListHelpers>(),
     pushToHelper = new Map<number, NumberListHelpers>(),
     helperFunctions = new Set<number>();
@@ -1025,7 +1033,10 @@ export function hoistNumberListLoops(
       readToHelper.set(id, h);
       helperFunctions.add(id);
     }
-    for (const id of h.hasFns) helperFunctions.add(id);
+    for (const id of h.hasFns) {
+      hasToHelper.set(id, h);
+      helperFunctions.add(id);
+    }
     for (const id of h.popFns) {
       popToHelper.set(id, h);
       helperFunctions.add(id);
@@ -1577,17 +1588,44 @@ export function hoistNumberListLoops(
       const startValue = slotEntryConstant(fnIn, counter, preheaderId);
       if (startValue === undefined) return undefined;
 
+      const headerSafeCache = new Map<number, boolean>();
+      headerSafeCache.set(helper.header, true);
+      const isReadOnlyHeaderInLoop = (opHelper: NumberListHelpers): boolean => {
+        const cached = headerSafeCache.get(opHelper.header);
+        if (cached !== undefined) return cached;
+        const idx = headerIndex.get(opHelper.header);
+        if (idx === undefined) {
+          headerSafeCache.set(opHelper.header, false);
+          return false;
+        }
+        const allowed = new Set<number>();
+        for (const id of opHelper.lengthFns) allowed.add(id);
+        for (const id of opHelper.readFns) allowed.add(id);
+        for (const id of opHelper.hasFns) allowed.add(id);
+        const safe = !loopWritesHeader(
+          fnIn,
+          loop,
+          opHelper.header,
+          idx,
+          allowed,
+        );
+        headerSafeCache.set(opHelper.header, safe);
+        return safe;
+      };
+
       let totalInsts = 0,
         stepBlock = -1,
         stepIndex = -1,
         validLoop = true;
-      const matched: {
+      const rawMatched: {
         readonly blockId: number;
         readonly index: number;
         readonly idxArg: number;
         readonly kind: "read" | "has";
+        readonly listSlot: number;
+        readonly header: number;
+        readonly isPrimary: boolean;
       }[] = [];
-      const matchedByBlock = new Map<number, number[]>();
 
       for (const id of loop.body) {
         const block = fnIn.blocks[id];
@@ -1663,10 +1701,15 @@ export function hoistNumberListLoops(
           } else if (
             id !== loop.header &&
             op.kind === "call" &&
-            op.id !== undefined &&
-            (helper.readFns.has(op.target) || helper.hasFns.has(op.target))
+            op.id !== undefined
           ) {
-            const kind = helper.readFns.has(op.target) ? "read" : "has";
+            const readHelper = readToHelper.get(op.target);
+            const hasHelper =
+              readHelper === undefined ? hasToHelper.get(op.target) : undefined;
+            const opHelper = readHelper ?? hasHelper;
+            if (opHelper === undefined) continue;
+            const kind: "read" | "has" =
+              readHelper !== undefined ? "read" : "has";
             const aList = op.arguments[0],
               aIdx = op.arguments[1];
             if (aList === undefined || aIdx === undefined) continue;
@@ -1674,9 +1717,13 @@ export function hoistNumberListLoops(
             if (
               listOp === undefined ||
               listOp.kind !== "load" ||
-              !listSlots.has(listOp.slot)
+              loop.writes.has(listOp.slot) ||
+              fnIn.slots[listOp.slot] !== "reference"
             )
               continue;
+            const isPrimary =
+              opHelper.header === helper.header && listSlots.has(listOp.slot);
+            if (!isPrimary && !isReadOnlyHeaderInLoop(opHelper)) continue;
             const idxOp = resolveLocal(aIdx);
             let inRange = false;
             if (
@@ -1710,23 +1757,25 @@ export function hoistNumberListLoops(
               }
             }
             if (inRange) {
-              matched.push({ blockId: id, index: i, idxArg: aIdx, kind });
-              let list = matchedByBlock.get(id);
-              if (list === undefined) {
-                list = [];
-                matchedByBlock.set(id, list);
-              }
-              list.push(i);
+              rawMatched.push({
+                blockId: id,
+                index: i,
+                idxArg: aIdx,
+                kind,
+                listSlot: listOp.slot,
+                header: opHelper.header,
+                isPrimary,
+              });
             }
           }
         }
         if (!validLoop) return undefined;
       }
-      if (stepBlock < 0 || matched.length === 0) return undefined;
+      if (stepBlock < 0 || rawMatched.length === 0) return undefined;
 
-      // Ensure no matched read executes after the counter increment in the same iteration.
-      for (const idx of matchedByBlock.get(stepBlock) ?? [])
-        if (idx !== undefined && idx > stepIndex) return undefined;
+      // Ensure no matched read executes after the counter increment in the same
+      // iteration. Primary reads after the step disqualify the loop; secondary
+      // reads after the step are simply skipped so the primary still hoists.
       const stepB = fnIn.blocks[stepBlock];
       if (stepB === undefined) return undefined;
       const seenAfter = new Set<number>(),
@@ -1739,7 +1788,7 @@ export function hoistNumberListLoops(
       while (queue.length > 0) {
         const id = queue.pop();
         if (id === undefined) break;
-        if (id === stepBlock || matchedByBlock.has(id)) return undefined;
+        if (id === stepBlock) return undefined;
         const b = fnIn.blocks[id];
         if (b === undefined) return undefined;
         for (const succ of blockSuccessors(b))
@@ -1765,6 +1814,59 @@ export function hoistNumberListLoops(
       candSlots.push("number");
       const lenSlot = candSlots.length;
       candSlots.push("number");
+
+      const secondaryKeyToSlot = new Map<string, number>();
+      const secondaryGuards: SecondaryDenseGuard[] = [];
+      const matched: {
+        readonly blockId: number;
+        readonly index: number;
+        readonly idxArg: number;
+        readonly kind: "read" | "has";
+        readonly valuesSlot: number;
+      }[] = [];
+      for (const m of rawMatched) {
+        const afterStep =
+          (m.blockId === stepBlock && m.index > stepIndex) ||
+          seenAfter.has(m.blockId);
+        if (afterStep) {
+          if (m.isPrimary) return undefined;
+          continue;
+        }
+        if (m.isPrimary) {
+          matched.push({
+            blockId: m.blockId,
+            index: m.index,
+            idxArg: m.idxArg,
+            kind: m.kind,
+            valuesSlot,
+          });
+          continue;
+        }
+        const secKey = String(m.header) + ":" + String(m.listSlot);
+        let secValuesSlot = secondaryKeyToSlot.get(secKey);
+        if (secValuesSlot === undefined) {
+          if (secondaryGuards.length >= maxSecondaryReadLists) continue;
+          secValuesSlot = candSlots.length;
+          candSlots.push("Float64Array");
+          secondaryKeyToSlot.set(secKey, secValuesSlot);
+          secondaryGuards.push({
+            listSlot: m.listSlot,
+            header: m.header,
+            valuesSlot: secValuesSlot,
+          });
+        }
+        matched.push({
+          blockId: m.blockId,
+          index: m.index,
+          idxArg: m.idxArg,
+          kind: m.kind,
+          valuesSlot: secValuesSlot,
+        });
+      }
+      if (matched.length === 0) return undefined;
+      const secLenSlot =
+        secondaryGuards.length > 0 ? candSlots.length : undefined;
+      if (secLenSlot !== undefined) candSlots.push("number");
 
       const candBlocks: Block[] = fnIn.blocks.slice();
       const cloned = cloneLoopColdCopy(fnIn, loop, candBlocks, startValueId);
@@ -1825,18 +1927,33 @@ export function hoistNumberListLoops(
       // and `hasFn(listSlot, idx)` to `constant true`.
       const matchMap = new Map<
         number,
-        Map<number, { readonly idxArg: number; readonly kind: "read" | "has" }>
+        Map<
+          number,
+          {
+            readonly idxArg: number;
+            readonly kind: "read" | "has";
+            readonly valuesSlot: number;
+          }
+        >
       >();
       for (const m of matched) {
         let perBlock = matchMap.get(m.blockId);
         if (perBlock === undefined) {
           perBlock = new Map<
             number,
-            { readonly idxArg: number; readonly kind: "read" | "has" }
+            {
+              readonly idxArg: number;
+              readonly kind: "read" | "has";
+              readonly valuesSlot: number;
+            }
           >();
           matchMap.set(m.blockId, perBlock);
         }
-        perBlock.set(m.index, { idxArg: m.idxArg, kind: m.kind });
+        perBlock.set(m.index, {
+          idxArg: m.idxArg,
+          kind: m.kind,
+          valuesSlot: m.valuesSlot,
+        });
       }
       for (const [blockId, indices] of matchMap) {
         const orig = candBlocks[blockId];
@@ -1862,7 +1979,7 @@ export function hoistNumberListLoops(
                 {
                   kind: "load",
                   id: vArr,
-                  slot: valuesSlot,
+                  slot: hit.valuesSlot,
                   start: op.start,
                   end: op.end,
                 },
@@ -1904,6 +2021,8 @@ export function hoistNumberListLoops(
         loop.header,
         coldHeader,
         candNextValue,
+        secondaryGuards,
+        secLenSlot,
       );
 
       const debug =
@@ -3385,8 +3504,10 @@ export function hoistNumberListLoops(
 }
 
 /** Emits preheader guards verifying `present === undefined && values !== undefined
- * && uint32(length) === length && uint32(length) <= values.length`, populating
- * `valuesSlot` and `lenSlot` before jumping to `hotTarget` (or `coldHeader`). */
+ * && uint32(length) === length && uint32(length) <= values.length` for the primary
+ * list (and for each secondary list, additionally `lenSlot <= sec.length`),
+ * populating `valuesSlot` (and each secondary `valuesSlot`) and `lenSlot` before
+ * jumping to `hotTarget` (or `coldHeader`). */
 function emitDenseGuardPreheader(
   candBlocks: Block[],
   preheaderId: number,
@@ -3401,6 +3522,8 @@ function emitDenseGuardPreheader(
   hotTarget: number,
   coldHeader: number,
   startValueId: number,
+  secondary: readonly SecondaryDenseGuard[] = [],
+  secLenSlot?: number,
 ): number {
   let nextValue = startValueId;
   const g1 = candBlocks.length,
@@ -3411,6 +3534,7 @@ function emitDenseGuardPreheader(
     g6 = g1 + 5,
     hotPre = g1 + 6,
     coldPre = g1 + 7;
+  const firstSecondary = secondary.length > 0 ? g1 + 8 : hotPre;
 
   const vList0 = nextValue++;
   const preInsts = preheader.instructions.slice();
@@ -3599,7 +3723,7 @@ function emitDenseGuardPreheader(
     terminator: {
       kind: "branch",
       condition: vFits,
-      consequent: hotPre,
+      consequent: firstSecondary,
       alternate: coldPre,
       start: 0,
       end: 0,
@@ -3616,5 +3740,257 @@ function emitDenseGuardPreheader(
     instructions: [],
     terminator: { kind: "jump", target: coldHeader, start: 0, end: 0 },
   });
+
+  if (secondary.length > 0) {
+    const sLenSlot = secLenSlot;
+    if (sLenSlot === undefined) throw "number list secondary length invariant";
+    for (let j = 0; j < secondary.length; j++) {
+      const sec = secondary[j];
+      if (sec === undefined) throw "number list secondary guard invariant";
+      const s0 = candBlocks.length,
+        s1 = s0 + 1,
+        s2 = s0 + 2,
+        s3 = s0 + 3,
+        s4 = s0 + 4,
+        s5 = s0 + 5,
+        s6 = s0 + 6,
+        s7 = s0 + 7;
+      const nextTarget = j + 1 < secondary.length ? s0 + 8 : hotPre;
+
+      const svList0 = nextValue++;
+      candBlocks.push({
+        id: s0,
+        instructions: [
+          { kind: "load", id: svList0, slot: sec.listSlot, start: 0, end: 0 },
+        ],
+        terminator: {
+          kind: "record",
+          object: svList0,
+          record: sec.header,
+          field: 2,
+          operation: "read",
+          slot: presentSlot,
+          consequent: s1,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+
+      const svPres = nextValue++,
+        svNone1 = nextValue++,
+        svDense = nextValue++;
+      candBlocks.push({
+        id: s1,
+        instructions: [
+          { kind: "load", id: svPres, slot: presentSlot, start: 0, end: 0 },
+          { kind: "reference-none", id: svNone1, start: 0, end: 0 },
+          {
+            kind: "binary",
+            id: svDense,
+            operator: "===",
+            left: svPres,
+            right: svNone1,
+            start: 0,
+            end: 0,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: svDense,
+          consequent: s2,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+
+      const svList1 = nextValue++;
+      candBlocks.push({
+        id: s2,
+        instructions: [
+          { kind: "load", id: svList1, slot: sec.listSlot, start: 0, end: 0 },
+        ],
+        terminator: {
+          kind: "record",
+          object: svList1,
+          record: sec.header,
+          field: 1,
+          operation: "read",
+          slot: valuesOptSlot,
+          consequent: s3,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+
+      const svValOpt = nextValue++,
+        svNone2 = nextValue++,
+        svHasVal = nextValue++;
+      candBlocks.push({
+        id: s3,
+        instructions: [
+          { kind: "load", id: svValOpt, slot: valuesOptSlot, start: 0, end: 0 },
+          { kind: "reference-none", id: svNone2, start: 0, end: 0 },
+          {
+            kind: "binary",
+            id: svHasVal,
+            operator: "!==",
+            left: svValOpt,
+            right: svNone2,
+            start: 0,
+            end: 0,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: svHasVal,
+          consequent: s4,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+
+      const svList2 = nextValue++;
+      candBlocks.push({
+        id: s4,
+        instructions: [
+          { kind: "load", id: svList2, slot: sec.listSlot, start: 0, end: 0 },
+        ],
+        terminator: {
+          kind: "record",
+          object: svList2,
+          record: sec.header,
+          field: 0,
+          operation: "read",
+          slot: rawLenSlot,
+          consequent: s5,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+
+      const svValOpt2 = nextValue++,
+        svArr = nextValue++,
+        svRawLen = nextValue++,
+        svUintLen = nextValue++,
+        svExact = nextValue++;
+      candBlocks.push({
+        id: s5,
+        instructions: [
+          {
+            kind: "load",
+            id: svValOpt2,
+            slot: valuesOptSlot,
+            start: 0,
+            end: 0,
+          },
+          {
+            kind: "reference-value",
+            id: svArr,
+            value: svValOpt2,
+            type: "Float64Array",
+            start: 0,
+            end: 0,
+          },
+          {
+            kind: "store",
+            slot: sec.valuesSlot,
+            value: svArr,
+            start: 0,
+            end: 0,
+          },
+          { kind: "load", id: svRawLen, slot: rawLenSlot, start: 0, end: 0 },
+          {
+            kind: "unary",
+            id: svUintLen,
+            operator: "uint32",
+            operand: svRawLen,
+            start: 0,
+            end: 0,
+          },
+          { kind: "store", slot: sLenSlot, value: svUintLen, start: 0, end: 0 },
+          {
+            kind: "binary",
+            id: svExact,
+            operator: "===",
+            left: svUintLen,
+            right: svRawLen,
+            start: 0,
+            end: 0,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: svExact,
+          consequent: s6,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+
+      const svBound = nextValue++,
+        svSecLen1 = nextValue++,
+        svCovers = nextValue++;
+      candBlocks.push({
+        id: s6,
+        instructions: [
+          { kind: "load", id: svBound, slot: lenSlot, start: 0, end: 0 },
+          { kind: "load", id: svSecLen1, slot: sLenSlot, start: 0, end: 0 },
+          {
+            kind: "binary",
+            id: svCovers,
+            operator: "<=",
+            left: svBound,
+            right: svSecLen1,
+            start: 0,
+            end: 0,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: svCovers,
+          consequent: s7,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+
+      const svArr2 = nextValue++,
+        svCap = nextValue++,
+        svSecLen2 = nextValue++,
+        svFits = nextValue++;
+      candBlocks.push({
+        id: s7,
+        instructions: [
+          { kind: "load", id: svArr2, slot: sec.valuesSlot, start: 0, end: 0 },
+          { kind: "array-length", id: svCap, array: svArr2, start: 0, end: 0 },
+          { kind: "load", id: svSecLen2, slot: sLenSlot, start: 0, end: 0 },
+          {
+            kind: "binary",
+            id: svFits,
+            operator: "<=",
+            left: svSecLen2,
+            right: svCap,
+            start: 0,
+            end: 0,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: svFits,
+          consequent: nextTarget,
+          alternate: coldPre,
+          start: 0,
+          end: 0,
+        },
+      });
+    }
+  }
   return nextValue;
 }

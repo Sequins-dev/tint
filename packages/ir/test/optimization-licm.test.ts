@@ -1355,3 +1355,207 @@ test("loop-invariant number-string-cached diamond hoists to the preheader", () =
     ),
   );
 });
+
+test("loop-invariant record-read and reference-none header tests hoist without fallbacks", () => {
+  const records = [
+    {
+      byteLength: 32,
+      fields: [
+        { offset: 16, type: "optional-reference" as const, mutable: true },
+        { offset: 24, type: "optional-reference" as const, mutable: true },
+      ],
+    },
+  ];
+  function makeHeaderTestModule(mutateFieldInLoop: boolean): ModuleIR {
+    // Slots: 0=n, 1=i, 2=sum, 3=header (proven by record-new in preheader),
+    // 4=present (checked read in b2 proves b3's direct record-read of field 1).
+    const fn: FunctionIR = {
+      id: 0,
+      name: "headerTest",
+      exported: true,
+      parameters: [0],
+      slots: ["number", "number", "number", "reference", "optional-reference"],
+      returnType: "number",
+      entry: 0,
+      blocks: [
+        {
+          id: 0,
+          instructions: [
+            { kind: "reference-none", id: 0, ...span },
+            {
+              kind: "record-new",
+              id: 1,
+              record: 0,
+              arguments: [0, 0],
+              ...span,
+            },
+            { kind: "store", slot: 3, value: 1, ...span },
+            { kind: "constant", id: 2, value: 0, ...span },
+            { kind: "store", slot: 1, value: 2, ...span },
+            { kind: "store", slot: 2, value: 2, ...span },
+            { kind: "store", slot: 4, value: 0, ...span },
+          ],
+          terminator: { kind: "jump", target: 1, ...span },
+        },
+        {
+          id: 1,
+          instructions: [
+            { kind: "load", id: 10, slot: 1, ...span },
+            { kind: "load", id: 11, slot: 0, ...span },
+            {
+              kind: "binary",
+              id: 12,
+              operator: "<",
+              left: 10,
+              right: 11,
+              ...span,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 12,
+            consequent: 2,
+            alternate: 5,
+            ...span,
+          },
+        },
+        {
+          id: 2,
+          instructions: [{ kind: "load", id: 20, slot: 3, ...span }],
+          terminator: {
+            kind: "record",
+            object: 20,
+            record: 0,
+            field: 0,
+            operation: "read",
+            slot: 4,
+            consequent: 3,
+            alternate: 6,
+            ...span,
+          },
+        },
+        {
+          id: 3,
+          instructions: [
+            { kind: "load", id: 21, slot: 3, ...span },
+            {
+              kind: "record-read",
+              id: 22,
+              object: 21,
+              record: 0,
+              field: 1,
+              ...span,
+            },
+            { kind: "reference-none", id: 23, ...span },
+            {
+              kind: "binary",
+              id: 24,
+              operator: "===",
+              left: 22,
+              right: 23,
+              ...span,
+            },
+          ],
+          terminator: {
+            kind: "branch",
+            condition: 24,
+            consequent: 4,
+            alternate: 4,
+            ...span,
+          },
+        },
+        {
+          id: 4,
+          instructions: [
+            { kind: "load", id: 30, slot: 1, ...span },
+            { kind: "constant", id: 31, value: 1, ...span },
+            {
+              kind: "binary",
+              id: 32,
+              operator: "+",
+              left: 30,
+              right: 31,
+              ...span,
+            },
+            { kind: "store", slot: 1, value: 32, ...span },
+            ...(mutateFieldInLoop
+              ? [{ kind: "load" as const, id: 33, slot: 3, ...span }]
+              : []),
+          ],
+          terminator: mutateFieldInLoop
+            ? {
+                kind: "record",
+                object: 33,
+                record: 0,
+                field: 1,
+                operation: "write",
+                slot: 4,
+                consequent: 1,
+                alternate: 6,
+                ...span,
+              }
+            : { kind: "jump", target: 1, ...span },
+        },
+        {
+          id: 5,
+          instructions: [{ kind: "load", id: 40, slot: 2, ...span }],
+          terminator: { kind: "return", value: 40, ...span },
+        },
+        {
+          id: 6,
+          instructions: [],
+          terminator: { kind: "trap", ...span },
+        },
+      ],
+    };
+    return { records, functions: [fn] };
+  }
+
+  // Unwritten mutable field + `=== reference-none` test hoists cleanly with redone === 0.
+  const clean = makeHeaderTestModule(false);
+  assert.ok(verify(clean).ok, JSON.stringify(verify(clean)));
+  const cleanRes = hoistLoopInvariants(clean.functions[0]!, clean, 100000);
+  assert.ok(cleanRes);
+  assert.equal(cleanRes.redone, 0);
+  assert.ok(cleanRes.hoisted > 0);
+  assert.ok(
+    verify({ ...clean, functions: [cleanRes.fn] }).ok,
+    JSON.stringify(verify({ ...clean, functions: [cleanRes.fn] })),
+  );
+  const preheader = cleanRes.fn.blocks.find((b) => b.id === 0)!;
+  const body = cleanRes.fn.blocks.find((b) => b.id === 3)!;
+  assert.ok(
+    kinds(preheader).includes("record-read"),
+    "record-read should hoist into preheader",
+  );
+  assert.ok(
+    kinds(preheader).includes("reference-none") &&
+      preheader.instructions.some(
+        (op) => op.kind === "binary" && op.operator === "===",
+      ),
+    "header null check should hoist into preheader",
+  );
+  assert.ok(!kinds(body).includes("record-read"));
+  assert.ok(!body.instructions.some((op) => op.kind === "binary"));
+
+  // Field written in the loop must NOT hoist its record-read.
+  const written = makeHeaderTestModule(true);
+  assert.ok(verify(written).ok, JSON.stringify(verify(written)));
+  const writtenRes = hoistLoopInvariants(
+    written.functions[0]!,
+    written,
+    100000,
+  );
+  assert.ok(writtenRes);
+  assert.equal(writtenRes.redone, 0);
+  assert.ok(
+    !kinds(writtenRes.fn.blocks.find((b) => b.id === 0)!).includes(
+      "record-read",
+    ),
+  );
+  assert.ok(
+    kinds(writtenRes.fn.blocks.find((b) => b.id === 3)!).includes(
+      "record-read",
+    ),
+  );
+});

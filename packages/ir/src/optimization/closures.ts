@@ -1,5 +1,6 @@
 import {
   instructionResult,
+  naturalLoops,
   retainDebugValues,
   visitInstructionOperands,
   visitTerminatorOperands,
@@ -23,12 +24,51 @@ export interface ClosureDevirtualization {
   readonly visited: number;
   /** Indirect calls rewritten to direct calls. */
   readonly rewritten: number;
+  /** Closure-argument specialization clones created. */
+  readonly specialized?: number;
+  /** Specialization candidates skipped due to per-callee or module-growth budgets. */
+  readonly skipped?: number;
 }
+
+export interface ClosureSpecializationLimits {
+  readonly maxClonesPerCallee?: number;
+  readonly maxClonedInstructions?: number;
+  readonly maxCalleeInstructions?: number;
+}
+
+const defaultMaxClonesPerCallee = 6;
+const defaultMaxCalleeInstructions = 1024;
+const defaultModuleGrowthFloor = 4096;
+const defaultModuleGrowthRatio = 0.05;
 
 /** The known closure a callee value holds: the function it was created from. */
 interface KnownClosure {
   readonly target: number;
   readonly environment: boolean;
+}
+
+type IndirectCallOp = Instruction & { readonly kind: "call-indirect" };
+
+interface SpecializableCalleeInfo {
+  readonly fn: FunctionIR;
+  readonly instCount: number;
+  readonly hasSelfRecursion: boolean;
+  /** Param index -> indirect call instructions in `fn` invoked via that param. */
+  readonly paramSites: ReadonlyMap<number, readonly IndirectCallOp[]>;
+}
+
+interface SpecCallSite {
+  readonly callerId: number;
+  readonly blockIndex: number;
+  readonly instIndex: number;
+}
+
+interface SpecTupleBucket {
+  readonly calleeInfo: SpecializableCalleeInfo;
+  readonly key: string;
+  readonly params: ReadonlyMap<number, KnownClosure>;
+  readonly allEnvFree: boolean;
+  readonly sites: SpecCallSite[];
 }
 
 /** A function's slots every write of which stores a closure of one target;
@@ -89,6 +129,8 @@ export function devirtualizeClosureCalls(
   closedRecords: boolean = false,
   remarks?: RemarkSink,
   openRecords?: ReadonlySet<number>,
+  closedCalls: boolean = false,
+  specLimits?: ClosureSpecializationLimits,
 ): ClosureDevirtualization | undefined {
   if (!Number.isSafeInteger(budget) || budget < 0)
     throw "INVALID_OPTIMIZATION_BUDGET";
@@ -138,6 +180,7 @@ export function devirtualizeClosureCalls(
       for (const op of block.instructions) {
         if (op === undefined) throw "closure instruction invariant";
         if (op.kind === "call") directCalledTarget[op.target] = 1;
+        else if (op.kind === "function-address") usedFnNewTarget[op.target] = 1;
         else if (op.kind === "function-new") {
           hasAllocation = true;
           if (op.environment !== undefined) hasEnvironment = true;
@@ -461,6 +504,7 @@ export function devirtualizeClosureCalls(
     envUsageCache.set(fn.id, res);
     return res;
   }
+  let workingFunctionCount = module.functions.length;
   /** The direct function to call for closures of `target`. Twins are built
    * after every function's calls are rewritten (see below). */
   function direct(target: number): number | undefined {
@@ -472,7 +516,7 @@ export function devirtualizeClosureCalls(
       twins[target] = target;
       return target;
     }
-    const id = module.functions.length + reserved.length;
+    const id = workingFunctionCount + reserved.length;
     reserved.push(target);
     twins[target] = id;
     return id;
@@ -677,7 +721,9 @@ export function devirtualizeClosureCalls(
   // with that closure (e.g. `DerivedClass$define$direct` receiving `Base$init`).
   const fnCount = module.functions.length,
     isDirectOnlyInternal = new Uint8Array(fnCount),
+    isSpecCandidate = new Uint8Array(fnCount),
     directCallers: FunctionIR[] = [],
+    specCallers: FunctionIR[] = [],
     hasCallIndirect = new Uint8Array(fnCount),
     hasClosureSource = new Uint8Array(fnCount),
     hasFunctionEnv = new Uint8Array(fnCount),
@@ -689,13 +735,20 @@ export function devirtualizeClosureCalls(
       const fn = module.functions[id];
       if (
         fn !== undefined &&
-        !fn.exported &&
         fn.import !== true &&
         fn.scriptEntry === undefined &&
         usedFnNewTarget[id] === 0 &&
         directCalledTarget[id] === 1
       ) {
-        isDirectOnlyInternal[id] = 1;
+        if (!fn.exported) isDirectOnlyInternal[id] = 1;
+        if (
+          (!fn.exported || closedCalls) &&
+          fn.environment === undefined &&
+          fn.closureEnvironment === undefined &&
+          fn.receiverSlot === undefined &&
+          !fn.name.includes("$spec$")
+        )
+          isSpecCandidate[id] = 1;
       }
     }
   }
@@ -783,6 +836,7 @@ export function devirtualizeClosureCalls(
       functionEnv = false,
       writesRefField = false,
       callsDirectOnly = false,
+      callsSpecCandidate = false,
       callsClosureReturner = false;
     const seenFields = closedRecords ? new Set<number>() : undefined;
     const seenCallees = closedRecords ? new Set<number>() : undefined;
@@ -814,6 +868,7 @@ export function devirtualizeClosureCalls(
         if (op === undefined) throw "closure instruction invariant";
         if (op.kind === "call") {
           if (isDirectOnlyInternal[op.target] === 1) callsDirectOnly = true;
+          if (isSpecCandidate[op.target] === 1) callsSpecCandidate = true;
           if (op.id !== undefined && isClosureReturner[op.target] === 1) {
             callsClosureReturner = true;
             if (seenCallees !== undefined) seenCallees.add(op.target);
@@ -852,6 +907,12 @@ export function devirtualizeClosureCalls(
     }
     if (localFnNew) hasLocalFnNew[fn.id] = 1;
     const isDirectCaller = callsDirectOnly && reachableRoundConsumer(fn);
+    if (
+      callsSpecCandidate &&
+      reachableRoundConsumer(fn) &&
+      (closureSource || callsClosureReturner)
+    )
+      specCallers.push(fn);
     if (isDirectCaller) {
       if (closureSource || callsClosureReturner) directCallers.push(fn);
       else {
@@ -957,10 +1018,16 @@ export function devirtualizeClosureCalls(
   let paramTargets = new Map<number, KnownClosure>(),
     unknownParams = new Set<number>(),
     returnTargets = new Map<number, KnownClosure>();
+  const cloneParamTargets = new Map<
+    number,
+    ReadonlyMap<number, KnownClosure>
+  >();
   function paramTarget(
     fnId: number,
     paramIndex: number,
   ): KnownClosure | undefined {
+    const cloned = cloneParamTargets.get(fnId);
+    if (cloned !== undefined) return cloned.get(paramIndex);
     const key = fnId * 65536 + paramIndex;
     return unknownParams.has(key) ? undefined : paramTargets.get(key);
   }
@@ -1019,7 +1086,7 @@ export function devirtualizeClosureCalls(
       const parameter = fn.parameters[pi];
       if (parameter !== undefined && isClosureSlot(fn.slots[parameter])) {
         let knownParam: KnownClosure | undefined;
-        if (isDirectOnlyInternal[fn.id] === 1) {
+        if (isDirectOnlyInternal[fn.id] === 1 || cloneParamTargets.has(fn.id)) {
           knownParam = paramTarget(fn.id, pi);
           if (recordDeps) {
             if (paramReads === undefined) paramReads = [];
@@ -1724,17 +1791,632 @@ export function devirtualizeClosureCalls(
         for (const id of callers) if (id !== undefined) liveSourceFn[id] = 1;
     }
   }
-  const functions: FunctionIR[] = [];
-  for (const fn of module.functions) {
-    if (fn === undefined) throw "closure function invariant";
-    const checkDeadEnv =
-      closedRecords && hasFunctionEnv[fn.id] === 1 && liveSourceFn[fn.id] === 1;
+  function isCompatibleTarget(
+    op: IndirectCallOp,
+    target: FunctionIR | undefined,
+    witness: FunctionIR | undefined,
+    closure: KnownClosure,
+  ): boolean {
+    if (target === undefined || witness === undefined) return false;
+    if (op.discardResult === true && target.returnType !== "void") return false;
     if (
-      !checkDeadEnv &&
-      (hasCallIndirect[fn.id] !== 1 ||
-        (remarks === undefined && liveSourceFn[fn.id] !== 1))
-    ) {
-      functions.push(fn);
+      op.discardResult !== true &&
+      (op.id === undefined
+        ? target.returnType !== "void"
+        : target.returnType !== witness.returnType)
+    )
+      return false;
+    if (
+      target.parameters.length !== op.arguments.length ||
+      (target.closureEnvironment === undefined) === closure.environment ||
+      (target.receiverSlot === undefined) !== (op.receiver === undefined)
+    )
+      return false;
+    for (let k = 0; k < target.parameters.length; k++) {
+      const targetSlot = target.parameters[k],
+        witnessSlot = witness.parameters[k];
+      if (
+        targetSlot === undefined ||
+        witnessSlot === undefined ||
+        target.slots[targetSlot] !== witness.slots[witnessSlot]
+      )
+        return false;
+    }
+    return true;
+  }
+
+  // Phase 1: bounded closure-argument specialization. For direct-only internal
+  // callees whose closure parameter(s) are invoked indirectly in a loop, at
+  // multiple sites, or across self-recursion, and whose callers pass distinct
+  // known closures, clone the callee per distinct target tuple (within strict
+  // per-callee and module-growth budgets) and retarget matching call sites.
+  const workingFunctions: FunctionIR[] = module.functions.slice();
+  const retargetedCalls = new Map<number, Map<number, Map<number, number>>>();
+  let specializedCount = 0,
+    skippedCount = 0;
+
+  if (closedRecords) {
+    const maxClonesPerCallee =
+      specLimits?.maxClonesPerCallee ?? defaultMaxClonesPerCallee;
+    const maxCalleeInsts =
+      specLimits?.maxCalleeInstructions ?? defaultMaxCalleeInstructions;
+    const specializable = new Map<number, SpecializableCalleeInfo>();
+
+    for (let id = 0; id < fnCount; id++) {
+      const callee = module.functions[id];
+      if (
+        callee === undefined ||
+        isSpecCandidate[id] !== 1 ||
+        hasCallIndirect[id] !== 1
+      )
+        continue;
+
+      let instCount = 0;
+      const writtenSlots = new Uint8Array(callee.slots.length);
+      for (const block of callee.blocks) {
+        if (block === undefined) throw "closure block invariant";
+        instCount += block.instructions.length;
+        if (visited >= budget) return undefined;
+        visited += block.instructions.length;
+        if (block.exception !== undefined)
+          writtenSlots[block.exception.slot] = 1;
+        const term = block.terminator;
+        if (
+          (term.kind === "record" ||
+            term.kind === "record-cell" ||
+            term.kind === "cell") &&
+          term.operation === "read"
+        )
+          writtenSlots[term.slot] = 1;
+        for (const op of block.instructions) {
+          if (op === undefined) throw "closure instruction invariant";
+          if (op.kind === "store") writtenSlots[op.slot] = 1;
+        }
+      }
+      if (instCount > maxCalleeInsts) continue;
+
+      // Candidate closure parameters: never overwritten inside `callee` and not
+      // already collapsed to a single target by `paramTargets`.
+      const candidateParams: number[] = [];
+      for (let p = 0; p < callee.parameters.length; p++) {
+        const pSlot = callee.parameters[p];
+        if (
+          pSlot !== undefined &&
+          isClosureSlot(callee.slots[pSlot]) &&
+          writtenSlots[pSlot] === 0 &&
+          paramTarget(id, p) === undefined
+        )
+          candidateParams.push(p);
+      }
+      if (candidateParams.length === 0) continue;
+
+      // Build copy-only alias groups for closure slots in `callee`: a slot whose
+      // every write copies a single other closure slot.
+      const copySources = new Map<number, Set<number>>();
+      const nonCopyWritten = new Uint8Array(callee.slots.length);
+      for (const block of callee.blocks) {
+        if (block === undefined) continue;
+        if (block.exception !== undefined)
+          nonCopyWritten[block.exception.slot] = 1;
+        const term = block.terminator;
+        if (
+          (term.kind === "record" ||
+            term.kind === "record-cell" ||
+            term.kind === "cell") &&
+          term.operation === "read"
+        )
+          nonCopyWritten[term.slot] = 1;
+        const loadedFrom = new Map<number, number>();
+        for (const op of block.instructions) {
+          if (op === undefined) continue;
+          if (op.kind === "load" && isClosureSlot(callee.slots[op.slot])) {
+            loadedFrom.set(op.id, op.slot);
+          } else if (
+            op.kind === "reference-wrap" ||
+            op.kind === "reference-value"
+          ) {
+            const src = loadedFrom.get(op.value);
+            if (src !== undefined) loadedFrom.set(op.id, src);
+          } else if (
+            op.kind === "store" &&
+            isClosureSlot(callee.slots[op.slot])
+          ) {
+            const src = loadedFrom.get(op.value);
+            if (src === undefined) {
+              nonCopyWritten[op.slot] = 1;
+            } else if (src !== op.slot) {
+              let set = copySources.get(op.slot);
+              if (set === undefined) {
+                set = new Set<number>();
+                copySources.set(op.slot, set);
+              }
+              set.add(src);
+            }
+          }
+        }
+      }
+
+      // Trace each closure slot to the unique parameter slot it purely aliases.
+      const slotOriginParam = new Map<number, number>();
+      for (const p of candidateParams) {
+        const pSlot = callee.parameters[p];
+        if (pSlot !== undefined) slotOriginParam.set(pSlot, p);
+      }
+      for (let changedAlias = true; changedAlias;) {
+        changedAlias = false;
+        for (const [slot, srcs] of copySources) {
+          if (nonCopyWritten[slot] === 1 || slotOriginParam.has(slot)) continue;
+          let origin: number | undefined;
+          let allSame = true;
+          for (const src of srcs) {
+            const srcOrigin = slotOriginParam.get(src);
+            if (srcOrigin === undefined) {
+              allSame = false;
+              break;
+            }
+            if (origin === undefined) origin = srcOrigin;
+            else if (origin !== srcOrigin) {
+              allSame = false;
+              break;
+            }
+          }
+          if (allSame && origin !== undefined) {
+            slotOriginParam.set(slot, origin);
+            changedAlias = true;
+          }
+        }
+      }
+
+      const loopForest = naturalLoops(callee, Math.max(1, budget - visited));
+      if (loopForest === undefined) return undefined;
+      visited += loopForest.visited;
+      const inLoopBlocks = new Set<number>();
+      for (const loop of loopForest.loops) {
+        if (loop === undefined) continue;
+        for (const bid of loop.body) inLoopBlocks.add(bid);
+      }
+
+      const sitesByParam = new Map<number, IndirectCallOp[]>();
+      const inLoopByParam = new Set<number>();
+      const recDisqualified = new Set<number>();
+      let hasSelfRecursion = false;
+
+      for (const block of callee.blocks) {
+        if (block === undefined) continue;
+        const valParam = new Map<number, number>();
+        for (const op of block.instructions) {
+          if (op === undefined) continue;
+          if (op.kind === "load") {
+            const p = slotOriginParam.get(op.slot);
+            if (p !== undefined) valParam.set(op.id, p);
+          } else if (
+            op.kind === "reference-wrap" ||
+            op.kind === "reference-value"
+          ) {
+            const p = valParam.get(op.value);
+            if (p !== undefined) valParam.set(op.id, p);
+          } else if (
+            op.kind === "call-indirect" &&
+            op.scriptArguments === undefined
+          ) {
+            const p = valParam.get(op.callee);
+            if (p !== undefined) {
+              let list = sitesByParam.get(p);
+              if (list === undefined) {
+                list = [];
+                sitesByParam.set(p, list);
+              }
+              list.push(op);
+              if (inLoopBlocks.has(block.id)) inLoopByParam.add(p);
+            }
+          } else if (op.kind === "call" && op.target === id) {
+            hasSelfRecursion = true;
+            for (const p of candidateParams) {
+              const argId = op.arguments[p];
+              if (argId === undefined || valParam.get(argId) !== p)
+                recDisqualified.add(p);
+            }
+          }
+        }
+      }
+
+      const hotParamSites = new Map<number, readonly IndirectCallOp[]>();
+      for (const [p, sites] of sitesByParam) {
+        if (recDisqualified.has(p)) continue;
+        if (
+          inLoopByParam.has(p) ||
+          sites.length >= 2 ||
+          (hasSelfRecursion && sites.length >= 1)
+        )
+          hotParamSites.set(p, sites);
+      }
+      if (hotParamSites.size > 0) {
+        specializable.set(id, {
+          fn: callee,
+          instCount,
+          hasSelfRecursion,
+          paramSites: hotParamSites,
+        });
+      }
+    }
+
+    if (specializable.size > 0) {
+      let totalModuleInsts = 0;
+      const existingClonesPerCallee = new Map<number, number>();
+      for (const fn of module.functions) {
+        if (fn === undefined) continue;
+        for (const block of fn.blocks)
+          if (block !== undefined)
+            totalModuleInsts += block.instructions.length;
+        const specIdx = fn.name.indexOf("$spec$");
+        if (specIdx > 0) {
+          const origId = byName.get(fn.name.slice(0, specIdx));
+          if (origId !== undefined)
+            existingClonesPerCallee.set(
+              origId,
+              (existingClonesPerCallee.get(origId) ?? 0) + 1,
+            );
+        }
+      }
+      const maxClonedInstructions =
+        specLimits?.maxClonedInstructions ??
+        Math.max(
+          defaultModuleGrowthFloor,
+          Math.floor(totalModuleInsts * defaultModuleGrowthRatio),
+        );
+
+      // Collect per-call-site tuples in deterministic caller/block/inst order.
+      const bucketsByCallee = new Map<number, Map<string, SpecTupleBucket>>();
+      for (const caller of specCallers) {
+        if (caller === undefined) continue;
+        let callsSpecializable = false;
+        for (const block of caller.blocks) {
+          if (block === undefined) continue;
+          for (const op of block.instructions) {
+            if (
+              op !== undefined &&
+              op.kind === "call" &&
+              specializable.has(op.target)
+            ) {
+              callsSpecializable = true;
+              break;
+            }
+          }
+          if (callsSpecializable) break;
+        }
+        if (!callsSpecializable) continue;
+
+        const own = slotFacts(caller, true);
+        if (own === undefined) return undefined;
+        const slotTarget = (slot: number): KnownClosure | undefined =>
+          own.unknown.has(slot) ? undefined : own.targets.get(slot);
+        const local = new Map<number, KnownClosure>(),
+          stored = new Map<number, KnownClosure>(),
+          storedStamp = new Uint32Array(caller.slots.length);
+        let blockStamp = 0;
+
+        for (let bIdx = 0; bIdx < caller.blocks.length; bIdx++) {
+          const block = caller.blocks[bIdx];
+          if (block === undefined) throw "closure block invariant";
+          blockStamp++;
+          for (let iIdx = 0; iIdx < block.instructions.length; iIdx++) {
+            const op = block.instructions[iIdx];
+            if (op === undefined) throw "closure instruction invariant";
+            if (visited >= budget) return undefined;
+            visited++;
+            if (op.kind === "function-new" && eligible(op.target))
+              local.set(op.id, {
+                target: op.target,
+                environment: op.environment !== undefined,
+              });
+            else if (op.kind === "record-read") {
+              const fk = fieldTarget(op.record, op.field);
+              if (fk !== undefined) local.set(op.id, fk);
+            } else if (
+              op.kind === "reference-wrap" ||
+              op.kind === "reference-value"
+            ) {
+              const w = local.get(op.value);
+              if (w !== undefined) local.set(op.id, w);
+            } else if (
+              op.kind === "store" &&
+              isClosureSlot(caller.slots[op.slot])
+            ) {
+              const v = local.get(op.value);
+              if (v === undefined) stored.delete(op.slot);
+              else stored.set(op.slot, v);
+              storedStamp[op.slot] = blockStamp;
+            } else if (
+              op.kind === "load" &&
+              isClosureSlot(caller.slots[op.slot])
+            ) {
+              const v =
+                storedStamp[op.slot] === blockStamp
+                  ? stored.get(op.slot)
+                  : slotTarget(op.slot);
+              if (v !== undefined) local.set(op.id, v);
+            } else if (op.kind === "call") {
+              const callId = op.id;
+              if (callId !== undefined) {
+                const rk = returnTargets.get(op.target);
+                if (rk !== undefined) local.set(callId, rk);
+              }
+              const info = specializable.get(op.target);
+              if (info === undefined) continue;
+              const resolved = new Map<number, KnownClosure>();
+              let allEnvFree = true;
+              const keyParts: string[] = [];
+              for (const [p, sites] of info.paramSites) {
+                const argId = op.arguments[p];
+                const knownArg =
+                  argId === undefined ? undefined : local.get(argId);
+                if (knownArg === undefined) continue;
+                const targetFn = module.functions[knownArg.target];
+                let compatible = false;
+                for (const site of sites) {
+                  if (
+                    isCompatibleTarget(
+                      site,
+                      targetFn,
+                      module.functions[site.target],
+                      knownArg,
+                    )
+                  ) {
+                    compatible = true;
+                    break;
+                  }
+                }
+                if (!compatible) continue;
+                resolved.set(p, knownArg);
+                if (knownArg.environment) allEnvFree = false;
+                keyParts.push(
+                  "p" +
+                    String(p) +
+                    "_t" +
+                    String(knownArg.target) +
+                    (knownArg.environment ? "e" : ""),
+                );
+              }
+              if (resolved.size === 0) continue;
+              const tupleKey = keyParts.join("_");
+              let calleeBuckets = bucketsByCallee.get(op.target);
+              if (calleeBuckets === undefined) {
+                calleeBuckets = new Map<string, SpecTupleBucket>();
+                bucketsByCallee.set(op.target, calleeBuckets);
+              }
+              let bucket = calleeBuckets.get(tupleKey);
+              if (bucket === undefined) {
+                bucket = {
+                  calleeInfo: info,
+                  key: tupleKey,
+                  params: resolved,
+                  allEnvFree,
+                  sites: [],
+                };
+                calleeBuckets.set(tupleKey, bucket);
+              }
+              bucket.sites.push({
+                callerId: caller.id,
+                blockIndex: bIdx,
+                instIndex: iIdx,
+              });
+            }
+          }
+        }
+      }
+
+      // Select specializations deterministically: environment-free first, then
+      // highest site count, then ascending (callee.id, key).
+      const addRetarget = (site: SpecCallSite, cloneId: number): void => {
+        let byBlock = retargetedCalls.get(site.callerId);
+        if (byBlock === undefined) {
+          byBlock = new Map<number, Map<number, number>>();
+          retargetedCalls.set(site.callerId, byBlock);
+        }
+        let byInst = byBlock.get(site.blockIndex);
+        if (byInst === undefined) {
+          byInst = new Map<number, number>();
+          byBlock.set(site.blockIndex, byInst);
+        }
+        byInst.set(site.instIndex, cloneId);
+      };
+
+      const calleeIds: number[] = [];
+      for (const [cid] of bucketsByCallee) calleeIds.push(cid);
+      calleeIds.sort((a, b) => a - b);
+      const pendingNew: SpecTupleBucket[] = [];
+      for (const calleeId of calleeIds) {
+        const calleeBuckets = bucketsByCallee.get(calleeId);
+        if (calleeBuckets === undefined) continue;
+        const sorted: SpecTupleBucket[] = [];
+        for (const [, b] of calleeBuckets) sorted.push(b);
+        sorted.sort((a, b) => {
+          if (a.allEnvFree !== b.allEnvFree) return a.allEnvFree ? -1 : 1;
+          if (a.sites.length !== b.sites.length)
+            return b.sites.length - a.sites.length;
+          return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+        });
+        let clonesUsed = existingClonesPerCallee.get(calleeId) ?? 0;
+        for (const bucket of sorted) {
+          const specName = bucket.calleeInfo.fn.name + "$spec$" + bucket.key;
+          const existingId = byName.get(specName);
+          if (existingId !== undefined) {
+            for (const site of bucket.sites) addRetarget(site, existingId);
+            continue;
+          }
+          if (clonesUsed >= maxClonesPerCallee) {
+            skippedCount++;
+            if (remarks !== undefined) {
+              const firstBlock =
+                bucket.calleeInfo.fn.blocks[bucket.calleeInfo.fn.entry];
+              remarks({
+                pass: "devirtualize-closures",
+                outcome: "missed",
+                function: bucket.calleeInfo.fn.name,
+                start: firstBlock?.terminator.start ?? 0,
+                end: firstBlock?.terminator.end ?? 0,
+                message:
+                  "closure-argument specialization skipped for " +
+                  specName +
+                  ": per-callee clone limit (" +
+                  String(maxClonesPerCallee) +
+                  ") reached",
+              });
+            }
+            continue;
+          }
+          clonesUsed++;
+          pendingNew.push(bucket);
+        }
+      }
+
+      // Global deterministic prioritization for the module-growth budget.
+      pendingNew.sort((a, b) => {
+        if (a.allEnvFree !== b.allEnvFree) return a.allEnvFree ? -1 : 1;
+        if (a.sites.length !== b.sites.length)
+          return b.sites.length - a.sites.length;
+        if (a.calleeInfo.fn.id !== b.calleeInfo.fn.id)
+          return a.calleeInfo.fn.id - b.calleeInfo.fn.id;
+        return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+      });
+
+      let clonedInstructions = 0;
+      for (const bucket of pendingNew) {
+        const callee = bucket.calleeInfo.fn;
+        const specName = callee.name + "$spec$" + bucket.key;
+        if (
+          clonedInstructions + bucket.calleeInfo.instCount >
+          maxClonedInstructions
+        ) {
+          skippedCount++;
+          if (remarks !== undefined) {
+            const firstBlock = callee.blocks[callee.entry];
+            remarks({
+              pass: "devirtualize-closures",
+              outcome: "missed",
+              function: callee.name,
+              start: firstBlock?.terminator.start ?? 0,
+              end: firstBlock?.terminator.end ?? 0,
+              message:
+                "closure-argument specialization skipped for " +
+                specName +
+                ": module instruction growth budget (" +
+                String(maxClonedInstructions) +
+                ") reached",
+            });
+          }
+          continue;
+        }
+        const cloneId = workingFunctions.length;
+        let cloneBlocks: readonly Block[] = callee.blocks;
+        if (bucket.calleeInfo.hasSelfRecursion) {
+          const rewrittenBlocks: Block[] = [];
+          for (const blk of callee.blocks) {
+            if (blk === undefined) throw "closure block invariant";
+            let insts: Instruction[] | undefined;
+            for (let i = 0; i < blk.instructions.length; i++) {
+              const op = blk.instructions[i];
+              if (op === undefined) throw "closure instruction invariant";
+              if (op.kind === "call" && op.target === callee.id) {
+                if (insts === undefined) insts = blk.instructions.slice(0, i);
+                insts.push({ ...op, target: cloneId });
+              } else if (insts !== undefined) {
+                insts.push(op);
+              }
+            }
+            rewrittenBlocks.push(
+              insts === undefined ? blk : { ...blk, instructions: insts },
+            );
+          }
+          cloneBlocks = rewrittenBlocks;
+        }
+        const cloneFn: FunctionIR = {
+          id: cloneId,
+          name: specName,
+          exported: false,
+          parameters: callee.parameters.slice(),
+          slots: callee.slots.slice(),
+          returnType: callee.returnType,
+          entry: callee.entry,
+          blocks: cloneBlocks,
+          ...(callee.debug === undefined ? {} : { debug: callee.debug }),
+        };
+        workingFunctions.push(cloneFn);
+        byName.set(specName, cloneId);
+        cloneParamTargets.set(cloneId, bucket.params);
+        for (const site of bucket.sites) addRetarget(site, cloneId);
+        clonedInstructions += bucket.calleeInfo.instCount;
+        specializedCount++;
+        if (remarks !== undefined) {
+          const firstBlock = callee.blocks[callee.entry];
+          remarks({
+            pass: "devirtualize-closures",
+            outcome: "applied",
+            function: callee.name,
+            start: firstBlock?.terminator.start ?? 0,
+            end: firstBlock?.terminator.end ?? 0,
+            message:
+              "specialized " +
+              callee.name +
+              " as " +
+              specName +
+              " for " +
+              String(bucket.sites.length) +
+              " call site(s)",
+          });
+        }
+      }
+    }
+  }
+  workingFunctionCount = workingFunctions.length;
+
+  const functions: FunctionIR[] = [];
+  for (const fn of workingFunctions) {
+    if (fn === undefined) throw "closure function invariant";
+    const isSpecClone = fn.id >= fnCount;
+    const siteRemaps = retargetedCalls.get(fn.id);
+    const checkDeadEnv =
+      closedRecords &&
+      !isSpecClone &&
+      hasFunctionEnv[fn.id] === 1 &&
+      liveSourceFn[fn.id] === 1;
+    const needsDevirt =
+      isSpecClone ||
+      checkDeadEnv ||
+      (hasCallIndirect[fn.id] === 1 &&
+        (remarks !== undefined || liveSourceFn[fn.id] === 1));
+    if (!needsDevirt) {
+      if (siteRemaps === undefined) {
+        functions.push(fn);
+        continue;
+      }
+      // Fast path: caller only needs direct call sites retargeted to clones.
+      const remappedBlocks: Block[] = [];
+      for (let bIdx = 0; bIdx < fn.blocks.length; bIdx++) {
+        const block = fn.blocks[bIdx];
+        if (block === undefined) throw "closure block invariant";
+        const instRemaps = siteRemaps.get(bIdx);
+        if (instRemaps === undefined) {
+          remappedBlocks.push(block);
+          continue;
+        }
+        const insts: Instruction[] = [];
+        for (let iIdx = 0; iIdx < block.instructions.length; iIdx++) {
+          const op = block.instructions[iIdx];
+          if (op === undefined) throw "closure instruction invariant";
+          if (visited >= budget) return undefined;
+          visited++;
+          const nextTarget = instRemaps.get(iIdx);
+          if (nextTarget !== undefined && op.kind === "call") {
+            insts.push({ ...op, target: nextTarget });
+            rewritten++;
+          } else {
+            insts.push(op);
+          }
+        }
+        remappedBlocks.push({ ...block, instructions: insts });
+      }
+      functions.push({ ...fn, blocks: remappedBlocks });
       continue;
     }
     const own = slotFacts(fn, false);
@@ -1742,7 +2424,7 @@ export function devirtualizeClosureCalls(
     const slotTargets = own.targets,
       unknown = own.unknown,
       candidates = own.candidates;
-    if (!candidates && !checkDeadEnv) {
+    if (!candidates && !checkDeadEnv && siteRemaps === undefined) {
       functions.push(fn);
       continue;
     }
@@ -1759,8 +2441,10 @@ export function devirtualizeClosureCalls(
     const blocks: Block[] = [],
       known = new Map<number, KnownClosure>(),
       fnNewEnv = new Map<number, number>();
-    for (const block of fn.blocks) {
+    for (let bIdx = 0; bIdx < fn.blocks.length; bIdx++) {
+      const block = fn.blocks[bIdx];
       if (block === undefined) throw "closure block invariant";
+      const instRemaps = siteRemaps?.get(bIdx);
       let instructions: Instruction[] | undefined;
       for (let i = 0; i < block.instructions.length; i++) {
         const op = block.instructions[i];
@@ -1781,6 +2465,15 @@ export function devirtualizeClosureCalls(
           if (callId !== undefined) {
             const retKnown = returnTargets.get(op.target);
             if (retKnown !== undefined) known.set(callId, retKnown);
+          }
+          const nextTarget = instRemaps?.get(i);
+          if (nextTarget !== undefined) {
+            if (instructions === undefined)
+              instructions = block.instructions.slice(0, i);
+            instructions.push({ ...op, target: nextTarget });
+            rewritten++;
+            changed = true;
+            continue;
           }
         } else if (
           op.kind === "reference-wrap" ||
@@ -2050,7 +2743,13 @@ export function devirtualizeClosureCalls(
   }
   slotFactsCache.clear();
   slotFactsCacheWeight = 0;
-  if (rewritten === 0) return { module, visited, rewritten };
+  if (rewritten === 0 && specializedCount === 0)
+    return {
+      module,
+      visited,
+      rewritten,
+      ...(skippedCount > 0 ? { skipped: skippedCount } : {}),
+    };
   // Build each twin from its closure's rewritten body, so calls inside the
   // twin are devirtualized as well. Large closure bodies become one-block
   // forwarding thunks to their twin so later passes and codegen do not
@@ -2060,7 +2759,7 @@ export function devirtualizeClosureCalls(
     if (target === undefined) throw "closure twin invariant";
     const body = functions[target];
     if (body === undefined) throw "closure body invariant";
-    const id = module.functions.length + index;
+    const id = workingFunctionCount + index;
     const built = twin(body, id);
     if (built === undefined) return undefined;
     added.push(built);
@@ -2079,5 +2778,7 @@ export function devirtualizeClosureCalls(
     module: records === undefined ? { functions } : { records, functions },
     visited,
     rewritten,
+    ...(specializedCount > 0 ? { specialized: specializedCount } : {}),
+    ...(skippedCount > 0 ? { skipped: skippedCount } : {}),
   };
 }

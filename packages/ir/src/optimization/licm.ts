@@ -9,8 +9,10 @@ import {
   instructionMayThrow,
   instructionResult,
   naturalLoops,
+  provenRecordReads,
   recordReadsKept,
   summarizeEffects,
+  verifierRecordBudget,
   visitInstructionOperands,
   visitTerminatorOperands,
   type Block,
@@ -33,8 +35,20 @@ export interface InvariantMotion {
   readonly redone: number;
 }
 
+function isConstantOp(op: Instruction): boolean {
+  return (
+    op.kind === "constant" ||
+    op.kind === "reference-none" ||
+    op.kind === "undefined" ||
+    op.kind === "boolean-none" ||
+    op.kind === "string-none" ||
+    op.kind === "general-none" ||
+    op.kind === "general-null"
+  );
+}
+
 /** The result type of a pure operation LICM may move, or undefined. */
-function pureType(op: Instruction): ScalarType | undefined {
+function pureType(op: Instruction, module?: ModuleIR): ScalarType | undefined {
   switch (op.kind) {
     case "binary":
       return ["===", "!==", "==", "!=", "<", ">", "<=", ">="].includes(
@@ -57,6 +71,12 @@ function pureType(op: Instruction): ScalarType | undefined {
       return "optional-reference";
     case "reference-value":
       return "reference";
+    case "record-read": {
+      const ft = module?.records?.[op.record]?.fields[op.field]?.type;
+      return ft === "number" || ft === "boolean" || ft === "optional-reference"
+        ? ft
+        : undefined;
+    }
     case "word64-constant":
     case "word64-from-number":
     case "word64-binary":
@@ -147,7 +167,14 @@ export function hoistLoopInvariants(
       flush(pending, remarks);
       break;
     }
-    if (!recordReadsKept(current, result.fn)) {
+    if (
+      !hoistedRecordReadsKept(
+        current,
+        result.fn,
+        result.droppedRecordReads,
+        result.addedRecordReads,
+      )
+    ) {
       redone++;
       pending.length = 0;
       if (remarks !== undefined)
@@ -172,7 +199,15 @@ export function hoistLoopInvariants(
       );
       if (result === undefined) return undefined;
       visited += result.visited;
-      if (result.hoisted === 0 || !recordReadsKept(current, result.fn)) {
+      if (
+        result.hoisted === 0 ||
+        !hoistedRecordReadsKept(
+          current,
+          result.fn,
+          result.droppedRecordReads,
+          result.addedRecordReads,
+        )
+      ) {
         flush(pending, remarks);
         break;
       }
@@ -278,11 +313,37 @@ function flush(
   for (const remark of pending) if (remark !== undefined) sink(remark);
 }
 
+function hoistedRecordReadsKept(
+  before: FunctionIR,
+  after: FunctionIR,
+  droppedRecordReads: ReadonlySet<number>,
+  addedRecordReads: ReadonlySet<number>,
+): boolean {
+  if (droppedRecordReads.size === 0 && addedRecordReads.size === 0)
+    return recordReadsKept(before, after);
+  const beforeWork = verifierRecordBudget(before),
+    afterWork = verifierRecordBudget(after);
+  for (let pass = 0; pass < 2; pass++) {
+    const stable = pass === 1;
+    const kept = provenRecordReads(before, beforeWork, stable);
+    if (kept === undefined) return false;
+    const now = provenRecordReads(after, afterWork, stable);
+    if (now === undefined) return false;
+    for (let id = 0; id < kept.length; id++)
+      if (kept[id] === 1 && !droppedRecordReads.has(id) && now[id] !== 1)
+        return false;
+    for (const id of addedRecordReads) if (now[id] !== 1) return false;
+  }
+  return true;
+}
+
 /** One LICM round over every loop. */
 interface RoundMotion {
   readonly fn: FunctionIR;
   readonly visited: number;
   readonly hoisted: number;
+  readonly droppedRecordReads: ReadonlySet<number>;
+  readonly addedRecordReads: ReadonlySet<number>;
 }
 function hoistRound(
   fn: FunctionIR,
@@ -296,7 +357,15 @@ function hoistRound(
   const forest = naturalLoops(fn, budget);
   if (forest === undefined) return undefined;
   let visited = forest.visited;
-  if (forest.loops.length === 0) return { fn, visited, hoisted: 0 };
+  const emptyIds = new Set<number>();
+  if (forest.loops.length === 0)
+    return {
+      fn,
+      visited,
+      hoisted: 0,
+      droppedRecordReads: emptyIds,
+      addedRecordReads: emptyIds,
+    };
   const byId = new Map<number, Block>();
   let nextValue = 0,
     nextBlock = 0;
@@ -322,7 +391,9 @@ function hoistRound(
   }
   const slots: ScalarType[] = fn.slots.slice();
   const replaced = new Map<number, Block>(),
-    added: Block[] = [];
+    added: Block[] = [],
+    droppedRecordReads = new Set<number>(),
+    addedRecordReads = new Set<number>();
   let hoisted = 0;
   // Loops whose blocks another loop already rewrote this round wait for the
   // next round (they would see stale block contents).
@@ -445,8 +516,17 @@ function hoistRound(
       if (block === undefined) throw "licm block invariant";
       added.push(block);
     }
+    for (const id of motion.droppedRecordReads) droppedRecordReads.add(id);
+    for (const id of motion.addedRecordReads) addedRecordReads.add(id);
   }
-  if (hoisted === 0) return { fn, visited, hoisted: 0 };
+  if (hoisted === 0)
+    return {
+      fn,
+      visited,
+      hoisted: 0,
+      droppedRecordReads: emptyIds,
+      addedRecordReads: emptyIds,
+    };
   const blocks: Block[] = [];
   for (const block of fn.blocks) {
     if (block === undefined) throw "licm block invariant";
@@ -456,7 +536,13 @@ function hoistRound(
     if (block === undefined) throw "licm block invariant";
     blocks.push(block);
   }
-  return { fn: { ...fn, slots, blocks }, visited, hoisted };
+  return {
+    fn: { ...fn, slots, blocks },
+    visited,
+    hoisted,
+    droppedRecordReads,
+    addedRecordReads,
+  };
 }
 
 interface LoopMotion {
@@ -464,6 +550,8 @@ interface LoopMotion {
   readonly added: readonly Block[];
   readonly hoisted: number;
   readonly visited: number;
+  readonly droppedRecordReads: ReadonlySet<number>;
+  readonly addedRecordReads: ReadonlySet<number>;
 }
 
 /** A loop LICM declined as a whole, at its header's terminator. */
@@ -1123,6 +1211,8 @@ function hoistLoop(
   const added: Block[] = [];
   const blocks: Block[] = [];
   const repurposed = new Map<number, Block>();
+  const droppedRecordReads = new Set<number>();
+  const addedRecordReads = new Set<number>();
   let hoisted = 0,
     readHoisted = false,
     preheaderSplit = false;
@@ -1169,6 +1259,117 @@ function hoistLoop(
     else if (term.kind === "cell" && term.operation !== "read")
       writesAnyHeap = true;
   }
+  // Checks whether `slot` is guaranteed to hold an object of exact layout
+  // `recordId` at the end of `preheader` by walking single-predecessor edges.
+  const preheaderProofCache = new Map<string, boolean>();
+  const slotProvenAtPreheader = (slot: number, recordId: number): boolean => {
+    const key = String(slot) + ":" + String(recordId);
+    const cached = preheaderProofCache.get(key);
+    if (cached !== undefined) return cached;
+    let curId = preheader.id;
+    const seen = new Set<number>();
+    let proven = false;
+    for (let steps = 0; steps < 8; steps++) {
+      if (seen.has(curId)) break;
+      seen.add(curId);
+      const curBlock = byId.get(curId);
+      if (curBlock === undefined) break;
+      let overwritten = false;
+      const constructed = new Set<number>();
+      for (const op of curBlock.instructions) {
+        if (op === undefined) continue;
+        if ((instructionEffects(op) & effectInvoke) !== 0) {
+          proven = false;
+          overwritten = true;
+          continue;
+        }
+        if (op.kind === "record-new" && op.record === recordId)
+          constructed.add(op.id);
+        else if (op.kind === "store" && op.slot === slot) {
+          if (constructed.has(op.value)) {
+            proven = true;
+            overwritten = false;
+          } else {
+            proven = false;
+            overwritten = true;
+          }
+        }
+      }
+      if (proven) break;
+      if (overwritten || curBlock.exception?.slot === slot) break;
+      const preds = predecessors.get(curId);
+      if (preds === undefined || preds.length !== 1) break;
+      const predId = preds[0];
+      if (predId === undefined) break;
+      const predBlock = byId.get(predId);
+      if (predBlock === undefined) break;
+      const pTerm = predBlock.terminator;
+      if (pTerm.kind === "record" || pTerm.kind === "record-cell") {
+        if (pTerm.operation === "read" && pTerm.slot === slot) break;
+        if (
+          pTerm.consequent === curId &&
+          pTerm.alternate !== curId &&
+          pTerm.record === recordId
+        ) {
+          let loadSeen = false,
+            storedAfter = false;
+          for (const op of predBlock.instructions) {
+            if (op === undefined) continue;
+            if (
+              op.kind === "load" &&
+              op.id === pTerm.object &&
+              op.slot === slot
+            )
+              loadSeen = true;
+            else if (loadSeen && op.kind === "store" && op.slot === slot)
+              storedAfter = true;
+          }
+          if (loadSeen && !storedAfter) {
+            proven = true;
+            break;
+          }
+        }
+      } else if (
+        pTerm.kind === "cell" &&
+        pTerm.operation === "read" &&
+        pTerm.slot === slot
+      ) {
+        break;
+      }
+      curId = predId;
+    }
+    preheaderProofCache.set(key, proven);
+    return proven;
+  };
+  const canHoistRecordRead = (
+    op: Instruction,
+    inv: ReadonlyMap<number, Instruction>,
+    fwd: ReadonlyMap<number, InvariantSlotDef>,
+  ): boolean => {
+    if (!readHoists || op.kind !== "record-read") return false;
+    const field = module.records?.[op.record]?.fields[op.field];
+    if (
+      field === undefined ||
+      (field.type !== "number" &&
+        field.type !== "boolean" &&
+        field.type !== "optional-reference")
+    )
+      return false;
+    if (
+      field.mutable &&
+      (writesAnyHeap || writtenFields.has(op.record * 1048576 + op.field))
+    )
+      return false;
+    if (fwd.has(op.object)) return false;
+    const objOp = inv.get(op.object);
+    if (
+      objOp === undefined ||
+      objOp.kind !== "load" ||
+      loop.writes.has(objOp.slot)
+    )
+      return false;
+    return slotProvenAtPreheader(objOp.slot, op.record);
+  };
   // Single-store loop-invariant slots (e.g. a block storing an invariant
   // environment into a temporary slot read by a dominated successor block),
   // iterated so chained single-store copies (e.g. readSlot -> s15 -> s77) resolve.
@@ -1203,8 +1404,10 @@ function hoistLoop(
       };
       for (const op of block.instructions) {
         if (op === undefined) continue;
-        if (op.kind === "constant") defInvariant.set(op.id, op);
-        else if (op.kind === "load") {
+        if (isConstantOp(op)) {
+          const cid = instructionResult(op);
+          if (cid !== undefined) defInvariant.set(cid, op);
+        } else if (op.kind === "load") {
           loadedBeforeStore.add(op.slot);
           if (!loop.writes.has(op.slot)) defInvariant.set(op.id, op);
           else {
@@ -1232,11 +1435,13 @@ function hoistLoop(
             });
           }
         } else if (
-          pureType(op) !== undefined &&
+          pureType(op, module) !== undefined &&
           (op.kind !== "array-length" || !lengthsChange) &&
           defOperandsInvariant(op) &&
           (op.kind !== "reference-value" ||
-            defInvariant.get(op.value)?.kind === "function-environment")
+            defInvariant.get(op.value)?.kind === "function-environment") &&
+          (op.kind !== "record-read" ||
+            canHoistRecordRead(op, defInvariant, defForwarded))
         ) {
           const result = instructionResult(op);
           if (result !== undefined) defInvariant.set(result, op);
@@ -1265,8 +1470,10 @@ function hoistLoop(
       if (op === undefined) throw "licm instruction invariant";
       if (visited >= budget) return undefined;
       visited++;
-      if (op.kind === "constant") invariant.set(op.id, op);
-      else if (op.kind === "load") {
+      if (isConstantOp(op)) {
+        const cid = instructionResult(op);
+        if (cid !== undefined) invariant.set(cid, op);
+      } else if (op.kind === "load") {
         if (!loop.writes.has(op.slot)) invariant.set(op.id, op);
         else {
           const def = invariantSlotDefs.get(op.slot);
@@ -1279,12 +1486,14 @@ function hoistLoop(
           }
         }
       } else if (
-        pureType(op) !== undefined &&
+        pureType(op, module) !== undefined &&
         (op.kind !== "array-length" || !lengthsChange) &&
         operandsInvariant(op) &&
         // A reference unwrap's payload type is known for environments.
         (op.kind !== "reference-value" ||
-          invariant.get(op.value)?.kind === "function-environment")
+          invariant.get(op.value)?.kind === "function-environment") &&
+        (op.kind !== "record-read" ||
+          canHoistRecordRead(op, invariant, forwarded))
       ) {
         const result = instructionResult(op);
         if (result !== undefined) invariant.set(result, op);
@@ -1436,14 +1645,16 @@ function hoistLoop(
     };
     // Scalar values always travel through slots; invariant environment unwraps
     // (`reference-value` of `function-environment`) also hoist when unconditional
-    // and not feeding an unchecked layout-proven access.
+    // and not feeding an unchecked layout-proven access; layout-proven
+    // `record-read` of scalar/optional-reference fields hoist too.
     for (const [value, op] of invariant) {
-      const type = pureType(op);
-      if (op.kind === "constant" || op.kind === "load") continue;
+      const type = pureType(op, module);
+      if (isConstantOp(op) || op.kind === "load") continue;
       if (uses.has(value)) {
         if (
           type === "number" ||
           type === "boolean" ||
+          (op.kind === "record-read" && type === "optional-reference") ||
           (op.kind === "reference-value" && canHoistReference(value))
         )
           roots.push(value);
@@ -1476,7 +1687,7 @@ function hoistLoop(
     for (const root of roots) {
       if (root === undefined) throw "licm root invariant";
       const op = invariant.get(root);
-      const type = op === undefined ? undefined : pureType(op);
+      const type = op === undefined ? undefined : pureType(op, module);
       if (type === undefined) throw "licm type invariant";
       const slot = slots.length;
       slots.push(type);
@@ -1779,7 +1990,7 @@ function hoistLoop(
       const droppable =
         result !== undefined &&
         invariant.has(result) &&
-        pureType(op) !== undefined &&
+        pureType(op, module) !== undefined &&
         !needed.has(result);
       const kept = isRoot || !droppable;
       keep[i] = kept;
@@ -1792,7 +2003,10 @@ function hoistLoop(
     for (let i = 0; i < block.instructions.length; i++) {
       const op = block.instructions[i];
       if (op === undefined) throw "licm instruction invariant";
-      if (keep[i] !== true) continue;
+      if (keep[i] !== true) {
+        if (op.kind === "record-read") droppedRecordReads.add(op.id);
+        continue;
+      }
       if (
         diamond !== undefined &&
         hoistedStringSlot !== undefined &&
@@ -1820,6 +2034,7 @@ function hoistLoop(
       const result = instructionResult(op);
       const slot = result === undefined ? undefined : carried.get(result);
       if (result !== undefined && slot !== undefined) {
+        if (op.kind === "record-read") droppedRecordReads.add(op.id);
         instructions.push({
           kind: "load",
           id: result,
@@ -1867,11 +2082,20 @@ function hoistLoop(
     }
     blocks.push({ ...block, instructions, terminator });
   }
-  if (hoisted === 0) return { blocks: [], added: [], hoisted: 0, visited };
+  if (hoisted === 0)
+    return {
+      blocks: [],
+      added: [],
+      hoisted: 0,
+      visited,
+      droppedRecordReads,
+      addedRecordReads,
+    };
   for (const [, block] of repurposed) blocks.push(block);
   const preheaderInstructions = preheader.instructions.slice();
   for (const op of preheaderCode) {
     if (op === undefined) throw "licm instruction invariant";
+    if (op.kind === "record-read") addedRecordReads.add(op.id);
     preheaderInstructions.push(op);
   }
   blocks.push({
@@ -1879,7 +2103,14 @@ function hoistLoop(
     instructions: preheaderInstructions,
     terminator: preheaderTerminator,
   });
-  return { blocks, added, hoisted, visited };
+  return {
+    blocks,
+    added,
+    hoisted,
+    visited,
+    droppedRecordReads,
+    addedRecordReads,
+  };
 }
 
 /** `op` defining `id`, with operands renamed by `remap`. */
@@ -1891,6 +2122,12 @@ function renamed(
   const at = (value: number): number => remap.get(value) ?? value;
   switch (op.kind) {
     case "constant":
+    case "reference-none":
+    case "undefined":
+    case "boolean-none":
+    case "string-none":
+    case "general-none":
+    case "general-null":
       return { ...op, id };
     case "load":
       return { ...op, id };
@@ -1907,6 +2144,8 @@ function renamed(
       return { ...op, id, callee: at(op.callee) };
     case "reference-value":
       return { ...op, id, value: at(op.value) };
+    case "record-read":
+      return { ...op, id, object: at(op.object) };
     default:
       throw "licm rename invariant";
   }

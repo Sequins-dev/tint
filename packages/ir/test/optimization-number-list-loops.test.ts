@@ -5,6 +5,7 @@ import {
   naturalLoops,
   verify,
   type FunctionIR,
+  type Instruction,
   type ModuleIR,
 } from "@tint/ir/scalar";
 import { hoistNumberListLoops } from "@tint/ir/optimization";
@@ -395,6 +396,228 @@ test("hoistNumberListLoops declines loops that may mutate the NumberList header 
     const result = hoistNumberListLoops(module, 1000000);
     assert.ok(result);
     assert.equal(result.rewritten, 0);
+  }
+});
+
+/** Builds a multi-list loop module reading `listCount` NumberList parameters
+ * (2 or 3) indexed by the same counter bounded by param 0's length. */
+function multiNumberListModule(options: {
+  readonly listCount: 2 | 3;
+  readonly mutateSecond?: boolean;
+  readonly overwriteSecondSlot?: boolean;
+  readonly secondReadAfterStep?: boolean;
+}): ModuleIR {
+  const base = numberListModule({});
+  const [lengthFn, readFn, mutateFn] = base.functions;
+  // Slots: 0..listCount-1 are lists, listCount is i, listCount+1 is sum.
+  const iSlot = options.listCount;
+  const sumSlot = options.listCount + 1;
+  const slots: ("reference" | "number")[] = [];
+  const parameters: number[] = [];
+  for (let k = 0; k < options.listCount; k++) {
+    slots.push("reference");
+    parameters.push(k);
+  }
+  slots.push("number", "number");
+  let nextId = 10;
+  const body: Instruction[] = [];
+  const readSumIds: number[] = [];
+  const emitRead = (listSlot: number): number => {
+    const listId = nextId++,
+      idxId = nextId++,
+      callId = nextId++,
+      zeroId = nextId++,
+      valId = nextId++;
+    body.push(
+      { kind: "load", id: listId, slot: listSlot, ...span },
+      { kind: "load", id: idxId, slot: iSlot, ...span },
+      {
+        kind: "call",
+        id: callId,
+        target: 1,
+        arguments: [listId, idxId],
+        ...span,
+      },
+      { kind: "constant", id: zeroId, value: 0, ...span },
+      {
+        kind: "optional-value-or",
+        id: valId,
+        value: callId,
+        fallback: zeroId,
+        ...span,
+      },
+    );
+    return valId;
+  };
+  readSumIds.push(emitRead(0));
+  if (options.secondReadAfterStep !== true) {
+    for (let k = 1; k < options.listCount; k++) readSumIds.push(emitRead(k));
+  }
+  if (options.mutateSecond === true) {
+    const list1 = nextId++;
+    body.push(
+      { kind: "load", id: list1, slot: 1, ...span },
+      { kind: "call", id: undefined, target: 2, arguments: [list1], ...span },
+    );
+  }
+  if (options.overwriteSecondSlot === true) {
+    const list0 = nextId++;
+    body.push(
+      { kind: "load", id: list0, slot: 0, ...span },
+      { kind: "store", slot: 1, value: list0, ...span },
+    );
+  }
+  const idxBeforeStep = nextId++,
+    oneId = nextId++,
+    nextIdx = nextId++;
+  body.push(
+    { kind: "load", id: idxBeforeStep, slot: iSlot, ...span },
+    { kind: "constant", id: oneId, value: 1, ...span },
+    {
+      kind: "binary",
+      id: nextIdx,
+      operator: "+",
+      left: idxBeforeStep,
+      right: oneId,
+      ...span,
+    },
+    { kind: "store", slot: iSlot, value: nextIdx, ...span },
+  );
+  if (options.secondReadAfterStep === true) {
+    for (let k = 1; k < options.listCount; k++) readSumIds.push(emitRead(k));
+  }
+  let acc = nextId++;
+  body.push({ kind: "load", id: acc, slot: sumSlot, ...span });
+  for (const valId of readSumIds) {
+    const added = nextId++;
+    body.push({
+      kind: "binary",
+      id: added,
+      operator: "+",
+      left: acc,
+      right: valId,
+      ...span,
+    });
+    acc = added;
+  }
+  body.push({ kind: "store", slot: sumSlot, value: acc, ...span });
+
+  const fn: FunctionIR = {
+    id: 3,
+    name: "multiSum",
+    exported: true,
+    parameters,
+    slots,
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...span },
+          { kind: "store", slot: iSlot, value: 0, ...span },
+          { kind: "store", slot: sumSlot, value: 0, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "call", id: 2, target: 0, arguments: [1], ...span },
+          { kind: "unary", id: 3, operator: "uint32", operand: 2, ...span },
+          { kind: "load", id: 4, slot: iSlot, ...span },
+          { kind: "binary", id: 5, operator: "<", left: 4, right: 3, ...span },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 5,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: body,
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: nextId++, slot: sumSlot, ...span }],
+        terminator: { kind: "return", value: nextId - 1, ...span },
+      },
+    ],
+  };
+  return {
+    records: base.records ?? [],
+    functions: [lengthFn!, readFn!, mutateFn!, fn],
+  };
+}
+
+test("hoistNumberListLoops hoists two-list and three-list dense reads into unchecked array-element loads", () => {
+  for (const listCount of [2, 3] as const) {
+    const module = multiNumberListModule({ listCount });
+    assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+    const result = hoistNumberListLoops(module, 1000000);
+    assert.ok(result);
+    assert.equal(result.rewritten, listCount);
+    assert.ok(verify(result.module).ok, JSON.stringify(verify(result.module)));
+    const fn = result.module.functions[3]!;
+    const hotBody = fn.blocks[2]!;
+    const elementReads = hotBody.instructions.filter(
+      (op) => op.kind === "array-element",
+    );
+    const bodyCalls = hotBody.instructions.filter((op) => op.kind === "call");
+    assert.equal(
+      elementReads.length,
+      listCount,
+      `expected ${listCount} unchecked array-element reads in hot body`,
+    );
+    assert.equal(
+      bodyCalls.length,
+      0,
+      "hot body should have no readNumberList calls",
+    );
+    // Cold copy preserves the checked calls for shorter/holey secondary lists.
+    const coldCalls = fn.blocks
+      .slice(4)
+      .flatMap((b) => b.instructions)
+      .filter((op) => op.kind === "call" && op.target === 1);
+    assert.equal(coldCalls.length, listCount);
+  }
+});
+
+test("hoistNumberListLoops excludes mutated, overwritten, or post-step secondary lists safely", () => {
+  // Mutating a NumberList header inside the loop disqualifies hoisting completely.
+  const mutated = multiNumberListModule({ listCount: 2, mutateSecond: true });
+  assert.ok(verify(mutated).ok, JSON.stringify(verify(mutated)));
+  const mutatedRes = hoistNumberListLoops(mutated, 1000000);
+  assert.ok(mutatedRes);
+  assert.equal(mutatedRes.rewritten, 0);
+
+  // Overwriting the secondary slot or reading it after the counter step keeps
+  // the secondary read checked while still hoisting the primary list.
+  for (const opts of [
+    { listCount: 2 as const, overwriteSecondSlot: true },
+    { listCount: 2 as const, secondReadAfterStep: true },
+  ]) {
+    const module = multiNumberListModule(opts);
+    assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+    const result = hoistNumberListLoops(module, 1000000);
+    assert.ok(result);
+    assert.equal(result.rewritten, 1);
+    assert.ok(verify(result.module).ok, JSON.stringify(verify(result.module)));
+    const hotBody = result.module.functions[3]!.blocks[2]!;
+    assert.equal(
+      hotBody.instructions.filter((op) => op.kind === "array-element").length,
+      1,
+    );
+    assert.equal(
+      hotBody.instructions.filter((op) => op.kind === "call" && op.target === 1)
+        .length,
+      1,
+    );
   }
 });
 
