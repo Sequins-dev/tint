@@ -448,13 +448,19 @@ async function runMain(): Promise<number> {
     if (rWin.status !== 0 || rWin.stdout !== "ok") return fail(34, "windowsHide failed");
 
     // Invalid option types throw ERR_INVALID_ARG_TYPE / ERR_OUT_OF_RANGE
+    // (Node 24 threw ERR_INVALID_ARG_TYPE for non-int32 uid/gid; Node 26+ throws ERR_OUT_OF_RANGE).
+    const isNode24 =
+      typeof (process as any).versions?.node === "string" &&
+      String((process as any).versions.node).startsWith("24.");
+    const nonIntIdCode = isNode24 ? "ERR_INVALID_ARG_TYPE" : "ERR_OUT_OF_RANGE";
     for (const [opt, code] of [
       [{ detached: "bad" }, "ERR_INVALID_ARG_TYPE"],
       [{ argv0: 123 }, "ERR_INVALID_ARG_TYPE"],
       [{ windowsHide: "bad" }, "ERR_INVALID_ARG_TYPE"],
       [{ uid: "bad" }, "ERR_INVALID_ARG_TYPE"],
       [{ gid: "bad" }, "ERR_INVALID_ARG_TYPE"],
-      [{ uid: 1.5 }, "ERR_OUT_OF_RANGE"],
+      [{ uid: 1.5 }, nonIntIdCode],
+      [{ gid: 1.5 }, nonIntIdCode],
     ] as [any, string][]) {
       let caught: any;
       try {
