@@ -450,6 +450,7 @@ async function runMain(): Promise<number> {
     // Invalid option types throw ERR_INVALID_ARG_TYPE / ERR_OUT_OF_RANGE
     // (Node 24 threw ERR_INVALID_ARG_TYPE for non-int32 uid/gid; Node 26+ throws ERR_OUT_OF_RANGE).
     const isNode24 =
+      !(process as any).versions?.tint &&
       typeof (process as any).versions?.node === "string" &&
       String((process as any).versions.node).startsWith("24.");
     const nonIntIdCode = isNode24 ? "ERR_INVALID_ARG_TYPE" : "ERR_OUT_OF_RANGE";
