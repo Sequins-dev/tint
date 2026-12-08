@@ -44,6 +44,7 @@ interface RunnerOptions {
   readonly timesFile: string | undefined;
   readonly jsonReport: string | undefined;
   readonly keepWorkDir: boolean;
+  readonly compileOnly: boolean;
   readonly compileEachOnError: boolean;
   readonly measureRss: boolean;
   readonly quiet: boolean;
@@ -286,6 +287,7 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
   let timesFile = readEnv("TINT_GATE_TEST_FILE_TIMES");
   let jsonReport: string | undefined;
   let keepWorkDir = false;
+  let compileOnly = false;
   let compileEachOnError = false;
   let measureRss = false;
   let quiet = false;
@@ -361,6 +363,7 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
     else if (arg === "--times-file") timesFile = next();
     else if (arg === "--json-report") jsonReport = next();
     else if (arg === "--keep-work-dir") keepWorkDir = true;
+    else if (arg === "--compile-only") compileOnly = true;
     else if (arg === "--compile-each-on-error") compileEachOnError = true;
     else if (arg === "--measure-rss") measureRss = true;
     else if (arg === "--quiet") quiet = true;
@@ -401,6 +404,7 @@ function parseArgs(argv: readonly string[]): RunnerOptions {
     timesFile,
     jsonReport,
     keepWorkDir,
+    compileOnly,
     compileEachOnError,
     measureRss,
     quiet,
@@ -924,8 +928,9 @@ function summarizeCompileError(
   return exitTag.length > 0 ? `compile failed (${exitTag})` : "compile failed";
 }
 
-function loadManifestBundleWeights(
+function loadManifestWeights(
   manifestPath: string | undefined,
+  field: "bundleWeights" | "fileWeights",
 ): Map<string, number> {
   const weights = new Map<string, number>();
   if (manifestPath === undefined) return weights;
@@ -933,7 +938,7 @@ function loadManifestBundleWeights(
     string,
     unknown
   >;
-  const raw = manifest["bundleWeights"];
+  const raw = manifest[field];
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return weights;
   }
@@ -1036,7 +1041,11 @@ async function main(): Promise<void> {
     options.maxBundleFiles,
     options.bundleMode,
   );
-  const bundleWeights = loadManifestBundleWeights(options.manifestPath);
+  const bundleWeights = loadManifestWeights(
+    options.manifestPath,
+    "bundleWeights",
+  );
+  const fileWeights = loadManifestWeights(options.manifestPath, "fileWeights");
   const bundles = selectShardBundles(allBundles, options.shard, bundleWeights);
   if (bundles.length === 0) {
     console.log(
@@ -1276,6 +1285,38 @@ async function main(): Promise<void> {
         }
       }
     }
+
+    if (options.compileOnly) {
+      const totalDurationMs = Date.now() - totalStart;
+      console.log(
+        `# tint-test-runner: compile-only bundles=${bundles.length}, cacheHits=${cacheHits}, compile=${compileDurationMs}ms, total=${totalDurationMs}ms`,
+      );
+      return;
+    }
+
+    // Dispatch heaviest test files first into the worker pool to minimize
+    // tail latency; fall back to source length for unweighed files.
+    const fileLengths = new Map<string, number>();
+    for (const task of runnableTasks) {
+      if (fileWeights.has(task.file) || fileLengths.has(task.file)) continue;
+      try {
+        fileLengths.set(
+          task.file,
+          readFileSync(resolve(options.runtimeRoot, task.file), "utf8").length,
+        );
+      } catch {
+        fileLengths.set(task.file, 0);
+      }
+    }
+    runnableTasks.sort((a, b) => {
+      const weightDiff =
+        (fileWeights.get(b.file) ?? 0) - (fileWeights.get(a.file) ?? 0);
+      if (weightDiff !== 0) return weightDiff;
+      const lengthDiff =
+        (fileLengths.get(b.file) ?? 0) - (fileLengths.get(a.file) ?? 0);
+      if (lengthDiff !== 0) return lengthDiff;
+      return a.file < b.file ? -1 : a.file > b.file ? 1 : 0;
+    });
 
     const execStart = Date.now();
     const runResults = await runPool(

@@ -723,12 +723,28 @@ export class Bridge implements BridgeContext {
     verifyStop?: () => Promise<boolean>,
   ): Promise<DapStoppedEvent> {
     const deadline = Date.now() + 30000;
+    const inspect = verifyStop ?? this.backend.inspectableStop;
     let stopped = verifyStop === undefined ? undefined : this.pause?.stopped;
     for (;;) {
+      while (this.pendingStops.length > 0) {
+        const queued = this.pendingStops.shift()!;
+        if (verifyStop === undefined || (await verifyStop())) {
+          this.requireLive();
+          this.targetState = "paused";
+          return queued;
+        }
+        this.requireLive();
+        this.targetState = "running";
+        stopped = queued;
+      }
       const stop = this.nextInternalStop(1000, "pause");
       stop.catch(() => {});
       const lastError = await this.backend.dap
-        .request("pause", { threadId })
+        .request(
+          "pause",
+          { threadId },
+          Math.min(5000, Math.max(1000, deadline - Date.now())),
+        )
         .then(
           () => "",
           (error: unknown) => String(error),
@@ -737,7 +753,17 @@ export class Bridge implements BridgeContext {
         stopped = await stop;
       } catch (error) {
         if (!(error instanceof StopTimeout)) throw error;
-        // A notified stop can become readable without another notification.
+        // A notified stop can become readable without another notification,
+        // or lldb-dap may omit `stopped` when the inferior is already stopped.
+        if (
+          stopped === undefined &&
+          inspect !== undefined &&
+          (await inspect().catch(() => false))
+        ) {
+          this.requireLive();
+          this.targetState = "paused";
+          return { reason: "pause", threadId };
+        }
       }
       if (
         stopped !== undefined &&
@@ -759,6 +785,37 @@ export class Bridge implements BridgeContext {
         this.pendingStops.length = 0;
         this.targetState = "running";
       }
+    }
+  }
+
+  private async resumeInternally(threadId: number): Promise<void> {
+    const dap = this.backend.dap;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!this.isLive()) return;
+      this.pendingStops.length = 0;
+      this.targetState = "running";
+      try {
+        await dap.request("continue", { threadId }, 10000);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (!this.isLive()) return;
+        const inspect = this.backend.inspectableStop;
+        const stillStopped =
+          inspect === undefined ? true : await inspect().catch(() => false);
+        if (!this.isLive()) return;
+        if (!stillStopped) {
+          this.log("resume: " + String(error));
+          return;
+        }
+        if (attempt < 2)
+          await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    if (this.isLive()) {
+      this.log("resume: " + String(lastError));
+      this.targetState = "paused";
     }
   }
 
@@ -843,11 +900,7 @@ export class Bridge implements BridgeContext {
           if (interrupted !== undefined) await this.presentPause(interrupted);
           else if (userPause !== undefined)
             await this.presentPause(userPause.stopped, true);
-          else {
-            this.pendingStops.length = 0;
-            this.targetState = "running";
-            await dap.request("continue", { threadId }).catch(() => {});
-          }
+          else await this.resumeInternally(threadId);
         }
       }
     });

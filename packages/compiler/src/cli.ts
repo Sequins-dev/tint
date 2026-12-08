@@ -1101,7 +1101,14 @@ function prepareProgramSpecRequest(
   for (const source of runtimeSources()) {
     if (source !== undefined) pushRoot(source.module);
   }
-  if (shareRuntimeUnits) {
+  // Worker composition materializes the module array and drops the lazy
+  // moduleLoader, so include dynamic-object and optional builtin runtimes up
+  // front whenever worker modules or nodeWorkers are enabled.
+  if (
+    shareRuntimeUnits ||
+    generalSpec?.nodeWorkers !== undefined ||
+    (spec.workerModules !== undefined && spec.workerModules.length > 0)
+  ) {
     pushRoot(dynamicObjectRuntimeModule);
     for (const source of optionalBuiltinRuntimes) {
       if (source !== undefined) pushRoot(source.module);

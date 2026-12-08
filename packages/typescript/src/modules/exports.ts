@@ -153,12 +153,14 @@ export function describeModuleExports(
 }
 
 export type ExportNamespace = "value" | "type";
+export const defaultExportResolutionWorkLimit = 1000000;
 const ambiguous: false = false;
 type Resolution = string | false | undefined;
 /** Resolve identities, not copied values. Cycles terminate at repeated resolve pairs. */
 export function resolveModuleExports(
   states: ReadonlyMap<string, ModuleExportState>,
   fail: (module: string, node: Span, message: string) => never,
+  workLimit: number = defaultExportResolutionWorkLimit,
 ): ReadonlyMap<string, readonly ResolvedModuleExport[]> {
   const result = new Map<string, ResolvedModuleExport[]>();
   let work = 0;
@@ -274,7 +276,7 @@ export function resolveModuleExports(
     namespace: ExportNamespace,
     path: ReadonlySet<string>,
   ): Resolution {
-    if (++work > 1000000)
+    if (++work > workLimit)
       return fail(
         state.source.id,
         state.source.module,

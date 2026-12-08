@@ -5,12 +5,9 @@
 // < 300 MiB for 2k x 1 MiB fully written SABs).
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createSourceTextView } from "@tint/source/text";
-import { parseModule } from "@tint/typescript/syntax";
-import type { SourceModule } from "@tint/typescript/modules/model";
 
 const { prepareHostedFixture } = await import("./hosted-fixture.ts");
-const { cleanupNativeBinary, runNativeSuiteCase } =
+const { cleanupNativeBinary, parseFixtureModule, runNativeSuiteCase } =
   await import("./native-suite-runner.ts");
 const { measureProcess } = await import("./host-tools.ts");
 const {
@@ -361,13 +358,11 @@ test("general 2k x 1 MiB + 500 growable 1 MiB SharedArrayBuffer churn stays unde
 
 test("cross-agent Worker SharedArrayBuffer survives main drop + GC, supports Atomics.wait/notify, and reclaims on exit", () => {
   const threads = "node:worker_threads";
-  const parsedPeer = parseModule(createSourceTextView(workerPeerSource));
-  assert.ok(parsedPeer.ok);
-  const peerModule: SourceModule = {
-    id: "worker-sab-reclaim/peer.ts",
-    module: parsedPeer.value,
-    dependencies: new Map([[threads, threads]]),
-  };
+  const peerModule = parseFixtureModule(
+    "worker-sab-reclaim/peer.ts",
+    workerPeerSource,
+    [[threads, threads]],
+  );
   const binary = prepareHostedFixture(
     workerMainSource,
     "sab-reclaim-worker",

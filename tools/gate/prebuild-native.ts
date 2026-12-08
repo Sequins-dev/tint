@@ -18,6 +18,9 @@ interface PrebuildTask {
    * 7 GiB hosts so two heavy builds never overlap and thrash swap while lighter
    * suites drain concurrently in a second lane. */
   readonly heavyOnSmallHost?: boolean;
+  /** Optional per-task environment overrides (e.g. TZ: "UTC" to match
+   * downstream conformance runners' sharedFixtureImage hash). */
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 // Ordered heaviest-first so concurrent workers finish close together on 16 GiB hosts.
@@ -61,6 +64,9 @@ const allTasks: readonly PrebuildTask[] = [
       "-e",
       'import { rmSync } from "node:fs"; import { dirname } from "node:path"; import { prepareCryptoConformanceFixture } from "./tools/node-crypto-native-conformance.ts"; const root = process.env.TINT_CI_NODE_SOURCE_ROOT; if (root) { const prepared = prepareCryptoConformanceFixture(root); if (prepared) rmSync(dirname(prepared.image), { recursive: true, force: true }); }',
     ],
+    // Must match `.github/workflows/gate.yml`'s `TZ: UTC` on `Run pinned Node crypto cases`
+    // so `sharedFixtureImage`'s `nativeTimeZonePath()` digest hits the prebuilt image.
+    env: { TZ: "UTC" },
   },
   {
     name: "realm-array-projection-suite",
@@ -83,6 +89,7 @@ function runTask(task: PrebuildTask): Promise<void> {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
+        ...task.env,
         TINT_BUILD_ONLY: "defer-admission",
       },
     });

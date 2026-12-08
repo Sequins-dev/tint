@@ -1,0 +1,116 @@
+name: Warm CI Caches
+
+# Seeds refs/heads/main with compiler, tint-test-runner, fixture-cache,
+# tint-test-bundles, and pinned Node source archive caches on every push to
+# main so subsequent pull_request and merge_group runs inherit warm caches.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: Prepare cache keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TINT_CI_NODE_SOURCE_SHA256: 60c6cdf11c3e9d5932fccd0eafae77f1152661584e129047684cb8646f228d3e
+      TINT_CI_FULL: "true"
+    outputs:
+      build-bundle-sha256: ${{ steps.gate.outputs.build-bundle-sha256 }}
+      workspace-sources-sha256: ${{ steps.gate.outputs.workspace-sources-sha256 }}
+      tint-test-runner-sha256: ${{ steps.gate.outputs.tint-test-runner-sha256 }}
+      macos-arm64-compiler-sha256: ${{ steps.gate.outputs.macos-arm64-compiler-sha256 }}
+      macos-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.macos-arm64-fixture-cache-sha256 }}
+      linux-x86-64-compiler-sha256: ${{ steps.gate.outputs.linux-x86-64-compiler-sha256 }}
+      linux-x86-64-fixture-cache-sha256: ${{ steps.gate.outputs.linux-x86-64-fixture-cache-sha256 }}
+      linux-arm64-compiler-sha256: ${{ steps.gate.outputs.linux-arm64-compiler-sha256 }}
+      linux-arm64-fixture-cache-sha256: ${{ steps.gate.outputs.linux-arm64-fixture-cache-sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: x64
+      - id: gate
+        run: tools/gate/ci.sh static
+      - if: steps.gate.outputs.build-bundle-sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workspace-build
+          path: ${{ runner.temp }}/tint-bundles/build.tar
+          compression-level: 1
+          retention-days: 1
+
+  macos-arm64:
+    name: Warm macOS arm64
+    needs: static
+    uses: ./.github/workflows/gate.yml
+    with:
+      id: macos-arm64
+      target: darwin-aarch64
+      runner: macos-26
+      arch: arm64
+      bootstrap-runner: ubuntu-24.04
+      bootstrap-arch: x64
+      bootstrap-target: darwin-aarch64
+      memory-slots: 2
+      node-max-old-space-size: 5120
+      native-prebuild-runner: macos-26
+      full: true
+      warm-cache-only: true
+      build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      compiler-sha256: ${{ needs.static.outputs.macos-arm64-compiler-sha256 }}
+      fixture-cache-sha256: ${{ needs.static.outputs.macos-arm64-fixture-cache-sha256 }}
+
+  linux-x86-64:
+    name: Warm Linux x86-64
+    needs: static
+    uses: ./.github/workflows/gate.yml
+    with:
+      id: linux-x86-64
+      target: linux-x86_64
+      runner: ubuntu-24.04
+      arch: x64
+      bootstrap-runner: ubuntu-24.04
+      bootstrap-arch: x64
+      memory-slots: 3
+      node-max-old-space-size: 6144
+      native-prebuild-runner: ubuntu-24.04
+      full: true
+      warm-cache-only: true
+      build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      compiler-sha256: ${{ needs.static.outputs.linux-x86-64-compiler-sha256 }}
+      fixture-cache-sha256: ${{ needs.static.outputs.linux-x86-64-fixture-cache-sha256 }}
+
+  linux-arm64:
+    name: Warm Linux arm64
+    needs: static
+    uses: ./.github/workflows/gate.yml
+    with:
+      id: linux-arm64
+      target: linux-aarch64
+      runner: ubuntu-24.04-arm
+      arch: arm64
+      bootstrap-runner: ubuntu-24.04-arm
+      bootstrap-arch: arm64
+      memory-slots: 3
+      node-max-old-space-size: 6144
+      native-prebuild-runner: ubuntu-24.04-arm
+      run-portable-tests: true
+      full: true
+      warm-cache-only: true
+      build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
+      workspace-sources-sha256: ${{ needs.static.outputs.workspace-sources-sha256 }}
+      tint-test-runner-sha256: ${{ needs.static.outputs.tint-test-runner-sha256 }}
+      compiler-sha256: ${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
+      fixture-cache-sha256: ${{ needs.static.outputs.linux-arm64-fixture-cache-sha256 }}

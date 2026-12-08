@@ -5,8 +5,10 @@ import {
   classifiedCheckTests,
   classifiedTintTestSuites,
   checkTestFiles,
+  groupNativeTestUnits,
   nativeTestConcurrency,
   parseCheckTestShard,
+  planNativeExecutionLanes,
   shardCheckTests,
 } from "./check-test-files.ts";
 
@@ -203,5 +205,61 @@ test("shard costs count a file's image work, or its wall time without images", a
       ["a.test.ts", 27],
       ["b.test.ts", 12],
     ]),
+  );
+});
+
+test("native execution lanes dispatch heaviest-first and isolate heavy builds on 7 GiB hosts", () => {
+  const files = [
+    "tools/a-light.test.ts",
+    "tools/z-heavy.test.ts",
+    "tools/m-heavy.test.ts",
+    "tools/node-websocket.test.ts",
+    "tools/node-http2.test.ts",
+    "tools/b-medium.test.ts",
+  ];
+  const costs = {
+    "tools/a-light.test.ts": 10,
+    "tools/z-heavy.test.ts": 1143,
+    "tools/m-heavy.test.ts": 860,
+    "tools/node-http2.test.ts": 1213,
+    "tools/node-websocket.test.ts": 1,
+    "tools/b-medium.test.ts": 250,
+  };
+  const units = groupNativeTestUnits(files, costs);
+  // Shared-image group (node-http2 + node-websocket) stays sequential with leader first,
+  // and units are ordered strictly heaviest-first rather than alphabetically.
+  assert.deepEqual(
+    units.map((unit) => unit.files),
+    [
+      ["tools/node-http2.test.ts", "tools/node-websocket.test.ts"],
+      ["tools/z-heavy.test.ts"],
+      ["tools/m-heavy.test.ts"],
+      ["tools/b-medium.test.ts"],
+      ["tools/a-light.test.ts"],
+    ],
+  );
+  // 16 GiB host: single unified heaviest-first queue.
+  const largeHost = planNativeExecutionLanes(files, 3, false, costs);
+  assert.equal(largeHost.separateHeavyLane, false);
+  assert.equal(largeHost.heavyQueue.length, 0);
+  assert.equal(largeHost.lightQueue.length, 5);
+  assert.deepEqual(largeHost.lightQueue[0]?.files, [
+    "tools/node-http2.test.ts",
+    "tools/node-websocket.test.ts",
+  ]);
+  // 7 GiB host: heavy (>475s) units isolated in dedicated lane, medium/light in light lane.
+  const smallHost = planNativeExecutionLanes(files, 2, true, costs);
+  assert.equal(smallHost.separateHeavyLane, true);
+  assert.deepEqual(
+    smallHost.heavyQueue.map((unit) => unit.files),
+    [
+      ["tools/node-http2.test.ts", "tools/node-websocket.test.ts"],
+      ["tools/z-heavy.test.ts"],
+      ["tools/m-heavy.test.ts"],
+    ],
+  );
+  assert.deepEqual(
+    smallHost.lightQueue.map((unit) => unit.files),
+    [["tools/b-medium.test.ts"], ["tools/a-light.test.ts"]],
   );
 });

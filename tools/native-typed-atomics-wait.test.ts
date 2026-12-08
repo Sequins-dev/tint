@@ -5,14 +5,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createSourceTextView } from "@tint/source/text";
-import { parseModule } from "@tint/typescript/syntax";
 import type { SourceModule } from "@tint/typescript/modules/model";
 
 process.env.TINT_GENERAL_FALLBACK = "0";
 const { prepareHostedFixture, sharedFixtureImage } =
   await import("./hosted-fixture.ts");
-const { runNativeSuiteCase } = await import("./native-suite-runner.ts");
+const { parseFixtureModule, runNativeSuiteCase } =
+  await import("./native-suite-runner.ts");
 const { workerFixtureOptions, workerFixtureRuntimes } =
   await import("./worker-fixture-options.ts");
 const { run } = await import("./worker-typed-atomics-wait/main.ts");
@@ -27,21 +26,19 @@ test("typed Atomics.wait/notify and terminate interruption run natively", () => 
   const threads = "node:worker_threads";
   function source(
     file: string,
-    dependencies: readonly (readonly [string, string])[],
+    dependencies: readonly [string, string][],
   ): { readonly module: SourceModule; readonly text: string } {
     const text = readFileSync(
       new URL("./worker-typed-atomics-wait/" + file, import.meta.url),
       "utf8",
     );
-    const parsed = parseModule(createSourceTextView(text));
-    if (!parsed.ok) throw Error(file + ": " + JSON.stringify(parsed.error));
     return {
       text,
-      module: {
-        id: "worker-typed-atomics-wait/" + file,
-        module: parsed.value,
-        dependencies: new Map(dependencies),
-      },
+      module: parseFixtureModule(
+        "worker-typed-atomics-wait/" + file,
+        text,
+        dependencies,
+      ),
     };
   }
   const peer = source("peer.ts", [[threads, threads]]);
