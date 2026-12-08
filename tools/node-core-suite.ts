@@ -19,6 +19,7 @@ import {
   parseFixtureModule,
   runNativeSuiteCase,
 } from "./native-suite-runner.ts";
+import { m3p6FsParitySource } from "./node-fs-parity-fixture.ts";
 
 const runtime = "packages/native-runtime/src/node/";
 
@@ -2627,7 +2628,8 @@ export type NodeCoreSuiteCaseName =
   | "m3p5-compression"
   | "m3p5-stdio"
   | "m3p5-crypto"
-  | "m3p5-crypto-typed";
+  | "m3p5-crypto-typed"
+  | "m3p6-node-fs-parity";
 
 const typedEventsHelperId = "fixture:typed-events-helper";
 const capturedModuleFixtureId = "captured-fixture.mjs";
@@ -2880,6 +2882,22 @@ const coreCases: readonly {
     text: m3p5CryptoSource,
     deps: [["node:crypto", runtime + "crypto-streams.ts"], ...streamDeps],
   },
+  {
+    name: "m3p6-node-fs-parity",
+    specifier: "./m3p6-node-fs-parity.ts",
+    id: "fixture:m3p6-node-fs-parity",
+    text: m3p6FsParitySource,
+    deps: [
+      ["node:fs", runtime + "fs.ts"],
+      ["node:fs/promises", runtime + "fs-promises.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:child_process", runtime + "child-process.ts"],
+      ["node:events", runtime + "events.ts"],
+      ["node:process", runtime + "process.ts"],
+      ["node:stream", runtime + "stream.ts"],
+      ["node:url", runtime + "url.ts"],
+    ],
+  },
 ];
 
 const m1m2Cases = coreCases.filter(
@@ -2920,7 +2938,7 @@ function nodeM1M2SuiteImage(): string {
         {
           nodeEventLoop: true,
           managedBytes: 134217728,
-          allocationCapacity: 1048576,
+          allocationCapacity: 2097152,
           onGeneralFallback(modules) {
             general = modules;
           },
@@ -2988,7 +3006,7 @@ function nodeM3SuiteImage(): string {
         {
           nodeEventLoop: true,
           managedBytes: 134217728,
-          allocationCapacity: 1048576,
+          allocationCapacity: 2097152,
           onGeneralFallback(modules) {
             general = modules;
           },
