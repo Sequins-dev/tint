@@ -114,9 +114,14 @@ port.on("message", (msg: any) => {
     }
     Atomics.store(shared, 1, 200);
     // Post the surviving SAB back to main, then wait for main's Atomics.notify.
+    // Main may process the message and write 2 before this thread enters wait,
+    // in which case Atomics.wait returns "not-equal" with value already 2.
     port.postMessage({ kind: "returned", shared: msg.shared });
     const waitResult = Atomics.wait(shared, 0, 1, 5000);
-    if (waitResult !== "ok" || Atomics.load(shared, 0) !== 2) {
+    if (
+      (waitResult !== "ok" && waitResult !== "not-equal") ||
+      Atomics.load(shared, 0) !== 2
+    ) {
       throw new Error("unexpected wait result: " + waitResult);
     }
     port.postMessage({ kind: "ready-for-stream" });

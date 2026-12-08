@@ -51,6 +51,9 @@ jobs:
           compression-level: 1
           retention-days: 1
 
+  # Warms only the Darwin cross-compiled stage1 + tint-js-lower compiler cache
+  # on ubuntu-24.04 (zero macOS runners) since merge_group uses the slim
+  # native-darwin suite without native-prebuild.
   macos-arm64:
     name: Warm macOS arm64
     needs: static
@@ -65,7 +68,6 @@ jobs:
       bootstrap-target: darwin-aarch64
       memory-slots: 2
       node-max-old-space-size: 5120
-      native-prebuild-runner: macos-26
       full: true
       warm-cache-only: true
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}

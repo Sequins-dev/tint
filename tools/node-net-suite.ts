@@ -1814,7 +1814,9 @@ export async function run() {
           : " (" + String(cause) + ")";
     console.error(
       stage,
-      (error instanceof Error ? error.message : String(error)) + detail,
+      (error instanceof Error
+        ? error.name + (error.message ? ": " + error.message : "")
+        : String(error)) + detail,
     );
     return 90;
   } finally {
@@ -2097,8 +2099,13 @@ function buildNetSuiteImage(
         [],
         {
           nodeEventLoop: true,
-          managedBytes: 134217728,
-          allocationCapacity: 1048576,
+          // m4p4-http allocates 3x 16 MiB buffers in checkResponse16() right
+          // after checkEchoBig()'s 4 MiB loopback echo; on arm64 semi-space
+          // GC, 128 MiB total = 64 MiB semispace, which intermittently OOMs.
+          managedBytes:
+            suiteName === "node-net-web-suite" ? 268435456 : 134217728,
+          allocationCapacity:
+            suiteName === "node-net-web-suite" ? 2097152 : 1048576,
         },
       ),
   );

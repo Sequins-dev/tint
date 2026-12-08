@@ -45,6 +45,10 @@ on:
         description: V8 heap cap in MiB for Node-hosted builds on the target runner.
         default: 5120
         type: number
+      native-group:
+        description: check-test-files.ts native group to execute (e.g. native or native-darwin).
+        default: native
+        type: string
       native-shards:
         description: JSON array of 1-based native shard indices.
         default: "[1, 2, 3, 4]"
@@ -57,6 +61,10 @@ on:
         description: Optional runner that pre-compiles heavy sharedFixtureImage suites natively using stage1 + tint-js-lower before native shards run.
         default: ""
         type: string
+      run-crypto-conformance:
+        description: Run the pinned Node crypto conformance suite in native shard 1.
+        default: true
+        type: boolean
       run-portable-tests:
         description: Run the full portable Node v24 unit test suite (concurrent + memory) in this target's gate and enforce it in result.
         default: false
@@ -427,6 +435,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ inputs.native-shard-count }}
+          TINT_GATE_NATIVE_GROUP: ${{ inputs.native-group }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
           TINT_CI_TARGET: ${{ inputs.target }}
           TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
@@ -435,13 +444,13 @@ jobs:
           TINT_CI_JS_LOWER_SHA256: ${{ needs.bootstrap.outputs.js-lower-sha256 }}
           TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256: ${{ needs.native-prebuild.outputs.fixture-cache-bundle-sha256 }}
       - name: Restore pinned Node source archive
-        if: matrix.shard == 1
+        if: inputs.run-crypto-conformance && matrix.shard == 1
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/node-source
           key: node-source-v26.13.1-${{ env.NODE_SOURCE_SHA256 }}
       - name: Run pinned Node crypto cases
-        if: matrix.shard == 1
+        if: inputs.run-crypto-conformance && matrix.shard == 1
         env:
           TZ: UTC
         run: |
@@ -457,7 +466,7 @@ jobs:
           done
           node tools/node-crypto-native-conformance.ts "$RUNNER_TEMP/node-v26.13.1" "$RUNNER_TEMP/crypto-conformance.json"
       - name: Upload pinned Node crypto case results
-        if: always() && matrix.shard == 1
+        if: always() && inputs.run-crypto-conformance && matrix.shard == 1
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crypto-conformance-${{ inputs.id }}
@@ -475,7 +484,7 @@ jobs:
     if: inputs.full && inputs.warm-cache-only != true
     needs: [bootstrap]
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

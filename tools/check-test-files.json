@@ -1058,5 +1058,31 @@
     "tools/gate-queue.test.ts",
     "tools/native-host-target.test.ts",
     "tools/typed-local-realm-fixture.test.ts"
+  ],
+  "nativeDarwin": [
+    "packages/abi/test/c-abi-oracle.test.ts",
+    "tools/devtools-c.test.ts",
+    "tools/devtools-profiler.test.ts",
+    "tools/devtools-tint.test.ts",
+    "tools/large-image.test.ts",
+    "tools/native-atomics.test.ts",
+    "tools/native-debugger-session.test.ts",
+    "tools/native-ffi.test.ts",
+    "tools/native-gc-compact.test.ts",
+    "tools/native-gc-release.test.ts",
+    "tools/native-gc-stack-maps.test.ts",
+    "tools/native-heap-arm-inflight.test.ts",
+    "tools/native-host-facts.test.ts",
+    "tools/native-node-os.test.ts",
+    "tools/native-node-process.test.ts",
+    "tools/native-process-launch.test.ts",
+    "tools/native-region-collection.test.ts",
+    "tools/native-run-control.test.ts",
+    "tools/native-target-runner.test.ts",
+    "tools/native-typed-atomics.test.ts",
+    "tools/native-typed-shared-buffer.test.ts",
+    "tools/native-variant-selection.test.ts",
+    "tools/perf-profile.test.ts",
+    "tools/runtime-diagnostics.test.ts"
   ]
 }
