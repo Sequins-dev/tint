@@ -22,7 +22,7 @@ import {
   type ServerOptions as TlsServerOptions,
   type ConnectionOptions,
 } from "./tls-runtime.ts";
-import type { SecureContextOptions } from "./tls-host.ts";
+import type { SecureContext, SecureContextOptions } from "./tls-host.ts";
 
 interface ClientCredentials extends SecureContextOptions {
   servername?: string;
@@ -37,6 +37,7 @@ type RequestListener = (
   response: ServerResponse,
 ) => void;
 type ResponseListener = (message: IncomingMessage) => void;
+
 function policyPart(
   input: string | Uint8Array | readonly (string | Uint8Array)[] | undefined,
 ): string | string[] | null {
@@ -47,14 +48,110 @@ function policyPart(
     typeof value === "string" ? value : Buffer.from(value).toString("base64"),
   );
 }
+
+interface PolicyDigestEntry {
+  readonly servername: string | undefined;
+  readonly rejectUnauthorized: boolean;
+  readonly minVersion: string | undefined;
+  readonly maxVersion: string | undefined;
+  readonly ca: string | undefined;
+  readonly cert: string | undefined;
+  readonly key: string | undefined;
+  readonly digest: string;
+}
+const maxPolicyCache = 16;
+const policyDigestCache: PolicyDigestEntry[] = [];
+
+function computePolicyDigest(credentials: ClientCredentials): string {
+  const { servername, minVersion, maxVersion, ca, cert, key, ALPNProtocols } =
+    credentials;
+  const rejectUnauthorized = credentials.rejectUnauthorized !== false;
+  const cacheable =
+    ALPNProtocols === undefined &&
+    (ca === undefined || typeof ca === "string") &&
+    (cert === undefined || typeof cert === "string") &&
+    (key === undefined || typeof key === "string");
+  if (cacheable) {
+    for (let i = 0; i < policyDigestCache.length; i++) {
+      const entry = policyDigestCache[i];
+      if (entry === undefined) continue;
+      if (
+        entry.servername === servername &&
+        entry.rejectUnauthorized === rejectUnauthorized &&
+        entry.minVersion === minVersion &&
+        entry.maxVersion === maxVersion &&
+        entry.ca === ca &&
+        entry.cert === cert &&
+        entry.key === key
+      ) {
+        if (i > 0) {
+          policyDigestCache.splice(i, 1);
+          policyDigestCache.unshift(entry);
+        }
+        return entry.digest;
+      }
+    }
+  }
+  // Pool names contain a digest of the verification policy and credentials,
+  // never the key, certificate or CA material themselves.
+  const policy = JSON.stringify([
+    servername ?? null,
+    rejectUnauthorized,
+    minVersion ?? null,
+    maxVersion ?? null,
+    policyPart(ca),
+    policyPart(cert),
+    policyPart(key),
+    policyPart(ALPNProtocols),
+  ]);
+  const digest = policyDigest(policy);
+  if (cacheable) {
+    policyDigestCache.unshift({
+      servername,
+      rejectUnauthorized,
+      minVersion,
+      maxVersion,
+      ca,
+      cert,
+      key,
+      digest,
+    });
+    if (policyDigestCache.length > maxPolicyCache) policyDigestCache.pop();
+  }
+  return digest;
+}
+
 export class Agent extends HttpAgent {
   readonly #settings: AgentOptions;
+  #defaultPolicyDigest: string | undefined = undefined;
+  #defaultSecureContext: SecureContext | undefined = undefined;
   constructor(options: AgentOptions = {}) {
     super(options, "https:", 443);
     this.#settings = options;
   }
   override _oneShot(): Agent {
     return new Agent({ ...this.#settings, keepAlive: false });
+  }
+  #hasRequestCredentialOverride(options: RequestOptions): boolean {
+    return (
+      options.ca !== undefined ||
+      options.key !== undefined ||
+      options.cert !== undefined ||
+      options.servername !== undefined ||
+      options.rejectUnauthorized !== undefined ||
+      options.ALPNProtocols !== undefined ||
+      options.minVersion !== undefined ||
+      options.maxVersion !== undefined
+    );
+  }
+  #hasRequestContextOverride(options: RequestOptions): boolean {
+    return (
+      options.ca !== undefined ||
+      options.key !== undefined ||
+      options.cert !== undefined ||
+      options.minVersion !== undefined ||
+      options.maxVersion !== undefined
+    );
   }
   #credentials(options: RequestOptions): ClientCredentials {
     const settings = this.#settings;
@@ -79,27 +176,41 @@ export class Agent extends HttpAgent {
     };
   }
   override getName(options: RequestOptions = {}): string {
-    const credentials = this.#credentials(options);
-    // Pool names contain a digest of the verification policy and credentials,
-    // never the key, certificate or CA material themselves.
-    const policy = JSON.stringify([
-      credentials.servername ?? null,
-      credentials.rejectUnauthorized !== false,
-      credentials.minVersion ?? null,
-      credentials.maxVersion ?? null,
-      policyPart(credentials.ca),
-      policyPart(credentials.cert),
-      policyPart(credentials.key),
-      policyPart(credentials.ALPNProtocols),
-    ]);
-    return super.getName(options) + ":" + policyDigest(policy);
+    let digest: string;
+    if (!this.#hasRequestCredentialOverride(options)) {
+      digest =
+        this.#defaultPolicyDigest ??
+        (this.#defaultPolicyDigest = computePolicyDigest(this.#settings));
+    } else {
+      digest = computePolicyDigest(this.#credentials(options));
+    }
+    return super.getName(options) + ":" + digest;
+  }
+  #hasNonStringContextSettings(): boolean {
+    const { ca, cert, key } = this.#settings;
+    return (
+      (ca !== undefined && typeof ca !== "string") ||
+      (cert !== undefined && typeof cert !== "string") ||
+      (key !== undefined && typeof key !== "string")
+    );
   }
   override createConnection(endpoint: Endpoint): Socket {
-    const options = this.#credentials(endpoint.request);
+    const reqOpts: RequestOptions = endpoint.request;
+    const options = this.#credentials(reqOpts);
     const name =
       options.servername ?? (isIP(endpoint.host) === 0 ? endpoint.host : "");
+    let secureContext: SecureContext | undefined;
+    if (
+      !this.#hasRequestContextOverride(reqOpts) &&
+      this.#hasNonStringContextSettings()
+    ) {
+      secureContext =
+        this.#defaultSecureContext ??
+        (this.#defaultSecureContext = createSecureContext(this.#settings));
+    }
     const connection: ConnectionOptions = {
       ...options,
+      ...(secureContext === undefined ? {} : { secureContext }),
       servername: name,
       host: endpoint.host,
       port: endpoint.port,

@@ -39,8 +39,41 @@ export const METHODS = [
   "UNLOCK",
   "UNSUBSCRIBE",
 ];
+const METHOD_SET = new Set(METHODS);
 export const token = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 export const invalidField = /[^\t\x20-\x7e\x80-\xff]/;
+const TOKEN_CHAR = new Uint8Array(128);
+{
+  const extra = "!#$%&'*+-.^_`|~";
+  for (let i = 0; i < extra.length; i++) TOKEN_CHAR[extra.charCodeAt(i)] = 1;
+  for (let c = 48; c <= 57; c++) TOKEN_CHAR[c] = 1;
+  for (let c = 65; c <= 90; c++) TOKEN_CHAR[c] = 1;
+  for (let c = 97; c <= 122; c++) TOKEN_CHAR[c] = 1;
+}
+export function isValidHeaderToken(
+  value: string,
+  start = 0,
+  end = value.length,
+): boolean {
+  if (end <= start) return false;
+  for (let i = start; i < end; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 128 || TOKEN_CHAR[c] !== 1) return false;
+  }
+  return true;
+}
+export function isValidHeaderValue(
+  value: string,
+  start = 0,
+  end = value.length,
+): boolean {
+  for (let i = start; i < end; i++) {
+    const c = value.charCodeAt(i);
+    if (c !== 9 && (c < 0x20 || c === 0x7f || c > 0xff)) return false;
+  }
+  return true;
+}
+
 export type Headers = Record<string, string | string[] | undefined>;
 const singleton = new Set([
   "age",
@@ -62,39 +95,59 @@ const singleton = new Set([
   "server",
   "user-agent",
 ]);
+function addHeaderEntry(
+  result: Headers,
+  name: string,
+  value: string,
+  join: boolean,
+): void {
+  const before = Object.hasOwn(result, name) ? result[name] : undefined;
+  let next: string | string[];
+  if (name === "set-cookie") {
+    if (Array.isArray(before)) {
+      before.push(value);
+      return;
+    }
+    next = [value];
+  } else if (before === undefined) next = value;
+  else if (join || !singleton.has(name))
+    next = String(before) + (name === "cookie" ? "; " : ", ") + value;
+  else return;
+  if (name === "__proto__")
+    Object.defineProperty(result, name, {
+      value: next,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  else result[name] = next;
+}
 export function headers(raw: string[], join: boolean): Headers {
   const result: Headers = {};
   for (let i = 0; i < raw.length; i += 2) {
-    const name = (raw[i] ?? "").toLowerCase();
-    const value = raw[i + 1] ?? "";
-    const before = Object.hasOwn(result, name) ? result[name] : undefined;
-    let next: string | string[];
-    if (name === "set-cookie") {
-      if (Array.isArray(before)) {
-        before.push(value);
-        continue;
-      }
-      next = [value];
-    } else if (before === undefined) next = value;
-    else if (join || !singleton.has(name))
-      next = String(before) + (name === "cookie" ? "; " : ", ") + value;
-    else continue;
-    if (name === "__proto__")
-      Object.defineProperty(result, name, {
-        value: next,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    else result[name] = next;
+    addHeaderEntry(
+      result,
+      (raw[i] ?? "").toLowerCase(),
+      raw[i + 1] ?? "",
+      join,
+    );
   }
   return result;
 }
 export function hasToken(value: unknown, name: string): boolean {
-  return String(value ?? "")
-    .toLowerCase()
-    .split(",")
-    .some((part) => part.trim() === name);
+  if (value === undefined || value === null || value === "") return false;
+  const text = typeof value === "string" ? value : String(value);
+  const comma = text.indexOf(",");
+  if (comma < 0) return text.trim().toLowerCase() === name;
+  let pos = 0;
+  while (pos <= text.length) {
+    const next = text.indexOf(",", pos);
+    const end = next < 0 ? text.length : next;
+    if (text.slice(pos, end).trim().toLowerCase() === name) return true;
+    if (next < 0) break;
+    pos = next + 1;
+  }
+  return false;
 }
 
 type ParseCode =
@@ -127,6 +180,13 @@ export interface Head {
   headers: Headers;
   keepAlive: boolean;
 }
+interface ParsedHead {
+  head: Head;
+  contentLength: number | undefined;
+  contentLengthDuplicate: boolean;
+  contentLengthInvalid: boolean;
+  transferEncodings: string[] | undefined;
+}
 type Mode =
   | "head"
   | "fixed"
@@ -143,49 +203,186 @@ interface Receiver {
   handoff(bytes: Buffer): void;
   error(error: Error): void;
 }
-function field(line: string, raw: string[]): void {
-  const colon = line.indexOf(":");
-  const name = line.slice(0, colon);
-  const value = line.slice(colon + 1).replace(/^[ \t]+|[ \t]+$/g, "");
-  if (colon < 1 || !token.test(name) || invalidField.test(value))
-    throw parseError("HPE_INVALID_HEADER_TOKEN");
-  raw.push(name, value);
+const emptyBuffer = Buffer.alloc(0);
+
+function parseDecimal(value: string): number {
+  if (value.length === 0) return -1;
+  let total = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 48 || c > 57) return -1;
+    total = total * 10 + (c - 48);
+  }
+  return Number.isSafeInteger(total) ? total : -1;
 }
-function parseHead(text: string, request: boolean, join: boolean): Head {
-  const lines = text.split("\r\n");
-  const first = lines.shift() ?? "";
+
+function parseFieldRange(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+  raw: string[],
+): string {
+  const colon = text.indexOf(":", lineStart);
+  if (colon <= lineStart || colon >= lineEnd)
+    throw parseError("HPE_INVALID_HEADER_TOKEN");
+  if (!isValidHeaderToken(text, lineStart, colon))
+    throw parseError("HPE_INVALID_HEADER_TOKEN");
+  let vStart = colon + 1;
+  let vEnd = lineEnd;
+  while (vStart < vEnd) {
+    const c = text.charCodeAt(vStart);
+    if (c !== 32 && c !== 9) break;
+    vStart++;
+  }
+  while (vEnd > vStart) {
+    const c = text.charCodeAt(vEnd - 1);
+    if (c !== 32 && c !== 9) break;
+    vEnd--;
+  }
+  if (!isValidHeaderValue(text, vStart, vEnd))
+    throw parseError("HPE_INVALID_HEADER_TOKEN");
+  const name = text.slice(lineStart, colon);
+  const value = text.slice(vStart, vEnd);
+  raw.push(name, value);
+  return name;
+}
+
+function parseHead(text: string, request: boolean, join: boolean): ParsedHead {
+  const firstEnd = text.indexOf("\r\n");
+  const lineEnd = firstEnd < 0 ? text.length : firstEnd;
   const raw: string[] = [];
-  for (const line of lines) field(line, raw);
-  const values = headers(raw, join);
-  const match = request
-    ? /^([^ ]+) ([^ ]+) HTTP\/(1\.[01])$/.exec(first)
-    : /^HTTP\/(1\.[01]) ([0-9]{3})(?: ([^\r\n]*))?$/.exec(first);
-  if (match === null)
-    throw parseError(request ? "HPE_INVALID_URL" : "HPE_INVALID_CONSTANT");
-  const version = request ? (match[3] ?? "") : (match[1] ?? "");
-  const method = request ? (match[1] ?? "") : "";
-  const url = request ? (match[2] ?? "") : "";
-  if (request && !METHODS.includes(method))
-    throw parseError("HPE_INVALID_METHOD");
-  if (request && /[\x00-\x20\x7f]/.test(url))
-    throw parseError("HPE_INVALID_URL");
+  const values: Headers = {};
+  let contentLength: number | undefined;
+  let contentLengthDuplicate = false;
+  let contentLengthInvalid = false;
+  let transferEncodings: string[] | undefined;
+
+  if (firstEnd >= 0) {
+    let pos = firstEnd + 2;
+    while (pos <= text.length) {
+      const next = text.indexOf("\r\n", pos);
+      const end = next < 0 ? text.length : next;
+      const name = parseFieldRange(text, pos, end, raw);
+      const value = raw[raw.length - 1] ?? "";
+      const lower = name.toLowerCase();
+      addHeaderEntry(values, lower, value, join);
+      if (lower === "content-length") {
+        if (contentLength !== undefined) contentLengthDuplicate = true;
+        else {
+          const parsed = parseDecimal(value);
+          if (parsed < 0) contentLengthInvalid = true;
+          contentLength = parsed;
+        }
+      } else if (lower === "transfer-encoding") {
+        transferEncodings ??= [];
+        let p = 0;
+        while (p <= value.length) {
+          const c = value.indexOf(",", p);
+          const e = c < 0 ? value.length : c;
+          transferEncodings.push(value.slice(p, e).trim().toLowerCase());
+          if (c < 0) break;
+          p = c + 1;
+        }
+      }
+      if (next < 0) break;
+      pos = next + 2;
+    }
+  }
+
+  let method = "";
+  let url = "";
+  let version = "";
+  let statusCode = 0;
+  let statusMessage = "";
+
+  if (request) {
+    const sp1 = text.indexOf(" ", 0);
+    if (sp1 <= 0 || sp1 >= lineEnd) throw parseError("HPE_INVALID_URL");
+    const sp2 = text.indexOf(" ", sp1 + 1);
+    if (sp2 <= sp1 + 1 || sp2 >= lineEnd) throw parseError("HPE_INVALID_URL");
+    const verStart = sp2 + 1;
+    if (
+      lineEnd - verStart !== 8 ||
+      text.charCodeAt(verStart) !== 72 || // H
+      text.charCodeAt(verStart + 1) !== 84 || // T
+      text.charCodeAt(verStart + 2) !== 84 || // T
+      text.charCodeAt(verStart + 3) !== 80 || // P
+      text.charCodeAt(verStart + 4) !== 47 || // /
+      text.charCodeAt(verStart + 5) !== 49 || // 1
+      text.charCodeAt(verStart + 6) !== 46 // .
+    )
+      throw parseError("HPE_INVALID_URL");
+    const minor = text.charCodeAt(verStart + 7);
+    if (minor !== 48 && minor !== 49) throw parseError("HPE_INVALID_URL");
+    version = minor === 48 ? "1.0" : "1.1";
+    method = text.slice(0, sp1);
+    if (!METHOD_SET.has(method)) throw parseError("HPE_INVALID_METHOD");
+    for (let i = sp1 + 1; i < sp2; i++) {
+      const c = text.charCodeAt(i);
+      if (c <= 0x20 || c === 0x7f) throw parseError("HPE_INVALID_URL");
+    }
+    url = text.slice(sp1 + 1, sp2);
+  } else {
+    if (
+      lineEnd < 12 ||
+      text.charCodeAt(0) !== 72 || // H
+      text.charCodeAt(1) !== 84 || // T
+      text.charCodeAt(2) !== 84 || // T
+      text.charCodeAt(3) !== 80 || // P
+      text.charCodeAt(4) !== 47 || // /
+      text.charCodeAt(5) !== 49 || // 1
+      text.charCodeAt(6) !== 46 || // .
+      text.charCodeAt(8) !== 32 // SP
+    )
+      throw parseError("HPE_INVALID_CONSTANT");
+    const minor = text.charCodeAt(7);
+    if (minor !== 48 && minor !== 49) throw parseError("HPE_INVALID_CONSTANT");
+    const d0 = text.charCodeAt(9) - 48;
+    const d1 = text.charCodeAt(10) - 48;
+    const d2 = text.charCodeAt(11) - 48;
+    if (d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9)
+      throw parseError("HPE_INVALID_CONSTANT");
+    if (lineEnd > 12) {
+      if (text.charCodeAt(12) !== 32) throw parseError("HPE_INVALID_CONSTANT");
+      for (let i = 13; i < lineEnd; i++) {
+        const c = text.charCodeAt(i);
+        if (c === 13 || c === 10) throw parseError("HPE_INVALID_CONSTANT");
+      }
+      statusMessage = text.slice(13, lineEnd);
+    }
+    version = minor === 48 ? "1.0" : "1.1";
+    statusCode = d0 * 100 + d1 * 10 + d2;
+  }
+
   return {
-    method,
-    url,
-    version,
-    raw,
-    headers: values,
-    statusCode: request ? 0 : Number(match[2]),
-    statusMessage: request ? "" : (match[3] ?? ""),
-    keepAlive:
-      !hasToken(values.connection, "close") &&
-      (version === "1.1" || hasToken(values.connection, "keep-alive")),
+    head: {
+      method,
+      url,
+      version,
+      raw,
+      headers: values,
+      statusCode,
+      statusMessage,
+      keepAlive:
+        !hasToken(values.connection, "close") &&
+        (version === "1.1" || hasToken(values.connection, "keep-alive")),
+    },
+    contentLength,
+    contentLengthDuplicate,
+    contentLengthInvalid,
+    transferEncodings,
   };
 }
 
 export class HttpParser {
-  #buffer = Buffer.alloc(0);
-  #packet = Buffer.alloc(0);
+  readonly #chunks: Buffer[] = [];
+  #chunkIndex = 0;
+  #headOffset = 0;
+  #bufferedBytes = 0;
+  #scannedBytes = 0;
+  #packetChunk: Buffer | undefined = undefined;
+  #packetChunks: Buffer[] | undefined = undefined;
+  #packetOffset = 0;
   #mode: Mode = "head";
   #remaining = 0;
   #skippedHeaderBytes = 0;
@@ -197,11 +394,32 @@ export class HttpParser {
   #eof = false;
   readonly #data = (chunk: unknown): void => {
     if (this.#stopped || !(chunk instanceof Uint8Array)) return;
-    this.#buffer =
-      this.#buffer.length === 0
-        ? Buffer.from(chunk)
-        : Buffer.concat([this.#buffer, chunk]);
-    this.#packet = this.#buffer;
+    if (chunk.length === 0) return;
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (this.#bufferedBytes === 0) {
+      this.#chunks.length = 0;
+      this.#chunkIndex = 0;
+      this.#headOffset = 0;
+      this.#chunks.push(buf);
+      this.#bufferedBytes = buf.length;
+      this.#packetChunk = buf;
+      this.#packetChunks = undefined;
+      this.#packetOffset = 0;
+    } else {
+      this.#chunks.push(buf);
+      this.#bufferedBytes += buf.length;
+      if (
+        this.#mode !== "fixed" &&
+        this.#mode !== "chunk-body" &&
+        this.#mode !== "eof"
+      ) {
+        this.#packetChunk = undefined;
+        this.#packetChunks = this.#chunks.slice(this.#chunkIndex);
+        this.#packetOffset = this.#headOffset;
+      }
+    }
     this.#drain();
   };
   readonly #end = (): void => {
@@ -219,7 +437,7 @@ export class HttpParser {
     socket.on("end", this.#end);
   }
   get hasBufferedBytes(): boolean {
-    return this.#buffer.length !== 0;
+    return this.#bufferedBytes !== 0;
   }
   stop(): void {
     this.#stopped = true;
@@ -236,68 +454,256 @@ export class HttpParser {
     this.#drain();
     if (!this.#stopped && !this.#blocked) this.socket.resume();
   }
-  #take(length: number): Buffer {
-    const value = this.#buffer.subarray(0, length);
-    this.#buffer = this.#buffer.subarray(length);
-    return value;
-  }
-  #line(ending: string, limit: number): string | undefined {
-    let offset = this.#buffer.indexOf(13);
-    while (offset >= 0 && offset + ending.length <= this.#buffer.length) {
-      if (
-        this.#buffer[offset + 1] === 10 &&
-        (ending.length === 2 ||
-          (this.#buffer[offset + 2] === 13 && this.#buffer[offset + 3] === 10))
-      )
-        break;
-      offset = this.#buffer.indexOf(13, offset + 1);
+  #rawPacket(): Buffer {
+    if (this.#packetChunk !== undefined) return Buffer.from(this.#packetChunk);
+    const list = this.#packetChunks;
+    const first = list?.[0];
+    if (list === undefined || first === undefined) return Buffer.alloc(0);
+    if (list.length === 1)
+      return Buffer.from(
+        this.#packetOffset === 0 ? first : first.subarray(this.#packetOffset),
+      );
+    const parts: Buffer[] = [
+      this.#packetOffset === 0 ? first : first.subarray(this.#packetOffset),
+    ];
+    for (let i = 1; i < list.length; i++) {
+      const item = list[i];
+      if (item !== undefined) parts.push(item);
     }
-    if (offset + ending.length > this.#buffer.length) offset = -1;
-    if ((offset < 0 ? this.#buffer.length : offset) > limit)
-      throw parseError("HPE_HEADER_OVERFLOW");
-    if (offset < 0) return undefined;
-    const line = this.#take(offset).toString("latin1");
-    this.#take(ending.length);
-    return line;
+    return Buffer.concat(parts);
+  }
+  #peekByte(offset: number): number {
+    let remaining = offset;
+    for (let i = this.#chunkIndex; i < this.#chunks.length; i++) {
+      const chunk = this.#chunks[i];
+      if (chunk === undefined) break;
+      const base = i === this.#chunkIndex ? this.#headOffset : 0;
+      const avail = chunk.length - base;
+      if (remaining < avail) return chunk[base + remaining] ?? 0;
+      remaining -= avail;
+    }
+    return 0;
+  }
+  #consume(count: number): void {
+    let remaining = count;
+    this.#bufferedBytes -= count;
+    while (remaining > 0 && this.#chunkIndex < this.#chunks.length) {
+      const chunk = this.#chunks[this.#chunkIndex];
+      if (chunk === undefined) break;
+      const avail = chunk.length - this.#headOffset;
+      if (remaining < avail) {
+        this.#headOffset += remaining;
+        return;
+      }
+      remaining -= avail;
+      this.#chunkIndex++;
+      this.#headOffset = 0;
+    }
+    if (this.#chunkIndex >= this.#chunks.length) {
+      this.#chunks.length = 0;
+      this.#chunkIndex = 0;
+      this.#headOffset = 0;
+    } else if (
+      this.#chunkIndex >= 32 &&
+      this.#chunkIndex * 2 >= this.#chunks.length
+    ) {
+      this.#chunks.splice(0, this.#chunkIndex);
+      this.#chunkIndex = 0;
+    }
+  }
+  #takeLatin1(length: number): string {
+    if (length === 0) return "";
+    let out = "";
+    let remaining = length;
+    this.#bufferedBytes -= length;
+    while (remaining > 0 && this.#chunkIndex < this.#chunks.length) {
+      const chunk = this.#chunks[this.#chunkIndex];
+      if (chunk === undefined) break;
+      const start = this.#headOffset;
+      const avail = chunk.length - start;
+      const take = remaining < avail ? remaining : avail;
+      out += chunk.toString("latin1", start, start + take);
+      remaining -= take;
+      if (take < avail) {
+        this.#headOffset = start + take;
+        return out;
+      }
+      this.#chunkIndex++;
+      this.#headOffset = 0;
+    }
+    if (this.#chunkIndex >= this.#chunks.length) {
+      this.#chunks.length = 0;
+      this.#chunkIndex = 0;
+      this.#headOffset = 0;
+    } else if (
+      this.#chunkIndex >= 32 &&
+      this.#chunkIndex * 2 >= this.#chunks.length
+    ) {
+      this.#chunks.splice(0, this.#chunkIndex);
+      this.#chunkIndex = 0;
+    }
+    return out;
+  }
+  #takeAll(): Buffer {
+    if (this.#bufferedBytes === 0) return emptyBuffer;
+    const count = this.#chunks.length - this.#chunkIndex;
+    if (count === 1) {
+      const chunk = this.#chunks[this.#chunkIndex];
+      const out =
+        chunk === undefined
+          ? emptyBuffer
+          : this.#headOffset === 0
+            ? chunk
+            : chunk.subarray(this.#headOffset);
+      this.#chunks.length = 0;
+      this.#chunkIndex = 0;
+      this.#headOffset = 0;
+      this.#bufferedBytes = 0;
+      this.#scannedBytes = 0;
+      return out;
+    }
+    const parts: Buffer[] = [];
+    for (let i = this.#chunkIndex; i < this.#chunks.length; i++) {
+      const chunk = this.#chunks[i];
+      if (chunk === undefined) continue;
+      parts.push(
+        i === this.#chunkIndex && this.#headOffset !== 0
+          ? chunk.subarray(this.#headOffset)
+          : chunk,
+      );
+    }
+    const out = Buffer.concat(parts, this.#bufferedBytes);
+    this.#chunks.length = 0;
+    this.#chunkIndex = 0;
+    this.#headOffset = 0;
+    this.#bufferedBytes = 0;
+    this.#scannedBytes = 0;
+    return out;
+  }
+  #line(isHead: boolean, limit: number): string | undefined {
+    const dlen = isHead ? 4 : 2;
+    const total = this.#bufferedBytes;
+    if (total < dlen) {
+      if (total > limit) throw parseError("HPE_HEADER_OVERFLOW");
+      this.#scannedBytes = total;
+      return undefined;
+    }
+    const resumeAt =
+      this.#scannedBytes >= dlen - 1 ? this.#scannedBytes - (dlen - 1) : 0;
+    // Fast path: all buffered bytes are in a single chunk.
+    if (this.#chunkIndex === this.#chunks.length - 1) {
+      const chunk = this.#chunks[this.#chunkIndex];
+      if (chunk === undefined) return undefined;
+      const start = this.#headOffset;
+      const lastPossible = chunk.length - dlen;
+      let pos = chunk.indexOf(13, start + resumeAt);
+      while (pos >= 0 && pos <= lastPossible) {
+        if (
+          chunk[pos + 1] === 10 &&
+          (!isHead || (chunk[pos + 2] === 13 && chunk[pos + 3] === 10))
+        ) {
+          const lineLen = pos - start;
+          if (lineLen > limit) throw parseError("HPE_HEADER_OVERFLOW");
+          const line = chunk.toString("latin1", start, pos);
+          const next = pos + dlen;
+          this.#bufferedBytes -= lineLen + dlen;
+          this.#scannedBytes = 0;
+          if (next >= chunk.length) {
+            this.#chunks.length = 0;
+            this.#chunkIndex = 0;
+            this.#headOffset = 0;
+          } else {
+            this.#headOffset = next;
+          }
+          return line;
+        }
+        pos = chunk.indexOf(13, pos + 1);
+      }
+      if (total > limit) throw parseError("HPE_HEADER_OVERFLOW");
+      this.#scannedBytes = total;
+      return undefined;
+    }
+    // Multi-segment scan without concatenating until the delimiter arrives.
+    const maxMatch = total - dlen;
+    let chunkStartGlobal = 0;
+    for (let i = this.#chunkIndex; i < this.#chunks.length; i++) {
+      const chunk = this.#chunks[i];
+      if (chunk === undefined) break;
+      const base = i === this.#chunkIndex ? this.#headOffset : 0;
+      const avail = chunk.length - base;
+      const chunkEndGlobal = chunkStartGlobal + avail;
+      if (chunkEndGlobal <= resumeAt) {
+        chunkStartGlobal = chunkEndGlobal;
+        continue;
+      }
+      let localPos =
+        base + (resumeAt > chunkStartGlobal ? resumeAt - chunkStartGlobal : 0);
+      while (localPos < chunk.length) {
+        const cr = chunk.indexOf(13, localPos);
+        if (cr < 0) break;
+        const globalPos = chunkStartGlobal + (cr - base);
+        if (globalPos > maxMatch) break;
+        let matched: boolean;
+        if (cr + dlen <= chunk.length) {
+          matched =
+            chunk[cr + 1] === 10 &&
+            (!isHead || (chunk[cr + 2] === 13 && chunk[cr + 3] === 10));
+        } else {
+          matched =
+            this.#peekByte(globalPos + 1) === 10 &&
+            (!isHead ||
+              (this.#peekByte(globalPos + 2) === 13 &&
+                this.#peekByte(globalPos + 3) === 10));
+        }
+        if (matched) {
+          if (globalPos > limit) throw parseError("HPE_HEADER_OVERFLOW");
+          const line = this.#takeLatin1(globalPos);
+          this.#consume(dlen);
+          this.#scannedBytes = 0;
+          return line;
+        }
+        localPos = cr + 1;
+      }
+      chunkStartGlobal = chunkEndGlobal;
+    }
+    if (total > limit) throw parseError("HPE_HEADER_OVERFLOW");
+    this.#scannedBytes = total;
+    return undefined;
   }
   #finish(): void {
     const trailers = this.#trailers;
     this.#mode = "head";
     this.#skippedHeaderBytes = 0;
+    this.#scannedBytes = 0;
     this.#trailers = [];
     this.#trailerBytes = 0;
     this.receiver.end(trailers);
   }
-  #start(head: Head): void {
-    let length: number | undefined;
-    const codings: string[] = [];
-    for (let i = 0; i < head.raw.length; i += 2) {
-      const name = (head.raw[i] ?? "").toLowerCase();
-      const value = head.raw[i + 1] ?? "";
-      if (name === "content-length") {
-        if (length !== undefined)
-          throw parseError("HPE_UNEXPECTED_CONTENT_LENGTH");
-        length = Number(value);
-        if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(length))
-          throw parseError("HPE_INVALID_CONTENT_LENGTH");
-      }
-      if (name === "transfer-encoding") {
-        for (const coding of value.toLowerCase().split(","))
-          codings.push(coding.trim());
-      }
-    }
-    if (codings.length > 0 && length !== undefined)
+  #start(parsed: ParsedHead): void {
+    const {
+      head,
+      contentLength: length,
+      contentLengthDuplicate,
+      contentLengthInvalid,
+      transferEncodings: codings,
+    } = parsed;
+    if (contentLengthDuplicate)
       throw parseError("HPE_UNEXPECTED_CONTENT_LENGTH");
-    const chunked = codings[codings.length - 1] === "chunked";
+    if (contentLengthInvalid) throw parseError("HPE_INVALID_CONTENT_LENGTH");
+    if (codings !== undefined && codings.length > 0 && length !== undefined)
+      throw parseError("HPE_UNEXPECTED_CONTENT_LENGTH");
+    const chunked =
+      codings !== undefined && codings[codings.length - 1] === "chunked";
     if (
-      codings.indexOf("chunked") !== (chunked ? codings.length - 1 : -1) ||
-      (this.request && codings.length > 0 && !chunked)
+      codings !== undefined &&
+      (codings.indexOf("chunked") !== (chunked ? codings.length - 1 : -1) ||
+        (this.request && codings.length > 0 && !chunked))
     )
       throw parseError("HPE_INVALID_TRANSFER_ENCODING");
     const action = this.receiver.head(head);
     if (action === "handoff") {
       this.stop();
-      this.receiver.handoff(this.#take(this.#buffer.length));
+      this.receiver.handoff(this.#takeAll());
     } else if (action === "interim") return;
     else if (action === "empty") this.#finish();
     else if (chunked) this.#mode = "chunk-size";
@@ -311,66 +717,98 @@ export class HttpParser {
     switch (this.#mode) {
       case "head": {
         if (this.request) {
-          while (this.#buffer.length > 0) {
-            const first = this.#buffer[0];
+          while (this.#bufferedBytes > 0) {
+            const first = this.#peekByte(0);
             if (first === 10) {
-              this.#take(1);
+              this.#consume(1);
               this.#skippedHeaderBytes += 1;
+              this.#scannedBytes = 0;
             } else if (first === 13) {
-              if (this.#buffer.length < 2) return false;
-              if (this.#buffer[1] === 10) {
-                this.#take(2);
+              if (this.#bufferedBytes < 2) return false;
+              if (this.#peekByte(1) === 10) {
+                this.#consume(2);
                 this.#skippedHeaderBytes += 2;
+                this.#scannedBytes = 0;
               } else break;
             } else break;
             if (this.#skippedHeaderBytes > this.limit)
               throw parseError("HPE_HEADER_OVERFLOW");
           }
-          if (this.#buffer.length === 0) return false;
+          if (this.#bufferedBytes === 0) return false;
         }
-        const line = this.#line(
-          "\r\n\r\n",
-          this.limit - this.#skippedHeaderBytes,
-        );
+        const line = this.#line(true, this.limit - this.#skippedHeaderBytes);
         if (line === undefined) return false;
         this.#skippedHeaderBytes = 0;
         this.#start(parseHead(line, this.request, this.join));
         return true;
       }
       case "chunk-size": {
-        const line = this.#line("\r\n", this.limit);
+        const line = this.#line(false, this.limit);
         if (line === undefined) return false;
-        const size = line.split(";", 1)[0] ?? "";
-        this.#remaining = Number.parseInt(size, 16);
-        if (
-          !/^[0-9a-f]+$/i.test(size) ||
-          !Number.isSafeInteger(this.#remaining)
-        )
+        const semi = line.indexOf(";");
+        const end = semi < 0 ? line.length : semi;
+        if (end === 0) throw parseError("HPE_INVALID_CHUNK_SIZE");
+        let size = 0;
+        for (let i = 0; i < end; i++) {
+          const c = line.charCodeAt(i);
+          let digit: number;
+          if (c >= 48 && c <= 57) digit = c - 48;
+          else if (c >= 65 && c <= 70) digit = c - 55;
+          else if (c >= 97 && c <= 102) digit = c - 87;
+          else throw parseError("HPE_INVALID_CHUNK_SIZE");
+          size = size * 16 + digit;
+        }
+        if (!Number.isSafeInteger(size))
           throw parseError("HPE_INVALID_CHUNK_SIZE");
-        this.#mode = this.#remaining === 0 ? "trailers" : "chunk-body";
+        this.#remaining = size;
+        this.#mode = size === 0 ? "trailers" : "chunk-body";
         return true;
       }
       case "chunk-end":
-        if (this.#buffer.length < 2) return false;
-        if (this.#take(2).toString("latin1") !== "\r\n")
+        if (this.#bufferedBytes < 2) return false;
+        if (this.#peekByte(0) !== 13 || this.#peekByte(1) !== 10)
           throw parseError("HPE_LF_EXPECTED");
+        this.#consume(2);
         this.#mode = "chunk-size";
         return true;
       case "trailers": {
-        const line = this.#line("\r\n", this.limit - this.#trailerBytes);
+        const line = this.#line(false, this.limit - this.#trailerBytes);
         if (line === undefined) return false;
         this.#trailerBytes += line.length + 2;
         if (line === "") this.#finish();
-        else field(line, this.#trailers);
+        else parseFieldRange(line, 0, line.length, this.#trailers);
         return true;
       }
       default: {
-        if (this.#buffer.length === 0) return false;
+        if (this.#bufferedBytes === 0) return false;
         const eof = this.#mode === "eof";
-        const size = eof
-          ? this.#buffer.length
-          : Math.min(this.#remaining, this.#buffer.length);
-        const flowing = this.receiver.body(this.#take(size));
+        const head = this.#chunks[this.#chunkIndex];
+        if (head === undefined) return false;
+        const start = this.#headOffset;
+        const avail = head.length - start;
+        const size = eof ? avail : Math.min(this.#remaining, avail);
+        const slice =
+          start === 0 && size === head.length
+            ? head
+            : head.subarray(start, start + size);
+        this.#bufferedBytes -= size;
+        if (size < avail) {
+          this.#headOffset = start + size;
+        } else {
+          this.#chunkIndex++;
+          this.#headOffset = 0;
+          if (this.#chunkIndex >= this.#chunks.length) {
+            this.#chunks.length = 0;
+            this.#chunkIndex = 0;
+          } else if (
+            this.#chunkIndex >= 32 &&
+            this.#chunkIndex * 2 >= this.#chunks.length
+          ) {
+            this.#chunks.splice(0, this.#chunkIndex);
+            this.#chunkIndex = 0;
+          }
+        }
+        const flowing = this.receiver.body(slice);
         if (!eof) {
           this.#remaining -= size;
           if (this.#remaining === 0) {
@@ -393,7 +831,7 @@ export class HttpParser {
       while (!this.#blocked && !this.#stopped && this.#step()) {}
       if (this.#eof && !this.#stopped && !this.#blocked) {
         if (this.#mode === "eof") this.#finish();
-        else if (this.#mode !== "head" || this.#buffer.length !== 0)
+        else if (this.#mode !== "head" || this.#bufferedBytes !== 0)
           throw parseError("HPE_INVALID_EOF_STATE");
       }
     } catch (error) {
@@ -403,7 +841,7 @@ export class HttpParser {
       )
         throw error;
       if (Reflect.get(error, "rawPacket") === undefined)
-        Object.assign(error, { rawPacket: Buffer.from(this.#packet) });
+        Object.assign(error, { rawPacket: this.#rawPacket() });
       this.stop();
       this.receiver.error(error);
     } finally {

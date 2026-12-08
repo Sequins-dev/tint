@@ -17,8 +17,14 @@ import {
   cStringAt,
   closeLibrary,
   findSymbol,
+  foreignFunction,
+  invoke,
   openLibrary,
   registerOptionalLibrary,
+  resultNumber,
+  setNumber,
+  type ForeignFunction,
+  type ForeignType,
 } from "tint:ffi/unsafe";
 import {
   callObjectValueOrThrow,
@@ -31,7 +37,17 @@ import { bytes } from "./fs-syscalls.ts";
 import { adoptNodeBuffer } from "./buffer.ts";
 import { codedError } from "./errors.ts";
 
+const voidType: ForeignType = { kind: "void" };
+const pointerType: ForeignType = { kind: "pointer", pointee: voidType };
+const intType: ForeignType = { kind: "scalar", scalar: "i32" };
+
 let loaded = false;
+let ctxSet1CertStoreFn: ForeignFunction | undefined = undefined;
+let x509StoreNewFn: ForeignFunction | undefined = undefined;
+let x509StoreDefaultPathsFn: ForeignFunction | undefined = undefined;
+let x509StoreFreeFn: ForeignFunction | undefined = undefined;
+let defaultCertStore = 0;
+
 export function loadTLS(): void {
   if (loaded) return;
   const crypto = systemOpenSSL();
@@ -54,6 +70,48 @@ export function loadTLS(): void {
         "ERR_NO_CRYPTO",
       );
     findSymbol(tls, "SSL_do_handshake");
+    const set1Sym = findSymbol(tls, "SSL_CTX_set1_cert_store");
+    const storeNewSym = findSymbol(crypto.handle, "X509_STORE_new");
+    const storePathsSym = findSymbol(
+      crypto.handle,
+      "X509_STORE_set_default_paths",
+    );
+    const storeFreeSym = findSymbol(crypto.handle, "X509_STORE_free");
+    if (
+      set1Sym !== 0 &&
+      storeNewSym !== 0 &&
+      storePathsSym !== 0 &&
+      storeFreeSym !== 0
+    ) {
+      ctxSet1CertStoreFn = foreignFunction(set1Sym, {
+        parameters: [pointerType, pointerType],
+        result: voidType,
+        fixedParameters: 2,
+        callClass: "leaf",
+        errno: "none",
+      });
+      x509StoreNewFn = foreignFunction(storeNewSym, {
+        parameters: [],
+        result: pointerType,
+        fixedParameters: 0,
+        callClass: "leaf",
+        errno: "none",
+      });
+      x509StoreDefaultPathsFn = foreignFunction(storePathsSym, {
+        parameters: [pointerType],
+        result: intType,
+        fixedParameters: 1,
+        callClass: "leaf",
+        errno: "none",
+      });
+      x509StoreFreeFn = foreignFunction(storeFreeSym, {
+        parameters: [pointerType],
+        result: voidType,
+        fixedParameters: 1,
+        callClass: "leaf",
+        errno: "none",
+      });
+    }
     registerOptionalLibrary("tint:system-openssl-tls", tls);
     loaded = true;
   } catch (failure) {
@@ -61,6 +119,41 @@ export function loadTLS(): void {
     throw failure;
   }
 }
+
+/** Attach the process-wide cached default OpenSSL trust store to `ctx` via
+ * `SSL_CTX_set1_cert_store` (which increments the store's reference count). */
+export function applyDefaultCertStore(ctx: number): boolean {
+  const set1 = ctxSet1CertStoreFn;
+  const storeNew = x509StoreNewFn;
+  const storePaths = x509StoreDefaultPathsFn;
+  const storeFree = x509StoreFreeFn;
+  if (
+    set1 === undefined ||
+    storeNew === undefined ||
+    storePaths === undefined ||
+    storeFree === undefined
+  )
+    return false;
+  let store = defaultCertStore;
+  if (store === 0) {
+    invoke(storeNew);
+    store = resultNumber(storeNew);
+    if (store === 0) return false;
+    setNumber(storePaths, 0, store);
+    invoke(storePaths);
+    if (resultNumber(storePaths) !== 1) {
+      setNumber(storeFree, 0, store);
+      invoke(storeFree);
+      return false;
+    }
+    defaultCertStore = store;
+  }
+  setNumber(set1, 0, ctx);
+  setNumber(set1, 1, store);
+  invoke(set1);
+  return true;
+}
+
 export function tlsAllocate(length: number): unknown {
   return adoptNodeBuffer(programRealmCore(), allocate(length));
 }
@@ -74,6 +167,29 @@ export function addressBytes(base: number, size: number): unknown {
   const result = new Uint8Array(size);
   result.set(bytesAt(base, size));
   return adoptNodeBuffer(programRealmCore(), result);
+}
+export function tlsCopyOut(source: unknown, count: number): unknown {
+  const view = bytes(source);
+  const out = new Uint8Array(count);
+  out.set(view.subarray(0, count));
+  return adoptNodeBuffer(programRealmCore(), out);
+}
+export function tlsCopyIn(
+  dest: unknown,
+  destOffset: number,
+  source: unknown,
+  srcOffset: number,
+  count: number,
+): void {
+  const dst = bytes(dest);
+  const src = bytes(source);
+  dst.set(src.subarray(srcOffset, srcOffset + count), destOffset);
+}
+export function bioReadBuffer(bio: number, count: number): unknown {
+  const out = new Uint8Array(count);
+  const read = BIO_read(bio, out, count);
+  if (read !== count) return read;
+  return adoptNodeBuffer(programRealmCore(), out);
 }
 export function tlsText(base: number): string {
   return cStringAt(base);
@@ -112,7 +228,7 @@ export function setAlpnSelection(
   value.setUint32(4, Math.floor(base / 4294967296), true);
   bytesAt(outLength, 1)[0] = length;
 }
-function invoke(callback: unknown, args: unknown[]): number {
+function invokeCallback(callback: unknown, args: unknown[]): number {
   const core = programRealmCore();
   const result = callObjectValueOrThrow(
     callback,
@@ -134,12 +250,12 @@ export function registerAlpn(callback: unknown): number {
       d: number,
       e: number,
       f: number,
-    ): number => invoke(callback, [a, b, c, d, e, f]),
+    ): number => invokeCallback(callback, [a, b, c, d, e, f]),
   );
 }
 export function registerSni(callback: unknown): number {
   return TintTlsCallbacks_sni((a: number, b: number, c: number): number =>
-    invoke(callback, [a, b, c]),
+    invokeCallback(callback, [a, b, c]),
   );
 }
 export function registerVerify(): number {
@@ -147,16 +263,26 @@ export function registerVerify(): number {
 }
 export function registerSession(callback: unknown): number {
   return TintTlsCallbacks_session((a: number, b: number): number =>
-    invoke(callback, [a, b]),
+    invokeCallback(callback, [a, b]),
   );
+}
+
+const hexTable: string[] = [];
+function ensureHexTable(): readonly string[] {
+  if (hexTable.length === 0) {
+    const digits = "0123456789abcdef";
+    for (let i = 0; i < 256; i++)
+      hexTable.push(digits.charAt(i >> 4) + digits.charAt(i & 15));
+  }
+  return hexTable;
 }
 export function policyDigest(policy: string): string {
   const digest = sha256(encodeUTF8(policy));
+  const table = ensureHexTable();
   let result = "";
   for (let index = 0; index < digest.length; index++) {
-    const value = digest[index] ?? 0;
-    const digits = "0123456789abcdef";
-    result += digits.charAt(Math.floor(value / 16)) + digits.charAt(value % 16);
+    const pair = table[digest[index] ?? 0];
+    if (pair !== undefined) result += pair;
   }
   return result;
 }

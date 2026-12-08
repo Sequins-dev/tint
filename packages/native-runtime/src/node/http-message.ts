@@ -5,8 +5,8 @@ import { codedError, invalidArgument } from "./coded-errors.ts";
 import {
   headers,
   hasToken,
-  invalidField,
-  token,
+  isValidHeaderToken,
+  isValidHeaderValue,
   type Head,
   type Headers,
 } from "./http-parser.ts";
@@ -16,8 +16,30 @@ export type HeaderMap = Record<string, HeaderValue | undefined>;
 export type HeaderInput = HeaderMap | readonly string[];
 type Header = { name: string; values: string[] };
 
+const crlfBuffer = Buffer.from("\r\n", "latin1");
+let cachedDateSecond = -1;
+let cachedDateString = "";
+function utcDate(): string {
+  const now = Date.now();
+  const second = Math.floor(now / 1000);
+  if (second !== cachedDateSecond) {
+    cachedDateSecond = second;
+    cachedDateString = new Date(now).toUTCString();
+  }
+  return cachedDateString;
+}
+
+function isDecimalDigits(text: string): boolean {
+  if (text.length === 0) return false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
 export function validateHeaderName(name: string, label = "Header name"): void {
-  if (typeof name !== "string" || !token.test(name))
+  if (typeof name !== "string" || !isValidHeaderToken(name))
     throw codedError(
       new TypeError(
         label + ' must be a valid HTTP token ["' + String(name) + '"]',
@@ -31,18 +53,25 @@ export function validateHeaderValue(name: string, value: unknown): void {
       new TypeError('Invalid value "undefined" for header "' + name + '"'),
       "ERR_HTTP_INVALID_HEADER_VALUE",
     );
-  if (invalidField.test(String(value)))
+  const text = typeof value === "string" ? value : String(value);
+  if (!isValidHeaderValue(text))
     throw codedError(
       new TypeError('Invalid character in header content ["' + name + '"]'),
       "ERR_INVALID_CHAR",
     );
 }
 function values(name: string, value: unknown): string[] {
-  const parts = Array.isArray(value) ? value : [value];
-  return parts.map((part) => {
-    validateHeaderValue(name, part);
-    return String(part);
-  });
+  if (Array.isArray(value)) {
+    const out: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const part = value[i];
+      validateHeaderValue(name, part);
+      out.push(typeof part === "string" ? part : String(part));
+    }
+    return out;
+  }
+  validateHeaderValue(name, value);
+  return [typeof value === "string" ? value : String(value)];
 }
 function fromPairs(
   input: readonly string[],
@@ -100,7 +129,7 @@ export class IncomingMessage extends Readable<Buffer> {
   ): void {
     this.httpVersion = head.version;
     this.httpVersionMajor = 1;
-    this.httpVersionMinor = Number(head.version[2]);
+    this.httpVersionMinor = head.version.charCodeAt(2) - 48;
     if (head.method !== "") {
       this.method = head.method;
       this.url = head.url;
@@ -117,7 +146,7 @@ export class IncomingMessage extends Readable<Buffer> {
   _complete(raw: string[]): void {
     this.complete = true;
     this.rawTrailers = raw;
-    this.trailers = headers(raw, this.#join);
+    this.trailers = raw.length === 0 ? {} : headers(raw, this.#join);
     this.push(null);
   }
   override _read(): void {
@@ -160,9 +189,9 @@ export class OutgoingMessage extends Writable {
   #sealed = false;
   #flushed = false;
   #chunked = false;
-  #headers = new Map<string, Header>();
-  #original: HeaderMap = Object.create(null);
-  #trailers: string[] = [];
+  #headers: Map<string, Header> | undefined = undefined;
+  #original: HeaderMap | undefined = undefined;
+  #trailers: string[] | undefined = undefined;
   #sizeHint: number | undefined = undefined;
   #timeout = 0;
   #timeoutManaged = false;
@@ -239,12 +268,15 @@ export class OutgoingMessage extends Writable {
     this.#checkHeaders("set");
     validateHeaderName(name);
     const key = name.toLowerCase();
-    this.#headers.set(key, { name, values: values(name, value) });
-    this.#original[key] =
+    const list = values(name, value);
+    const map = this.#headers ?? (this.#headers = new Map<string, Header>());
+    const orig = this.#original ?? (this.#original = Object.create(null));
+    map.set(key, { name, values: list });
+    orig[key] =
       typeof value === "number" || typeof value === "string"
         ? value
         : Array.isArray(value)
-          ? this.#headers.get(key)?.values
+          ? list
           : String(value);
     return this;
   }
@@ -252,11 +284,12 @@ export class OutgoingMessage extends Writable {
     this.#checkHeaders("append");
     validateHeaderName(name);
     const key = name.toLowerCase();
-    const header = this.#headers.get(key);
+    const header = this.#headers?.get(key);
     if (header === undefined) return this.setHeader(name, value);
     const extra = values(name, value);
     header.values.push(...extra);
-    this.#original[key] = header.values.slice();
+    const orig = this.#original ?? (this.#original = Object.create(null));
+    orig[key] = header.values.slice();
     return this;
   }
   _applyHeaders(input: HeaderInput): void {
@@ -270,62 +303,113 @@ export class OutgoingMessage extends Writable {
     }
   }
   getHeader(name: string): HeaderValue | undefined {
-    return this.#original[name.toLowerCase()];
+    return this.#original === undefined
+      ? undefined
+      : this.#original[name.toLowerCase()];
   }
   getHeaders(): HeaderMap {
-    return Object.assign(Object.create(null), this.#original);
+    const out: HeaderMap = Object.create(null);
+    return this.#original === undefined
+      ? out
+      : Object.assign(out, this.#original);
   }
   hasHeader(name: string): boolean {
-    return this.#headers.has(name.toLowerCase());
+    return this.#headers !== undefined && this.#headers.has(name.toLowerCase());
   }
   getHeaderNames(): string[] {
-    return Array.from(this.#headers.keys());
+    return this.#headers === undefined ? [] : Array.from(this.#headers.keys());
   }
   getRawHeaderNames(): string[] {
-    return Array.from(this.#headers.values(), (entry) => entry.name);
+    return this.#headers === undefined
+      ? []
+      : Array.from(this.#headers.values(), (entry) => entry.name);
   }
   removeHeader(name: string): void {
     this.#checkHeaders("remove");
+    if (this.#headers === undefined) return;
     const key = name.toLowerCase();
     this.#headers.delete(key);
-    delete this.#original[key];
+    if (this.#original !== undefined) delete this.#original[key];
   }
   addTrailers(input: HeaderMap | readonly (readonly [string, string])[]): void {
     const entries = Array.isArray(input) ? input : Object.entries(input);
+    const trailers = this.#trailers ?? (this.#trailers = []);
     for (const [name, value] of entries) {
       validateHeaderName(name);
       for (const part of values(name, value))
-        this.#trailers.push(name + ": " + part + "\r\n");
+        trailers.push(name + ": " + part + "\r\n");
     }
   }
   _seal(): void {
     if (this.#sealed) return;
     const line = this._startLine();
     const body = this._usesBody();
-    const length = this.getHeader("content-length");
+    const map = this.#headers;
+    if (map === undefined || map.size === 0) {
+      let implicitLength: number | undefined;
+      let implicitChunked = false;
+      if (body) {
+        if (
+          this.#sizeHint !== undefined &&
+          (this.#sizeHint > 0 || this._defaultsToChunked())
+        )
+          implicitLength = this.#sizeHint;
+        else if (this._defaultsToChunked() && this._version() === "1.1") {
+          this.#chunked = true;
+          implicitChunked = true;
+        } else if (this._defaultsToChunked()) this.shouldKeepAlive = false;
+      }
+      let head = line + "\r\n";
+      if (this.sendDate) head += "Date: " + utcDate() + "\r\n";
+      head +=
+        "Connection: " +
+        (this.shouldKeepAlive ? "keep-alive" : "close") +
+        "\r\n";
+      if (this.shouldKeepAlive) {
+        const keepAlive = this._keepAliveHeader();
+        if (keepAlive !== undefined)
+          head += "Keep-Alive: " + keepAlive + "\r\n";
+      }
+      if (implicitLength !== undefined)
+        head += "Content-Length: " + String(implicitLength) + "\r\n";
+      else if (implicitChunked) head += "Transfer-Encoding: chunked\r\n";
+      head += "\r\n";
+      this.#line = head;
+      this.#sealed = true;
+      this.headersSent = true;
+      return;
+    }
+    const orig = this.#original;
+    const length = orig === undefined ? undefined : orig["content-length"];
     if (length !== undefined) {
       const size = Number(length);
-      if (!/^[0-9]+$/.test(String(length)) || !Number.isSafeInteger(size))
+      if (
+        !isDecimalDigits(
+          typeof length === "string" ? length : String(length),
+        ) ||
+        !Number.isSafeInteger(size)
+      )
         throw codedError(
           new Error("Invalid Content-Length"),
           "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
         );
       this.#contentLength = size;
     }
-    this.#chunked =
-      body && hasToken(this.getHeader("transfer-encoding"), "chunked");
-    if (this.hasHeader("transfer-encoding") && length !== undefined)
+    const te = orig === undefined ? undefined : orig["transfer-encoding"];
+    const hasTe = map.has("transfer-encoding");
+    this.#chunked = body && hasToken(te, "chunked");
+    if (hasTe && length !== undefined)
       throw codedError(
         new Error("Content-Length cannot be combined with Transfer-Encoding"),
         "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
       );
     let implicitLength: number | undefined;
     let implicitChunked = false;
-    if (body && length === undefined && !this.hasHeader("transfer-encoding")) {
+    if (body && length === undefined && !hasTe) {
       if (
         this.#sizeHint !== undefined &&
         (this.#sizeHint > 0 || this._defaultsToChunked()) &&
-        !this.hasHeader("trailer")
+        !map.has("trailer")
       )
         implicitLength = this.#sizeHint;
       else if (this._defaultsToChunked() && this._version() === "1.1") {
@@ -333,48 +417,36 @@ export class OutgoingMessage extends Writable {
         implicitChunked = true;
       } else if (this._defaultsToChunked()) this.shouldKeepAlive = false;
     }
-    if (hasToken(this.getHeader("connection"), "close"))
+    if (hasToken(orig === undefined ? undefined : orig["connection"], "close"))
       this.shouldKeepAlive = false;
-    this.#line = line + "\r\n";
-    for (const { name, values } of this.#headers.values()) {
-      const parts =
-        name.toLowerCase() === "cookie" ? [values.join("; ")] : values;
-      for (const part of parts) this.#line += name + ": " + part + "\r\n";
+    let head = line + "\r\n";
+    for (const [key, entry] of map) {
+      if (key === "cookie") {
+        head += entry.name + ": " + entry.values.join("; ") + "\r\n";
+      } else {
+        const list = entry.values;
+        for (let i = 0; i < list.length; i++)
+          head += entry.name + ": " + list[i] + "\r\n";
+      }
     }
-    if (this.sendDate && !this.hasHeader("date"))
-      this.#line += "Date: " + new Date().toUTCString() + "\r\n";
-    if (!this.hasHeader("connection"))
-      this.#line +=
+    if (this.sendDate && !map.has("date"))
+      head += "Date: " + utcDate() + "\r\n";
+    if (!map.has("connection"))
+      head +=
         "Connection: " +
         (this.shouldKeepAlive ? "keep-alive" : "close") +
         "\r\n";
-    if (this.shouldKeepAlive && !this.hasHeader("keep-alive")) {
+    if (this.shouldKeepAlive && !map.has("keep-alive")) {
       const keepAlive = this._keepAliveHeader();
-      if (keepAlive !== undefined)
-        this.#line += "Keep-Alive: " + keepAlive + "\r\n";
+      if (keepAlive !== undefined) head += "Keep-Alive: " + keepAlive + "\r\n";
     }
     if (implicitLength !== undefined)
-      this.#line += "Content-Length: " + String(implicitLength) + "\r\n";
-    else if (implicitChunked) this.#line += "Transfer-Encoding: chunked\r\n";
-    this.#line += "\r\n";
+      head += "Content-Length: " + String(implicitLength) + "\r\n";
+    else if (implicitChunked) head += "Transfer-Encoding: chunked\r\n";
+    head += "\r\n";
+    this.#line = head;
     this.#sealed = true;
     this.headersSent = true;
-  }
-  #packet(body?: Uint8Array): Buffer {
-    this._seal();
-    const prefix = this.#flushed ? "" : this.#line;
-    this.#flushed = true;
-    if (body === undefined || body.length === 0 || !this._usesBody())
-      return Buffer.from(prefix, "latin1");
-    if (!this.#chunked)
-      return prefix === ""
-        ? Buffer.from(body)
-        : Buffer.concat([Buffer.from(prefix, "latin1"), body]);
-    return Buffer.concat([
-      Buffer.from(prefix + body.length.toString(16) + "\r\n", "latin1"),
-      body,
-      Buffer.from("\r\n", "latin1"),
-    ]);
   }
   _send(bytes: string | Uint8Array, done?: Completion): void {
     const send = (): void => {
@@ -383,26 +455,85 @@ export class OutgoingMessage extends Writable {
         done?.(
           codedError(new Error("Socket is closed"), "ERR_STREAM_DESTROYED"),
         );
-      else socket.write(bytes, "latin1", done);
+      else if (typeof socket._writeParts === "function") {
+        const buf =
+          typeof bytes === "string" ? Buffer.from(bytes, "latin1") : bytes;
+        socket._writeParts(buf, undefined, undefined, done);
+      } else socket.write(bytes, "latin1", done);
+    };
+    if (this.socket === null) this.once("socket", send);
+    else send();
+  }
+  #sendBatch(
+    first: string | Uint8Array,
+    second: Uint8Array,
+    third?: Uint8Array,
+    done?: Completion,
+  ): void {
+    const send = (): void => {
+      const socket = this.socket;
+      if (socket === null || socket.destroyed) {
+        done?.(
+          codedError(new Error("Socket is closed"), "ERR_STREAM_DESTROYED"),
+        );
+        return;
+      }
+      if (typeof socket._writeParts === "function") {
+        const head =
+          typeof first === "string" ? Buffer.from(first, "latin1") : first;
+        socket._writeParts(head, second, third, done);
+        return;
+      }
+      socket.cork();
+      try {
+        socket.write(first, "latin1");
+        if (third === undefined) {
+          socket.write(second, done);
+        } else {
+          socket.write(second);
+          socket.write(third, done);
+        }
+      } finally {
+        socket.uncork();
+      }
     };
     if (this.socket === null) this.once("socket", send);
     else send();
   }
   flushHeaders(): void {
-    if (!this.#flushed) this._send(this.#packet());
+    if (!this.#flushed) {
+      this._seal();
+      this.#flushed = true;
+      this._send(this.#line);
+    }
   }
   override _write(chunk: unknown, _encoding: string, done: Completion): void {
     if (!(chunk instanceof Uint8Array)) {
       done(invalidArgument("chunk", "a Uint8Array", chunk));
       return;
     }
-    if (this._usesBody()) this.#written += chunk.length;
-    const bytes = this.#packet(chunk);
-    if (bytes.length === 0) done();
-    else this._send(bytes, done);
+    const usesBody = this._usesBody();
+    if (usesBody) this.#written += chunk.length;
+    this._seal();
+    const prefix = this.#flushed ? "" : this.#line;
+    this.#flushed = true;
+    if (chunk.length === 0 || !usesBody) {
+      if (prefix !== "") this._send(prefix, done);
+      else done();
+      return;
+    }
+    if (!this.#chunked) {
+      if (prefix === "") this._send(chunk, done);
+      else this.#sendBatch(prefix, chunk, undefined, done);
+      return;
+    }
+    const header = prefix + chunk.length.toString(16) + "\r\n";
+    this.#sendBatch(header, chunk, crlfBuffer, done);
   }
   override _final(done: Completion): void {
-    const head = this.#packet();
+    this._seal();
+    const head = this.#flushed ? "" : this.#line;
+    this.#flushed = true;
     if (
       this.strictContentLength &&
       this.#contentLength !== undefined &&
@@ -418,11 +549,13 @@ export class OutgoingMessage extends Writable {
       return;
     }
     const tail = this.#chunked
-      ? "0\r\n" + this.#trailers.join("") + "\r\n"
+      ? this.#trailers === undefined || this.#trailers.length === 0
+        ? "0\r\n\r\n"
+        : "0\r\n" + this.#trailers.join("") + "\r\n"
       : "";
-    if (tail !== "")
-      this._send(Buffer.concat([head, Buffer.from(tail, "latin1")]), done);
-    else if (head.length !== 0) this._send(head, done);
+    if (head !== "" && tail !== "") this._send(head + tail, done);
+    else if (tail !== "") this._send(tail, done);
+    else if (head !== "") this._send(head, done);
     else done();
   }
   override end(
@@ -431,13 +564,17 @@ export class OutgoingMessage extends Writable {
     callback?: Completion,
   ): OutgoingMessage {
     if (!this.#sealed && this.writableLength === 0) {
-      this.#sizeHint =
-        typeof chunk === "string"
-          ? Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8")
-              .length
-          : chunk instanceof Uint8Array
-            ? chunk.length
-            : 0;
+      if (typeof chunk === "string") {
+        const enc = typeof encoding === "string" ? encoding : "utf8";
+        const encoded = Buffer.from(chunk, enc);
+        this.#sizeHint = encoded.length;
+        super.end(
+          encoded,
+          typeof encoding === "function" ? encoding : callback,
+        );
+        return this;
+      }
+      this.#sizeHint = chunk instanceof Uint8Array ? chunk.length : 0;
     }
     super.end(chunk, encoding, callback);
     return this;

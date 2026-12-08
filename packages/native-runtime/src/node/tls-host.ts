@@ -89,10 +89,14 @@ import {
 } from "tint:c/openssl-tls";
 import {
   loadTLS,
+  applyDefaultCertStore,
   tlsAllocate,
   tlsRelease,
   tlsAddress,
   addressBytes,
+  tlsCopyOut,
+  tlsCopyIn,
+  bioReadBuffer,
   tlsText,
   bioRead,
   bioWrite,
@@ -222,7 +226,7 @@ interface Hooks {
   serverName: (name: string) => SecureContext | undefined;
   session: (id: Buffer, session: Buffer) => void;
   sniError?: Error;
-  alternate?: SecureContext;
+  alternate?: SecureContext | undefined;
 }
 const connections = new Map<number, Hooks>();
 interface CallbackAddresses {
@@ -282,6 +286,8 @@ function callbackAddresses(): CallbackAddresses {
         const context = hooks.serverName(name);
         if (context !== undefined) {
           requirePointer(SSL_set_SSL_CTX(connection, context._handle));
+          context._retain();
+          hooks.alternate?._release();
           hooks.alternate = context;
         }
         return SSL_TLSEXT_ERR_OK;
@@ -318,6 +324,9 @@ const cleanup = new FinalizationRegistry<number>((handle) => {
 });
 export class SecureContext {
   readonly _handle: number;
+  #refs = 0;
+  #pinned = true;
+  #freed = false;
   constructor(options: SecureContextOptions = {}) {
     loadTLS();
     ERR_clear_error();
@@ -336,8 +345,10 @@ export class SecureContext {
       requireOne(
         SSL_CTX_ctrl(handle, SSL_CTRL_SET_MAX_PROTO_VERSION, maximum, 0),
       );
-      if (options.ca === undefined) SSL_CTX_set_default_verify_paths(handle);
-      else
+      if (options.ca === undefined) {
+        if (!applyDefaultCertStore(handle))
+          SSL_CTX_set_default_verify_paths(handle);
+      } else
         for (const pem of certificates(options.ca)) {
           parseCertificate(pem, (certificate) => {
             requireOne(
@@ -412,11 +423,28 @@ export class SecureContext {
       );
       SSL_CTX_sess_set_new_cb(handle, hooks.session);
       this._handle = handle;
-      cleanup.register(this, handle);
+      cleanup.register(this, handle, this);
     } catch (failure) {
       SSL_CTX_free(handle);
       throw failure;
     }
+  }
+  _retain(): void {
+    this.#refs++;
+  }
+  _release(): void {
+    this.#refs--;
+    if (this.#refs <= 0 && !this.#pinned) this.#dispose();
+  }
+  _unpin(): void {
+    this.#pinned = false;
+    if (this.#refs <= 0) this.#dispose();
+  }
+  #dispose(): void {
+    if (this.#freed) return;
+    this.#freed = true;
+    cleanup.unregister(this);
+    SSL_CTX_free(this._handle);
   }
 }
 
@@ -575,15 +603,27 @@ export function getCiphers(): string[] {
     return Array.from(new Set(names)).sort();
   } finally {
     SSL_free(connection);
+    context._unpin();
   }
 }
+const tlsScratchSize = 65536;
+const tlsOutputChunkLimit = 131072;
+let sharedScratch: Buffer | undefined = undefined;
+let sharedScratchAddress = 0;
+function ensureScratch(): Buffer {
+  if (sharedScratch === undefined) {
+    sharedScratch = stableBuffer(tlsScratchSize);
+    sharedScratchAddress = pointer(sharedScratch);
+  }
+  return sharedScratch;
+}
+
 export class NativeTLS {
   readonly #ssl: number;
   readonly #input: number;
   readonly #output: number;
   readonly #hooks: Hooks;
   readonly #context: SecureContext;
-  readonly #scratch = stableBuffer(16384);
   #closed = false;
   constructor(
     context: SecureContext,
@@ -597,10 +637,11 @@ export class NativeTLS {
   ) {
     this.#context = context;
     this.#hooks = hooks;
+    context._retain();
     ERR_clear_error();
     const connection = SSL_new(context._handle);
     if (connection === 0) {
-      tlsRelease(this.#scratch);
+      context._release();
       throw opensslError();
     }
     let input = 0,
@@ -624,16 +665,29 @@ export class NativeTLS {
         SSL_set_connect_state(connection);
         if (sni !== "") {
           const data = Buffer.from(sni + "\0");
-          withBytes(data, (base) => {
+          const scratch = ensureScratch();
+          if (data.length <= scratch.length) {
+            tlsCopyIn(scratch, 0, data, 0, data.length);
             requireOne(
               SSL_ctrl(
                 connection,
                 SSL_CTRL_SET_TLSEXT_HOSTNAME,
                 TLSEXT_NAMETYPE_host_name,
-                base,
+                sharedScratchAddress,
               ),
             );
-          });
+          } else {
+            withBytes(data, (base) => {
+              requireOne(
+                SSL_ctrl(
+                  connection,
+                  SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                  TLSEXT_NAMETYPE_host_name,
+                  base,
+                ),
+              );
+            });
+          }
         }
         if (
           alpn.length !== 0 &&
@@ -651,7 +705,7 @@ export class NativeTLS {
         if (input !== 0) BIO_free(input);
         if (output !== 0) BIO_free(output);
       }
-      tlsRelease(this.#scratch);
+      context._release();
       throw failure;
     }
   }
@@ -672,29 +726,60 @@ export class NativeTLS {
       throw opensslError();
   }
   output(): Buffer | null {
-    const n = Math.min(16384, BIO_ctrl_pending(this.#output));
-    if (n === 0) return null;
-    const bytes = Buffer.alloc(n);
-    if (bioRead(this.#output, bytes, n) !== n) throw opensslError();
-    return bytes;
+    const pending = BIO_ctrl_pending(this.#output);
+    if (pending === 0) return null;
+    const n = pending > tlsOutputChunkLimit ? tlsOutputChunkLimit : pending;
+    const result = bioReadBuffer(this.#output, n);
+    if (!Buffer.isBuffer(result)) throw opensslError();
+    return result;
   }
   read(): Buffer | null | undefined {
+    const scratch = ensureScratch();
     ERR_clear_error();
     const count = this.#status(
-      SSL_read(this.#ssl, pointer(this.#scratch), this.#scratch.length),
+      SSL_read(this.#ssl, sharedScratchAddress, scratch.length),
     );
-    return count === 0
-      ? null
-      : count < 0
-        ? undefined
-        : Buffer.from(this.#scratch.subarray(0, count));
+    if (count === 0) return null;
+    if (count < 0) return undefined;
+    const result = tlsCopyOut(scratch, count);
+    if (!Buffer.isBuffer(result))
+      throw new TypeError("Invalid native TLS buffer");
+    return result;
   }
-  write(bytes: Uint8Array): number {
-    const count = Math.min(bytes.length, this.#scratch.length);
+  write(bytes: Uint8Array, offset = 0, length = bytes.length - offset): number {
+    const scratch = ensureScratch();
+    const count = length > scratch.length ? scratch.length : length;
     if (count === 0) return 0;
-    this.#scratch.set(bytes.subarray(0, count));
+    tlsCopyIn(scratch, 0, bytes, offset, count);
     ERR_clear_error();
-    return this.#status(SSL_write(this.#ssl, pointer(this.#scratch), count));
+    return this.#status(SSL_write(this.#ssl, sharedScratchAddress, count));
+  }
+  writeBatch(
+    chunks: readonly Uint8Array[],
+    startIndex: number,
+    startOffset: number,
+  ): number {
+    const scratch = ensureScratch();
+    let packed = 0;
+    let index = startIndex;
+    let offset = startOffset;
+    while (index < chunks.length && packed < scratch.length) {
+      const part = chunks[index];
+      if (part === undefined) break;
+      const avail = part.length - offset;
+      if (avail > 0) {
+        const room = scratch.length - packed;
+        const take = avail < room ? avail : room;
+        tlsCopyIn(scratch, packed, part, offset, take);
+        packed += take;
+        if (take < avail) break;
+      }
+      index++;
+      offset = 0;
+    }
+    if (packed === 0) return 0;
+    ERR_clear_error();
+    return this.#status(SSL_write(this.#ssl, sharedScratchAddress, packed));
   }
   shutdown(): void {
     ERR_clear_error();
@@ -702,17 +787,38 @@ export class NativeTLS {
     if (result < 0) this.#status(result);
   }
   get alpn(): string | false {
-    const output = stableBuffer(16);
+    const output = ensureScratch();
+    SSL_get0_alpn_selected(
+      this.#ssl,
+      sharedScratchAddress,
+      sharedScratchAddress + 8,
+    );
+    const view = new DataView(output.buffer, output.byteOffset, 16);
+    const size = view.getUint32(8, true);
+    return size === 0
+      ? false
+      : copyBytes(Number(view.getBigUint64(0, true)), size).toString();
+  }
+  hasPeerCertificate(): boolean {
+    const certificate = SSL_get1_peer_certificate(this.#ssl);
+    if (certificate === 0) return false;
+    X509_free(certificate);
+    return true;
+  }
+  verifyPeerIdentity(host: string): Error | undefined {
+    const certificate = SSL_get1_peer_certificate(this.#ssl);
+    if (certificate === 0)
+      return error(
+        "ERR_TLS_PEER_DID_NOT_RETURN_A_CERTIFICATE",
+        "Peer did not return a certificate",
+      );
     try {
-      const base = pointer(output);
-      SSL_get0_alpn_selected(this.#ssl, base, base + 8);
-      const view = new DataView(output.buffer);
-      const size = view.getUint32(8, true);
-      return size === 0
-        ? false
-        : copyBytes(Number(view.getBigUint64(0, true)), size).toString();
+      if (typeof host !== "string" || host.includes("\0"))
+        throw invalidArgument("host", "a hostname string", host);
+      if (matchesName(certificate, host)) return undefined;
+      return mismatch(host, certificateInfo(certificate));
     } finally {
-      tlsRelease(output);
+      X509_free(certificate);
     }
   }
   getPeerCertificate(): Certificate {
@@ -750,6 +856,9 @@ export class NativeTLS {
     this.#closed = true;
     connections.delete(this.#ssl);
     SSL_free(this.#ssl);
-    tlsRelease(this.#scratch);
+    const alternate = this.#hooks.alternate;
+    this.#hooks.alternate = undefined;
+    alternate?._release();
+    this.#context._release();
   }
 }
