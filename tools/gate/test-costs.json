@@ -114,6 +114,7 @@
   "tools/node-api-m1-p7.test.ts": 328,
   "tools/node-assert-console-text-os-parity.test.ts": 303,
   "tools/node-buffer-codecs.test.ts": 861,
+  "tools/node-child-process-parity.test.ts": 450,
   "tools/node-compression-streams.test.ts": 479,
   "tools/node-events.test.ts": 1198,
   "tools/node-ffi.test.ts": 459,

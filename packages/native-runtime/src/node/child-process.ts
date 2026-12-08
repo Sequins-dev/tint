@@ -1,16 +1,25 @@
 import { Buffer } from "node:buffer";
 import { fileURLToPath } from "./url.ts";
-import { abortError, invalidArgument } from "./coded-errors.ts";
-import { EventEmitter, addAbortListener } from "./events.ts";
-import { c, call, systemError, type PathArgument } from "./fs-common.ts";
 import {
+  abortError,
+  codedError,
+  invalidArgument,
+  invalidProperty,
+  outOfRange,
+} from "./coded-errors.ts";
+import { EventEmitter, addAbortListener } from "./events.ts";
+import { c, call, constants, pathArgument, systemError } from "./fs-common.ts";
+import {
+  isDarwinTarget,
   launchProcess,
   pipeWrite,
   pipeFailure,
   pollBufferSize,
   pollProcess,
+  pollProcessExtra,
   pollProcessSet,
   processSignal,
+  processSignalName,
   signalProcess,
   waitProcess,
 } from "./posix-process.ts";
@@ -33,11 +42,29 @@ function nextTurn(callback: () => void): void {
   else setTimeout(callback, 0);
 }
 
-type Stdio = "pipe" | "ignore" | "inherit" | number | null | undefined;
+export interface StdioStream {
+  readonly fd: number;
+}
+type Stdio =
+  | "pipe"
+  | "ignore"
+  | "inherit"
+  | "ipc"
+  | number
+  | StdioStream
+  | null
+  | undefined;
 export interface SpawnOptions {
   cwd?: string | URL;
-  env?: Record<string, string | undefined>;
+  env?: Readonly<Record<string, unknown>>;
+  argv0?: string;
   stdio?: Stdio | readonly Stdio[];
+  detached?: boolean;
+  uid?: number;
+  gid?: number;
+  serialization?: "json" | "advanced";
+  windowsVerbatimArguments?: boolean;
+  windowsHide?: boolean;
   input?: string | ArrayBufferView;
   encoding?: string;
   timeout?: number;
@@ -51,7 +78,32 @@ interface Request {
   readonly args: readonly string[];
   readonly options: SpawnOptions;
   readonly program: string;
+  readonly argv0: string;
   readonly arguments: readonly string[];
+}
+
+function unknownSignal(signal: unknown): TypeError {
+  return Object.assign(new TypeError("Unknown signal: " + String(signal)), {
+    code: "ERR_UNKNOWN_SIGNAL",
+  });
+}
+
+function invalidArgValue(
+  name: string,
+  value: unknown,
+  reason?: string,
+): TypeError {
+  const text =
+    reason !== undefined
+      ? "The property '" + name + "' " + reason + ". Received " + String(value)
+      : "The argument '" + name + "' is invalid. Received " + String(value);
+  return codedError(new TypeError(text), "ERR_INVALID_ARG_VALUE");
+}
+
+function featureUnavailable(message: string): Error {
+  return Object.assign(new Error(message), {
+    code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+  });
 }
 
 function request(
@@ -67,13 +119,65 @@ function request(
       command,
     );
   const argv: readonly string[] = Array.isArray(args) ? args : [];
-  const config =
+  const config: SpawnOptions =
     Array.isArray(args) || args === undefined
       ? (options ?? {})
       : Object.assign({}, args);
   for (const arg of argv)
     if (typeof arg !== "string" || arg.includes("\0"))
       throw invalidArgument("args", "strings without null bytes", arg);
+  if (config.argv0 !== undefined) {
+    if (typeof config.argv0 !== "string")
+      throw invalidProperty("options.argv0", "of type string", config.argv0);
+    if (config.argv0.includes("\0"))
+      throw invalidArgValue(
+        "options.argv0",
+        config.argv0,
+        "must be a string without null bytes",
+      );
+  }
+  if (config.detached !== undefined && typeof config.detached !== "boolean")
+    throw invalidProperty(
+      "options.detached",
+      "of type boolean",
+      config.detached,
+    );
+  if (
+    config.windowsHide !== undefined &&
+    typeof config.windowsHide !== "boolean"
+  )
+    throw invalidProperty(
+      "options.windowsHide",
+      "of type boolean",
+      config.windowsHide,
+    );
+  if (
+    config.windowsVerbatimArguments !== undefined &&
+    typeof config.windowsVerbatimArguments !== "boolean"
+  )
+    throw invalidProperty(
+      "options.windowsVerbatimArguments",
+      "of type boolean",
+      config.windowsVerbatimArguments,
+    );
+  if (config.uid !== undefined) {
+    if (typeof config.uid !== "number")
+      throw invalidProperty("options.uid", "of type number", config.uid);
+    if (!Number.isInteger(config.uid))
+      throw outOfRange("options.uid", "an integer", config.uid);
+    throw featureUnavailable(
+      "The uid option is not supported on this platform",
+    );
+  }
+  if (config.gid !== undefined) {
+    if (typeof config.gid !== "number")
+      throw invalidProperty("options.gid", "of type number", config.gid);
+    if (!Number.isInteger(config.gid))
+      throw outOfRange("options.gid", "an integer", config.gid);
+    throw featureUnavailable(
+      "The gid option is not supported on this platform",
+    );
+  }
   const selected = config.shell ?? shell;
   if (!selected)
     return {
@@ -81,93 +185,304 @@ function request(
       args: argv,
       options: config,
       program: command,
+      argv0: config.argv0 ?? command,
       arguments: argv,
     };
+  const shellProgram = typeof selected === "string" ? selected : "/bin/sh";
   return {
     command,
     args: argv,
     options: config,
-    program: typeof selected === "string" ? selected : "/bin/sh",
+    program: shellProgram,
+    argv0: config.argv0 ?? shellProgram,
     arguments: ["-c", [command, ...argv].join(" ")],
   };
 }
 
-function stdio(value: Stdio, index: number): number {
-  if (value == null || value === "pipe") return -1;
+function stdioEntry(value: unknown, index: number): number {
+  if (value === null || value === undefined || value === "pipe") return -1;
   if (value === "ignore") return -2;
   if (value === "inherit") return index;
-  if (typeof value === "number" && Number.isInteger(value) && value >= 0)
-    return value;
+  if (value === "ipc") throw invalidArgValue("stdio", value);
+  if (typeof value === "number") {
+    if (Number.isInteger(value) && value >= 0) return value;
+    throw invalidArgument(
+      "stdio",
+      "pipe, inherit, ignore, a stream, or a descriptor",
+      value,
+    );
+  }
+  if (typeof value === "object") {
+    if ("fd" in value) {
+      const descriptor = value.fd;
+      if (
+        typeof descriptor === "number" &&
+        Number.isInteger(descriptor) &&
+        descriptor >= 0
+      )
+        return descriptor;
+    }
+    throw invalidArgValue("stdio", value);
+  }
   throw invalidArgument(
     "stdio",
-    "pipe, inherit, ignore, or a descriptor",
+    "pipe, inherit, ignore, a stream, or a descriptor",
     value,
   );
 }
 
-function start(task: Request): number[] {
+function normalizeStdio(selected: unknown): number[] {
+  if (selected === undefined || selected === null) return [-1, -1, -1];
+  if (typeof selected === "string") {
+    if (selected === "pipe") return [-1, -1, -1];
+    if (selected === "ignore") return [-2, -2, -2];
+    if (selected === "inherit") return [0, 1, 2];
+    throw invalidArgValue("stdio", selected);
+  }
+  if (Array.isArray(selected)) {
+    const count = Math.max(3, selected.length);
+    const result: number[] = [];
+    for (let index = 0; index < count; index++)
+      result.push(stdioEntry(selected[index], index));
+    return result;
+  }
+  throw invalidArgValue("stdio", selected);
+}
+
+function resolveExecutableInPath(
+  program: string,
+  searchPath: string,
+  cwd: string | undefined,
+): { readonly path: string; readonly error: number } {
+  const dirs = searchPath.split(":");
+  const statBuf = new Uint8Array(c("TINT_STAT_SIZEOF"));
+  const statView = new DataView(statBuf.buffer);
+  const modeOffset = c("TINT_STAT_MODE");
+  const modeWidth = c("TINT_STAT_MODE_WIDTH");
+  let lastErrno = -c("ENOENT");
+  for (let i = 0; i < dirs.length; i++) {
+    const rawDir = dirs[i];
+    if (rawDir === undefined) continue;
+    let dir = rawDir === "" ? "." : rawDir;
+    if (!dir.startsWith("/") && cwd !== undefined && cwd !== "") {
+      dir = cwd.endsWith("/") ? cwd + dir : cwd + "/" + dir;
+    }
+    const candidate = dir.endsWith("/") ? dir + program : dir + "/" + program;
+    const pathBytes = pathArgument(candidate).bytes;
+    const st = call("stat", pathBytes, statBuf);
+    if (st === 0) {
+      const mode =
+        modeWidth === 2
+          ? statView.getUint16(modeOffset, true)
+          : modeWidth === 4
+            ? statView.getUint32(modeOffset, true)
+            : Number(statView.getBigUint64(modeOffset, true));
+      if ((mode & constants.S_IFMT) !== constants.S_IFDIR) {
+        if (call("access", pathBytes, constants.X_OK) === 0)
+          return { path: candidate, error: 0 };
+      }
+      lastErrno = -c("EACCES");
+    } else if (st === -c("EACCES")) {
+      lastErrno = -c("EACCES");
+    }
+  }
+  return { path: "", error: lastErrno };
+}
+
+function start(task: Request, fds: readonly number[]): number[] {
   const env = task.options.env;
+  const inheritEnv = env === undefined || env === null;
   const values: string[] = [];
-  if (env !== undefined)
-    for (const key of Object.keys(env)) {
-      const value = env[key];
-      if (value !== undefined) {
-        if (key.includes("\0") || value.includes("\0"))
-          throw invalidArgument("env", "values without null bytes", env);
-        values.push(key + "=" + value);
+  let customPath: string | undefined;
+  if (!inheritEnv && typeof env === "object") {
+    for (const key in env) {
+      const raw = env[key];
+      if (raw !== undefined) {
+        const text = String(raw);
+        if (key.includes("\0"))
+          throw invalidArgValue(
+            "options.env['" + key + "']",
+            key,
+            "must be a string without null bytes",
+          );
+        if (text.includes("\0"))
+          throw invalidArgValue(
+            "options.env['" + key + "']",
+            text,
+            "must be a string without null bytes",
+          );
+        values.push(key + "=" + text);
+        if (key === "PATH") customPath = text;
       }
     }
-  const selected = task.options.stdio;
-  const fds = [0, 1, 2].map((index) =>
-    stdio(Array.isArray(selected) ? selected[index] : selected, index),
-  );
+  }
   const cwdValue = task.options.cwd;
   const cwd = cwdValue instanceof URL ? fileURLToPath(cwdValue) : cwdValue;
-  if (cwd !== undefined && typeof cwd !== "string")
-    throw invalidArgument("cwd", "a string", cwd);
+  if (cwd !== undefined) {
+    if (typeof cwd !== "string") throw invalidArgument("cwd", "a string", cwd);
+    if (cwd.includes("\0"))
+      throw invalidArgValue(
+        "options.cwd",
+        cwd,
+        "must be a string without null bytes",
+      );
+  }
+  let executable = task.program;
+  if (!inheritEnv && !executable.includes("/")) {
+    const resolved = resolveExecutableInPath(
+      executable,
+      customPath ?? "/usr/bin:/bin",
+      cwd,
+    );
+    if (resolved.error < 0) return [resolved.error];
+    executable = resolved.path;
+  }
   return launchProcess(
-    task.program,
-    [task.program, ...task.arguments].join("\0"),
+    executable,
+    [task.argv0, ...task.arguments].join("\0"),
     values.join("\0"),
-    env === undefined,
+    inheritEnv,
     cwd ?? "",
     fds.join(","),
+    task.options.detached === true,
   )
     .split(",")
     .map((value) => Number(value));
 }
-function failure(task: Request, status: number, name = "spawn"): Error {
-  const path: PathArgument = { text: task.command, bytes: new Uint8Array(0) };
-  return Object.assign(systemError(status, name, path), {
-    spawnargs: task.args,
+
+function errnoCode(status: number): string {
+  const num = -status;
+  const darwin = isDarwinTarget();
+  switch (num) {
+    case 1:
+      return "EPERM";
+    case 2:
+      return "ENOENT";
+    case 3:
+      return "ESRCH";
+    case 4:
+      return "EINTR";
+    case 5:
+      return "EIO";
+    case 6:
+      return "ENXIO";
+    case 7:
+      return "E2BIG";
+    case 8:
+      return "ENOEXEC";
+    case 9:
+      return "EBADF";
+    case 12:
+      return "ENOMEM";
+    case 13:
+      return "EACCES";
+    case 14:
+      return "EFAULT";
+    case 16:
+      return "EBUSY";
+    case 17:
+      return "EEXIST";
+    case 18:
+      return "EXDEV";
+    case 19:
+      return "ENODEV";
+    case 20:
+      return "ENOTDIR";
+    case 21:
+      return "EISDIR";
+    case 22:
+      return "EINVAL";
+    case 23:
+      return "ENFILE";
+    case 24:
+      return "EMFILE";
+    case 26:
+      return "ETXTBSY";
+    case 32:
+      return "EPIPE";
+    default:
+      if (num === (darwin ? 35 : 11)) return "EAGAIN";
+      if (num === (darwin ? 63 : 36)) return "ENAMETOOLONG";
+      if (num === (darwin ? 62 : 40)) return "ELOOP";
+      if (num === (darwin ? 78 : 38)) return "ENOSYS";
+      if (num === (darwin ? 60 : 110)) return "ETIMEDOUT";
+      if (num === (darwin ? 55 : 105)) return "ENOBUFS";
+      return systemError(status, "spawn").code;
+  }
+}
+
+function errnoForCode(code: "ETIMEDOUT" | "ENOBUFS"): number {
+  const darwin = isDarwinTarget();
+  if (code === "ETIMEDOUT") return darwin ? -60 : -110;
+  return darwin ? -55 : -105;
+}
+
+function failure(
+  task: Request,
+  status: number,
+  name: "spawn" | "spawnSync" | "waitpid" = "spawn",
+): Error {
+  const code = errnoCode(status);
+  const syscall = name === "waitpid" ? "waitpid" : name + " " + task.program;
+  return Object.assign(new Error(syscall + " " + code), {
+    errno: status,
+    code,
+    syscall,
+    path: task.program,
+    spawnargs: [...task.arguments],
   });
 }
-function signum(signal: number | string | undefined): number {
+
+function spawnCodeFailure(
+  task: Request,
+  code: "ETIMEDOUT" | "ENOBUFS",
+  name: "spawn" | "spawnSync" = "spawnSync",
+): Error {
+  const errno = errnoForCode(code);
+  const syscall = name + " " + task.program;
+  return Object.assign(new Error(syscall + " " + code), {
+    errno,
+    code,
+    syscall,
+    path: task.program,
+    spawnargs: [...task.arguments],
+  });
+}
+
+function signum(signal: unknown, allowZero = false): number {
   if (signal === undefined) return processSignal("SIGTERM");
-  if (
-    typeof signal === "number" &&
-    Number.isInteger(signal) &&
-    signal >= 0 &&
-    signal <= 64
-  )
-    return signal;
+  if (typeof signal === "number") {
+    if (allowZero && signal === 0) return 0;
+    if (
+      Number.isInteger(signal) &&
+      signal > 0 &&
+      processSignalName(signal) !== ""
+    )
+      return signal;
+    throw unknownSignal(signal);
+  }
   if (typeof signal === "string") {
     const result = processSignal(signal.toUpperCase());
-    if (result >= 0) return result;
+    if (result > 0) return result;
+    throw unknownSignal(signal);
   }
-  throw invalidArgument("signal", "a valid signal", signal);
+  throw unknownSignal(signal);
 }
+
+function killSignalOption(signal: unknown): number {
+  if (signal === undefined || signal === null) return processSignal("SIGTERM");
+  if (typeof signal !== "string" && typeof signal !== "number")
+    throw invalidProperty(
+      "options.killSignal",
+      "one of type string or number",
+      signal,
+    );
+  return signum(signal, false);
+}
+
 function signalName(signal: number): string {
-  for (const name of [
-    "SIGHUP",
-    "SIGINT",
-    "SIGKILL",
-    "SIGTERM",
-    "SIGSTOP",
-    "SIGCONT",
-  ])
-    if (processSignal(name) === signal) return name;
-  return "SIG" + String(signal);
+  const name = processSignalName(signal);
+  return name !== "" ? name : "SIG" + String(signal);
 }
 function readStatus(data: Uint8Array): {
   code: number | null;
@@ -194,6 +509,21 @@ function wouldBlock(result: number): boolean {
 }
 function closeFd(fd: number): void {
   if (fd >= 0) call("close", fd);
+}
+function writeAllFd(fd: number, bytes: Uint8Array): void {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const count = call("write", fd, bytes.subarray(offset), -1);
+    if (count > 0) {
+      offset += count;
+    } else if (count === -c("EINTR")) {
+      continue;
+    } else if (count === -c("EAGAIN")) {
+      pollProcess(fd, true, 50);
+    } else {
+      break;
+    }
+  }
 }
 function encode(bytes: Buffer, encoding: string | undefined): Buffer | string {
   return encoding === undefined || encoding === "buffer"
@@ -229,45 +559,62 @@ export interface SpawnSyncResult {
   pid: number;
   status: number | null;
   signal: string | null;
-  output: (Buffer | string | null)[];
-  stdout: Buffer | string | null;
-  stderr: Buffer | string | null;
+  output: (Buffer | string | null)[] | null;
+  stdout: Buffer | string | null | undefined;
+  stderr: Buffer | string | null | undefined;
   error?: Error;
 }
 
-function synchronous(task: Request): SpawnSyncResult {
+function synchronous(task: Request, inheritStderr = false): SpawnSyncResult {
   const input = inputBytes(task.options.input);
-  const killSignal = signum(task.options.killSignal);
+  const killSignal = killSignalOption(task.options.killSignal);
+  const fds = normalizeStdio(task.options.stdio);
   const limit = task.options.maxBuffer ?? 1048576;
   const time = task.options.timeout ?? 0;
-  const launched = start(task);
+  const launched = start(task, fds);
   const pid = launched[0] ?? -1;
   if (pid < 0)
     return {
       pid: 0,
+      output: null,
+      stdout: undefined,
+      stderr: undefined,
       status: null,
       signal: null,
-      output: [],
-      stdout: null,
-      stderr: null,
       error: failure(task, pid, "spawnSync"),
     };
-  let writer = launched[1] ?? -1,
-    out = launched[2] ?? -1,
-    err = launched[3] ?? -1;
-  const outChunks: Uint8Array[] = [],
-    errChunks: Uint8Array[] = [];
-  let outSize = 0,
-    errSize = 0,
-    written = 0;
+  let writer = launched[1] ?? -1;
+  const readerCount = Math.max(2, fds.length - 1);
+  const activeReaders: number[] = [];
+  const initialReaders: number[] = [];
+  const readerChunks: Uint8Array[][] = [];
+  const readerSizes: number[] = [];
+  for (let i = 0; i < readerCount; i++) {
+    const fd = launched[i + 2] ?? -1;
+    activeReaders.push(fd);
+    initialReaders.push(fd);
+    readerChunks.push([]);
+    readerSizes.push(0);
+  }
+  let written = 0;
   const status = new Uint8Array(4);
   const readBuf = new Uint8Array(65536);
   const pollBuf = new Uint8Array(pollBufferSize());
   const end = Date.now() + time;
   let reaped = false;
   let error: Error | undefined;
+  const hasOpenReader = (): boolean => {
+    for (let i = 0; i < activeReaders.length; i++)
+      if ((activeReaders[i] ?? -1) >= 0) return true;
+    return false;
+  };
+  const exceededBuffer = (): boolean => {
+    for (let i = 0; i < readerSizes.length; i++)
+      if ((readerSizes[i] ?? 0) > limit) return true;
+    return false;
+  };
   try {
-    while (!reaped || writer >= 0 || out >= 0 || err >= 0) {
+    while (!reaped || writer >= 0 || hasOpenReader()) {
       let activity = false;
       if (!reaped) {
         const ready = waitProcess(pid, status, true);
@@ -295,54 +642,52 @@ function synchronous(task: Request): SpawnSyncResult {
           activity = true;
         }
       }
-      if (out >= 0) {
-        const count = drainSyncFd(out, readBuf, outChunks, outSize, limit);
+      for (let i = 0; i < activeReaders.length; i++) {
+        const fd = activeReaders[i] ?? -1;
+        if (fd < 0) continue;
+        const chunks = readerChunks[i];
+        const prev = readerSizes[i] ?? 0;
+        if (chunks === undefined) continue;
+        const count = drainSyncFd(fd, readBuf, chunks, prev, limit);
         if (count < 0) {
-          outSize = -count - 1;
-          closeFd(out);
-          out = -1;
+          readerSizes[i] = -count - 1;
+          closeFd(fd);
+          activeReaders[i] = -1;
           activity = true;
-        } else if (count !== outSize) {
-          outSize = count;
-          activity = true;
-        }
-      }
-      if (err >= 0) {
-        const count = drainSyncFd(err, readBuf, errChunks, errSize, limit);
-        if (count < 0) {
-          errSize = -count - 1;
-          closeFd(err);
-          err = -1;
-          activity = true;
-        } else if (count !== errSize) {
-          errSize = count;
+        } else if (count !== prev) {
+          readerSizes[i] = count;
           activity = true;
         }
       }
       if (
         error === undefined &&
-        ((time > 0 && Date.now() >= end && !reaped) ||
-          outSize > limit ||
-          errSize > limit)
+        ((time > 0 && Date.now() >= end && !reaped) || exceededBuffer())
       ) {
-        const code =
-          outSize > limit || errSize > limit ? "ENOBUFS" : "ETIMEDOUT";
-        error = Object.assign(
-          new Error("spawnSync " + task.command + " " + code),
-          { code, syscall: "spawnSync", path: task.command },
-        );
+        const code = exceededBuffer() ? "ENOBUFS" : "ETIMEDOUT";
+        error = spawnCodeFailure(task, code, "spawnSync");
         if (!reaped) signalProcess(pid, killSignal);
         closeFd(writer);
         writer = -1;
-        closeFd(out);
-        out = -1;
-        closeFd(err);
-        err = -1;
+        for (let i = 0; i < activeReaders.length; i++) {
+          closeFd(activeReaders[i] ?? -1);
+          activeReaders[i] = -1;
+        }
       }
-      if (!activity && (!reaped || writer >= 0 || out >= 0 || err >= 0)) {
-        if (writer >= 0 || out >= 0 || err >= 0) {
+      const openReader = hasOpenReader();
+      if (!activity && (!reaped || writer >= 0 || openReader)) {
+        if (writer >= 0 || openReader) {
           const waitMs = time > 0 ? Math.max(1, end - Date.now()) : -1;
-          pollProcessSet(pollBuf, writer, out, err, waitMs);
+          if (activeReaders.length === 2) {
+            pollProcessSet(
+              pollBuf,
+              writer,
+              activeReaders[0] ?? -1,
+              activeReaders[1] ?? -1,
+              waitMs,
+            );
+          } else {
+            pollProcessExtra(writer, activeReaders.join(","), waitMs);
+          }
         } else if (!reaped) {
           if (time === 0) {
             const waited = waitProcess(pid, status, false);
@@ -357,29 +702,41 @@ function synchronous(task: Request): SpawnSyncResult {
     }
   } finally {
     closeFd(writer);
-    closeFd(out);
-    closeFd(err);
+    for (let i = 0; i < activeReaders.length; i++)
+      closeFd(activeReaders[i] ?? -1);
     if (!reaped) {
       signalProcess(pid, processSignal("SIGKILL"));
       waitProcess(pid, status, false);
     }
   }
   const code = readStatus(status);
-  const stdout =
-    (launched[2] ?? -1) < 0
-      ? null
-      : encode(Buffer.concat(outChunks), task.options.encoding);
-  const stderr =
-    (launched[3] ?? -1) < 0
-      ? null
-      : encode(Buffer.concat(errChunks), task.options.encoding);
+  const rawOutputs: (Buffer | null)[] = [];
+  for (let i = 0; i < initialReaders.length; i++) {
+    const fd = initialReaders[i] ?? -1;
+    const chunks = readerChunks[i];
+    rawOutputs.push(
+      fd < 0 || chunks === undefined ? null : Buffer.concat(chunks),
+    );
+  }
+  const rawStderr = rawOutputs[1] ?? null;
+  if (inheritStderr && rawStderr !== null && rawStderr.length > 0)
+    writeAllFd(2, rawStderr);
+  const encodedOutputs: (Buffer | string | null)[] = [null];
+  for (let i = 0; i < rawOutputs.length; i++) {
+    const buf = rawOutputs[i] ?? null;
+    encodedOutputs.push(
+      buf === null ? null : encode(buf, task.options.encoding),
+    );
+  }
+  const stdout = encodedOutputs[1] ?? null;
+  const stderr = encodedOutputs[2] ?? null;
   return {
     pid,
     status: code.code,
     signal: code.signal,
     stdout,
     stderr,
-    output: [null, stdout, stderr],
+    output: encodedOutputs,
     ...(error === undefined ? {} : { error }),
   };
 }
@@ -392,7 +749,7 @@ export function spawnSync(
   return synchronous(request(command, args, options));
 }
 function syncOutput(task: Request): Buffer | string | null {
-  const result = synchronous(task);
+  const result = synchronous(task, task.options.stdio === undefined);
   if (result.error !== undefined || result.status !== 0) {
     const error =
       result.error ??
@@ -404,7 +761,7 @@ function syncOutput(task: Request): Buffer | string | null {
       );
     throw Object.assign(error, result);
   }
-  return result.stdout;
+  return result.stdout ?? null;
 }
 export function execFileSync(
   command: string,
@@ -430,6 +787,9 @@ class OutputPipe extends Readable<Buffer> {
   #eof = false;
   constructor(descriptor: number) {
     super();
+    this.#descriptor = descriptor;
+  }
+  attach(descriptor: number): void {
     this.#descriptor = descriptor;
   }
   override _read(_size: number): void {
@@ -519,6 +879,9 @@ class InputPipe extends Writable {
     super();
     this.#descriptor = descriptor;
   }
+  attach(descriptor: number): void {
+    this.#descriptor = descriptor;
+  }
   override _write(chunk: unknown, _encoding: string, done: Completion): void {
     if (!(chunk instanceof Uint8Array)) {
       done(new TypeError("Expected bytes"));
@@ -587,9 +950,13 @@ export class ChildProcess extends EventEmitter {
   exitCode: number | null = null;
   signalCode: string | null = null;
   killed = false;
+  connected = false;
+  spawnfile = "";
+  spawnargs: string[] = [];
   stdin: Writable | null = null;
   stdout: Readable<Buffer> | null = null;
   stderr: Readable<Buffer> | null = null;
+  stdio: (Writable | Readable<Buffer> | null)[] = [null, null, null];
   #exitWatch: Watch | undefined = undefined;
   #fallbackTimer: TintTimerHandle | undefined = undefined;
   #timeoutTimer: TintTimerHandle | undefined = undefined;
@@ -605,14 +972,34 @@ export class ChildProcess extends EventEmitter {
     if (signal !== undefined && !(signal instanceof AbortSignal))
       throw invalidArgument("options.signal", "an AbortSignal", signal);
     const timeout = task.options.timeout ?? 0;
-    const killSignal = signum(task.options.killSignal);
-    const values = start(task);
+    const killSignal = killSignalOption(task.options.killSignal);
+    const fds = normalizeStdio(task.options.stdio);
+    this.spawnfile = task.program;
+    this.spawnargs = [task.argv0, ...task.arguments];
+    this.connected = false;
+    const streams: (InputPipe | OutputPipe | null)[] = [];
+    for (let i = 0; i < fds.length; i++) {
+      if (fds[i] === -1) {
+        streams.push(i === 0 ? new InputPipe(-1) : new OutputPipe(-1));
+      } else {
+        streams.push(null);
+      }
+    }
+    this.stdio = streams;
+    const s0 = streams[0] ?? null;
+    const s1 = streams[1] ?? null;
+    const s2 = streams[2] ?? null;
+    this.stdin = s0 instanceof InputPipe ? s0 : null;
+    this.stdout = s1 instanceof OutputPipe ? s1 : null;
+    this.stderr = s2 instanceof OutputPipe ? s2 : null;
+    const values = start(task, fds);
     const pid = values[0] ?? -1;
     if (pid < 0) {
       setTimeout(() => {
         try {
-          this.emit("error", failure(task, pid));
+          this.emit("error", failure(task, pid, "spawn"));
         } finally {
+          for (const stream of streams) stream?.destroy();
           this.#settled = true;
           this.exitCode = pid;
           this.#finish();
@@ -621,14 +1008,11 @@ export class ChildProcess extends EventEmitter {
       return;
     }
     this.pid = pid;
-    const stdin = values[1] ?? -1,
-      stdout = values[2] ?? -1,
-      stderr = values[3] ?? -1;
-    if (stdin >= 0) this.stdin = new InputPipe(stdin);
-    if (stdout >= 0) this.stdout = new OutputPipe(stdout);
-    if (stderr >= 0) this.stderr = new OutputPipe(stderr);
-    for (const stream of [this.stdin, this.stdout, this.stderr]) {
-      if (stream === null) continue;
+    for (let i = 0; i < streams.length; i++) {
+      const stream = streams[i];
+      const descriptor = values[i + 1] ?? -1;
+      if (stream === null || stream === undefined) continue;
+      if (descriptor >= 0) stream.attach(descriptor);
       this.#pipes++;
       stream.once("close", () => {
         this.#pipes--;
@@ -669,8 +1053,10 @@ export class ChildProcess extends EventEmitter {
         this.emit("exit", exit.code, exit.signal);
       } else this.emit("error", failure(task, result, "waitpid"));
       this.stdin?.destroy();
-      if (this.stdout instanceof OutputPipe) this.stdout.drainUnconsumed();
-      if (this.stderr instanceof OutputPipe) this.stderr.drainUnconsumed();
+      for (let i = 1; i < streams.length; i++) {
+        const stream = streams[i];
+        if (stream instanceof OutputPipe) stream.drainUnconsumed();
+      }
       this.#finish();
     };
     if (timeout > 0) {
@@ -704,7 +1090,7 @@ export class ChildProcess extends EventEmitter {
     }
   }
   kill(signal?: string | number): boolean {
-    const number = signum(signal);
+    const number = signum(signal, true);
     if (this.pid === undefined || this.#settled) return false;
     const status = signalProcess(this.pid, number);
     if (status < 0) return false;
@@ -715,18 +1101,20 @@ export class ChildProcess extends EventEmitter {
     this.#referenced = true;
     this.#exitWatch?.ref();
     this.#fallbackTimer?.ref();
-    if (this.stdin instanceof InputPipe) this.stdin.setReferenced(true);
-    if (this.stdout instanceof OutputPipe) this.stdout.setReferenced(true);
-    if (this.stderr instanceof OutputPipe) this.stderr.setReferenced(true);
+    for (const stream of this.stdio) {
+      if (stream instanceof InputPipe) stream.setReferenced(true);
+      else if (stream instanceof OutputPipe) stream.setReferenced(true);
+    }
     return this;
   }
   unref(): ChildProcess {
     this.#referenced = false;
     this.#exitWatch?.unref();
     this.#fallbackTimer?.unref();
-    if (this.stdin instanceof InputPipe) this.stdin.setReferenced(false);
-    if (this.stdout instanceof OutputPipe) this.stdout.setReferenced(false);
-    if (this.stderr instanceof OutputPipe) this.stderr.setReferenced(false);
+    for (const stream of this.stdio) {
+      if (stream instanceof InputPipe) stream.setReferenced(false);
+      else if (stream instanceof OutputPipe) stream.setReferenced(false);
+    }
     return this;
   }
   [Symbol.dispose](): void {
@@ -748,6 +1136,7 @@ type ExecCallback = (
 ) => void;
 function execute(task: Request, callback?: ExecCallback): ChildProcess {
   const child = new ChildProcess(task);
+  const cmd = [task.command, ...task.args].join(" ");
   const output: Uint8Array[] = [],
     errors: Uint8Array[] = [];
   let failed: Error | undefined,
@@ -762,7 +1151,7 @@ function execute(task: Request, callback?: ExecCallback): ChildProcess {
     if (outSize > limit && failed === undefined) {
       failed = Object.assign(
         new RangeError("stdout maxBuffer length exceeded"),
-        { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" },
+        { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", cmd },
       );
       child.kill(task.options.killSignal);
     }
@@ -774,7 +1163,7 @@ function execute(task: Request, callback?: ExecCallback): ChildProcess {
     if (errSize > limit && failed === undefined) {
       failed = Object.assign(
         new RangeError("stderr maxBuffer length exceeded"),
-        { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" },
+        { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", cmd },
       );
       child.kill(task.options.killSignal);
     }
@@ -785,20 +1174,19 @@ function execute(task: Request, callback?: ExecCallback): ChildProcess {
   child.once("close", () => {
     const stdout = encode(Buffer.concat(output), encoding),
       stderr = encode(Buffer.concat(errors), encoding);
-    if (failed === undefined && child.exitCode !== 0)
+    if (failed === undefined && child.exitCode !== 0) {
       failed = Object.assign(
-        new Error(
-          "Command failed: " +
-            [task.command, ...task.args].join(" ") +
-            "\n" +
-            String(stderr),
-        ),
+        new Error("Command failed: " + cmd + "\n" + String(stderr)),
         {
           code: child.exitCode,
-          signal: child.signalCode,
           killed: child.killed,
+          signal: child.signalCode,
+          cmd,
         },
       );
+    } else if (failed !== undefined && !("cmd" in failed)) {
+      Object.assign(failed, { cmd });
+    }
     callback?.(failed ?? null, stdout, stderr);
   });
   return child;
