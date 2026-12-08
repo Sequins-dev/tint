@@ -8,14 +8,7 @@ import {
   outOfRange,
 } from "./coded-errors.ts";
 import { EventEmitter, addAbortListener } from "./events.ts";
-import {
-  c,
-  call,
-  constants,
-  pathArgument,
-  posixWord,
-  systemError,
-} from "./fs-common.ts";
+import { c, call, constants, pathArgument, systemError } from "./fs-common.ts";
 import {
   isDarwinTarget,
   launchProcess,
@@ -264,6 +257,8 @@ function resolveExecutableInPath(
   const dirs = searchPath.split(":");
   const statBuf = new Uint8Array(c("TINT_STAT_SIZEOF"));
   const statView = new DataView(statBuf.buffer);
+  const modeOffset = c("TINT_STAT_MODE");
+  const modeWidth = c("TINT_STAT_MODE_WIDTH");
   let lastErrno = -c("ENOENT");
   for (let i = 0; i < dirs.length; i++) {
     const rawDir = dirs[i];
@@ -276,7 +271,12 @@ function resolveExecutableInPath(
     const pathBytes = pathArgument(candidate).bytes;
     const st = call("stat", pathBytes, statBuf);
     if (st === 0) {
-      const mode = Number(posixWord(statView, "STAT", "MODE"));
+      const mode =
+        modeWidth === 2
+          ? statView.getUint16(modeOffset, true)
+          : modeWidth === 4
+            ? statView.getUint32(modeOffset, true)
+            : Number(statView.getBigUint64(modeOffset, true));
       if ((mode & constants.S_IFMT) !== constants.S_IFDIR) {
         if (call("access", pathBytes, constants.X_OK) === 0)
           return { path: candidate, error: 0 };
