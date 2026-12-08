@@ -1121,22 +1121,61 @@ function prepareProgramSpecRequest(
     }
   }
   const cryptoHostModule = "packages/native-runtime/src/node/crypto-host.ts";
-  const usesBlockingJobs =
+  const cryptoStreamsModule =
+    "packages/native-runtime/src/node/crypto-streams.ts";
+  const zlibPublicModule = "packages/native-runtime/src/node/zlib-public.ts";
+  const webNetworkModule = "packages/native-runtime/src/node/web-network.ts";
+  const syntheticModules = general?.syntheticModules ?? [];
+  const networkPrelude = general?.globalPreludes?.find(
+    (prelude) => prelude !== undefined && prelude.module === webNetworkModule,
+  );
+  let usesBlockingJobs =
     generalSpec?.nodeCrypto === true ||
     (eventLoop &&
       spec.threaded !== false &&
-      (allLocalDependencies.includes(
-        "packages/native-runtime/src/node/crypto-streams.ts",
-      ) ||
-        allLocalDependencies.includes(
-          "packages/native-runtime/src/node/zlib-public.ts",
-        ) ||
+      (allLocalDependencies.includes(cryptoStreamsModule) ||
+        allLocalDependencies.includes(zlibPublicModule) ||
         allLocalDependencies.includes(
           "packages/native-runtime/src/node/web-fetch.ts",
         ) ||
         allLocalDependencies.includes(
           "packages/native-runtime/src/node/web-socket.ts",
-        )));
+        ) ||
+        allLocalDependencies.includes(webNetworkModule) ||
+        (networkPrelude !== undefined &&
+          localModules.some(
+            (mod) => mod !== undefined && networkPrelude.neededBy(mod),
+          ))));
+  // Check transitive workspace dependencies of application modules only
+  // (excluding general.runtimeModules so unrequested globalPreludes like
+  // web-network.ts do not falsely enable threaded startup).
+  if (!usesBlockingJobs && eventLoop && spec.threaded !== false) {
+    const appWorkspaceRoots: string[] = [];
+    if (!localModuleIds.has(entry)) appWorkspaceRoots.push(entry);
+    for (const depId of allLocalDependencies) {
+      if (
+        depId !== undefined &&
+        !localModuleIds.has(depId) &&
+        !syntheticModules.includes(depId) &&
+        !appWorkspaceRoots.includes(depId)
+      )
+        appWorkspaceRoots.push(depId);
+    }
+    if (appWorkspaceRoots.length > 0) {
+      const appGraph = loadSourceGraphLoader(
+        workspace.inputs,
+        workspace.mappings,
+        appWorkspaceRoots,
+      );
+      if (
+        appGraph.ok &&
+        (appGraph.value.ids.includes(cryptoStreamsModule) ||
+          appGraph.value.ids.includes(zlibPublicModule))
+      ) {
+        usesBlockingJobs = true;
+      }
+    }
+  }
   if (usesBlockingJobs) {
     pushRoot(cryptoSharedModule);
     pushRoot(cryptoHostModule);
@@ -1166,7 +1205,6 @@ function prepareProgramSpecRequest(
     if (binding !== undefined && !localModuleIds.has(binding.module))
       pushRoot(binding.module);
   }
-  const syntheticModules = general?.syntheticModules ?? [];
   for (const depId of allLocalDependencies) {
     if (
       depId !== undefined &&
@@ -1384,6 +1422,7 @@ function prepareProgramSpecRequest(
   // of FFI runtime retention.
   const hasExplicitSharedBlocks =
     generalSpec?.nodeWorkers !== undefined ||
+    usesBlockingJobs ||
     allLocalDependencies.includes(sharedBlocksModule) ||
     spec.runtimes.some(
       (rt) => rt !== undefined && rt.module === sharedBlocksModule,

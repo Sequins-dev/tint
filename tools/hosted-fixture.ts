@@ -973,7 +973,11 @@ function buildHostedFixture(
         ...(options.optimization === undefined
           ? {}
           : { optimization: options.optimization }),
-        threaded: options.threaded ?? options.nodeCrypto !== undefined,
+        ...(options.threaded !== undefined
+          ? { threaded: options.threaded }
+          : options.nodeCrypto !== undefined
+            ? { threaded: true }
+            : {}),
         nodeWorkerLibrary: options.nodeWorkerLibrary === true,
         threadExitPipe: options.threadExitPipe ?? false,
         allowDebugger: true,
@@ -996,13 +1000,11 @@ function buildHostedFixture(
         managedBytes: options.managedBytes,
         allocationCapacity: options.allocationCapacity,
         rootCapacity: options.rootCapacity ?? 4096,
-        stackBytes:
-          options.stackBytes ??
-          (options.nodeCrypto !== undefined
-            ? nodeIsolateStackBytes
-            : fixtureTarget.arch === "x86_64"
-              ? 4194304
-              : 1048576),
+        ...(options.stackBytes !== undefined
+          ? { stackBytes: options.stackBytes }
+          : options.nodeCrypto !== undefined
+            ? { stackBytes: nodeIsolateStackBytes }
+            : {}),
         general: generalDisabled
           ? null
           : {
@@ -1220,7 +1222,15 @@ function buildHostedFixture(
           target === foreignRuntimeModules.index,
       ));
 
-  const usesBlockingJobs =
+  const networkPrelude = general?.globalPreludes?.find(
+    (prelude) =>
+      prelude.module === "packages/native-runtime/src/node/web-network.ts",
+  );
+  const localAppModules = [
+    ...fixtureGenerated,
+    ...(original === undefined ? [] : [original]),
+  ];
+  let usesBlockingJobs =
     options.nodeCrypto !== undefined ||
     (eventLoop &&
       options.threaded !== false &&
@@ -1236,7 +1246,32 @@ function buildHostedFixture(
         allFixtureDependencies.includes(
           "packages/native-runtime/src/node/web-socket.ts",
         ) ||
-        /\b(?:fetch|WebSocket)\b/.test(text)));
+        allFixtureDependencies.includes(
+          "packages/native-runtime/src/node/web-network.ts",
+        ) ||
+        (networkPrelude !== undefined && localAppModules.length > 0
+          ? localAppModules.some((mod) => networkPrelude.neededBy(mod))
+          : /\b(?:fetch|Headers|Request|Response|FormData|Blob|File|WebSocket|EventSource|MessageEvent|CloseEvent)\b/.test(
+              text,
+            ))));
+  if (!usesBlockingJobs && eventLoop && options.threaded !== false) {
+    const appWorkspaceRoots = allFixtureDependencies.filter(
+      (id) =>
+        !localModuleIds.has(id) &&
+        general?.syntheticModules?.includes(id) !== true,
+    );
+    if (appWorkspaceRoots.length > 0) {
+      const appIds = workspaceModuleLoader(
+        appWorkspaceRoots,
+        foreign.snapshot,
+      ).ids;
+      if (
+        appIds.includes("packages/native-runtime/src/node/crypto-streams.ts") ||
+        appIds.includes("packages/native-runtime/src/node/zlib-public.ts")
+      )
+        usesBlockingJobs = true;
+    }
+  }
 
   const roots = [
     ...projectRoots(),
