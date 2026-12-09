@@ -489,7 +489,7 @@ test("URL, path, and util parity fixture matches Node", async () => {
         "--input-type=module",
         "-e",
         stripTypeScriptTypes(parityFixtureSource) +
-          "\nconst rc = run(true); if (rc !== 42) process.exit(rc);",
+          "\nconst rc = run(Number(process.versions.node.split('.')[0]) >= 26); if (rc !== 42) process.exit(rc);",
       ],
       { env: { ...process.env, TZ: "UTC" }, encoding: "utf8" },
     );
