@@ -1382,6 +1382,9 @@ export function resolveInterfaceTypes(
         inherited.add(property.name);
       }
     }
+    // Under ES2022 useDefineForClassFields, constructor parameter properties
+    // are defined before own declared fields (and after inherited base fields).
+    let parameterPropertyIndex = fields.length;
     const ownThisElements: {
       readonly name: string;
       readonly element: ClassElement;
@@ -1761,7 +1764,8 @@ export function resolveInterfaceTypes(
                   "INVALID_TYPE",
                   "duplicate class property: " + propName,
                 );
-              fields.push(fieldProp);
+              fields.splice(parameterPropertyIndex, 0, fieldProp);
+              parameterPropertyIndex++;
             }
             fulfillAbstract(propName, "field");
           }

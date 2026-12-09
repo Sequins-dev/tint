@@ -131,3 +131,12 @@ test("unsupported derived constructor return takes the general path", async () =
   assert.equal(expected, "70:true:false");
   await runTypedClassSuiteCase("inheritance-fallback");
 });
+
+test("parameter properties use ES2022 define semantics, key order, and frozen-prototype safety", async () => {
+  const expected = await expectedForTypedClassCase("parameter-properties");
+  assert.equal(
+    expected,
+    'own=true|value=5|log=|stamp={"name":"n","b":"bee","created":1}|frozenOwn=true|frozenVal=9|ro={"value":7,"tail":2}|ret=13:false',
+  );
+  await runTypedClassSuiteCase("parameter-properties");
+});

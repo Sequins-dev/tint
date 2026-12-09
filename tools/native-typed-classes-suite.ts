@@ -1949,7 +1949,62 @@ export type TypedClassCaseName =
   | "c3-static-expr"
   | "c3-gc"
   | "c3-fallback"
-  | "c3-brand-spread-edges";
+  | "c3-brand-spread-edges"
+  | "parameter-properties";
+
+const parameterPropertiesSemantics = `const log: string[] = [];
+class AccessorBase {
+  set x(v: number) { log.push("base-setter:" + String(v)); }
+  get x(): number { return -1; }
+}
+class DerivedOverride extends AccessorBase {
+  constructor(public override x: number) { super(); }
+}
+class Stamp {
+  created = 1;
+  constructor(public name: string, public b = "bee") {}
+}
+class FrozenBase {}
+Object.defineProperty(FrozenBase.prototype, "x", {
+  value: 1,
+  writable: false,
+  configurable: false,
+});
+Object.freeze(FrozenBase.prototype);
+class FrozenDerived extends FrozenBase {
+  constructor(public x: number) { super(); }
+}
+class ReadonlyBox {
+  tail = 2;
+  constructor(public readonly value: number) {}
+}
+class ReturnBase {
+  base = 1;
+}
+class ReturnDerived extends ReturnBase {
+  constructor(public x: number) {
+    super();
+    return { other: x + 10 } as unknown as ReturnDerived;
+  }
+}
+export function trace(): string {
+  const d = new DerivedOverride(5);
+  const s = new Stamp("n");
+  const f = new FrozenDerived(9);
+  const r = new ReadonlyBox(7);
+  const ret = new ReturnDerived(3) as unknown as { other: number; x?: number };
+  return [
+    "own=" + String(Object.prototype.hasOwnProperty.call(d, "x")),
+    "value=" + String(d.x),
+    "log=" + log.join(","),
+    "stamp=" + JSON.stringify(s),
+    "frozenOwn=" + String(Object.prototype.hasOwnProperty.call(f, "x")),
+    "frozenVal=" + String(f.x),
+    "ro=" + JSON.stringify(r),
+    "ret=" + String(ret.other) + ":" + String("x" in ret),
+  ].join("|");
+}
+`;
 
 interface CaseSpec {
   readonly name: TypedClassCaseName;
@@ -2102,6 +2157,12 @@ const caseSpecs: readonly CaseSpec[] = [
     kind: "fallback",
     source: dynamicHeritageFallback,
     expected: () => expectedTrace(dynamicHeritageFallback),
+  },
+  {
+    name: "parameter-properties",
+    kind: "fallback",
+    source: parameterPropertiesSemantics,
+    expected: () => expectedTranspiledTrace(parameterPropertiesSemantics),
   },
 ];
 

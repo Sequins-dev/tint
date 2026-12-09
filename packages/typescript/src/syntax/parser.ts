@@ -702,6 +702,8 @@ function parseSource(
       names = new Set<string>();
     let duplicate: Token | undefined;
     while (!at(")")) {
+      if (at("@"))
+        fail("parameter decorators are not supported", "UNSUPPORTED_SYNTAX");
       // Constructor parameter properties: `private readonly x: T`.
       let property = false,
         propReadonly = false;
@@ -712,7 +714,10 @@ function parseSource(
           at("protected") ||
           at("readonly") ||
           at("override")) &&
-        current(1).kind === "identifier" &&
+        (current(1).kind === "identifier" ||
+          at("{", 1) ||
+          at("[", 1) ||
+          at("...", 1)) &&
         !at(",", 1) &&
         !at(")", 1)
       ) {
@@ -722,8 +727,19 @@ function parseSource(
         property = true;
       }
       const rest = eat("...");
+      if (property && rest)
+        fail(
+          "A parameter property cannot be declared using a rest parameter.",
+          "SYNTAX_ERROR",
+        );
       if (at("{") || at("[")) {
         const token = current();
+        if (property)
+          fail(
+            "A parameter property may not be declared using a binding pattern.",
+            "SYNTAX_ERROR",
+            token,
+          );
         const pattern = variableBinding("var", true);
         if (
           pattern.kind !== "object-binding" &&
@@ -2386,7 +2402,8 @@ function parseSource(
       end: token.end,
     }));
     let insertion = 0;
-    if (derived)
+    if (derived) {
+      let foundSuper = false;
       for (let i = 0; i < body.statements.length; i++) {
         const statement = body.statements[i];
         if (statement === undefined || statement.kind !== "expression")
@@ -2394,9 +2411,17 @@ function parseSource(
         const call = statement.expression;
         if (call.kind === "call" && call.callee.kind === "super") {
           insertion = i + 1;
+          foundSuper = true;
           break;
         }
       }
+      if (!foundSuper)
+        fail(
+          "A 'super' call must be a root-level statement within a constructor of a derived class that contains initialized properties, parameter properties, or private identifiers.",
+          "SYNTAX_ERROR",
+          properties[0],
+        );
+    }
     const statements: Statement[] = [];
     for (let i = 0; i <= body.statements.length; i++) {
       if (i === insertion)

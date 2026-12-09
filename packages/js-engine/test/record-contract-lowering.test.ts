@@ -384,3 +384,95 @@ test("union contract schemas flatten nested union aliases like (A | B) | undefin
     "expected Node | undefined to flatten to a 3-member union [Leaf, Branch, undefined]",
   );
 });
+
+test("parameter properties lower as deferred ClassFields before declared fields", () => {
+  const parsed = parseModule(
+    createSourceTextView(`
+      class Stamp {
+        created = 1;
+        constructor(public name: string, readonly id = 2, private raw) {}
+      }
+      export function make() { return new Stamp("n", 3, 4); }
+    `),
+  );
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parsed.value, { typeExport: () => false }),
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  const pushedFields: {
+    name: string;
+    deferred: boolean;
+    contractOnly: boolean;
+    hasContract: boolean;
+    readonly: boolean;
+  }[] = [];
+  rewriteModule(lowered.value as Module, {
+    expression(node) {
+      if (
+        node.kind === "call" &&
+        node.callee.kind === "member" &&
+        node.callee.property === "push" &&
+        node.arguments.length === 1 &&
+        node.arguments[0]?.kind === "object"
+      ) {
+        const props = node.arguments[0].properties;
+        let name: string | undefined;
+        let deferred = false;
+        let contractOnly = false;
+        let hasContract = false;
+        let readonly = false;
+        for (const prop of props) {
+          if (prop === undefined || prop.kind === "spread") continue;
+          if (prop.name === "name" && prop.value.kind === "string")
+            name = prop.value.value;
+          else if (
+            prop.name === "deferred" &&
+            prop.value.kind === "boolean" &&
+            prop.value.value
+          )
+            deferred = true;
+          else if (
+            prop.name === "contractOnly" &&
+            prop.value.kind === "boolean" &&
+            prop.value.value
+          )
+            contractOnly = true;
+          else if (prop.name === "contract" || prop.name === "schema")
+            hasContract = true;
+          else if (
+            prop.name === "readonly" &&
+            prop.value.kind === "boolean" &&
+            prop.value.value
+          )
+            readonly = true;
+        }
+        if (name !== undefined)
+          pushedFields.push({
+            name,
+            deferred,
+            contractOnly,
+            hasContract,
+            readonly,
+          });
+      }
+      return node;
+    },
+  });
+  assert.deepEqual(
+    pushedFields.map((f) => f.name),
+    ["name", "id", "raw"],
+  );
+  for (const field of pushedFields) {
+    assert.equal(field.deferred, true, field.name);
+    assert.equal(field.contractOnly, false, field.name);
+  }
+  assert.equal(pushedFields[0]?.hasContract, true);
+  assert.equal(pushedFields[1]?.readonly, true);
+  assert.equal(pushedFields[2]?.hasContract, false);
+});
