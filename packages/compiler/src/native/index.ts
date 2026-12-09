@@ -5083,6 +5083,7 @@ function lowerProgramReferenceLists(
   const representation = program.ir.module,
     bindings = lists.bindings,
     origins = lists.origins;
+  if (bindings.length === 0) return;
   const aliasKeys: (string | undefined)[] = [];
   function aliasLayout(id: number): string {
     const cached = aliasKeys[id];
@@ -5134,15 +5135,36 @@ function lowerProgramReferenceLists(
     if (canonical !== undefined && canonical !== id)
       aliases.push({ function: id, canonical });
   }
+  const declinePrefix = "dense reference lists declined: ";
+  let declineReason: string | undefined;
+  const captureRemark = (entry: OptimizationRemark): void => {
+    if (entry.outcome === "missed" && entry.message.startsWith(declinePrefix))
+      declineReason = entry.message.slice(declinePrefix.length);
+    if (remark !== undefined) remark(entry);
+  };
   const loweredLists = lowerReferenceLists(
     representation,
     bindings,
     [program.initializer, program.invocation],
     referenceListWorkBudget(representation),
     aliases,
-    remark,
+    captureRemark,
   );
-  if (loweredLists === undefined) return;
+  if (loweredLists === undefined) {
+    recordPass(
+      {
+        phase: "scalar",
+        pass: "dense-reference-lists",
+        visited: 0,
+        rewritten: 0,
+        skipped: bindings.length,
+        fallbacks: 1,
+        ...(declineReason === undefined ? {} : { reason: declineReason }),
+      },
+      representation,
+    );
+    return;
+  }
   program.ir.module = loweredLists.module;
   recordPass(
     {

@@ -16,6 +16,7 @@ import {
 import { pathToFileURL } from "node:url";
 import { formatModule } from "./ir-dump/format.ts";
 import type { ModuleIR } from "@tint/ir/scalar";
+import type { PassEvent, PassStatistics } from "@tint/ir/optimization";
 import * as currentProject from "@tint/compiler/cli";
 import {
   createBuildObservation,
@@ -206,6 +207,28 @@ const request = createRequest();
 const observation = createBuildObservation(
   observabilityOptions(process.env, bootstrapArgv),
 );
+// The compiler's own self-build must apply dense-reference-lists so typed
+// `T[]` bindings stay dense vectors rather than silently falling back to the
+// sparse-list radix trie. Observing pass statistics alone leaves emitted bytes
+// identical.
+const requireDenseLists =
+  !jsLower &&
+  snapshot === undefined &&
+  observation.request.optimizationPassLimit === undefined &&
+  request.optimization !== "none";
+let denseListsPass: PassStatistics | undefined;
+const baseObserver = observation.request.optimizationObserver;
+const optimizationObserver = requireDenseLists
+  ? {
+      ...baseObserver,
+      ...(baseObserver === undefined ? { statisticsOnly: true } : {}),
+      pass(event: PassEvent): void {
+        if (event.statistics.pass === "dense-reference-lists")
+          denseListsPass = event.statistics;
+        baseObserver?.pass?.(event);
+      },
+    }
+  : baseObserver;
 // --operation-ranges writes <output>.operations.json (tools/op-cost).
 let operationRanges: readonly ImageOperationRange[] | undefined;
 // TINT_DUMP_IR=<substring> writes <output>.lowered.ir and <output>.optimized.ir
@@ -237,6 +260,7 @@ const built = buildMacOSProgram({
     : {}),
   debugDirectory: snapshot ?? sourceRoot,
   ...observation.request,
+  ...(optimizationObserver === undefined ? {} : { optimizationObserver }),
   ...(bootstrapArgv.includes("--operation-ranges")
     ? {
         onOperationRanges: (ranges: readonly ImageOperationRange[]) => {
@@ -255,6 +279,16 @@ const built = buildMacOSProgram({
 for (const [stage, text] of dumps)
   writeFileSync(output + "." + stage + ".ir", text);
 if (!built.ok) throw Error(JSON.stringify(built.error));
+if (
+  requireDenseLists &&
+  (denseListsPass === undefined ||
+    denseListsPass.rewritten <= 0 ||
+    (denseListsPass.fallbacks ?? 0) > 0)
+)
+  throw Error(
+    "compiler self-build declined dense-reference-lists: " +
+      JSON.stringify(denseListsPass ?? { missing: true }),
+  );
 mkdirSync(dirname(output), { recursive: true });
 observation.finish(output);
 writeNodeExecutable(output, built.value);

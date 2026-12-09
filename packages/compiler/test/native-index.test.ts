@@ -569,26 +569,42 @@ test("dense list representation requires a closed executable and private runtime
   assert.ok(
     compile(
       'import {createList,hasList} from "lists";interface Value {value:number}export function run():number{const values:Value[]=[{value:42}];const extra=createList<Value|undefined>(0);if(hasList<Value|undefined>(extra,0))return 0;const v=values[0];return v===undefined?0:v.value;}',
-    ).optimization.some((p) => p.pass === "dense-reference-lists"),
+    ).optimization.some(
+      (p) => p.pass === "dense-reference-lists" && p.rewritten > 0,
+    ),
     "explicit generic runtime specializations must be inventoried",
   );
+  const popDeclined = compile(
+    'import {createList,popList} from "lists";interface Value {value:number}export function run():number{const values:Value[]=[{value:42}];const extra=createList<Value|undefined>(0);popList<Value|undefined>(extra);return values.length;}',
+  ).optimization.find((p) => p.pass === "dense-reference-lists");
   assert.ok(
-    !compile(
-      'import {createList,popList} from "lists";interface Value {value:number}export function run():number{const values:Value[]=[{value:42}];const extra=createList<Value|undefined>(0);popList<Value|undefined>(extra);return values.length;}',
-    ).optimization.some((p) => p.pass === "dense-reference-lists"),
-    "unbound direct header mutations must decline",
+    popDeclined !== undefined &&
+      popDeclined.rewritten === 0 &&
+      (popDeclined.skipped ?? 0) > 0 &&
+      popDeclined.fallbacks === 1 &&
+      typeof popDeclined.reason === "string" &&
+      popDeclined.reason.length > 0,
+    "unbound direct header mutations must visibly decline",
   );
   const escaped =
     'import {createList} from "lists";interface Value {value:number}export function run():number{const values:Value[]=[{value:42}];const privateList=createList<Value|undefined>(0);if(privateList.root!==undefined)return 0;const v=values[0];if(v===undefined)return 0;return v.value;}';
+  const escapedDeclined = compile(escaped).optimization.find(
+    (p) => p.pass === "dense-reference-lists",
+  );
   assert.ok(
-    !compile(escaped).optimization.some(
-      (p) => p.pass === "dense-reference-lists",
-    ),
+    escapedDeclined !== undefined &&
+      escapedDeclined.rewritten === 0 &&
+      (escapedDeclined.skipped ?? 0) > 0 &&
+      escapedDeclined.fallbacks === 1 &&
+      typeof escapedDeclined.reason === "string" &&
+      escapedDeclined.reason.length > 0,
   );
   assert.ok(
     compile(
       'export function run():number{const values=["text"];return values.length;}',
-    ).optimization.some((p) => p.pass === "dense-reference-lists"),
+    ).optimization.some(
+      (p) => p.pass === "dense-reference-lists" && p.rewritten > 0,
+    ),
   );
   for (const [type, values] of [
     ["number|string", '42,"value"'],
