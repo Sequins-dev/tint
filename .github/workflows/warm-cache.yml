@@ -68,7 +68,6 @@ jobs:
       bootstrap-target: darwin-aarch64
       memory-slots: 2
       node-max-old-space-size: 5120
-      native-prebuild-runner: ubuntu-24.04-arm
       cross-compile-runner: ubuntu-24.04-arm
       cross-compile-arch: arm64
       cross-host-target: linux-aarch64

@@ -93,14 +93,13 @@ jobs:
       native-group: native
       native-shards: "[1]"
       native-shard-count: 1
-      native-prebuild-runner: ubuntu-24.04-arm
       cross-compile-runner: ubuntu-24.04-arm
       cross-compile-arch: arm64
       cross-host-target: linux-aarch64
       cross-host-compiler-id: linux-arm64
       cross-host-compiler-sha256: ${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
-      cross-build-shards: "[1, 2, 3, 4]"
-      cross-build-shard-count: 4
+      cross-build-shards: "[1, 2]"
+      cross-build-shard-count: 2
       run-crypto-conformance: true
       full: ${{ needs.static.outputs.full == 'true' }}
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
@@ -142,8 +141,8 @@ jobs:
       bootstrap-arch: arm64
       memory-slots: 3
       node-max-old-space-size: 6144
-      native-shards: "[1, 2, 3, 4]"
-      native-shard-count: 4
+      native-shards: "[1, 2]"
+      native-shard-count: 2
       native-prebuild-runner: ubuntu-24.04-arm
       run-portable-tests: true
       full: ${{ needs.static.outputs.full == 'true' }}

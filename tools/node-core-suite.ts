@@ -232,16 +232,15 @@ export async function run(): Promise<number> {
 }
 `;
 
-const cwd = JSON.stringify(process.cwd());
-
 export const m1p4PathSource = `
 import path, { posix, win32, sep, resolve } from "node:path";
 import p, { join } from "node:path/posix";
 import w, { normalize } from "node:path/win32";
-export function run(node26: boolean = true): number {
+import { argv as pathArgv, cwd as processCwd } from "node:process";
+export function run(node26: boolean = true, expectedCwd: string = processCwd()): number {
   if (path !== p || p !== posix || w !== win32 || sep !== "/") return 1;
   if (p.win32 !== w || w.posix !== p || join !== p.join || normalize !== w.normalize) return 2;
-  if (join("/a", "b", "../c/") !== "/a/c/" || resolve("foo", "bar") !== p.resolve() + "/foo/bar" || p.resolve() !== ${cwd}) return 3;
+  if (join("/a", "b", "../c/") !== "/a/c/" || resolve("foo", "bar") !== p.resolve() + "/foo/bar" || p.resolve() !== expectedCwd) return 3;
   if (w.join("C:/one", "..", "two/") !== "C:\\\\two\\\\") return 4;
   if (w.relative("C:/ONE/a", "c:/one/b") !== "..\\\\b") return 5;
   if (w.parse("//server/share/a.txt").root !== "//server/share/") return 6;
@@ -2666,11 +2665,12 @@ const coreCases: readonly {
     text:
       m1p4PathSource.replace("function run", "function checkPath") +
       m1p4UrlSource.replace("function run", "function checkURL") +
-      "\nexport function run(): number { const path = checkPath(); return path === 42 ? checkURL() : path; }",
+      "\nexport function run(): number { const path = checkPath(true, pathArgv[2] ?? processCwd()); return path === 42 ? checkURL() : path; }",
     deps: [
       ["node:path", runtime + "path.ts"],
       ["node:path/posix", runtime + "path-posix.ts"],
       ["node:path/win32", runtime + "path-win32.ts"],
+      ["node:process", runtime + "process.ts"],
       ["node:url", runtime + "url.ts"],
     ],
   },
@@ -3028,5 +3028,7 @@ export function runNodeCoreSuiteCase(caseName: NodeCoreSuiteCaseName): void {
   const binary = caseName.startsWith("m3")
     ? nodeM3SuiteImage()
     : nodeM1M2SuiteImage();
-  runNativeSuiteCase(binary, [caseName], { cleanup: true });
+  const args =
+    caseName === "m1p4-path-url" ? [caseName, process.cwd()] : [caseName];
+  runNativeSuiteCase(binary, args, { cleanup: true });
 }
