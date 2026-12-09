@@ -125,6 +125,7 @@ function writeVarint(bytes: Uint8Array, at: number, value: number): number {
 }
 const emptyBytes = new Uint8Array(0);
 const emptyPacket: NativeAgentPacket = { base: 0, byteLength: 0, segment: 0 };
+const initialScratchBytes = 256;
 
 interface MutableCloneSource extends WorkerCloneSource {
   bytes: Uint8Array;
@@ -133,6 +134,8 @@ interface SendState {
   target: NativeMessagePort | undefined;
   packet: NativeAgentPacket;
   packetBytes: number;
+  allocated: boolean;
+  scratch: boolean;
   moved: number;
   readonly moves: Move[];
   readonly grants: Grant[];
@@ -290,6 +293,22 @@ export function createNativeWorkerMessages(
       grow: (used, needed): void => {
         const activeTarget = state.target;
         if (activeTarget === undefined) throw "NATIVE_WORKER_PACKET_TARGET";
+        if (state.scratch || activeTarget.inspect() === undefined) {
+          const next = new Uint8Array(
+            Math.max(used + needed, sink.bytes.length * 2, initialScratchBytes),
+          );
+          next.set(sink.bytes.subarray(0, used));
+          if (state.allocated) {
+            const previous = state.packet;
+            state.packet = emptyPacket;
+            state.packetBytes = 0;
+            state.allocated = false;
+            activeTarget.release(previous);
+          }
+          state.scratch = true;
+          sink.bytes = next;
+          return;
+        }
         const larger = activeTarget.allocate(
           Math.max(used + needed, state.packetBytes * 2) -
             nativeAgentPacketHeader,
@@ -303,6 +322,7 @@ export function createNativeWorkerMessages(
         activeTarget.release(previous);
       },
       writeFloat64: (offset, value): void => {
+        if (state.scratch) return;
         if (
           packets.writeFloat64(
             state.packet.base,
@@ -314,6 +334,7 @@ export function createNativeWorkerMessages(
           throw "NATIVE_WORKER_PACKET_WRITE";
       },
       writeString: (offset, value): void => {
+        if (state.scratch) return;
         if (
           packets.writeString(
             state.packet.base,
@@ -398,6 +419,8 @@ export function createNativeWorkerMessages(
       target: undefined,
       packet: emptyPacket,
       packetBytes: 0,
+      allocated: false,
+      scratch: false,
       moved: 0,
       moves,
       grants,
@@ -512,11 +535,12 @@ export function createNativeWorkerMessages(
     } = active;
     active.target = target;
     active.moved = 0;
-    let allocated = false;
+    active.allocated = false;
+    active.scratch = false;
     let published = false;
     try {
+      const destination = target.inspect();
       if (transfer.length !== 0) {
-        const destination = target.inspect();
         for (let index = 0; index < transfer.length; index++) {
           const entry = transfer[index];
           const object = viewObjectValue(entry, realm.objectPrototype);
@@ -550,11 +574,16 @@ export function createNativeWorkerMessages(
           }
         }
       }
-      const initial = target.allocate(0);
-      active.packet = initial;
-      active.packetBytes = initial.byteLength;
-      allocated = true;
-      sink.bytes = packets.view(initial.base, initial.byteLength);
+      if (destination === undefined) {
+        active.scratch = true;
+        sink.bytes = new Uint8Array(initialScratchBytes);
+      } else {
+        const initial = target.allocate(0);
+        active.packet = initial;
+        active.packetBytes = initial.byteLength;
+        active.allocated = true;
+        sink.bytes = packets.view(initial.base, initial.byteLength);
+      }
       const table = serializeWorkerValue(
         value,
         realm,
@@ -586,60 +615,62 @@ export function createNativeWorkerMessages(
           }
         }
       }
-      let position: number;
-      if (grants.length === 0) {
-        if (table + 1 > sink.bytes.length) sink.grow(table, 1);
-        sink.bytes[table] = 0;
-        position = table + 1;
+      const commitMoves = moves.length === 0 ? undefined : active.commit;
+      if (active.scratch || target.inspect() === undefined) {
+        if (commitMoves !== undefined) commitMoves();
       } else {
-        // The grant table: at most 1 + 41 bytes per grant.
-        if (table + 10 + grants.length * 41 > sink.bytes.length)
-          sink.grow(table, 10 + grants.length * 41);
-        const bytes = sink.bytes;
-        position = writeVarint(bytes, table, grants.length);
-        for (let index = 0; index < grants.length; index++) {
-          const grant = grants[index];
-          if (grant === undefined) continue;
-          if (grant.kind === "a") {
-            bytes[position++] = grantBuffer;
-            position = writeVarint(bytes, position, grant.backing.address);
-            position = writeVarint(bytes, position, grant.backing.length);
-            position = writeVarint(bytes, position, grant.backing.maximum);
-            position = writeVarint(
-              bytes,
-              position,
-              grant.backing.resizable ? 1 : 0,
-            );
-          } else if (grant.kind === "p") {
-            bytes[position++] = grantPort;
-            position = writeVarint(bytes, position, grant.port.base);
-            position = writeVarint(bytes, position, grant.port.side);
-            position = writeVarint(bytes, position, grant.port.generation);
-          } else if (grant.kind === "s") {
-            bytes[position++] = grantShared;
-            position = writeVarint(bytes, position, grant.engineId);
-            position = writeVarint(bytes, position, grant.handle);
-          } else {
-            bytes[position++] = grantString;
-            position = writeVarint(bytes, position, grant.body);
+        let position: number;
+        if (grants.length === 0) {
+          if (table + 1 > sink.bytes.length) sink.grow(table, 1);
+          sink.bytes[table] = 0;
+          position = table + 1;
+        } else {
+          // The grant table: at most 1 + 41 bytes per grant.
+          if (table + 10 + grants.length * 41 > sink.bytes.length)
+            sink.grow(table, 10 + grants.length * 41);
+          const bytes = sink.bytes;
+          position = writeVarint(bytes, table, grants.length);
+          for (let index = 0; index < grants.length; index++) {
+            const grant = grants[index];
+            if (grant === undefined) continue;
+            if (grant.kind === "a") {
+              bytes[position++] = grantBuffer;
+              position = writeVarint(bytes, position, grant.backing.address);
+              position = writeVarint(bytes, position, grant.backing.length);
+              position = writeVarint(bytes, position, grant.backing.maximum);
+              position = writeVarint(
+                bytes,
+                position,
+                grant.backing.resizable ? 1 : 0,
+              );
+            } else if (grant.kind === "p") {
+              bytes[position++] = grantPort;
+              position = writeVarint(bytes, position, grant.port.base);
+              position = writeVarint(bytes, position, grant.port.side);
+              position = writeVarint(bytes, position, grant.port.generation);
+            } else if (grant.kind === "s") {
+              bytes[position++] = grantShared;
+              position = writeVarint(bytes, position, grant.engineId);
+              position = writeVarint(bytes, position, grant.handle);
+            } else {
+              bytes[position++] = grantString;
+              position = writeVarint(bytes, position, grant.body);
+            }
           }
         }
+        if (table > 4294967295) throw "NATIVE_WORKER_PACKET_LENGTH";
+        const bytes = sink.bytes;
+        const at = nativeAgentPacketHeader;
+        bytes[at] = table % 256;
+        bytes[at + 1] = Math.floor(table / 256) % 256;
+        bytes[at + 2] = Math.floor(table / 65536) % 256;
+        bytes[at + 3] = Math.floor(table / 16777216);
+        const used = position - nativeAgentPacketHeader;
+        published = target.send(active.packet, used, commitMoves);
       }
-      if (table > 4294967295) throw "NATIVE_WORKER_PACKET_LENGTH";
-      const bytes = sink.bytes;
-      const at = nativeAgentPacketHeader;
-      bytes[at] = table % 256;
-      bytes[at + 1] = Math.floor(table / 256) % 256;
-      bytes[at + 2] = Math.floor(table / 65536) % 256;
-      bytes[at + 3] = Math.floor(table / 16777216);
-      const used = position - nativeAgentPacketHeader;
-      const commitMoves = moves.length === 0 ? undefined : active.commit;
-      if (target.inspect() === undefined) {
-        if (commitMoves !== undefined) commitMoves();
-      } else published = target.send(active.packet, used, commitMoves);
     } finally {
       if (!published) {
-        if (allocated) target.release(active.packet);
+        if (active.allocated) target.release(active.packet);
         for (let index = 0; index < copies.length; index++) {
           const copy = copies[index];
           if (copy === undefined) throw "NATIVE_WORKER_CLONE_INDEX";
@@ -667,6 +698,8 @@ export function createNativeWorkerMessages(
       if (indices.size !== 0) indices.clear();
       if (blockGrants.size !== 0) blockGrants.clear();
       active.moved = 0;
+      active.allocated = false;
+      active.scratch = false;
       active.target = undefined;
       active.packet = emptyPacket;
       active.packetBytes = 0;

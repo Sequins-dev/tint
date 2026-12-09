@@ -4,12 +4,15 @@ import {
   Worker,
   isMainThread,
   parentPort,
+  receiveMessageOnPort,
   resourceLimits,
   threadId,
   workerData,
 } from "node:worker_threads";
 
-if (!isMainThread && workerData.mode === "notify") {
+if (!isMainThread && workerData.mode === "noop") {
+  parentPort.close();
+} else if (!isMainThread && workerData.mode === "notify") {
   const words = new Int32Array(workerData.shared);
   Atomics.wait(words, 1, 0, 5000);
   Atomics.store(words, 2, Atomics.notify(words, 0, 1));
@@ -301,6 +304,145 @@ async function verifyOutOfMemory(filename) {
   }
 }
 
+async function verifyClosedPosts(filename) {
+  // 1. Both ends closed: no fault, getters run once, transfers detach/close,
+  // invalid payloads/transfers still throw DataCloneError, control ops no-op.
+  {
+    const { port1, port2 } = new MessageChannel();
+    port1.close();
+    port2.close();
+    port1.postMessage("after-both-closed");
+    let gets = 0;
+    const buf = new ArrayBuffer(16);
+    const { port1: tp1, port2: tp2 } = new MessageChannel();
+    tp2.ref();
+    const tp2Closed = once(tp2, "close");
+    try {
+      port1.postMessage(
+        {
+          get exposed() {
+            gets++;
+            return 1;
+          },
+          buf,
+          tp1,
+        },
+        [buf, tp1],
+      );
+      if (gets !== 1 || buf.byteLength !== 0) return 23;
+      await tp2Closed;
+    } finally {
+      tp1.close();
+      tp2.close();
+    }
+    if (!rejectedTransfer(port1, () => {}, [])) return 24;
+    const dup = new ArrayBuffer(8);
+    if (!rejectedTransfer(port1, dup, [dup, dup]) || dup.byteLength !== 8)
+      return 25;
+    if (!rejectedTransfer(port1, port1, [port1])) return 26;
+    port1.start();
+    port1.ref();
+    port1.unref();
+    if (port1.hasRef() !== false) return 27;
+    if (receiveMessageOnPort(port1) !== undefined) return 28;
+  }
+
+  // 2. Peer closed and 'close' delivered: post runs getters & commits transfers.
+  {
+    const { port1, port2 } = new MessageChannel();
+    port1.ref();
+    const closed = once(port1, "close");
+    port2.close();
+    await closed;
+    let gets = 0;
+    const buf = new ArrayBuffer(16);
+    const { port1: tp1, port2: tp2 } = new MessageChannel();
+    tp2.ref();
+    const tp2Closed = once(tp2, "close");
+    try {
+      port1.postMessage(
+        {
+          get exposed() {
+            gets++;
+            return 2;
+          },
+          buf,
+          tp1,
+        },
+        [buf, tp1],
+      );
+      if (gets !== 1 || buf.byteLength !== 0) return 29;
+      await tp2Closed;
+    } finally {
+      port1.close();
+      tp1.close();
+      tp2.close();
+    }
+  }
+
+  // 3. Getter closes both ends mid-serialization and returns a large payload
+  // that forces sink growth: must switch off the shared mailbox without fault.
+  {
+    const { port1, port2 } = new MessageChannel();
+    let gets = 0;
+    const buf = new ArrayBuffer(32);
+    port1.postMessage(
+      {
+        get trigger() {
+          gets++;
+          port1.close();
+          port2.close();
+          return "x".repeat(65536);
+        },
+        buf,
+      },
+      [buf],
+    );
+    if (gets !== 1 || buf.byteLength !== 0) return 30;
+  }
+
+  // 4. Worker.postMessage after 'exit': silent no-op (no fault, no getter/detach).
+  {
+    const w = new Worker(filename, { workerData: { mode: "noop" } });
+    const status = await once(w, "exit");
+    if (status !== 0 || w.threadId !== -1) return 31;
+    let gets = 0;
+    const buf = new ArrayBuffer(16);
+    w.postMessage("after-exit");
+    w.postMessage(
+      {
+        get g() {
+          gets++;
+          return 1;
+        },
+        buf,
+      },
+      [buf],
+    );
+    if (gets !== 0 || buf.byteLength !== 16) return 32;
+    if ((await w.terminate()) !== undefined) return 33;
+  }
+
+  // 5. Racing worker.postMessage in a loop while the worker exits on its own.
+  {
+    const w = new Worker(filename, { workerData: { mode: "noop" } });
+    let exited = false;
+    const done = once(w, "exit").then((code) => {
+      exited = true;
+      return code;
+    });
+    for (let i = 0; i < 64; i++) {
+      w.postMessage({ seq: i, text: "race-" + String(i) });
+      if (exited) break;
+      await Promise.resolve();
+    }
+    if ((await done) !== 0) return 34;
+    for (let i = 0; i < 8; i++) w.postMessage("post-race-" + String(i));
+  }
+
+  return 42;
+}
+
 /** Hosts give Worker the module designation for this same source. */
 export async function run(filename) {
   if (
@@ -318,6 +460,8 @@ export async function run(filename) {
   if (worker !== 42) return worker;
   const lifecycle = await verifyLifecycle(filename);
   if (lifecycle !== 42) return lifecycle;
+  const closed = await verifyClosedPosts(filename);
+  if (closed !== 42) return closed;
   const wait = await verifyWaitAsync(filename);
   return wait === 42 ? verifyOutOfMemory(filename) : wait;
 }

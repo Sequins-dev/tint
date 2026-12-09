@@ -126,6 +126,7 @@ export interface NodeWorkerThreads {
 interface PostMethod {
   readonly identity: number;
   readonly state: (receiver: unknown) => Endpoint;
+  readonly exited: (receiver: unknown) => boolean;
 }
 interface ListenMethod {
   readonly identity: number;
@@ -394,9 +395,11 @@ export function createNodeWorkerThreads(
       if (listener !== undefined) invokeListenerOne(endpoint, listener, arg);
     }
   }
+  const neverExited = (_receiver: unknown): boolean => false;
   function eventMethods(
     prototype: ScriptObject,
     state: (receiver: unknown) => Endpoint,
+    exited: (receiver: unknown) => boolean,
   ): void {
     function add(
       receiver: unknown,
@@ -462,13 +465,15 @@ export function createNodeWorkerThreads(
       "postMessage",
       2,
       (receiver, args): unknown => {
-        messages.send(state(receiver).port, args[0], transferList(args[1]));
+        const endpoint = state(receiver);
+        if (exited(receiver)) return undefined;
+        messages.send(endpoint.port, args[0], transferList(args[1]));
         return undefined;
       },
     );
     const postId = realm.agent.nextObjectIdentity++;
     ensureExoticSlots(post).internalIdentity = postId;
-    postMethods.push({ identity: postId, state });
+    postMethods.push({ identity: postId, state, exited });
   }
   function closePort(endpoint: Endpoint, notify: boolean): void {
     if (endpoint.closed) return;
@@ -514,6 +519,7 @@ export function createNodeWorkerThreads(
       closed: false,
       reference: 0,
       changed: (): void => {
+        if (endpoint.closed || endpoint.port.inspect() === undefined) return;
         const count = listenerCount(endpoint, "message");
         if (count > 0) endpoint.started = true;
         if (
@@ -558,9 +564,11 @@ export function createNodeWorkerThreads(
   });
   realm.bufferAllocator = backing.allocate;
 
-  eventMethods(portPrototype, ensurePort);
+  eventMethods(portPrototype, ensurePort, neverExited);
   method(portPrototype, "start", 0, (receiver, _args): unknown => {
     const endpoint = ensurePort(receiver);
+    if (endpoint.closed || endpoint.port.inspect() === undefined)
+      return undefined;
     endpoint.started = true;
     endpoint.changed();
     return undefined;
@@ -579,22 +587,22 @@ export function createNodeWorkerThreads(
   });
   method(portPrototype, "ref", 0, (receiver, _args): unknown => {
     const port = ensurePort(receiver);
+    if (port.closed || port.port.inspect() === undefined) return receiver;
     port.reference = 1;
     port.changed();
     return receiver;
   });
   method(portPrototype, "unref", 0, (receiver, _args): unknown => {
     const port = ensurePort(receiver);
+    if (port.closed || port.port.inspect() === undefined) return receiver;
     port.reference = -1;
     port.changed();
     return receiver;
   });
-  method(
-    portPrototype,
-    "hasRef",
-    0,
-    (receiver, _args): unknown => ensurePort(receiver).watch?.hasRef() === true,
-  );
+  method(portPrototype, "hasRef", 0, (receiver, _args): unknown => {
+    const port = ensurePort(receiver);
+    return !port.closed && port.watch?.hasRef() === true;
+  });
   const MessagePort = createConstructorObject<ScriptPropertyKey, unknown>(
     realm.functionPrototype,
     (_receiver, _args): unknown => typeError("Illegal MessagePort constructor"),
@@ -804,6 +812,7 @@ export function createNodeWorkerThreads(
   eventMethods(
     workerPrototype,
     (receiver): Endpoint => ensureWorker(receiver).endpoint,
+    (receiver): boolean => ensureWorker(receiver).exited,
   );
   getter(workerPrototype, "threadId", (receiver, _args): unknown => {
     const worker = ensureWorker(receiver);
@@ -817,14 +826,16 @@ export function createNodeWorkerThreads(
   });
   method(workerPrototype, "ref", 0, (receiver, _args): unknown => {
     const worker = ensureWorker(receiver);
+    if (worker.exited) return receiver;
     worker.child.lifecycle.ref();
-    worker.endpoint.watch?.ref();
+    if (!worker.endpoint.closed) worker.endpoint.watch?.ref();
     return receiver;
   });
   method(workerPrototype, "unref", 0, (receiver, _args): unknown => {
     const worker = ensureWorker(receiver);
+    if (worker.exited) return receiver;
     worker.child.lifecycle.unref();
-    worker.endpoint.watch?.unref();
+    if (!worker.endpoint.closed) worker.endpoint.watch?.unref();
     return receiver;
   });
   method(workerPrototype, "terminate", 0, (receiver, _args): unknown => {
@@ -848,6 +859,8 @@ export function createNodeWorkerThreads(
     1,
     (_receiver, args): unknown => {
       const endpoint = ensurePort(args[0]);
+      if (endpoint.closed || endpoint.port.inspect() === undefined)
+        return undefined;
       const entry = endpoint.port.take();
       if (entry === undefined) return undefined;
       const result = createObject<ScriptPropertyKey, unknown>(
@@ -884,8 +897,10 @@ export function createNodeWorkerThreads(
       const identity = exoticSlots(fn).internalIdentity;
       for (const entry of postMethods)
         if (entry.identity === identity) {
+          const endpoint = entry.state(object);
+          if (entry.exited(object)) return true;
           messages.send(
-            entry.state(object).port,
+            endpoint.port,
             value,
             transfer === undefined ? emptyTransfer : transfer,
           );

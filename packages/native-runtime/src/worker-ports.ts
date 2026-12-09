@@ -308,6 +308,39 @@ export function createNativeMessagePorts(
       }
     }
   }
+  /** Free an unpublished packet after its owning port has been closed or
+   * transferred, without touching the (possibly unmapped) mailbox registry. */
+  function releaseDetachedPacket(packet: NativeAgentPacket): void {
+    if (packet.segment !== 0) {
+      packetHeader.base = packet.segment;
+      packetHeader.byteLength = 8;
+      packetHeader.engineId = 1;
+      let count = readNumber(memory, packetHeader, 0, scratch);
+      for (;;) {
+        const next = count - 1;
+        if (next < 0) throw new Error("message port segment count underflow");
+        const observed = compareNumber(
+          memory,
+          packetHeader,
+          0,
+          count,
+          next,
+          scratch,
+        );
+        if (observed === count) {
+          if (next === 0 && memory.unmapMemory(packet.segment, PAGE) !== 0)
+            throw new Error("message port packet release failed");
+          return;
+        }
+        count = observed;
+      }
+    }
+    if (
+      packet.base !== 0 &&
+      memory.unmapMemory(packet.base, packet.byteLength) !== 0
+    )
+      throw new Error("message port packet release failed");
+  }
   function port(grant: NativeMessagePortGrant): NativeMessagePort {
     const pair = registry(grant.base);
     const local = endpoint(grant.side);
@@ -394,12 +427,17 @@ export function createNativeMessagePorts(
     }
     return {
       allocate: (payload): NativeAgentPacket => {
+        if (!owned) throw new Error("message port is closed");
         const packet = producer.allocate(payload);
         if (packet === undefined)
           throw new Error("message port packet allocation failed");
         return packet;
       },
       release: (packet): void => {
+        if (!owned) {
+          releaseDetachedPacket(packet);
+          return;
+        }
         // Every block, sent or received, joins the free stack of the mailbox
         // this side sends into, where a reply finds it. The pair's final
         // owner frees both stacks.
@@ -458,12 +496,13 @@ export function createNativeMessagePorts(
         // throws, the next task is queued before the error leaves.
         const deliver = (): void => {
           scheduled = false;
-          if (!active) return;
+          if (!active || !owned) return;
           let delivered = 0;
           try {
             for (;;) {
               const entry = nextWatched();
               if (entry === undefined) {
+                if (!owned) return;
                 if (read(pair, peer + STATE) === CLOSED) {
                   handle.close();
                   peerClose();
@@ -472,7 +511,7 @@ export function createNativeMessagePorts(
               }
               message(entry);
               recent = true;
-              if (!active) return;
+              if (!active || !owned) return;
               if (++delivered === deliveriesPerTask) {
                 schedule();
                 return;

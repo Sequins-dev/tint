@@ -1,0 +1,692 @@
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import {
+  adoptByteStorage,
+  byteStorageData,
+  detachByteStorage,
+  type ByteStorage,
+} from "@tint/js-runtime/bytes";
+import type * as objects from "@tint/js-runtime/objects";
+import { bindHostRecordViews } from "../../js-runtime/test/ordinary-object-host-record-views.ts";
+import { createNativeMessagePorts } from "../src/worker-ports.ts";
+import type { NativeSharedMemoryHost } from "../src/shared-memory-host.ts";
+import type { NativeWaiterParkingHost } from "../src/shared-waiters.ts";
+import type { NativeWorkerThreadHost } from "../src/worker-lifecycle.ts";
+import type { ReactorEventLoop } from "../src/event-loop-reactor.ts";
+import type { EventLoopHandle } from "../src/event-loop.ts";
+import type { NativePacketMemory } from "../src/packet-memory.ts";
+import type {
+  NativeWorkerBacking,
+  NativeWorkerBackingGrant,
+} from "../src/worker-backing.ts";
+
+const views = bindHostRecordViews();
+after(() => views.deregister());
+const o = await import("@tint/js-runtime/objects");
+const { createNativeWorkerMessages } =
+  await import("../src/worker-messages.ts");
+const { createNodeWorkerThreads } =
+  await import("../src/node/worker-threads.ts");
+type ObjectValue = objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>;
+
+function createFakeHost() {
+  const regions = new Map<number, Uint8Array>();
+  let nextAddress = 0x100000;
+  function locate(
+    address: number,
+    offset: number,
+    width: number,
+  ): { bytes: Uint8Array; at: number } {
+    for (const [base, bytes] of regions) {
+      if (
+        address >= base &&
+        address + offset >= base &&
+        address + offset + width <= base + bytes.byteLength
+      )
+        return { bytes, at: address - base + offset };
+    }
+    throw new Error("UNMAPPED access at 0x" + (address + offset).toString(16));
+  }
+  const memory: NativeSharedMemoryHost = {
+    mapMemory(length: number): number {
+      const base = nextAddress;
+      nextAddress += Math.max(length, 16384) + 16384;
+      regions.set(base, new Uint8Array(length));
+      return base;
+    },
+    unmapMemory(address: number, length: number): number {
+      const existing = regions.get(address);
+      if (existing === undefined || existing.byteLength !== length)
+        throw new Error(
+          "INVALID unmap at 0x" + address.toString(16) + " len=" + length,
+        );
+      regions.delete(address);
+      return 0;
+    },
+    readSharedUnsigned(
+      address: number,
+      _length: number,
+      offset: number,
+      width: number,
+      _order: number,
+    ): number {
+      const { bytes, at } = locate(address, offset, width);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return width === 1
+        ? dv.getUint8(at)
+        : width === 2
+          ? dv.getUint16(at, true)
+          : dv.getUint32(at, true);
+    },
+    writeSharedUnsigned(
+      address: number,
+      _length: number,
+      offset: number,
+      width: number,
+      value: number,
+      _order: number,
+    ): number {
+      const { bytes, at } = locate(address, offset, width);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (width === 1) dv.setUint8(at, value);
+      else if (width === 2) dv.setUint16(at, value, true);
+      else dv.setUint32(at, value >>> 0, true);
+      return 0;
+    },
+    readSharedWord64(
+      address: number,
+      _length: number,
+      offset: number,
+      _order: number,
+      scratch: Uint32Array,
+    ): number {
+      const { bytes, at } = locate(address, offset, 8);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      scratch[0] = dv.getUint32(at, true);
+      scratch[1] = dv.getUint32(at + 4, true);
+      return 0;
+    },
+    writeSharedWord64(
+      address: number,
+      _length: number,
+      offset: number,
+      _order: number,
+      lo: number,
+      hi: number,
+    ): number {
+      const { bytes, at } = locate(address, offset, 8);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      dv.setUint32(at, lo >>> 0, true);
+      dv.setUint32(at + 4, hi >>> 0, true);
+      return 0;
+    },
+    compareExchangeSharedWord64(
+      address: number,
+      _length: number,
+      offset: number,
+      eLo: number,
+      eHi: number,
+      rLo: number,
+      rHi: number,
+      scratch: Uint32Array,
+    ): number {
+      const { bytes, at } = locate(address, offset, 8);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const lo = dv.getUint32(at, true);
+      const hi = dv.getUint32(at + 4, true);
+      scratch[0] = lo;
+      scratch[1] = hi;
+      if (lo === eLo >>> 0 && hi === eHi >>> 0) {
+        dv.setUint32(at, rLo >>> 0, true);
+        dv.setUint32(at + 4, rHi >>> 0, true);
+      }
+      return 0;
+    },
+  };
+  const packets: NativePacketMemory = {
+    view(address: number, byteLength: number): Uint8Array {
+      const { bytes, at } = locate(address, 0, byteLength);
+      return bytes.subarray(at, at + byteLength);
+    },
+    readFloat64(address: number, _length: number, offset: number): number {
+      const { bytes, at } = locate(address, offset, 8);
+      return new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      ).getFloat64(at, true);
+    },
+    writeFloat64(
+      address: number,
+      _length: number,
+      offset: number,
+      value: number,
+    ): number {
+      const { bytes, at } = locate(address, offset, 8);
+      new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setFloat64(
+        at,
+        value,
+        true,
+      );
+      return 0;
+    },
+    readString(
+      address: number,
+      _length: number,
+      offset: number,
+      units: number,
+    ): string {
+      const { bytes, at } = locate(address, offset, units * 2);
+      let out = "";
+      for (let i = 0; i < units; i++)
+        out += String.fromCharCode(
+          (bytes[at + i * 2] ?? 0) + (bytes[at + i * 2 + 1] ?? 0) * 256,
+        );
+      return out;
+    },
+    writeString(
+      address: number,
+      _length: number,
+      offset: number,
+      value: string,
+    ): number {
+      const { bytes, at } = locate(address, offset, value.length * 2);
+      for (let i = 0; i < value.length; i++) {
+        const unit = value.charCodeAt(i);
+        bytes[at + i * 2] = unit & 255;
+        bytes[at + i * 2 + 1] = unit >> 8;
+      }
+      return 0;
+    },
+  };
+  const parking: NativeWaiterParkingHost = { park: () => 0, wake: () => 0 };
+  let nextFd = 100;
+  const openFds = new Set<number>();
+  const readableListeners = new Map<number, () => void>();
+  const pipePeers = new Map<number, number>();
+  const ioQueue: (() => void)[] = [];
+  const closeQueue: (() => void)[] = [];
+  const threads: NativeWorkerThreadHost = {
+    entry: 0,
+    exitPipe() {
+      throw new Error("unexpected exitPipe");
+    },
+    controlPipe() {
+      const input = nextFd++;
+      const output = nextFd++;
+      openFds.add(input);
+      openFds.add(output);
+      pipePeers.set(output, input);
+      return { input, output };
+    },
+    write(fd: number): number {
+      const peer = pipePeers.get(fd);
+      if (peer !== undefined) {
+        const listener = readableListeners.get(peer);
+        if (listener !== undefined) ioQueue.push(listener);
+      }
+      return 1;
+    },
+    read(): number {
+      return -35;
+    },
+    close(fd: number): void {
+      openFds.delete(fd);
+      readableListeners.delete(fd);
+    },
+    start(): number {
+      throw new Error("unexpected start");
+    },
+    detach(): number {
+      return 0;
+    },
+    wouldBlock: -35,
+  };
+  const reactor = {
+    watchReadable(fd: number, callback: () => void): EventLoopHandle {
+      let refed = true;
+      readableListeners.set(fd, callback);
+      const handle: EventLoopHandle = {
+        kind: "handle",
+        ref: () => {
+          refed = true;
+          return handle;
+        },
+        unref: () => {
+          refed = false;
+          return handle;
+        },
+        hasRef: () => refed,
+        close: () => {
+          readableListeners.delete(fd);
+        },
+      };
+      return handle;
+    },
+    pollWhileIdle(): () => void {
+      return () => {};
+    },
+    loop: {
+      enqueueIO(task: () => void): void {
+        ioQueue.push(task);
+      },
+      enqueueClose(task: () => void): void {
+        closeQueue.push(task);
+      },
+      checkpointWithin(): void {},
+    },
+  } as unknown as ReactorEventLoop;
+
+  function drainTasks(): void {
+    for (let rounds = 0; rounds < 64; rounds++) {
+      if (ioQueue.length === 0 && closeQueue.length === 0) return;
+      while (ioQueue.length > 0) ioQueue.shift()!();
+      while (closeQueue.length > 0) closeQueue.shift()!();
+    }
+  }
+
+  return {
+    memory,
+    packets,
+    parking,
+    threads,
+    reactor,
+    regions,
+    openFds,
+    drainTasks,
+  };
+}
+
+function createRealmAndHooks() {
+  const root = o.createObject<objects.ScriptPropertyKey, unknown>(undefined);
+  const hooks: objects.ObjectHooks<unknown> = {
+    undefinedValue: undefined,
+    sameValue: Object.is,
+    call: (fn, receiver, args) => {
+      const result = o.callObject(fn as ObjectValue, receiver, args, undefined);
+      if (result.error !== "none") throw result.value;
+      return result.value;
+    },
+  };
+  const realm = o.createErrorRealm(root, hooks);
+  return { realm, hooks };
+}
+
+function createFakeBacking(): {
+  backing: NativeWorkerBacking;
+  mapped: Map<number, Uint8Array>;
+} {
+  const mapped = new Map<number, Uint8Array>();
+  let nextAddress = 0x80000000;
+  function allocate(length: number): Uint8Array {
+    const bytes = new Uint8Array(length);
+    mapped.set(nextAddress, bytes);
+    nextAddress += 16384;
+    return bytes;
+  }
+  const backing: NativeWorkerBacking = {
+    allocate,
+    inspect(storage): NativeWorkerBackingGrant | undefined {
+      for (const [address, bytes] of mapped)
+        if (bytes === byteStorageData(storage))
+          return {
+            address,
+            length: bytes.length,
+            maximum: storage.maxByteLength,
+            resizable: storage.resizable,
+          };
+      return undefined;
+    },
+    move(storage, grant): void {
+      assert.equal(mapped.get(grant.address), byteStorageData(storage));
+      detachByteStorage(storage);
+    },
+    adopt(grant, limit): ByteStorage {
+      const bytes = mapped.get(grant.address);
+      assert.ok(bytes);
+      const storage = adoptByteStorage(
+        bytes,
+        grant.maximum,
+        grant.resizable,
+        limit,
+        allocate,
+      );
+      assert.ok(storage.ok);
+      return storage.value;
+    },
+    discard(grant): void {
+      assert.ok(mapped.delete(grant.address));
+    },
+    close(): void {
+      mapped.clear();
+    },
+  };
+  return { backing, mapped };
+}
+
+test("NativeMessagePort guards owned on allocate, release, watch, take, transfer and never touches unmapped memory", () => {
+  const host = createFakeHost();
+  const ports = createNativeMessagePorts(
+    host.memory,
+    host.parking,
+    host.threads,
+    host.reactor,
+    () => {},
+    () => false,
+  );
+  const pair = ports.create();
+  assert.equal(host.regions.size, 3);
+  assert.equal(host.openFds.size, 4);
+
+  // Allocate one packet before closing both ends to verify detached release.
+  const openPacket = pair.first.allocate(0);
+  pair.first.close();
+  assert.throws(() => pair.first.allocate(0), /message port is closed/);
+  assert.throws(
+    () =>
+      pair.first.watch(
+        () => {},
+        () => {},
+      ),
+    /message port is closed/,
+  );
+  assert.throws(() => pair.first.transfer(), /message port is closed/);
+  assert.equal(pair.first.take(), undefined);
+  assert.equal(pair.first.inspect(), undefined);
+
+  pair.second.close();
+  // Pair page and both mailboxes are unmapped; only the carved segment remains.
+  assert.equal(host.openFds.size, 0);
+  assert.equal(host.regions.size, 1);
+
+  assert.throws(() => pair.first.allocate(0), /message port is closed/);
+  assert.throws(() => pair.second.allocate(0), /message port is closed/);
+  assert.equal(pair.first.send(openPacket, 0), false);
+
+  // Releasing the in-flight packet after both ends closed unmaps its segment
+  // cleanly without touching the unmapped mailbox registry.
+  pair.first.release(openPacket);
+  assert.equal(host.regions.size, 0);
+  assert.equal(host.openFds.size, 0);
+});
+
+test("worker-messages send() on closed port serializes on local scratch, detaches transfers, and never touches unmapped memory", () => {
+  const host = createFakeHost();
+  const { realm, hooks } = createRealmAndHooks();
+  const { backing, mapped } = createFakeBacking();
+  const portMap = new Map<number, ReturnType<typeof ports.create>["first"]>();
+  const ports = createNativeMessagePorts(
+    host.memory,
+    host.parking,
+    host.threads,
+    host.reactor,
+    () => {},
+    () => false,
+  );
+  const messages = createNativeWorkerMessages({
+    realm,
+    shared: undefined,
+    backing,
+    ports,
+    packets: host.packets,
+    portForObject: (object) =>
+      portMap.get(o.ensureExoticSlots(object).internalIdentity),
+    objectForPort: () => {
+      throw new Error("unexpected receive");
+    },
+  });
+
+  function makeArrayBuffer(size: number): ObjectValue {
+    const object = o.createObject<objects.ScriptPropertyKey, unknown>(
+      realm.arrayBufferPrototype,
+    );
+    const bytes = backing.allocate(size);
+    assert.ok(bytes !== undefined);
+    const adopted = adoptByteStorage(
+      bytes,
+      size,
+      false,
+      realm.bufferMaxBytes,
+      backing.allocate,
+    );
+    assert.ok(adopted.ok);
+    o.ensureExoticSlots(object).internalArrayBufferData = adopted.value;
+    return object;
+  }
+
+  function wrapPort(
+    port: ReturnType<typeof ports.create>["first"],
+  ): ObjectValue {
+    const object = o.createObject<objects.ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    const id = realm.agent.nextObjectIdentity++;
+    o.ensureExoticSlots(object).internalIdentity = id;
+    portMap.set(id, port);
+    return object;
+  }
+
+  // Case 1: Both ends closed before send().
+  {
+    const pair = ports.create();
+    pair.first.close();
+    pair.second.close();
+    assert.equal(host.regions.size, 0);
+
+    const transferred = ports.create();
+    let peerClosed = false;
+    transferred.second.watch(
+      () => {},
+      () => {
+        peerClosed = true;
+      },
+    );
+    const tpObj = wrapPort(transferred.first);
+    const bufObj = makeArrayBuffer(16);
+    let gets = 0;
+    const payload = o.createObject<objects.ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    const getter = o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      () => {
+        gets++;
+        return "x".repeat(4096); // exceeds initial 256-byte scratch
+      },
+      realm.executionContext,
+    );
+    o.createAccessorProperty(payload, "g", getter, false, hooks);
+    o.createDataProperty(payload, "buf", bufObj, hooks);
+    o.createDataProperty(payload, "tp", tpObj, hooks);
+
+    messages.send(pair.first, payload, [bufObj, tpObj]);
+    assert.equal(gets, 1);
+    assert.equal(
+      byteStorageData(o.ensureExoticSlots(bufObj).internalArrayBufferData!),
+      undefined,
+      "ArrayBuffer must be detached",
+    );
+    assert.equal(mapped.size, 0, "discarded transferred ArrayBuffer backing");
+    assert.equal(
+      transferred.first.inspect(),
+      undefined,
+      "transferred port must be closed",
+    );
+    host.drainTasks();
+    assert.equal(peerClosed, true, "transferred port peer must see close");
+    transferred.second.close();
+    assert.equal(host.regions.size, 0);
+    assert.equal(host.openFds.size, 0);
+  }
+
+  // Case 2: Reentrant getter closes BOTH ends mid-serialization and forces
+  // sink.grow() past the initial packet size.
+  {
+    const pair = ports.create();
+    const bufObj = makeArrayBuffer(32);
+    let gets = 0;
+    const payload = o.createObject<objects.ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    const getter = o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      () => {
+        gets++;
+        pair.first.close();
+        pair.second.close();
+        return "y".repeat(65536);
+      },
+      realm.executionContext,
+    );
+    o.createAccessorProperty(payload, "trigger", getter, false, hooks);
+    o.createDataProperty(payload, "buf", bufObj, hooks);
+
+    messages.send(pair.first, payload, [bufObj]);
+    assert.equal(gets, 1);
+    assert.equal(
+      byteStorageData(o.ensureExoticSlots(bufObj).internalArrayBufferData!),
+      undefined,
+    );
+    assert.equal(host.regions.size, 0, "no leaked shared regions");
+    assert.equal(host.openFds.size, 0, "no leaked fds");
+  }
+});
+
+test("node/worker-threads guards closed MessagePort and exited Worker on JS and typed post() paths", () => {
+  const host = createFakeHost();
+  const { realm, hooks } = createRealmAndHooks();
+  let triggerWorkerExit: ((code: number) => void) | undefined;
+  let launchedParentGrant:
+    import("../src/worker-ports.ts").NativeMessagePortGrant | undefined;
+  const module = createNodeWorkerThreads({
+    realm,
+    control: undefined,
+    shared: undefined,
+    reactor: host.reactor,
+    memory: host.memory,
+    parking: host.parking,
+    threads: host.threads,
+    packets: host.packets,
+    threadId: 0,
+    prepare: (_filename, limits) => ({
+      resourceLimits: limits,
+      launch: (launchOptions) => {
+        launchedParentGrant = launchOptions.parentPort;
+        triggerWorkerExit = launchOptions.onExit;
+        return {
+          threadId: 1,
+          ref() {},
+          unref() {},
+          hasRef: () => false,
+          requestStop() {},
+        };
+      },
+    }),
+  });
+
+  function callMethod(
+    receiver: ObjectValue,
+    name: string,
+    args: readonly unknown[] = [],
+  ): unknown {
+    const fn = o.getProperty(receiver, name, receiver, hooks) as ObjectValue;
+    const res = o.callObject(fn, receiver, args, undefined);
+    if (res.error !== "none") throw res.value;
+    return res.value;
+  }
+
+  // MessageChannel: close both ends, test postMessage, typed post(), start/ref/unref/hasRef/receiveMessageOnPort.
+  const constructed = o.constructObject(
+    module.MessageChannel,
+    [],
+    { value: module.MessageChannel, object: module.MessageChannel },
+    undefined,
+  );
+  assert.equal(constructed.error, "none");
+  const channel = constructed.value as ObjectValue;
+  const port1 = o.getProperty(channel, "port1", channel, hooks) as ObjectValue;
+  const port2 = o.getProperty(channel, "port2", channel, hooks) as ObjectValue;
+  callMethod(port1, "close");
+  callMethod(port2, "close");
+  assert.equal(host.regions.size, 0);
+
+  callMethod(port1, "postMessage", ["after-close"]);
+  const postFn = o.getProperty(port1, "postMessage", port1, hooks);
+  assert.equal(
+    module.post(port1, postFn, "typed-after-close", undefined),
+    true,
+  );
+  callMethod(port1, "start");
+  callMethod(port1, "ref");
+  callMethod(port1, "unref");
+  assert.equal(callMethod(port1, "hasRef"), false);
+  const recv = o.callObject(
+    module.receiveMessageOnPort,
+    undefined,
+    [port1],
+    undefined,
+  );
+  assert.equal(recv.error, "none");
+  assert.equal(recv.value, undefined);
+
+  // Worker: simulate child closing its port and exiting, then post via JS & typed post().
+  const workerCtor = o.constructObject(
+    module.Worker,
+    ["./fake-worker.mjs"],
+    { value: module.Worker, object: module.Worker },
+    undefined,
+  );
+  assert.equal(workerCtor.error, "none");
+  const worker = workerCtor.value as ObjectValue;
+  assert.ok(launchedParentGrant !== undefined);
+  assert.ok(triggerWorkerExit !== undefined);
+
+  // Simulate child adopting and closing its parentPort (triggers EOF on parent).
+  const childPorts = createNativeMessagePorts(
+    host.memory,
+    host.parking,
+    host.threads,
+    host.reactor,
+    () => {},
+    () => false,
+  );
+  const childPort = childPorts.adopt(launchedParentGrant);
+  childPort.close();
+  host.drainTasks();
+  // Endpoint is now closed at EOF even before onExit runs!
+  callMethod(worker, "postMessage", ["during-eof-race"]);
+  const workerPostFn = o.getProperty(worker, "postMessage", worker, hooks);
+  assert.equal(
+    module.post(worker, workerPostFn, "typed-eof-race", undefined),
+    true,
+  );
+
+  // Now deliver exit: worker.exited === true, pair + mailboxes are unmapped.
+  triggerWorkerExit(0);
+  host.drainTasks();
+  assert.equal(host.regions.size, 0);
+  assert.equal(o.getProperty(worker, "threadId", worker, hooks), -1);
+
+  let gets = 0;
+  const payload = o.createObject<objects.ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  const getter = o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    () => {
+      gets++;
+      return 1;
+    },
+    realm.executionContext,
+  );
+  o.createAccessorProperty(payload, "g", getter, false, hooks);
+  callMethod(worker, "postMessage", [payload]);
+  assert.equal(module.post(worker, workerPostFn, payload, undefined), true);
+  assert.equal(gets, 0, "postMessage on exited Worker is an immediate no-op");
+  callMethod(worker, "ref");
+  callMethod(worker, "unref");
+
+  module.close();
+  assert.equal(host.regions.size, 0);
+  assert.equal(host.openFds.size, 0);
+});
