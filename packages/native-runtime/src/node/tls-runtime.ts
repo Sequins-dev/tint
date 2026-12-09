@@ -687,6 +687,9 @@ export class TLSSocket extends Socket {
     this.#transport.unref();
     return this;
   }
+  override _asyncReset(): void {
+    this.#transport._asyncReset();
+  }
   override setNoDelay(enable = true): TLSSocket {
     this.#transport.setNoDelay(enable);
     return this;

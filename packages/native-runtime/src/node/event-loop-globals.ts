@@ -950,7 +950,7 @@ export function installNodeEventLoopGlobals(
       if (typeof fd !== "number" || typeof mask !== "number")
         throw new TypeError("invalid descriptor registration");
       const fn = checkedCallback(args[2]);
-      const context = realm.agent.asyncContext;
+      let context = realm.agent.asyncContext;
       const watch = activeReactor.watchFD(fd, mask, (ready): void => {
         const previous = realm.agent.asyncContext;
         realm.agent.asyncContext = context;
@@ -981,6 +981,10 @@ export function installNodeEventLoopGlobals(
           throw new TypeError("invalid descriptor interest");
         watch.update(next);
         return undefined;
+      });
+      method(wrapper, "rebind", (_receiver, _args): unknown => {
+        context = realm.agent.asyncContext;
+        return wrapper;
       });
       return wrapper;
     });
@@ -1303,7 +1307,11 @@ export function installNodeEventLoopGlobals(
       (_receiver, _args): unknown => realm.agent.asyncContext.value,
     ),
     setAsyncContext: callable((_receiver, args): unknown => {
-      realm.agent.asyncContext = { value: args[0] };
+      const value = args[0];
+      realm.agent.asyncContext =
+        value === undefined && defaultContext.value === undefined
+          ? defaultContext
+          : { value };
       return undefined;
     }),
     monotonicTime: callable((_receiver, _args): unknown =>

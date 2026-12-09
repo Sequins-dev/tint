@@ -1134,6 +1134,22 @@ export class Socket extends Duplex {
     this.#attemptTimer?.unref();
     return this;
   }
+  _asyncReset(): void {
+    this.#watch?.rebind();
+    for (const attempt of this.#attempts) attempt.watch?.rebind();
+    if (this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+      this.#timerDeadline = 0;
+      if (this.timeout > 0 && !this.destroyed) {
+        const remaining = Math.max(
+          0,
+          this.timeout - (Date.now() - this.#lastActivity),
+        );
+        this.#scheduleTimer(remaining);
+      }
+    }
+  }
 }
 
 export class Server extends EventEmitter {
