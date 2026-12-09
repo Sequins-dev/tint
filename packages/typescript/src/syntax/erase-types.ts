@@ -252,6 +252,271 @@ function collectFunctionScopeNames(
   }
 }
 
+function collectVarNames(
+  statements: readonly Statement[],
+  out: Set<string>,
+): void {
+  for (const stmt of statements) {
+    if (stmt === undefined) continue;
+    switch (stmt.kind) {
+      case "variable":
+        if (stmt.mode === "var" && !stmt.exported) {
+          for (const decl of stmt.declarations)
+            if (decl !== undefined) bindingNamesOf(decl, out);
+        }
+        break;
+      case "block":
+        collectVarNames(stmt.statements, out);
+        break;
+      case "if":
+        collectVarNames([stmt.consequent], out);
+        if (stmt.alternate !== undefined)
+          collectVarNames([stmt.alternate], out);
+        break;
+      case "while":
+      case "do-while":
+      case "with":
+      case "label":
+        collectVarNames([stmt.body], out);
+        break;
+      case "for":
+        if (stmt.initializer !== undefined)
+          collectVarNames([stmt.initializer], out);
+        collectVarNames([stmt.body], out);
+        break;
+      case "for-in":
+      case "for-of":
+        if (stmt.mode === "var") bindingNamesOf(stmt.binding, out);
+        collectVarNames([stmt.body], out);
+        break;
+      case "try":
+        collectVarNames(stmt.body.statements, out);
+        if (stmt.handler !== undefined)
+          collectVarNames(stmt.handler.body.statements, out);
+        if (stmt.finalizer !== undefined)
+          collectVarNames(stmt.finalizer.statements, out);
+        break;
+      case "switch":
+        for (const clause of stmt.clauses)
+          if (clause !== undefined) collectVarNames(clause.statements, out);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+interface NamespaceExportInfo {
+  readonly members: Set<string>;
+  readonly children: Map<string, NamespaceExportInfo>;
+}
+
+function isEnumIifeFor(stmt: Statement | undefined, name: string): boolean {
+  if (stmt === undefined || stmt.kind !== "expression") return false;
+  const call = stmt.expression;
+  if (call.kind !== "call" || call.arguments.length !== 1) return false;
+  const callee = call.callee;
+  if (callee.kind !== "group") return false;
+  const fn = callee.expression;
+  if (fn.kind !== "function-expression" || fn.parameters.length !== 1)
+    return false;
+  const param = fn.parameters[0];
+  if (
+    param === undefined ||
+    param.kind === "pattern-parameter" ||
+    param.name !== name
+  )
+    return false;
+  const arg = call.arguments[0];
+  if (arg === undefined || arg.kind !== "binary" || arg.operator !== "||")
+    return false;
+  const left = arg.left;
+  if (left.kind !== "identifier" || left.name !== name) return false;
+  const right = arg.right;
+  if (right.kind !== "group") return false;
+  const assign = right.expression;
+  if (assign.kind !== "assignment") return false;
+  const target = assign.target;
+  if (target.kind !== "identifier" || target.name !== name) return false;
+  const value = assign.value;
+  return value.kind === "object" && value.properties.length === 0;
+}
+
+function exportedEnumPairName(
+  declStmt: Statement | undefined,
+  nextStmt: Statement | undefined,
+): string | undefined {
+  if (
+    declStmt === undefined ||
+    declStmt.kind !== "variable" ||
+    !declStmt.exported ||
+    declStmt.declarations.length !== 1
+  )
+    return undefined;
+  const decl = declStmt.declarations[0];
+  if (
+    decl === undefined ||
+    decl.kind === "object-binding" ||
+    decl.kind === "array-binding" ||
+    decl.initializer !== undefined
+  )
+    return undefined;
+  return isEnumIifeFor(nextStmt, decl.name) ? decl.name : undefined;
+}
+
+function rewriteEnumIifeForNamespace(
+  stmt: Statement,
+  nsName: string,
+  enumName: string,
+  allocSpan: () => Span,
+): Statement {
+  if (stmt.kind !== "expression") return stmt;
+  const call = stmt.expression;
+  if (call.kind !== "call") return stmt;
+  const emptyObject: Expression = {
+    kind: "object",
+    properties: [],
+    ...allocSpan(),
+  };
+  const leftProp: Expression = {
+    kind: "member",
+    object: { kind: "identifier", name: nsName, ...allocSpan() },
+    property: enumName,
+    ...allocSpan(),
+  };
+  const rightProp: Expression = {
+    kind: "member",
+    object: { kind: "identifier", name: nsName, ...allocSpan() },
+    property: enumName,
+    ...allocSpan(),
+  };
+  const propOrEmpty: Expression = {
+    kind: "binary",
+    operator: "||",
+    left: leftProp,
+    right: {
+      kind: "group",
+      expression: {
+        kind: "assignment",
+        target: rightProp,
+        value: emptyObject,
+        ...allocSpan(),
+      },
+      ...allocSpan(),
+    },
+    ...allocSpan(),
+  };
+  const boundArg: Expression = {
+    kind: "assignment",
+    target: { kind: "identifier", name: enumName, ...allocSpan() },
+    value: propOrEmpty,
+    ...allocSpan(),
+  };
+  const rewrittenCall: Expression = {
+    ...call,
+    arguments: [boundArg],
+  };
+  return {
+    ...stmt,
+    expression: rewrittenCall,
+  };
+}
+
+function collectNamespaceExportInto(
+  body: readonly Statement[],
+  knownTypes: Set<string>,
+  info: NamespaceExportInfo,
+): void {
+  for (const inner of body) {
+    if (inner === undefined) continue;
+    switch (inner.kind) {
+      case "variable":
+        if (inner.exported) {
+          for (const decl of inner.declarations)
+            if (decl !== undefined) bindingNamesOf(decl, info.members);
+        }
+        break;
+      case "function":
+      case "class":
+        if (inner.exported) info.members.add(inner.name);
+        break;
+      case "import-equals":
+        if (inner.exported) {
+          const root = inner.parts[0];
+          if (root === undefined || !knownTypes.has(root))
+            info.members.add(inner.local);
+        }
+        break;
+      case "namespace":
+        if (
+          inner.exported &&
+          isInstantiatedNamespaceBody(inner.body, knownTypes)
+        ) {
+          info.members.add(inner.name);
+          let child = info.children.get(inner.name);
+          if (child === undefined) {
+            child = {
+              members: new Set<string>(),
+              children: new Map<string, NamespaceExportInfo>(),
+            };
+            info.children.set(inner.name, child);
+          }
+          collectNamespaceExportInto(inner.body, knownTypes, child);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+function collectLocalNamespaceExports(
+  statements: readonly Statement[],
+  knownTypes: Set<string>,
+): Map<string, NamespaceExportInfo> {
+  const map = new Map<string, NamespaceExportInfo>();
+  for (const stmt of statements) {
+    if (stmt === undefined || stmt.kind !== "namespace") continue;
+    if (!isInstantiatedNamespaceBody(stmt.body, knownTypes)) continue;
+    let info = map.get(stmt.name);
+    if (info === undefined) {
+      info = {
+        members: new Set<string>(),
+        children: new Map<string, NamespaceExportInfo>(),
+      };
+      map.set(stmt.name, info);
+    }
+    collectNamespaceExportInto(stmt.body, knownTypes, info);
+  }
+  return map;
+}
+
+function collectNamespaceBodyDeclaredNames(
+  body: readonly Statement[],
+  out: Set<string>,
+): void {
+  for (const inner of body) {
+    if (inner === undefined) continue;
+    switch (inner.kind) {
+      case "variable":
+        for (const decl of inner.declarations)
+          if (decl !== undefined) bindingNamesOf(decl, out);
+        break;
+      case "function":
+      case "class":
+      case "namespace":
+        out.add(inner.name);
+        break;
+      case "import-equals":
+        out.add(inner.local);
+        break;
+      default:
+        break;
+    }
+  }
+  collectVarNames(body, out);
+}
+
 function copyStringSet(source: Set<string>): Set<string> {
   const copy = new Set<string>();
   for (const name of source) copy.add(name);
@@ -569,6 +834,7 @@ function rewriteNamespaceRefsInExpression(
               nsName,
               exportedVars,
               bodyShadowed,
+              undefined,
             ),
           ),
         };
@@ -613,6 +879,7 @@ function rewriteNamespaceRefsInExpression(
               nsName,
               exportedVars,
               bodyShadowed,
+              undefined,
             ),
           ),
         },
@@ -784,6 +1051,7 @@ function rewriteNamespaceRefsInClass(
                 nsName,
                 exportedVars,
                 blockShadowed,
+                undefined,
               ),
             ),
           },
@@ -846,6 +1114,7 @@ function rewriteNamespaceRefsInClass(
               nsName,
               exportedVars,
               bodyShadowed,
+              undefined,
             ),
           ),
         };
@@ -868,6 +1137,7 @@ function rewriteNamespaceRefsInStatement(
   nsName: string,
   exportedVars: Set<string>,
   shadowed: Set<string>,
+  childNamespaces: Map<string, NamespaceExportInfo> | undefined,
 ): Statement {
   switch (node.kind) {
     case "block": {
@@ -882,6 +1152,7 @@ function rewriteNamespaceRefsInStatement(
             nsName,
             exportedVars,
             blockShadowed,
+            undefined,
           ),
         ),
       };
@@ -915,6 +1186,7 @@ function rewriteNamespaceRefsInStatement(
               nsName,
               exportedVars,
               bodyShadowed,
+              undefined,
             ),
           ),
         };
@@ -932,6 +1204,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           paramShadowed,
+          undefined,
         ),
       };
     }
@@ -983,6 +1256,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           shadowed,
+          undefined,
         ),
         alternate:
           node.alternate === undefined
@@ -992,6 +1266,7 @@ function rewriteNamespaceRefsInStatement(
                 nsName,
                 exportedVars,
                 shadowed,
+                undefined,
               ),
       };
     case "while":
@@ -1009,6 +1284,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           shadowed,
+          undefined,
         ),
       };
     case "with":
@@ -1025,6 +1301,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           shadowed,
+          undefined,
         ),
       };
     case "label":
@@ -1035,6 +1312,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           shadowed,
+          undefined,
         ),
       };
     case "for": {
@@ -1059,6 +1337,7 @@ function rewriteNamespaceRefsInStatement(
                 nsName,
                 exportedVars,
                 shadowed,
+                undefined,
               ),
         test:
           node.test === undefined
@@ -1083,6 +1362,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           loopShadowed,
+          undefined,
         ),
       };
     }
@@ -1110,6 +1390,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           loopShadowed,
+          undefined,
         ),
       };
     }
@@ -1134,6 +1415,7 @@ function rewriteNamespaceRefsInStatement(
           nsName,
           exportedVars,
           shadowed,
+          undefined,
         ),
       };
     case "try": {
@@ -1153,6 +1435,7 @@ function rewriteNamespaceRefsInStatement(
               nsName,
               exportedVars,
               catchShadowed,
+              undefined,
             ),
           ),
         };
@@ -1186,6 +1469,7 @@ function rewriteNamespaceRefsInStatement(
               nsName,
               exportedVars,
               finShadowed,
+              undefined,
             ),
           ),
         };
@@ -1194,7 +1478,13 @@ function rewriteNamespaceRefsInStatement(
       const tryBody: BlockStatement = {
         ...node.body,
         statements: node.body.statements.map((s) =>
-          rewriteNamespaceRefsInStatement(s, nsName, exportedVars, tryShadowed),
+          rewriteNamespaceRefsInStatement(
+            s,
+            nsName,
+            exportedVars,
+            tryShadowed,
+            undefined,
+          ),
         ),
       };
       return {
@@ -1235,6 +1525,7 @@ function rewriteNamespaceRefsInStatement(
               nsName,
               exportedVars,
               switchShadowed,
+              undefined,
             ),
           ),
         })),
@@ -1243,6 +1534,16 @@ function rewriteNamespaceRefsInStatement(
     case "namespace": {
       const nested = new Set<string>();
       nested.add(node.name);
+      collectNamespaceBodyDeclaredNames(node.body, nested);
+      const nestedInfo =
+        node.exported && childNamespaces !== undefined
+          ? childNamespaces.get(node.name)
+          : undefined;
+      if (nestedInfo !== undefined) {
+        for (const member of nestedInfo.members) nested.add(member);
+      }
+      const nestedChildren =
+        nestedInfo === undefined ? undefined : nestedInfo.children;
       const nestedShadowed = withAdded(shadowed, nested);
       return {
         ...node,
@@ -1252,9 +1553,24 @@ function rewriteNamespaceRefsInStatement(
             nsName,
             exportedVars,
             nestedShadowed,
+            nestedChildren,
           ),
         ),
       };
+    }
+    case "import-equals": {
+      const first = node.parts[0];
+      if (
+        first !== undefined &&
+        exportedVars.has(first) &&
+        !shadowed.has(first)
+      ) {
+        const nextParts: string[] = [nsName];
+        for (const part of node.parts)
+          if (part !== undefined) nextParts.push(part);
+        return { ...node, parts: nextParts };
+      }
+      return node;
     }
     case "export-default":
       return {
@@ -1578,7 +1894,12 @@ export function eraseTypeSyntax(
     topLevel: boolean,
     containerName: string | undefined,
     knownTypes: Set<string>,
+    inheritedNamespaces: Map<string, NamespaceExportInfo> | undefined,
   ): Statement[] {
+    const localNamespaces = collectLocalNamespaceExports(
+      statements,
+      knownTypes,
+    );
     const alreadyDeclared = new Set<string>();
     const alreadyExported = new Set<string>();
     const namespaceExported = new Set<string>();
@@ -1692,32 +2013,64 @@ export function eraseTypeSyntax(
           });
         }
 
-        // Rewrite references to exported variables inside this namespace body.
-        const exportedVars = new Set<string>();
-        for (const inner of stmt.body) {
-          if (
-            inner !== undefined &&
-            inner.kind === "variable" &&
-            inner.exported
+        const nsInfo =
+          stmt.exported && inheritedNamespaces !== undefined
+            ? (inheritedNamespaces.get(nsName) ?? localNamespaces.get(nsName))
+            : localNamespaces.get(nsName);
+
+        // Names declared as local bindings inside this namespace block do not
+        // rewrite to `N.name` in this block; exported variables (other than
+        // exported enums) have no local binding and always rewrite to `N.name`,
+        // along with any member exported by another merged block of `N`.
+        const localBound = new Set<string>();
+        collectVarNames(stmt.body, localBound);
+        for (let k = 0; k < stmt.body.length; k++) {
+          const inner = stmt.body[k];
+          if (inner === undefined) continue;
+          if (inner.kind === "variable") {
+            const enumName = exportedEnumPairName(inner, stmt.body[k + 1]);
+            if (enumName !== undefined) {
+              localBound.add(enumName);
+            } else if (!inner.exported) {
+              for (const decl of inner.declarations)
+                if (decl !== undefined) bindingNamesOf(decl, localBound);
+            }
+          } else if (
+            inner.kind === "function" ||
+            inner.kind === "class" ||
+            inner.kind === "namespace"
           ) {
-            for (const decl of inner.declarations)
-              if (decl !== undefined) bindingNamesOf(decl, exportedVars);
+            localBound.add(inner.name);
+          } else if (inner.kind === "import-equals") {
+            localBound.add(inner.local);
           }
         }
+        const rewriteNames = new Set<string>();
+        if (nsInfo !== undefined) {
+          for (const member of nsInfo.members) {
+            if (!localBound.has(member)) rewriteNames.add(member);
+          }
+        }
+        const nsChildren = nsInfo === undefined ? undefined : nsInfo.children;
         const rewrittenBody: Statement[] = [];
         const emptyShadowed = new Set<string>();
-        for (const inner of stmt.body) {
+        for (let k = 0; k < stmt.body.length; k++) {
+          const inner = stmt.body[k];
           if (inner === undefined) continue;
-          if (exportedVars.size === 0) {
+          if (rewriteNames.size === 0) {
             rewrittenBody.push(inner);
-          } else if (inner.kind === "variable" && inner.exported) {
+          } else if (
+            inner.kind === "variable" &&
+            inner.exported &&
+            exportedEnumPairName(inner, stmt.body[k + 1]) === undefined
+          ) {
             rewrittenBody.push({
               ...inner,
               declarations: inner.declarations.map((d) =>
                 rewriteNamespaceRefsInBinding(
                   d,
                   nsName,
-                  exportedVars,
+                  rewriteNames,
                   emptyShadowed,
                 ),
               ),
@@ -1727,8 +2080,9 @@ export function eraseTypeSyntax(
               rewriteNamespaceRefsInStatement(
                 inner,
                 nsName,
-                exportedVars,
+                rewriteNames,
                 emptyShadowed,
+                nsChildren,
               ),
             );
           }
@@ -1740,6 +2094,7 @@ export function eraseTypeSyntax(
           rewrittenBody,
           nsName,
           nestedTypes,
+          nsChildren,
         );
 
         let iifeArg: Expression;
@@ -1881,6 +2236,7 @@ export function eraseTypeSyntax(
     statements: readonly Statement[],
     nsName: string,
     knownTypes: Set<string>,
+    inheritedNamespaces: Map<string, NamespaceExportInfo> | undefined,
   ): Statement[] {
     const out: Statement[] = [];
     const preLowered = lowerStatementList(
@@ -1888,10 +2244,22 @@ export function eraseTypeSyntax(
       false,
       nsName,
       knownTypes,
+      inheritedNamespaces,
     );
-    for (const stmt of preLowered) {
+    for (let i = 0; i < preLowered.length; i++) {
+      const stmt = preLowered[i];
       if (stmt === undefined) continue;
-      if (stmt.kind === "variable" && stmt.exported) {
+      const enumName = exportedEnumPairName(stmt, preLowered[i + 1]);
+      if (enumName !== undefined && stmt.kind === "variable") {
+        const iife = preLowered[i + 1];
+        out.push({ ...stmt, exported: false });
+        if (iife !== undefined) {
+          out.push(
+            rewriteEnumIifeForNamespace(iife, nsName, enumName, allocSpan),
+          );
+          i++;
+        }
+      } else if (stmt.kind === "variable" && stmt.exported) {
         for (const decl of stmt.declarations) {
           if (decl === undefined) continue;
           if (decl.kind !== "object-binding" && decl.kind !== "array-binding") {
@@ -1979,6 +2347,7 @@ export function eraseTypeSyntax(
             false,
             undefined,
             knownTypes,
+            undefined,
           ),
         };
       case "function":
@@ -2016,6 +2385,7 @@ export function eraseTypeSyntax(
             false,
             undefined,
             knownTypes,
+            undefined,
           ),
         };
         const stmtHandler = stmt.handler;
@@ -2028,6 +2398,7 @@ export function eraseTypeSyntax(
               false,
               undefined,
               knownTypes,
+              undefined,
             ),
           };
           mappedHandler = { ...stmtHandler, body: handlerBody };
@@ -2043,6 +2414,7 @@ export function eraseTypeSyntax(
                   false,
                   undefined,
                   knownTypes,
+                  undefined,
                 ),
               };
         return {
@@ -2062,6 +2434,7 @@ export function eraseTypeSyntax(
               false,
               undefined,
               knownTypes,
+              undefined,
             ),
           })),
         };
@@ -2075,6 +2448,7 @@ export function eraseTypeSyntax(
     true,
     undefined,
     allTypeOnly,
+    undefined,
   );
   const imports: ImportDeclaration[] = [];
   for (const s of loweredStatements) {
