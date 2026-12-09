@@ -87,6 +87,8 @@ export function createReactorEventLoop(
   let reactor: NativeReactor | undefined;
   let closed = false;
   let nextToken = 1;
+  let activeWatches = 0;
+  let readyCount = 0;
   const reads = createKeyIndex<number, ReadWatch>((token): number => token);
   let idleSources: ReactorIdleSource[] = [];
   // The sources armed for the current idle poll, reused across polls.
@@ -137,6 +139,7 @@ export function createReactorEventLoop(
     return created;
   }
   const onToken = (token: number, mask: number): void => {
+    readyCount++;
     if (token === 0) {
       options.onWake();
       return;
@@ -167,6 +170,15 @@ export function createReactorEventLoop(
       let pollWait = wait;
       const onIdle = options.onIdle;
       if (onIdle !== undefined && pollWait >= idleReduceMinimumTimeoutMs) {
+        // Probe already-ready descriptors non-blockingly first so active I/O
+        // (e.g. loopback UDP/TCP replies) is never stalled behind an idle GC.
+        const existing = reactor;
+        if (existing !== undefined && activeWatches > 0) {
+          readyCount = 0;
+          polled = options.now();
+          existing.poll(0, onToken);
+          if (readyCount !== 0) return;
+        }
         const beforeIdle = options.now();
         onIdle();
         if (pollWait !== Infinity)
@@ -202,6 +214,7 @@ export function createReactorEventLoop(
     table.set(fd, true);
     const reference = loop.retain();
     reads.set(token, { callback, reference });
+    activeWatches++;
     const watch: DescriptorWatch = {
       kind: "handle",
       ref: (): EventLoopHandle => {
@@ -227,6 +240,7 @@ export function createReactorEventLoop(
       close: (): void => {
         if (!reads.has(token)) return;
         reads.delete(token);
+        activeWatches--;
         table.delete(fd);
         reference.close();
         if (interest !== 0) active.unregister(fd, interest);
@@ -260,6 +274,7 @@ export function createReactorEventLoop(
       reactor = undefined;
       reads.forEach(closeReadWatch);
       reads.clear();
+      activeWatches = 0;
       descriptors.clear();
       processWatches.clear();
       signalWatches.clear();

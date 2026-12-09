@@ -372,3 +372,54 @@ test("reactor onIdle fires for waits >= 20ms and skips short timer polls", () =>
   assert.equal(idleCount, 1);
   assert.deepEqual(pollWaits, [5, 45]);
 });
+
+test("reactor skips onIdle when a watched descriptor is already ready", () => {
+  let time = 0;
+  let idleCount = 0;
+  let registeredToken = 0;
+  let delivered = false;
+  const pollWaits: number[] = [];
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 1,
+      register: (_fd, token) => {
+        registeredToken = token;
+      },
+      unregister: () => {},
+      poll: (wait, publish) => {
+        pollWaits.push(wait);
+        if (!delivered && wait === 0 && registeredToken !== 0) {
+          delivered = true;
+          publish(registeredToken, 1);
+          return;
+        }
+        if (wait !== Infinity) time += wait;
+      },
+      close: () => {},
+    }),
+    now: () => time,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+    onIdle: () => {
+      idleCount++;
+    },
+  });
+  let fired = 0;
+  const watch = runtime.watchReadable(9, () => {
+    fired++;
+    watch.close();
+  });
+  const timer = runtime.loop.setTimeout(() => {}, 150);
+  runtime.loop.setImmediate(() => {
+    // Keep timer armed until the readable callback closes the watch.
+  });
+  watch.ref();
+  runtime.loop.run("callback");
+  timer.close();
+  runtime.close();
+  assert.equal(fired, 1);
+  assert.equal(idleCount, 1);
+  // First poll probes non-blockingly (0) and dispatches the ready fd without
+  // running onIdle; second poll (after watch closes) sleeps 150ms and runs onIdle.
+  assert.deepEqual(pollWaits, [0, 150]);
+});
