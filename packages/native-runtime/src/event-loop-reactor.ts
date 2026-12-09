@@ -73,8 +73,9 @@ const idleSpinMilliseconds = 0.05;
  * checking its descriptors. */
 const readinessMilliseconds = 1;
 /** Minimum blocking poll timeout (ms) before running the advisory idle memory
- * reducer, so high-frequency 1ms timers do not trigger idle collections. */
-const idleReduceMinimumTimeoutMs = 20;
+ * reducer, so short timers (e.g. 1–35ms) and active socket inactivity timeouts
+ * are never stalled behind a stop-the-world major collection. */
+const idleReduceMinimumTimeoutMs = 50;
 
 interface ReadWatch {
   readonly callback: (mask: number) => void;

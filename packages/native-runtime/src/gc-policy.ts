@@ -276,11 +276,13 @@ export function shouldRunIdleReduction(
     activeYoungCapacity > minYoungCapacity;
   // Never run if there is nothing live/dirty in old space, young space, or excess nursery.
   if (oldTop === 0 && youngTop === 0 && !nurseryOversized) return false;
-  // First idle reduction whenever the heap has meaningful touched memory.
+  // First idle reduction only once the heap has enough touched memory to repay
+  // a major compaction (>= 16 MiB on standard 4 MiB+ nurseries) or an
+  // oversized nursery that can be shrunk and released.
   if (lastIdleOldTop < 0) {
     return (
       nurseryOversized ||
-      oldTop + youngTop >= Math.min(minYoungCapacity, 1048576)
+      oldTop + youngTop >= Math.min(minYoungCapacity * 4, 16777216)
     );
   }
   const sameState =

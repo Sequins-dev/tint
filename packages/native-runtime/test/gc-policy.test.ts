@@ -261,6 +261,22 @@ test("idle memory reducer skips quiet heaps, runs on growth/oversized nursery, a
     shouldRunIdleReduction(0, 0, 0, minY, minY, -1, -1, 0, -1, 1),
     false,
   );
+  // Small < 16 MiB heap with baseline nursery: skips first-idle major GC
+  assert.equal(
+    shouldRunIdleReduction(
+      4 * MiB,
+      2 * MiB,
+      2 * MiB,
+      minY,
+      minY,
+      -1,
+      -1,
+      2,
+      -1,
+      1,
+    ),
+    false,
+  );
   // First idle with 100 MiB in old space: runs
   assert.equal(
     shouldRunIdleReduction(100 * MiB, 0, 0, minY, minY, -1, -1, 5, -1, 1),

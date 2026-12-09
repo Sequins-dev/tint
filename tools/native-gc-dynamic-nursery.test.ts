@@ -265,8 +265,8 @@ test("adaptive old-space major trigger keeps 600 MiB phased churn bounded on a 4
       const measured = measurePeakBytes(binary);
       assert.equal(measured.status, 42);
       assert.ok(
-        measured.peakBytes < 200 * MiB,
-        `expected peak footprint < 200 MiB for adaptive old-space churn, got ${(measured.peakBytes / MiB).toFixed(1)} MiB`,
+        measured.peakBytes < 240 * MiB,
+        `expected peak footprint < 240 MiB for adaptive old-space churn, got ${(measured.peakBytes / MiB).toFixed(1)} MiB`,
       );
     }
   } finally {

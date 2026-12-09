@@ -339,7 +339,7 @@ test("process exit and signal watches use separate namespaces from fd watches", 
   ]);
 });
 
-test("reactor onIdle fires for waits >= 20ms and skips short timer polls", () => {
+test("reactor onIdle fires for waits >= 50ms and skips short timer polls", () => {
   let time = 0;
   let idleCount = 0;
   const pollWaits: number[] = [];
@@ -362,15 +362,17 @@ test("reactor onIdle fires for waits >= 20ms and skips short timer polls", () =>
       time += 5;
     },
   });
-  // Short 5ms timer: must not trigger onIdle.
+  // Short 5ms and 35ms timers: must not trigger onIdle.
   runtime.loop.setTimeout(() => {
-    // Long 50ms timer: must trigger onIdle and deduct the 5ms spent in onIdle.
-    runtime.loop.setTimeout(() => {}, 50);
+    runtime.loop.setTimeout(() => {
+      // Long 50ms timer: must trigger onIdle and deduct the 5ms spent in onIdle.
+      runtime.loop.setTimeout(() => {}, 50);
+    }, 35);
   }, 5);
   runtime.loop.run("callback");
   runtime.close();
   assert.equal(idleCount, 1);
-  assert.deepEqual(pollWaits, [5, 45]);
+  assert.deepEqual(pollWaits, [5, 35, 45]);
 });
 
 test("reactor skips onIdle when a watched descriptor is already ready", () => {
