@@ -87,6 +87,11 @@ export const nativeHostedContextByteLength = 104;
 /** The hosted entry sends this to its allocator only after the mutator
  * has returned, before reclaiming the collector's permanent storage. */
 export const nativeAllocatorShutdownRequest = -1;
+/** Advisory idle memory-reduction request (idle-collect): when the heap has
+ * reclaimable old-space garbage or an oversized active nursery, the collector
+ * runs one major collection, shrinks the nursery to its minimum, and returns
+ * unused pages to the OS. No-op when already compacted/quiet. */
+export const nativeAllocatorIdleRequest = -2;
 /** Threaded images may accept a tagged startup record (aligned address + 1).
  * Its first word starts at zero, then startup publishes exit status + 1 after
  * releasing the worker's managed storage. Both descriptors are duplicates
@@ -110,6 +115,9 @@ export const nativeWorkerHeapBytesOffset = 144;
  * unwind and teardown recognize OOM without allocating or relying on cross-unit
  * closure descriptors). */
 export const nativeWorkerFailureCodeOffset = 192;
+/** Optional young-generation (nursery) cap in a worker startup record (bytes;
+ * 0 uses the runtime's default dynamic nursery ceiling). */
+export const nativeWorkerYoungBytesOffset = 200;
 export const nativeWorkerFailureOutOfMemory = 1;
 export const nativeWorkerStopRequested = 1;
 export const nativeWorkerStopObserved = 2;

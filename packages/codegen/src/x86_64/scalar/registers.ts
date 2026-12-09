@@ -451,6 +451,7 @@ export function x64MayCollect(
   if (op.kind === "host-call") {
     return (
       op.operation === "collect-garbage" ||
+      op.operation === "idle-collect" ||
       op.operation === "executable-call-managed" ||
       op.operation === "memory-read-string"
     );

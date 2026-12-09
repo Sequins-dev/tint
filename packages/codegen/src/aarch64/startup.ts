@@ -797,6 +797,16 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     diagnostic(16, "signpost-init");
     emit({ op: "blr", rn: 16 });
   }
+  let collectorWorkers = false;
+  for (const module of [allocator, runtime, program]) {
+    if (module === undefined) throw "collector worker module invariant";
+    for (const fixup of module.imports) {
+      if (fixup === undefined) throw "collector worker import invariant";
+      if (fixup.target.name === "tint:collector-worker-entry")
+        collectorWorkers = true;
+    }
+  }
+  const shutdownAllocator = request.threaded === true || collectorWorkers;
   imm(20, 0);
   imm(21, 0);
   imm(22, 0);
@@ -804,7 +814,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
   // x28 holds the runtime's allocator closure (a permanent object) once it
   // is published, and cleanup then sends it the shutdown request; managed
   // code preserves x19-x28.
-  if (request.threaded === true) imm(28, 0);
+  if (shutdownAllocator) imm(28, 0);
   map(20, controlLength);
   map(21, request.managedBytes);
   map(22, stackLength);
@@ -1137,7 +1147,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     offset: nativeFunctionEnvironmentOffset,
   });
   store(9, 120);
-  if (request.threaded === true) move(28, 10);
+  if (shutdownAllocator) move(28, 10);
   store(21, 104);
   if (request.workerSafepoints === true || request.threadExitPipe === true)
     workerBytes(
@@ -1247,7 +1257,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
       offset: heapDebugContextOffset,
     });
   }
-  if (request.threaded === true) {
+  if (shutdownAllocator) {
     // The runtime joins its collector workers (and returns what it holds
     // outside the heap) before the heap and control mappings go, through
     // the allocation slow-path ABI with the shutdown request. x28 is nonzero
@@ -1294,7 +1304,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     shift: 0,
     setFlags: false,
   });
-  if (request.threaded === true) {
+  if (shutdownAllocator) {
     imm(9, 0);
     compare(28, 9);
     branch("mappings-released", "ne");
@@ -1427,15 +1437,6 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
   // that neither allocates nor touches a mutator's managed objects. Returns
   // the closure's numeric result, or 70 after an abrupt completion.
   let collectorWorkerOffset: number | undefined;
-  let collectorWorkers = false;
-  for (const module of [allocator, runtime, program]) {
-    if (module === undefined) throw "collector worker module invariant";
-    for (const fixup of module.imports) {
-      if (fixup === undefined) throw "collector worker import invariant";
-      if (fixup.target.name === "tint:collector-worker-entry")
-        collectorWorkers = true;
-    }
-  }
   if (collectorWorkers) {
     collectorWorkerOffset = instructions.length * 4;
     for (const first of [29, 19, 21, 23, 25, 27]) {

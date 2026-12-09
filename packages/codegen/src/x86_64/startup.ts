@@ -1165,7 +1165,7 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
   emit({ op: "mov", dst: eax, src: imm(71) });
   emit({ op: "label", name: "unmap" });
   emit({ op: "mov", dst: mem(12, contextBytes), src: rax });
-  if (threaded && runtime !== undefined) {
+  if (runtime !== undefined) {
     const cleanup = "unmap-hosted-context";
     const allocator = mem(12, allocatorEntryOffset);
     emit({ op: "cmp", dst: allocator, src: imm(0) });

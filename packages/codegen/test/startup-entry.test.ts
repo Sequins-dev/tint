@@ -347,3 +347,58 @@ test("forced far startup reserves full-width import windows", () => {
   assert.ok(result.value.imports.length > 0);
   assert.ok(result.value.imports.every((reference) => reference.far === true));
 });
+
+test("non-threaded hosted startup still shuts down collector workers before unmapping", async () => {
+  const { encode, relativeAddress } = await import("@tint/codegen/aarch64/isa");
+  const base = request();
+  const placeholder = relativeAddress(9, 10, 0);
+  assert.ok(placeholder.ok);
+  const code = new Uint8Array(Math.max(16, base.runtime.native.code.length));
+  const codeView = new DataView(code.buffer);
+  for (let i = 0; i < placeholder.value.length; i++) {
+    const encoded = encode(placeholder.value[i]!);
+    assert.ok(encoded.ok);
+    codeView.setUint32(i * 4, encoded.value, true);
+  }
+  const runtimeWithWorkers: NativeModule = {
+    ...base.runtime.native,
+    code,
+    imports: [
+      {
+        offset: 0,
+        rd: 9,
+        scratch: 10,
+        target: { kind: "import", name: "tint:collector-worker-entry" },
+      },
+    ],
+  };
+  const plain = emitHostedEntry(base);
+  const withWorkers = emitHostedEntry({
+    ...base,
+    runtime: { ...base.runtime, native: runtimeWithWorkers },
+  });
+  assert.ok(plain.ok, JSON.stringify(plain));
+  assert.ok(withWorkers.ok, JSON.stringify(withWorkers));
+  const fneg = encode({ op: "fneg", rd: 0, rn: 0 });
+  assert.ok(fneg.ok);
+  const hasWord = (code: Uint8Array, limit: number, word: number): boolean => {
+    const view = new DataView(code.buffer, code.byteOffset, limit);
+    for (let offset = 0; offset + 4 <= limit; offset += 4)
+      if (view.getUint32(offset, true) === word) return true;
+    return false;
+  };
+  assert.equal(
+    hasWord(plain.value.code, plain.value.entryUnwind.byteLength, fneg.value),
+    false,
+    "plain non-threaded startup omits allocator shutdown",
+  );
+  assert.equal(
+    hasWord(
+      withWorkers.value.code,
+      withWorkers.value.entryUnwind.byteLength,
+      fneg.value,
+    ),
+    true,
+    "non-threaded startup with collector workers emits allocator shutdown before munmap",
+  );
+});

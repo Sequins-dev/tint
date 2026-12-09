@@ -445,6 +445,7 @@ const hostOps: readonly HostOperation[] = [
   "thread-join",
   "cpu-pause",
   "collect-garbage",
+  "idle-collect",
   "monotonic-time",
   "wall-clock-time",
   "random-word",

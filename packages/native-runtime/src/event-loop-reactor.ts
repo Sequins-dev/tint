@@ -27,6 +27,9 @@ export interface ReactorEventLoopOptions {
   /** Ingest raw records and enqueue turns. No user callback runs here. */
   onWake(): void;
   stopRequested?(): boolean;
+  /** Advisory idle memory-reduction hook invoked right before blocking when
+   * no ready work or shared-memory idle source woke the loop. */
+  onIdle?(): void;
 }
 
 /** Work that arrives through shared memory, such as a message queue, which
@@ -69,6 +72,10 @@ const idleSpinMilliseconds = 0.05;
 /** The longest a loop that keeps finding shared-memory work goes without
  * checking its descriptors. */
 const readinessMilliseconds = 1;
+/** Minimum blocking poll timeout (ms) before running the advisory idle memory
+ * reducer, so short timers (e.g. 1–35ms) and active socket inactivity timeouts
+ * are never stalled behind a stop-the-world major collection. */
+const idleReduceMinimumTimeoutMs = 50;
 
 interface ReadWatch {
   readonly callback: (mask: number) => void;
@@ -81,6 +88,8 @@ export function createReactorEventLoop(
   let reactor: NativeReactor | undefined;
   let closed = false;
   let nextToken = 1;
+  let activeWatches = 0;
+  let readyCount = 0;
   const reads = createKeyIndex<number, ReadWatch>((token): number => token);
   let idleSources: ReactorIdleSource[] = [];
   // The sources armed for the current idle poll, reused across polls.
@@ -131,6 +140,7 @@ export function createReactorEventLoop(
     return created;
   }
   const onToken = (token: number, mask: number): void => {
+    readyCount++;
     if (token === 0) {
       options.onWake();
       return;
@@ -158,8 +168,25 @@ export function createReactorEventLoop(
       const wait =
         timeout !== 0 && idleSources.length !== 0 ? idleWait(timeout) : timeout;
       if (wait === undefined) return;
+      let pollWait = wait;
+      const onIdle = options.onIdle;
+      if (onIdle !== undefined && pollWait >= idleReduceMinimumTimeoutMs) {
+        // Probe already-ready descriptors non-blockingly first so active I/O
+        // (e.g. loopback UDP/TCP replies) is never stalled behind an idle GC.
+        const existing = reactor;
+        if (existing !== undefined && activeWatches > 0) {
+          readyCount = 0;
+          polled = options.now();
+          existing.poll(0, onToken);
+          if (readyCount !== 0) return;
+        }
+        const beforeIdle = options.now();
+        onIdle();
+        if (pollWait !== Infinity)
+          pollWait = Math.max(0, pollWait - (options.now() - beforeIdle));
+      }
       polled = options.now();
-      activeReactor().poll(wait, onToken);
+      activeReactor().poll(pollWait, onToken);
     },
   });
 
@@ -188,6 +215,7 @@ export function createReactorEventLoop(
     table.set(fd, true);
     const reference = loop.retain();
     reads.set(token, { callback, reference });
+    activeWatches++;
     const watch: DescriptorWatch = {
       kind: "handle",
       ref: (): EventLoopHandle => {
@@ -213,6 +241,7 @@ export function createReactorEventLoop(
       close: (): void => {
         if (!reads.has(token)) return;
         reads.delete(token);
+        activeWatches--;
         table.delete(fd);
         reference.close();
         if (interest !== 0) active.unregister(fd, interest);
@@ -246,6 +275,7 @@ export function createReactorEventLoop(
       reactor = undefined;
       reads.forEach(closeReadWatch);
       reads.clear();
+      activeWatches = 0;
       descriptors.clear();
       processWatches.clear();
       signalWatches.clear();

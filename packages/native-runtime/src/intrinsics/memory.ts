@@ -22,6 +22,10 @@ export function memoryPageBytes(): number {
 export function processorCount(): number {
   throw "HOST_UNAVAILABLE";
 }
+/** Monotonic clock in milliseconds for collector pacing heuristics. */
+export function monotonicTime(): number {
+  throw "HOST_UNAVAILABLE";
+}
 /** Compile-time target operating system code (nativeTargetOS* in
  * @tint/abi/host) for the runtime's own host queries; probes nothing. */
 export function runtimeTargetOS(): number {
@@ -206,6 +210,14 @@ export function registerExternalMemory(
  * the managed heap exhaustion abort when the live data no longer fits after
  * collection. */
 export function collectGarbage(): void {
+  throw "HOST_UNAVAILABLE";
+}
+/** Advisory idle memory reduction through the runtime allocator (request size
+ * nativeAllocatorIdleRequest). When the heap has reclaimable old-space garbage
+ * or an oversized active nursery, runs one major collection, shrinks the
+ * nursery to its minimum, and returns unused pages to the OS; no-op when
+ * already compacted/quiet. A safepoint: managed references may move. */
+export function idleCollectGarbage(): void {
   throw "HOST_UNAVAILABLE";
 }
 

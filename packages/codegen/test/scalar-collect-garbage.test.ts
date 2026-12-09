@@ -5,7 +5,9 @@ import {
   type HostOperation,
   type ModuleIR,
 } from "@tint/ir/scalar";
+import { nativeAllocatorIdleRequest } from "@tint/abi/host";
 import { emitModule } from "../src/aarch64/scalar/index.ts";
+import { emitModule as emitX64Module } from "../src/x86_64/scalar/index.ts";
 import { encode } from "../src/aarch64/isa.ts";
 function words(code: Uint8Array): number[] {
   const view = new DataView(code.buffer, code.byteOffset, code.byteLength),
@@ -74,4 +76,60 @@ test("collect-garbage calls the runtime allocator entry with request size 0", ()
       .includes(word({ op: "movz", width: 64, rd: 9, immediate: 0, shift: 0 })),
   );
   assert.deepEqual(emitted.value.imports, []);
+});
+
+test("idle-collect calls the runtime allocator with nativeAllocatorIdleRequest on aarch64 and x86-64", () => {
+  const input: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "idleCollectGarbage",
+        exported: true,
+        parameters: [],
+        slots: [],
+        returnType: "void",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [],
+            terminator: { kind: "return", value: undefined, start: 0, end: 0 },
+          },
+        ],
+      },
+    ],
+  };
+  const bound = bindHostOperations(input, [
+    { function: 0, operation: "idle-collect" as HostOperation },
+  ]);
+  assert.ok(bound.ok);
+
+  // AArch64: loads -nativeAllocatorIdleRequest (2) into w9, converts via allocate-call, and negates d0.
+  const aarch64 = emitModule(bound.value);
+  assert.ok(aarch64.ok, JSON.stringify(aarch64));
+  const code = words(aarch64.value.code);
+  const call = word({ op: "blr", rn: 16 });
+  const at = code.indexOf(call);
+  assert.ok(at > 0, "aarch64 allocator call");
+  assert.ok(
+    code.slice(0, at).includes(
+      word({
+        op: "movz",
+        width: 64,
+        rd: 9,
+        immediate: -nativeAllocatorIdleRequest,
+        shift: 0,
+      }),
+    ),
+  );
+  assert.ok(
+    code.slice(0, at).includes(word({ op: "fneg", rd: 0, rn: 0 })),
+    "fneg d0, d0 for negative idle sentinel",
+  );
+
+  // x86-64: emits cleanly in both generational (calls allocator) and bounded (no-op) modes.
+  const x64Gen = emitX64Module(bound.value, undefined, true);
+  assert.ok(x64Gen.ok, JSON.stringify(x64Gen));
+  const x64Bounded = emitX64Module(bound.value, undefined, false);
+  assert.ok(x64Bounded.ok, JSON.stringify(x64Bounded));
 });

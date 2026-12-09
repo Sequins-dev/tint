@@ -87,3 +87,23 @@ test("collect-garbage is a void zero-argument throwing safepoint that keeps layo
     false,
   );
 });
+
+test("idle-collect is a void zero-argument throwing safepoint that keeps layouts", () => {
+  const idle = "idle-collect" as HostOperation;
+  assert.deepEqual(hostParameters(idle), []);
+  assert.equal(hostReturnType(idle), "void");
+  const bound = bindHostOperations(fixture(), [
+    { function: 0, operation: idle },
+  ]);
+  assert.ok(bound.ok, JSON.stringify(bound));
+  assert.ok(verify(bound.value).ok);
+  const call = bound.value.functions[0]!.blocks[0]!.instructions[0]!;
+  assert.equal(call.kind, "host-call");
+  assert.equal(instructionMayThrow(call), true);
+  assert.equal(instructionEffects(call), effectUnknown);
+  const safe = provenNoSafepoints(bound.value);
+  assert.ok(safe !== undefined);
+  assert.equal(safe[0], 0);
+  assert.equal(safe[1], 0);
+  assert.equal(stableRecordLayouts(bound.value), true);
+});

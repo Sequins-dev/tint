@@ -9,6 +9,9 @@ export type HostOperation =
   /** Forced full collection through the runtime allocator (request size 0).
    * Test262 host only; a safepoint that may throw the heap exhaustion abort. */
   | "collect-garbage"
+  /** Advisory idle memory reduction through the runtime allocator
+   * (nativeAllocatorIdleRequest); a safepoint that may throw on exhaustion. */
+  | "idle-collect"
   | "monotonic-time"
   | "wall-clock-time"
   | "random-word"
@@ -220,6 +223,7 @@ export function hostParameters(
     case "collector-worker-entry":
     case "cpu-pause":
     case "collect-garbage":
+    case "idle-collect":
       return [];
     case "shared-read-unsigned":
       return ["number", "number", "number", "number", "number"];
@@ -550,6 +554,7 @@ export function hostReturnType(
   if (
     operation === "cpu-pause" ||
     operation === "collect-garbage" ||
+    operation === "idle-collect" ||
     operation === "number-string-cache" ||
     operation === "string-index-cache" ||
     operation === "sha256-rounds" ||

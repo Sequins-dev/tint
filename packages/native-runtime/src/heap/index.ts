@@ -1,3 +1,4 @@
+import { nativeAllocatorIdleRequest } from "@tint/abi/host";
 import { createRegionCompactor, type CompactionStorage } from "./compaction.ts";
 export type { CompactionStorage } from "./compaction.ts";
 import {
@@ -184,6 +185,8 @@ export function createCollectingRegion(
     // host's $262.gc, collect-garbage): +0 when it completed. A failed or
     // reentrant collection is an invariant failure (undefined traps).
     allocate: (bytes) => {
+      if (bytes === nativeAllocatorIdleRequest)
+        return collecting ? undefined : 0;
       if (bytes === 0)
         return !collecting && collect() === "complete" ? 0 : undefined;
       if (

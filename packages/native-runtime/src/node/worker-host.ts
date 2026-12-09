@@ -221,8 +221,10 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
         throw new Error("Code range limits require a JIT-enabled worker image");
       const old = requested.maxOldGenerationSizeMb,
         young = requested.maxYoungGenerationSizeMb;
-      const combined = old === undefined ? young : old + (young ?? 0);
+      const combined = old === undefined ? undefined : old + (young ?? 0);
       const heapBytes = size(combined, host.managedBytes, page * 4);
+      const youngBytes =
+        young === undefined ? 0 : size(young, host.managedBytes, page * 4);
       const stackBytes = size(requested.stackSizeMb, host.stackBytes, page * 8);
       const resourceLimits: WorkerResourceLimits = {
         maxYoungGenerationSizeMb: young,
@@ -239,6 +241,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
             moduleId,
             stackBytes,
             heapBytes,
+            youngBytes,
             engine: imageEngine,
             waiters: waitEvents,
             parentPort: request.parentPort,

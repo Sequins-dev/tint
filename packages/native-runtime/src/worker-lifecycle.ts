@@ -9,6 +9,7 @@ import {
   nativeWorkerWaitTicketOffset,
   nativeWorkerStackBytesOffset,
   nativeWorkerHeapBytesOffset,
+  nativeWorkerYoungBytesOffset,
 } from "@tint/abi/host";
 import type {
   SharedBlockWaiting,
@@ -128,6 +129,7 @@ export interface NativeWorkerRequest {
   readonly parentPort?: NativeMessagePortGrant;
   readonly stackBytes?: number;
   readonly heapBytes?: number;
+  readonly youngBytes?: number;
   readonly engine?: NativeWorkerEngineGrant;
   onUnclaimedParentPort?(grant: NativeMessagePortGrant): void;
   onError(message: string, code?: string): void;
@@ -172,11 +174,14 @@ export function startNativeWorker(
     throw new RangeError("invalid worker identity");
   const stackBytes = request.stackBytes ?? 0;
   const heapBytes = request.heapBytes ?? 0;
+  const youngBytes = request.youngBytes ?? 0;
   if (
     !integer(stackBytes) ||
     stackBytes % 16 !== 0 ||
     !integer(heapBytes) ||
-    heapBytes % 16 !== 0
+    heapBytes % 16 !== 0 ||
+    !integer(youngBytes) ||
+    youngBytes % 16 !== 0
   )
     throw new RangeError("invalid worker memory limit");
   if (
@@ -308,6 +313,7 @@ export function startNativeWorker(
     writeNumber(memory, record, CONTROL_INPUT, signals.input);
     writeNumber(memory, record, nativeWorkerStackBytesOffset, stackBytes);
     writeNumber(memory, record, nativeWorkerHeapBytesOffset, heapBytes);
+    writeNumber(memory, record, nativeWorkerYoungBytesOffset, youngBytes);
     const engine = request.engine;
     if (engine !== undefined) {
       writeNumber(memory, record, ENGINE_SEQUENCE, engine.sequence);

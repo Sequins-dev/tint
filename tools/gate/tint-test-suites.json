@@ -219,6 +219,7 @@
     "packages/js-runtime/test/regexp-source.test.ts",
     "packages/js-runtime/test/typed-array-sort-kernels.test.ts",
     "packages/js-runtime/test/unit-format.test.ts",
+    "packages/native-runtime/test/gc-policy.test.ts",
     "packages/native-runtime/test/graph-marking-index.test.ts",
     "packages/native-runtime/test/linear-allocator-reserve.test.ts",
     "packages/native-runtime/test/native-heap-region.test.ts",
