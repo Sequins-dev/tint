@@ -28,6 +28,7 @@ export function run(peer: string, thrower: string): number {
   });
   worker.once("exit", (code: unknown): void => {
     check(code === 0 && replies.length === 4, "peer exit");
+    worker.postMessage("after-exit");
     const failing = new Worker(thrower);
     let order = "";
     failing.on("message", (value: unknown): void => {
@@ -45,6 +46,7 @@ export function run(peer: string, thrower: string): number {
         status === 1 && (order === "me" || order === "em"),
         "abrupt exit " + order,
       );
+      failing.postMessage("after-abrupt-exit");
     });
   });
   return 42;

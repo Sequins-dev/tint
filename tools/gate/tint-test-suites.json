@@ -608,7 +608,8 @@
     "trustedRuntimeInternals": [
       "packages/native-runtime/test/event-loop.test.ts",
       "packages/native-runtime/test/primitive-value-value.test.ts",
-      "packages/native-runtime/test/processors.test.ts"
+      "packages/native-runtime/test/processors.test.ts",
+      "packages/native-runtime/test/worker-ports-closed-uaf.test.ts"
     ],
     "compilerInternalHeavy": [
       "packages/codegen/test/cell-emitter.test.ts",
