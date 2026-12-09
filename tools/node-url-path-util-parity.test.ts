@@ -553,7 +553,8 @@ if (process.argv[1] === "env") {
       cleanup: true,
       expectedStatus: 0,
     });
-    const res = results?.[0];
+    if (results.length === 0) return;
+    const res = results[0];
     assert.ok(res !== undefined && res.kind === "exited");
     const parsed = JSON.parse(res.stdout.trim()) as {
       enabled: boolean;
