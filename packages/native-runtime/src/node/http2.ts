@@ -434,7 +434,11 @@ export class Http2Stream extends Duplex {
     this.#readWindow += credit;
     if (!this.#remoteClosed) this.session._send(8, 0, this.id, payload(credit));
   }
-  override _write(chunk: unknown, _encoding: string, done: Completion): void {
+  override _write(
+    chunk: unknown,
+    _encoding: string | undefined,
+    done: Completion,
+  ): void {
     if (this.#localClosed) {
       done(new Error("HTTP/2 stream already ended"));
       return;

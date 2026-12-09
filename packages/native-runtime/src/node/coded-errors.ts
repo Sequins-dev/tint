@@ -40,6 +40,7 @@ export type NodeErrorCode =
   | "ERR_STREAM_NULL_VALUES"
   | "ERR_STREAM_PREMATURE_CLOSE"
   | "ERR_STREAM_PUSH_AFTER_EOF"
+  | "ERR_STREAM_UNSHIFT_AFTER_END_EVENT"
   | "ERR_STREAM_WRITE_AFTER_END"
   | "ERR_UNHANDLED_ERROR"
   | "ERR_DIR_CLOSED"
@@ -77,6 +78,12 @@ export function codedError<Failure extends Error, Code extends NodeErrorCode>(
 function describeReceived(value: unknown): string {
   if (value === null || value === undefined) return String(value);
   if (typeof value === "string") return "type string ('" + value + "')";
+  if (typeof value === "function") {
+    const name: unknown = Reflect.get(value, "name");
+    return typeof name === "string" && name.length > 0
+      ? "[Function " + name + "]"
+      : "type function";
+  }
   if (typeof value === "object") return "an instance of Object";
   return "type " + typeof value + " (" + String(value) + ")";
 }

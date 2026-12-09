@@ -117,6 +117,7 @@ export const nodeBuiltins: {
   readonly sqlite: SourceNodeBuiltin;
   readonly zlib: SourceNodeBuiltin;
   readonly stream: SourceNodeBuiltin;
+  readonly streamConsumers: SourceNodeBuiltin;
   readonly streamPromises: SourceNodeBuiltin;
   readonly streamWeb: SourceNodeBuiltin;
   readonly stringDecoder: SourceNodeBuiltin;
@@ -314,6 +315,10 @@ export const nodeBuiltins: {
     specifier: "node:stream",
     source: "packages/native-runtime/src/node/stream.ts",
   },
+  streamConsumers: {
+    specifier: "node:stream/consumers",
+    source: "packages/native-runtime/src/node/stream-consumers.ts",
+  },
   streamPromises: {
     specifier: "node:stream/promises",
     source: "packages/native-runtime/src/node/stream-promises.ts",
@@ -433,6 +438,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.sqlite,
   nodeBuiltins.zlib,
   nodeBuiltins.stream,
+  nodeBuiltins.streamConsumers,
   nodeBuiltins.streamPromises,
   nodeBuiltins.streamWeb,
   nodeBuiltins.stringDecoder,
