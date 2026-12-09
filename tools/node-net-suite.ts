@@ -1493,12 +1493,20 @@ async function roundtrip(secure: boolean): Promise<boolean> {
 }
 `;
 
-const auditGzip = Array.from(gzipSync("Tint audit"));
+function portableGzipBytes(input: string): number[] {
+  const bytes = gzipSync(input);
+  // RFC 1952 byte 9 records the host OS (3 on Linux, 19 on macOS); normalize
+  // to 0xff (unknown) so cross-compiled fixture hashes match across OSes.
+  bytes[9] = 0xff;
+  return Array.from(bytes);
+}
+
+const auditGzip = portableGzipBytes("Tint audit");
 // Two RFC 1952 gzip members transmitted in separate HTTP chunks so chunk 1
 // flushes decoded text immediately before chunk 2 is written.
 const streamedGzip = {
-  first: Array.from(gzipSync("first-gzip-chunk-")),
-  second: Array.from(gzipSync("second-gzip-chunk")),
+  first: portableGzipBytes("first-gzip-chunk-"),
+  second: portableGzipBytes("second-gzip-chunk"),
 };
 const badCrcGzip = auditGzip.slice();
 badCrcGzip[badCrcGzip.length - 5] =
