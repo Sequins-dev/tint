@@ -64,17 +64,38 @@ type BodyInit =
   | URLSearchParams
   | Blob
   | FormData
-  | import("node:stream/web").ReadableStream<Uint8Array>;
+  | import("node:stream/web").ReadableStream<Uint8Array>
+  | AsyncIterable<Uint8Array | ArrayBuffer | ArrayBufferView | string>;
 interface Body {
   readonly body: import("node:stream/web").ReadableStream<Uint8Array> | null;
   readonly bodyUsed: boolean;
   arrayBuffer(): Promise<ArrayBuffer>;
+  blob(): Promise<Blob>;
   bytes(): Promise<Uint8Array>;
+  formData(): Promise<FormData>;
   json(): Promise<unknown>;
   text(): Promise<string>;
 }
 type RequestRedirect = "follow" | "error" | "manual";
 type RequestCredentials = "omit" | "same-origin" | "include";
+type RequestMode = "cors" | "no-cors" | "same-origin" | "navigate";
+type RequestCache =
+  | "default"
+  | "no-store"
+  | "reload"
+  | "no-cache"
+  | "force-cache"
+  | "only-if-cached";
+type ReferrerPolicy =
+  | ""
+  | "no-referrer"
+  | "no-referrer-when-downgrade"
+  | "same-origin"
+  | "origin"
+  | "strict-origin"
+  | "origin-when-cross-origin"
+  | "strict-origin-when-cross-origin"
+  | "unsafe-url";
 interface RequestInit {
   body?: BodyInit | null;
   method?: string;
@@ -82,6 +103,12 @@ interface RequestInit {
   signal?: AbortSignal | null;
   redirect?: RequestRedirect;
   credentials?: RequestCredentials;
+  mode?: RequestMode;
+  cache?: RequestCache;
+  referrer?: string;
+  referrerPolicy?: ReferrerPolicy;
+  integrity?: string;
+  keepalive?: boolean;
   duplex?: "half";
 }
 interface Request extends Body {}
@@ -93,6 +120,13 @@ declare class Request {
   readonly signal: AbortSignal;
   readonly redirect: RequestRedirect;
   readonly credentials: RequestCredentials;
+  readonly mode: RequestMode;
+  readonly cache: RequestCache;
+  readonly destination: string;
+  readonly referrer: string;
+  readonly referrerPolicy: ReferrerPolicy;
+  readonly integrity: string;
+  readonly keepalive: boolean;
   readonly duplex: "half";
   clone(): Request;
 }

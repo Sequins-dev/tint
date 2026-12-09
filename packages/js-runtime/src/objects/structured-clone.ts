@@ -29,8 +29,16 @@ import { bufferStorageWindow } from "./buffer-storage.ts";
 import { toObjectValue } from "./boxing.ts";
 import { stringValue } from "./coercion.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
-import { constructObjectValueOrThrow } from "./fused-results.ts";
+import {
+  callObjectValueOrThrow,
+  constructObjectValueOrThrow,
+} from "./fused-results.ts";
 import { builtinFunction, builtinProperty } from "./intrinsics.ts";
+import {
+  closeScriptIterator,
+  getScriptIterator,
+  stepScriptIterator,
+} from "./iteration.ts";
 import {
   createObjectLiteralSite,
   ensureExoticSlots,
@@ -39,6 +47,7 @@ import {
   createObject,
   getOwnProperty,
   getProperty,
+  hasProperty,
   ownKeys,
   propertyEnumerable,
   propertyMapKeys,
@@ -57,7 +66,13 @@ import {
 } from "./operations.ts";
 import { createRegExpLiteral } from "./regexp-runtime.ts";
 import { createSetData } from "./set-data.ts";
-import { scriptPropertyKeyOrder, type ScriptPropertyKey } from "./symbols.ts";
+import {
+  registeredSymbol,
+  scriptPropertyKeyOrder,
+  viewSymbolValue,
+  wellKnownSymbol,
+  type ScriptPropertyKey,
+} from "./symbols.ts";
 import {
   createTypedArrayView,
   typedArrayWindow,
@@ -203,6 +218,40 @@ export function throwWorkerCloneError(
   throw error;
 }
 
+function codedCloneTypeError(
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  code: string,
+  message: string,
+): ScriptObject {
+  const error = createRuntimeError(realm, "type");
+  builtinProperty(error, "message", message, true, true, hooks);
+  builtinProperty(error, "code", code, true, true, hooks);
+  return error;
+}
+function unsupportedObjectMessage(object: ScriptObject): string {
+  const rare = object.internalRareSlots;
+  if (rare !== undefined) {
+    if (rare.internalCall !== undefined || rare.internalConstruct !== undefined)
+      return "Function could not be cloned.";
+    const exotic = rare.internalExoticSlots;
+    if (exotic !== undefined) {
+      const weak = exotic.internalWeakData;
+      if (weak !== undefined) {
+        if (weak.kind === "map") return "#<WeakMap> could not be cloned.";
+        if (weak.kind === "set") return "#<WeakSet> could not be cloned.";
+        if (weak.kind === "ref") return "#<WeakRef> could not be cloned.";
+        return "#<FinalizationRegistry> could not be cloned.";
+      }
+      if (exotic.internalPromiseData !== undefined)
+        return "#<Promise> could not be cloned.";
+      if (exotic.internalProxyData !== undefined)
+        return "#<Proxy> could not be cloned.";
+    }
+  }
+  return "The object could not be cloned";
+}
+
 function unsupportedObject(object: ScriptObject): boolean {
   const rare = object.internalRareSlots;
   if (
@@ -308,6 +357,9 @@ const tagBoxed = 119; // w: the boxed primitive value
 const tagDate = 68; // D: a double payload
 const tagRegExp = 82; // R: source and flags string payloads
 const tagError = 69; // E
+const tagDOMException = 121; // y: name, message, stack flags
+const tagBlob = 98; // b: type, byteLength, raw bytes
+const tagFile = 102; // f: name, type, lastModified, byteLength, raw bytes
 const tagTypedArray = 86; // V
 const tagDataView = 87; // W
 const tagArrayBuffer = 66; // B
@@ -1042,6 +1094,8 @@ function serializeWorkerGraph(
         return string(digits);
       }
       if (nativeTypedArray(value)) return;
+      if (viewSymbolValue(value) !== undefined)
+        return throwWorkerCloneError(realm, "Symbol could not be cloned.");
       return throwWorkerCloneError(realm, "The value could not be cloned");
     }
     if (useFastMark) {
@@ -1063,9 +1117,11 @@ function serializeWorkerGraph(
           return varint(seenIndex);
         }
       }
-      const exoticFast = object.internalRareSlots?.internalExoticSlots;
+      const rareFast = object.internalRareSlots;
+      const exoticFast = rareFast?.internalExoticSlots;
       if (
         exoticFast === undefined &&
+        rareFast?.internalPrivateElements === undefined &&
         (object.internalFlags & objectFlagDictionary) === 0 &&
         (object.internalFlags & objectFlagUsedAsPrototype) === 0 &&
         epoch >= 0
@@ -1076,13 +1132,12 @@ function serializeWorkerGraph(
         markedEpochs.push(epoch);
         markedIndices.push(index);
         object.internalPropertyEpoch = -(fastMarkBase + slot);
-        const rare = object.internalRareSlots;
         if (
-          object.internalRareSlots?.internalCall !== undefined ||
-          object.internalRareSlots?.internalConstruct !== undefined ||
-          (rare !== undefined && rare.internalArgumentsData)
+          rareFast?.internalCall !== undefined ||
+          rareFast?.internalConstruct !== undefined ||
+          (rareFast !== undefined && rareFast.internalArgumentsData)
         )
-          return throwWorkerCloneError(realm, "The object could not be cloned");
+          return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
         if ((object.internalFlags & objectFlagArrayData) !== 0)
           return encodeArray(object);
         return encodeOrdinaryObject(object);
@@ -1113,7 +1168,19 @@ function serializeWorkerGraph(
         return varint(grant);
       }
       if (unsupportedObject(object))
-        return throwWorkerCloneError(realm, "The object could not be cloned");
+        return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
+      const webEvents = existingExotic.internalWebEvents;
+      const webException =
+        webEvents === undefined ? undefined : webEvents.exception;
+      if (webException !== undefined) {
+        tag(tagDOMException);
+        string(webException.name);
+        string(webException.message);
+        const stack = existingExotic.internalErrorStack;
+        tag(stack === undefined ? 0 : 1);
+        if (stack !== undefined) string(stack);
+        return;
+      }
       const primitive = existingExotic.internalPrimitiveData;
       if (primitive !== undefined) {
         if (primitive.kind === "symbol")
@@ -1227,7 +1294,10 @@ function serializeWorkerGraph(
       if (storage !== undefined) {
         const data = byteStorageData(storage);
         if (data === undefined)
-          return throwWorkerCloneError(realm, "The ArrayBuffer is detached");
+          return throwWorkerCloneError(
+            realm,
+            "An ArrayBuffer is detached and could not be cloned.",
+          );
         tag(storage.resizable ? tagResizableArrayBuffer : tagArrayBuffer);
         varint(storage.maxByteLength);
         varint(data.length);
@@ -1243,7 +1313,84 @@ function serializeWorkerGraph(
         object.internalRareSlots?.internalConstruct !== undefined ||
         (rare !== undefined && rare.internalArgumentsData)
       )
-        return throwWorkerCloneError(realm, "The object could not be cloned");
+        return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
+    }
+    if (object.internalRareSlots?.internalPrivateElements !== undefined) {
+      const exportSym = registeredSymbol(
+        realm.symbolRegistry,
+        "tint.web.cloneExport",
+      );
+      const exporter = getProperty<ScriptPropertyKey, unknown>(
+        object,
+        exportSym,
+        object,
+        hooks,
+      );
+      if (exporter !== undefined) {
+        const exported = viewObjectValue(
+          callObjectValueOrThrow(
+            exporter,
+            object,
+            [],
+            realm.objectPrototype,
+            realm,
+          ),
+          realm.objectPrototype,
+        );
+        if (exported !== undefined) {
+          const kind = getProperty<ScriptPropertyKey, unknown>(
+            exported,
+            "0",
+            exported,
+            hooks,
+          );
+          const typeVal = getProperty<ScriptPropertyKey, unknown>(
+            exported,
+            "1",
+            exported,
+            hooks,
+          );
+          const bytesVal = getProperty<ScriptPropertyKey, unknown>(
+            exported,
+            "2",
+            exported,
+            hooks,
+          );
+          if (typeof typeVal === "string" && bytesVal !== undefined) {
+            if (kind === "blob") {
+              tag(tagBlob);
+              string(typeVal);
+              encode(bytesVal);
+              return;
+            }
+            if (kind === "file") {
+              const nameVal = getProperty<ScriptPropertyKey, unknown>(
+                exported,
+                "3",
+                exported,
+                hooks,
+              );
+              const lastModVal = getProperty<ScriptPropertyKey, unknown>(
+                exported,
+                "4",
+                exported,
+                hooks,
+              );
+              if (
+                typeof nameVal === "string" &&
+                typeof lastModVal === "number"
+              ) {
+                tag(tagFile);
+                string(nameVal);
+                string(typeVal);
+                float(lastModVal);
+                encode(bytesVal);
+                return;
+              }
+            }
+          }
+        }
+      }
     }
     if ((object.internalFlags & objectFlagArrayData) !== 0)
       return encodeArray(object);
@@ -1845,6 +1992,61 @@ function deserializeWorkerGraph(
         builtinProperty(error, "cause", decode(), true, false, hooks);
       return error;
     }
+    if (kind === tagDOMException) {
+      const name = string();
+      const message = string();
+      const flags = next();
+      if (flags > 1) return invalid();
+      const stack = (flags & 1) !== 0 ? string() : undefined;
+      const domConstructor = realm.constructors.get("dom-exception");
+      if (domConstructor === undefined) return invalid();
+      const constructed = viewObjectValue(
+        constructObjectValueOrThrow(
+          realm,
+          domConstructor,
+          [message, name],
+          realm.objectPrototype,
+        ),
+        realm.objectPrototype,
+      );
+      if (constructed === undefined) return invalid();
+      const exception = remember(constructed);
+      if (stack !== undefined)
+        ensureExoticSlots(exception).internalErrorStack = stack;
+      return exception;
+    }
+    if (kind === tagBlob || kind === tagFile) {
+      const index = objects.length;
+      objects.push(undefined);
+      const name = kind === tagFile ? string() : "";
+      const type = string();
+      const lastModified = kind === tagFile ? float() : 0;
+      const u8 = decode();
+      const hostGlobal = realm.constructors.get("web-global");
+      if (hostGlobal === undefined) return invalid();
+      const factorySym = registeredSymbol(
+        realm.symbolRegistry,
+        kind === tagFile ? "tint.web.cloneFile" : "tint.web.cloneBlob",
+      );
+      const factoryProp = getOwnProperty<ScriptPropertyKey, unknown>(
+        hostGlobal,
+        factorySym,
+      );
+      if (factoryProp === undefined || factoryProp.accessor) return invalid();
+      const created = viewObjectValue(
+        callObjectValueOrThrow(
+          factoryProp.value,
+          undefined,
+          kind === tagFile ? [type, u8, name, lastModified] : [type, u8],
+          hostGlobal,
+          realm,
+        ),
+        hostGlobal,
+      );
+      if (created === undefined) return invalid();
+      objects[index] = created;
+      return created;
+    }
     if (kind === tagTypedArray || kind === tagDataView) {
       const index = objects.length;
       objects.push(undefined);
@@ -1972,17 +2174,30 @@ export function installStructuredClone(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): void {
+  realm.constructors.set("web-global", global);
   const clone = builtinFunction(
     realm.functionPrototype,
     "structuredClone",
     1,
     (_receiver, args): unknown => {
-      if (args.length === 0) throw createRuntimeError(realm, "type");
+      if (args.length === 0)
+        throw codedCloneTypeError(
+          realm,
+          hooks,
+          "ERR_MISSING_ARGS",
+          'The "value" argument must be specified',
+        );
       const transfers: ByteStorage[] = [];
       const options = args[1];
       if (options !== undefined && options !== null) {
         const object = viewObjectValue(options, global);
-        if (object === undefined) throw createRuntimeError(realm, "type");
+        if (object === undefined)
+          throw codedCloneTypeError(
+            realm,
+            hooks,
+            "ERR_INVALID_ARG_TYPE",
+            "Failed to execute 'structuredClone': Options cannot be converted to a dictionary",
+          );
         const transfer = getProperty<ScriptPropertyKey, unknown>(
           object,
           "transfer",
@@ -1991,12 +2206,52 @@ export function installStructuredClone(
         );
         if (transfer !== undefined) {
           const list = viewObjectValue(transfer, global);
-          if (
-            list === undefined ||
-            (list.internalFlags & objectFlagArrayData) === 0
-          )
-            throw createRuntimeError(realm, "type");
-          for (const value of arrayLikeValues(list, realm, hooks)) {
+          if (list === undefined)
+            throw codedCloneTypeError(
+              realm,
+              hooks,
+              "ERR_INVALID_ARG_TYPE",
+              "Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.",
+            );
+          const transferValues: unknown[] = [];
+          const iterSym = wellKnownSymbol(realm.symbolRegistry, "iterator");
+          const iterMethod = getProperty<ScriptPropertyKey, unknown>(
+            list,
+            iterSym,
+            list,
+            hooks,
+          );
+          if (iterMethod !== undefined && iterMethod !== null) {
+            const iterator = getScriptIterator(list, realm, hooks);
+            try {
+              for (;;) {
+                const step = stepScriptIterator(iterator);
+                if (step.done) break;
+                transferValues.push(step.value);
+              }
+            } catch (error) {
+              closeScriptIterator(iterator, true);
+              throw error;
+            }
+          } else if (
+            iterMethod === undefined &&
+            (list.internalFlags & objectFlagArrayData) !== 0 &&
+            !hasProperty<ScriptPropertyKey, unknown>(
+              realm.arrayPrototype,
+              iterSym,
+            )
+          ) {
+            for (const value of arrayLikeValues(list, realm, hooks))
+              transferValues.push(value);
+          } else {
+            throw codedCloneTypeError(
+              realm,
+              hooks,
+              "ERR_INVALID_ARG_TYPE",
+              "Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.",
+            );
+          }
+          for (const value of transferValues) {
             const item = viewObjectValue(value, global);
             const storage =
               item === undefined
@@ -2014,7 +2269,7 @@ export function installStructuredClone(
             if (transfers.includes(storage))
               return throwWorkerCloneError(
                 realm,
-                "Duplicate object in transfer list",
+                "Transfer list contains duplicate ArrayBuffer",
               );
             transfers.push(storage);
           }
@@ -2075,7 +2330,10 @@ export function installStructuredClone(
           if (storage === undefined) return undefined;
           const data = byteStorageData(storage);
           if (data === undefined)
-            return throwWorkerCloneError(realm, "The ArrayBuffer is detached");
+            return throwWorkerCloneError(
+              realm,
+              "An ArrayBuffer is detached and could not be cloned.",
+            );
           if (transfers.length > 0 && transfers.includes(storage)) {
             const grant = attached.length;
             attached.push(undefined);
