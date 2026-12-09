@@ -5386,6 +5386,39 @@ function checkClosureModuleLayout(
         "Property '" + early.name + "' is used before being assigned.",
         true,
       );
+    const requiredParameterProperties = new Set<string>();
+    const requiredParameterNodes = new Map<string, Parameter>();
+    const instanceRecord = types[contract.instance];
+    for (const member of contract.members) {
+      if (member === undefined) throw "class member contract invariant";
+      const element = member.node;
+      if (
+        element.kind !== "method" ||
+        element.static ||
+        literalPropertyName(element.key) !== "constructor"
+      )
+        continue;
+      for (const param of element.parameters) {
+        if (
+          param === undefined ||
+          param.kind === "pattern-parameter" ||
+          param.parameterProperty === undefined
+        )
+          continue;
+        const propName = param.parameterProperty;
+        const prop =
+          instanceRecord?.kind === "object"
+            ? instanceRecord.properties.find((p) => p?.name === propName)
+            : undefined;
+        if (
+          prop !== undefined &&
+          !system.assignable(undefinedType, prop.type)
+        ) {
+          requiredParameterProperties.add(propName);
+          requiredParameterNodes.set(propName, param);
+        }
+      }
+    }
     const initialization = checkClassInitialization(
       node.definition,
       required,
@@ -5394,6 +5427,7 @@ function checkClosureModuleLayout(
       methods,
       accessors,
       contract.base !== undefined,
+      requiredParameterProperties,
     );
     const initializationError = initialization.error;
     if (initializationError !== undefined)
@@ -5437,6 +5471,28 @@ function checkClosureModuleLayout(
           );
         uninitializedFields.set(element, true);
         names.add(name);
+      }
+      for (const paramName of requiredParameterProperties) {
+        const site = initialization.unproven.get(paramName);
+        if (site === undefined) continue;
+        const prop =
+          instanceRecord?.kind === "object"
+            ? instanceRecord.properties.find((p) => p?.name === paramName)
+            : undefined;
+        if (
+          prop === undefined ||
+          (!system.assignable(prop.type, number) &&
+            !system.assignable(prop.type, string) &&
+            !system.assignable(prop.type, boolean))
+        )
+          fail(
+            site,
+            "UNINITIALIZED",
+            "class field read before initialization: " + paramName,
+          );
+        const paramNode = requiredParameterNodes.get(paramName);
+        if (paramNode !== undefined) uninitializedFields.set(paramNode, true);
+        names.add(paramName);
       }
       unprovenClassFields.push({ contract, names });
     }

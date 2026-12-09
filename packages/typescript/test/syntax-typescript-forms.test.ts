@@ -143,6 +143,61 @@ test("parameter properties assign after super in derived constructors", () => {
       : s.kind,
   );
   assert.deepEqual(body, ["super", "this.a", "this.b", "call"]);
+
+  // Parameter property grammar diagnostics: TS1187 (binding pattern),
+  // TS1317 (rest parameter), unsupported parameter decorators, and TS2401
+  // (missing/nested super() in derived constructors with parameter properties).
+  const badDestructured = parseModule(
+    createSourceTextView(
+      "class Bad { constructor(public { a }: { a: number }) {} }",
+    ),
+  );
+  assert.equal(badDestructured.ok, false);
+  if (!badDestructured.ok)
+    assert.match(badDestructured.error.message, /binding pattern/i);
+
+  const badArrayPattern = parseModule(
+    createSourceTextView(
+      "class Bad { constructor(readonly [a]: [number]) {} }",
+    ),
+  );
+  assert.equal(badArrayPattern.ok, false);
+  if (!badArrayPattern.ok)
+    assert.match(badArrayPattern.error.message, /binding pattern/i);
+
+  const badRest = parseModule(
+    createSourceTextView(
+      "class Bad { constructor(public ...rest: number[]) {} }",
+    ),
+  );
+  assert.equal(badRest.ok, false);
+  if (!badRest.ok) assert.match(badRest.error.message, /rest parameter/i);
+
+  const badDecorator = parseModule(
+    createSourceTextView("class Bad { constructor(@dec public x: number) {} }"),
+  );
+  assert.equal(badDecorator.ok, false);
+  if (!badDecorator.ok) {
+    assert.equal(badDecorator.error.code, "UNSUPPORTED_SYNTAX");
+    assert.match(badDecorator.error.message, /parameter decorators/i);
+  }
+
+  for (const nested of [
+    "class Bad extends Base { constructor(public x: number, c: boolean) { if (c) super(); else super(); } }",
+    "class Bad extends Base { constructor(public x: number) { return {} as any; } }",
+  ]) {
+    const res = parseModule(createSourceTextView(nested));
+    assert.equal(res.ok, false, nested);
+    if (!res.ok) assert.match(res.error.message, /root-level statement/i);
+  }
+
+  // Ordinary parameters literally named `readonly` / `override` still parse.
+  const literalNames = parseModule(
+    createSourceTextView(
+      "class Ok { constructor(readonly: boolean, override = false) {} }",
+    ),
+  );
+  assert.ok(literalNames.ok, JSON.stringify(literalNames));
 });
 
 test("enums emit var/let declarations and tsc-compatible IIFE initializers", () => {

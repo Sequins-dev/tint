@@ -195,6 +195,21 @@ function unproven(source: string): string[] {
         result.value.uninitializedFields?.get(element) === true
       )
         names.push(element.key.value);
+      else if (
+        element.kind === "method" &&
+        !element.static &&
+        element.key.kind === "string" &&
+        element.key.value === "constructor"
+      ) {
+        for (const param of element.parameters)
+          if (
+            param !== undefined &&
+            param.kind !== "pattern-parameter" &&
+            param.parameterProperty !== undefined &&
+            result.value.uninitializedFields?.get(param) === true
+          )
+            names.push(param.parameterProperty);
+      }
     }
   return names;
 }
@@ -417,6 +432,31 @@ test("private fields track definite initialization separately from unproven earl
       "function leak(p:P):number{return 0;}class P{#x:number;constructor(n:number){leak(this);this.#x=n;}}",
     ),
     ["#x"],
+  );
+});
+
+test("parameter properties enforce TS2729 in field initializers and track early escapes", () => {
+  for (const source of [
+    "class Foo { y: string = this.x; constructor(public x: string) {} }",
+    "class Foo { y: string | undefined = this.x; constructor(public x?: string) {} }",
+    'class Foo { y: string = this.x; constructor(public x: string = "a") {} }',
+  ]) {
+    const result = check(source);
+    assert.equal(result.ok, false, source);
+    if (!result.ok) {
+      assert.equal(result.error.code, "TS2729", source);
+      assert.equal(result.error.preventsFallback, true, source);
+    }
+  }
+  const arrowOk = check(
+    "class Foo { y: (() => string) | undefined = (): string => this.x; constructor(public x: string) {} }",
+  );
+  assert.ok(arrowOk.ok, JSON.stringify(arrowOk));
+  assert.deepEqual(
+    unproven(
+      "function leak(f:Foo):number{return 0;}class Foo{a:number=leak(this);constructor(public x:number){}}",
+    ),
+    ["a", "x"],
   );
 });
 

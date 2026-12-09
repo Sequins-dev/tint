@@ -225,6 +225,34 @@ test("class contract extraction resolves inherited accessors, statics, and param
   assert.ok(inhNames.includes("name"));
   assert.ok(inhNames.includes("id"));
   assert.ok(inhNames.includes("extra"));
+
+  // ES2022 useDefineForClassFields property order: parameter properties precede
+  // own declared fields, and follow inherited base fields.
+  const ordered = resolveInterfaceTypes(
+    parse(`
+      class Stamp {
+        created: number = 1;
+        constructor(public name: string, readonly tag: string) {}
+      }
+      class SubStamp extends Stamp {
+        later: number = 2;
+        constructor(name: string, tag: string, public extra: number) {
+          super(name, tag);
+        }
+      }
+    `),
+  );
+  assert.ok(ordered.ok, JSON.stringify(ordered));
+  const stampInst = ordered.value.types[ordered.value.classes[0]!.instance];
+  assert.deepEqual(
+    stampInst?.kind === "object" ? stampInst.properties.map((p) => p.name) : [],
+    ["name", "tag", "created"],
+  );
+  const subInst = ordered.value.types[ordered.value.classes[1]!.instance];
+  assert.deepEqual(
+    subInst?.kind === "object" ? subInst.properties.map((p) => p.name) : [],
+    ["name", "tag", "created", "extra", "later"],
+  );
   const inhSummary = inhProps.find((p) => p.name === "summary");
   assert.ok(inhSummary && !inhSummary.readonly);
   const inhCtor = resolved.value.types[inherited.constructor];

@@ -42,6 +42,7 @@ export function checkClassInitialization(
   methods: ReadonlyMap<string, ClassElement> = new Map<string, ClassElement>(),
   accessors: ReadonlySet<string> = new Set<string>(),
   derived: boolean = false,
+  requiredParameterProperties: ReadonlySet<string> = new Set<string>(),
 ): ClassInitialization {
   let ready = new Set<string>(),
     required = new Set<string>(),
@@ -599,6 +600,9 @@ export function checkClassInitialization(
           required.add(name);
         }
       }
+      if (!mode) {
+        for (const name of requiredParameterProperties) required.add(name);
+      }
       let constructorMember: ClassElement | undefined;
       if (!mode)
         for (const member of definition.elements) {
@@ -1074,10 +1078,24 @@ export function initializerReadBeforeInitialization(
   constructors: ReadonlySet<Expression>,
 ): (Span & { readonly name: string }) | undefined {
   const fields: (ClassElement & { readonly kind: "field" })[] = [];
+  const parameterProperties = new Set<string>();
   for (const element of definition.elements) {
     if (element === undefined) throw "class member invariant";
     if (element.kind === "field" && element.ambient === undefined)
       fields.push(element);
+    else if (
+      element.kind === "method" &&
+      !element.static &&
+      literalPropertyName(element.key) === "constructor"
+    ) {
+      for (const param of element.parameters)
+        if (
+          param !== undefined &&
+          param.kind !== "pattern-parameter" &&
+          param.parameterProperty !== undefined
+        )
+          parameterProperties.add(param.parameterProperty);
+    }
   }
   let found: (Span & { readonly name: string }) | undefined;
   let current: ClassElement | undefined;
@@ -1091,6 +1109,14 @@ export function initializerReadBeforeInitialization(
     const viaThis = receiver.kind === "this";
     if (!viaThis && !constructors.has(receiver)) return;
     const staticSide = viaThis ? staticInitializer : true;
+    if (!staticSide && viaThis && parameterProperties.has(node.property)) {
+      found = {
+        start: node.end - node.property.length,
+        end: node.end,
+        name: node.property,
+      };
+      return;
+    }
     for (const field of fields) {
       if (
         field === undefined ||

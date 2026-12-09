@@ -2739,4 +2739,122 @@ export function run() {
   return MathBox.scale(base) + MathBox.offset;
 }`,
   },
+  {
+    name: "class-parameter-properties",
+    typed: `const log: string[] = [];
+class AccessorBase {
+  set x(v: number) { log.push("base:" + String(v)); }
+  get x(): number { return -1; }
+}
+class Derived extends AccessorBase {
+  constructor(public override x: number) { super(); }
+}
+class Stamp {
+  created: number = 1;
+  constructor(public name: string, public label = "bee") {}
+}
+class FrozenBase {}
+Object.defineProperty(FrozenBase.prototype, "x", {
+  value: 1,
+  writable: false,
+  configurable: false,
+});
+Object.freeze(FrozenBase.prototype);
+class FrozenDerived extends FrozenBase {
+  constructor(public x: number) { super(); }
+}
+export function run(): number {
+  const d = new Derived(5);
+  const s = new Stamp("n");
+  const f = new FrozenDerived(9);
+  return Object.prototype.hasOwnProperty.call(d, "x") &&
+    d.x === 5 &&
+    log.length === 0 &&
+    JSON.stringify(s) === '{"name":"n","label":"bee","created":1}' &&
+    Object.prototype.hasOwnProperty.call(f, "x") &&
+    f.x === 9
+    ? 42
+    : 1;
+}`,
+    untyped: `const log = [];
+class AccessorBase {
+  set x(v) { log.push("base:" + String(v)); }
+  get x() { return -1; }
+}
+class Derived extends AccessorBase {
+  x;
+  constructor(x) { super(); this.x = x; }
+}
+class Stamp {
+  name;
+  label;
+  created = 1;
+  constructor(name, label = "bee") { this.name = name; this.label = label; }
+}
+class FrozenBase {}
+Object.defineProperty(FrozenBase.prototype, "x", {
+  value: 1,
+  writable: false,
+  configurable: false,
+});
+Object.freeze(FrozenBase.prototype);
+class FrozenDerived extends FrozenBase {
+  x;
+  constructor(x) { super(); this.x = x; }
+}
+export function run() {
+  const d = new Derived(5);
+  const s = new Stamp("n");
+  const f = new FrozenDerived(9);
+  return Object.prototype.hasOwnProperty.call(d, "x") &&
+    d.x === 5 &&
+    log.length === 0 &&
+    JSON.stringify(s) === '{"name":"n","label":"bee","created":1}' &&
+    Object.prototype.hasOwnProperty.call(f, "x") &&
+    f.x === 9
+    ? 42
+    : 1;
+}`,
+  },
+  {
+    name: "class-parameter-property-contracts",
+    helpers: untypedHelper,
+    node: { typed: 1 },
+    typed: `import { write } from "./untyped.ts";
+class Account {
+  created = 1;
+  constructor(public balance: number, public readonly id: string) {}
+}
+export function run(): number {
+  const acc = new Account(40, "a1");
+  let rejected = 0;
+  try { write(acc, "balance", "bad"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  try { write(acc, "id", "a2"); } catch (e) { if (e instanceof TypeError) rejected++; }
+  write(acc, "balance", 42);
+  return rejected === 2 &&
+    acc.balance === 42 &&
+    acc.id === "a1" &&
+    JSON.stringify(acc) === '{"balance":42,"id":"a1","created":1}'
+    ? 42
+    : 1;
+}`,
+    untyped: `import { write } from "./untyped.ts";
+class Account {
+  balance;
+  id;
+  created = 1;
+  constructor(balance, id) { this.balance = balance; this.id = id; }
+}
+export function run() {
+  const acc = new Account(40, "a1");
+  write(acc, "balance", "bad");
+  write(acc, "id", "a2");
+  write(acc, "balance", 42);
+  return acc.balance === 42 &&
+    acc.id === "a2" &&
+    JSON.stringify(acc) === '{"balance":42,"id":"a2","created":1}'
+    ? 42
+    : 1;
+}`,
+  },
 ];

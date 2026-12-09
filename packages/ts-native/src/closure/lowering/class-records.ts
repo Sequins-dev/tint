@@ -5,7 +5,7 @@ import {
   classPrivateSlot,
   type ClassContract,
 } from "@tint/typescript/checker";
-import type { ClassElement, Expression } from "@tint/typescript/syntax";
+import type { ClassElement, Expression, Span } from "@tint/typescript/syntax";
 import type { Type } from "@tint/typescript/types";
 import type { RecordLayout, ScalarType } from "@tint/ir/scalar";
 import type { LayoutPlanner } from "@tint/foundation/layout";
@@ -152,7 +152,7 @@ export function planClassRecords(
   encoding: (type: number) => ScalarType | undefined,
   fail: (message: string) => never,
   /** Instance fields code may read before their first assignment. */
-  uninitialized: (element: ClassElement) => boolean,
+  uninitialized: (element: Span) => boolean,
   /** The base class's planned records (C2), planned first. */
   baseRecords: PlannedClassRecords | undefined,
 ): PlannedClassRecords {
@@ -192,6 +192,19 @@ export function planClassRecords(
       if (!element.computed && key.kind === "string") {
         if (element.static) staticAccessors.add(key.value);
         else instanceAccessors.add(key.value);
+      }
+    }
+    if (element.kind === "method" && !element.static && !element.computed) {
+      const key = element.key;
+      if (key.kind === "string" && key.value === "constructor") {
+        for (const param of element.parameters) {
+          if (param === undefined || param.kind === "pattern-parameter")
+            continue;
+          const propertyName = param.parameterProperty;
+          if (propertyName !== undefined && uninitialized(param))
+            unproven.add(propertyName);
+        }
+        continue;
       }
     }
     if (

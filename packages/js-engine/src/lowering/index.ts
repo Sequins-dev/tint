@@ -14894,26 +14894,11 @@ function lowerScriptEntry(
     if (className !== undefined)
       currentClassConstructor = { name: className, expr: result };
     const staticReadonlyFields: Expression[] = [];
-    if (
-      checkContracts &&
-      constructor !== undefined &&
-      constructor.kind === "method"
-    ) {
+    if (constructor !== undefined && constructor.kind === "method") {
       for (const param of constructor.parameters) {
         if (param === undefined || param.kind === "pattern-parameter") continue;
         const propName = param.parameterProperty;
         if (propName === undefined) continue;
-        const paramContract = contract(param.type);
-        const paramSchema =
-          paramContract === 0
-            ? buildValueContractSchema(param.type, param, true)
-            : undefined;
-        if (
-          paramContract === 0 &&
-          paramSchema === undefined &&
-          param.parameterReadonly !== true
-        )
-          continue;
         const noopInit: Expression = {
           ...at(param),
           kind: "arrow",
@@ -14933,27 +14918,37 @@ function lowerScriptEntry(
           returnType: named("unknown"),
           body: id("undefined", param),
         };
-        const pNames = ["name", "initialize", "contractOnly"];
+        const pNames = ["name", "initialize", "deferred"];
         const pValues: Expression[] = [
           text(propName, param),
           noopInit,
           { ...at(param), kind: "boolean", value: true },
         ];
-        if (paramContract !== 0) {
-          pNames.push("contract");
-          pValues.push(contractValue(paramContract, param));
-        } else if (paramSchema !== undefined) {
-          pNames.push("schema");
-          pValues.push(paramSchema);
-        }
-        if (param.optional === true) {
-          pNames.push("optional");
-          pValues.push({ ...at(param), kind: "boolean", value: true });
-        }
-        if (param.parameterReadonly === true) {
-          usesPrimitiveContracts = true;
-          pNames.push("readonly");
-          pValues.push({ ...at(param), kind: "boolean", value: true });
+        if (checkContracts) {
+          const paramContract = contract(param.type);
+          const paramSchema =
+            paramContract === 0
+              ? buildValueContractSchema(param.type, param, true)
+              : undefined;
+          if (paramContract !== 0) {
+            pNames.push("contract");
+            pValues.push(contractValue(paramContract, param));
+          } else if (paramSchema !== undefined) {
+            pNames.push("schema");
+            pValues.push(paramSchema);
+          }
+          if (
+            (paramContract !== 0 || paramSchema !== undefined) &&
+            param.optional === true
+          ) {
+            pNames.push("optional");
+            pValues.push({ ...at(param), kind: "boolean", value: true });
+          }
+          if (param.parameterReadonly === true) {
+            usesPrimitiveContracts = true;
+            pNames.push("readonly");
+            pValues.push({ ...at(param), kind: "boolean", value: true });
+          }
         }
         expression({
           ...at(param),
