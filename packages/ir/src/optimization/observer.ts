@@ -10,8 +10,12 @@ export interface PassStatistics {
   readonly skipped?: number;
   /** Rounds the pass redid in a conservative mode because a safety check
    * rejected its first result (such as LICM keeping a checked read that a
-   * direct read's layout proof relies on). Visible fallbacks; normally 0. */
+   * direct read's layout proof relies on), or 1 when a whole-module transform
+   * declined and fell back to the unoptimized representation. Visible
+   * fallbacks; normally 0. */
   readonly fallbacks?: number;
+  /** Short explanation when a whole-module pass declined. */
+  readonly reason?: string;
   readonly phase: "scalar" | "codegen";
   readonly pass:
     | "simplify-control-flow"
@@ -179,6 +183,7 @@ export function formatPassTable(reports: readonly PassReport[]): string {
     const statistics = report.statistics,
       passSkipped = statistics.skipped ?? 0,
       passFallbacks = statistics.fallbacks ?? 0,
+      passReason = statistics.reason,
       time = report.milliseconds ?? 0;
     visited += statistics.visited;
     rewritten += statistics.rewritten;
@@ -197,6 +202,7 @@ export function formatPassTable(reports: readonly PassReport[]): string {
       (timed ? padStart(fixed(time, 1), 10) : "") +
       (report.budgetExhausted ? "  exhausted" : "") +
       (passFallbacks > 0 ? "  fallbacks " + String(passFallbacks) : "") +
+      (passReason !== undefined ? "  (" + passReason + ")" : "") +
       "\n";
   }
   return (
@@ -223,6 +229,7 @@ export function formatPassJSON(reports: readonly PassReport[]): string {
     const statistics = report.statistics,
       passSkipped = statistics.skipped,
       passFallbacks = statistics.fallbacks,
+      passReason = statistics.reason,
       time = report.milliseconds;
     if (report.budgetExhausted) exhausted = true;
     passes =
@@ -242,6 +249,7 @@ export function formatPassJSON(reports: readonly PassReport[]): string {
       (passFallbacks === undefined
         ? ""
         : ',"fallbacks":' + String(passFallbacks)) +
+      (passReason === undefined ? "" : ',"reason":' + jsonString(passReason)) +
       ',"budgetExhausted":' +
       (report.budgetExhausted ? "true" : "false") +
       (time === undefined ? "" : ',"milliseconds":' + fixed(time, 3)) +

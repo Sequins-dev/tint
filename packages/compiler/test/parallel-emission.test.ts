@@ -388,6 +388,18 @@ test("loadCompilerSourceGraph and compilerBuildRequest isolate threaded worker m
   assert.equal(armRequest.start, "mainThreaded");
   assert.equal(armRequest.threaded, true);
   assert.equal(armRequest.threadExitPipe, true);
+  assert.ok(
+    armGraph.value.ids.includes("packages/native-runtime/src/process-spawn.ts"),
+  );
+  assert.equal(
+    armRequest.hostBindings.some(
+      (binding) =>
+        binding.operation === "memory-read-word" ||
+        binding.operation === "root-head",
+    ),
+    false,
+    "compiler self-build must not bind raw memory inspection that declines dense-reference-lists",
+  );
 
   const x64Foreign = expandForeignInputs(inputs, linuxX86_64Target.c);
   assert.ok(x64Foreign.ok);
@@ -426,6 +438,15 @@ test("loadCompilerSourceGraph and compilerBuildRequest isolate threaded worker m
   assert.equal(x64Request.entry, "packages/compiler/src/cli.ts");
   assert.equal(x64Request.start, "main");
   assert.equal(x64Request.threaded, undefined);
+  assert.equal(
+    x64Request.hostBindings.some(
+      (binding) =>
+        binding.operation === "memory-read-word" ||
+        binding.operation === "root-head",
+    ),
+    false,
+    "x64 compiler self-build must not bind raw memory inspection that declines dense-reference-lists",
+  );
 });
 
 test("cohort wire messages, range planning with oversized isolation, and SSA budget replay", () => {

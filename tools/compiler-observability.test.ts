@@ -442,7 +442,7 @@ test("pass tables and JSON carry statistics, exhaustion and times", () => {
     milliseconds: 0,
   });
   assert.equal(json.passes[0].milliseconds, 1.25);
-  // Fallbacks (conservative redos) show in both forms.
+  // Fallbacks (conservative redos) and decline reasons show in both forms.
   const fallback = {
     statistics: {
       phase: "scalar" as const,
@@ -458,6 +458,29 @@ test("pass tables and JSON carry statistics, exhaustion and times", () => {
     /hoist-loop-invariants\s+5\s+1\s+0  fallbacks 2\n[^]*total.*fallbacks 2/,
   );
   assert.equal(JSON.parse(formatPassJSON([fallback])).passes[0].fallbacks, 2);
+  const declined = {
+    statistics: {
+      phase: "scalar" as const,
+      pass: "dense-reference-lists" as const,
+      visited: 0,
+      rewritten: 0,
+      skipped: 3,
+      fallbacks: 1,
+      reason: "reachable raw memory-read-word inspection",
+    },
+    budgetExhausted: false,
+  };
+  assert.match(
+    formatPassTable([declined]),
+    /dense-reference-lists\s+0\s+0\s+3  fallbacks 1  \(reachable raw memory-read-word inspection\)/,
+  );
+  const declinedJson = JSON.parse(formatPassJSON([declined])).passes[0];
+  assert.equal(declinedJson.skipped, 3);
+  assert.equal(declinedJson.fallbacks, 1);
+  assert.equal(
+    declinedJson.reason,
+    "reachable raw memory-read-word inspection",
+  );
   // Untimed reports (native builds without a clock binding) omit times.
   const untimed = formatPassTable([
     { statistics: reports[0]!.statistics, budgetExhausted: false },
@@ -471,6 +494,92 @@ test("pass tables and JSON carry statistics, exhaustion and times", () => {
     ).passes[0].milliseconds,
     undefined,
   );
+});
+
+test("declined dense-reference-lists is visibly recorded in pass-stats with its reason", () => {
+  const sourceText = `
+import { readMemoryWord } from "packages/native-runtime/src/intrinsics/memory.ts";
+interface Box { readonly value: number }
+export function run(): number {
+  const boxes: Box[] = [];
+  boxes.push({ value: 42 });
+  const peek = boxes.length === 999 ? readMemoryWord(0, 8, 0) : 0;
+  return (boxes[0]?.value ?? 0) + peek;
+}
+`;
+  const bytes = new TextEncoder().encode(sourceText);
+  const source = createSourceText(bytes, bytes.length);
+  assert.ok(source.ok);
+  const parsed = parseModule(source.value);
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const memoryModule = "packages/native-runtime/src/intrinsics/memory.ts";
+  const modules = [
+    ...workspaceModules(projectRoots()),
+    {
+      id: "fixture-declined-dense",
+      module: parsed.value,
+      dependencies: new Map<string, string>([[memoryModule, memoryModule]]),
+    },
+  ];
+  const base = projectBuildRequest(modules, () => {});
+  const request: BuildRequest = {
+    ...base,
+    allowDebugger: true,
+    entry: "fixture-declined-dense",
+    start: "run",
+    runtimeEntry: "initializeGenerationalRuntime",
+    managedBytes: 16777216,
+    allocationCapacity: 1048576,
+    rootCapacity: 1024,
+    stackBytes: 1048576,
+    identifier: "tint-observability-declined-dense",
+    runtimes: [
+      ...base.runtimes,
+      {
+        module: memoryModule,
+        namespace: "raw-memory-test",
+        retainedExports: ["readMemoryWord"],
+      },
+    ],
+    hostBindings: [
+      ...base.hostBindings,
+      {
+        module: memoryModule,
+        name: "readMemoryWord",
+        operation: "memory-read-word",
+      },
+    ],
+  };
+  const observation = createBuildObservation({
+    passStats: true,
+    codeSize: false,
+    remarks: parseRemarkFilter("dense-reference-lists"),
+  });
+  build({ ...request, ...observation.request });
+  const directory = mkdtempSync(join(tmpdir(), "tint-obs-declined-"));
+  try {
+    const output = join(directory, "fixture");
+    const logged: string[] = [];
+    observation.finish(output, (text) => logged.push(text));
+    const stats = JSON.parse(readFileSync(output + ".pass-stats.json", "utf8"));
+    const dense = stats.passes.find(
+      (entry: { pass: string }) => entry.pass === "dense-reference-lists",
+    );
+    assert.ok(
+      dense,
+      "dense-reference-lists must appear in pass-stats on decline",
+    );
+    assert.equal(dense.rewritten, 0);
+    assert.ok(dense.skipped > 0);
+    assert.equal(dense.fallbacks, 1);
+    assert.equal(dense.reason, "reachable raw memory-read-word inspection");
+    assert.match(
+      logged.join(""),
+      /dense-reference-lists.*fallbacks 1\s+\(reachable raw memory-read-word inspection\)/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("remark filters, options and source names", () => {

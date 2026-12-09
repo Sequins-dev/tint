@@ -493,7 +493,9 @@ function hasNativeSpawnLibraries(
       "tint:c/posix-process",
       "posix_spawnp",
     ) !== undefined &&
-    foreignDeclaration(foreignLibraries, "tint:c/dl", "dlsym") !== undefined
+    foreignDeclaration(foreignLibraries, "tint:c/dl", "dlsym") !== undefined &&
+    foreignDeclaration(foreignLibraries, "tint:c/memory", "memcpy") !==
+      undefined
   );
 }
 
@@ -624,12 +626,6 @@ export function compilerBuildRequest(
         if (fmb !== undefined) foreignMemoryBindings.push(fmb);
       }
     }
-    pushMemoryExport("readMemoryWord");
-    hostBindings.push({
-      module: memory,
-      name: "readMemoryWord",
-      operation: "memory-read-word",
-    });
   }
   const hasParallelWorkers =
     cliThreaded.length > 0 &&

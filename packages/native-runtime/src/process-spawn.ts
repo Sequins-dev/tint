@@ -7,8 +7,8 @@ import {
   waitpid,
 } from "tint:c/posix-process";
 import { dlsym, TARGET_AAPCS64 } from "tint:c/dl";
+import { memcpy } from "tint:c/memory";
 import { address, allocate, release } from "tint:ffi";
-import { readMemoryWord } from "./intrinsics/memory.ts";
 
 function buildArgv(command: string, args: readonly string[]): Uint8Array {
   const encoder = new TextEncoder();
@@ -54,7 +54,11 @@ function inheritedEnvironment(): number {
     "environ",
   );
   const slot = symbol.low + symbol.high * 4294967296;
-  return slot === 0 ? 0 : readMemoryWord(slot, 8, 0);
+  if (slot === 0) return 0;
+  const bytes = new Uint8Array(TintPointerSlot.size);
+  memcpy(bytes, slot, TintPointerSlot.size);
+  const view = new DataView(bytes.buffer);
+  return view.getUint32(0, true) + view.getUint32(4, true) * 4294967296;
 }
 
 export type PosixSpawnResult =
