@@ -888,6 +888,7 @@ function bindStatementValues(
                     firstObj,
                     core.hooks,
                   );
+            activeHandle(core, state);
             bindOneValue(core, ffi, state.db, stmt, target, value);
           } else if (!allowUnknown)
             codedRealmError(
@@ -920,21 +921,16 @@ function bindStatementValues(
             );
           target = bare;
         }
-        if (target !== undefined)
-          bindOneValue(
-            core,
-            ffi,
-            state.db,
-            stmt,
-            target,
-            getProperty<ScriptPropertyKey, unknown>(
-              firstObj,
-              key,
-              firstObj,
-              core.hooks,
-            ),
+        if (target !== undefined) {
+          const value = getProperty<ScriptPropertyKey, unknown>(
+            firstObj,
+            key,
+            firstObj,
+            core.hooks,
           );
-        else if (!allowUnknown)
+          activeHandle(core, state);
+          bindOneValue(core, ffi, state.db, stmt, target, value);
+        } else if (!allowUnknown)
           codedRealmError(
             core,
             "error",
@@ -1251,10 +1247,10 @@ export function sqliteNextRow(
 }
 
 export function sqliteEndIterate(id: number): void {
-  const state = statements[id];
-  if (state === undefined) return;
+  const core = programRealmCore();
+  const state = lookupStatement(core, id);
   state.iterColumnNames = undefined;
-  if (state.address !== 0) sqlite3_reset(state.address);
+  sqlite3_reset(state.address);
 }
 
 export function sqliteText(
