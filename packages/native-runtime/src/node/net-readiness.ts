@@ -13,6 +13,7 @@ export interface Watch {
   unref(): void;
   close(): void;
   update(mask: number): void;
+  rebind(): void;
 }
 
 export function watch(

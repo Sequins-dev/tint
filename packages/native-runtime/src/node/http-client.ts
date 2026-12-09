@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { connect, type Socket } from "./net.ts";
+import { schedulingFunction } from "./scheduling.ts";
 import { abortError, codedError, invalidArgument } from "./coded-errors.ts";
 import { addAbortListener } from "./events.ts";
 import type { Completion } from "./stream.ts";
@@ -52,10 +53,28 @@ export interface Endpoint {
   path: string | undefined;
   request: RequestOptions;
 }
+function captureAsyncContext(): unknown {
+  const read = schedulingFunction("getAsyncContext");
+  return typeof read === "function" ? read() : undefined;
+}
+function runInAsyncContext<T>(context: unknown, fn: () => T): T {
+  const read = schedulingFunction("getAsyncContext");
+  const write = schedulingFunction("setAsyncContext");
+  if (typeof read !== "function" || typeof write !== "function") return fn();
+  const previous: unknown = read();
+  if (Object.is(previous, context)) return fn();
+  write(context);
+  try {
+    return fn();
+  } finally {
+    write(previous);
+  }
+}
 interface Ticket {
   request: ClientRequest;
   endpoint: Endpoint;
   name: string;
+  context: unknown;
 }
 interface Idle {
   socket: Socket;
@@ -139,6 +158,7 @@ export class Agent {
   reuseSocket(socket: Socket, request: ClientRequest): void {
     request.reusedSocket = true;
     socket.ref();
+    socket._asyncReset();
   }
   _enqueue(request: ClientRequest, endpoint: Endpoint): void {
     const name = this.getName({
@@ -148,7 +168,12 @@ export class Agent {
       family: endpoint.family,
       ...(endpoint.path === undefined ? {} : { socketPath: endpoint.path }),
     });
-    this.#waiting.push({ request, endpoint, name });
+    this.#waiting.push({
+      request,
+      endpoint,
+      name,
+      context: captureAsyncContext(),
+    });
     this.#pump();
   }
   _remove(request: ClientRequest): void {
@@ -184,8 +209,11 @@ export class Agent {
             continue;
           }
           this.#waiting.splice(i, 1);
-          this.reuseSocket(entry.socket, request);
-          request._attach(entry.socket);
+          runInAsyncContext(ticket.context, () => {
+            this.reuseSocket(entry.socket, request);
+            entry.socket._asyncReset();
+            request._attach(entry.socket);
+          });
           continue;
         }
         let used = 0;
@@ -198,22 +226,24 @@ export class Agent {
           continue;
         }
         this.#waiting.splice(i, 1);
-        let socket: Socket;
-        try {
-          socket = this.createConnection(endpoint);
-        } catch (error) {
-          request.destroy(
-            error instanceof Error ? error : new Error(String(error)),
-          );
-          continue;
-        }
-        this.#active.set(socket, name);
-        socket.on("error", this.#onError);
-        socket.once("close", () => {
-          this.#active.delete(socket);
-          this.#pump();
+        runInAsyncContext(ticket.context, () => {
+          let socket: Socket;
+          try {
+            socket = this.createConnection(endpoint);
+          } catch (error) {
+            request.destroy(
+              error instanceof Error ? error : new Error(String(error)),
+            );
+            return;
+          }
+          this.#active.set(socket, name);
+          socket.on("error", this.#onError);
+          socket.once("close", () => {
+            this.#active.delete(socket);
+            this.#pump();
+          });
+          request._attach(socket);
         });
-        request._attach(socket);
       }
     } finally {
       this.#pumping = false;
