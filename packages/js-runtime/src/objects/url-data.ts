@@ -38,28 +38,167 @@ function hex(code: number): number {
   return -1;
 }
 
-export function urlEncode(text: string, set: string): string {
-  const bytes = encodeUTF8(text);
+function buildHexBytes(): string[] {
   const alphabet = "0123456789ABCDEF";
-  let result = "";
-  for (let index = 0; index < bytes.length; index++) {
-    const byte = bytes[index];
-    if (byte === undefined) break;
-    const char = String.fromCharCode(byte);
-    if (set === "form" && byte === 32) result += "+";
-    else if (
-      set === "form"
-        ? alpha(byte) || digit(byte) || "*-._".includes(char)
-        : byte >= 32 && byte < 127 && !set.includes(char)
-    )
-      result += char;
-    else
-      result += "%" + alphabet.charAt(byte >> 4) + alphabet.charAt(byte & 15);
+  const table: string[] = [];
+  for (let byte = 0; byte < 256; byte++)
+    table.push("%" + alphabet.charAt(byte >> 4) + alphabet.charAt(byte & 15));
+  return table;
+}
+const hexBytes: readonly string[] = buildHexBytes();
+
+// Encode table entries for ASCII code points 0..127:
+// 0 = passthrough, 1 = percent-encode, 2 = encode as '+' (form space).
+function buildEncodeTable(set: string): Uint8Array {
+  const table = new Uint8Array(128);
+  if (set === "form") {
+    for (let code = 0; code < 128; code++) {
+      if (code === 32) table[code] = 2;
+      else if (
+        alpha(code) ||
+        digit(code) ||
+        code === 42 ||
+        code === 45 ||
+        code === 46 ||
+        code === 95
+      )
+        table[code] = 0;
+      else table[code] = 1;
+    }
+    return table;
   }
-  return result;
+  for (let code = 0; code < 32; code++) table[code] = 1;
+  table[127] = 1;
+  for (let i = 0; i < set.length; i++) {
+    const code = set.charCodeAt(i);
+    if (code < 128) table[code] = 1;
+  }
+  return table;
+}
+
+export const userInfoEncodeSet = ' "#<>?`{}/:;=@[\\]^|';
+const pathEncodeSet = ' "#<>?`{}^';
+const fragmentEncodeSet = ' "<>`';
+const queryEncodeSet = ' "#<>';
+const specialQueryEncodeSet = " \"#<>'";
+
+const formEncodeTable = buildEncodeTable("form");
+const c0EncodeTable = buildEncodeTable("");
+const userInfoEncodeTable = buildEncodeTable(userInfoEncodeSet);
+const pathEncodeTable = buildEncodeTable(pathEncodeSet);
+const fragmentEncodeTable = buildEncodeTable(fragmentEncodeSet);
+const queryEncodeTable = buildEncodeTable(queryEncodeSet);
+const specialQueryEncodeTable = buildEncodeTable(specialQueryEncodeSet);
+
+function encodeTableFor(set: string): Uint8Array {
+  if (set === "form") return formEncodeTable;
+  if (set === "") return c0EncodeTable;
+  if (set === pathEncodeSet) return pathEncodeTable;
+  if (set === specialQueryEncodeSet) return specialQueryEncodeTable;
+  if (set === queryEncodeSet) return queryEncodeTable;
+  if (set === fragmentEncodeSet) return fragmentEncodeTable;
+  if (set === userInfoEncodeSet) return userInfoEncodeTable;
+  return buildEncodeTable(set);
+}
+
+function encodeWithTable(text: string, table: Uint8Array): string {
+  const len = text.length;
+  let first = -1;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 128 || table[code] !== 0) {
+      first = i;
+      break;
+    }
+  }
+  if (first < 0) return text;
+  const chunks: string[] = [];
+  if (first > 0) chunks.push(text.slice(0, first));
+  let runStart = -1;
+  for (let i = first; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 128) {
+      const action = table[code];
+      if (action === 0) {
+        if (runStart < 0) runStart = i;
+        continue;
+      }
+      if (runStart >= 0) {
+        chunks.push(text.slice(runStart, i));
+        runStart = -1;
+      }
+      chunks.push(action === 2 ? "+" : (hexBytes[code] ?? ""));
+    } else {
+      if (runStart >= 0) {
+        chunks.push(text.slice(runStart, i));
+        runStart = -1;
+      }
+      if (code < 0x800) {
+        chunks.push(
+          (hexBytes[0xc0 | (code >> 6)] ?? "") +
+            (hexBytes[0x80 | (code & 0x3f)] ?? ""),
+        );
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < len ? text.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+          chunks.push(
+            (hexBytes[0xf0 | (cp >> 18)] ?? "") +
+              (hexBytes[0x80 | ((cp >> 12) & 0x3f)] ?? "") +
+              (hexBytes[0x80 | ((cp >> 6) & 0x3f)] ?? "") +
+              (hexBytes[0x80 | (cp & 0x3f)] ?? ""),
+          );
+        } else {
+          chunks.push("%EF%BF%BD");
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        chunks.push("%EF%BF%BD");
+      } else {
+        chunks.push(
+          (hexBytes[0xe0 | (code >> 12)] ?? "") +
+            (hexBytes[0x80 | ((code >> 6) & 0x3f)] ?? "") +
+            (hexBytes[0x80 | (code & 0x3f)] ?? ""),
+        );
+      }
+    }
+  }
+  if (runStart >= 0) chunks.push(text.slice(runStart, len));
+  return chunks.join("");
+}
+
+export function urlEncode(text: string, set: string): string {
+  return encodeWithTable(text, encodeTableFor(set));
 }
 
 export function percentDecode(text: string, plus: boolean): string {
+  const len = text.length;
+  let hasPercent = false;
+  let hasPlus = false;
+  let hasSurrogate = false;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 37) {
+      hasPercent = true;
+      break;
+    }
+    if (plus && code === 43) hasPlus = true;
+    else if (code >= 0xd800 && code <= 0xdfff) hasSurrogate = true;
+  }
+  if (!hasPercent && !hasSurrogate) {
+    if (!hasPlus) return text;
+    const chunks: string[] = [];
+    let start = 0;
+    for (let i = 0; i < len; i++) {
+      if (text.charCodeAt(i) === 43) {
+        if (i > start) chunks.push(text.slice(start, i));
+        chunks.push(" ");
+        start = i + 1;
+      }
+    }
+    if (start < len) chunks.push(text.slice(start, len));
+    return chunks.join("");
+  }
   const bytes = encodeUTF8(text);
   const output = new Uint8Array(bytes.length);
   let count = 0;
@@ -104,6 +243,12 @@ function ipv4Number(part: string): number {
   return value;
 }
 function ipv4(host: string): string | undefined {
+  let end = host.length;
+  if (end === 0) return host;
+  if (end > 1 && host.charCodeAt(end - 1) === 46) end--;
+  const lastDot = host.lastIndexOf(".", end - 1);
+  const lastStart = lastDot + 1;
+  if (lastStart === end || !digit(host.charCodeAt(lastStart))) return host;
   const parts = host.split(".");
   if (parts.length > 1 && parts[parts.length - 1] === "") parts.pop();
   const last = parts[parts.length - 1] ?? "";
@@ -271,9 +416,92 @@ function punycode(label: string): string {
   return "xn--" + result;
 }
 
+/** Strict RFC 3492 Bootstring decoding for validating an `xn--` label body. */
+function decodePunycode(text: string): string | undefined {
+  if (text.length === 0) return undefined;
+  const chars: number[] = [];
+  const delimiter = text.lastIndexOf("-");
+  for (let i = 0; i < delimiter; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 128) return undefined;
+    chars.push(code);
+  }
+  let bias = 72,
+    n = 128,
+    index = 0;
+  let offset = delimiter + 1;
+  let decodedNonBasic = 0;
+  while (offset < text.length) {
+    const previous = index;
+    let weight = 1;
+    for (let k = 36; ; k += 36) {
+      if (offset >= text.length) return undefined;
+      const code = text.charCodeAt(offset++);
+      const value =
+        code >= 97 && code <= 122
+          ? code - 97
+          : code >= 48 && code <= 57
+            ? code - 22
+            : 36;
+      if (value >= 36) return undefined;
+      index += value * weight;
+      const t = Math.max(1, Math.min(26, k - bias));
+      if (value < t) break;
+      weight *= 36 - t;
+      if (!Number.isSafeInteger(weight) || !Number.isSafeInteger(index))
+        return undefined;
+    }
+    const length = chars.length + 1;
+    let delta = Math.floor(
+      (index - previous) / (previous === 0 && n === 128 ? 700 : 2),
+    );
+    delta += Math.floor(delta / length);
+    let k = 0;
+    while (delta > 455) {
+      delta = Math.floor(delta / 35);
+      k += 36;
+    }
+    bias = k + Math.floor((36 * delta) / (delta + 38));
+    n += Math.floor(index / length);
+    if (n > 1114111 || (n >= 55296 && n <= 57343)) return undefined;
+    index %= length;
+    chars.splice(index++, 0, n);
+    decodedNonBasic++;
+  }
+  if (decodedNonBasic === 0) return undefined;
+  let result = "";
+  for (const value of chars)
+    if (value !== undefined) result += String.fromCodePoint(value);
+  return result;
+}
+
 const commonForbiddenHost = " #/:<>?@[\\]^|";
+function buildForbiddenHostTable(): Uint8Array {
+  const table = new Uint8Array(128);
+  for (let code = 0; code <= 32; code++) table[code] = 1;
+  table[127] = 1;
+  table[37] = 1; // '%'
+  for (let i = 0; i < commonForbiddenHost.length; i++)
+    table[commonForbiddenHost.charCodeAt(i)] = 1;
+  return table;
+}
+const forbiddenDomainTable = buildForbiddenHostTable();
+
 function domain(host: string): string | undefined {
-  const text = mapURLDomain(percentDecode(host, false));
+  const decoded = percentDecode(host, false);
+  let hasNonASCII = false;
+  let hasUpper = false;
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i);
+    if (code >= 128) {
+      hasNonASCII = true;
+      break;
+    }
+    if (forbiddenDomainTable[code] !== 0) return undefined;
+    if (code >= 65 && code <= 90) hasUpper = true;
+  }
+  if (!hasNonASCII) return ipv4(hasUpper ? decoded.toLowerCase() : decoded);
+  const text = mapURLDomain(decoded);
   if (text === undefined) return undefined;
   const output: string[] = [];
   for (const label of text.split(".")) {
@@ -281,27 +509,36 @@ function domain(host: string): string | undefined {
     let nonASCII = false;
     for (let i = 0; i < label.length; i++) {
       const code = label.charCodeAt(i);
-      const c = label.charAt(i);
+      if (code < 128) {
+        if (forbiddenDomainTable[code] !== 0) return undefined;
+      } else nonASCII = true;
+    }
+    if (label.startsWith("xn--")) {
+      if (nonASCII) return undefined;
+      const unicode = decodePunycode(label.slice(4));
       if (
-        code <= 32 ||
-        code === 127 ||
-        commonForbiddenHost.includes(c) ||
-        c === "%"
+        unicode === undefined ||
+        mapURLDomain(unicode) !== unicode ||
+        !validURLLabel(unicode) ||
+        punycode(unicode) !== label
       )
         return undefined;
-      if (code >= 128) nonASCII = true;
+      output.push(label);
+    } else if (nonASCII) {
+      if (!validURLLabel(label)) return undefined;
+      output.push(punycode(label));
+    } else {
+      output.push(label);
     }
-    if (nonASCII && !validURLLabel(label)) return undefined;
-    output.push(nonASCII ? punycode(label) : label);
   }
   return ipv4(output.join("."));
 }
 
-export const userInfoEncodeSet = ' "#<>?`{}/:;=@[\\]^|';
-const pathEncodeSet = ' "#<>?`{}^';
-const fragmentEncodeSet = ' "<>`';
 function encodeQuery(value: string, special: boolean): string {
-  return urlEncode(value, special ? " \"#<>'" : ' "#<>');
+  return encodeWithTable(
+    value,
+    special ? specialQueryEncodeTable : queryEncodeTable,
+  );
 }
 
 function drive(path: string): boolean {
@@ -442,14 +679,39 @@ function authority(data: URLData, text: string): boolean {
   if (data.scheme === "file") return false;
   const userInfo = text.slice(0, at);
   const colon = userInfo.indexOf(":");
-  data.username = urlEncode(
+  data.username = encodeWithTable(
     colon < 0 ? userInfo : userInfo.slice(0, colon),
-    userInfoEncodeSet,
+    userInfoEncodeTable,
   );
   if (colon >= 0)
-    data.password = urlEncode(userInfo.slice(colon + 1), userInfoEncodeSet);
+    data.password = encodeWithTable(
+      userInfo.slice(colon + 1),
+      userInfoEncodeTable,
+    );
   const host = text.slice(at + 1);
   return host !== "" && updateHost(data, host, false);
+}
+
+function isPercentDot(text: string, offset: number): boolean {
+  return (
+    text.charCodeAt(offset) === 37 &&
+    text.charCodeAt(offset + 1) === 50 &&
+    (text.charCodeAt(offset + 2) | 32) === 101
+  );
+}
+function dotSegmentKind(part: string): number {
+  const len = part.length;
+  if (len === 1) return part.charCodeAt(0) === 46 ? 1 : 0;
+  if (len === 2)
+    return part.charCodeAt(0) === 46 && part.charCodeAt(1) === 46 ? 2 : 0;
+  if (len === 3) return isPercentDot(part, 0) ? 1 : 0;
+  if (len === 4)
+    return (part.charCodeAt(0) === 46 && isPercentDot(part, 1)) ||
+      (isPercentDot(part, 0) && part.charCodeAt(3) === 46)
+      ? 2
+      : 0;
+  if (len === 6) return isPercentDot(part, 0) && isPercentDot(part, 3) ? 2 : 0;
+  return 0;
 }
 
 export function normalizePath(path: string, file: boolean): string {
@@ -458,10 +720,10 @@ export function normalizePath(path: string, file: boolean): string {
   if (path.startsWith("/")) output.push("");
   for (let i = output.length; i < parts.length; i++) {
     const part = parts[i] ?? "";
-    const dot = part.toLowerCase().split("%2e").join(".");
-    if (dot === "." || dot === "..") {
+    const dot = dotSegmentKind(part);
+    if (dot !== 0) {
       if (
-        dot === ".." &&
+        dot === 2 &&
         output.length > 1 &&
         !(file && output.length === 2 && drive(output[1] ?? ""))
       )
@@ -469,7 +731,7 @@ export function normalizePath(path: string, file: boolean): string {
       if (i === parts.length - 1) output.push("");
     } else if (file && output.length === 1 && drive(part))
       output.push(part.charAt(0) + ":");
-    else output.push(urlEncode(part, pathEncodeSet));
+    else output.push(encodeWithTable(part, pathEncodeTable));
   }
   const joined = output.join("/");
   return joined === "" && path.startsWith("/") ? "/" : joined;
@@ -480,10 +742,33 @@ function clean(text: string): string {
     end = text.length;
   while (start < end && text.charCodeAt(start) <= 32) start++;
   while (end > start && text.charCodeAt(end - 1) <= 32) end--;
-  return stripURLTabs(text.slice(start, end));
+  return stripURLTabs(
+    start === 0 && end === text.length ? text : text.slice(start, end),
+  );
 }
 export function stripURLTabs(text: string): string {
-  return text.split("\t").join("").split("\r").join("").split("\n").join("");
+  const len = text.length;
+  let first = -1;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 9 || code === 10 || code === 13) {
+      first = i;
+      break;
+    }
+  }
+  if (first < 0) return text;
+  const chunks: string[] = [];
+  if (first > 0) chunks.push(text.slice(0, first));
+  let start = first + 1;
+  for (let i = first + 1; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 9 || code === 10 || code === 13) {
+      if (i > start) chunks.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < len) chunks.push(text.slice(start, len));
+  return chunks.join("");
 }
 
 export function parseURL(
@@ -501,7 +786,7 @@ export function parseURL(
   let query: string | undefined, fragment: string | undefined;
   const hash = body.indexOf("#");
   if (hash >= 0) {
-    fragment = urlEncode(body.slice(hash + 1), fragmentEncodeSet);
+    fragment = encodeWithTable(body.slice(hash + 1), fragmentEncodeTable);
     body = body.slice(0, hash);
   }
   const q = body.indexOf("?");
@@ -509,7 +794,7 @@ export function parseURL(
     query = encodeQuery(body.slice(q + 1), special);
     body = body.slice(0, q);
   }
-  if (special) body = body.split("\\").join("/");
+  if (special && body.indexOf("\\") >= 0) body = body.split("\\").join("/");
   const relative =
     base !== undefined &&
     (colon < 0 ||
@@ -574,7 +859,7 @@ export function parseURL(
     data.path = normalizePath(body, false);
   } else {
     data.opaque = true;
-    data.path = urlEncode(body, "");
+    data.path = encodeWithTable(body, c0EncodeTable);
     if (
       (query !== undefined || fragment !== undefined) &&
       data.path.endsWith(" ")
@@ -634,9 +919,9 @@ export function setSearch(data: URLData, value: string): void {
 export function setHash(data: URLData, value: string): void {
   if (value === "") data.fragment = undefined;
   else
-    data.fragment = urlEncode(
+    data.fragment = encodeWithTable(
       stripURLTabs(value.startsWith("#") ? value.slice(1) : value),
-      fragmentEncodeSet,
+      fragmentEncodeTable,
     );
 }
 export function setProtocol(data: URLData, value: string): void {
@@ -665,26 +950,43 @@ export interface URLParameter {
 }
 export function readParameters(query: string | undefined): URLParameter[] {
   const pairs: URLParameter[] = [];
-  if (query === undefined) return pairs;
-  for (const part of query.split("&")) {
-    if (part === undefined || part === "") continue;
-    const equals = part.indexOf("=");
-    pairs.push({
-      name: percentDecode(equals < 0 ? part : part.slice(0, equals), true),
-      value: equals < 0 ? "" : percentDecode(part.slice(equals + 1), true),
-    });
+  if (query === undefined || query === "") return pairs;
+  let start = 0;
+  const len = query.length;
+  while (start <= len) {
+    let end = query.indexOf("&", start);
+    if (end < 0) end = len;
+    if (end > start) {
+      const equals = query.indexOf("=", start);
+      if (equals < 0 || equals >= end) {
+        pairs.push({
+          name: percentDecode(query.slice(start, end), true),
+          value: "",
+        });
+      } else {
+        pairs.push({
+          name: percentDecode(query.slice(start, equals), true),
+          value: percentDecode(query.slice(equals + 1, end), true),
+        });
+      }
+    }
+    if (end === len) break;
+    start = end + 1;
   }
   return pairs;
 }
 export function serializeParameters(pairs: readonly URLParameter[]): string {
-  let result = "";
-  for (const pair of pairs) {
+  const len = pairs.length;
+  if (len === 0) return "";
+  const parts: string[] = [];
+  for (let i = 0; i < len; i++) {
+    const pair = pairs[i];
     if (pair !== undefined)
-      result +=
-        (result === "" ? "" : "&") +
-        urlEncode(pair.name, "form") +
-        "=" +
-        urlEncode(pair.value, "form");
+      parts.push(
+        encodeWithTable(pair.name, formEncodeTable) +
+          "=" +
+          encodeWithTable(pair.value, formEncodeTable),
+      );
   }
-  return result;
+  return parts.join("&");
 }

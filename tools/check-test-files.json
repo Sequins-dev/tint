@@ -1035,6 +1035,7 @@
     "tools/node-websocket.test.ts",
 
     "tools/node-vm-runtime.test.ts",
+    "tools/node-url-path-util-parity.test.ts",
     "tools/node-util-assert-codecs.test.ts",
     "tools/node-ffi.test.ts",
     "tools/perf-profile.test.ts",

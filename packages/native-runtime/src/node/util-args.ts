@@ -30,13 +30,45 @@ interface ParsedArgs {
   readonly tokens?: ArgsToken[];
 }
 
-function invalidValue(label: string, value: unknown): never {
+function optionLabel(name: string, option: Option): string {
+  return option.short !== undefined
+    ? "-" + option.short + ", --" + name
+    : "--" + name;
+}
+function missingOptionValue(name: string, option: Option): never {
+  throw codedError(
+    new TypeError(
+      "Option '" + optionLabel(name, option) + " <value>' argument missing",
+    ),
+    "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+  );
+}
+function ambiguousOptionValue(
+  name: string,
+  raw: string,
+  option: Option,
+): never {
+  const hint =
+    option.short !== undefined
+      ? "'--" + name + "=-XYZ' or '-" + option.short + "-XYZ'"
+      : "'--" + name + "=-XYZ'";
   throw codedError(
     new TypeError(
       "Option '" +
-        label +
-        "' argument is ambiguous or invalid: " +
-        String(value),
+        raw +
+        "' argument is ambiguous.\nDid you forget to specify the option argument for '" +
+        raw +
+        "'?\nTo specify an option argument starting with a dash use " +
+        hint +
+        ".",
+    ),
+    "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+  );
+}
+function unexpectedOptionValue(name: string, option: Option): never {
+  throw codedError(
+    new TypeError(
+      "Option '" + optionLabel(name, option) + "' does not take an argument",
     ),
     "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
   );
@@ -116,17 +148,25 @@ export function parseArgs(config: ArgsConfig = {}): ParsedArgs {
     if (strict) {
       if (option === undefined)
         throw codedError(
-          new TypeError("Unknown option '" + raw + "'"),
+          new TypeError(
+            "Unknown option '" +
+              raw +
+              "'" +
+              (allowPositionals
+                ? ". To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"" +
+                  raw +
+                  '"'
+                : ""),
+          ),
           "ERR_PARSE_ARGS_UNKNOWN_OPTION",
         );
-      if (
-        option.type === "string" &&
-        (argument === undefined ||
-          (inline === false && argument.length > 1 && argument.startsWith("-")))
-      )
-        invalidValue(raw, argument);
+      if (option.type === "string") {
+        if (argument === undefined) missingOptionValue(name, option);
+        if (inline === false && argument.length > 1 && argument.startsWith("-"))
+          ambiguousOptionValue(name, raw, option);
+      }
       if (option.type === "boolean" && argument !== undefined)
-        invalidValue(raw, argument);
+        unexpectedOptionValue(name, option);
     }
     const value = argument === undefined ? !negative : argument;
     if (option?.multiple === true) {

@@ -14,10 +14,17 @@ declare module "node:util" {
     depth?: number | null;
     colors?: boolean;
     customInspect?: boolean;
-    sorted?: boolean;
-    getters?: boolean | "get" | "set";
+    showProxy?: boolean;
     maxArrayLength?: number | null;
     maxStringLength?: number | null;
+    breakLength?: number;
+    compact?: boolean | number;
+    sorted?: boolean | ((a: string, b: string) => number);
+    getters?: boolean | "get" | "set";
+    numericSeparator?: boolean;
+  }
+  export interface InspectOptionsStylized extends InspectOptions {
+    stylize(text: string, styleType: string): string;
   }
   export interface Inspector {
     (value: unknown, options?: InspectOptions): string;
@@ -29,6 +36,8 @@ declare module "node:util" {
     ): string;
     readonly custom: unique symbol;
     defaultOptions: InspectOptions;
+    styles: Record<string, string | undefined>;
+    colors: Record<string, [number, number] | undefined>;
   }
   export const inspect: Inspector;
   export function format(format?: unknown, ...args: unknown[]): string;
@@ -194,6 +203,47 @@ declare module "node:util" {
   export type UtilTypes = TypePredicates &
     Record<OtherPredicates, (value: unknown) => boolean>;
   export const types: UtilTypes;
+  export interface DebugLogger {
+    (msg: string, ...args: unknown[]): void;
+    readonly enabled: boolean;
+  }
+  export function deprecate<T extends Function>(
+    fn: T,
+    msg: string,
+    code?: string,
+  ): T;
+  export function debuglog(
+    section: string,
+    callback?: (fn: DebugLogger) => void,
+  ): DebugLogger;
+  export const debug: typeof debuglog;
+  export function getSystemErrorName(err: number): string;
+  export function getSystemErrorMessage(err: number): string;
+  export function getSystemErrorMap(): Map<number, [string, string]>;
+  export type DiffEntry = [-1 | 0 | 1, string];
+  export function diff(
+    actual: string | readonly string[],
+    expected: string | readonly string[],
+  ): DiffEntry[];
+  export interface CallSiteObject {
+    readonly functionName: string;
+    readonly scriptId: string;
+    readonly scriptName: string;
+    readonly lineNumber: number;
+    readonly columnNumber: number;
+    readonly column: number;
+  }
+  export interface CallSitesOptions {
+    readonly sourceMap?: boolean;
+  }
+  export function getCallSites(
+    frameCount?: number,
+    options?: CallSitesOptions,
+  ): CallSiteObject[];
+  export function getCallSites(options?: CallSitesOptions): CallSiteObject[];
+  export function transferableAbortSignal(signal: AbortSignal): AbortSignal;
+  export function transferableAbortController(): AbortController;
+
   export function styleText(
     style: string | readonly string[],
     value: string,
@@ -206,8 +256,16 @@ declare module "node:util" {
   const util: {
     aborted: typeof aborted;
     callbackify: typeof callbackify;
+    debug: typeof debug;
+    debuglog: typeof debuglog;
+    deprecate: typeof deprecate;
+    diff: typeof diff;
     format: typeof format;
     formatWithOptions: typeof formatWithOptions;
+    getCallSites: typeof getCallSites;
+    getSystemErrorMap: typeof getSystemErrorMap;
+    getSystemErrorMessage: typeof getSystemErrorMessage;
+    getSystemErrorName: typeof getSystemErrorName;
     inherits: typeof inherits;
     inspect: typeof inspect;
     isArray: typeof isArray;
@@ -224,6 +282,8 @@ declare module "node:util" {
     TextEncoder: typeof TextEncoder;
     TextDecoder: typeof TextDecoder;
     toUSVString: typeof toUSVString;
+    transferableAbortController: typeof transferableAbortController;
+    transferableAbortSignal: typeof transferableAbortSignal;
     types: typeof types;
   };
   export default util;

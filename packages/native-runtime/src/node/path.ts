@@ -1,3 +1,5 @@
+import { posix } from "./path-variants.ts";
+export const matchesGlob = posix.matchesGlob;
 export {
   default,
   posix,

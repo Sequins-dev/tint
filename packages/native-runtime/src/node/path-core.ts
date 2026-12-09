@@ -28,6 +28,7 @@ export interface PathAPI {
   extname: (path: string) => string;
   format: (pathObject: PathFormat) => string;
   parse: (path: string) => ParsedPath;
+  matchesGlob: (path: string, pattern: string) => boolean;
   posix: PathAPI | undefined;
   win32: PathAPI | undefined;
 }
@@ -133,9 +134,29 @@ export function createPath(
     return device + (absolute ? sep : "") + body || ".";
   }
 
+  function normalizeRoot(path: string): Root {
+    if (windows && separator(path.charAt(0)) && separator(path.charAt(1))) {
+      let end = 2;
+      while (end < path.length && !separator(path.charAt(end))) end++;
+      const server = path.slice(2, end);
+      if ((server === "?" || server === ".") && separator(path.charAt(end))) {
+        let afterSep = end;
+        while (separator(path.charAt(afterSep))) afterSep++;
+        if (afterSep < path.length) {
+          return {
+            device: "\\\\" + server,
+            end: afterSep,
+            absolute: true,
+          };
+        }
+      }
+    }
+    return root(path);
+  }
+
   function normalize(path: string): string {
     path = check(path, "path");
-    const parsed = root(path);
+    const parsed = normalizeRoot(path);
     let body = reduce(path.slice(parsed.end), parsed.absolute);
     if (body === "" && !parsed.absolute) body = ".";
     if (body !== "" && separator(path.charAt(path.length - 1))) body += sep;
@@ -151,9 +172,8 @@ export function createPath(
       parsed.device === "" &&
       !parsed.absolute &&
       (root(body).device !== "" ||
-        path.endsWith(":") ||
-        path.includes(":/") ||
-        path.includes(":\\"))
+        (body.length > 1 && body.endsWith(":")) ||
+        body.includes(":\\"))
     )
       body = ".\\" + body;
     return parsed.device + (parsed.absolute ? sep : "") + body;
@@ -263,6 +283,165 @@ export function createPath(
     };
   }
 
+  function expandBraces(pattern: string): string[] {
+    const open = pattern.indexOf("{");
+    if (open < 0) return [pattern];
+    let depth = 0;
+    let close = -1;
+    const parts: string[] = [];
+    let partStart = open + 1;
+    for (let i = open; i < pattern.length; i++) {
+      const ch = pattern.charAt(i);
+      if (!windows && ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          parts.push(pattern.slice(partStart, i));
+          close = i;
+          break;
+        }
+      } else if (ch === "," && depth === 1) {
+        parts.push(pattern.slice(partStart, i));
+        partStart = i + 1;
+      }
+    }
+    if (close < 0 || parts.length <= 1) return [pattern];
+    const prefix = pattern.slice(0, open);
+    const suffix = pattern.slice(close + 1);
+    const expanded: string[] = [];
+    for (const part of parts) {
+      for (const tail of expandBraces(prefix + part + suffix))
+        expanded.push(tail);
+    }
+    return expanded;
+  }
+
+  function matchSegment(seg: string, pat: string): boolean {
+    if (seg.startsWith(".") && !pat.startsWith(".")) return false;
+    const s = windows ? seg.toLowerCase() : seg;
+    const p = windows ? pat.toLowerCase() : pat;
+    const sLen = s.length;
+    const pLen = p.length;
+    function matchAt(si: number, pi: number): boolean {
+      while (pi < pLen) {
+        const ch = p.charAt(pi);
+        if (ch === "*") {
+          while (pi < pLen && p.charAt(pi) === "*") pi++;
+          if (pi === pLen) return true;
+          for (let next = si; next <= sLen; next++) {
+            if (matchAt(next, pi)) return true;
+          }
+          return false;
+        }
+        if (si >= sLen) return false;
+        if (ch === "?") {
+          si++;
+          pi++;
+        } else if (ch === "[") {
+          let close = pi + 1;
+          let negate = false;
+          if (
+            close < pLen &&
+            (p.charAt(close) === "!" || p.charAt(close) === "^")
+          ) {
+            negate = true;
+            close++;
+          }
+          if (close < pLen && p.charAt(close) === "]") close++;
+          while (close < pLen && p.charAt(close) !== "]") close++;
+          if (close >= pLen) {
+            if (s.charAt(si) !== "[") return false;
+            si++;
+            pi++;
+            continue;
+          }
+          const target = s.charCodeAt(si);
+          let matched = false;
+          let k = pi + 1 + (negate ? 1 : 0);
+          while (k < close) {
+            const c1 = p.charCodeAt(k);
+            if (k + 2 < close && p.charAt(k + 1) === "-") {
+              const c2 = p.charCodeAt(k + 2);
+              if (target >= c1 && target <= c2) matched = true;
+              k += 3;
+            } else {
+              if (target === c1) matched = true;
+              k++;
+            }
+          }
+          if (matched === negate) return false;
+          si++;
+          pi = close + 1;
+        } else {
+          let expected = ch;
+          if (!windows && ch === "\\" && pi + 1 < pLen) {
+            pi++;
+            expected = p.charAt(pi);
+          }
+          if (s.charAt(si) !== expected) return false;
+          si++;
+          pi++;
+        }
+      }
+      return si === sLen;
+    }
+    return matchAt(0, 0);
+  }
+
+  function matchSegments(
+    pathSegs: readonly string[],
+    patSegs: readonly string[],
+  ): boolean {
+    const memo = new Set<number>();
+    const stride = patSegs.length + 1;
+    function walk(si: number, pi: number): boolean {
+      const key = si * stride + pi;
+      if (memo.has(key)) return false;
+      memo.add(key);
+      if (pi === patSegs.length) return si === pathSegs.length;
+      const pat = patSegs[pi] ?? "";
+      if (pat === "**") {
+        if (walk(si, pi + 1)) return true;
+        if (si < pathSegs.length) {
+          const seg = pathSegs[si] ?? "";
+          if (!seg.startsWith(".") && walk(si + 1, pi)) return true;
+        }
+        return false;
+      }
+      if (si >= pathSegs.length) return false;
+      const seg = pathSegs[si] ?? "";
+      if (!matchSegment(seg, pat)) return false;
+      return walk(si + 1, pi + 1);
+    }
+    return walk(0, 0);
+  }
+
+  function splitGlobSegments(value: string): string[] {
+    const normalized = windows ? value.split("\\").join("/") : value;
+    const raw = normalized.split("/");
+    const out: string[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const part = raw[i] ?? "";
+      if (i === 0 && part === "") out.push("");
+      else if (part !== "") out.push(part);
+    }
+    return out;
+  }
+
+  function matchesGlob(path: string, pattern: string): boolean {
+    path = check(path, "path");
+    pattern = check(pattern, "pattern");
+    const pathSegs = splitGlobSegments(path);
+    for (const expanded of expandBraces(pattern)) {
+      if (matchSegments(pathSegs, splitGlobSegments(expanded))) return true;
+    }
+    return false;
+  }
+
   return {
     sep,
     delimiter: windows ? ";" : ":",
@@ -271,6 +450,7 @@ export function createPath(
     join,
     relative,
     parse,
+    matchesGlob,
     isAbsolute(path: string): boolean {
       return root(check(path, "path")).absolute;
     },
@@ -279,8 +459,11 @@ export function createPath(
         return path;
       const full = resolve(path);
       if (full.length <= 2) return path;
-      if (full.startsWith("\\\\?\\") || full.startsWith("\\\\.\\")) return full;
-      if (full.startsWith("\\\\")) return "\\\\?\\UNC\\" + full.slice(2);
+      if (full.startsWith("\\\\")) {
+        const third = full.charCodeAt(2);
+        if (third !== 63 && third !== 46) return "\\\\?\\UNC\\" + full.slice(2);
+        return full;
+      }
       if (letter(full.charCodeAt(0)) && full.slice(1, 3) === ":\\")
         return "\\\\?\\" + full;
       return full;
@@ -299,19 +482,63 @@ export function createPath(
     basename(path: string, suffix?: string): string {
       if (suffix !== undefined) suffix = check(suffix, "suffix");
       path = check(path, "path");
-      const minimum =
-        windows && letter(path.charCodeAt(0)) && path.charAt(1) === ":" ? 2 : 0;
-      const segment = scan(path, minimum);
-      const base = path.slice(segment.start, segment.end);
-      if (suffix === path) return "";
+      let start = 0;
+      let end = -1;
+      let matchedSlash = true;
+      if (
+        windows &&
+        path.length >= 2 &&
+        letter(path.charCodeAt(0)) &&
+        path.charAt(1) === ":"
+      )
+        start = 2;
       if (
         suffix !== undefined &&
         suffix.length > 0 &&
-        base !== suffix &&
-        base.endsWith(suffix)
-      )
-        return base.slice(0, base.length - suffix.length);
-      return base;
+        suffix.length <= path.length
+      ) {
+        if (suffix === path) return "";
+        let extIdx = suffix.length - 1;
+        let firstNonSlashEnd = -1;
+        for (let i = path.length - 1; i >= start; --i) {
+          const isSep = separator(path.charAt(i));
+          if (isSep) {
+            if (!matchedSlash) {
+              start = i + 1;
+              break;
+            }
+          } else {
+            if (firstNonSlashEnd === -1) {
+              matchedSlash = false;
+              firstNonSlashEnd = i + 1;
+            }
+            if (extIdx >= 0) {
+              if (path.charCodeAt(i) === suffix.charCodeAt(extIdx)) {
+                if (--extIdx === -1) end = i;
+              } else {
+                extIdx = -1;
+                end = firstNonSlashEnd;
+              }
+            }
+          }
+        }
+        if (start === end) end = firstNonSlashEnd;
+        else if (end === -1) end = path.length;
+        return path.slice(start, end);
+      }
+      for (let i = path.length - 1; i >= start; --i) {
+        if (separator(path.charAt(i))) {
+          if (!matchedSlash) {
+            start = i + 1;
+            break;
+          }
+        } else if (end === -1) {
+          matchedSlash = false;
+          end = i + 1;
+        }
+      }
+      if (end === -1) return "";
+      return path.slice(start, end);
     },
     extname(path: string): string {
       path = check(path, "path");
