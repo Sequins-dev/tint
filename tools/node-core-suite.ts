@@ -2163,14 +2163,64 @@ export async function run(): Promise<number> {
 
 export const m3p4TypedSource = `
 import { DatabaseSync } from "node:sqlite";
-export function run(): number {
+export function run(node26: boolean = true): number {
   const db = new DatabaseSync(":memory:");
   try {
     const input: bigint = 9007199254740993n;
     const stmt = db.prepare("SELECT ? AS value");
     stmt.setReadBigInts(true);
-    return stmt.get(input)?.value === input ? 42 : 2;
-  } finally { db.close(); }
+    if (stmt.get(input)?.value !== input) return 2;
+    db.exec("CREATE TABLE seq (value INTEGER); INSERT INTO seq VALUES (11), (22)");
+    const select = db.prepare("SELECT value FROM seq ORDER BY value");
+    const firstPass = select.iterate();
+    const r1 = firstPass.next();
+    const r2 = firstPass.next();
+    const r3 = firstPass.next();
+    if (r1.done || r1.value.value !== 11 || r2.done || r2.value.value !== 22 || !r3.done)
+      return 3;
+    if (node26) {
+      if (r3.value !== null) return 4;
+      const old = select.iterate();
+      const step1 = old.next();
+      if (step1.done || step1.value.value !== 11) return 5;
+      if (select.get()?.value !== 11) return 6;
+      let staleCode: string = "";
+      let staleMessage: string = "";
+      try {
+        old.next();
+        return 7;
+      } catch (error) {
+        staleCode = (error as { code?: string }).code ?? "";
+        staleMessage = (error as Error).message;
+      }
+      if (staleCode !== "ERR_INVALID_STATE" || staleMessage !== "iterator was invalidated")
+        return 8;
+      const returned = old.return?.();
+      if (!returned?.done || returned.value !== null) return 9;
+      const afterReturn = old.next();
+      if (!afterReturn.done || afterReturn.value !== null) return 10;
+      db.close();
+      let closedNextCode: string = "";
+      try {
+        old.next();
+        return 11;
+      } catch (error) {
+        closedNextCode = (error as { code?: string }).code ?? "";
+      }
+      let closedReturnCode: string = "";
+      try {
+        old.return?.();
+        return 12;
+      } catch (error) {
+        closedReturnCode = (error as { code?: string }).code ?? "";
+      }
+      if (closedNextCode !== "ERR_INVALID_STATE" || closedReturnCode !== "ERR_INVALID_STATE")
+        return 13;
+    }
+    return 42;
+  } finally {
+    if (db.isOpen) db.close();
+  }
 }
 `;
 
@@ -2181,7 +2231,7 @@ import sqlite, { DatabaseSync, constants } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 function expect(test, name) { if (!test) throw new Error(name); }
-export function run(rejectEmptySql = true): number {
+export function run(node26 = true): number {
   expect(sqlite.DatabaseSync === DatabaseSync, "ESM identity");
   const db = new DatabaseSync(":memory:", { readBigInts: true });
   try {
@@ -2208,7 +2258,7 @@ export function run(rejectEmptySql = true): number {
     expect(named.get({ ":known":"explicit" }).result === "explicit", "explicit name");
     expect(named.sourceSQL.includes("SELECT") && named.expandedSQL.includes("'explicit'"), "SQL introspection");
     expect(typeof constants.SQLITE_CHANGESET_ABORT === "number", "constants");
-    if (rejectEmptySql) {
+    if (node26) {
       try { db.prepare("  -- empty"); return 4; }
       catch (error) { expect(error instanceof TypeError && error.code === "ERR_INVALID_ARG_VALUE", "empty SQL"); }
     }
@@ -2245,6 +2295,142 @@ export function run(rejectEmptySql = true): number {
       expect(disambig.x === 10 && disambig.y === 20, "explicit disambig");
       const partial = numDb.prepare("SELECT ? AS a, ? AS b");
       expect(partial.get(1, 2).b === 2 && partial.get(3).b === null, "clear stale bindings on fewer args");
+      if (node26) {
+        const outcome = (fn) => {
+          try { return { ok: fn() }; }
+          catch (error) { return { code: error.code, message: error.message }; }
+        };
+        for (const action of ["get", "all", "run", "iterate", "close"]) {
+          const iterDb = new DatabaseSync(":memory:");
+          iterDb.exec("CREATE TABLE sample (value INTEGER); INSERT INTO sample VALUES (11), (22)");
+          const statement = iterDb.prepare("SELECT value FROM sample ORDER BY value");
+          const old = statement.iterate();
+          const first = old.next();
+          expect(Object.getPrototypeOf(first) === null && !first.done && first.value.value === 11, "oracle first " + action);
+          let replacement;
+          const exec = outcome(() => {
+            if (action === "close") return iterDb.close();
+            if (action === "iterate") {
+              replacement = statement.iterate();
+              return replacement.next();
+            }
+            return statement[action]();
+          });
+          if (action === "get") expect(exec.ok.value === 11, "oracle get");
+          else if (action === "all") expect(exec.ok.length === 2 && exec.ok[0].value === 11 && exec.ok[1].value === 22, "oracle all");
+          else if (action === "run") expect(exec.ok.changes === 2 && exec.ok.lastInsertRowid === 2, "oracle run");
+          else if (action === "iterate") expect(!exec.ok.done && exec.ok.value.value === 11, "oracle iterate");
+          else expect(exec.ok === undefined && exec.code === undefined, "oracle close");
+          const stale = outcome(() => old.next());
+          const staleAgain = outcome(() => old.next());
+          const returned = outcome(() => old.return());
+          const afterReturn = outcome(() => replacement?.next());
+          const staleAfterReturn = outcome(() => old.next());
+          if (action === "close") {
+            expect(stale.code === "ERR_INVALID_STATE" && stale.message === "statement has been finalized", "close stale");
+            expect(returned.code === "ERR_INVALID_STATE" && returned.message === "statement has been finalized", "close return");
+            expect(staleAfterReturn.code === "ERR_INVALID_STATE" && staleAfterReturn.message === "statement has been finalized", "close after");
+          } else {
+            expect(stale.code === "ERR_INVALID_STATE" && stale.message === "iterator was invalidated", "stale " + action);
+            expect(staleAgain.code === "ERR_INVALID_STATE" && staleAgain.message === "iterator was invalidated", "stale again " + action);
+            expect(Object.getPrototypeOf(returned.ok) === null && returned.ok.done === true && returned.ok.value === null, "return " + action);
+            expect(staleAfterReturn.ok.done === true && staleAfterReturn.ok.value === null, "after return " + action);
+            if (action === "iterate") {
+              expect(!afterReturn.ok.done && afterReturn.ok.value.value === 11, "iterate rewind");
+              replacement.return();
+            }
+          }
+          if (iterDb.isOpen) iterDb.close();
+        }
+        // Completed/returned iterators stay done, never rewind replacement iterators, and allow repeat iteration.
+        const edgeDb = new DatabaseSync(":memory:");
+        try {
+          edgeDb.exec("CREATE TABLE seq (v INTEGER); INSERT INTO seq VALUES (11), (22), (33)");
+          const st = edgeDb.prepare("SELECT v FROM seq ORDER BY v");
+          const doneIt = st.iterate();
+          expect(doneIt.next().value.v === 11 && doneIt.next().value.v === 22 && doneIt.next().value.v === 33, "full pass");
+          const end = doneIt.next();
+          expect(end.done === true && end.value === null, "normal completion");
+          expect(st.get().v === 11, "get after completion");
+          const afterDone = doneIt.next();
+          expect(afterDone.done === true && afterDone.value === null, "next after completion+get");
+          const rep = st.iterate();
+          expect(rep.next().value.v === 11, "replacement 1");
+          expect(doneIt.return().done === true, "done return");
+          expect(rep.next().value.v === 22, "done return does not rewind replacement");
+          rep.return();
+          const early = st.iterate();
+          expect(early.next().value.v === 11 && early.return().done === true, "early return");
+          const rep2 = st.iterate();
+          expect(rep2.next().value.v === 11, "rep2 1");
+          expect(early.return().done === true, "repeat early return");
+          expect(rep2.next().value.v === 22, "returned iterator does not rewind rep2");
+          rep2.return();
+          // Unstepped iterator invalidated by get() and by second iterate().
+          const unstepped = st.iterate();
+          expect(st.get().v === 11, "get after unstepped");
+          expect(outcome(() => unstepped.next()).message === "iterator was invalidated", "unstepped invalidated");
+          unstepped.return();
+          // Failed binding invalidates active iterator.
+          const paramSt = edgeDb.prepare("SELECT v FROM seq WHERE v >= :min ORDER BY v");
+          const failBindIt = paramSt.iterate({ min: 0 });
+          expect(failBindIt.next().value.v === 11, "failBind first");
+          expect(outcome(() => paramSt.get({ min: 0, nope: 1 })).code === "ERR_INVALID_STATE", "unknown named error");
+          expect(outcome(() => failBindIt.next()).message === "iterator was invalidated", "failed bind invalidates");
+          failBindIt.return();
+          const throwIt = paramSt.iterate({ min: 0 });
+          expect(throwIt.next().value.v === 11, "throw first");
+          expect(outcome(() => paramSt.get({ get min() { throw new Error("getter-boom"); } })).message === "getter-boom", "getter throw");
+          expect(outcome(() => throwIt.next()).message === "iterator was invalidated", "getter throw invalidates");
+          throwIt.return();
+          // Reentrant execution from a parameter getter reports statement is already being executed.
+          const reentOld = paramSt.iterate({ min: 0 });
+          expect(reentOld.next().value.v === 11, "reent first");
+          let innerGet, innerNext, innerReturn;
+          const reentRes = paramSt.get({
+            get min() {
+              innerGet = outcome(() => paramSt.get({ min: 20 }));
+              innerNext = outcome(() => reentOld.next());
+              innerReturn = outcome(() => reentOld.return());
+              return 0;
+            },
+          });
+          expect(reentRes.v === 11, "reent outer ok");
+          expect(innerGet.code === "ERR_INVALID_STATE" && innerGet.message === "statement is already being executed", "reent get");
+          expect(innerNext.code === "ERR_INVALID_STATE" && innerNext.message === "statement is already being executed", "reent next");
+          expect(innerReturn.code === "ERR_INVALID_STATE" && innerReturn.message === "statement is already being executed", "reent return");
+          reentOld.return();
+          // Step error keeps iterator uncompleted until return() or later invalidation.
+          edgeDb.exec("CREATE TABLE uniq (v INTEGER UNIQUE); INSERT INTO uniq VALUES (11)");
+          const insUniq = edgeDb.prepare("INSERT INTO uniq VALUES (?) RETURNING v");
+          const errIt = insUniq.iterate(11);
+          expect(outcome(() => errIt.next()).code === "ERR_SQLITE_ERROR", "step error 1");
+          expect(outcome(() => errIt.next()).code === "ERR_SQLITE_ERROR", "step error 2");
+          expect(errIt.return().done === true, "step error return");
+        } finally {
+          if (edgeDb.isOpen) edgeDb.close();
+        }
+        // Handle lifetime across statement slot reuse after database close.
+        const dbA = new DatabaseSync(":memory:");
+        dbA.exec("CREATE TABLE a (v INTEGER); INSERT INTO a VALUES (11), (22)");
+        const stA = dbA.prepare("SELECT v FROM a ORDER BY v");
+        const itA = stA.iterate();
+        expect(itA.next().value.v === 11, "dbA first");
+        dbA.close();
+        const dbB = new DatabaseSync(":memory:");
+        try {
+          dbB.exec("CREATE TABLE b (v INTEGER); INSERT INTO b VALUES (99), (100)");
+          const stB = dbB.prepare("SELECT v FROM b ORDER BY v");
+          const itB = stB.iterate();
+          expect(itB.next().value.v === 99, "dbB first");
+          expect(outcome(() => itA.next()).message === "statement has been finalized", "dbA next after slot reuse");
+          expect(outcome(() => itA.return()).message === "statement has been finalized", "dbA return after slot reuse");
+          expect(itB.next().value.v === 100, "dbB unaffected by finalized dbA");
+          itB.return();
+        } finally {
+          dbB.close();
+        }
+      }
     } finally { numDb.close(); }
   } finally { db[Symbol.dispose](); }
   expect(!db.isOpen, "disposed");

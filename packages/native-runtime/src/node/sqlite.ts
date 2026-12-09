@@ -202,12 +202,13 @@ export class DatabaseSync {
 
 const statementToken = Symbol("SQLite statement");
 export class StatementSync {
-  readonly #state: number;
+  #state: number;
   #readBigInts: boolean;
   #returnArrays: boolean;
   #allowBare: boolean;
   #allowUnknown: boolean;
-  #iterating = false;
+  #executionId = 0;
+  #executing = false;
   constructor(state: number, options: DatabaseOptions, token?: symbol) {
     if (token !== statementToken)
       throw codedError(
@@ -223,8 +224,18 @@ export class StatementSync {
   #handle(): number {
     return sqliteStatementHandle(this.#state);
   }
+  #beginExecution(): number {
+    this.#handle();
+    if (this.#executing)
+      throw invalidState("statement is already being executed");
+    this.#executionId += 1;
+    return this.#executionId;
+  }
   disposeStatement(): void {
-    sqliteFinalizeStatement(this.#state);
+    const state = this.#state;
+    if (state === 0) return;
+    this.#state = 0;
+    sqliteFinalizeStatement(state);
   }
   get expandedSQL(): string {
     return text("expanded", this.#handle()) ?? "";
@@ -275,82 +286,122 @@ export class StatementSync {
     return output;
   }
   all(...values: unknown[]): unknown[] {
-    if (this.#iterating) throw invalidState("statement is already in use");
-    const result = sqliteAll(
-      this.#state,
-      values,
-      this.#returnArrays,
-      this.#readBigInts,
-      this.#allowBare,
-      this.#allowUnknown,
-    );
-    if (!Array.isArray(result)) throw new Error("Invalid SQLite result");
-    return result;
+    this.#beginExecution();
+    this.#executing = true;
+    try {
+      const result = sqliteAll(
+        this.#state,
+        values,
+        this.#returnArrays,
+        this.#readBigInts,
+        this.#allowBare,
+        this.#allowUnknown,
+      );
+      if (!Array.isArray(result)) throw new Error("Invalid SQLite result");
+      return result;
+    } finally {
+      this.#executing = false;
+    }
   }
   get(...values: unknown[]): unknown {
-    if (this.#iterating) throw invalidState("statement is already in use");
-    return sqliteGet(
-      this.#state,
-      values,
-      this.#returnArrays,
-      this.#readBigInts,
-      this.#allowBare,
-      this.#allowUnknown,
-    );
+    this.#beginExecution();
+    this.#executing = true;
+    try {
+      return sqliteGet(
+        this.#state,
+        values,
+        this.#returnArrays,
+        this.#readBigInts,
+        this.#allowBare,
+        this.#allowUnknown,
+      );
+    } finally {
+      this.#executing = false;
+    }
   }
   iterate(...values: unknown[]): IterableIterator<unknown> {
-    if (this.#iterating) throw invalidState("statement is already in use");
-    sqliteBeginIterate(
-      this.#state,
-      values,
-      this.#allowBare,
-      this.#allowUnknown,
-    );
+    const executionId = this.#beginExecution();
+    this.#executing = true;
+    try {
+      sqliteBeginIterate(
+        this.#state,
+        values,
+        this.#allowBare,
+        this.#allowUnknown,
+      );
+    } finally {
+      this.#executing = false;
+    }
     const statement = this;
-    statement.#iterating = true;
     let complete = false;
-    const finish = (): IteratorResult<unknown> => {
-      if (!complete) {
-        complete = true;
-        statement.#iterating = false;
-        sqliteEndIterate(statement.#state);
-      }
-      return { done: true, value: undefined };
-    };
     return {
       [Symbol.iterator](): IterableIterator<unknown> {
         return this;
       },
       next(): IteratorResult<unknown> {
-        if (complete) return { done: true, value: undefined };
+        statement.#handle();
+        if (statement.#executing)
+          throw invalidState("statement is already being executed");
+        if (complete) return iteratorResult(true, null);
+        if (statement.#executionId !== executionId)
+          throw invalidState("iterator was invalidated");
+        statement.#executing = true;
         try {
           const row = sqliteNextRow(
             statement.#state,
             statement.#returnArrays,
             statement.#readBigInts,
           );
-          if (row !== undefined) return { done: false, value: row };
-          return finish();
-        } catch (error) {
-          finish();
-          throw error;
+          if (row !== undefined) return iteratorResult(false, row);
+          complete = true;
+          sqliteEndIterate(statement.#state);
+          return iteratorResult(true, null);
+        } finally {
+          statement.#executing = false;
         }
       },
       return(): IteratorResult<unknown> {
-        return finish();
+        statement.#handle();
+        if (statement.#executing)
+          throw invalidState("statement is already being executed");
+        if (!complete) {
+          complete = true;
+          statement.#executing = true;
+          try {
+            sqliteEndIterate(statement.#state);
+          } finally {
+            statement.#executing = false;
+          }
+        }
+        return iteratorResult(true, null);
       },
     };
   }
   run(...values: unknown[]): unknown {
-    if (this.#iterating) throw invalidState("statement is already in use");
-    return sqliteRun(
-      this.#state,
-      values,
-      this.#readBigInts,
-      this.#allowBare,
-      this.#allowUnknown,
-    );
+    this.#beginExecution();
+    this.#executing = true;
+    try {
+      return sqliteRun(
+        this.#state,
+        values,
+        this.#readBigInts,
+        this.#allowBare,
+        this.#allowUnknown,
+      );
+    } finally {
+      this.#executing = false;
+    }
   }
+}
+function iteratorResult(
+  done: boolean,
+  value: unknown,
+): IteratorResult<unknown> {
+  const result: IteratorResult<unknown> = done
+    ? { done: true, value }
+    : { done: false, value };
+  Object.setPrototypeOf(result, null);
+  return result;
 }
 function flag(value: boolean): boolean {
   if (typeof value !== "boolean")
