@@ -9,6 +9,81 @@ import {
   runNodeCoreSuiteCase,
 } from "./node-core-suite.ts";
 
+const polymorphicThisNodeSource = `
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+
+class Counting extends EventEmitter {
+  calls = 0;
+  override on(
+    name: string | symbol,
+    listener: (...args: unknown[]) => unknown,
+  ): this {
+    this.calls++;
+    super.on(name, listener);
+    return this;
+  }
+}
+
+class TagReadable extends Readable {
+  enc = "";
+  override setEncoding(encoding: string): this {
+    this.enc = encoding;
+    super.setEncoding(encoding as BufferEncoding);
+    return this;
+  }
+}
+
+let sum = 0;
+const emitter = new Counting()
+  .on("tick", (v: unknown) => { sum += Number(v); })
+  .on("tick", (v: unknown) => { sum += Number(v) * 2; });
+emitter.emit("tick", 5);
+if (emitter.calls !== 2 || sum !== 15) {
+  throw new Error("Counting EventEmitter mismatch: " + emitter.calls + "/" + sum);
+}
+
+const r = new TagReadable({ read() {} }).setEncoding("utf8");
+if (r.enc !== "utf8") {
+  throw new Error("TagReadable setEncoding mismatch: " + r.enc);
+}
+export const ok = 42;
+`;
+
+const typedPolymorphicThisSource = `
+class Base {
+  total: number = 0;
+  add(n: number): this {
+    const self: this = this;
+    self.total = self.total + n;
+    return self;
+  }
+  get self(): this {
+    return this;
+  }
+}
+class Derived extends Base {
+  extra: number = 2;
+  bump(): this {
+    this.extra = this.extra + 1;
+    return this;
+  }
+  override add(n: number): this {
+    super.add(n);
+    return this;
+  }
+}
+export function run(): number {
+  const d: Derived = new Derived().add(19).bump().add(20).self;
+  return d.total + d.extra;
+}
+`;
+
+const missingPathExportSource = `
+import { doesNotExist } from "node:path";
+console.log(doesNotExist);
+`;
+
 const noImportWebGlobalsSource = `
 if (typeof setImmediate !== "function" || typeof clearImmediate !== "function") {
   throw new Error("missing setImmediate/clearImmediate globals");
@@ -112,4 +187,85 @@ test("ambient setImmediate, Web Streams, and unref'd AbortSignal.timeout work wi
     elapsedMs < 15_000,
     `expected unref'd AbortSignal.timeout(60000) not to hold event loop open (took ${elapsedMs}ms)`,
   );
+});
+
+test("polymorphic this annotations on EventEmitter and Readable subclasses match Node and run natively", async () => {
+  const js = stripTypeScriptTypes(polymorphicThisNodeSource);
+  const fixture = (await import(
+    "data:text/javascript," + encodeURIComponent(js)
+  )) as { ok: number };
+  assert.equal(fixture.ok, 42);
+
+  const binary = prepareHostedFixture(
+    polymorphicThisNodeSource,
+    "node-polymorphic-this-events-stream",
+    [
+      ["node:events", "packages/native-runtime/src/node/events.ts"],
+      ["node:stream", "packages/native-runtime/src/node/stream.ts"],
+    ],
+    [],
+    [],
+    [],
+    {
+      nodeEventLoop: true,
+      managedBytes: 67108864,
+      allocationCapacity: 524288,
+    },
+  );
+  runNativeSuiteCase(binary, [], { cleanup: true, expectedStatus: 0, runs: 1 });
+});
+
+test("polymorphic this chaining compiles on the typed path and runs natively", () => {
+  let fellBack = false;
+  const binary = prepareHostedFixture(
+    typedPolymorphicThisSource,
+    "typed-polymorphic-this",
+    [],
+    [],
+    [],
+    [],
+    {
+      requireTyped: true,
+      managedBytes: 67108864,
+      allocationCapacity: 1048576,
+      onGeneralFallback() {
+        fellBack = true;
+      },
+    },
+  );
+  assert.equal(fellBack, false);
+  runNativeSuiteCase(binary, [], {
+    cleanup: true,
+    expectedStatus: 42,
+    runs: 1,
+  });
+});
+
+test("missing named export from node:path reports descriptive SyntaxError on stderr and exits 1", () => {
+  const binary = prepareHostedFixture(
+    missingPathExportSource,
+    "missing-node-path-export",
+    [["node:path", "packages/native-runtime/src/node/path.ts"]],
+    [],
+    [],
+    [],
+    {
+      managedBytes: 67108864,
+      allocationCapacity: 524288,
+    },
+  );
+  const results = runNativeSuiteCase(binary, [], {
+    cleanup: true,
+    expectedStatus: 1,
+    runs: 1,
+  });
+  for (const res of results) {
+    assert.equal(res.kind, "exited");
+    if (res.kind === "exited") {
+      assert.match(
+        res.stderr,
+        /SyntaxError: The requested module 'node:path' does not provide an export named 'doesNotExist'/,
+      );
+    }
+  }
 });

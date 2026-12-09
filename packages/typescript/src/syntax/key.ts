@@ -68,6 +68,8 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
     sink.count(values.length);
     for (const value of values) {
       if (value === undefined) throw "syntax key type parameter invariant";
+      flag(value.const);
+      optionalText(value.variance);
       text(value.name);
       optionalType(value.constraint);
       optionalType(value.defaultType);
@@ -100,6 +102,23 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
       case "literal":
         literal(node.value);
         return;
+      case "bigint-literal":
+        text(node.value);
+        return;
+      case "template-literal":
+        names(node.parts);
+        types(node.types);
+        return;
+      case "conditional":
+        type(node.check);
+        type(node.extendsType);
+        type(node.trueType);
+        type(node.falseType);
+        return;
+      case "infer":
+        text(node.name);
+        optionalType(node.constraint);
+        return;
       case "object":
         indexSignature(node.indexSignature);
         signatures(node.properties);
@@ -114,6 +133,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         type(node.type);
         return;
       case "function":
+        flag(node.abstract);
         generics(node.typeParameters);
         flag(node.async);
         parameters(node.parameters);
@@ -128,6 +148,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
       case "tuple":
         types(node.elements);
         flag(node.readonly);
+        flag(node.variadic);
         return;
       case "array":
         type(node.element);
@@ -205,6 +226,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
       if (value === undefined) throw "syntax key signature invariant";
       flag(value.computed);
       if (value.hasInstanceSymbol === true) sink.put("well-known:hasInstance");
+      optionalText(value.accessor);
       flag(value.method);
       flag(value.optional);
       text(value.name);
@@ -400,6 +422,8 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         expression(node.expression);
         return;
       case "satisfies":
+        optionalText(node.assertion);
+        types(node.typeArguments);
         expression(node.expression);
         type(node.type);
         return;
@@ -663,6 +687,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         flag(node.generator);
         flag(node.strict);
         generics(node.typeParameters);
+        number(node.overloads?.length);
         text(node.name);
         flag(node.exported);
         optionalType(node.receiver);
@@ -731,7 +756,18 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         return;
       case "export-default":
         flag(node.declaration);
+        number(node.overloads?.length);
         expression(node.value);
+        return;
+      case "namespace":
+        text(node.name);
+        flag(node.exported);
+        statements(node.body);
+        return;
+      case "import-equals":
+        flag(node.exported);
+        text(node.local);
+        names(node.parts);
         return;
     }
   }

@@ -14,10 +14,8 @@ import {
   type Expression,
   type Module,
   type Parameter,
-  type Span,
   type Statement,
   type TypeNode,
-  type TypeParameters,
 } from "@tint/typescript/syntax";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import type { NumericCallSite } from "../lowering/index.ts";
@@ -29,20 +27,7 @@ import {
   stringMap,
 } from "./format-literal.ts";
 
-interface FunctionDeclaration extends Span {
-  readonly kind: "function";
-  readonly sourceStart?: number | undefined;
-  readonly async?: boolean | undefined;
-  readonly generator?: boolean | undefined;
-  readonly strict?: boolean;
-  readonly typeParameters?: TypeParameters;
-  readonly name: string;
-  readonly exported: boolean;
-  readonly receiver?: TypeNode;
-  readonly parameters: readonly Parameter[];
-  readonly returnType: TypeNode | undefined;
-  readonly body: Statement;
-}
+type FunctionDeclaration = Statement & { readonly kind: "function" };
 
 interface PrimitiveEntryPlan {
   readonly entry: SourceModule;

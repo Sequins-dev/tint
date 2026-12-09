@@ -18835,6 +18835,8 @@ function lowerScriptEntry(
           case "class":
           case "interface":
           case "type-alias":
+          case "namespace":
+          case "import-equals":
           case "import":
           case "export":
           case "export-default":

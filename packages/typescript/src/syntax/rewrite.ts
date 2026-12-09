@@ -52,7 +52,20 @@ export function visitModule(module: Module, visitor: SyntaxVisitor): void {
           for (const arg of node.arguments) if (arg !== undefined) type(arg);
         break;
       case "literal":
+      case "bigint-literal":
       case "this-type":
+        break;
+      case "template-literal":
+        for (const item of node.types) if (item !== undefined) type(item);
+        break;
+      case "conditional":
+        type(node.check);
+        type(node.extendsType);
+        type(node.trueType);
+        type(node.falseType);
+        break;
+      case "infer":
+        if (node.constraint !== undefined) type(node.constraint);
         break;
       case "group":
       case "type-operator":
@@ -251,6 +264,8 @@ export function visitModule(module: Module, visitor: SyntaxVisitor): void {
         break;
       }
       case "satisfies":
+        if (node.typeArguments !== undefined)
+          for (const t of node.typeArguments) if (t !== undefined) type(t);
         expression(node.expression);
         type(node.type);
         break;
@@ -394,6 +409,10 @@ export function visitModule(module: Module, visitor: SyntaxVisitor): void {
           type(node.type);
         }
         break;
+      case "namespace":
+        for (const s of node.body) if (s !== undefined) statement(s);
+        break;
+      case "import-equals":
       case "export":
       case "import":
       case "break":
@@ -448,6 +467,27 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
           };
           break;
         case "literal":
+        case "bigint-literal":
+          break;
+        case "template-literal":
+          mapped = { ...node, types: node.types.map(type) };
+          break;
+        case "conditional":
+          mapped = {
+            ...node,
+            check: type(node.check),
+            extendsType: type(node.extendsType),
+            trueType: type(node.trueType),
+            falseType: type(node.falseType),
+          };
+          break;
+        case "infer":
+          mapped = {
+            ...node,
+            ...(node.constraint === undefined
+              ? {}
+              : { constraint: type(node.constraint) }),
+          };
           break;
         case "group":
           mapped = { ...node, type: type(node.type) };
@@ -786,13 +826,18 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
           }
           break;
         }
-        case "satisfies":
+        case "satisfies": {
+          const typeArguments = node.typeArguments;
           mapped = {
             ...node,
+            ...(typeArguments === undefined
+              ? {}
+              : { typeArguments: typeArguments.map(type) }),
             expression: expression(node.expression),
             type: type(node.type),
           };
           break;
+        }
         case "group":
           mapped = { ...node, expression: expression(node.expression) };
           break;
@@ -1029,6 +1074,10 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
           if (rewrite.type !== undefined || rewrite.hashes)
             mapped = { ...node, ...generics(node), type: type(node.type) };
           break;
+        case "namespace":
+          mapped = { ...node, body: node.body.map(statement) };
+          break;
+        case "import-equals":
         case "export":
         case "import":
         case "break":

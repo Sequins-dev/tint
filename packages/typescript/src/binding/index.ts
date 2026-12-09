@@ -152,7 +152,9 @@ export interface BindingFallback {
     | "iteration-assignment"
     | "default-export"
     | "catch-var-initialization"
-    | "direct-eval";
+    | "direct-eval"
+    | "namespace"
+    | "import-equals";
   readonly ownerKind: "function" | "class" | "module";
   readonly owner: Span;
 }
@@ -1402,6 +1404,22 @@ function bindProgram(
         case "continue":
         case "debugger":
         case "empty":
+          break;
+        case "namespace":
+          unsupported(
+            node,
+            s,
+            "namespace",
+            "TypeScript namespaces are not typed yet",
+          );
+          break;
+        case "import-equals":
+          unsupported(
+            node,
+            s,
+            "import-equals",
+            "TypeScript import aliases are not typed yet",
+          );
           break;
         case "export-default": {
           if (!javascript)

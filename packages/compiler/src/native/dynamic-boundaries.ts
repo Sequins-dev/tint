@@ -100,6 +100,10 @@ export function describeDynamicBoundary(
       case "this-type":
       case "mapped":
       case "type-predicate":
+      case "bigint-literal":
+      case "template-literal":
+      case "conditional":
+      case "infer":
         throw abort;
       case "object": {
         const index = node.indexSignature;

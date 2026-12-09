@@ -106,13 +106,27 @@ test("invalid or unimplemented syntax fails explicitly, without a partial AST", 
 
 test("contextual TypeScript forms are rejected rather than reinterpreted as JavaScript statements", () => {
   for (const text of [
-    "f<number>\nx;",
     'import foo, from "x";',
     "const x = value\nas\nnumber;",
     "const x = value\nsatisfies\nShape;",
     "declare\nfunction f(): number;",
   ])
     assert.equal(parse(text).ok, false, text);
+  // `f<number>\nx;` is a valid TypeScript instantiation expression followed by ASI and `x;`, not `(f < number) > x;`.
+  const inst = parse("f<number>\nx;");
+  assert.equal(inst.ok, true);
+  if (inst.ok) {
+    assert.equal(inst.value.statements.length, 2);
+    assert.equal(inst.value.statements[0]?.kind, "expression");
+    if (inst.value.statements[0]?.kind === "expression") {
+      assert.equal(inst.value.statements[0].expression.kind, "satisfies");
+      if (inst.value.statements[0].expression.kind === "satisfies")
+        assert.equal(
+          inst.value.statements[0].expression.assertion,
+          "instantiation",
+        );
+    }
+  }
 });
 
 test("type aliases retain structural object and function annotations", () => {

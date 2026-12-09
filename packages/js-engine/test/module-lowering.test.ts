@@ -9,6 +9,9 @@ import {
   type Module,
 } from "@tint/typescript/syntax";
 import * as lowering from "../src/lowering/index.ts";
+import { sourceModuleShape } from "../src/lowering/module-shape.ts";
+import * as modules from "@tint/js-runtime/modules";
+import * as objects from "@tint/js-runtime/objects";
 function parse(source: string) {
   const result = parseModule(createSourceTextView(source));
   assert.ok(result.ok, JSON.stringify(result));
@@ -190,4 +193,75 @@ test("captured type-annotated let bindings do not split into shadow local slots 
   assert.ok(result.ok, JSON.stringify(result));
   const names = calls(result.value);
   assert.equal(names.filter((name) => name === "getBindingValue").length, 0);
+});
+
+test("linking a lowered module that imports a missing export reports a descriptive SyntaxError", () => {
+  const depShape = sourceModuleShape(parse("export const ok = 1;"));
+  assert.ok(depShape.ok);
+  const rootShape = sourceModuleShape(
+    parse('import { hrtime } from "node:process"; export const x = hrtime;'),
+  );
+  assert.ok(rootShape.ok);
+  const hooks: objects.ObjectHooks<unknown> = {
+    undefinedValue: undefined,
+    sameValue: Object.is,
+    call: () => assert.fail("unexpected call"),
+  };
+  const realm = objects.createErrorRealm(
+    objects.createObject<objects.ScriptPropertyKey, unknown>(undefined),
+    hooks,
+  );
+  const dep = modules.createSourceTextModule(
+    realm,
+    { ...depShape.value, hasTopLevelAwait: false },
+    undefined,
+    () => {},
+    () => {},
+    () => {},
+  );
+  const root = modules.createSourceTextModule(
+    realm,
+    { ...rootShape.value, hasTopLevelAwait: false },
+    undefined,
+    () => {},
+    () => {},
+    () => {},
+  );
+  dep.status = "unlinked";
+  root.status = "unlinked";
+  root.loaded[0] = dep;
+  const linked = modules.linkModule(root);
+  assert.equal(linked.ok, false);
+  if (!linked.ok) {
+    const err = linked.error as objects.OrdinaryObject<
+      objects.ScriptPropertyKey,
+      unknown
+    >;
+    assert.equal(err.prototype, realm.prototypes.get("syntax"));
+    assert.equal(
+      objects.getProperty(err, "message", err, hooks),
+      "The requested module 'node:process' does not provide an export named 'hrtime'",
+    );
+  }
+});
+
+test("lowered instantiated and dotted namespaces keep distinct synthetic spans without unresolved resolveBinding fallbacks", () => {
+  const source = [
+    "namespace Counter {",
+    "  export let value = 0;",
+    "  export function inc(step: number): number { value += step; return value; }",
+    "}",
+    "namespace Deep.Leaf {",
+    "  export const factor = 4;",
+    "}",
+    "import factor = Deep.Leaf.factor;",
+    "export const out = Counter.inc(factor);",
+  ].join("\n");
+  const result = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parse(source)),
+    source,
+  );
+  assert.ok(result.ok, JSON.stringify(result));
+  const names = calls(result.value);
+  assert.equal(names.filter((name) => name === "resolveBinding").length, 0);
 });

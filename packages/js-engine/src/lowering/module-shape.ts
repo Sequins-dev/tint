@@ -117,6 +117,8 @@ export function sourceModuleShape(module: Module): ModuleShapeResult {
       }
       case "interface":
       case "type-alias":
+      case "namespace":
+      case "import-equals":
         return unsupported(
           statement,
           "TypeScript declarations require TypeScript module lowering",

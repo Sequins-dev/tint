@@ -288,6 +288,8 @@ export function printStatement(node: Statement): string {
       return ";";
     case "interface":
     case "type-alias":
+    case "namespace":
+    case "import-equals":
     case "import":
       return "";
     default:

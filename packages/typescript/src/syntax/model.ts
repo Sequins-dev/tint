@@ -57,6 +57,8 @@ export interface TypeMembers {
   readonly construct?: TypeNode;
 }
 export interface TypeParameter extends Span {
+  readonly const?: boolean | undefined;
+  readonly variance?: "in" | "out" | "in-out" | undefined;
   readonly name: string;
   readonly constraint?: TypeNode | undefined;
   readonly defaultType?: TypeNode | undefined;
@@ -70,6 +72,24 @@ export type TypeNode = Span &
         readonly arguments?: readonly TypeNode[];
       }
     | { readonly kind: "literal"; readonly value: string | number | boolean }
+    | { readonly kind: "bigint-literal"; readonly value: string }
+    | {
+        readonly kind: "template-literal";
+        readonly parts: readonly string[];
+        readonly types: readonly TypeNode[];
+      }
+    | {
+        readonly kind: "conditional";
+        readonly check: TypeNode;
+        readonly extendsType: TypeNode;
+        readonly trueType: TypeNode;
+        readonly falseType: TypeNode;
+      }
+    | {
+        readonly kind: "infer";
+        readonly name: string;
+        readonly constraint?: TypeNode;
+      }
     | {
         readonly kind: "object";
         readonly properties: readonly PropertySignature[];
@@ -85,6 +105,7 @@ export type TypeNode = Span &
     | { readonly kind: "group"; readonly type: TypeNode }
     | {
         readonly kind: "function";
+        readonly abstract?: boolean | undefined;
         readonly typeParameters?: TypeParameters | undefined;
         readonly async?: boolean | undefined;
         readonly parameters: readonly Parameter[];
@@ -96,6 +117,7 @@ export type TypeNode = Span &
         readonly kind: "tuple";
         readonly elements: readonly TypeNode[];
         readonly readonly?: boolean;
+        readonly variadic?: boolean;
       }
     | {
         readonly kind: "array";
@@ -299,12 +321,14 @@ export type Expression = Span &
     | { readonly kind: "group"; readonly expression: Expression }
     | {
         /** `e satisfies T`, and the assertions that share its runtime
-         * meaning (the operand's value): `e as T` (checked like `satisfies`
-         * by typed compilation, which falls back to general semantics for
-         * downcasts) and `e!` / `e as const` (type `unknown`: the operand's
-         * own type is kept, so nothing non-null is assumed without proof). */
+         * meaning (the operand's value): `e as T` / `<T>e` (checked like
+         * `satisfies` by typed compilation, which falls back to general
+         * semantics for downcasts), `e!` / `e as const` (type `unknown`: the
+         * operand's own type is kept, so nothing non-null is assumed without
+         * proof), and `e<T>` instantiation expressions. */
         readonly kind: "satisfies";
-        readonly assertion?: "as" | "non-null";
+        readonly assertion?: "as" | "non-null" | "instantiation";
+        readonly typeArguments?: readonly TypeNode[];
         readonly expression: Expression;
         readonly type: TypeNode;
       }
@@ -326,6 +350,7 @@ export interface ObjectAssignment extends Span {
 }
 export interface PropertySignature extends Span {
   readonly hasInstanceSymbol?: boolean;
+  readonly accessor?: "get" | "set" | undefined;
   readonly computed?: boolean;
   readonly method?: boolean;
   readonly optional?: boolean;
@@ -506,6 +531,8 @@ export type Statement = Span &
         readonly generator?: boolean | undefined;
         readonly strict?: boolean;
         readonly typeParameters?: TypeParameters;
+        /** TypeScript overload signatures preceding this implementation. */
+        readonly overloads?: readonly Span[] | undefined;
         readonly name: string;
         readonly exported: boolean;
         readonly receiver?: TypeNode;
@@ -570,7 +597,21 @@ export type Statement = Span &
     | {
         readonly kind: "export-default";
         readonly declaration: boolean;
+        /** TypeScript overload signatures preceding a default-exported function implementation. */
+        readonly overloads?: readonly Span[] | undefined;
         readonly value: Expression;
+      }
+    | {
+        readonly kind: "namespace";
+        readonly name: string;
+        readonly exported: boolean;
+        readonly body: readonly Statement[];
+      }
+    | {
+        readonly kind: "import-equals";
+        readonly exported: boolean;
+        readonly local: string;
+        readonly parts: readonly string[];
       }
   );
 export interface ExportBinding {
