@@ -2979,6 +2979,7 @@ function nodeM1M2SuiteImage(): string {
         [{ module: typedEventsHelperId, namespace: "typed-events-fixture" }],
         {
           nodeEventLoop: true,
+          runtimeEntry: "initializeGenerationalRuntime",
           managedBytes: 268435456,
           allocationCapacity: 2097152,
           onGeneralFallback(modules) {
@@ -3047,6 +3048,7 @@ function nodeM3SuiteImage(): string {
         [],
         {
           nodeEventLoop: true,
+          runtimeEntry: "initializeGenerationalRuntime",
           managedBytes: 268435456,
           allocationCapacity: 2097152,
           onGeneralFallback(modules) {
