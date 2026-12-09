@@ -126,7 +126,7 @@ export interface NodeWorkerThreads {
 interface PostMethod {
   readonly identity: number;
   readonly state: (receiver: unknown) => Endpoint;
-  readonly exited?: ((receiver: unknown) => boolean) | undefined;
+  readonly exited: (receiver: unknown) => boolean;
 }
 interface ListenMethod {
   readonly identity: number;
@@ -395,10 +395,11 @@ export function createNodeWorkerThreads(
       if (listener !== undefined) invokeListenerOne(endpoint, listener, arg);
     }
   }
+  const neverExited = (_receiver: unknown): boolean => false;
   function eventMethods(
     prototype: ScriptObject,
     state: (receiver: unknown) => Endpoint,
-    exited?: (receiver: unknown) => boolean,
+    exited: (receiver: unknown) => boolean,
   ): void {
     function add(
       receiver: unknown,
@@ -465,7 +466,7 @@ export function createNodeWorkerThreads(
       2,
       (receiver, args): unknown => {
         const endpoint = state(receiver);
-        if (exited !== undefined && exited(receiver)) return undefined;
+        if (exited(receiver)) return undefined;
         messages.send(endpoint.port, args[0], transferList(args[1]));
         return undefined;
       },
@@ -563,7 +564,7 @@ export function createNodeWorkerThreads(
   });
   realm.bufferAllocator = backing.allocate;
 
-  eventMethods(portPrototype, ensurePort);
+  eventMethods(portPrototype, ensurePort, neverExited);
   method(portPrototype, "start", 0, (receiver, _args): unknown => {
     const endpoint = ensurePort(receiver);
     if (endpoint.closed || endpoint.port.inspect() === undefined)
@@ -897,7 +898,7 @@ export function createNodeWorkerThreads(
       for (const entry of postMethods)
         if (entry.identity === identity) {
           const endpoint = entry.state(object);
-          if (entry.exited !== undefined && entry.exited(object)) return true;
+          if (entry.exited(object)) return true;
           messages.send(
             endpoint.port,
             value,
