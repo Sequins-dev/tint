@@ -154,7 +154,7 @@ function readWritableOptions(raw: unknown): WritableOptions {
         ? function (
             this: unknown,
             chunk: Chunk,
-            encoding: string,
+            encoding: string | undefined,
             done: Completion,
           ): void {
             Reflect.apply(writeFn, this, [chunk, encoding, done]);
@@ -219,7 +219,7 @@ function readTransformOptions(raw: unknown): TransformOptions {
         ? function (
             this: unknown,
             chunk: unknown,
-            encoding: string,
+            encoding: string | undefined,
             done: TransformCallback,
           ): void {
             Reflect.apply(transformFn, this, [chunk, encoding, done]);
@@ -512,7 +512,8 @@ export interface WritableOptions extends StreamOptions {
   readonly defaultEncoding?: string | undefined;
   readonly decodeStrings?: boolean | undefined;
   readonly write?:
-    ((chunk: Chunk, encoding: string, done: Completion) => void) | undefined;
+    | ((chunk: Chunk, encoding: string | undefined, done: Completion) => void)
+    | undefined;
   readonly writev?:
     ((chunks: WritevChunk[], done: Completion) => void) | undefined;
   readonly final?: ((done: Completion) => void) | undefined;
@@ -669,11 +670,7 @@ function invokeWriteMethod(
     state.writeHook !== undefined &&
     stream._write === WritableBase.prototype._write
   ) {
-    if (encoding === undefined)
-      Reflect.apply(state.writeHook, stream, [value, undefined, state.onwrite]);
-    else state.writeHook.call(stream, value, encoding, state.onwrite);
-  } else if (encoding === undefined) {
-    Reflect.apply(stream._write, stream, [value, undefined, state.onwrite]);
+    state.writeHook.call(stream, value, encoding, state.onwrite);
   } else {
     stream._write(value, encoding, state.onwrite);
   }
@@ -976,7 +973,7 @@ class WritableBase extends Stream {
   get writable(): boolean {
     return !this.destroyed && !this.writableEnded && this.errored === null;
   }
-  _write(chunk: Chunk, encoding: string, done: Completion): void {
+  _write(chunk: Chunk, encoding: string | undefined, done: Completion): void {
     const state = getWritableState(this);
     if (state.writeHook !== undefined) {
       state.writeHook.call(this, chunk, encoding, done);
@@ -984,7 +981,11 @@ class WritableBase extends Stream {
     }
     const writev = resolveWritev(this, state);
     if (writev !== undefined) {
-      writev.call(this, [{ chunk, encoding }], done);
+      writev.call(
+        this,
+        [{ chunk, encoding: encoding ?? state.defaultEncoding }],
+        done,
+      );
       return;
     }
     done(
@@ -3414,7 +3415,8 @@ export interface DuplexOptions extends StreamOptions {
   readonly allowHalfOpen?: boolean | undefined;
   readonly read?: ((size: number) => void) | undefined;
   readonly write?:
-    ((chunk: Chunk, encoding: string, done: Completion) => void) | undefined;
+    | ((chunk: Chunk, encoding: string | undefined, done: Completion) => void)
+    | undefined;
   readonly writev?:
     ((chunks: WritevChunk[], done: Completion) => void) | undefined;
   readonly final?: ((done: Completion) => void) | undefined;
@@ -3525,7 +3527,7 @@ class DuplexBase extends Readable {
     });
     initDuplexFields(this, options);
   }
-  _write(chunk: unknown, encoding: string, done: Completion): void {
+  _write(chunk: unknown, encoding: string | undefined, done: Completion): void {
     const state = getDuplexState(this);
     if (state.writeHook !== undefined) {
       state.writeHook.call(this, chunk, encoding, done);
@@ -3533,7 +3535,7 @@ class DuplexBase extends Readable {
     }
     const writev = resolveDuplexWritev(this, state);
     if (writev !== undefined) {
-      writev.call(this, [{ chunk, encoding }], done);
+      writev.call(this, [{ chunk, encoding: encoding ?? "utf8" }], done);
       return;
     }
     done(
@@ -3661,7 +3663,11 @@ Object.defineProperty(WritableBase, Symbol.hasInstance, {
 
 export interface TransformOptions extends DuplexOptions {
   readonly transform?:
-    | ((chunk: unknown, encoding: string, done: TransformCallback) => void)
+    | ((
+        chunk: unknown,
+        encoding: string | undefined,
+        done: TransformCallback,
+      ) => void)
     | undefined;
   readonly flush?: ((done: TransformCallback) => void) | undefined;
 }
@@ -3724,7 +3730,11 @@ class TransformBase extends Duplex {
     super(options);
     initTransformFields(this, options);
   }
-  override _write(chunk: unknown, encoding: string, done: Completion): void {
+  override _write(
+    chunk: unknown,
+    encoding: string | undefined,
+    done: Completion,
+  ): void {
     const state = getTransformState(this);
     state.transforming = true;
     state.writecb = done;
@@ -3754,7 +3764,11 @@ class TransformBase extends Duplex {
     state.waiting = undefined;
     waiting?.();
   }
-  _transform(chunk: unknown, encoding: string, done: TransformCallback): void {
+  _transform(
+    chunk: unknown,
+    encoding: string | undefined,
+    done: TransformCallback,
+  ): void {
     const state = getTransformState(this);
     if (state.transformHook !== undefined)
       state.transformHook.call(this, chunk, encoding, done);
@@ -3803,7 +3817,7 @@ class PassThroughBase extends Transform {
   }
   override _transform(
     chunk: unknown,
-    _encoding: string,
+    _encoding: string | undefined,
     done: TransformCallback,
   ): void {
     done(null, chunk);

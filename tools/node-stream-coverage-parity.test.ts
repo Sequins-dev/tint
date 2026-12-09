@@ -84,7 +84,11 @@ export async function run(): Promise<number> {
   {
     const captured: string[] = [];
     const sink = new Writable({
-      write(chunk: any, _enc: string, cb: (e?: Error | null) => void): void {
+      write(
+        chunk: any,
+        _enc: string | undefined,
+        cb: (e?: Error | null) => void,
+      ): void {
         captured.push(String(chunk));
         cb();
       },
@@ -95,7 +99,11 @@ export async function run(): Promise<number> {
 
     const consoleOut: string[] = [];
     const consoleSink = new Writable({
-      write(chunk: any, _enc: string, cb: (e?: Error | null) => void): void {
+      write(
+        chunk: any,
+        _enc: string | undefined,
+        cb: (e?: Error | null) => void,
+      ): void {
         consoleOut.push(String(chunk));
         cb();
       },
@@ -121,7 +129,7 @@ export async function run(): Promise<number> {
       }
       override _transform(
         chunk: any,
-        _enc: string,
+        _enc: string | undefined,
         cb: (e?: Error | null, v?: any) => void,
       ): void {
         cb(null, "p:" + String(chunk));
@@ -146,7 +154,11 @@ export async function run(): Promise<number> {
       },
       new Writable({
         objectMode: true,
-        write(c: any, _e: string, cb: (e?: Error | null) => void): void {
+        write(
+        c: any,
+        _e: string | undefined,
+        cb: (e?: Error | null) => void,
+      ): void {
           s16Out.push(String(c));
           cb();
         },
@@ -248,7 +260,11 @@ export async function run(): Promise<number> {
       },
       new Writable({
         objectMode: true,
-        write(c: any, _e: string, cb: (e?: Error | null) => void): void {
+        write(
+        c: any,
+        _e: string | undefined,
+        cb: (e?: Error | null) => void,
+      ): void {
           earlyOut.push(String(c));
           cb();
         },
@@ -284,7 +300,11 @@ export async function run(): Promise<number> {
         },
         new Writable({
           objectMode: true,
-          write(_c: any, _e: string, cb: (e?: Error | null) => void): void {
+          write(
+        _c: any,
+        _e: string | undefined,
+        cb: (e?: Error | null) => void,
+      ): void {
             cb();
           },
         }),
@@ -411,7 +431,11 @@ export async function run(): Promise<number> {
         log.push("construct");
         cb();
       },
-      write(chunk: any, _enc: string, cb: (e?: Error | null) => void) {
+      write(
+        chunk: any,
+        _enc: string | undefined,
+        cb: (e?: Error | null) => void,
+      ) {
         log.push("write:" + String(chunk));
         cb();
       },
@@ -454,7 +478,11 @@ export async function run(): Promise<number> {
           cb(new Error("boom"));
         }, 5);
       },
-      write(_c: any, _e: string, cb: (e?: Error | null) => void) {
+      write(
+        _c: any,
+        _e: string | undefined,
+        cb: (e?: Error | null) => void,
+      ) {
         errLog.push("write");
         cb();
       },
@@ -598,7 +626,11 @@ export async function run(): Promise<number> {
     const webW = Writable.toWeb(
       new Writable({
         objectMode: true,
-        write(c: any, _e: string, cb: (e?: Error | null) => void) {
+        write(
+        c: any,
+        _e: string | undefined,
+        cb: (e?: Error | null) => void,
+      ) {
           nodeChunks.push(String(c));
           cb();
         },
@@ -625,7 +657,11 @@ export async function run(): Promise<number> {
     const nodeD2 = new Duplex({
       objectMode: true,
       read() {},
-      write(c: any, _e: string, cb: (e?: Error | null) => void) {
+      write(
+        c: any,
+        _e: string | undefined,
+        cb: (e?: Error | null) => void,
+      ) {
         this.push((c as number) * 2);
         cb();
       },
@@ -667,7 +703,11 @@ export async function run(): Promise<number> {
     const c = compose(
       new Transform({
         objectMode: true,
-        transform(x: any, _e: string, cb: (e?: Error | null, v?: any) => void) {
+        transform(
+          x: any,
+          _e: string | undefined,
+          cb: (e?: Error | null, v?: any) => void,
+        ) {
           cb(null, (x as number) * 2);
         },
       }),

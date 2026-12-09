@@ -882,7 +882,11 @@ class InputPipe extends Writable {
   attach(descriptor: number): void {
     this.#descriptor = descriptor;
   }
-  override _write(chunk: unknown, _encoding: string, done: Completion): void {
+  override _write(
+    chunk: unknown,
+    _encoding: string | undefined,
+    done: Completion,
+  ): void {
     if (!(chunk instanceof Uint8Array)) {
       done(new TypeError("Expected bytes"));
       return;

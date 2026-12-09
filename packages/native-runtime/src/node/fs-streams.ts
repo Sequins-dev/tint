@@ -329,7 +329,11 @@ export class WriteStream extends Writable {
   get pending(): boolean {
     return this.fd === null;
   }
-  override _write(chunk: unknown, encoding: string, done: Completion): void {
+  override _write(
+    chunk: unknown,
+    encoding: string | undefined,
+    done: Completion,
+  ): void {
     this.#file.whenReady(() =>
       fsTurn(() => {
         if (this.fd === null) {
@@ -338,7 +342,9 @@ export class WriteStream extends Writable {
         }
         try {
           const bytes =
-            typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+            typeof chunk === "string"
+              ? Buffer.from(chunk, encoding ?? "utf8")
+              : chunk;
           if (!(bytes instanceof Uint8Array))
             throw fsInvalidArgType(
               "chunk",

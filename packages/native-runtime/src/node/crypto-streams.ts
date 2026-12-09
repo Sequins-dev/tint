@@ -248,7 +248,7 @@ class LazyTransform {
   }
   _transform(
     _chunk: unknown,
-    _encoding: string,
+    _encoding: string | undefined,
     done: TransformCallback,
   ): void {
     done();
@@ -471,7 +471,11 @@ class LazyWritable {
     }
     return stream;
   }
-  _write(_chunk: unknown, _encoding: string, done: Completion): void {
+  _write(
+    _chunk: unknown,
+    _encoding: string | undefined,
+    done: Completion,
+  ): void {
     done();
   }
   _destroy(error: Error | null, done: Completion): void {
@@ -647,7 +651,7 @@ class DigestStream extends LazyTransform {
   }
   override _transform(
     chunk: unknown,
-    encoding: string,
+    encoding: string | undefined,
     done: TransformCallback,
   ): void {
     try {
@@ -896,7 +900,7 @@ class CipherStream extends LazyTransform {
   }
   override _transform(
     chunk: unknown,
-    encoding: string,
+    encoding: string | undefined,
     done: TransformCallback,
   ): void {
     let output: unknown;
@@ -1021,7 +1025,11 @@ class SignatureStream extends LazyWritable {
   _signatureState(): DigestLifetime {
     return this.#state;
   }
-  override _write(chunk: unknown, encoding: string, done: Completion): void {
+  override _write(
+    chunk: unknown,
+    encoding: string | undefined,
+    done: Completion,
+  ): void {
     try {
       writeSignatureState(
         this.#state,

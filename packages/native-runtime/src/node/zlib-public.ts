@@ -705,7 +705,7 @@ export class ZlibBase extends Transform {
   }
   override _transform(
     chunk: unknown,
-    _encoding: string,
+    _encoding: string | undefined,
     done: TransformCallback,
   ): void {
     const action = this.#actions.get(chunk);

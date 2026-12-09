@@ -165,7 +165,11 @@ export class DescriptorWritable extends Writable {
     this.fd = fd(descriptor);
     this.endOnPipe = !inherited;
   }
-  override _write(chunk: unknown, _encoding: string, done: Completion): void {
+  override _write(
+    chunk: unknown,
+    _encoding: string | undefined,
+    done: Completion,
+  ): void {
     try {
       if (!(chunk instanceof Uint8Array))
         throw new TypeError("Expected a byte stream chunk");

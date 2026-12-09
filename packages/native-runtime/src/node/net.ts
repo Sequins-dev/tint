@@ -868,7 +868,11 @@ export class Socket extends Duplex {
       this.uncork();
     }
   }
-  override _write(chunk: unknown, _encoding: string, done: Completion): void {
+  override _write(
+    chunk: unknown,
+    _encoding: string | undefined,
+    done: Completion,
+  ): void {
     if (!(chunk instanceof Uint8Array)) {
       done(invalidArgument("chunk", "a byte buffer", chunk));
       return;
