@@ -2979,7 +2979,7 @@ function nodeM1M2SuiteImage(): string {
         [{ module: typedEventsHelperId, namespace: "typed-events-fixture" }],
         {
           nodeEventLoop: true,
-          managedBytes: 134217728,
+          managedBytes: 268435456,
           allocationCapacity: 2097152,
           onGeneralFallback(modules) {
             general = modules;
@@ -3047,7 +3047,7 @@ function nodeM3SuiteImage(): string {
         [],
         {
           nodeEventLoop: true,
-          managedBytes: 134217728,
+          managedBytes: 268435456,
           allocationCapacity: 2097152,
           onGeneralFallback(modules) {
             general = modules;
