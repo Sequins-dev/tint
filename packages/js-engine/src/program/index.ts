@@ -214,6 +214,9 @@ export interface GeneralLoweringOptions {
     readonly module: string;
     readonly jobs: string;
   };
+  /** Set false to disable auto-enabling the blocking helper pool for
+   * source-backed node:crypto / node:zlib when threaded startup is disabled. */
+  readonly blockingPool?: boolean;
   /** A JIT-enabled embedding supplies the managed Script service. */
   readonly nodeVm?: {
     readonly module: string;
@@ -1312,6 +1315,31 @@ function lowerGeneralProgram(
   const useEvalService =
     options.evalService !== undefined &&
     selectedInstallers.includes("installEvalIntrinsic");
+  const usesCryptoStreams = request.modules.some(
+    (source) =>
+      source !== undefined &&
+      source.id === "packages/native-runtime/src/node/crypto-streams.ts",
+  );
+  const usesZlibPublic = request.modules.some(
+    (source) =>
+      source !== undefined &&
+      source.id === "packages/native-runtime/src/node/zlib-public.ts",
+  );
+  const blockingJobs =
+    crypto !== undefined ||
+    (eventLoop !== undefined &&
+      options.blockingPool !== false &&
+      (usesCryptoStreams || usesZlibPublic))
+      ? {
+          jobs:
+            crypto !== undefined
+              ? crypto.jobs
+              : "packages/native-runtime/src/node/crypto-host.ts",
+          compression: usesZlibPublic,
+          cipherCleanup: usesCryptoStreams,
+          digestCleanup: crypto !== undefined || usesCryptoStreams,
+        }
+      : undefined;
   const text = generalHostSource(
     imports,
     creates,
@@ -1346,6 +1374,7 @@ function lowerGeneralProgram(
     importMetaUrls,
     useRandom,
     useEvalService,
+    blockingJobs,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1363,9 +1392,24 @@ function lowerGeneralProgram(
     { key: "global", value: runtime.globalEnvironment },
   ]);
   if (output !== undefined) hostDependencies.set("output", output.module);
-  if (crypto !== undefined) {
-    hostDependencies.set("node-crypto", crypto.module);
-    hostDependencies.set("node-crypto-jobs", crypto.jobs);
+  if (crypto !== undefined) hostDependencies.set("node-crypto", crypto.module);
+  if (blockingJobs !== undefined) {
+    hostDependencies.set("node-crypto-jobs", blockingJobs.jobs);
+    if (blockingJobs.compression)
+      hostDependencies.set(
+        "node-compression-jobs",
+        "packages/native-runtime/src/node/compression-host.ts",
+      );
+    if (blockingJobs.cipherCleanup)
+      hostDependencies.set(
+        "node-crypto-cleanup",
+        "packages/native-runtime/src/node/crypto-stream-host.ts",
+      );
+    if (blockingJobs.digestCleanup && crypto === undefined)
+      hostDependencies.set(
+        "node-crypto-digests",
+        "packages/native-runtime/src/node/crypto.ts",
+      );
   }
   if (hookUrls !== undefined)
     hostDependencies.set(
@@ -2149,6 +2193,12 @@ function generalHostSource(
   importMetaUrls?: readonly string[],
   useRandom: boolean = false,
   useEvalService: boolean = false,
+  blockingJobs?: {
+    readonly jobs: string;
+    readonly compression: boolean;
+    readonly cipherCleanup: boolean;
+    readonly digestCleanup: boolean;
+  },
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2243,7 +2293,7 @@ function generalHostSource(
     ? `import {installNodeEventLoopGlobals} from "node-event-globals";
 import {createReactorEventLoop,type ReactorEventLoop} from "node-event-driver";
 import {monotonicMilliseconds} from "node-event-clock";
-import {createReactor${workers === undefined && crypto === undefined ? "" : ",signalReactor"}} from "node-event-reactor";`
+import {createReactor${workers === undefined && blockingJobs === undefined ? "" : ",signalReactor"}} from "node-event-reactor";`
     : "";
   const hostedByNode = workers?.nodeHosted === true;
   const threadHostFactory = hostedByNode
@@ -2279,39 +2329,64 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     workers === undefined
       ? drainJobs
       : `workerHost?.checkpointAtomicWaits();do{${drainJobs}}while((workerHost?.checkpointAtomicWaits()??0)>0);`;
+  const hasJobs = blockingJobs !== undefined;
+  const helperCall =
+    blockingJobs !== undefined && blockingJobs.compression
+      ? "runCryptoBlockingHelper(argument,signalReactor,performCompressionJob)"
+      : "runCryptoBlockingHelper(argument,signalReactor)";
   const eventSetup = nodeEventLoop
     ? `${workers === undefined ? "" : "let workerHost:NodeWorkerSession|undefined=undefined;const noopWake=():void=>{};"}
- ${crypto === undefined ? "" : "let cryptoJobs:CryptoJobs|undefined=undefined;"}
+ ${!hasJobs ? "" : "let cryptoJobs:CryptoJobs|undefined=undefined;"}
  const rethrowScriptJobError=(error:unknown):void=>{throw error;};
  const events:ReactorEventLoop=createReactorEventLoop({
   createReactor:()=>createReactor(),
   now:():number=>monotonicMilliseconds(),
   drainMicrotasks:():void=>{${drainCheckpoint}},
-  onWake:():void=>{${crypto === undefined ? "" : "cryptoJobs?.receive();"}${workers === undefined ? "" : "events.loop.enqueueIO(noopWake);"}},${workers === undefined ? "" : "\n  stopRequested:():boolean=>control?.stopRequested()===true"}
+  onWake:():void=>{${!hasJobs ? "" : "cryptoJobs?.receive();"}${workers === undefined ? "" : "events.loop.enqueueIO(noopWake);"}},${workers === undefined ? "" : "\n  stopRequested:():boolean=>control?.stopRequested()===true"}
  });
  try {
   installNodeEventLoopGlobals(events.loop,object,realm,hooks,events);
-  ${crypto === undefined ? "" : "cryptoJobs=createCryptoJobHost(events);"}
+  ${!hasJobs ? "" : "cryptoJobs=createCryptoJobHost(events);"}
   ${workerRegistry}`
     : "try {";
   const closeWorkers = workers === undefined ? "" : "workerHost?.close();";
+  const closeEventsAndWorkers =
+    workers === undefined
+      ? "events.close();"
+      : "try{" + closeWorkers + "}finally{events.close();}";
+  const closeCiphers =
+    blockingJobs !== undefined && blockingJobs.cipherCleanup
+      ? "try{closeCipherContexts();}finally{" + closeEventsAndWorkers + "}"
+      : closeEventsAndWorkers;
+  const closeDigests =
+    blockingJobs !== undefined && blockingJobs.digestCleanup
+      ? "try{closeDigestContexts();}finally{" + closeCiphers + "}"
+      : closeCiphers;
+  const closeAll = hasJobs
+    ? "try{cryptoJobs?.close();}finally{" + closeDigests + "}"
+    : closeDigests;
   const eventCleanup = nodeEventLoop
-    ? `} catch(error){if(realm.unsupported)return reportUnsupported();report(error);return 1;} finally{${
-        crypto === undefined
-          ? workers === undefined
-            ? "events.close();"
-            : "try{" + closeWorkers + "}finally{events.close();}"
-          : "try{cryptoJobs?.close();}finally{try{closeDigestContexts();}finally{try{" +
-            closeWorkers +
-            "}finally{events.close();}}}"
-      }}`
+    ? `} catch(error){if(realm.unsupported)return reportUnsupported();report(error);return 1;} finally{${closeAll}}`
     : `} catch(error){if(realm.unsupported)return reportUnsupported();throw error;}`;
   const supportsAsyncEntry = nodeEventLoop;
   const nodeCryptoImport =
-    crypto === undefined
+    (crypto === undefined
       ? ""
-      : `import {createNodeCryptoModules,closeDigestContexts} from "node-crypto";
-import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-crypto-jobs";`;
+      : `import {createNodeCryptoModules,closeDigestContexts} from "node-crypto";\n`) +
+    (!hasJobs
+      ? ""
+      : `import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-crypto-jobs";\n`) +
+    (blockingJobs !== undefined && blockingJobs.compression
+      ? `import {performCompressionJob} from "node-compression-jobs";\n`
+      : "") +
+    (blockingJobs !== undefined && blockingJobs.cipherCleanup
+      ? `import {closeCipherContexts} from "node-crypto-cleanup";\n`
+      : "") +
+    (blockingJobs !== undefined &&
+    blockingJobs.digestCleanup &&
+    crypto === undefined
+      ? `import {closeDigestContexts} from "node-crypto-digests";\n`
+      : "");
   const nodeCryptoSetup =
     crypto === undefined
       ? ""
@@ -2374,14 +2449,14 @@ import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-
   }`);
   const entryWrapper =
     workers === undefined
-      ? crypto === undefined
+      ? !hasJobs
         ? `export function ${hostStart}():number {`
         : `export function ${hostStart}(argument:number):number {
- if(argument!==0)return runCryptoBlockingHelper(argument,signalReactor);`
+ if(argument!==0)return ${helperCall};`
       : `export function ${hostStart}(argument:number${hostedByNode ? ",broker:number" : ""}):number {
  const memory=nativeSharedMemoryHost(),parking=nativeWaiterParkingHost(signalReactor);
  if(argument===0)return runIsolate(${entry},0,undefined,memory,parking${hostedByNode ? ",broker" : ""});
- ${crypto === undefined ? "" : "if(argument%2===0)return runCryptoBlockingHelper(argument,signalReactor);"}
+ ${!hasJobs ? "" : `if(argument%2===0)return ${helperCall};`}
  return runNativeWorker(memory,parking,argument,
   (moduleId:number,threadId:number,control:NativeWorkerTurnControl):number=>
    runIsolate(moduleId,threadId,control,memory,parking${hostedByNode ? ",broker" : ""}));

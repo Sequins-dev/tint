@@ -1120,7 +1120,66 @@ function prepareProgramSpecRequest(
       if (id !== undefined) pushRoot(id);
     }
   }
-  if (generalSpec?.nodeCrypto === true) pushRoot(cryptoSharedModule);
+  const cryptoHostModule = "packages/native-runtime/src/node/crypto-host.ts";
+  const cryptoStreamsModule =
+    "packages/native-runtime/src/node/crypto-streams.ts";
+  const zlibPublicModule = "packages/native-runtime/src/node/zlib-public.ts";
+  const webNetworkModule = "packages/native-runtime/src/node/web-network.ts";
+  const syntheticModules = general?.syntheticModules ?? [];
+  const networkPrelude = general?.globalPreludes?.find(
+    (prelude) => prelude !== undefined && prelude.module === webNetworkModule,
+  );
+  let usesBlockingJobs =
+    generalSpec?.nodeCrypto === true ||
+    (eventLoop &&
+      spec.threaded !== false &&
+      (allLocalDependencies.includes(cryptoStreamsModule) ||
+        allLocalDependencies.includes(zlibPublicModule) ||
+        allLocalDependencies.includes(
+          "packages/native-runtime/src/node/web-fetch.ts",
+        ) ||
+        allLocalDependencies.includes(
+          "packages/native-runtime/src/node/web-socket.ts",
+        ) ||
+        allLocalDependencies.includes(webNetworkModule) ||
+        (networkPrelude !== undefined &&
+          localModules.some(
+            (mod) => mod !== undefined && networkPrelude.neededBy(mod),
+          ))));
+  // Check transitive workspace dependencies of application modules only
+  // (excluding general.runtimeModules so unrequested globalPreludes like
+  // web-network.ts do not falsely enable threaded startup).
+  if (!usesBlockingJobs && eventLoop && spec.threaded !== false) {
+    const appWorkspaceRoots: string[] = [];
+    if (!localModuleIds.has(entry)) appWorkspaceRoots.push(entry);
+    for (const depId of allLocalDependencies) {
+      if (
+        depId !== undefined &&
+        !localModuleIds.has(depId) &&
+        !syntheticModules.includes(depId) &&
+        !appWorkspaceRoots.includes(depId)
+      )
+        appWorkspaceRoots.push(depId);
+    }
+    if (appWorkspaceRoots.length > 0) {
+      const appGraph = loadSourceGraphLoader(
+        workspace.inputs,
+        workspace.mappings,
+        appWorkspaceRoots,
+      );
+      if (
+        appGraph.ok &&
+        (appGraph.value.ids.includes(cryptoStreamsModule) ||
+          appGraph.value.ids.includes(zlibPublicModule))
+      ) {
+        usesBlockingJobs = true;
+      }
+    }
+  }
+  if (usesBlockingJobs) {
+    pushRoot(cryptoSharedModule);
+    pushRoot(cryptoHostModule);
+  }
   if (eventLoop) pushRoot(eventLoopClockModule);
   for (const runtime of spec.runtimes) {
     if (runtime !== undefined && !localModuleIds.has(runtime.module))
@@ -1146,7 +1205,6 @@ function prepareProgramSpecRequest(
     if (binding !== undefined && !localModuleIds.has(binding.module))
       pushRoot(binding.module);
   }
-  const syntheticModules = general?.syntheticModules ?? [];
   for (const depId of allLocalDependencies) {
     if (
       depId !== undefined &&
@@ -1364,6 +1422,7 @@ function prepareProgramSpecRequest(
   // of FFI runtime retention.
   const hasExplicitSharedBlocks =
     generalSpec?.nodeWorkers !== undefined ||
+    usesBlockingJobs ||
     allLocalDependencies.includes(sharedBlocksModule) ||
     spec.runtimes.some(
       (rt) => rt !== undefined && rt.module === sharedBlocksModule,
@@ -1412,7 +1471,7 @@ function prepareProgramSpecRequest(
   for (const rt of base.runtimes) if (rt !== undefined) allRuntimes.push(rt);
   for (const rt of spec.runtimes) if (rt !== undefined) allRuntimes.push(rt);
   for (const rt of ffi.runtimes) if (rt !== undefined) allRuntimes.push(rt);
-  if (generalSpec?.nodeCrypto === true) {
+  if (usesBlockingJobs) {
     for (const rt of cryptoHostRuntimes)
       if (rt !== undefined) allRuntimes.push(rt);
   }
@@ -1450,7 +1509,7 @@ function prepareProgramSpecRequest(
     )
       pushHostBinding(binding);
   }
-  if (generalSpec?.nodeCrypto === true) {
+  if (usesBlockingJobs) {
     for (const binding of cryptoHostBindings) {
       if (binding !== undefined) pushHostBinding(binding);
     }
@@ -1608,7 +1667,7 @@ function prepareProgramSpecRequest(
   const stackBytes =
     parsed.stackBytes ??
     spec.stackBytes ??
-    (generalSpec?.nodeCrypto === true
+    (usesBlockingJobs
       ? nodeIsolateStackBytes
       : buildTarget.arch === "x86_64"
         ? 4194304
@@ -1619,8 +1678,7 @@ function prepareProgramSpecRequest(
     target: buildTarget,
     threaded:
       spec.threaded ??
-      (generalSpec?.nodeCrypto === true ||
-        generalSpec?.nodeWorkers !== undefined),
+      (usesBlockingJobs || generalSpec?.nodeWorkers !== undefined),
     nodeWorkerLibrary: spec.nodeWorkerLibrary === true,
     threadExitPipe: spec.threadExitPipe ?? false,
     forceFarReach: parsed.forceFarReach || spec.forceFarReach === true,

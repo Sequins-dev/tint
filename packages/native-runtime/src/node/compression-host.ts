@@ -49,9 +49,20 @@ import {
   ZSTD_getErrorCode,
   ZSTD_getErrorName,
 } from "tint:c/zstd";
-import { memcpy, memcpy$into } from "tint:c/memory";
+import {
+  MAP_ANONYMOUS,
+  MAP_PRIVATE,
+  PROT_READ,
+  PROT_WRITE,
+  getpagesize,
+  memcpy,
+  memcpy$into,
+  mmap,
+  munmap,
+} from "tint:c/memory";
 import { allocate, release, address, stableBytes, type View } from "tint:ffi";
 import {
+  bytesAt,
   openLibrary,
   registerOptionalLibrary,
   cStringAt,
@@ -61,6 +72,7 @@ import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
 import { bytes } from "./fs-syscalls.ts";
 import { adoptNodeBuffer } from "./buffer.ts";
 import {
+  callObjectValue,
   exoticSlots,
   programRealmCore,
   projectArrayBufferViewRange,
@@ -73,6 +85,7 @@ import {
   codedRangeError,
   type NativeCodedError,
 } from "./errors.ts";
+import { hasBlockingJobs, submitRawBlockingJob } from "./crypto-jobs.ts";
 
 const loaded = new Set<string>();
 function library(
@@ -122,7 +135,7 @@ function zlibError(
     "Z_STREAM_END",
     "Z_NEED_DICT",
   ];
-  return codedError(
+  return recordError(
     stream.msg === 0 ? fallback : cStringAt(stream.msg),
     codes[status + 6] ?? "Z_UNKNOWN",
     status,
@@ -148,7 +161,7 @@ function zstdStatus(status: TintZstdResult): number {
                   : id === 72
                     ? "ZSTD_error_srcSize_wrong"
                     : "ZSTD_error_GENERIC";
-    throw codedError(cStringAt(ZSTD_getErrorName(status)), code, id);
+    throw recordError(cStringAt(ZSTD_getErrorName(status)), code, id);
   }
   return status.low + status.high * 4294967296;
 }
@@ -181,6 +194,9 @@ interface HostState {
   stepMore: boolean;
   lastPumpConsumed: number;
   lastPumpEnded: boolean;
+  lastErrCode: string;
+  lastErrErrno: number;
+  lastErrMessage: string;
 }
 
 let hostState: HostState | undefined = undefined;
@@ -205,9 +221,24 @@ function stateOf(): HostState {
     stepMore: false,
     lastPumpConsumed: 0,
     lastPumpEnded: false,
+    lastErrCode: "",
+    lastErrErrno: 0,
+    lastErrMessage: "",
   };
   hostState = created;
   return created;
+}
+
+function recordError(
+  message: string,
+  code: string,
+  errno: number,
+): NativeCodedError {
+  const host = stateOf();
+  host.lastErrCode = code;
+  host.lastErrErrno = errno;
+  host.lastErrMessage = message;
+  return codedError(message, code, errno);
 }
 
 function ensureWorkspace(host: HostState): Uint8Array {
@@ -580,14 +611,14 @@ function runClassicStep(
     if (set !== 0) {
       stream.next_in = 0;
       stream.next_out = 0;
-      throw codedError("Bad dictionary", "Z_NEED_DICT", 2);
+      throw recordError("Bad dictionary", "Z_NEED_DICT", 2);
     }
     status = inflate(stream, operation);
   }
   if (status === 2) {
     stream.next_in = 0;
     stream.next_out = 0;
-    throw codedError("Missing dictionary", "Z_NEED_DICT", 2);
+    throw recordError("Missing dictionary", "Z_NEED_DICT", 2);
   }
   if (status !== 0 && status !== 1 && status !== -5) {
     const error = zlibError(stream, status, "Zlib error");
@@ -652,14 +683,14 @@ function runBrotliStep(
         );
   if (status === 0) {
     if (mode === 8)
-      throw codedError(
+      throw recordError(
         "Brotli encoding failed",
         "ERR_BROTLI_COMPRESSION_FAILED",
         0,
       );
     const error = BrotliDecoderGetErrorCode(state);
     const name = cStringAt(BrotliDecoderErrorString(error));
-    throw codedError("Decompression failed", "ERR_" + name, error);
+    throw recordError("Decompression failed", "ERR_" + name, error);
   }
   host.stepUsed = available - a.available;
   host.stepOutput = capacity - b.available;
@@ -1153,4 +1184,953 @@ export function oneShotModern(
   if (!host.lastPumpEnded && finishFlush === 2)
     throw codedError("unexpected end of file", "Z_BUF_ERROR", -5);
   return output;
+}
+
+// ---------------------------------------------------------------------------
+// Blocking-pool async compression & bounded chunked streaming
+// ---------------------------------------------------------------------------
+
+const anonymousPrivateFlags: number = MAP_PRIVATE | MAP_ANONYMOUS;
+let cachedPageSize = 0;
+
+function rawPages(byteLength: number): number {
+  if (cachedPageSize === 0) cachedPageSize = getpagesize();
+  const page = cachedPageSize;
+  return Math.max(page, Math.ceil(byteLength / page) * page);
+}
+
+function rawMap(byteLength: number): {
+  readonly addr: number;
+  readonly mapped: number;
+} {
+  const mapped = rawPages(byteLength);
+  const addr = mmap(
+    0,
+    mapped,
+    PROT_READ | PROT_WRITE,
+    anonymousPrivateFlags,
+    -1,
+    0,
+  );
+  if (addr < 0)
+    throw "ERR_ZLIB_ALLOC\x000\x00Failed to allocate compression buffer";
+  return { addr, mapped };
+}
+
+function readU32(buf: Uint8Array, at: number): number {
+  return (
+    (buf[at] ?? 0) +
+    (buf[at + 1] ?? 0) * 256 +
+    (buf[at + 2] ?? 0) * 65536 +
+    (buf[at + 3] ?? 0) * 16777216
+  );
+}
+
+function writeU32(buf: Uint8Array, at: number, value: number): void {
+  const u = value >>> 0;
+  buf[at] = u & 255;
+  buf[at + 1] = (u >>> 8) & 255;
+  buf[at + 2] = (u >>> 16) & 255;
+  buf[at + 3] = u >>> 24;
+}
+
+function readI32(buf: Uint8Array, at: number): number {
+  return readU32(buf, at) | 0;
+}
+
+function writeI32(buf: Uint8Array, at: number, value: number): void {
+  writeU32(buf, at, value | 0);
+}
+
+function readU64(buf: Uint8Array, at: number): number {
+  return readU32(buf, at) + readU32(buf, at + 4) * 4294967296;
+}
+
+function writeU64(buf: Uint8Array, at: number, value: number): void {
+  writeU32(buf, at, value >>> 0);
+  writeU32(buf, at + 4, Math.floor(value / 4294967296) >>> 0);
+}
+
+function formatWorkerError(error: unknown): string {
+  if (typeof error === "string") return error;
+  const host = stateOf();
+  if (host.lastErrCode.length > 0) {
+    const formatted =
+      host.lastErrCode +
+      "\x00" +
+      String(host.lastErrErrno) +
+      "\x00" +
+      host.lastErrMessage;
+    host.lastErrCode = "";
+    host.lastErrErrno = 0;
+    host.lastErrMessage = "";
+    return formatted;
+  }
+  if (error instanceof Error) return "Z_UNKNOWN\x000\x00" + error.message;
+  return "Z_UNKNOWN\x000\x00Compression failed";
+}
+
+function ensureModeLibrary(mode: number): void {
+  if (mode <= 7) classic();
+  else if (mode === 8)
+    library("tint:system-brotlienc", "libbrotlienc", "brotli", "1");
+  else if (mode === 9)
+    library("tint:system-brotlidec", "libbrotlidec", "brotli", "1");
+  else library("tint:system-zstd", "libzstd", "zstd", "1");
+}
+
+function invokeJsCallback(callback: unknown, args: readonly unknown[]): void {
+  const core = programRealmCore();
+  const called = callObjectValue(callback, undefined, args, core.object);
+  if (called.error !== "none") throw called.value;
+}
+
+/** Synchronously run one bounded `chunkSize` step (fallback when blocking pool
+ * is unavailable). Writes [used, produced, ended, more] into `flags` (16 bytes). */
+export function codecStepSync(
+  mode: number,
+  state: number,
+  storage: unknown,
+  input: unknown,
+  inOffset: number,
+  inLength: number,
+  operation: number,
+  chunkSize: number,
+  limitRemaining: number,
+  flags: unknown,
+  dictionary: unknown,
+  level: number,
+  strategy: number,
+  member: boolean,
+): unknown {
+  const host = stateOf();
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  const resolved: InputSlice =
+    slice !== undefined
+      ? slice
+      : {
+          backing: bytes(input),
+          offset: 0,
+          length: bytes(input).length,
+          shared: false,
+        };
+  const backing = resolved.backing;
+  const totalOffset = resolved.offset + inOffset;
+  let inputAddr = 0;
+  let tempInput: Uint8Array | undefined = undefined;
+  if (inLength === 0) {
+    inputAddr = ensureEmptyAddr(host);
+  } else if (!resolved.shared && stableBytes(backing)) {
+    try {
+      inputAddr = address(backing) + totalOffset;
+    } catch {
+      inputAddr = 0;
+    }
+  }
+  if (inputAddr === 0) {
+    if (inLength <= maxReusableScratch) {
+      ensureInputScratch(host, inLength);
+      inputAddr = host.inputScratchAddr;
+    } else {
+      tempInput = allocate(inLength);
+      inputAddr = address(tempInput);
+    }
+    memcpy$into(
+      inputAddr,
+      backing.subarray(totalOffset, totalOffset + inLength),
+      inLength,
+    );
+  }
+  const classicStorage = mode <= 7 ? bytes(storage) : undefined;
+  const stream =
+    classicStorage !== undefined ? z_stream.view(classicStorage) : undefined;
+  const dictBytes = dictionary === undefined ? undefined : bytes(dictionary);
+  const workspace = mode > 7 ? ensureWorkspace(host) : undefined;
+  const wsAddr = mode > 7 ? host.workspaceAddr : 0;
+  const cap = Math.max(
+    1,
+    Math.min(chunkSize, maxStepOutput, limitRemaining + 1),
+  );
+  let outBlock: Uint8Array;
+  let outAddr: number;
+  let tempOut = false;
+  if (!host.outputScratchBusy && cap <= maxReusableScratch) {
+    host.outputScratchBusy = true;
+    outBlock = ensureOutputScratch(host, cap);
+    outAddr = host.outputScratchAddr;
+  } else {
+    tempOut = true;
+    outBlock = allocate(cap);
+    outAddr = address(outBlock);
+  }
+  try {
+    const inCap = inLength > maxStepOutput ? maxStepOutput : inLength;
+    if (stream !== undefined) {
+      runClassicStep(
+        host,
+        mode,
+        stream,
+        inputAddr,
+        inCap,
+        outAddr,
+        cap,
+        operation,
+        dictBytes,
+        level,
+        strategy,
+      );
+    } else if (mode <= 9) {
+      if (workspace === undefined) throw "compression workspace invariant";
+      runBrotliStep(
+        host,
+        mode,
+        state,
+        workspace,
+        wsAddr,
+        inputAddr,
+        inCap,
+        outAddr,
+        cap,
+        operation,
+      );
+    } else {
+      if (workspace === undefined) throw "compression workspace invariant";
+      runZstdStep(
+        host,
+        mode,
+        state,
+        workspace,
+        wsAddr,
+        inputAddr,
+        inCap,
+        outAddr,
+        cap,
+        operation,
+      );
+    }
+    let ended = host.stepEnd;
+    if (ended && host.stepUsed < inLength) {
+      if (
+        member &&
+        stream !== undefined &&
+        (backing[totalOffset + host.stepUsed] ?? 0) !== 0
+      ) {
+        const resetStatus = inflateMode(mode)
+          ? inflateReset(stream)
+          : deflateReset(stream);
+        if (resetStatus !== 0)
+          throw zlibError(stream, resetStatus, "Reset failed");
+        ended = false;
+      } else if (mode === 11) {
+        ended = false;
+      }
+    }
+    const status = new DataView(bytes(flags).buffer);
+    status.setUint32(0, host.stepUsed, true);
+    status.setUint32(4, host.stepOutput, true);
+    status.setUint32(8, ended ? 1 : 0, true);
+    status.setUint32(12, host.stepMore ? 1 : 0, true);
+    const out = new Uint8Array(host.stepOutput);
+    if (host.stepOutput > 0) memcpy(out, outAddr, host.stepOutput);
+    return adoptNodeBuffer(core, out);
+  } finally {
+    if (tempOut) release(outBlock);
+    else host.outputScratchBusy = false;
+    if (tempInput !== undefined) release(tempInput);
+  }
+}
+
+// Header size for async step descriptor: 96 bytes
+const stepHeaderSize = 96;
+
+/** Submit an async bounded-chunk streaming write to the blocking helper pool.
+ * Produces chunks of at most `chunkSize` bytes and invokes `onChunk(buffer)`
+ * for each piece without concatenating, then invokes `onDone(errCode, errErrno,
+ * errMsg, consumed, ended)`. Returns false if the blocking pool is inactive. */
+export function codecStreamAsync(
+  mode: number,
+  state: number,
+  storage: unknown,
+  input: unknown,
+  operation: number,
+  chunkSize: number,
+  limit: number,
+  dictionary: unknown,
+  level: number,
+  strategy: number,
+  member: boolean,
+  onChunk: unknown,
+  onDone: unknown,
+): boolean {
+  if (!hasBlockingJobs()) return false;
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  const resolved: InputSlice =
+    slice !== undefined
+      ? slice
+      : {
+          backing: bytes(input),
+          offset: 0,
+          length: bytes(input).length,
+          shared: false,
+        };
+  const dataLen = resolved.length;
+  const backing = resolved.backing;
+  const sliceOffset = resolved.offset;
+  const classicStorage = mode <= 7 ? bytes(storage) : undefined;
+  const stateAddr =
+    classicStorage !== undefined ? address(classicStorage) : state;
+  const dictBytes = dictionary === undefined ? undefined : bytes(dictionary);
+  const dictLen = dictBytes === undefined ? 0 : dictBytes.length;
+
+  let pinnedInputAddr = 0;
+  let needInputCopy = false;
+  if (dataLen === 0) {
+    pinnedInputAddr = ensureEmptyAddr(stateOf());
+  } else if (!resolved.shared && stableBytes(backing)) {
+    try {
+      pinnedInputAddr = address(backing) + sliceOffset;
+    } catch {
+      pinnedInputAddr = 0;
+    }
+  }
+  if (dataLen > 0 && pinnedInputAddr === 0) needInputCopy = true;
+
+  const outOffset = stepHeaderSize;
+  const dictOffset = outOffset + chunkSize;
+  const inOffset = dictOffset + dictLen;
+  const totalBytes = inOffset + (needInputCopy ? dataLen : 0);
+  const payload = allocate(Math.max(stepHeaderSize, totalBytes));
+  const payloadBase: number = address(payload);
+  const outAddr = payloadBase + outOffset;
+  const dictAddr = dictLen > 0 ? payloadBase + dictOffset : 0;
+  const inputBaseAddr = needInputCopy
+    ? payloadBase + inOffset
+    : pinnedInputAddr;
+  if (dictBytes !== undefined && dictLen > 0)
+    payload.set(dictBytes, dictOffset);
+  if (needInputCopy) {
+    const src =
+      sliceOffset === 0 && dataLen === backing.length
+        ? backing
+        : backing.subarray(sliceOffset, sliceOffset + dataLen);
+    payload.set(src, inOffset);
+  }
+
+  let consumed = 0;
+  let totalProduced = 0;
+  let released = false;
+  const cleanup = (): void => {
+    if (!released) {
+      released = true;
+      release(payload);
+    }
+  };
+
+  // Hold strong reference to `input`, `storage`, `dictionary` across async steps.
+  const keepAliveInput = input;
+  const keepAliveStorage = storage;
+  const keepAliveDict = dictionary;
+
+  function submitNextStep(): void {
+    const remainingIn = dataLen - consumed;
+    const inCap = remainingIn > maxStepOutput ? maxStepOutput : remainingIn;
+    const remainingLimit = limit - totalProduced;
+    let outCap = chunkSize;
+    if (remainingLimit < maxStepOutput && outCap > remainingLimit + 1)
+      outCap = remainingLimit + 1;
+    if (outCap > maxStepOutput) outCap = maxStepOutput;
+    if (outCap < 1) outCap = 1;
+
+    writeU32(payload, 0, mode);
+    writeI32(payload, 4, operation);
+    writeI32(payload, 8, level);
+    writeI32(payload, 12, strategy);
+    writeU32(payload, 16, member ? 1 : 0);
+    writeU32(payload, 20, inCap);
+    writeU32(payload, 24, outCap);
+    writeU32(payload, 28, dictLen);
+    writeU64(payload, 32, stateAddr);
+    writeU64(
+      payload,
+      40,
+      dataLen === 0 ? inputBaseAddr : inputBaseAddr + consumed,
+    );
+    writeU64(payload, 48, outAddr);
+    writeU64(payload, 56, dictAddr);
+    writeU32(payload, 64, 0);
+    writeU32(payload, 68, 0);
+    writeU32(payload, 72, 0);
+    writeU32(payload, 76, 0);
+    writeU32(payload, 80, remainingIn);
+
+    let ok = false;
+    try {
+      ok = submitRawBlockingJob("z:s:" + String(payloadBase), {
+        onComplete(failed: boolean, result: string): void {
+          void keepAliveInput;
+          void keepAliveStorage;
+          void keepAliveDict;
+          if (failed) {
+            cleanup();
+            const first = result.indexOf("\0");
+            const second = first >= 0 ? result.indexOf("\0", first + 1) : -1;
+            const errCode = first >= 0 ? result.slice(0, first) : "Z_UNKNOWN";
+            const errErrno =
+              second > first ? Number(result.slice(first + 1, second)) : 0;
+            const errMsg = second >= 0 ? result.slice(second + 1) : result;
+            invokeJsCallback(onDone, [
+              errCode,
+              errErrno,
+              errMsg,
+              consumed,
+              false,
+            ]);
+            return;
+          }
+          const used = readU32(payload, 64);
+          const produced = readU32(payload, 68);
+          let ended = readU32(payload, 72) !== 0;
+          const more = readU32(payload, 76) !== 0;
+          consumed += used;
+          totalProduced += produced;
+          if (totalProduced > limit) {
+            cleanup();
+            invokeJsCallback(onDone, [
+              "ERR_BUFFER_TOO_LARGE",
+              0,
+              "Cannot create a Buffer larger than " + String(limit) + " bytes",
+              consumed,
+              ended,
+            ]);
+            return;
+          }
+          if (produced > 0) {
+            const piece = new Uint8Array(produced);
+            memcpy(piece, outAddr, produced);
+            try {
+              invokeJsCallback(onChunk, [
+                adoptNodeBuffer(programRealmCore(), piece),
+              ]);
+            } catch (err) {
+              cleanup();
+              throw err;
+            }
+          }
+          if (
+            !ended &&
+            (more || consumed < dataLen) &&
+            !(used === 0 && produced === 0)
+          ) {
+            submitNextStep();
+            return;
+          }
+          cleanup();
+          invokeJsCallback(onDone, ["", 0, "", consumed, ended]);
+        },
+        onAbort(): void {
+          cleanup();
+        },
+      });
+    } finally {
+      if (!ok) cleanup();
+    }
+  }
+
+  submitNextStep();
+  return true;
+}
+
+// Header size for async one-shot descriptor: 112 bytes
+const oneShotHeaderSize = 112;
+
+/** Submit a full one-shot async compression/decompression job to the blocking
+ * helper pool. Returns false if the blocking pool is not initialized. */
+export function oneShotAsync(
+  mode: number,
+  state: number,
+  storage: unknown,
+  input: unknown,
+  window: number,
+  level: number,
+  memory: number,
+  strategy: number,
+  finishFlush: number,
+  chunkSize: number,
+  limit: number,
+  dictionary: unknown,
+  rejectGarbageAfterEnd: boolean,
+  hasPreopened: boolean,
+  callback: unknown,
+): boolean {
+  if (!hasBlockingJobs()) return false;
+  const core = programRealmCore();
+  const slice = resolveInputSlice(core, input);
+  const resolved: InputSlice =
+    slice !== undefined
+      ? slice
+      : {
+          backing: bytes(input),
+          offset: 0,
+          length: bytes(input).length,
+          shared: false,
+        };
+  const dataLen = resolved.length;
+  const backing = resolved.backing;
+  const sliceOffset = resolved.offset;
+  const classicStorage = hasPreopened && mode <= 7 ? bytes(storage) : undefined;
+  const stateAddr =
+    classicStorage !== undefined
+      ? address(classicStorage)
+      : hasPreopened
+        ? state
+        : 0;
+  let dictBytes: Uint8Array | undefined = undefined;
+  if (dictionary !== undefined) {
+    const dictSlice = resolveInputSlice(core, dictionary);
+    if (dictSlice === undefined) dictBytes = bytes(dictionary);
+    else
+      dictBytes =
+        dictSlice.offset === 0 && dictSlice.length === dictSlice.backing.length
+          ? dictSlice.backing
+          : dictSlice.backing.subarray(
+              dictSlice.offset,
+              dictSlice.offset + dictSlice.length,
+            );
+  }
+  const dictLen = dictBytes === undefined ? 0 : dictBytes.length;
+
+  let pinnedInputAddr = 0;
+  let needInputCopy = false;
+  if (dataLen === 0) {
+    pinnedInputAddr = ensureEmptyAddr(stateOf());
+  } else if (!resolved.shared && stableBytes(backing)) {
+    try {
+      pinnedInputAddr = address(backing) + sliceOffset;
+    } catch {
+      pinnedInputAddr = 0;
+    }
+  }
+  if (dataLen > 0 && pinnedInputAddr === 0) needInputCopy = true;
+
+  const dictOffset = oneShotHeaderSize;
+  const inOffset = dictOffset + dictLen;
+  const totalBytes = inOffset + (needInputCopy ? dataLen : 0);
+  const payload = allocate(Math.max(oneShotHeaderSize, totalBytes));
+  const payloadBase: number = address(payload);
+  const dictAddr = dictLen > 0 ? payloadBase + dictOffset : 0;
+  const inputBaseAddr = needInputCopy
+    ? payloadBase + inOffset
+    : pinnedInputAddr;
+  if (dictBytes !== undefined && dictLen > 0)
+    payload.set(dictBytes, dictOffset);
+  if (needInputCopy) {
+    const src =
+      sliceOffset === 0 && dataLen === backing.length
+        ? backing
+        : backing.subarray(sliceOffset, sliceOffset + dataLen);
+    payload.set(src, inOffset);
+  }
+
+  writeU32(payload, 0, mode);
+  writeI32(payload, 4, window);
+  writeI32(payload, 8, level);
+  writeI32(payload, 12, memory);
+  writeI32(payload, 16, strategy);
+  writeI32(payload, 20, finishFlush);
+  writeU32(payload, 24, chunkSize);
+  writeU32(payload, 28, dataLen);
+  writeU32(payload, 32, dictLen);
+  writeU32(
+    payload,
+    36,
+    (rejectGarbageAfterEnd ? 1 : 0) | (hasPreopened ? 2 : 0),
+  );
+  writeU64(payload, 40, limit);
+  writeU64(payload, 48, stateAddr);
+  writeU64(payload, 56, inputBaseAddr);
+  writeU64(payload, 64, dictAddr);
+  // Output fields: [72..79] outAddr, [80..87] outMapped, [88..95] outLen, [96..103] consumed
+  writeU64(payload, 72, 0);
+  writeU64(payload, 80, 0);
+  writeU64(payload, 88, 0);
+  writeU64(payload, 96, 0);
+
+  const keepAliveInput = input;
+  const keepAliveStorage = storage;
+  const keepAliveDict = dictionary;
+
+  let submitted = false;
+  try {
+    submitted = submitRawBlockingJob("z:o:" + String(payloadBase), {
+      onComplete(failed: boolean, result: string): void {
+        void keepAliveInput;
+        void keepAliveStorage;
+        void keepAliveDict;
+        const outAddr = readU64(payload, 72);
+        const outMapped = readU64(payload, 80);
+        const outLen = readU64(payload, 88);
+        const consumed = readU64(payload, 96);
+        try {
+          if (failed) {
+            if (outAddr !== 0 && outMapped > 0) munmap(outAddr, outMapped);
+            const first = result.indexOf("\0");
+            const second = first >= 0 ? result.indexOf("\0", first + 1) : -1;
+            const errCode = first >= 0 ? result.slice(0, first) : "Z_UNKNOWN";
+            const errErrno =
+              second > first ? Number(result.slice(first + 1, second)) : 0;
+            const errMsg = second >= 0 ? result.slice(second + 1) : result;
+            invokeJsCallback(callback, [
+              errCode,
+              errErrno,
+              errMsg,
+              undefined,
+              consumed,
+            ]);
+            return;
+          }
+          const output = new Uint8Array(outLen);
+          if (outLen > 0 && outAddr !== 0) memcpy(output, outAddr, outLen);
+          if (outAddr !== 0 && outMapped > 0) munmap(outAddr, outMapped);
+          invokeJsCallback(callback, [
+            "",
+            0,
+            "",
+            adoptNodeBuffer(programRealmCore(), output),
+            consumed,
+          ]);
+        } finally {
+          release(payload);
+        }
+      },
+      onAbort(): void {
+        const outAddr = readU64(payload, 72);
+        const outMapped = readU64(payload, 80);
+        if (outAddr !== 0 && outMapped > 0) munmap(outAddr, outMapped);
+        release(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) release(payload);
+  }
+}
+
+function performStepJob(base: number): string {
+  const header = bytesAt(base, stepHeaderSize);
+  const mode = readU32(header, 0);
+  const operation = readI32(header, 4);
+  const level = readI32(header, 8);
+  const strategy = readI32(header, 12);
+  const member = readU32(header, 16) !== 0;
+  const inCap = readU32(header, 20);
+  const outCap = readU32(header, 24);
+  const dictLen = readU32(header, 28);
+  const stateAddr = readU64(header, 32);
+  const inAddr = readU64(header, 40);
+  const outAddr = readU64(header, 48);
+  const dictAddr = readU64(header, 56);
+  const totalRemainingIn = readU32(header, 80);
+
+  ensureModeLibrary(mode);
+  const host = stateOf();
+  const dictBytes =
+    dictLen > 0 && dictAddr !== 0 ? bytesAt(dictAddr, dictLen) : undefined;
+
+  try {
+    if (mode <= 7) {
+      const stream = z_stream.view(bytesAt(stateAddr, z_stream.size));
+      runClassicStep(
+        host,
+        mode,
+        stream,
+        inAddr,
+        inCap,
+        outAddr,
+        outCap,
+        operation,
+        dictBytes,
+        level,
+        strategy,
+      );
+      let ended = host.stepEnd;
+      if (ended && host.stepUsed < totalRemainingIn && member) {
+        const nextByte = bytesAt(inAddr + host.stepUsed, 1)[0] ?? 0;
+        if (nextByte !== 0) {
+          const resetStatus = inflateMode(mode)
+            ? inflateReset(stream)
+            : deflateReset(stream);
+          if (resetStatus !== 0)
+            throw zlibError(stream, resetStatus, "Reset failed");
+          ended = false;
+        }
+      }
+      writeU32(header, 64, host.stepUsed);
+      writeU32(header, 68, host.stepOutput);
+      writeU32(header, 72, ended ? 1 : 0);
+      writeU32(header, 76, host.stepMore ? 1 : 0);
+      return "";
+    }
+    const workspace = ensureWorkspace(host);
+    const wsAddr = host.workspaceAddr;
+    if (mode <= 9) {
+      runBrotliStep(
+        host,
+        mode,
+        stateAddr,
+        workspace,
+        wsAddr,
+        inAddr,
+        inCap,
+        outAddr,
+        outCap,
+        operation,
+      );
+    } else {
+      runZstdStep(
+        host,
+        mode,
+        stateAddr,
+        workspace,
+        wsAddr,
+        inAddr,
+        inCap,
+        outAddr,
+        outCap,
+        operation,
+      );
+    }
+    let ended = host.stepEnd;
+    if (ended && host.stepUsed < totalRemainingIn && mode === 11) {
+      ended = false;
+    }
+    writeU32(header, 64, host.stepUsed);
+    writeU32(header, 68, host.stepOutput);
+    writeU32(header, 72, ended ? 1 : 0);
+    writeU32(header, 76, host.stepMore ? 1 : 0);
+    return "";
+  } catch (error) {
+    throw formatWorkerError(error);
+  }
+}
+
+function performOneShotJob(base: number): string {
+  const header = bytesAt(base, oneShotHeaderSize);
+  const mode = readU32(header, 0);
+  const window = readI32(header, 4);
+  const level = readI32(header, 8);
+  const memory = readI32(header, 12);
+  const strategy = readI32(header, 16);
+  const finishFlush = readI32(header, 20);
+  const chunkSize = readU32(header, 24);
+  const dataLen = readU32(header, 28);
+  const dictLen = readU32(header, 32);
+  const flags = readU32(header, 36);
+  const rejectGarbageAfterEnd = (flags & 1) !== 0;
+  const hasPreopened = (flags & 2) !== 0;
+  const limit = readU64(header, 40);
+  const preopenedAddr = readU64(header, 48);
+  const inAddr = readU64(header, 56);
+  const dictAddr = readU64(header, 64);
+
+  ensureModeLibrary(mode);
+  const host = stateOf();
+  const dictBytes =
+    dictLen > 0 && dictAddr !== 0 ? bytesAt(dictAddr, dictLen) : undefined;
+  const hasDict = dictBytes !== undefined;
+
+  let classicBlock: Uint8Array | undefined = undefined;
+  let reusable = false;
+  let modernState = 0;
+  let ownsModern = false;
+  let outAddr = 0;
+  let outMapped = 0;
+
+  try {
+    let stream: View<z_stream> | undefined = undefined;
+    if (mode <= 7) {
+      if (hasPreopened) {
+        stream = z_stream.view(bytesAt(preopenedAddr, z_stream.size));
+      } else {
+        classicBlock = hasDict
+          ? initClassicBlock(mode, window, level, memory, strategy)
+          : acquireCachedClassic(host, mode, window, level, memory, strategy);
+        reusable = !hasDict;
+        stream = z_stream.view(classicBlock);
+        if (
+          dictBytes !== undefined &&
+          (mode === 1 || mode === 5 || mode === 6)
+        ) {
+          const installed = inflateMode(mode)
+            ? inflateSetDictionary(stream, dictBytes, dictBytes.length)
+            : deflateSetDictionary(stream, dictBytes, dictBytes.length);
+          if (installed !== 0)
+            throw zlibError(stream, installed, "Bad dictionary");
+        }
+      }
+    } else if (hasPreopened) {
+      modernState = preopenedAddr;
+    } else {
+      modernState = openCodec(mode);
+      ownsModern = true;
+    }
+
+    const firstByte = dataLen > 0 ? (bytesAt(inAddr, 1)[0] ?? 0) : 0;
+    const member =
+      mode === 4 || (mode === 7 && dataLen > 0 && firstByte === 31);
+    const workspace = mode > 7 ? ensureWorkspace(host) : undefined;
+    const wsAddr = mode > 7 ? host.workspaceAddr : 0;
+
+    const initialCap = Math.max(initialOutputScratch, chunkSize);
+    const mapped = rawMap(initialCap);
+    outAddr = mapped.addr;
+    outMapped = mapped.mapped;
+
+    let consumed = 0;
+    let total = 0;
+    let ended = false;
+
+    for (;;) {
+      let availOut = outMapped - total;
+      if (availOut === 0) {
+        const nextSize = outMapped * 2;
+        const nextMap = rawMap(nextSize);
+        if (total > 0)
+          memcpy$into(nextMap.addr, bytesAt(outAddr, total), total);
+        munmap(outAddr, outMapped);
+        outAddr = nextMap.addr;
+        outMapped = nextMap.mapped;
+        availOut = outMapped - total;
+      }
+      const remainingLimit = limit - total;
+      let stepCap = availOut;
+      if (remainingLimit < maxStepOutput && stepCap > remainingLimit + 1)
+        stepCap = remainingLimit + 1;
+      if (stepCap > maxStepOutput) stepCap = maxStepOutput;
+      if (stepCap < 1) stepCap = 1;
+
+      const remainingIn = dataLen - consumed;
+      const inCap = remainingIn > maxStepOutput ? maxStepOutput : remainingIn;
+      if (stream !== undefined) {
+        runClassicStep(
+          host,
+          mode,
+          stream,
+          inAddr + consumed,
+          inCap,
+          outAddr + total,
+          stepCap,
+          finishFlush,
+          dictBytes,
+          level,
+          strategy,
+        );
+      } else if (mode <= 9) {
+        if (workspace === undefined) throw "compression workspace invariant";
+        runBrotliStep(
+          host,
+          mode,
+          modernState,
+          workspace,
+          wsAddr,
+          inAddr + consumed,
+          inCap,
+          outAddr + total,
+          stepCap,
+          finishFlush,
+        );
+      } else {
+        if (workspace === undefined) throw "compression workspace invariant";
+        runZstdStep(
+          host,
+          mode,
+          modernState,
+          workspace,
+          wsAddr,
+          inAddr + consumed,
+          inCap,
+          outAddr + total,
+          stepCap,
+          finishFlush,
+        );
+      }
+      consumed += host.stepUsed;
+      total += host.stepOutput;
+      if (total > limit)
+        throw (
+          "ERR_BUFFER_TOO_LARGE\x000\x00Cannot create a Buffer larger than " +
+          String(limit) +
+          " bytes"
+        );
+      ended = host.stepEnd;
+      if (ended && consumed < dataLen) {
+        if (member && stream !== undefined) {
+          const nextByte = bytesAt(inAddr + consumed, 1)[0] ?? 0;
+          if (nextByte !== 0) {
+            const resetStatus = inflateMode(mode)
+              ? inflateReset(stream)
+              : deflateReset(stream);
+            if (resetStatus !== 0)
+              throw zlibError(stream, resetStatus, "Reset failed");
+            ended = false;
+            continue;
+          }
+        }
+        if (mode === 11) continue;
+      }
+      if (
+        ended ||
+        (!host.stepMore && consumed === dataLen) ||
+        (host.stepUsed === 0 && host.stepOutput === 0)
+      )
+        break;
+    }
+
+    if (ended && consumed < dataLen && rejectGarbageAfterEnd)
+      throw "Z_DATA_ERROR\0-3\0Trailing garbage after compressed stream";
+    if (!ended && finishFlush === (mode <= 7 ? 4 : 2))
+      throw "Z_BUF_ERROR\0-5\0unexpected end of file";
+
+    writeU64(header, 72, outAddr);
+    writeU64(header, 80, outMapped);
+    writeU64(header, 88, total);
+    writeU64(header, 96, consumed);
+    // Ownership of (outAddr, outMapped) transfers to owner isolate on success.
+    outAddr = 0;
+    outMapped = 0;
+    return "";
+  } catch (error) {
+    reusable = false;
+    if (outAddr !== 0 && outMapped > 0) {
+      munmap(outAddr, outMapped);
+      outAddr = 0;
+      outMapped = 0;
+    }
+    throw formatWorkerError(error);
+  } finally {
+    if (classicBlock !== undefined) {
+      if (reusable)
+        returnCachedClassic(
+          host,
+          mode,
+          window,
+          level,
+          memory,
+          strategy,
+          classicBlock,
+        );
+      else disposeClassicBlock(mode, classicBlock);
+    }
+    if (ownsModern && modernState !== 0)
+      closeCodec(mode, modernState, undefined);
+  }
+}
+
+/** Blocking-pool dispatcher for `z:` jobs. */
+export function performCompressionJob(request: string): string {
+  if (request.startsWith("s:")) return performStepJob(Number(request.slice(2)));
+  if (request.startsWith("o:"))
+    return performOneShotJob(Number(request.slice(2)));
+  throw "Z_UNKNOWN\x000\x00Unknown compression job";
 }

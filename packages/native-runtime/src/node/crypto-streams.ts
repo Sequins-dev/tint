@@ -10,11 +10,11 @@ import {
   type TransformOptions,
   type WritableOptions,
 } from "./stream.ts";
-import { codedError, invalidArgument } from "./coded-errors.ts";
 import { schedulingFunction } from "./scheduling.ts";
 import {
   oneShotHash,
   createStreamDigest,
+  copyStreamDigest,
   writeStreamDigest,
   finishStreamDigest,
   destroyStreamDigest,
@@ -31,7 +31,20 @@ import {
   finishVerifyState,
   destroySignatureState,
   randomBytes as random,
+  randomBytesAsync,
+  randomFillSyncHost,
+  randomFillAsyncHost,
+  timingSafeEqualHost,
+  validateDigestAlgorithm,
   deriveKey,
+  deriveKeyAsync,
+  deriveScryptSync,
+  deriveScryptAsync,
+  deriveHkdfSync,
+  deriveHkdfAsync,
+  supportedHashes,
+  supportedCiphers,
+  type CipherLifetime,
 } from "./crypto-stream-host.ts";
 import type { DigestLifetime } from "./crypto.ts";
 
@@ -41,42 +54,159 @@ type EventName = string | symbol;
 type Listener = (...args: unknown[]) => unknown;
 type WritableTarget = Writable | Duplex;
 
+function describeReceived(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") return "type string ('" + value + "')";
+  if (typeof value === "number") return "type number (" + String(value) + ")";
+  if (typeof value === "boolean")
+    return value ? "type boolean (true)" : "type boolean (false)";
+  if (typeof value === "bigint") return "type bigint (" + String(value) + "n)";
+  if (typeof value === "symbol") return "type symbol (" + String(value) + ")";
+  if (typeof value === "function")
+    return value.name ? "[function " + value.name + "]" : "type function";
+  if (Array.isArray(value)) return "an instance of Array";
+  if (value instanceof ArrayBuffer) return "an instance of ArrayBuffer";
+  if (
+    typeof SharedArrayBuffer === "function" &&
+    value instanceof SharedArrayBuffer
+  )
+    return "an instance of SharedArrayBuffer";
+  if (value instanceof DataView) return "an instance of DataView";
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    const ctor = proto !== null ? proto.constructor : undefined;
+    if (
+      typeof ctor === "function" &&
+      typeof ctor.name === "string" &&
+      ctor.name.length > 0
+    )
+      return "an instance of " + ctor.name;
+  }
+  return "an instance of Object";
+}
+
+function cryptoCodedError<E extends Error>(
+  error: E,
+  code: string,
+): E & { code: string } {
+  return Object.assign(error, { code });
+}
+
+function invalidArg(name: string, expected: string, value: unknown): TypeError {
+  return cryptoCodedError(
+    new TypeError(
+      'The "' +
+        name +
+        '" argument must be ' +
+        expected +
+        ". Received " +
+        describeReceived(value),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+
+function outOfRangeErr(
+  name: string,
+  range: string,
+  value: unknown,
+): RangeError {
+  return cryptoCodedError(
+    new RangeError(
+      'The value of "' +
+        name +
+        '" is out of range. It must be ' +
+        range +
+        ". Received " +
+        String(value),
+    ),
+    "ERR_OUT_OF_RANGE",
+  );
+}
+
 function bytes(value: unknown, encoding?: string): Buffer {
-  if (typeof value === "string") return Buffer.from(value, encoding);
+  if (typeof value === "string") {
+    const normalized =
+      encoding !== undefined && bufferEncoding(encoding) !== undefined
+        ? encoding
+        : "utf8";
+    return Buffer.from(value, normalized);
+  }
   if (ArrayBuffer.isView(value))
     return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
   if (value instanceof ArrayBuffer) return Buffer.from(value);
-  throw invalidArgument(
+  throw invalidArg(
     "data",
-    "a string, Buffer, TypedArray or DataView",
+    "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
     value,
   );
 }
-function algorithmName(algorithm: string): string {
+
+function algorithmName(
+  algorithm: unknown,
+  argName: string = "algorithm",
+): string {
   if (typeof algorithm !== "string")
-    throw invalidArgument("algorithm", "a string", algorithm);
+    throw invalidArg(argName, "of type string", algorithm);
   return algorithm;
 }
+
 function asBuffer(data: unknown): Buffer {
   if (!Buffer.isBuffer(data)) throw new Error("Invalid native crypto result");
   return data;
 }
+
 function asBufferOrString(data: unknown): Buffer | string {
   return typeof data === "string" ? data : asBuffer(data);
 }
+
 function errorValue(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
+
 function invalidState(operation: string): Error {
-  return codedError(
+  return cryptoCodedError(
     new Error("Invalid state for operation " + operation),
     "ERR_CRYPTO_INVALID_STATE",
   );
 }
+
 function turn(callback: () => void): void {
   const immediate = schedulingFunction("setImmediate");
   if (typeof immediate === "function") immediate(callback);
   else void Promise.resolve().then(callback);
+}
+
+function validateOutputLength(options?: HashOptions): number | undefined {
+  if (options === undefined || options === null) return undefined;
+  const raw = options.outputLength;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number")
+    throw invalidArg("options.outputLength", "of type number", raw);
+  if (!Number.isInteger(raw))
+    throw outOfRangeErr("options.outputLength", "an integer", raw);
+  if (raw < 0 || raw > 2147483647)
+    throw outOfRangeErr("options.outputLength", ">= 0 && <= 2147483647", raw);
+  return raw;
+}
+
+function requireInt32Range(
+  value: unknown,
+  name: string,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== "number")
+    throw invalidArg(name, "of type number", value);
+  if (!Number.isInteger(value)) throw outOfRangeErr(name, "an integer", value);
+  if (value < min || value > max)
+    throw outOfRangeErr(
+      name,
+      ">= " + String(min) + " && <= " + String(max),
+      value,
+    );
+  return value;
 }
 
 /** Lazy Transform base matching Node's LazyTransform: keeps Transform.prototype
@@ -472,24 +602,39 @@ class LazyWritable {
 }
 Object.setPrototypeOf(LazyWritable.prototype, Writable.prototype);
 
+const copySentinel = Symbol("copyHash");
+
 export interface HashOptions extends TransformOptions {
   readonly outputLength?: number;
   readonly encoding?: string;
 }
+
 class DigestStream extends LazyTransform {
   readonly #state: DigestLifetime;
   constructor(
-    algorithm: string,
+    algorithm: string | symbol,
     key: Bytes | undefined,
     options?: HashOptions,
+    clonedFrom?: DigestLifetime,
   ) {
     super(options);
+    if (algorithm === copySentinel && clonedFrom !== undefined) {
+      const outputLength = validateOutputLength(options);
+      this.#state = copyStreamDigest(clonedFrom, outputLength, this);
+      return;
+    }
+    const outputLength =
+      key === undefined ? validateOutputLength(options) : undefined;
     this.#state = createStreamDigest(
       algorithm,
       key,
       options === undefined ? undefined : options.encoding,
+      outputLength,
       this,
     );
+  }
+  _digestState(): DigestLifetime {
+    return this.#state;
   }
   update(data: Input, encoding?: string): DigestStream {
     writeStreamDigest(this.#state, data, encoding);
@@ -532,19 +677,30 @@ class DigestStream extends LazyTransform {
     done(error);
   }
 }
+
 export class Hash extends DigestStream {
-  constructor(algorithm: string, options?: HashOptions) {
-    super(algorithm, undefined, options);
+  constructor(
+    algorithm: string | symbol,
+    options?: HashOptions,
+    clonedFrom?: DigestLifetime,
+  ) {
+    super(algorithm, undefined, options, clonedFrom);
+  }
+  copy(options?: HashOptions): Hash {
+    return new Hash(copySentinel, options, this._digestState());
   }
 }
+
 export class Hmac extends DigestStream {
   constructor(algorithm: string, key: Bytes, options?: HashOptions) {
     super(algorithm, key, options);
   }
 }
+
 export function createHash(algorithm: string, options?: HashOptions): Hash {
   return new Hash(algorithm, options);
 }
+
 export function createHmac(
   algorithm: string,
   key: Bytes,
@@ -552,28 +708,43 @@ export function createHmac(
 ): Hmac {
   return new Hmac(algorithm, key, options);
 }
+
 export function hash(
   algorithm: string,
   data: Input,
-  output: string | { outputEncoding?: string } = "hex",
+  output: string | { outputEncoding?: string; outputLength?: number } = "hex",
 ): Buffer | string {
   const encoding =
     typeof output === "string" ? output : (output.outputEncoding ?? "hex");
-  const result = oneShotHash(algorithm, data, encoding);
+  const outputLength =
+    typeof output === "object" &&
+    output !== null &&
+    output.outputLength !== undefined
+      ? validateOutputLength({ outputLength: output.outputLength })
+      : undefined;
+  const result = oneShotHash(algorithm, data, encoding, outputLength);
   if (typeof result === "string" || Buffer.isBuffer(result)) return result;
   throw new Error("Invalid native crypto result");
+}
+
+function isValidGcmTagLength(length: number): boolean {
+  return length === 4 || length === 8 || (length >= 12 && length <= 16);
 }
 
 export interface CipherOptions extends TransformOptions {
   readonly authTagLength?: number;
   readonly encoding?: string;
 }
+
 class CipherStream extends LazyTransform {
-  #state: number;
+  #state: CipherLifetime | undefined;
   readonly #aead: boolean;
+  readonly #gcm: boolean;
   readonly #encrypt: boolean;
   readonly #tagSize: number;
+  readonly #explicitTagSize: number | undefined;
   #authTag: Buffer | undefined = undefined;
+  #authTagSet = false;
   #decoder: StringDecoder | undefined = undefined;
   constructor(
     algorithm: string,
@@ -586,18 +757,33 @@ class CipherStream extends LazyTransform {
     const name = algorithmName(algorithm);
     const mode = name.toLowerCase();
     const gcm = mode.endsWith("-gcm");
-    this.#aead = gcm || mode === "chacha20-poly1305";
+    const chacha = mode === "chacha20-poly1305";
+    this.#gcm = gcm;
+    this.#aead = gcm || chacha;
     this.#encrypt = encrypt;
     const tagLength = options?.authTagLength;
+    this.#explicitTagSize = tagLength;
     this.#tagSize = tagLength ?? 16;
-    if (
-      tagLength !== undefined &&
-      (!Number.isInteger(tagLength) || tagLength < 4 || tagLength > 16)
-    )
-      throw codedError(
-        new TypeError("Invalid authentication tag length"),
-        "ERR_CRYPTO_INVALID_AUTH_TAG",
-      );
+    if (tagLength !== undefined) {
+      if (typeof tagLength !== "number" || !Number.isInteger(tagLength))
+        throw cryptoCodedError(
+          new TypeError(
+            "Invalid authentication tag length: " + String(tagLength),
+          ),
+          "ERR_CRYPTO_INVALID_AUTH_TAG",
+        );
+      if (
+        (gcm && !isValidGcmTagLength(tagLength)) ||
+        (chacha && tagLength !== 16) ||
+        (!gcm && !chacha && (tagLength < 4 || tagLength > 16))
+      )
+        throw cryptoCodedError(
+          new TypeError(
+            "Invalid authentication tag length: " + String(tagLength),
+          ),
+          "ERR_CRYPTO_INVALID_AUTH_TAG",
+        );
+    }
     this.#state = createCipherState(
       name,
       key,
@@ -605,16 +791,27 @@ class CipherStream extends LazyTransform {
       iv,
       encrypt,
       gcm,
+      this,
     );
   }
-  #active(operation: string): number {
-    if (this.#state === 0) throw invalidState(operation);
-    return this.#state;
+  #active(operation: string): CipherLifetime {
+    const state = this.#state;
+    if (state === undefined) {
+      if (operation === "update")
+        throw new Error("Trying to add data in unsupported state");
+      if (operation === "final")
+        throw cryptoCodedError(
+          new Error("Invalid state"),
+          "ERR_CRYPTO_INVALID_STATE",
+        );
+      throw invalidState(operation);
+    }
+    return state;
   }
   #dispose(): void {
     const state = this.#state;
-    if (state !== 0) {
-      this.#state = 0;
+    if (state !== undefined) {
+      this.#state = undefined;
       closeCipherState(state);
     }
   }
@@ -623,7 +820,7 @@ class CipherStream extends LazyTransform {
     const normalized =
       typeof encoding === "string" ? bufferEncoding(encoding) : undefined;
     if (normalized === undefined)
-      throw codedError(
+      throw cryptoCodedError(
         new TypeError("Unknown encoding: " + String(encoding)),
         "ERR_UNKNOWN_ENCODING",
       );
@@ -632,7 +829,7 @@ class CipherStream extends LazyTransform {
       decoder = new StringDecoder(normalized);
       this.#decoder = decoder;
     } else if (decoder.encoding !== normalized) {
-      throw codedError(
+      throw cryptoCodedError(
         new TypeError(
           "The argument 'outputEncoding' cannot be changed from '" +
             decoder.encoding +
@@ -686,8 +883,15 @@ class CipherStream extends LazyTransform {
     return tag;
   }
   setAuthTag(tag: ArrayBufferView): CipherStream {
-    if (!this.#aead || this.#encrypt) throw invalidState("setAuthTag");
-    cipherSetTag(this.#active("setAuthTag"), tag);
+    if (!this.#aead || this.#encrypt || this.#authTagSet)
+      throw invalidState("setAuthTag");
+    cipherSetTag(
+      this.#active("setAuthTag"),
+      tag,
+      this.#gcm,
+      this.#explicitTagSize,
+    );
+    this.#authTagSet = true;
     return this;
   }
   override _transform(
@@ -726,6 +930,7 @@ class CipherStream extends LazyTransform {
     done(error);
   }
 }
+
 export class Cipheriv extends CipherStream {
   constructor(
     algorithm: string,
@@ -736,6 +941,7 @@ export class Cipheriv extends CipherStream {
     super(algorithm, key, iv, true, options);
   }
 }
+
 export class Decipheriv extends CipherStream {
   constructor(
     algorithm: string,
@@ -746,6 +952,7 @@ export class Decipheriv extends CipherStream {
     super(algorithm, key, iv, false, options);
   }
 }
+
 export function createCipheriv(
   algorithm: string,
   key: Bytes,
@@ -754,6 +961,7 @@ export function createCipheriv(
 ): Cipheriv {
   return new Cipheriv(algorithm, key, iv, options);
 }
+
 export function createDecipheriv(
   algorithm: string,
   key: Bytes,
@@ -772,6 +980,7 @@ type Key =
       saltLength?: number;
       dsaEncoding?: string;
     };
+
 function unwrapKey(value: Key): Bytes {
   const isSettings =
     typeof value === "object" && value !== null && "key" in value;
@@ -783,7 +992,7 @@ function unwrapKey(value: Key): Bytes {
       value.saltLength !== undefined ||
       (value.dsaEncoding !== undefined && value.dsaEncoding !== "der"))
   )
-    throw codedError(
+    throw cryptoCodedError(
       new Error("Unsupported PEM key options"),
       "ERR_CRYPTO_UNSUPPORTED_OPERATION",
     );
@@ -792,12 +1001,13 @@ function unwrapKey(value: Key): Bytes {
       ? key.includes("ENCRYPTED")
       : bytes(key).toString().includes("ENCRYPTED");
   if (encrypted)
-    throw codedError(
+    throw cryptoCodedError(
       new Error("Unsupported PEM key options"),
       "ERR_CRYPTO_UNSUPPORTED_OPERATION",
     );
   return key;
 }
+
 class SignatureStream extends LazyWritable {
   readonly #state: DigestLifetime;
   constructor(algorithm: string, options?: WritableOptions) {
@@ -829,6 +1039,7 @@ class SignatureStream extends LazyWritable {
     done(error);
   }
 }
+
 export class Sign extends SignatureStream {
   sign(privateKey: Key, encoding?: string): Buffer | string {
     return asBufferOrString(
@@ -836,6 +1047,7 @@ export class Sign extends SignatureStream {
     );
   }
 }
+
 export class Verify extends SignatureStream {
   verify(publicKey: Key, signature: Input, encoding?: string): boolean {
     return finishVerifyState(
@@ -846,9 +1058,11 @@ export class Verify extends SignatureStream {
     );
   }
 }
+
 export function createSign(algorithm: string, options?: WritableOptions): Sign {
   return new Sign(algorithm, options);
 }
+
 export function createVerify(
   algorithm: string,
   options?: WritableOptions,
@@ -860,16 +1074,19 @@ export function randomBytes(
   size: number,
   callback?: (error: Error | null, data?: Buffer) => void,
 ): Buffer | undefined {
-  if (typeof size !== "number") throw invalidArgument("size", "a number", size);
-  if (callback === undefined) return asBuffer(random(size));
-  if (typeof callback !== "function")
-    throw invalidArgument("callback", "a function", callback);
+  if (typeof size !== "number")
+    throw invalidArg("size", "of type number", size);
+  if (callback !== undefined && typeof callback !== "function")
+    throw invalidArg("callback", "of type function", callback);
   if (!(size >= 0 && size <= 2147483647))
-    throw codedError(new RangeError("Invalid size"), "ERR_OUT_OF_RANGE");
+    throw outOfRangeErr("size", ">= 0 && <= 2147483647", size);
+  if (callback === undefined) return asBuffer(random(size));
+  const len = Math.floor(size);
+  if (randomBytesAsync(len, callback)) return undefined;
   turn(() => {
     let data: Buffer;
     try {
-      data = asBuffer(random(size));
+      data = asBuffer(random(len));
     } catch (error) {
       callback(errorValue(error));
       return;
@@ -878,6 +1095,7 @@ export function randomBytes(
   });
   return undefined;
 }
+
 export function randomUUID(options?: {
   disableEntropyCache?: boolean;
 }): string {
@@ -885,14 +1103,14 @@ export function randomUUID(options?: {
     options !== undefined &&
     (options === null || typeof options !== "object" || Array.isArray(options))
   )
-    throw invalidArgument("options", "an object", options);
+    throw invalidArg("options", "of type object", options);
   if (
     options?.disableEntropyCache !== undefined &&
     typeof options.disableEntropyCache !== "boolean"
   )
-    throw invalidArgument(
+    throw invalidArg(
       "options.disableEntropyCache",
-      "a boolean",
+      "of type boolean",
       options.disableEntropyCache,
     );
   const data = asBuffer(random(16));
@@ -911,31 +1129,263 @@ export function randomUUID(options?: {
     value.slice(20)
   );
 }
+
+function resolveFillRange(
+  buf: unknown,
+  offset: unknown,
+  size: unknown,
+): { readonly byteOffset: number; readonly byteLength: number } {
+  let totalBytes = 0;
+  let elementBytes = 1;
+  if (ArrayBuffer.isView(buf)) {
+    totalBytes = buf.byteLength;
+    const bpe: unknown = Reflect.get(buf, "BYTES_PER_ELEMENT");
+    if (typeof bpe === "number" && bpe > 1) elementBytes = bpe;
+  } else if (buf instanceof ArrayBuffer) {
+    totalBytes = buf.byteLength;
+  } else {
+    throw invalidArg(
+      "buf",
+      "an instance of ArrayBuffer or ArrayBufferView",
+      buf,
+    );
+  }
+  const off = offset === undefined ? 0 : offset;
+  if (typeof off !== "number")
+    throw invalidArg("offset", "of type number", off);
+  if (!Number.isInteger(off)) throw outOfRangeErr("offset", "an integer", off);
+  const byteOffset = off * elementBytes;
+  if (byteOffset < 0 || byteOffset > totalBytes)
+    throw outOfRangeErr(
+      "offset",
+      ">= 0 && <= " + String(totalBytes),
+      byteOffset,
+    );
+  const maxRemaining = totalBytes - byteOffset;
+  let byteLength: number;
+  if (size === undefined) {
+    byteLength = maxRemaining;
+  } else {
+    if (typeof size !== "number")
+      throw invalidArg("size", "of type number", size);
+    if (!Number.isInteger(size))
+      throw outOfRangeErr("size", "an integer", size);
+    byteLength = size * elementBytes;
+    if (byteLength < 0 || byteLength > 2147483647)
+      throw outOfRangeErr("size", ">= 0 && <= 2147483647", byteLength);
+    if (byteLength + byteOffset > totalBytes)
+      throw outOfRangeErr(
+        "size + offset",
+        "<= " + String(totalBytes),
+        byteLength + byteOffset,
+      );
+  }
+  return { byteOffset, byteLength };
+}
+
+export function randomFillSync<T extends ArrayBufferView | ArrayBuffer>(
+  buffer: T,
+  offset?: number,
+  size?: number,
+): T {
+  const { byteOffset, byteLength } = resolveFillRange(buffer, offset, size);
+  randomFillSyncHost(buffer, byteOffset, byteLength);
+  return buffer;
+}
+
+export function randomFill<T extends ArrayBufferView | ArrayBuffer>(
+  buffer: T,
+  offsetOrCallback: number | ((error: Error | null, buf?: T) => void),
+  sizeOrCallback?: number | ((error: Error | null, buf?: T) => void),
+  callback?: (error: Error | null, buf?: T) => void,
+): void {
+  let offset: unknown = undefined;
+  let size: unknown = undefined;
+  let done: ((error: Error | null, buf?: T) => void) | undefined = undefined;
+  if (typeof offsetOrCallback === "function") {
+    done = offsetOrCallback;
+  } else if (typeof sizeOrCallback === "function") {
+    offset = offsetOrCallback;
+    done = sizeOrCallback;
+  } else {
+    offset = offsetOrCallback;
+    size = sizeOrCallback;
+    done = callback;
+  }
+  if (typeof done !== "function")
+    throw invalidArg("callback", "of type function", done);
+  const { byteOffset, byteLength } = resolveFillRange(buffer, offset, size);
+  if (randomFillAsyncHost(buffer, byteOffset, byteLength, done)) return;
+  const finish = done;
+  turn(() => {
+    try {
+      randomFillSyncHost(buffer, byteOffset, byteLength);
+    } catch (error) {
+      finish(errorValue(error));
+      return;
+    }
+    finish(null, buffer);
+  });
+}
+
+const RAND_MAX = 0xffff_ffff_ffff; // 2^48 - 1 = 281474976710655
+
+function validateRandomIntBounds(
+  minVal: unknown,
+  maxVal: unknown,
+): { readonly min: number; readonly range: number } {
+  if (typeof minVal !== "number" || !Number.isSafeInteger(minVal))
+    throw invalidArg("min", "a safe integer", minVal);
+  if (typeof maxVal !== "number" || !Number.isSafeInteger(maxVal))
+    throw invalidArg("max", "a safe integer", maxVal);
+  if (maxVal <= minVal)
+    throw outOfRangeErr(
+      "max",
+      'greater than the value of "min" (' + String(minVal) + ")",
+      maxVal,
+    );
+  const range = maxVal - minVal;
+  if (range > RAND_MAX)
+    throw outOfRangeErr("max - min", "<= " + String(RAND_MAX), range);
+  return { min: minVal, range };
+}
+
+function sampleRandomIntSync(min: number, range: number): number {
+  const limit = Math.floor(0x1_0000_0000_0000 / range) * range;
+  for (;;) {
+    const b = asBuffer(random(6));
+    const value =
+      (b[0] ?? 0) * 0x10000000000 +
+      (b[1] ?? 0) * 0x100000000 +
+      ((b[2] ?? 0) * 0x1000000 +
+        (b[3] ?? 0) * 0x10000 +
+        (b[4] ?? 0) * 0x100 +
+        (b[5] ?? 0));
+    if (value < limit) return min + (value % range);
+  }
+}
+
+export function randomInt(
+  minOrMax: number,
+  maxOrCallback?: number | ((error: Error | null, value?: number) => void),
+  callback?: (error: Error | null, value?: number) => void,
+): number | undefined {
+  let minVal: unknown;
+  let maxVal: unknown;
+  let done: ((error: Error | null, value?: number) => void) | undefined =
+    undefined;
+  if (typeof maxOrCallback === "function") {
+    minVal = 0;
+    maxVal = minOrMax;
+    done = maxOrCallback;
+  } else if (maxOrCallback === undefined) {
+    minVal = 0;
+    maxVal = minOrMax;
+  } else {
+    minVal = minOrMax;
+    maxVal = maxOrCallback;
+    done = callback;
+  }
+  if (done !== undefined && typeof done !== "function")
+    throw invalidArg("callback", "of type function", done);
+  const { min, range } = validateRandomIntBounds(minVal, maxVal);
+  if (done === undefined) return sampleRandomIntSync(min, range);
+  const finish = done;
+  turn(() => {
+    let value: number;
+    try {
+      value = sampleRandomIntSync(min, range);
+    } catch (error) {
+      finish(errorValue(error));
+      return;
+    }
+    finish(null, value);
+  });
+  return undefined;
+}
+
+function isIntegerTypedArray(value: unknown): value is ArrayBufferView {
+  return (
+    value instanceof Int8Array ||
+    value instanceof Uint8Array ||
+    value instanceof Uint8ClampedArray ||
+    value instanceof Int16Array ||
+    value instanceof Uint16Array ||
+    value instanceof Int32Array ||
+    value instanceof Uint32Array ||
+    (typeof BigInt64Array === "function" && value instanceof BigInt64Array) ||
+    (typeof BigUint64Array === "function" && value instanceof BigUint64Array)
+  );
+}
+
+function makeDomException(message: string, name: string, code: number): Error {
+  const DomCtor: unknown = Reflect.get(globalThis, "DOMException");
+  if (typeof DomCtor === "function") {
+    const created: unknown = Reflect.construct(DomCtor, [message, name]);
+    if (created instanceof Error) return created;
+  }
+  const err = new Error(message);
+  err.name = name;
+  return Object.assign(err, { code });
+}
+
+export function getRandomValues<T extends ArrayBufferView>(typedArray: T): T {
+  if (!isIntegerTypedArray(typedArray))
+    throw makeDomException(
+      "The data argument must be an integer-type TypedArray",
+      "TypeMismatchError",
+      17,
+    );
+  if (typedArray.byteLength > 65536)
+    throw makeDomException(
+      "The requested length exceeds 65,536 bytes",
+      "QuotaExceededError",
+      22,
+    );
+  randomFillSyncHost(typedArray, 0, typedArray.byteLength);
+  return typedArray;
+}
+
+export function timingSafeEqual(a: Bytes, b: Bytes): boolean {
+  return timingSafeEqualHost(a, b);
+}
+
+export function pbkdf2Sync(
+  password: Bytes,
+  salt: Bytes,
+  iterations: number,
+  keylen: number,
+  digest: string,
+): Buffer {
+  const name = algorithmName(digest, "digest");
+  requireInt32Range(iterations, "iterations", 1, 2147483647);
+  requireInt32Range(keylen, "keylen", 0, 2147483647);
+  validateDigestAlgorithm(name);
+  return asBuffer(deriveKey(password, salt, iterations, keylen, name));
+}
+
 export function pbkdf2(
   password: Bytes,
   salt: Bytes,
   iterations: number,
-  size: number,
+  keylen: number,
   digest: string,
   callback: (error: Error | null, data?: Buffer) => void,
 ): void {
+  const name = algorithmName(digest, "digest");
+  requireInt32Range(iterations, "iterations", 1, 2147483647);
+  requireInt32Range(keylen, "keylen", 0, 2147483647);
   if (typeof callback !== "function")
-    throw invalidArgument("callback", "a function", callback);
-  if (
-    !Number.isInteger(iterations) ||
-    iterations < 1 ||
-    iterations > 2147483647
-  )
-    throw codedError(new RangeError("Invalid iterations"), "ERR_OUT_OF_RANGE");
-  if (!Number.isInteger(size) || size < 0 || size > 2147483647)
-    throw codedError(new RangeError("Invalid key length"), "ERR_OUT_OF_RANGE");
+    throw invalidArg("callback", "of type function", callback);
+  validateDigestAlgorithm(name);
+  if (deriveKeyAsync(password, salt, iterations, keylen, name, callback))
+    return;
   const input = bytes(password);
   const seasoning = bytes(salt);
-  const name = algorithmName(digest);
   turn(() => {
     let data: Buffer;
     try {
-      data = asBuffer(deriveKey(input, seasoning, iterations, size, name));
+      data = asBuffer(deriveKey(input, seasoning, iterations, keylen, name));
     } catch (error) {
       callback(errorValue(error));
       return;
@@ -943,6 +1393,248 @@ export function pbkdf2(
     callback(null, data);
   });
 }
+
+export interface ScryptOptions {
+  readonly cost?: number;
+  readonly blockSize?: number;
+  readonly parallelization?: number;
+  readonly N?: number;
+  readonly r?: number;
+  readonly p?: number;
+  readonly maxmem?: number;
+}
+
+function incompatibleOptionPair(a: string, b: string): TypeError {
+  return cryptoCodedError(
+    new TypeError(
+      'Option "' +
+        a +
+        '" cannot be used in combination with option "' +
+        b +
+        '"',
+    ),
+    "ERR_INCOMPATIBLE_OPTION_PAIR",
+  );
+}
+
+function parseScryptOptions(options?: ScryptOptions): {
+  readonly N: number;
+  readonly r: number;
+  readonly p: number;
+  readonly maxmem: number;
+} {
+  let N = 16384;
+  let r = 8;
+  let p = 1;
+  let maxmem = 32 * 1024 * 1024;
+  if (options !== undefined && options !== null) {
+    if (typeof options !== "object" || Array.isArray(options))
+      throw invalidArg("options", "of type object", options);
+    if (options.N !== undefined && options.cost !== undefined)
+      throw incompatibleOptionPair("N", "cost");
+    if (options.r !== undefined && options.blockSize !== undefined)
+      throw incompatibleOptionPair("r", "blockSize");
+    if (options.p !== undefined && options.parallelization !== undefined)
+      throw incompatibleOptionPair("p", "parallelization");
+    const rawN = options.N ?? options.cost;
+    const rawR = options.r ?? options.blockSize;
+    const rawP = options.p ?? options.parallelization;
+    if (rawN !== undefined) {
+      if (typeof rawN !== "number")
+        throw invalidArg("N", "of type number", rawN);
+      N = rawN;
+    }
+    if (rawR !== undefined) {
+      if (typeof rawR !== "number")
+        throw invalidArg("r", "of type number", rawR);
+      r = rawR;
+    }
+    if (rawP !== undefined) {
+      if (typeof rawP !== "number")
+        throw invalidArg("p", "of type number", rawP);
+      p = rawP;
+    }
+    if (options.maxmem !== undefined) {
+      if (typeof options.maxmem !== "number")
+        throw invalidArg("maxmem", "of type number", options.maxmem);
+      maxmem = options.maxmem;
+    }
+  }
+  const isPow2 = N > 1 && Number.isInteger(N) && (N & (N - 1)) === 0;
+  if (
+    !isPow2 ||
+    !Number.isInteger(r) ||
+    r <= 0 ||
+    !Number.isInteger(p) ||
+    p <= 0 ||
+    !Number.isInteger(maxmem) ||
+    maxmem < 0
+  )
+    throw cryptoCodedError(
+      new RangeError("Invalid scrypt params"),
+      "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+    );
+  return { N, r, p, maxmem };
+}
+
+export function scryptSync(
+  password: Bytes,
+  salt: Bytes,
+  keylen: number,
+  options?: ScryptOptions,
+): Buffer {
+  requireInt32Range(keylen, "keylen", 0, 2147483647);
+  const { N, r, p, maxmem } = parseScryptOptions(options);
+  return asBuffer(deriveScryptSync(password, salt, keylen, N, r, p, maxmem));
+}
+
+export function scrypt(
+  password: Bytes,
+  salt: Bytes,
+  keylen: number,
+  optionsOrCallback:
+    ScryptOptions | ((error: Error | null, derivedKey?: Buffer) => void),
+  callback?: (error: Error | null, derivedKey?: Buffer) => void,
+): void {
+  const options =
+    typeof optionsOrCallback === "function" ? undefined : optionsOrCallback;
+  const cb =
+    typeof optionsOrCallback === "function" ? optionsOrCallback : callback;
+  if (typeof cb !== "function")
+    throw invalidArg("callback", "of type function", cb);
+  requireInt32Range(keylen, "keylen", 0, 2147483647);
+  const { N, r, p, maxmem } = parseScryptOptions(options);
+  if (deriveScryptAsync(password, salt, keylen, N, r, p, maxmem, cb)) return;
+  turn(() => {
+    let data: Buffer;
+    try {
+      data = asBuffer(
+        deriveScryptSync(password, salt, keylen, N, r, p, maxmem),
+      );
+    } catch (error) {
+      cb(errorValue(error));
+      return;
+    }
+    cb(null, data);
+  });
+}
+
+export function hkdfSync(
+  digest: string,
+  ikm: Bytes,
+  salt: Bytes,
+  info: Bytes,
+  keylen: number,
+): ArrayBuffer {
+  const name = algorithmName(digest, "digest");
+  requireInt32Range(keylen, "keylen", 0, 2147483647);
+  const result = deriveHkdfSync(name, ikm, salt, info, keylen);
+  if (!(result instanceof ArrayBuffer))
+    throw new Error("Invalid native crypto result");
+  return result;
+}
+
+export function hkdf(
+  digest: string,
+  ikm: Bytes,
+  salt: Bytes,
+  info: Bytes,
+  keylen: number,
+  callback: (error: Error | null, derivedKey?: ArrayBuffer) => void,
+): void {
+  const name = algorithmName(digest, "digest");
+  requireInt32Range(keylen, "keylen", 0, 2147483647);
+  if (typeof callback !== "function")
+    throw invalidArg("callback", "of type function", callback);
+  if (deriveHkdfAsync(name, ikm, salt, info, keylen, callback)) return;
+  turn(() => {
+    let result: unknown;
+    try {
+      result = deriveHkdfSync(name, ikm, salt, info, keylen);
+    } catch (error) {
+      callback(errorValue(error));
+      return;
+    }
+    if (!(result instanceof ArrayBuffer)) {
+      callback(new Error("Invalid native crypto result"));
+      return;
+    }
+    callback(null, result);
+  });
+}
+
+function toStringArray(raw: unknown): string[] {
+  const out: string[] = [];
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      const item: unknown = raw[i];
+      if (typeof item === "string") out.push(item);
+    }
+  }
+  return out;
+}
+
+export function getHashes(): string[] {
+  return toStringArray(supportedHashes());
+}
+
+export function getCiphers(): string[] {
+  return toStringArray(supportedCiphers());
+}
+
+const defaultCipherListValue =
+  "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
+
+export const constants: Readonly<Record<string, number | string>> =
+  Object.freeze({
+    OPENSSL_VERSION_NUMBER: 1074790400,
+    SSL_OP_ALL: 2147485760,
+    SSL_OP_ALLOW_NO_DHE_KEX: 1024,
+    SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: 262144,
+    SSL_OP_CIPHER_SERVER_PREFERENCE: 4194304,
+    SSL_OP_CISCO_ANYCONNECT: 32768,
+    SSL_OP_COOKIE_EXCHANGE: 8192,
+    SSL_OP_CRYPTOPRO_TLSEXT_BUG: 2147483648,
+    SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: 2048,
+    SSL_OP_LEGACY_SERVER_CONNECT: 4,
+    SSL_OP_NO_COMPRESSION: 131072,
+    SSL_OP_NO_ENCRYPT_THEN_MAC: 524288,
+    SSL_OP_NO_QUERY_MTU: 4096,
+    SSL_OP_NO_RENEGOTIATION: 1073741824,
+    SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION: 65536,
+    SSL_OP_NO_SSLv2: 0,
+    SSL_OP_NO_SSLv3: 33554432,
+    SSL_OP_NO_TICKET: 16384,
+    SSL_OP_NO_TLSv1: 67108864,
+    SSL_OP_NO_TLSv1_1: 268435456,
+    SSL_OP_NO_TLSv1_2: 134217728,
+    SSL_OP_NO_TLSv1_3: 536870912,
+    SSL_OP_PRIORITIZE_CHACHA: 2097152,
+    SSL_OP_TLS_ROLLBACK_BUG: 8388608,
+    DH_CHECK_P_NOT_SAFE_PRIME: 2,
+    DH_CHECK_P_NOT_PRIME: 1,
+    DH_UNABLE_TO_CHECK_GENERATOR: 4,
+    DH_NOT_SUITABLE_GENERATOR: 8,
+    RSA_PKCS1_PADDING: 1,
+    RSA_SSLV23_PADDING: 2,
+    RSA_NO_PADDING: 3,
+    RSA_PKCS1_OAEP_PADDING: 4,
+    RSA_X931_PADDING: 5,
+    RSA_PKCS1_PSS_PADDING: 6,
+    RSA_PSS_SALTLEN_DIGEST: -1,
+    RSA_PSS_SALTLEN_MAX_SIGN: -2,
+    RSA_PSS_SALTLEN_AUTO: -2,
+    defaultCoreCipherList: defaultCipherListValue,
+    TLS1_VERSION: 769,
+    TLS1_1_VERSION: 770,
+    TLS1_2_VERSION: 771,
+    TLS1_3_VERSION: 772,
+    POINT_CONVERSION_COMPRESSED: 2,
+    POINT_CONVERSION_UNCOMPRESSED: 4,
+    POINT_CONVERSION_HYBRID: 6,
+    defaultCipherList: defaultCipherListValue,
+  });
+
 export default {
   Hash,
   Hmac,
@@ -959,5 +1651,18 @@ export default {
   hash,
   randomBytes,
   randomUUID,
+  randomInt,
+  randomFill,
+  randomFillSync,
+  getRandomValues,
+  timingSafeEqual,
   pbkdf2,
+  pbkdf2Sync,
+  scrypt,
+  scryptSync,
+  hkdf,
+  hkdfSync,
+  getHashes,
+  getCiphers,
+  constants,
 };

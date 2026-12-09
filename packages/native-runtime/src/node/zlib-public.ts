@@ -17,6 +17,9 @@ import { codes, constants } from "./zlib-constants.ts";
 import {
   closeCodec,
   codecChunks,
+  codecStepSync,
+  codecStreamAsync,
+  oneShotAsync,
   oneShotClassic,
   oneShotDefault,
   oneShotModern,
@@ -80,6 +83,11 @@ function zlibError(
   errno: number,
 ): Error & { errno: number; code: string } {
   return Object.assign(new Error(message), { errno, code });
+}
+function workerZlibError(code: string, errno: number, message: string): Error {
+  if (code === "ERR_BUFFER_TOO_LARGE")
+    return Object.assign(new RangeError(message), { code });
+  return zlibError(message, code, errno);
 }
 function option(
   value: unknown,
@@ -307,11 +315,13 @@ export class ZlibBase extends Transform {
   readonly #finish: number;
   readonly #dictionary: Buffer | undefined;
   readonly #actions = new Map<unknown, Operation>();
-  readonly #flags = new Uint8Array(8);
+  readonly #flags = new Uint8Array(16);
   readonly #flagsView = new DataView(this.#flags.buffer);
   #storage: unknown = undefined;
   #state = 0;
   #open = false;
+  #inFlight = false;
+  #pendingDispose = false;
   #ended = false;
   #gzip: boolean | undefined = undefined;
   #level: number;
@@ -376,6 +386,11 @@ export class ZlibBase extends Transform {
 
   #dispose(): void {
     if (!this.#open) return;
+    if (this.#inFlight) {
+      this.#pendingDispose = true;
+      return;
+    }
+    this.#pendingDispose = false;
     this.#open = false;
     closeCodec(this.#mode, this.#state, this.#storage);
     this.#storage = undefined;
@@ -388,14 +403,7 @@ export class ZlibBase extends Transform {
         "ERR_STREAM_DESTROYED",
       );
   }
-  #process(
-    input: Buffer,
-    operation: number,
-    complete: boolean,
-    level: number,
-    strategy: number,
-    limit: number,
-  ): Buffer {
+  #prepareInput(input: Buffer): boolean {
     this.#assertOpen();
     const mode = this.#mode;
     if (this.#gzip === undefined && input.length !== 0)
@@ -412,9 +420,21 @@ export class ZlibBase extends Transform {
             "Z_DATA_ERROR",
             -3,
           );
-        return empty();
+        return false;
       }
     }
+    return true;
+  }
+  #process(
+    input: Buffer,
+    operation: number,
+    complete: boolean,
+    level: number,
+    strategy: number,
+    limit: number,
+  ): Buffer {
+    if (!this.#prepareInput(input)) return empty();
+    const mode = this.#mode;
     const output = codecChunks(
       mode,
       this.#state,
@@ -448,6 +468,166 @@ export class ZlibBase extends Transform {
       throw new Error("Invalid native compression result");
     return output;
   }
+  #processChunkedSync(
+    input: Buffer,
+    operation: number,
+    complete: boolean,
+    level: number,
+    strategy: number,
+    limit: number,
+  ): void {
+    if (!this.#prepareInput(input)) return;
+    const mode = this.#mode;
+    let consumed = 0;
+    let totalProduced = 0;
+    let ended = false;
+    for (;;) {
+      const remaining = input.length - consumed;
+      const piece = codecStepSync(
+        mode,
+        this.#state,
+        this.#storage,
+        input,
+        consumed,
+        remaining,
+        operation,
+        this.#chunkSize,
+        limit - totalProduced,
+        this.#flags,
+        this.#dictionary,
+        level,
+        strategy,
+        this.#gzip === true,
+      );
+      const used = this.#flagsView.getUint32(0, true);
+      const produced = this.#flagsView.getUint32(4, true);
+      ended = this.#flagsView.getUint32(8, true) !== 0;
+      const more = this.#flagsView.getUint32(12, true) !== 0;
+      consumed += used;
+      totalProduced += produced;
+      if (totalProduced > limit)
+        throw Object.assign(
+          new RangeError(
+            "Cannot create a Buffer larger than " + String(limit) + " bytes",
+          ),
+          { code: "ERR_BUFFER_TOO_LARGE" },
+        );
+      if (produced > 0 && Buffer.isBuffer(piece)) this.push(piece);
+      if (
+        ended ||
+        (!more && consumed === input.length) ||
+        (used === 0 && produced === 0)
+      )
+        break;
+    }
+    this.bytesWritten += consumed;
+    this.#ended = ended;
+    if (
+      this.#ended &&
+      consumed < input.length &&
+      this.#options.rejectGarbageAfterEnd === true
+    )
+      throw zlibError(
+        "Trailing garbage after compressed stream",
+        "Z_DATA_ERROR",
+        -3,
+      );
+    if (complete && !this.#ended && operation === (mode <= 7 ? 4 : 2))
+      throw zlibError("unexpected end of file", "Z_BUF_ERROR", -5);
+  }
+  #processStreamAsync(
+    input: Buffer,
+    operation: number,
+    complete: boolean,
+    level: number,
+    strategy: number,
+    limit: number,
+    done: TransformCallback,
+  ): void {
+    try {
+      if (!this.#prepareInput(input)) {
+        done();
+        return;
+      }
+    } catch (error) {
+      done(errorValue(error));
+      return;
+    }
+    const mode = this.#mode;
+    this.#inFlight = true;
+    const submitted = codecStreamAsync(
+      mode,
+      this.#state,
+      this.#storage,
+      input,
+      operation,
+      this.#chunkSize,
+      limit,
+      this.#dictionary,
+      level,
+      strategy,
+      this.#gzip === true,
+      (piece: unknown): void => {
+        if (!this.#pendingDispose && Buffer.isBuffer(piece) && piece.length > 0)
+          this.push(piece);
+      },
+      (
+        errCode: string,
+        errErrno: number,
+        errMsg: string,
+        consumed: number,
+        ended: boolean,
+      ): void => {
+        this.#inFlight = false;
+        if (this.#pendingDispose) {
+          this.#dispose();
+          done();
+          return;
+        }
+        if (errCode.length > 0) {
+          done(workerZlibError(errCode, errErrno, errMsg));
+          return;
+        }
+        this.bytesWritten += consumed;
+        this.#ended = ended;
+        if (
+          this.#ended &&
+          consumed < input.length &&
+          this.#options.rejectGarbageAfterEnd === true
+        ) {
+          done(
+            zlibError(
+              "Trailing garbage after compressed stream",
+              "Z_DATA_ERROR",
+              -3,
+            ),
+          );
+          return;
+        }
+        if (complete && !this.#ended && operation === (mode <= 7 ? 4 : 2)) {
+          done(zlibError("unexpected end of file", "Z_BUF_ERROR", -5));
+          return;
+        }
+        done();
+      },
+    );
+    if (!submitted) {
+      this.#inFlight = false;
+      try {
+        this.#processChunkedSync(
+          input,
+          operation,
+          complete,
+          level,
+          strategy,
+          limit,
+        );
+        done();
+      } catch (error) {
+        done(errorValue(error));
+      }
+    }
+  }
   _processSync(input: Buffer): Buffer {
     try {
       return this.#process(
@@ -462,6 +642,67 @@ export class ZlibBase extends Transform {
       this.#dispose();
     }
   }
+  _processOneShotAsync(input: Buffer, info: boolean, done: Function): void {
+    const mode = this.#mode;
+    const finish = this.#finish;
+    const limit = this.#limit;
+    const rejectGarbage = this.#options.rejectGarbageAfterEnd === true;
+    this.#inFlight = true;
+    const submitted = oneShotAsync(
+      mode,
+      this.#state,
+      this.#storage,
+      input,
+      0,
+      this.#level,
+      8,
+      this.#strategy,
+      finish,
+      this.#chunkSize,
+      limit,
+      this.#dictionary,
+      rejectGarbage,
+      true,
+      (
+        errCode: string,
+        errErrno: number,
+        errMsg: string,
+        out: unknown,
+        consumed: number,
+      ): void => {
+        this.#inFlight = false;
+        this.bytesWritten += consumed;
+        this.#dispose();
+        if (errCode.length > 0) {
+          Reflect.apply(done, undefined, [
+            workerZlibError(errCode, errErrno, errMsg),
+          ]);
+          return;
+        }
+        const buffer = checkBufferResult(out);
+        Reflect.apply(done, undefined, [
+          null,
+          info ? { buffer, engine: this } : buffer,
+        ]);
+      },
+    );
+    if (!submitted) {
+      this.#inFlight = false;
+      turn(() => {
+        let buffer: Buffer;
+        try {
+          buffer = this._processSync(input);
+        } catch (error) {
+          Reflect.apply(done, undefined, [errorValue(error)]);
+          return;
+        }
+        Reflect.apply(done, undefined, [
+          null,
+          info ? { buffer, engine: this } : buffer,
+        ]);
+      });
+    }
+  }
   override _transform(
     chunk: unknown,
     _encoding: string,
@@ -469,37 +710,33 @@ export class ZlibBase extends Transform {
   ): void {
     const action = this.#actions.get(chunk);
     if (action !== undefined) this.#actions.delete(chunk);
+    let input: Buffer;
     try {
-      const input = bytes(chunk);
-      const output = this.#process(
-        input,
-        action?.action ?? this.#flush,
-        false,
-        action?.level ?? this.#level,
-        action?.strategy ?? this.#strategy,
-        maxLength,
-      );
-      done(undefined, output);
+      input = bytes(chunk);
     } catch (error) {
       done(errorValue(error));
+      return;
     }
+    this.#processStreamAsync(
+      input,
+      action?.action ?? this.#flush,
+      false,
+      action?.level ?? this.#level,
+      action?.strategy ?? this.#strategy,
+      maxLength,
+      done,
+    );
   }
   override _flush(done: TransformCallback): void {
-    try {
-      done(
-        undefined,
-        this.#process(
-          empty(),
-          this.#finish,
-          true,
-          this.#level,
-          this.#strategy,
-          maxLength,
-        ),
-      );
-    } catch (error) {
-      done(errorValue(error));
-    }
+    this.#processStreamAsync(
+      empty(),
+      this.#finish,
+      true,
+      this.#level,
+      this.#strategy,
+      maxLength,
+      done,
+    );
   }
   override _destroy(error: Error | null, done: Completion): void {
     this.#actions.clear();
@@ -660,6 +897,14 @@ function sync(
     throw errorValue(error);
   }
 }
+function defaultWindowForMode(mode: number): number {
+  if (mode === 1) return 15;
+  if (mode === 2) return 0;
+  if (mode === 3) return 31;
+  if (mode === 4) return 16;
+  if (mode === 5 || mode === 6) return -15;
+  return 32;
+}
 function asyncCodec(
   mode: number,
   Codec: Codec,
@@ -673,6 +918,37 @@ function asyncCodec(
     throw invalidArgument("callback", "a function", done);
   if (options === null || typeof options !== "object") {
     if (!isValidInput(input)) bytes(input);
+    const submitted = oneShotAsync(
+      mode,
+      0,
+      undefined,
+      input,
+      mode <= 7 ? defaultWindowForMode(mode) : 0,
+      -1,
+      8,
+      0,
+      mode <= 7 ? 4 : 2,
+      16384,
+      maxLength,
+      undefined,
+      false,
+      false,
+      (
+        errCode: string,
+        errErrno: number,
+        errMsg: string,
+        out: unknown,
+      ): void => {
+        if (errCode.length > 0) {
+          Reflect.apply(done, undefined, [
+            workerZlibError(errCode, errErrno, errMsg),
+          ]);
+          return;
+        }
+        Reflect.apply(done, undefined, [null, checkBufferResult(out)]);
+      },
+    );
+    if (submitted) return;
     turn(() => {
       let buffer: Buffer;
       try {
@@ -693,27 +969,42 @@ function asyncCodec(
     info ||
     (mode >= 8 &&
       (resolvedOptions.params !== undefined ||
-        resolvedOptions.pledgedSrcSize !== undefined))
+        resolvedOptions.pledgedSrcSize !== undefined ||
+        resolvedOptions.dictionary !== undefined))
   ) {
     const data = bytes(input);
     const engine = new Codec(resolvedOptions);
-    turn(() => {
-      let buffer: Buffer;
-      try {
-        buffer = engine._processSync(data);
-      } catch (error) {
-        Reflect.apply(done, undefined, [errorValue(error)]);
-        return;
-      }
-      Reflect.apply(done, undefined, [
-        null,
-        info ? { buffer, engine } : buffer,
-      ]);
-    });
+    engine._processOneShotAsync(data, info, done);
     return;
   }
   if (!isValidInput(input)) bytes(input);
   const parsed = parseOptions(mode, resolvedOptions);
+  const submitted = oneShotAsync(
+    mode,
+    0,
+    undefined,
+    input,
+    parsed.window,
+    parsed.level,
+    parsed.memory,
+    parsed.strategy,
+    parsed.finish,
+    parsed.chunkSize,
+    parsed.limit,
+    parsed.dictionary,
+    parsed.rejectGarbageAfterEnd,
+    false,
+    (errCode: string, errErrno: number, errMsg: string, out: unknown): void => {
+      if (errCode.length > 0) {
+        Reflect.apply(done, undefined, [
+          workerZlibError(errCode, errErrno, errMsg),
+        ]);
+        return;
+      }
+      Reflect.apply(done, undefined, [null, checkBufferResult(out)]);
+    },
+  );
+  if (submitted) return;
   turn(() => {
     let buffer: Buffer;
     try {

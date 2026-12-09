@@ -20,6 +20,7 @@ declare module "node:crypto" {
   }
   export class Hash extends Transform<Input, Buffer> implements Digest {
     constructor(algorithm: string, options?: HashOptions);
+    copy(options?: HashOptions): Hash;
     update(data: Input, inputEncoding?: string): this;
     digest(): Buffer;
     digest(encoding: "buffer"): Buffer;
@@ -123,14 +124,100 @@ declare module "node:crypto" {
     size: number,
     callback: (error: Error | null, bytes: Buffer) => void,
   ): void;
+  export function randomFillSync<T extends ArrayBufferView | ArrayBuffer>(
+    buffer: T,
+    offset?: number,
+    size?: number,
+  ): T;
+  export function randomFill<T extends ArrayBufferView | ArrayBuffer>(
+    buffer: T,
+    callback: (error: Error | null, buf: T) => void,
+  ): void;
+  export function randomFill<T extends ArrayBufferView | ArrayBuffer>(
+    buffer: T,
+    offset: number,
+    callback: (error: Error | null, buf: T) => void,
+  ): void;
+  export function randomFill<T extends ArrayBufferView | ArrayBuffer>(
+    buffer: T,
+    offset: number,
+    size: number,
+    callback: (error: Error | null, buf: T) => void,
+  ): void;
+  export function randomInt(max: number): number;
+  export function randomInt(min: number, max: number): number;
+  export function randomInt(
+    max: number,
+    callback: (error: Error | null, value: number) => void,
+  ): void;
+  export function randomInt(
+    min: number,
+    max: number,
+    callback: (error: Error | null, value: number) => void,
+  ): void;
+  export function getRandomValues<T extends ArrayBufferView>(typedArray: T): T;
+  export function timingSafeEqual(a: Bytes, b: Bytes): boolean;
+  export function pbkdf2Sync(
+    password: Bytes,
+    salt: Bytes,
+    iterations: number,
+    keylen: number,
+    digest: string,
+  ): Buffer;
   export function pbkdf2(
-    password: string | ArrayBuffer | ArrayBufferView,
-    salt: string | ArrayBuffer | ArrayBufferView,
+    password: Bytes,
+    salt: Bytes,
     iterations: number,
     keylen: number,
     digest: string,
     callback: (error: Error | null, bytes: Buffer) => void,
   ): void;
+  export interface ScryptOptions {
+    cost?: number;
+    blockSize?: number;
+    parallelization?: number;
+    N?: number;
+    r?: number;
+    p?: number;
+    maxmem?: number;
+  }
+  export function scryptSync(
+    password: Bytes,
+    salt: Bytes,
+    keylen: number,
+    options?: ScryptOptions,
+  ): Buffer;
+  export function scrypt(
+    password: Bytes,
+    salt: Bytes,
+    keylen: number,
+    callback: (error: Error | null, derivedKey: Buffer) => void,
+  ): void;
+  export function scrypt(
+    password: Bytes,
+    salt: Bytes,
+    keylen: number,
+    options: ScryptOptions,
+    callback: (error: Error | null, derivedKey: Buffer) => void,
+  ): void;
+  export function hkdfSync(
+    digest: string,
+    ikm: Bytes,
+    salt: Bytes,
+    info: Bytes,
+    keylen: number,
+  ): ArrayBuffer;
+  export function hkdf(
+    digest: string,
+    ikm: Bytes,
+    salt: Bytes,
+    info: Bytes,
+    keylen: number,
+    callback: (error: Error | null, derivedKey: ArrayBuffer) => void,
+  ): void;
+  export function getHashes(): string[];
+  export function getCiphers(): string[];
+  export const constants: Readonly<Record<string, number | string>>;
   export function hash(
     algorithm: string,
     data: string | ArrayBufferView,
@@ -138,12 +225,14 @@ declare module "node:crypto" {
   export function hash(
     algorithm: string,
     data: string | ArrayBufferView,
-    outputEncoding: "buffer" | { outputEncoding: "buffer" },
+    outputEncoding:
+      "buffer" | { outputEncoding: "buffer"; outputLength?: number },
   ): Buffer;
   export function hash(
     algorithm: string,
     data: string | ArrayBufferView,
-    outputEncoding?: string | { outputEncoding?: string },
+    outputEncoding?:
+      string | { outputEncoding?: string; outputLength?: number },
   ): string | Buffer;
   export function randomUUID(options?: {
     disableEntropyCache?: boolean;
@@ -162,7 +251,20 @@ declare module "node:crypto" {
     createHash: typeof createHash;
     createHmac: typeof createHmac;
     randomBytes: typeof randomBytes;
+    randomFill: typeof randomFill;
+    randomFillSync: typeof randomFillSync;
+    randomInt: typeof randomInt;
+    getRandomValues: typeof getRandomValues;
+    timingSafeEqual: typeof timingSafeEqual;
     pbkdf2: typeof pbkdf2;
+    pbkdf2Sync: typeof pbkdf2Sync;
+    scrypt: typeof scrypt;
+    scryptSync: typeof scryptSync;
+    hkdf: typeof hkdf;
+    hkdfSync: typeof hkdfSync;
+    getHashes: typeof getHashes;
+    getCiphers: typeof getCiphers;
+    constants: typeof constants;
     hash: typeof hash;
     randomUUID: typeof randomUUID;
   };
