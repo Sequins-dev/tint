@@ -8,6 +8,7 @@ import { IncomingMessage } from "./http-message.ts";
 import { Blob } from "./web-fetch.ts";
 import {
   CloseEvent,
+  ErrorEvent,
   EventHandler,
   MessageEvent,
 } from "./web-network-events.ts";
@@ -22,6 +23,25 @@ type Payload = string | Blob | ArrayBuffer | ArrayBufferView;
 
 function view(bytes: Uint8Array): DataView {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+function copyArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+class WebSocketProtocolError extends Error {
+  readonly closeCode: number;
+  constructor(message: string, closeCode: number) {
+    super(message);
+    this.closeCode = closeCode;
+  }
+}
+function decodeUtf8OrThrow(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new WebSocketProtocolError("Invalid UTF-8 in WebSocket frame", 1007);
+  }
 }
 function secureBytes(size: number): Buffer {
   const result = randomBytes(size);
@@ -173,9 +193,7 @@ export class WebSocket extends EventTarget {
     if (url.protocol === "https:") url.protocol = "wss:";
     if (
       (url.protocol !== "ws:" && url.protocol !== "wss:") ||
-      url.href.includes("#") ||
-      url.username !== "" ||
-      url.password !== ""
+      url.href.includes("#")
     )
       throw new DOMException("Invalid WebSocket URL", "SyntaxError");
     const names =
@@ -203,6 +221,7 @@ export class WebSocket extends EventTarget {
       connection: "Upgrade",
       "sec-websocket-key": key,
       "sec-websocket-version": "13",
+      "user-agent": "node",
     };
     if (names.length !== 0)
       headers["sec-websocket-protocol"] = names.join(", ");
@@ -211,10 +230,22 @@ export class WebSocket extends EventTarget {
       signal: this.#abort.signal,
       agent: false,
     });
-    request.on("error", () => this.#fail());
+    request.on("error", (err) =>
+      this.#fail(
+        err instanceof Error ? err.message : "WebSocket connection failed",
+        undefined,
+        err,
+      ),
+    );
     request.on("response", (response) => {
+      const status =
+        response instanceof IncomingMessage ? response.statusCode : undefined;
       if (response instanceof IncomingMessage) response.destroy();
-      this.#fail();
+      this.#fail(
+        status === undefined
+          ? "Unexpected server response"
+          : "Unexpected server response: " + String(status),
+      );
     });
     request.on("upgrade", (response, transport, rest) => {
       if (
@@ -230,7 +261,13 @@ export class WebSocket extends EventTarget {
       const fields = response.headers;
       const selected = fields["sec-websocket-protocol"];
       this.#socket = socket;
-      socket.on("error", () => this.#fail());
+      socket.on("error", (err) =>
+        this.#fail(
+          err instanceof Error ? err.message : "WebSocket socket error",
+          undefined,
+          err,
+        ),
+      );
       socket.on("close", () => this.#closed());
       if (
         this.#state !== this.CONNECTING ||
@@ -256,7 +293,7 @@ export class WebSocket extends EventTarget {
       this.#state = this.OPEN;
       this.dispatchEvent(new Event("open"));
       if (head.byteLength !== 0) this.#receive(head);
-      socket.resume();
+      if (this.#socket !== null) socket.resume();
     });
     request.end();
   }
@@ -400,23 +437,71 @@ export class WebSocket extends EventTarget {
       if (this.#closeReceived) this.#socket?.end();
     });
   }
-  #fail(): void {
-    if (this.#state === this.CLOSED) return;
-    this.#state = this.CLOSING;
-    this.dispatchEvent(new Event("error"));
-    this.#socket?.destroy();
-    this.#closed();
-  }
-  #closed(): void {
-    if (this.#state === this.CLOSED) return;
-    this.#state = this.CLOSED;
-    if (this.#closingTimer !== null) clearTimeout(this.#closingTimer);
-    this.#socket = null;
+  #clearState(): void {
+    if (this.#closingTimer !== null) {
+      clearTimeout(this.#closingTimer);
+      this.#closingTimer = null;
+    }
     this.#chunks.length = 0;
     this.#chunkHead = 0;
     this.#chunkOffset = 0;
     this.#bufferedBytes = 0;
     this.#fragments.length = 0;
+  }
+  #fail(message?: string, closeFrameCode?: number, cause?: unknown): void {
+    if (this.#state === this.CLOSED) return;
+    const sock = this.#socket;
+    this.#socket = null;
+    const sendClose =
+      closeFrameCode !== undefined &&
+      this.#state === this.OPEN &&
+      !this.#closeSent &&
+      sock !== null;
+    if (sock !== null) {
+      sock.removeAllListeners("data");
+      sock.removeAllListeners("close");
+      sock.removeAllListeners("error");
+      sock.on("error", () => {});
+      if (sendClose) {
+        this.#closeSent = true;
+        const payload = new Uint8Array(2);
+        payload[0] = (closeFrameCode >>> 8) & 255;
+        payload[1] = closeFrameCode & 255;
+        sock.end(maskedFrame(8, payload), () => {
+          if (!sock.destroyed) sock.destroy();
+        });
+      } else {
+        sock.destroy();
+      }
+    }
+    this.#state = this.CLOSED;
+    this.#code = 1006;
+    this.#reason = "";
+    this.#closeReceived = false;
+    this.#clearState();
+    this.dispatchEvent(
+      new ErrorEvent("error", {
+        message: message ?? "WebSocket error",
+        error: cause ?? null,
+      }),
+    );
+    this.dispatchEvent(
+      new CloseEvent("close", {
+        code: 1006,
+        reason: "",
+        wasClean: false,
+      }),
+    );
+  }
+  #closed(): void {
+    if (this.#state === this.CLOSED) return;
+    if (!this.#closeReceived) {
+      this.#fail("WebSocket connection closed abnormally");
+      return;
+    }
+    this.#state = this.CLOSED;
+    this.#socket = null;
+    this.#clearState();
     this.dispatchEvent(
       new CloseEvent("close", {
         code: this.#code,
@@ -503,7 +588,7 @@ export class WebSocket extends EventTarget {
       this.#consume(length);
       return { data: slice, owned };
     }
-    const out = Buffer.allocUnsafe(length);
+    const out = new Uint8Array(length);
     let copied = 0;
     this.#bufferedBytes -= length;
     while (copied < length && this.#chunkHead < this.#chunks.length) {
@@ -554,16 +639,17 @@ export class WebSocket extends EventTarget {
         const opcode = first & 15;
         const final = (first & 128) !== 0;
         if ((first & 112) !== 0 || (second & 128) !== 0)
-          throw new Error("Invalid WebSocket frame");
+          throw new WebSocketProtocolError("Invalid WebSocket frame", 1002);
         let length = second & 127;
         let offset = 2;
         if (opcode >= 8 && (!final || length > 125))
-          throw new Error("Invalid control frame");
+          throw new WebSocketProtocolError("Invalid control frame", 1002);
         if (length === 126) {
           if (this.#bufferedBytes < 4) return;
           const hdr = this.#peekHeader(4);
           length = ((hdr[2] ?? 0) << 8) | (hdr[3] ?? 0);
-          if (length < 126) throw new Error("Invalid WebSocket length");
+          if (length < 126)
+            throw new WebSocketProtocolError("Invalid WebSocket length", 1002);
           offset = 4;
         } else if (length === 127) {
           if (this.#bufferedBytes < 10) return;
@@ -574,21 +660,33 @@ export class WebSocket extends EventTarget {
             (hdr[4] ?? 0) !== 0 ||
             (hdr[5] ?? 0) !== 0
           )
-            throw new Error("WebSocket payload too large");
+            throw new WebSocketProtocolError(
+              "WebSocket payload too large",
+              1009,
+            );
           length =
             (((hdr[6] ?? 0) << 24) >>> 0) +
             (((hdr[7] ?? 0) << 16) | ((hdr[8] ?? 0) << 8) | (hdr[9] ?? 0));
-          if (length < 65536) throw new Error("Invalid WebSocket length");
+          if (length < 65536)
+            throw new WebSocketProtocolError("Invalid WebSocket length", 1002);
           offset = 10;
         }
-        if (length > maxPayload) throw new Error("WebSocket payload too large");
+        if (length > maxPayload)
+          throw new WebSocketProtocolError("WebSocket payload too large", 1009);
         if (this.#bufferedBytes < offset + length) return;
         this.#consume(offset);
         const { data: payload, owned } = this.#takePayload(length);
         this.#frame(opcode, final, payload, owned);
       }
-    } catch {
-      this.#fail();
+    } catch (error) {
+      if (error instanceof WebSocketProtocolError)
+        this.#fail(error.message, error.closeCode, error);
+      else
+        this.#fail(
+          error instanceof Error ? error.message : "WebSocket protocol error",
+          1002,
+          error,
+        );
     }
   }
   #frame(
@@ -598,13 +696,13 @@ export class WebSocket extends EventTarget {
     owned: boolean,
   ): void {
     if (opcode === 8) {
-      if (payload.length === 1) throw new Error("Invalid close payload");
+      if (payload.length === 1)
+        throw new WebSocketProtocolError("Invalid close payload", 1002);
       const code = payload.length === 0 ? 1005 : view(payload).getUint16(0);
       if (payload.length > 0 && !closeCode(code))
-        throw new Error("Invalid close status");
-      this.#reason = new TextDecoder("utf-8", { fatal: true }).decode(
-        payload.subarray(2),
-      );
+        throw new WebSocketProtocolError("Invalid close status", 1002);
+      this.#reason =
+        payload.length > 2 ? decodeUtf8OrThrow(payload.subarray(2)) : "";
       this.#code = code;
       this.#closeReceived = true;
       this.#state = this.CLOSING;
@@ -618,19 +716,19 @@ export class WebSocket extends EventTarget {
     }
     if (opcode === 10) return;
     if (![0, 1, 2].includes(opcode) || (opcode === 0) !== (this.#opcode !== 0))
-      throw new Error("Invalid WebSocket fragmentation");
+      throw new WebSocketProtocolError("Invalid WebSocket fragmentation", 1002);
     if (this.#state !== this.OPEN) return;
     if (opcode !== 0) this.#opcode = opcode;
     this.#length += payload.length;
     if (this.#length > maxPayload)
-      throw new Error("WebSocket message too large");
+      throw new WebSocketProtocolError("WebSocket message too large", 1009);
     if (final && this.#fragments.length === 0) {
       const kind = this.#opcode;
       this.#opcode = 0;
       this.#length = 0;
       const data =
         kind === 1
-          ? new TextDecoder("utf-8", { fatal: true }).decode(payload)
+          ? decodeUtf8OrThrow(payload)
           : this.#binaryType === "blob"
             ? new Blob([payload])
             : owned &&
@@ -638,7 +736,7 @@ export class WebSocket extends EventTarget {
                 payload.byteOffset === 0 &&
                 payload.byteLength === payload.buffer.byteLength
               ? payload.buffer
-              : payload.slice().buffer;
+              : copyArrayBuffer(payload);
       this.dispatchEvent(
         new MessageEvent("message", { data, origin: this.#origin }),
       );
@@ -654,14 +752,14 @@ export class WebSocket extends EventTarget {
     this.#fragments = [];
     const data =
       kind === 1
-        ? new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+        ? decodeUtf8OrThrow(bytes)
         : this.#binaryType === "blob"
           ? new Blob([bytes])
           : bytes.buffer instanceof ArrayBuffer &&
               bytes.byteOffset === 0 &&
               bytes.byteLength === bytes.buffer.byteLength
             ? bytes.buffer
-            : bytes.slice().buffer;
+            : copyArrayBuffer(bytes);
     this.dispatchEvent(
       new MessageEvent("message", { data, origin: this.#origin }),
     );

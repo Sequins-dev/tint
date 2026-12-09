@@ -2100,30 +2100,208 @@ import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { Buffer } from "node:buffer";
+
+function makeServerFrame(opcode: number, payload: Uint8Array, fin: boolean = true, masked: boolean = false): Buffer {
+  const len = payload.length;
+  const head: number[] = [(fin ? 128 : 0) | opcode];
+  const maskFlag = masked ? 128 : 0;
+  if (len < 126) head.push(maskFlag | len);
+  else if (len < 65536) head.push(maskFlag | 126, (len >>> 8) & 255, len & 255);
+  else head.push(maskFlag | 127, 0, 0, 0, 0, (len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255);
+  const mask = [1, 2, 3, 4];
+  if (masked) for (const b of mask) head.push(b);
+  const body = Buffer.from(payload);
+  if (masked) for (let i = 0; i < body.length; i++) body[i] = (body[i] ?? 0) ^ (mask[i & 3] ?? 0);
+  return Buffer.concat([Buffer.from(head), body]);
+}
+
+function makeClosePayload(code: number, reason: string = ""): Buffer {
+  const text = Buffer.from(reason);
+  const out = Buffer.alloc(2 + text.length);
+  out.writeUInt16BE(code, 0);
+  text.copy(out, 2);
+  return out;
+}
+
+function parseClientFrames(chunks: Buffer[]): { op: number; data: Buffer }[] {
+  let buf = Buffer.concat(chunks);
+  const frames: { op: number; data: Buffer }[] = [];
+  for (;;) {
+    if (buf.length < 2) break;
+    const op = (buf[0] ?? 0) & 15;
+    const masked = ((buf[1] ?? 0) & 128) !== 0;
+    let len = (buf[1] ?? 0) & 127;
+    let off = 2;
+    if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); off = 4; }
+    else if (len === 127) { if (buf.length < 10) break; len = buf.readUInt32BE(6); off = 10; }
+    const total = off + (masked ? 4 : 0) + len;
+    if (buf.length < total) break;
+    const mask = masked ? buf.subarray(off, off + 4) : null;
+    const data = Buffer.from(buf.subarray(off + (masked ? 4 : 0), total));
+    if (mask) for (let i = 0; i < data.length; i++) data[i] = (data[i] ?? 0) ^ (mask[i & 3] ?? 0);
+    frames.push({ op, data });
+    buf = buf.subarray(total);
+  }
+  return frames;
+}
+
 export async function run(): Promise<number> {
-  const server = createServer();
+  // 1. Constructor URL validation: accept credentials, reject fragments and non-ws schemes.
+  {
+    const cred = new globalThis.WebSocket("ws://u:p@127.0.0.1:1/");
+    if (cred.url !== "ws://u:p@127.0.0.1:1/") return 1;
+    cred.onerror = () => {};
+    cred.close();
+    let fragRejected = false;
+    try { new globalThis.WebSocket("ws://127.0.0.1:1/a#frag"); } catch (e) { fragRejected = (e as Error).name === "SyntaxError"; }
+    if (!fragRejected) return 2;
+    let ftpRejected = false;
+    try { new globalThis.WebSocket("ftp://127.0.0.1:1/"); } catch (e) { ftpRejected = (e as Error).name === "SyntaxError"; }
+    if (!ftpRejected) return 3;
+  }
+
+  const receivedByPath = new Map<string, Buffer[]>();
+  const sockets = new Set<{ destroy(): void }>();
+  let handshakeUa: string = "";
+  const server = createServer((_req, res) => {
+    res.writeHead(403);
+    res.end("forbidden");
+  });
   server.on("upgrade", (req, socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    const path = req.url ?? "/";
+    if (path === "/reject-403") {
+      socket.end("HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n");
+      return;
+    }
     const key = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-    socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + key + "\\r\\n\\r\\n");
-    socket.write(Buffer.from([0x81, 2, 104, 105]));
-    socket.on("data", bytes => {
-      if ((bytes[0] & 15) === 8) socket.end(Buffer.from([0x88, 2, 3, 232]));
-    });
+    let response = "HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + key + "\\r\\n";
+    if (path === "/proto-mismatch") response += "Sec-WebSocket-Protocol: other\\r\\n";
+    socket.write(response + "\\r\\n");
+    const chunks: Buffer[] = [];
+    receivedByPath.set(path, chunks);
+    socket.on("data", (bytes: Buffer) => chunks.push(Buffer.from(bytes)));
+    socket.on("error", () => {});
+
+    if (path === "/binary-sizes") {
+      handshakeUa = String(req.headers["user-agent"] ?? "");
+      // Coalesce multiple small and boundary-sized binary frames into ONE TCP write
+      // so payloads share a backing read chunk with headers and neighboring frames.
+      const sizes = [0, 1, 3, 125, 126, 65535, 65536];
+      const frames: Buffer[] = [
+        makeServerFrame(1, Buffer.from("hel"), false),
+        makeServerFrame(9, Buffer.from("PP"), true),
+        makeServerFrame(0, Buffer.from("lo"), true),
+      ];
+      for (let s = 0; s < sizes.length; s++) {
+        const size = sizes[s] ?? 0;
+        const payload = Buffer.alloc(size);
+        for (let i = 0; i < size; i++) payload[i] = ((s + 1) * 31 + i) & 255;
+        frames.push(makeServerFrame(2, payload, true));
+      }
+      // Also send a 2-fragment binary message [0xaa, 0xbb, 0xcc, 0xdd].
+      frames.push(makeServerFrame(2, Buffer.from([0xaa, 0xbb]), false));
+      frames.push(makeServerFrame(0, Buffer.from([0xcc, 0xdd]), true));
+      frames.push(makeServerFrame(8, makeClosePayload(1000, "done"), true));
+      socket.end(Buffer.concat(frames));
+    } else if (path === "/abrupt") {
+      setTimeout(() => socket.destroy(), 20);
+    } else if (path === "/masked") {
+      socket.write(makeServerFrame(1, Buffer.from("x"), true, true));
+    } else if (path === "/bad-utf8") {
+      socket.write(makeServerFrame(1, Buffer.from([0xff, 0xfe]), true, false));
+    }
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const endpoint = "ws://127.0.0.1:" + server.address().port;
-  const socket = new globalThis.WebSocket(endpoint);
-  let greeting: string = "";
-  socket.onmessage = event => {
-    greeting = String(event.data);
-    socket.close(1000);
-  };
-  const closed: CloseEvent = await new Promise(resolve => { socket.onclose = resolve; });
-  const stopped = once(server, "close");
-  server.close();
-  await stopped;
-  return greeting === "hi" && closed.code === 1000 && closed.wasClean ? 42 : 1;
+  const base = "ws://127.0.0.1:" + server.address().port;
+
+  try {
+    // 2. Binary arraybuffer exact byteLength & content across coalesced frames + fragmented text/binary.
+    {
+      const ws = new globalThis.WebSocket(base + "/binary-sizes");
+      ws.binaryType = "arraybuffer";
+      const received: (string | ArrayBuffer)[] = [];
+      const closed: CloseEvent = await new Promise((resolve) => {
+        ws.onmessage = (event) => {
+          received.push(event.data as string | ArrayBuffer);
+        };
+        ws.onclose = resolve;
+      });
+      if (handshakeUa !== "node") return 4;
+      if (!closed.wasClean || closed.code !== 1000 || closed.reason !== "done") return 5;
+      if (received.length !== 9) return 6;
+      if (received[0] !== "hello") return 7;
+      const sizes = [0, 1, 3, 125, 126, 65535, 65536];
+      for (let s = 0; s < sizes.length; s++) {
+        const expectedLen = sizes[s] ?? 0;
+        const ab = received[s + 1];
+        if (!(ab instanceof ArrayBuffer) || ab.byteLength !== expectedLen) return 8;
+        const view = new Uint8Array(ab);
+        for (let i = 0; i < expectedLen; i++) {
+          if (view[i] !== (((s + 1) * 31 + i) & 255)) return 9;
+        }
+        // Mutating an earlier delivered buffer must never corrupt another message.
+        if (expectedLen > 0) view[0] = 0;
+      }
+      const frag = received[8];
+      if (!(frag instanceof ArrayBuffer) || frag.byteLength !== 4) return 10;
+      const fragView = new Uint8Array(frag);
+      if (fragView[0] !== 0xaa || fragView[1] !== 0xbb || fragView[2] !== 0xcc || fragView[3] !== 0xdd) return 11;
+      await new Promise((r) => setTimeout(r, 25));
+      const clientFrames = parseClientFrames(receivedByPath.get("/binary-sizes") ?? []);
+      const pong = clientFrames.find((f) => f.op === 10);
+      if (pong === undefined || pong.data.toString() !== "PP") return 12;
+    }
+
+    // Helper for fail paths asserting ErrorEvent with readyState===3 before CloseEvent(1006, false).
+    const runFailCase = async (path: string, protocols?: string): Promise<string[]> => {
+      const ws = protocols === undefined ? new globalThis.WebSocket(base + path) : new globalThis.WebSocket(base + path, protocols);
+      const events: string[] = [];
+      await new Promise<void>((resolve) => {
+        ws.addEventListener("open", () => events.push("open:" + ws.readyState));
+        ws.addEventListener("error", (e) => events.push("error:" + e.constructor.name + ":" + ws.readyState));
+        ws.addEventListener("close", (e) => {
+          const ce = e as CloseEvent;
+          events.push("close:" + ce.code + ":" + ce.reason + ":" + ce.wasClean + ":" + ws.readyState);
+          resolve();
+        });
+      });
+      return events;
+    };
+
+    // 3. Abrupt server disconnect after open -> open, error(ErrorEvent, CLOSED), close(1006, false).
+    const abruptEvents = await runFailCase("/abrupt");
+    if (abruptEvents.join("|") !== "open:1|error:ErrorEvent:3|close:1006::false:3") return 13;
+
+    // 4. Masked frame from server -> error(ErrorEvent, CLOSED), close(1006, false), server sees 8:1002.
+    const maskedEvents = await runFailCase("/masked");
+    if (maskedEvents.join("|") !== "open:1|error:ErrorEvent:3|close:1006::false:3") return 14;
+    await new Promise((r) => setTimeout(r, 30));
+    const maskedClient = parseClientFrames(receivedByPath.get("/masked") ?? []);
+    if (maskedClient.length === 0 || maskedClient[0]?.op !== 8 || maskedClient[0].data.length < 2 || maskedClient[0].data.readUInt16BE(0) !== 1002) return 15;
+
+    // 5. Invalid UTF-8 text from server -> error(ErrorEvent, CLOSED), close(1006, false), server sees 8:1007.
+    const utf8Events = await runFailCase("/bad-utf8");
+    if (utf8Events.join("|") !== "open:1|error:ErrorEvent:3|close:1006::false:3") return 16;
+    await new Promise((r) => setTimeout(r, 30));
+    const utf8Client = parseClientFrames(receivedByPath.get("/bad-utf8") ?? []);
+    if (utf8Client.length === 0 || utf8Client[0]?.op !== 8 || utf8Client[0].data.length < 2 || utf8Client[0].data.readUInt16BE(0) !== 1007) return 17;
+
+    // 6. HTTP 403 rejection and protocol mismatch -> error(ErrorEvent, CLOSED), close(1006, false).
+    const rejectEvents = await runFailCase("/reject-403");
+    if (rejectEvents.join("|") !== "error:ErrorEvent:3|close:1006::false:3") return 18;
+    const mismatchEvents = await runFailCase("/proto-mismatch", "chat");
+    if (mismatchEvents.join("|") !== "error:ErrorEvent:3|close:1006::false:3") return 19;
+
+    return 42;
+  } finally {
+    for (const s of sockets) s.destroy();
+    const stopped = once(server, "close");
+    server.close();
+    await stopped;
+  }
 }
 `;
 
