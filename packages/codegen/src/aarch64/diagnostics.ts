@@ -1,4 +1,5 @@
 import {
+  nativeExhaustionAllocationCapacity,
   nativeGenerationalOldCapacityOffset,
   nativeGenerationalOldTopOffset,
   nativeStringLengthOffset,
@@ -148,6 +149,18 @@ export interface DiagnosticsRequest {
   readonly farAddresses?: boolean | undefined;
   readonly wideTrace?: boolean | undefined;
   readonly stackTraces: boolean;
+  /** Absolute code offsets of the program module's native typed error
+   * descriptors [TypeError, RangeError, Error, ReferenceError] (-1 if absent). */
+  readonly errorDescriptors?: readonly number[] | undefined;
+  /** Always-on allocation-free startup failure reporting (heap exhaustion and
+   * default uncaught-throw formatting when stackTraces is false). */
+  readonly failureReporter?:
+    | {
+        readonly managedBytes: number;
+        readonly allocationCapacity: number;
+        readonly includeUncaughtValue: boolean;
+      }
+    | undefined;
   readonly signposts: readonly SignpostSite[];
   readonly allocationSignposts: boolean;
   readonly jitDebug: boolean;
@@ -159,6 +172,34 @@ export interface DiagnosticsRequest {
   /** The target's interval facility: os_signpost calls (whose name and
    * format strings must lie in `__TEXT,__cstring`) or USDT probe sites. */
   readonly signpostABI?: HostSignpostFacility | undefined;
+}
+export interface FailureReporterRequest {
+  readonly base: number;
+  readonly farAddresses?: boolean | undefined;
+  readonly symbolPrefix: string;
+  readonly managedBytes: number;
+  readonly allocationCapacity: number;
+  readonly includeUncaughtValue: boolean;
+  readonly errorDescriptors?: readonly number[] | undefined;
+}
+export function emitFailureReporter(
+  request: FailureReporterRequest,
+): DiagnosticsResult {
+  return emitDiagnostics({
+    base: request.base,
+    farAddresses: request.farAddresses,
+    stackTraces: false,
+    errorDescriptors: request.errorDescriptors,
+    failureReporter: {
+      managedBytes: request.managedBytes,
+      allocationCapacity: request.allocationCapacity,
+      includeUncaughtValue: request.includeUncaughtValue,
+    },
+    signposts: [],
+    allocationSignposts: false,
+    jitDebug: false,
+    symbolPrefix: request.symbolPrefix,
+  });
 }
 export interface DiagnosticsBlock {
   /** Routine code followed by the read-only tail (C strings), padded to 16. */
@@ -673,19 +714,99 @@ export function emitDiagnostics(
         ],
       },
     });
-    emitReporter();
+    emitReporter(true);
+  }
+  const failure = request.failureReporter;
+  if (failure !== undefined) {
+    emitExhaustionReporter(failure.managedBytes, failure.allocationCapacity);
+    if (failure.includeUncaughtValue && !request.stackTraces)
+      emitReporter(false);
   }
 
-  /** trace-report: x0 = tag, x1 = payload of an uncaught value, x2 = 1 to
-   * print the "Uncaught <value>" line first. Writes to file descriptor 2 and
-   * follows the platform call ABI. It allocates nothing, so heap exhaustion
-   * and stack overflow reports still print. */
-  function emitReporter(): void {
+  /** report-exhausted: x0 = exhaustion reason (1 = heap bytes, 2 = allocation
+   * capacity). Writes a fixed allocation-free FATAL diagnostic line to fd 2. */
+  function emitExhaustionReporter(
+    managedBytes: number,
+    allocationCapacity: number,
+  ): void {
+    const start = here(),
+      frame = 32;
+    addEntry("report-exhausted", start);
+    framePush(frame);
+    emit({
+      op: "stp",
+      width: 64,
+      rt: 19,
+      rt2: 20,
+      rn: "sp",
+      offset: 16,
+      mode: "offset",
+    });
+    const heapMsg =
+      "FATAL ERROR: managed heap exhausted (limit: heap bytes, heap " +
+      String(managedBytes) +
+      " bytes, allocation capacity " +
+      String(allocationCapacity) +
+      ")\n";
+    const capacityMsg =
+      "FATAL ERROR: managed heap exhausted (limit: allocation capacity, heap " +
+      String(managedBytes) +
+      " bytes, allocation capacity " +
+      String(allocationCapacity) +
+      ")\n";
+    compareImmediate(0, nativeExhaustionAllocationCapacity);
+    jump("exhausted-capacity", "eq");
+    stringAddress(19, heapMsg);
+    imm(20, heapMsg.length);
+    jump("exhausted-write");
+    label("exhausted-capacity");
+    stringAddress(19, capacityMsg);
+    imm(20, capacityMsg.length);
+    label("exhausted-write");
+    compare(20, "zr");
+    jump("exhausted-done", "eq");
+    imm(0, 2);
+    move(1, 19);
+    move(2, 20);
+    foreign(request.symbolPrefix + "write");
+    compare(0, "zr");
+    jump("exhausted-done", "le");
+    addRegister(19, 19, 0, 0);
+    emit({
+      op: "sub-reg",
+      width: 64,
+      rd: 20,
+      rn: 20,
+      rm: 0,
+      shift: "lsl",
+      amount: 0,
+      setFlags: false,
+    });
+    jump("exhausted-write");
+    label("exhausted-done");
+    emit({
+      op: "ldp",
+      width: 64,
+      rt: 19,
+      rt2: 20,
+      rn: "sp",
+      offset: 16,
+      mode: "offset",
+    });
+    framePop(frame);
+    emit({ op: "ret", rn: 30 });
+    frameRows(start, here(), frame);
+  }
+
+  /** trace-report / report-uncaught: x0 = tag, x1 = payload of an uncaught
+   * value, x2 = 1 (when includeTrace is true) to print the "Uncaught <value>"
+   * line first. Writes to file descriptor 2 and allocates nothing. */
+  function emitReporter(includeTrace: boolean): void {
     const start = here(),
       frame = 96,
       buffer = 16,
       capacity = reportCapacity;
-    addEntry("trace-report", start);
+    addEntry(includeTrace ? "trace-report" : "report-uncaught", start);
     framePush(frame);
     for (let index = 0; index < 5; index++)
       emit({
@@ -710,11 +831,13 @@ export function emitDiagnostics(
     store(1, "sp", 8);
     add(22, "sp", buffer);
     imm(23, 0);
-    dataAddress(19, diagnosticTraceOffset);
-    tableAddress(20);
-    codeAddress(21, 0);
-    compare(2, "zr");
-    jump("report-trace", "eq");
+    if (includeTrace) {
+      dataAddress(19, diagnosticTraceOffset);
+      tableAddress(20);
+      codeAddress(21, 0);
+      compare(2, "zr");
+      jump("report-trace", "eq");
+    }
     appendText(uncaughtText);
     load(24, "sp", 0);
     load(25, "sp", 8);
@@ -728,8 +851,52 @@ export function emitDiagnostics(
     jump("report-null", "eq");
     compareImmediate(24, 0);
     jump("report-undefined", "eq");
-    appendText("<object>");
-    jump("report-value-done");
+    const errorDescriptors = request.errorDescriptors;
+    const errorNames: readonly string[] = [
+      "TypeError",
+      "RangeError",
+      "Error",
+      "ReferenceError",
+    ];
+    let hasErrorDescriptors = false;
+    if (errorDescriptors !== undefined)
+      for (let i = 0; i < errorNames.length; i++)
+        if ((errorDescriptors[i] ?? -1) >= 0) hasErrorDescriptors = true;
+    if (hasErrorDescriptors && errorDescriptors !== undefined) {
+      compareImmediate(24, 5);
+      jump("report-object", "ne");
+      compare(25, "zr");
+      jump("report-object", "eq");
+      load(9, 25, 0);
+      for (let i = 0; i < errorNames.length; i++) {
+        const target = errorDescriptors[i];
+        if (target !== undefined && target >= 0) {
+          codeAddress(10, target);
+          compare(9, 10);
+          jump("report-error-" + String(i), "eq");
+        }
+      }
+      jump("report-object");
+      for (let i = 0; i < errorNames.length; i++) {
+        const target = errorDescriptors[i],
+          name = errorNames[i];
+        if (target !== undefined && target >= 0 && name !== undefined) {
+          label("report-error-" + String(i));
+          appendText(name);
+          jump("report-error-message");
+        }
+      }
+      label("report-error-message");
+      load(25, 25, 8);
+      compare(25, "zr");
+      jump("report-value-done", "eq");
+      load32(26, 25, nativeStringLengthOffset);
+      compare(26, "zr");
+      jump("report-value-done", "eq");
+      appendText(": ");
+      jump("report-string-nonnull");
+    }
+    jump("report-object");
     label("report-null");
     appendText("null");
     jump("report-value-done");
@@ -785,6 +952,7 @@ export function emitDiagnostics(
     label("report-string");
     compare(25, "zr");
     jump("report-object", "eq");
+    label("report-string-nonnull");
     load(9, 25, 0);
     load32(26, 25, nativeStringLengthOffset);
     // A sliced string (kind flag 2) is read through its parent: x25
@@ -904,104 +1072,106 @@ export function emitDiagnostics(
     label("report-value-done");
     appendText("\n");
     call("flush");
-    label("report-trace");
-    load(24, "sp", 0);
-    load(25, "sp", 8);
-    load(9, 19, 0);
-    compare(9, 25);
-    jump("report-untraced", "ne");
-    load(9, 19, 8);
-    compare(9, 24);
-    jump("report-untraced", "ne");
-    load(25, 19, 16);
-    compare(25, "zr");
-    jump("report-untraced", "eq");
-    imm(24, 0);
-    label("report-frame");
-    compare(24, 25);
-    jump("report-done", "cs");
-    add(9, 19, 40);
-    addRegister(9, 9, 24, 4);
-    load(26, 9, 0);
-    emit({
-      op: "sub-reg",
-      width: 64,
-      rd: 26,
-      rn: 26,
-      rm: 21,
-      shift: "lsl",
-      amount: 0,
-      setFlags: false,
-    });
-    emit({
-      op: "sub-imm",
-      width: 64,
-      rd: 26,
-      rn: 26,
-      immediate: 4,
-      shift: 0,
-      setFlags: false,
-    });
-    appendText(frameText);
-    // Function: header word 2 is the count, word 5 the array offset.
-    move(3, 26);
-    load32(1, 20, 8);
-    load32(0, 20, 20);
-    addRegister(0, 0, 20, 0);
-    const rangeBytes = request.wideTrace === true ? 16 : 8;
-    imm(2, rangeBytes + 8);
-    call("find");
-    compare(0, "zr");
-    jump("report-anonymous", "eq");
-    load32(9, 0, rangeBytes);
-    load32(1, 0, rangeBytes + 4);
-    load32(10, 20, 32);
-    addRegister(9, 9, 10, 0);
-    addRegister(0, 9, 20, 0);
-    call("append-bytes");
-    jump("report-named");
-    label("report-anonymous");
-    appendText(unknownText);
-    label("report-named");
-    move(3, 26);
-    load32(1, 20, 12);
-    load32(0, 20, 24);
-    addRegister(0, 0, 20, 0);
-    imm(2, rangeBytes + 12);
-    call("find");
-    move(27, 0);
-    appendText(" (");
-    compare(27, "zr");
-    jump("report-offset", "eq");
-    load32(9, 27, rangeBytes);
-    load32(10, 20, 28);
-    addRegister(9, 10, 9, 3);
-    addRegister(9, 9, 20, 0);
-    load32(10, 9, 0);
-    load32(1, 9, 4);
-    load32(11, 20, 32);
-    addRegister(10, 10, 11, 0);
-    addRegister(0, 10, 20, 0);
-    call("append-bytes");
-    appendText(":");
-    load32(0, 27, rangeBytes + 4);
-    call("append-decimal");
-    appendText(":");
-    load32(0, 27, rangeBytes + 8);
-    call("append-decimal");
-    jump("report-located");
-    label("report-offset");
-    appendText(codeText);
-    move(0, 26);
-    call("append-hex");
-    label("report-located");
-    appendText(")\n");
-    call("flush");
-    add(24, 24, 1);
-    jump("report-frame");
-    label("report-untraced");
-    appendText(noTraceText);
-    call("flush");
+    if (includeTrace) {
+      label("report-trace");
+      load(24, "sp", 0);
+      load(25, "sp", 8);
+      load(9, 19, 0);
+      compare(9, 25);
+      jump("report-untraced", "ne");
+      load(9, 19, 8);
+      compare(9, 24);
+      jump("report-untraced", "ne");
+      load(25, 19, 16);
+      compare(25, "zr");
+      jump("report-untraced", "eq");
+      imm(24, 0);
+      label("report-frame");
+      compare(24, 25);
+      jump("report-done", "cs");
+      add(9, 19, 40);
+      addRegister(9, 9, 24, 4);
+      load(26, 9, 0);
+      emit({
+        op: "sub-reg",
+        width: 64,
+        rd: 26,
+        rn: 26,
+        rm: 21,
+        shift: "lsl",
+        amount: 0,
+        setFlags: false,
+      });
+      emit({
+        op: "sub-imm",
+        width: 64,
+        rd: 26,
+        rn: 26,
+        immediate: 4,
+        shift: 0,
+        setFlags: false,
+      });
+      appendText(frameText);
+      // Function: header word 2 is the count, word 5 the array offset.
+      move(3, 26);
+      load32(1, 20, 8);
+      load32(0, 20, 20);
+      addRegister(0, 0, 20, 0);
+      const rangeBytes = request.wideTrace === true ? 16 : 8;
+      imm(2, rangeBytes + 8);
+      call("find");
+      compare(0, "zr");
+      jump("report-anonymous", "eq");
+      load32(9, 0, rangeBytes);
+      load32(1, 0, rangeBytes + 4);
+      load32(10, 20, 32);
+      addRegister(9, 9, 10, 0);
+      addRegister(0, 9, 20, 0);
+      call("append-bytes");
+      jump("report-named");
+      label("report-anonymous");
+      appendText(unknownText);
+      label("report-named");
+      move(3, 26);
+      load32(1, 20, 12);
+      load32(0, 20, 24);
+      addRegister(0, 0, 20, 0);
+      imm(2, rangeBytes + 12);
+      call("find");
+      move(27, 0);
+      appendText(" (");
+      compare(27, "zr");
+      jump("report-offset", "eq");
+      load32(9, 27, rangeBytes);
+      load32(10, 20, 28);
+      addRegister(9, 10, 9, 3);
+      addRegister(9, 9, 20, 0);
+      load32(10, 9, 0);
+      load32(1, 9, 4);
+      load32(11, 20, 32);
+      addRegister(10, 10, 11, 0);
+      addRegister(0, 10, 20, 0);
+      call("append-bytes");
+      appendText(":");
+      load32(0, 27, rangeBytes + 4);
+      call("append-decimal");
+      appendText(":");
+      load32(0, 27, rangeBytes + 8);
+      call("append-decimal");
+      jump("report-located");
+      label("report-offset");
+      appendText(codeText);
+      move(0, 26);
+      call("append-hex");
+      label("report-located");
+      appendText(")\n");
+      call("flush");
+      add(24, 24, 1);
+      jump("report-frame");
+      label("report-untraced");
+      appendText(noTraceText);
+      call("flush");
+    }
     label("report-done");
     add("sp", "sp", buffer + capacity + 64);
     for (let index = 4; index >= 0; index--)

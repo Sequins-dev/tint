@@ -19,6 +19,15 @@ export {
   cwd,
   uptime,
   threadCpuUsage,
+  on,
+  addListener,
+  once,
+  off,
+  removeListener,
+  removeAllListeners,
+  listeners,
+  listenerCount,
+  emit,
 } from "./process.ts";
 
 function readProcessEnv(): Record<string, string | undefined> {

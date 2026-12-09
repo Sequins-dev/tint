@@ -45,7 +45,7 @@ test(
     );
     try {
       const run = runCapturingStandardError(image);
-      assert.equal(run.status, 70, run.session);
+      assert.equal(run.status, 1, run.session);
       assertTrace(run.stderr, typedStackTraceExpected);
     } finally {
       rmSync(dirname(image), { recursive: true, force: true });
@@ -53,19 +53,49 @@ test(
   },
 );
 
-test("default images report nothing for an uncaught throw", () => {
+test("default images report uncaught throws to stderr and exit 1", () => {
   const image = verifyHostedFixture(
     typedStackTraceFixture,
     "stack-traces-default-test",
   );
   try {
     const run = runCapturingStandardError(image);
+    assert.equal(run.status, 1, run.session);
+    assert.equal(run.stderr, "Uncaught boom é世😀\n");
+  } finally {
+    rmSync(dirname(image), { recursive: true, force: true });
+  }
+});
+
+test("default images report managed heap exhaustion to stderr and exit 134", () => {
+  const exhaustionFixture = `export function run(): number {
+  const kept: string[] = [];
+  let chunk = "0123456789abcdef";
+  for (let i = 0; i < 8; i++) chunk = chunk + chunk;
+  for (let i = 0; i < 100000; i++) kept.push(chunk + String(i));
+  return kept.length;
+}
+`;
+  const image = verifyHostedFixture(
+    exhaustionFixture,
+    "heap-exhaustion-default-test",
+    [],
+    [],
+    [],
+    [],
+    {
+      requireTyped: true,
+      managedBytes: 2 * 1024 * 1024,
+      allocationCapacity: 65536,
+    },
+  );
+  try {
+    const run = runCapturingStandardError(image);
+    assert.equal(run.status, 134, run.session);
     assert.equal(
-      run.status,
-      nativeFixtureTarget().arch === "x86_64" ? 1 : 70,
-      run.session,
+      run.stderr,
+      "FATAL ERROR: managed heap exhausted (limit: heap bytes, heap 2097152 bytes, allocation capacity 65536)\n",
     );
-    assert.equal(run.stderr, "");
   } finally {
     rmSync(dirname(image), { recursive: true, force: true });
   }

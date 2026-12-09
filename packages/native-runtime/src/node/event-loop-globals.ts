@@ -4,19 +4,15 @@ import {
   builtinRegisterFunction,
   callObjectValue,
   callRegisterObjectValue,
-  createArrayFromList,
   createCallableObject,
   createDataProperty,
   createObject,
-  createPrivateName,
   createRuntimeError,
   enqueueScriptJob,
   ensureRareSlots,
-  findPrivateElement,
   getProperty,
   isArrayValue,
   isCallableObject,
-  lengthOfArrayLike,
   newPromiseCapability,
   numberValue,
   registeredSymbol,
@@ -27,15 +23,12 @@ import {
   type ObjectHooks,
   type ObjectRegisterCall,
   type OrdinaryObject,
-  type PrivateElement,
-  type PrivateName,
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
 import type {
   EventLoop,
   EventLoopHandle,
   EventLoopImmediateRecord,
-  EventLoopTimerRecord,
 } from "../event-loop.ts";
 import type { ReactorEventLoop } from "../event-loop-reactor.ts";
 import { installNodeScheduling } from "./scheduling.ts";
@@ -61,6 +54,60 @@ const timerTagMin = -8388607;
 const timerTagOverflow = -8388608;
 const timerFlagMask = 255;
 
+const slabShift = 8;
+const slabSize = 256;
+const slabMask = 255;
+
+interface TimerSlab {
+  readonly id: Float64Array;
+  readonly flags: Uint8Array;
+  readonly delay: Float64Array;
+  readonly timer: Int32Array;
+  readonly fn: (ScriptObject | undefined)[];
+  readonly handle: (ScriptObject | undefined)[];
+  args: (readonly unknown[] | undefined)[] | undefined;
+  ctx: (AsyncContextCell | undefined)[] | undefined;
+  immediate: (EventLoopImmediateRecord | undefined)[] | undefined;
+}
+
+function createSlab(): TimerSlab {
+  const fn: (ScriptObject | undefined)[] = [];
+  const handle: (ScriptObject | undefined)[] = [];
+  for (let i = 0; i < slabSize; i++) {
+    fn.push(undefined);
+    handle.push(undefined);
+  }
+  return {
+    id: new Float64Array(slabSize),
+    flags: new Uint8Array(slabSize),
+    delay: new Float64Array(slabSize),
+    timer: new Int32Array(slabSize),
+    fn,
+    handle,
+    args: undefined,
+    ctx: undefined,
+    immediate: undefined,
+  };
+}
+
+function createSlabArgs(): (readonly unknown[] | undefined)[] {
+  const arr: (readonly unknown[] | undefined)[] = [];
+  for (let i = 0; i < slabSize; i++) arr.push(undefined);
+  return arr;
+}
+
+function createSlabCtx(): (AsyncContextCell | undefined)[] {
+  const arr: (AsyncContextCell | undefined)[] = [];
+  for (let i = 0; i < slabSize; i++) arr.push(undefined);
+  return arr;
+}
+
+function createSlabImmediate(): (EventLoopImmediateRecord | undefined)[] {
+  const arr: (EventLoopImmediateRecord | undefined)[] = [];
+  for (let i = 0; i < slabSize; i++) arr.push(undefined);
+  return arr;
+}
+
 /** Install the Node scheduling surface in the owning realm. Managed timer
  * wrappers never leave the isolate, even when the loop has an inbox. */
 export function installNodeEventLoopGlobals(
@@ -73,24 +120,15 @@ export function installNodeEventLoopGlobals(
   // Slot 0 is unused so active slots are always positive integers (> 0).
   // Closed or fired handles store -publicId in `internalTimerId` so `+handle`
   // remains stable without keeping a slot or map entry alive.
-  const slotId: number[] = [0];
-  const slotFlags: number[] = [0];
-  const slotDelay: number[] = [0];
-  const slotFn: (ScriptObject | undefined)[] = [undefined];
-  const slotArgs: (readonly unknown[])[] = [emptyArgs];
-  const slotCtx: (AsyncContextCell | undefined)[] = [undefined];
-  const slotHandle: (ScriptObject | undefined)[] = [undefined];
-  const slotTimer: (EventLoopTimerRecord | undefined)[] = [undefined];
-  const slotImmediate: (EventLoopImmediateRecord | undefined)[] = [undefined];
-  const freeSlots: number[] = [];
+  // Chunked 256-slot slabs keep each managed pointer array bounded to 256
+  // entries so generational write barriers never rescan all active timers.
+  const slabs: TimerSlab[] = [createSlab()];
+  let nextSlot = 1;
+  let freeSlots = new Int32Array(64);
+  let freeSlotCount = 0;
   const byId = new Map<number, number>();
   let nextTimerId = 1;
-
-  const timerUnrefName = createPrivateName("#timerUnref");
-  const timerFiredFnName = createPrivateName("#timerFn");
-  const timerFiredDelayName = createPrivateName("#timerDelay");
-  const timerFiredArgsName = createPrivateName("#timerArgs");
-  const timerFiredCtxName = createPrivateName("#timerCtx");
+  const defaultContext = realm.agent.asyncContext;
 
   function property(
     target: ScriptObject,
@@ -161,36 +199,6 @@ export function installNodeEventLoopGlobals(
       hooks,
     );
   }
-  function setPrivate(
-    object: ScriptObject,
-    name: PrivateName,
-    value: unknown,
-  ): void {
-    const existing = findPrivateElement<ScriptPropertyKey, unknown>(
-      object,
-      name,
-    );
-    if (existing !== undefined && existing.kind === "field") {
-      existing.value = value;
-      return;
-    }
-    const rare = ensureRareSlots<ScriptPropertyKey, unknown>(object);
-    let elements = rare.internalPrivateElements;
-    if (elements === undefined) {
-      elements = [];
-      rare.internalPrivateElements = elements;
-    }
-    elements.push({ name, kind: "field", value, acceptsValue: undefined });
-  }
-  function getPrivate(object: ScriptObject, name: PrivateName): unknown {
-    const element = findPrivateElement<ScriptPropertyKey, unknown>(
-      object,
-      name,
-    );
-    return element !== undefined && element.kind === "field"
-      ? element.value
-      : undefined;
-  }
   function setTimerTag(object: ScriptObject, value: number): void {
     if (value >= timerTagMin && value <= timerTagMax) {
       object.internalFlags =
@@ -209,11 +217,31 @@ export function installNodeEventLoopGlobals(
   }
   function activeSlotOf(object: ScriptObject): number {
     const slot = rawTimerSlot(object);
-    if (slot > 0 && slotHandle[slot] === object) return slot;
+    if (slot <= 0) return 0;
+    const slab = slabs[slot >>> slabShift];
+    if (slab !== undefined && slab.handle[slot & slabMask] === object)
+      return slot;
     return 0;
   }
   function isUnreffed(object: ScriptObject): boolean {
-    return getPrivate(object, timerUnrefName) === true;
+    const fired = object.internalRareSlots?.internalFiredTimer;
+    return fired !== undefined && fired.unreffed;
+  }
+  function setUnreffed(object: ScriptObject, unreffed: boolean): void {
+    const rare = ensureRareSlots<ScriptPropertyKey, unknown>(object);
+    const existing = rare.internalFiredTimer;
+    if (existing !== undefined) {
+      existing.unreffed = unreffed;
+      return;
+    }
+    if (!unreffed) return;
+    rare.internalFiredTimer = {
+      fn: undefined,
+      delay: 0,
+      parameters: emptyArgs,
+      context: undefined,
+      unreffed: true,
+    };
   }
   function checkedCallback(value: unknown): ScriptObject {
     const fn = viewObjectValue(value, global);
@@ -261,37 +289,43 @@ export function installNodeEventLoopGlobals(
   }
 
   function allocSlot(): number {
-    const reused = freeSlots.pop();
-    if (reused !== undefined) return reused;
-    const slot = slotId.length;
-    slotId.push(0);
-    slotFlags.push(0);
-    slotDelay.push(0);
-    slotFn.push(undefined);
-    slotArgs.push(emptyArgs);
-    slotCtx.push(undefined);
-    slotHandle.push(undefined);
-    slotTimer.push(undefined);
-    slotImmediate.push(undefined);
+    if (freeSlotCount > 0) return freeSlots[--freeSlotCount] ?? 0;
+    const slot = nextSlot++;
+    if (slot >>> slabShift >= slabs.length) slabs.push(createSlab());
     return slot;
   }
 
+  function pushFreeSlot(slot: number): void {
+    if (freeSlotCount >= freeSlots.length) {
+      const next = new Int32Array(freeSlots.length * 2);
+      for (let i = 0; i < freeSlotCount; i++) next[i] = freeSlots[i] ?? 0;
+      freeSlots = next;
+    }
+    freeSlots[freeSlotCount++] = slot;
+  }
+
   function releaseSlot(slot: number): void {
-    const id = slotId[slot] ?? 0;
-    const flags = slotFlags[slot] ?? 0;
-    const handle = slotHandle[slot];
+    const slab = slabs[slot >>> slabShift];
+    if (slab === undefined) return;
+    const off = slot & slabMask;
+    const id = slab.id[off] ?? 0;
+    const flags = slab.flags[off] ?? 0;
+    const handle = slab.handle[off];
     if ((flags & flagIndexedById) !== 0) byId.delete(id);
     if (handle !== undefined) setTimerTag(handle, -id);
-    slotId[slot] = 0;
-    slotFlags[slot] = 0;
-    slotDelay[slot] = 0;
-    slotFn[slot] = undefined;
-    slotArgs[slot] = emptyArgs;
-    slotCtx[slot] = undefined;
-    slotHandle[slot] = undefined;
-    slotTimer[slot] = undefined;
-    slotImmediate[slot] = undefined;
-    freeSlots.push(slot);
+    slab.id[off] = 0;
+    slab.flags[off] = 0;
+    slab.delay[off] = 0;
+    slab.timer[off] = 0;
+    slab.fn[off] = undefined;
+    slab.handle[off] = undefined;
+    const argsArr = slab.args;
+    if (argsArr !== undefined) argsArr[off] = undefined;
+    const ctxArr = slab.ctx;
+    if (ctxArr !== undefined) ctxArr[off] = undefined;
+    const immArr = slab.immediate;
+    if (immArr !== undefined) immArr[off] = undefined;
+    pushFreeSlot(slot);
   }
 
   function stashFiredTimeout(
@@ -303,88 +337,57 @@ export function installNodeEventLoopGlobals(
     referenced: boolean,
   ): void {
     const rare = ensureRareSlots<ScriptPropertyKey, unknown>(handle);
-    if (rare.internalPrivateElements === undefined) {
-      const elements: PrivateElement<unknown>[] = [
-        {
-          name: timerFiredFnName,
-          kind: "field",
-          value: fn,
-          acceptsValue: undefined,
-        },
-        {
-          name: timerFiredDelayName,
-          kind: "field",
-          value: delay,
-          acceptsValue: undefined,
-        },
-      ];
-      if (!referenced)
-        elements.push({
-          name: timerUnrefName,
-          kind: "field",
-          value: true,
-          acceptsValue: undefined,
-        });
-      if (parameters.length > 0)
-        elements.push({
-          name: timerFiredArgsName,
-          kind: "field",
-          value: createArrayFromList(
-            parameters,
-            0,
-            realm.arrayPrototype,
-            realm,
-            hooks,
-          ),
-          acceptsValue: undefined,
-        });
-      if (context.value !== undefined)
-        elements.push({
-          name: timerFiredCtxName,
-          kind: "field",
-          value: context.value,
-          acceptsValue: undefined,
-        });
-      rare.internalPrivateElements = elements;
+    const storedCtx = context === defaultContext ? undefined : context;
+    const existing = rare.internalFiredTimer;
+    if (existing !== undefined) {
+      existing.fn = fn;
+      existing.delay = delay;
+      existing.parameters = parameters;
+      existing.context = storedCtx;
+      existing.unreffed = !referenced;
       return;
     }
-    setPrivate(handle, timerFiredFnName, fn);
-    setPrivate(handle, timerFiredDelayName, delay);
-    if (!referenced) setPrivate(handle, timerUnrefName, true);
-    if (parameters.length > 0)
-      setPrivate(
-        handle,
-        timerFiredArgsName,
-        createArrayFromList(parameters, 0, realm.arrayPrototype, realm, hooks),
-      );
-    if (context.value !== undefined)
-      setPrivate(handle, timerFiredCtxName, context.value);
+    rare.internalFiredTimer = {
+      fn,
+      delay,
+      parameters,
+      context: storedCtx,
+      unreffed: !referenced,
+    };
   }
 
   const fireTimerSlot = (slot: number): void => {
-    const fn = slotFn[slot];
-    const handle = slotHandle[slot];
-    const ctx = slotCtx[slot];
-    if (fn === undefined || handle === undefined || ctx === undefined) return;
-    const parameters = slotArgs[slot] ?? emptyArgs;
+    const slab = slabs[slot >>> slabShift];
+    if (slab === undefined) return;
+    const off = slot & slabMask;
+    const fn = slab.fn[off];
+    const handle = slab.handle[off];
+    if (fn === undefined || handle === undefined) return;
+    const ctxArr = slab.ctx;
+    const ctx =
+      ctxArr === undefined ? defaultContext : (ctxArr[off] ?? defaultContext);
+    const argsArr = slab.args;
+    const parameters =
+      argsArr === undefined ? emptyArgs : (argsArr[off] ?? emptyArgs);
     const previous = realm.agent.asyncContext;
-    realm.agent.asyncContext = ctx;
+    if (ctx !== previous) realm.agent.asyncContext = ctx;
     try {
       invoke(fn, handle, parameters);
     } finally {
-      realm.agent.asyncContext = previous;
-      if (slotHandle[slot] === handle) {
-        const flags = slotFlags[slot] ?? 0;
+      if (realm.agent.asyncContext !== previous)
+        realm.agent.asyncContext = previous;
+      if (slab.handle[off] === handle) {
+        const flags = slab.flags[off] ?? 0;
         if ((flags & flagInterval) === 0) {
-          const timerTask = slotTimer[slot];
+          const timerId = slab.timer[off] ?? 0;
           // Keep active if the callback refreshed this timer back into the heap.
           if (
             (flags & flagClosed) === 0 &&
-            (timerTask === undefined || timerTask.index < 0)
+            (timerId === 0 || !loop.isCompactTimerInHeap(timerId))
           ) {
-            const delay = slotDelay[slot] ?? 0;
+            const delay = slab.delay[off] ?? 0;
             const referenced = (flags & flagReferenced) !== 0;
-            if (timerTask !== undefined) loop.releaseTimerRecord(timerTask);
+            if (timerId !== 0) loop.releaseCompactTimer(timerId);
             releaseSlot(slot);
             stashFiredTimeout(handle, fn, delay, parameters, ctx, referenced);
           }
@@ -394,19 +397,28 @@ export function installNodeEventLoopGlobals(
   };
 
   const fireImmediateSlot = (slot: number): void => {
-    const fn = slotFn[slot];
-    const handle = slotHandle[slot];
-    const ctx = slotCtx[slot];
-    if (fn === undefined || handle === undefined || ctx === undefined) return;
-    const parameters = slotArgs[slot] ?? emptyArgs;
+    const slab = slabs[slot >>> slabShift];
+    if (slab === undefined) return;
+    const off = slot & slabMask;
+    const fn = slab.fn[off];
+    const handle = slab.handle[off];
+    if (fn === undefined || handle === undefined) return;
+    const ctxArr = slab.ctx;
+    const ctx =
+      ctxArr === undefined ? defaultContext : (ctxArr[off] ?? defaultContext);
+    const argsArr = slab.args;
+    const parameters =
+      argsArr === undefined ? emptyArgs : (argsArr[off] ?? emptyArgs);
     const previous = realm.agent.asyncContext;
-    realm.agent.asyncContext = ctx;
+    if (ctx !== previous) realm.agent.asyncContext = ctx;
     try {
       invoke(fn, handle, parameters);
     } finally {
-      realm.agent.asyncContext = previous;
-      if (slotHandle[slot] === handle) {
-        const immediateTask = slotImmediate[slot];
+      if (realm.agent.asyncContext !== previous)
+        realm.agent.asyncContext = previous;
+      if (slab.handle[off] === handle) {
+        const immArr = slab.immediate;
+        const immediateTask = immArr === undefined ? undefined : immArr[off];
         if (immediateTask !== undefined)
           loop.releaseImmediateRecord(immediateTask);
         releaseSlot(slot);
@@ -415,83 +427,88 @@ export function installNodeEventLoopGlobals(
   };
 
   function closeSlot(slot: number): void {
-    const flags = slotFlags[slot] ?? 0;
-    slotFlags[slot] = flags | flagClosed;
-    const timerTask = slotTimer[slot];
-    if (timerTask !== undefined) {
-      slotTimer[slot] = undefined;
-      loop.releaseTimerRecord(timerTask);
+    const slab = slabs[slot >>> slabShift];
+    if (slab === undefined) return;
+    const off = slot & slabMask;
+    const flags = slab.flags[off] ?? 0;
+    slab.flags[off] = flags | flagClosed;
+    const timerId = slab.timer[off] ?? 0;
+    if (timerId !== 0) {
+      slab.timer[off] = 0;
+      loop.releaseCompactTimer(timerId);
     }
-    const immediateTask = slotImmediate[slot];
-    if (immediateTask !== undefined) {
-      slotImmediate[slot] = undefined;
+    const immediateArr = slab.immediate;
+    const immediateTask =
+      immediateArr === undefined ? undefined : immediateArr[off];
+    if (immediateTask !== undefined && immediateArr !== undefined) {
+      immediateArr[off] = undefined;
       loop.releaseImmediateRecord(immediateTask);
     }
-    const handle = slotHandle[slot];
+    const handle = slab.handle[off];
     releaseSlot(slot);
     if (
       handle !== undefined &&
       (flags & flagImmediate) === 0 &&
       (flags & flagReferenced) === 0
     )
-      setPrivate(handle, timerUnrefName, true);
+      setUnreffed(handle, true);
   }
 
   function closeHandle(object: ScriptObject, immediate: boolean): void {
     const slot = activeSlotOf(object);
     if (slot > 0) {
-      const isImmediate = ((slotFlags[slot] ?? 0) & flagImmediate) !== 0;
+      const slab = slabs[slot >>> slabShift];
+      if (slab === undefined) return;
+      const isImmediate =
+        ((slab.flags[slot & slabMask] ?? 0) & flagImmediate) !== 0;
       if (isImmediate !== immediate) return;
       closeSlot(slot);
       return;
     }
-    if (!immediate && rawTimerSlot(object) < 0)
-      setPrivate(object, timerFiredFnName, undefined);
+    if (!immediate && rawTimerSlot(object) < 0) {
+      const fired = object.internalRareSlots?.internalFiredTimer;
+      if (fired !== undefined) fired.fn = undefined;
+    }
   }
 
   function rearmFiredTimeout(object: ScriptObject, id: number): void {
-    const fnValue = getPrivate(object, timerFiredFnName);
-    if (fnValue === undefined) return;
-    const fn = viewObjectValue(fnValue, global);
-    if (fn === undefined) return;
-    const delayValue = getPrivate(object, timerFiredDelayName);
-    const delay = typeof delayValue === "number" ? delayValue : 0;
-    const argsValue = getPrivate(object, timerFiredArgsName);
-    let parameters: readonly unknown[] = emptyArgs;
-    if (argsValue !== undefined) {
-      const argsObj = viewObjectValue(argsValue, global);
-      if (argsObj !== undefined) {
-        const count = lengthOfArrayLike(argsObj, realm, hooks);
-        if (count > 0) {
-          const list: unknown[] = [];
-          for (let i = 0; i < count; i++)
-            list.push(
-              getProperty<ScriptPropertyKey, unknown>(
-                argsObj,
-                String(i),
-                argsObj,
-                hooks,
-              ),
-            );
-          parameters = list;
-        }
-      }
-    }
-    const ctxValue = getPrivate(object, timerFiredCtxName);
-    const referenced = !isUnreffed(object);
-    setPrivate(object, timerFiredFnName, undefined);
+    const fired = object.internalRareSlots?.internalFiredTimer;
+    if (fired === undefined || fired.fn === undefined) return;
+    const fn = fired.fn;
+    const delay = fired.delay;
+    const parameters = fired.parameters;
+    const ctx = fired.context ?? defaultContext;
+    const referenced = !fired.unreffed;
+    fired.fn = undefined;
     const slot = allocSlot();
+    const slab = slabs[slot >>> slabShift];
+    if (slab === undefined) return;
+    const off = slot & slabMask;
     setTimerTag(object, slot);
-    slotId[slot] = id;
-    slotFlags[slot] = referenced ? flagReferenced : 0;
-    slotDelay[slot] = delay;
-    slotFn[slot] = fn;
-    slotArgs[slot] = parameters;
-    slotCtx[slot] = { value: ctxValue };
-    slotHandle[slot] = object;
-    const scheduled = loop.scheduleTimeoutTag(fireTimerSlot, slot, delay);
-    slotTimer[slot] = scheduled;
-    if (!referenced) loop.unrefTimerRecord(scheduled);
+    slab.id[off] = id;
+    slab.flags[off] = referenced ? flagReferenced : 0;
+    slab.delay[off] = delay;
+    slab.fn[off] = fn;
+    if (parameters.length > 0) {
+      let argsArr = slab.args;
+      if (argsArr === undefined) {
+        argsArr = createSlabArgs();
+        slab.args = argsArr;
+      }
+      argsArr[off] = parameters;
+    }
+    if (ctx !== defaultContext) {
+      let ctxArr = slab.ctx;
+      if (ctxArr === undefined) {
+        ctxArr = createSlabCtx();
+        slab.ctx = ctxArr;
+      }
+      ctxArr[off] = ctx;
+    }
+    slab.handle[off] = object;
+    const scheduled = loop.scheduleCompactTimeout(fireTimerSlot, slot, delay);
+    slab.timer[off] = scheduled;
+    if (!referenced) loop.unrefCompactTimer(scheduled);
   }
 
   const disposeSymbol = wellKnownSymbol(realm.symbolRegistry, "dispose");
@@ -505,11 +522,15 @@ export function installNodeEventLoopGlobals(
     if (object === undefined) return receiver;
     const slot = activeSlotOf(object);
     if (slot > 0) {
-      slotFlags[slot] = (slotFlags[slot] ?? 0) | flagReferenced;
-      const timerTask = slotTimer[slot];
-      if (timerTask !== undefined) loop.refTimerRecord(timerTask);
+      const slab = slabs[slot >>> slabShift];
+      if (slab !== undefined) {
+        const off = slot & slabMask;
+        slab.flags[off] = (slab.flags[off] ?? 0) | flagReferenced;
+        const timerId = slab.timer[off] ?? 0;
+        if (timerId !== 0) loop.refCompactTimer(timerId);
+      }
     } else if (rawTimerSlot(object) < 0 && isUnreffed(object))
-      setPrivate(object, timerUnrefName, false);
+      setUnreffed(object, false);
     return object;
   }
   function timeoutUnref(receiver: unknown): unknown {
@@ -517,18 +538,27 @@ export function installNodeEventLoopGlobals(
     if (object === undefined) return receiver;
     const slot = activeSlotOf(object);
     if (slot > 0) {
-      slotFlags[slot] = (slotFlags[slot] ?? 0) & ~flagReferenced;
-      const timerTask = slotTimer[slot];
-      if (timerTask !== undefined) loop.unrefTimerRecord(timerTask);
-    } else if (rawTimerSlot(object) < 0)
-      setPrivate(object, timerUnrefName, true);
+      const slab = slabs[slot >>> slabShift];
+      if (slab !== undefined) {
+        const off = slot & slabMask;
+        slab.flags[off] = (slab.flags[off] ?? 0) & ~flagReferenced;
+        const timerId = slab.timer[off] ?? 0;
+        if (timerId !== 0) loop.unrefCompactTimer(timerId);
+      }
+    } else if (rawTimerSlot(object) < 0) setUnreffed(object, true);
     return object;
   }
   function timeoutHasRef(receiver: unknown): boolean {
     const object = viewObjectValue(receiver, global);
     if (object === undefined) return false;
     const slot = activeSlotOf(object);
-    if (slot > 0) return ((slotFlags[slot] ?? 0) & flagReferenced) !== 0;
+    if (slot > 0) {
+      const slab = slabs[slot >>> slabShift];
+      return (
+        slab !== undefined &&
+        ((slab.flags[slot & slabMask] ?? 0) & flagReferenced) !== 0
+      );
+    }
     return rawTimerSlot(object) < 0 ? !isUnreffed(object) : false;
   }
   function timeoutRefresh(receiver: unknown): unknown {
@@ -536,12 +566,13 @@ export function installNodeEventLoopGlobals(
     if (object === undefined) return receiver;
     const slot = activeSlotOf(object);
     if (slot > 0) {
-      const timerTask = slotTimer[slot];
-      if (
-        ((slotFlags[slot] ?? 0) & flagClosed) === 0 &&
-        timerTask !== undefined
-      )
-        loop.refreshTimerRecord(timerTask);
+      const slab = slabs[slot >>> slabShift];
+      if (slab !== undefined) {
+        const off = slot & slabMask;
+        const timerId = slab.timer[off] ?? 0;
+        if (((slab.flags[off] ?? 0) & flagClosed) === 0 && timerId !== 0)
+          loop.refreshCompactTimer(timerId);
+      }
       return object;
     }
     const raw = rawTimerSlot(object);
@@ -563,14 +594,18 @@ export function installNodeEventLoopGlobals(
     if (object === undefined) return 0;
     const raw = rawTimerSlot(object);
     if (raw < 0) return -raw;
-    if (raw > 0 && slotHandle[raw] === object) {
-      const id = slotId[raw] ?? 0;
-      const flags = slotFlags[raw] ?? 0;
-      if ((flags & flagIndexedById) === 0) {
-        slotFlags[raw] = flags | flagIndexedById;
-        byId.set(id, raw);
+    if (raw > 0) {
+      const slab = slabs[raw >>> slabShift];
+      const off = raw & slabMask;
+      if (slab !== undefined && slab.handle[off] === object) {
+        const id = slab.id[off] ?? 0;
+        const flags = slab.flags[off] ?? 0;
+        if ((flags & flagIndexedById) === 0) {
+          slab.flags[off] = flags | flagIndexedById;
+          byId.set(id, raw);
+        }
+        return id;
       }
-      return id;
     }
     return 0;
   }
@@ -664,9 +699,14 @@ export function installNodeEventLoopGlobals(
     if (object === undefined) return receiver;
     const slot = activeSlotOf(object);
     if (slot > 0) {
-      slotFlags[slot] = (slotFlags[slot] ?? 0) | flagReferenced;
-      const immediateTask = slotImmediate[slot];
-      if (immediateTask !== undefined) loop.refImmediateRecord(immediateTask);
+      const slab = slabs[slot >>> slabShift];
+      if (slab !== undefined) {
+        const off = slot & slabMask;
+        slab.flags[off] = (slab.flags[off] ?? 0) | flagReferenced;
+        const immArr = slab.immediate;
+        const immediateTask = immArr === undefined ? undefined : immArr[off];
+        if (immediateTask !== undefined) loop.refImmediateRecord(immediateTask);
+      }
     }
     return object;
   }
@@ -675,9 +715,15 @@ export function installNodeEventLoopGlobals(
     if (object === undefined) return receiver;
     const slot = activeSlotOf(object);
     if (slot > 0) {
-      slotFlags[slot] = (slotFlags[slot] ?? 0) & ~flagReferenced;
-      const immediateTask = slotImmediate[slot];
-      if (immediateTask !== undefined) loop.unrefImmediateRecord(immediateTask);
+      const slab = slabs[slot >>> slabShift];
+      if (slab !== undefined) {
+        const off = slot & slabMask;
+        slab.flags[off] = (slab.flags[off] ?? 0) & ~flagReferenced;
+        const immArr = slab.immediate;
+        const immediateTask = immArr === undefined ? undefined : immArr[off];
+        if (immediateTask !== undefined)
+          loop.unrefImmediateRecord(immediateTask);
+      }
     }
     return object;
   }
@@ -686,7 +732,11 @@ export function installNodeEventLoopGlobals(
     if (object === undefined) return false;
     const slot = activeSlotOf(object);
     if (slot <= 0) return false;
-    const immediateTask = slotImmediate[slot];
+    const slab = slabs[slot >>> slabShift];
+    if (slab === undefined) return false;
+    const immArr = slab.immediate;
+    if (immArr === undefined) return false;
+    const immediateTask = immArr[slot & slabMask];
     return (
       immediateTask !== undefined &&
       immediateTask.referenced &&
@@ -771,22 +821,49 @@ export function installNodeEventLoopGlobals(
       immediate ? immediatePrototype : timeoutPrototype,
     );
     const slot = allocSlot();
+    const slab = slabs[slot >>> slabShift];
+    if (slab === undefined) throw "NODE_EVENT_LOOP_SLAB";
+    const off = slot & slabMask;
     const id = nextTimerId++;
     setTimerTag(handle, slot);
-    slotId[slot] = id;
-    slotFlags[slot] =
+    slab.id[off] = id;
+    slab.flags[off] =
       (immediate ? flagImmediate : interval ? flagInterval : 0) |
       flagReferenced;
-    slotDelay[slot] = delay;
-    slotFn[slot] = fn;
-    slotArgs[slot] = parameters;
-    slotCtx[slot] = context;
-    slotHandle[slot] = handle;
-    if (immediate)
-      slotImmediate[slot] = loop.scheduleImmediateTag(fireImmediateSlot, slot);
-    else if (interval)
-      slotTimer[slot] = loop.scheduleIntervalTag(fireTimerSlot, slot, delay);
-    else slotTimer[slot] = loop.scheduleTimeoutTag(fireTimerSlot, slot, delay);
+    slab.delay[off] = delay;
+    slab.fn[off] = fn;
+    if (parameters.length > 0) {
+      let argsArr = slab.args;
+      if (argsArr === undefined) {
+        argsArr = createSlabArgs();
+        slab.args = argsArr;
+      }
+      argsArr[off] = parameters;
+    }
+    if (context !== defaultContext) {
+      let ctxArr = slab.ctx;
+      if (ctxArr === undefined) {
+        ctxArr = createSlabCtx();
+        slab.ctx = ctxArr;
+      }
+      ctxArr[off] = context;
+    }
+    slab.handle[off] = handle;
+    if (immediate) {
+      let immArr = slab.immediate;
+      if (immArr === undefined) {
+        immArr = createSlabImmediate();
+        slab.immediate = immArr;
+      }
+      immArr[off] = loop.scheduleImmediateTag(fireImmediateSlot, slot);
+    } else if (interval)
+      slab.timer[off] = loop.scheduleCompactInterval(
+        fireTimerSlot,
+        slot,
+        delay,
+      );
+    else
+      slab.timer[off] = loop.scheduleCompactTimeout(fireTimerSlot, slot, delay);
     return handle;
   }
 
@@ -819,13 +896,28 @@ export function installNodeEventLoopGlobals(
     if (!Number.isInteger(id) || id <= 0 || id >= nextTimerId) return;
     const indexed = byId.get(id);
     if (indexed !== undefined) {
-      if (((slotFlags[indexed] ?? 0) & flagImmediate) === 0) closeSlot(indexed);
+      const slab = slabs[indexed >>> slabShift];
+      if (
+        slab !== undefined &&
+        ((slab.flags[indexed & slabMask] ?? 0) & flagImmediate) === 0
+      )
+        closeSlot(indexed);
       return;
     }
-    for (let s = 1; s < slotId.length; s++) {
-      if (slotId[s] === id && ((slotFlags[s] ?? 0) & flagImmediate) === 0) {
-        closeSlot(s);
-        return;
+    for (let slabIdx = 0; slabIdx < slabs.length; slabIdx++) {
+      const slab = slabs[slabIdx];
+      if (slab === undefined) continue;
+      const base = slabIdx << slabShift;
+      const limit = base + slabSize < nextSlot ? slabSize : nextSlot - base;
+      const start: number = slabIdx === 0 ? 1 : 0;
+      for (let off: number = start; off < limit; off++) {
+        if (
+          slab.id[off] === id &&
+          ((slab.flags[off] ?? 0) & flagImmediate) === 0
+        ) {
+          closeSlot(base + off);
+          return;
+        }
       }
     }
   }

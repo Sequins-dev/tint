@@ -54,6 +54,12 @@ export const nativeIdentityWorkerRecordOffset = 64;
  * hold table (non-moving open-addressed table swept by the generational
  * collector on collection and shutdown), or 0 until first use. */
 export const nativeIdentitySharedBlockHoldTableOffset = 72;
+/** Identity page word 10: allocation-free runtime exhaustion code recorded by
+ * the managed allocator before throwing its preallocated OOM closure, read by
+ * hosted startup when an uncaught throw reaches entry (0 = none). */
+export const nativeIdentityExhaustionReasonOffset = 80;
+export const nativeExhaustionHeapBytes = 1;
+export const nativeExhaustionAllocationCapacity = 2;
 /** Hosted context words holding the managed mapping's base and byte length. */
 export const nativeContextManagedBaseOffset = 8;
 export const nativeContextManagedLengthOffset = 32;

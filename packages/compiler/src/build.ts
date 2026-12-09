@@ -475,6 +475,9 @@ function withoutX64Patcher(module: X64Module): X64Module {
     ...(module.functionDescriptor === undefined
       ? {}
       : { functionDescriptor: module.functionDescriptor }),
+    ...(module.errorDescriptors === undefined
+      ? {}
+      : { errorDescriptors: module.errorDescriptors }),
     signatures: module.signatures,
     records: module.records,
     unwind: module.unwind,

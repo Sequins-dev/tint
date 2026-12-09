@@ -19,6 +19,7 @@ import {
   createScriptAgent,
   runScriptContext,
   type ScriptAgent,
+  type ScriptExecutionContext,
 } from "./jobs.ts";
 import { installAsyncFromSyncIntrinsics } from "./async-iteration.ts";
 import { installAsyncGeneratorIntrinsics } from "./async-generators.ts";
@@ -48,6 +49,7 @@ import {
   markPrototype,
   makePrototypeImmutable,
   defineOwnProperty,
+  ownKeys,
   propertyEpoch,
   type OrdinaryObject,
   type OrdinaryPropertyShape,
@@ -57,7 +59,7 @@ import {
 } from "./operations.ts";
 import { viewObjectValue, viewTypeofObject } from "./values.ts";
 import { instanceOfValue } from "./functions.ts";
-import { viewBigIntValue } from "./bigints.ts";
+import { bigIntToString, viewBigIntValue } from "./bigints.ts";
 import { createArrayObject, type ArrayObjectHooks } from "./arrays.ts";
 import { scriptPropertyKeyOrder } from "./symbols.ts";
 import { stringValue, numberValue } from "./coercion.ts";
@@ -236,6 +238,8 @@ export interface ErrorRealm {
   promiseConstructor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   readonly agent: ScriptAgent;
   readonly executionContext: ObjectExecutionContext<unknown>;
+  cachedAnonymousContextKey: ScriptExecutionContext | undefined;
+  cachedAnonymousExecution: ObjectExecutionContext<unknown> | undefined;
   readonly generatorFunctionPrototype: OrdinaryObject<
     ScriptPropertyKey,
     unknown
@@ -618,6 +622,8 @@ export function createErrorRealm(
     promiseConstructor: undefined,
     agent,
     executionContext,
+    cachedAnonymousContextKey: undefined,
+    cachedAnonymousExecution: undefined,
     generatorFunctionPrototype: createObject<ScriptPropertyKey, unknown>(
       functionPrototype,
     ),
@@ -897,8 +903,17 @@ export function createNativeErrorView(
   global: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const object = createRuntimeError(realm, kind);
-  if (hasMessage)
+  if (hasMessage) {
     builtinProperty(object, "message", message, true, true, hooks);
+    const ctor = realm.constructors.get(kind);
+    updateErrorStackMessage(
+      object,
+      (ctor === undefined
+        ? undefined
+        : exoticSlots(ctor).internalInitialName) ?? "Error",
+      message,
+    );
+  }
   attachTypedErrorAccess(object, object, native, realm, hooks, global);
   return object;
 }
@@ -917,6 +932,13 @@ export function createCodedRuntimeError(
   if (codeFirst)
     createDataProperty<ScriptPropertyKey, unknown>(object, "code", code, hooks);
   builtinProperty(object, "message", message, true, true, hooks);
+  const ctor = realm.constructors.get(kind);
+  updateErrorStackMessage(
+    object,
+    (ctor === undefined ? undefined : exoticSlots(ctor).internalInitialName) ??
+      "Error",
+    message,
+  );
   if (errno !== undefined)
     createDataProperty<ScriptPropertyKey, unknown>(
       object,
@@ -990,6 +1012,7 @@ export function createNativeSystemErrorView(
   );
   builtinProperty(object, "name", "SystemError", true, true, hooks);
   builtinProperty(object, "message", message, true, true, hooks);
+  updateErrorStackMessage(object, "SystemError", message);
   defineOwnProperty<ScriptPropertyKey, unknown>(
     object,
     "info",
@@ -1094,6 +1117,21 @@ export function captureErrorStack(
         ? "\n    at <runtime>"
         : "\n    at <script>";
   slots.internalErrorStack = trace;
+}
+function updateErrorStackMessage(
+  error: OrdinaryObject<ScriptPropertyKey, unknown>,
+  name: string,
+  message: string,
+): void {
+  if (message === "") return;
+  const slots = error.internalRareSlots?.internalExoticSlots;
+  if (slots === undefined) return;
+  const stack = slots.internalErrorStack;
+  if (stack === undefined) return;
+  const newline = stack.indexOf("\n");
+  const header = name === "" ? message : name + ": " + message;
+  slots.internalErrorStack =
+    newline < 0 ? header : header + stack.slice(newline);
 }
 function errorFromPrototype(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
@@ -1225,15 +1263,11 @@ export function installErrorIntrinsics(
       const aggregate = kind === "aggregate",
         suppressed = kind === "suppressed";
       const message = args[suppressed ? 2 : aggregate ? 1 : 0];
-      if (message !== undefined)
-        builtinProperty(
-          error,
-          "message",
-          messageString(message, realm, hooks),
-          true,
-          true,
-          hooks,
-        );
+      if (message !== undefined) {
+        const text = messageString(message, realm, hooks);
+        builtinProperty(error, "message", text, true, true, hooks);
+        updateErrorStackMessage(error, name, text);
+      }
       // SuppressedError has no options argument and never installs a cause.
       const options = suppressed
         ? undefined
@@ -1408,4 +1442,277 @@ export function installErrorIntrinsics(
     ),
     hooks,
   );
+}
+
+const nodeDiagnosticsVersion = "Node.js v26.13.1";
+
+function quoteInspectString(input: string): string {
+  let text = "'";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charAt(i);
+    const code = input.charCodeAt(i);
+    if (ch === "'" || ch === "\\") text += "\\" + ch;
+    else if (ch === "\n") text += "\\n";
+    else if (ch === "\r") text += "\\r";
+    else if (ch === "\t") text += "\\t";
+    else if (code < 32 || code === 127)
+      text += "\\x" + (code < 16 ? "0" : "") + code.toString(16);
+    else text += ch;
+  }
+  return text + "'";
+}
+
+function isSimpleIdentifierKey(key: string): boolean {
+  if (key.length === 0) return false;
+  for (let i = 0; i < key.length; i++) {
+    const c = key.charCodeAt(i);
+    const alpha =
+      (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+    const digit = c >= 48 && c <= 57;
+    if (i === 0 ? !alpha : !alpha && !digit) return false;
+  }
+  return true;
+}
+
+function formatPropertyKey(key: ScriptPropertyKey): string {
+  if (typeof key === "string")
+    return isSimpleIdentifierKey(key) ? key : quoteInspectString(key);
+  const sym = viewSymbolValue(key);
+  if (sym !== undefined)
+    return (
+      "[Symbol(" + (sym.description === undefined ? "" : sym.description) + ")]"
+    );
+  return "[Symbol()]";
+}
+
+function inspectRuntimeValue(
+  value: unknown,
+  hooks: ObjectHooks<unknown>,
+  realm: ErrorRealm,
+  depth: number,
+  seen: OrdinaryObject<ScriptPropertyKey, unknown>[],
+): string {
+  if (value === undefined) return "undefined";
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number")
+    return value === 0 && 1 / value < 0 ? "-0" : String(value);
+  if (typeof value === "string") return quoteInspectString(value);
+  const sym = viewSymbolValue(value);
+  if (sym !== undefined)
+    return (
+      "Symbol(" + (sym.description === undefined ? "" : sym.description) + ")"
+    );
+  const big = viewBigIntValue(value);
+  if (big !== undefined) return (bigIntToString(big, 10) ?? "0") + "n";
+  const obj = viewObjectValue(value, realm.objectPrototype);
+  if (obj === undefined) return "<unprintable value>";
+  if (obj.internalRareSlots?.internalCall !== undefined) {
+    let fnName = "";
+    try {
+      const n = getProperty<ScriptPropertyKey, unknown>(
+        obj,
+        "name",
+        obj,
+        hooks,
+      );
+      if (typeof n === "string") fnName = n;
+    } catch (_ignored) {}
+    return fnName.length > 0
+      ? "[Function: " + fnName + "]"
+      : "[Function (anonymous)]";
+  }
+  if (seen.includes(obj)) return "[Circular]";
+  if (depth <= 0) return "[Object]";
+  seen.push(obj);
+  try {
+    const keys = ownKeys<ScriptPropertyKey, unknown>(
+      obj,
+      scriptPropertyKeyOrder,
+    );
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === undefined) continue;
+      const desc = getOwnProperty<ScriptPropertyKey, unknown>(obj, k);
+      if (desc === undefined || !desc.enumerable) continue;
+      let formatted: string;
+      if (desc.get !== undefined) formatted = "[Getter]";
+      else
+        formatted = inspectRuntimeValue(
+          desc.value,
+          hooks,
+          realm,
+          depth - 1,
+          seen,
+        );
+      parts.push(formatPropertyKey(k) + ": " + formatted);
+    }
+    return parts.length === 0 ? "{}" : "{ " + parts.join(", ") + " }";
+  } finally {
+    seen.pop();
+  }
+}
+
+function formatOwnEnumerableBlock(
+  obj: OrdinaryObject<ScriptPropertyKey, unknown>,
+  hooks: ObjectHooks<unknown>,
+  realm: ErrorRealm,
+): string {
+  const keys = ownKeys<ScriptPropertyKey, unknown>(obj, scriptPropertyKeyOrder);
+  const lines: string[] = [];
+  const seen: OrdinaryObject<ScriptPropertyKey, unknown>[] = [obj];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === undefined) continue;
+    const desc = getOwnProperty<ScriptPropertyKey, unknown>(obj, k);
+    if (desc === undefined || !desc.enumerable) continue;
+    let formatted: string;
+    if (desc.get !== undefined) {
+      try {
+        const val = getProperty<ScriptPropertyKey, unknown>(obj, k, obj, hooks);
+        formatted = inspectRuntimeValue(val, hooks, realm, 2, seen);
+      } catch (_ignored) {
+        formatted = "[Getter]";
+      }
+    } else {
+      formatted = inspectRuntimeValue(desc.value, hooks, realm, 2, seen);
+    }
+    lines.push("  " + formatPropertyKey(k) + ": " + formatted);
+  }
+  return lines.length === 0 ? "" : " {\n" + lines.join(",\n") + "\n}";
+}
+
+function describeRejectionReason(
+  reason: unknown,
+  hooks: ObjectHooks<unknown>,
+  realm: ErrorRealm,
+): string {
+  try {
+    const converted = stringValue(reason, hooks, realm);
+    if (converted.error === "none") return converted.value;
+  } catch (_ignored) {}
+  return inspectRuntimeValue(reason, hooks, realm, 1, []);
+}
+
+/** Wrap a non-Error promise rejection reason in Node's ERR_UNHANDLED_REJECTION
+ * Error; return Error instances unchanged. */
+export function createUnhandledRejectionError(
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  reason: unknown,
+): unknown {
+  const obj = viewObjectValue(reason, realm.objectPrototype);
+  if (obj !== undefined && exoticSlots(obj).internalErrorData) return reason;
+  const text =
+    'This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "' +
+    describeRejectionReason(reason, hooks, realm) +
+    '".';
+  return createCodedRuntimeError(
+    realm,
+    hooks,
+    "error",
+    text,
+    "ERR_UNHANDLED_REJECTION",
+    undefined,
+    false,
+  );
+}
+
+/** Format an uncaught JS exception in Node's shape: error.stack (when string)
+ * plus own enumerable properties block, or inspected value, followed by the
+ * Node version trailer. Never throws even if user getters/toString throw. */
+export function formatUncaughtError(
+  error: unknown,
+  hooks: ObjectHooks<unknown>,
+  realm: ErrorRealm,
+): string {
+  let body = "";
+  const obj = viewObjectValue(error, realm.objectPrototype);
+  if (obj !== undefined) {
+    let stackText = "";
+    try {
+      const stack = getProperty<ScriptPropertyKey, unknown>(
+        obj,
+        "stack",
+        error,
+        hooks,
+      );
+      if (typeof stack === "string" && stack.length > 0) stackText = stack;
+    } catch (_ignored) {}
+    if (stackText.length > 0) {
+      const slots = obj.internalRareSlots?.internalExoticSlots;
+      if (
+        slots !== undefined &&
+        slots.internalErrorData &&
+        slots.internalErrorStack === stackText &&
+        getOwnProperty<ScriptPropertyKey, unknown>(obj, "stack") === undefined
+      ) {
+        const newline = stackText.indexOf("\n");
+        const firstLine = newline < 0 ? stackText : stackText.slice(0, newline);
+        if (firstLine.indexOf(": ") < 0) {
+          let message = "";
+          try {
+            const m = getProperty<ScriptPropertyKey, unknown>(
+              obj,
+              "message",
+              error,
+              hooks,
+            );
+            if (typeof m === "string") message = m;
+          } catch (_ignored) {}
+          if (message.length > 0) {
+            const header =
+              firstLine === "" ? message : firstLine + ": " + message;
+            stackText =
+              newline < 0 ? header : header + stackText.slice(newline);
+          }
+        }
+      }
+      let extra = "";
+      try {
+        extra = formatOwnEnumerableBlock(obj, hooks, realm);
+      } catch (_ignored) {}
+      body = stackText + extra;
+    } else if (exoticSlots(obj).internalErrorData) {
+      let name = "Error";
+      let message = "";
+      try {
+        const n = getProperty<ScriptPropertyKey, unknown>(
+          obj,
+          "name",
+          error,
+          hooks,
+        );
+        if (typeof n === "string") name = n;
+        const m = getProperty<ScriptPropertyKey, unknown>(
+          obj,
+          "message",
+          error,
+          hooks,
+        );
+        if (typeof m === "string") message = m;
+      } catch (_ignored) {}
+      const header =
+        name === "" ? message : message === "" ? name : name + ": " + message;
+      let extra = "";
+      try {
+        extra = formatOwnEnumerableBlock(obj, hooks, realm);
+      } catch (_ignored) {}
+      body = header + extra;
+    } else {
+      try {
+        body = inspectRuntimeValue(error, hooks, realm, 2, []);
+      } catch (_ignored) {
+        body = "<unprintable value>";
+      }
+    }
+  } else {
+    try {
+      body = inspectRuntimeValue(error, hooks, realm, 2, []);
+    } catch (_ignored) {
+      body = "<unprintable value>";
+    }
+  }
+  return body + "\n\n" + nodeDiagnosticsVersion + "\n";
 }

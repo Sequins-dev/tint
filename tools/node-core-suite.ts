@@ -543,6 +543,48 @@ export async function run(tint: boolean = true): Promise<number> {
   if (!(await pendingTicks.next()).done) return 17;
   try { await immediate(undefined, { signal: AbortSignal.abort(19) }); return 18; }
   catch (err) { if (err.code !== "ABORT_ERR" || err.cause !== 19) return 19; }
+  // 100 000 concurrent timers + an active interval within the default 128 MiB
+  // heap, verifying same-deadline FIFO and cross-deadline ordering.
+  const bulkCount = 100000;
+  let bulkFired = 0;
+  let intervalTicks = 0;
+  const orderTrace: number[] = [];
+  let orderOk = true;
+  let lastBucket0 = -1;
+  await new Promise<void>(resolve => {
+    let settled = false;
+    const ticker = setInterval(() => { intervalTicks++; }, 1);
+    const maybeDone = () => {
+      if (!settled && bulkFired === bulkCount && orderTrace.length === 5) {
+        settled = true;
+        clearInterval(ticker);
+        resolve();
+      }
+    };
+    const orderedCb = (id: number) => {
+      orderTrace.push(id);
+      maybeDone();
+    };
+    after(orderedCb, 1, 10);
+    after(orderedCb, 1, 11);
+    after(orderedCb, 20, 20);
+    after(orderedCb, 1, 12);
+    after(orderedCb, 20, 21);
+    const bulkCb = (seq: number) => {
+      if (seq >= 0) {
+        if (seq <= lastBucket0) orderOk = false;
+        lastBucket0 = seq;
+      }
+      if (++bulkFired === bulkCount) maybeDone();
+    };
+    for (let i = 0; i < bulkCount; i++) {
+      const bucket = i % 5;
+      after(bulkCb, 1 + bucket, bucket === 0 ? i : -1);
+    }
+  });
+  if (bulkFired !== bulkCount || !orderOk || intervalTicks < 1) return 20;
+  if (orderTrace.slice(0, 3).join(",") !== "10,11,12") return 21;
+  if (orderTrace.slice(3).join(",") !== "20,21") return 22;
   if (tint) after(() => { throw new Error("unref kept the loop alive"); }, 5000).unref();
   return 42;
 }
@@ -2937,7 +2979,8 @@ function nodeM1M2SuiteImage(): string {
         [{ module: typedEventsHelperId, namespace: "typed-events-fixture" }],
         {
           nodeEventLoop: true,
-          managedBytes: 134217728,
+          runtimeEntry: "initializeGenerationalRuntime",
+          managedBytes: 268435456,
           allocationCapacity: 2097152,
           onGeneralFallback(modules) {
             general = modules;
@@ -3005,7 +3048,8 @@ function nodeM3SuiteImage(): string {
         [],
         {
           nodeEventLoop: true,
-          managedBytes: 134217728,
+          runtimeEntry: "initializeGenerationalRuntime",
+          managedBytes: 268435456,
           allocationCapacity: 2097152,
           onGeneralFallback(modules) {
             general = modules;

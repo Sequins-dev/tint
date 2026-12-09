@@ -40,6 +40,31 @@ declare module "node:process" {
     callback: (...args: Args) => void,
     ...args: Args
   ): void;
+  export type ProcessEventListener = (...args: unknown[]) => void;
+  export function on(
+    event: string,
+    listener: ProcessEventListener,
+  ): typeof process;
+  export function addListener(
+    event: string,
+    listener: ProcessEventListener,
+  ): typeof process;
+  export function once(
+    event: string,
+    listener: ProcessEventListener,
+  ): typeof process;
+  export function off(
+    event: string,
+    listener: ProcessEventListener,
+  ): typeof process;
+  export function removeListener(
+    event: string,
+    listener: ProcessEventListener,
+  ): typeof process;
+  export function removeAllListeners(event?: string): typeof process;
+  export function listeners(event: string): ProcessEventListener[];
+  export function listenerCount(event: string): number;
+  export function emit(event: string, ...args: unknown[]): boolean;
   const process: {
     argv: typeof argv;
     argv0: typeof argv0;
@@ -55,6 +80,15 @@ declare module "node:process" {
     uptime: typeof uptime;
     threadCpuUsage: typeof threadCpuUsage;
     nextTick: typeof nextTick;
+    on: typeof on;
+    addListener: typeof addListener;
+    once: typeof once;
+    off: typeof off;
+    removeListener: typeof removeListener;
+    removeAllListeners: typeof removeAllListeners;
+    listeners: typeof listeners;
+    listenerCount: typeof listenerCount;
+    emit: typeof emit;
     readonly stdin: typeof stdin;
     readonly stdout: typeof stdout;
     readonly stderr: typeof stderr;

@@ -1,14 +1,33 @@
 # Runtime diagnostics
 
-Three opt-in facilities make native Tint programs observable by external
-tools: symbolicated stack traces for uncaught throws, collector-phase
+Every hosted image includes minimal, allocation-free startup failure reporting
+on standard error (consistent across AArch64 and x86-64):
+
+- **Uncaught exception escaping entry (exit 1):** Prints `Uncaught <value>`
+  (including typed native `Error`/`TypeError`/`RangeError`/`ReferenceError`
+  names and messages, strings, integers, booleans, `null`, `undefined`, and
+  stack-overflow `RangeError`). General/Node program hosts catch JavaScript
+  exceptions and unhandled promise rejections inside the host, format them in
+  Node's shape (`error.stack`, own enumerable properties, and a `Node.js`
+  version trailer; source-line caret framing is omitted because Tint has no
+  source text at run time), and exit with status 1 (or 7 if an
+  `uncaughtException` listener itself throws).
+- **Managed heap exhaustion (exit 134):** Prints
+  `FATAL ERROR: managed heap exhausted (limit: <heap bytes|allocation capacity>, heap <bytes> bytes, allocation capacity <n>)`
+  without allocating and exits with status 134 (matching Node's OOM exit code).
+- **Runtime / unsupported failures (exit 70) and host setup failures (exit 71):**
+  Allocator/runtime initialization failures, invalid entry return statuses,
+  unhandled raw worker-thread throws, and `Unsupported execution: ...` aborts
+  exit 70; OS mapping/guard/worker-shutdown failures exit 71.
+
+Three additional opt-in facilities make native Tint programs observable by
+external tools: symbolicated stack traces for uncaught throws, collector-phase
 intervals (`os_signpost` on macOS, USDT probes on Linux), and
-debugger/profiler visibility of code published at runtime. Each is a `BuildRequest` option. Without them an image is
-byte-for-byte what it was before these facilities existed; every routine,
-table and data word described here exists only in opted-in images. Tint emits
-all of it itself (no C shims, platform linker or profiler runtime): routines
-are AArch64 code composed after the program module, and OS facilities are
-reached through the image's own import table.
+debugger/profiler visibility of code published at runtime. Each is a
+`BuildRequest` option; its routines, tables and data words exist only in
+opted-in images. Tint emits all of it itself (no C shims, platform linker or
+profiler runtime): routines are AArch64 code composed after the program module,
+and OS facilities are reached through the image's own import table.
 
 | Option (`BuildRequest`) | Hosted fixture variable | Feature                              |
 | ----------------------- | ----------------------- | ------------------------------------ |
@@ -34,9 +53,9 @@ The routine preserves every register except `x16`/`x17`, so throw sites need
 no extra spills; its cost is paid only when a throw happens.
 
 When the program's entry completes by throwing, startup calls the reporter
-before exiting with status 70 (unchanged). The reporter writes to standard
-error and allocates nothing, so heap exhaustion and stack overflow still
-report:
+before exiting with status 1 (or 134 after the `FATAL ERROR` line on managed
+heap exhaustion). The reporter writes to standard error and allocates nothing,
+so heap exhaustion and stack overflow still report:
 
 ```text
 Uncaught boom é世😀

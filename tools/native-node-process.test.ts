@@ -30,6 +30,9 @@ function runBinaryCases(
   cases: readonly {
     readonly args: readonly string[];
     readonly expectedStatus: number;
+    readonly expectedStdout?: string | RegExp;
+    readonly expectedStderr?: string | RegExp;
+    readonly absentStdout?: string | RegExp;
   }[],
 ): void {
   const target = nativeFixtureTarget();
@@ -53,6 +56,29 @@ function runBinaryCases(
           result.status === expected.expectedStatus,
         `case ${i} (${JSON.stringify(expected)}): ${JSON.stringify(result)}`,
       );
+      if (expected.expectedStdout !== undefined) {
+        if (typeof expected.expectedStdout === "string")
+          assert.equal(result.stdout, expected.expectedStdout, `case ${i}`);
+        else assert.match(result.stdout, expected.expectedStdout, `case ${i}`);
+      }
+      if (expected.expectedStderr !== undefined) {
+        if (typeof expected.expectedStderr === "string")
+          assert.equal(result.stderr, expected.expectedStderr, `case ${i}`);
+        else assert.match(result.stderr, expected.expectedStderr, `case ${i}`);
+      }
+      if (expected.absentStdout !== undefined) {
+        if (typeof expected.absentStdout === "string")
+          assert.ok(
+            !result.stdout.includes(expected.absentStdout),
+            `case ${i}: unexpected stdout ${JSON.stringify(result.stdout)}`,
+          );
+        else
+          assert.doesNotMatch(
+            result.stdout,
+            expected.absentStdout,
+            `case ${i}`,
+          );
+      }
     }
   } finally {
     if (process.env.TINT_KEEP_NATIVE !== "1")
@@ -543,4 +569,296 @@ if (first === second && first.diamondEvaluations === 1 && first.summary === 42 &
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("typed uncaught entry exceptions report diagnostics to stderr and exit 1", () => {
+  const binary = prepareHostedFixture(
+    `import process, { argv } from "node:process";
+function dispatch(): void {
+  const mode = argv[1] ?? "";
+  if (mode === "typeerror") throw new TypeError("typed-boom");
+  if (mode === "string") throw "typed-str";
+  if (mode === "number") throw 42;
+  process.exitCode = 42;
+}
+dispatch();
+`,
+    "uncaught-typed",
+    [["node:process", nodeProcessModule]],
+    [],
+    [],
+    [],
+    {
+      requireTyped: true,
+      managedBytes: 4194304,
+      allocationCapacity: 65536,
+    },
+  );
+  if (
+    process.env.TINT_BUILD_ONLY === "1" ||
+    process.env.TINT_BUILD_ONLY === "defer-admission"
+  )
+    return;
+  runBinaryCases(binary, [
+    { args: ["ok"], expectedStatus: 42, expectedStderr: "" },
+    {
+      args: ["typeerror"],
+      expectedStatus: 1,
+      expectedStderr: "Uncaught TypeError: typed-boom\n",
+    },
+    {
+      args: ["string"],
+      expectedStatus: 1,
+      expectedStderr: "Uncaught typed-str\n",
+    },
+    {
+      args: ["number"],
+      expectedStatus: 1,
+      expectedStderr: "Uncaught 42\n",
+    },
+  ]);
+});
+
+test("general uncaught exceptions, unhandled promise rejections, and process error events match Node semantics", () => {
+  const binary = prepareHostedFixture(
+    `import process, { argv } from "node:process";
+export async function run(): Promise<number> {
+  const mode = argv[1] ?? "";
+  if (mode === "throw-typeerror") {
+    throw new TypeError("gen-boom");
+  }
+  if (mode === "throw-primitive") {
+    throw "plain-boom";
+  }
+  if (mode === "throw-bad-tostring") {
+    throw { toString() { throw new Error("nope"); } };
+  }
+  if (mode === "reject-entry") {
+    await Promise.resolve();
+    throw new Error("async-entry-boom");
+  }
+  if (mode === "unhandled-return-42") {
+    Promise.reject(new Error("x"));
+    return 42;
+  }
+  if (mode === "same-tick-catch") {
+    const p = Promise.reject(new Error("caught-same-tick"));
+    p.catch(() => {});
+    return 42;
+  }
+  if (mode === "delayed-catch") {
+    const p = Promise.reject(new Error("delayed-catch"));
+    setTimeout(() => {
+      console.log("timer-ran");
+      p.catch(() => {});
+    }, 10);
+    return 42;
+  }
+  if (mode === "non-error-reject") {
+    Promise.reject("plain-reason");
+    return 42;
+  }
+  if (mode === "unhandled-listener") {
+    let tracked: unknown;
+    let handledMatch = false;
+    process.on("unhandledRejection", (reason: unknown, promise: unknown) => {
+      tracked = promise;
+      console.log("unhandled:" + String(reason));
+    });
+    process.on("rejectionHandled", (promise: unknown) => {
+      handledMatch = promise === tracked;
+      console.log("handled:" + String(handledMatch));
+    });
+    const p = Promise.reject("caught-by-listener");
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        p.catch(() => {});
+        setTimeout(() => resolve(), 5);
+      }, 5);
+    });
+    return handledMatch ? 42 : 2;
+  }
+  if (mode === "uncaught-listener") {
+    let seen = "";
+    process.on("uncaughtException", (err: unknown, origin: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      seen = msg + ":" + String(origin);
+      console.log("caught:" + seen);
+    });
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        throw new Error("timer-caught");
+      }, 1);
+      setTimeout(() => resolve(), 15);
+    });
+    return seen === "timer-caught:uncaughtException" ? 42 : 3;
+  }
+  if (mode === "uncaught-listener-throws") {
+    process.on("uncaughtException", () => {
+      throw new Error("handler-boom");
+    });
+    setTimeout(() => {
+      throw new Error("original-boom");
+    }, 1);
+    return 42;
+  }
+  if (mode === "timer-throw") {
+    setTimeout(() => {
+      throw new TypeError("timer-boom");
+    }, 1);
+    setTimeout(() => {
+      console.log("after-timer");
+    }, 20);
+    return 42;
+  }
+  if (mode === "nexttick-throw") {
+    process.nextTick(() => {
+      throw new Error("tick-boom");
+    });
+    setTimeout(() => {
+      console.log("after-tick");
+    }, 10);
+    return 42;
+  }
+  if (mode === "heap-exhaustion") {
+    const kept: string[] = [];
+    let chunk = "0123456789abcdef";
+    for (let i = 0; i < 10; i++) chunk = chunk + chunk;
+    for (let i = 0; i < 100000; i++) kept.push(chunk + String(i));
+    return kept.length;
+  }
+  return 99;
+}
+`,
+    "runtime-errors-rejections",
+    [["node:process", nodeProcessModule]],
+    [],
+    [],
+    [],
+    {
+      nodeEventLoop: true,
+      managedBytes: 32 * 1024 * 1024,
+      allocationCapacity: 524288,
+    },
+  );
+  if (
+    process.env.TINT_BUILD_ONLY === "1" ||
+    process.env.TINT_BUILD_ONLY === "defer-admission"
+  )
+    return;
+  runBinaryCases(binary, [
+    {
+      args: ["throw-typeerror"],
+      expectedStatus: 1,
+      expectedStderr: /TypeError: gen-boom[\s\S]*Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["throw-primitive"],
+      expectedStatus: 1,
+      expectedStderr: /plain-boom[\s\S]*Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["throw-bad-tostring"],
+      expectedStatus: 1,
+      expectedStderr: /Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["reject-entry"],
+      expectedStatus: 1,
+      expectedStderr: /Error: async-entry-boom[\s\S]*Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["unhandled-return-42"],
+      expectedStatus: 1,
+      expectedStderr: /Error: x[\s\S]*Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["same-tick-catch"],
+      expectedStatus: 42,
+      expectedStderr: "",
+    },
+    {
+      args: ["delayed-catch"],
+      expectedStatus: 1,
+      expectedStderr: /Error: delayed-catch[\s\S]*Node\.js v26\.13\.1/,
+      absentStdout: "timer-ran",
+    },
+    {
+      args: ["non-error-reject"],
+      expectedStatus: 1,
+      expectedStderr:
+        /plain-reason[\s\S]*ERR_UNHANDLED_REJECTION[\s\S]*Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["unhandled-listener"],
+      expectedStatus: 42,
+      expectedStdout: "unhandled:caught-by-listener\nhandled:true\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["uncaught-listener"],
+      expectedStatus: 42,
+      expectedStdout: "caught:timer-caught:uncaughtException\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["uncaught-listener-throws"],
+      expectedStatus: 7,
+      expectedStderr: /Error: handler-boom[\s\S]*Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["timer-throw"],
+      expectedStatus: 1,
+      expectedStderr: /TypeError: timer-boom[\s\S]*Node\.js v26\.13\.1/,
+      absentStdout: "after-timer",
+    },
+    {
+      args: ["nexttick-throw"],
+      expectedStatus: 1,
+      expectedStderr: /Error: tick-boom[\s\S]*Node\.js v26\.13\.1/,
+      absentStdout: "after-tick",
+    },
+    {
+      args: ["heap-exhaustion"],
+      expectedStatus: 134,
+      expectedStderr:
+        /FATAL ERROR: managed heap exhausted \(limit: (heap bytes|allocation capacity), heap 33554432 bytes, allocation capacity 524288\)/,
+    },
+  ]);
+});
+
+test("validated general contract TypeError escaping entry reports TypeError and exits 1", () => {
+  const binary = prepareHostedFixture(
+    `function dynamicValue(): any {
+  return arguments[0];
+}
+export function run(): number {
+  let n: number = 1;
+  n = dynamicValue("not-a-number");
+  return n;
+}
+`,
+    "uncaught-contract",
+    [],
+    [],
+    [],
+    [],
+    {
+      validateSource: () => [],
+      managedBytes: 16 * 1024 * 1024,
+      allocationCapacity: 262144,
+    },
+  );
+  if (
+    process.env.TINT_BUILD_ONLY === "1" ||
+    process.env.TINT_BUILD_ONLY === "defer-admission"
+  )
+    return;
+  runBinaryCases(binary, [
+    {
+      args: [],
+      expectedStatus: 1,
+      expectedStderr: /TypeError[\s\S]*Node\.js v26\.13\.1/,
+    },
+  ]);
 });

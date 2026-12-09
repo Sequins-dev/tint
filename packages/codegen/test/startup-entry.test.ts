@@ -88,7 +88,7 @@ test("host entry composes aligned modules and explicit memory imports", () => {
   assert.ok(result.value.code.length > 64);
   assert.deepEqual(
     [...new Set(result.value.imports.map((i) => i.target.name))].sort(),
-    ["_mmap", "_mprotect", "_munmap"],
+    ["_mmap", "_mprotect", "_munmap", "_write"],
   );
   for (const fixup of result.value.imports) {
     assert.equal(fixup.offset % 4, 0);
@@ -125,7 +125,7 @@ test("glibc targets enter through _start and __libc_start_main", () => {
   );
   assert.deepEqual(
     [...new Set(result.value.imports.map((i) => i.target.name))].sort(),
-    ["__libc_start_main", "mmap", "mprotect", "munmap"],
+    ["__libc_start_main", "mmap", "mprotect", "munmap", "write"],
   );
   const word = (offset: number): number =>
     (result.value.code[offset] ?? 0) +
@@ -138,7 +138,10 @@ test("glibc targets enter through _start and __libc_start_main", () => {
   // _start goes straight to libc: kernels of every page size (4, 16 or
   // 64 KiB) are accepted, the runtime querying the size itself.
   const calls = result.value.imports
-    .filter((i) => i.offset >= start)
+    .filter(
+      (i) =>
+        i.offset >= start && i.offset < (result.value.moduleOffsets[0] ?? 0),
+    )
     .map((i) => i.target.name);
   assert.deepEqual(calls, ["__libc_start_main"]);
 });

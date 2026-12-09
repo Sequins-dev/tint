@@ -7,12 +7,19 @@ import {
   nativeArrayDataOffset,
   nativeArrayLengthOffset,
   nativeContextDomainOffset,
+  nativeExhaustionAllocationCapacity,
   nativeHeaderFlagUnit,
+  nativeIdentityExhaustionReasonOffset,
   nativeStackLimitOffset,
   nativeStackMapRegistryEntryBytes,
   nativeStackMapRegistryHeaderBytes,
   nativeStackMapRegistryOffset,
   nativeStackMapTransitionTable,
+  nativeStackOverflowPayload,
+  nativeStringDataOffset,
+  nativeStringLengthOffset,
+  nativeStringOneByteHeader,
+  nativeStringTwoByteHeader,
   nativeThreadExitReadOffset,
   nativeWorkerStopPointerOffset,
   nativeWorkerStopStateOffset,
@@ -33,6 +40,7 @@ import {
   patchRelative,
   type Gpr,
   type Instruction,
+  type Memory,
   type RelativeFixup,
 } from "./isa.ts";
 import type { X64Module } from "./scalar/index.ts";
@@ -51,6 +59,7 @@ import {
   allocatorEnvironmentOffset,
   argumentCountOffset,
   argumentsOffset,
+  byte,
   contextBytes,
   heapCursorOffset,
   heapEndOffset,
@@ -68,6 +77,7 @@ import {
   resultBytes,
   resultPayload,
   rip,
+  thrown,
   word,
   xmm,
   type ImageRelocations,
@@ -147,6 +157,13 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     runtimeCode === undefined
       ? app.data.length
       : Math.ceil(app.data.length / 8) * 8;
+  const baseDataLength =
+    runtimeCode === undefined
+      ? native.data.length
+      : dataOffset + runtimeCode.data.length;
+  const stringPoolOffset = Math.ceil(baseDataLength / 8) * 8;
+  const stringPoolBytes: number[] = [];
+  const stringPoolKeys = new Map<string, string>();
   const imageLength =
     codeOffset +
     (runtimeCode?.codePlan?.byteLength ?? runtimeCode?.code.length ?? 0);
@@ -230,6 +247,21 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     r13 = gpr(13);
   const machine: Instruction[] = [];
   const imports = new Map<string, ImageAddressTarget>();
+  function startupString(text: string): {
+    readonly key: string;
+    readonly length: number;
+  } {
+    const existing = stringPoolKeys.get(text);
+    if (existing !== undefined) return { key: existing, length: text.length };
+    const key = "startup-str:" + String(stringPoolKeys.size);
+    const offset = stringPoolOffset + stringPoolBytes.length;
+    for (let i = 0; i < text.length; i++)
+      stringPoolBytes.push(text.charCodeAt(i) & 0x7f);
+    stringPoolBytes.push(0);
+    imports.set(key, { kind: "data", offset });
+    stringPoolKeys.set(text, key);
+    return { key, length: text.length };
+  }
   const importNames = native.imports.slice();
   if (runtimeCode !== undefined)
     for (const symbol of runtimeCode.imports)
@@ -604,7 +636,7 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     emit({ op: "call", target: label("runtime") });
     emit({ op: "add", dst: rsp, src: imm(outgoing) });
     emit({ op: "cmp", dst: eax, src: imm(normal) });
-    emit({ op: "jcc", cc: "ne", target: label("program-failed") });
+    emit({ op: "jcc", cc: "ne", target: label("runtime-failure") });
     emit({ op: "mov", dst: rax, src: mem(4, resultPayload) });
     emit({ op: "test", dst: rax, src: rax });
     emit({ op: "jcc", cc: "e", target: label("guard-failed") });
@@ -639,7 +671,7 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     emit({ op: "cvtsi2sd", dst: xmm(1), src: mem(12, argumentsOffset) });
   emit({ op: "call", target: label("invoke") });
   emit({ op: "cmp", dst: eax, src: imm(normal) });
-  emit({ op: "jcc", cc: "ne", target: label("program-failed") });
+  emit({ op: "jcc", cc: "ne", target: label("invoke-abrupt") });
 
   const general = request.returnType === "general";
   if (general) {
@@ -649,16 +681,16 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     emit({ op: "cmp", dst: rax, src: imm(2) });
     emit({ op: "jcc", cc: "e", target: label("boolean-status") });
     emit({ op: "cmp", dst: rax, src: imm(1) });
-    emit({ op: "jcc", cc: "ne", target: label("program-failed") });
+    emit({ op: "jcc", cc: "ne", target: label("runtime-failure") });
   }
   if (request.returnType === "number" || general) {
     const payload = mem(4, resultPayload + (general ? 8 : 0));
     emit({ op: "cvttsd2si", dst: rax, src: payload });
     emit({ op: "cmp", dst: rax, src: imm(255) });
-    emit({ op: "jcc", cc: "a", target: label("program-failed") });
+    emit({ op: "jcc", cc: "a", target: label("runtime-failure") });
     emit({ op: "cvtsi2sd", dst: xmm(0), src: rax });
     emit({ op: "ucomisd", dst: xmm(0), src: payload });
-    emit({ op: "jcc", cc: "ne", target: label("program-failed") });
+    emit({ op: "jcc", cc: "ne", target: label("runtime-failure") });
     if (general) emit({ op: "jmp", target: label("unmap") });
   }
   if (request.returnType === "boolean" || general) {
@@ -671,13 +703,463 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
   } else if (request.returnType === "void")
     emit({ op: "xor", dst: eax, src: eax });
   emit({ op: "jmp", target: label("unmap") });
-  emit({ op: "label", name: "program-failed" });
-  emit({ op: "mov", dst: eax, src: imm(1) });
+
+  emit({ op: "label", name: "invoke-abrupt" });
+  emit({ op: "cmp", dst: eax, src: imm(thrown) });
+  emit({ op: "jcc", cc: "ne", target: label("runtime-failure") });
   if (threaded) {
+    // Raw worker threads report uncaught throws to their joiner as status 70.
     emit({ op: "cmp", dst: mem(12, threadModeOffset), src: imm(0) });
-    emit({ op: "mov", dst: word(10), src: imm(70) });
-    emit({ op: "cmovcc", cc: "ne", dst: eax, src: word(10) });
+    emit({ op: "jcc", cc: "ne", target: label("runtime-failure") });
   }
+  // Allocation-free uncaught-exception and heap-exhaustion reporting on stderr.
+  // Stack frame: push rbx + sub rsp, 520 = 528 bytes (16-byte aligned).
+  // [rsp+0]=tag, [rsp+8]=payload, [rsp+16]=bufLen, [rsp+24]=idx, [rsp+32]=strLen,
+  // [rsp+40]=strPtr/writePtr, [rsp+48]=writeRem, [rsp+64..511]=buffer (rbx).
+  const reportCap = 448;
+  const rbx = gpr(3);
+  const rcx = gpr(1);
+  const r8 = gpr(8);
+  const r9 = gpr(9);
+  const r10 = gpr(10);
+  const r11 = gpr(11);
+  function mem8(base: number, disp: number): Memory<8> {
+    return { kind: "mem", width: 8, address: { kind: "base", base, disp } };
+  }
+  function mem16(base: number, disp: number): Memory<16> {
+    return { kind: "mem", width: 16, address: { kind: "base", base, disp } };
+  }
+  function mem32(base: number, disp: number): Memory<32> {
+    return { kind: "mem", width: 32, address: { kind: "base", base, disp } };
+  }
+  function idx8(base: number, index: number, disp: number): Memory<8> {
+    return {
+      kind: "mem",
+      width: 8,
+      address: { kind: "base", base, index, scale: 1, disp },
+    };
+  }
+  function idx16(base: number, index: number, disp: number): Memory<16> {
+    return {
+      kind: "mem",
+      width: 16,
+      address: { kind: "base", base, index, scale: 2, disp },
+    };
+  }
+
+  emit({ op: "mov", dst: r8, src: mem(4, resultPayload) });
+  emit({ op: "mov", dst: r9, src: mem(4, resultPayload + 8) });
+  emit({ op: "push", src: rbx });
+  emit({ op: "sub", dst: rsp, src: imm(520) });
+  emit({ op: "mov", dst: mem(4, 0), src: r8 });
+  emit({ op: "mov", dst: mem(4, 8), src: r9 });
+  emit({ op: "mov", dst: mem(4, 16), src: imm(0) });
+  emit({ op: "lea", dst: rbx, src: mem(4, 64) });
+
+  const allocCap = runtime?.allocationCapacity ?? 0;
+  const heapExhaustedMsg = startupString(
+    "FATAL ERROR: managed heap exhausted (limit: heap bytes, heap " +
+      String(managedBytes) +
+      " bytes, allocation capacity " +
+      String(allocCap) +
+      ")\n",
+  );
+  const capExhaustedMsg = startupString(
+    "FATAL ERROR: managed heap exhausted (limit: allocation capacity, heap " +
+      String(managedBytes) +
+      " bytes, allocation capacity " +
+      String(allocCap) +
+      ")\n",
+  );
+  // Check whether the managed allocator recorded heap exhaustion on the identity page.
+  emit({ op: "mov", dst: rax, src: mem(12, nativeContextDomainOffset) });
+  emit({
+    op: "mov",
+    dst: r10,
+    src: mem(0, nativeIdentityExhaustionReasonOffset),
+  });
+  emit({ op: "test", dst: r10, src: r10 });
+  emit({ op: "jcc", cc: "e", target: label("report-uncaught") });
+  emit({ op: "cmp", dst: r8, src: imm(5) });
+  emit({ op: "jcc", cc: "ne", target: label("report-uncaught") });
+  emit({ op: "test", dst: r9, src: r9 });
+  emit({ op: "jcc", cc: "e", target: label("report-uncaught") });
+  const runtimeFnDesc = runtimeCode?.functionDescriptor;
+  if (runtimeFnDesc !== undefined) {
+    const key = "runtime-fn-desc";
+    local.set(key, codeOffset + runtimeFnDesc.offset);
+    emit({ op: "lea", dst: r11, src: rip(key) });
+    emit({ op: "cmp", dst: mem(9, 0), src: r11 });
+    emit({ op: "jcc", cc: "ne", target: label("report-uncaught") });
+  }
+  emit({
+    op: "cmp",
+    dst: r10,
+    src: imm(nativeExhaustionAllocationCapacity),
+  });
+  emit({ op: "jcc", cc: "e", target: label("report-exhausted-cap") });
+  emit({ op: "lea", dst: rsi, src: rip(heapExhaustedMsg.key) });
+  emit({ op: "mov", dst: edx, src: imm(heapExhaustedMsg.length) });
+  emit({ op: "jmp", target: label("report-exhausted-write") });
+  emit({ op: "label", name: "report-exhausted-cap" });
+  emit({ op: "lea", dst: rsi, src: rip(capExhaustedMsg.key) });
+  emit({ op: "mov", dst: edx, src: imm(capExhaustedMsg.length) });
+  emit({ op: "label", name: "report-exhausted-write" });
+  emit({ op: "call", target: label("x64-write-all") });
+  emit({ op: "add", dst: rsp, src: imm(520) });
+  emit({ op: "pop", dst: rbx });
+  emit({ op: "mov", dst: eax, src: imm(134) });
+  emit({ op: "jmp", target: label("unmap") });
+
+  function appendLit(text: string): void {
+    const str = startupString(text);
+    emit({ op: "lea", dst: rsi, src: rip(str.key) });
+    emit({ op: "mov", dst: edx, src: imm(str.length) });
+    emit({ op: "call", target: label("x64-append-bytes") });
+  }
+  emit({ op: "label", name: "report-uncaught" });
+  appendLit("Uncaught ");
+  emit({ op: "mov", dst: r8, src: mem(4, 0) });
+  emit({ op: "mov", dst: r9, src: mem(4, 8) });
+  emit({ op: "cmp", dst: r8, src: imm(3) });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-string") });
+  emit({ op: "cmp", dst: r8, src: imm(1) });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-number") });
+  emit({ op: "cmp", dst: r8, src: imm(2) });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-boolean") });
+  emit({ op: "cmp", dst: r8, src: imm(4) });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-null") });
+  emit({ op: "cmp", dst: r8, src: imm(0) });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-undefined") });
+  const errorDescs = native.errorDescriptors;
+  const errorNames: readonly string[] = [
+    "TypeError",
+    "RangeError",
+    "Error",
+    "ReferenceError",
+  ];
+  let hasErrDescs = false;
+  if (errorDescs !== undefined)
+    for (let i = 0; i < errorNames.length; i++)
+      if ((errorDescs[i] ?? -1) >= 0) hasErrDescs = true;
+  if (hasErrDescs && errorDescs !== undefined) {
+    emit({ op: "cmp", dst: r8, src: imm(5) });
+    emit({ op: "jcc", cc: "ne", target: label("x64-rep-object") });
+    emit({ op: "test", dst: r9, src: r9 });
+    emit({ op: "jcc", cc: "e", target: label("x64-rep-object") });
+    emit({ op: "mov", dst: r10, src: mem(9, 0) });
+    for (let i = 0; i < errorNames.length; i++) {
+      const off = errorDescs[i];
+      if (off !== undefined && off >= 0) {
+        const key = "app-err-desc:" + String(i);
+        local.set(key, off);
+        emit({ op: "lea", dst: r11, src: rip(key) });
+        emit({ op: "cmp", dst: r10, src: r11 });
+        emit({ op: "jcc", cc: "e", target: label("x64-rep-err-" + String(i)) });
+      }
+    }
+    emit({ op: "jmp", target: label("x64-rep-object") });
+    for (let i = 0; i < errorNames.length; i++) {
+      const off = errorDescs[i],
+        name = errorNames[i];
+      if (off !== undefined && off >= 0 && name !== undefined) {
+        emit({ op: "label", name: "x64-rep-err-" + String(i) });
+        appendLit(name);
+        emit({ op: "jmp", target: label("x64-rep-err-msg") });
+      }
+    }
+    emit({ op: "label", name: "x64-rep-err-msg" });
+    emit({ op: "mov", dst: r9, src: mem(4, 8) });
+    emit({ op: "mov", dst: r9, src: mem(9, 8) });
+    emit({ op: "test", dst: r9, src: r9 });
+    emit({ op: "jcc", cc: "e", target: label("x64-rep-done") });
+    emit({ op: "mov", dst: word(10), src: mem32(9, nativeStringLengthOffset) });
+    emit({ op: "test", dst: word(10), src: word(10) });
+    emit({ op: "jcc", cc: "e", target: label("x64-rep-done") });
+    emit({ op: "mov", dst: mem(4, 40), src: r9 });
+    appendLit(": ");
+    emit({ op: "mov", dst: r9, src: mem(4, 40) });
+    emit({ op: "jmp", target: label("x64-rep-string-nonnull") });
+  }
+  emit({ op: "jmp", target: label("x64-rep-object") });
+
+  emit({ op: "label", name: "x64-rep-null" });
+  appendLit("null");
+  emit({ op: "jmp", target: label("x64-rep-done") });
+
+  emit({ op: "label", name: "x64-rep-undefined" });
+  emit({
+    op: "mov",
+    dst: r10,
+    src: bits(
+      nativeStackOverflowPayload % 4294967296,
+      Math.floor(nativeStackOverflowPayload / 4294967296),
+    ),
+  });
+  emit({ op: "cmp", dst: r9, src: r10 });
+  emit({ op: "jcc", cc: "ne", target: label("x64-rep-plain-undef") });
+  appendLit("RangeError: stack overflow or impossible allocation");
+  emit({ op: "jmp", target: label("x64-rep-done") });
+  emit({ op: "label", name: "x64-rep-plain-undef" });
+  appendLit("undefined");
+  emit({ op: "jmp", target: label("x64-rep-done") });
+
+  emit({ op: "label", name: "x64-rep-boolean" });
+  emit({ op: "test", dst: r9, src: r9 });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-false") });
+  appendLit("true");
+  emit({ op: "jmp", target: label("x64-rep-done") });
+  emit({ op: "label", name: "x64-rep-false" });
+  appendLit("false");
+  emit({ op: "jmp", target: label("x64-rep-done") });
+
+  emit({ op: "label", name: "x64-rep-number" });
+  emit({ op: "movsd", dst: xmm(0), src: mem(4, 8) });
+  emit({ op: "cvttsd2si", dst: rax, src: xmm(0) });
+  emit({ op: "cvtsi2sd", dst: xmm(1), src: rax });
+  emit({ op: "ucomisd", dst: xmm(0), src: xmm(1) });
+  emit({ op: "jcc", cc: "ne", target: label("x64-rep-inexact") });
+  emit({ op: "jcc", cc: "p", target: label("x64-rep-inexact") });
+  emit({ op: "mov", dst: mem(4, 24), src: rax });
+  emit({ op: "test", dst: rax, src: rax });
+  emit({ op: "jcc", cc: "ge", target: label("x64-rep-pos") });
+  emit({ op: "neg", dst: rax });
+  emit({ op: "mov", dst: mem(4, 24), src: rax });
+  appendLit("-");
+  emit({ op: "mov", dst: rax, src: mem(4, 24) });
+  emit({ op: "label", name: "x64-rep-pos" });
+  emit({ op: "mov", dst: r10, src: bits(0xffffffff, 0) });
+  emit({ op: "cmp", dst: rax, src: r10 });
+  emit({ op: "jcc", cc: "a", target: label("x64-rep-inexact") });
+  emit({ op: "call", target: label("x64-append-decimal") });
+  emit({ op: "jmp", target: label("x64-rep-done") });
+  emit({ op: "label", name: "x64-rep-inexact" });
+  appendLit("<number>");
+  emit({ op: "jmp", target: label("x64-rep-done") });
+
+  emit({ op: "label", name: "x64-rep-string" });
+  emit({ op: "test", dst: r9, src: r9 });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-object") });
+  emit({ op: "label", name: "x64-rep-string-nonnull" });
+  emit({ op: "mov", dst: mem(4, 40), src: r9 });
+  emit({ op: "mov", dst: r10, src: mem(9, 0) });
+  emit({ op: "mov", dst: word(11), src: mem32(9, nativeStringLengthOffset) });
+  emit({ op: "mov", dst: mem(4, 32), src: r11 });
+  emit({ op: "mov", dst: mem(4, 24), src: imm(0) });
+  emit({ op: "cmp", dst: r10, src: imm(nativeStringTwoByteHeader) });
+  emit({ op: "jcc", cc: "e", target: label("x64-rep-twobyte") });
+  emit({
+    op: "mov",
+    dst: r11,
+    src: bits(
+      nativeStringOneByteHeader % 4294967296,
+      Math.floor(nativeStringOneByteHeader / 4294967296),
+    ),
+  });
+  emit({ op: "cmp", dst: r10, src: r11 });
+  emit({ op: "jcc", cc: "ne", target: label("x64-rep-object") });
+  // One-byte Latin-1 units, up to 160, UTF-8 encoded.
+  emit({ op: "label", name: "x64-rep-byte" });
+  emit({ op: "mov", dst: r8, src: mem(4, 24) });
+  emit({ op: "cmp", dst: r8, src: mem(4, 32) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-units-done") });
+  emit({ op: "cmp", dst: r8, src: imm(160) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-units-done") });
+  emit({ op: "mov", dst: r9, src: mem(4, 40) });
+  emit({ op: "movzx", dst: eax, src: idx8(9, 8, nativeStringDataOffset) });
+  emit({ op: "add", dst: r8, src: imm(1) });
+  emit({ op: "mov", dst: mem(4, 24), src: r8 });
+  emit({ op: "call", target: label("x64-append-utf8") });
+  emit({ op: "jmp", target: label("x64-rep-byte") });
+  // Two-byte UTF-16 units, up to 160, combining surrogate pairs.
+  emit({ op: "label", name: "x64-rep-twobyte" });
+  emit({ op: "mov", dst: r8, src: mem(4, 24) });
+  emit({ op: "cmp", dst: r8, src: mem(4, 32) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-units-done") });
+  emit({ op: "cmp", dst: r8, src: imm(160) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-units-done") });
+  emit({ op: "mov", dst: r9, src: mem(4, 40) });
+  emit({ op: "movzx", dst: eax, src: idx16(9, 8, nativeStringDataOffset) });
+  emit({ op: "add", dst: r8, src: imm(1) });
+  emit({ op: "mov", dst: mem(4, 24), src: r8 });
+  emit({ op: "cmp", dst: eax, src: imm(0xd800) });
+  emit({ op: "jcc", cc: "b", target: label("x64-rep-encode") });
+  emit({ op: "cmp", dst: eax, src: imm(0xdc00) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-encode") });
+  emit({ op: "cmp", dst: r8, src: mem(4, 32) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-encode") });
+  emit({
+    op: "movzx",
+    dst: word(10),
+    src: idx16(9, 8, nativeStringDataOffset),
+  });
+  emit({ op: "cmp", dst: word(10), src: imm(0xdc00) });
+  emit({ op: "jcc", cc: "b", target: label("x64-rep-encode") });
+  emit({ op: "cmp", dst: word(10), src: imm(0xe000) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-encode") });
+  emit({ op: "add", dst: r8, src: imm(1) });
+  emit({ op: "mov", dst: mem(4, 24), src: r8 });
+  emit({ op: "sub", dst: eax, src: imm(0xd800) });
+  emit({ op: "shl", dst: eax, count: 10 });
+  emit({ op: "sub", dst: word(10), src: imm(0xdc00) });
+  emit({ op: "add", dst: eax, src: word(10) });
+  emit({ op: "add", dst: eax, src: imm(0x10000) });
+  emit({ op: "label", name: "x64-rep-encode" });
+  emit({ op: "call", target: label("x64-append-utf8") });
+  emit({ op: "jmp", target: label("x64-rep-twobyte") });
+
+  emit({ op: "label", name: "x64-rep-units-done" });
+  emit({ op: "mov", dst: r8, src: mem(4, 24) });
+  emit({ op: "cmp", dst: r8, src: mem(4, 32) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-rep-done") });
+  appendLit("...");
+  emit({ op: "jmp", target: label("x64-rep-done") });
+
+  emit({ op: "label", name: "x64-rep-object" });
+  appendLit("<object>");
+  emit({ op: "label", name: "x64-rep-done" });
+  appendLit("\n");
+  emit({ op: "mov", dst: rsi, src: rbx });
+  emit({ op: "mov", dst: rdx, src: mem(4, 16) });
+  emit({ op: "call", target: label("x64-write-all") });
+  emit({ op: "add", dst: rsp, src: imm(520) });
+  emit({ op: "pop", dst: rbx });
+  emit({ op: "mov", dst: eax, src: imm(1) });
+  emit({ op: "jmp", target: label("unmap") });
+
+  // Local helpers (called while rsp is shifted by +8 for return address):
+  // Note: stack offsets inside helpers are +8 relative to caller's rsp!
+  emit({ op: "label", name: "x64-write-all" });
+  emit({ op: "mov", dst: mem(4, 48), src: rsi });
+  emit({ op: "mov", dst: mem(4, 56), src: rdx });
+  emit({ op: "label", name: "x64-write-loop" });
+  emit({ op: "mov", dst: rdx, src: mem(4, 56) });
+  emit({ op: "test", dst: rdx, src: rdx });
+  emit({ op: "jcc", cc: "e", target: label("x64-write-done") });
+  emit({ op: "mov", dst: edi, src: imm(2) });
+  emit({ op: "mov", dst: rsi, src: mem(4, 48) });
+  // Align rsp to 16 before calling libc write (ret address made it 8 mod 16).
+  emit({ op: "sub", dst: rsp, src: imm(8) });
+  call(host.symbolPrefix + "write");
+  emit({ op: "add", dst: rsp, src: imm(8) });
+  emit({ op: "cmp", dst: rax, src: imm(0) });
+  emit({ op: "jcc", cc: "le", target: label("x64-write-done") });
+  emit({ op: "add", dst: mem(4, 48), src: rax });
+  emit({ op: "sub", dst: mem(4, 56), src: rax });
+  emit({ op: "jmp", target: label("x64-write-loop") });
+  emit({ op: "label", name: "x64-write-done" });
+  emit({ op: "ret" });
+
+  emit({ op: "label", name: "x64-append-bytes" }); // rsi=src, rdx=len
+  emit({ op: "mov", dst: rcx, src: mem(4, 24) }); // caller [rsp+16] = bufLen
+  emit({ op: "label", name: "x64-ab-loop" });
+  emit({ op: "test", dst: rdx, src: rdx });
+  emit({ op: "jcc", cc: "e", target: label("x64-ab-done") });
+  emit({ op: "cmp", dst: rcx, src: imm(reportCap) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-ab-done") });
+  emit({ op: "movzx", dst: eax, src: mem8(6, 0) });
+  emit({ op: "mov", dst: idx8(3, 1, 0), src: byte(0) });
+  emit({ op: "add", dst: rcx, src: imm(1) });
+  emit({ op: "add", dst: rsi, src: imm(1) });
+  emit({ op: "sub", dst: rdx, src: imm(1) });
+  emit({ op: "jmp", target: label("x64-ab-loop") });
+  emit({ op: "label", name: "x64-ab-done" });
+  emit({ op: "mov", dst: mem(4, 24), src: rcx });
+  emit({ op: "ret" });
+
+  function emitAppendByteReg(regIndex: number, tag: string): void {
+    emit({ op: "mov", dst: rcx, src: mem(4, 24) });
+    emit({ op: "cmp", dst: rcx, src: imm(reportCap) });
+    emit({ op: "jcc", cc: "ae", target: label(tag) });
+    emit({ op: "mov", dst: idx8(3, 1, 0), src: byte(regIndex) });
+    emit({ op: "add", dst: rcx, src: imm(1) });
+    emit({ op: "mov", dst: mem(4, 24), src: rcx });
+    emit({ op: "label", name: tag });
+  }
+  emit({ op: "label", name: "x64-append-utf8" }); // eax = code point
+  emit({ op: "mov", dst: edx, src: eax });
+  emit({ op: "cmp", dst: edx, src: imm(0x80) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-utf8-2") });
+  emitAppendByteReg(2, "x64-utf8-1-skip");
+  emit({ op: "ret" });
+  emit({ op: "label", name: "x64-utf8-2" });
+  emit({ op: "cmp", dst: edx, src: imm(0x800) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-utf8-3") });
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "shr", dst: eax, count: 6 });
+  emit({ op: "or", dst: eax, src: imm(0xc0) });
+  emitAppendByteReg(0, "x64-utf8-2a");
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "and", dst: eax, src: imm(0x3f) });
+  emit({ op: "or", dst: eax, src: imm(0x80) });
+  emitAppendByteReg(0, "x64-utf8-2b");
+  emit({ op: "ret" });
+  emit({ op: "label", name: "x64-utf8-3" });
+  emit({ op: "cmp", dst: edx, src: imm(0x10000) });
+  emit({ op: "jcc", cc: "ae", target: label("x64-utf8-4") });
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "shr", dst: eax, count: 12 });
+  emit({ op: "or", dst: eax, src: imm(0xe0) });
+  emitAppendByteReg(0, "x64-utf8-3a");
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "shr", dst: eax, count: 6 });
+  emit({ op: "and", dst: eax, src: imm(0x3f) });
+  emit({ op: "or", dst: eax, src: imm(0x80) });
+  emitAppendByteReg(0, "x64-utf8-3b");
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "and", dst: eax, src: imm(0x3f) });
+  emit({ op: "or", dst: eax, src: imm(0x80) });
+  emitAppendByteReg(0, "x64-utf8-3c");
+  emit({ op: "ret" });
+  emit({ op: "label", name: "x64-utf8-4" });
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "shr", dst: eax, count: 18 });
+  emit({ op: "or", dst: eax, src: imm(0xf0) });
+  emitAppendByteReg(0, "x64-utf8-4a");
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "shr", dst: eax, count: 12 });
+  emit({ op: "and", dst: eax, src: imm(0x3f) });
+  emit({ op: "or", dst: eax, src: imm(0x80) });
+  emitAppendByteReg(0, "x64-utf8-4b");
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "shr", dst: eax, count: 6 });
+  emit({ op: "and", dst: eax, src: imm(0x3f) });
+  emit({ op: "or", dst: eax, src: imm(0x80) });
+  emitAppendByteReg(0, "x64-utf8-4c");
+  emit({ op: "mov", dst: eax, src: edx });
+  emit({ op: "and", dst: eax, src: imm(0x3f) });
+  emit({ op: "or", dst: eax, src: imm(0x80) });
+  emitAppendByteReg(0, "x64-utf8-4d");
+  emit({ op: "ret" });
+
+  emit({ op: "label", name: "x64-append-decimal" }); // rax = unsigned <= 2^32-1
+  emit({ op: "xor", dst: word(11), src: word(11) }); // started flag
+  let decPower = 1000000000;
+  while (decPower >= 10) {
+    const tag = "x64-dec-" + String(decPower);
+    emit({ op: "mov", dst: r10, src: imm(decPower) });
+    emit({ op: "mov", dst: edx, src: imm(48) });
+    emit({ op: "label", name: tag });
+    emit({ op: "cmp", dst: rax, src: r10 });
+    emit({ op: "jcc", cc: "b", target: label(tag + "-done") });
+    emit({ op: "sub", dst: rax, src: r10 });
+    emit({ op: "add", dst: edx, src: imm(1) });
+    emit({ op: "mov", dst: word(11), src: imm(1) });
+    emit({ op: "jmp", target: label(tag) });
+    emit({ op: "label", name: tag + "-done" });
+    emit({ op: "test", dst: word(11), src: word(11) });
+    emit({ op: "jcc", cc: "e", target: label(tag + "-skip") });
+    emitAppendByteReg(2, tag + "-cap");
+    emit({ op: "label", name: tag + "-skip" });
+    decPower = decPower / 10;
+  }
+  emit({ op: "mov", dst: edx, src: eax });
+  emit({ op: "add", dst: edx, src: imm(48) });
+  emitAppendByteReg(2, "x64-dec-last");
+  emit({ op: "ret" });
+
+  emit({ op: "label", name: "runtime-failure" });
+  emit({ op: "mov", dst: eax, src: imm(70) });
   emit({ op: "jmp", target: label("unmap") });
   emit({ op: "label", name: "guard-failed" });
   emit({ op: "mov", dst: eax, src: imm(71) });
@@ -766,11 +1248,19 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
     far,
   );
   const base = imageLength;
-  let data = native.data;
-  if (runtimeCode !== undefined) {
-    data = new Uint8Array(dataOffset + runtimeCode.data.length);
+  const totalDataLength =
+    stringPoolBytes.length === 0
+      ? baseDataLength
+      : stringPoolOffset + stringPoolBytes.length;
+  let data =
+    totalDataLength === native.data.length && runtimeCode === undefined
+      ? native.data
+      : new Uint8Array(totalDataLength);
+  if (data !== native.data) {
     data.set(native.data);
-    data.set(runtimeCode.data, dataOffset);
+    if (runtimeCode !== undefined) data.set(runtimeCode.data, dataOffset);
+    for (let i = 0; i < stringPoolBytes.length; i++)
+      data[stringPoolOffset + i] = stringPoolBytes[i] ?? 0;
   }
   const threadEntry = stub.labels.get(hostedThreadEntryLabel);
   const external: RelativeFixup[] = [];

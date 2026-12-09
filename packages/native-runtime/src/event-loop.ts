@@ -12,6 +12,10 @@ export interface EventLoopHost {
   now(): number;
   poll(timeoutMilliseconds: number): void;
   drainMicrotasks(): void;
+  /** Process pending unhandled promise rejections after nextTicks and
+   * microtasks are drained. Returns true when any rejection events ran so
+   * the checkpoint drains newly queued ticks/microtasks. */
+  processRejections?(): boolean;
   /** Once requested, the isolate may finish its current callback or host
    * microtask drain and must then leave the loop. */
   stopRequested?(): boolean;
@@ -103,6 +107,24 @@ export interface EventLoop {
   /** Close an immediate record and return it to the loop's bounded free pool.
    * Callers must drop all references to `item` after calling this. */
   releaseImmediateRecord(item: EventLoopImmediateRecord): void;
+  /** Compact typed-array timer operations (zero managed object allocations or
+   * remembered-set pointer scans per timer). Returns a positive timer ID. */
+  scheduleCompactTimeout(
+    dispatch: TagCallback,
+    tag: number,
+    delay: number | undefined,
+  ): number;
+  scheduleCompactInterval(
+    dispatch: TagCallback,
+    tag: number,
+    delay: number | undefined,
+  ): number;
+  refCompactTimer(id: number): void;
+  unrefCompactTimer(id: number): void;
+  refreshCompactTimer(id: number): boolean;
+  isCompactTimerInHeap(id: number): boolean;
+  closeCompactTimer(id: number): void;
+  releaseCompactTimer(id: number): void;
   checkpoint(entry: Entry): void;
   /** From inside a running callback: the checkpoint its return would run.
    * A callback that delivers several events runs it between them, as
@@ -137,6 +159,11 @@ function earlier(a: EventLoopTimerRecord, b: EventLoopTimerRecord): boolean {
   );
 }
 
+const compactFlagActive = 1;
+const compactFlagReferenced = 2;
+const compactFlagRepeat = 4;
+const compactFlagHasDispatch = 8;
+
 export function createEventLoop(host: EventLoopHost): EventLoop {
   const ticks = createJobQueue<undefined>();
   const pending = createPhase();
@@ -147,6 +174,26 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
   const freeTimerRecords: EventLoopTimerRecord[] = [];
   let firingTimer: EventLoopTimerRecord | undefined;
   let firingTimerReleased = false;
+
+  // Compact primitive timer min-heap backed by typed arrays (zero pointer slots
+  // or write barriers per timer mutation). Slot 0 is unused; IDs start at 1.
+  const compactDispatchers: TagCallback[] = [];
+  let compactCap = 0;
+  let compactCount = 1;
+  let compactDeadline = new Float64Array(0);
+  let compactSequence = new Float64Array(0);
+  let compactDelay = new Int32Array(0);
+  let compactTag = new Int32Array(0);
+  let compactHeapPos = new Int32Array(0);
+  let compactFlags = new Uint8Array(0);
+  let compactDispatchId = new Uint8Array(0);
+  let compactHeap = new Int32Array(0);
+  let compactHeapSize = 0;
+  let compactFree = new Int32Array(0);
+  let compactFreeCount = 0;
+  let firingCompactId = 0;
+  let firingCompactReleased = false;
+
   let nextSequence = 0;
   let refs = 0;
   let running = false;
@@ -225,6 +272,202 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
     if (last === undefined) throw "EVENT_LOOP_TIMER_HEAP";
     if (last === timer) return;
     siftAt(index, last);
+  }
+
+  function registerCompactDispatcher(dispatch: TagCallback): number {
+    for (let i = 0; i < compactDispatchers.length; i++) {
+      if (compactDispatchers[i] === dispatch) return i;
+    }
+    const idx = compactDispatchers.length;
+    if (idx > 255) throw "EVENT_LOOP_COMPACT_DISPATCHERS";
+    compactDispatchers.push(dispatch);
+    return idx;
+  }
+
+  function compactEnsureCapacity(needed: number): void {
+    if (needed <= compactCap) return;
+    let nextCap = compactCap === 0 ? 64 : compactCap * 2;
+    while (nextCap < needed) nextCap *= 2;
+    const nextDeadline = new Float64Array(nextCap);
+    const nextSequenceArr = new Float64Array(nextCap);
+    const nextDelay = new Int32Array(nextCap);
+    const nextTag = new Int32Array(nextCap);
+    const nextHeapPos = new Int32Array(nextCap);
+    const nextFlags = new Uint8Array(nextCap);
+    const nextDispatchId = new Uint8Array(nextCap);
+    const nextHeap = new Int32Array(nextCap);
+    const nextFree = new Int32Array(nextCap);
+    for (let i = 0; i < compactCount; i++) {
+      nextDeadline[i] = compactDeadline[i] ?? 0;
+      nextSequenceArr[i] = compactSequence[i] ?? 0;
+      nextDelay[i] = compactDelay[i] ?? 0;
+      nextTag[i] = compactTag[i] ?? 0;
+      nextHeapPos[i] = compactHeapPos[i] ?? -1;
+      nextFlags[i] = compactFlags[i] ?? 0;
+      nextDispatchId[i] = compactDispatchId[i] ?? 0;
+    }
+    for (let i = 0; i < compactHeapSize; i++) nextHeap[i] = compactHeap[i] ?? 0;
+    for (let i = 0; i < compactFreeCount; i++)
+      nextFree[i] = compactFree[i] ?? 0;
+    compactDeadline = nextDeadline;
+    compactSequence = nextSequenceArr;
+    compactDelay = nextDelay;
+    compactTag = nextTag;
+    compactHeapPos = nextHeapPos;
+    compactFlags = nextFlags;
+    compactDispatchId = nextDispatchId;
+    compactHeap = nextHeap;
+    compactFree = nextFree;
+    compactCap = nextCap;
+  }
+
+  function compactEarlier(a: number, b: number): boolean {
+    const da = compactDeadline[a] ?? 0;
+    const db = compactDeadline[b] ?? 0;
+    return (
+      da < db ||
+      (da === db && (compactSequence[a] ?? 0) < (compactSequence[b] ?? 0))
+    );
+  }
+  function compactPlace(pos: number, id: number): void {
+    compactHeap[pos] = id;
+    compactHeapPos[id] = pos;
+  }
+  function compactSiftUp(pos: number, id: number): void {
+    while (pos > 0) {
+      const parent = (pos - 1) >> 1;
+      const candidate = compactHeap[parent] ?? 0;
+      if (!compactEarlier(id, candidate)) break;
+      compactPlace(pos, candidate);
+      pos = parent;
+    }
+    compactPlace(pos, id);
+  }
+  function compactSiftDown(pos: number, id: number): void {
+    while (pos * 2 + 1 < compactHeapSize) {
+      let child = pos * 2 + 1;
+      let candidate = compactHeap[child] ?? 0;
+      if (child + 1 < compactHeapSize) {
+        const right = compactHeap[child + 1] ?? 0;
+        if (compactEarlier(right, candidate)) {
+          child++;
+          candidate = right;
+        }
+      }
+      if (!compactEarlier(candidate, id)) break;
+      compactPlace(pos, candidate);
+      pos = child;
+    }
+    compactPlace(pos, id);
+  }
+  function compactSiftAt(pos: number, id: number): void {
+    if (pos > 0) {
+      const parent = compactHeap[(pos - 1) >> 1] ?? 0;
+      if (compactEarlier(id, parent)) {
+        compactSiftUp(pos, id);
+        return;
+      }
+    }
+    compactSiftDown(pos, id);
+  }
+  function compactPush(id: number, deadline: number): void {
+    compactDeadline[id] = deadline;
+    compactSequence[id] = nextSequence++;
+    const pos = compactHeapSize++;
+    compactSiftUp(pos, id);
+  }
+  function compactRemove(id: number): void {
+    const pos = compactHeapPos[id] ?? -1;
+    if (pos < 0) return;
+    const last = compactHeap[--compactHeapSize] ?? 0;
+    compactHeapPos[id] = -1;
+    if (last === id) return;
+    compactSiftAt(pos, last);
+  }
+
+  function scheduleCompactTimer(
+    dispatch: TagCallback,
+    tag: number,
+    delay: number,
+    repeat: boolean,
+  ): number {
+    const dispatchIdx = registerCompactDispatcher(dispatch);
+    let id: number;
+    if (compactFreeCount > 0) {
+      id = compactFree[--compactFreeCount] ?? 0;
+    } else {
+      id = compactCount++;
+      if (compactCount > compactCap) compactEnsureCapacity(compactCount);
+    }
+    refs++;
+    compactDelay[id] = delay;
+    compactTag[id] = tag;
+    compactHeapPos[id] = -1;
+    compactDispatchId[id] = dispatchIdx;
+    compactFlags[id] =
+      compactFlagActive |
+      compactFlagReferenced |
+      compactFlagHasDispatch |
+      (repeat ? compactFlagRepeat : 0);
+    compactPush(id, now() + delay);
+    return id;
+  }
+  function refCompactTimer(id: number): void {
+    if (id <= 0 || id >= compactCount) return;
+    const flags = compactFlags[id] ?? 0;
+    if ((flags & compactFlagReferenced) === 0) {
+      compactFlags[id] = flags | compactFlagReferenced;
+      if ((flags & compactFlagActive) !== 0) refs++;
+    }
+  }
+  function unrefCompactTimer(id: number): void {
+    if (id <= 0 || id >= compactCount) return;
+    const flags = compactFlags[id] ?? 0;
+    if ((flags & compactFlagReferenced) !== 0) {
+      compactFlags[id] = flags & ~compactFlagReferenced;
+      if ((flags & compactFlagActive) !== 0) refs--;
+    }
+  }
+  function closeCompactTimer(id: number): void {
+    if (id <= 0 || id >= compactCount) return;
+    const flags = compactFlags[id] ?? 0;
+    compactTag[id] = 0;
+    compactFlags[id] = flags & ~(compactFlagHasDispatch | compactFlagActive);
+    if ((flags & compactFlagActive) === 0) return;
+    if ((flags & compactFlagReferenced) !== 0) refs--;
+    compactRemove(id);
+  }
+  function releaseCompactTimer(id: number): void {
+    if (id <= 0 || id >= compactCount) return;
+    closeCompactTimer(id);
+    if (id === firingCompactId) {
+      firingCompactReleased = true;
+      return;
+    }
+    if (compactFreeCount < compactCap) compactFree[compactFreeCount++] = id;
+  }
+  function refreshCompactTimer(id: number): boolean {
+    if (id <= 0 || id >= compactCount) return false;
+    const flags = compactFlags[id] ?? 0;
+    if ((flags & compactFlagHasDispatch) === 0) return false;
+    const deadline = now() + (compactDelay[id] ?? 1);
+    const pos = compactHeapPos[id] ?? -1;
+    if (pos >= 0) {
+      compactDeadline[id] = deadline;
+      compactSequence[id] = nextSequence++;
+      if (compactHeapSize > 1) compactSiftAt(pos, id);
+    } else {
+      if ((flags & compactFlagActive) === 0) {
+        compactFlags[id] = flags | compactFlagActive;
+        if ((flags & compactFlagReferenced) !== 0) refs++;
+      }
+      compactPush(id, deadline);
+    }
+    return true;
+  }
+  function isCompactTimerInHeap(id: number): boolean {
+    if (id <= 0 || id >= compactCount) return false;
+    return (compactHeapPos[id] ?? -1) >= 0;
   }
 
   function createTimerRecord(
@@ -432,9 +675,14 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
       host.drainMicrotasks();
       if (stopped()) return;
     }
+    const rejections = host.processRejections;
     if (ticks.size === 0) {
       host.drainMicrotasks();
-      if (ticks.size === 0 || stopped()) return;
+      if (stopped()) return;
+      if (ticks.size === 0) {
+        if (rejections === undefined || !rejections()) return;
+        if (stopped()) return;
+      }
     }
     for (;;) {
       if (ticks.size !== 0) {
@@ -442,15 +690,71 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
         if (stopped()) return;
       }
       host.drainMicrotasks();
-      if (ticks.size === 0 || stopped()) return;
+      if (stopped()) return;
+      if (ticks.size !== 0) continue;
+      if (rejections === undefined || !rejections()) return;
+      if (stopped()) return;
     }
   }
 
   function runTimers(): void {
     const cutoff = now();
     while (!stopped()) {
-      const timer = timers[0];
-      if (timer === undefined || timer.deadline > cutoff) return;
+      const legacy = timers[0];
+      const compactId = compactHeapSize > 0 ? (compactHeap[0] ?? 0) : 0;
+      if (legacy === undefined && compactId === 0) return;
+      let useCompact = false;
+      if (legacy === undefined) {
+        useCompact = true;
+      } else if (compactId !== 0) {
+        const cd = compactDeadline[compactId] ?? 0;
+        const ld = legacy.deadline;
+        useCompact =
+          cd < ld ||
+          (cd === ld && (compactSequence[compactId] ?? 0) < legacy.sequence);
+      }
+      if (useCompact) {
+        const deadline = compactDeadline[compactId] ?? 0;
+        if (deadline > cutoff) return;
+        const flags = compactFlags[compactId] ?? 0;
+        const repeat = (flags & compactFlagRepeat) !== 0;
+        const dispatch = compactDispatchers[compactDispatchId[compactId] ?? 0];
+        const tag = compactTag[compactId] ?? 0;
+        if (dispatch === undefined) throw "EVENT_LOOP_TIMER_HEAP";
+        const started = repeat ? now() : cutoff;
+        compactRemove(compactId);
+        firingCompactId = compactId;
+        firingCompactReleased = false;
+        try {
+          dispatch(tag);
+        } finally {
+          const released = firingCompactReleased;
+          firingCompactId = 0;
+          firingCompactReleased = false;
+          const postFlags = compactFlags[compactId] ?? 0;
+          if (!repeat) {
+            if (
+              (compactHeapPos[compactId] ?? -1) < 0 &&
+              (postFlags & compactFlagActive) !== 0
+            ) {
+              compactFlags[compactId] = postFlags & ~compactFlagActive;
+              if ((postFlags & compactFlagReferenced) !== 0) refs--;
+            }
+          } else if (
+            (postFlags & compactFlagActive) !== 0 &&
+            (compactHeapPos[compactId] ?? -1) < 0 &&
+            (postFlags & compactFlagHasDispatch) !== 0
+          ) {
+            compactPush(compactId, started + (compactDelay[compactId] ?? 1));
+          }
+          if (released && compactFreeCount < compactCap)
+            compactFree[compactFreeCount++] = compactId;
+        }
+        checkpoint("callback");
+        continue;
+      }
+      if (legacy === undefined || legacy.deadline > cutoff) return;
+      const timer = legacy;
       const callback = timer.callback;
       const dispatch = timer.dispatch;
       const tag = timer.tag;
@@ -550,21 +854,34 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
     if (running) throw "EVENT_LOOP_REENTRANCY";
     running = true;
   }
+  function nextTimerDeadline(): number {
+    let earliest = Infinity;
+    const legacy = timers[0];
+    if (legacy !== undefined && legacy.deadline < earliest)
+      earliest = legacy.deadline;
+    if (compactHeapSize > 0) {
+      const id = compactHeap[0] ?? 0;
+      const d = compactDeadline[id] ?? Infinity;
+      if (d < earliest) earliest = d;
+    }
+    return earliest;
+  }
   function run(entry: Entry): void {
     enter();
     try {
       checkpoint(entry);
-      if (!stopped() && alive() && timers.length > 0) runTimers();
+      if (!stopped() && alive() && (timers.length > 0 || compactHeapSize > 0))
+        runTimers();
       while (!stopped() && alive()) {
         runPhase(pending);
         if (stopped()) return;
-        const timer = timers[0];
+        const earliest = nextTimerDeadline();
         const timeout =
           refs === 0 || hasReady() || check.next < check.items.length
             ? 0
-            : timer === undefined
+            : earliest === Infinity
               ? Infinity
-              : Math.max(0, timer.deadline - now());
+              : Math.max(0, earliest - now());
         if (timeout === 0) host.poll(timeout);
         else {
           const before = now();
@@ -577,7 +894,7 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
         runPhase(io);
         runImmediates();
         runPhase(close);
-        if (timers.length > 0) runTimers();
+        if (timers.length > 0 || compactHeapSize > 0) runTimers();
       }
     } finally {
       running = false;
@@ -672,6 +989,16 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
     unrefImmediateRecord,
     closeImmediateRecord,
     releaseImmediateRecord,
+    scheduleCompactTimeout: (dispatch, tag, delay): number =>
+      scheduleCompactTimer(dispatch, tag, timerDelay(delay), false),
+    scheduleCompactInterval: (dispatch, tag, delay): number =>
+      scheduleCompactTimer(dispatch, tag, timerDelay(delay), true),
+    refCompactTimer,
+    unrefCompactTimer,
+    refreshCompactTimer,
+    isCompactTimerInHeap,
+    closeCompactTimer,
+    releaseCompactTimer,
     checkpoint: (entry): void => {
       enter();
       try {

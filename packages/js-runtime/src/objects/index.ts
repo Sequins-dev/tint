@@ -265,6 +265,7 @@ export {
   ownKeys,
   type OrdinaryObject,
   type OrdinaryRareSlots,
+  type FiredTimerData,
   type ExoticObjectSlots,
   type DataAlias,
   type ObjectHooks,
@@ -392,6 +393,8 @@ export {
   installErrorIntrinsics,
   createRuntimeError,
   createCodedRuntimeError,
+  createUnhandledRejectionError,
+  formatUncaughtError,
   createNativeErrorView,
   createNativeCodedErrorView,
   createNativeSystemErrorView,
@@ -492,6 +495,7 @@ export {
   createScriptPromiseHooks,
   type ScriptResolvingFunctions,
 } from "./promises.ts";
+export type { PromiseRecord } from "../promises/index.ts";
 export {
   newPromiseCapability,
   type ScriptPromiseCapability,

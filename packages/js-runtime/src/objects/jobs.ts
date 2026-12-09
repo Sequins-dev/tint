@@ -12,7 +12,12 @@ import {
   drainJobs,
   type JobQueue,
 } from "../jobs/index.ts";
-import { rejectEngineAbort, type ErrorRealm } from "./errors.ts";
+import {
+  isEngineAbort,
+  isUnsupportedExecutionAbort,
+  rejectEngineAbort,
+  type ErrorRealm,
+} from "./errors.ts";
 import {
   createScriptPropertyStubCache,
   type ObjectExecutionContext,
@@ -502,6 +507,7 @@ export function drainScriptJobs(
   agent: ScriptAgent,
   reportError: (error: unknown) => void,
   checkpoint?: () => void,
+  rethrowFatalAbort: boolean = false,
 ): number {
   if (agent.activeContext !== undefined || agent.jobs.draining) return 0;
   clearKeptObjects(agent);
@@ -540,12 +546,19 @@ export function drainScriptJobs(
       const jobRealm = getRealm === undefined ? undefined : getRealm();
       let reported: unknown = error,
         aborted = false;
-      if (jobRealm !== undefined)
+      if (jobRealm !== undefined) {
+        if (
+          rethrowFatalAbort &&
+          isEngineAbort(jobRealm, error) &&
+          !isUnsupportedExecutionAbort(error)
+        )
+          throw error;
         try {
           reported = rejectEngineAbort(jobRealm, error);
         } catch {
           aborted = true;
         }
+      }
       if (!aborted) reportError(reported);
     } finally {
       agent.asyncContext = previous;
@@ -581,6 +594,32 @@ export function createSourceExecutionContext(
 ): ObjectExecutionContext<unknown> {
   const agent = realm.agent;
   const context = functionExecutionContext(realm);
+  if (traceName === "" && !callerBarrier) {
+    const cached = realm.cachedAnonymousExecution;
+    if (cached !== undefined && realm.cachedAnonymousContextKey === context)
+      return cached;
+    const created: ObjectExecutionContext<unknown> = {
+      getRealm: (): ErrorRealm => realm,
+      run: (action): unknown => {
+        const top = agent.executionNameTop,
+          reused = top.next,
+          named = reused === undefined ? executionNameFrame(top) : reused;
+        if (reused === undefined) top.next = named;
+        named.name = "";
+        named.nativeTop = activationTop();
+        agent.executionNameTop = named;
+        try {
+          return runScriptContext<unknown>(agent, context, action);
+        } finally {
+          named.name = undefined;
+          agent.executionNameTop = top;
+        }
+      },
+    };
+    realm.cachedAnonymousContextKey = context;
+    realm.cachedAnonymousExecution = created;
+    return created;
+  }
   return {
     getRealm: (): ErrorRealm => realm,
     run: (action): unknown => {

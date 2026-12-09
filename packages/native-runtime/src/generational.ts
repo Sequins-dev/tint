@@ -1,11 +1,13 @@
 import {
   nativeAllocatorShutdownRequest,
+  nativeExhaustionHeapBytes,
   nativeGcEpochWord,
   nativeGenerationalCapacityLimit,
   nativeGenerationalOldCapacityOffset,
   nativeGenerationalOldTopOffset,
   nativeGenerationalStateWords,
   nativeGenerationalYoungBaseOffset,
+  nativeIdentityExhaustionReasonOffset,
   nativeIdentityWorkerRecordOffset,
   nativeNumberStringCacheWord,
   nativeStringSplitCacheWord,
@@ -56,22 +58,33 @@ import {
  * and a Script throwing any string or object is unaffected. Created when the
  * module initializes, so throwing it never allocates. */
 const managedHeapExhausted: () => void = (): void => {};
-function throwHeapExhausted(): never {
+function recordHeapExhaustion(reason: number): void {
   const domain = currentContextDomain();
   if (domain > 0) {
-    const workerRecord = loadAcquireMemoryWord(
+    storeReleaseMemoryWord(
       domain,
-      nativeIdentityWorkerRecordOffset + 8,
-      nativeIdentityWorkerRecordOffset,
+      nativeIdentityExhaustionReasonOffset + 8,
+      nativeIdentityExhaustionReasonOffset,
+      reason,
     );
-    if (workerRecord > 0)
-      storeReleaseMemoryWord(
-        workerRecord,
-        nativeWorkerFailureCodeOffset + 8,
-        nativeWorkerFailureCodeOffset,
-        nativeWorkerFailureOutOfMemory,
+    if (reason !== 0) {
+      const workerRecord = loadAcquireMemoryWord(
+        domain,
+        nativeIdentityWorkerRecordOffset + 8,
+        nativeIdentityWorkerRecordOffset,
       );
+      if (workerRecord > 0)
+        storeReleaseMemoryWord(
+          workerRecord,
+          nativeWorkerFailureCodeOffset + 8,
+          nativeWorkerFailureCodeOffset,
+          nativeWorkerFailureOutOfMemory,
+        );
+    }
   }
+}
+function throwHeapExhausted(): never {
+  recordHeapExhaustion(nativeExhaustionHeapBytes);
   throw managedHeapExhausted;
 }
 /** Most collector threads, including the mutator's own (tuned on six
@@ -293,6 +306,11 @@ export function initializeGenerationalRuntime(
   // overlap the nursery: the heap is then exhausted for good, and the young
   // window is published full so inline allocation reaches the abort too.
   let exhausted = false;
+  let exhaustionRecorded = false;
+  function failExhausted(): never {
+    exhaustionRecorded = true;
+    throwHeapExhausted();
+  }
   // A value created once at setup: a collection must not allocate.
   const rememberedObjects = (scan: (address: number) => void): void => {
     if ((allocation[14] ?? 0) !== 0) {
@@ -476,7 +494,11 @@ export function initializeGenerationalRuntime(
       return 0;
     }
     if (bytes === 0 && !collecting) {
-      if (!collect(true)) throwHeapExhausted();
+      if (!collect(true)) failExhausted();
+      if (exhaustionRecorded) {
+        exhaustionRecorded = false;
+        recordHeapExhaustion(0);
+      }
       return 0;
     }
     if (collecting || !Number.isInteger(bytes) || bytes <= 0) return undefined;
@@ -494,9 +516,9 @@ export function initializeGenerationalRuntime(
           (currentOldTop > 0 && currentOldTop + size >= majorThreshold)) &&
         !collect(true)
       )
-        throwHeapExhausted();
+        failExhausted();
       const top = readState64(allocation, oldTopWord);
-      if (size > oldCapacity - top) throwHeapExhausted();
+      if (size > oldCapacity - top) failExhausted();
       const unit = top / 8,
         word = unit >>> 5;
       bits[word] = (bits[word] ?? 0) | (1 << (unit & 31));
@@ -515,14 +537,22 @@ export function initializeGenerationalRuntime(
       // Constructor stores need no separate barrier: every directly old allocation
       // is remembered before initialization, which has no intervening safepoint.
       remember(top);
+      if (exhaustionRecorded) {
+        exhaustionRecorded = false;
+        recordHeapExhaustion(0);
+      }
       return top;
     }
     if (size > youngCapacity - (allocation[0] ?? 0) && !collect(false))
-      throwHeapExhausted();
+      failExhausted();
     const top = allocation[0] ?? 0;
-    if (size > youngCapacity - top) throwHeapExhausted();
+    if (size > youngCapacity - top) failExhausted();
     // Nursery objects keep no start bits (see recordObjectStarts).
     allocation[0] = top + size;
+    if (exhaustionRecorded) {
+      exhaustionRecorded = false;
+      recordHeapExhaustion(0);
+    }
     return oldCapacity + top;
   };
 }
