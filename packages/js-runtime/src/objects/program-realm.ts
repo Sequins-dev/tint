@@ -6,6 +6,10 @@ import { installIteratorConstructor } from "./iterator-constructor.ts";
 import { installMapIntrinsics } from "./map-intrinsics.ts";
 import { installSetIntrinsics } from "./set-intrinsics.ts";
 import { installWeakCollectionIntrinsics } from "./weak-collections.ts";
+import { installWeakRefIntrinsics } from "./weak-ref.ts";
+import { installFinalizationRegistryIntrinsics } from "./finalization-registry.ts";
+import { installSharedArrayBufferIntrinsics } from "./shared-array-buffer.ts";
+import { installAtomicsIntrinsics } from "./atomics.ts";
 import { installRegExpIntrinsics } from "./regexp-intrinsics.ts";
 import { installProxyIntrinsics } from "./proxy.ts";
 import { installPromiseIntrinsics } from "./promise-intrinsics.ts";
@@ -38,6 +42,32 @@ export interface ProgramRealmCore {
   arrayBufferInstalled: boolean;
   typedArrayInstalled: boolean;
 }
+/** Authoritative ECMAScript constructor groups installed by
+ * `installProgramConstructorGroup` (excluding host/Web APIs). */
+export const ecmascriptConstructorGroups: readonly string[] = [
+  "installErrorIntrinsics",
+  "installDisposableStackIntrinsics",
+  "installAsyncDisposableStackIntrinsics",
+  "installObjectIntrinsics",
+  "installFunctionIntrinsics",
+  "installPrimitiveIntrinsics",
+  "installArrayIntrinsics",
+  "installArrayBufferIntrinsics",
+  "installSharedArrayBufferIntrinsics",
+  "installAtomicsIntrinsics",
+  "installTypedArrayIntrinsics",
+  "installDataViewIntrinsics",
+  "installSymbolIntrinsics",
+  "installIteratorConstructor",
+  "installMapIntrinsics",
+  "installSetIntrinsics",
+  "installWeakCollectionIntrinsics",
+  "installWeakRefIntrinsics",
+  "installFinalizationRegistryIntrinsics",
+  "installRegExpIntrinsics",
+  "installProxyIntrinsics",
+  "installPromiseIntrinsics",
+];
 let current: ProgramRealmCore | undefined = undefined;
 
 /** The shared realm identity. Embedders install globals on its object once. */
@@ -73,6 +103,20 @@ export function createProgramRealmCore(
     parent?.symbolRegistry ?? createSymbolRegistry(),
     parent?.agent ?? createScriptAgent(canSuspend),
   );
+  if (parent !== undefined) {
+    realm.sharedBlockService = parent.sharedBlockService;
+    realm.namedTimeZones = parent.namedTimeZones;
+    realm.availableTimeZoneIdentifiers = parent.availableTimeZoneIdentifiers;
+    realm.wallClockMilliseconds = parent.wallClockMilliseconds;
+    realm.systemTimeZoneIdentifier = parent.systemTimeZoneIdentifier;
+    realm.localTimeOffsetSeconds = parent.localTimeOffsetSeconds;
+    realm.localTimeToUTC = parent.localTimeToUTC;
+    realm.bufferMaxBytes = parent.bufferMaxBytes;
+    realm.bufferAllocator = parent.bufferAllocator;
+    realm.regexpMaxSteps = parent.regexpMaxSteps;
+    realm.bigIntMaxDigits = parent.bigIntMaxDigits;
+    realm.promiseRejectionTracker = parent.promiseRejectionTracker;
+  }
   const initialized: ProgramRealmCore = {
     object,
     hooks,
@@ -143,10 +187,20 @@ export function installProgramConstructorGroup(
     case "installArrayBufferIntrinsics":
       installProgramArrayBufferIntrinsics(core);
       break;
-    case "installSharedArrayBufferIntrinsics":
+    case "installSharedArrayBufferIntrinsics": {
       // SharedArrayBuffer requires an embedding-provided shared block service
       // (installed by the Worker host or fixture harness when opted in).
+      const shared = realm.sharedBlockService;
+      if (shared !== undefined)
+        installSharedArrayBufferIntrinsics(object, realm, hooks, shared);
       break;
+    }
+    case "installAtomicsIntrinsics": {
+      const capabilities = realm.agent.atomicsCapabilities;
+      if (capabilities !== undefined)
+        installAtomicsIntrinsics(object, realm, hooks, capabilities);
+      break;
+    }
     case "installTypedArrayIntrinsics":
       installProgramTypedArrayIntrinsics(core);
       break;
@@ -173,6 +227,12 @@ export function installProgramConstructorGroup(
       break;
     case "installWeakCollectionIntrinsics":
       installWeakCollectionIntrinsics(object, realm, hooks);
+      break;
+    case "installWeakRefIntrinsics":
+      installWeakRefIntrinsics(object, realm, hooks);
+      break;
+    case "installFinalizationRegistryIntrinsics":
+      installFinalizationRegistryIntrinsics(object, realm, hooks);
       break;
     case "installRegExpIntrinsics":
       installRegExpIntrinsics(object, realm, hooks);

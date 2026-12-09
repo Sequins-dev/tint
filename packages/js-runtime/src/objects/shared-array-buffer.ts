@@ -65,6 +65,7 @@ export function installSharedArrayBufferIntrinsics(
   hooks: ObjectHooks<unknown>,
   service: SharedBlockService,
 ): void {
+  realm.sharedBlockService = service;
   const prototype = realm.sharedArrayBufferPrototype;
   const constructor = createConstructorObject<ScriptPropertyKey, unknown>(
     realm.functionPrototype,

@@ -5,6 +5,8 @@ import {
   type GlobalEnvironment,
 } from "@tint/js-runtime/environments/global";
 import {
+  builtinFunction,
+  builtinProperty,
   callObjectValue,
   createCallableObject,
   createConstructorObject,
@@ -16,6 +18,7 @@ import {
   createSymbolValue,
   defineOwnProperty,
   deleteProperty,
+  ecmascriptConstructorGroups,
   getOwnProperty,
   getProperty,
   hasProperty,
@@ -23,16 +26,21 @@ import {
   installEvalCompiler,
   installEvalIntrinsic,
   installGlobalProperties,
+  installIntlIntrinsics,
   installMathIntrinsics,
   installProgramConstructorGroup,
   installReflectIntrinsics,
   isArrayValue,
+  isCallableObject,
   ownKeys,
   scriptPropertyKeyOrder,
   setProperty,
   stringValueOrThrow,
   viewObjectValue,
+  wellKnownSymbol,
+  type ErrorRealm,
   type ObjectCall,
+  type ObjectHooks,
   type OrdinaryObject,
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
@@ -53,22 +61,121 @@ interface ScriptSource {
   readonly lineOffset: number;
   readonly columnOffset: number;
 }
-const realmGroups: readonly string[] = [
-  "installErrorIntrinsics",
-  "installObjectIntrinsics",
-  "installFunctionIntrinsics",
-  "installPrimitiveIntrinsics",
-  "installArrayIntrinsics",
-  "installTypedArrayIntrinsics",
-  "installDataViewIntrinsics",
-  "installSymbolIntrinsics",
-  "installIteratorConstructor",
-  "installMapIntrinsics",
-  "installSetIntrinsics",
-  "installRegExpIntrinsics",
-  "installProxyIntrinsics",
-  "installPromiseIntrinsics",
+const vmConsoleNoopMethods: readonly string[] = [
+  "debug",
+  "error",
+  "info",
+  "log",
+  "warn",
+  "dir",
+  "dirxml",
+  "table",
+  "trace",
+  "group",
+  "groupCollapsed",
+  "groupEnd",
+  "clear",
+  "count",
+  "countReset",
+  "assert",
+  "profile",
+  "profileEnd",
+  "time",
+  "timeLog",
+  "timeEnd",
+  "timeStamp",
 ];
+
+/** Per-context V8-shaped console (no-op logging unless an inspector delegate
+ * exists, matching Node's vm contexts). */
+function createVmConsoleObject(
+  inner: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  backing: VmObject,
+  includeExtras: boolean,
+): VmObject {
+  const consoleObject = createObject<ScriptPropertyKey, unknown>(
+    inner.objectPrototype,
+  );
+  builtinProperty(
+    consoleObject,
+    wellKnownSymbol(inner.symbolRegistry, "toStringTag"),
+    "console",
+    false,
+    true,
+    hooks,
+  );
+  for (const name of vmConsoleNoopMethods) {
+    if (name === undefined) throw "VM_CONSOLE_METHOD_INVARIANT";
+    createDataProperty<ScriptPropertyKey, unknown>(
+      consoleObject,
+      name,
+      builtinFunction(
+        inner.functionPrototype,
+        name,
+        0,
+        (_receiver, _args): unknown => undefined,
+        hooks,
+      ),
+      hooks,
+    );
+  }
+  if (includeExtras) {
+    createDataProperty<ScriptPropertyKey, unknown>(
+      consoleObject,
+      "context",
+      builtinFunction(
+        inner.functionPrototype,
+        "context",
+        0,
+        (_receiver, _args): unknown =>
+          createVmConsoleObject(inner, hooks, backing, false),
+        hooks,
+      ),
+      hooks,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      consoleObject,
+      "createTask",
+      builtinFunction(
+        inner.functionPrototype,
+        "createTask",
+        1,
+        (_receiver, _args): unknown => {
+          const task = createObject<ScriptPropertyKey, unknown>(
+            inner.objectPrototype,
+          );
+          createDataProperty<ScriptPropertyKey, unknown>(
+            task,
+            "run",
+            builtinFunction(
+              inner.functionPrototype,
+              "run",
+              1,
+              (_taskReceiver, taskArgs): unknown => {
+                const fn = viewObjectValue(taskArgs[0], backing);
+                if (
+                  fn === undefined ||
+                  !isCallableObject<ScriptPropertyKey, unknown>(fn)
+                )
+                  throw createRuntimeError(inner, "type");
+                const result = callObjectValue(fn, undefined, [], backing);
+                if (result.error !== "none") throw result.value;
+                return result.value;
+              },
+              hooks,
+            ),
+            hooks,
+          );
+          return task;
+        },
+        hooks,
+      ),
+      hooks,
+    );
+  }
+  return consoleObject;
+}
 
 /** The actual Script binding object intercepts sandbox properties. The
  * sandbox stays the caller's object and keeps its own descriptors/prototype.
@@ -328,12 +435,22 @@ export function createNodeVm(
       );
     }
     const core = createProgramRealmCore(realm);
-    for (const group of realmGroups)
+    for (const group of ecmascriptConstructorGroups)
       if (group !== undefined) installProgramConstructorGroup(core, group);
     const inner = core.realm;
     const backing = core.object;
     installMathIntrinsics(backing, inner, core.hooks, random);
     installReflectIntrinsics(backing, inner, core.hooks);
+    installIntlIntrinsics(backing, inner, core.hooks);
+    builtinProperty(
+      backing,
+      "console",
+      createVmConsoleObject(inner, core.hooks, backing, true),
+      true,
+      true,
+      core.hooks,
+    );
+    // WebAssembly is not supported in any Tint realm (realm-wide limit, not vm-specific).
     const createGlobal = (
       object: VmObject,
     ): GlobalEnvironment<ScriptPropertyKey, unknown> =>

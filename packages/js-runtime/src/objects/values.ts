@@ -1460,11 +1460,13 @@ export function cachedPropertyStore(
 
 /** Concrete host-authorized object view for weak-directory lookup. Unlike the
  * generic embedding API it needs no witness value, which could accidentally
- * retain an otherwise unreachable registry's realm through that directory. */
+ * retain an otherwise unreachable registry's realm through that directory.
+ * Delegates to the descriptor-only typeof object view when a program does not
+ * bind `viewWeakRegistryOwner` separately. */
 export function viewWeakRegistryOwner(
   value: unknown,
 ): OrdinaryObject<ScriptPropertyKey, unknown> | undefined {
-  throw "UNBOUND_WEAK_REGISTRY_VIEW";
+  return viewTypeofObject(value);
 }
 
 /** IsArray follows proxy targets without invoking handler traps. */
