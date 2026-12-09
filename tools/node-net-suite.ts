@@ -9,7 +9,13 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { gzipSync } from "node:zlib";
+import {
+  brotliCompressSync,
+  constants as zlibConstants,
+  deflateRawSync,
+  deflateSync,
+  gzipSync,
+} from "node:zlib";
 import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import {
   generalRunDispatcher,
@@ -1511,6 +1517,24 @@ const streamedGzip = {
 const badCrcGzip = auditGzip.slice();
 badCrcGzip[badCrcGzip.length - 5] =
   (badCrcGzip[badCrcGzip.length - 5] ?? 0) ^ 0xff;
+const contentCodingPayload =
+  "Tint deflate & brotli streaming payload — 0123456789abcdef\n".repeat(12);
+const auditDeflate = Array.from(deflateSync(contentCodingPayload));
+const auditDeflateRaw = Array.from(deflateRawSync(contentCodingPayload));
+const auditBrotli = Array.from(brotliCompressSync(contentCodingPayload));
+const badAdlerDeflate = auditDeflate.slice();
+badAdlerDeflate[badAdlerDeflate.length - 1] =
+  (badAdlerDeflate[badAdlerDeflate.length - 1] ?? 0) ^ 0xff;
+const streamedDeflateChunk1 = Array.from(
+  deflateSync("first-deflate-chunk-", {
+    finishFlush: zlibConstants.Z_SYNC_FLUSH,
+  }),
+);
+const streamedBrotliChunk1 = Array.from(
+  brotliCompressSync("first-brotli-chunk-", {
+    finishFlush: zlibConstants.BROTLI_OPERATION_FLUSH,
+  }),
+);
 
 export const m4p4WebNetworkSource = `
 import { createServer } from "node:http";
@@ -1525,10 +1549,24 @@ export async function run() {
   const chunk1 = Buffer.from(${JSON.stringify(streamedGzip.first)});
   const chunk2 = Buffer.from(${JSON.stringify(streamedGzip.second)});
   const badCrcGzip = Buffer.from(${JSON.stringify(badCrcGzip)});
+  const codingPayload = ${JSON.stringify(contentCodingPayload)};
+  const codingPayloadBytes = new TextEncoder().encode(codingPayload);
+  const auditDeflate = Buffer.from(${JSON.stringify(auditDeflate)});
+  const auditDeflateRaw = Buffer.from(${JSON.stringify(auditDeflateRaw)});
+  const auditBrotli = Buffer.from(${JSON.stringify(auditBrotli)});
+  const badAdlerDeflate = Buffer.from(${JSON.stringify(badAdlerDeflate)});
+  const deflateChunk1 = Buffer.from(${JSON.stringify(streamedDeflateChunk1)});
+  const brotliChunk1 = Buffer.from(${JSON.stringify(streamedBrotliChunk1)});
   let releaseStreamChunk2 = null;
   let cancelClosed = false;
   let cancelClosedResolve = null;
   const cancelClosedPromise = new Promise(resolve => { cancelClosedResolve = resolve; });
+  let deflateCancelClosed = false;
+  let deflateCancelResolve = null;
+  const deflateCancelPromise = new Promise(resolve => { deflateCancelResolve = resolve; });
+  let brotliAbortClosed = false;
+  let brotliAbortResolve = null;
+  const brotliAbortPromise = new Promise(resolve => { brotliAbortResolve = resolve; });
   const server = createServer((req, res) => {
     if (req.url === "/redirect") {
       res.writeHead(303, { location: "/answer" });
@@ -1585,6 +1623,87 @@ export async function run() {
         if (cancelClosed) return;
         cancelClosed = true;
         cancelClosedResolve?.();
+        if (!res.destroyed) res.destroy();
+      };
+      res.once("close", onDisconnect);
+      req.socket.once("end", onDisconnect);
+    } else if (req.url === "/deflate-zlib") {
+      res.writeHead(200, { "content-encoding": "deflate", "content-length": String(auditDeflate.length) });
+      res.write(auditDeflate.subarray(0, 1));
+      setTimeout(() => {
+        res.write(auditDeflate.subarray(1, 2));
+        setTimeout(() => {
+          res.write(auditDeflate.subarray(2, 9));
+          setTimeout(() => res.end(auditDeflate.subarray(9)), 5);
+        }, 5);
+      }, 5);
+    } else if (req.url === "/deflate-case") {
+      res.writeHead(200, { "content-encoding": "DeFlAtE", "content-length": String(auditDeflate.length) });
+      res.end(auditDeflate);
+    } else if (req.url === "/deflate-raw") {
+      res.writeHead(200, { "content-encoding": "deflate", "content-length": String(auditDeflateRaw.length) });
+      res.write(auditDeflateRaw.subarray(0, 1));
+      setTimeout(() => {
+        res.write(auditDeflateRaw.subarray(1, 8));
+        setTimeout(() => res.end(auditDeflateRaw.subarray(8)), 5);
+      }, 5);
+    } else if (req.url === "/br") {
+      res.writeHead(200, { "content-encoding": "br", "content-length": String(auditBrotli.length) });
+      res.write(auditBrotli.subarray(0, 1));
+      setTimeout(() => {
+        res.write(auditBrotli.subarray(1, 6));
+        setTimeout(() => res.end(auditBrotli.subarray(6)), 5);
+      }, 5);
+    } else if (req.url === "/br-case") {
+      res.writeHead(200, { "content-encoding": "BR", "content-length": String(auditBrotli.length) });
+      res.end(auditBrotli);
+    } else if (req.url === "/deflate-204") {
+      res.writeHead(204, { "content-encoding": "deflate" });
+      res.end();
+    } else if (req.url === "/br-204") {
+      res.writeHead(204, { "content-encoding": "br" });
+      res.end();
+    } else if (req.url === "/deflate-empty") {
+      res.writeHead(200, { "content-encoding": "deflate", "content-length": "0" });
+      res.end();
+    } else if (req.url === "/br-empty") {
+      res.writeHead(200, { "content-encoding": "br", "content-length": "0" });
+      res.end();
+    } else if (req.url === "/deflate-corrupt") {
+      res.writeHead(200, { "content-encoding": "deflate" });
+      res.end(Buffer.from([0x78, 0x9c, 0xff, 0xff, 0xff]));
+    } else if (req.url === "/deflate-badadler") {
+      res.writeHead(200, { "content-encoding": "deflate", "content-length": String(badAdlerDeflate.length) });
+      res.end(badAdlerDeflate);
+    } else if (req.url === "/deflate-truncated") {
+      res.writeHead(200, { "content-encoding": "deflate", "content-length": String(auditDeflate.length) });
+      res.write(auditDeflate.subarray(0, 10));
+      setTimeout(() => res.socket.destroy(), 15);
+    } else if (req.url === "/br-corrupt") {
+      res.writeHead(200, { "content-encoding": "br" });
+      res.end("not-actually-brotli");
+    } else if (req.url === "/br-truncated") {
+      res.writeHead(200, { "content-encoding": "br", "content-length": String(auditBrotli.length) });
+      res.write(auditBrotli.subarray(0, 10));
+      setTimeout(() => res.socket.destroy(), 15);
+    } else if (req.url === "/deflate-cancel") {
+      res.writeHead(200, { "content-encoding": "deflate" });
+      res.write(deflateChunk1);
+      const onDisconnect = () => {
+        if (deflateCancelClosed) return;
+        deflateCancelClosed = true;
+        deflateCancelResolve?.();
+        if (!res.destroyed) res.destroy();
+      };
+      res.once("close", onDisconnect);
+      req.socket.once("end", onDisconnect);
+    } else if (req.url === "/br-abort") {
+      res.writeHead(200, { "content-encoding": "br" });
+      res.write(brotliChunk1);
+      const onDisconnect = () => {
+        if (brotliAbortClosed) return;
+        brotliAbortClosed = true;
+        brotliAbortResolve?.();
         if (!res.destroyed) res.destroy();
       };
       res.once("close", onDisconnect);
@@ -1807,6 +1926,79 @@ export async function run() {
     cancelReader.releaseLock();
     await cancelClosedPromise;
     if (!cancelClosed) return 28;
+
+    stage = "deflate-zlib-split";
+    const defResp = await fetch(base + "/deflate-zlib");
+    if (defResp.headers.get("content-encoding") !== "deflate" || defResp.headers.get("content-length") !== String(auditDeflate.length)) return 29;
+    if (await defResp.text() !== codingPayload) return 30;
+
+    stage = "deflate-case-bytes";
+    const defCase = await fetch(base + "/deflate-case");
+    if (defCase.headers.get("content-encoding") !== "DeFlAtE" || defCase.headers.get("content-length") !== String(auditDeflate.length)) return 31;
+    const defCaseBytes = await defCase.bytes();
+    if (defCaseBytes.length !== codingPayloadBytes.length || defCaseBytes[0] !== codingPayloadBytes[0] || defCaseBytes[defCaseBytes.length - 1] !== codingPayloadBytes[codingPayloadBytes.length - 1]) return 32;
+
+    stage = "deflate-raw-split";
+    const rawResp = await fetch(base + "/deflate-raw");
+    if (rawResp.headers.get("content-encoding") !== "deflate" || rawResp.headers.get("content-length") !== String(auditDeflateRaw.length)) return 33;
+    const rawBuf = new Uint8Array(await rawResp.arrayBuffer());
+    if (new TextDecoder().decode(rawBuf) !== codingPayload) return 34;
+
+    stage = "br-split";
+    const brResp = await fetch(base + "/br");
+    if (brResp.headers.get("content-encoding") !== "br" || brResp.headers.get("content-length") !== String(auditBrotli.length)) return 35;
+    if (await brResp.text() !== codingPayload) return 36;
+
+    stage = "br-case-bytes";
+    const brCase = await fetch(base + "/br-case");
+    if (brCase.headers.get("content-encoding") !== "BR" || brCase.headers.get("content-length") !== String(auditBrotli.length)) return 37;
+    const brCaseBytes = await brCase.bytes();
+    if (brCaseBytes.length !== codingPayloadBytes.length || new TextDecoder().decode(brCaseBytes) !== codingPayload) return 38;
+
+    stage = "deflate-br-bodiless";
+    const def204 = await fetch(base + "/deflate-204");
+    if (def204.status !== 204 || def204.body !== null || (await def204.bytes()).length !== 0) return 39;
+    const br204 = await fetch(base + "/br-204");
+    if (br204.status !== 204 || br204.body !== null || (await br204.bytes()).length !== 0) return 40;
+    const defHead = await fetch(base + "/deflate-zlib", { method: "HEAD" });
+    if (defHead.headers.get("content-encoding") !== "deflate" || defHead.body !== null) return 41;
+    const brHead = await fetch(base + "/br", { method: "HEAD" });
+    if (brHead.headers.get("content-encoding") !== "br" || brHead.body !== null) return 43;
+    const defEmpty = await fetch(base + "/deflate-empty");
+    if ((await defEmpty.bytes()).length !== 0) return 44;
+    const brEmpty = await fetch(base + "/br-empty");
+    if ((await brEmpty.bytes()).length !== 0) return 45;
+
+    stage = "deflate-br-errors";
+    for (const badPath of ["/deflate-corrupt", "/deflate-badadler", "/deflate-truncated", "/br-corrupt", "/br-truncated"]) {
+      const badResp = await fetch(base + badPath);
+      let failed = false;
+      try { await badResp.text(); } catch (error) { failed = error instanceof TypeError; }
+      if (!failed) return 46;
+    }
+
+    stage = "deflate-cancel";
+    const defCancelResp = await fetch(base + "/deflate-cancel");
+    const defCancelReader = defCancelResp.body.getReader();
+    const defCancelFirst = await defCancelReader.read();
+    if (defCancelFirst.done || new TextDecoder().decode(defCancelFirst.value) !== "first-deflate-chunk-") return 47;
+    await defCancelReader.cancel("stop-deflate");
+    defCancelReader.releaseLock();
+    await deflateCancelPromise;
+    if (!deflateCancelClosed) return 48;
+
+    stage = "br-abort";
+    const brAbort = new AbortController();
+    const brAbortResp = await fetch(base + "/br-abort", { signal: brAbort.signal });
+    const brAbortReader = brAbortResp.body.getReader();
+    const brAbortFirst = await brAbortReader.read();
+    if (brAbortFirst.done || new TextDecoder().decode(brAbortFirst.value) !== "first-brotli-chunk-") return 49;
+    brAbort.abort(new Error("stop-br"));
+    let brAborted = false;
+    try { await brAbortReader.read(); } catch (error) { brAborted = error instanceof Error && error.message === "stop-br"; }
+    brAbortReader.releaseLock();
+    await brotliAbortPromise;
+    if (!brAborted || !brotliAbortClosed) return 50;
 
     return 42;
   } catch (error) {
