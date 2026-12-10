@@ -240,7 +240,6 @@ export function parseFallbackCapability(
     case "bigint-literal-type":
     case "abstract-constructor-type":
     case "accessor-signature":
-    case "function-overloads":
     case "instantiation-expression":
     case "namespace":
     case "import-equals":
