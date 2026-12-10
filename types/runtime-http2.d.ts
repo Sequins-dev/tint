@@ -2,7 +2,7 @@ declare module "node:http2" {
   import type { Buffer } from "node:buffer";
   import { EventEmitter } from "node:events";
   import type { Socket, Server as NetServer } from "node:net";
-  import { Duplex } from "node:stream";
+  import { Duplex, Readable } from "node:stream";
   import type {
     ConnectionOptions as TLSConnectionOptions,
     ServerOptions as TlsOptions,
@@ -36,10 +36,12 @@ declare module "node:http2" {
   }
   export interface SessionOptions extends TLSConnectionOptions {
     settings?: Settings;
+    maxOutstandingPings?: number;
     createConnection?(authority: URL, options: SessionOptions): Socket;
   }
   export interface ServerOptions extends TlsOptions {
     settings?: Settings;
+    maxOutstandingPings?: number;
     allowHTTP1?: boolean;
   }
   export interface StreamOptions {
@@ -120,7 +122,75 @@ declare module "node:http2" {
     ): ClientHttp2Stream;
   }
   export type ServerHttp2Session = Http2Session;
+  export class Http2ServerRequest extends Readable {
+    readonly stream: ServerHttp2Stream;
+    readonly headers: IncomingHttpHeaders;
+    readonly rawHeaders: string[];
+    trailers: IncomingHttpHeaders;
+    rawTrailers: string[];
+    readonly httpVersion: string;
+    readonly httpVersionMajor: number;
+    readonly httpVersionMinor: number;
+    readonly method: string;
+    url: string;
+    readonly authority: string;
+    readonly scheme: string;
+    readonly socket: Socket;
+    readonly connection: Socket;
+    complete: boolean;
+    aborted: boolean;
+    constructor(
+      stream: ServerHttp2Stream,
+      headers: IncomingHttpHeaders,
+      rawHeaders?: string[],
+    );
+  }
+  export class Http2ServerResponse extends EventEmitter {
+    readonly stream: ServerHttp2Stream;
+    statusCode: number;
+    statusMessage: string;
+    readonly headersSent: boolean;
+    readonly socket: Socket;
+    readonly connection: Socket;
+    readonly finished: boolean;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    constructor(stream: ServerHttp2Stream, head?: boolean);
+    setHeader(name: string, value: string | number | readonly string[]): this;
+    getHeader(name: string): string | number | readonly string[] | undefined;
+    getHeaders(): Record<string, string | number | readonly string[]>;
+    getHeaderNames(): string[];
+    hasHeader(name: string): boolean;
+    removeHeader(name: string): void;
+    writeHead(statusCode: number, headers?: OutgoingHttpHeaders): this;
+    writeHead(
+      statusCode: number,
+      statusMessage: string,
+      headers?: OutgoingHttpHeaders,
+    ): this;
+    write(
+      chunk: string | Uint8Array,
+      callback?: (error?: Error | null) => void,
+    ): boolean;
+    write(
+      chunk: string | Uint8Array,
+      encoding: string,
+      callback?: (error?: Error | null) => void,
+    ): boolean;
+    end(callback?: () => void): this;
+    end(data: string | Uint8Array, callback?: () => void): this;
+    end(
+      data: string | Uint8Array,
+      encoding: string,
+      callback?: () => void,
+    ): this;
+  }
+  export type Http2ServerRequestListener = (
+    request: Http2ServerRequest,
+    response: Http2ServerResponse,
+  ) => void;
   export interface Http2Server extends NetServer {
+    on(event: "request", listener: Http2ServerRequestListener): this;
     on(
       event: "stream",
       listener: (
@@ -170,8 +240,17 @@ declare module "node:http2" {
     options: SessionOptions,
     listener?: (session: ClientHttp2Session, socket: Socket) => void,
   ): ClientHttp2Session;
-  export function createServer(options?: ServerOptions): Http2Server;
-  export function createSecureServer(options: ServerOptions): Http2SecureServer;
+  export function createServer(
+    onRequestHandler?: Http2ServerRequestListener,
+  ): Http2Server;
+  export function createServer(
+    options: ServerOptions,
+    onRequestHandler?: Http2ServerRequestListener,
+  ): Http2Server;
+  export function createSecureServer(
+    options: ServerOptions,
+    onRequestHandler?: Http2ServerRequestListener,
+  ): Http2SecureServer;
   export function getDefaultSettings(): Settings;
   export function getPackedSettings(settings: Settings): Buffer;
   export function getUnpackedSettings(
@@ -186,6 +265,8 @@ declare module "node:http2" {
     getDefaultSettings: typeof getDefaultSettings;
     getPackedSettings: typeof getPackedSettings;
     getUnpackedSettings: typeof getUnpackedSettings;
+    Http2ServerRequest: typeof Http2ServerRequest;
+    Http2ServerResponse: typeof Http2ServerResponse;
   };
   export default http2;
 }
