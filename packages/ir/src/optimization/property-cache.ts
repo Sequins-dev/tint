@@ -1476,6 +1476,1971 @@ interface RefreshSet {
   readonly seenProps: Set<CachedProperty>;
 }
 
+interface CacheBudgetState {
+  visited: number;
+  effectBudgetExhausted: boolean;
+}
+
+function calleeMayWriteRecordFor(
+  module: ModuleIR,
+  targetId: number,
+  recId: number,
+  memo: Map<string, number>,
+  budget: number,
+  budgetState: CacheBudgetState,
+): boolean {
+  const mKey = String(targetId) + ":" + String(recId);
+  const cached = memo.get(mKey);
+  if (cached === 1) return false;
+  if (cached === 2) return true;
+  if (cached === 0) return false;
+  const target = module.functions[targetId];
+  if (target === undefined || target.import === true) {
+    memo.set(mKey, 2);
+    return true;
+  }
+  memo.set(mKey, 0);
+  const directCallees: number[] = [];
+  for (const blk of target.blocks) {
+    if (blk === undefined) continue;
+    if (++budgetState.visited > budget) {
+      budgetState.effectBudgetExhausted = true;
+      memo.set(mKey, 2);
+      return true;
+    }
+    const term = blk.terminator;
+    if (
+      (term.kind === "record" || term.kind === "record-cell") &&
+      term.operation !== "read" &&
+      term.record === recId
+    ) {
+      memo.set(mKey, 2);
+      return true;
+    }
+    for (const op of blk.instructions) {
+      if (op === undefined) continue;
+      if (
+        op.kind === "call-indirect" ||
+        op.kind === "host-call" ||
+        (op.kind === "record-slot-write" && op.record === recId) ||
+        (op.kind === "c-call" && op.call.mayCallback === true)
+      ) {
+        memo.set(mKey, 2);
+        return true;
+      }
+      if (op.kind === "call") directCallees.push(op.target);
+    }
+  }
+  for (const c of directCallees) {
+    if (calleeMayWriteRecordFor(module, c, recId, memo, budget, budgetState)) {
+      memo.set(mKey, 2);
+      return true;
+    }
+  }
+  memo.set(mKey, 1);
+  return false;
+}
+
+interface SelectElementLengthContext {
+  readonly fn: FunctionIR;
+  readonly module: ModuleIR;
+  readonly loops: readonly NaturalLoop[];
+  readonly slots: ScalarType[];
+  readonly definitions: Map<number, Instruction>;
+  readonly predecessors: Map<number, number[]>;
+  readonly budget: number;
+  readonly budgetState: CacheBudgetState;
+  readonly recordWriteCalleeMemo: Map<string, number>;
+  readonly selectedProps: Map<NaturalLoop, Map<string, CachedProperty>>;
+  readonly propOpTarget: Map<
+    PropertyLoadOp | GlobalChainOp | ElementLengthOp,
+    { readonly loop: NaturalLoop; readonly key: string }
+  >;
+  readonly inspectLoop: (loop: NaturalLoop) => LoopInfo | undefined;
+  readonly isSlotInitAtExit: (blockId: number, slot: number) => boolean;
+  readonly resolveInvariantGeneralSlot: (
+    block: Block,
+    op: Instruction,
+    slot: number,
+    info: LoopInfo,
+  ) => number | undefined;
+  readonly reachingCachedGlobal: (
+    block: Block,
+    op: Instruction,
+    slot: number,
+    loop: NaturalLoop,
+    info: LoopInfo,
+  ) => CachedGlobal | undefined;
+  readonly hasCleanIteration: (
+    loop: NaturalLoop,
+    blockers: Set<number>,
+  ) => boolean;
+}
+
+function selectElementLengthCaches(ctx: SelectElementLengthContext): void {
+  const {
+    fn,
+    module,
+    loops,
+    slots,
+    definitions,
+    predecessors,
+    budget,
+    budgetState,
+    recordWriteCalleeMemo,
+    selectedProps,
+    propOpTarget,
+    inspectLoop,
+    isSlotInitAtExit,
+    resolveInvariantGeneralSlot,
+    reachingCachedGlobal,
+    hasCleanIteration,
+  } = ctx;
+  for (const loop of loops) {
+    if (loop === undefined) continue;
+    const info = inspectLoop(loop);
+    if (info === undefined) continue;
+    const existingChosen = selectedProps.get(loop);
+    const propIdToCp = new Map<number, CachedProperty>();
+    if (existingChosen !== undefined) {
+      for (const id of loop.body) {
+        const b = fn.blocks[id];
+        if (b === undefined) continue;
+        for (const op of b.instructions) {
+          if (op === undefined || op.kind !== "property-load") continue;
+          const target = propOpTarget.get(op);
+          if (target !== undefined && target.loop === loop) {
+            const cp = existingChosen.get(target.key);
+            if (cp !== undefined && cp.lengthTemplate === undefined)
+              propIdToCp.set(op.id, cp);
+          }
+        }
+      }
+    }
+    function predWritesSlotFromAnyProp(
+      pred: Block,
+      slot: number,
+      depth: number = 0,
+    ): CachedProperty | undefined {
+      if (
+        depth > 3 ||
+        info === undefined ||
+        info.invalidatingBlocks.has(pred.id)
+      )
+        return undefined;
+      const pTerm = pred.terminator;
+      if (
+        pTerm.kind !== "jump" &&
+        pTerm.kind !== "branch" &&
+        pTerm.kind !== "record"
+      )
+        return undefined;
+      let curSlot = slot;
+      for (let i = pred.instructions.length - 1; i >= 0; i--) {
+        const prev = pred.instructions[i];
+        if (
+          prev === undefined ||
+          prev.kind !== "store" ||
+          prev.slot !== curSlot
+        )
+          continue;
+        const direct = propIdToCp.get(prev.value);
+        if (direct !== undefined) return direct;
+        const valDef = definitions.get(prev.value);
+        if (valDef !== undefined && valDef.kind === "load") {
+          curSlot = valDef.slot;
+          continue;
+        }
+        return undefined;
+      }
+      const preds = predecessors.get(pred.id);
+      if (preds !== undefined && preds.length === 1) {
+        const prevId = preds[0];
+        if (prevId !== undefined && loop.body.has(prevId)) {
+          const prevBlock = fn.blocks[prevId];
+          if (prevBlock !== undefined)
+            return predWritesSlotFromAnyProp(prevBlock, curSlot, depth + 1);
+        }
+      }
+      return undefined;
+    }
+    function reachingAnyCachedProp(
+      block: Block,
+      op: Instruction,
+      slot: number,
+    ): CachedProperty | undefined {
+      if (propIdToCp.size === 0 || info === undefined) return undefined;
+      let curSlot = slot;
+      let startIdx = -1;
+      for (let i = 0; i < block.instructions.length; i++) {
+        if (block.instructions[i] === op) {
+          startIdx = i - 1;
+          break;
+        }
+      }
+      if (startIdx < 0) return undefined;
+      for (let i = startIdx; i >= 0; i--) {
+        const prev = block.instructions[i];
+        if (
+          prev === undefined ||
+          prev.kind !== "store" ||
+          prev.slot !== curSlot
+        )
+          continue;
+        const direct = propIdToCp.get(prev.value);
+        if (direct !== undefined) return direct;
+        const valDef = definitions.get(prev.value);
+        if (valDef !== undefined && valDef.kind === "load") {
+          curSlot = valDef.slot;
+          continue;
+        }
+        return undefined;
+      }
+      const preds = predecessors.get(block.id);
+      if (preds !== undefined && preds.length > 0 && preds.length <= 2) {
+        let matched: CachedProperty | undefined;
+        let allMatch = true;
+        for (const pId of preds) {
+          if (pId === undefined || !loop.body.has(pId)) {
+            allMatch = false;
+            break;
+          }
+          const pBlock = fn.blocks[pId];
+          if (pBlock === undefined) {
+            allMatch = false;
+            break;
+          }
+          const found = predWritesSlotFromAnyProp(pBlock, curSlot);
+          if (found === undefined) {
+            allMatch = false;
+            break;
+          }
+          if (matched === undefined) matched = found;
+          else if (matched !== found) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch && matched !== undefined) return matched;
+      }
+      return undefined;
+    }
+    const lenCounts = new Map<string, PropCountEntry>();
+    const lenTargets: { readonly op: ElementLengthOp; readonly key: string }[] =
+      [];
+    for (const id of loop.body) {
+      const b = fn.blocks[id];
+      if (b === undefined) continue;
+      for (const op of b.instructions) {
+        if (op === undefined || op.kind !== "element-length") continue;
+        if (propOpTarget.has(op)) continue;
+        let objSlot = -1;
+        let fromGlobal: CachedGlobal | undefined = undefined;
+        let fromProp: CachedProperty | undefined = undefined;
+        let objectWriteOps: readonly Instruction[] | undefined = undefined;
+        const objDef = definitions.get(op.object);
+        if (objDef === undefined) continue;
+        const directCp = propIdToCp.get(op.object);
+        if (directCp !== undefined) {
+          fromProp = directCp;
+          objSlot = directCp.propSlot;
+          objectWriteOps = directCp.objectWriteOps;
+        } else if (
+          objDef.kind === "load" &&
+          fn.slots[objDef.slot] === "general"
+        ) {
+          const outerCp = reachingAnyCachedProp(b, op, objDef.slot);
+          if (outerCp !== undefined) {
+            fromProp = outerCp;
+            objSlot = outerCp.propSlot;
+            objectWriteOps = outerCp.objectWriteOps;
+          } else if (!info.writtenSlots.has(objDef.slot)) {
+            if (!isSlotInitAtExit(info.preheader.id, objDef.slot)) continue;
+            objSlot = objDef.slot;
+          } else {
+            const resolvedRoot = resolveInvariantGeneralSlot(
+              b,
+              op,
+              objDef.slot,
+              info,
+            );
+            if (resolvedRoot !== undefined) {
+              if (!isSlotInitAtExit(info.preheader.id, resolvedRoot)) continue;
+              objSlot = resolvedRoot;
+            } else {
+              const cg = reachingCachedGlobal(b, op, objDef.slot, loop, info);
+              const cgValSlot = cg !== undefined ? cg.valSlot : undefined;
+              if (cg !== undefined && cgValSlot !== undefined) {
+                fromGlobal = cg;
+                objSlot = cgValSlot;
+              } else {
+                continue;
+              }
+            }
+          }
+        } else {
+          continue;
+        }
+        const combinedBlockers = new Set<number>();
+        for (const blk of info.invalidatingBlocks) combinedBlockers.add(blk);
+        const storeRefreshSet = new Set<Instruction>();
+        const storeRefreshOps: Instruction[] = [];
+        for (const s of info.storeOps) {
+          let conflicts = storeConflictsWithLoad(s.key, "length");
+          let anc: CachedProperty | undefined = fromProp;
+          while (anc !== undefined && !conflicts) {
+            if (storeConflictsWithLoad(s.key, anc.propKey)) conflicts = true;
+            anc = anc.fromProp;
+          }
+          if (conflicts) {
+            combinedBlockers.add(s.blockId);
+            if (!storeRefreshSet.has(s.op)) {
+              storeRefreshSet.add(s.op);
+              storeRefreshOps.push(s.op);
+            }
+          }
+        }
+        if (objectWriteOps !== undefined) {
+          for (const wOp of objectWriteOps) {
+            for (const bId of loop.body) {
+              const blk = fn.blocks[bId];
+              if (blk !== undefined && blk.instructions.includes(wOp)) {
+                combinedBlockers.add(bId);
+                break;
+              }
+            }
+          }
+        }
+        // Check for in-loop writes to `op.elementsRecord` (e.g. inline
+        // `array.push` or a helper mutating array length) without polluting
+        // shared `watchedRecords`. Inline terminator writes reject hoisting;
+        // cold non-invalidating calls are added to `storeRefreshOps`.
+        let unsafeElementsWrite = false;
+        for (const bId of loop.body) {
+          const blk = fn.blocks[bId];
+          if (blk === undefined) continue;
+          const bTerm = blk.terminator;
+          if (
+            (bTerm.kind === "record" || bTerm.kind === "record-cell") &&
+            bTerm.operation !== "read" &&
+            bTerm.record === op.elementsRecord
+          ) {
+            if (!info.invalidatingTerminators.has(bId)) {
+              unsafeElementsWrite = true;
+              break;
+            }
+          }
+          for (const bOp of blk.instructions) {
+            if (bOp === undefined) continue;
+            if (
+              bOp.kind === "record-slot-write" &&
+              bOp.record === op.elementsRecord
+            ) {
+              combinedBlockers.add(bId);
+              if (!storeRefreshSet.has(bOp)) {
+                storeRefreshSet.add(bOp);
+                storeRefreshOps.push(bOp);
+              }
+            } else if (
+              bOp.kind === "call" &&
+              !info.invalidatingOps.has(bOp) &&
+              calleeMayWriteRecordFor(
+                module,
+                bOp.target,
+                op.elementsRecord,
+                recordWriteCalleeMemo,
+                budget,
+                budgetState,
+              )
+            ) {
+              combinedBlockers.add(bId);
+              if (!storeRefreshSet.has(bOp)) {
+                storeRefreshSet.add(bOp);
+                storeRefreshOps.push(bOp);
+              }
+            }
+          }
+        }
+        if (unsafeElementsWrite) continue;
+        if (!hasCleanIteration(loop, combinedBlockers)) continue;
+        const key =
+          "len|" +
+          String(objSlot) +
+          "|" +
+          String(op.record) +
+          "|" +
+          String(op.field) +
+          "|" +
+          String(op.elementsRecord) +
+          "|" +
+          String(op.lengthField);
+        const existing = lenCounts.get(key);
+        if (existing === undefined) {
+          lenCounts.set(key, {
+            count: 1,
+            template: undefined,
+            chainTemplate: undefined,
+            lengthTemplate: op,
+            objectSlot: objSlot,
+            fromGlobal,
+            fromProp,
+            objectWriteOps,
+            storeRefreshOps,
+            propKey: "length",
+            site: undefined,
+          });
+        } else {
+          existing.count++;
+        }
+        lenTargets.push({ op, key });
+      }
+    }
+    if (lenCounts.size > 0) {
+      let chosen = selectedProps.get(loop);
+      if (chosen === undefined) {
+        chosen = new Map<string, CachedProperty>();
+        selectedProps.set(loop, chosen);
+      }
+      const entries: { readonly key: string; readonly item: PropCountEntry }[] =
+        [];
+      for (const [k, v] of lenCounts) entries.push({ key: k, item: v });
+      entries.sort((a, b) => b.item.count - a.item.count);
+      const remaining = maxCachedPropertiesPerLoop + 4 - chosen.size;
+      const limit = Math.max(0, Math.min(entries.length, remaining));
+      for (let i = 0; i < limit; i++) {
+        const pair = entries[i];
+        if (pair === undefined) continue;
+        const propSlot = slots.length;
+        slots.push("general");
+        chosen.set(pair.key, {
+          key: pair.key,
+          template: undefined,
+          chainTemplate: undefined,
+          lengthTemplate: pair.item.lengthTemplate,
+          objectSlot: pair.item.objectSlot,
+          fromGlobal: pair.item.fromGlobal,
+          fromProp: pair.item.fromProp,
+          objectWriteOps: pair.item.objectWriteOps,
+          storeRefreshOps: pair.item.storeRefreshOps,
+          propKey: pair.item.propKey,
+          site: undefined,
+          propSlot,
+        });
+      }
+      for (const t of lenTargets) {
+        if (chosen.has(t.key)) propOpTarget.set(t.op, { loop, key: t.key });
+      }
+    }
+  }
+}
+
+interface SelectCalleeGuardsContext {
+  readonly fn: FunctionIR;
+  readonly module: ModuleIR;
+  readonly slots: ScalarType[];
+  readonly definitions: Map<number, Instruction>;
+  readonly calleeCacheRecords: Set<number>;
+  readonly selectedProps: Map<NaturalLoop, Map<string, CachedProperty>>;
+  readonly loopInfo: Map<NaturalLoop, LoopInfo | undefined>;
+  readonly propOpTarget: Map<
+    PropertyLoadOp | GlobalChainOp | ElementLengthOp,
+    { readonly loop: NaturalLoop; readonly key: string }
+  >;
+  readonly recordWriteCalleeMemo: Map<string, number>;
+  readonly budget: number;
+  readonly budgetState: CacheBudgetState;
+  readonly traceInvariant: (
+    valueId: number,
+    info: LoopInfo,
+    allowSlot: boolean,
+  ) => InvariantExpr | undefined;
+  readonly exprInitAtExit: (blockId: number, expr: InvariantExpr) => boolean;
+  readonly cpCalleeGuards: Map<CachedProperty, CachedCalleeGuard[]>;
+  readonly selectedCalleeGuards: CachedCalleeGuard[];
+}
+
+function selectCalleeGuards(ctx: SelectCalleeGuardsContext): void {
+  const {
+    fn,
+    module,
+    slots,
+    definitions,
+    calleeCacheRecords,
+    selectedProps,
+    loopInfo,
+    propOpTarget,
+    recordWriteCalleeMemo,
+    budget,
+    budgetState,
+    traceInvariant,
+    exprInitAtExit,
+    cpCalleeGuards,
+    selectedCalleeGuards,
+  } = ctx;
+  const splitGuardBlocks = new Set<number>();
+  const slotLoadBlocks = new Map<number, Set<number>>();
+  for (const b of fn.blocks) {
+    if (b === undefined) continue;
+    for (const op of b.instructions) {
+      if (op !== undefined && op.kind === "load") {
+        let set = slotLoadBlocks.get(op.slot);
+        if (set === undefined) {
+          set = new Set<number>();
+          slotLoadBlocks.set(op.slot, set);
+        }
+        set.add(b.id);
+      }
+    }
+  }
+  function traceCalleeExpr(
+    valueId: number,
+    loop: NaturalLoop,
+    info: LoopInfo,
+  ):
+    | {
+        readonly expr: InvariantExpr;
+        readonly optionalRef: boolean;
+      }
+    | undefined {
+    const def = definitions.get(valueId);
+    if (def === undefined) return undefined;
+    if (def.kind === "record-read" && calleeCacheRecords.has(def.record)) {
+      const field = module.records?.[def.record]?.fields[def.field];
+      if (
+        field !== undefined &&
+        (field.type === "reference" || field.type === "optional-reference")
+      ) {
+        let recMutated = false;
+        for (const bId of loop.body) {
+          const blk = fn.blocks[bId];
+          if (blk === undefined) continue;
+          const bTerm = blk.terminator;
+          if (
+            (bTerm.kind === "record" || bTerm.kind === "record-cell") &&
+            bTerm.operation !== "read" &&
+            bTerm.record === def.record &&
+            !info.invalidatingTerminators.has(bId)
+          ) {
+            recMutated = true;
+            break;
+          }
+          for (const bOp of blk.instructions) {
+            if (bOp === undefined) continue;
+            if (
+              (bOp.kind === "record-slot-write" && bOp.record === def.record) ||
+              (bOp.kind === "call" &&
+                !info.invalidatingOps.has(bOp) &&
+                calleeMayWriteRecordFor(
+                  module,
+                  bOp.target,
+                  def.record,
+                  recordWriteCalleeMemo,
+                  budget,
+                  budgetState,
+                ))
+            ) {
+              recMutated = true;
+              break;
+            }
+          }
+          if (recMutated) break;
+        }
+        const objExpr = recMutated
+          ? undefined
+          : traceInvariant(def.object, info, true);
+        if (objExpr !== undefined) {
+          return {
+            expr: {
+              kind: "record-read",
+              object: objExpr,
+              record: def.record,
+              field: def.field,
+              fieldType: field.type,
+              proven: true,
+            },
+            optionalRef: field.type === "optional-reference",
+          };
+        }
+      }
+    }
+    const inv = traceInvariant(valueId, info, false);
+    if (inv === undefined) return undefined;
+    let t: ScalarType | undefined;
+    if (inv.kind === "slot") t = inv.type;
+    else if (inv.kind === "record-read") t = inv.fieldType;
+    if (t === "reference" || t === "optional-reference") {
+      return { expr: inv, optionalRef: t === "optional-reference" };
+    }
+    return undefined;
+  }
+  for (const [loop, chosen] of selectedProps) {
+    const info = loopInfo.get(loop);
+    if (info === undefined) continue;
+    for (const blockId of loop.body) {
+      if (splitGuardBlocks.has(blockId)) continue;
+      const startBlock = fn.blocks[blockId];
+      if (startBlock === undefined) continue;
+      for (let opIdx = 0; opIdx < startBlock.instructions.length; opIdx++) {
+        const op = startBlock.instructions[opIdx];
+        if (op === undefined || op.kind !== "property-load") continue;
+        const target = propOpTarget.get(op);
+        if (target === undefined || target.loop !== loop) continue;
+        const cp = chosen.get(target.key);
+        if (cp === undefined || cp.template === undefined) continue;
+        // Walk forward from `op` along the hit path of the callee-identity guard.
+        const propVals = new Set<number>();
+        propVals.add(op.id);
+        const propSlots = new Set<number>();
+        const noneVals = new Set<number>();
+        const noneSlots = new Set<number>();
+        const nullRefVals = new Set<number>();
+        const refVals = new Set<number>();
+        const optRefVals = new Set<number>();
+        const refSlots = new Set<number>();
+        const optRefSlots = new Set<number>();
+        const sideStores: {
+          readonly slot: number;
+          readonly kind: "prop" | "none";
+        }[] = [];
+        const tempNonGeneralStores = new Set<number>();
+        const visitedBlocks = new Set<number>();
+        let curBlock: Block = startBlock;
+        let scanStart = opIdx + 1;
+        let matched:
+          | {
+              readonly expectedCallee: InvariantExpr;
+              readonly expectedOptionalRef: boolean;
+              readonly inlinedTarget: number;
+            }
+          | undefined;
+        let ok = true;
+        for (let step = 0; step < 6 && ok && matched === undefined; step++) {
+          if (
+            visitedBlocks.has(curBlock.id) ||
+            !loop.body.has(curBlock.id) ||
+            info.invalidatingBlocks.has(curBlock.id) ||
+            curBlock.exception !== startBlock.exception
+          ) {
+            ok = false;
+            break;
+          }
+          visitedBlocks.add(curBlock.id);
+          let absTestId = -1;
+          let objTestId = -1;
+          let nonNullTestId = -1;
+          let nullTestId = -1;
+          let calleeEqId = -1;
+          let calleeEqOther = -1;
+          for (let i = scanStart; i < curBlock.instructions.length; i++) {
+            const inst = curBlock.instructions[i];
+            if (inst === undefined) {
+              ok = false;
+              break;
+            }
+            if (inst.kind === "general-none") {
+              noneVals.add(inst.id);
+            } else if (inst.kind === "reference-none") {
+              nullRefVals.add(inst.id);
+            } else if (inst.kind === "load") {
+              if (propSlots.has(inst.slot)) propVals.add(inst.id);
+              else if (noneSlots.has(inst.slot)) noneVals.add(inst.id);
+              else if (refSlots.has(inst.slot)) refVals.add(inst.id);
+              else if (optRefSlots.has(inst.slot)) optRefVals.add(inst.id);
+            } else if (inst.kind === "store") {
+              if (
+                propVals.has(inst.value) &&
+                fn.slots[inst.slot] === "general"
+              ) {
+                propSlots.add(inst.slot);
+                noneSlots.delete(inst.slot);
+                sideStores.push({ slot: inst.slot, kind: "prop" });
+              } else if (
+                noneVals.has(inst.value) &&
+                fn.slots[inst.slot] === "general"
+              ) {
+                propSlots.delete(inst.slot);
+                noneSlots.add(inst.slot);
+                sideStores.push({ slot: inst.slot, kind: "none" });
+              } else if (refVals.has(inst.value)) {
+                refSlots.add(inst.slot);
+                tempNonGeneralStores.add(inst.slot);
+              } else if (optRefVals.has(inst.value)) {
+                optRefSlots.add(inst.slot);
+                tempNonGeneralStores.add(inst.slot);
+              } else {
+                ok = false;
+                break;
+              }
+            } else if (inst.kind === "general-is") {
+              if (inst.type === "absent" && propVals.has(inst.value))
+                absTestId = inst.id;
+              else if (inst.type === "object" && propVals.has(inst.value))
+                objTestId = inst.id;
+              else {
+                ok = false;
+                break;
+              }
+            } else if (
+              inst.kind === "general-value" &&
+              inst.type === "reference" &&
+              propVals.has(inst.value)
+            ) {
+              refVals.add(inst.id);
+            } else if (
+              inst.kind === "reference-wrap" &&
+              refVals.has(inst.value)
+            ) {
+              optRefVals.add(inst.id);
+            } else if (
+              inst.kind === "reference-value" &&
+              optRefVals.has(inst.value)
+            ) {
+              refVals.add(inst.id);
+            } else if (
+              inst.kind === "closure-environment" ||
+              inst.kind === "function-environment" ||
+              inst.kind === "record-read"
+            ) {
+              // Pure invariant callee-table reads feeding `===`.
+            } else if (
+              inst.kind === "binary" &&
+              (inst.operator === "===" || inst.operator === "!==")
+            ) {
+              const lRef = refVals.has(inst.left) || optRefVals.has(inst.left);
+              const rRef =
+                refVals.has(inst.right) || optRefVals.has(inst.right);
+              const lNull = nullRefVals.has(inst.left);
+              const rNull = nullRefVals.has(inst.right);
+              if ((lRef && rNull) || (rRef && lNull)) {
+                if (inst.operator === "!==") nonNullTestId = inst.id;
+                else nullTestId = inst.id;
+              } else if (inst.operator === "===" && lRef !== rRef) {
+                calleeEqId = inst.id;
+                calleeEqOther = lRef ? inst.right : inst.left;
+              } else {
+                ok = false;
+                break;
+              }
+            } else {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) break;
+          const term = curBlock.terminator;
+          if (term.kind === "jump") {
+            const nextBlk = fn.blocks[term.target];
+            if (nextBlk === undefined) {
+              ok = false;
+              break;
+            }
+            curBlock = nextBlk;
+            scanStart = 0;
+          } else if (term.kind === "branch") {
+            if (term.condition === absTestId) {
+              const nextBlk = fn.blocks[term.alternate];
+              if (nextBlk === undefined) {
+                ok = false;
+                break;
+              }
+              curBlock = nextBlk;
+              scanStart = 0;
+            } else if (
+              term.condition === objTestId ||
+              term.condition === nonNullTestId
+            ) {
+              const nextBlk = fn.blocks[term.consequent];
+              if (nextBlk === undefined) {
+                ok = false;
+                break;
+              }
+              curBlock = nextBlk;
+              scanStart = 0;
+            } else if (term.condition === nullTestId) {
+              const nextBlk = fn.blocks[term.alternate];
+              if (nextBlk === undefined) {
+                ok = false;
+                break;
+              }
+              curBlock = nextBlk;
+              scanStart = 0;
+            } else if (term.condition === calleeEqId && calleeEqOther >= 0) {
+              const traced = traceCalleeExpr(calleeEqOther, loop, info);
+              if (
+                traced !== undefined &&
+                exprInitAtExit(info.preheader.id, traced.expr) &&
+                term.consequent !== startBlock.id &&
+                loop.body.has(term.consequent)
+              ) {
+                matched = {
+                  expectedCallee: traced.expr,
+                  expectedOptionalRef: traced.optionalRef,
+                  inlinedTarget: term.consequent,
+                };
+              } else {
+                ok = false;
+              }
+            } else {
+              ok = false;
+            }
+          } else {
+            ok = false;
+          }
+        }
+        if (matched !== undefined) {
+          // Verify no skipped temp non-general store is read on any path
+          // reachable from `inlinedTarget` (before exiting the loop).
+          let tempSafe = true;
+          if (tempNonGeneralStores.size > 0) {
+            const reachFromInlined = new Set<number>();
+            const rq: number[] = [matched.inlinedTarget];
+            reachFromInlined.add(matched.inlinedTarget);
+            for (let ri = 0; ri < rq.length; ri++) {
+              const rId = rq[ri];
+              if (rId === undefined) continue;
+              const rBlk = fn.blocks[rId];
+              if (rBlk === undefined) continue;
+              for (const sId of blockSuccessors(rBlk)) {
+                if (
+                  sId !== undefined &&
+                  !reachFromInlined.has(sId) &&
+                  !visitedBlocks.has(sId)
+                ) {
+                  reachFromInlined.add(sId);
+                  rq.push(sId);
+                }
+              }
+              const rExc = rBlk.exception;
+              if (
+                rExc !== undefined &&
+                !reachFromInlined.has(rExc.target) &&
+                !visitedBlocks.has(rExc.target)
+              ) {
+                reachFromInlined.add(rExc.target);
+                rq.push(rExc.target);
+              }
+            }
+            for (const ts of tempNonGeneralStores) {
+              const loaders = slotLoadBlocks.get(ts);
+              if (loaders !== undefined) {
+                for (const lb of loaders) {
+                  if (reachFromInlined.has(lb)) {
+                    tempSafe = false;
+                    break;
+                  }
+                }
+              }
+              if (!tempSafe) break;
+            }
+          }
+          if (tempSafe && sideStores.length <= 4) {
+            const matchSlot = slots.length;
+            slots.push("boolean");
+            const guard: CachedCalleeGuard = {
+              cp,
+              expectedCallee: matched.expectedCallee,
+              expectedOptionalRef: matched.expectedOptionalRef,
+              matchSlot,
+              inlinedTarget: matched.inlinedTarget,
+              guardEntryBlock: startBlock.id,
+              propLoadIndex: opIdx,
+              sideStores,
+            };
+            let list = cpCalleeGuards.get(cp);
+            if (list === undefined) {
+              list = [];
+              cpCalleeGuards.set(cp, list);
+            }
+            list.push(guard);
+            selectedCalleeGuards.push(guard);
+            splitGuardBlocks.add(startBlock.id);
+            break;
+          }
+        }
+      }
+    }
+  }
+}
+
+interface RefreshEmitState {
+  readonly fn: FunctionIR;
+  readonly slots: ScalarType[];
+  readonly added: Block[];
+  readonly cpCalleeGuards: Map<CachedProperty, CachedCalleeGuard[]>;
+  nextValue: number;
+  nextBlock: number;
+}
+
+function splitCalleeGuardBlocks(
+  state: RefreshEmitState,
+  selectedCalleeGuards: readonly CachedCalleeGuard[],
+  replaced: Map<number, Block>,
+): number {
+  let count = 0;
+  for (const guard of selectedCalleeGuards) {
+    if (guard === undefined) continue;
+    const curBlock =
+      replaced.get(guard.guardEntryBlock) ??
+      state.fn.blocks[guard.guardEntryBlock];
+    if (curBlock === undefined) continue;
+    const headOps = curBlock.instructions.slice(0, guard.propLoadIndex);
+    const tailOps = curBlock.instructions.slice(guard.propLoadIndex);
+    for (const ss of guard.sideStores) {
+      if (ss === undefined) continue;
+      const sv = state.nextValue++;
+      if (ss.kind === "prop") {
+        headOps.push(
+          {
+            kind: "load",
+            id: sv,
+            slot: guard.cp.propSlot,
+            start: 0,
+            end: 0,
+          },
+          { kind: "store", slot: ss.slot, value: sv, start: 0, end: 0 },
+        );
+      } else {
+        headOps.push(
+          { kind: "general-none", id: sv, start: 0, end: 0 },
+          { kind: "store", slot: ss.slot, value: sv, start: 0, end: 0 },
+        );
+      }
+    }
+    const matchVal = state.nextValue++;
+    headOps.push({
+      kind: "load",
+      id: matchVal,
+      slot: guard.matchSlot,
+      start: 0,
+      end: 0,
+    });
+    const slowBlockId = state.nextBlock++;
+    state.added.push(
+      curBlock.exception !== undefined
+        ? {
+            id: slowBlockId,
+            instructions: tailOps,
+            terminator: curBlock.terminator,
+            exception: curBlock.exception,
+          }
+        : {
+            id: slowBlockId,
+            instructions: tailOps,
+            terminator: curBlock.terminator,
+          },
+    );
+    replaced.set(guard.guardEntryBlock, {
+      ...curBlock,
+      instructions: headOps,
+      terminator: {
+        kind: "branch",
+        condition: matchVal,
+        consequent: guard.inlinedTarget,
+        alternate: slowBlockId,
+        start: 0,
+        end: 0,
+      },
+    });
+    count++;
+  }
+  return count;
+}
+
+function recordReadDirectlyProvenFor(
+  fn: FunctionIR,
+  expr: InvariantExpr & { readonly kind: "record-read" },
+): boolean {
+  return (
+    expr.proven &&
+    expr.object.kind === "closure-env" &&
+    !fn.exported &&
+    fn.closureEnvironment === expr.record
+  );
+}
+
+function exprNeedsBranchFor(fn: FunctionIR, expr: InvariantExpr): boolean {
+  switch (expr.kind) {
+    case "slot":
+    case "constant":
+    case "closure-env":
+      return false;
+    case "function-env":
+      return exprNeedsBranchFor(fn, expr.callee);
+    case "record-read":
+      return (
+        !recordReadDirectlyProvenFor(fn, expr) ||
+        exprNeedsBranchFor(fn, expr.object)
+      );
+  }
+}
+
+function emitExprStraightFor(
+  state: RefreshEmitState,
+  expr: InvariantExpr,
+  into: Instruction[],
+): number {
+  switch (expr.kind) {
+    case "slot": {
+      const id = state.nextValue++;
+      into.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
+      return id;
+    }
+    case "constant": {
+      const id = state.nextValue++;
+      into.push({
+        kind: "constant",
+        id,
+        value: expr.value,
+        start: 0,
+        end: 0,
+      });
+      return id;
+    }
+    case "closure-env": {
+      const id = state.nextValue++;
+      into.push({ kind: "closure-environment", id, start: 0, end: 0 });
+      return id;
+    }
+    case "function-env": {
+      const callee = emitExprStraightFor(state, expr.callee, into);
+      const id = state.nextValue++;
+      into.push({
+        kind: "function-environment",
+        id,
+        callee,
+        start: 0,
+        end: 0,
+      });
+      return id;
+    }
+    case "record-read": {
+      const object = emitExprStraightFor(state, expr.object, into);
+      const id = state.nextValue++;
+      into.push({
+        kind: "record-read",
+        id,
+        object,
+        record: expr.record,
+        field: expr.field,
+        start: 0,
+        end: 0,
+      });
+      return id;
+    }
+  }
+}
+
+function buildRefreshChainFor(
+  state: RefreshEmitState,
+  globals: readonly CachedGlobal[],
+  props: readonly CachedProperty[],
+  continuation: number,
+): number {
+  const { fn, slots, added, cpCalleeGuards } = state;
+  const entryId = state.nextBlock++;
+  let curId = entryId;
+  let curOps: Instruction[] = [];
+  function flush(terminator: Block["terminator"]): void {
+    added.push({ id: curId, instructions: curOps, terminator });
+  }
+  function emitChainExpr(expr: InvariantExpr): number {
+    switch (expr.kind) {
+      case "slot": {
+        const id = state.nextValue++;
+        curOps.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
+        return id;
+      }
+      case "constant": {
+        const id = state.nextValue++;
+        curOps.push({
+          kind: "constant",
+          id,
+          value: expr.value,
+          start: 0,
+          end: 0,
+        });
+        return id;
+      }
+      case "closure-env": {
+        const id = state.nextValue++;
+        curOps.push({ kind: "closure-environment", id, start: 0, end: 0 });
+        return id;
+      }
+      case "function-env": {
+        const callee = emitChainExpr(expr.callee);
+        const id = state.nextValue++;
+        curOps.push({
+          kind: "function-environment",
+          id,
+          callee,
+          start: 0,
+          end: 0,
+        });
+        return id;
+      }
+      case "record-read": {
+        const object = emitChainExpr(expr.object);
+        if (recordReadDirectlyProvenFor(fn, expr)) {
+          const id = state.nextValue++;
+          curOps.push({
+            kind: "record-read",
+            id,
+            object,
+            record: expr.record,
+            field: expr.field,
+            start: 0,
+            end: 0,
+          });
+          return id;
+        }
+        const tmpSlot = slots.length;
+        slots.push(expr.fieldType);
+        const nextId = state.nextBlock++;
+        const trapId = state.nextBlock++;
+        flush({
+          kind: "record",
+          operation: "read",
+          object,
+          record: expr.record,
+          field: expr.field,
+          slot: tmpSlot,
+          consequent: nextId,
+          alternate: trapId,
+          start: 0,
+          end: 0,
+        });
+        added.push({
+          id: trapId,
+          instructions: [],
+          terminator: { kind: "trap", start: 0, end: 0 },
+        });
+        curId = nextId;
+        curOps = [];
+        const loaded = state.nextValue++;
+        curOps.push({
+          kind: "load",
+          id: loaded,
+          slot: tmpSlot,
+          start: 0,
+          end: 0,
+        });
+        return loaded;
+      }
+    }
+  }
+
+  for (const cg of globals) {
+    if (cg === undefined) continue;
+    const t = cg.template;
+    let scope: number;
+    let cache: number;
+    if (t.epochBoxRecord !== undefined) {
+      cache = emitChainExpr(cg.cache);
+      scope = cache;
+    } else {
+      const scopeNeedsSpill = exprNeedsBranchFor(fn, cg.cache);
+      scope = emitChainExpr(cg.scope);
+      let scopeSpillSlot = -1;
+      if (scopeNeedsSpill) {
+        scopeSpillSlot = slots.length;
+        slots.push("reference");
+        curOps.push({
+          kind: "store",
+          slot: scopeSpillSlot,
+          value: scope,
+          start: 0,
+          end: 0,
+        });
+      }
+      cache = emitChainExpr(cg.cache);
+      if (scopeSpillSlot >= 0) {
+        scope = state.nextValue++;
+        curOps.push({
+          kind: "load",
+          id: scope,
+          slot: scopeSpillSlot,
+          start: 0,
+          end: 0,
+        });
+      }
+    }
+    const cell = state.nextValue++;
+    curOps.push(buildGlobalCellOp(t, cell, scope, cache, 0, 0), {
+      kind: "store",
+      slot: cg.cellSlot,
+      value: cell,
+      start: 0,
+      end: 0,
+    });
+    const cgValSlot = cg.valSlot;
+    const cgCellRecord = cg.cellRecord;
+    const cgValueField = cg.valueField;
+    if (
+      cgValSlot !== undefined &&
+      cgCellRecord !== undefined &&
+      cgValueField !== undefined
+    ) {
+      const noneRef = state.nextValue++,
+        present = state.nextValue++;
+      curOps.push(
+        { kind: "reference-none", id: noneRef, start: 0, end: 0 },
+        {
+          kind: "binary",
+          id: present,
+          operator: "!==",
+          left: cell,
+          right: noneRef,
+          start: 0,
+          end: 0,
+        },
+      );
+      const hitId = state.nextBlock++;
+      const missId = state.nextBlock++;
+      const joinId = state.nextBlock++;
+      flush({
+        kind: "branch",
+        condition: present,
+        consequent: hitId,
+        alternate: missId,
+        start: 0,
+        end: 0,
+      });
+      const loadedCell = state.nextValue++,
+        refCell = state.nextValue++;
+      added.push({
+        id: hitId,
+        instructions: [
+          {
+            kind: "load",
+            id: loadedCell,
+            slot: cg.cellSlot,
+            start: 0,
+            end: 0,
+          },
+          {
+            kind: "reference-value",
+            id: refCell,
+            value: loadedCell,
+            start: 0,
+            end: 0,
+          },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: refCell,
+          record: cgCellRecord,
+          field: cgValueField,
+          slot: cgValSlot,
+          consequent: joinId,
+          alternate: missId,
+          start: 0,
+          end: 0,
+        },
+      });
+      const none = state.nextValue++;
+      added.push({
+        id: missId,
+        instructions: [
+          { kind: "general-none", id: none, start: 0, end: 0 },
+          { kind: "store", slot: cgValSlot, value: none, start: 0, end: 0 },
+        ],
+        terminator: { kind: "jump", target: joinId, start: 0, end: 0 },
+      });
+      curId = joinId;
+      curOps = [];
+    }
+  }
+
+  for (let pass = 0; pass < 3; pass++) {
+    for (const cp of props) {
+      if (cp === undefined) continue;
+      const cpPass =
+        cp.lengthTemplate !== undefined ? 2 : cp.fromProp !== undefined ? 1 : 0;
+      if (cpPass !== pass) continue;
+      const lenTpl = cp.lengthTemplate;
+      if (lenTpl !== undefined) {
+        const obj = state.nextValue++;
+        const len = state.nextValue++;
+        curOps.push(
+          { kind: "load", id: obj, slot: cp.objectSlot, start: 0, end: 0 },
+          {
+            kind: "element-length",
+            id: len,
+            object: obj,
+            record: lenTpl.record,
+            field: lenTpl.field,
+            elementsRecord: lenTpl.elementsRecord,
+            lengthField: lenTpl.lengthField,
+            start: 0,
+            end: 0,
+          },
+          { kind: "store", slot: cp.propSlot, value: len, start: 0, end: 0 },
+        );
+        continue;
+      }
+      if (cp.site === undefined) continue;
+      const site = emitChainExpr(cp.site);
+      const chainTpl = cp.chainTemplate;
+      if (chainTpl !== undefined) {
+        const prop = state.nextValue++;
+        curOps.push(buildGlobalChainOp(chainTpl, prop, site, 0, 0), {
+          kind: "store",
+          slot: cp.propSlot,
+          value: prop,
+          start: 0,
+          end: 0,
+        });
+        continue;
+      }
+      const t = cp.template;
+      if (t === undefined) continue;
+      const obj = state.nextValue++;
+      curOps.push({
+        kind: "load",
+        id: obj,
+        slot: cp.objectSlot,
+        start: 0,
+        end: 0,
+      });
+      const prop = state.nextValue++;
+      const spillRecord = t.spillRecord;
+      const spillField = t.spillField;
+      const loadOp: Instruction =
+        spillRecord !== undefined && spillField !== undefined
+          ? {
+              kind: "property-load",
+              id: prop,
+              object: obj,
+              site,
+              record: t.record,
+              field: t.field,
+              count: t.count,
+              siteRecord: t.siteRecord,
+              siteField: t.siteField,
+              inherited: t.inherited,
+              entries: t.entries,
+              epochRecord: t.epochRecord,
+              epochField: t.epochField,
+              spillRecord,
+              spillField,
+              start: 0,
+              end: 0,
+            }
+          : {
+              kind: "property-load",
+              id: prop,
+              object: obj,
+              site,
+              record: t.record,
+              field: t.field,
+              count: t.count,
+              siteRecord: t.siteRecord,
+              siteField: t.siteField,
+              inherited: t.inherited,
+              entries: t.entries,
+              epochRecord: t.epochRecord,
+              epochField: t.epochField,
+              start: 0,
+              end: 0,
+            };
+      curOps.push(loadOp, {
+        kind: "store",
+        slot: cp.propSlot,
+        value: prop,
+        start: 0,
+        end: 0,
+      });
+      const guards = cpCalleeGuards.get(cp);
+      if (guards !== undefined) {
+        for (const g of guards) {
+          if (g === undefined) continue;
+          const pCheck = state.nextValue++;
+          const isObj = state.nextValue++;
+          curOps.push(
+            { kind: "load", id: pCheck, slot: cp.propSlot, start: 0, end: 0 },
+            {
+              kind: "general-is",
+              id: isObj,
+              value: pCheck,
+              type: "object",
+              start: 0,
+              end: 0,
+            },
+          );
+          const cmpId = state.nextBlock++;
+          const falseId = state.nextBlock++;
+          const joinId = state.nextBlock++;
+          flush({
+            kind: "branch",
+            condition: isObj,
+            consequent: cmpId,
+            alternate: falseId,
+            start: 0,
+            end: 0,
+          });
+          curId = cmpId;
+          curOps = [];
+          const expVal = emitChainExpr(g.expectedCallee);
+          const pVal = state.nextValue++;
+          const refVal = state.nextValue++;
+          curOps.push(
+            { kind: "load", id: pVal, slot: cp.propSlot, start: 0, end: 0 },
+            {
+              kind: "general-value",
+              id: refVal,
+              value: pVal,
+              type: "reference",
+              start: 0,
+              end: 0,
+            },
+          );
+          let lhsVal = refVal;
+          if (g.expectedOptionalRef) {
+            const wrapped = state.nextValue++;
+            curOps.push({
+              kind: "reference-wrap",
+              id: wrapped,
+              value: refVal,
+              start: 0,
+              end: 0,
+            });
+            lhsVal = wrapped;
+          }
+          const eqVal = state.nextValue++;
+          curOps.push(
+            {
+              kind: "binary",
+              id: eqVal,
+              operator: "===",
+              left: lhsVal,
+              right: expVal,
+              start: 0,
+              end: 0,
+            },
+            {
+              kind: "store",
+              slot: g.matchSlot,
+              value: eqVal,
+              start: 0,
+              end: 0,
+            },
+          );
+          flush({ kind: "jump", target: joinId, start: 0, end: 0 });
+          const fConst = state.nextValue++;
+          added.push({
+            id: falseId,
+            instructions: [
+              {
+                kind: "constant",
+                id: fConst,
+                value: false,
+                start: 0,
+                end: 0,
+              },
+              {
+                kind: "store",
+                slot: g.matchSlot,
+                value: fConst,
+                start: 0,
+                end: 0,
+              },
+            ],
+            terminator: { kind: "jump", target: joinId, start: 0, end: 0 },
+          });
+          curId = joinId;
+          curOps = [];
+        }
+      }
+    }
+  }
+
+  flush({ kind: "jump", target: continuation, start: 0, end: 0 });
+  return entryId;
+}
+
+function emitStraightLineRefreshFor(
+  state: RefreshEmitState,
+  globals: readonly CachedGlobal[],
+  props: readonly CachedProperty[],
+  into: Instruction[],
+): void {
+  for (const cg of globals) {
+    if (cg === undefined) continue;
+    const t = cg.template;
+    const cache = emitExprStraightFor(state, cg.cache, into);
+    const scope =
+      t.epochBoxRecord !== undefined
+        ? cache
+        : emitExprStraightFor(state, cg.scope, into);
+    const cell = state.nextValue++;
+    into.push(buildGlobalCellOp(t, cell, scope, cache, 0, 0), {
+      kind: "store",
+      slot: cg.cellSlot,
+      value: cell,
+      start: 0,
+      end: 0,
+    });
+  }
+  for (let pass = 0; pass < 3; pass++) {
+    for (const cp of props) {
+      if (cp === undefined) continue;
+      const cpPass =
+        cp.lengthTemplate !== undefined ? 2 : cp.fromProp !== undefined ? 1 : 0;
+      if (cpPass !== pass) continue;
+      const lenTpl = cp.lengthTemplate;
+      if (lenTpl !== undefined) {
+        const obj = state.nextValue++;
+        const len = state.nextValue++;
+        into.push(
+          { kind: "load", id: obj, slot: cp.objectSlot, start: 0, end: 0 },
+          {
+            kind: "element-length",
+            id: len,
+            object: obj,
+            record: lenTpl.record,
+            field: lenTpl.field,
+            elementsRecord: lenTpl.elementsRecord,
+            lengthField: lenTpl.lengthField,
+            start: 0,
+            end: 0,
+          },
+          { kind: "store", slot: cp.propSlot, value: len, start: 0, end: 0 },
+        );
+        continue;
+      }
+      if (cp.site === undefined) continue;
+      const site = emitExprStraightFor(state, cp.site, into);
+      const chainTpl = cp.chainTemplate;
+      if (chainTpl !== undefined) {
+        const prop = state.nextValue++;
+        into.push(buildGlobalChainOp(chainTpl, prop, site, 0, 0), {
+          kind: "store",
+          slot: cp.propSlot,
+          value: prop,
+          start: 0,
+          end: 0,
+        });
+        continue;
+      }
+      const t = cp.template;
+      if (t === undefined) continue;
+      const obj = state.nextValue++;
+      into.push({
+        kind: "load",
+        id: obj,
+        slot: cp.objectSlot,
+        start: 0,
+        end: 0,
+      });
+      const prop = state.nextValue++;
+      into.push(
+        {
+          kind: "property-load",
+          id: prop,
+          object: obj,
+          site,
+          record: t.record,
+          field: t.field,
+          count: t.count,
+          siteRecord: t.siteRecord,
+          siteField: t.siteField,
+          inherited: t.inherited,
+          entries: t.entries,
+          epochRecord: t.epochRecord,
+          epochField: t.epochField,
+          ...(t.spillRecord === undefined
+            ? {}
+            : { spillRecord: t.spillRecord }),
+          ...(t.spillField === undefined ? {} : { spillField: t.spillField }),
+          start: 0,
+          end: 0,
+        },
+        { kind: "store", slot: cp.propSlot, value: prop, start: 0, end: 0 },
+      );
+    }
+  }
+}
+
+function buildAbsentInitFor(
+  state: RefreshEmitState,
+  cp: CachedProperty,
+  absentSlot: number,
+  continuation: number,
+): number {
+  const { fn, slots, added } = state;
+  const entryId = state.nextBlock++;
+  let curId = entryId;
+  let curOps: Instruction[] = [];
+  function flush(terminator: Block["terminator"]): void {
+    added.push({ id: curId, instructions: curOps, terminator });
+  }
+  function emitSiteExpr(expr: InvariantExpr): number {
+    switch (expr.kind) {
+      case "slot": {
+        const id = state.nextValue++;
+        curOps.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
+        return id;
+      }
+      case "constant": {
+        const id = state.nextValue++;
+        curOps.push({
+          kind: "constant",
+          id,
+          value: expr.value,
+          start: 0,
+          end: 0,
+        });
+        return id;
+      }
+      case "closure-env": {
+        const id = state.nextValue++;
+        curOps.push({ kind: "closure-environment", id, start: 0, end: 0 });
+        return id;
+      }
+      case "function-env": {
+        const callee = emitSiteExpr(expr.callee);
+        const id = state.nextValue++;
+        curOps.push({
+          kind: "function-environment",
+          id,
+          callee,
+          start: 0,
+          end: 0,
+        });
+        return id;
+      }
+      case "record-read": {
+        const object = emitSiteExpr(expr.object);
+        if (recordReadDirectlyProvenFor(fn, expr)) {
+          const id = state.nextValue++;
+          curOps.push({
+            kind: "record-read",
+            id,
+            object,
+            record: expr.record,
+            field: expr.field,
+            start: 0,
+            end: 0,
+          });
+          return id;
+        }
+        const tmpSlot = slots.length;
+        slots.push(expr.fieldType);
+        const nextId = state.nextBlock++;
+        const trapId = state.nextBlock++;
+        flush({
+          kind: "record",
+          operation: "read",
+          object,
+          record: expr.record,
+          field: expr.field,
+          slot: tmpSlot,
+          consequent: nextId,
+          alternate: trapId,
+          start: 0,
+          end: 0,
+        });
+        added.push({
+          id: trapId,
+          instructions: [],
+          terminator: { kind: "trap", start: 0, end: 0 },
+        });
+        curId = nextId;
+        curOps = [];
+        const loaded = state.nextValue++;
+        curOps.push({
+          kind: "load",
+          id: loaded,
+          slot: tmpSlot,
+          start: 0,
+          end: 0,
+        });
+        return loaded;
+      }
+    }
+  }
+  const lenTpl = cp.lengthTemplate;
+  if (lenTpl !== undefined) {
+    const noneObj = state.nextValue++;
+    const absVal = state.nextValue++;
+    curOps.push(
+      { kind: "general-none", id: noneObj, start: 0, end: 0 },
+      {
+        kind: "element-length",
+        id: absVal,
+        object: noneObj,
+        record: lenTpl.record,
+        field: lenTpl.field,
+        elementsRecord: lenTpl.elementsRecord,
+        lengthField: lenTpl.lengthField,
+        start: 0,
+        end: 0,
+      },
+      { kind: "store", slot: absentSlot, value: absVal, start: 0, end: 0 },
+    );
+    flush({ kind: "jump", target: continuation, start: 0, end: 0 });
+    return entryId;
+  }
+  const t = cp.template;
+  if (t === undefined || cp.site === undefined)
+    throw "property cache absent init invariant";
+  const site = emitSiteExpr(cp.site);
+  const noneObj = state.nextValue++;
+  const absVal = state.nextValue++;
+  const spillRecord = t.spillRecord;
+  const spillField = t.spillField;
+  curOps.push(
+    { kind: "general-none", id: noneObj, start: 0, end: 0 },
+    spillRecord !== undefined && spillField !== undefined
+      ? {
+          kind: "property-load",
+          id: absVal,
+          object: noneObj,
+          site,
+          record: t.record,
+          field: t.field,
+          count: t.count,
+          siteRecord: t.siteRecord,
+          siteField: t.siteField,
+          inherited: t.inherited,
+          entries: t.entries,
+          epochRecord: t.epochRecord,
+          epochField: t.epochField,
+          spillRecord,
+          spillField,
+          start: 0,
+          end: 0,
+        }
+      : {
+          kind: "property-load",
+          id: absVal,
+          object: noneObj,
+          site,
+          record: t.record,
+          field: t.field,
+          count: t.count,
+          siteRecord: t.siteRecord,
+          siteField: t.siteField,
+          inherited: t.inherited,
+          entries: t.entries,
+          epochRecord: t.epochRecord,
+          epochField: t.epochField,
+          start: 0,
+          end: 0,
+        },
+    { kind: "store", slot: absentSlot, value: absVal, start: 0, end: 0 },
+  );
+  flush({ kind: "jump", target: continuation, start: 0, end: 0 });
+  return entryId;
+}
+
+function cacheOpResultType(
+  op: Instruction,
+  slots: readonly (ScalarType | undefined)[],
+  module: ModuleIR,
+  knownTypes: Map<number, ScalarType>,
+): ScalarType | undefined {
+  switch (op.kind) {
+    case "constant":
+      return typeof op.value === "number" ? "number" : "boolean";
+    case "string-literal":
+    case "string-concat":
+    case "string-slice":
+    case "string-from-code-units":
+    case "string-from-latin1":
+    case "string-from-utf8":
+    case "string-ascii-case":
+    case "number-string-cached":
+    case "string-allocate":
+    case "error-message":
+    case "general-kind":
+      return "string";
+    case "load":
+      return slots[op.slot];
+    case "unary":
+      return op.operator === "!" ||
+        op.operator === "truthy" ||
+        op.operator === "is-integer"
+        ? "boolean"
+        : "number";
+    case "binary":
+      return op.operator === "===" ||
+        op.operator === "!==" ||
+        op.operator === "==" ||
+        op.operator === "!=" ||
+        op.operator === "<" ||
+        op.operator === ">" ||
+        op.operator === "<=" ||
+        op.operator === ">="
+        ? "boolean"
+        : "number";
+    case "call":
+    case "call-indirect": {
+      const ret = module.functions[op.target]?.returnType;
+      return ret === undefined || ret === "void" ? undefined : ret;
+    }
+    case "host-call": {
+      const ret = hostReturnType(op.operation);
+      return ret === undefined || ret === "void" ? undefined : ret;
+    }
+    case "c-call": {
+      const types = foreignCallTypes(op.call);
+      if (!types.ok) return undefined;
+      const result = types.value.result;
+      return result === "void" ? undefined : result;
+    }
+    case "c-memory": {
+      const types = foreignMemoryTypes(op.access);
+      if (!types.ok) return undefined;
+      const result = types.value.result;
+      return result === "void" ? undefined : result;
+    }
+    case "activation-read":
+      return activationFieldType(op.field);
+    case "property-load":
+    case "global-chain":
+    case "element-load":
+    case "general-element-load":
+    case "general-slot-load":
+    case "general-none":
+    case "general-null":
+    case "general-wrap":
+    case "script-argument":
+    case "weak-slot-new":
+    case "weak-slot-key":
+    case "weak-slot-value":
+      return "general";
+    case "record-slot-read":
+      return module.records?.[op.record]?.fields[op.field]?.type;
+    case "shape-dispatch":
+      return "number";
+    case "property-store":
+    case "element-store":
+    case "general-element-store":
+    case "general-slot-store":
+    case "general-equal":
+    case "general-is":
+    case "general-record-is":
+    case "optional-present":
+    case "boolean-present":
+    case "string-present":
+    case "error-is":
+    case "record-has":
+    case "array-valid":
+    case "array-copy":
+    case "reference-vector-is":
+    case "string-starts-with":
+    case "string-two-byte":
+      return "boolean";
+    case "global-cell":
+    case "script-entry":
+    case "element-storage":
+    case "shape-match":
+    case "string-split-cached":
+    case "reference-none":
+    case "reference-wrap":
+    case "string-reference":
+    case "reference-vector-read":
+    case "function-environment":
+      return "optional-reference";
+    case "reference-value":
+      return op.type ?? "reference";
+    case "closure-environment":
+    case "record-new":
+    case "function-new":
+    case "error-new":
+    case "array-buffer":
+    case "primitive-reference":
+    case "reference-vector-new":
+      return "reference";
+    case "primitive-wrap":
+      return "primitive";
+    case "record-read":
+      return module.records?.[op.record]?.fields[op.field]?.type;
+    case "element-count":
+    case "element-length":
+    case "script-argument-count":
+    case "array-length":
+    case "array-byte-offset":
+    case "array-byte-length":
+    case "array-element":
+    case "string-length":
+    case "string-code-unit":
+    case "string-index-of":
+    case "string-copy-latin1":
+    case "string-ascii-prefix":
+    case "bytes-ascii-prefix":
+    case "string-utf8-length":
+    case "string-write-utf8":
+    case "string-flat":
+    case "string-flatten-into":
+    case "string-index-cached":
+    case "gc-epoch":
+    case "reference-hash":
+    case "optional-value":
+    case "optional-value-or":
+    case "function-address":
+    case "record-descriptor-address":
+    case "general-record-descriptor":
+    case "reference-vector-length":
+    case "bytes-load":
+      return "number";
+    case "general-value":
+      return op.type;
+    case "undefined":
+    case "optional-wrap":
+    case "array-read":
+      return "optional-number";
+    case "boolean-none":
+    case "boolean-wrap":
+      return "optional-boolean";
+    case "boolean-value":
+    case "array-word64-read":
+      return "boolean";
+    case "word64-constant":
+    case "word64-from-number":
+    case "word64-binary":
+    case "word64-unary":
+    case "word64-from-parts":
+    case "array-word64-element":
+      return "word64";
+    case "word64-to-number":
+    case "word64-part":
+      return "number";
+    case "string-none":
+    case "string-wrap":
+    case "reference-string":
+      return "optional-string";
+    case "string-value":
+      return "string";
+    case "array-new":
+      return op.type;
+    case "array-subarray":
+      return knownTypes.get(op.array);
+    case "store":
+    case "array-write":
+    case "array-store":
+    case "array-fill":
+    case "array-word64-write":
+    case "array-word64-fill":
+    case "array-atomic-word64":
+    case "bytes-store":
+    case "bytes-word64-load":
+    case "bytes-word64-store":
+    case "array-word64-store":
+    case "string-write":
+    case "number-string-cache":
+    case "string-index-cache":
+    case "string-split-cache":
+    case "weak-slot-set-value":
+    case "weak-slot-clear":
+    case "reference-vector-write":
+    case "reference-vector-copy":
+      return undefined;
+  }
+}
+
 /**
  * Caches loop-invariant `global-cell` and `property-load` results (plus
  * `GlobalCell.value` for chained loads like `Math.floor`) in natural-loop
@@ -3915,388 +5880,28 @@ export function cacheLoopProperties(
   // Phase 2c: Hoist loop-invariant `element-length` accesses whose array comes
   // from a loop-invariant/cold-written general slot, a cached global, or an
   // already-selected `CachedProperty` (including 1-hop chains like `this.v.elms`).
+  const budgetState: CacheBudgetState = { visited, effectBudgetExhausted };
   const recordWriteCalleeMemo = new Map<string, number>();
-  function calleeMayWriteRecord(targetId: number, recId: number): boolean {
-    const mKey = String(targetId) + ":" + String(recId);
-    const cached = recordWriteCalleeMemo.get(mKey);
-    if (cached === 1) return false;
-    if (cached === 2) return true;
-    if (cached === 0) return false;
-    const target = module.functions[targetId];
-    if (target === undefined || target.import === true) {
-      recordWriteCalleeMemo.set(mKey, 2);
-      return true;
-    }
-    recordWriteCalleeMemo.set(mKey, 0);
-    const directCallees: number[] = [];
-    for (const blk of target.blocks) {
-      if (blk === undefined) continue;
-      if (++visited > budget) {
-        effectBudgetExhausted = true;
-        recordWriteCalleeMemo.set(mKey, 2);
-        return true;
-      }
-      const term = blk.terminator;
-      if (
-        (term.kind === "record" || term.kind === "record-cell") &&
-        term.operation !== "read" &&
-        term.record === recId
-      ) {
-        recordWriteCalleeMemo.set(mKey, 2);
-        return true;
-      }
-      for (const op of blk.instructions) {
-        if (op === undefined) continue;
-        if (
-          op.kind === "call-indirect" ||
-          op.kind === "host-call" ||
-          (op.kind === "record-slot-write" && op.record === recId) ||
-          (op.kind === "c-call" && op.call.mayCallback === true)
-        ) {
-          recordWriteCalleeMemo.set(mKey, 2);
-          return true;
-        }
-        if (op.kind === "call") directCallees.push(op.target);
-      }
-    }
-    for (const c of directCallees) {
-      if (calleeMayWriteRecord(c, recId)) {
-        recordWriteCalleeMemo.set(mKey, 2);
-        return true;
-      }
-    }
-    recordWriteCalleeMemo.set(mKey, 1);
-    return false;
-  }
-  for (const loop of forest.loops) {
-    if (loop === undefined) continue;
-    const info = inspectLoop(loop);
-    if (info === undefined) continue;
-    const existingChosen = selectedProps.get(loop);
-    const propIdToCp = new Map<number, CachedProperty>();
-    if (existingChosen !== undefined) {
-      for (const id of loop.body) {
-        const b = fn.blocks[id];
-        if (b === undefined) continue;
-        for (const op of b.instructions) {
-          if (op === undefined || op.kind !== "property-load") continue;
-          const target = propOpTarget.get(op);
-          if (target !== undefined && target.loop === loop) {
-            const cp = existingChosen.get(target.key);
-            if (cp !== undefined && cp.lengthTemplate === undefined)
-              propIdToCp.set(op.id, cp);
-          }
-        }
-      }
-    }
-    function predWritesSlotFromAnyProp(
-      pred: Block,
-      slot: number,
-      depth: number = 0,
-    ): CachedProperty | undefined {
-      if (
-        depth > 3 ||
-        info === undefined ||
-        info.invalidatingBlocks.has(pred.id)
-      )
-        return undefined;
-      const pTerm = pred.terminator;
-      if (
-        pTerm.kind !== "jump" &&
-        pTerm.kind !== "branch" &&
-        pTerm.kind !== "record"
-      )
-        return undefined;
-      let curSlot = slot;
-      for (let i = pred.instructions.length - 1; i >= 0; i--) {
-        const prev = pred.instructions[i];
-        if (
-          prev === undefined ||
-          prev.kind !== "store" ||
-          prev.slot !== curSlot
-        )
-          continue;
-        const direct = propIdToCp.get(prev.value);
-        if (direct !== undefined) return direct;
-        const valDef = definitions.get(prev.value);
-        if (valDef !== undefined && valDef.kind === "load") {
-          curSlot = valDef.slot;
-          continue;
-        }
-        return undefined;
-      }
-      const preds = predecessors.get(pred.id);
-      if (preds !== undefined && preds.length === 1) {
-        const prevId = preds[0];
-        if (prevId !== undefined && loop.body.has(prevId)) {
-          const prevBlock = fn.blocks[prevId];
-          if (prevBlock !== undefined)
-            return predWritesSlotFromAnyProp(prevBlock, curSlot, depth + 1);
-        }
-      }
-      return undefined;
-    }
-    function reachingAnyCachedProp(
-      block: Block,
-      op: Instruction,
-      slot: number,
-    ): CachedProperty | undefined {
-      if (propIdToCp.size === 0 || info === undefined) return undefined;
-      let curSlot = slot;
-      let startIdx = -1;
-      for (let i = 0; i < block.instructions.length; i++) {
-        if (block.instructions[i] === op) {
-          startIdx = i - 1;
-          break;
-        }
-      }
-      if (startIdx < 0) return undefined;
-      for (let i = startIdx; i >= 0; i--) {
-        const prev = block.instructions[i];
-        if (
-          prev === undefined ||
-          prev.kind !== "store" ||
-          prev.slot !== curSlot
-        )
-          continue;
-        const direct = propIdToCp.get(prev.value);
-        if (direct !== undefined) return direct;
-        const valDef = definitions.get(prev.value);
-        if (valDef !== undefined && valDef.kind === "load") {
-          curSlot = valDef.slot;
-          continue;
-        }
-        return undefined;
-      }
-      const preds = predecessors.get(block.id);
-      if (preds !== undefined && preds.length > 0 && preds.length <= 2) {
-        let matched: CachedProperty | undefined;
-        let allMatch = true;
-        for (const pId of preds) {
-          if (pId === undefined || !loop.body.has(pId)) {
-            allMatch = false;
-            break;
-          }
-          const pBlock = fn.blocks[pId];
-          if (pBlock === undefined) {
-            allMatch = false;
-            break;
-          }
-          const found = predWritesSlotFromAnyProp(pBlock, curSlot);
-          if (found === undefined) {
-            allMatch = false;
-            break;
-          }
-          if (matched === undefined) matched = found;
-          else if (matched !== found) {
-            allMatch = false;
-            break;
-          }
-        }
-        if (allMatch && matched !== undefined) return matched;
-      }
-      return undefined;
-    }
-    const lenCounts = new Map<string, PropCountEntry>();
-    const lenTargets: { readonly op: ElementLengthOp; readonly key: string }[] =
-      [];
-    for (const id of loop.body) {
-      const b = fn.blocks[id];
-      if (b === undefined) continue;
-      for (const op of b.instructions) {
-        if (op === undefined || op.kind !== "element-length") continue;
-        if (propOpTarget.has(op)) continue;
-        let objSlot = -1;
-        let fromGlobal: CachedGlobal | undefined = undefined;
-        let fromProp: CachedProperty | undefined = undefined;
-        let objectWriteOps: readonly Instruction[] | undefined = undefined;
-        const objDef = definitions.get(op.object);
-        if (objDef === undefined) continue;
-        const directCp = propIdToCp.get(op.object);
-        if (directCp !== undefined) {
-          fromProp = directCp;
-          objSlot = directCp.propSlot;
-          objectWriteOps = directCp.objectWriteOps;
-        } else if (
-          objDef.kind === "load" &&
-          fn.slots[objDef.slot] === "general"
-        ) {
-          const outerCp = reachingAnyCachedProp(b, op, objDef.slot);
-          if (outerCp !== undefined) {
-            fromProp = outerCp;
-            objSlot = outerCp.propSlot;
-            objectWriteOps = outerCp.objectWriteOps;
-          } else if (!info.writtenSlots.has(objDef.slot)) {
-            if (!isSlotInitAtExit(info.preheader.id, objDef.slot)) continue;
-            objSlot = objDef.slot;
-          } else {
-            const resolvedRoot = resolveInvariantGeneralSlot(
-              b,
-              op,
-              objDef.slot,
-              info,
-            );
-            if (resolvedRoot !== undefined) {
-              if (!isSlotInitAtExit(info.preheader.id, resolvedRoot)) continue;
-              objSlot = resolvedRoot;
-            } else {
-              const cg = reachingCachedGlobal(b, op, objDef.slot, loop, info);
-              const cgValSlot = cg !== undefined ? cg.valSlot : undefined;
-              if (cg !== undefined && cgValSlot !== undefined) {
-                fromGlobal = cg;
-                objSlot = cgValSlot;
-              } else {
-                continue;
-              }
-            }
-          }
-        } else {
-          continue;
-        }
-        const combinedBlockers = new Set<number>();
-        for (const blk of info.invalidatingBlocks) combinedBlockers.add(blk);
-        const storeRefreshSet = new Set<Instruction>();
-        const storeRefreshOps: Instruction[] = [];
-        for (const s of info.storeOps) {
-          let conflicts = storeConflictsWithLoad(s.key, "length");
-          let anc: CachedProperty | undefined = fromProp;
-          while (anc !== undefined && !conflicts) {
-            if (storeConflictsWithLoad(s.key, anc.propKey)) conflicts = true;
-            anc = anc.fromProp;
-          }
-          if (conflicts) {
-            combinedBlockers.add(s.blockId);
-            if (!storeRefreshSet.has(s.op)) {
-              storeRefreshSet.add(s.op);
-              storeRefreshOps.push(s.op);
-            }
-          }
-        }
-        if (objectWriteOps !== undefined) {
-          for (const wOp of objectWriteOps) {
-            for (const bId of loop.body) {
-              const blk = fn.blocks[bId];
-              if (blk !== undefined && blk.instructions.includes(wOp)) {
-                combinedBlockers.add(bId);
-                break;
-              }
-            }
-          }
-        }
-        // Check for in-loop writes to `op.elementsRecord` (e.g. inline
-        // `array.push` or a helper mutating array length) without polluting
-        // shared `watchedRecords`. Inline terminator writes reject hoisting;
-        // cold non-invalidating calls are added to `storeRefreshOps`.
-        let unsafeElementsWrite = false;
-        for (const bId of loop.body) {
-          const blk = fn.blocks[bId];
-          if (blk === undefined) continue;
-          const bTerm = blk.terminator;
-          if (
-            (bTerm.kind === "record" || bTerm.kind === "record-cell") &&
-            bTerm.operation !== "read" &&
-            bTerm.record === op.elementsRecord
-          ) {
-            if (!info.invalidatingTerminators.has(bId)) {
-              unsafeElementsWrite = true;
-              break;
-            }
-          }
-          for (const bOp of blk.instructions) {
-            if (bOp === undefined) continue;
-            if (
-              bOp.kind === "record-slot-write" &&
-              bOp.record === op.elementsRecord
-            ) {
-              combinedBlockers.add(bId);
-              if (!storeRefreshSet.has(bOp)) {
-                storeRefreshSet.add(bOp);
-                storeRefreshOps.push(bOp);
-              }
-            } else if (
-              bOp.kind === "call" &&
-              !info.invalidatingOps.has(bOp) &&
-              calleeMayWriteRecord(bOp.target, op.elementsRecord)
-            ) {
-              combinedBlockers.add(bId);
-              if (!storeRefreshSet.has(bOp)) {
-                storeRefreshSet.add(bOp);
-                storeRefreshOps.push(bOp);
-              }
-            }
-          }
-        }
-        if (unsafeElementsWrite) continue;
-        if (!hasCleanIteration(loop, combinedBlockers)) continue;
-        const key =
-          "len|" +
-          String(objSlot) +
-          "|" +
-          String(op.record) +
-          "|" +
-          String(op.field) +
-          "|" +
-          String(op.elementsRecord) +
-          "|" +
-          String(op.lengthField);
-        const existing = lenCounts.get(key);
-        if (existing === undefined) {
-          lenCounts.set(key, {
-            count: 1,
-            template: undefined,
-            chainTemplate: undefined,
-            lengthTemplate: op,
-            objectSlot: objSlot,
-            fromGlobal,
-            fromProp,
-            objectWriteOps,
-            storeRefreshOps,
-            propKey: "length",
-            site: undefined,
-          });
-        } else {
-          existing.count++;
-        }
-        lenTargets.push({ op, key });
-      }
-    }
-    if (lenCounts.size > 0) {
-      let chosen = selectedProps.get(loop);
-      if (chosen === undefined) {
-        chosen = new Map<string, CachedProperty>();
-        selectedProps.set(loop, chosen);
-      }
-      const entries: { readonly key: string; readonly item: PropCountEntry }[] =
-        [];
-      for (const [k, v] of lenCounts) entries.push({ key: k, item: v });
-      entries.sort((a, b) => b.item.count - a.item.count);
-      const remaining = maxCachedPropertiesPerLoop + 4 - chosen.size;
-      const limit = Math.max(0, Math.min(entries.length, remaining));
-      for (let i = 0; i < limit; i++) {
-        const pair = entries[i];
-        if (pair === undefined) continue;
-        const propSlot = slots.length;
-        slots.push("general");
-        chosen.set(pair.key, {
-          key: pair.key,
-          template: undefined,
-          chainTemplate: undefined,
-          lengthTemplate: pair.item.lengthTemplate,
-          objectSlot: pair.item.objectSlot,
-          fromGlobal: pair.item.fromGlobal,
-          fromProp: pair.item.fromProp,
-          objectWriteOps: pair.item.objectWriteOps,
-          storeRefreshOps: pair.item.storeRefreshOps,
-          propKey: pair.item.propKey,
-          site: undefined,
-          propSlot,
-        });
-      }
-      for (const t of lenTargets) {
-        if (chosen.has(t.key)) propOpTarget.set(t.op, { loop, key: t.key });
-      }
-    }
-  }
+  selectElementLengthCaches({
+    fn,
+    module,
+    loops: forest.loops,
+    slots,
+    definitions,
+    predecessors,
+    budget,
+    budgetState,
+    recordWriteCalleeMemo,
+    selectedProps,
+    propOpTarget,
+    inspectLoop,
+    isSlotInitAtExit,
+    resolveInvariantGeneralSlot,
+    reachingCachedGlobal,
+    hasCleanIteration: (loop, blockers) => hasCleanIteration(loop, blockers),
+  });
+  visited = budgetState.visited;
+  effectBudgetExhausted = budgetState.effectBudgetExhausted;
 
   if (selectedGlobals.size === 0 && selectedProps.size === 0)
     return { fn, visited, rewritten: 0 };
@@ -4307,382 +5912,26 @@ export function cacheLoopProperties(
   // equality boolean into a preheader/latch-maintained `matchSlot`.
   const cpCalleeGuards = new Map<CachedProperty, CachedCalleeGuard[]>();
   const selectedCalleeGuards: CachedCalleeGuard[] = [];
-  const splitGuardBlocks = new Set<number>();
-  const slotLoadBlocks = new Map<number, Set<number>>();
-  for (const b of fn.blocks) {
-    if (b === undefined) continue;
-    for (const op of b.instructions) {
-      if (op !== undefined && op.kind === "load") {
-        let set = slotLoadBlocks.get(op.slot);
-        if (set === undefined) {
-          set = new Set<number>();
-          slotLoadBlocks.set(op.slot, set);
-        }
-        set.add(b.id);
-      }
-    }
-  }
-  function traceCalleeExpr(
-    valueId: number,
-    loop: NaturalLoop,
-    info: LoopInfo,
-  ):
-    | {
-        readonly expr: InvariantExpr;
-        readonly optionalRef: boolean;
-      }
-    | undefined {
-    const def = definitions.get(valueId);
-    if (def === undefined) return undefined;
-    if (def.kind === "record-read" && calleeCacheRecords.has(def.record)) {
-      const field = module.records?.[def.record]?.fields[def.field];
-      if (
-        field !== undefined &&
-        (field.type === "reference" || field.type === "optional-reference")
-      ) {
-        let recMutated = false;
-        for (const bId of loop.body) {
-          const blk = fn.blocks[bId];
-          if (blk === undefined) continue;
-          const bTerm = blk.terminator;
-          if (
-            (bTerm.kind === "record" || bTerm.kind === "record-cell") &&
-            bTerm.operation !== "read" &&
-            bTerm.record === def.record &&
-            !info.invalidatingTerminators.has(bId)
-          ) {
-            recMutated = true;
-            break;
-          }
-          for (const bOp of blk.instructions) {
-            if (bOp === undefined) continue;
-            if (
-              (bOp.kind === "record-slot-write" && bOp.record === def.record) ||
-              (bOp.kind === "call" &&
-                !info.invalidatingOps.has(bOp) &&
-                calleeMayWriteRecord(bOp.target, def.record))
-            ) {
-              recMutated = true;
-              break;
-            }
-          }
-          if (recMutated) break;
-        }
-        const objExpr = recMutated
-          ? undefined
-          : traceInvariant(def.object, info, true);
-        if (objExpr !== undefined) {
-          return {
-            expr: {
-              kind: "record-read",
-              object: objExpr,
-              record: def.record,
-              field: def.field,
-              fieldType: field.type,
-              proven: true,
-            },
-            optionalRef: field.type === "optional-reference",
-          };
-        }
-      }
-    }
-    const inv = traceInvariant(valueId, info, false);
-    if (inv === undefined) return undefined;
-    let t: ScalarType | undefined;
-    if (inv.kind === "slot") t = inv.type;
-    else if (inv.kind === "record-read") t = inv.fieldType;
-    if (t === "reference" || t === "optional-reference") {
-      return { expr: inv, optionalRef: t === "optional-reference" };
-    }
-    return undefined;
-  }
-  for (const [loop, chosen] of selectedProps) {
-    const info = loopInfo.get(loop);
-    if (info === undefined) continue;
-    for (const blockId of loop.body) {
-      if (splitGuardBlocks.has(blockId)) continue;
-      const startBlock = fn.blocks[blockId];
-      if (startBlock === undefined) continue;
-      for (let opIdx = 0; opIdx < startBlock.instructions.length; opIdx++) {
-        const op = startBlock.instructions[opIdx];
-        if (op === undefined || op.kind !== "property-load") continue;
-        const target = propOpTarget.get(op);
-        if (target === undefined || target.loop !== loop) continue;
-        const cp = chosen.get(target.key);
-        if (cp === undefined || cp.template === undefined) continue;
-        // Walk forward from `op` along the hit path of the callee-identity guard.
-        const propVals = new Set<number>();
-        propVals.add(op.id);
-        const propSlots = new Set<number>();
-        const noneVals = new Set<number>();
-        const noneSlots = new Set<number>();
-        const nullRefVals = new Set<number>();
-        const refVals = new Set<number>();
-        const optRefVals = new Set<number>();
-        const refSlots = new Set<number>();
-        const optRefSlots = new Set<number>();
-        const sideStores: {
-          readonly slot: number;
-          readonly kind: "prop" | "none";
-        }[] = [];
-        const tempNonGeneralStores = new Set<number>();
-        const visitedBlocks = new Set<number>();
-        let curBlock: Block = startBlock;
-        let scanStart = opIdx + 1;
-        let matched:
-          | {
-              readonly expectedCallee: InvariantExpr;
-              readonly expectedOptionalRef: boolean;
-              readonly inlinedTarget: number;
-            }
-          | undefined;
-        let ok = true;
-        for (let step = 0; step < 6 && ok && matched === undefined; step++) {
-          if (
-            visitedBlocks.has(curBlock.id) ||
-            !loop.body.has(curBlock.id) ||
-            info.invalidatingBlocks.has(curBlock.id) ||
-            curBlock.exception !== startBlock.exception
-          ) {
-            ok = false;
-            break;
-          }
-          visitedBlocks.add(curBlock.id);
-          let absTestId = -1;
-          let objTestId = -1;
-          let nonNullTestId = -1;
-          let nullTestId = -1;
-          let calleeEqId = -1;
-          let calleeEqOther = -1;
-          for (let i = scanStart; i < curBlock.instructions.length; i++) {
-            const inst = curBlock.instructions[i];
-            if (inst === undefined) {
-              ok = false;
-              break;
-            }
-            if (inst.kind === "general-none") {
-              noneVals.add(inst.id);
-            } else if (inst.kind === "reference-none") {
-              nullRefVals.add(inst.id);
-            } else if (inst.kind === "load") {
-              if (propSlots.has(inst.slot)) propVals.add(inst.id);
-              else if (noneSlots.has(inst.slot)) noneVals.add(inst.id);
-              else if (refSlots.has(inst.slot)) refVals.add(inst.id);
-              else if (optRefSlots.has(inst.slot)) optRefVals.add(inst.id);
-            } else if (inst.kind === "store") {
-              if (
-                propVals.has(inst.value) &&
-                fn.slots[inst.slot] === "general"
-              ) {
-                propSlots.add(inst.slot);
-                noneSlots.delete(inst.slot);
-                sideStores.push({ slot: inst.slot, kind: "prop" });
-              } else if (
-                noneVals.has(inst.value) &&
-                fn.slots[inst.slot] === "general"
-              ) {
-                propSlots.delete(inst.slot);
-                noneSlots.add(inst.slot);
-                sideStores.push({ slot: inst.slot, kind: "none" });
-              } else if (refVals.has(inst.value)) {
-                refSlots.add(inst.slot);
-                tempNonGeneralStores.add(inst.slot);
-              } else if (optRefVals.has(inst.value)) {
-                optRefSlots.add(inst.slot);
-                tempNonGeneralStores.add(inst.slot);
-              } else {
-                ok = false;
-                break;
-              }
-            } else if (inst.kind === "general-is") {
-              if (inst.type === "absent" && propVals.has(inst.value))
-                absTestId = inst.id;
-              else if (inst.type === "object" && propVals.has(inst.value))
-                objTestId = inst.id;
-              else {
-                ok = false;
-                break;
-              }
-            } else if (
-              inst.kind === "general-value" &&
-              inst.type === "reference" &&
-              propVals.has(inst.value)
-            ) {
-              refVals.add(inst.id);
-            } else if (
-              inst.kind === "reference-wrap" &&
-              refVals.has(inst.value)
-            ) {
-              optRefVals.add(inst.id);
-            } else if (
-              inst.kind === "reference-value" &&
-              optRefVals.has(inst.value)
-            ) {
-              refVals.add(inst.id);
-            } else if (
-              inst.kind === "closure-environment" ||
-              inst.kind === "function-environment" ||
-              inst.kind === "record-read"
-            ) {
-              // Pure invariant callee-table reads feeding `===`.
-            } else if (
-              inst.kind === "binary" &&
-              (inst.operator === "===" || inst.operator === "!==")
-            ) {
-              const lRef = refVals.has(inst.left) || optRefVals.has(inst.left);
-              const rRef =
-                refVals.has(inst.right) || optRefVals.has(inst.right);
-              const lNull = nullRefVals.has(inst.left);
-              const rNull = nullRefVals.has(inst.right);
-              if ((lRef && rNull) || (rRef && lNull)) {
-                if (inst.operator === "!==") nonNullTestId = inst.id;
-                else nullTestId = inst.id;
-              } else if (inst.operator === "===" && lRef !== rRef) {
-                calleeEqId = inst.id;
-                calleeEqOther = lRef ? inst.right : inst.left;
-              } else {
-                ok = false;
-                break;
-              }
-            } else {
-              ok = false;
-              break;
-            }
-          }
-          if (!ok) break;
-          const term = curBlock.terminator;
-          if (term.kind === "jump") {
-            const nextBlk = fn.blocks[term.target];
-            if (nextBlk === undefined) {
-              ok = false;
-              break;
-            }
-            curBlock = nextBlk;
-            scanStart = 0;
-          } else if (term.kind === "branch") {
-            if (term.condition === absTestId) {
-              const nextBlk = fn.blocks[term.alternate];
-              if (nextBlk === undefined) {
-                ok = false;
-                break;
-              }
-              curBlock = nextBlk;
-              scanStart = 0;
-            } else if (
-              term.condition === objTestId ||
-              term.condition === nonNullTestId
-            ) {
-              const nextBlk = fn.blocks[term.consequent];
-              if (nextBlk === undefined) {
-                ok = false;
-                break;
-              }
-              curBlock = nextBlk;
-              scanStart = 0;
-            } else if (term.condition === nullTestId) {
-              const nextBlk = fn.blocks[term.alternate];
-              if (nextBlk === undefined) {
-                ok = false;
-                break;
-              }
-              curBlock = nextBlk;
-              scanStart = 0;
-            } else if (term.condition === calleeEqId && calleeEqOther >= 0) {
-              const traced = traceCalleeExpr(calleeEqOther, loop, info);
-              if (
-                traced !== undefined &&
-                exprInitAtExit(info.preheader.id, traced.expr) &&
-                term.consequent !== startBlock.id &&
-                loop.body.has(term.consequent)
-              ) {
-                matched = {
-                  expectedCallee: traced.expr,
-                  expectedOptionalRef: traced.optionalRef,
-                  inlinedTarget: term.consequent,
-                };
-              } else {
-                ok = false;
-              }
-            } else {
-              ok = false;
-            }
-          } else {
-            ok = false;
-          }
-        }
-        if (matched !== undefined) {
-          // Verify no skipped temp non-general store is read on any path
-          // reachable from `inlinedTarget` (before exiting the loop).
-          let tempSafe = true;
-          if (tempNonGeneralStores.size > 0) {
-            const reachFromInlined = new Set<number>();
-            const rq: number[] = [matched.inlinedTarget];
-            reachFromInlined.add(matched.inlinedTarget);
-            for (let ri = 0; ri < rq.length; ri++) {
-              const rId = rq[ri];
-              if (rId === undefined) continue;
-              const rBlk = fn.blocks[rId];
-              if (rBlk === undefined) continue;
-              for (const sId of blockSuccessors(rBlk)) {
-                if (
-                  sId !== undefined &&
-                  !reachFromInlined.has(sId) &&
-                  !visitedBlocks.has(sId)
-                ) {
-                  reachFromInlined.add(sId);
-                  rq.push(sId);
-                }
-              }
-              const rExc = rBlk.exception;
-              if (
-                rExc !== undefined &&
-                !reachFromInlined.has(rExc.target) &&
-                !visitedBlocks.has(rExc.target)
-              ) {
-                reachFromInlined.add(rExc.target);
-                rq.push(rExc.target);
-              }
-            }
-            for (const ts of tempNonGeneralStores) {
-              const loaders = slotLoadBlocks.get(ts);
-              if (loaders !== undefined) {
-                for (const lb of loaders) {
-                  if (reachFromInlined.has(lb)) {
-                    tempSafe = false;
-                    break;
-                  }
-                }
-              }
-              if (!tempSafe) break;
-            }
-          }
-          if (tempSafe && sideStores.length <= 4) {
-            const matchSlot = slots.length;
-            slots.push("boolean");
-            const guard: CachedCalleeGuard = {
-              cp,
-              expectedCallee: matched.expectedCallee,
-              expectedOptionalRef: matched.expectedOptionalRef,
-              matchSlot,
-              inlinedTarget: matched.inlinedTarget,
-              guardEntryBlock: startBlock.id,
-              propLoadIndex: opIdx,
-              sideStores,
-            };
-            let list = cpCalleeGuards.get(cp);
-            if (list === undefined) {
-              list = [];
-              cpCalleeGuards.set(cp, list);
-            }
-            list.push(guard);
-            selectedCalleeGuards.push(guard);
-            splitGuardBlocks.add(startBlock.id);
-            break;
-          }
-        }
-      }
-    }
-  }
+  selectCalleeGuards({
+    fn,
+    module,
+    slots,
+    definitions,
+    calleeCacheRecords,
+    selectedProps,
+    loopInfo,
+    propOpTarget,
+    recordWriteCalleeMemo,
+    budget,
+    budgetState,
+    traceInvariant: (valueId, info, requireNonNullRef) =>
+      traceInvariant(valueId, info, requireNonNullRef),
+    exprInitAtExit,
+    cpCalleeGuards,
+    selectedCalleeGuards,
+  });
+  visited = budgetState.visited;
+  effectBudgetExhausted = budgetState.effectBudgetExhausted;
 
   // Collect all loops that have at least one selected cache.
   const activeLoops = new Set<NaturalLoop>();
@@ -4895,591 +6144,43 @@ export function cacheLoopProperties(
   // of blocks jumping to `continuation`.
   const added: Block[] = [];
 
-  // Phase 3b: Split guarded property-load blocks to check the hoisted
-  // `matchSlot` fast path first, falling straight through to `inlinedTarget`
-  // (lower block ID) and pushing the original `slowCheckBlock` (higher block
-  // ID) out-of-line.
-  for (const guard of selectedCalleeGuards) {
-    const curBlock =
-      replaced.get(guard.guardEntryBlock) ?? fn.blocks[guard.guardEntryBlock];
-    if (curBlock === undefined) continue;
-    const headOps = curBlock.instructions.slice(0, guard.propLoadIndex);
-    const tailOps = curBlock.instructions.slice(guard.propLoadIndex);
-    for (const ss of guard.sideStores) {
-      const sv = nextValue++;
-      if (ss.kind === "prop") {
-        headOps.push(
-          {
-            kind: "load",
-            id: sv,
-            slot: guard.cp.propSlot,
-            start: 0,
-            end: 0,
-          },
-          { kind: "store", slot: ss.slot, value: sv, start: 0, end: 0 },
-        );
-      } else {
-        headOps.push(
-          { kind: "general-none", id: sv, start: 0, end: 0 },
-          { kind: "store", slot: ss.slot, value: sv, start: 0, end: 0 },
-        );
-      }
-    }
-    const matchVal = nextValue++;
-    headOps.push({
-      kind: "load",
-      id: matchVal,
-      slot: guard.matchSlot,
-      start: 0,
-      end: 0,
-    });
-    const slowBlockId = nextBlock++;
-    added.push(
-      curBlock.exception !== undefined
-        ? {
-            id: slowBlockId,
-            instructions: tailOps,
-            terminator: curBlock.terminator,
-            exception: curBlock.exception,
-          }
-        : {
-            id: slowBlockId,
-            instructions: tailOps,
-            terminator: curBlock.terminator,
-          },
-    );
-    replaced.set(guard.guardEntryBlock, {
-      ...curBlock,
-      instructions: headOps,
-      terminator: {
-        kind: "branch",
-        condition: matchVal,
-        consequent: guard.inlinedTarget,
-        alternate: slowBlockId,
-        start: 0,
-        end: 0,
-      },
-    });
-    rewritten++;
-  }
+  const emitState: RefreshEmitState = {
+    fn,
+    slots,
+    added,
+    cpCalleeGuards,
+    nextValue,
+    nextBlock,
+  };
+  rewritten += splitCalleeGuardBlocks(
+    emitState,
+    selectedCalleeGuards,
+    replaced,
+  );
+  nextValue = emitState.nextValue;
+  nextBlock = emitState.nextBlock;
 
   function recordReadDirectlyProven(
     expr: InvariantExpr & { readonly kind: "record-read" },
   ): boolean {
-    return (
-      expr.proven &&
-      expr.object.kind === "closure-env" &&
-      !fn.exported &&
-      fn.closureEnvironment === expr.record
-    );
+    return recordReadDirectlyProvenFor(fn, expr);
   }
 
   function exprNeedsBranch(expr: InvariantExpr): boolean {
-    switch (expr.kind) {
-      case "slot":
-      case "constant":
-      case "closure-env":
-        return false;
-      case "function-env":
-        return exprNeedsBranch(expr.callee);
-      case "record-read":
-        return !recordReadDirectlyProven(expr) || exprNeedsBranch(expr.object);
-    }
+    return exprNeedsBranchFor(fn, expr);
   }
 
-  function emitExprStraight(expr: InvariantExpr, into: Instruction[]): number {
-    switch (expr.kind) {
-      case "slot": {
-        const id = nextValue++;
-        into.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
-        return id;
-      }
-      case "constant": {
-        const id = nextValue++;
-        into.push({
-          kind: "constant",
-          id,
-          value: expr.value,
-          start: 0,
-          end: 0,
-        });
-        return id;
-      }
-      case "closure-env": {
-        const id = nextValue++;
-        into.push({ kind: "closure-environment", id, start: 0, end: 0 });
-        return id;
-      }
-      case "function-env": {
-        const callee = emitExprStraight(expr.callee, into);
-        const id = nextValue++;
-        into.push({
-          kind: "function-environment",
-          id,
-          callee,
-          start: 0,
-          end: 0,
-        });
-        return id;
-      }
-      case "record-read": {
-        const object = emitExprStraight(expr.object, into);
-        const id = nextValue++;
-        into.push({
-          kind: "record-read",
-          id,
-          object,
-          record: expr.record,
-          field: expr.field,
-          start: 0,
-          end: 0,
-        });
-        return id;
-      }
-    }
-  }
-
-  /** Build a refresh chain starting at a new entry block and jumping to
-   * `continuation`, refreshing `globals` (and their `valSlot`s) first, then
-   * `props`. Returns the entry block ID. */
   function buildRefreshChain(
     globals: readonly CachedGlobal[],
     props: readonly CachedProperty[],
     continuation: number,
   ): number {
-    const entryId = nextBlock++;
-    let curId = entryId;
-    let curOps: Instruction[] = [];
-    function flush(terminator: Block["terminator"]): void {
-      added.push({ id: curId, instructions: curOps, terminator });
-    }
-    function emitChainExpr(expr: InvariantExpr): number {
-      switch (expr.kind) {
-        case "slot": {
-          const id = nextValue++;
-          curOps.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
-          return id;
-        }
-        case "constant": {
-          const id = nextValue++;
-          curOps.push({
-            kind: "constant",
-            id,
-            value: expr.value,
-            start: 0,
-            end: 0,
-          });
-          return id;
-        }
-        case "closure-env": {
-          const id = nextValue++;
-          curOps.push({ kind: "closure-environment", id, start: 0, end: 0 });
-          return id;
-        }
-        case "function-env": {
-          const callee = emitChainExpr(expr.callee);
-          const id = nextValue++;
-          curOps.push({
-            kind: "function-environment",
-            id,
-            callee,
-            start: 0,
-            end: 0,
-          });
-          return id;
-        }
-        case "record-read": {
-          const object = emitChainExpr(expr.object);
-          if (recordReadDirectlyProven(expr)) {
-            const id = nextValue++;
-            curOps.push({
-              kind: "record-read",
-              id,
-              object,
-              record: expr.record,
-              field: expr.field,
-              start: 0,
-              end: 0,
-            });
-            return id;
-          }
-          const tmpSlot = slots.length;
-          slots.push(expr.fieldType);
-          const nextId = nextBlock++;
-          const trapId = nextBlock++;
-          flush({
-            kind: "record",
-            operation: "read",
-            object,
-            record: expr.record,
-            field: expr.field,
-            slot: tmpSlot,
-            consequent: nextId,
-            alternate: trapId,
-            start: 0,
-            end: 0,
-          });
-          added.push({
-            id: trapId,
-            instructions: [],
-            terminator: { kind: "trap", start: 0, end: 0 },
-          });
-          curId = nextId;
-          curOps = [];
-          const loaded = nextValue++;
-          curOps.push({
-            kind: "load",
-            id: loaded,
-            slot: tmpSlot,
-            start: 0,
-            end: 0,
-          });
-          return loaded;
-        }
-      }
-    }
-
-    for (const cg of globals) {
-      if (cg === undefined) continue;
-      const t = cg.template;
-      let scope: number;
-      let cache: number;
-      if (t.epochBoxRecord !== undefined) {
-        cache = emitChainExpr(cg.cache);
-        scope = cache;
-      } else {
-        // If cache needs a checked record terminator, spill scope across blocks.
-        const scopeNeedsSpill = exprNeedsBranch(cg.cache);
-        scope = emitChainExpr(cg.scope);
-        let scopeSpillSlot = -1;
-        if (scopeNeedsSpill) {
-          scopeSpillSlot = slots.length;
-          slots.push("reference");
-          curOps.push({
-            kind: "store",
-            slot: scopeSpillSlot,
-            value: scope,
-            start: 0,
-            end: 0,
-          });
-        }
-        cache = emitChainExpr(cg.cache);
-        if (scopeSpillSlot >= 0) {
-          scope = nextValue++;
-          curOps.push({
-            kind: "load",
-            id: scope,
-            slot: scopeSpillSlot,
-            start: 0,
-            end: 0,
-          });
-        }
-      }
-      const cell = nextValue++;
-      curOps.push(buildGlobalCellOp(t, cell, scope, cache, 0, 0), {
-        kind: "store",
-        slot: cg.cellSlot,
-        value: cell,
-        start: 0,
-        end: 0,
-      });
-      const cgValSlot = cg.valSlot;
-      const cgCellRecord = cg.cellRecord;
-      const cgValueField = cg.valueField;
-      if (
-        cgValSlot !== undefined &&
-        cgCellRecord !== undefined &&
-        cgValueField !== undefined
-      ) {
-        const noneRef = nextValue++,
-          present = nextValue++;
-        curOps.push(
-          { kind: "reference-none", id: noneRef, start: 0, end: 0 },
-          {
-            kind: "binary",
-            id: present,
-            operator: "!==",
-            left: cell,
-            right: noneRef,
-            start: 0,
-            end: 0,
-          },
-        );
-        const hitId = nextBlock++;
-        const missId = nextBlock++;
-        const joinId = nextBlock++;
-        flush({
-          kind: "branch",
-          condition: present,
-          consequent: hitId,
-          alternate: missId,
-          start: 0,
-          end: 0,
-        });
-        // Hit: unwrap GlobalCell and read its general value field via a checked
-        // `record` read terminator (no separate layout proof required; any
-        // unexpected mismatch falls cleanly to `missId` -> undefined).
-        const loadedCell = nextValue++,
-          refCell = nextValue++;
-        added.push({
-          id: hitId,
-          instructions: [
-            {
-              kind: "load",
-              id: loadedCell,
-              slot: cg.cellSlot,
-              start: 0,
-              end: 0,
-            },
-            {
-              kind: "reference-value",
-              id: refCell,
-              value: loadedCell,
-              start: 0,
-              end: 0,
-            },
-          ],
-          terminator: {
-            kind: "record",
-            operation: "read",
-            object: refCell,
-            record: cgCellRecord,
-            field: cgValueField,
-            slot: cgValSlot,
-            consequent: joinId,
-            alternate: missId,
-            start: 0,
-            end: 0,
-          },
-        });
-        // Miss: store undefined so chained property-loads return absent.
-        const none = nextValue++;
-        added.push({
-          id: missId,
-          instructions: [
-            { kind: "general-none", id: none, start: 0, end: 0 },
-            { kind: "store", slot: cgValSlot, value: none, start: 0, end: 0 },
-          ],
-          terminator: { kind: "jump", target: joinId, start: 0, end: 0 },
-        });
-        curId = joinId;
-        curOps = [];
-      }
-    }
-
-    // Refresh root cached properties before 1-hop chained properties, and
-    // hoisted `element-length` caches last so parent `propSlot`s are populated.
-    for (let pass = 0; pass < 3; pass++) {
-      for (const cp of props) {
-        if (cp === undefined) continue;
-        const cpPass =
-          cp.lengthTemplate !== undefined
-            ? 2
-            : cp.fromProp !== undefined
-              ? 1
-              : 0;
-        if (cpPass !== pass) continue;
-        const lenTpl = cp.lengthTemplate;
-        if (lenTpl !== undefined) {
-          const obj = nextValue++;
-          const len = nextValue++;
-          curOps.push(
-            { kind: "load", id: obj, slot: cp.objectSlot, start: 0, end: 0 },
-            {
-              kind: "element-length",
-              id: len,
-              object: obj,
-              record: lenTpl.record,
-              field: lenTpl.field,
-              elementsRecord: lenTpl.elementsRecord,
-              lengthField: lenTpl.lengthField,
-              start: 0,
-              end: 0,
-            },
-            { kind: "store", slot: cp.propSlot, value: len, start: 0, end: 0 },
-          );
-          continue;
-        }
-        if (cp.site === undefined) continue;
-        const site = emitChainExpr(cp.site);
-        const chainTpl = cp.chainTemplate;
-        if (chainTpl !== undefined) {
-          const prop = nextValue++;
-          curOps.push(buildGlobalChainOp(chainTpl, prop, site, 0, 0), {
-            kind: "store",
-            slot: cp.propSlot,
-            value: prop,
-            start: 0,
-            end: 0,
-          });
-          continue;
-        }
-        const t = cp.template;
-        if (t === undefined) continue;
-        const obj = nextValue++;
-        curOps.push({
-          kind: "load",
-          id: obj,
-          slot: cp.objectSlot,
-          start: 0,
-          end: 0,
-        });
-        const prop = nextValue++;
-        const spillRecord = t.spillRecord;
-        const spillField = t.spillField;
-        const loadOp: Instruction =
-          spillRecord !== undefined && spillField !== undefined
-            ? {
-                kind: "property-load",
-                id: prop,
-                object: obj,
-                site,
-                record: t.record,
-                field: t.field,
-                count: t.count,
-                siteRecord: t.siteRecord,
-                siteField: t.siteField,
-                inherited: t.inherited,
-                entries: t.entries,
-                epochRecord: t.epochRecord,
-                epochField: t.epochField,
-                spillRecord,
-                spillField,
-                start: 0,
-                end: 0,
-              }
-            : {
-                kind: "property-load",
-                id: prop,
-                object: obj,
-                site,
-                record: t.record,
-                field: t.field,
-                count: t.count,
-                siteRecord: t.siteRecord,
-                siteField: t.siteField,
-                inherited: t.inherited,
-                entries: t.entries,
-                epochRecord: t.epochRecord,
-                epochField: t.epochField,
-                start: 0,
-                end: 0,
-              };
-        curOps.push(loadOp, {
-          kind: "store",
-          slot: cp.propSlot,
-          value: prop,
-          start: 0,
-          end: 0,
-        });
-        const guards = cpCalleeGuards.get(cp);
-        if (guards !== undefined) {
-          for (const g of guards) {
-            const pCheck = nextValue++;
-            const isObj = nextValue++;
-            curOps.push(
-              { kind: "load", id: pCheck, slot: cp.propSlot, start: 0, end: 0 },
-              {
-                kind: "general-is",
-                id: isObj,
-                value: pCheck,
-                type: "object",
-                start: 0,
-                end: 0,
-              },
-            );
-            const cmpId = nextBlock++;
-            const falseId = nextBlock++;
-            const joinId = nextBlock++;
-            flush({
-              kind: "branch",
-              condition: isObj,
-              consequent: cmpId,
-              alternate: falseId,
-              start: 0,
-              end: 0,
-            });
-            // Emit expectedCallee inside `cmpId` first (it may split blocks if
-            // a checked `record` read terminator is needed), then load
-            // `cp.propSlot`, unwrap its reference, and compare `===`.
-            curId = cmpId;
-            curOps = [];
-            const expVal = emitChainExpr(g.expectedCallee);
-            const pVal = nextValue++;
-            const refVal = nextValue++;
-            curOps.push(
-              { kind: "load", id: pVal, slot: cp.propSlot, start: 0, end: 0 },
-              {
-                kind: "general-value",
-                id: refVal,
-                value: pVal,
-                type: "reference",
-                start: 0,
-                end: 0,
-              },
-            );
-            let lhsVal = refVal;
-            if (g.expectedOptionalRef) {
-              const wrapped = nextValue++;
-              curOps.push({
-                kind: "reference-wrap",
-                id: wrapped,
-                value: refVal,
-                start: 0,
-                end: 0,
-              });
-              lhsVal = wrapped;
-            }
-            const eqVal = nextValue++;
-            curOps.push(
-              {
-                kind: "binary",
-                id: eqVal,
-                operator: "===",
-                left: lhsVal,
-                right: expVal,
-                start: 0,
-                end: 0,
-              },
-              {
-                kind: "store",
-                slot: g.matchSlot,
-                value: eqVal,
-                start: 0,
-                end: 0,
-              },
-            );
-            flush({ kind: "jump", target: joinId, start: 0, end: 0 });
-            const fConst = nextValue++;
-            added.push({
-              id: falseId,
-              instructions: [
-                {
-                  kind: "constant",
-                  id: fConst,
-                  value: false,
-                  start: 0,
-                  end: 0,
-                },
-                {
-                  kind: "store",
-                  slot: g.matchSlot,
-                  value: fConst,
-                  start: 0,
-                  end: 0,
-                },
-              ],
-              terminator: { kind: "jump", target: joinId, start: 0, end: 0 },
-            });
-            curId = joinId;
-            curOps = [];
-          }
-        }
-      }
-    }
-
-    flush({ kind: "jump", target: continuation, start: 0, end: 0 });
-    return entryId;
+    emitState.nextValue = nextValue;
+    emitState.nextBlock = nextBlock;
+    const entry = buildRefreshChainFor(emitState, globals, props, continuation);
+    nextValue = emitState.nextValue;
+    nextBlock = emitState.nextBlock;
+    return entry;
   }
 
   // Group invalidations per op and per terminator across all active loops.
@@ -5573,204 +6274,7 @@ export function cacheLoopProperties(
     op: Instruction,
     knownTypes: Map<number, ScalarType>,
   ): ScalarType | undefined {
-    switch (op.kind) {
-      case "constant":
-        return typeof op.value === "number" ? "number" : "boolean";
-      case "string-literal":
-      case "string-concat":
-      case "string-slice":
-      case "string-from-code-units":
-      case "string-from-latin1":
-      case "string-from-utf8":
-      case "string-ascii-case":
-      case "number-string-cached":
-      case "string-allocate":
-      case "error-message":
-      case "general-kind":
-        return "string";
-      case "load":
-        return slots[op.slot];
-      case "unary":
-        return op.operator === "!" ||
-          op.operator === "truthy" ||
-          op.operator === "is-integer"
-          ? "boolean"
-          : "number";
-      case "binary":
-        return op.operator === "===" ||
-          op.operator === "!==" ||
-          op.operator === "==" ||
-          op.operator === "!=" ||
-          op.operator === "<" ||
-          op.operator === ">" ||
-          op.operator === "<=" ||
-          op.operator === ">="
-          ? "boolean"
-          : "number";
-      case "call":
-      case "call-indirect": {
-        const ret = module.functions[op.target]?.returnType;
-        return ret === undefined || ret === "void" ? undefined : ret;
-      }
-      case "host-call": {
-        const ret = hostReturnType(op.operation);
-        return ret === undefined || ret === "void" ? undefined : ret;
-      }
-      case "c-call": {
-        const types = foreignCallTypes(op.call);
-        if (!types.ok) return undefined;
-        const result = types.value.result;
-        return result === "void" ? undefined : result;
-      }
-      case "c-memory": {
-        const types = foreignMemoryTypes(op.access);
-        if (!types.ok) return undefined;
-        const result = types.value.result;
-        return result === "void" ? undefined : result;
-      }
-      case "activation-read":
-        return activationFieldType(op.field);
-      case "property-load":
-      case "global-chain":
-      case "element-load":
-      case "general-element-load":
-      case "general-slot-load":
-      case "general-none":
-      case "general-null":
-      case "general-wrap":
-      case "script-argument":
-      case "weak-slot-new":
-      case "weak-slot-key":
-      case "weak-slot-value":
-        return "general";
-      case "record-slot-read":
-        return module.records?.[op.record]?.fields[op.field]?.type;
-      case "shape-dispatch":
-        return "number";
-      case "property-store":
-      case "element-store":
-      case "general-element-store":
-      case "general-slot-store":
-      case "general-equal":
-      case "general-is":
-      case "general-record-is":
-      case "optional-present":
-      case "boolean-present":
-      case "string-present":
-      case "error-is":
-      case "record-has":
-      case "array-valid":
-      case "array-copy":
-      case "reference-vector-is":
-      case "string-starts-with":
-      case "string-two-byte":
-        return "boolean";
-      case "global-cell":
-      case "script-entry":
-      case "element-storage":
-      case "shape-match":
-      case "string-split-cached":
-      case "reference-none":
-      case "reference-wrap":
-      case "string-reference":
-      case "reference-vector-read":
-      case "function-environment":
-        return "optional-reference";
-      case "reference-value":
-        return op.type ?? "reference";
-      case "closure-environment":
-      case "record-new":
-      case "function-new":
-      case "error-new":
-      case "array-buffer":
-      case "primitive-reference":
-      case "reference-vector-new":
-        return "reference";
-      case "primitive-wrap":
-        return "primitive";
-      case "record-read":
-        return module.records?.[op.record]?.fields[op.field]?.type;
-      case "element-count":
-      case "element-length":
-      case "script-argument-count":
-      case "array-length":
-      case "array-byte-offset":
-      case "array-byte-length":
-      case "array-element":
-      case "string-length":
-      case "string-code-unit":
-      case "string-index-of":
-      case "string-copy-latin1":
-      case "string-ascii-prefix":
-      case "bytes-ascii-prefix":
-      case "string-utf8-length":
-      case "string-write-utf8":
-      case "string-flat":
-      case "string-flatten-into":
-      case "string-index-cached":
-      case "gc-epoch":
-      case "reference-hash":
-      case "optional-value":
-      case "optional-value-or":
-      case "function-address":
-      case "record-descriptor-address":
-      case "general-record-descriptor":
-      case "reference-vector-length":
-      case "bytes-load":
-        return "number";
-      case "general-value":
-        return op.type;
-      case "undefined":
-      case "optional-wrap":
-      case "array-read":
-        return "optional-number";
-      case "boolean-none":
-      case "boolean-wrap":
-        return "optional-boolean";
-      case "boolean-value":
-      case "array-word64-read":
-        return "boolean";
-      case "word64-constant":
-      case "word64-from-number":
-      case "word64-binary":
-      case "word64-unary":
-      case "word64-from-parts":
-      case "array-word64-element":
-        return "word64";
-      case "word64-to-number":
-      case "word64-part":
-        return "number";
-      case "string-none":
-      case "string-wrap":
-      case "reference-string":
-        return "optional-string";
-      case "string-value":
-        return "string";
-      case "array-new":
-        return op.type;
-      case "array-subarray":
-        return knownTypes.get(op.array);
-      case "store":
-      case "array-write":
-      case "array-store":
-      case "array-fill":
-      case "array-word64-write":
-      case "array-word64-fill":
-      case "array-atomic-word64":
-      case "bytes-store":
-      case "bytes-word64-load":
-      case "bytes-word64-store":
-      case "array-word64-store":
-      case "string-write":
-      case "number-string-cache":
-      case "string-index-cache":
-      case "string-split-cache":
-      case "weak-slot-set-value":
-      case "weak-slot-clear":
-      case "reference-vector-write":
-      case "reference-vector-copy":
-        return undefined;
-    }
+    return cacheOpResultType(op, slots, module, knownTypes);
   }
 
   function refreshNeedsBranch(
@@ -5801,105 +6305,11 @@ export function cacheLoopProperties(
     props: readonly CachedProperty[],
     into: Instruction[],
   ): void {
-    for (const cg of globals) {
-      if (cg === undefined) continue;
-      const t = cg.template;
-      const cache = emitExprStraight(cg.cache, into);
-      const scope =
-        t.epochBoxRecord !== undefined
-          ? cache
-          : emitExprStraight(cg.scope, into);
-      const cell = nextValue++;
-      into.push(buildGlobalCellOp(t, cell, scope, cache, 0, 0), {
-        kind: "store",
-        slot: cg.cellSlot,
-        value: cell,
-        start: 0,
-        end: 0,
-      });
-    }
-    for (let pass = 0; pass < 3; pass++) {
-      for (const cp of props) {
-        if (cp === undefined) continue;
-        const cpPass =
-          cp.lengthTemplate !== undefined
-            ? 2
-            : cp.fromProp !== undefined
-              ? 1
-              : 0;
-        if (cpPass !== pass) continue;
-        const lenTpl = cp.lengthTemplate;
-        if (lenTpl !== undefined) {
-          const obj = nextValue++;
-          const len = nextValue++;
-          into.push(
-            { kind: "load", id: obj, slot: cp.objectSlot, start: 0, end: 0 },
-            {
-              kind: "element-length",
-              id: len,
-              object: obj,
-              record: lenTpl.record,
-              field: lenTpl.field,
-              elementsRecord: lenTpl.elementsRecord,
-              lengthField: lenTpl.lengthField,
-              start: 0,
-              end: 0,
-            },
-            { kind: "store", slot: cp.propSlot, value: len, start: 0, end: 0 },
-          );
-          continue;
-        }
-        if (cp.site === undefined) continue;
-        const site = emitExprStraight(cp.site, into);
-        const chainTpl = cp.chainTemplate;
-        if (chainTpl !== undefined) {
-          const prop = nextValue++;
-          into.push(buildGlobalChainOp(chainTpl, prop, site, 0, 0), {
-            kind: "store",
-            slot: cp.propSlot,
-            value: prop,
-            start: 0,
-            end: 0,
-          });
-          continue;
-        }
-        const t = cp.template;
-        if (t === undefined) continue;
-        const obj = nextValue++;
-        into.push({
-          kind: "load",
-          id: obj,
-          slot: cp.objectSlot,
-          start: 0,
-          end: 0,
-        });
-        const prop = nextValue++;
-        into.push(
-          {
-            kind: "property-load",
-            id: prop,
-            object: obj,
-            site,
-            record: t.record,
-            field: t.field,
-            count: t.count,
-            siteRecord: t.siteRecord,
-            siteField: t.siteField,
-            inherited: t.inherited,
-            entries: t.entries,
-            epochRecord: t.epochRecord,
-            epochField: t.epochField,
-            ...(t.spillRecord === undefined
-              ? {}
-              : { spillRecord: t.spillRecord }),
-            ...(t.spillField === undefined ? {} : { spillField: t.spillField }),
-            start: 0,
-            end: 0,
-          },
-          { kind: "store", slot: cp.propSlot, value: prop, start: 0, end: 0 },
-        );
-      }
-    }
+    emitState.nextValue = nextValue;
+    emitState.nextBlock = nextBlock;
+    emitStraightLineRefreshFor(emitState, globals, props, into);
+    nextValue = emitState.nextValue;
+    nextBlock = emitState.nextBlock;
   }
 
   const dirtyGlobalSlot = new Map<CachedGlobal, number>();
@@ -6049,170 +6459,12 @@ export function cacheLoopProperties(
     absentSlot: number,
     continuation: number,
   ): number {
-    const entryId = nextBlock++;
-    let curId = entryId;
-    let curOps: Instruction[] = [];
-    function flush(terminator: Block["terminator"]): void {
-      added.push({ id: curId, instructions: curOps, terminator });
-    }
-    function emitSiteExpr(expr: InvariantExpr): number {
-      switch (expr.kind) {
-        case "slot": {
-          const id = nextValue++;
-          curOps.push({ kind: "load", id, slot: expr.slot, start: 0, end: 0 });
-          return id;
-        }
-        case "constant": {
-          const id = nextValue++;
-          curOps.push({
-            kind: "constant",
-            id,
-            value: expr.value,
-            start: 0,
-            end: 0,
-          });
-          return id;
-        }
-        case "closure-env": {
-          const id = nextValue++;
-          curOps.push({ kind: "closure-environment", id, start: 0, end: 0 });
-          return id;
-        }
-        case "function-env": {
-          const callee = emitSiteExpr(expr.callee);
-          const id = nextValue++;
-          curOps.push({
-            kind: "function-environment",
-            id,
-            callee,
-            start: 0,
-            end: 0,
-          });
-          return id;
-        }
-        case "record-read": {
-          const object = emitSiteExpr(expr.object);
-          if (recordReadDirectlyProven(expr)) {
-            const id = nextValue++;
-            curOps.push({
-              kind: "record-read",
-              id,
-              object,
-              record: expr.record,
-              field: expr.field,
-              start: 0,
-              end: 0,
-            });
-            return id;
-          }
-          const tmpSlot = slots.length;
-          slots.push(expr.fieldType);
-          const nextId = nextBlock++;
-          const trapId = nextBlock++;
-          flush({
-            kind: "record",
-            operation: "read",
-            object,
-            record: expr.record,
-            field: expr.field,
-            slot: tmpSlot,
-            consequent: nextId,
-            alternate: trapId,
-            start: 0,
-            end: 0,
-          });
-          added.push({
-            id: trapId,
-            instructions: [],
-            terminator: { kind: "trap", start: 0, end: 0 },
-          });
-          curId = nextId;
-          curOps = [];
-          const loaded = nextValue++;
-          curOps.push({
-            kind: "load",
-            id: loaded,
-            slot: tmpSlot,
-            start: 0,
-            end: 0,
-          });
-          return loaded;
-        }
-      }
-    }
-    const lenTpl = cp.lengthTemplate;
-    if (lenTpl !== undefined) {
-      const noneObj = nextValue++;
-      const absVal = nextValue++;
-      curOps.push(
-        { kind: "general-none", id: noneObj, start: 0, end: 0 },
-        {
-          kind: "element-length",
-          id: absVal,
-          object: noneObj,
-          record: lenTpl.record,
-          field: lenTpl.field,
-          elementsRecord: lenTpl.elementsRecord,
-          lengthField: lenTpl.lengthField,
-          start: 0,
-          end: 0,
-        },
-        { kind: "store", slot: absentSlot, value: absVal, start: 0, end: 0 },
-      );
-      flush({ kind: "jump", target: continuation, start: 0, end: 0 });
-      return entryId;
-    }
-    const t = cp.template;
-    if (t === undefined || cp.site === undefined)
-      throw "property cache absent init invariant";
-    const site = emitSiteExpr(cp.site);
-    const noneObj = nextValue++;
-    const absVal = nextValue++;
-    const spillRecord = t.spillRecord;
-    const spillField = t.spillField;
-    curOps.push(
-      { kind: "general-none", id: noneObj, start: 0, end: 0 },
-      spillRecord !== undefined && spillField !== undefined
-        ? {
-            kind: "property-load",
-            id: absVal,
-            object: noneObj,
-            site,
-            record: t.record,
-            field: t.field,
-            count: t.count,
-            siteRecord: t.siteRecord,
-            siteField: t.siteField,
-            inherited: t.inherited,
-            entries: t.entries,
-            epochRecord: t.epochRecord,
-            epochField: t.epochField,
-            spillRecord,
-            spillField,
-            start: 0,
-            end: 0,
-          }
-        : {
-            kind: "property-load",
-            id: absVal,
-            object: noneObj,
-            site,
-            record: t.record,
-            field: t.field,
-            count: t.count,
-            siteRecord: t.siteRecord,
-            siteField: t.siteField,
-            inherited: t.inherited,
-            entries: t.entries,
-            epochRecord: t.epochRecord,
-            epochField: t.epochField,
-            start: 0,
-            end: 0,
-          },
-      { kind: "store", slot: absentSlot, value: absVal, start: 0, end: 0 },
-    );
-    flush({ kind: "jump", target: continuation, start: 0, end: 0 });
-    return entryId;
+    emitState.nextValue = nextValue;
+    emitState.nextBlock = nextBlock;
+    const entry = buildAbsentInitFor(emitState, cp, absentSlot, continuation);
+    nextValue = emitState.nextValue;
+    nextBlock = emitState.nextBlock;
+    return entry;
   }
 
   // Insert refreshes after each cold invalidating instruction. When a refresh
