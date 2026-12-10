@@ -41,6 +41,10 @@ on:
         description: Concurrent heavy fixture builds allowed per target runner.
         default: 1
         type: number
+      native-concurrency:
+        description: Concurrent native test workers per target runner (defaults to memory-slots when 0).
+        default: 0
+        type: number
       node-max-old-space-size:
         description: V8 heap cap in MiB for Node-hosted builds on the target runner.
         default: 5120
@@ -140,7 +144,7 @@ env:
   NODE_OPTIONS: --max-old-space-size=${{ inputs.node-max-old-space-size }}
   TINT_GATE_STAGE_TIMEOUT: 2700
   TINT_GATE_MEMORY_SLOTS: ${{ inputs.memory-slots }}
-  TINT_GATE_NATIVE_CONCURRENCY: ${{ inputs.memory-slots }}
+  TINT_GATE_NATIVE_CONCURRENCY: ${{ inputs.native-concurrency || inputs.memory-slots }}
   TINT_GATE_NATIVE_TIMEOUT: 3600
 
 jobs:
@@ -433,7 +437,7 @@ jobs:
     env:
       TINT_NATIVE_TARGET: ${{ inputs.target }}
       TINT_GATE_MEMORY_SLOTS: 3
-      TINT_GATE_NATIVE_CONCURRENCY: 3
+      TINT_GATE_NATIVE_CONCURRENCY: 4
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -555,7 +559,7 @@ jobs:
       NODE_OPTIONS: --max-old-space-size=6144
       TINT_NATIVE_TARGET: ${{ inputs.target }}
       TINT_GATE_MEMORY_SLOTS: 3
-      TINT_GATE_NATIVE_CONCURRENCY: 3
+      TINT_GATE_NATIVE_CONCURRENCY: 4
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
