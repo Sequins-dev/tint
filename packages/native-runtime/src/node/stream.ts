@@ -2420,6 +2420,16 @@ class ReadableBase<T = unknown> extends Stream {
             throw stream.errored;
           }
           if (stream.readableEnded) {
+            if (stream.destroyed && !stream.closed) {
+              await new Promise<void>((resolve) => {
+                if (stream.closed) resolve();
+                else stream.once("close", () => resolve());
+              });
+              if (stream.errored !== null) {
+                cleanup();
+                throw stream.errored;
+              }
+            }
             completed = true;
             cleanup();
             return { value: undefined, done: true };

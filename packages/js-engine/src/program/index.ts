@@ -1330,20 +1330,24 @@ function lowerGeneralProgram(
       source.id === "packages/native-runtime/src/node/zlib-public.ts",
   );
   const dnsModule = "packages/native-runtime/src/node/net-host.ts";
+  const fsTurnModule = "packages/native-runtime/src/node/fs-turn.ts";
+  const fsJobsModule = "packages/native-runtime/src/node/fs-syscalls.ts";
   const blockingModule = "packages/native-runtime/src/node/crypto-host.ts";
   // The resolver host is usually typed, so a general importer sees it only
   // as a boundary.
   const usesDns =
     request.modules.some((source) => source?.id === dnsModule) ||
     request.boundaries.some((source) => source?.id === dnsModule);
+  const usesFs = request.modules.some((source) => source?.id === fsTurnModule);
   const blockingJobs =
     crypto !== undefined ||
     (eventLoop !== undefined &&
       options.blockingPool !== false &&
-      (usesCryptoStreams || usesZlibPublic || usesDns))
+      (usesCryptoStreams || usesZlibPublic || usesDns || usesFs))
       ? {
           jobs: crypto !== undefined ? crypto.jobs : blockingModule,
           dns: usesDns,
+          fs: usesFs,
           compression: usesZlibPublic,
           cipherCleanup: usesCryptoStreams,
           digestCleanup: crypto !== undefined || usesCryptoStreams,
@@ -1408,6 +1412,7 @@ function lowerGeneralProgram(
   if (blockingJobs !== undefined) {
     hostDependencies.set("node-crypto-jobs", blockingJobs.jobs);
     if (blockingJobs.dns) hostDependencies.set("node-dns-jobs", dnsModule);
+    if (blockingJobs.fs) hostDependencies.set("node-fs-jobs", fsJobsModule);
     if (blockingJobs.compression)
       hostDependencies.set(
         "node-compression-jobs",
@@ -2255,6 +2260,7 @@ function generalHostSource(
     readonly jobs: string;
     readonly compression: boolean;
     readonly dns: boolean;
+    readonly fs: boolean;
     readonly cipherCleanup: boolean;
     readonly digestCleanup: boolean;
   },
@@ -2396,7 +2402,9 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     (blockingJobs?.compression === true
       ? "performCompressionJob"
       : "undefined") +
-    (blockingJobs?.dns === true ? ",performDnsJob)" : ")");
+    "," +
+    (blockingJobs?.dns === true ? "performDnsJob" : "undefined") +
+    (blockingJobs?.fs === true ? ",performFsJob)" : ")");
   const eventSetup = nodeEventLoop
     ? `${workers === undefined ? "" : "let workerHost:NodeWorkerSession|undefined=undefined;const noopWake=():void=>{};"}
  ${!hasJobs ? "" : "let cryptoJobs:CryptoJobs|undefined=undefined;"}
@@ -2421,7 +2429,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
  }
  try {
   installNodeEventLoopGlobals(events.loop,object,realm,hooks,events);
-  ${!hasJobs ? "" : "cryptoJobs=createCryptoJobHost(events);" + (blockingJobs?.dns === true ? "enableLookupJobs();" : "")}
+  ${!hasJobs ? "" : "cryptoJobs=createCryptoJobHost(events);" + (blockingJobs?.dns === true ? "enableLookupJobs();" : "") + (blockingJobs?.fs === true ? "enableFsJobs();" : "")}
   ${workerRegistry}`
     : `function drainAll():boolean{
   for(;;){
@@ -2473,6 +2481,9 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
       : `import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-crypto-jobs";\n`) +
     (blockingJobs?.dns === true
       ? `import {enableLookupJobs,performDnsJob} from "node-dns-jobs";\n`
+      : "") +
+    (blockingJobs?.fs === true
+      ? `import {enableFsJobs,performFsJob} from "node-fs-jobs";\n`
       : "") +
     (blockingJobs !== undefined && blockingJobs.compression
       ? `import {performCompressionJob} from "node-compression-jobs";\n`
