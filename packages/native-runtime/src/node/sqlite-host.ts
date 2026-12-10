@@ -1,5 +1,7 @@
 import { TARGET_AAPCS64 } from "tint:c/dl";
+import { external } from "tint:ffi";
 import {
+  TintSqliteCallbacks_authorizer,
   sqlite3_open_v2,
   sqlite3_close_v2,
   sqlite3_extended_errcode,
@@ -73,6 +75,7 @@ import { memcpy } from "tint:c/memory";
 import { byteStorageData } from "@tint/js-runtime/bytes";
 import {
   adoptArrayBuffer,
+  callObjectValue,
   createArrayFromList,
   createBigIntValue,
   createCodedRuntimeError,
@@ -80,6 +83,7 @@ import {
   createLiteralObject2,
   createObject,
   createObjectLiteralSite,
+  createRuntimeError,
   createTypedArrayView,
   exoticSlots,
   getOwnProperty,
@@ -104,7 +108,9 @@ type RealmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 type RowShape = OrdinaryPropertyShape<ScriptPropertyKey, unknown>;
 
 const i32: ForeignType = { kind: "scalar", scalar: "i32" };
+const u32: ForeignType = { kind: "scalar", scalar: "u32" };
 const i64: ForeignType = { kind: "scalar", scalar: "i64" };
+const u64: ForeignType = { kind: "scalar", scalar: "u64" };
 const voidType: ForeignType = { kind: "void" };
 const pointer: ForeignType = { kind: "pointer", pointee: voidType };
 
@@ -117,6 +123,11 @@ interface Backend {
   readonly changes64: ForeignFunction | undefined;
   readonly changes32: ForeignFunction;
   readonly lastInsertRowid: ForeignFunction;
+  readonly stmtStatus: ForeignFunction;
+  readonly setAuthorizer: ForeignFunction;
+  readonly serialize: ForeignFunction | undefined;
+  readonly deserialize: ForeignFunction | undefined;
+  readonly malloc64: ForeignFunction | undefined;
 }
 
 interface SqliteStatement {
@@ -147,8 +158,7 @@ function lookupStatement(core: ProgramRealmCore, id: number): SqliteStatement {
 }
 
 let backend: Backend | undefined = undefined;
-const pointerSlot = new Uint8Array(8);
-const pointerSlotView = new DataView(pointerSlot.buffer);
+let pointerSlot: Uint8Array | undefined = undefined;
 const bindTextScratch = new Uint8Array(4096);
 const readTextScratch = new Uint8Array(4096);
 const emptyBindBytes = new Uint8Array(1);
@@ -193,6 +203,30 @@ function initialize(): Backend {
         changes64 = bind(handle, "sqlite3_changes64", [pointer], 1, i64);
       } catch {
         changes64 = undefined;
+      }
+      let serialize: ForeignFunction | undefined = undefined;
+      let deserialize: ForeignFunction | undefined = undefined;
+      let malloc64: ForeignFunction | undefined = undefined;
+      try {
+        serialize = bind(
+          handle,
+          "sqlite3_serialize",
+          [pointer, pointer, pointer, u32],
+          4,
+          pointer,
+        );
+        deserialize = bind(
+          handle,
+          "sqlite3_deserialize",
+          [pointer, pointer, pointer, i64, i64, u32],
+          6,
+          i32,
+        );
+        malloc64 = bind(handle, "sqlite3_malloc64", [u64], 1, pointer);
+      } catch {
+        serialize = undefined;
+        deserialize = undefined;
+        malloc64 = undefined;
       }
       const result: Backend = {
         integer: bind(
@@ -239,6 +273,23 @@ function initialize(): Backend {
           1,
           i64,
         ),
+        stmtStatus: bind(
+          handle,
+          "sqlite3_stmt_status",
+          [pointer, i32, i32],
+          3,
+          i32,
+        ),
+        setAuthorizer: bind(
+          handle,
+          "sqlite3_set_authorizer",
+          [pointer, pointer, pointer],
+          3,
+          i32,
+        ),
+        serialize,
+        deserialize,
+        malloc64,
       };
       registerOptionalLibrary("tint:system-sqlite3", handle);
       backend = result;
@@ -250,11 +301,28 @@ function initialize(): Backend {
   throw new Error("Cannot load a system SQLite library");
 }
 
-function readSlotAddress(): number {
-  return (
-    pointerSlotView.getUint32(0, true) +
-    pointerSlotView.getUint32(4, true) * 4294967296
-  );
+function getPointerSlot(): Uint8Array {
+  let slot = pointerSlot;
+  if (slot === undefined) {
+    slot = external(8);
+    pointerSlot = slot;
+  }
+  for (let i = 0; i < 8; i++) slot[i] = 0;
+  return slot;
+}
+
+function readSlotAddress(slot: Uint8Array): number {
+  const low =
+    (slot[0] ?? 0) +
+    (slot[1] ?? 0) * 256 +
+    (slot[2] ?? 0) * 65536 +
+    (slot[3] ?? 0) * 16777216;
+  const high =
+    (slot[4] ?? 0) +
+    (slot[5] ?? 0) * 256 +
+    (slot[6] ?? 0) * 65536 +
+    (slot[7] ?? 0) * 16777216;
+  return low + high * 4294967296;
 }
 
 function stringAt(value: number): string | undefined {
@@ -727,7 +795,9 @@ function bindOneValue(
         codedRealmError(
           core,
           "type",
-          "Provided value cannot be bound to SQLite parameter",
+          "Provided value cannot be bound to SQLite parameter " +
+            String(index) +
+            ".",
           "ERR_INVALID_ARG_TYPE",
         );
       code =
@@ -963,10 +1033,9 @@ function bindStatementValues(
 
 export function sqliteOpen(path: string, flags: number): string {
   initialize();
-  pointerSlotView.setUint32(0, 0, true);
-  pointerSlotView.setUint32(4, 0, true);
-  const status = sqlite3_open_v2(path, pointerSlot, flags, 0);
-  return String(status) + "," + String(readSlotAddress());
+  const slot = getPointerSlot();
+  const status = sqlite3_open_v2(path, slot, flags, 0);
+  return String(status) + "," + String(readSlotAddress(slot));
 }
 
 export function sqliteConfigure(
@@ -983,14 +1052,78 @@ export function sqliteConfigure(
   return resultNumber(fn);
 }
 
+const authorizers = new Map<number, unknown>();
+let authorizerAddress = 0;
+
+function realmError(
+  core: ProgramRealmCore,
+  kind: string,
+  message: string,
+): RealmObject {
+  const error = createRuntimeError(core.realm, kind);
+  createDataProperty<ScriptPropertyKey, unknown>(
+    error,
+    "message",
+    message,
+    core.hooks,
+  );
+  return error;
+}
+
+function ensureAuthorizerCallback(): number {
+  if (authorizerAddress !== 0) return authorizerAddress;
+  authorizerAddress = TintSqliteCallbacks_authorizer(
+    (
+      db: number,
+      action: number,
+      a1: number,
+      a2: number,
+      a3: number,
+      a4: number,
+    ): number => {
+      const callback = authorizers.get(db);
+      if (callback === undefined) return 0;
+      const core = programRealmCore();
+      const result = callObjectValue(
+        callback,
+        undefined,
+        [
+          action,
+          a1 === 0 ? null : cStringAt(a1),
+          a2 === 0 ? null : cStringAt(a2),
+          a3 === 0 ? null : cStringAt(a3),
+          a4 === 0 ? null : cStringAt(a4),
+        ],
+        core.object,
+      );
+      if (result.error !== "none")
+        throw realmError(core, "type", "Authorizer callback is not callable");
+      const code = result.value;
+      if (typeof code !== "number" || !Number.isInteger(code))
+        throw realmError(
+          core,
+          "type",
+          "Authorizer callback must return an integer authorization code",
+        );
+      if (code !== 0 && code !== 1 && code !== 2)
+        throw realmError(
+          core,
+          "range",
+          "Authorizer callback returned a invalid authorization code",
+        );
+      return code;
+    },
+  );
+  return authorizerAddress;
+}
+
 export function sqlitePrepareStatement(db: number, sql: string): number {
   initialize();
   const core = programRealmCore();
-  pointerSlotView.setUint32(0, 0, true);
-  pointerSlotView.setUint32(4, 0, true);
-  const code = sqlite3_prepare_v2(db, sql, -1, pointerSlot, 0);
+  const slot = getPointerSlot();
+  const code = sqlite3_prepare_v2(db, sql, -1, slot, 0);
   checkSqlite(core, db, code);
-  const stmt = readSlotAddress();
+  const stmt = readSlotAddress(slot);
   if (stmt === 0)
     codedRealmError(
       core,
@@ -1297,6 +1430,182 @@ export function sqliteText(
   return undefined;
 }
 
+export function sqliteStmtStat(id: number, op: number): number {
+  const core = programRealmCore();
+  const ffi = initialize();
+  const state = lookupStatement(core, id);
+  const fn = ffi.stmtStatus;
+  setNumber(fn, 0, state.address);
+  setNumber(fn, 1, op);
+  setNumber(fn, 2, 0);
+  invoke(fn);
+  return resultNumber(fn);
+}
+
+export function sqliteResetStmtStats(id: number): void {
+  const core = programRealmCore();
+  const ffi = initialize();
+  const state = lookupStatement(core, id);
+  const fn = ffi.stmtStatus;
+  for (let op = 1; op <= 8; op++) {
+    setNumber(fn, 0, state.address);
+    setNumber(fn, 1, op);
+    setNumber(fn, 2, 1);
+    invoke(fn);
+  }
+}
+
+export function sqliteSetAuthorizer(db: number, callback: unknown): void {
+  const core = programRealmCore();
+  const ffi = initialize();
+  const fn = ffi.setAuthorizer;
+  if (callback === null) {
+    authorizers.delete(db);
+    setNumber(fn, 0, db);
+    setNumber(fn, 1, 0);
+    setNumber(fn, 2, 0);
+    invoke(fn);
+    checkSqlite(core, db, resultNumber(fn));
+    return;
+  }
+  const address = ensureAuthorizerCallback();
+  authorizers.set(db, callback);
+  setNumber(fn, 0, db);
+  setNumber(fn, 1, address);
+  setNumber(fn, 2, db);
+  invoke(fn);
+  const code = resultNumber(fn);
+  if (code !== 0) {
+    authorizers.delete(db);
+    checkSqlite(core, db, code);
+  }
+}
+
+function encodeCStringBytes(text: string): Uint8Array {
+  const encoded = encodeUTF8(text);
+  const out = new Uint8Array(encoded.length + 1);
+  if (encoded.length > 0) out.set(encoded, 0);
+  return out;
+}
+
+export function sqliteSerialize(db: number, dbName: string): unknown {
+  const core = programRealmCore();
+  const ffi = initialize();
+  const fn = ffi.serialize;
+  if (fn === undefined)
+    codedRealmError(
+      core,
+      "error",
+      "The serialize method is not implemented",
+      "ERR_METHOD_NOT_IMPLEMENTED",
+    );
+  const schema = encodeCStringBytes(dbName);
+  const slot = getPointerSlot();
+  setNumber(fn, 0, db);
+  setBytes(fn, 1, schema);
+  setBytes(fn, 2, slot);
+  setNumber(fn, 3, 0);
+  let ptr = 0;
+  try {
+    invoke(fn);
+    ptr = resultNumber(fn);
+  } finally {
+    setNumber(fn, 1, 0);
+    setNumber(fn, 2, 0);
+  }
+  if (ptr === 0) {
+    const errcode = sqlite3_extended_errcode(db);
+    const errstr = stringAt(sqlite3_errstr(errcode)) ?? "SQLite error";
+    const message = stringAt(sqlite3_errmsg(db)) ?? errstr;
+    const error = createCodedRuntimeError(
+      core.realm,
+      core.hooks,
+      "error",
+      message,
+      "ERR_SQLITE_ERROR",
+      undefined,
+      false,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      error,
+      "errcode",
+      errcode,
+      core.hooks,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      error,
+      "errstr",
+      errstr,
+      core.hooks,
+    );
+    throw error;
+  }
+  try {
+    const size = readSlotAddress(slot);
+    const data = new Uint8Array(size);
+    if (size > 0) memcpy(data, ptr, size);
+    return adoptUint8Array(core, data);
+  } finally {
+    sqlite3_free(ptr);
+  }
+}
+
+export function sqliteDeserialize(
+  db: number,
+  dbName: string,
+  buffer: unknown,
+): void {
+  const core = programRealmCore();
+  const ffi = initialize();
+  const fn = ffi.deserialize;
+  const malloc64 = ffi.malloc64;
+  if (fn === undefined || malloc64 === undefined)
+    codedRealmError(
+      core,
+      "error",
+      "The deserialize method is not implemented",
+      "ERR_METHOD_NOT_IMPLEMENTED",
+    );
+  const obj = viewObjectValue(buffer, core.object);
+  const bytes = obj === undefined ? undefined : borrowBinaryBytes(obj);
+  if (bytes === undefined)
+    codedRealmError(
+      core,
+      "type",
+      'The "buffer" argument must be a Uint8Array.',
+      "ERR_INVALID_ARG_TYPE",
+    );
+  const length = bytes.length;
+  if (length === 0)
+    codedRealmError(
+      core,
+      "type",
+      'The "buffer" argument must not be empty.',
+      "ERR_INVALID_ARG_VALUE",
+    );
+  setNumber(malloc64, 0, length);
+  invoke(malloc64);
+  const ptr = resultNumber(malloc64);
+  if (ptr === 0) checkSqlite(core, db, 7);
+  bytesAt(ptr, length).set(bytes);
+  const schema = encodeCStringBytes(dbName);
+  setNumber(fn, 0, db);
+  setBytes(fn, 1, schema);
+  setNumber(fn, 2, ptr);
+  setNumber(fn, 3, length);
+  setNumber(fn, 4, length);
+  // SQLITE_DESERIALIZE_FREEONCLOSE (1) | SQLITE_DESERIALIZE_RESIZEABLE (2)
+  setNumber(fn, 5, 3);
+  let code = 0;
+  try {
+    invoke(fn);
+    code = resultNumber(fn);
+  } finally {
+    setNumber(fn, 1, 0);
+  }
+  checkSqlite(core, db, code);
+}
+
 export function sqliteNumber(
   operation: string,
   value: number,
@@ -1305,8 +1614,17 @@ export function sqliteNumber(
   sql: string,
 ): number {
   switch (operation) {
-    case "close":
+    case "close": {
+      if (authorizers.has(value)) {
+        authorizers.delete(value);
+        const fn = initialize().setAuthorizer;
+        setNumber(fn, 0, value);
+        setNumber(fn, 1, 0);
+        setNumber(fn, 2, 0);
+        invoke(fn);
+      }
       return sqlite3_close_v2(value);
+    }
     case "code":
       return sqlite3_extended_errcode(value);
     case "autocommit":

@@ -8,6 +8,12 @@ export default {
   targets: ["darwin-arm64", "linux-arm64"],
   linuxX86_64: {},
   headers: ["sqlite3.h"],
+  prelude: `
+typedef struct {
+  int (*authorizer)(void *, int, const char *, const char *, const char *, const char *);
+} TintSqliteCallbacks;
+`,
+  records: ["TintSqliteCallbacks"],
   functions: [
     "sqlite3_open_v2",
     "sqlite3_close_v2",
@@ -46,6 +52,11 @@ export default {
     "sqlite3_free",
   ].map((name): FunctionSpec => ({
     name,
+    ...(name === "sqlite3_exec" ||
+    name === "sqlite3_prepare_v2" ||
+    name === "sqlite3_step"
+      ? { callClass: "may-callback" as const }
+      : {}),
     parameters:
       name === "sqlite3_exec"
         ? { 0: "Address", 2: "Address", 3: "Address", 4: "Address" }
