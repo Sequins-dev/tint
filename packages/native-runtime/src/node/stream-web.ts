@@ -53,13 +53,13 @@ interface WriteRequest<T> {
   readonly reject: ((error: unknown) => void) | undefined;
 }
 const resolvedVoid: Promise<void> = Promise.resolve();
+function isObject(value: unknown): value is object {
+  return (
+    value !== null && (typeof value === "object" || typeof value === "function")
+  );
+}
 function isThenable(value: unknown): value is PromiseLike<unknown> {
-  if (
-    value === null ||
-    (typeof value !== "object" && typeof value !== "function")
-  )
-    return false;
-  return typeof Reflect.get(value, "then") === "function";
+  return isObject(value) && typeof Reflect.get(value, "then") === "function";
 }
 
 export interface UnderlyingSource<T> {
@@ -67,10 +67,9 @@ export interface UnderlyingSource<T> {
   readonly pull?: (controller: ReadableStreamDefaultController<T>) => unknown;
   readonly cancel?: (reason: unknown) => unknown;
 }
-export interface StreamRead<T> {
-  readonly value: T | undefined;
-  readonly done: boolean;
-}
+export type StreamRead<T> =
+  | { readonly value: T; readonly done: false }
+  | { readonly value: undefined; readonly done: true };
 interface PipeOptions {
   readonly preventAbort?: boolean;
   readonly preventCancel?: boolean;
@@ -98,6 +97,76 @@ export class ReadableStreamDefaultController<T = unknown> {
 }
 
 export class ReadableStream<T = unknown> {
+  static from<U>(
+    iterable: Iterable<U> | AsyncIterable<U>,
+  ): ReadableStream<Awaited<U>> {
+    if (iterable === null || iterable === undefined)
+      throw new TypeError("The argument must be iterable");
+    const source = Object(iterable);
+    const iteratorMethod: unknown =
+      Reflect.get(source, Symbol.asyncIterator, iterable) ??
+      Reflect.get(source, Symbol.iterator, iterable);
+    if (typeof iteratorMethod !== "function")
+      throw Object.assign(new TypeError("The argument must be iterable"), {
+        code: "ERR_ARG_NOT_ITERABLE",
+      });
+    const iterator: unknown = Reflect.apply(iteratorMethod, iterable, []);
+    if (!isObject(iterator))
+      throw codedError(
+        new TypeError(
+          "Invalid state: The iterator method must return an object",
+        ),
+        "ERR_INVALID_STATE",
+      );
+    const next: unknown = Reflect.get(iterator, "next");
+    const stream = new ReadableStream<Awaited<U>>(
+      {
+        async pull(controller): Promise<void> {
+          if (typeof next !== "function")
+            throw new TypeError("The iterator next method must be callable");
+          const result: unknown = await Reflect.apply(next, iterator, []);
+          if (result === null || typeof result !== "object")
+            throw codedError(
+              new TypeError(
+                "Invalid state: The iterator next result must be an object",
+              ),
+              "ERR_INVALID_STATE",
+            );
+          if (Reflect.get(result, "done")) {
+            if (stream.#state === "readable") controller.close();
+          } else {
+            // Per WHATWG Streams ReadableStreamFromIterable + WebIDL
+            // async_sequence ("get the next value"), reacting to the iterator
+            // result promise adopts promise/thenable chunks from either kind
+            // of iterator.
+            const value: unknown = Reflect.get(result, "value");
+            const chunk = isObject(value) ? await value : value;
+            if (stream.#state === "readable")
+              Reflect.apply(controller.enqueue, controller, [chunk]);
+          }
+        },
+        async cancel(reason): Promise<void> {
+          const method: unknown = Reflect.get(iterator, "return");
+          if (method === undefined) return;
+          if (typeof method !== "function")
+            throw new TypeError("The iterator return method must be callable");
+          const result: unknown = await Reflect.apply(method, iterator, [
+            reason,
+          ]);
+          if (result === null || typeof result !== "object")
+            throw codedError(
+              new TypeError(
+                "Invalid state: The iterator return result must be an object",
+              ),
+              "ERR_INVALID_STATE",
+            );
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return stream;
+  }
+
   readonly #source: UnderlyingSource<T>;
   readonly #strategy: Strategy<T>;
   readonly #mark: number;
@@ -386,6 +455,85 @@ export class ReadableStream<T = unknown> {
     this.#length = 0;
     this.#closeIfDrained();
     await this.#source.cancel?.(reason);
+  }
+  tee(): [ReadableStream<T>, ReadableStream<T>] {
+    if (!isObject(this) || !(#reader in this))
+      throw Object.assign(
+        new TypeError('Value of "this" must be a ReadableStream'),
+        {
+          code: "ERR_INVALID_THIS",
+        },
+      );
+    if (this.#reader !== undefined)
+      throw codedError(
+        new TypeError("Invalid state: ReadableStream is locked"),
+        "ERR_INVALID_STATE",
+      );
+    const reader = new ReadableStreamDefaultReader<T>(this);
+    const cancellation = deferred();
+    let pulling: Promise<void> | undefined;
+    let canceledLeft = false;
+    let canceledRight = false;
+    let leftReason: unknown;
+    let rightReason: unknown;
+
+    function sourceFailed(error: unknown): void {
+      left.errorSource(error);
+      right.errorSource(error);
+      if (!canceledLeft || !canceledRight) cancellation.resolve();
+    }
+    const source = this;
+    async function forward(): Promise<void> {
+      let result: StreamRead<T>;
+      try {
+        result = await reader.read();
+      } catch (error) {
+        sourceFailed(error);
+        return;
+      }
+      // A source error can follow fulfillment of its read before this job runs.
+      if (source.#state === "errored") {
+        sourceFailed(source.#reason);
+      } else if (result.done) {
+        if (!canceledLeft) left.closeSource();
+        if (!canceledRight) right.closeSource();
+        if (!canceledLeft || !canceledRight) cancellation.resolve();
+      } else {
+        if (!canceledLeft) left.enqueue(result.value);
+        if (!canceledRight) right.enqueue(result.value);
+      }
+    }
+    function pull(): Promise<void> {
+      // Both controllers recheck their demand after the shared read completes.
+      return (pulling ??= forward().finally(() => {
+        pulling = undefined;
+      }));
+    }
+    function cancelBranch(): Promise<void> {
+      if (canceledLeft && canceledRight)
+        void reader
+          .cancel([leftReason, rightReason])
+          .then(cancellation.resolve, cancellation.reject);
+      return cancellation.promise;
+    }
+    const left = new ReadableStream<T>({
+      pull,
+      cancel(reason): Promise<void> {
+        canceledLeft = true;
+        leftReason = reason;
+        return cancelBranch();
+      },
+    });
+    const right = new ReadableStream<T>({
+      pull,
+      cancel(reason): Promise<void> {
+        canceledRight = true;
+        rightReason = reason;
+        return cancelBranch();
+      },
+    });
+    void this.#closed.promise.catch(sourceFailed);
+    return [left, right];
   }
   values(
     options: { readonly preventCancel?: boolean } = {},
