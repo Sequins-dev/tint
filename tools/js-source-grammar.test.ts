@@ -62,6 +62,31 @@ function runInNode(source: string): string {
   }
 }
 
+function verifyHostedFixtureOutput(
+  path: string,
+  expectedStatus: number,
+  expectedStdout: string,
+): void {
+  const artifact = nativeArtifact(
+    nativeFixtureTarget().name,
+    path,
+    path + ".manifest.json",
+  );
+  const mode = process.env.TINT_BUILD_ONLY;
+  if (mode === "1" || mode === "defer-admission") return;
+  try {
+    const [result] = runNativeBatch([{ artifact }]);
+    assert.ok(result !== undefined);
+    assert.equal(result.kind, "exited", JSON.stringify(result));
+    if (result.kind !== "exited") return;
+    assert.equal(result.status, expectedStatus, JSON.stringify(result));
+    assert.equal(result.stdout, expectedStdout);
+  } finally {
+    if (process.env.TINT_KEEP_NATIVE !== "1")
+      rmSync(dirname(path), { recursive: true, force: true });
+  }
+}
+
 test("JavaScript hosted fixture matches Node on generic-call and ASI grammar ambiguities", () => {
   const expected = runInNode(jsGrammarFixture);
   assert.equal(
@@ -91,21 +116,7 @@ test("JavaScript hosted fixture matches Node on generic-call and ASI grammar amb
       language: "javascript",
     },
   );
-  try {
-    const artifact = nativeArtifact(
-      nativeFixtureTarget().name,
-      path,
-      path + ".manifest.json",
-    );
-    const [result] = runNativeBatch([{ artifact }]);
-    assert.ok(result !== undefined);
-    assert.equal(result.kind, "exited", JSON.stringify(result));
-    if (result.kind !== "exited") return;
-    assert.equal(result.status, 42, JSON.stringify(result));
-    assert.equal(result.stdout, expected);
-  } finally {
-    rmSync(dirname(path), { recursive: true, force: true });
-  }
+  verifyHostedFixtureOutput(path, 42, expected);
 });
 
 test("mixed TS entry importing a .js module parses each with its own grammar", () => {
@@ -139,19 +150,5 @@ export function run(): number {
       replaySources: [{ id: "dep.js", text: jsDep, dependencies: new Map() }],
     },
   );
-  try {
-    const artifact = nativeArtifact(
-      nativeFixtureTarget().name,
-      path,
-      path + ".manifest.json",
-    );
-    const [result] = runNativeBatch([{ artifact }]);
-    assert.ok(result !== undefined);
-    assert.equal(result.kind, "exited", JSON.stringify(result));
-    if (result.kind !== "exited") return;
-    assert.equal(result.status, 42, JSON.stringify(result));
-    assert.equal(result.stdout, "sum=42\n");
-  } finally {
-    rmSync(dirname(path), { recursive: true, force: true });
-  }
+  verifyHostedFixtureOutput(path, 42, "sum=42\n");
 });
