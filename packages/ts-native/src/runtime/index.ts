@@ -1267,6 +1267,11 @@ function prepareCollectionPass(
       "unicode-normalization:normalizeString",
       "text-encoding:isWellFormedUTF16",
       "text-encoding:toWellFormedUTF16",
+      "number-text:parseIntegerText",
+      "number-text:parseFloatText",
+      "list-sort:sortNumberListDefault",
+      "list-sort:sortStringListDefault",
+      "list-sort:sortBooleanListDefault",
     ];
     for (const key of optionalHelperKeys) {
       if (key === undefined) throw "builtin helper key invariant";

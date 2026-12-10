@@ -416,3 +416,36 @@ test("empty satisfies arrays retain never elements and use a hole-only list carr
   assert.ok(result.ok, JSON.stringify(result));
   assert.ok(verify(result.value.module).ok);
 });
+
+test("new Array<T>, String(array), array.toString, Object.is, **, parseInt/parseFloat, and default sort lower to verified IR", () => {
+  const f = fixture(
+    `function fmt(n:number):string{return "";}
+function pow(a:number,b:number):number{return a;}
+function pInt(s:string,r:number):number{return r;}
+function pFloat(s:string):number{return 0;}
+function sortDef(l:NumberList):NumberList{return l;}
+function f():number{
+  const a=new Array<number>(3).fill(7);
+  const b=new Array<number>(1,2,3);
+  const c=Array<number>(2).fill(5);
+  a.sort();
+  const s1=String(a[0]);
+  const s2=String(a);
+  const s3=b.toString();
+  const n=2**8+parseInt("0x1f")+parseFloat("3.5");
+  return Object.is(NaN,NaN)&&!Object.is(0,-0)?n+s1.length+s2.length+s3.length+c.length:0;
+}`,
+  );
+  const result = lowerModuleEntries(f.checked, f.entries, target, 4096, {
+    lists: [{ element: "number", runtime: f.runtime }],
+    numberToString: f.id("fmt"),
+    builtinHelpers: new Map([
+      ["math:mathPow", f.id("pow")],
+      ["number-text:parseIntegerText", f.id("pInt")],
+      ["number-text:parseFloatText", f.id("pFloat")],
+      ["list-sort:sortNumberListDefault", f.id("sortDef")],
+    ]),
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.ok(verify(result.value.module).ok);
+});

@@ -25,3 +25,19 @@ export function sortList<T>(
   sortIndexed<T>(access, compare);
   return list;
 }
+/** Default ECMAScript Array.prototype.sort() order for string lists. */
+export function sortStringListDefault(
+  list: SparseList<string | undefined>,
+): SparseList<string | undefined> {
+  return sortList<string>(list, (a: string, b: string): number =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+}
+/** Default ECMAScript Array.prototype.sort() order for boolean lists ("false" < "true"). */
+export function sortBooleanListDefault(
+  list: SparseList<boolean | undefined>,
+): SparseList<boolean | undefined> {
+  return sortList<boolean>(list, (a: boolean, b: boolean): number =>
+    a === b ? 0 : a ? 1 : -1,
+  );
+}

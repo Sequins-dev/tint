@@ -977,6 +977,7 @@ test("string sets check standard construction, methods and readonly views", () =
   for (const source of [
     'function f():number{const s=new Set<string>();s.add("a").add("b");if(s.has("a"))s.delete("b");const n=s.size;s.clear();return n;}',
     'function read(s:ReadonlySet<string>):boolean{return s.has("a");} function f():boolean{return read(new Set<string>());}',
+    'function f():void{const s=new Set<string>(["a"]);}',
   ]) {
     const r = check(source);
     assert.ok(r.ok, JSON.stringify(r));
@@ -986,7 +987,6 @@ test("string sets check standard construction, methods and readonly views", () =
     'function f(s:ReadonlySet<string>):void{s.add("a");}',
     "function f():void{const s=new Set<string>();s.size=2;}",
     'function f():void{const s=new Set<string>();s.clear("x");}',
-    'function f():void{const s=new Set<string>(["a"]);}',
     "function f(Set:number):void{const s=new Set<string>();}",
     "interface Set<T>{value:T}function f():void{const s=new Set<string>();}",
   ])
@@ -1087,6 +1087,7 @@ test("Set constructor inference preserves possible holes and explicit element co
     "function f(input:Uint8Array):number{const s=new Set(input);s.add(3);return s.size;}",
     "function f(input:string[]):number{const s=new Set(input);s.add(undefined);s.add('x');return s.size;}",
     "function f(input:number[]):number{const s=new Set<number|undefined>(input);return s.size;}",
+    "function f(input:number[]):number{const s=new Set<number>(input);return s.size;}",
     "function f():number{const s:Set<string>=new Set();s.add('x');return s.size;}",
   ]) {
     const result = check(source);
@@ -1095,7 +1096,7 @@ test("Set constructor inference preserves possible holes and explicit element co
   for (const source of [
     "function f(input:Uint8Array):number{const s=new Set<string>(input);return s.size;}",
     "function f(input:Uint8Array):number{const s=new (Set)<string>(input);return s.size;}",
-    "function f(input:number[]):number{const s=new Set<number>(input);return s.size;}",
+    "function f(input:(number|undefined)[]):number{const s=new Set<number>(input);return s.size;}",
     "function f(input:Uint8Array):number{const s=new Set(input,input);return s.size;}",
     "function f():number{const s=new Set();return s.size;}",
   ])
@@ -1822,6 +1823,7 @@ test("array sort checks numeric comparators and excludes undefined from inputs",
     "interface Item{rank:number} function f(a:Item[]):Item[]{return a.sort((a,b)=>a.rank-b.rank);}",
     "function cmp(a:number,b:number):number{return a-b;} function f(a:number[]):number[]{return a.sort(cmp);}",
     "function f(a:number[]):number[]{return a.sort(()=>0/0);}",
+    "function f(a:number[]):number[]{return a.sort();}",
   ]) {
     const result = check(source);
     assert.ok(result.ok, JSON.stringify(result));
@@ -1831,7 +1833,7 @@ test("array sort checks numeric comparators and excludes undefined from inputs",
     "function f(a:number[]):number[]{return a.sort((a,b)=>a>b);}",
     "function f(a:number[]):number[]{return a.sort((a:string,b:string)=>1);}",
     "function f(a:number[]):number[]{return a.sort((a,b,c)=>1);}",
-    "function f(a:number[]):number[]{return a.sort();}",
+    "interface Item{rank:number} function f(a:Item[]):Item[]{return a.sort();}",
   ])
     assert.equal(check(source).ok, false, source);
 });
@@ -4251,4 +4253,57 @@ test("overloaded functions are typed by their implementation signature", () => {
     function run(): number { return only("no"); }
   `);
   assert.equal(mismatched.ok, false);
+});
+
+test("exponentiation, parseInt/parseFloat, Object.is, String unions/arrays, default sort, Set(iterable), and new Array<T>", () => {
+  const result = check(`
+    function run(): number {
+      const p = 2 ** 53 + (-8) ** (1 / 3);
+      const a = parseInt("0x1f") + parseInt("10", 16) + Number.parseInt("42", undefined);
+      const b = parseFloat("3.14") + Number.parseFloat("2.5");
+      const xs: number[] = [10, 2, 1];
+      xs.sort();
+      xs.sort(undefined);
+      const ss: string[] = ["b", "a"];
+      ss.sort();
+      const bs: boolean[] = [true, false];
+      bs.sort();
+      const s1 = String(xs[0]);
+      const nOrNull: number | null = null;
+      const s2 = String(nOrNull);
+      const s3 = String(xs);
+      const s4 = xs.toString();
+      const set1 = new Set<number>([1, 2]);
+      const set2 = new Set<number>(xs);
+      const set3 = new Set([1, 2]);
+      const arr1 = new Array<number>(3).fill(7);
+      const arr2 = new Array<number>(1, 2, 3);
+      const arr3 = Array<number>(2).fill(5);
+      const same = Object.is(NaN, NaN) && !Object.is(0, -0) && Object.is();
+      return p + a + b + s1.length + s2.length + s3.length + s4.length +
+        set1.size + set2.size + set3.size + arr1.length + arr2.length + arr3.length +
+        (same ? 1 : 0);
+    }
+  `);
+  assert.ok(result.ok, JSON.stringify(result));
+
+  // Explicit Set<number> still rejects an element type that admits undefined.
+  const badSet = check(`
+    function run(): number {
+      const xs: (number | undefined)[] = [1, undefined];
+      const s = new Set<number>(xs);
+      return s.size;
+    }
+  `);
+  assert.equal(badSet.ok, false);
+
+  // TypedArray default sort is numeric, so it must not route to list-sort-default.
+  const typedArraySort = check(`
+    function run(): number {
+      const xs = new Float64Array(2);
+      xs.sort();
+      return xs.length;
+    }
+  `);
+  assert.equal(typedArraySort.ok, false);
 });

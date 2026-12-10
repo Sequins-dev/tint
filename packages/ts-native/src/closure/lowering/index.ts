@@ -3303,6 +3303,16 @@ function lowerEntries(
                   break;
                 }
               }
+              if (
+                node.operator === "**" &&
+                checked.intrinsics.get(node) === "math-pow"
+              ) {
+                builtin = "helper-call";
+                callee = builtinHelper("math:mathPow");
+                expr(node.left);
+                expr(node.right);
+                break;
+              }
               if (dynamicIntrinsic === "list-has") {
                 const element = representations.arrayElement(
                   checked.expressions.get(node.right) ?? -1,
@@ -3697,6 +3707,14 @@ function lowerEntries(
                 break;
               }
               const construction = checked.intrinsics.get(node);
+              if (
+                construction === "list-new-length" ||
+                construction === "list-new-elements"
+              ) {
+                builtin = construction;
+                exprArguments(node.arguments);
+                break;
+              }
               if (construction === "shared-array-buffer-new") {
                 builtin = construction;
                 callee = sharedBlockAllocator();
@@ -3827,12 +3845,64 @@ function lowerEntries(
                 const argument = node.arguments[0];
                 if (argument !== undefined) {
                   expr(argument);
+                  const argScalar = scalar(checked.expressions.get(argument));
                   if (
                     intrinsic === "dynamic-object-string" ||
-                    scalar(checked.expressions.get(argument)) === "number"
+                    argScalar === "number" ||
+                    argScalar === "optional-number" ||
+                    argScalar === "primitive" ||
+                    argScalar === "general"
                   )
                     callee = numberFormatter();
                 }
+                break;
+              }
+              if (
+                intrinsic === "list-to-string" ||
+                intrinsic === "array-to-string"
+              ) {
+                builtin = intrinsic;
+                let target = node.callee;
+                while (target.kind === "group" || target.kind === "satisfies")
+                  target = target.expression;
+                const source =
+                  target.kind === "member" ? target.object : node.arguments[0];
+                if (source === undefined)
+                  fail("invalid list-to-string receiver");
+                if (
+                  intrinsic === "array-to-string" ||
+                  representations.arrayElement(
+                    checked.expressions.get(source) ?? -1,
+                  ) === "number"
+                )
+                  callee = numberFormatter();
+                if (target.kind === "member") expr(target.object);
+                exprArguments(node.arguments);
+                break;
+              }
+              if (intrinsic === "parse-int") {
+                builtin = "parse-int";
+                callee = builtinHelper("number-text:parseIntegerText");
+                exprArguments(node.arguments);
+                break;
+              }
+              if (intrinsic === "parse-float") {
+                builtin = "parse-float";
+                callee = builtinHelper("number-text:parseFloatText");
+                exprArguments(node.arguments);
+                break;
+              }
+              if (intrinsic === "object-is") {
+                builtin = "object-is";
+                exprArguments(node.arguments);
+                break;
+              }
+              if (
+                intrinsic === "list-new-length" ||
+                intrinsic === "list-new-elements"
+              ) {
+                builtin = intrinsic;
+                exprArguments(node.arguments);
                 break;
               }
               if (intrinsic === "bigint-from-string") {
@@ -4021,6 +4091,7 @@ function lowerEntries(
                 intrinsic === "list-reverse" ||
                 intrinsic === "list-at" ||
                 intrinsic === "list-sort" ||
+                intrinsic === "list-sort-default" ||
                 intrinsic === "list-push" ||
                 intrinsic === "list-pop" ||
                 intrinsic === "list-index-of" ||
@@ -4043,6 +4114,27 @@ function lowerEntries(
                   ) === "number"
                 )
                   callee = numberFormatter();
+                if (intrinsic === "list-sort-default") {
+                  const element = representations.arrayElement(
+                    receiverContract ??
+                      checked.expressions.get(target.object) ??
+                      -1,
+                  );
+                  if (element === "number")
+                    callee = builtinHelper("list-sort:sortNumberListDefault");
+                  else if (element === "string")
+                    callee = builtinHelper("list-sort:sortStringListDefault");
+                  else if (
+                    typeof element === "number" &&
+                    (scalar(element) === "boolean" ||
+                      scalar(element) === "optional-boolean")
+                  )
+                    callee = builtinHelper("list-sort:sortBooleanListDefault");
+                  else
+                    fail(
+                      "default sort requires a number, string, or boolean list",
+                    );
+                }
                 if (intrinsic === "list-sort") {
                   const element = representations.arrayElement(
                     receiverContract ??
