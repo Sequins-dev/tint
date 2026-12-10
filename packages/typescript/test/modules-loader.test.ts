@@ -153,3 +153,119 @@ test("a source module loader selects IDs and parses fresh syntax on each load", 
   assert.equal(all[0]?.dependencies.get("./lib.ts"), "lib.ts");
   assert.deepEqual(loader.load([]), []);
 });
+
+test("source graphs select JavaScript grammar for .js/.mjs and TypeScript grammar for .ts/.mts", () => {
+  const ambiguous = "const r = f(a < b, c > (d));";
+  const jsGraph = loadSourceGraph(
+    [
+      input("app/main.js", "app", 'import "@app/dep";\n' + ambiguous),
+      input("app/dep.mjs", "app", ambiguous),
+    ],
+    [{ packageId: "app", specifier: "@app/dep", target: "app/dep.mjs" }],
+    ["app/main.js"],
+  );
+  assert.ok(jsGraph.ok, JSON.stringify(jsGraph));
+  for (const mod of jsGraph.value) {
+    const stmt = mod.module.statements.find((s) => s.kind === "variable");
+    assert.ok(stmt?.kind === "variable");
+    const init = stmt.declarations[0]?.initializer;
+    assert.ok(init?.kind === "call");
+    assert.equal(init.arguments.length, 2, mod.id);
+    assert.equal(init.arguments[0]?.kind, "binary", mod.id);
+    assert.equal(init.arguments[1]?.kind, "binary", mod.id);
+  }
+
+  const tsGraph = loadSourceGraph(
+    [
+      input("app/main.ts", "app", 'import "@app/dep";\n' + ambiguous),
+      input("app/dep.mts", "app", ambiguous),
+    ],
+    [{ packageId: "app", specifier: "@app/dep", target: "app/dep.mts" }],
+    ["app/main.ts"],
+  );
+  assert.ok(tsGraph.ok, JSON.stringify(tsGraph));
+  for (const mod of tsGraph.value) {
+    const stmt = mod.module.statements.find((s) => s.kind === "variable");
+    assert.ok(stmt?.kind === "variable");
+    const init = stmt.declarations[0]?.initializer;
+    assert.ok(init?.kind === "call");
+    assert.equal(init.arguments.length, 1, mod.id);
+    assert.equal(init.arguments[0]?.kind, "call", mod.id);
+  }
+
+  // Explicit language override on SourceInput and SourceModuleText.
+  const explicit = loadSourceGraph(
+    [{ ...input("virtual", "app", ambiguous), language: "javascript" }],
+    [],
+    ["virtual"],
+  );
+  assert.ok(explicit.ok, JSON.stringify(explicit));
+  const explicitStmt = explicit.value[0]?.module.statements[0];
+  assert.ok(explicitStmt?.kind === "variable");
+  const explicitInit = explicitStmt.declarations[0]?.initializer;
+  assert.ok(explicitInit?.kind === "call");
+  assert.equal(explicitInit.arguments.length, 2);
+});
+
+test("JavaScript modules in a source graph reject TypeScript-only syntax", () => {
+  for (const text of [
+    "let x: number = 1;",
+    "const x = <number>y;",
+    "enum E { A }",
+    "interface I { a: number }",
+    "declare const x: number;",
+    'import type { T } from "./a.js";',
+    "const x = y!;",
+  ]) {
+    const loaded = loadSourceGraph(
+      [input("app/main.js", "app", text)],
+      [],
+      ["app/main.js"],
+    );
+    assert.equal(loaded.ok, false, text);
+    if (!loaded.ok) {
+      assert.equal(loaded.error.stage, "parse", text);
+      assert.equal(loaded.error.syntax?.code, "SYNTAX_ERROR", text);
+    }
+  }
+});
+
+test("source graphs and loaders reject .cjs and .cts modules with an explicit diagnostic", async () => {
+  const loaders = await import("../src/modules/index.ts");
+  for (const id of ["app/main.cjs", "app/main.cts"]) {
+    const rootLoaded = loadSourceGraph(
+      [input(id, "app", "export const x = 1;")],
+      [],
+      [id],
+    );
+    assert.equal(rootLoaded.ok, false, id);
+    if (!rootLoaded.ok) {
+      assert.equal(rootLoaded.error.stage, "resolve");
+      assert.match(
+        rootLoaded.error.message,
+        /CommonJS modules are not supported/,
+      );
+    }
+    assert.throws(
+      () =>
+        loaders.createSourceModuleLoader([
+          { id, text: "export const x = 1;", dependencies: new Map() },
+        ]),
+      /CommonJS modules are not supported/,
+    );
+  }
+
+  const cjsImport = loadSourceGraph(
+    [
+      input("app/main.js", "app", 'import "./helper.cjs";'),
+      input("app/helper.cjs", "app", "module.exports = 1;"),
+    ],
+    [],
+    ["app/main.js"],
+  );
+  assert.equal(cjsImport.ok, false);
+  if (!cjsImport.ok) {
+    assert.equal(cjsImport.error.stage, "resolve");
+    assert.match(cjsImport.error.message, /CommonJS modules are not supported/);
+  }
+});

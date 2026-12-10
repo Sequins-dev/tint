@@ -17,6 +17,7 @@
   "tools/devtools-tint.test.ts": 16,
   "tools/enum-semantics.test.ts": 378,
   "tools/fixture-cache.test.ts": 149,
+  "tools/js-source-grammar.test.ts": 15,
   "tools/language-bench.test.ts": 1,
   "tools/large-frame.test.ts": 1,
   "tools/large-image.test.ts": 25,
