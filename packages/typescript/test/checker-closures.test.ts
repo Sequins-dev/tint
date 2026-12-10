@@ -4120,3 +4120,135 @@ test("postfix non-null assertions narrow nullish types and record operand types"
   // 11 nullish `!` sites recorded; `alreadyPresent!` is non-nullish and not recorded.
   assert.equal(recorded, 11);
 });
+
+test("primitive class field initializers can specialize closed class storage", () => {
+  const result = check(`
+    class Scale { one = 1; ready = true; label = "ok"; }
+    function run(): number {
+      const scale = new Scale();
+      return scale.ready && scale.label === "ok" ? 42 * scale.one : 1;
+    }
+  `);
+  assert.ok(result.ok, JSON.stringify(result));
+});
+
+test("proven writes keep an inferred class field specialized", () => {
+  const result = check(`
+    interface View { value: number }
+    class Cell {
+      value = 1;
+      
+      constructor(start: number) { this.value = start; }
+      bump(): void { this.value++; this.value += 2;  }
+    }
+    function run(): number {
+      const cell = new Cell(3);
+      const view: View = cell;
+      view.value = 4;
+      cell.bump();
+      [cell.value] = [cell.value + 32];
+      return cell.value + 3;
+    }
+  `);
+  assert.ok(result.ok, JSON.stringify(result));
+});
+
+test("an inferred class field stays open when a write is not proven to match", () => {
+  // The typed path must decline (the module then takes the open general
+  // representation) rather than treat the inferred type as a contract.
+  for (const source of [
+    `class Cell { value = 1; }
+     function run(): number {
+       const cell = new Cell();
+       cell.value = "different";
+       return typeof cell.value === "string" ? 42 : 1;
+     }`,
+    `interface Alias { value: number | string }
+     class Cell { value = 1; }
+     function run(): number {
+       const cell = new Cell();
+       const alias: Alias = cell;
+       alias.value = "different";
+       return typeof cell.value === "string" ? 42 : 1;
+     }`,
+    `class Cell { value = 1; }
+     function run(): number {
+       const cell = new Cell();
+       [cell.value] = ["different"];
+       return 42;
+     }`,
+    `class Cell { value = 1; }
+     function run(): number {
+       const cell = new Cell();
+       cell.value += "different";
+       return 42;
+     }`,
+    `class Cell { value = 1; label = "a"; }
+     function run(): number {
+       const cell = new Cell();
+       cell.label++;
+       return 42;
+     }`,
+  ]) {
+    const result = check(source);
+    assert.equal(result.ok, false, source);
+    assert.notEqual(result.error.preventsFallback, true, source);
+  }
+});
+
+test("unannotated class fields without a primitive initializer are not specialized", () => {
+  for (const field of [
+    "value;",
+    "value = [1];",
+    "value = make();",
+    "value = null;",
+  ]) {
+    const result = check(`
+      function make(): number { return 1; }
+      class Cell { ${field} }
+      function run(): number { new Cell(); return 42; }
+    `);
+    assert.ok(!result.ok, field);
+    assert.equal(result.error.fallback?.capability, "class-field-inference");
+  }
+});
+
+test("a numeric array spread infers a numeric array for iteration", () => {
+  const result = check(`
+    function run(): number {
+      const first: number[] = [1, 2];
+      const all = [...first, 39];
+      let total = 0;
+      for (const item of all) total += item;
+      return total;
+    }
+  `);
+  assert.ok(result.ok, JSON.stringify(result));
+});
+
+test("overloaded functions are typed by their implementation signature", () => {
+  const typed = check(`
+    function pick(a: number): number;
+    function pick(a: number, b: number): number;
+    function pick(a: number, b?: number): number {
+      return b === undefined ? a : a + b;
+    }
+    function run(): number { return pick(40) + pick(1, 1); }
+  `);
+  assert.ok(typed.ok, JSON.stringify(typed));
+  // A caller relying on an overload's narrower result is not proven by the
+  // implementation signature, so the typed path declines it.
+  const narrowed = check(`
+    function same(a: number): number;
+    function same(a: string): string;
+    function same(a: number | string): number | string { return a; }
+    function run(): number { const n: number = same(42); return n; }
+  `);
+  assert.equal(narrowed.ok, false);
+  const mismatched = check(`
+    function only(a: number): number;
+    function only(a: number): number { return a; }
+    function run(): number { return only("no"); }
+  `);
+  assert.equal(mismatched.ok, false);
+});

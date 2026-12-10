@@ -202,6 +202,19 @@ parameters, `this.x = 1` without a declaration, and class field initializers
 ("class field requires annotation"). The slice-0 ledger pins each of these
 (`open-*` constructs) and the enforced contracts (`explicit-*` constructs).
 
+Declarations that no longer force the fallback on their own: an enum whose
+object is never observed (every use a constant member read, declared after
+only statements that run no code, in a module outside any import cycle)
+folds to its literals at link time, and its name and members still denote
+types (`number` for an enum with a numeric member plus its string members;
+`E.A` is the member's literal); an unannotated class field with a
+primitive literal initializer is specialized while every write is proven
+(see [typed classes](design-typed-classes.md)); a module `let x: T |
+undefined;` without an initializer starts as `undefined`; and an overloaded
+function is typed by its implementation signature, which carries the
+contracts (a caller that needs an overload's narrower result still takes the
+general path).
+
 ### Representation boundaries inside a function
 
 A typed function containing a general construct (an _island_) stays one native
