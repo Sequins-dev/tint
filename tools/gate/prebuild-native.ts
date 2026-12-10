@@ -9,11 +9,17 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { totalmem } from "node:os";
 import { join } from "node:path";
-import { nativeTestConcurrency } from "../check-test-files.ts";
+import {
+  nativeTestConcurrency,
+  parseCheckTestShard,
+  type CheckTestShard,
+} from "../check-test-files.ts";
 
-interface PrebuildTask {
+export interface PrebuildTask {
   readonly name: string;
   readonly args: readonly string[];
+  /** Relative compile cost used for balanced greedy shard partitioning. */
+  readonly weight: number;
   /** Large 2.4+ GiB stage1 suite; serialized in its own dedicated heavy lane on
    * 7 GiB hosts so two heavy builds never overlap and thrash swap while lighter
    * suites drain concurrently in a second lane. */
@@ -24,9 +30,10 @@ interface PrebuildTask {
 }
 
 // Ordered heaviest-first so concurrent workers finish close together on 16 GiB hosts.
-const allTasks: readonly PrebuildTask[] = [
+export const allPrebuildTasks: readonly PrebuildTask[] = [
   {
     name: "node-m3-suite",
+    weight: 450,
     args: [
       "--input-type=module",
       "-e",
@@ -36,6 +43,7 @@ const allTasks: readonly PrebuildTask[] = [
   },
   {
     name: "node-net-core-suite",
+    weight: 400,
     args: [
       "--input-type=module",
       "-e",
@@ -45,6 +53,7 @@ const allTasks: readonly PrebuildTask[] = [
   },
   {
     name: "node-crypto-public",
+    weight: 260,
     args: [
       "--input-type=module",
       "-e",
@@ -54,11 +63,13 @@ const allTasks: readonly PrebuildTask[] = [
   },
   {
     name: "general-realm-suite",
+    weight: 220,
     args: ["--test", "tools/native-general-elements.test.ts"],
     heavyOnSmallHost: true,
   },
   {
     name: "node-crypto-conformance-suite",
+    weight: 180,
     args: [
       "--input-type=module",
       "-e",
@@ -69,18 +80,86 @@ const allTasks: readonly PrebuildTask[] = [
     env: { TZ: "UTC" },
   },
   {
-    name: "realm-array-projection-suite",
-    args: ["--test", "tools/native-realm-array-projection.test.ts"],
-  },
-  {
     name: "devtools-fixture",
+    weight: 150,
     args: [
       "--input-type=module",
       "-e",
       'import { buildDevToolsFixture } from "./tools/devtools-fixture.ts"; buildDevToolsFixture();',
     ],
   },
+  {
+    name: "realm-array-projection-suite",
+    weight: 100,
+    args: ["--test", "tools/native-realm-array-projection.test.ts"],
+  },
 ];
+
+export interface PrebuildCliOptions {
+  readonly filter: readonly string[];
+  readonly shard?: CheckTestShard;
+}
+
+export function parsePrebuildArgs(
+  argv: readonly string[],
+  envShard?: string,
+): PrebuildCliOptions {
+  const filter: string[] = [];
+  let shardText =
+    envShard !== undefined && envShard.length > 0 ? envShard : undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--shard") {
+      const value = argv[++i];
+      if (value === undefined) {
+        throw new Error("--shard requires an INDEX/COUNT value");
+      }
+      shardText = value;
+    } else if (arg.startsWith("--shard=")) {
+      shardText = arg.slice("--shard=".length);
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown prebuild option: ${arg}`);
+    } else {
+      filter.push(arg);
+    }
+  }
+  return {
+    filter,
+    ...(shardText === undefined
+      ? {}
+      : { shard: parseCheckTestShard(shardText) }),
+  };
+}
+
+/** Partitions prebuild tasks across shards using longest-processing-time-first
+ * bin packing so every task belongs to exactly one shard. */
+export function selectPrebuildTasks(
+  tasks: readonly PrebuildTask[],
+  options: PrebuildCliOptions,
+): PrebuildTask[] {
+  const base =
+    options.filter.length === 0
+      ? [...tasks]
+      : tasks.filter((task) => options.filter.includes(task.name));
+  if (options.shard === undefined) return base;
+  const ordered = [...base].sort(
+    (a, b) =>
+      b.weight - a.weight || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+  );
+  const loads = new Array<number>(options.shard.count).fill(0);
+  const selected: PrebuildTask[] = [];
+  for (const task of ordered) {
+    let best = 0;
+    for (let i = 1; i < loads.length; i++) {
+      if (loads[i]! < loads[best]!) best = i;
+    }
+    loads[best] = loads[best]! + task.weight;
+    if (best === options.shard.index - 1) {
+      selected.push(task);
+    }
+  }
+  return selected;
+}
 
 function runTask(task: PrebuildTask): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -120,14 +199,25 @@ function runTask(task: PrebuildTask): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const filter = process.argv.slice(2);
-  const selected =
-    filter.length === 0
-      ? [...allTasks]
-      : allTasks.filter((task) => filter.includes(task.name));
+  const options = parsePrebuildArgs(
+    process.argv.slice(2),
+    process.env.TINT_PREBUILD_SHARD,
+  );
+  const selected = selectPrebuildTasks(allPrebuildTasks, options);
   if (selected.length === 0) {
-    throw new Error(
-      `No matching prebuild tasks for ${filter.join(", ")} (available: ${allTasks.map((task) => task.name).join(", ")})`,
+    if (options.filter.length > 0) {
+      throw new Error(
+        `No matching prebuild tasks for ${options.filter.join(", ")} (available: ${allPrebuildTasks.map((task) => task.name).join(", ")})`,
+      );
+    }
+    console.log(
+      `prebuild shard ${String(options.shard?.index)}/${String(options.shard?.count)} has 0 tasks (no-op)`,
+    );
+    return;
+  }
+  if (options.shard !== undefined) {
+    console.log(
+      `prebuild shard ${String(options.shard.index)}/${String(options.shard.count)}: ${selected.map((task) => task.name).join(", ")}`,
     );
   }
   // On 7 GiB hosts (e.g. macOS arm64 CI), each heavy stage1 suite peaks at
@@ -139,7 +229,7 @@ async function main(): Promise<void> {
   const smallHost = totalmem() < 10 * 1024 * 1024 * 1024;
   const cacheDir = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
   const usedLog =
-    filter.length === 0 && cacheDir
+    options.filter.length === 0 && cacheDir
       ? join(cacheDir, ".used-images.log")
       : undefined;
   if (usedLog) {
@@ -221,4 +311,6 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+if (import.meta.main) {
+  await main();
+}
