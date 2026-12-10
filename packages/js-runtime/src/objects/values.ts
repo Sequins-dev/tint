@@ -49,7 +49,7 @@ import {
   propertyAccessor,
 } from "./operations.ts";
 import { arrayElementCount, readArrayElement } from "./array-elements.ts";
-import { callObject, constructObject } from "./call.ts";
+import { callObject, callObjectCore, constructObjectCore } from "./call.ts";
 import { toObjectValue } from "./boxing.ts";
 import {
   createRuntimeError,
@@ -1701,7 +1701,14 @@ export function callGeneralValue(
   const object = viewTypeofObject(value);
   if (object === undefined)
     throw new TypeError("Called value is not a function");
-  const result = callObjectValue(value, receiver, arguments_, object);
+  // Retained typed-mode helpers must stay stateless and must not touch
+  // module-instance pending error slots.
+  const result = callObjectCore<ScriptPropertyKey, unknown>(
+    object,
+    receiver,
+    arguments_,
+    undefined,
+  );
   if (result.error !== "none")
     throw new TypeError("Called value is not a function");
   return result.value;
@@ -1714,7 +1721,7 @@ export function constructGeneralValue(
   const object = viewTypeofObject(value);
   if (object === undefined)
     throw new TypeError("Called value is not a constructor");
-  const result = constructObject<ScriptPropertyKey, unknown>(
+  const result = constructObjectCore<ScriptPropertyKey, unknown>(
     object,
     arguments_,
     { value, object },
