@@ -7,7 +7,9 @@ import {
   checkedRrtype,
   readTtlOption,
   lookupOptions,
-  resolveLookup,
+  emptyHostnameError,
+  findAddresses,
+  lookupMissing,
   checkedService,
   findService,
   getDefaultResultOrder,
@@ -43,26 +45,43 @@ function turn<T>(run: () => T): Promise<T> {
     });
   });
 }
-export async function lookup(
+export function lookup(
   hostname: string,
   options?: unknown,
-): Promise<Address | Address[] | { address: null; family: number }> {
+): Promise<Address | Address[]> {
   const host = checkedHostname(hostname);
-  const config = lookupOptions(options);
-  return turn(() => {
-    const addresses = resolveLookup(host, config);
-    if (config.all) return addresses;
-    return (
-      addresses[0] ?? { address: null, family: config.family === 6 ? 6 : 4 }
+  const config = lookupOptions(options, false);
+  return new Promise<Address | Address[]>((resolve, reject) => {
+    if (host === "") {
+      reject(emptyHostnameError());
+      return;
+    }
+    findAddresses(
+      host,
+      config.family,
+      config.hints,
+      config.order,
+      (error, addresses) => {
+        const first = addresses[0];
+        if (error !== null || first === undefined)
+          reject(error ?? lookupMissing(host));
+        else resolve(config.all ? addresses : first);
+      },
     );
   });
 }
-export async function lookupService(
-  address: string,
-  port: number,
-): Promise<Service> {
+export function lookupService(address: string, port: number): Promise<Service> {
+  if (arguments.length !== 2)
+    throw Object.assign(new TypeError("Missing address or port"), {
+      code: "ERR_MISSING_ARGS",
+    });
   const number = checkedService(address, port);
-  return turn(() => findService(address, number));
+  return new Promise<Service>((resolve, reject) => {
+    findService(address, number, false, (error, service) => {
+      if (error !== null) reject(error);
+      else resolve(service);
+    });
+  });
 }
 function wire(operation: string, host: string): Promise<never> {
   const name = checkedWireHostname(host);

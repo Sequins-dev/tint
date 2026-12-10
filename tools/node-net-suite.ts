@@ -2305,9 +2305,135 @@ export async function run(): Promise<number> {
 }
 `;
 
+export const dnsLookupAsyncSource = `
+import { ADDRCONFIG, V4MAPPED, lookup, lookupService } from "node:dns";
+import { connect } from "node:net";
+import { createSocket } from "node:dgram";
+import { once } from "node:events";
+import { nextTick, versions } from "node:process";
+import { lookup as lookupAsync, lookupService as lookupServiceAsync } from "node:dns/promises";
+
+export async function run(): Promise<number> {
+  // A lookup that blocks the loop thread finishes before any timer or
+  // immediate can observe it pending.
+  let pending = 0;
+  let ticksWhilePending = 0;
+  const interval = setInterval(() => { if (pending > 0) ticksWhilePending++; }, 1);
+  try {
+    let pendingAtImmediate = 0;
+    for (let round = 0; round < 40 && ticksWhilePending === 0; round++) {
+      const lookups: Promise<unknown>[] = [];
+      for (let i = 0; i < 50; i++) {
+        pending++;
+        lookups.push(lookupAsync("localhost", { family: 4, all: true }).then((addresses) => {
+          pending--;
+          if (addresses[0]?.address !== "127.0.0.1") throw new Error("missing loopback address");
+        }));
+      }
+      if (round === 0) {
+        pendingAtImmediate = await new Promise<number>((resolve) => {
+          setImmediate(() => resolve(pending));
+        });
+      }
+      await Promise.all(lookups);
+    }
+    console.log("dns pending at immediate=" + (pendingAtImmediate > 0) + " timer ran while pending=" + (ticksWhilePending > 0));
+    if (pendingAtImmediate === 0 || ticksWhilePending === 0) return 11;
+    for (const options of [{ order: "ipv4first" }, { order: "ipv6first", verbatim: false }]) {
+      const addresses = await lookupAsync("localhost", { all: true, ...options });
+      if (addresses.some((entry) => entry.family === 4) && addresses.some((entry) => entry.family === 6)) {
+        if (addresses[0].family !== (options.order === "ipv4first" ? 4 : 6)) return 9;
+      }
+    }
+    const ordering: string[] = [];
+    const literal = new Promise<number>((resolve, reject) => {
+      lookup("::1", { family: "IPv4" }, (error, _address, family) => {
+        ordering.push("callback");
+        if (error) reject(error);
+        else resolve(family);
+      });
+    });
+    const literalPromise = lookupAsync("127.0.0.1", { family: 6 }).then((result) => {
+      ordering.push("promise");
+      return result.family;
+    });
+    nextTick(() => ordering.push("tick"));
+    queueMicrotask(() => ordering.push("microtask"));
+    if ((await literal) !== 6 || (await literalPromise) !== 4) return 10;
+    await new Promise((resolve) => setImmediate(resolve));
+    if (ordering.indexOf("promise") > ordering.indexOf("microtask") ||
+        ordering.indexOf("callback") > ordering.indexOf("tick")) return 12;
+
+    const hinted = await lookupAsync("localhost", { family: 4, hints: ADDRCONFIG | V4MAPPED });
+    if (hinted.address !== "127.0.0.1") return 13;
+    try {
+      lookupAsync("localhost", { family: "IPv4" });
+      return 14;
+    } catch (error) {
+      if (error.code !== "ERR_INVALID_ARG_VALUE") return 15;
+    }
+    // Node 26 rejects NUL and empty hostnames up front; the Node 24 reference
+    // host still resolves them, so only Tint and Node 26+ run these checks.
+    if ("tint" in versions || Number(versions.node.split(".")[0]) >= 26) {
+      try {
+        lookup("bad" + String.fromCharCode(0) + "localhost", () => {});
+        return 16;
+      } catch (error) {
+        if (error.code !== "ERR_INVALID_ARG_VALUE") return 17;
+      }
+      try {
+        await lookupAsync("");
+        return 18;
+      } catch (error) {
+        if (error.code !== "ERR_INVALID_ARG_VALUE") return 19;
+      }
+    }
+
+    const callbackService = await new Promise<string>((resolve, reject) => {
+      lookupService("127.0.0.1", 80, (error, host, service) => {
+        if (error) reject(error);
+        else resolve(host + "/" + service);
+      });
+    });
+    const service = await lookupServiceAsync("127.0.0.1", 80);
+    if (callbackService !== service.hostname + "/" + service.service) return 20;
+    try {
+      lookupServiceAsync("127.0.0.1", 65536);
+      return 21;
+    } catch (error) {
+      if (error.code !== "ERR_SOCKET_BAD_PORT") return 22;
+    }
+
+    let socketEvents = 0;
+    const opening = connect({ port: 1, host: "localhost" });
+    const closed = once(opening, "close");
+    opening.on("lookup", () => { socketEvents++; });
+    opening.on("connect", () => { socketEvents++; });
+    opening.destroy();
+    await closed;
+    await lookupAsync("localhost");
+    if (socketEvents !== 0) return 23;
+
+    const udp = createSocket("udp4");
+    udp.bind(0, "localhost");
+    await once(udp, "listening");
+    const udpAddress = udp.address();
+    const message = once(udp, "message");
+    udp.send("looked up", udpAddress.port, "localhost");
+    const [data] = await message;
+    udp.close();
+    if (data.toString() !== "looked up") return 24;
+    return 42;
+  } finally {
+    clearInterval(interval);
+  }
+}
+`;
+
 export type NodeNetSuiteCaseName =
   | "m4p1-typed"
   | "m4p1-dns"
+  | "dns-lookup-async"
   | "m4p1-net"
   | "m4p2-http-mixed"
   | "m4p2-http-typed"
@@ -2347,6 +2473,16 @@ const netCases: readonly {
       "buffer",
       "events",
     ]),
+  },
+  {
+    name: "dns-lookup-async",
+    specifier: "./dns-lookup-async.ts",
+    id: "fixture:dns-lookup-async",
+    text: stripTypeScriptTypes(dnsLookupAsyncSource),
+    deps: [
+      ...nodeBuiltinDeps(["dns", "dns/promises", "net", "dgram", "events"]),
+      ["node:process", nodeProcessModule],
+    ],
   },
   {
     name: "m4p1-net",
