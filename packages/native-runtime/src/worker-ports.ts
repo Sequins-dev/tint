@@ -4,6 +4,7 @@ import {
   createNativeAgentMailbox,
   drainNativeAgentPackets,
   drainNativeAgentPacketsEach,
+  nativeAgentPacketHeader,
   nativeAgentPacketsQueued,
   publishNativeAgentPacket,
   releaseNativeAgentMailboxBlocks,
@@ -14,6 +15,7 @@ import {
   type NativeAgentMailbox,
   type NativeAgentPacket,
   type NativeAgentPacketEntry,
+  type NativeAgentPacketProducer,
 } from "./agent-messages.ts";
 import type { ReactorEventLoop } from "./event-loop-reactor.ts";
 import type { EventLoopHandle } from "./event-loop.ts";
@@ -57,6 +59,17 @@ export interface NativeMessagePort {
     message: (entry: NativeAgentPacketEntry) => void,
     peerClose: () => void,
   ): EventLoopHandle;
+  /** True while this endpoint is owned (neither closed nor transferred). Does
+   * not materialize OS resources for same-isolate channels. */
+  isOpen(): boolean;
+  /** Non-zero channel identity while owned (negative for unmaterialized local
+   * channels, positive shared pair base once materialized); 0 once closed or
+   * transferred. Does not materialize OS resources. */
+  channelId(): number;
+  /** Registers a passive peer-close callback for an unwatched port so closing
+   * the remote end can release OS resources without waiting for an explicit
+   * second close. Replaced automatically if `watch()` is called. */
+  observePeerClose(peerClose: () => void): void;
   inspect(): NativeMessagePortGrant | undefined;
   transfer(): NativeMessagePortGrant;
   close(): void;
@@ -69,6 +82,8 @@ export interface NativeMessagePorts {
   create(): NativeMessagePortPair;
   adopt(grant: NativeMessagePortGrant): NativeMessagePort;
   discard(grant: NativeMessagePortGrant): void;
+  /** Releases the isolate-local packet pool if one was allocated. */
+  close(): void;
 }
 
 const PAGE = 16384;
@@ -90,6 +105,21 @@ const OWNED = 1;
 const IN_FLIGHT = 2;
 const CLOSED = 3;
 const INTERRUPTED = -4;
+
+interface PeerCloseObserver {
+  readonly onClose: () => void;
+}
+interface LocalWatch {
+  readonly message: (entry: NativeAgentPacketEntry) => void;
+  readonly peerClose: () => void;
+  readonly handle: EventLoopHandle;
+  active: boolean;
+  referenced: boolean;
+  loopRef: EventLoopHandle | undefined;
+  sharedHandle: EventLoopHandle | undefined;
+  schedule(): void;
+  upgrade(target: NativeMessagePort): void;
+}
 
 /** The pair lock protects endpoint state, publication and fd lifetime.
  * Packet preparation, decoding, callbacks and disposal run outside it. */
@@ -360,6 +390,15 @@ export function createNativeMessagePorts(
     }
     let owned = true;
     let watch: EventLoopHandle | undefined;
+    let passiveSource: EventLoopHandle | undefined;
+    let passivePeerClose: PeerCloseObserver | undefined;
+    function stopPassive(): void {
+      if (passiveSource !== undefined) {
+        passiveSource.close();
+        passiveSource = undefined;
+      }
+      passivePeerClose = undefined;
+    }
     // Small packets for the peer share segments of the peer's mailbox.
     const producer = createNativeAgentPacketProducer(
       memory,
@@ -478,12 +517,70 @@ export function createNativeMessagePorts(
         if (!owned) return undefined;
         if (watch !== undefined)
           throw new Error("message port is already watched");
-        return next();
+        const entry = next();
+        if (entry === undefined && read(pair, peer + STATE) === CLOSED) {
+          const observer = passivePeerClose;
+          if (observer !== undefined) {
+            stopPassive();
+            observer.onClose();
+          }
+        }
+        return entry;
+      },
+      isOpen: (): boolean => owned,
+      channelId: (): number => (owned ? grant.base : 0),
+      observePeerClose: (peerClose): void => {
+        if (!owned || watch !== undefined) return;
+        stopPassive();
+        const observer: PeerCloseObserver = { onClose: peerClose };
+        passivePeerClose = observer;
+        if (
+          read(pair, peer + STATE) === CLOSED &&
+          cursor === pending.length &&
+          !nativeAgentPacketsQueued(memory, incoming.registry, scratch)
+        ) {
+          reactor.loop.enqueueClose((): void => {
+            if (
+              owned &&
+              watch === undefined &&
+              passivePeerClose === observer &&
+              cursor === pending.length &&
+              !nativeAgentPacketsQueued(memory, incoming.registry, scratch)
+            ) {
+              stopPassive();
+              observer.onClose();
+            }
+          });
+          return;
+        }
+        passiveSource = reactor
+          .watchReadable(input, (): void => {
+            let status = threads.read(input, notifications);
+            while (status === INTERRUPTED)
+              status = threads.read(input, notifications);
+            if (status <= 0 && status !== threads.wouldBlock)
+              throw new Error("message port read failed: " + String(status));
+            if (!owned || watch !== undefined) {
+              stopPassive();
+              return;
+            }
+            if (
+              read(pair, peer + STATE) === CLOSED &&
+              cursor === pending.length &&
+              !nativeAgentPacketsQueued(memory, incoming.registry, scratch)
+            ) {
+              const current = passivePeerClose;
+              stopPassive();
+              if (current !== undefined) current.onClose();
+            }
+          })
+          .unref();
       },
       watch: (message, peerClose): EventLoopHandle => {
         if (!owned) throw new Error("message port is closed");
         if (watch !== undefined)
           throw new Error("message port is already watched");
+        stopPassive();
         let scheduled = false;
         let active = true;
         // Whether this port delivered since the loop last went idle.
@@ -597,6 +694,7 @@ export function createNativeMessagePorts(
           side: grant.side,
           generation: grant.generation + 1,
         };
+        stopPassive();
         watch?.close();
         requeue();
         producer.close();
@@ -614,6 +712,7 @@ export function createNativeMessagePorts(
       close: (): void => {
         if (!owned) return;
         owned = false;
+        stopPassive();
         try {
           watch?.close();
         } finally {
@@ -656,36 +755,584 @@ export function createNativeMessagePorts(
     threads.close(pipe.input);
     threads.close(pipe.output);
   }
-  return {
-    create: (): NativeMessagePortPair => {
-      const base = memory.mapMemory(PAGE);
-      if (base <= 0) throw new Error("message port allocation failed");
-      const pair = registry(base);
-      let first: NativeAgentMailbox | undefined;
-      let second: NativeAgentMailbox | undefined;
-      let readFirst: WorkerControlPipe | undefined;
-      let readSecond: WorkerControlPipe | undefined;
-      try {
-        first = allocateMailbox(base);
-        second = allocateMailbox(base);
-        readFirst = threads.controlPipe();
-        readSecond = threads.controlPipe();
-        write(pair, REMAINING, 2);
-        initialize(pair, first.registry.base, readFirst, 0);
-        initialize(pair, second.registry.base, readSecond, 1);
-        return {
-          first: port({ base, side: 0, generation: 1 }),
-          second: port({ base, side: 1, generation: 1 }),
-        };
-      } catch (error) {
-        closePipe(readFirst);
-        closePipe(readSecond);
-        if (first !== undefined) releaseMemory(first.registry.base);
-        if (second !== undefined) releaseMemory(second.registry.base);
-        releaseMemory(base);
-        throw error;
+  function createSharedPair(): NativeMessagePortPair {
+    const base = memory.mapMemory(PAGE);
+    if (base <= 0) throw new Error("message port allocation failed");
+    const pair = registry(base);
+    let first: NativeAgentMailbox | undefined;
+    let second: NativeAgentMailbox | undefined;
+    let readFirst: WorkerControlPipe | undefined;
+    let readSecond: WorkerControlPipe | undefined;
+    try {
+      first = allocateMailbox(base);
+      second = allocateMailbox(base);
+      readFirst = threads.controlPipe();
+      readSecond = threads.controlPipe();
+      write(pair, REMAINING, 2);
+      initialize(pair, first.registry.base, readFirst, 0);
+      initialize(pair, second.registry.base, readSecond, 1);
+      return {
+        first: port({ base, side: 0, generation: 1 }),
+        second: port({ base, side: 1, generation: 1 }),
+      };
+    } catch (error) {
+      closePipe(readFirst);
+      closePipe(readSecond);
+      if (first !== undefined) releaseMemory(first.registry.base);
+      if (second !== undefined) releaseMemory(second.registry.base);
+      releaseMemory(base);
+      throw error;
+    }
+  }
+  let localMailbox: NativeAgentMailbox | undefined;
+  let localProducer: NativeAgentPacketProducer | undefined;
+  let nextLocalChannelId: number = -1;
+  function ensureLocalProducer(): NativeAgentPacketProducer {
+    const existing = localProducer;
+    if (existing !== undefined) return existing;
+    const mb = allocateMailbox(1);
+    localMailbox = mb;
+    const prod = createNativeAgentPacketProducer(memory, parking, mb.registry);
+    localProducer = prod;
+    return prod;
+  }
+  function releaseLocalPacket(packet: NativeAgentPacket): void {
+    const prod = localProducer;
+    if (prod !== undefined) prod.release(packet);
+    else releaseDetachedPacket(packet);
+  }
+  function disposeLocalEntry(entry: NativeAgentPacketEntry): void {
+    try {
+      disposePacket(entry);
+    } catch (error) {
+      if (typeof error !== "function" && !(isAbort?.() === true)) throw error;
+    } finally {
+      releaseLocalPacket(entry.packet);
+    }
+  }
+  function copyPacketPayload(
+    source: NativeAgentPacket,
+    destination: NativeAgentPacket,
+    used: number,
+  ): void {
+    let offset: number = nativeAgentPacketHeader;
+    const end = nativeAgentPacketHeader + used;
+    const wordEnd = nativeAgentPacketHeader + Math.floor(used / 4) * 4;
+    while (offset < wordEnd) {
+      const word = memory.readSharedUnsigned(
+        source.base,
+        source.byteLength,
+        offset,
+        4,
+        0,
+      );
+      if (
+        memory.writeSharedUnsigned(
+          destination.base,
+          destination.byteLength,
+          offset,
+          4,
+          word,
+          0,
+        ) !== 0
+      )
+        throw "NATIVE_MESSAGE_PORT_MIGRATE";
+      offset += 4;
+    }
+    while (offset < end) {
+      const byte = memory.readSharedUnsigned(
+        source.base,
+        source.byteLength,
+        offset,
+        1,
+        0,
+      );
+      if (
+        memory.writeSharedUnsigned(
+          destination.base,
+          destination.byteLength,
+          offset,
+          1,
+          byte,
+          0,
+        ) !== 0
+      )
+        throw "NATIVE_MESSAGE_PORT_MIGRATE";
+      offset++;
+    }
+  }
+  function createLocalPair(): NativeMessagePortPair {
+    const localId = nextLocalChannelId--;
+    let shared: NativeMessagePortPair | undefined;
+    let owned0: boolean = true;
+    let owned1: boolean = true;
+    let closed0: boolean = false;
+    let closed1: boolean = false;
+    let queue0: NativeAgentPacketEntry[] | undefined;
+    let queue1: NativeAgentPacketEntry[] | undefined;
+    let cursor0: number = 0;
+    let cursor1: number = 0;
+    let watch0: LocalWatch | undefined;
+    let watch1: LocalWatch | undefined;
+    let passive0: PeerCloseObserver | undefined;
+    let passive1: PeerCloseObserver | undefined;
+    let pendingLocalBase: number = 0;
+    let extraLocalBases: Set<number> | undefined;
+    function recordLocalBase(base: number): void {
+      if (pendingLocalBase === 0) pendingLocalBase = base;
+      else {
+        const existing = extraLocalBases;
+        if (existing === undefined) {
+          const created = new Set<number>();
+          created.add(base);
+          extraLocalBases = created;
+        } else existing.add(base);
       }
-    },
+    }
+    function takeLocalBase(base: number): boolean {
+      if (pendingLocalBase === base) {
+        pendingLocalBase = 0;
+        return true;
+      }
+      const extra = extraLocalBases;
+      if (extra !== undefined && extra.delete(base)) return true;
+      return false;
+    }
+    function hasLocalBase(base: number): boolean {
+      if (pendingLocalBase === base) return true;
+      const extra = extraLocalBases;
+      return extra !== undefined && extra.has(base);
+    }
+    function sharedSide(side: number): NativeMessagePort {
+      const pair = shared;
+      if (pair === undefined) throw "NATIVE_MESSAGE_PORT_UNMATERIALIZED";
+      return side === 0 ? pair.first : pair.second;
+    }
+    function isSideOwned(side: number): boolean {
+      return side === 0 ? owned0 : owned1;
+    }
+    function setSideOwned(side: number, value: boolean): void {
+      if (side === 0) owned0 = value;
+      else owned1 = value;
+    }
+    function isSideClosed(side: number): boolean {
+      return side === 0 ? closed0 : closed1;
+    }
+    function setSideClosed(side: number, value: boolean): void {
+      if (side === 0) closed0 = value;
+      else closed1 = value;
+    }
+    function getWatch(side: number): LocalWatch | undefined {
+      return side === 0 ? watch0 : watch1;
+    }
+    function setWatch(side: number, value: LocalWatch | undefined): void {
+      if (side === 0) watch0 = value;
+      else watch1 = value;
+    }
+    function getPassive(side: number): PeerCloseObserver | undefined {
+      return side === 0 ? passive0 : passive1;
+    }
+    function setPassive(
+      side: number,
+      value: PeerCloseObserver | undefined,
+    ): void {
+      if (side === 0) passive0 = value;
+      else passive1 = value;
+    }
+    function hasQueued(side: number): boolean {
+      if (side === 0) {
+        const q0 = queue0;
+        return q0 !== undefined && cursor0 < q0.length;
+      }
+      const q1 = queue1;
+      return q1 !== undefined && cursor1 < q1.length;
+    }
+    function enqueueFor(
+      recipientSide: number,
+      entry: NativeAgentPacketEntry,
+    ): void {
+      if (recipientSide === 0) {
+        const q0 = queue0;
+        if (q0 === undefined) {
+          const created: NativeAgentPacketEntry[] = [entry];
+          queue0 = created;
+        } else q0.push(entry);
+      } else {
+        const q1 = queue1;
+        if (q1 === undefined) {
+          const created: NativeAgentPacketEntry[] = [entry];
+          queue1 = created;
+        } else q1.push(entry);
+      }
+    }
+    function shiftFrom(side: number): NativeAgentPacketEntry | undefined {
+      if (side === 0) {
+        const q0 = queue0;
+        if (q0 === undefined || cursor0 >= q0.length) return undefined;
+        const entry = q0[cursor0];
+        cursor0++;
+        if (cursor0 === q0.length) {
+          q0.length = 0;
+          cursor0 = 0;
+        }
+        return entry;
+      }
+      const q1 = queue1;
+      if (q1 === undefined || cursor1 >= q1.length) return undefined;
+      const entry = q1[cursor1];
+      cursor1++;
+      if (cursor1 === q1.length) {
+        q1.length = 0;
+        cursor1 = 0;
+      }
+      return entry;
+    }
+    function migrateQueue(
+      sender: NativeMessagePort,
+      queue: NativeAgentPacketEntry[] | undefined,
+      start: number,
+    ): void {
+      if (queue === undefined) return;
+      for (let i = start; i < queue.length; i++) {
+        const entry = queue[i];
+        if (entry === undefined) continue;
+        const copied = sender.allocate(entry.used);
+        copyPacketPayload(entry.packet, copied, entry.used);
+        if (!sender.send(copied, entry.used)) sender.release(copied);
+        releaseLocalPacket(entry.packet);
+      }
+      queue.length = 0;
+    }
+    function upgradeWatch(
+      side: number,
+      target: NativeMessagePort,
+      localWatch: LocalWatch | undefined,
+      passive: PeerCloseObserver | undefined,
+    ): void {
+      if (localWatch !== undefined && localWatch.active) {
+        localWatch.upgrade(target);
+      } else if (passive !== undefined) {
+        setPassive(side, undefined);
+        target.observePeerClose(passive.onClose);
+      }
+    }
+    function materialize(): NativeMessagePortPair {
+      const existing = shared;
+      if (existing !== undefined) return existing;
+      const pair = createSharedPair();
+      shared = pair;
+      const start0 = cursor0;
+      const start1 = cursor1;
+      cursor0 = 0;
+      cursor1 = 0;
+      migrateQueue(pair.first, queue1, start1);
+      migrateQueue(pair.second, queue0, start0);
+      if (closed0) pair.first.close();
+      if (closed1) pair.second.close();
+      if (!closed0 && owned0) upgradeWatch(0, pair.first, watch0, passive0);
+      if (!closed1 && owned1) upgradeWatch(1, pair.second, watch1, passive1);
+      return pair;
+    }
+    function makeLocalPort(side: number): NativeMessagePort {
+      const peerSide = 1 - side;
+      return {
+        allocate: (payload): NativeAgentPacket => {
+          if (shared !== undefined) return sharedSide(side).allocate(payload);
+          if (!isSideOwned(side)) throw new Error("message port is closed");
+          const packet = ensureLocalProducer().allocate(payload);
+          if (packet === undefined)
+            throw new Error("message port packet allocation failed");
+          recordLocalBase(packet.base);
+          return packet;
+        },
+        release: (packet): void => {
+          if (takeLocalBase(packet.base)) {
+            releaseLocalPacket(packet);
+            return;
+          }
+          if (shared !== undefined) {
+            sharedSide(side).release(packet);
+            return;
+          }
+          releaseLocalPacket(packet);
+        },
+        send: (packet, used, commit): boolean => {
+          if (shared !== undefined) {
+            if (hasLocalBase(packet.base)) {
+              const target = sharedSide(side);
+              if (!target.isOpen()) return false;
+              const copied = target.allocate(used);
+              copyPacketPayload(packet, copied, used);
+              const sent = target.send(copied, used, commit);
+              if (!sent) target.release(copied);
+              else {
+                takeLocalBase(packet.base);
+                releaseLocalPacket(packet);
+              }
+              return sent;
+            }
+            return sharedSide(side).send(packet, used, commit);
+          }
+          if (!isSideOwned(side)) return false;
+          if (commit !== undefined) commit();
+          if (shared !== undefined) {
+            const target = sharedSide(side);
+            if (!target.isOpen()) return false;
+            const copied = target.allocate(used);
+            copyPacketPayload(packet, copied, used);
+            const sent = target.send(copied, used);
+            if (!sent) target.release(copied);
+            else {
+              takeLocalBase(packet.base);
+              releaseLocalPacket(packet);
+            }
+            return sent;
+          }
+          if (!isSideOwned(side) || isSideClosed(peerSide)) return false;
+          takeLocalBase(packet.base);
+          enqueueFor(peerSide, { packet, used });
+          const peerWatch = getWatch(peerSide);
+          if (peerWatch !== undefined && peerWatch.active) peerWatch.schedule();
+          return true;
+        },
+        take: (): NativeAgentPacketEntry | undefined => {
+          if (shared !== undefined) return sharedSide(side).take();
+          if (!isSideOwned(side)) return undefined;
+          if (getWatch(side) !== undefined)
+            throw new Error("message port is already watched");
+          const entry = shiftFrom(side);
+          if (entry === undefined && isSideClosed(peerSide)) {
+            const observer = getPassive(side);
+            if (observer !== undefined) {
+              setPassive(side, undefined);
+              observer.onClose();
+            }
+          }
+          return entry;
+        },
+        isOpen: (): boolean =>
+          shared !== undefined ? sharedSide(side).isOpen() : isSideOwned(side),
+        channelId: (): number => {
+          if (shared !== undefined) return sharedSide(side).channelId();
+          return isSideOwned(side) ? localId : 0;
+        },
+        observePeerClose: (peerClose): void => {
+          if (shared !== undefined) {
+            sharedSide(side).observePeerClose(peerClose);
+            return;
+          }
+          if (!isSideOwned(side) || getWatch(side) !== undefined) return;
+          setPassive(side, { onClose: peerClose });
+          if (isSideClosed(peerSide) && !hasQueued(side)) {
+            setPassive(side, undefined);
+            peerClose();
+          }
+        },
+        watch: (message, peerClose): EventLoopHandle => {
+          if (shared !== undefined)
+            return sharedSide(side).watch(message, peerClose);
+          if (!isSideOwned(side)) throw new Error("message port is closed");
+          if (getWatch(side) !== undefined)
+            throw new Error("message port is already watched");
+          setPassive(side, undefined);
+          let scheduled: boolean = false;
+          let active: boolean = true;
+          let referenced: boolean = true;
+          let loopRef: EventLoopHandle | undefined = reactor.loop.retain();
+          let sharedHandle: EventLoopHandle | undefined;
+          let watchEntry: LocalWatch | undefined;
+          function stopWatch(): void {
+            if (!active) return;
+            active = false;
+            const sh = sharedHandle;
+            if (sh !== undefined) {
+              sh.close();
+              sharedHandle = undefined;
+            }
+            const ref = loopRef;
+            if (ref !== undefined) {
+              ref.close();
+              loopRef = undefined;
+            }
+            if (watchEntry !== undefined && getWatch(side) === watchEntry)
+              setWatch(side, undefined);
+          }
+          const deliver = (): void => {
+            scheduled = false;
+            if (!active || shared !== undefined || !isSideOwned(side)) return;
+            let delivered = 0;
+            try {
+              for (;;) {
+                const entry = shiftFrom(side);
+                if (entry === undefined) {
+                  if (shared !== undefined || !isSideOwned(side)) return;
+                  if (isSideClosed(peerSide)) {
+                    stopWatch();
+                    peerClose();
+                  }
+                  return;
+                }
+                message(entry);
+                if (!active || shared !== undefined || !isSideOwned(side))
+                  return;
+                if (++delivered === deliveriesPerTask) {
+                  schedule();
+                  return;
+                }
+                reactor.loop.checkpointWithin();
+                if (!active || shared !== undefined) return;
+              }
+            } catch (error) {
+              if (typeof error !== "function" && !(isAbort?.() === true))
+                schedule();
+              throw error;
+            }
+          };
+          function schedule(): void {
+            if (!active || scheduled || shared !== undefined) return;
+            scheduled = true;
+            reactor.loop.enqueueIO(deliver);
+          }
+          const handle: EventLoopHandle = {
+            kind: "handle",
+            ref: (): EventLoopHandle => {
+              if (!active) return handle;
+              referenced = true;
+              if (watchEntry !== undefined) watchEntry.referenced = true;
+              const sh = sharedHandle;
+              if (sh !== undefined) {
+                sh.ref();
+                return handle;
+              }
+              if (loopRef === undefined) loopRef = reactor.loop.retain();
+              return handle;
+            },
+            unref: (): EventLoopHandle => {
+              if (!active) return handle;
+              referenced = false;
+              if (watchEntry !== undefined) watchEntry.referenced = false;
+              const sh = sharedHandle;
+              if (sh !== undefined) {
+                sh.unref();
+                return handle;
+              }
+              const ref = loopRef;
+              if (ref !== undefined) {
+                ref.close();
+                loopRef = undefined;
+              }
+              return handle;
+            },
+            hasRef: (): boolean => {
+              if (!active) return false;
+              const sh = sharedHandle;
+              if (sh !== undefined) return sh.hasRef();
+              return referenced;
+            },
+            close: stopWatch,
+          };
+          const createdWatch: LocalWatch = {
+            message,
+            peerClose,
+            handle,
+            active: true,
+            referenced: true,
+            loopRef: undefined,
+            sharedHandle: undefined,
+            schedule,
+            upgrade: (target: NativeMessagePort): void => {
+              if (!active) return;
+              const ref = loopRef;
+              if (ref !== undefined) {
+                ref.close();
+                loopRef = undefined;
+              }
+              const real = target.watch(message, peerClose);
+              if (referenced) real.ref();
+              else real.unref();
+              sharedHandle = real;
+              setWatch(side, undefined);
+            },
+          };
+          watchEntry = createdWatch;
+          setWatch(side, createdWatch);
+          if (hasQueued(side) || isSideClosed(peerSide)) schedule();
+          return handle;
+        },
+        inspect: (): NativeMessagePortGrant | undefined => {
+          if (shared !== undefined) return sharedSide(side).inspect();
+          if (!isSideOwned(side)) return undefined;
+          return (
+            side === 0 ? materialize().first : materialize().second
+          ).inspect();
+        },
+        transfer: (): NativeMessagePortGrant => {
+          if (shared !== undefined) return sharedSide(side).transfer();
+          if (!isSideOwned(side)) throw new Error("message port is closed");
+          const real = side === 0 ? materialize().first : materialize().second;
+          setSideOwned(side, false);
+          return real.transfer();
+        },
+        close: (): void => {
+          if (shared !== undefined) {
+            sharedSide(side).close();
+            return;
+          }
+          if (!isSideOwned(side)) return;
+          setSideOwned(side, false);
+          setSideClosed(side, true);
+          setPassive(side, undefined);
+          const ownWatch = getWatch(side);
+          if (ownWatch !== undefined) ownWatch.handle.close();
+          const q0 = queue0;
+          const q1 = queue1;
+          if (side === 0 && q0 !== undefined) {
+            const start = cursor0;
+            cursor0 = q0.length;
+            try {
+              for (let i = start; i < q0.length; i++) {
+                const entry = q0[i];
+                if (entry !== undefined) disposeLocalEntry(entry);
+              }
+            } finally {
+              q0.length = 0;
+              cursor0 = 0;
+            }
+          } else if (side === 1 && q1 !== undefined) {
+            const start = cursor1;
+            cursor1 = q1.length;
+            try {
+              for (let i = start; i < q1.length; i++) {
+                const entry = q1[i];
+                if (entry !== undefined) disposeLocalEntry(entry);
+              }
+            } finally {
+              q1.length = 0;
+              cursor1 = 0;
+            }
+          }
+          if (isSideOwned(peerSide)) {
+            const peerWatch = getWatch(peerSide);
+            if (peerWatch !== undefined && peerWatch.active)
+              peerWatch.schedule();
+            else if (!hasQueued(peerSide)) {
+              const peerObserver = getPassive(peerSide);
+              if (peerObserver !== undefined) {
+                setPassive(peerSide, undefined);
+                peerObserver.onClose();
+              }
+            }
+          }
+        },
+      };
+    }
+    return {
+      first: makeLocalPort(0),
+      second: makeLocalPort(1),
+    };
+  }
+  return {
+    create: createLocalPair,
     adopt: (grant): NativeMessagePort => {
       const pair = registry(grant.base);
       const local = endpoint(grant.side);
@@ -709,6 +1356,19 @@ export function createNativeMessagePorts(
         0,
         pair,
       );
+    },
+    close: (): void => {
+      const prod = localProducer;
+      if (prod !== undefined) {
+        prod.close();
+        localProducer = undefined;
+      }
+      const mb = localMailbox;
+      if (mb !== undefined) {
+        const base = mb.registry.base;
+        localMailbox = undefined;
+        releaseMailbox(base);
+      }
     },
   };
 }
