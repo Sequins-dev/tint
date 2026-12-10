@@ -212,6 +212,10 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
     sharedBlockAt: (address: number): number => blocks.handleAt(address),
     packets: nativePacketMemory(),
     strings: createNativeSharedStrings(memory, engine.strings),
+    weak: {
+      create: (key: unknown): unknown => createWeakSlot(key, undefined, false),
+      key: (cell: unknown): unknown => weakSlotKey(cell),
+    },
     threadId: host.threadId,
     prepare: (filename, requested): NodeWorkerPlan => {
       const moduleId = host.lookup(filename);
@@ -265,6 +269,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
   let timeout: EventLoopHandle | undefined;
   let deadline: number = Infinity;
   function checkpointAtomicWaits(): number {
+    threads.checkpoint();
     // The common checkpoint: no wait pending and nothing to tear down.
     if (
       realm.agent.pendingAtomicWaits.length === 0 &&
