@@ -1330,7 +1330,10 @@ function lowerGeneralProgram(
       source.id === "packages/native-runtime/src/node/zlib-public.ts",
   );
   const dnsModule = "packages/native-runtime/src/node/net-host.ts";
-  const fsTurnModule = "packages/native-runtime/src/node/fs-turn.ts";
+  // Key fs off fs-promises.ts (imported by node:fs and node:fs/promises), not
+  // fs-turn.ts, because process-stdio -> descriptor-streams -> fs-sync pulls
+  // fs-turn.ts into every Node program even when node:fs is unused.
+  const fsPromisesModule = "packages/native-runtime/src/node/fs-promises.ts";
   const fsJobsModule = "packages/native-runtime/src/node/fs-syscalls.ts";
   const blockingModule = "packages/native-runtime/src/node/crypto-host.ts";
   // The resolver host is usually typed, so a general importer sees it only
@@ -1338,7 +1341,9 @@ function lowerGeneralProgram(
   const usesDns =
     request.modules.some((source) => source?.id === dnsModule) ||
     request.boundaries.some((source) => source?.id === dnsModule);
-  const usesFs = request.modules.some((source) => source?.id === fsTurnModule);
+  const usesFs = request.modules.some(
+    (source) => source?.id === fsPromisesModule,
+  );
   const blockingJobs =
     crypto !== undefined ||
     (eventLoop !== undefined &&

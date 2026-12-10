@@ -1376,7 +1376,7 @@ function buildHostedFixture(
         appIds.includes("packages/native-runtime/src/node/crypto-streams.ts") ||
         appIds.includes("packages/native-runtime/src/node/zlib-public.ts") ||
         appIds.includes("packages/native-runtime/src/node/net-host.ts") ||
-        appIds.includes("packages/native-runtime/src/node/fs-turn.ts")
+        appIds.includes("packages/native-runtime/src/node/fs-promises.ts")
       )
         usesBlockingJobs = true;
     }
