@@ -108,7 +108,8 @@ export function planBarrierElision(
         if (
           op !== undefined &&
           (op.kind === "record-slot-write" ||
-            op.kind === "reference-vector-write")
+            op.kind === "reference-vector-write" ||
+            op.kind === "property-store")
         ) {
           hasCandidate = true;
           break;
@@ -250,6 +251,13 @@ export function planBarrierElision(
           }
         } else if (op.kind === "reference-vector-write") {
           if (freshVals.has(op.vector) || nonYoungVals.has(op.value)) {
+            skipInstruction.add(op);
+          }
+        } else if (op.kind === "property-store") {
+          // Only elide the value barrier when the stored value is provably
+          // non-young; shape transitions still emit their own barrier in
+          // codegen.
+          if (nonYoungVals.has(op.value)) {
             skipInstruction.add(op);
           }
         }

@@ -16791,6 +16791,7 @@ function emitModuleForms(
             knownObjectRecord,
             knownObjectTag,
             generalEqualTags,
+            barrierElision,
             skippedCasts,
             undefinedValues,
             valueUses,

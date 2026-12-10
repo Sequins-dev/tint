@@ -968,6 +968,18 @@ interface PropertyLoadOp {
   readonly end: number;
 }
 
+interface ElementLengthOp {
+  readonly kind: "element-length";
+  readonly id: number;
+  readonly object: number;
+  readonly record: number;
+  readonly field: number;
+  readonly elementsRecord: number;
+  readonly lengthField: number;
+  readonly start: number;
+  readonly end: number;
+}
+
 interface CachedGlobal {
   readonly key: string;
   readonly template: GlobalCellOp;
@@ -991,6 +1003,7 @@ interface CachedProperty {
   readonly key: string;
   readonly template: PropertyLoadOp | undefined;
   readonly chainTemplate: GlobalChainOp | undefined;
+  readonly lengthTemplate: ElementLengthOp | undefined;
   /** Either a direct loop-invariant general slot, a cold-written general slot
    * refreshed on every in-loop store, a cached global's valSlot, a parent
    * cached property's propSlot, or `-1` for a hoisted `global-chain`. */
@@ -1004,8 +1017,22 @@ interface CachedProperty {
    * `propSlot` must be refreshed. */
   readonly storeRefreshOps: readonly Instruction[];
   readonly propKey: string | undefined;
-  readonly site: InvariantExpr;
+  readonly site: InvariantExpr | undefined;
   readonly propSlot: number;
+}
+
+interface CachedCalleeGuard {
+  readonly cp: CachedProperty;
+  readonly expectedCallee: InvariantExpr;
+  readonly expectedOptionalRef: boolean;
+  readonly matchSlot: number;
+  readonly inlinedTarget: number;
+  readonly guardEntryBlock: number;
+  readonly propLoadIndex: number;
+  readonly sideStores: readonly {
+    readonly slot: number;
+    readonly kind: "prop" | "none";
+  }[];
 }
 
 interface LoopEpochSource {
@@ -1425,13 +1452,14 @@ interface PropCountEntry {
   count: number;
   template: PropertyLoadOp | undefined;
   chainTemplate: GlobalChainOp | undefined;
+  lengthTemplate: ElementLengthOp | undefined;
   objectSlot: number;
   fromGlobal: CachedGlobal | undefined;
   fromProp: CachedProperty | undefined;
   objectWriteOps: readonly Instruction[] | undefined;
   storeRefreshOps: readonly Instruction[];
   propKey: string | undefined;
-  site: InvariantExpr;
+  site: InvariantExpr | undefined;
 }
 
 interface InitEdge {
@@ -1481,14 +1509,28 @@ export function cacheLoopProperties(
     nextValue = 0,
     nextBlock = fn.blocks.length;
   const watchedRecords = new Set<number>();
+  const calleeCacheRecords = new Set<number>();
   for (const block of fn.blocks) {
     if (block === undefined) throw "property cache block invariant";
     if (block.id >= nextBlock) nextBlock = block.id + 1;
+    const eqOperands = new Set<number>();
+    for (const op of block.instructions) {
+      if (op !== undefined && op.kind === "binary" && op.operator === "===") {
+        eqOperands.add(op.left);
+        eqOperands.add(op.right);
+      }
+    }
     for (const op of block.instructions) {
       if (op === undefined) throw "property cache instruction invariant";
       if (++visited > budget) return undefined;
       const id = instructionResult(op);
       if (id !== undefined && id >= nextValue) nextValue = id + 1;
+      if (op.kind === "record-read" && eqOperands.has(op.id)) {
+        const fType = module.records?.[op.record]?.fields[op.field]?.type;
+        if (fType === "reference" || fType === "optional-reference") {
+          calleeCacheRecords.add(op.record);
+        }
+      }
       if (op.kind === "global-cell") {
         candidates++;
         const epochBoxRecord = op.epochBoxRecord;
@@ -1511,6 +1553,9 @@ export function cacheLoopProperties(
         watchedRecords.add(op.siteRecord);
         watchedRecords.add(op.epochBoxRecord);
         watchedRecords.add(op.cellRecord);
+      } else if (op.kind === "element-length") {
+        candidates++;
+        watchedRecords.add(op.record);
       }
     }
   }
@@ -3253,7 +3298,7 @@ export function cacheLoopProperties(
   // Phase 2: Select loop-invariant property-load and global-chain candidates per loop.
   const propCounts = new Map<NaturalLoop, Map<string, PropCountEntry>>();
   const propOpTarget = new Map<
-    PropertyLoadOp | GlobalChainOp,
+    PropertyLoadOp | GlobalChainOp | ElementLengthOp,
     { readonly loop: NaturalLoop; readonly key: string }
   >();
 
@@ -3290,6 +3335,7 @@ export function cacheLoopProperties(
               count: weight,
               template: undefined,
               chainTemplate: op,
+              lengthTemplate: undefined,
               objectSlot: -1,
               fromGlobal: undefined,
               fromProp: undefined,
@@ -3468,6 +3514,7 @@ export function cacheLoopProperties(
             count: weight,
             template: op,
             chainTemplate: undefined,
+            lengthTemplate: undefined,
             objectSlot: objSlot,
             fromGlobal,
             fromProp: undefined,
@@ -3503,6 +3550,7 @@ export function cacheLoopProperties(
         key,
         template: item.template,
         chainTemplate: item.chainTemplate,
+        lengthTemplate: item.lengthTemplate,
         objectSlot: item.objectSlot,
         fromGlobal: item.fromGlobal,
         fromProp: item.fromProp,
@@ -3818,6 +3866,7 @@ export function cacheLoopProperties(
             count: 1,
             template: op,
             chainTemplate: undefined,
+            lengthTemplate: undefined,
             objectSlot: outerCp.propSlot,
             fromGlobal: undefined,
             fromProp: outerCp,
@@ -3846,6 +3895,7 @@ export function cacheLoopProperties(
           key: pair.key,
           template: pair.item.template,
           chainTemplate: undefined,
+          lengthTemplate: undefined,
           objectSlot: pair.item.objectSlot,
           fromGlobal: undefined,
           fromProp: pair.item.fromProp,
@@ -3862,8 +3912,777 @@ export function cacheLoopProperties(
     }
   }
 
+  // Phase 2c: Hoist loop-invariant `element-length` accesses whose array comes
+  // from a loop-invariant/cold-written general slot, a cached global, or an
+  // already-selected `CachedProperty` (including 1-hop chains like `this.v.elms`).
+  const recordWriteCalleeMemo = new Map<string, number>();
+  function calleeMayWriteRecord(targetId: number, recId: number): boolean {
+    const mKey = String(targetId) + ":" + String(recId);
+    const cached = recordWriteCalleeMemo.get(mKey);
+    if (cached === 1) return false;
+    if (cached === 2) return true;
+    if (cached === 0) return false;
+    const target = module.functions[targetId];
+    if (target === undefined || target.import === true) {
+      recordWriteCalleeMemo.set(mKey, 2);
+      return true;
+    }
+    recordWriteCalleeMemo.set(mKey, 0);
+    const directCallees: number[] = [];
+    for (const blk of target.blocks) {
+      if (blk === undefined) continue;
+      if (++visited > budget) {
+        effectBudgetExhausted = true;
+        recordWriteCalleeMemo.set(mKey, 2);
+        return true;
+      }
+      const term = blk.terminator;
+      if (
+        (term.kind === "record" || term.kind === "record-cell") &&
+        term.operation !== "read" &&
+        term.record === recId
+      ) {
+        recordWriteCalleeMemo.set(mKey, 2);
+        return true;
+      }
+      for (const op of blk.instructions) {
+        if (op === undefined) continue;
+        if (
+          op.kind === "call-indirect" ||
+          op.kind === "host-call" ||
+          (op.kind === "record-slot-write" && op.record === recId) ||
+          (op.kind === "c-call" && op.call.mayCallback === true)
+        ) {
+          recordWriteCalleeMemo.set(mKey, 2);
+          return true;
+        }
+        if (op.kind === "call") directCallees.push(op.target);
+      }
+    }
+    for (const c of directCallees) {
+      if (calleeMayWriteRecord(c, recId)) {
+        recordWriteCalleeMemo.set(mKey, 2);
+        return true;
+      }
+    }
+    recordWriteCalleeMemo.set(mKey, 1);
+    return false;
+  }
+  for (const loop of forest.loops) {
+    if (loop === undefined) continue;
+    const info = inspectLoop(loop);
+    if (info === undefined) continue;
+    const existingChosen = selectedProps.get(loop);
+    const propIdToCp = new Map<number, CachedProperty>();
+    if (existingChosen !== undefined) {
+      for (const id of loop.body) {
+        const b = fn.blocks[id];
+        if (b === undefined) continue;
+        for (const op of b.instructions) {
+          if (op === undefined || op.kind !== "property-load") continue;
+          const target = propOpTarget.get(op);
+          if (target !== undefined && target.loop === loop) {
+            const cp = existingChosen.get(target.key);
+            if (cp !== undefined && cp.lengthTemplate === undefined)
+              propIdToCp.set(op.id, cp);
+          }
+        }
+      }
+    }
+    function predWritesSlotFromAnyProp(
+      pred: Block,
+      slot: number,
+      depth: number = 0,
+    ): CachedProperty | undefined {
+      if (
+        depth > 3 ||
+        info === undefined ||
+        info.invalidatingBlocks.has(pred.id)
+      )
+        return undefined;
+      const pTerm = pred.terminator;
+      if (
+        pTerm.kind !== "jump" &&
+        pTerm.kind !== "branch" &&
+        pTerm.kind !== "record"
+      )
+        return undefined;
+      let curSlot = slot;
+      for (let i = pred.instructions.length - 1; i >= 0; i--) {
+        const prev = pred.instructions[i];
+        if (
+          prev === undefined ||
+          prev.kind !== "store" ||
+          prev.slot !== curSlot
+        )
+          continue;
+        const direct = propIdToCp.get(prev.value);
+        if (direct !== undefined) return direct;
+        const valDef = definitions.get(prev.value);
+        if (valDef !== undefined && valDef.kind === "load") {
+          curSlot = valDef.slot;
+          continue;
+        }
+        return undefined;
+      }
+      const preds = predecessors.get(pred.id);
+      if (preds !== undefined && preds.length === 1) {
+        const prevId = preds[0];
+        if (prevId !== undefined && loop.body.has(prevId)) {
+          const prevBlock = fn.blocks[prevId];
+          if (prevBlock !== undefined)
+            return predWritesSlotFromAnyProp(prevBlock, curSlot, depth + 1);
+        }
+      }
+      return undefined;
+    }
+    function reachingAnyCachedProp(
+      block: Block,
+      op: Instruction,
+      slot: number,
+    ): CachedProperty | undefined {
+      if (propIdToCp.size === 0 || info === undefined) return undefined;
+      let curSlot = slot;
+      let startIdx = -1;
+      for (let i = 0; i < block.instructions.length; i++) {
+        if (block.instructions[i] === op) {
+          startIdx = i - 1;
+          break;
+        }
+      }
+      if (startIdx < 0) return undefined;
+      for (let i = startIdx; i >= 0; i--) {
+        const prev = block.instructions[i];
+        if (
+          prev === undefined ||
+          prev.kind !== "store" ||
+          prev.slot !== curSlot
+        )
+          continue;
+        const direct = propIdToCp.get(prev.value);
+        if (direct !== undefined) return direct;
+        const valDef = definitions.get(prev.value);
+        if (valDef !== undefined && valDef.kind === "load") {
+          curSlot = valDef.slot;
+          continue;
+        }
+        return undefined;
+      }
+      const preds = predecessors.get(block.id);
+      if (preds !== undefined && preds.length > 0 && preds.length <= 2) {
+        let matched: CachedProperty | undefined;
+        let allMatch = true;
+        for (const pId of preds) {
+          if (pId === undefined || !loop.body.has(pId)) {
+            allMatch = false;
+            break;
+          }
+          const pBlock = fn.blocks[pId];
+          if (pBlock === undefined) {
+            allMatch = false;
+            break;
+          }
+          const found = predWritesSlotFromAnyProp(pBlock, curSlot);
+          if (found === undefined) {
+            allMatch = false;
+            break;
+          }
+          if (matched === undefined) matched = found;
+          else if (matched !== found) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch && matched !== undefined) return matched;
+      }
+      return undefined;
+    }
+    const lenCounts = new Map<string, PropCountEntry>();
+    const lenTargets: { readonly op: ElementLengthOp; readonly key: string }[] =
+      [];
+    for (const id of loop.body) {
+      const b = fn.blocks[id];
+      if (b === undefined) continue;
+      for (const op of b.instructions) {
+        if (op === undefined || op.kind !== "element-length") continue;
+        if (propOpTarget.has(op)) continue;
+        let objSlot = -1;
+        let fromGlobal: CachedGlobal | undefined = undefined;
+        let fromProp: CachedProperty | undefined = undefined;
+        let objectWriteOps: readonly Instruction[] | undefined = undefined;
+        const objDef = definitions.get(op.object);
+        if (objDef === undefined) continue;
+        const directCp = propIdToCp.get(op.object);
+        if (directCp !== undefined) {
+          fromProp = directCp;
+          objSlot = directCp.propSlot;
+          objectWriteOps = directCp.objectWriteOps;
+        } else if (
+          objDef.kind === "load" &&
+          fn.slots[objDef.slot] === "general"
+        ) {
+          const outerCp = reachingAnyCachedProp(b, op, objDef.slot);
+          if (outerCp !== undefined) {
+            fromProp = outerCp;
+            objSlot = outerCp.propSlot;
+            objectWriteOps = outerCp.objectWriteOps;
+          } else if (!info.writtenSlots.has(objDef.slot)) {
+            if (!isSlotInitAtExit(info.preheader.id, objDef.slot)) continue;
+            objSlot = objDef.slot;
+          } else {
+            const resolvedRoot = resolveInvariantGeneralSlot(
+              b,
+              op,
+              objDef.slot,
+              info,
+            );
+            if (resolvedRoot !== undefined) {
+              if (!isSlotInitAtExit(info.preheader.id, resolvedRoot)) continue;
+              objSlot = resolvedRoot;
+            } else {
+              const cg = reachingCachedGlobal(b, op, objDef.slot, loop, info);
+              const cgValSlot = cg !== undefined ? cg.valSlot : undefined;
+              if (cg !== undefined && cgValSlot !== undefined) {
+                fromGlobal = cg;
+                objSlot = cgValSlot;
+              } else {
+                continue;
+              }
+            }
+          }
+        } else {
+          continue;
+        }
+        const combinedBlockers = new Set<number>();
+        for (const blk of info.invalidatingBlocks) combinedBlockers.add(blk);
+        const storeRefreshSet = new Set<Instruction>();
+        const storeRefreshOps: Instruction[] = [];
+        for (const s of info.storeOps) {
+          let conflicts = storeConflictsWithLoad(s.key, "length");
+          let anc: CachedProperty | undefined = fromProp;
+          while (anc !== undefined && !conflicts) {
+            if (storeConflictsWithLoad(s.key, anc.propKey)) conflicts = true;
+            anc = anc.fromProp;
+          }
+          if (conflicts) {
+            combinedBlockers.add(s.blockId);
+            if (!storeRefreshSet.has(s.op)) {
+              storeRefreshSet.add(s.op);
+              storeRefreshOps.push(s.op);
+            }
+          }
+        }
+        if (objectWriteOps !== undefined) {
+          for (const wOp of objectWriteOps) {
+            for (const bId of loop.body) {
+              const blk = fn.blocks[bId];
+              if (blk !== undefined && blk.instructions.includes(wOp)) {
+                combinedBlockers.add(bId);
+                break;
+              }
+            }
+          }
+        }
+        // Check for in-loop writes to `op.elementsRecord` (e.g. inline
+        // `array.push` or a helper mutating array length) without polluting
+        // shared `watchedRecords`. Inline terminator writes reject hoisting;
+        // cold non-invalidating calls are added to `storeRefreshOps`.
+        let unsafeElementsWrite = false;
+        for (const bId of loop.body) {
+          const blk = fn.blocks[bId];
+          if (blk === undefined) continue;
+          const bTerm = blk.terminator;
+          if (
+            (bTerm.kind === "record" || bTerm.kind === "record-cell") &&
+            bTerm.operation !== "read" &&
+            bTerm.record === op.elementsRecord
+          ) {
+            if (!info.invalidatingTerminators.has(bId)) {
+              unsafeElementsWrite = true;
+              break;
+            }
+          }
+          for (const bOp of blk.instructions) {
+            if (bOp === undefined) continue;
+            if (
+              bOp.kind === "record-slot-write" &&
+              bOp.record === op.elementsRecord
+            ) {
+              combinedBlockers.add(bId);
+              if (!storeRefreshSet.has(bOp)) {
+                storeRefreshSet.add(bOp);
+                storeRefreshOps.push(bOp);
+              }
+            } else if (
+              bOp.kind === "call" &&
+              !info.invalidatingOps.has(bOp) &&
+              calleeMayWriteRecord(bOp.target, op.elementsRecord)
+            ) {
+              combinedBlockers.add(bId);
+              if (!storeRefreshSet.has(bOp)) {
+                storeRefreshSet.add(bOp);
+                storeRefreshOps.push(bOp);
+              }
+            }
+          }
+        }
+        if (unsafeElementsWrite) continue;
+        if (!hasCleanIteration(loop, combinedBlockers)) continue;
+        const key =
+          "len|" +
+          String(objSlot) +
+          "|" +
+          String(op.record) +
+          "|" +
+          String(op.field) +
+          "|" +
+          String(op.elementsRecord) +
+          "|" +
+          String(op.lengthField);
+        const existing = lenCounts.get(key);
+        if (existing === undefined) {
+          lenCounts.set(key, {
+            count: 1,
+            template: undefined,
+            chainTemplate: undefined,
+            lengthTemplate: op,
+            objectSlot: objSlot,
+            fromGlobal,
+            fromProp,
+            objectWriteOps,
+            storeRefreshOps,
+            propKey: "length",
+            site: undefined,
+          });
+        } else {
+          existing.count++;
+        }
+        lenTargets.push({ op, key });
+      }
+    }
+    if (lenCounts.size > 0) {
+      let chosen = selectedProps.get(loop);
+      if (chosen === undefined) {
+        chosen = new Map<string, CachedProperty>();
+        selectedProps.set(loop, chosen);
+      }
+      const entries: { readonly key: string; readonly item: PropCountEntry }[] =
+        [];
+      for (const [k, v] of lenCounts) entries.push({ key: k, item: v });
+      entries.sort((a, b) => b.item.count - a.item.count);
+      const remaining = maxCachedPropertiesPerLoop + 4 - chosen.size;
+      const limit = Math.max(0, Math.min(entries.length, remaining));
+      for (let i = 0; i < limit; i++) {
+        const pair = entries[i];
+        if (pair === undefined) continue;
+        const propSlot = slots.length;
+        slots.push("general");
+        chosen.set(pair.key, {
+          key: pair.key,
+          template: undefined,
+          chainTemplate: undefined,
+          lengthTemplate: pair.item.lengthTemplate,
+          objectSlot: pair.item.objectSlot,
+          fromGlobal: pair.item.fromGlobal,
+          fromProp: pair.item.fromProp,
+          objectWriteOps: pair.item.objectWriteOps,
+          storeRefreshOps: pair.item.storeRefreshOps,
+          propKey: pair.item.propKey,
+          site: undefined,
+          propSlot,
+        });
+      }
+      for (const t of lenTargets) {
+        if (chosen.has(t.key)) propOpTarget.set(t.op, { loop, key: t.key });
+      }
+    }
+  }
+
   if (selectedGlobals.size === 0 && selectedProps.size === 0)
     return { fn, visited, rewritten: 0 };
+
+  // Phase 2d: Detect loop-invariant callee-identity guards comparing a hoisted
+  // `CachedProperty` against a loop-invariant function pointer (e.g.
+  // `this.size === $fc.s0` or `this.constraintAt === $fc.s1`), and hoist the
+  // equality boolean into a preheader/latch-maintained `matchSlot`.
+  const cpCalleeGuards = new Map<CachedProperty, CachedCalleeGuard[]>();
+  const selectedCalleeGuards: CachedCalleeGuard[] = [];
+  const splitGuardBlocks = new Set<number>();
+  const slotLoadBlocks = new Map<number, Set<number>>();
+  for (const b of fn.blocks) {
+    if (b === undefined) continue;
+    for (const op of b.instructions) {
+      if (op !== undefined && op.kind === "load") {
+        let set = slotLoadBlocks.get(op.slot);
+        if (set === undefined) {
+          set = new Set<number>();
+          slotLoadBlocks.set(op.slot, set);
+        }
+        set.add(b.id);
+      }
+    }
+  }
+  function traceCalleeExpr(
+    valueId: number,
+    loop: NaturalLoop,
+    info: LoopInfo,
+  ):
+    | {
+        readonly expr: InvariantExpr;
+        readonly optionalRef: boolean;
+      }
+    | undefined {
+    const def = definitions.get(valueId);
+    if (def === undefined) return undefined;
+    if (def.kind === "record-read" && calleeCacheRecords.has(def.record)) {
+      const field = module.records?.[def.record]?.fields[def.field];
+      if (
+        field !== undefined &&
+        (field.type === "reference" || field.type === "optional-reference")
+      ) {
+        let recMutated = false;
+        for (const bId of loop.body) {
+          const blk = fn.blocks[bId];
+          if (blk === undefined) continue;
+          const bTerm = blk.terminator;
+          if (
+            (bTerm.kind === "record" || bTerm.kind === "record-cell") &&
+            bTerm.operation !== "read" &&
+            bTerm.record === def.record &&
+            !info.invalidatingTerminators.has(bId)
+          ) {
+            recMutated = true;
+            break;
+          }
+          for (const bOp of blk.instructions) {
+            if (bOp === undefined) continue;
+            if (
+              (bOp.kind === "record-slot-write" && bOp.record === def.record) ||
+              (bOp.kind === "call" &&
+                !info.invalidatingOps.has(bOp) &&
+                calleeMayWriteRecord(bOp.target, def.record))
+            ) {
+              recMutated = true;
+              break;
+            }
+          }
+          if (recMutated) break;
+        }
+        const objExpr = recMutated
+          ? undefined
+          : traceInvariant(def.object, info, true);
+        if (objExpr !== undefined) {
+          return {
+            expr: {
+              kind: "record-read",
+              object: objExpr,
+              record: def.record,
+              field: def.field,
+              fieldType: field.type,
+              proven: true,
+            },
+            optionalRef: field.type === "optional-reference",
+          };
+        }
+      }
+    }
+    const inv = traceInvariant(valueId, info, false);
+    if (inv === undefined) return undefined;
+    let t: ScalarType | undefined;
+    if (inv.kind === "slot") t = inv.type;
+    else if (inv.kind === "record-read") t = inv.fieldType;
+    if (t === "reference" || t === "optional-reference") {
+      return { expr: inv, optionalRef: t === "optional-reference" };
+    }
+    return undefined;
+  }
+  for (const [loop, chosen] of selectedProps) {
+    const info = loopInfo.get(loop);
+    if (info === undefined) continue;
+    for (const blockId of loop.body) {
+      if (splitGuardBlocks.has(blockId)) continue;
+      const startBlock = fn.blocks[blockId];
+      if (startBlock === undefined) continue;
+      for (let opIdx = 0; opIdx < startBlock.instructions.length; opIdx++) {
+        const op = startBlock.instructions[opIdx];
+        if (op === undefined || op.kind !== "property-load") continue;
+        const target = propOpTarget.get(op);
+        if (target === undefined || target.loop !== loop) continue;
+        const cp = chosen.get(target.key);
+        if (cp === undefined || cp.template === undefined) continue;
+        // Walk forward from `op` along the hit path of the callee-identity guard.
+        const propVals = new Set<number>();
+        propVals.add(op.id);
+        const propSlots = new Set<number>();
+        const noneVals = new Set<number>();
+        const noneSlots = new Set<number>();
+        const nullRefVals = new Set<number>();
+        const refVals = new Set<number>();
+        const optRefVals = new Set<number>();
+        const refSlots = new Set<number>();
+        const optRefSlots = new Set<number>();
+        const sideStores: {
+          readonly slot: number;
+          readonly kind: "prop" | "none";
+        }[] = [];
+        const tempNonGeneralStores = new Set<number>();
+        const visitedBlocks = new Set<number>();
+        let curBlock: Block = startBlock;
+        let scanStart = opIdx + 1;
+        let matched:
+          | {
+              readonly expectedCallee: InvariantExpr;
+              readonly expectedOptionalRef: boolean;
+              readonly inlinedTarget: number;
+            }
+          | undefined;
+        let ok = true;
+        for (let step = 0; step < 6 && ok && matched === undefined; step++) {
+          if (
+            visitedBlocks.has(curBlock.id) ||
+            !loop.body.has(curBlock.id) ||
+            info.invalidatingBlocks.has(curBlock.id) ||
+            curBlock.exception !== startBlock.exception
+          ) {
+            ok = false;
+            break;
+          }
+          visitedBlocks.add(curBlock.id);
+          let absTestId = -1;
+          let objTestId = -1;
+          let nonNullTestId = -1;
+          let nullTestId = -1;
+          let calleeEqId = -1;
+          let calleeEqOther = -1;
+          for (let i = scanStart; i < curBlock.instructions.length; i++) {
+            const inst = curBlock.instructions[i];
+            if (inst === undefined) {
+              ok = false;
+              break;
+            }
+            if (inst.kind === "general-none") {
+              noneVals.add(inst.id);
+            } else if (inst.kind === "reference-none") {
+              nullRefVals.add(inst.id);
+            } else if (inst.kind === "load") {
+              if (propSlots.has(inst.slot)) propVals.add(inst.id);
+              else if (noneSlots.has(inst.slot)) noneVals.add(inst.id);
+              else if (refSlots.has(inst.slot)) refVals.add(inst.id);
+              else if (optRefSlots.has(inst.slot)) optRefVals.add(inst.id);
+            } else if (inst.kind === "store") {
+              if (
+                propVals.has(inst.value) &&
+                fn.slots[inst.slot] === "general"
+              ) {
+                propSlots.add(inst.slot);
+                noneSlots.delete(inst.slot);
+                sideStores.push({ slot: inst.slot, kind: "prop" });
+              } else if (
+                noneVals.has(inst.value) &&
+                fn.slots[inst.slot] === "general"
+              ) {
+                propSlots.delete(inst.slot);
+                noneSlots.add(inst.slot);
+                sideStores.push({ slot: inst.slot, kind: "none" });
+              } else if (refVals.has(inst.value)) {
+                refSlots.add(inst.slot);
+                tempNonGeneralStores.add(inst.slot);
+              } else if (optRefVals.has(inst.value)) {
+                optRefSlots.add(inst.slot);
+                tempNonGeneralStores.add(inst.slot);
+              } else {
+                ok = false;
+                break;
+              }
+            } else if (inst.kind === "general-is") {
+              if (inst.type === "absent" && propVals.has(inst.value))
+                absTestId = inst.id;
+              else if (inst.type === "object" && propVals.has(inst.value))
+                objTestId = inst.id;
+              else {
+                ok = false;
+                break;
+              }
+            } else if (
+              inst.kind === "general-value" &&
+              inst.type === "reference" &&
+              propVals.has(inst.value)
+            ) {
+              refVals.add(inst.id);
+            } else if (
+              inst.kind === "reference-wrap" &&
+              refVals.has(inst.value)
+            ) {
+              optRefVals.add(inst.id);
+            } else if (
+              inst.kind === "reference-value" &&
+              optRefVals.has(inst.value)
+            ) {
+              refVals.add(inst.id);
+            } else if (
+              inst.kind === "closure-environment" ||
+              inst.kind === "function-environment" ||
+              inst.kind === "record-read"
+            ) {
+              // Pure invariant callee-table reads feeding `===`.
+            } else if (
+              inst.kind === "binary" &&
+              (inst.operator === "===" || inst.operator === "!==")
+            ) {
+              const lRef = refVals.has(inst.left) || optRefVals.has(inst.left);
+              const rRef =
+                refVals.has(inst.right) || optRefVals.has(inst.right);
+              const lNull = nullRefVals.has(inst.left);
+              const rNull = nullRefVals.has(inst.right);
+              if ((lRef && rNull) || (rRef && lNull)) {
+                if (inst.operator === "!==") nonNullTestId = inst.id;
+                else nullTestId = inst.id;
+              } else if (inst.operator === "===" && lRef !== rRef) {
+                calleeEqId = inst.id;
+                calleeEqOther = lRef ? inst.right : inst.left;
+              } else {
+                ok = false;
+                break;
+              }
+            } else {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) break;
+          const term = curBlock.terminator;
+          if (term.kind === "jump") {
+            const nextBlk = fn.blocks[term.target];
+            if (nextBlk === undefined) {
+              ok = false;
+              break;
+            }
+            curBlock = nextBlk;
+            scanStart = 0;
+          } else if (term.kind === "branch") {
+            if (term.condition === absTestId) {
+              const nextBlk = fn.blocks[term.alternate];
+              if (nextBlk === undefined) {
+                ok = false;
+                break;
+              }
+              curBlock = nextBlk;
+              scanStart = 0;
+            } else if (
+              term.condition === objTestId ||
+              term.condition === nonNullTestId
+            ) {
+              const nextBlk = fn.blocks[term.consequent];
+              if (nextBlk === undefined) {
+                ok = false;
+                break;
+              }
+              curBlock = nextBlk;
+              scanStart = 0;
+            } else if (term.condition === nullTestId) {
+              const nextBlk = fn.blocks[term.alternate];
+              if (nextBlk === undefined) {
+                ok = false;
+                break;
+              }
+              curBlock = nextBlk;
+              scanStart = 0;
+            } else if (term.condition === calleeEqId && calleeEqOther >= 0) {
+              const traced = traceCalleeExpr(calleeEqOther, loop, info);
+              if (
+                traced !== undefined &&
+                exprInitAtExit(info.preheader.id, traced.expr) &&
+                term.consequent !== startBlock.id &&
+                loop.body.has(term.consequent)
+              ) {
+                matched = {
+                  expectedCallee: traced.expr,
+                  expectedOptionalRef: traced.optionalRef,
+                  inlinedTarget: term.consequent,
+                };
+              } else {
+                ok = false;
+              }
+            } else {
+              ok = false;
+            }
+          } else {
+            ok = false;
+          }
+        }
+        if (matched !== undefined) {
+          // Verify no skipped temp non-general store is read on any path
+          // reachable from `inlinedTarget` (before exiting the loop).
+          let tempSafe = true;
+          if (tempNonGeneralStores.size > 0) {
+            const reachFromInlined = new Set<number>();
+            const rq: number[] = [matched.inlinedTarget];
+            reachFromInlined.add(matched.inlinedTarget);
+            for (let ri = 0; ri < rq.length; ri++) {
+              const rId = rq[ri];
+              if (rId === undefined) continue;
+              const rBlk = fn.blocks[rId];
+              if (rBlk === undefined) continue;
+              for (const sId of blockSuccessors(rBlk)) {
+                if (
+                  sId !== undefined &&
+                  !reachFromInlined.has(sId) &&
+                  !visitedBlocks.has(sId)
+                ) {
+                  reachFromInlined.add(sId);
+                  rq.push(sId);
+                }
+              }
+              const rExc = rBlk.exception;
+              if (
+                rExc !== undefined &&
+                !reachFromInlined.has(rExc.target) &&
+                !visitedBlocks.has(rExc.target)
+              ) {
+                reachFromInlined.add(rExc.target);
+                rq.push(rExc.target);
+              }
+            }
+            for (const ts of tempNonGeneralStores) {
+              const loaders = slotLoadBlocks.get(ts);
+              if (loaders !== undefined) {
+                for (const lb of loaders) {
+                  if (reachFromInlined.has(lb)) {
+                    tempSafe = false;
+                    break;
+                  }
+                }
+              }
+              if (!tempSafe) break;
+            }
+          }
+          if (tempSafe && sideStores.length <= 4) {
+            const matchSlot = slots.length;
+            slots.push("boolean");
+            const guard: CachedCalleeGuard = {
+              cp,
+              expectedCallee: matched.expectedCallee,
+              expectedOptionalRef: matched.expectedOptionalRef,
+              matchSlot,
+              inlinedTarget: matched.inlinedTarget,
+              guardEntryBlock: startBlock.id,
+              propLoadIndex: opIdx,
+              sideStores,
+            };
+            let list = cpCalleeGuards.get(cp);
+            if (list === undefined) {
+              list = [];
+              cpCalleeGuards.set(cp, list);
+            }
+            list.push(guard);
+            selectedCalleeGuards.push(guard);
+            splitGuardBlocks.add(startBlock.id);
+            break;
+          }
+        }
+      }
+    }
+  }
 
   // Collect all loops that have at least one selected cache.
   const activeLoops = new Set<NaturalLoop>();
@@ -3921,7 +4740,7 @@ export function cacheLoopProperties(
       let hasPropTemplate = false;
       if (pMap !== undefined) {
         for (const [_k, cp] of pMap) {
-          if (cp.template !== undefined) {
+          if (cp.template !== undefined || cp.lengthTemplate !== undefined) {
             hasPropTemplate = true;
             break;
           }
@@ -3976,7 +4795,11 @@ export function cacheLoopProperties(
           rewritten++;
           continue;
         }
-      } else if (op.kind === "property-load" || op.kind === "global-chain") {
+      } else if (
+        op.kind === "property-load" ||
+        op.kind === "global-chain" ||
+        op.kind === "element-length"
+      ) {
         const target = propOpTarget.get(op);
         const cp =
           target === undefined
@@ -4071,6 +4894,74 @@ export function cacheLoopProperties(
   // GlobalCell.value diamond, and property-load instructions into a sequence
   // of blocks jumping to `continuation`.
   const added: Block[] = [];
+
+  // Phase 3b: Split guarded property-load blocks to check the hoisted
+  // `matchSlot` fast path first, falling straight through to `inlinedTarget`
+  // (lower block ID) and pushing the original `slowCheckBlock` (higher block
+  // ID) out-of-line.
+  for (const guard of selectedCalleeGuards) {
+    const curBlock =
+      replaced.get(guard.guardEntryBlock) ?? fn.blocks[guard.guardEntryBlock];
+    if (curBlock === undefined) continue;
+    const headOps = curBlock.instructions.slice(0, guard.propLoadIndex);
+    const tailOps = curBlock.instructions.slice(guard.propLoadIndex);
+    for (const ss of guard.sideStores) {
+      const sv = nextValue++;
+      if (ss.kind === "prop") {
+        headOps.push(
+          {
+            kind: "load",
+            id: sv,
+            slot: guard.cp.propSlot,
+            start: 0,
+            end: 0,
+          },
+          { kind: "store", slot: ss.slot, value: sv, start: 0, end: 0 },
+        );
+      } else {
+        headOps.push(
+          { kind: "general-none", id: sv, start: 0, end: 0 },
+          { kind: "store", slot: ss.slot, value: sv, start: 0, end: 0 },
+        );
+      }
+    }
+    const matchVal = nextValue++;
+    headOps.push({
+      kind: "load",
+      id: matchVal,
+      slot: guard.matchSlot,
+      start: 0,
+      end: 0,
+    });
+    const slowBlockId = nextBlock++;
+    added.push(
+      curBlock.exception !== undefined
+        ? {
+            id: slowBlockId,
+            instructions: tailOps,
+            terminator: curBlock.terminator,
+            exception: curBlock.exception,
+          }
+        : {
+            id: slowBlockId,
+            instructions: tailOps,
+            terminator: curBlock.terminator,
+          },
+    );
+    replaced.set(guard.guardEntryBlock, {
+      ...curBlock,
+      instructions: headOps,
+      terminator: {
+        kind: "branch",
+        condition: matchVal,
+        consequent: guard.inlinedTarget,
+        alternate: slowBlockId,
+        start: 0,
+        end: 0,
+      },
+    });
+    rewritten++;
+  }
 
   function recordReadDirectlyProven(
     expr: InvariantExpr & { readonly kind: "record-read" },
@@ -4376,12 +5267,40 @@ export function cacheLoopProperties(
       }
     }
 
-    // Refresh root cached properties before 1-hop chained properties so
-    // `outer.propSlot` is populated before any chained `inner` probes it.
-    for (let pass = 0; pass < 2; pass++) {
+    // Refresh root cached properties before 1-hop chained properties, and
+    // hoisted `element-length` caches last so parent `propSlot`s are populated.
+    for (let pass = 0; pass < 3; pass++) {
       for (const cp of props) {
         if (cp === undefined) continue;
-        if ((cp.fromProp !== undefined) !== (pass === 1)) continue;
+        const cpPass =
+          cp.lengthTemplate !== undefined
+            ? 2
+            : cp.fromProp !== undefined
+              ? 1
+              : 0;
+        if (cpPass !== pass) continue;
+        const lenTpl = cp.lengthTemplate;
+        if (lenTpl !== undefined) {
+          const obj = nextValue++;
+          const len = nextValue++;
+          curOps.push(
+            { kind: "load", id: obj, slot: cp.objectSlot, start: 0, end: 0 },
+            {
+              kind: "element-length",
+              id: len,
+              object: obj,
+              record: lenTpl.record,
+              field: lenTpl.field,
+              elementsRecord: lenTpl.elementsRecord,
+              lengthField: lenTpl.lengthField,
+              start: 0,
+              end: 0,
+            },
+            { kind: "store", slot: cp.propSlot, value: len, start: 0, end: 0 },
+          );
+          continue;
+        }
+        if (cp.site === undefined) continue;
         const site = emitChainExpr(cp.site);
         const chainTpl = cp.chainTemplate;
         if (chainTpl !== undefined) {
@@ -4453,6 +5372,109 @@ export function cacheLoopProperties(
           start: 0,
           end: 0,
         });
+        const guards = cpCalleeGuards.get(cp);
+        if (guards !== undefined) {
+          for (const g of guards) {
+            const pCheck = nextValue++;
+            const isObj = nextValue++;
+            curOps.push(
+              { kind: "load", id: pCheck, slot: cp.propSlot, start: 0, end: 0 },
+              {
+                kind: "general-is",
+                id: isObj,
+                value: pCheck,
+                type: "object",
+                start: 0,
+                end: 0,
+              },
+            );
+            const cmpId = nextBlock++;
+            const falseId = nextBlock++;
+            const joinId = nextBlock++;
+            flush({
+              kind: "branch",
+              condition: isObj,
+              consequent: cmpId,
+              alternate: falseId,
+              start: 0,
+              end: 0,
+            });
+            // Emit expectedCallee inside `cmpId` first (it may split blocks if
+            // a checked `record` read terminator is needed), then load
+            // `cp.propSlot`, unwrap its reference, and compare `===`.
+            curId = cmpId;
+            curOps = [];
+            const expVal = emitChainExpr(g.expectedCallee);
+            const pVal = nextValue++;
+            const refVal = nextValue++;
+            curOps.push(
+              { kind: "load", id: pVal, slot: cp.propSlot, start: 0, end: 0 },
+              {
+                kind: "general-value",
+                id: refVal,
+                value: pVal,
+                type: "reference",
+                start: 0,
+                end: 0,
+              },
+            );
+            let lhsVal = refVal;
+            if (g.expectedOptionalRef) {
+              const wrapped = nextValue++;
+              curOps.push({
+                kind: "reference-wrap",
+                id: wrapped,
+                value: refVal,
+                start: 0,
+                end: 0,
+              });
+              lhsVal = wrapped;
+            }
+            const eqVal = nextValue++;
+            curOps.push(
+              {
+                kind: "binary",
+                id: eqVal,
+                operator: "===",
+                left: lhsVal,
+                right: expVal,
+                start: 0,
+                end: 0,
+              },
+              {
+                kind: "store",
+                slot: g.matchSlot,
+                value: eqVal,
+                start: 0,
+                end: 0,
+              },
+            );
+            flush({ kind: "jump", target: joinId, start: 0, end: 0 });
+            const fConst = nextValue++;
+            added.push({
+              id: falseId,
+              instructions: [
+                {
+                  kind: "constant",
+                  id: fConst,
+                  value: false,
+                  start: 0,
+                  end: 0,
+                },
+                {
+                  kind: "store",
+                  slot: g.matchSlot,
+                  value: fConst,
+                  start: 0,
+                  end: 0,
+                },
+              ],
+              terminator: { kind: "jump", target: joinId, start: 0, end: 0 },
+            });
+            curId = joinId;
+            curOps = [];
+          }
+        }
       }
     }
 
@@ -4767,7 +5789,9 @@ export function cacheLoopProperties(
         return true;
     }
     for (const cp of props) {
-      if (cp !== undefined && exprNeedsBranch(cp.site)) return true;
+      if (cp !== undefined && cpCalleeGuards.has(cp)) return true;
+      if (cp !== undefined && cp.site !== undefined && exprNeedsBranch(cp.site))
+        return true;
     }
     return false;
   }
@@ -4794,10 +5818,38 @@ export function cacheLoopProperties(
         end: 0,
       });
     }
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 3; pass++) {
       for (const cp of props) {
         if (cp === undefined) continue;
-        if ((cp.fromProp !== undefined) !== (pass === 1)) continue;
+        const cpPass =
+          cp.lengthTemplate !== undefined
+            ? 2
+            : cp.fromProp !== undefined
+              ? 1
+              : 0;
+        if (cpPass !== pass) continue;
+        const lenTpl = cp.lengthTemplate;
+        if (lenTpl !== undefined) {
+          const obj = nextValue++;
+          const len = nextValue++;
+          into.push(
+            { kind: "load", id: obj, slot: cp.objectSlot, start: 0, end: 0 },
+            {
+              kind: "element-length",
+              id: len,
+              object: obj,
+              record: lenTpl.record,
+              field: lenTpl.field,
+              elementsRecord: lenTpl.elementsRecord,
+              lengthField: lenTpl.lengthField,
+              start: 0,
+              end: 0,
+            },
+            { kind: "store", slot: cp.propSlot, value: len, start: 0, end: 0 },
+          );
+          continue;
+        }
+        if (cp.site === undefined) continue;
         const site = emitExprStraight(cp.site, into);
         const chainTpl = cp.chainTemplate;
         if (chainTpl !== undefined) {
@@ -4969,6 +6021,22 @@ export function cacheLoopProperties(
           start: 0,
           end: 0,
         });
+        const guards = cpCalleeGuards.get(cp);
+        if (guards !== undefined) {
+          for (const g of guards) {
+            const fVal = nextValue++;
+            into.push(
+              { kind: "constant", id: fVal, value: false, start: 0, end: 0 },
+              {
+                kind: "store",
+                slot: g.matchSlot,
+                value: fVal,
+                start: 0,
+                end: 0,
+              },
+            );
+          }
+        }
       }
     }
   }
@@ -5072,8 +6140,31 @@ export function cacheLoopProperties(
         }
       }
     }
+    const lenTpl = cp.lengthTemplate;
+    if (lenTpl !== undefined) {
+      const noneObj = nextValue++;
+      const absVal = nextValue++;
+      curOps.push(
+        { kind: "general-none", id: noneObj, start: 0, end: 0 },
+        {
+          kind: "element-length",
+          id: absVal,
+          object: noneObj,
+          record: lenTpl.record,
+          field: lenTpl.field,
+          elementsRecord: lenTpl.elementsRecord,
+          lengthField: lenTpl.lengthField,
+          start: 0,
+          end: 0,
+        },
+        { kind: "store", slot: absentSlot, value: absVal, start: 0, end: 0 },
+      );
+      flush({ kind: "jump", target: continuation, start: 0, end: 0 });
+      return entryId;
+    }
     const t = cp.template;
-    if (t === undefined) throw "property cache absent init invariant";
+    if (t === undefined || cp.site === undefined)
+      throw "property cache absent init invariant";
     const site = emitSiteExpr(cp.site);
     const noneObj = nextValue++;
     const absVal = nextValue++;
@@ -5498,7 +6589,10 @@ export function cacheLoopProperties(
     if (dirtySlot !== undefined) {
       let firstProp: CachedProperty | undefined;
       for (const cp of pList) {
-        if (cp !== undefined && cp.template !== undefined) {
+        if (
+          cp !== undefined &&
+          (cp.template !== undefined || cp.lengthTemplate !== undefined)
+        ) {
           firstProp = cp;
           break;
         }
