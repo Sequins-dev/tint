@@ -1231,16 +1231,24 @@ export async function run(): Promise<number> {
 
 export const m2p1NodeTestSource = `
 import test, { test as namedTest, describe, suite, it, before, after, beforeEach, afterEach, mock, skip, todo, only } from "node:test";
-import { setImmediate } from "node:timers";
+import { setImmediate, setTimeout } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 export async function run(): Promise<number> {
+  const ns = await import("node:test");
   if (test !== namedTest || test !== it || test.describe !== describe || suite !== describe ||
       test.mock !== mock || test.it !== it || test.skip !== skip || test.todo !== todo ||
-      test.only !== only || (await import("node:test")).test !== test) return 1;
+      test.only !== only || ns.test !== test) return 1;
+  const getTestContext = test.getTestContext;
+  if (getTestContext !== ns.getTestContext) return 10;
+  const hasGetTestContext = typeof getTestContext === "function";
+  if (hasGetTestContext && getTestContext() !== undefined) return 11;
   const trace: string[] = [];
   let correct = false;
-  before(function (root) { assert.equal(root.name, "<root>"); });
+  before(function (root) {
+    assert.equal(root.name, "<root>");
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "<root>");
+  });
   await test("parent", async function (t) {
     assert.equal(this, t);
     t.before(() => trace.push("before"));
@@ -1325,13 +1333,140 @@ export async function run(): Promise<number> {
     });
   });
   if (unawaited.join(",") !== "before,sync,after,async") return 7;
-  after(function (root) { assert.equal(root.name, "<root>"); });
+  const asyncSuiteTrace: string[] = [];
+  describe("async-suite", async () => {
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    await Promise.resolve();
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    before(() => {
+      asyncSuiteTrace.push("before");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    beforeEach(() => {
+      asyncSuiteTrace.push("beforeEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    afterEach(() => {
+      asyncSuiteTrace.push("afterEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    after(() => {
+      asyncSuiteTrace.push("after");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    it("late-it", async (t) => {
+      asyncSuiteTrace.push("late-it");
+      if (hasGetTestContext) {
+        assert.equal(getTestContext(), t);
+        await new Promise<void>((resolve) => {
+          setTimeout(() => {
+            assert.equal(getTestContext(), t);
+            assert.equal(getTestContext()?.name, "late-it");
+            asyncSuiteTrace.push("timeout");
+            resolve();
+          }, 1);
+        });
+      }
+    });
+  });
+  await test("after-async-suite", () => {
+    asyncSuiteTrace.push("later-root");
+  });
+  const expectedAsyncSuite = hasGetTestContext
+    ? "before,beforeEach,late-it,timeout,afterEach,after,later-root"
+    : "before,beforeEach,late-it,afterEach,after,later-root";
+  if (asyncSuiteTrace.join(",") !== expectedAsyncSuite) return 8;
+  const helperTrace: string[] = [];
+  const registerHelper = (): Promise<void> => {
+    before(() => {
+      helperTrace.push("helper-before");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    beforeEach(() => {
+      helperTrace.push("helper-beforeEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    afterEach(() => {
+      helperTrace.push("helper-afterEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    after(() => {
+      helperTrace.push("helper-after");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    return test("nested-via-top-level", (child) => {
+      helperTrace.push("nested");
+      if (hasGetTestContext) assert.equal(getTestContext(), child);
+    });
+  };
+  await test("outer-helper", async (t) => {
+    if (hasGetTestContext) assert.equal(getTestContext(), t);
+    await registerHelper();
+    await test("second-via-top-level", async (child) => {
+      await Promise.resolve();
+      helperTrace.push("second");
+      if (hasGetTestContext) assert.equal(getTestContext(), child);
+    });
+  });
+  const unawaitedTopLevel: string[] = [];
+  await test("unawaited-top-level-outer", () => {
+    unawaitedTopLevel.push("before");
+    void test("unawaited-top-level-child", async () => {
+      await Promise.resolve();
+      unawaitedTopLevel.push("child");
+    });
+    unawaitedTopLevel.push("after");
+  });
+  if (unawaitedTopLevel.join(",") !== "before,after,child") return 12;
+  await test("later-root-after-helper", (t) => {
+    helperTrace.push("later-root");
+    if (hasGetTestContext) assert.equal(getTestContext(), t);
+  });
+  if (
+    helperTrace.join(",") !==
+    "helper-before,helper-beforeEach,nested,helper-afterEach,helper-beforeEach,second,helper-afterEach,helper-after,later-root"
+  )
+    return 9;
+  after(function (root) {
+    assert.equal(root.name, "<root>");
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "<root>");
+  });
   await test("root cleanup", (t) => {
     if (typeof t.assert.callCount === "function") {
       t.assert.callCount(tracer, 2);
       t.assert.lastCalledWith(tracer, 8);
     }
   });
+  console.log("hasGetTestContext=" + String(hasGetTestContext));
+  return 42;
+}
+`;
+
+export const m2p1NodeTestParentFinishedSource = `
+import test, { describe, it } from "node:test";
+import { setTimeout } from "node:timers";
+import { setTimeout as delay } from "node:timers/promises";
+export async function run(): Promise<number> {
+  let suiteChildRan = false;
+  test("finishes-fast", (t) => {
+    setTimeout(() => {
+      void test("after-test-finished", () => {});
+      void t.test("after-ctx-finished", () => {});
+    }, 5);
+  });
+  describe("suite-finishes-fast", () => {
+    setTimeout(() => {
+      void it("after-suite-finished", () => {});
+    }, 5);
+    it("in-suite", () => {
+      suiteChildRan = true;
+    });
+  });
+  await test("waiter", async () => {
+    await delay(30);
+  });
+  await test("barrier", () => {});
+  if (!suiteChildRan) return 2;
   return 42;
 }
 `;
@@ -3046,6 +3181,7 @@ export type NodeCoreSuiteCaseName =
   | "m1p8-streams-events-parity"
   | "m1p8-streams-readable"
   | "m2p1-node-test"
+  | "m2p1-node-test-parent-finished"
   | "m2p3-node-observability"
   | "m2p4-node-module"
   | "m3p1-fs-cloexec-fcntl"
@@ -3235,6 +3371,17 @@ const coreCases: readonly {
     deps: [
       ["node:test", runtime + "test.ts"],
       ["node:assert/strict", runtime + "assert-strict.ts"],
+      ["node:timers", runtime + "timers.ts"],
+      ["node:timers/promises", runtime + "timers-promises.ts"],
+    ],
+  },
+  {
+    name: "m2p1-node-test-parent-finished",
+    specifier: "./m2p1-node-test-parent-finished.ts",
+    id: "fixture:m2p1-node-test-parent-finished",
+    text: m2p1NodeTestParentFinishedSource,
+    deps: [
+      ["node:test", runtime + "test.ts"],
       ["node:timers", runtime + "timers.ts"],
       ["node:timers/promises", runtime + "timers-promises.ts"],
     ],

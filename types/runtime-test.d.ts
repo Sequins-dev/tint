@@ -148,6 +148,7 @@ declare module "node:test" {
     after: TestHook;
     beforeEach: TestHook;
     afterEach: TestHook;
+    getTestContext(): TestContext | undefined;
   }
   export const test: Test;
   export const it: Test;
@@ -157,6 +158,7 @@ declare module "node:test" {
   export const after: TestHook;
   export const beforeEach: TestHook;
   export const afterEach: TestHook;
+  export function getTestContext(): TestContext | undefined;
   export const skip: Register<TestFn>;
   export const todo: Register<TestFn>;
   export const only: Register<TestFn>;
