@@ -46,7 +46,10 @@ function nextTickAsync(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-export async function run(): Promise<number> {
+export async function run(mode?: string): Promise<number> {
+  if (mode === "from") return runFrom();
+  if (mode === "from-spec") return runFromSpec();
+  if (mode === "tee") return runTee();
   // === 1. Surface check: public exports present, no pump/pipelineStages leak ===
   {
     const required = [
@@ -885,14 +888,215 @@ export async function run(): Promise<number> {
 
   return 42;
 }
+
+function check(condition: unknown, message: string): void {
+  if (!condition) throw new Error(message);
+}
+
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error("Expected rejection");
+}
+
+async function runFrom(): Promise<number> {
+  check(typeof ReadableStream.from === "function", "ReadableStream.from is missing");
+  const sync = ReadableStream.from([Promise.resolve(1), undefined]).getReader();
+  check((await sync.read()).value === 1, "sync iterator promise was not adopted");
+  const undefinedChunk = await sync.read();
+  check(!undefinedChunk.done && undefinedChunk.value === undefined, "lost undefined chunk");
+  check((await sync.read()).done, "sync iterator did not close the stream");
+
+  let gets = 0;
+  let pulls = 0;
+  let reason: unknown;
+  const iterator = {
+    get next() {
+      gets++;
+      return function () {
+        pulls++;
+        return Promise.resolve({ done: false, value: pulls });
+      };
+    },
+    return(value: unknown) {
+      check(this === iterator, "return receiver");
+      reason = value;
+      return Promise.resolve({ done: true });
+    },
+  };
+  const source = {
+    [Symbol.asyncIterator]() {
+      check(this === source, "async iterator receiver");
+      return iterator;
+    },
+    [Symbol.iterator]() {
+      throw new Error("sync iterator used despite async iterator");
+    },
+  };
+  const stream = ReadableStream.from(source);
+  await nextTickAsync();
+  check(gets === 1 && pulls === 0, "iterator acquisition or lazy pulling");
+  const reader = stream.getReader();
+  const first = reader.read();
+  const second = reader.read();
+  check((await first).value === 1 && (await second).value === 2, "async iterator ordering");
+  await reader.cancel(source);
+  check(reason === source && pulls === 2 && gets === 1, "iterator cancellation");
+  check((await reader.read()).done, "cancel did not close stream");
+
+  let invalid: unknown;
+  try { ReadableStream.from({}); } catch (error) { invalid = error; }
+  check(invalid instanceof TypeError, "non-iterable accepted");
+  const malformed = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return { next: () => Promise.resolve(0) };
+    },
+  }).getReader();
+  check((await rejection(malformed.read())) instanceof TypeError, "non-object next result");
+  const failure = new Error("next failed");
+  const failed = ReadableStream.from({
+    [Symbol.iterator]() { return { next() { throw failure; } }; },
+  }).getReader();
+  check(await rejection(failed.read()) === failure, "iterator error identity");
+  check(await rejection(failed.closed) === failure, "iterator error did not close reader");
+  const badReturn = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return { next: () => Promise.resolve({ done: true }), return: () => 0 };
+    },
+  });
+  check(
+    (await rejection(badReturn.cancel())) instanceof TypeError,
+    "non-object return result",
+  );
+  return 42;
+}
+
+async function runFromSpec(): Promise<number> {
+  let pulls = 0;
+  const stream = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          pulls++;
+          if (pulls <= 2)
+            return Promise.resolve({ done: false, value: Promise.resolve(pulls) });
+          return Promise.resolve({ done: true, value: undefined });
+        },
+      };
+    },
+  });
+  const reader = stream.getReader();
+  const first = reader.read();
+  const second = reader.read();
+  check((await first).value === 1 && (await second).value === 2, "async iterator promise was not adopted");
+  check((await reader.read()).done, "async iterator promise stream did not close");
+
+  const chunkError = new Error("rejected async chunk");
+  const failing = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          return Promise.resolve({ done: false, value: Promise.reject(chunkError) });
+        },
+      };
+    },
+  }).getReader();
+  check(await rejection(failing.read()) === chunkError, "rejected async chunk error identity");
+  check(await rejection(failing.closed) === chunkError, "rejected async chunk did not close reader");
+
+  const badSyncReturn = ReadableStream.from({
+    [Symbol.iterator]() {
+      return { next: () => ({ done: true }), return: () => 0 };
+    },
+  });
+  check(
+    (await rejection(badSyncReturn.cancel())) instanceof TypeError,
+    "non-object sync return result",
+  );
+  return 42;
+}
+
+async function runTee(): Promise<number> {
+  check(typeof ReadableStream.prototype.tee === "function", "ReadableStream.tee is missing");
+  const object = { id: 1 };
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(object);
+      controller.enqueue(2);
+      controller.enqueue(undefined);
+      controller.close();
+    },
+  });
+  const branches = source.tee();
+  check(source.locked, "tee did not lock source");
+  let lockedError: unknown;
+  try { source.tee(); } catch (error) { lockedError = error; }
+  check(lockedError instanceof TypeError, "tee accepted a locked source");
+  for (const branch of branches) {
+    const reader = branch.getReader();
+    const first = reader.read();
+    const second = reader.read();
+    const third = reader.read();
+    check((await first).value === object, "branch lost reference identity");
+    check((await second).value === 2, "branch lost chunk ordering");
+    check(!(await third).done && (await third).value === undefined, "branch lost undefined chunk");
+    check((await reader.read()).done, "branch did not close");
+  }
+  check(source.locked, "tee released the source lock at EOF");
+
+  let cancelCount = 0;
+  let reasons: unknown;
+  const cancelFailure = new Error("cancel failed");
+  const cancelSource = new ReadableStream({
+    cancel(reason) {
+      cancelCount++;
+      reasons = reason;
+      throw cancelFailure;
+    },
+  });
+  const canceled = cancelSource.tee();
+  let settled = false;
+  const secondCancel = canceled[1].cancel("right");
+  void secondCancel.then(() => { settled = true; }, () => { settled = true; });
+  await nextTickAsync();
+  check(!settled && cancelCount === 0, "one branch canceled the source");
+  const firstCancel = canceled[0].cancel("left");
+  check(await rejection(firstCancel) === cancelFailure, "left cancellation error");
+  check(await rejection(secondCancel) === cancelFailure, "right cancellation error");
+  check(cancelCount === 1 && Array.isArray(reasons) && reasons.join(",") === "left,right",
+    "tee canceled with incorrect reasons");
+
+  let controller: any;
+  const upstreamError = new Error("upstream error");
+  const errorSource = new ReadableStream({ start(value) { controller = value; } });
+  const errored = errorSource.tee();
+  const surviving = errored[1].getReader();
+  const cancel = errored[0].cancel();
+  controller.enqueue(1);
+  await nextTickAsync();
+  controller.error(upstreamError);
+  await cancel;
+  check(await rejection(surviving.closed) === upstreamError, "idle branch missed source error");
+  check(await rejection(surviving.read()) === upstreamError, "error left queued chunks");
+
+  const single = new ReadableStream({ start(value) { value.enqueue(5); value.close(); } }).tee();
+  const abandoned = single[1].cancel();
+  const left = single[0].getReader();
+  check((await left.read()).value === 5 && (await left.read()).done, "left branch lost EOF");
+  await abandoned;
+  return 42;
+}
 `;
 
 const nativeEntrySource = `
-import process from "node:process";
+import process, { argv } from "node:process";
 import console from "node:console";
 import { run } from "./coverage.ts";
 try {
-  const code = await run();
+  const code = await run(argv[1]);
   if (code !== 42) console.error("FAILED_STEP:", code);
   process.exitCode = code === 42 ? 42 : 99;
 } catch (error) {
@@ -908,6 +1112,25 @@ test("stream coverage & sync pump parity fixture matches Node", async () => {
   )) as { run(): Promise<number> };
   assert.equal(await fixture.run(), 42);
 });
+
+// Node 24 diverges from current WHATWG Streams + WebIDL async_sequence and
+// ECMAScript AsyncFromSyncIteratorPrototype.return on two ReadableStream.from()
+// edge cases: it does not adopt promise-valued chunks from custom async
+// iterators, and its sync-iterator return() wrapper does not reject non-object
+// results. Node 26+ and Tint both enforce the spec behavior.
+const nodeMajor = Number(process.versions.node.split(".")[0]);
+const fromModes =
+  nodeMajor >= 26 ? ["from", "from-spec", "tee"] : ["from", "tee"];
+
+for (const mode of fromModes) {
+  test("ReadableStream " + mode + " parity fixture matches Node", async () => {
+    const js = stripTypeScriptTypes(coverageFixtureSource);
+    const fixture = (await import(
+      "data:text/javascript," + encodeURIComponent(js)
+    )) as { run(mode: string): Promise<number> };
+    assert.equal(await fixture.run(mode), 42);
+  });
+}
 
 test("stream coverage & sync pump parity fixture runs natively under LLDB", () => {
   const binary = prepareHostedFixture(
@@ -942,8 +1165,10 @@ test("stream coverage & sync pump parity fixture runs natively under LLDB", () =
     },
   );
   runNativeSuiteCase(binary, [], {
-    cleanup: true,
     expectedStatus: 42,
     runs: 1,
   });
+  runNativeSuiteCase(binary, ["from"], { runs: 1 });
+  runNativeSuiteCase(binary, ["from-spec"], { runs: 1 });
+  runNativeSuiteCase(binary, ["tee"], { cleanup: true, runs: 1 });
 });
