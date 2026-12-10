@@ -5,6 +5,7 @@ import {
   networkNumber,
   lookupAddresses,
   lookupAddressService,
+  lookupFailure,
   datagramOpen,
   datagramRead,
   datagramSend,
@@ -96,38 +97,38 @@ export function setDefaultResultOrder(value: unknown): void {
     );
   order = value;
 }
-export function lookupOptions(value: unknown): LookupOptions {
-  let family: unknown = 0,
-    hints: unknown = 0,
-    all: unknown = false;
+export function lookupOptions(
+  value: unknown,
+  allowNamedFamily: boolean,
+): LookupOptions {
+  let family: unknown = 0;
+  let hints: unknown = 0;
+  let all: unknown = false;
   let requested: unknown = order;
   if (typeof value === "number") family = value;
   else if (value !== undefined && value !== null) {
     if (typeof value !== "object")
       throw invalidArgument("options", "an object or number", value);
-    family = Reflect.get(value, "family") ?? 0;
     hints = Reflect.get(value, "hints") ?? 0;
+    family = Reflect.get(value, "family") ?? 0;
     all = Reflect.get(value, "all") ?? false;
     const verbatim: unknown = Reflect.get(value, "verbatim");
-    if (verbatim !== undefined && typeof verbatim !== "boolean")
+    if (verbatim != null && typeof verbatim !== "boolean")
       throw invalidArgument("options.verbatim", "a boolean", verbatim);
-    if (verbatim !== undefined) requested = verbatim ? "verbatim" : "ipv4first";
+    if (verbatim != null) requested = verbatim ? "verbatim" : "ipv4first";
     requested = Reflect.get(value, "order") ?? requested;
   }
-  if (family === "IPv4") family = 4;
-  if (family === "IPv6") family = 6;
+  if (allowNamedFamily && family === "IPv4") family = 4;
+  if (allowNamedFamily && family === "IPv6") family = 6;
   if (family !== 0 && family !== 4 && family !== 6)
     throw codedError(
       new TypeError("Invalid address family"),
       "ERR_INVALID_ARG_VALUE",
     );
-  if (
-    typeof hints !== "number" ||
-    !Number.isInteger(hints) ||
-    hints < 0 ||
-    hints > (ADDRCONFIG | V4MAPPED | ALL) ||
-    (hints & ~(ADDRCONFIG | V4MAPPED | ALL)) !== 0
-  )
+  if (typeof hints !== "number")
+    throw invalidArgument("options.hints", "a number", hints);
+  const flags = hints >>> 0;
+  if ((flags & ~(ADDRCONFIG | V4MAPPED | ALL)) !== 0)
     throw codedError(
       new TypeError("Invalid DNS hints"),
       "ERR_INVALID_ARG_VALUE",
@@ -143,53 +144,92 @@ export function lookupOptions(value: unknown): LookupOptions {
       new TypeError("Invalid DNS result order"),
       "ERR_INVALID_ARG_VALUE",
     );
-  return { family, hints, all, order: requested };
+  return { family: family + 0, hints: flags, all, order: requested };
 }
+
 export function checkedHostname(value: unknown): string {
-  if (value === undefined || value === null || value === false || value === 0)
-    return "";
+  if (!value) return "";
   if (typeof value !== "string")
     throw invalidArgument("hostname", "a string", value);
+  if (value.includes("\0"))
+    throw codedError(
+      new TypeError("hostname must be a string without null bytes"),
+      "ERR_INVALID_ARG_VALUE",
+    );
   return value;
 }
+export function emptyHostnameError(): Error {
+  return codedError(
+    new TypeError("hostname must be a non-empty string"),
+    "ERR_INVALID_ARG_VALUE",
+  );
+}
+
+type LookupResult<T> = (error: unknown, result: T) => void;
+
 export function findAddresses(
   host: string,
   family: number,
   hints: number,
   resultOrder: ResultOrder,
-): Address[] {
-  if (host === "") return [];
+  done: LookupResult<Address[]>,
+): void {
   const numeric = ipVersion(host);
-  if (numeric !== 0) return [{ address: host, family: numeric }];
-  if (host.includes("\0")) throw lookupMissing(host);
-  const result: Address[] = [];
-  const seen = new Set<string>();
-  let raw: string;
-  try {
-    raw = lookupAddresses(host, family, hints);
-  } catch (error) {
-    if (error instanceof Error)
-      throw Object.assign(error, { syscall: "getaddrinfo", hostname: host });
-    throw error;
+  if (numeric !== 0) {
+    done(null, [{ address: host, family: numeric }]);
+    return;
   }
-  for (const line of raw.split("\n")) {
-    if (line === "") continue;
-    const [ip, address] = line.split("|");
-    if (address !== undefined && !seen.has(address)) {
-      result.push({ address, family: Number(ip) });
-      seen.add(address);
+  if (host === "" || host.includes("\0")) {
+    done(lookupMissing(host), []);
+    return;
+  }
+  lookupAddresses(host, family, hints, (status: string, raw: string) => {
+    if (status !== "0") {
+      done(resolverError(status, "getaddrinfo", host), []);
+      return;
     }
-  }
-  if (result.length === 0) throw lookupMissing(host);
-  const preferred =
-    resultOrder === "ipv4first" ? 4 : resultOrder === "ipv6first" ? 6 : 0;
-  if (preferred !== 0)
-    result.sort(
-      (a, b) => Number(b.family === preferred) - Number(a.family === preferred),
-    );
-  return result;
+    const result: Address[] = [];
+    const seen = new Set<string>();
+    for (const line of raw.split("\n")) {
+      if (line === "") continue;
+      const [ip, address] = line.split("|");
+      if (address !== undefined && !seen.has(address)) {
+        result.push({ address, family: Number(ip) });
+        seen.add(address);
+      }
+    }
+    if (result.length === 0) {
+      done(lookupMissing(host), []);
+      return;
+    }
+    const preferred =
+      resultOrder === "ipv4first" ? 4 : resultOrder === "ipv6first" ? 6 : 0;
+    if (preferred !== 0)
+      result.sort(
+        (a, b) =>
+          Number(b.family === preferred) - Number(a.family === preferred),
+      );
+    done(null, result);
+  });
 }
-function lookupMissing(host: string): Error {
+/** Node's resolver error: `code` and `errno` from the libc status, and the
+ * hostname only when the operation reports it. */
+function resolverError(status: string, syscall: string, host: string): Error {
+  const failure = lookupFailure(status);
+  const separator = failure.indexOf("|");
+  const code = failure.slice(0, separator);
+  const errno = Number(failure.slice(separator + 1));
+  const error = new Error(
+    syscall + " " + code + (host === "" ? "" : " " + host),
+  );
+  return Object.assign(
+    error,
+    host === ""
+      ? { errno, code, syscall }
+      : { errno, code, syscall, hostname: host },
+  );
+}
+export function lookupMissing(host: string): Error {
   return Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
     errno: -3008,
     code: "ENOTFOUND",
@@ -197,42 +237,47 @@ function lookupMissing(host: string): Error {
     hostname: host,
   });
 }
-export function resolveLookup(host: string, options: LookupOptions): Address[] {
-  try {
-    return findAddresses(host, options.family, options.hints, options.order);
-  } catch (error) {
-    if (error instanceof Error)
-      throw Object.assign(error, { syscall: "getaddrinfo", hostname: host });
-    throw error;
-  }
-}
 export function checkedService(address: unknown, port: unknown): number {
-  if (typeof address !== "string" || ipVersion(address) === 0)
-    throw invalidArgument("address", "an IP address", address);
-  const number = Number(port);
-  if (
-    !Number.isInteger(number) ||
-    number < 0 ||
-    number > 65535 ||
-    port === null ||
-    port === ""
-  )
-    throw codedError(new RangeError("Invalid port"), "ERR_OUT_OF_RANGE");
-  return number;
+  if (typeof address !== "string")
+    throw invalidArgument("address", "a string", address);
+  if (ipVersion(address) === 0)
+    throw codedError(
+      new TypeError("Invalid IP address"),
+      "ERR_INVALID_ARG_VALUE",
+    );
+  const number =
+    typeof port === "number" || (typeof port === "string" && port.trim() !== "")
+      ? Number(port)
+      : NaN;
+  if (!Number.isInteger(number) || number < 0 || number > 65535)
+    throw Object.assign(new RangeError("Invalid port"), {
+      code: "ERR_SOCKET_BAD_PORT",
+    });
+  return number + 0;
 }
-export function findService(address: string, port: number): Service {
-  try {
-    const [hostname, service] = lookupAddressService(
-      address,
-      port,
-      ipVersion(address),
-    ).split("\n");
-    return { hostname: hostname ?? "", service: service ?? "" };
-  } catch (error) {
-    if (error instanceof Error)
-      throw Object.assign(error, { syscall: "getnameinfo", hostname: address });
-    throw error;
-  }
+export function findService(
+  address: string,
+  port: number,
+  includeHostnameOnError: boolean,
+  done: LookupResult<Service>,
+): void {
+  lookupAddressService(
+    address,
+    port,
+    ipVersion(address),
+    (status: string, raw: string) => {
+      const error =
+        status === "0"
+          ? null
+          : resolverError(
+              status,
+              "getnameinfo",
+              includeHostnameOnError ? address : "",
+            );
+      const [hostname, service] = raw.split("\n");
+      done(error, { hostname: hostname ?? "", service: service ?? "" });
+    },
+  );
 }
 function systemServers(): string[] {
   const servers: string[] = [];

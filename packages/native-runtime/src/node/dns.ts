@@ -7,7 +7,10 @@ import {
   checkedRrtype,
   readTtlOption,
   lookupOptions,
-  resolveLookup,
+  emptyHostnameError,
+  findAddresses,
+  type Address,
+  type Service,
   checkedService,
   findService,
   getDefaultResultOrder,
@@ -19,6 +22,7 @@ import {
   WireResolver,
   defaultWireResolver,
 } from "./dns-core.ts";
+import { schedulingFunction } from "./scheduling.ts";
 import promises from "./dns-promises.ts";
 import { invalidArgument } from "./coded-errors.ts";
 
@@ -38,6 +42,27 @@ function callback(value: unknown): Callback {
     throw invalidArgument("callback", "a function", value);
   return (...args): unknown => value(...args);
 }
+type Completion<T> = (error: unknown, result: T) => void;
+/** Starts a resolver request so that a result produced before `start`
+ * returns (an IP literal, or resolution without a blocking pool) still
+ * arrives on a later tick, as Node's `process.nextTick` delivery does. */
+function resolveAsynchronously<T>(
+  start: (done: Completion<T>) => void,
+  complete: Completion<T>,
+): void {
+  let returned = false;
+  start((error, result) => {
+    if (returned) {
+      complete(error, result);
+      return;
+    }
+    const finish = (): void => complete(error, result);
+    const nextTick = schedulingFunction("nextTick");
+    if (typeof nextTick === "function") nextTick(finish);
+    else netTurn(finish);
+  });
+  returned = true;
+}
 export function lookup(
   hostname: string,
   options?: unknown,
@@ -47,41 +72,41 @@ export function lookup(
   const deliver = callback(typeof options === "function" ? options : done);
   const config = lookupOptions(
     typeof options === "function" ? undefined : options,
+    true,
   );
-  netTurn(() => {
-    let addresses;
-    try {
-      addresses = resolveLookup(host, config);
-    } catch (error) {
+  if (host === "") throw emptyHostnameError();
+  function complete(error: unknown, addresses: Address[]): void {
+    if (error !== null) {
       deliver(error);
       return;
     }
     if (config.all) deliver(null, addresses);
-    else
-      deliver(
-        null,
-        addresses[0]?.address ?? null,
-        addresses[0]?.family ?? (config.family === 6 ? 6 : 4),
-      );
-  });
+    else deliver(null, addresses[0]?.address, addresses[0]?.family);
+  }
+  resolveAsynchronously<Address[]>(
+    (resolved) =>
+      findAddresses(host, config.family, config.hints, config.order, resolved),
+    complete,
+  );
 }
 export function lookupService(
   address: string,
   port: number,
   done: Callback,
 ): void {
+  if (arguments.length !== 3)
+    throw Object.assign(new TypeError("Missing address, port or callback"), {
+      code: "ERR_MISSING_ARGS",
+    });
   const number = checkedService(address, port);
   const deliver = callback(done);
-  netTurn(() => {
-    let result;
-    try {
-      result = findService(address, number);
-    } catch (error) {
-      deliver(error);
-      return;
-    }
-    deliver(null, result.hostname, result.service);
-  });
+  resolveAsynchronously<Service>(
+    (resolved) => findService(address, number, true, resolved),
+    (error, result) => {
+      if (error !== null) deliver(error);
+      else deliver(null, result.hostname, result.service);
+    },
+  );
 }
 function wire(operation: string, host: string, done: unknown): void {
   const name = checkedWireHostname(host);

@@ -1,7 +1,6 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter, addAbortListener } from "./events.ts";
 import { invalidArgument, outOfRange } from "./coded-errors.ts";
-import { isIP } from "./net.ts";
 import {
   readReady,
   writeReady,
@@ -9,7 +8,12 @@ import {
   watch,
   type Watch,
 } from "./net-readiness.ts";
-import { netTurn, findAddresses, socketStatusError } from "./dns-core.ts";
+import {
+  netTurn,
+  findAddresses,
+  lookupMissing,
+  socketStatusError,
+} from "./dns-core.ts";
 import {
   datagramOpen,
   datagramDisconnect,
@@ -42,7 +46,7 @@ interface Endpoint {
 }
 interface Datagram {
   bytes: Uint8Array;
-  host: string;
+  target?: { host: string } | { failure: unknown };
   port: number;
   done: Listener | undefined;
 }
@@ -74,28 +78,29 @@ function callback(value: unknown): Listener | undefined {
     ? (...args) => Reflect.apply(value, undefined, args)
     : undefined;
 }
-function hostName(host: unknown, family: number, binding: boolean): string {
-  if (host === undefined || host === "")
-    return binding
-      ? family === 4
-        ? "0.0.0.0"
-        : "::"
-      : family === 4
-        ? "127.0.0.1"
-        : "::1";
-  if (typeof host !== "string")
-    throw invalidArgument("address", "a string", host);
-  if (isIP(host) === family) return host;
-  const results = findAddresses(host, family, 0, "verbatim");
-  const first = results[0];
-  if (first === undefined)
-    throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
-      errno: -3008,
-      code: "ENOTFOUND",
-      syscall: "getaddrinfo",
-      hostname: host,
-    });
-  return first.address;
+function wildcard(family: number): string {
+  return family === 4 ? "0.0.0.0" : "::";
+}
+function resolveHost(
+  host: unknown,
+  family: number,
+  fallback: string,
+  done: (error: unknown, address: string) => void,
+): void {
+  if (host === undefined || host === "") {
+    done(null, fallback);
+    return;
+  }
+  if (typeof host !== "string") {
+    done(invalidArgument("address", "a string", host), "");
+    return;
+  }
+  findAddresses(host, family, 0, "verbatim", (failure, results) => {
+    const first = results[0];
+    if (failure !== null || first === undefined || first.family !== family)
+      done(failure ?? lookupMissing(host), "");
+    else done(null, first.address);
+  });
 }
 function payload(value: unknown): Uint8Array {
   if (typeof value === "string") return Buffer.from(value);
@@ -119,6 +124,7 @@ export class Socket extends EventEmitter {
   #reference = true;
   #bound = false;
   #binding = false;
+  #bindingWaiters: (() => void)[] = [];
   #connected = false;
   #connecting = false;
   #closed = false;
@@ -219,36 +225,48 @@ export class Socket extends EventEmitter {
     if (done !== undefined) this.once("listening", done);
     this.#binding = true;
     netTurn(() => {
-      this.#binding = false;
       if (this.#closed) return;
-      try {
-        this.#bind(port, hostName(host, this.#family, true));
-      } catch (failure) {
-        if (done !== undefined) this.off("listening", done);
-        this.emit("error", failure);
-      }
+      resolveHost(
+        host,
+        this.#family,
+        wildcard(this.#family),
+        (failure, address) => {
+          if (this.#closed) return;
+          this.#binding = false;
+          for (const resume of this.#bindingWaiters.splice(0)) netTurn(resume);
+          try {
+            if (failure !== null) throw failure;
+            this.#bind(port, address);
+          } catch (error) {
+            if (done !== undefined) this.off("listening", done);
+            this.emit("error", error);
+          }
+        },
+      );
     });
     return this;
   }
   #withBinding(action: () => void, done: Listener | undefined): void {
-    netTurn(() => {
+    const run = (): void => {
       if (this.#closed) {
         done?.(error("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running"));
         return;
       }
       if (this.#binding) {
-        this.#withBinding(action, done);
+        this.#bindingWaiters.push(run);
         return;
       }
       try {
-        if (!this.#bound)
-          this.#bind(0, hostName(undefined, this.#family, true));
-        if (!this.#closed) action();
+        if (!this.#bound) this.#bind(0, wildcard(this.#family));
       } catch (failure) {
         if (done === undefined) this.emit("error", failure);
         else done(failure);
+        return;
       }
-    });
+      if (!this.#closed) action();
+      else done?.(error("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running"));
+    };
+    netTurn(run);
   }
   connect(
     port: number,
@@ -267,21 +285,36 @@ export class Socket extends EventEmitter {
       else done(failure);
     };
     this.#withBinding(() => {
-      const host = hostName(
+      resolveHost(
         typeof address === "string" ? address : undefined,
         this.#family,
-        false,
+        this.#family === 4 ? "127.0.0.1" : "::1",
+        (failure, host) => {
+          if (this.#closed) return;
+          try {
+            if (failure !== null) throw failure;
+            requireStatus(
+              socketAddressAction(
+                this.#fd,
+                host,
+                endpoint,
+                this.#family,
+                false,
+              ),
+              "connect",
+              host,
+              endpoint,
+            );
+          } catch (error) {
+            fail(error);
+            return;
+          }
+          this.#connecting = false;
+          this.#connected = true;
+          done?.();
+          this.emit("connect");
+        },
       );
-      requireStatus(
-        socketAddressAction(this.#fd, host, endpoint, this.#family, false),
-        "connect",
-        host,
-        endpoint,
-      );
-      this.#connecting = false;
-      this.#connected = true;
-      done?.();
-      this.emit("connect");
     }, fail);
   }
   disconnect(): void {
@@ -338,33 +371,59 @@ export class Socket extends EventEmitter {
     const port = this.#connected ? 0 : portNumber(args[0], false);
     const connected = this.#connected;
     this.#withBinding(() => {
-      const host = connected ? "" : hostName(args[1], this.#family, false);
-      this.#queue.push({ bytes: data, port, host, done });
-      this.#flush();
+      const item: Datagram = { bytes: data, port, done };
+      this.#queue.push(item);
+      if (connected) {
+        item.target = { host: "" };
+        this.#flush();
+      } else {
+        resolveHost(
+          args[1],
+          this.#family,
+          this.#family === 4 ? "127.0.0.1" : "::1",
+          (failure, host) => {
+            if (this.#closed) return;
+            item.target = failure === null ? { host } : { failure };
+            this.#flush();
+          },
+        );
+      }
     }, done);
   }
   #flush(): void {
     if (this.#draining || this.#closed) return;
     this.#draining = true;
+    let blocked = false;
     try {
       while (!this.#closed) {
         const item = this.#queue[0];
-        if (item === undefined) break;
+        const target = item?.target;
+        if (item === undefined || target === undefined) break;
+        if ("failure" in target) {
+          this.#queue.shift();
+          if (item.done === undefined) this.emit("error", target.failure);
+          else item.done(target.failure);
+          continue;
+        }
+        const host = target.host;
         const status = datagramSend(
           this.#fd,
           item.bytes,
-          item.host,
+          host,
           item.port,
           this.#family,
         );
-        if (status === again) break;
+        if (status === again) {
+          blocked = true;
+          break;
+        }
         this.#queue.shift();
         if (status < 0) {
           const failure = socketStatusError(
             status,
             "send",
-            item.host === "" ? undefined : item.host,
-            item.host === "" ? undefined : item.port,
+            host === "" ? undefined : host,
+            host === "" ? undefined : item.port,
           );
           if (item.done === undefined) this.emit("error", failure);
           else item.done(failure);
@@ -372,9 +431,7 @@ export class Socket extends EventEmitter {
       }
     } finally {
       this.#draining = false;
-      this.#watch?.update(
-        this.#queue.length === 0 ? readReady : readReady | writeReady,
-      );
+      this.#watch?.update(blocked ? readReady | writeReady : readReady);
     }
   }
   #receive(): void {
@@ -406,7 +463,9 @@ export class Socket extends EventEmitter {
     if (this.#fd >= 0) socketClose(this.#fd);
     this.#fd = -1;
     const pending = this.#queue.splice(0);
+    const waiters = this.#bindingWaiters.splice(0);
     netTurn(() => {
+      for (const resume of waiters) resume();
       for (const item of pending)
         item.done?.(error("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running"));
       this.emit("close");
@@ -450,7 +509,7 @@ export class Socket extends EventEmitter {
   }
   addMembership(group: string, local: string = ""): void {
     this.#check();
-    if (!this.#bound) this.#bind(0, hostName(undefined, this.#family, true));
+    if (!this.#bound) this.#bind(0, wildcard(this.#family));
     requireStatus(
       datagramMembership(this.#fd, this.#family, group, local, true),
       "addMembership",

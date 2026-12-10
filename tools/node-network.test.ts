@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import {
+  dnsLookupAsyncSource,
   m4p1DnsSource,
   m4p1NetSource,
   m4p1TypedSource,
@@ -12,6 +13,7 @@ import {
 
 for (const [name, caseName, source] of [
   ["typed", "m4p1-typed", m4p1TypedSource],
+  ["dns async lookup", "dns-lookup-async", dnsLookupAsyncSource],
   ["dns", "m4p1-dns", m4p1DnsSource],
   ["net", "m4p1-net", m4p1NetSource],
 ] satisfies [string, NodeNetSuiteCaseName, string][]) {
