@@ -179,6 +179,9 @@ interface Worker {
   /** This isolate's typed SharedArrayBuffer hold table for this evacuation. */
   sharedBlockTable: number;
   sharedBlockMask: number;
+  /** This isolate's off-heap large typed-array hold table for this evacuation. */
+  externalArrayTable: number;
+  externalArrayMask: number;
   /** Mark-compact: the region's live bits' raw address, this worker's
    * mark stack (raw words) and depth, and the bytes it marked. */
   liveData: number;
@@ -426,12 +429,13 @@ function evacuate(w: Worker, starts: Uint32Array, address: number): number {
             destination + nativeArrayInlineOffset,
           );
         else if (flags === 1) {
-          if (w.sharedBlockTable !== 0)
-            markSharedBlock(
-              w.sharedBlockTable,
-              w.sharedBlockMask,
-              read(address + nativeArrayDataOffset),
-            );
+          if (w.sharedBlockTable !== 0 || w.externalArrayTable !== 0) {
+            const data = read(address + nativeArrayDataOffset);
+            if (w.sharedBlockTable !== 0)
+              markSharedBlock(w.sharedBlockTable, w.sharedBlockMask, data);
+            if (w.externalArrayTable !== 0)
+              markSharedBlock(w.externalArrayTable, w.externalArrayMask, data);
+          }
         } else if (flags === 2) {
           // The source still holds the original data and owner words.
           const owner = read(address + nativeArrayOwnerOffset),
@@ -917,12 +921,19 @@ function markChildren(w: Worker, region: CompactRegion, address: number): void {
     if (flags === 2) {
       write(w.record + recordSawView, 1);
       markReference(w, region, read(address + nativeArrayOwnerOffset));
-    } else if (flags === 1 && region.sharedBlockTable !== 0) {
-      markSharedBlock(
-        region.sharedBlockTable,
-        region.sharedBlockMask,
-        read(address + nativeArrayDataOffset),
-      );
+    } else if (
+      flags === 1 &&
+      (region.sharedBlockTable !== 0 || region.externalArrayTable !== 0)
+    ) {
+      const data = read(address + nativeArrayDataOffset);
+      if (region.sharedBlockTable !== 0)
+        markSharedBlock(region.sharedBlockTable, region.sharedBlockMask, data);
+      if (region.externalArrayTable !== 0)
+        markSharedBlock(
+          region.externalArrayTable,
+          region.externalArrayMask,
+          data,
+        );
     }
   } else if (marker === 1 && headerFlags(header) >= nativeStringSlicedFlag)
     markReference(w, region, read(address + nativeStringParentOffset));
@@ -1070,6 +1081,7 @@ export function createParallelEvacuator(
   dirty: Uint8Array,
   sharedStrings: SharedStringSpace = noSharedStrings(),
   sharedBlocks: SharedBlockSpace = noSharedBlocks(),
+  externalArrays: SharedBlockSpace = noSharedBlocks(),
 ): ParallelEvacuator | undefined {
   if (!Number.isInteger(workers) || workers < 2 || workers > 64)
     return undefined;
@@ -1113,6 +1125,8 @@ export function createParallelEvacuator(
       sharedMarks: sharedStrings.marks,
       sharedBlockTable: 0,
       sharedBlockMask: 0,
+      externalArrayTable: 0,
+      externalArrayMask: 0,
       next: states,
     };
   const head = states;
@@ -1509,6 +1523,8 @@ export function createParallelEvacuator(
         state.sharedShift = sharedStrings.shift;
         state.sharedBlockTable = sharedBlocks.table;
         state.sharedBlockMask = sharedBlocks.mask;
+        state.externalArrayTable = externalArrays.table;
+        state.externalArrayMask = externalArrays.mask;
       }
       shared.rootHead = rootHead;
       shared.rememberedCount = rememberedObjects ? rememberedCount : -2;
