@@ -39,7 +39,10 @@ export const crossBuildExcludedFollowers = new Set<string>([
   "tools/node-fs-async.test.ts",
   "tools/node-fs-parity-and-perf.test.ts",
   "tools/node-fs-sync.test.ts",
-  "tools/node-http.test.ts",
+  // tools/node-http.test.ts (node-http-als-keepalive) and
+  // tools/node-secure-network.test.ts (node-tls-verification-parity) still
+  // build standalone fixtures; Slice 2 will re-add them here once folded into
+  // node-net-core-suite.
   "tools/node-module-runtime.test.ts",
   "tools/node-network.test.ts",
   "tools/node-observability.test.ts",
@@ -47,7 +50,6 @@ export const crossBuildExcludedFollowers = new Set<string>([
   "tools/node-process-timers-console.test.ts",
   "tools/node-process-tty-runtime.test.ts",
   "tools/node-readline-runtime.test.ts",
-  "tools/node-secure-network.test.ts",
   "tools/node-sqlite-runtime.test.ts",
   "tools/node-streams-events-parity.test.ts",
   "tools/node-streams.test.ts",

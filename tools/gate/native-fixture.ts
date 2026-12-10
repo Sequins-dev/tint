@@ -27,6 +27,7 @@ function record(
     sha256?: string;
     fixture?: string;
     general?: string;
+    cacheHit?: boolean;
     peakRssMiB?: number;
     failed?: boolean;
     memoryWaitMs?: number;
@@ -84,6 +85,8 @@ export function withNativeFixtureMemory<T>(
 export interface NativeFixtureBuild {
   readonly path: string;
   readonly generalFallback?: string;
+  /** True when the image was restored from the fixture cache rather than freshly compiled. */
+  readonly cacheHit?: boolean;
 }
 
 export function buildNativeFixture(
@@ -104,12 +107,15 @@ export function buildNativeFixture(
       const path = resolve(typeof built === "string" ? built : built.path);
       const general =
         typeof built === "string" ? undefined : built.generalFallback;
+      const cacheHit =
+        typeof built === "string" ? false : built.cacheHit === true;
       record(output, "build", started, {
         fixture,
         path,
         bytes: statSync(path).size,
         sha256: fileSha256(path),
         ...(general === undefined ? {} : { general }),
+        ...(cacheHit ? { cacheHit: true } : {}),
         // The building process's peak resident size so far (memory slots).
         peakRssMiB: Math.round(process.resourceUsage().maxRSS / 1024),
         memoryWaitMs,
@@ -283,6 +289,7 @@ if (import.meta.main) {
   /** Fixtures whose program took the general fallback, and large images. */
   const general = new Map<string, string>(),
     large = new Map<string, string>(),
+    freshLarge = new Map<string, string>(),
     peaks: [number, string][] = [],
     workerFiles = new Map<number, string>(),
     followerBuilds: string[] = [];
@@ -297,6 +304,7 @@ if (import.meta.main) {
         bytes?: number;
         fixture?: string;
         general?: string;
+        cacheHit?: boolean;
         peakRssMiB?: number;
         failed?: boolean;
       };
@@ -315,7 +323,9 @@ if (import.meta.main) {
             event.worker !== undefined
               ? workerFiles.get(event.worker)
               : undefined;
+          const isCacheHit = event.cacheHit === true;
           if (
+            !isCacheHit &&
             workerFile !== undefined &&
             crossBuildExcludedFollowers.has(workerFile)
           ) {
@@ -325,8 +335,11 @@ if (import.meta.main) {
           }
           if (event.general !== undefined)
             general.set(event.path, fixture + ": " + event.general);
-          if ((event.bytes ?? 0) >= largeImageBytes)
-            large.set(event.path, fixture + ": " + event.bytes + " bytes");
+          if ((event.bytes ?? 0) >= largeImageBytes) {
+            const label = fixture + ": " + event.bytes + " bytes";
+            large.set(event.path, label);
+            if (!isCacheHit) freshLarge.set(event.path, label);
+          }
           if (event.peakRssMiB !== undefined)
             peaks.push([event.peakRssMiB, fixture]);
         }
@@ -357,7 +370,7 @@ if (import.meta.main) {
     );
   }
   if (expectPrebuilt) {
-    for (const entry of large.values()) {
+    for (const entry of freshLarge.values()) {
       console.log(
         `${warnPrefix}fresh large native image built on prebuilt host: ${entry}`,
       );
