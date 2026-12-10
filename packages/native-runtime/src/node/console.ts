@@ -240,6 +240,11 @@ function renderCliTable(
 function streamHasColors(stream: Writer): boolean {
   const isTTY: unknown = Reflect.get(stream, "isTTY");
   if (!isTTY) return false;
+  const getColorDepth: unknown = Reflect.get(stream, "getColorDepth");
+  if (typeof getColorDepth === "function") {
+    const depth: unknown = Reflect.apply(getColorDepth, stream, []);
+    return typeof depth === "number" && depth > 2;
+  }
   const hasColors: unknown = Reflect.get(stream, "hasColors");
   if (typeof hasColors === "function")
     return Boolean(Reflect.apply(hasColors, stream, []));
