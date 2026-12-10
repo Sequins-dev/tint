@@ -201,7 +201,7 @@ function runTask(task: PrebuildTask): Promise<void> {
 async function main(): Promise<void> {
   const options = parsePrebuildArgs(
     process.argv.slice(2),
-    process.env.TINT_PREBUILD_SHARD,
+    process.env.TINT_GATE_PREBUILD_SHARD,
   );
   const selected = selectPrebuildTasks(allPrebuildTasks, options);
   if (selected.length === 0) {

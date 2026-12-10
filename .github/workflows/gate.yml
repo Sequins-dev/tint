@@ -449,9 +449,9 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v2-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v3-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
           restore-keys: |
-            fixture-cache-v2-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-
+            fixture-cache-v3-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-
       - id: gate
         run: tools/gate/ci.sh native-prebuild "$SHARD/$SHARD_COUNT"
         env:
@@ -473,7 +473,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v2-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v3-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
       - if: inputs.warm-cache-only != true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -608,9 +608,9 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v4-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v5-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
           restore-keys: |
-            fixture-cache-v4-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-
+            fixture-cache-v5-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-
       - id: gate
         run: tools/gate/ci.sh cross-prebuild "$SHARD/$SHARD_COUNT"
         env:
@@ -633,7 +633,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v4-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v5-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
       - if: inputs.warm-cache-only != true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

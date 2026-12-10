@@ -170,6 +170,24 @@ unpack_host_compiler() {
   echo "host-compiler ($host_bundle_name) stage1=$host_stage1_actual js-lower=$host_js_lower_actual verified"
 }
 
+# Recursively merges SRC into DST, skipping lock-* files and merging any
+# subdirectories shared across shards without dropping existing entries.
+merge_directory_tree() {
+  merge_src=$1
+  merge_dst=$2
+  mkdir -p "$merge_dst"
+  for merge_entry in "$merge_src"/*; do
+    [ -e "$merge_entry" ] || continue
+    merge_base=$(basename -- "$merge_entry")
+    case "$merge_base" in lock-*) continue ;; esac
+    if [ ! -e "$merge_dst/$merge_base" ]; then
+      mv "$merge_entry" "$merge_dst/$merge_base"
+    elif [ -d "$merge_entry" ] && [ -d "$merge_dst/$merge_base" ]; then
+      (merge_directory_tree "$merge_entry" "$merge_dst/$merge_base")
+    fi
+  done
+}
+
 # Merges sharded fixture-cache tarballs produced by native-prebuild or
 # cross-prebuild into TINT_FIXTURE_CACHE_DIRECTORY, verifying every shard's
 # commit attestation and exact expected shard count.
@@ -189,14 +207,7 @@ merge_fixture_cache_shards() {
       exit 1
     fi
     if [ -d "$shard_tmp/fixture-cache" ]; then
-      for entry in "$shard_tmp/fixture-cache"/*; do
-        [ -e "$entry" ] || continue
-        base=$(basename -- "$entry")
-        case "$base" in lock-*) continue ;; esac
-        if [ ! -e "$TINT_FIXTURE_CACHE_DIRECTORY/$base" ]; then
-          mv "$entry" "$TINT_FIXTURE_CACHE_DIRECTORY/$base"
-        fi
-      done
+      merge_directory_tree "$shard_tmp/fixture-cache" "$TINT_FIXTURE_CACHE_DIRECTORY"
     fi
     rm -rf "$shard_tmp"
     merged_fixture_shards=$((merged_fixture_shards + 1))
@@ -384,7 +395,7 @@ case "$job" in
     unpack_native_compiler
     prebuild_shard="${1:-}"
     if [ -n "$prebuild_shard" ]; then
-      export TINT_PREBUILD_SHARD="$prebuild_shard"
+      export TINT_GATE_PREBUILD_SHARD="$prebuild_shard"
     fi
     case "$(uname -m)" in
       aarch64|arm64)
@@ -476,7 +487,7 @@ case "$job" in
     export TINT_NATIVE_TARGET="$cross_target"
     prebuild_shard="${1:-}"
     if [ -n "$prebuild_shard" ]; then
-      export TINT_PREBUILD_SHARD="$prebuild_shard"
+      export TINT_GATE_PREBUILD_SHARD="$prebuild_shard"
     fi
     case "$(uname -m)" in
       aarch64|arm64)
