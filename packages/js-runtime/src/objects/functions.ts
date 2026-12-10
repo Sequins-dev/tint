@@ -45,6 +45,7 @@ import { makeMethod } from "./methods.ts";
 import { constructObject } from "./call.ts";
 import { viewObjectValue } from "./values.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
+import { setPendingErrorMessage } from "../environments/records/index.ts";
 import {
   functionMetadata,
   builtinProperty,
@@ -784,6 +785,7 @@ function finishSourceTailCall(
     throw createRuntimeError(
       active === undefined ? realm : active.realm,
       result.error,
+      "Value is not a function",
     );
   }
   return result.value;
@@ -828,7 +830,12 @@ export function ordinaryHasInstance(
     hooks,
   );
   const prototype = viewObjectValue(prototypeValue, realm.objectPrototype);
-  if (prototype === undefined) return { error: "type", value: false };
+  if (prototype === undefined) {
+    setPendingErrorMessage(
+      "Function has non-object prototype in instanceof check",
+    );
+    return { error: "type", value: false };
+  }
   return {
     error: "none",
     value:
@@ -846,7 +853,10 @@ export function instanceOfValue(
   nativePrototype?: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): { readonly error: "none" | "type"; readonly value: boolean } {
   const object = viewObjectValue(constructor, realm.objectPrototype);
-  if (object === undefined) return { error: "type", value: false };
+  if (object === undefined) {
+    setPendingErrorMessage("Right-hand side of 'instanceof' is not an object");
+    return { error: "type", value: false };
+  }
   const method = getProperty<ScriptPropertyKey, unknown>(
     object,
     wellKnownSymbol(realm.symbolRegistry, "hasInstance"),
@@ -878,8 +888,10 @@ export function instanceOfValue(
       value: scriptBoolean(result.value, realm.objectPrototype),
     };
   }
-  if (object.internalRareSlots?.internalCall === undefined)
+  if (object.internalRareSlots?.internalCall === undefined) {
+    setPendingErrorMessage("Right-hand side of 'instanceof' is not callable");
     return { error: "type", value: false };
+  }
   return ordinaryHasInstance(value, constructor, hooks, realm, nativePrototype);
 }
 
