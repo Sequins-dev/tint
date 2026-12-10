@@ -115,12 +115,20 @@ export function error(code: string, message: string): Error {
 function text(pointer: number): string {
   return pointer === 0 ? "" : tlsText(pointer);
 }
+// OpenSSL 3.0.0–3.0.15 omitted these TLS alert reasons from SSL_str_reasons[],
+// causing ERR_reason_error_string() to return NULL for their packed ERR_LIB_SSL
+// (20) + SSL_AD_REASON_OFFSET (1000) + alert codes.
+function opensslReasonFallback(detail: number): string {
+  if (detail === 0x0a000460) return "tlsv1 alert no application protocol";
+  if (detail === 0x0a00045b) return "tlsv1 alert unknown psk identity";
+  return "OpenSSL operation failed";
+}
 function opensslError(code = "ERR_SSL_PROTOCOL_ERROR"): Error {
   const detail = ERR_get_error();
   const message =
     detail === 0
       ? "OpenSSL operation failed"
-      : text(ERR_reason_error_string(detail));
+      : text(ERR_reason_error_string(detail)) || opensslReasonFallback(detail);
   ERR_clear_error();
   switch (message) {
     case "tlsv1 alert no application protocol":

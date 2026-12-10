@@ -195,6 +195,7 @@ export class TLSSocket extends Socket {
   readonly #options: ConnectionOptions;
   #pendingWrite: Pending | undefined = undefined;
   #pendingEnd: Completion | undefined = undefined;
+  #endingTransport: Completion | undefined = undefined;
   #authenticated = false;
   #blockedRead = false;
   #blockedWrite = false;
@@ -213,8 +214,22 @@ export class TLSSocket extends Socket {
       this.destroy(exception(failure));
     }
   };
+  #completeBenignShutdown(failure: Error): boolean {
+    if (!this.#receivedClose || !this.#sentClose) return false;
+    const finish = this.#endingTransport ?? this.#pendingEnd;
+    if (finish === undefined) return false;
+    const code = Reflect.get(failure, "code");
+    if (code !== "ENOTCONN" && code !== "EPIPE" && code !== "ECONNRESET")
+      return false;
+    this.#endingTransport = undefined;
+    this.#pendingEnd = undefined;
+    finish();
+    return true;
+  }
   readonly #error = (failure: unknown): void => {
-    this.destroy(exception(failure));
+    const err = exception(failure);
+    if (this.#completeBenignShutdown(err)) return;
+    this.destroy(err);
   };
   readonly #end = (): void => {
     this.#transportEOF = true;
@@ -224,6 +239,11 @@ export class TLSSocket extends Socket {
     this.#transportClosed = true;
     this.#transportEOF = true;
     this.#blockedWrite = false;
+    if (this.#endingTransport !== undefined) {
+      const finish = this.#endingTransport;
+      this.#endingTransport = undefined;
+      finish();
+    }
     this.#pump();
   };
   readonly #drain = (): void => {
@@ -535,7 +555,14 @@ export class TLSSocket extends Socket {
             const finish = this.#pendingEnd;
             this.#pendingEnd = undefined;
             if (this.#transportClosed) finish();
-            else this.#transport.end(finish);
+            else {
+              this.#endingTransport = finish;
+              this.#transport.end(() => {
+                if (this.#endingTransport !== finish) return;
+                this.#endingTransport = undefined;
+                finish();
+              });
+            }
           }
         } else if (!this.destroyed) this.#flush();
       } while (this.#pumpAgain && !this.destroyed);
@@ -648,6 +675,7 @@ export class TLSSocket extends Socket {
       });
     this.#pendingWrite = undefined;
     this.#pendingEnd = undefined;
+    this.#endingTransport = undefined;
     done(failure);
   }
   getPeerCertificate(detailed = false): Certificate | null {
