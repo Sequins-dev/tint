@@ -2098,8 +2098,12 @@ async function checkPromisifyExec(): Promise<number> {
 `;
 
 export const m3p3ReadlineSource = String.raw`
-import readline, { createInterface } from "node:readline";
-import promises from "node:readline/promises";
+import readline, { Interface, createInterface } from "node:readline";
+import promises, {
+  Interface as PromisesInterface,
+  Readline,
+  createInterface as createPromisesInterface,
+} from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
 import { Buffer } from "node:buffer";
 
@@ -2164,6 +2168,176 @@ export async function run(): Promise<number> {
   try { await canceled; return 4; }
   catch (error) { if (error.code !== "ABORT_ERR") return 5; }
   questions.close();
+
+  // 1. Positional arguments for readline/promises and Interface constructors
+  if (
+    promises.createInterface !== createPromisesInterface ||
+    promises.Interface !== PromisesInterface ||
+    promises.Readline !== Readline
+  ) return 8;
+  {
+    const posIn = new Readable({ read() {} });
+    const posOut = new Writable({ write(_c, _e, done) { done(); } });
+    const posRl = promises.createInterface(posIn, posOut);
+    const posAnswer = posRl.question("Pos? ");
+    posIn.push("pos\n");
+    if ((await posAnswer) !== "pos") return 9;
+    posRl.close();
+
+    const ctorIn1 = new Readable({ read() {} });
+    const ctorOut1 = new Writable({ write(_c, _e, done) { done(); } });
+    const ctorRl1 = new PromisesInterface(ctorIn1, ctorOut1);
+    if (ctorRl1.input !== ctorIn1 || ctorRl1.output !== ctorOut1) return 10;
+    ctorRl1.close();
+
+    const ctorIn2 = new Readable({ read() {} });
+    const ctorOut2 = new Writable({ write(_c, _e, done) { done(); } });
+    const ctorRl2 = new Interface(ctorIn2, ctorOut2);
+    if (ctorRl2.input !== ctorIn2 || ctorRl2.output !== ctorOut2) return 11;
+    ctorRl2.close();
+  }
+
+  // 2. Input stream 'error' forwarding, async-iterator rejection, and close cleanup
+  {
+    const errIn = new Readable({ read() {} });
+    const errRl = createInterface({ input: errIn });
+    const seen = [];
+    errRl.on("error", (err) => { seen.push(err.message); });
+    errIn.destroy(new Error("boom"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (seen.length !== 1 || seen[0] !== "boom") return 12;
+    errRl.close();
+  }
+  {
+    const iterIn = new Readable({ read() {} });
+    const iterRl = createInterface({ input: iterIn });
+    const iterPromise = (async () => {
+      for await (const _line of iterRl) {
+        // should reject before yielding
+      }
+    })();
+    queueMicrotask(() => iterIn.destroy(new Error("iter boom")));
+    let rejected = "";
+    try {
+      await iterPromise;
+      return 13;
+    } catch (err) {
+      rejected = err.message;
+    }
+    if (rejected !== "iter boom") return 14;
+  }
+  {
+    const cleanupIn = new Readable({ read() {} });
+    const cleanupRl = createInterface({ input: cleanupIn });
+    let rlErrored = false;
+    cleanupRl.on("error", () => { rlErrored = true; });
+    cleanupRl.close();
+    let inputErrored = false;
+    cleanupIn.on("error", () => { inputErrored = true; });
+    cleanupIn.emit("error", new Error("after close"));
+    if (rlErrored || !inputErrored) return 15;
+  }
+
+  // 3. rl.line, rl.cursor, and rl.getCursorPos()
+  {
+    const curIn = new Readable({ read() {} });
+    const curOut = new Writable({ write(_c, _e, done) { done(); } });
+    curOut.columns = 10;
+    const curRl = createInterface({ input: curIn, output: curOut, terminal: true, prompt: "> " });
+    if (curRl.line !== "" || curRl.cursor !== 0) return 16;
+    const p0 = curRl.getCursorPos();
+    if (p0.rows !== 0 || p0.cols !== 2) return 17;
+    curRl.write("abc");
+    if (curRl.line !== "abc" || curRl.cursor !== 3) return 18;
+    const p1 = curRl.getCursorPos();
+    if (p1.rows !== 0 || p1.cols !== 5) return 19;
+    curRl.write("defgh");
+    const p2 = curRl.getCursorPos();
+    if (p2.rows !== 1 || p2.cols !== 0) return 20;
+    curRl.write("i");
+    const p3 = curRl.getCursorPos();
+    if (p3.rows !== 1 || p3.cols !== 1) return 21;
+    curRl.write(undefined, { name: "return" });
+    if (curRl.line !== "" || curRl.cursor !== 0) return 22;
+    curRl.setPrompt("1234567890\n> ");
+    const p4 = curRl.getCursorPos();
+    if (p4.rows !== 1 || p4.cols !== 2) return 23;
+    curRl.close();
+  }
+
+  // 4. readline/promises.Readline
+  {
+    const chunks = [];
+    const out = new Writable({
+      write(chunk, _enc, done) {
+        chunks.push(typeof chunk === "string" ? chunk : chunk.toString());
+        done();
+      },
+    });
+    const writer = new Readline(out);
+    if (
+      writer.cursorTo(1, 2) !== writer ||
+      writer.moveCursor(1, -1) !== writer ||
+      writer.clearLine(0) !== writer ||
+      writer.clearScreenDown() !== writer
+    ) return 24;
+    if (chunks.length !== 0) return 25;
+    await writer.commit();
+    if (chunks.join("") !== "\u001b[3;2H\u001b[1C\u001b[1A\u001b[2K\u001b[0J") return 26;
+
+    chunks.length = 0;
+    if (writer.cursorTo(0).clearLine(-1).rollback() !== writer) return 27;
+    await writer.commit();
+    if (chunks.join("") !== "") return 28;
+
+    const autoChunks = [];
+    const autoOut = new Writable({
+      write(chunk, _enc, done) {
+        autoChunks.push(typeof chunk === "string" ? chunk : chunk.toString());
+        done();
+      },
+    });
+    const autoWriter = new Readline(autoOut, { autoCommit: true });
+    autoWriter.cursorTo(0).clearLine(1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (autoChunks.length !== 2 || autoChunks[0] !== "\u001b[1G" || autoChunks[1] !== "\u001b[0K") return 29;
+
+    const checkThrow = (fn, expectedCode) => {
+      try {
+        fn();
+        return false;
+      } catch (err) {
+        return err.code === expectedCode;
+      }
+    };
+    if (!checkThrow(() => new Readline(null), "ERR_INVALID_ARG_TYPE")) return 30;
+    if (!checkThrow(() => new Readline(out, { autoCommit: 1 }), "ERR_INVALID_ARG_TYPE")) return 31;
+    if (!checkThrow(() => new Readline(out).cursorTo("a"), "ERR_INVALID_ARG_TYPE")) return 32;
+    if (!checkThrow(() => new Readline(out).cursorTo(1.5), "ERR_OUT_OF_RANGE")) return 33;
+    if (!checkThrow(() => new Readline(out).clearLine(2), "ERR_OUT_OF_RANGE")) return 34;
+  }
+
+  // 5. historySize validation
+  {
+    const hIn = new Readable({ read() {} });
+    const hZero = createInterface({ input: hIn, historySize: 0 });
+    hZero.close();
+
+    const checkHistoryErr = (value, expectedName, expectedCode) => {
+      const i = new Readable({ read() {} });
+      try {
+        const r = createInterface({ input: i, historySize: value });
+        r.close();
+        return false;
+      } catch (err) {
+        return err.name === expectedName && err.code === expectedCode;
+      }
+    };
+    if (!checkHistoryErr(-1, "RangeError", "ERR_OUT_OF_RANGE")) return 35;
+    if (!checkHistoryErr(NaN, "RangeError", "ERR_OUT_OF_RANGE")) return 36;
+    if (!checkHistoryErr("10", "TypeError", "ERR_INVALID_ARG_TYPE")) return 37;
+  }
+
   return 42;
 }
 `;
