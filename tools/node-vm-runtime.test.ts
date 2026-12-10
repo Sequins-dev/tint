@@ -167,8 +167,8 @@ export async function run(): Promise<number> {
     if (!(err instanceof TypeError) || err.code !== undefined || err.message !== "Class constructor Script cannot be invoked without 'new'") return 32;
   }
   if (typeof createScript !== "function" || createScript === Script) return 33;
-  const created = createScript("2 + 3");
-  if (!(created instanceof Script) || created.runInNewContext() !== 5) return 34;
+  const created = createScript("6*7");
+  if (!(created instanceof Script) || created.runInNewContext() !== 42) return 34;
   if (!(new (createScript as unknown as new (code: string) => Script)("1") instanceof Script)) return 35;
 
   // Dynamic import() policies across runInThisContext, runInNewContext, runInContext, Script, compileFunction.
@@ -189,16 +189,18 @@ export async function run(): Promise<number> {
   if (!(await expectRejectCode(() => compileFunction("return import('node:vm')")(), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"))) return 41;
 
   const mainLoaderOpt = { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
-  if ((await runInThisContext("import('node:vm').then((m) => typeof m.Script)", mainLoaderOpt)) !== "function") return 43;
-  if ((await runInNewContext("import('node:vm').then((m) => typeof m.Script)", {}, mainLoaderOpt)) !== "function") return 44;
-  if ((await runInContext("import('node:vm').then((m) => typeof m.Script)", sandbox, mainLoaderOpt)) !== "function") return 45;
-  if ((await new Script("import('node:vm').then((m) => typeof m.Script)", mainLoaderOpt).runInNewContext()) !== "function") return 46;
-  if ((await compileFunction("return import('node:vm').then((m) => typeof m.Script)", [], mainLoaderOpt)()) !== "function") return 47;
-  if ((await compileFunction("return import('node:vm').then((m) => typeof m.Script)", [], { parsingContext: other, contextExtensions: [ext], ...mainLoaderOpt })()) !== "function") return 48;
-  if ((await runInNewContext("eval(\\"import('node:vm')\\").then((m) => typeof m.Script)", {}, mainLoaderOpt)) !== "function") return 49;
+  const expectVmImport = async (promise: unknown): Promise<boolean> =>
+    typeof ((await promise) as { Script?: unknown }).Script === "function";
+  if (!(await expectVmImport(runInThisContext("import('node:vm')", mainLoaderOpt)))) return 43;
+  if (!(await expectVmImport(runInNewContext("import('node:vm')", {}, mainLoaderOpt)))) return 44;
+  if (!(await expectVmImport(runInContext("import('node:vm')", sandbox, mainLoaderOpt)))) return 45;
+  if (!(await expectVmImport(new Script("import('node:vm')", mainLoaderOpt).runInNewContext()))) return 46;
+  if (!(await expectVmImport(compileFunction("return import('node:vm')", [], mainLoaderOpt)()))) return 47;
+  if (!(await expectVmImport(compileFunction("return import('node:vm')", [], { parsingContext: other, contextExtensions: [ext], ...mainLoaderOpt })()))) return 48;
+  if (!(await expectVmImport(runInNewContext("eval(\\"import('node:vm')\\")", {}, mainLoaderOpt)))) return 49;
   const ctxWithLoader = createContext({}, mainLoaderOpt);
-  const ctxEval = runInContext("eval", ctxWithLoader) as (code: string) => Promise<string>;
-  if ((await ctxEval("import('node:vm').then((m) => typeof m.Script)")) !== "function") return 50;
+  const ctxEval = runInContext("eval", ctxWithLoader) as (code: string) => Promise<unknown>;
+  if (!(await expectVmImport(ctxEval("import('node:vm')")))) return 50;
 
   const cbOpt = { importModuleDynamically: () => { throw new Error("unreachable"); } };
   if (!(await expectRejectCode(() => runInThisContext("import('node:vm')", cbOpt), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG"))) return 51;
