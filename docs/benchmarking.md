@@ -87,18 +87,24 @@ descriptors. Those `@tint/abi` sources therefore come from the tree too. The set
 is derived from imports (`tools/frozen-runtime-tree.ts`): every `@tint/abi`
 module the substituted runtime files import, through package exports, plus
 those modules' relative imports. Imports are not followed from a tree file that
-imports, directly or transitively, a file the snapshot lacks. The frozen
-program cannot load such a file, so its contract imports would only change the
-frozen compiler's own copy of those modules. The runtime's other dependencies
+imports, directly or transitively, a file the build cannot have (below). The
+frozen program cannot load such a file, so its contract imports would only
+change the frozen compiler's own copy of those modules. The runtime's other dependencies
 (`@tint/foundation`, `@tint/js-runtime`) are libraries the frozen compiler also
 uses, so they stay frozen; name them with `--tree <path>` when a measurement
 needs them.
 
-Only files the snapshot already has are replaced. The snapshot's catalog is
-compiled into the program and selects its input files, so it must not change.
-The build prints the contract files it substitutes and every imported tree file
-the snapshot lacks. A runtime module the frozen program never loads may list
-some; a build that fails to resolve one needs a fresh freeze. The program's
+The snapshot's catalog is compiled into the program and selects its input
+files, so it must not change. Sources are therefore classified explicitly.
+Runtime-side files (`packages/native-runtime/src` and `packages/abi/src`)
+follow the tree even when the tree added them after the freeze: a new one
+reached through a relative import is copied in and passed to the bootstrap
+with `--extra-input`, as a build input beyond the catalog. Every other file is
+workload and stays frozen, and so does a new contract module reached through a
+package export the frozen import mappings lack. The build prints the contract
+files it substitutes, the runtime-side files it adds and every import it cannot
+satisfy. A runtime module the frozen program never loads may list some; a
+build that fails to resolve one needs a fresh freeze. The program's
 input stays the frozen snapshot. Contract files are also part of the frozen
 compiler, however, so check its output against `out-node` before comparing
 timings.

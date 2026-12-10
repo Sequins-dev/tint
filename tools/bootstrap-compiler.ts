@@ -89,6 +89,19 @@ if (
 )
   throw Error("--source-root requires an input directory");
 const sourceRoot = resolve(rootArgument ?? ".");
+// Sources beyond the catalog's, for a frozen source root whose catalog must
+// not change (frozen-workload.ts --runtime-tree): build inputs only, not
+// files the program itself knows about.
+const extraInputs = bootstrapArgv.flatMap((item, index) => {
+  if (item !== "--extra-input") return [];
+  const id = bootstrapArgv[index + 1];
+  const packageId = /^packages\/([^/]+)\/src\/.+\.ts$/.exec(id ?? "")?.[1];
+  if (id === undefined || packageId === undefined || id.includes(".."))
+    throw Error("--extra-input requires a packages/<name>/src/*.ts source");
+  return [{ id, packageId }];
+});
+if (extraInputs.length > 0 && rootFlag < 0)
+  throw Error("--extra-input requires --source-root");
 // A frozen source root brings its own project description (catalog, roots
 // and build request): its file set predates or postdates the current one.
 const project: Pick<
@@ -135,7 +148,11 @@ function report(stage: string) {
   );
 }
 report("sources");
-const inputs = project.projectFiles().map((file) => ({
+const catalogued = project.projectFiles();
+for (const { id } of extraInputs)
+  if (catalogued.some((file) => file.id === id))
+    throw Error("--extra-input is already in the catalog: " + id);
+const inputs = [...catalogued, ...extraInputs].map((file) => ({
   ...file,
   bytes: new Uint8Array(readFileSync(resolve(sourceRoot, file.id))),
 }));
