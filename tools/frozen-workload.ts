@@ -14,8 +14,9 @@
 //       of the snapshot's, so runtime changes are measured; the program's
 //       input, and so its output, stays the frozen snapshot. With the runtime
 //       come the @tint/abi host-ABI contract files it imports, which it shares
-//       with the current code generator (tools/frozen-runtime-tree.ts). Only
-//       files the snapshot already has are replaced (refreeze for new files).
+//       with the current code generator (tools/frozen-runtime-tree.ts).
+//       Runtime-side files the tree added since the freeze join the build
+//       as extra inputs; new workload files still need a refreeze.
 //       --tree <path> (repeatable) does the same for another source directory
 //       or a single .ts file, e.g. packages/foundation/src/collections for
 //       built-in collections or packages/compiler/src/project.ts for bindings.
@@ -89,17 +90,23 @@ if (command === "freeze") {
 } else if (command === "build") {
   const label = labels()[0];
   if (label === undefined) throw Error("build needs a label");
-  // Tree files to copy over the snapshot. Only files the snapshot has are
-  // replaced: its catalog is compiled into the program and also selects the
-  // program's input files, so it must not change. New files need a refreeze.
-  const files = new Set<string>();
+  // Tree files to copy over the snapshot. The snapshot's catalog is compiled
+  // into the program and also selects the program's input files, so it must
+  // not change: --tree replaces only files the snapshot has (new workload
+  // files need a refreeze), and new runtime-side files are passed to the
+  // build as inputs beyond the catalog.
+  const files = new Set<string>(),
+    added: string[] = [];
   if (rest.includes("--runtime-tree")) {
     const runtime = runtimeTreeFiles(".", source);
     for (const file of runtime.files) files.add(file);
+    added.push(...runtime.added);
     const contracts = runtime.files.filter(
       (file) => !file.startsWith(runtimeDirectory + "/"),
     );
     console.log("--runtime-tree: host-ABI contract: " + contracts.join(", "));
+    for (const file of runtime.added)
+      console.log("--runtime-tree: added to the build: " + file);
     for (const entry of runtime.missing)
       console.log("--runtime-tree: not in the snapshot: " + entry);
   }
@@ -132,6 +139,7 @@ if (command === "freeze") {
     join(workload, "native-" + label),
     "--source-root",
     root,
+    ...added.flatMap((file) => ["--extra-input", file]),
     "--debug-symbols",
   ]);
 } else if (command === "run") {
