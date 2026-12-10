@@ -1,4 +1,5 @@
 import type { OrdinaryObject, Receiver } from "./operations.ts";
+import { setPendingErrorMessage } from "../environments/records/index.ts";
 
 export function isCallableObject<Key, Value>(
   object: OrdinaryObject<Key, Value> | undefined,
@@ -20,10 +21,15 @@ export function callObject<Key, Value>(
   let currentReceiver = receiver;
   let currentArguments = arguments_;
   while (true) {
-    if (target === undefined) return { error: "type", value: undefinedValue };
-    const implementation = target.internalRareSlots?.internalCall;
-    if (implementation === undefined)
+    if (target === undefined) {
+      setPendingErrorMessage("Value is not a function");
       return { error: "type", value: undefinedValue };
+    }
+    const implementation = target.internalRareSlots?.internalCall;
+    if (implementation === undefined) {
+      setPendingErrorMessage("Value is not a function");
+      return { error: "type", value: undefinedValue };
+    }
     const rare = target.internalRareSlots;
     const dispatch = rare === undefined ? undefined : rare.internalTailDispatch;
     if (dispatch !== undefined) {
@@ -51,14 +57,18 @@ export function constructObject<Key, Value>(
   newTarget: Receiver<Key, Value>,
   undefinedValue: Value,
 ): { readonly error: "none" | "type"; readonly value: Value } {
-  if (object === undefined || newTarget.object === undefined)
+  if (object === undefined || newTarget.object === undefined) {
+    setPendingErrorMessage("Value is not a constructor");
     return { error: "type", value: undefinedValue };
+  }
   const implementation = object.internalRareSlots?.internalConstruct;
   if (
     implementation === undefined ||
     newTarget.object.internalRareSlots?.internalConstruct === undefined
-  )
+  ) {
+    setPendingErrorMessage("Value is not a constructor");
     return { error: "type", value: undefinedValue };
+  }
   const context = object.internalRareSlots?.internalExecutionContext;
   const value =
     context === undefined
