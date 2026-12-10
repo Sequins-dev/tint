@@ -23,6 +23,7 @@ const CLOSE_ON_EXEC = 0x80000;
 const NONBLOCKING = 0x800;
 const ADD = 1;
 const DELETE = 2;
+const MODIFY = 3;
 const READ = 1;
 const ESRCH = -3;
 const INTERRUPTED = -4;
@@ -75,7 +76,12 @@ export function createReactor(): NativeReactor {
     close(entry.fd);
   };
 
-  function watch(fd: number, token: number, mask: number): void {
+  function watch(
+    fd: number,
+    token: number,
+    mask: number,
+    operation: number = ADD,
+  ): void {
     const flags =
       ((mask & 1) !== 0 ? READ | 8192 : 0) | ((mask & 2) !== 0 ? 4 : 0);
     if (
@@ -83,8 +89,13 @@ export function createReactor(): NativeReactor {
       !writeUnsigned(event, offset, 4, token, "little").ok
     )
       throw new RangeError("invalid epoll registration");
-    const status = epoll_ctl(queue, ADD, fd, event);
-    if (status < 0) throw new Error("epoll add failed: " + String(status));
+    const status = epoll_ctl(queue, operation, fd, event);
+    if (status < 0)
+      throw new Error(
+        (operation === MODIFY
+          ? "epoll modify failed: "
+          : "epoll add failed: ") + String(status),
+      );
   }
   try {
     watch(control, 0, 1);
@@ -98,69 +109,102 @@ export function createReactor(): NativeReactor {
   function ensureOpen(): void {
     if (closed) throw new Error("epoll is closed");
   }
-  return {
-    control,
-    register: (fd, token, mask): void => {
-      ensureOpen();
-      if (token === 0) throw new RangeError("reactor token zero is reserved");
-      if (mask === PROCESS_EXIT) {
-        const pidfd = syscall$pidfd_open(SYS_PIDFD_OPEN, fd, 0);
-        if (pidfd === ESRCH) return;
-        if (pidfd < 0) throw new Error("pidfd_open failed: " + String(pidfd));
-        try {
-          watch(pidfd, token, 1);
-        } catch (error) {
-          close(pidfd);
-          throw error;
-        }
-        pidWatches.set(fd, { fd: pidfd, token });
-        pidTokens.set(token, true);
-        return;
+  const register = (fd: number, token: number, mask: number): void => {
+    ensureOpen();
+    if (token === 0) throw new RangeError("reactor token zero is reserved");
+    if (mask === PROCESS_EXIT) {
+      const pidfd = syscall$pidfd_open(SYS_PIDFD_OPEN, fd, 0);
+      if (pidfd === ESRCH) return;
+      if (pidfd < 0) throw new Error("pidfd_open failed: " + String(pidfd));
+      try {
+        watch(pidfd, token, 1);
+      } catch (error) {
+        close(pidfd);
+        throw error;
       }
-      if (mask === SIGNAL_EVENT) {
-        if (fd < 1 || fd > 64) throw new RangeError("invalid signal number");
-        const sigmask = new Uint8Array(128);
-        sigmask[(fd - 1) >>> 3] = 1 << ((fd - 1) & 7);
-        const blocked = sigprocmask(SIG_BLOCK, sigmask, 0);
-        if (blocked < 0)
-          throw new Error("sigprocmask failed: " + String(blocked));
-        const sfd = signalfd(-1, sigmask, CLOSE_ON_EXEC | NONBLOCKING);
-        if (sfd < 0) throw new Error("signalfd failed: " + String(sfd));
-        try {
-          watch(sfd, token, 1);
-        } catch (error) {
-          close(sfd);
-          throw error;
-        }
-        signalWatches.set(fd, { fd: sfd, token });
-        signalTokens.set(token, sfd);
-        return;
+      pidWatches.set(fd, { fd: pidfd, token });
+      pidTokens.set(token, true);
+      return;
+    }
+    if (mask === SIGNAL_EVENT) {
+      if (fd < 1 || fd > 64) throw new RangeError("invalid signal number");
+      const sigmask = new Uint8Array(128);
+      sigmask[(fd - 1) >>> 3] = 1 << ((fd - 1) & 7);
+      const blocked = sigprocmask(SIG_BLOCK, sigmask, 0);
+      if (blocked < 0)
+        throw new Error("sigprocmask failed: " + String(blocked));
+      const sfd = signalfd(-1, sigmask, CLOSE_ON_EXEC | NONBLOCKING);
+      if (sfd < 0) throw new Error("signalfd failed: " + String(sfd));
+      try {
+        watch(sfd, token, 1);
+      } catch (error) {
+        close(sfd);
+        throw error;
       }
-      watch(fd, token, mask);
-    },
-    unregister: (fd, interest): void => {
-      ensureOpen();
-      if (interest === PROCESS_EXIT) {
-        const entry = pidWatches.get(fd);
-        if (entry === undefined) return;
-        pidWatches.delete(fd);
-        pidTokens.delete(entry.token);
-        epoll_ctl$delete(queue, DELETE, entry.fd, 0);
-        close(entry.fd);
-        return;
-      }
-      if (interest === SIGNAL_EVENT) {
-        const entry = signalWatches.get(fd);
-        if (entry === undefined) return;
-        signalWatches.delete(fd);
-        signalTokens.delete(entry.token);
-        epoll_ctl$delete(queue, DELETE, entry.fd, 0);
-        close(entry.fd);
-        return;
-      }
+      signalWatches.set(fd, { fd: sfd, token });
+      signalTokens.set(token, sfd);
+      return;
+    }
+    watch(fd, token, mask);
+  };
+  const unregister = (fd: number, interest: number): void => {
+    ensureOpen();
+    if (interest === PROCESS_EXIT) {
+      const entry = pidWatches.get(fd);
+      if (entry === undefined) return;
+      pidWatches.delete(fd);
+      pidTokens.delete(entry.token);
+      epoll_ctl$delete(queue, DELETE, entry.fd, 0);
+      close(entry.fd);
+      return;
+    }
+    if (interest === SIGNAL_EVENT) {
+      const entry = signalWatches.get(fd);
+      if (entry === undefined) return;
+      signalWatches.delete(fd);
+      signalTokens.delete(entry.token);
+      epoll_ctl$delete(queue, DELETE, entry.fd, 0);
+      close(entry.fd);
+      return;
+    }
+    const status = epoll_ctl$delete(queue, DELETE, fd, 0);
+    if (status < 0) throw new Error("epoll delete failed: " + String(status));
+  };
+  const update = (
+    fd: number,
+    token: number,
+    previous: number,
+    next: number,
+  ): void => {
+    ensureOpen();
+    if (token === 0) throw new RangeError("reactor token zero is reserved");
+    if (previous === next) return;
+    if (
+      previous === PROCESS_EXIT ||
+      next === PROCESS_EXIT ||
+      previous === SIGNAL_EVENT ||
+      next === SIGNAL_EVENT
+    ) {
+      if (previous !== 0) unregister(fd, previous);
+      if (next !== 0) register(fd, token, next);
+      return;
+    }
+    if (previous === 0) {
+      watch(fd, token, next, ADD);
+      return;
+    }
+    if (next === 0) {
       const status = epoll_ctl$delete(queue, DELETE, fd, 0);
       if (status < 0) throw new Error("epoll delete failed: " + String(status));
-    },
+      return;
+    }
+    watch(fd, token, next, MODIFY);
+  };
+  return {
+    control,
+    register,
+    unregister,
+    update,
     poll: (timeout, publish): void => {
       ensureOpen();
       if (!(timeout >= 0)) throw new RangeError("invalid epoll timeout");

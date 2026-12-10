@@ -425,3 +425,156 @@ test("reactor skips onIdle when a watched descriptor is already ready", () => {
   // running onIdle; second poll (after watch closes) sleeps 150ms and runs onIdle.
   assert.deepEqual(pollWaits, [0, 150]);
 });
+
+test("incremental reactor update issues one change per read -> read|write -> read transition with a stable token", () => {
+  const ops: string[] = [];
+  let activeToken = 0;
+  let step = 0;
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 99,
+      register: (fd, token, interest) => {
+        activeToken = token;
+        ops.push(`register(${fd},${token},${interest})`);
+      },
+      unregister: (fd, interest) => {
+        ops.push(`unregister(${fd},${interest})`);
+      },
+      update: (fd, token, previous, next) => {
+        ops.push(`update(${fd},${token},${previous}->${next})`);
+      },
+      poll: (_wait, emit) => {
+        step++;
+        if (step === 1) emit(activeToken, 1);
+        else if (step === 2) emit(activeToken, 2);
+        else if (step === 3) emit(activeToken, 1);
+      },
+      close: () => {},
+    }),
+    now: () => 0,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+  });
+  const watch = runtime.watchFD(7, 1, (mask) => {
+    if (step === 1) {
+      assert.equal(mask, 1);
+      watch.update(3);
+    } else if (step === 2) {
+      assert.equal(mask, 2);
+      watch.update(1);
+    } else {
+      assert.equal(mask, 1);
+      watch.close();
+    }
+  });
+  assert.equal(watch.hasRef(), true);
+  watch.unref();
+  assert.equal(watch.hasRef(), false);
+  watch.ref();
+  assert.equal(watch.hasRef(), true);
+  runtime.loop.run("callback");
+  runtime.close();
+  assert.deepEqual(ops, [
+    `register(7,${activeToken},1)`,
+    `update(7,${activeToken},1->3)`,
+    `update(7,${activeToken},3->1)`,
+    "unregister(7,1)",
+  ]);
+});
+
+test("same-turn interest flips coalesce before poll and close unregisters the installed mask", () => {
+  const ops: string[] = [];
+  let token = 0;
+  let polls = 0;
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 99,
+      register: (fd, id, interest) => {
+        token = id;
+        ops.push(`register(${fd},${id},${interest})`);
+      },
+      unregister: (fd, interest) => {
+        ops.push(`unregister(${fd},${interest})`);
+      },
+      update: (fd, id, previous, next) => {
+        ops.push(`update(${fd},${id},${previous}->${next})`);
+      },
+      poll: (_wait, emit) => {
+        polls++;
+        if (polls === 1) emit(token, 1);
+        else if (polls === 2) emit(token, 1);
+      },
+      close: () => {},
+    }),
+    now: () => 0,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+  });
+  // Zero-initial watch updated and closed before poll does no kernel ops.
+  const transient = runtime.watchFD(9, 0, () => {});
+  transient.update(1);
+  transient.close();
+
+  const watch = runtime.watchFD(7, 1, () => {
+    if (polls === 1) {
+      // Flip read -> read|write -> read within one turn: net delta is zero.
+      watch.update(3);
+      watch.update(1);
+    } else {
+      // Queue an update to 3, then close before poll: must unregister installed mask (1).
+      watch.update(3);
+      watch.close();
+    }
+  });
+  runtime.loop.run("callback");
+  runtime.close();
+  assert.deepEqual(ops, [`register(7,${token},1)`, "unregister(7,1)"]);
+});
+
+test("incremental reactor preserves stale-token filtering on fd reuse and keeps valid queued events", () => {
+  let currentToken = 0;
+  let staleToken = 0;
+  let polls = 0;
+  const delivered: number[] = [];
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 99,
+      register: (_fd, token) => {
+        currentToken = token;
+      },
+      unregister: () => {},
+      update: () => {},
+      poll: (_wait, emit) => {
+        polls++;
+        if (polls === 1) {
+          emit(staleToken, 1);
+          emit(currentToken, 1);
+          emit(currentToken, 1);
+          emit(currentToken, 2);
+        }
+      },
+      close: () => {},
+    }),
+    now: () => 0,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+  });
+  const first = runtime.watchFD(7, 1, () => assert.fail("stale fd callback"));
+  staleToken = currentToken;
+  first.close();
+
+  const second = runtime.watchFD(7, 3, (mask) => {
+    delivered.push(mask);
+    if (mask === 1) {
+      // Drop read interest; second queued read (1) must be skipped, while
+      // queued write (2) for the same stable token still fires.
+      second.update(2);
+    } else if (mask === 2) {
+      second.close();
+    }
+  });
+  assert.notEqual(currentToken, staleToken);
+  runtime.loop.run("callback");
+  runtime.close();
+  assert.deepEqual(delivered, [1, 2]);
+});
