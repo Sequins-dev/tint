@@ -2566,13 +2566,18 @@ function parseSource(
     const info: EnumInfo = existing ?? {
       name: enumName,
       members: new Map<string, EnumMemberInfo>(),
-      exported: top && exported,
+      exported: (top || namespaceDepth > 0) && exported,
       declList: undefined,
       declIndex: -1,
     };
     if (!isMerged) {
       currentScope.enums.set(enumName, info);
-    } else if (top && exported && !info.exported && info.declIndex >= 0) {
+    } else if (
+      (top || namespaceDepth > 0) &&
+      exported &&
+      !info.exported &&
+      info.declIndex >= 0
+    ) {
       const declList = info.declList;
       if (declList !== undefined) {
         const prior = declList[info.declIndex];
@@ -2841,7 +2846,7 @@ function parseSource(
     const declaration: Statement = {
       kind: "variable",
       mode: top ? "var" : "let",
-      exported: top && exported,
+      exported: (top || namespaceDepth > 0) && exported,
       declarations: [
         {
           name: enumName,
@@ -4219,12 +4224,14 @@ function parseSource(
     expect("{");
     const body: Statement[] = [];
     namespaceDepth++;
+    enumScopes.push({ enums: new Map<string, EnumInfo | undefined>() });
     try {
       while (!at("}")) {
         if (current().kind === "eof") fail("unterminated namespace");
         listStatement(body, statement(false));
       }
     } finally {
+      enumScopes.pop();
       namespaceDepth--;
     }
     expect("}");

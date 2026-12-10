@@ -461,6 +461,78 @@ namespace Color {
 }
 import factor = Deep.Leaf.factor;
 
+// Merged namespace unqualified cross-block references (all member kinds,
+// shadowing, privacy, nested A.B.C merges, forward refs, destructuring writes)
+enum MergedEnumShadow { Outer = 99 }
+namespace Geo {
+  const secret = 777;
+  export const unit = "m";
+  export let count = 1;
+  export var total = 2;
+  export const { dx, dy } = { dx: 3, dy: 4 };
+  export function scale(n: number): number { return n * 2; }
+  export class Box {
+    readonly v: number;
+    constructor(v: number) { this.v = v; }
+  }
+  export enum Kind { A = 10 }
+  export namespace Sub {
+    export const tag = "sub";
+  }
+  export function peekSecret(): number { return secret; }
+  export function readLater(): number { return laterVal; }
+}
+namespace Geo {
+  export const extra = unit + "!";
+  export const fromFn = scale(5);
+  export const fromClass = new Box(8).v;
+  export const fromEnumA = Kind.A;
+  export import SubTag = Sub.tag;
+  export const fromSub = Sub.tag + ":" + SubTag;
+  export const laterVal = 42;
+  export function mutateAll(): string {
+    count = 6;
+    total += 3;
+    count++;
+    [count, total] = [total, count];
+    ({ count } = { count: count + 10 });
+    const snap = { count, total };
+    return [snap.count, snap.total, dx + dy, typeof unit, typeof secret].join(",");
+  }
+}
+namespace Geo {
+  export enum Kind { B = 20 }
+  export const fromMergedEnum = Kind.A + Kind.B;
+}
+namespace GeoShadow {
+  export const v = 1;
+  export function f(): number { return 2; }
+}
+namespace GeoShadow {
+  const v = 10;
+  function f(): number { return 20; }
+  export const out = v + f();
+  export function paramShadow(v: number): number { return v; }
+}
+namespace NestedA {
+  export const top = 100;
+  export const shadowed = 1;
+}
+namespace NestedA.B.C {
+  export const base = 7;
+  export const shadowed = 2;
+}
+namespace NestedA.B {
+  export namespace C {
+    export const combined = base + top + shadowed;
+  }
+}
+namespace NestedA {
+  export namespace B.C {
+    export const finalVal = combined;
+  }
+}
+
 // Definite assignment, angle-bracket assertions, instantiation expressions
 let deferred!: number;
 function initDeferred(): void { deferred = 7; }
@@ -506,6 +578,19 @@ const summary = [
   numId(13),
   isStr("ok"),
   arrowGuard(box.v),
+  MergedEnumShadow.Outer,
+  Geo.extra,
+  Geo.fromFn,
+  Geo.fromClass,
+  Geo.fromEnumA,
+  Geo.fromMergedEnum,
+  Geo.fromSub,
+  Geo.peekSecret(),
+  Geo.readLater(),
+  Geo.mutateAll(),
+  GeoShadow.out,
+  GeoShadow.paramShadow(55),
+  NestedA.B.C.finalVal,
 ].join("|");
 console.log(summary);
 `;
@@ -531,7 +616,7 @@ test("TS declaration syntax, namespaces, overloads, assertions, instantiation ex
   }
   assert.equal(
     nodeOutput,
-    "n:1|s:a|12|xx|2|2|3|4|5|hi-tint|9T|Blue:2|7|11|13|true|true",
+    "n:1|s:a|12|xx|2|2|3|4|5|hi-tint|9T|Blue:2|7|11|13|true|true|99|m!|10|8|10|30|sub:sub|777|42|15,7,7,string,undefined|30|55|109",
   );
 
   const binary = prepareHostedFixture(
