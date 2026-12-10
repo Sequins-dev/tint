@@ -141,6 +141,64 @@ test("registers sort adapters for demanded numeric and string arrays", () => {
       ?.runtime.sort,
     undefined,
   );
+  assert.equal(
+    prepared.value.options.builtinHelpers?.has(
+      "list-sort:sortStringListDefault",
+    ),
+    false,
+  );
+  assert.equal(
+    prepared.value.options.builtinHelpers?.has(
+      "list-sort:sortBooleanListDefault",
+    ),
+    false,
+  );
+});
+test("specializes string and boolean default sort helpers only on demand", () => {
+  const f = fixture(
+    "function run(a:string[],b:boolean[],c:number[]):number {a.sort();b.sort();c.sort();return a.length+b.length+c.length;}",
+  );
+  const prepared = prepareCollectionRuntimes(
+    f.linked.value.module,
+    f.checked.value,
+    f.helpers,
+    globals,
+  );
+  assert.ok(prepared.ok, JSON.stringify(prepared));
+  assert.equal(
+    prepared.value.options.builtinHelpers?.has(
+      "list-sort:sortNumberListDefault",
+    ),
+    true,
+  );
+  assert.equal(
+    prepared.value.options.builtinHelpers?.has(
+      "list-sort:sortStringListDefault",
+    ),
+    true,
+  );
+  assert.equal(
+    prepared.value.options.builtinHelpers?.has(
+      "list-sort:sortBooleanListDefault",
+    ),
+    true,
+  );
+  const c = prepared.value.checked;
+  const lowered = lowerModuleEntries(
+    c,
+    c.bindings.functions.filter((f) => f.parent === undefined).map((f) => f.id),
+    {
+      pointerSize: 8,
+      wordSize: 8,
+      allocationAlignment: 16,
+      frameAlignment: 16,
+      maxAlignment: 16,
+    },
+    4096,
+    prepared.value.options,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  assert.ok(verify(lowered.value.module).ok);
 });
 test("registers numeric lists, object lists, maps and object Sets from checked demands", () => {
   const f = fixture(`interface Item {value:number}

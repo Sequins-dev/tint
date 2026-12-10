@@ -91,6 +91,7 @@ test("dense type visitation avoids linear numeric set membership", () => {
       sets: [],
       maps: [],
       sorts: [],
+      defaultSorts: [],
       unsupported: [],
     });
   } finally {
