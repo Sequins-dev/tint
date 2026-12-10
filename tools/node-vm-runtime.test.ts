@@ -9,7 +9,7 @@ import {
 } from "./hosted-fixture.ts";
 
 const source = `
-import vm, { Script, createContext, isContext, runInContext, runInNewContext, runInThisContext, compileFunction, constants } from "node:vm";
+import vm, { Script, createContext, createScript, isContext, measureMemory, runInContext, runInNewContext, runInThisContext, compileFunction, constants } from "node:vm";
 export async function run(): Promise<number> {
   if (vm.Script !== Script || (await import("node:vm")).createContext !== createContext) return 2;
   const sandbox = { value: 5 };
@@ -152,6 +152,123 @@ export async function run(): Promise<number> {
   // Shared agent: global symbol registry and promise microtask queue.
   if (runInNewContext("Symbol.for('vm.shared.key')") !== Symbol.for("vm.shared.key")) return 24;
   if ((await runInNewContext("Promise.resolve(7).then((v) => v * 6)")) !== 42) return 25;
+
+  // Exports, frozen constants, typeof Script, Script() without new, createScript.
+  if (Object.keys(vm).sort().join(",") !== "Script,compileFunction,constants,createContext,createScript,isContext,measureMemory,runInContext,runInNewContext,runInThisContext") return 26;
+  if (vm.createScript !== createScript || vm.measureMemory !== measureMemory) return 27;
+  if (Object.keys(constants).sort().join(",") !== "DONT_CONTEXTIFY,USE_MAIN_CONTEXT_DEFAULT_LOADER" || !Object.isFrozen(constants)) return 28;
+  if (typeof constants.USE_MAIN_CONTEXT_DEFAULT_LOADER !== "symbol" || constants.USE_MAIN_CONTEXT_DEFAULT_LOADER === constants.DONT_CONTEXTIFY) return 29;
+  if (typeof Script !== "function" || typeof Function.prototype.toString.call(Script) !== "string") return 30;
+  try {
+    (Script as unknown as (code: string) => unknown)("1");
+    return 31;
+  } catch (error) {
+    const err = error as Error & { code?: string };
+    if (!(err instanceof TypeError) || err.code !== undefined || err.message !== "Class constructor Script cannot be invoked without 'new'") return 32;
+  }
+  if (typeof createScript !== "function" || createScript === Script) return 33;
+  const created = createScript("2 + 3");
+  if (!(created instanceof Script) || created.runInNewContext() !== 5) return 34;
+  if (!(new (createScript as unknown as new (code: string) => Script)("1") instanceof Script)) return 35;
+
+  // Dynamic import() policies across runInThisContext, runInNewContext, runInContext, Script, compileFunction.
+  const expectRejectCode = async (thunk: () => unknown, code: string): Promise<boolean> => {
+    try {
+      await thunk();
+      return false;
+    } catch (error) {
+      const err = error as Error & { code?: string };
+      return err instanceof TypeError && err.code === code;
+    }
+  };
+  if (!(await expectRejectCode(() => runInThisContext("import('node:vm')"), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"))) return 36;
+  if (!(await expectRejectCode(() => runInNewContext("import('node:vm')"), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"))) return 37;
+  if (!(await expectRejectCode(() => runInContext("import('node:vm')", sandbox), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"))) return 38;
+  if (!(await expectRejectCode(() => new Script("import('node:vm')").runInThisContext(), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"))) return 39;
+  if (!(await expectRejectCode(() => new Script("import('node:vm')").runInNewContext(), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"))) return 40;
+  if (!(await expectRejectCode(() => compileFunction("return import('node:vm')")(), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"))) return 41;
+
+  const mainLoaderOpt = { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
+  if ((await runInThisContext("import('node:vm').then((m) => typeof m.Script)", mainLoaderOpt)) !== "function") return 43;
+  if ((await runInNewContext("import('node:vm').then((m) => typeof m.Script)", {}, mainLoaderOpt)) !== "function") return 44;
+  if ((await runInContext("import('node:vm').then((m) => typeof m.Script)", sandbox, mainLoaderOpt)) !== "function") return 45;
+  if ((await new Script("import('node:vm').then((m) => typeof m.Script)", mainLoaderOpt).runInNewContext()) !== "function") return 46;
+  if ((await compileFunction("return import('node:vm').then((m) => typeof m.Script)", [], mainLoaderOpt)()) !== "function") return 47;
+  if ((await compileFunction("return import('node:vm').then((m) => typeof m.Script)", [], { parsingContext: other, contextExtensions: [ext], ...mainLoaderOpt })()) !== "function") return 48;
+  if ((await runInNewContext("eval(\\"import('node:vm')\\").then((m) => typeof m.Script)", {}, mainLoaderOpt)) !== "function") return 49;
+  const ctxWithLoader = createContext({}, mainLoaderOpt);
+  const ctxEval = runInContext("eval", ctxWithLoader) as (code: string) => Promise<string>;
+  if ((await ctxEval("import('node:vm').then((m) => typeof m.Script)")) !== "function") return 50;
+
+  const cbOpt = { importModuleDynamically: () => { throw new Error("unreachable"); } };
+  if (!(await expectRejectCode(() => runInThisContext("import('node:vm')", cbOpt), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG"))) return 51;
+  if (!(await expectRejectCode(() => runInNewContext("import('node:vm')", {}, cbOpt), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG"))) return 52;
+  if (!(await expectRejectCode(() => compileFunction("return import('node:vm')", [], cbOpt)(), "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG"))) return 53;
+
+  for (const bad of [
+    () => new Script("1", { importModuleDynamically: 123 as unknown as never }),
+    () => runInThisContext("1", { importModuleDynamically: "bad" as unknown as never }),
+    () => createContext({}, { importModuleDynamically: 123 as unknown as never }),
+    () => compileFunction("return 1", [], { importModuleDynamically: {} as unknown as never }),
+  ]) {
+    try {
+      bad();
+      return 54;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_INVALID_ARG_TYPE") return 55;
+    }
+  }
+
+  // createCachedData, cachedData, produceCachedData, sourceMapURL.
+  const plainScript = new Script("1 + 1") as Script & { cachedData?: unknown; cachedDataProduced?: unknown; cachedDataRejected?: unknown; sourceMapURL?: unknown };
+  if (typeof plainScript.createCachedData !== "function") return 56;
+  const cachedBuf = plainScript.createCachedData();
+  if (typeof cachedBuf !== "object" || !(cachedBuf instanceof Uint8Array)) return 57;
+  if (plainScript.cachedData !== undefined || plainScript.cachedDataProduced !== undefined || plainScript.cachedDataRejected !== undefined || plainScript.sourceMapURL !== undefined) return 58;
+  const producedScript = new Script("1 + 1", { produceCachedData: true }) as Script & { cachedData?: unknown; cachedDataProduced?: unknown };
+  if (typeof producedScript.cachedData !== "object" || !(producedScript.cachedData instanceof Uint8Array) || producedScript.cachedDataProduced !== true) return 59;
+  const rejectedScript = new Script("2 + 2", { cachedData: new Uint8Array(64).fill(0xff) }) as Script & { cachedDataRejected?: unknown };
+  if (rejectedScript.cachedDataRejected !== true) return 60;
+  const mappedScript = new Script("1 + 1\\n//# sourceMappingURL=app.js.map") as Script & { sourceMapURL?: unknown };
+  if (mappedScript.sourceMapURL !== "app.js.map") return 61;
+  try {
+    new Script("1", { cachedData: "bad" as unknown as Uint8Array });
+    return 62;
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ERR_INVALID_ARG_TYPE") return 63;
+  }
+  try {
+    new Script("1", { produceCachedData: "yes" as unknown as boolean });
+    return 64;
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ERR_INVALID_ARG_TYPE") return 65;
+  }
+  try {
+    Script.prototype.createCachedData.call({});
+    return 66;
+  } catch (error) {
+    if (!(error instanceof TypeError)) return 67;
+  }
+
+  // measureMemory summary, detailed, and argument validation.
+  const summaryMem = await measureMemory({ execution: "eager" });
+  if (typeof summaryMem.total.jsMemoryEstimate !== "number" || !Array.isArray(summaryMem.total.jsMemoryRange) || summaryMem.total.jsMemoryRange.length !== 2) return 68;
+  const detailedMem = await measureMemory({ mode: "detailed", execution: "eager" }) as { total: { jsMemoryEstimate: number }; current: { jsMemoryEstimate: number }; other: unknown[] };
+  if (typeof detailedMem.total.jsMemoryEstimate !== "number" || typeof detailedMem.current.jsMemoryEstimate !== "number" || !Array.isArray(detailedMem.other)) return 69;
+  try {
+    measureMemory(123 as unknown as never);
+    return 70;
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ERR_INVALID_ARG_TYPE") return 71;
+  }
+  for (const badMem of [{ mode: "bad" }, { execution: "bad" }]) {
+    try {
+      measureMemory(badMem as unknown as never);
+      return 72;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_INVALID_ARG_VALUE") return 73;
+    }
+  }
 
   return 42;
 }
