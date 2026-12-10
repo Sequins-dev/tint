@@ -677,6 +677,7 @@ export {
   type ClassFieldDecoration,
 } from "./class-decorators.ts";
 export {
+  ecmascriptConstructorGroups,
   programRealmCore,
   createProgramRealmCore,
   installProgramObjectIntrinsics,

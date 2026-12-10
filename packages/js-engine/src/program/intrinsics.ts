@@ -137,6 +137,9 @@ const typedArrayGlobals = stringSet([
 /** Globals through which code can reach any intrinsic or compile new code
  * that can: every installer is needed. */
 const dynamicGlobals = stringSet(["globalThis", "eval", "Function"]);
+function isNodeVmSpecifier(specifier: string): boolean {
+  return specifier === "node:vm" || specifier === "vm";
+}
 /** Member names whose built-in implementations create objects of a kind
  * the program may not otherwise name: String.prototype.match/matchAll/
  * search create RegExps; Array.fromAsync and Atomics.waitAsync create
@@ -196,6 +199,14 @@ export function createGeneralIntrinsicPlan(): {
   }
   function addModule(module: Module): void {
     if (everything) return;
+    for (const declaration of module.imports) {
+      if (declaration === undefined) throw "general intrinsics invariant";
+      if (isNodeVmSpecifier(declaration.specifier)) {
+        everything = true;
+        dateUsed = true;
+        return;
+      }
+    }
     const bound = bindJavaScriptModule(module);
     if (!bound.ok) {
       everything = true;
@@ -221,9 +232,20 @@ export function createGeneralIntrinsicPlan(): {
             add("installRegExpIntrinsics");
             break;
           case "await":
-          case "import-call":
             add("installPromiseIntrinsics");
             break;
+          case "import-call": {
+            add("installPromiseIntrinsics");
+            const specifier = mapped.specifier;
+            if (
+              specifier.kind === "string" &&
+              isNodeVmSpecifier(specifier.value)
+            ) {
+              everything = true;
+              dateUsed = true;
+            }
+            break;
+          }
           case "arrow":
           case "function-expression":
             if (mapped.async === true) add("installPromiseIntrinsics");
@@ -243,6 +265,14 @@ export function createGeneralIntrinsicPlan(): {
       },
       statement: (mapped: Statement, _original: Statement): Statement => {
         switch (mapped.kind) {
+          case "export": {
+            const source = mapped.declaration.source;
+            if (source !== undefined && isNodeVmSpecifier(source.specifier)) {
+              everything = true;
+              dateUsed = true;
+            }
+            break;
+          }
           case "function":
             if (mapped.async === true) add("installPromiseIntrinsics");
             break;

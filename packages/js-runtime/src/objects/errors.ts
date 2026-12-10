@@ -4,6 +4,7 @@ import {
   type IntrinsicFunctions,
 } from "./intrinsic-functions.ts";
 import type { ByteAllocator } from "../bytes/index.ts";
+import type { SharedBlockService } from "../bytes/shared.ts";
 import type { ModuleLoader } from "../modules/loading.ts";
 import { installModuleSourceIntrinsic } from "./module-source.ts";
 import type { NamedTimeZoneProvider } from "./named-time-zones.ts";
@@ -187,6 +188,7 @@ export interface ErrorRealm {
   >;
   bufferMaxBytes: number;
   bufferAllocator: ByteAllocator | undefined;
+  sharedBlockService: SharedBlockService | undefined;
   readonly typedArrayPrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   readonly typedArrayPrototypes: Map<
     string,
@@ -677,6 +679,7 @@ export function createErrorRealm(
     // succeed (staging/sm/extensions/dataview.js: 20 MiB).
     bufferMaxBytes: 33554432,
     bufferAllocator: undefined,
+    sharedBlockService: undefined,
     arrayBufferPrototype: createObject<ScriptPropertyKey, unknown>(
       objectPrototype,
     ),

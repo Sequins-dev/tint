@@ -118,6 +118,9 @@ test("dynamic access to globals installs everything", () => {
     "export const g = globalThis;",
     "export const v = eval('1');",
     "export const f = Function('return 1');",
+    "import vm from 'node:vm'; export const x = vm;",
+    "export { createContext } from 'node:vm';",
+    "export const p = import('node:vm');",
   ])
     assert.deepEqual(
       generalIntrinsics([parse(text)]),
