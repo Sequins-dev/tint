@@ -7,7 +7,7 @@ import test from "node:test";
 import { testNativeLaunch } from "./gate/native-launch-test.ts";
 import { findLldbDap } from "./devtools/backend.ts";
 import { Bridge } from "./devtools/bridge.ts";
-import { DapClient } from "./devtools/dap-client.ts";
+import { DapClient, DapError } from "./devtools/dap-client.ts";
 import { TintPlugin, tintFrameName } from "./devtools/tint-plugin.ts";
 import {
   fixtureLines,
@@ -215,6 +215,178 @@ test("Debugger.resume still continues after a late continued event leaves the in
         (message) => message.method === "Runtime.executionContextDestroyed",
       ),
     );
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Debugger.resume retries when a stale continued event arrives before continue fails", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let stopped = false;
+  let continues = 0;
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "stackTrace") return { stackFrames: [] } as T;
+    if (command === "continue") {
+      continues++;
+      if (continues === 1) {
+        // A stale `continued` event arrives while the inferior is still
+        // stopped, and this `continue` request subsequently fails.
+        dap.emit("event:continued", { threadId: 1, allThreadsContinued: true });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        throw new DapError("continue", "Resume timed out.");
+      }
+      stopped = false;
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => stopped,
+      close: () => dap.kill(),
+    },
+  });
+  try {
+    await bridge.ready;
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: { reason: "pause", threadId: 1 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await bridge.dispatch({ id: 1, method: "Debugger.resume" });
+    assert.equal(continues, 2);
+    assert.equal(stopped, false);
+    assert.equal(bridge.state(), "running");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Debugger.resume still continues when inspectableStop fails after a late continued event", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let stopped = false;
+  let continues = 0;
+  let inspectCalls = 0;
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "stackTrace") return { stackFrames: [] } as T;
+    if (command === "continue") {
+      continues++;
+      stopped = false;
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => {
+        if (++inspectCalls === 1) throw new Error("transient inspect error");
+        return stopped;
+      },
+      close: () => dap.kill(),
+    },
+  });
+  try {
+    await bridge.ready;
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: { reason: "pause", threadId: 1 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Clear `this.pause` with a stale `continued` event while still stopped.
+    dap.emit("event", {
+      event: "continued",
+      body: { threadId: 1, allThreadsContinued: true },
+    });
+    await bridge.dispatch({ id: 1, method: "Debugger.resume" });
+    assert.equal(inspectCalls, 1);
+    assert.equal(continues, 1);
+    assert.equal(stopped, false);
+    assert.equal(bridge.state(), "running");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("internal operations retry clearing function breakpoints on cleanup failure", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let clearAttempts = 0;
+  let activeBreakpoints: string[] = [];
+  dap.request = async <T>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "pause") {
+      dap.emit("event", {
+        event: "stopped",
+        body: { reason: "pause", threadId: 1 },
+      });
+    }
+    if (command === "setFunctionBreakpoints") {
+      const names = ((args?.breakpoints as { name: string }[]) ?? []).map(
+        (entry) => entry.name,
+      );
+      if (names.length === 0 && ++clearAttempts === 1)
+        throw new DapError("setFunctionBreakpoints", "transient failure");
+      activeBreakpoints = names;
+      return {
+        breakpoints: names.map((_, index) => ({ id: index + 1 })),
+      } as T;
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => true,
+      close: () => dap.kill(),
+    },
+  });
+  try {
+    await bridge.ready;
+    await bridge.internal(async (operation) => {
+      const ids = await operation.setFunctionBreakpoints([
+        "__tint_allocation_sample_thunk",
+      ]);
+      assert.deepEqual(ids, [1]);
+      assert.deepEqual(activeBreakpoints, ["__tint_allocation_sample_thunk"]);
+    });
+    assert.equal(clearAttempts, 2);
+    assert.deepEqual(activeBreakpoints, []);
   } finally {
     await bridge.close();
   }
