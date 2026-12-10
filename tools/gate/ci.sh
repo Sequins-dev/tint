@@ -465,6 +465,7 @@ case "$job" in
         rm -rf "$shard_tmp"
       done
       export TINT_FIXTURE_CACHE_DIRECTORY
+      export TINT_GATE_EXPECT_PREBUILT=1
     fi
     # Export the verified native compiler paths for follow-up steps in the
     # same CI job (e.g. shard 1's pinned Node crypto conformance run).

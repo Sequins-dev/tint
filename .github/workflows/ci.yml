@@ -119,6 +119,7 @@ jobs:
       bootstrap-runner: ubuntu-24.04
       bootstrap-arch: x64
       memory-slots: 3
+      native-concurrency: 4
       node-max-old-space-size: 6144
       native-shards: "[1, 2, 3, 4]"
       native-shard-count: 4
@@ -140,6 +141,7 @@ jobs:
       bootstrap-runner: ubuntu-24.04-arm
       bootstrap-arch: arm64
       memory-slots: 3
+      native-concurrency: 4
       node-max-old-space-size: 6144
       native-shards: "[1, 2]"
       native-shard-count: 2
