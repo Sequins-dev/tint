@@ -181,7 +181,7 @@ for (const [name, scripts, printed] of [
       // The second script of the RHS-delete case assigns an undeclared name in
       // strict code on purpose.
       if (script === "'use strict';k=1;")
-        assert.equal(completion, "ReferenceError");
+        assert.equal(completion, "ReferenceError: k is not defined");
       else assert.equal(completion, "none", script);
     }
     assert.deepEqual(realm.printed, printed);
