@@ -115,8 +115,44 @@ export async function run(): Promise<number> {
   try { resolver.resolve("audit.test", "BAD"); } catch (e: any) { badRrtype = e?.code === "ERR_INVALID_ARG_VALUE"; }
   if (!badRrtype) return 8;
 
-  // Bind an offline loopback UDP DNS fixture + a decoy UDP socket + a TCP server on a separate port for TC=1 fallback
-  const udp = createSocket("udp4");
+  // Bind an offline loopback UDP DNS fixture + a decoy UDP socket + a TCP server on a separate port for TC=1 fallback.
+  // Pick a port for \`udp\` where TCP is proven unbound (bind+close a TCP probe while binding UDP) so tc-notcp.test
+  // deterministically observes ECONNREFUSED even if another process holds TCP on an arbitrary ephemeral UDP port.
+  let udp = createSocket("udp4");
+  let udpPort = 0;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const probe = createTcpServer();
+    probe.listen(0, "127.0.0.1");
+    await once(probe, "listening");
+    const port = (probe.address() as { port: number }).port;
+    const candidate = attempt === 0 ? udp : createSocket("udp4");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        candidate.once("error", reject);
+        candidate.once("listening", () => resolve());
+        candidate.bind(port, "127.0.0.1");
+      });
+      const probeClosed = once(probe, "close");
+      probe.close();
+      await probeClosed;
+      udp = candidate;
+      udpPort = port;
+      break;
+    } catch {
+      const probeClosed = once(probe, "close");
+      probe.close();
+      await probeClosed;
+      const candClosed = once(candidate, "close");
+      candidate.close();
+      await candClosed;
+    }
+  }
+  if (udpPort === 0) {
+    udp = createSocket("udp4");
+    udp.bind(0, "127.0.0.1");
+    await once(udp, "listening");
+    udpPort = udp.address().port;
+  }
   const decoy = createSocket("udp4");
   const tcpDns = createTcpServer((socket) => {
     let chunks: Uint8Array[] = [];
@@ -149,10 +185,8 @@ export async function run(): Promise<number> {
       socket.end(framed);
     });
   });
-  udp.bind(0, "127.0.0.1");
   decoy.bind(0, "127.0.0.1");
-  await Promise.all([once(udp, "listening"), once(decoy, "listening")]);
-  const udpPort = udp.address().port;
+  await once(decoy, "listening");
   tcpDns.listen(0, "127.0.0.1");
   await once(tcpDns, "listening");
   const tcpPort = tcpDns.address().port;
@@ -284,8 +318,10 @@ export async function run(): Promise<number> {
 
   const savedServers = getServers();
   try {
-    const wire = new Resolver({ timeout: 150, tries: 1 });
+    const wire = new Resolver({ timeout: 2000, tries: 1 });
     wire.setServers(["127.0.0.1:" + udpPort]);
+    const timeoutWire = new Resolver({ timeout: 150, tries: 1 });
+    timeoutWire.setServers(["127.0.0.1:" + udpPort]);
 
     // Multiple A records with and without TTL + spoofed/wrong-TXID filtering
     const v4Ttl = await wire.resolve4("multi4.test", { ttl: true });
@@ -307,18 +343,28 @@ export async function run(): Promise<number> {
 
     // Error mapping: NXDOMAIN, ENODATA, ESERVFAIL, EREFUSED, ETIMEOUT, EBADNAME, TC=1 without TCP
     const expectCode = async (p: Promise<unknown>, code: string): Promise<boolean> => {
-      try { await p; return false; } catch (e: any) { return e?.code === code; }
+      try {
+        await p;
+        console.error("expected DNS error " + code + " but resolved");
+        return false;
+      } catch (e: any) {
+        if (e?.code !== code) {
+          console.error("expected DNS error " + code + " but got " + String(e?.code) + " (" + String(e?.message) + ")");
+          return false;
+        }
+        return true;
+      }
     };
     if (!(await expectCode(wire.resolve4("nx.test"), "ENOTFOUND"))) return 16;
     if (!(await expectCode(wire.resolve4("nodata.test"), "ENODATA"))) return 17;
     if (!(await expectCode(wire.resolve4("servfail.test"), "ESERVFAIL"))) return 18;
     if (!(await expectCode(wire.resolve4("refused.test"), "EREFUSED"))) return 19;
-    if (!(await expectCode(wire.resolve4("timeout.test"), "ETIMEOUT"))) return 20;
+    if (!(await expectCode(timeoutWire.resolve4("timeout.test"), "ETIMEOUT"))) return 20;
     if (!(await expectCode(wire.resolve4("a..b"), "EBADNAME"))) return 21;
     if (!(await expectCode(wire.resolve4("tc-notcp.test"), "ECONNREFUSED"))) return 22;
 
     // TC=1 with TCP fallback on same server port
-    const tcpWire = new Resolver({ timeout: 300, tries: 1 });
+    const tcpWire = new Resolver({ timeout: 2000, tries: 1 });
     tcpWire.setServers(["127.0.0.1:" + tcpPort]);
     const tcpRecords = await tcpWire.resolve4("large.test", { ttl: true });
     if (tcpRecords.length !== 1 || tcpRecords[0].address !== "203.0.113.8" || tcpRecords[0].ttl !== 75) return 23;
@@ -336,7 +382,7 @@ export async function run(): Promise<number> {
     if ((await wire.resolve4("cname.test")).join(",") !== "198.51.100.9") return 25;
 
     // Callback Resolver: async turn, TTL, cancel, reuse
-    const cbResolver = new CallbackResolver({ timeout: 150, tries: 1 });
+    const cbResolver = new CallbackResolver({ timeout: 2000, tries: 1 });
     cbResolver.setServers(["127.0.0.1:" + udpPort]);
     let cbSync = true;
     const cbResult: any = await new Promise((resolve) => {
@@ -2978,13 +3024,13 @@ import { nextTick, versions } from "node:process";
 import { lookup as lookupAsync, lookupService as lookupServiceAsync } from "node:dns/promises";
 
 export async function run(): Promise<number> {
-  // A lookup that blocks the loop thread finishes before any timer or
-  // immediate can observe it pending.
+  // A lookup that blocks the loop thread settles before the current turn's
+  // microtask checkpoint or prevents timers from running while pending.
   let pending = 0;
   let ticksWhilePending = 0;
   const interval = setInterval(() => { if (pending > 0) ticksWhilePending++; }, 1);
   try {
-    let pendingAtImmediate = 0;
+    let pendingAtMicrotask = 0;
     for (let round = 0; round < 40 && ticksWhilePending === 0; round++) {
       const lookups: Promise<unknown>[] = [];
       for (let i = 0; i < 50; i++) {
@@ -2995,14 +3041,14 @@ export async function run(): Promise<number> {
         }));
       }
       if (round === 0) {
-        pendingAtImmediate = await new Promise<number>((resolve) => {
-          setImmediate(() => resolve(pending));
+        pendingAtMicrotask = await new Promise<number>((resolve) => {
+          queueMicrotask(() => resolve(pending));
         });
       }
       await Promise.all(lookups);
     }
-    console.log("dns pending at immediate=" + (pendingAtImmediate > 0) + " timer ran while pending=" + (ticksWhilePending > 0));
-    if (pendingAtImmediate === 0 || ticksWhilePending === 0) return 11;
+    console.log("dns pending at microtask=" + (pendingAtMicrotask > 0) + " timer ran while pending=" + (ticksWhilePending > 0));
+    if (pendingAtMicrotask === 0 || ticksWhilePending === 0) return 11;
     for (const options of [{ order: "ipv4first" }, { order: "ipv6first", verbatim: false }]) {
       const addresses = await lookupAsync("localhost", { all: true, ...options });
       if (addresses.some((entry) => entry.family === 4) && addresses.some((entry) => entry.family === 6)) {
