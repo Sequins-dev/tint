@@ -134,6 +134,7 @@
   "tools/node-readline-runtime.test.ts": 24,
   "tools/node-secure-network.test.ts": 3,
   "tools/node-sqlite-runtime.test.ts": 2,
+  "tools/node-sqlite-surface.test.ts": 2,
   "tools/node-streams-events-parity.test.ts": 1290,
   "tools/node-streams.test.ts": 2,
   "tools/node-test-runtime.test.ts": 1,
