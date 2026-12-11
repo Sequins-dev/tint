@@ -20,6 +20,7 @@ import { unlinkSync } from "./fs-sync.ts";
 import {
   netTurn,
   findAddresses,
+  lookupMissing,
   getDefaultResultOrder,
   socketStatusError,
   type Address as LookupAddress,
@@ -225,45 +226,32 @@ function listener(value: unknown): Listener | undefined {
     ? (...args): unknown => value(...args)
     : undefined;
 }
-function resolvedAll(config: Endpoint, server: boolean): LookupAddress[] {
+function resolveEndpoint(
+  config: Endpoint,
+  server: boolean,
+  done: (error: unknown, entries: LookupAddress[]) => void,
+): void {
   const path = config.path;
-  if (path !== undefined) return [{ address: path, family: 0 }];
-  if (server && config.host === undefined)
-    return [
+  if (path !== undefined) {
+    done(null, [{ address: path, family: 0 }]);
+    return;
+  }
+  if (server && config.host === undefined) {
+    done(null, [
       {
         address: config.family === 4 ? "0.0.0.0" : "::",
         family: config.family === 4 ? 4 : 6,
       },
-    ];
-  const host = config.host ?? "localhost";
-  const entries = findAddresses(
-    host,
+    ]);
+    return;
+  }
+  findAddresses(
+    config.host ?? "localhost",
     config.family,
     0,
     getDefaultResultOrder(),
+    done,
   );
-  if (entries.length === 0)
-    throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
-      errno: -3008,
-      code: "ENOTFOUND",
-      syscall: "getaddrinfo",
-      hostname: host,
-    });
-  return entries;
-}
-function resolved(config: Endpoint, server: boolean): LookupAddress {
-  const entries = resolvedAll(config, server);
-  const address = entries[0];
-  if (address === undefined) {
-    const host = config.host ?? "localhost";
-    throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
-      errno: -3008,
-      code: "ENOTFOUND",
-      syscall: "getaddrinfo",
-      hostname: host,
-    });
-  }
-  return address;
 }
 function addressOf(fd: number, peer: boolean): Address | undefined {
   if (fd < 0) return undefined;
@@ -416,27 +404,18 @@ export class Socket extends Duplex {
     const callback = listener(third) ?? listener(second);
     if (callback !== undefined) this.once("connect", callback);
     this.connecting = true;
-    netTurn(() => {
+    const host = config.host ?? "localhost";
+    const needsLookup = config.path === undefined && isIP(host) === 0;
+    const completeLookup = (error: unknown, entries: LookupAddress[]): void => {
       if (this.destroyed) return;
       try {
-        let entries: LookupAddress[];
-        const host = config.host ?? "localhost";
-        const needsLookup = config.path === undefined && isIP(host) === 0;
-        try {
-          entries = resolvedAll(config, false);
-        } catch (error) {
-          if (needsLookup)
-            this.emit("lookup", error, undefined, undefined, host);
-          throw error;
-        }
         const firstEntry = entries[0];
-        if (firstEntry === undefined)
-          throw Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
-            errno: -3008,
-            code: "ENOTFOUND",
-            syscall: "getaddrinfo",
-            hostname: host,
-          });
+        if (error !== null || firstEntry === undefined) {
+          const failure = error ?? lookupMissing(host);
+          if (needsLookup)
+            this.emit("lookup", failure, undefined, undefined, host);
+          throw failure;
+        }
         if (needsLookup)
           this.emit(
             "lookup",
@@ -486,6 +465,9 @@ export class Socket extends Duplex {
       } catch (error) {
         this.destroy(errorValue(error));
       }
+    };
+    netTurn(() => {
+      if (!this.destroyed) resolveEndpoint(config, false, completeLookup);
     });
     return this;
   }
@@ -1157,7 +1139,7 @@ export class Server extends EventEmitter {
   #fd = -1;
   #watch: Watch | undefined = undefined;
   #reference = true;
-  #starting = false;
+  #starting: Endpoint | undefined = undefined;
   #closing = false;
   #path: string | undefined = undefined;
   #address: Address | undefined = undefined;
@@ -1188,68 +1170,81 @@ export class Server extends EventEmitter {
       listener(second) ??
       listener(first);
     if (callback !== undefined) this.once("listening", callback);
-    this.#starting = true;
+    this.#starting = config;
     netTurn(() => {
-      if (!this.#starting) return;
-      this.#starting = false;
-      let fd = -1;
-      let bound = false;
-      try {
-        let target = resolved(config, true);
-        fd = socketOpen(target.family);
-        if (
-          fd < 0 &&
-          config.host === undefined &&
-          config.path === undefined &&
-          config.family === 0
-        ) {
-          target = { address: "0.0.0.0", family: 4 };
-          fd = socketOpen(4);
-        }
-        requireStatus(fd, "socket");
-        if (target.family !== 0)
-          requireStatus(socketOption(fd, 0, 1), "setsockopt");
-        if (target.family === 6 && config.ipv6Only)
-          requireStatus(socketOption(fd, 4, 1), "setsockopt");
-        const port = target.family === 0 ? undefined : config.port;
-        requireStatus(
-          socketAddressAction(
-            fd,
-            target.address,
-            config.port,
-            target.family,
-            true,
-          ),
-          "listen",
-          target.address,
-          port,
-          true,
-        );
-        bound = true;
-        requireStatus(
-          socketListen(fd, config.backlog),
-          "listen",
-          target.address,
-          port,
-          true,
-        );
-        this.#watch = watch(fd, readReady, (_ready) => this.#accept());
-        if (!this.#reference) this.#watch.unref();
-        this.#address = addressOf(fd, false);
-        this.#path = config.path;
-        this.#fd = fd;
-      } catch (error) {
-        this.#watch?.close();
-        this.#watch = undefined;
-        if (fd >= 0) socketClose(fd);
-        if (bound) removeSocketPath(config.path);
-        if (callback !== undefined) this.off("listening", callback);
-        this.emit("error", error);
-        return;
-      }
-      this.emit("listening");
+      if (this.#starting === config)
+        resolveEndpoint(config, true, (error, entries) => {
+          if (this.#starting === config)
+            this.#listenResolved(config, error, entries[0], callback);
+        });
     });
     return this;
+  }
+  #listenResolved(
+    config: Endpoint,
+    error: unknown,
+    entry: LookupAddress | undefined,
+    callback: Listener | undefined,
+  ): void {
+    this.#starting = undefined;
+    let fd = -1;
+    let bound = false;
+    try {
+      if (error !== null) throw error;
+      if (entry === undefined) throw lookupMissing(config.host ?? "localhost");
+      let target = entry;
+      fd = socketOpen(target.family);
+      if (
+        fd < 0 &&
+        config.host === undefined &&
+        config.path === undefined &&
+        config.family === 0
+      ) {
+        target = { address: "0.0.0.0", family: 4 };
+        fd = socketOpen(4);
+      }
+      requireStatus(fd, "socket");
+      if (target.family !== 0)
+        requireStatus(socketOption(fd, 0, 1), "setsockopt");
+      if (target.family === 6 && config.ipv6Only)
+        requireStatus(socketOption(fd, 4, 1), "setsockopt");
+      const port = target.family === 0 ? undefined : config.port;
+      requireStatus(
+        socketAddressAction(
+          fd,
+          target.address,
+          config.port,
+          target.family,
+          true,
+        ),
+        "listen",
+        target.address,
+        port,
+        true,
+      );
+      bound = true;
+      requireStatus(
+        socketListen(fd, config.backlog),
+        "listen",
+        target.address,
+        port,
+        true,
+      );
+      this.#watch = watch(fd, readReady, (_ready) => this.#accept());
+      if (!this.#reference) this.#watch.unref();
+      this.#address = addressOf(fd, false);
+      this.#path = config.path;
+      this.#fd = fd;
+    } catch (error) {
+      this.#watch?.close();
+      this.#watch = undefined;
+      if (fd >= 0) socketClose(fd);
+      if (bound) removeSocketPath(config.path);
+      if (callback !== undefined) this.off("listening", callback);
+      this.emit("error", error);
+      return;
+    }
+    this.emit("listening");
   }
   #accept(): void {
     for (let attempt = 0; attempt < 32 && this.listening; attempt++) {
@@ -1310,7 +1305,7 @@ export class Server extends EventEmitter {
       return this;
     }
     if (callback !== undefined) this.once("close", callback);
-    this.#starting = false;
+    this.#starting = undefined;
     this.#closing = true;
     if (this.#fd >= 0) {
       const fd = this.#fd;

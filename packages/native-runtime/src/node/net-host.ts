@@ -90,7 +90,13 @@ import {
   TINT_EAI_MEMORY,
 } from "tint:c/posix-network";
 import { close } from "tint:c/libsystem";
-import { O_NONBLOCK, EINVAL } from "tint:c/posix-fs";
+import { O_NONBLOCK, EIO, EINVAL } from "tint:c/posix-fs";
+import {
+  __error,
+  __errno_location,
+  hasDarwinErrno,
+  hasLinuxErrno,
+} from "tint:c/posix-fs-errno";
 import {
   F_GETFL,
   F_SETFL,
@@ -104,10 +110,11 @@ import {
 import { allocate, address, release } from "tint:ffi";
 import { cStringAt, viewAt, bytesAt } from "tint:ffi/unsafe";
 import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
-import { programRealmCore } from "@tint/js-runtime/objects";
+import { callObjectValue, programRealmCore } from "@tint/js-runtime/objects";
 import { adoptNodeBuffer } from "./buffer.ts";
 import { bytes } from "./fs-syscalls.ts";
-import { codedError } from "./errors.ts";
+import { uvErrno } from "./os.ts";
+import { submitRawBlockingJob } from "./crypto-jobs.ts";
 
 const maxSocketReadSize = 65536;
 // Reusable native scratch buffers avoid zero-filling 64 KiB on every recv() /
@@ -364,38 +371,81 @@ export function ipVersion(host: string): number {
   }
 }
 
-function dnsFailure(status: number, operation: string, host: string): never {
-  const abs = Math.abs(status);
-  const linux = TINT_SOCKET_LENGTH === 0;
+const isLinux = TINT_SOCKET_LENGTH === 0;
+const resolverSystemError = 11; // EAI_SYSTEM on Darwin and Linux.
+const resolverNameRequired = isLinux ? 8 : 4; // NI_NAMEREQD.
+
+function resolverStatus(status: number): string {
+  if (Math.abs(status) !== resolverSystemError) return String(status) + "\n";
+  let pointer = 0;
+  if (hasDarwinErrno()) pointer = __error();
+  if (hasLinuxErrno()) pointer = __errno_location();
+  if (pointer === 0) return String(-EIO) + "|\n";
+  const data = bytesAt(pointer, 4);
+  const errno =
+    (data[0] ?? 0) |
+    ((data[1] ?? 0) << 8) |
+    ((data[2] ?? 0) << 16) |
+    ((data[3] ?? 0) << 24);
+  return String(errno > 0 ? -errno : -EIO) + "|\n";
+}
+
+/** Maps a resolver status from a lookup completion to Node's `code|errno`. */
+export function lookupFailure(status: string): string {
+  const system = status.endsWith("|");
+  const abs = Math.abs(Number(system ? status.slice(0, -1) : status));
   let code = "EAI_FAIL";
-  let uvErrno = -3002;
-  if (abs === TINT_EAI_NONAME) {
+  let errno = -3004;
+  if (system) {
+    code = uvErrno(abs, isLinux).code;
+    errno = -abs;
+  } else if (abs === TINT_EAI_NONAME) {
     code = "ENOTFOUND";
-    uvErrno = -3008;
+    errno = -3008;
+  } else if (abs === (isLinux ? 5 : 7)) {
+    // EAI_NODATA
+    code = "ENOTFOUND";
+    errno = -3007;
   } else if (abs === TINT_EAI_AGAIN) {
     code = "EAI_AGAIN";
-    uvErrno = -3001;
+    errno = -3001;
+  } else if (abs === (isLinux ? 9 : 1)) {
+    // EAI_ADDRFAMILY
+    code = "EAI_ADDRFAMILY";
+    errno = -3000;
+  } else if (abs === (isLinux ? 1 : 3)) {
+    // EAI_BADFLAGS
+    code = "EAI_BADFLAGS";
+    errno = -3002;
   } else if (abs === TINT_EAI_FAMILY) {
     code = "EAI_FAMILY";
-    uvErrno = -3003;
+    errno = -3005;
   } else if (abs === TINT_EAI_MEMORY) {
     code = "EAI_MEMORY";
-    uvErrno = -3004;
-  } else if (abs === (linux ? 5 : 7)) {
-    code = "EAI_NODATA";
-    uvErrno = -3007;
+    errno = -3006;
   } else if (abs === TINT_EAI_SERVICE) {
     code = "EAI_SERVICE";
-    uvErrno = -3010;
+    errno = -3010;
+  } else if (abs === (isLinux ? 7 : 10)) {
+    // EAI_SOCKTYPE
+    code = "EAI_SOCKTYPE";
+    errno = -3011;
+  } else if (abs === (isLinux ? 12 : 14)) {
+    // EAI_OVERFLOW
+    code = "EAI_OVERFLOW";
+    errno = -3009;
+  } else if (!isLinux && abs === 12) {
+    // EAI_BADHINTS
+    code = "EAI_BADHINTS";
+    errno = -3013;
+  } else if (!isLinux && abs === 13) {
+    // EAI_PROTOCOL
+    code = "EAI_PROTOCOL";
+    errno = -3014;
   }
-  const message = operation + " " + code + " " + host;
-  throw codedError(message, code, uvErrno);
+  return code + "|" + String(errno);
 }
-export function lookupAddresses(
-  host: string,
-  ip: number,
-  flags: number,
-): string {
+function resolveAddresses(host: string, ip: number, flags: number): string {
   const hints = allocate(TINT_AI_SIZE);
   const output = allocate(TintAddressResult.size);
   try {
@@ -406,7 +456,7 @@ export function lookupAddresses(
     const hp: number = address(hints),
       op: number = address(output);
     const status = getaddrinfo(host, 0, hp, op);
-    if (status !== 0) dnsFailure(status, "getaddrinfo", host);
+    if (status !== 0) return resolverStatus(status);
     const head = TintAddressResult.view(output).head;
     try {
       const result: string[] = [];
@@ -421,7 +471,7 @@ export function lookupAddresses(
         }
         current = viewAt(TintAddressResult, current + TINT_AI_NEXT).head;
       }
-      return result.join("\n");
+      return "0\n" + result.join("\n");
     } finally {
       if (head !== 0) freeaddrinfo(head);
     }
@@ -430,11 +480,7 @@ export function lookupAddresses(
     release(hints);
   }
 }
-export function lookupAddressService(
-  host: string,
-  port: number,
-  ip: number,
-): string {
+function resolveService(host: string, port: number, ip: number): string {
   const memory = allocate(1152);
   try {
     const length = writeAddress(memory, host, port, ip);
@@ -446,13 +492,91 @@ export function lookupAddressService(
       1025,
       base + 1060,
       80,
-      0,
+      resolverNameRequired,
     );
-    if (status !== 0) dnsFailure(status, "getnameinfo", host);
-    return cStringAt(base + 32) + "\n" + cStringAt(base + 1060);
+    if (status !== 0) return resolverStatus(status);
+    return "0\n" + cStringAt(base + 32) + "\n" + cStringAt(base + 1060);
   } finally {
     release(memory);
   }
+}
+
+/** The blocking helper decodes a copied request in its own hosted context.
+ * A reply carries the libc status followed by a copied string result. */
+export function performDnsJob(request: string): string {
+  const first = request.indexOf("|", 1);
+  const second = request.indexOf("|", first + 1);
+  const ip = Number(request.slice(1, first));
+  const value = Number(request.slice(first + 1, second));
+  const host = request.slice(second + 1);
+  return request[0] === "a"
+    ? resolveAddresses(host, ip, value)
+    : resolveService(host, value, ip);
+}
+
+// A helper that throws reports the generic resolver failure (EAI_FAIL).
+const helperFailure = "fail\n";
+
+function completeLookup(done: unknown, reply: string): void {
+  const end = reply.indexOf("\n");
+  const called = callObjectValue(
+    done,
+    undefined,
+    [reply.slice(0, end), reply.slice(end + 1)],
+    programRealmCore().object,
+  );
+  if (called.error !== "none") throw called.value;
+}
+
+let lookupJobs = false;
+
+/** The program's blocking helpers dispatch resolver requests; the host calls
+ * this once on the loop thread before any lookup. */
+export function enableLookupJobs(): void {
+  lookupJobs = true;
+}
+
+/** Resolves on a blocking-pool helper when the program's helpers dispatch
+ * resolver requests, so the loop keeps turning (a pending lookup holds the
+ * loop open). Otherwise, or if the bounded pool refuses the request,
+ * resolution runs on the loop thread.
+ * `done(status, value)` receives "0" and the copied result on success, or a
+ * status for `lookupFailure`; it may run before this call returns. */
+function submitLookup(request: string, done: unknown): void {
+  let submitted = false;
+  if (lookupJobs) {
+    try {
+      submitted = submitRawBlockingJob("d:" + request, {
+        onComplete(failed: boolean, result: string): void {
+          completeLookup(done, failed ? helperFailure : result);
+        },
+        onAbort(): void {
+          // The owning event loop is closing and delivers no more callbacks.
+        },
+      });
+    } catch {
+      submitted = false;
+    }
+  }
+  if (!submitted) completeLookup(done, performDnsJob(request));
+}
+
+export function lookupAddresses(
+  host: string,
+  ip: number,
+  flags: number,
+  done: unknown,
+): void {
+  submitLookup("a" + ip + "|" + flags + "|" + host, done);
+}
+
+export function lookupAddressService(
+  host: string,
+  port: number,
+  ip: number,
+  done: unknown,
+): void {
+  submitLookup("s" + ip + "|" + port + "|" + host, done);
 }
 
 export function datagramOpen(ip: number): number {

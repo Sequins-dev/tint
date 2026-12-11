@@ -1,8 +1,18 @@
-import type { ScriptPropertyKey } from "@tint/js-runtime/objects";
+import type {
+  ObjectHooks,
+  ObjectShapeContract,
+  OrdinaryObject,
+  ScriptPropertyKey,
+} from "@tint/js-runtime/objects";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import * as objects from "../src/objects/index.ts";
-const hooks: objects.ObjectHooks<unknown> = {
+import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
+bindHostRecordViews();
+const objects = await import("../src/objects/index.ts");
+const errors = await import("../src/objects/errors.ts");
+const records = await import("../src/environments/records/index.ts");
+const scopes = await import("../src/environments/global/index.ts");
+const hooks: ObjectHooks<unknown> = {
   undefinedValue: undefined,
   sameValue: Object.is,
   call: () => {
@@ -78,7 +88,7 @@ test("lowered result completion continues, rejects or throws exactly like inline
     } catch (error) {
       thrown = error;
     }
-    const error = thrown as objects.OrdinaryObject<ScriptPropertyKey, unknown>;
+    const error = thrown as OrdinaryObject<ScriptPropertyKey, unknown>;
     assert.equal(
       error.prototype,
       objects.createRuntimeError(realm, kind!).prototype,
@@ -194,13 +204,12 @@ test("each realm owns one non-extensible ThrowTypeError intrinsic", () => {
   assert.ok(first);
   assert.notEqual(first, second);
   assert.equal(
-    (first as objects.OrdinaryObject<ScriptPropertyKey, unknown>).prototype,
+    (first as OrdinaryObject<ScriptPropertyKey, unknown>).prototype,
     realm.prototypes.get("type"),
   );
   assert.equal(
-    objects.exoticSlots(
-      first as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
-    ).internalErrorData,
+    objects.exoticSlots(first as OrdinaryObject<ScriptPropertyKey, unknown>)
+      .internalErrorData,
     true,
   );
 });
@@ -215,10 +224,7 @@ test("Error.isError exposes a nonconstructible unary method", () => {
   assert.equal(descriptor.enumerable, false);
   assert.equal(descriptor.writable, true);
   assert.equal(descriptor.configurable, true);
-  const method = descriptor.value as objects.OrdinaryObject<
-    ScriptPropertyKey,
-    unknown
-  >;
+  const method = descriptor.value as OrdinaryObject<ScriptPropertyKey, unknown>;
   assert.equal(objects.getOwnProperty(method, "length")?.value, 1);
   assert.equal(objects.getOwnProperty(method, "name")?.value, "isError");
   assert.equal(method.internalRareSlots?.internalConstruct, undefined);
@@ -240,7 +246,7 @@ test("SuppressedError owns a ternary constructor and non-enumerable failure valu
   const error = constructor.internalRareSlots?.internalCall(
     undefined,
     [19, 42],
-  ) as objects.OrdinaryObject<ScriptPropertyKey, unknown>;
+  ) as OrdinaryObject<ScriptPropertyKey, unknown>;
   assert.equal(error.prototype, realm.prototypes.get("suppressed"));
   assert.equal(objects.exoticSlots(error).internalErrorData, true);
   assert.equal(objects.getOwnProperty(error, "message"), undefined);
@@ -256,4 +262,342 @@ test("SuppressedError owns a ternary constructor and non-enumerable failure valu
     assert.equal(descriptor.writable, true);
     assert.equal(descriptor.configurable, true);
   }
+});
+
+test("engine runtime errors populate V8-compatible diagnostic messages", () => {
+  const global = objects.createObject<ScriptPropertyKey, unknown>(undefined);
+  const realm = objects.createErrorRealm(global, hooks);
+  objects.installErrorIntrinsics(global, realm, hooks);
+
+  function captureMessage(fn: () => void): {
+    name: unknown;
+    message: unknown;
+    stack: unknown;
+  } {
+    let caught: unknown;
+    try {
+      fn();
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught !== undefined, "expected error to be thrown");
+    const err = caught as OrdinaryObject<ScriptPropertyKey, unknown>;
+    return {
+      name: objects.getProperty(err, "name", err, hooks),
+      message: objects.getProperty(err, "message", err, hooks),
+      stack: objects.exoticSlots(err).internalErrorStack,
+    };
+  }
+
+  // Allocation-free default: omitting message defines no own message property.
+  const bare = objects.createRuntimeError(realm, "type");
+  assert.equal(objects.getOwnProperty(bare, "message"), undefined);
+
+  // Explicit message sets own non-enumerable message and updates stack header.
+  const explicit = objects.createRuntimeError(realm, "type", "custom reason");
+  assert.equal(
+    objects.getOwnProperty(explicit, "message")?.value,
+    "custom reason",
+  );
+  assert.equal(objects.getOwnProperty(explicit, "message")?.enumerable, false);
+  assert.match(
+    String(objects.exoticSlots(explicit).internalErrorStack),
+    /^TypeError: custom reason/,
+  );
+
+  // Unresolvable reference & TDZ & const assignment.
+  const globalEnv = scopes.createGlobalEnvironment<ScriptPropertyKey, unknown>(
+    global,
+    global,
+    global,
+    (name) => name,
+    hooks,
+  );
+  const rootScope = scopes.createGlobalScope(globalEnv);
+  const blockRecord = records.createDeclarativeEnvironment<unknown>(undefined);
+  records.createMutableBinding(blockRecord, "tdzValue", false);
+  records.createImmutableBinding(blockRecord, "constValue", true);
+  records.initializeBinding(blockRecord, "constValue", 1);
+  const blockScope = scopes.createDeclarativeScope(rootScope, blockRecord);
+
+  const missingRead = captureMessage(() =>
+    scopes.getIdentifierValue(blockScope, "undeclaredVar", true, realm, false),
+  );
+  assert.equal(missingRead.name, "ReferenceError");
+  assert.equal(missingRead.message, "undeclaredVar is not defined");
+
+  const tdzRead = captureMessage(() =>
+    scopes.getIdentifierValue(blockScope, "tdzValue", true, realm, false),
+  );
+  assert.equal(tdzRead.name, "ReferenceError");
+  assert.equal(
+    tdzRead.message,
+    "Cannot access 'tdzValue' before initialization",
+  );
+
+  const constWrite = captureMessage(() =>
+    scopes.putBindingReferenceOrThrow(
+      scopes.resolveBinding(blockScope, "constValue", true),
+      2,
+      realm,
+    ),
+  );
+  assert.equal(constWrite.name, "TypeError");
+  assert.equal(constWrite.message, "Assignment to constant variable.");
+
+  // Null / undefined property read & write.
+  const readUndef = captureMessage(() =>
+    objects.getObjectValuePropertyOrThrow(undefined, "p", hooks, realm),
+  );
+  assert.equal(readUndef.name, "TypeError");
+  assert.equal(
+    readUndef.message,
+    "Cannot read properties of undefined (reading 'p')",
+  );
+
+  const readNull = captureMessage(() =>
+    objects.getObjectValuePropertyOrThrow(null, "p", hooks, realm),
+  );
+  assert.equal(readNull.name, "TypeError");
+  assert.equal(
+    readNull.message,
+    "Cannot read properties of null (reading 'p')",
+  );
+
+  const setUndef = captureMessage(() =>
+    objects.setObjectValuePropertyOrThrow(
+      undefined,
+      "p",
+      1,
+      true,
+      hooks,
+      realm,
+    ),
+  );
+  assert.equal(setUndef.name, "TypeError");
+  assert.equal(
+    setUndef.message,
+    "Cannot set properties of undefined (setting 'p')",
+  );
+
+  // Read-only, getter-only, non-extensible writes and non-configurable delete.
+  const frozen = objects.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  objects.defineOwnProperty(
+    frozen,
+    "a",
+    {
+      fields: 51,
+      value: 1,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+      get: undefined,
+      set: undefined,
+    },
+    hooks,
+  );
+  objects.preventExtensions(frozen);
+  const roWrite = captureMessage(() =>
+    objects.setObjectValuePropertyOrThrow(frozen, "a", 2, true, hooks, realm),
+  );
+  assert.equal(roWrite.name, "TypeError");
+  assert.equal(
+    roWrite.message,
+    "Cannot assign to read only property 'a' of object '#<Object>'",
+  );
+
+  const nonExtWrite = captureMessage(() =>
+    objects.setObjectValuePropertyOrThrow(frozen, "b", 2, true, hooks, realm),
+  );
+  assert.equal(nonExtWrite.name, "TypeError");
+  assert.equal(
+    nonExtWrite.message,
+    "Cannot add property b, object is not extensible",
+  );
+
+  const nonConfigDel = captureMessage(() =>
+    objects.deleteObjectValuePropertyOrThrow(
+      frozen,
+      "a",
+      true,
+      realm.objectPrototype,
+      realm,
+    ),
+  );
+  assert.equal(nonConfigDel.name, "TypeError");
+  assert.equal(nonConfigDel.message, "Cannot delete property 'a' of #<Object>");
+
+  const getterProto = objects.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  const getterFn = objects.builtinFunction(
+    realm.functionPrototype,
+    "get g",
+    0,
+    () => 1,
+    hooks,
+  );
+  objects.defineOwnProperty(
+    getterProto,
+    "g",
+    {
+      fields: 60,
+      value: undefined,
+      writable: false,
+      enumerable: true,
+      configurable: true,
+      get: getterFn,
+      set: undefined,
+    },
+    hooks,
+  );
+  const getterChild = objects.createObject<ScriptPropertyKey, unknown>(
+    getterProto,
+  );
+  const getterWrite = captureMessage(() =>
+    objects.setObjectValuePropertyOrThrow(
+      getterChild,
+      "g",
+      2,
+      true,
+      hooks,
+      realm,
+    ),
+  );
+  assert.equal(getterWrite.name, "TypeError");
+  assert.equal(
+    getterWrite.message,
+    "Cannot set property g of #<Object> which has only a getter",
+  );
+
+  // Non-callable & non-constructor.
+  const notFn = captureMessage(() =>
+    objects.callObjectValueOrThrow(
+      undefined,
+      undefined,
+      [],
+      realm.objectPrototype,
+      realm,
+    ),
+  );
+  assert.equal(notFn.name, "TypeError");
+  assert.equal(notFn.message, "undefined is not a function");
+
+  const notCtor = captureMessage(() =>
+    objects.constructObjectValueOrThrow(realm, 42, [], realm.objectPrototype),
+  );
+  assert.equal(notCtor.name, "TypeError");
+  assert.equal(notCtor.message, "42 is not a constructor");
+
+  // Invalid array length.
+  const badLen = captureMessage(() =>
+    objects.createArrayObject(
+      -1,
+      realm.arrayPrototype,
+      realm.arrayHooks,
+      hooks,
+    ),
+  );
+  assert.equal(badLen.name, "RangeError");
+  assert.equal(badLen.message, "Invalid array length");
+
+  // SuppressedError default text on disposal.
+  const suppressed = errors.createSuppressedRuntimeError(
+    realm,
+    "e1",
+    "e2",
+    hooks,
+  );
+  assert.equal(
+    objects.getProperty(suppressed, "message", suppressed, hooks),
+    "An error was suppressed during disposal",
+  );
+
+  // `in` and `instanceof` operand errors.
+  const inErr = captureMessage(() => {
+    const res = objects.objectValueHasProperty("a", 123, hooks, realm);
+    objects.throwIfRuntimeError(realm, res.error);
+  });
+  assert.equal(inErr.name, "TypeError");
+  assert.equal(
+    inErr.message,
+    "Cannot use 'in' operator to search for 'a' in 123",
+  );
+
+  const instNonObj = captureMessage(() => {
+    const res = objects.instanceOfValue(frozen, 123, hooks, realm);
+    objects.throwIfRuntimeError(realm, res.error);
+  });
+  assert.equal(instNonObj.name, "TypeError");
+  assert.equal(
+    instNonObj.message,
+    "Right-hand side of 'instanceof' is not an object",
+  );
+
+  const instNonCall = captureMessage(() => {
+    const res = objects.instanceOfValue(frozen, frozen, hooks, realm);
+    objects.throwIfRuntimeError(realm, res.error);
+  });
+  assert.equal(instNonCall.name, "TypeError");
+  assert.equal(
+    instNonCall.message,
+    "Right-hand side of 'instanceof' is not callable",
+  );
+
+  // JSON.stringify BigInt and circular structure.
+  const big = objects.createBigIntLiteral("1");
+  const jsonBig = captureMessage(() =>
+    objects.stringifyJSON(big, undefined, undefined, realm, hooks),
+  );
+  assert.equal(jsonBig.name, "TypeError");
+  assert.equal(jsonBig.message, "Do not know how to serialize a BigInt");
+
+  const cyclic = objects.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  objects.createDataProperty(cyclic, "self", cyclic, hooks);
+  const jsonCycle = captureMessage(() =>
+    objects.stringifyJSON(cyclic, undefined, undefined, realm, hooks),
+  );
+  assert.equal(jsonCycle.name, "TypeError");
+  assert.match(
+    String(jsonCycle.message),
+    /Converting circular structure to JSON/,
+  );
+
+  // Contract violation names the field and expected type.
+  const contracted = objects.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  objects.createDataProperty(contracted, "x", 1, hooks);
+  const schema: ObjectShapeContract = {
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "x", value: 0, required: true, readonly: false }],
+      },
+    ],
+    root: 1,
+  };
+  objects.enrollObjectPropertyContract(contracted, schema, realm);
+  const contractErr = captureMessage(() =>
+    objects.setObjectValuePropertyOrThrow(
+      contracted,
+      "x",
+      "bad",
+      true,
+      hooks,
+      realm,
+    ),
+  );
+  assert.equal(contractErr.name, "TypeError");
+  assert.equal(
+    contractErr.message,
+    "Cannot assign string to 'x' (number) of contracted object",
+  );
 });

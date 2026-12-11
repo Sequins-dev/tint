@@ -539,8 +539,12 @@ representations, recordDescriptor)`: an immutable fixed-layout shape,
      descriptors instead of copying their values out.
 
 Untyped code does not yet see typed instances, prototypes or constructors
-through record views (step 4). Unannotated fields and method results still
-fail at check time. Evidence:
+through record views (step 4). An unannotated field with a number, string or
+boolean literal initializer takes the widened primitive representation while
+the module is typed: its instances cannot reach general code, so the checker
+sees every write, and a write it cannot prove to match (or any other
+unannotated field) sends the module to the general path, where the slot is
+open. Unannotated method results still fail at check time. Evidence:
 `tools/native-typed-classes.test.ts`.
 
 **TypeScript-only class syntax.** The parser keeps heritage type arguments

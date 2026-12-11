@@ -5,6 +5,7 @@ import {
   networkNumber,
   lookupAddresses,
   lookupAddressService,
+  lookupFailure,
   datagramOpen,
   datagramRead,
   datagramSend,
@@ -96,38 +97,38 @@ export function setDefaultResultOrder(value: unknown): void {
     );
   order = value;
 }
-export function lookupOptions(value: unknown): LookupOptions {
-  let family: unknown = 0,
-    hints: unknown = 0,
-    all: unknown = false;
+export function lookupOptions(
+  value: unknown,
+  allowNamedFamily: boolean,
+): LookupOptions {
+  let family: unknown = 0;
+  let hints: unknown = 0;
+  let all: unknown = false;
   let requested: unknown = order;
   if (typeof value === "number") family = value;
   else if (value !== undefined && value !== null) {
     if (typeof value !== "object")
       throw invalidArgument("options", "an object or number", value);
-    family = Reflect.get(value, "family") ?? 0;
     hints = Reflect.get(value, "hints") ?? 0;
+    family = Reflect.get(value, "family") ?? 0;
     all = Reflect.get(value, "all") ?? false;
     const verbatim: unknown = Reflect.get(value, "verbatim");
-    if (verbatim !== undefined && typeof verbatim !== "boolean")
+    if (verbatim != null && typeof verbatim !== "boolean")
       throw invalidArgument("options.verbatim", "a boolean", verbatim);
-    if (verbatim !== undefined) requested = verbatim ? "verbatim" : "ipv4first";
+    if (verbatim != null) requested = verbatim ? "verbatim" : "ipv4first";
     requested = Reflect.get(value, "order") ?? requested;
   }
-  if (family === "IPv4") family = 4;
-  if (family === "IPv6") family = 6;
+  if (allowNamedFamily && family === "IPv4") family = 4;
+  if (allowNamedFamily && family === "IPv6") family = 6;
   if (family !== 0 && family !== 4 && family !== 6)
     throw codedError(
       new TypeError("Invalid address family"),
       "ERR_INVALID_ARG_VALUE",
     );
-  if (
-    typeof hints !== "number" ||
-    !Number.isInteger(hints) ||
-    hints < 0 ||
-    hints > (ADDRCONFIG | V4MAPPED | ALL) ||
-    (hints & ~(ADDRCONFIG | V4MAPPED | ALL)) !== 0
-  )
+  if (typeof hints !== "number")
+    throw invalidArgument("options.hints", "a number", hints);
+  const flags = hints >>> 0;
+  if ((flags & ~(ADDRCONFIG | V4MAPPED | ALL)) !== 0)
     throw codedError(
       new TypeError("Invalid DNS hints"),
       "ERR_INVALID_ARG_VALUE",
@@ -143,53 +144,92 @@ export function lookupOptions(value: unknown): LookupOptions {
       new TypeError("Invalid DNS result order"),
       "ERR_INVALID_ARG_VALUE",
     );
-  return { family, hints, all, order: requested };
+  return { family: family + 0, hints: flags, all, order: requested };
 }
+
 export function checkedHostname(value: unknown): string {
-  if (value === undefined || value === null || value === false || value === 0)
-    return "";
+  if (!value) return "";
   if (typeof value !== "string")
     throw invalidArgument("hostname", "a string", value);
+  if (value.includes("\0"))
+    throw codedError(
+      new TypeError("hostname must be a string without null bytes"),
+      "ERR_INVALID_ARG_VALUE",
+    );
   return value;
 }
+export function emptyHostnameError(): Error {
+  return codedError(
+    new TypeError("hostname must be a non-empty string"),
+    "ERR_INVALID_ARG_VALUE",
+  );
+}
+
+type LookupResult<T> = (error: unknown, result: T) => void;
+
 export function findAddresses(
   host: string,
   family: number,
   hints: number,
   resultOrder: ResultOrder,
-): Address[] {
-  if (host === "") return [];
+  done: LookupResult<Address[]>,
+): void {
   const numeric = ipVersion(host);
-  if (numeric !== 0) return [{ address: host, family: numeric }];
-  if (host.includes("\0")) throw lookupMissing(host);
-  const result: Address[] = [];
-  const seen = new Set<string>();
-  let raw: string;
-  try {
-    raw = lookupAddresses(host, family, hints);
-  } catch (error) {
-    if (error instanceof Error)
-      throw Object.assign(error, { syscall: "getaddrinfo", hostname: host });
-    throw error;
+  if (numeric !== 0) {
+    done(null, [{ address: host, family: numeric }]);
+    return;
   }
-  for (const line of raw.split("\n")) {
-    if (line === "") continue;
-    const [ip, address] = line.split("|");
-    if (address !== undefined && !seen.has(address)) {
-      result.push({ address, family: Number(ip) });
-      seen.add(address);
+  if (host === "" || host.includes("\0")) {
+    done(lookupMissing(host), []);
+    return;
+  }
+  lookupAddresses(host, family, hints, (status: string, raw: string) => {
+    if (status !== "0") {
+      done(resolverError(status, "getaddrinfo", host), []);
+      return;
     }
-  }
-  if (result.length === 0) throw lookupMissing(host);
-  const preferred =
-    resultOrder === "ipv4first" ? 4 : resultOrder === "ipv6first" ? 6 : 0;
-  if (preferred !== 0)
-    result.sort(
-      (a, b) => Number(b.family === preferred) - Number(a.family === preferred),
-    );
-  return result;
+    const result: Address[] = [];
+    const seen = new Set<string>();
+    for (const line of raw.split("\n")) {
+      if (line === "") continue;
+      const [ip, address] = line.split("|");
+      if (address !== undefined && !seen.has(address)) {
+        result.push({ address, family: Number(ip) });
+        seen.add(address);
+      }
+    }
+    if (result.length === 0) {
+      done(lookupMissing(host), []);
+      return;
+    }
+    const preferred =
+      resultOrder === "ipv4first" ? 4 : resultOrder === "ipv6first" ? 6 : 0;
+    if (preferred !== 0)
+      result.sort(
+        (a, b) =>
+          Number(b.family === preferred) - Number(a.family === preferred),
+      );
+    done(null, result);
+  });
 }
-function lookupMissing(host: string): Error {
+/** Node's resolver error: `code` and `errno` from the libc status, and the
+ * hostname only when the operation reports it. */
+function resolverError(status: string, syscall: string, host: string): Error {
+  const failure = lookupFailure(status);
+  const separator = failure.indexOf("|");
+  const code = failure.slice(0, separator);
+  const errno = Number(failure.slice(separator + 1));
+  const error = new Error(
+    syscall + " " + code + (host === "" ? "" : " " + host),
+  );
+  return Object.assign(
+    error,
+    host === ""
+      ? { errno, code, syscall }
+      : { errno, code, syscall, hostname: host },
+  );
+}
+export function lookupMissing(host: string): Error {
   return Object.assign(new Error("getaddrinfo ENOTFOUND " + host), {
     errno: -3008,
     code: "ENOTFOUND",
@@ -197,42 +237,47 @@ function lookupMissing(host: string): Error {
     hostname: host,
   });
 }
-export function resolveLookup(host: string, options: LookupOptions): Address[] {
-  try {
-    return findAddresses(host, options.family, options.hints, options.order);
-  } catch (error) {
-    if (error instanceof Error)
-      throw Object.assign(error, { syscall: "getaddrinfo", hostname: host });
-    throw error;
-  }
-}
 export function checkedService(address: unknown, port: unknown): number {
-  if (typeof address !== "string" || ipVersion(address) === 0)
-    throw invalidArgument("address", "an IP address", address);
-  const number = Number(port);
-  if (
-    !Number.isInteger(number) ||
-    number < 0 ||
-    number > 65535 ||
-    port === null ||
-    port === ""
-  )
-    throw codedError(new RangeError("Invalid port"), "ERR_OUT_OF_RANGE");
-  return number;
+  if (typeof address !== "string")
+    throw invalidArgument("address", "a string", address);
+  if (ipVersion(address) === 0)
+    throw codedError(
+      new TypeError("Invalid IP address"),
+      "ERR_INVALID_ARG_VALUE",
+    );
+  const number =
+    typeof port === "number" || (typeof port === "string" && port.trim() !== "")
+      ? Number(port)
+      : NaN;
+  if (!Number.isInteger(number) || number < 0 || number > 65535)
+    throw Object.assign(new RangeError("Invalid port"), {
+      code: "ERR_SOCKET_BAD_PORT",
+    });
+  return number + 0;
 }
-export function findService(address: string, port: number): Service {
-  try {
-    const [hostname, service] = lookupAddressService(
-      address,
-      port,
-      ipVersion(address),
-    ).split("\n");
-    return { hostname: hostname ?? "", service: service ?? "" };
-  } catch (error) {
-    if (error instanceof Error)
-      throw Object.assign(error, { syscall: "getnameinfo", hostname: address });
-    throw error;
-  }
+export function findService(
+  address: string,
+  port: number,
+  includeHostnameOnError: boolean,
+  done: LookupResult<Service>,
+): void {
+  lookupAddressService(
+    address,
+    port,
+    ipVersion(address),
+    (status: string, raw: string) => {
+      const error =
+        status === "0"
+          ? null
+          : resolverError(
+              status,
+              "getnameinfo",
+              includeHostnameOnError ? address : "",
+            );
+      const [hostname, service] = raw.split("\n");
+      done(error, { hostname: hostname ?? "", service: service ?? "" });
+    },
+  );
 }
 function systemServers(): string[] {
   const servers: string[] = [];
@@ -310,6 +355,11 @@ export interface RecordWithTtl {
   address: string;
   ttl: number;
 }
+export interface MxRecord {
+  exchange: string;
+  priority: number;
+  type: "MX";
+}
 export interface ResolverConfig {
   readonly timeout: number;
   readonly tries: number;
@@ -317,6 +367,14 @@ export interface ResolverConfig {
 export type WireAddressCallback = (
   error: Error | null,
   records?: string[] | RecordWithTtl[],
+) => void;
+export type WireTxtCallback = (
+  error: Error | null,
+  records?: string[][],
+) => void;
+export type WireMxCallback = (
+  error: Error | null,
+  records?: MxRecord[],
 ) => void;
 
 const validRrtypes = new Set<string>([
@@ -336,6 +394,8 @@ const validRrtypes = new Set<string>([
 ]);
 const DNS_TYPE_A = 1;
 const DNS_TYPE_CNAME = 5;
+const DNS_TYPE_MX = 15;
+const DNS_TYPE_TXT = 16;
 const DNS_TYPE_AAAA = 28;
 const DNS_CLASS_IN = 1;
 const DEFAULT_WIRE_TIMEOUT_MS = 5000;
@@ -652,7 +712,14 @@ function decodeLabel(bytes: Uint8Array, start: number, len: number): string {
   }
   return utf8Decoder.decode(bytes.subarray(start, start + len));
 }
+function decodeTxtChunk(bytes: Uint8Array, start: number, len: number): string {
+  let out = "";
+  for (let i = 0; i < len; i++)
+    out += String.fromCharCode(bytes[start + i] ?? 0);
+  return out;
+}
 interface DecodedName {
+  readonly name: string;
   readonly canonical: string;
   readonly nextOffset: number;
 }
@@ -693,8 +760,10 @@ function decodeDnsName(packet: Uint8Array, offset: number): DecodedName | null {
     labels.push(decodeLabel(packet, current + 1, len));
     current += 1 + len;
   }
+  const name = labels.join(".");
   return {
-    canonical: asciiLower(labels.join(".")),
+    name,
+    canonical: asciiLower(name),
     nextOffset,
   };
 }
@@ -723,8 +792,12 @@ function encodeQueryPacket(
   packet[tail + 3] = DNS_CLASS_IN;
   return packet;
 }
+type ParsedSuccess =
+  | { readonly kind: "ok-address"; readonly records: RecordWithTtl[] }
+  | { readonly kind: "ok-txt"; readonly records: string[][] }
+  | { readonly kind: "ok-mx"; readonly records: MxRecord[] };
 type ParsedResponse =
-  | { readonly kind: "ok"; readonly records: RecordWithTtl[] }
+  | ParsedSuccess
   | { readonly kind: "truncated" }
   | {
       readonly kind: "error";
@@ -781,7 +854,10 @@ function parseDnsResponse(
     return { kind: "error", code: "EBADRESP", retryable: true };
   }
   const cnames = new Map<string, string>();
-  const candidates: { owner: string; address: string; ttl: number }[] = [];
+  const addressCandidates: { owner: string; address: string; ttl: number }[] =
+    [];
+  const txtCandidates: { owner: string; chunks: string[] }[] = [];
+  const mxCandidates: { owner: string; record: MxRecord }[] = [];
   for (let i = 0; i < ancount; i++) {
     const owner = decodeDnsName(packet, offset);
     if (owner === null || owner.nextOffset + 10 > packet.length)
@@ -805,7 +881,7 @@ function parseDnsResponse(
         if (expectedQtype === DNS_TYPE_A) {
           if (rdlength !== 4)
             return { kind: "error", code: "EBADRESP", retryable: true };
-          candidates.push({
+          addressCandidates.push({
             owner: owner.canonical,
             address: formatIPv4(packet, rdataStart),
             ttl,
@@ -813,10 +889,39 @@ function parseDnsResponse(
         } else if (expectedQtype === DNS_TYPE_AAAA) {
           if (rdlength !== 16)
             return { kind: "error", code: "EBADRESP", retryable: true };
-          candidates.push({
+          addressCandidates.push({
             owner: owner.canonical,
             address: formatIPv6(packet, rdataStart),
             ttl,
+          });
+        } else if (expectedQtype === DNS_TYPE_TXT) {
+          if (rdlength === 0)
+            return { kind: "error", code: "EBADRESP", retryable: true };
+          const chunks: string[] = [];
+          let pos = rdataStart;
+          while (pos < rdataEnd) {
+            const chunkLen = packet[pos] ?? 0;
+            pos += 1;
+            if (pos + chunkLen > rdataEnd)
+              return { kind: "error", code: "EBADRESP", retryable: true };
+            chunks.push(decodeTxtChunk(packet, pos, chunkLen));
+            pos += chunkLen;
+          }
+          txtCandidates.push({ owner: owner.canonical, chunks });
+        } else if (expectedQtype === DNS_TYPE_MX) {
+          if (rdlength < 3)
+            return { kind: "error", code: "EBADRESP", retryable: true };
+          const priority = readU16(packet, rdataStart);
+          const exchange = decodeDnsName(packet, rdataStart + 2);
+          if (exchange === null || exchange.nextOffset !== rdataEnd)
+            return { kind: "error", code: "EBADRESP", retryable: true };
+          mxCandidates.push({
+            owner: owner.canonical,
+            record: {
+              exchange: exchange.name,
+              priority,
+              type: "MX",
+            },
           });
         }
       }
@@ -831,14 +936,32 @@ function parseDnsResponse(
     allowedOwners.add(next);
     cursor = next;
   }
+  if (expectedQtype === DNS_TYPE_TXT) {
+    const records: string[][] = [];
+    for (const item of txtCandidates) {
+      if (allowedOwners.has(item.owner)) records.push(item.chunks);
+    }
+    if (records.length === 0)
+      return { kind: "error", code: "ENODATA", retryable: false };
+    return { kind: "ok-txt", records };
+  }
+  if (expectedQtype === DNS_TYPE_MX) {
+    const records: MxRecord[] = [];
+    for (const item of mxCandidates) {
+      if (allowedOwners.has(item.owner)) records.push(item.record);
+    }
+    if (records.length === 0)
+      return { kind: "error", code: "ENODATA", retryable: false };
+    return { kind: "ok-mx", records };
+  }
   const records: RecordWithTtl[] = [];
-  for (const item of candidates) {
+  for (const item of addressCandidates) {
     if (allowedOwners.has(item.owner))
       records.push({ address: item.address, ttl: item.ttl });
   }
   if (records.length === 0)
     return { kind: "error", code: "ENODATA", retryable: false };
-  return { kind: "ok", records };
+  return { kind: "ok-address", records };
 }
 
 export class WireResolver {
@@ -867,13 +990,12 @@ export class WireResolver {
     this.#active.clear();
     for (const stop of pending) stop();
   }
-  queryAddress(
-    operation: "queryA" | "queryAAAA",
+  #query(
+    operation: "queryA" | "queryAAAA" | "queryTxt" | "queryMx",
+    qtype: number,
     host: string,
-    ttl: boolean,
-    deliver: WireAddressCallback,
+    deliver: (error: Error | null, answer?: ParsedSuccess) => void,
   ): void {
-    const qtype = operation === "queryA" ? DNS_TYPE_A : DNS_TYPE_AAAA;
     if (host === "") {
       netTurn(() => {
         deliver(dnsError("ENODATA", operation));
@@ -949,12 +1071,12 @@ export class WireResolver {
       if (defer) netTurn(() => deliver(failure));
       else deliver(failure);
     };
-    const finishOk = (records: RecordWithTtl[]): void => {
+    const finishOk = (answer: ParsedSuccess): void => {
       if (settled) return;
       settled = true;
       closeAttempt();
       this.#active.delete(cancelHook);
-      deliver(null, ttl ? records : records.map((record) => record.address));
+      deliver(null, answer);
     };
     const advanceOrFail = (fallbackCode: string, defer: boolean): void => {
       if (settled) return;
@@ -1083,15 +1205,15 @@ export class WireResolver {
                 advanceOrFail("EBADRESP", false);
                 return;
               }
-              if (parsed.kind === "ok") {
-                finishOk(parsed.records);
+              if (parsed.kind === "error") {
+                if (!parsed.retryable) {
+                  finishError(parsed.code, false);
+                  return;
+                }
+                advanceOrFail(parsed.code, false);
                 return;
               }
-              if (!parsed.retryable) {
-                finishError(parsed.code, false);
-                return;
-              }
-              advanceOrFail(parsed.code, false);
+              finishOk(parsed);
               return;
             }
           }
@@ -1171,19 +1293,19 @@ export class WireResolver {
                 qtype,
               );
               if (parsed === null) continue;
-              if (parsed.kind === "ok") {
-                finishOk(parsed.records);
-                return;
-              }
               if (parsed.kind === "truncated") {
                 startTcpFallback(server, txid, queryPacket);
                 return;
               }
-              if (!parsed.retryable) {
-                finishError(parsed.code, false);
+              if (parsed.kind === "error") {
+                if (!parsed.retryable) {
+                  finishError(parsed.code, false);
+                  return;
+                }
+                advanceOrFail(parsed.code, false);
                 return;
               }
-              advanceOrFail(parsed.code, false);
+              finishOk(parsed);
               return;
             }
           }
@@ -1215,6 +1337,40 @@ export class WireResolver {
 
     startUdpAttempt(true);
   }
+  queryAddress(
+    operation: "queryA" | "queryAAAA",
+    host: string,
+    ttl: boolean,
+    deliver: WireAddressCallback,
+  ): void {
+    const qtype = operation === "queryA" ? DNS_TYPE_A : DNS_TYPE_AAAA;
+    this.#query(operation, qtype, host, (error, answer) => {
+      if (error !== null) {
+        deliver(error);
+        return;
+      }
+      const records = answer?.kind === "ok-address" ? answer.records : [];
+      deliver(null, ttl ? records : records.map((record) => record.address));
+    });
+  }
+  queryTxt(host: string, deliver: WireTxtCallback): void {
+    this.#query("queryTxt", DNS_TYPE_TXT, host, (error, answer) => {
+      if (error !== null) {
+        deliver(error);
+        return;
+      }
+      deliver(null, answer?.kind === "ok-txt" ? answer.records : []);
+    });
+  }
+  queryMx(host: string, deliver: WireMxCallback): void {
+    this.#query("queryMx", DNS_TYPE_MX, host, (error, answer) => {
+      if (error !== null) {
+        deliver(error);
+        return;
+      }
+      deliver(null, answer?.kind === "ok-mx" ? answer.records : []);
+    });
+  }
   queryAddressPromise(
     operation: "queryA" | "queryAAAA",
     host: string,
@@ -1242,6 +1398,22 @@ export class WireResolver {
           }
           resolve(out);
         }
+      });
+    });
+  }
+  queryTxtPromise(host: string): Promise<string[][]> {
+    return new Promise<string[][]>((resolve, reject) => {
+      this.queryTxt(host, (error, records) => {
+        if (error !== null) reject(error);
+        else resolve(records ?? []);
+      });
+    });
+  }
+  queryMxPromise(host: string): Promise<MxRecord[]> {
+    return new Promise<MxRecord[]>((resolve, reject) => {
+      this.queryMx(host, (error, records) => {
+        if (error !== null) reject(error);
+        else resolve(records ?? []);
       });
     });
   }

@@ -15,6 +15,7 @@ import {
   withGateLock,
   type GateLock,
 } from "./lock.ts";
+import { crossBuildExcludedFollowers } from "./cross-build-native.ts";
 
 function record(
   output: string,
@@ -26,6 +27,7 @@ function record(
     sha256?: string;
     fixture?: string;
     general?: string;
+    cacheHit?: boolean;
     peakRssMiB?: number;
     failed?: boolean;
     memoryWaitMs?: number;
@@ -83,6 +85,8 @@ export function withNativeFixtureMemory<T>(
 export interface NativeFixtureBuild {
   readonly path: string;
   readonly generalFallback?: string;
+  /** True when the image was restored from the fixture cache rather than freshly compiled. */
+  readonly cacheHit?: boolean;
 }
 
 export function buildNativeFixture(
@@ -103,12 +107,15 @@ export function buildNativeFixture(
       const path = resolve(typeof built === "string" ? built : built.path);
       const general =
         typeof built === "string" ? undefined : built.generalFallback;
+      const cacheHit =
+        typeof built === "string" ? false : built.cacheHit === true;
       record(output, "build", started, {
         fixture,
         path,
         bytes: statSync(path).size,
         sha256: fileSha256(path),
         ...(general === undefined ? {} : { general }),
+        ...(cacheHit ? { cacheHit: true } : {}),
         // The building process's peak resident size so far (memory slots).
         peakRssMiB: Math.round(process.resourceUsage().maxRSS / 1024),
         memoryWaitMs,
@@ -282,27 +289,57 @@ if (import.meta.main) {
   /** Fixtures whose program took the general fallback, and large images. */
   const general = new Map<string, string>(),
     large = new Map<string, string>(),
-    peaks: [number, string][] = [];
+    freshLarge = new Map<string, string>(),
+    peaks: [number, string][] = [],
+    workerFiles = new Map<number, string>(),
+    followerBuilds: string[] = [];
   if (statSync(journal, { throwIfNoEntry: false })) {
     for (const line of readFileSync(journal, "utf8").trimEnd().split("\n")) {
       if (!line) continue;
       const event = JSON.parse(line) as {
         phase: string;
+        worker?: number;
+        file?: string;
         path?: string;
         bytes?: number;
         fixture?: string;
         general?: string;
+        cacheHit?: boolean;
         peakRssMiB?: number;
         failed?: boolean;
       };
+      if (
+        event.phase === "worker-start" &&
+        event.worker !== undefined &&
+        event.file !== undefined
+      ) {
+        workerFiles.set(event.worker, event.file);
+      }
       if (event.path && !event.failed) {
         if (event.phase === "build") {
           images.built.add(event.path);
           const fixture = event.fixture ?? event.path;
+          const workerFile =
+            event.worker !== undefined
+              ? workerFiles.get(event.worker)
+              : undefined;
+          const isCacheHit = event.cacheHit === true;
+          if (
+            !isCacheHit &&
+            workerFile !== undefined &&
+            crossBuildExcludedFollowers.has(workerFile)
+          ) {
+            followerBuilds.push(
+              `${workerFile} (${fixture}, ${event.bytes ?? 0} bytes)`,
+            );
+          }
           if (event.general !== undefined)
             general.set(event.path, fixture + ": " + event.general);
-          if ((event.bytes ?? 0) >= largeImageBytes)
-            large.set(event.path, fixture + ": " + event.bytes + " bytes");
+          if ((event.bytes ?? 0) >= largeImageBytes) {
+            const label = fixture + ": " + event.bytes + " bytes";
+            large.set(event.path, label);
+            if (!isCacheHit) freshLarge.set(event.path, label);
+          }
           if (event.peakRssMiB !== undefined)
             peaks.push([event.peakRssMiB, fixture]);
         }
@@ -324,4 +361,25 @@ if (import.meta.main) {
     console.log(
       "native-images peak build RSS: " + fixture + ": " + mib + " MiB",
     );
+  const expectPrebuilt = process.env.TINT_GATE_EXPECT_PREBUILT === "1";
+  const warnPrefix =
+    process.env.GITHUB_ACTIONS === "true" ? "::warning::" : "WARNING: ";
+  for (const entry of followerBuilds) {
+    console.log(
+      `${warnPrefix}crossBuildExcluded follower triggered a fresh native build: ${entry}`,
+    );
+  }
+  if (expectPrebuilt) {
+    for (const entry of freshLarge.values()) {
+      console.log(
+        `${warnPrefix}fresh large native image built on prebuilt host: ${entry}`,
+      );
+    }
+    if (followerBuilds.length > 0) {
+      console.error(
+        `FAIL: ${followerBuilds.length} crossBuildExcluded follower(s) triggered fresh build(s) on prebuilt host`,
+      );
+      process.exitCode = 1;
+    }
+  }
 }

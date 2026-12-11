@@ -1,5 +1,9 @@
 import type { SourceModule } from "@tint/typescript/modules/model";
-import { syntaxHash } from "@tint/typescript/syntax";
+import {
+  literalPropertyName,
+  syntaxHash,
+  visitModule,
+} from "@tint/typescript/syntax";
 import {
   resolveModuleExports,
   createModuleExportMetadata,
@@ -128,6 +132,421 @@ interface ModuleState {
   readonly types: Map<string, string>;
   readonly names: Map<number, string>;
   readonly exports: LinkedExport[];
+  readonly enums: ConstantEnumReads | undefined;
+}
+
+interface ConstantEnumReads {
+  readonly eliminated: ReadonlySet<Statement>;
+  /** The type each elided enum declaration names, by its declaration. */
+  readonly types: ReadonlyMap<Statement, ConstantEnumType>;
+  readonly reads: ReadonlyKeyIndex<Expression, Expression>;
+}
+
+interface ConstantEnumType {
+  readonly name: string;
+  readonly type: TypeNode;
+  /** The literal type `Name.Member` denotes. */
+  readonly members: ReadonlyMap<string, TypeNode>;
+}
+interface ConstantEnumMembers {
+  /** Member and reverse-mapping keys with their constant values. */
+  readonly reads: ReadonlyMap<string, Expression>;
+  /** Members with their values, in declaration order. */
+  readonly values: readonly ConstantEnumValue[];
+}
+interface ConstantEnumValue {
+  readonly name: string;
+  readonly value: Expression;
+}
+
+/** The values an enum-typed slot accepts: any number for an enum with a
+ * numeric member (as in TypeScript), and exactly the string members. */
+function constantEnumType(
+  declaration: Span,
+  name: string,
+  values: ConstantEnumMembers["values"],
+): ConstantEnumType | undefined {
+  const span = { start: declaration.start, end: declaration.end };
+  const union: TypeNode[] = [],
+    members = new Map<string, TypeNode>(),
+    strings = new Set<string>();
+  let numeric = false;
+  for (const entry of values) {
+    if (entry === undefined) throw "enum member value invariant";
+    const value = entry.value;
+    if (value.kind === "string") {
+      const text = value.value;
+      if (!strings.has(text)) {
+        strings.add(text);
+        union.push({ kind: "literal", value: text, ...span });
+      }
+      members.set(entry.name, { kind: "literal", value: text, ...span });
+      continue;
+    }
+    numeric = true;
+    if (value.kind === "number")
+      members.set(entry.name, { kind: "literal", value: value.value, ...span });
+    else if (value.kind === "unary" && value.operator === "-") {
+      const operand = value.operand;
+      if (operand.kind !== "number") return undefined;
+      members.set(entry.name, {
+        kind: "literal",
+        value: -operand.value,
+        ...span,
+      });
+    } else return undefined;
+  }
+  if (numeric) union.push({ kind: "named", name: "number", ...span });
+  const only = union[0];
+  if (only === undefined) return undefined;
+  return {
+    name,
+    type:
+      union.length === 1 ? only : { kind: "union", members: union, ...span },
+    members,
+  };
+}
+
+/** Decode the parser's adjacent declaration and enum initializer. Values
+ * already evaluated by the parser are literals. Reverse writes happen in
+ * source order, including the last write for duplicate numeric values. */
+function constantEnumMembers(
+  statement: Statement,
+  initializer: Statement,
+  name: string,
+): ConstantEnumMembers | undefined {
+  if (
+    initializer.start !== statement.start ||
+    initializer.end !== statement.end ||
+    initializer.kind !== "expression"
+  )
+    return undefined;
+  const call = initializer.expression;
+  if (call.kind !== "call") return undefined;
+  const callee = call.callee;
+  if (callee.kind !== "group") return undefined;
+  const fn = callee.expression;
+  if (fn.kind !== "function-expression") return undefined;
+  const parameter = fn.parameters[0],
+    body = fn.body,
+    argument = call.arguments[0];
+  if (
+    fn.parameters.length !== 1 ||
+    parameter === undefined ||
+    parameter.kind === "pattern-parameter" ||
+    parameter.name !== name ||
+    body.kind !== "block" ||
+    call.arguments.length !== 1 ||
+    argument?.kind !== "binary" ||
+    argument.operator !== "||" ||
+    !isIdentifierNamed(argument.left, name)
+  )
+    return undefined;
+  const group = argument.right;
+  if (group.kind !== "group") return undefined;
+  const setup = group.expression;
+  if (setup.kind !== "assignment" || !isIdentifierNamed(setup.target, name))
+    return undefined;
+  const empty = setup.value;
+  if (empty.kind !== "object" || empty.properties.length !== 0)
+    return undefined;
+  const result = new Map<string, Expression>(),
+    values: ConstantEnumValue[] = [];
+  for (const member of body.statements) {
+    if (member?.kind !== "expression") return undefined;
+    const write = member.expression;
+    if (write.kind !== "assignment") return undefined;
+    const target = write.target,
+      label = write.value;
+    if (
+      target.kind !== "index" ||
+      !isIdentifierNamed(target.object, name) ||
+      label.kind !== "string"
+    )
+      return undefined;
+    const key = target.index;
+    if (key.kind === "string") {
+      if (key.value === "__proto__") return undefined;
+      result.set(key.value, label);
+      values.push({ name: key.value, value: label });
+      continue;
+    }
+    if (key.kind !== "assignment") return undefined;
+    const forward = key.target,
+      value = key.value;
+    if (
+      forward.kind !== "index" ||
+      !isIdentifierNamed(forward.object, name) ||
+      !(value.kind === "number" || value.kind === "unary")
+    )
+      return undefined;
+    const forwardKey = forward.index;
+    if (
+      forwardKey.kind !== "string" ||
+      forwardKey.value === "__proto__" ||
+      label.value !== forwardKey.value
+    )
+      return undefined;
+    const reverse = literalPropertyName(value);
+    if (reverse === undefined) return undefined;
+    result.set(forwardKey.value, value);
+    result.set(reverse, label);
+    values.push({ name: forwardKey.value, value });
+  }
+  return { reads: result, values };
+}
+
+function isIdentifierNamed(node: Expression, name: string): boolean {
+  return node.kind === "identifier" && node.name === name;
+}
+
+/** An initializer whose evaluation runs no other code. */
+function isInertInitializer(node: Expression): boolean {
+  switch (node.kind) {
+    case "number":
+    case "string":
+    case "boolean":
+    case "null":
+    case "arrow":
+    case "function-expression":
+      return true;
+    case "group":
+      return isInertInitializer(node.expression);
+    case "unary":
+      return (
+        (node.operator === "-" || node.operator === "+") &&
+        node.operand.kind === "number"
+      );
+    case "array":
+      return node.elements.every(
+        (element) => element !== undefined && isInertInitializer(element),
+      );
+    default:
+      return false;
+  }
+}
+
+/** Elide the enum object only when every use is a resolved, constant member
+ * read. A function reading a member before the enum initializer runs sees
+ * the hoisted var as undefined and throws, so the initializer must follow
+ * only statements that run no code, in a module no dependency can call back
+ * into (`cyclic`). */
+function constantEnumReads(
+  module: Module,
+  bound: BoundModule,
+  cyclic: boolean,
+): ConstantEnumReads | undefined {
+  if (module.strict !== true || cyclic) return undefined;
+  const candidates = new Map<
+    number,
+    {
+      readonly declaration: Statement;
+      readonly initializer: Statement;
+      readonly members: ConstantEnumMembers;
+      readonly name: string;
+    }
+  >();
+  for (let i = 0; i < module.statements.length; i++) {
+    const node = module.statements[i];
+    if (node === undefined) throw "missing enum candidate statement";
+    if (
+      node.kind === "function" ||
+      node.kind === "interface" ||
+      node.kind === "type-alias" ||
+      node.kind === "empty" ||
+      node.kind === "import" ||
+      node.kind === "export"
+    )
+      continue;
+    if (node.kind !== "variable") break;
+    if (node.mode !== "var") {
+      if (
+        node.declarations.every(
+          (entry) =>
+            entry !== undefined &&
+            entry.kind !== "object-binding" &&
+            entry.kind !== "array-binding" &&
+            (entry.initializer === undefined ||
+              isInertInitializer(entry.initializer)),
+        )
+      )
+        continue;
+      break;
+    }
+    if (node.exported) break;
+    const declaration = node.declarations[0],
+      initializer = module.statements[i + 1];
+    if (
+      node.declarations.length !== 1 ||
+      declaration === undefined ||
+      declaration.kind === "object-binding" ||
+      declaration.kind === "array-binding" ||
+      declaration.initializer !== undefined ||
+      declaration.type !== undefined ||
+      initializer === undefined
+    )
+      break;
+    const members = constantEnumMembers(node, initializer, declaration.name);
+    if (members === undefined) break;
+    const binding = bound.bindings.find(
+      (entry) => entry !== undefined && entry.node === declaration,
+    );
+    if (binding === undefined) break;
+    candidates.set(binding.id, {
+      declaration: node,
+      initializer,
+      members,
+      name: declaration.name,
+    });
+    i++;
+  }
+  if (candidates.size === 0) return undefined;
+  for (const alias of bound.aliases ?? [])
+    if (alias !== undefined) candidates.delete(alias.binding);
+  const valueExports = new Set<string>();
+  for (const node of module.statements) {
+    if (
+      node?.kind !== "export" ||
+      node.declaration.source !== undefined ||
+      node.declaration.typeOnly
+    )
+      continue;
+    for (const binding of node.declaration.bindings ?? [])
+      if (binding !== undefined && !binding.typeOnly)
+        valueExports.add(binding.local);
+  }
+  for (const [id] of candidates) {
+    const name = bound.bindings[id]?.name;
+    if (name !== undefined && valueExports.has(name)) candidates.delete(id);
+  }
+  const receivers = createKeyIndex<Expression, number>(syntaxHash);
+  for (const reference of bound.references) {
+    if (reference === undefined) throw "enum reference invariant";
+    const id = reference.binding;
+    const candidate = id === undefined ? undefined : candidates.get(id);
+    if (id === undefined || candidate === undefined) continue;
+    const node = reference.node,
+      initializer = candidate.initializer;
+    if (node.start >= initializer.start && node.end <= initializer.end)
+      continue;
+    if (reference.access !== "read") candidates.delete(id);
+    else receivers.set(node, id);
+  }
+  if (candidates.size === 0) return undefined;
+  const uses = createKeyIndex<
+    Expression,
+    { readonly read: Expression; readonly value: Expression }
+  >(syntaxHash);
+  function ungroup(node: Expression): Expression {
+    while (node.kind === "group") node = node.expression;
+    return node;
+  }
+  function discardWrites(input: Expression): void {
+    const node = ungroup(input);
+    if (node.kind === "member" || node.kind === "index") {
+      const id = receivers.get(ungroup(node.object));
+      if (id !== undefined) candidates.delete(id);
+    } else if (node.kind === "object") {
+      for (const property of node.properties)
+        if (property !== undefined) discardWrites(property.value);
+    } else if (node.kind === "array") {
+      for (const element of node.elements)
+        if (element !== undefined) discardWrites(element);
+    } else if (node.kind === "assignment" || node.kind === "spread")
+      discardWrites(node.kind === "assignment" ? node.target : node.value);
+  }
+  visitModule(module, {
+    statement: (node) => {
+      if (
+        node.kind === "for-in-assignment" ||
+        node.kind === "for-of-assignment"
+      )
+        discardWrites(node.target);
+    },
+    expression: (node) => {
+      if (node.kind === "member" || node.kind === "index") {
+        const receiver = ungroup(node.object);
+        const id = receivers.get(receiver);
+        const candidate = id === undefined ? undefined : candidates.get(id);
+        if (candidate === undefined) return;
+        const key =
+          node.kind === "member"
+            ? node.private === true
+              ? undefined
+              : node.property
+            : literalPropertyName(node.index);
+        const value =
+          key === undefined ? undefined : candidate.members.reads.get(key);
+        if (value !== undefined) uses.set(receiver, { read: node, value });
+      } else if (
+        node.kind === "assignment" ||
+        node.kind === "compound" ||
+        node.kind === "update"
+      )
+        discardWrites(node.target);
+      else if (node.kind === "unary" && node.operator === "delete")
+        discardWrites(node.operand);
+    },
+  });
+  receivers.forEach((id, receiver) => {
+    if (!uses.has(receiver)) candidates.delete(id);
+  });
+  const eliminated = new Set<Statement>(),
+    types = new Map<Statement, ConstantEnumType>();
+  for (const [, candidate] of candidates) {
+    eliminated.add(candidate.declaration);
+    eliminated.add(candidate.initializer);
+    const name = candidate.name;
+    // A nested declaration of the same name could shadow the type. The
+    // initializer's own parameter cannot: no annotation is inside it.
+    const initializer = candidate.initializer;
+    if (
+      bound.bindings.some(
+        (binding) =>
+          binding !== undefined &&
+          binding.scope !== 0 &&
+          binding.name === name &&
+          (binding.node.start < initializer.start ||
+            binding.node.end > initializer.end),
+      )
+    )
+      continue;
+    const type = constantEnumType(
+      candidate.declaration,
+      name,
+      candidate.members.values,
+    );
+    if (type !== undefined) types.set(candidate.declaration, type);
+  }
+  if (eliminated.size === 0) return undefined;
+  const reads = createKeyIndex<Expression, Expression>(syntaxHash);
+  uses.forEach((use, receiver) => {
+    const id = receivers.get(receiver);
+    if (id !== undefined && candidates.has(id)) reads.set(use.read, use.value);
+  });
+  return { eliminated, types, reads };
+}
+
+/** A top-level `let x: T | undefined;` is initialized to undefined when the
+ * module instance runs, without any other evaluation. */
+function hasImplicitModuleInitializer(
+  mode: "const" | "let" | "var",
+  declaration: VariableBinding,
+): boolean {
+  return (
+    mode === "let" &&
+    declaration.initializer === undefined &&
+    declaration.kind !== "object-binding" &&
+    declaration.kind !== "array-binding" &&
+    declaration.definite !== true &&
+    includesUndefined(declaration.type)
+  );
+}
+
+function includesUndefined(type: TypeNode | undefined): boolean {
+  if (type?.kind === "named") return type.name === "undefined";
+  if (type?.kind === "group") return includesUndefined(type.type);
+  return type?.kind === "union" && type.members.some(includesUndefined);
 }
 export interface LinkOptions {
   /** Preserve runtime initializers for an explicitly instantiated closed module graph. */
@@ -212,6 +631,24 @@ export function linkModules(
       },
     );
   }
+  /** Whether evaluating the dependencies of `from` can reach `target`. */
+  function importsReach(from: SourceModule, target: string): boolean {
+    const seen = new Set<string>(),
+      pending = [from];
+    for (let i = 0; i < pending.length; i++) {
+      const source = pending[i];
+      if (source === undefined) throw "import reachability invariant";
+      for (const [, id] of source.dependencies) {
+        if (id === target) return true;
+        const dependency = byId.get(id);
+        if (dependency !== undefined && !seen.has(id)) {
+          seen.add(id);
+          pending.push(dependency);
+        }
+      }
+    }
+    return false;
+  }
   try {
     // A sanity bound on the input graph, not a representation limit: one
     // whole-program Test262 suite image links about two modules per variant.
@@ -291,6 +728,18 @@ export function linkModules(
             "@" + String(i) + ":type:" + statement.name,
           );
       }
+      const enums = constantEnumReads(
+        source.module,
+        bound.value,
+        importsReach(source, source.id),
+      );
+      if (enums !== undefined)
+        for (const [, declared] of enums.types)
+          if (!typeNames.has(declared.name))
+            typeNames.set(
+              declared.name,
+              "@" + String(i) + ":type:" + declared.name,
+            );
       const exportNames = { values: valueNames, types: typeNames };
       const metadata = createModuleExportMetadata(
         source,
@@ -303,6 +752,16 @@ export function linkModules(
         exports: LinkedExport[] = [];
       for (const statement of source.module.statements) {
         if (statement === undefined) throw "missing statement";
+        if (enums !== undefined && enums.eliminated.has(statement)) {
+          // An elided enum still names the type of its members.
+          const declared = enums.types.get(statement);
+          if (declared !== undefined) {
+            const identity = typeNames.get(declared.name);
+            if (identity !== undefined && !types.has(declared.name))
+              types.set(declared.name, identity);
+          }
+          continue;
+        }
         if (statement.kind === "class") {
           if (options?.evaluation !== "instance")
             unsupportedEvaluation(
@@ -331,15 +790,17 @@ export function linkModules(
               );
             const value = declaration.initializer;
             if (
-              value === undefined ||
-              (options?.evaluation !== "instance" &&
-                value.kind !== "number" &&
-                value.kind !== "boolean" &&
-                value.kind !== "string" &&
-                !(
-                  value.kind === "array" &&
-                  value.elements.every(isPureNumericInitializer)
-                ))
+              value === undefined
+                ? options?.evaluation !== "instance" ||
+                  !hasImplicitModuleInitializer(statement.mode, declaration)
+                : options?.evaluation !== "instance" &&
+                  value.kind !== "number" &&
+                  value.kind !== "boolean" &&
+                  value.kind !== "string" &&
+                  !(
+                    value.kind === "array" &&
+                    value.elements.every(isPureNumericInitializer)
+                  )
             )
               unsupportedEvaluation(
                 source,
@@ -384,6 +845,7 @@ export function linkModules(
         types,
         names,
         exports,
+        enums,
       });
     }
     const evaluated = new Set<string>(),
@@ -775,7 +1237,36 @@ export function linkModules(
                 },
                 node,
               );
-            case "qualified-name":
+            case "qualified-name": {
+              const owner = node.parts[0],
+                member = node.parts[1];
+              if (
+                node.parts.length === 2 &&
+                owner !== undefined &&
+                member !== undefined &&
+                node.arguments === undefined &&
+                !parameters.has(owner) &&
+                !localTypes.has(owner) &&
+                state.enums !== undefined
+              )
+                for (const [, declared] of state.enums.types) {
+                  const literal =
+                    declared.name === owner
+                      ? declared.members.get(member)
+                      : undefined;
+                  if (literal !== undefined)
+                    return mark<TypeNode>({ ...literal }, node);
+                }
+              return mark<TypeNode>(
+                node.arguments === undefined
+                  ? { ...node }
+                  : {
+                      ...node,
+                      arguments: node.arguments.map((a) => type(a, parameters)),
+                    },
+                node,
+              );
+            }
             case "type-query":
             case "import-type":
               return mark<TypeNode>(
@@ -1032,6 +1523,17 @@ export function linkModules(
       function expression(node: Expression): Expression {
         enter(node);
         try {
+          const constant = state.enums?.reads.get(node);
+          if (constant !== undefined)
+            return mark<Expression>(
+              constant.kind === "unary"
+                ? {
+                    ...constant,
+                    operand: mark<Expression>(constant.operand, node),
+                  }
+                : constant,
+              node,
+            );
           switch (node.kind) {
             case "class-expression":
               return mark<Expression>(
@@ -1535,15 +2037,47 @@ export function linkModules(
                 noParameters = previous;
               }
             }
-            case "variable":
+            case "variable": {
+              const mode = node.mode,
+                instanceTopLevel =
+                  options?.evaluation === "instance" &&
+                  source.module.statements.includes(node);
               return mark<Statement>(
                 {
                   ...node,
                   exported: false,
-                  declarations: node.declarations.map(variableBinding),
+                  declarations: node.declarations.map((declaration) => {
+                    if (
+                      instanceTopLevel &&
+                      hasImplicitModuleInitializer(mode, declaration)
+                    ) {
+                      const initializer: Expression = {
+                        kind: "unary",
+                        operator: "void",
+                        operand: {
+                          kind: "number",
+                          value: 0,
+                          raw: "0",
+                          start: declaration.end,
+                          end: declaration.end,
+                        },
+                        start: declaration.end,
+                        end: declaration.end,
+                      };
+                      return mark<VariableBinding>(
+                        {
+                          ...variableBinding(declaration),
+                          initializer: expression(initializer),
+                        },
+                        declaration,
+                      );
+                    }
+                    return variableBinding(declaration);
+                  }),
                 },
                 node,
               );
+            }
             case "if":
               return mark<Statement>(
                 {
@@ -1703,7 +2237,25 @@ export function linkModules(
       }
       for (const node of source.module.statements) {
         if (node === undefined) throw "missing module statement";
+        const enumType = state.enums?.types.get(node),
+          enumTypeName =
+            enumType === undefined ? undefined : state.types.get(enumType.name);
+        if (enumType !== undefined && enumTypeName !== undefined)
+          statements.push(
+            mark<Statement>(
+              {
+                kind: "type-alias",
+                name: enumTypeName,
+                exported: false,
+                type: type(enumType.type, new Set<string>()),
+                start: node.start,
+                end: node.end,
+              },
+              node,
+            ),
+          );
         if (
+          state.enums?.eliminated.has(node) !== true &&
           node.kind !== "import" &&
           node.kind !== "export" &&
           (options?.evaluation !== "instance" ||

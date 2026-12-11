@@ -1107,8 +1107,8 @@ function buildHostedFixture(
           "spec-" + specCacheId,
         );
         return generalFallback === undefined
-          ? hitPath
-          : { path: hitPath, generalFallback };
+          ? { path: hitPath, cacheHit: true }
+          : { path: hitPath, generalFallback, cacheHit: true };
       }
       const directory = mkdtempSync(
         join(
@@ -1374,7 +1374,8 @@ function buildHostedFixture(
       ).ids;
       if (
         appIds.includes("packages/native-runtime/src/node/crypto-streams.ts") ||
-        appIds.includes("packages/native-runtime/src/node/zlib-public.ts")
+        appIds.includes("packages/native-runtime/src/node/zlib-public.ts") ||
+        appIds.includes("packages/native-runtime/src/node/net-host.ts")
       )
         usesBlockingJobs = true;
     }

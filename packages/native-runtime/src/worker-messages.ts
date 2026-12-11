@@ -293,7 +293,7 @@ export function createNativeWorkerMessages(
       grow: (used, needed): void => {
         const activeTarget = state.target;
         if (activeTarget === undefined) throw "NATIVE_WORKER_PACKET_TARGET";
-        if (state.scratch || activeTarget.inspect() === undefined) {
+        if (state.scratch || !activeTarget.isOpen()) {
           const next = new Uint8Array(
             Math.max(used + needed, sink.bytes.length * 2, initialScratchBytes),
           );
@@ -539,7 +539,8 @@ export function createNativeWorkerMessages(
     active.scratch = false;
     let published = false;
     try {
-      const destination = target.inspect();
+      const targetOpen = target.isOpen();
+      const targetChannel = target.channelId();
       if (transfer.length !== 0) {
         for (let index = 0; index < transfer.length; index++) {
           const entry = transfer[index];
@@ -559,11 +560,13 @@ export function createNativeWorkerMessages(
             grants.push({ kind: "a", backing: grant });
           } else {
             const port = options.portForObject(object);
-            const grant = port?.inspect();
-            if (port === undefined || grant === undefined)
+            if (port === undefined || !port.isOpen())
               return error("Invalid object in transfer list");
-            if (destination !== undefined && grant.base === destination.base)
+            if (targetOpen && port.channelId() === targetChannel)
               return error("A message port cannot transfer its own channel");
+            const grant = port.inspect();
+            if (grant === undefined)
+              return error("Invalid object in transfer list");
             const next = {
               base: grant.base,
               side: grant.side,
@@ -574,7 +577,7 @@ export function createNativeWorkerMessages(
           }
         }
       }
-      if (destination === undefined) {
+      if (!targetOpen) {
         active.scratch = true;
         sink.bytes = new Uint8Array(initialScratchBytes);
       } else {
@@ -616,7 +619,7 @@ export function createNativeWorkerMessages(
         }
       }
       const commitMoves = moves.length === 0 ? undefined : active.commit;
-      if (active.scratch || target.inspect() === undefined) {
+      if (active.scratch || !target.isOpen()) {
         if (commitMoves !== undefined) commitMoves();
       } else {
         let position: number;

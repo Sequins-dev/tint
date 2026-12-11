@@ -1124,6 +1124,8 @@ function prepareProgramSpecRequest(
   const cryptoStreamsModule =
     "packages/native-runtime/src/node/crypto-streams.ts";
   const zlibPublicModule = "packages/native-runtime/src/node/zlib-public.ts";
+  // Hostname lookups resolve on the blocking pool.
+  const netHostModule = "packages/native-runtime/src/node/net-host.ts";
   const webNetworkModule = "packages/native-runtime/src/node/web-network.ts";
   const syntheticModules = general?.syntheticModules ?? [];
   const networkPrelude = general?.globalPreludes?.find(
@@ -1170,7 +1172,8 @@ function prepareProgramSpecRequest(
       if (
         appGraph.ok &&
         (appGraph.value.ids.includes(cryptoStreamsModule) ||
-          appGraph.value.ids.includes(zlibPublicModule))
+          appGraph.value.ids.includes(zlibPublicModule) ||
+          appGraph.value.ids.includes(netHostModule))
       ) {
         usesBlockingJobs = true;
       }

@@ -123,7 +123,7 @@ tint_native_tests() {
   tint_runner="${TINT_TEST_RUNNER:?TINT_TEST_RUNNER must point to the native tint-test-runner binary}"
   tint_rt_cache="${TINT_CI_RUNTIME_CACHE_DIR:-$gate_output/rt-cache}"
   tint_bundle_cache="${TINT_CI_BUNDLE_CACHE_DIR:-$gate_output/tint-bundle-cache}"
-  tint_cache_key="${TINT_CI_STAGE1_SHA256:-local}:${TINT_CI_JS_LOWER_SHA256:-local}:${TINT_CI_WORKSPACE_SOURCES_SHA256:-local}"
+  tint_cache_key="${TINT_CI_STAGE1_SHA256:-local}:${TINT_CI_JS_LOWER_SHA256:-local}"
   mkdir -p "$tint_rt_cache" "$tint_bundle_cache"
   tint_workers=0
   case "$(uname -m)" in aarch64|arm64) tint_workers=4 ;; esac
