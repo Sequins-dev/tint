@@ -366,14 +366,17 @@ function publish<Entry extends PerformanceEntry>(
   return entry;
 }
 function clear(type: string, name?: string): void {
-  for (let index = timeline.length - 1; index >= 0; index--) {
+  const count = timeline.length;
+  let write = 0;
+  for (let index = 0; index < count; index++) {
     const entry = timeline[index];
-    if (
-      entry?.entryType === type &&
-      (name === undefined || entry.name === name)
-    )
-      timeline.splice(index, 1);
+    if (entry === undefined) continue;
+    if (entry.entryType === type && (name === undefined || entry.name === name))
+      continue;
+    if (write !== index) timeline[write] = entry;
+    write++;
   }
+  if (write < count) timeline.length = write;
 }
 
 export function eventLoopUtilization(
