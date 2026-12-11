@@ -4561,7 +4561,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           else if (bytes === 8 && home !== 0)
             emit({ op: "ldr-d", rt: home, rn: object, offset });
           else if (bytes === 16) {
-            const valBase = value(op.id).offset,
+            const directOffset = directGeneralTarget?.get(op.id);
+            if (directOffset !== undefined)
+              emittedDirectStore[valueIds.intern(op.id)] = 1;
+            const valBase = directOffset ?? value(op.id).offset,
               home0 =
                 scalarRegisters === undefined
                   ? 0
@@ -4705,7 +4708,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           else if (bytes === 8 && home !== 0)
             emit({ op: "ldr-d", rt: home, rn: 9, offset });
           else if (bytes === 16) {
-            const valBase = value(op.id).offset,
+            const directOffset = directGeneralTarget?.get(op.id);
+            if (directOffset !== undefined)
+              emittedDirectStore[valueIds.intern(op.id)] = 1;
+            const valBase = directOffset ?? value(op.id).offset,
               home0 =
                 scalarRegisters === undefined
                   ? 0
@@ -5135,8 +5141,15 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               if (targetOffsets !== undefined) {
                 const tOff = targetOffsets[k];
                 if (tOff === undefined) throw "shape dispatch target invariant";
-                emit({ op: "ldr-d", rt: 0, rn: 14, offset: tOff });
-                emit({ op: "fcvtzs-x-d", rd: intRes, rn: 0 });
+                // `dispatchTarget0..3` are encoded with `inlineSlotBits`, so
+                // their 64-bit word is already the exact target integer.
+                emit({
+                  op: "ldr",
+                  width: 64,
+                  rt: intRes,
+                  rn: 14,
+                  offset: tOff,
+                });
               } else if (k === 0) {
                 emit({
                   op: "orr-reg",
@@ -5157,7 +5170,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             } else if (targetOffsets !== undefined) {
               const tOff = targetOffsets[k];
               if (tOff === undefined) throw "shape dispatch target invariant";
-              emit({ op: "ldr-d", rt: floatRes, rn: 14, offset: tOff });
+              emit({ op: "ldr", width: 64, rt: 12, rn: 14, offset: tOff });
+              emit({ op: "scvtf-d-x", rd: floatRes, rn: 12 });
             } else if (k === 0) {
               emit({ op: "fmov-d-x", rd: floatRes, rn: "zr" });
             } else {

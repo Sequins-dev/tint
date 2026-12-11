@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { ModuleIR, RecordLayout } from "@tint/ir/scalar";
+import type {
+  FunctionIR,
+  ModuleIR,
+  RecordLayout,
+  ScalarType,
+} from "@tint/ir/scalar";
 import { emitModule } from "../src/aarch64/scalar/index.ts";
+import { planBarrierElision } from "../src/scalar/barrier-elision.ts";
 import { encode, type Instruction } from "../src/aarch64/isa.ts";
 
 const span = { start: 0, end: 0 };
@@ -417,4 +423,90 @@ test("presence-byte writes use immediate-offset strb when presenceOffset <= 4095
     hasStrbAt24,
     "record write should emit immediate-offset strb w10, [rn, #24]",
   );
+});
+
+test("planBarrierElision elides property-store value barrier for cross-block proven primitives", () => {
+  const fn: FunctionIR = {
+    id: 0,
+    name: "prop_store_cross_block_primitive",
+    exported: true,
+    parameters: [0, 1, 2],
+    // slots: 0=obj(general), 1=site(ref), 2=unknownVal(general), 3=primSlot(general)
+    slots: ["general", "reference", "general", "general"],
+    returnType: "boolean",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 42, ...span },
+          { kind: "general-wrap", id: 1, value: 0, ...span },
+          { kind: "store", slot: 3, value: 1, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 2, slot: 0, ...span },
+          { kind: "load", id: 3, slot: 1, ...span },
+          { kind: "load", id: 4, slot: 3, ...span },
+          {
+            kind: "property-store",
+            id: 5,
+            object: 2,
+            site: 3,
+            value: 4,
+            record: 0,
+            field: 2,
+            count: 2,
+            siteRecord: 1,
+            siteField: 0,
+            epochRecord: 2,
+            epochField: 0,
+            ...span,
+          },
+          { kind: "load", id: 6, slot: 2, ...span },
+          {
+            kind: "property-store",
+            id: 7,
+            object: 2,
+            site: 3,
+            value: 6,
+            record: 0,
+            field: 2,
+            count: 2,
+            siteRecord: 1,
+            siteField: 0,
+            epochRecord: 2,
+            epochField: 0,
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 7, ...span },
+      },
+    ],
+  };
+  const types = new Map<number, ScalarType>([
+    [0, "number"],
+    [1, "general"],
+    [2, "general"],
+    [3, "reference"],
+    [4, "general"],
+    [5, "boolean"],
+    [6, "general"],
+    [7, "boolean"],
+  ]);
+  const plan = planBarrierElision(
+    fn,
+    undefined,
+    (id) => types.get(id) ?? "general",
+    10_000,
+  );
+  assert.ok(plan !== undefined);
+  const primStore = fn.blocks[1]?.instructions[3];
+  const unknownStore = fn.blocks[1]?.instructions[5];
+  assert.ok(primStore !== undefined && unknownStore !== undefined);
+  assert.equal(plan.skipInstruction.has(primStore), true);
+  assert.equal(plan.skipInstruction.has(unknownStore), false);
 });

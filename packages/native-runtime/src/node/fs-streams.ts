@@ -10,15 +10,16 @@ import {
   type PathArgument,
   type PathLike,
 } from "./fs-common.ts";
-import sync, {
-  performCloseSync,
-  performOpenSync,
-  performReadSync,
-  performVectorSync,
-  performWriteSync,
+import {
+  performCloseAsync,
+  performFsyncAsync,
+  performOpenAsync,
+  performReadAsync,
+  performVectorAsync,
+  performWriteAsync,
   validateEncoding,
 } from "./fs-sync.ts";
-import { fsNextTick, fsTurn } from "./fs-turn.ts";
+import { fsNextTick } from "./fs-turn.ts";
 import {
   finished,
   Readable,
@@ -93,6 +94,8 @@ class StreamFile {
   #releaseHandle: ((autoClose: boolean) => Promise<void>) | undefined;
   #opening: boolean;
   #opened: (() => void)[] = [];
+  #pendingOps = 0;
+  #idle: (() => void)[] = [];
   #error: Error | undefined;
   constructor(
     stream: FileStream,
@@ -116,7 +119,7 @@ class StreamFile {
     }
     stream.fd = null;
     this.#opening = true;
-    fsTurn(() => {
+    void (async () => {
       if (!stream.destroyed) {
         try {
           if (pathArg === undefined)
@@ -125,7 +128,16 @@ class StreamFile {
               "of type string or an instance of Buffer or URL",
               pathArg,
             );
-          stream.fd = performOpenSync(pathArg, flags, permissions);
+          const descriptor = await performOpenAsync(
+            pathArg,
+            flags,
+            permissions,
+          );
+          if (stream.destroyed) {
+            await performCloseAsync(descriptor).catch(() => {});
+          } else {
+            stream.fd = descriptor;
+          }
         } catch (error) {
           this.#error = fileError(error);
         }
@@ -138,50 +150,65 @@ class StreamFile {
       }
       for (const ready of this.#opened) ready();
       this.#opened = [];
-    });
+    })();
   }
   whenReady(ready: () => void): void {
     if (this.#opening) this.#opened.push(ready);
     else ready();
   }
+  beginOp(): () => void {
+    this.#pendingOps++;
+    let finishedOp = false;
+    return () => {
+      if (finishedOp) return;
+      finishedOp = true;
+      this.#pendingOps--;
+      if (this.#pendingOps === 0 && this.#idle.length > 0) {
+        const callbacks = this.#idle;
+        this.#idle = [];
+        for (const cb of callbacks) cb();
+      }
+    };
+  }
+  #whenIdle(ready: () => void): void {
+    if (this.#pendingOps === 0) ready();
+    else this.#idle.push(ready);
+  }
   close(stream: FileStream, error: Error | null, done: Completion): void {
     this.whenReady(() => {
-      const descriptor = stream.fd;
-      const autoClose = this.config.autoClose !== false;
-      const releaseHandle = this.#releaseHandle;
-      this.#releaseHandle = undefined;
-      if (this.#handle !== undefined) {
+      this.#whenIdle(() => {
+        const descriptor = stream.fd;
+        const autoClose = this.config.autoClose !== false;
+        const releaseHandle = this.#releaseHandle;
+        this.#releaseHandle = undefined;
+        if (this.#handle !== undefined) {
+          stream.fd = null;
+          if (releaseHandle !== undefined) {
+            void releaseHandle(autoClose).then(
+              () => done(error ?? this.#error),
+              (failure) => done(error ?? fileError(failure)),
+            );
+            return;
+          }
+          if (autoClose) {
+            void this.#handle.close().then(
+              () => done(error ?? this.#error),
+              (failure) => done(error ?? fileError(failure)),
+            );
+            return;
+          }
+          done(error ?? this.#error);
+          return;
+        }
+        if (descriptor === null || !autoClose) {
+          done(error ?? this.#error);
+          return;
+        }
         stream.fd = null;
-        if (releaseHandle !== undefined) {
-          void releaseHandle(autoClose).then(
-            () => done(error ?? this.#error),
-            (failure) => done(error ?? fileError(failure)),
-          );
-          return;
-        }
-        if (autoClose) {
-          void this.#handle.close().then(
-            () => done(error ?? this.#error),
-            (failure) => done(error ?? fileError(failure)),
-          );
-          return;
-        }
-        done(error ?? this.#error);
-        return;
-      }
-      if (descriptor === null || !autoClose) {
-        done(error ?? this.#error);
-        return;
-      }
-      stream.fd = null;
-      fsTurn(() => {
-        try {
-          performCloseSync(descriptor);
-        } catch (failure) {
-          done(error ?? fileError(failure));
-          return;
-        }
-        done(error);
+        void performCloseAsync(descriptor).then(
+          () => done(error),
+          (failure) => done(error ?? fileError(failure)),
+        );
       });
     });
   }
@@ -237,22 +264,26 @@ export class ReadStream extends Readable<Buffer | string> {
     return this.fd === null;
   }
   override _read(size: number): void {
-    this.#file.whenReady(() =>
-      fsTurn(() => {
-        if (this.destroyed || this.fd === null) return;
-        try {
-          const available = this.#end - (this.#position ?? this.bytesRead) + 1;
-          const length = Math.min(Math.max(1, size), available);
-          if (length <= 0) {
-            if (this.#decoder !== undefined) {
-              const tail = this.#decoder.end();
-              if (tail !== "") this.push(tail);
-            }
-            this.push(null);
-            return;
-          }
-          const chunk = Buffer.allocUnsafeSlow(length);
-          const count = performReadSync(this.fd, chunk, this.#position ?? -1);
+    this.#file.whenReady(() => {
+      if (this.destroyed || this.fd === null) return;
+      const descriptor = this.fd;
+      const available = this.#end - (this.#position ?? this.bytesRead) + 1;
+      const length = Math.min(Math.max(1, size), available);
+      if (length <= 0) {
+        if (this.#decoder !== undefined) {
+          const tail = this.#decoder.end();
+          if (tail !== "") this.push(tail);
+        }
+        this.push(null);
+        return;
+      }
+      const chunk = Buffer.allocUnsafeSlow(length);
+      const pos = this.#position ?? -1;
+      const finishOp = this.#file.beginOp();
+      void performReadAsync(descriptor, chunk, pos).then(
+        (count) => {
+          finishOp();
+          if (this.destroyed || this.fd === null) return;
           if (count === 0) {
             if (this.#decoder !== undefined) {
               const tail = this.#decoder.end();
@@ -274,11 +305,13 @@ export class ReadStream extends Readable<Buffer | string> {
           this.push(
             this.#decoder === undefined ? bytes : this.#decoder.write(bytes),
           );
-        } catch (err) {
-          this.destroy(fileError(err));
-        }
-      }),
-    );
+        },
+        (err: unknown) => {
+          finishOp();
+          if (!this.destroyed) this.destroy(fileError(err));
+        },
+      );
+    });
   }
   override _destroy(error: Error | null, done: Completion): void {
     this.#file.close(this, error, done);
@@ -334,28 +367,37 @@ export class WriteStream extends Writable {
     encoding: string | undefined,
     done: Completion,
   ): void {
-    this.#file.whenReady(() =>
-      fsTurn(() => {
-        if (this.fd === null) {
-          done(this.errored);
-          return;
-        }
+    this.#file.whenReady(() => {
+      if (this.fd === null) {
+        done(this.errored);
+        return;
+      }
+      const descriptor = this.fd;
+      let bytes: Uint8Array;
+      try {
+        const raw =
+          typeof chunk === "string"
+            ? Buffer.from(chunk, encoding ?? "utf8")
+            : chunk;
+        if (!(raw instanceof Uint8Array))
+          throw fsInvalidArgType(
+            "chunk",
+            "of type string or an instance of Buffer or Uint8Array",
+            chunk,
+          );
+        bytes = raw;
+      } catch (error) {
+        done(fileError(error));
+        return;
+      }
+      const finishOp = this.#file.beginOp();
+      void (async () => {
         try {
-          const bytes =
-            typeof chunk === "string"
-              ? Buffer.from(chunk, encoding ?? "utf8")
-              : chunk;
-          if (!(bytes instanceof Uint8Array))
-            throw fsInvalidArgType(
-              "chunk",
-              "of type string or an instance of Buffer or Uint8Array",
-              chunk,
-            );
           let cursor = 0;
           while (cursor < bytes.length) {
             const slice = cursor === 0 ? bytes : bytes.subarray(cursor);
-            const count = performWriteSync(
-              this.fd,
+            const count = await performWriteAsync(
+              descriptor,
               slice,
               this.#position ?? -1,
             );
@@ -365,46 +407,54 @@ export class WriteStream extends Writable {
             this.bytesWritten += count;
             if (this.#position !== undefined) this.#position += count;
           }
+          finishOp();
+          done();
         } catch (error) {
+          finishOp();
           done(fileError(error));
-          return;
         }
-        done();
-      }),
-    );
+      })();
+    });
   }
   _writev(chunks: WritevChunk[], done: Completion): void {
-    this.#file.whenReady(() =>
-      fsTurn(() => {
-        if (this.fd === null) {
-          done(this.errored);
-          return;
-        }
-        try {
-          const buffers: Uint8Array[] = [];
-          let remaining = 0;
-          for (let i = 0; i < chunks.length; i++) {
-            const entry = chunks[i];
-            if (entry === undefined) continue;
-            const raw = entry.chunk;
-            const bytes =
-              typeof raw === "string" ? Buffer.from(raw, entry.encoding) : raw;
-            if (!(bytes instanceof Uint8Array))
-              throw fsInvalidArgType(
-                "chunk",
-                "of type string or an instance of Buffer or Uint8Array",
-                raw,
-              );
-            if (bytes.length > 0) {
-              buffers.push(bytes);
-              remaining += bytes.length;
-            }
+    this.#file.whenReady(() => {
+      if (this.fd === null) {
+        done(this.errored);
+        return;
+      }
+      const descriptor = this.fd;
+      const buffers: Uint8Array[] = [];
+      let remaining = 0;
+      try {
+        for (let i = 0; i < chunks.length; i++) {
+          const entry = chunks[i];
+          if (entry === undefined) continue;
+          const raw = entry.chunk;
+          const bytes =
+            typeof raw === "string" ? Buffer.from(raw, entry.encoding) : raw;
+          if (!(bytes instanceof Uint8Array))
+            throw fsInvalidArgType(
+              "chunk",
+              "of type string or an instance of Buffer or Uint8Array",
+              raw,
+            );
+          if (bytes.length > 0) {
+            buffers.push(bytes);
+            remaining += bytes.length;
           }
+        }
+      } catch (error) {
+        done(fileError(error));
+        return;
+      }
+      const finishOp = this.#file.beginOp();
+      void (async () => {
+        try {
           let index = 0;
           while (remaining > 0) {
             const active = index === 0 ? buffers : buffers.slice(index);
-            const count = performVectorSync(
-              this.fd,
+            const count = await performVectorAsync(
+              descriptor,
               active,
               this.#position ?? -1,
               true,
@@ -427,23 +477,31 @@ export class WriteStream extends Writable {
               }
             }
           }
+          finishOp();
+          done();
         } catch (error) {
+          finishOp();
           done(fileError(error));
-          return;
         }
-        done();
-      }),
-    );
+      })();
+    });
   }
   override _final(done: Completion): void {
     this.#file.whenReady(() => {
       if (this.fd !== null && this.#file.config.flush === true) {
-        try {
-          sync.fsyncSync(this.fd);
-        } catch (error) {
-          done(fileError(error));
-          return;
-        }
+        const descriptor = this.fd;
+        const finishOp = this.#file.beginOp();
+        void performFsyncAsync(descriptor).then(
+          () => {
+            finishOp();
+            done();
+          },
+          (error: unknown) => {
+            finishOp();
+            done(fileError(error));
+          },
+        );
+        return;
       }
       done();
     });

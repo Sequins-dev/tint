@@ -19,6 +19,7 @@ import {
   parseFixtureModule,
   runNativeSuiteCase,
 } from "./native-suite-runner.ts";
+import type { NativeResult } from "./native-target-runner.ts";
 
 export const nodeBufferModule = "packages/native-runtime/src/node/buffer.ts";
 
@@ -2652,13 +2653,172 @@ function checkBufferWindowOperations() {
 process.exitCode = checkBufferWindowOperations();
 `;
 
+function buildBufferToStringErrorsPoolSizeSource(): string {
+  const encodings = [
+    "utf8",
+    "utf16le",
+    "latin1",
+    "ascii",
+    "hex",
+    "base64",
+    "base64url",
+  ] as const;
+  const sampleBytes = [0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x21]; // "hello!"
+  const len = sampleBytes.length;
+  const indices: readonly unknown[] = [
+    -10,
+    -1,
+    0,
+    1,
+    len - 1,
+    len,
+    len + 5,
+    Number.NaN,
+    1.5,
+    "2",
+    undefined,
+  ];
+  const nodeBuf = Buffer.from(sampleBytes);
+  const expectedSweep: string[] = [];
+  for (const enc of encodings) {
+    for (const s of indices) {
+      for (const e of indices) {
+        expectedSweep.push(
+          nodeBuf.toString(
+            enc,
+            s as number | undefined,
+            e as number | undefined,
+          ),
+        );
+      }
+    }
+  }
+  return `
+import process from "node:process";
+import { Buffer } from "node:buffer";
+
+function expectError(fn, expectedClass, expectedCode, expectedMessage, label) {
+  let caught = false;
+  try {
+    fn();
+  } catch (e) {
+    caught = true;
+    if (!e || e.constructor.name !== expectedClass) {
+      console.error("FAIL class " + label + ": got " + (e && e.constructor && e.constructor.name));
+      return false;
+    }
+    if (e.code !== expectedCode) {
+      console.error("FAIL code " + label + ": got " + String(e.code) + " expected " + String(expectedCode));
+      return false;
+    }
+    if (e.message !== expectedMessage) {
+      console.error("FAIL msg " + label + ":\\n  got:      " + JSON.stringify(e.message) + "\\n  expected: " + JSON.stringify(expectedMessage));
+      return false;
+    }
+  }
+  if (!caught) {
+    console.error("FAIL no throw " + label);
+    return false;
+  }
+  return true;
+}
+
+function checkBufferToStringErrorsPoolSize() {
+  // 1. Buffer.poolSize (Node 26 default 65536, writable)
+  if (Buffer.poolSize !== 65536) return 1;
+  Buffer.poolSize = 16384;
+  if (Buffer.poolSize !== 16384) return 2;
+  Buffer.poolSize = 65536;
+
+  // 2. Full start/end/encoding sweep on ordinary and SharedArrayBuffer-backed Buffers
+  const encodings = ${JSON.stringify(encodings)};
+  const sample = ${JSON.stringify(sampleBytes)};
+  const indices = [-10, -1, 0, 1, ${len - 1}, ${len}, ${len + 5}, NaN, 1.5, "2", undefined];
+  const expected = ${JSON.stringify(expectedSweep)};
+  const ord = Buffer.from(sample);
+  const sab = new SharedArrayBuffer(sample.length);
+  const sabView = new Uint8Array(sab);
+  for (let i = 0; i < sample.length; i++) sabView[i] = sample[i];
+  const shared = Buffer.from(sab);
+  let k = 0;
+  for (let ei = 0; ei < encodings.length; ei++) {
+    const enc = encodings[ei];
+    for (let si = 0; si < indices.length; si++) {
+      for (let ti = 0; ti < indices.length; ti++) {
+        const exp = expected[k++];
+        const a = ord.toString(enc, indices[si], indices[ti]);
+        if (a !== exp) {
+          console.error("ORD mismatch", enc, indices[si], indices[ti], a, exp);
+          return 10;
+        }
+        const b = shared.toString(enc, indices[si], indices[ti]);
+        if (b !== exp) {
+          console.error("SAB mismatch", enc, indices[si], indices[ti], b, exp);
+          return 11;
+        }
+      }
+    }
+  }
+
+  // 3. SharedArrayBuffer written via Atomics.store read back via Buffer.toString
+  const atomicSab = new SharedArrayBuffer(4);
+  const i32 = new Int32Array(atomicSab);
+  Atomics.store(i32, 0, 0x21696841); // little-endian "Ahi!"
+  const atomicBuf = Buffer.from(atomicSab);
+  if (atomicBuf.toString("utf8") !== "Ahi!") return 12;
+  if (atomicBuf.toString("hex") !== "41686921") return 13;
+  if (Buffer.from(new SharedArrayBuffer(3)).toString("hex") !== "000000") return 14;
+
+  // 4. Strict encoding validation and write(str, undefined, "hex") fast path
+  if (!expectError(() => Buffer.from("hello").toString(null), "TypeError", "ERR_UNKNOWN_ENCODING", "Unknown encoding: null", "toString(null)")) return 20;
+  if (!expectError(() => Buffer.from("hello").toString(5), "TypeError", "ERR_UNKNOWN_ENCODING", "Unknown encoding: 5", "toString(5)")) return 21;
+  if (!expectError(() => Buffer.from("hello").toString(""), "TypeError", "ERR_UNKNOWN_ENCODING", "Unknown encoding: ", "toString('')")) return 22;
+  if (!expectError(() => Buffer.from("a").indexOf("a", 0, null), "TypeError", "ERR_UNKNOWN_ENCODING", "Unknown encoding: null", "indexOf(null)")) return 23;
+  const w = Buffer.alloc(4);
+  const written = w.write("abcd", undefined, "hex");
+  if (written !== 4 || w.toString("hex") !== "61626364") return 24;
+  const w2 = Buffer.alloc(4);
+  const written2 = w2.write("abcd", 0, undefined, "hex");
+  if (written2 !== 2 || w2.toString("hex") !== "abcd0000") return 25;
+
+  // 5. Node error message matrix (byte-for-byte parity)
+  if (!expectError(() => Buffer.alloc(-1), "RangeError", "ERR_OUT_OF_RANGE", 'The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received -1', "alloc(-1)")) return 30;
+  if (!expectError(() => Buffer.alloc(4).fill("zz", "hex"), "TypeError", "ERR_INVALID_ARG_VALUE", "The argument 'value' is invalid. Received 'zz'", "fill(zz,hex)")) return 31;
+  if (!expectError(() => Buffer.concat(["x"]), "TypeError", "ERR_INVALID_ARG_TYPE", 'The "list[0]" argument must be an instance of Buffer or Uint8Array. Received type string (\\'x\\')', "concat([x])")) return 32;
+  if (!expectError(() => Buffer.byteLength(5), "TypeError", "ERR_INVALID_ARG_TYPE", 'The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type number (5)', "byteLength(5)")) return 33;
+  if (!expectError(() => Buffer.alloc(4).readUInt32LE(1), "RangeError", "ERR_OUT_OF_RANGE", 'The value of "offset" is out of range. It must be >= 0 and <= 0. Received 1', "readUInt32LE(1)")) return 34;
+  if (!expectError(() => Buffer.alloc(1).writeUInt8(300), "RangeError", "ERR_OUT_OF_RANGE", 'The value of "value" is out of range. It must be >= 0 and <= 255. Received 300', "writeUInt8(300)")) return 35;
+  if (!expectError(() => Buffer.alloc(8).writeBigUInt64LE(-1n), "RangeError", "ERR_OUT_OF_RANGE", 'The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received -1n', "writeBigUInt64LE(-1n)")) return 36;
+  if (!expectError(() => Buffer.alloc(8).readUIntLE(0, 7), "RangeError", "ERR_OUT_OF_RANGE", 'The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7', "readUIntLE(0,7)")) return 37;
+  if (!expectError(() => Buffer.from(new ArrayBuffer(4), 5), "RangeError", "ERR_BUFFER_OUT_OF_BOUNDS", '"offset" is outside of buffer bounds', "from(ab,5)")) return 38;
+  if (!expectError(() => Buffer.alloc(4).write("abcdef", 1, 10), "RangeError", "ERR_OUT_OF_RANGE", 'The value of "length" is out of range. It must be >= 0 && <= 4. Received 10', "write(abcdef,1,10)")) return 39;
+  if (!expectError(() => Buffer.alloc(4, new Uint8Array(0)), "TypeError", "ERR_INVALID_ARG_VALUE", "The argument 'value' is invalid. Received Uint8Array(0) []", "alloc(4,u8(0))")) return 40;
+
+  return 42;
+}
+process.exitCode = checkBufferToStringErrorsPoolSize();
+`;
+}
+
+const bufferOversizeRangeErrorSource = `
+import process from "node:process";
+if (typeof Reflect !== "object") {
+  process.exitCode = 3;
+} else {
+  const a = new Uint8Array(2048 * 1048576);
+  process.exitCode = a.length > 0 ? 2 : 0;
+}
+`;
+
 export type GeneralRealmCaseName =
   | "elements"
   | "intrinsics"
   | "numbers"
   | "property-caches"
   | "buffer-identity"
-  | "buffer-window-operations";
+  | "buffer-window-operations"
+  | "buffer-tostring-errors-poolsize"
+  | "buffer-oversize-range-error";
 
 export async function computeNodeSections(
   source: string,
@@ -2725,7 +2885,11 @@ async function allNodeExpectations() {
  * process. */
 export async function runGeneralRealmSuiteCase(
   name: GeneralRealmCaseName,
-): Promise<void> {
+  options: {
+    readonly runs?: number;
+    readonly expectedStatus?: number;
+  } = {},
+): Promise<readonly NativeResult[]> {
   const expected = await allNodeExpectations();
   const cases = [
     {
@@ -2780,6 +2944,23 @@ export async function runGeneralRealmSuiteCase(
         ["node:buffer", nodeBufferModule],
       ] as [string, string][],
     },
+    {
+      name: "buffer-tostring-errors-poolsize",
+      specifier: "./buffer-tostring-errors-poolsize.ts",
+      id: "fixture:buffer-tostring-errors-poolsize",
+      text: buildBufferToStringErrorsPoolSizeSource(),
+      deps: [
+        ["node:process", nodeProcessModule],
+        ["node:buffer", nodeBufferModule],
+      ] as [string, string][],
+    },
+    {
+      name: "buffer-oversize-range-error",
+      specifier: "./buffer-oversize-range-error.ts",
+      id: "fixture:buffer-oversize-range-error",
+      text: bufferOversizeRangeErrorSource,
+      deps: [["node:process", nodeProcessModule]] as [string, string][],
+    },
   ];
   const dispatcher = generalImportDispatcher(cases);
   const binary = sharedFixtureImage(
@@ -2807,6 +2988,7 @@ export async function runGeneralRealmSuiteCase(
           },
         ],
         {
+          runtimeEntry: "initializeGenerationalRuntime",
           managedBytes: 67108864,
           allocationCapacity: 1048576,
           onGeneralFallback(modules) {
@@ -2826,5 +3008,5 @@ export async function runGeneralRealmSuiteCase(
       return built;
     },
   );
-  runNativeSuiteCase(binary, [name], { cleanup: true });
+  return runNativeSuiteCase(binary, [name], { ...options, cleanup: true });
 }

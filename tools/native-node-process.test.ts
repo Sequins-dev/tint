@@ -862,3 +862,110 @@ export function run(): number {
     },
   ]);
 });
+
+test("engine runtime errors emit V8-compatible messages natively and on uncaught stderr", () => {
+  const sharedScript = `
+function capture(label, fn) {
+  try {
+    fn();
+    return label + ": NO_THROW";
+  } catch (e) {
+    const msg = String(e.message).split("\\n")[0];
+    return label + ": " + e.name + ": " + msg;
+  }
+}
+const lines = [
+  capture("undeclared", () => { undeclaredVar = 1; }),
+  capture("readonly", () => { const o = Object.freeze({ a: 1 }); o.a = 2; }),
+  capture("getter-only", () => { const p = { get g() { return 1; } }; const o = Object.create(p); o.g = 2; }),
+  capture("non-extensible", () => { const o = Object.preventExtensions({}); o.b = 1; }),
+  capture("delete-non-config", () => { const o = Object.freeze({ a: 1 }); delete o.a; }),
+  capture("json-bigint", () => { JSON.stringify({ b: 1n }); }),
+  capture("json-cycle", () => { const a = {}; a.self = a; JSON.stringify(a); }),
+  capture("invalid-array-len", () => { new Array(-1); }),
+  capture("suppressed", () => {
+    using r = { [Symbol.dispose]() { throw new Error("dispose"); } };
+    throw new Error("body");
+  }),
+  capture("in-non-obj", () => { return "a" in 123; }),
+  capture("instanceof-non-obj", () => { return ({}) instanceof 123; }),
+  capture("instanceof-non-callable", () => { return ({}) instanceof {}; }),
+  capture("read-undef", () => { const o = undefined; const k = "p"; return o[k]; }),
+  capture("set-undef", () => { const o = undefined; const k = "p"; o[k] = 1; }),
+];
+console.log(lines.join("\\n"));
+`;
+  const nodeRef = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", sharedScript],
+    { encoding: "utf8" },
+  );
+  assert.equal(nodeRef.status, 0, nodeRef.stderr);
+  const expectedNodeStdout = nodeRef.stdout;
+
+  const binary = prepareHostedFixture(
+    `import process from "node:process";
+function untypedWrite(obj: any, key: any, value: any): void {
+  obj[key] = value;
+}
+export function run(): number {
+  const mode = process.argv[1] ?? "all";
+  if (mode === "uncaught-ref") {
+    missingGlobalVar = 1;
+    return 0;
+  }
+  if (mode === "uncaught-contract") {
+    const p: { x: number } = { x: 1 };
+    untypedWrite(p, "x", "bad");
+    return p.x;
+  }
+  ${sharedScript}
+  try {
+    const p: { x: number } = { x: 1 };
+    untypedWrite(p, "x", "bad");
+    console.log("contract: NO_THROW");
+  } catch (e: any) {
+    console.log("contract: " + e.name + ": " + e.message);
+  }
+  return 42;
+}
+`,
+    "engine-error-messages",
+    [["node:process", nodeProcessModule]],
+    [],
+    [],
+    [],
+    {
+      validateSource: () => [],
+      managedBytes: 32 * 1024 * 1024,
+      allocationCapacity: 524288,
+    },
+  );
+  if (
+    process.env.TINT_BUILD_ONLY === "1" ||
+    process.env.TINT_BUILD_ONLY === "defer-admission"
+  )
+    return;
+  runBinaryCases(binary, [
+    {
+      args: ["all"],
+      expectedStatus: 42,
+      expectedStdout:
+        expectedNodeStdout +
+        "contract: TypeError: Cannot assign string to 'x' (number) of contracted object\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["uncaught-ref"],
+      expectedStatus: 1,
+      expectedStderr:
+        /ReferenceError: missingGlobalVar is not defined[\s\S]*Node\.js v26\.13\.1/,
+    },
+    {
+      args: ["uncaught-contract"],
+      expectedStatus: 1,
+      expectedStderr:
+        /TypeError: Cannot assign string to 'x' \(number\) of contracted object[\s\S]*Node\.js v26\.13\.1/,
+    },
+  ]);
+});
