@@ -119,7 +119,7 @@
   "tools/node-compression-streams.test.ts": 479,
   "tools/node-events.test.ts": 1198,
   "tools/node-ffi.test.ts": 459,
-  "tools/node-fs-async.test.ts": 8,
+  "tools/node-fs-async.test.ts": 450,
   "tools/node-fs-parity-and-perf.test.ts": 8,
   "tools/node-fs-sync.test.ts": 504,
   "tools/node-http-tls-perf.test.ts": 450,
