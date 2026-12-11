@@ -887,6 +887,7 @@ export class Bridge implements BridgeContext {
     const inspect = this.backend.inspectableStop;
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      let sawContinued = false;
       let sawStop = false;
       let verifyTimer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = (): void => {
@@ -907,10 +908,11 @@ export class Bridge implements BridgeContext {
       };
       const onStopped = (): void => {
         sawStop = true;
-        if (verifyTimer !== undefined) finish();
+        if (sawContinued) finish();
       };
       const onContinued = (): void => {
         if (settled) return;
+        sawContinued = true;
         if (!this.isLive() || sawStop || inspect === undefined) {
           finish();
           return;
