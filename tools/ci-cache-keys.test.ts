@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { parse as parseYaml } from "yaml";
 import {
   compilerMappingsForTarget,
   projectFiles,
@@ -16,7 +18,9 @@ import {
   computeCiCacheKeys,
   defaultCiTargets,
   verifyCompilerAttestation,
+  verifyCompilerBinaryAttestation,
   writeCompilerAttestation,
+  writeCompilerBinaryAttestation,
 } from "./gate/ci-cache-keys.ts";
 import {
   computeBundleCacheDigest,
@@ -40,32 +44,54 @@ test("computeCiCacheKeys is deterministic and distinct per target", () => {
   const x64 = baseline.targets["linux-x86-64"]!;
   const arm = baseline.targets["linux-arm64"]!;
   for (const entry of [mac, x64, arm]) {
+    assert.match(entry.stage1Sha256, /^[a-f0-9]{64}$/);
+    assert.match(entry.jsLowerSha256, /^[a-f0-9]{64}$/);
     assert.match(entry.compilerSha256, /^[a-f0-9]{64}$/);
     assert.match(entry.fixtureCacheSha256, /^[a-f0-9]{64}$/);
-    assert.ok(entry.compilerModuleCount > 350);
+    assert.ok(entry.stage1ModuleCount > 350);
+    assert.ok(entry.jsLowerModuleCount > 150);
+    assert.ok(entry.compilerModuleCount > entry.stage1ModuleCount);
+    assert.notEqual(entry.stage1Sha256, entry.jsLowerSha256);
+    assert.notEqual(entry.stage1Sha256, entry.compilerSha256);
+    assert.notEqual(entry.jsLowerSha256, entry.compilerSha256);
   }
+  assert.notEqual(mac.stage1Sha256, x64.stage1Sha256);
+  assert.notEqual(mac.stage1Sha256, arm.stage1Sha256);
+  assert.notEqual(x64.stage1Sha256, arm.stage1Sha256);
+  assert.notEqual(mac.jsLowerSha256, x64.jsLowerSha256);
+  assert.notEqual(mac.jsLowerSha256, arm.jsLowerSha256);
+  assert.notEqual(x64.jsLowerSha256, arm.jsLowerSha256);
   assert.notEqual(mac.compilerSha256, x64.compilerSha256);
   assert.notEqual(mac.compilerSha256, arm.compilerSha256);
   assert.notEqual(x64.compilerSha256, arm.compilerSha256);
 });
 
-test("1-byte edit to any compiler, codegen, ir, lower-cli, or bootstrap file invalidates compilerSha256", () => {
-  const compilerFiles = [
+test("1-byte edit to any stage1 compiler, codegen, ir, or bootstrap file invalidates stage1Sha256, jsLowerSha256, and compilerSha256", () => {
+  const stage1Files = [
     "packages/compiler/src/cli.ts",
     "packages/codegen/src/aarch64/isa.ts",
     "packages/ir/src/storage/bytes.ts",
-    "packages/js-engine/src/lower-cli.ts",
     "packages/native-runtime/src/node/errors.ts",
     "tools/bootstrap-compiler.ts",
     "tools/gate/jobs.sh",
   ];
   const singleTarget = [defaultCiTargets[0]!];
-  for (const file of compilerFiles) {
+  for (const file of stage1Files) {
     const updated = computeCiCacheKeys({
       targets: singleTarget,
       fileOverrides: mutate(file),
     });
     const id = singleTarget[0]!.id;
+    assert.notEqual(
+      updated.targets[id]!.stage1Sha256,
+      baseline.targets[id]!.stage1Sha256,
+      `${file} must invalidate ${id} stage1Sha256`,
+    );
+    assert.notEqual(
+      updated.targets[id]!.jsLowerSha256,
+      baseline.targets[id]!.jsLowerSha256,
+      `${file} must invalidate ${id} jsLowerSha256`,
+    );
     assert.notEqual(
       updated.targets[id]!.compilerSha256,
       baseline.targets[id]!.compilerSha256,
@@ -79,11 +105,56 @@ test("1-byte edit to any compiler, codegen, ir, lower-cli, or bootstrap file inv
   }
 });
 
-test("1-byte edit to packages/native-runtime/src/node/fs.ts preserves compilerSha256 but invalidates fixture-cache", () => {
+test("1-byte edit to packages/js-engine/* invalidates jsLowerSha256 and compilerSha256 WITHOUT changing stage1Sha256", () => {
+  const jsEngineFiles = [
+    "packages/js-engine/src/lower-cli.ts",
+    "packages/js-engine/src/lowering/index.ts",
+    "packages/js-engine/src/program/index.ts",
+  ];
+  for (const file of jsEngineFiles) {
+    const updated = computeCiCacheKeys({
+      fileOverrides: mutate(file),
+    });
+    for (const id of ["macos-arm64", "linux-x86-64", "linux-arm64"]) {
+      assert.equal(
+        updated.targets[id]!.stage1Sha256,
+        baseline.targets[id]!.stage1Sha256,
+        `${file} edit must preserve ${id} stage1Sha256`,
+      );
+      assert.notEqual(
+        updated.targets[id]!.jsLowerSha256,
+        baseline.targets[id]!.jsLowerSha256,
+        `${file} edit must invalidate ${id} jsLowerSha256`,
+      );
+      assert.notEqual(
+        updated.targets[id]!.compilerSha256,
+        baseline.targets[id]!.compilerSha256,
+        `${file} edit must invalidate ${id} compilerSha256`,
+      );
+      assert.notEqual(
+        updated.targets[id]!.fixtureCacheSha256,
+        baseline.targets[id]!.fixtureCacheSha256,
+        `${file} edit must invalidate ${id} fixtureCacheSha256`,
+      );
+    }
+  }
+});
+
+test("1-byte edit to packages/native-runtime/src/node/fs.ts preserves stage1/jsLower/compilerSha256 but invalidates fixture-cache", () => {
   const updated = computeCiCacheKeys({
     fileOverrides: mutate("packages/native-runtime/src/node/fs.ts"),
   });
   for (const id of ["macos-arm64", "linux-x86-64", "linux-arm64"]) {
+    assert.equal(
+      updated.targets[id]!.stage1Sha256,
+      baseline.targets[id]!.stage1Sha256,
+      `node/fs.ts edit should preserve ${id} stage1Sha256`,
+    );
+    assert.equal(
+      updated.targets[id]!.jsLowerSha256,
+      baseline.targets[id]!.jsLowerSha256,
+      `node/fs.ts edit should preserve ${id} jsLowerSha256`,
+    );
     assert.equal(
       updated.targets[id]!.compilerSha256,
       baseline.targets[id]!.compilerSha256,
@@ -97,11 +168,19 @@ test("1-byte edit to packages/native-runtime/src/node/fs.ts preserves compilerSh
   }
 });
 
-test("1-byte edit to packages/js-runtime/src/objects/index.ts preserves compilerSha256 but invalidates fixture-cache", () => {
+test("1-byte edit to packages/js-runtime/src/objects/index.ts preserves stage1/jsLower/compilerSha256 but invalidates fixture-cache", () => {
   const updated = computeCiCacheKeys({
     fileOverrides: mutate("packages/js-runtime/src/objects/index.ts"),
   });
   for (const id of ["macos-arm64", "linux-x86-64", "linux-arm64"]) {
+    assert.equal(
+      updated.targets[id]!.stage1Sha256,
+      baseline.targets[id]!.stage1Sha256,
+    );
+    assert.equal(
+      updated.targets[id]!.jsLowerSha256,
+      baseline.targets[id]!.jsLowerSha256,
+    );
     assert.equal(
       updated.targets[id]!.compilerSha256,
       baseline.targets[id]!.compilerSha256,
@@ -191,6 +270,140 @@ test("compiler attestation verifies integrity and rejects tampering", () => {
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("per-binary compiler attestations verify integrity independently and reject tampering", () => {
+  for (const [binary, fileName] of [
+    ["stage1", "stage1"],
+    ["js-lower", "tint-js-lower"],
+  ] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `tint-ci-${binary}-attestation-`));
+    try {
+      const binaryPath = join(dir, fileName);
+      writeFileSync(binaryPath, `${binary}-binary-bytes`);
+      const inputSha = (binary === "stage1" ? "a" : "c").repeat(64);
+      const written = writeCompilerBinaryAttestation(
+        dir,
+        binary,
+        "darwin-aarch64",
+        inputSha,
+        binaryPath,
+      );
+      const verified = verifyCompilerBinaryAttestation(
+        dir,
+        binary,
+        "darwin-aarch64",
+        inputSha,
+      );
+      assert.deepEqual(verified, written);
+      const otherBinary = binary === "stage1" ? "js-lower" : "stage1";
+      assert.throws(
+        () =>
+          verifyCompilerBinaryAttestation(
+            dir,
+            otherBinary,
+            "darwin-aarch64",
+            inputSha,
+          ),
+        /Missing or empty|not a valid v1/,
+      );
+      assert.throws(
+        () =>
+          verifyCompilerBinaryAttestation(
+            dir,
+            binary,
+            "linux-aarch64",
+            inputSha,
+          ),
+        /target mismatch/,
+      );
+      assert.throws(
+        () =>
+          verifyCompilerBinaryAttestation(
+            dir,
+            binary,
+            "darwin-aarch64",
+            "b".repeat(64),
+          ),
+        /hash mismatch/,
+      );
+      writeFileSync(binaryPath, `tampered-${binary}-bytes`);
+      assert.throws(
+        () =>
+          verifyCompilerBinaryAttestation(
+            dir,
+            binary,
+            "darwin-aarch64",
+            inputSha,
+          ),
+        /SHA-256 mismatch/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("ci-cache-keys CLI emits split stage1/js-lower outputs and CI workflows wire them independently", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tint-ci-cache-keys-out-"));
+  try {
+    const ghOutputPath = join(dir, "github-output.txt");
+    execFileSync(
+      process.execPath,
+      ["tools/gate/ci-cache-keys.ts", "--github-output", ghOutputPath],
+      { encoding: "utf8" },
+    );
+    const outputs = new Map<string, string>();
+    for (const line of readFileSync(ghOutputPath, "utf8").trim().split("\n")) {
+      const eq = line.indexOf("=");
+      assert.ok(eq > 0, `expected key=value line, got ${line}`);
+      outputs.set(line.slice(0, eq), line.slice(eq + 1));
+    }
+    assert.equal(
+      outputs.get("workspace-sources-sha256"),
+      baseline.workspaceSourcesSha256,
+    );
+    assert.equal(
+      outputs.get("tint-test-runner-sha256"),
+      baseline.tintTestRunnerSha256,
+    );
+    for (const id of ["macos-arm64", "linux-x86-64", "linux-arm64"]) {
+      const entry = baseline.targets[id]!;
+      assert.equal(outputs.get(`${id}-stage1-sha256`), entry.stage1Sha256);
+      assert.equal(outputs.get(`${id}-js-lower-sha256`), entry.jsLowerSha256);
+      assert.equal(outputs.get(`${id}-compiler-sha256`), entry.compilerSha256);
+      assert.equal(
+        outputs.get(`${id}-fixture-cache-sha256`),
+        entry.fixtureCacheSha256,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  for (const workflowPath of [
+    ".github/workflows/gate.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/warm-cache.yml",
+  ]) {
+    const text = readFileSync(workflowPath, "utf8");
+    assert.doesNotThrow(
+      () => parseYaml(text),
+      `${workflowPath} must be valid YAML`,
+    );
+    assert.ok(
+      text.includes("native-stage1-v1-"),
+      `${workflowPath} must use independent native-stage1-v1 cache keys`,
+    );
+    assert.ok(
+      text.includes("native-js-lower-v1-"),
+      `${workflowPath} must use independent native-js-lower-v1 cache keys`,
+    );
+    assert.ok(
+      !text.includes("native-compiler-v2-"),
+      `${workflowPath} must not retain merged native-compiler-v2 cache keys`,
+    );
   }
 });
 
