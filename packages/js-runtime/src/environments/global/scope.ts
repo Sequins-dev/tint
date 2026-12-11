@@ -4,6 +4,7 @@ import {
   getBindingValue,
   setMutableBinding,
   deleteBinding,
+  setPendingErrorMessage,
   type DeclarativeEnvironment,
   type BindingResult,
   type BindingError,
@@ -264,8 +265,10 @@ export function getBindingReference<Key, Value>(
   reference: BindingReference<Key, Value>,
 ): BindingResult<Value> {
   const scope = reference.scope;
-  if (scope === undefined)
+  if (scope === undefined) {
+    setPendingErrorMessage(reference.name + " is not defined");
     return { error: "reference", value: reference.global.hooks.undefinedValue };
+  }
   if (scope.object !== undefined)
     return getObjectBinding<Key, Value>(
       scope.object,
@@ -316,7 +319,10 @@ function putReferenceValue<Key, Value>(
 ): BindingError {
   const scope = reference.scope;
   if (scope === undefined) {
-    if (reference.strict) return "reference";
+    if (reference.strict) {
+      setPendingErrorMessage(reference.name + " is not defined");
+      return "reference";
+    }
     // An unresolvable reference writes to the global object, even if RHS
     // evaluation has since created a same-named global lexical binding.
     const global = reference.global;
@@ -540,7 +546,11 @@ function lookupIdentifierValue<Key, Value>(
       const binding = findBinding<Value>(record, name);
       if (binding !== undefined) {
         if (binding.initialized) return binding.value;
-        throwIfRuntimeError(realm, "reference");
+        throwIfRuntimeError(
+          realm,
+          "reference",
+          "Cannot access '" + name + "' before initialization",
+        );
         throw "IDENTIFIER_REFERENCE_INVARIANT";
       }
     } else if (scope.object === undefined) {
@@ -555,7 +565,11 @@ function lookupIdentifierValue<Key, Value>(
       const lexical = findBinding<Value>(global.lexical, name);
       if (lexical !== undefined) {
         if (lexical.initialized) return lexical.value;
-        throwIfRuntimeError(realm, "reference");
+        throwIfRuntimeError(
+          realm,
+          "reference",
+          "Cannot access '" + name + "' before initialization",
+        );
         throw "IDENTIFIER_REFERENCE_INVARIANT";
       }
       if (isOrdinaryPrototypeChain<Key, Value>(global.object)) {
@@ -599,7 +613,7 @@ function lookupIdentifierValue<Key, Value>(
     scope = scope.outer;
   }
   if (forTypeof) return start.global.hooks.undefinedValue;
-  throwIfRuntimeError(realm, "reference");
+  throwIfRuntimeError(realm, "reference", name + " is not defined");
   throw "IDENTIFIER_REFERENCE_INVARIANT";
 }
 

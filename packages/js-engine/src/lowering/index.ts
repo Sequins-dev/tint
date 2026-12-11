@@ -8301,6 +8301,28 @@ function lowerScriptEntry(
         for (const st of emitted) out.push(st);
         return result;
       },
+      emitCallDispatch: (
+        out: Statement[],
+        receiver: Expression,
+        propName: string,
+        emitArgs: (argOut: Statement[]) => readonly Expression[] | undefined,
+        s: Span,
+        onMiss?: (missOut: Statement[]) => void,
+      ): Expression | undefined => {
+        let result: Expression | undefined = undefined;
+        const emitted = nestedStatements(() => {
+          result = emitCallDispatchCore(
+            receiver,
+            propName,
+            emitArgs,
+            s,
+            onMiss,
+          );
+        });
+        if (result === undefined) return undefined;
+        for (const st of emitted) out.push(st);
+        return result;
+      },
       emitFallbackConstruct: (
         out: Statement[],
         target: Expression,
@@ -8970,6 +8992,7 @@ function lowerScriptEntry(
         | { readonly keys: readonly string[]; readonly writtenMask: number }
         | undefined
       )[] = [];
+      const mdoName = "$mdo" + serial++;
       const inlStmts = emitInlineCandidates(
         inlineCandidatePlan,
         candidates,
@@ -9001,6 +9024,7 @@ function lowerScriptEntry(
         emittedSlots,
         emittedExtraMethods,
         emittedExactKeys,
+        mdoName,
       );
       const emittedNodes =
         inlStmts !== undefined && inlStmts.length > 0
@@ -9309,7 +9333,61 @@ function lowerScriptEntry(
             },
           ],
         });
-        for (const s of inlStmts) statements.push(s);
+        let hasExactKeys = false;
+        for (const e of emittedExactKeys) {
+          if (e !== undefined) {
+            hasExactKeys = true;
+            break;
+          }
+        }
+        if (hasExactKeys) {
+          const mdoRawName = "$mdor" + serial++;
+          statements.push({
+            ...at(callNode),
+            kind: "variable",
+            mode: "const",
+            exported: false,
+            declarations: [
+              {
+                ...at(callNode),
+                name: mdoRawName,
+                type: undefined,
+                initializer: runtimeCall("viewTypeofObject", [recv], callNode),
+              },
+            ],
+          });
+          const mdoBody: Statement[] = [
+            {
+              ...at(callNode),
+              kind: "variable",
+              mode: "const",
+              exported: false,
+              declarations: [
+                {
+                  ...at(callNode),
+                  name: mdoName,
+                  type: undefined,
+                  initializer: id(mdoRawName, callNode),
+                },
+              ],
+            },
+          ];
+          for (const s of inlStmts) mdoBody.push(s);
+          statements.push({
+            ...at(callNode),
+            kind: "if",
+            test: scalarBinary(
+              "!==",
+              id(mdoRawName, callNode),
+              id("undefined", callNode),
+              callNode,
+            ),
+            consequent: block(mdoBody, callNode),
+            alternate: undefined,
+          });
+        } else {
+          for (const s of inlStmts) statements.push(s);
+        }
         const fallbackStart = statements.length;
         // If the hot shape path matched ($mdi >= 0) and then a transactional
         // candidate bailed out, reconstruct `$mdc` from `$fc.sK` before invoke.
@@ -9456,6 +9534,7 @@ function lowerScriptEntry(
     propName: string,
     emitArgs: (argOut: Statement[]) => readonly Expression[] | undefined,
     callSpan: Span,
+    onMiss?: (missOut: Statement[]) => void,
   ): Expression | undefined {
     const cdSite = callDispatchSite(callSpan);
     const cdiName = "$cdi" + serial++;
@@ -9574,6 +9653,7 @@ function lowerScriptEntry(
           callSpan,
         ),
       });
+      if (onMiss !== undefined) onMiss(statements);
     });
     statements.push({
       ...at(callSpan),
@@ -13851,11 +13931,15 @@ function lowerScriptEntry(
         const thisExactKeys = inlineCandidatePlan.methodOwnerKeysBySpan.get(
           span.start,
         );
-        if (thisExactKeys !== undefined) {
+        const simpleParamBindings = new Set<number>();
+        for (const b of parameterSlots) {
+          if (!writtenSlots.has(b)) simpleParamBindings.add(b);
+        }
+        if (thisExactKeys !== undefined || simpleParamBindings.size > 0) {
           wholeBodyPlan = analyzeWholeBodyExactObjects(
             bodyStatements,
             thisExactKeys,
-            new Set<number>(),
+            simpleParamBindings,
             localBindingReferences,
             inlineCandidatePlan.uniqueCtorKeysByKeySet,
             inlineCandidatePlan.uniqueCtorKeysByKeySubset,

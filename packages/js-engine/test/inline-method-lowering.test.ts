@@ -451,3 +451,175 @@ test("CallDispatchSite handles polymorphic non-inlined methods, overrides, proxi
     "54",
   ]);
 });
+
+test("committed inlined method uses CallDispatchSite and preserves post-call and getter-miss semantics", () => {
+  const source = [
+    "var gArg = 0;",
+    "function T1() { this.k = 5; }",
+    "T1.prototype.dispatch = function() { try { return this.k + gArg; } catch (e) { return -1; } };",
+    "function T2() { this.k = 3; this.m = 4; }",
+    "T2.prototype.dispatch = function() { try { return this.k * this.m + gArg; } catch (e) { return -1; } };",
+    "function T3() { this.k = 1; this.m = 2; this.b = 3; }",
+    "T3.prototype.dispatch = function() { try { return this.k + this.m + this.b + gArg; } catch (e) { return -1; } };",
+    "function T4() { this.cb = null; }",
+    "T4.prototype.dispatch = function() { try { return this.cb(); } catch (e) { return -1; } };",
+    "function Tcb() { this.state = 1; this.queue = 10; this.task = null; }",
+    "Tcb.prototype.run = function() {",
+    "  var q = this.queue;",
+    "  this.state = this.state + 1;",
+    "  gArg = this.state;",
+    "  var r = this.task.dispatch();",
+    "  return r + this.state + q;",
+    "};",
+    "function Sched() { this.cur = null; this.last = 0; }",
+    "Sched.prototype.step = function() {",
+    "  this.last = this.cur.run();",
+    "  return this.last;",
+    "};",
+    "var s = new Sched();",
+    "var tcb = new Tcb(); tcb.task = new T1();",
+    "s.cur = tcb;",
+    "print(s.step());",
+    "tcb.task = new T2();",
+    "print(s.step());",
+    "tcb.task = new T3();",
+    "print(s.step());",
+    // Prototype override invalidates CallDispatchSite epoch
+    "T2.prototype.dispatch = function() { try { return gArg * 100; } catch (e) { return -1; } };",
+    "tcb.task = new T2();",
+    "print(s.step());",
+    // Call mutates `this` shape mid-committed-body (converts `state` to getter)
+    "var getterReads = 0;",
+    "var tcbMut = new Tcb(); tcbMut.queue = 5;",
+    "var t4 = new T4();",
+    "t4.cb = function() {",
+    "  Object.defineProperty(tcbMut, 'state', { get: function() { getterReads++; return 70; }, configurable: true });",
+    "  return gArg + 10;",
+    "};",
+    "tcbMut.task = t4;",
+    "s.cur = tcbMut;",
+    "print(s.step() + ':' + getterReads);",
+    // Getter on `this.task.dispatch` mutates `this.state` BEFORE call returns
+    "var tcbGet = new Tcb(); tcbGet.queue = 2; tcbGet.task = {};",
+    "Object.defineProperty(tcbGet.task, 'dispatch', { get: function() {",
+    "  Object.defineProperty(tcbGet, 'state', { get: function() { return 50; }, configurable: true });",
+    "  return function() { return 100; };",
+    "}, configurable: true });",
+    "s.cur = tcbGet;",
+    "print(s.step());",
+    // Polymorphic/extra-property receiver must NOT skip committed body
+    "var weird = Object.create(Tcb.prototype);",
+    "weird.extra = 99; weird.state = 4; weird.queue = 6; weird.task = new T1();",
+    "s.cur = weird;",
+    "print(s.step());",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let probeCD = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "probeCallDispatch") probeCD++;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    probeCD >= 1,
+    "expected probeCallDispatch inside committed Tcb.prototype.run",
+  );
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "19",
+    "28",
+    "24",
+    "515",
+    "87:1",
+    "152",
+    "21",
+  ]);
+});
+
+test("whole-body exactOrder fast path guards non-reassigned simple parameters alongside this", () => {
+  const paramSource = [
+    "function Packet(id, a1, a2) { this.id = id; this.a1 = a1; this.a2 = a2; }",
+    "function Worker(v1, v2) { this.v1 = v1; this.v2 = v2; }",
+    "Worker.prototype.mix = function(packet) {",
+    "  this.v2 = this.v2 + packet.a1;",
+    "  packet.a1 = packet.a1 + this.v1;",
+    "  return this.v2 + packet.a1 + packet.id;",
+    "};",
+  ].join("\n");
+  const paramParsed = parseScript(createSourceTextView(paramSource));
+  assert.ok(paramParsed.ok, JSON.stringify(paramParsed));
+  const paramLowered = lowerWithInline(paramParsed.value, paramSource);
+  assert.ok(paramLowered.ok, JSON.stringify(paramLowered));
+  let paramWarm = 0;
+  let paramRead = 0;
+  let paramWrite = 0;
+  rewriteModule(paramLowered.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "warmShapeGroup") paramWarm++;
+        if (node.callee.name === "readInlineSlot") paramRead++;
+        if (node.callee.name === "writeInlineSlot") paramWrite++;
+      }
+      return node;
+    },
+  });
+  assert.ok(paramWarm >= 2, "expected warmShapeGroup for both this and packet");
+  assert.ok(paramRead >= 4, "expected readInlineSlot for this and packet");
+  assert.ok(paramWrite >= 2, "expected writeInlineSlot for this and packet");
+});
+
+test("MethodDispatch hoists viewTypeofObject once across polymorphic exact-slot arms", () => {
+  const source = [
+    "function C1() { this.a = 2; this.b = 3; }",
+    "C1.prototype.exec = function() { return this.a + this.b; };",
+    "function C2() { this.a = 4; this.b = 5; this.c = 6; }",
+    "C2.prototype.exec = function() { return this.a * this.b + this.c; };",
+    "function C3() { this.a = 1; this.b = 2; this.c = 3; this.d = 4; }",
+    "C3.prototype.exec = function() { return this.a + this.b + this.c + this.d; };",
+    "var items = [new C1(), new C2(), new C3()];",
+    "function runAll() {",
+    "  var total = 0;",
+    "  for (var i = 0; i < items.length; i++) {",
+    "    var c = items[i];",
+    "    total += c.exec();",
+    "  }",
+    "  return total;",
+    "}",
+    "print(runAll());",
+    "print(runAll());",
+    "var weird = Object.create(C1.prototype); weird.z = 0; weird.a = 10; weird.b = 20;",
+    "items = [weird];",
+    "print(runAll());",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let probeMD = 0;
+  let viewTO = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "probeMethodDispatch") probeMD++;
+        if (node.callee.name === "viewTypeofObject") viewTO++;
+      }
+      return node;
+    },
+  });
+  assert.ok(probeMD >= 1, "expected probeMethodDispatch on c.exec()");
+  assert.equal(
+    viewTO,
+    1,
+    "expected single hoisted viewTypeofObject across all 3 arms",
+  );
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, ["41", "41", "30"]);
+});

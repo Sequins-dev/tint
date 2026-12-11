@@ -1399,3 +1399,18 @@ test("register calls select the callee Script and realm and restore the caller o
   }
   assert.equal(a.realm.agent.activeContext, undefined);
 });
+
+test("createScriptEvaluator attaches optional hostDefined metadata to the ScriptRecord", () => {
+  const f = fixture();
+  const evaluate = createScriptEvaluator(
+    { realm: f.realm, global: f.global },
+    f.host,
+  );
+  const policy = { mode: "missing" };
+  evaluate("globalThis.x = 1", policy);
+  assert.equal(f.frames.length, 1);
+  assert.equal(f.frames[0]?.$argument1.hostDefined, policy);
+  evaluate("globalThis.x = 2");
+  assert.equal(f.frames.length, 2);
+  assert.equal(f.frames[1]?.$argument1.hostDefined, undefined);
+});

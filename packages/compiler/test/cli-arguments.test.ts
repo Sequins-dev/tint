@@ -5,7 +5,11 @@ import {
   linuxAArch64Target,
   linuxX86_64Target,
 } from "@tint/platform/target";
-import { compilerUsage, parseCompilerArguments } from "../src/cli-arguments.ts";
+import {
+  compilerUsage,
+  hasSourceFileExtension,
+  parseCompilerArguments,
+} from "../src/cli-arguments.ts";
 
 test("the compiler targets its own host unless --target names another", () => {
   for (const host of [
@@ -266,4 +270,11 @@ test("compiler argument errors are usage errors", () => {
     ["src", "out", "extra"],
   ])
     assert.equal(parseCompilerArguments(args, host), undefined, args.join(" "));
+});
+
+test("hasSourceFileExtension accepts ESM TS/JS extensions and excludes CommonJS", () => {
+  for (const path of ["a.ts", "a.mts", "a.js", "a.mjs"])
+    assert.equal(hasSourceFileExtension(path), true, path);
+  for (const path of ["a.cjs", "a.cts", "dir"])
+    assert.equal(hasSourceFileExtension(path), false, path);
 });

@@ -82,7 +82,14 @@ compilation. Contexts share the isolate's agent and compiled-code arena.
 Each context owns its global environment and intrinsic identities. A
 contextified sandbox keeps its object identity and reflects global property
 access through a distinct realm-global object. `DONT_CONTEXTIFY` exposes
-the realm-global object itself.
+the realm-global object itself. Dynamic `import()` inside VM scripts and
+contexts rejects with `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING` by default,
+delegates to the main loader with `USE_MAIN_CONTEXT_DEFAULT_LOADER`, and
+rejects function callbacks with
+`ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG` (`vm.Module` is not implemented).
+`createCachedData()`, `cachedData`/`produceCachedData`, and `measureMemory()`
+provide honest AOT degenerate responses (empty cache buffers, `cachedDataRejected = true`
+when cache bytes are supplied, and zeroed memory estimates).
 
 M2.P4 exposes `builtinModules` and `isBuiltin()` over Tint's canonical
 registry. The list includes host-supplied entries, so registry membership
