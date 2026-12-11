@@ -36,6 +36,17 @@ test("JavaScript modules retain contextual names and relational calls", () => {
   const stmt = result.value.statements[0];
   assert.ok(stmt?.kind === "expression");
   assert.equal(stmt.expression.kind, "binary");
+
+  // ASI with contextual TypeScript keywords `type` and `satisfies`.
+  for (const text of [
+    "let type = 0, Total = 0; type\nTotal = 5;",
+    "let type = 1, x = 2; type\nx < 3;",
+    "let a = 1, satisfies = 2; a\nsatisfies = 3;",
+  ]) {
+    const parsed = parse(text);
+    assert.ok(parsed.ok, text);
+    assert.equal(parsed.value.statements.length, 3, text);
+  }
 });
 
 test("strict scripts separate module declarations and await identifiers", () => {
