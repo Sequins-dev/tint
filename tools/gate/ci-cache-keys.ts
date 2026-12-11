@@ -17,6 +17,7 @@ import {
   loadCompilerSourceGraph,
   projectFiles,
   projectMappings,
+  runtimeSources,
 } from "@tint/compiler/cli";
 import { expandForeignInputs } from "@tint/compiler/native";
 import {
@@ -26,7 +27,8 @@ import {
   nativeTargetNamed,
   type NativeTarget,
 } from "@tint/platform/target";
-import type { SourceInput } from "@tint/typescript/modules";
+import { registeredNodeBuiltins } from "@tint/source/resolver";
+import { loadSourceGraph, type SourceInput } from "@tint/typescript/modules";
 import {
   workspaceSourceIdentity,
   workspaceSources,
@@ -209,6 +211,130 @@ function hashGraphModules(
 
 const commonEnvFiles = ["package.json", "pnpm-lock.yaml"] as const;
 
+const coreNativeRuntimeRoots = [
+  "packages/native-runtime/src/index.ts",
+  "packages/native-runtime/src/allocators/region/index.ts",
+  "packages/native-runtime/src/intrinsics/weak.ts",
+  "packages/native-runtime/src/intrinsics/value-views.ts",
+  "packages/native-runtime/src/intrinsics/native-array-detach.ts",
+  "packages/native-runtime/src/values/dynamic-object.ts",
+  "packages/foundation/src/numeric/math.ts",
+  "packages/foundation/src/numeric/number-format.ts",
+  "packages/foundation/src/binary/data-view.ts",
+  "packages/foundation/src/text/string-builtins.ts",
+  "packages/foundation/src/unicode/casing/compact.ts",
+  "packages/foundation/src/unicode/normalization/index.ts",
+] as const;
+
+const generalNodeEventLoopRuntimeRoots = [
+  "packages/js-runtime/src/objects/index.ts",
+  "packages/js-runtime/src/modules/index.ts",
+  "packages/js-runtime/src/environments/global/index.ts",
+  "packages/js-runtime/src/environments/records/index.ts",
+  "packages/native-runtime/src/intrinsics/fs.ts",
+  "packages/native-runtime/src/shared-blocks.ts",
+  "packages/native-runtime/src/intrinsics/clock.ts",
+  "packages/platform/src/files/service.ts",
+  "packages/foundation/src/chrono/tzif/index.ts",
+  "packages/native-runtime/src/intrinsics/random.ts",
+  "packages/native-runtime/src/node/event-loop-globals.ts",
+  "packages/native-runtime/src/event-loop-reactor.ts",
+  "packages/native-runtime/src/node/perf-hooks.ts",
+  "packages/native-runtime/src/node/stream-web.ts",
+  "packages/native-runtime/src/node/web-network.ts",
+] as const;
+
+const blockingJobsTriggerModules = [
+  "packages/native-runtime/src/node/crypto-streams.ts",
+  "packages/native-runtime/src/node/zlib-public.ts",
+  "packages/native-runtime/src/node/net-host.ts",
+] as const;
+
+const blockingJobsRuntimeRoots = [
+  "packages/native-runtime/src/intrinsics/shared-atomics.ts",
+  "packages/native-runtime/src/node/crypto-host.ts",
+] as const;
+
+const ffiSysvTriggerModules = [
+  "packages/native-runtime/src/ffi/unsafe.ts",
+  "packages/native-runtime/src/ffi/index.ts",
+  "packages/native-runtime/src/node/ffi.ts",
+] as const;
+
+const ffiSysvRuntimeModule = "packages/native-runtime/src/ffi/dynamic-sysv.ts";
+
+function extractModuleSpecifiers(text: string): string[] {
+  const found = new Set<string>();
+  const patterns = [
+    /(?:^|[^\w$])from\s*["']([^"']+)["']/g,
+    /(?:^|[;\n])\s*import\s*["']([^"']+)["']/g,
+    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const specifier = match[1];
+      if (specifier !== undefined && specifier.length > 0) {
+        found.add(specifier);
+      }
+    }
+  }
+  return [...found];
+}
+
+function resolveRunnerWorkspaceRoots(
+  rootDirectory: string,
+  runnerTools: readonly string[],
+  target: NativeTarget,
+  mappings: readonly { readonly specifier: string; readonly target: string }[],
+  overrides?: ReadonlyMap<string, Uint8Array | string>,
+): string[] {
+  const roots = new Set<string>([
+    ...coreNativeRuntimeRoots,
+    ...runtimeSources().map((source) => source.module),
+    ...generalNodeEventLoopRuntimeRoots,
+    `packages/platform/src/${target.os}/fs.ts`,
+    `packages/platform/src/${target.os}/reactor.ts`,
+  ]);
+  const mappingBySpecifier = new Map<string, string>();
+  for (const mapping of mappings) {
+    if (!mappingBySpecifier.has(mapping.specifier)) {
+      mappingBySpecifier.set(mapping.specifier, mapping.target);
+    }
+  }
+  const nodeBuiltinSource = new Map<string, string>();
+  for (const builtin of registeredNodeBuiltins) {
+    if (builtin.source !== undefined) {
+      nodeBuiltinSource.set(builtin.specifier, builtin.source);
+    }
+  }
+  nodeBuiltinSource.set(
+    "node:os",
+    `packages/native-runtime/src/node/os-${target.os === "darwin" ? "darwin" : "linux"}.ts`,
+  );
+
+  for (const relPath of runnerTools) {
+    const text = new TextDecoder().decode(
+      readRepoFile(rootDirectory, relPath, overrides),
+    );
+    for (const specifier of extractModuleSpecifiers(text)) {
+      if (specifier.startsWith(".") || specifier.startsWith("/")) continue;
+      const canonicalNode = specifier.startsWith("node:")
+        ? specifier
+        : `node:${specifier}`;
+      const nodeSource = nodeBuiltinSource.get(canonicalNode);
+      if (nodeSource !== undefined) {
+        roots.add(nodeSource);
+        continue;
+      }
+      const mapped = mappingBySpecifier.get(specifier);
+      if (mapped !== undefined) {
+        roots.add(mapped);
+      }
+    }
+  }
+  return [...roots].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 const compilerBootstrapToolEntries = [
   "tools/bootstrap-compiler.ts",
   "tools/gate/jobs.sh",
@@ -264,6 +390,20 @@ export function computeCiCacheKeys(
   );
 
   const results: Record<string, TargetCacheKeys> = {};
+  const targetCompilerData = new Map<
+    string,
+    {
+      readonly target: NativeTarget;
+      readonly inputs: readonly SourceInput[];
+      readonly inputsById: ReadonlyMap<string, SourceInput>;
+      readonly mappings: readonly {
+        readonly packageId: string;
+        readonly specifier: string;
+        readonly target: string;
+      }[];
+      readonly libraries: readonly { readonly id: string }[];
+    }
+  >();
 
   for (const spec of targets) {
     const { id, target } = spec;
@@ -312,6 +452,13 @@ export function computeCiCacheKeys(
     for (const input of compilerForeign.value.inputs) {
       compilerInputsById.set(input.id, input);
     }
+    targetCompilerData.set(target.name, {
+      target,
+      inputs: compilerForeign.value.inputs,
+      inputsById: compilerInputsById,
+      mappings: compilerMappings,
+      libraries: compilerForeign.value.libraries,
+    });
     const compilerRelevantMappings = compilerMappings
       .filter((mapping) => compilerUnion.has(mapping.target))
       .sort((a, b) =>
@@ -400,21 +547,130 @@ export function computeCiCacheKeys(
     };
   }
 
+  // 3. Narrow tint-test-runner cache key: only tools/tint-test-runner.ts (+ local
+  // imports) and its exact transitive workspace runtime closure across CI targets.
+  const runnerTools = traceLocalImports(
+    rootDirectory,
+    ["tools/tint-test-runner.ts"],
+    overrides,
+  );
   const runnerHash = createHash("sha256");
   runnerHash.update(
-    JSON.stringify([
-      ciCacheSchemaVersion,
-      "tint-test-runner",
-      workspaceIdentity.sha256,
-    ]),
+    JSON.stringify([ciCacheSchemaVersion, "tint-test-runner-v2"]),
   );
   hashFileList(
     runnerHash,
     "tint-test-runner-tools",
     rootDirectory,
-    traceLocalImports(rootDirectory, ["tools/tint-test-runner.ts"], overrides),
+    runnerTools,
     overrides,
   );
+  for (const spec of defaultCiTargets) {
+    let data = targetCompilerData.get(spec.target.name);
+    if (data === undefined) {
+      const expanded = expandForeignInputs(catalogInputs, spec.target.c);
+      if (!expanded.ok) {
+        throw Error(
+          `ci-cache-keys(tint-test-runner:${spec.id}): expandForeignInputs failed: ${expanded.error}`,
+        );
+      }
+      const mappings = [
+        ...compilerMappingsForTarget(
+          projectMappings(),
+          spec.target,
+          expanded.value.libraries,
+        ),
+        ...expanded.value.mappings,
+      ];
+      const inputsById = new Map<string, SourceInput>();
+      for (const input of expanded.value.inputs) {
+        inputsById.set(input.id, input);
+      }
+      data = {
+        target: spec.target,
+        inputs: expanded.value.inputs,
+        inputsById,
+        mappings,
+        libraries: expanded.value.libraries,
+      };
+      targetCompilerData.set(spec.target.name, data);
+    }
+
+    const roots = resolveRunnerWorkspaceRoots(
+      rootDirectory,
+      runnerTools,
+      data.target,
+      data.mappings,
+      overrides,
+    );
+    let runnerGraph = loadSourceGraph(data.inputs, data.mappings, roots);
+    if (!runnerGraph.ok) {
+      throw Error(
+        `ci-cache-keys(tint-test-runner:${spec.id}): graph failed: ${JSON.stringify(runnerGraph.error)}`,
+      );
+    }
+    const extraRoots: string[] = [];
+    const loadedIds = new Set(runnerGraph.value.map((mod) => mod.id));
+    if (blockingJobsTriggerModules.some((id) => loadedIds.has(id))) {
+      for (const root of blockingJobsRuntimeRoots) {
+        if (!loadedIds.has(root)) extraRoots.push(root);
+      }
+    }
+    if (
+      data.target.arch === "x86_64" &&
+      ffiSysvTriggerModules.some((id) => loadedIds.has(id)) &&
+      !loadedIds.has(ffiSysvRuntimeModule)
+    ) {
+      extraRoots.push(ffiSysvRuntimeModule);
+    }
+    if (extraRoots.length > 0) {
+      runnerGraph = loadSourceGraph(data.inputs, data.mappings, [
+        ...roots,
+        ...extraRoots,
+      ]);
+      if (!runnerGraph.ok) {
+        throw Error(
+          `ci-cache-keys(tint-test-runner:${spec.id}): extended graph failed: ${JSON.stringify(runnerGraph.error)}`,
+        );
+      }
+    }
+
+    const runnerModuleIds = new Set(runnerGraph.value.map((mod) => mod.id));
+    const runnerRelevantMappings = data.mappings
+      .filter((mapping) => runnerModuleIds.has(mapping.target))
+      .sort((a, b) =>
+        a.packageId !== b.packageId
+          ? a.packageId < b.packageId
+            ? -1
+            : 1
+          : a.specifier !== b.specifier
+            ? a.specifier < b.specifier
+              ? -1
+              : 1
+            : a.target < b.target
+              ? -1
+              : a.target > b.target
+                ? 1
+                : 0,
+      );
+    const runnerRelevantLibraries = data.libraries
+      .filter((library) => runnerModuleIds.has(library.id))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    runnerHash.update(JSON.stringify(["runner-target", data.target.name]));
+    runnerHash.update(
+      JSON.stringify(["runner-mappings", runnerRelevantMappings]),
+    );
+    runnerHash.update(
+      JSON.stringify(["runner-libraries", runnerRelevantLibraries]),
+    );
+    hashGraphModules(
+      runnerHash,
+      "runner-modules",
+      runnerModuleIds,
+      data.inputsById,
+    );
+  }
   const tintTestRunnerSha256 = runnerHash.digest("hex");
 
   return {

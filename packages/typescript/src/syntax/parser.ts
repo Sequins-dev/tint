@@ -3858,8 +3858,13 @@ function parseSource(
           continue;
         }
         if (!allowCalls && typeArgumentKind() !== "none") break;
-        if (at("satisfies")) {
-          if (current().lineBreakBefore) fail("line break before satisfies");
+        if (
+          at("satisfies") &&
+          current().lineBreakBefore &&
+          language !== "javascript"
+        )
+          fail("line break before satisfies");
+        if (at("satisfies") && !current().lineBreakBefore) {
           if (min > 9) break;
           typescriptSyntax();
           take();
@@ -4912,6 +4917,7 @@ function parseSource(
         return namespaceDeclaration(begin, exported);
       }
       if (
+        (language !== "javascript" || exported) &&
         at("type") &&
         current(1).kind === "identifier" &&
         (at("=", 2) || at("<", 2))

@@ -4,6 +4,7 @@ import {
   getBindingValue,
   setMutableBinding,
   deleteBinding,
+  setPendingErrorMessage,
   type DeclarativeEnvironment,
   type BindingError,
   type BindingResult,
@@ -82,11 +83,13 @@ export function getGlobalBinding<Key, Value>(
   // HasProperty then Get is one unobservable walk on an all-ordinary chain.
   if (isOrdinaryPrototypeChain<Key, Value>(record.object)) {
     const descriptor = findOrdinaryProperty<Key, Value>(record.object, key);
-    if (descriptor === undefined)
+    if (descriptor === undefined) {
+      if (strict) setPendingErrorMessage(name + " is not defined");
       return {
         error: strict ? "reference" : "none",
         value: record.hooks.undefinedValue,
       };
+    }
     if (!descriptor.accessor) return { error: "none", value: descriptor.value };
     const hooks = record.hooks;
     return {
@@ -96,11 +99,13 @@ export function getGlobalBinding<Key, Value>(
         : hooks.call(descriptor.get, record.objectValue, []),
     };
   }
-  if (!hasProperty<Key, Value>(record.object, key))
+  if (!hasProperty<Key, Value>(record.object, key)) {
+    if (strict) setPendingErrorMessage(name + " is not defined");
     return {
       error: strict ? "reference" : "none",
       value: record.hooks.undefinedValue,
     };
+  }
   return {
     error: "none",
     value: getProperty<Key, Value>(
@@ -120,8 +125,10 @@ export function setGlobalBinding<Key, Value>(
   if (hasBinding<Value>(record.lexical, name))
     return setMutableBinding<Value>(record.lexical, name, value, strict);
   const key = record.keyForName(name);
-  if (strict && !hasProperty<Key, Value>(record.object, key))
+  if (strict && !hasProperty<Key, Value>(record.object, key)) {
+    setPendingErrorMessage(name + " is not defined");
     return "reference";
+  }
   const accepted = setProperty<Key, Value>(
     record.object,
     key,

@@ -5,7 +5,7 @@
 # See docs/validation-gate.md.
 set -eu
 usage() {
-  echo 'Usage: ci.sh static|bootstrap [TARGET]|tests SHARD|tint-tests SHARD|node-oracles SHARD|host-tests|native-prebuild|cross-prebuild|cross-build SHARD|native SHARD|test262' >&2
+  echo 'Usage: ci.sh static|bootstrap [TARGET]|tests SHARD|tint-tests SHARD|node-oracles SHARD|host-tests|native-prebuild [SHARD]|cross-host-bootstrap|cross-prebuild [SHARD]|cross-build SHARD|native SHARD|test262' >&2
   exit 2
 }
 job=${1:-}
@@ -146,6 +146,81 @@ unpack_native_compiler() {
   echo "native-compiler stage1=$stage1_actual js-lower=$js_lower_actual verified"
 }
 
+# Verified cross-host compiler binaries (e.g. linux-aarch64 stage1 +
+# tint-js-lower reused from bootstrap-linux-arm64 or cross-host-bootstrap).
+unpack_host_compiler() {
+  host_bundle_name="${TINT_CI_HOST_COMPILER_BUNDLE_NAME:-host-compiler}"
+  unpack "$host_bundle_name" "${TINT_CI_HOST_COMPILER_BUNDLE_SHA256:-}" "$gate_output"
+  host_stage1_actual=$(sha256 "$gate_output/stage1")
+  if [ "$host_stage1_actual" != "${TINT_CI_HOST_STAGE1_SHA256:-}" ]; then
+    printf 'host stage1 has SHA-256 %s; expected %s.\n' \
+      "$host_stage1_actual" "${TINT_CI_HOST_STAGE1_SHA256:-}" >&2
+    exit 1
+  fi
+  host_js_lower_actual=$(sha256 "$gate_output/tint-js-lower")
+  if [ "$host_js_lower_actual" != "${TINT_CI_HOST_JS_LOWER_SHA256:-}" ]; then
+    printf 'host tint-js-lower has SHA-256 %s; expected %s.\n' \
+      "$host_js_lower_actual" "${TINT_CI_HOST_JS_LOWER_SHA256:-}" >&2
+    exit 1
+  fi
+  chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
+  export TINT_NATIVE_COMPILER="$gate_output/stage1"
+  export TINT_JS_LOWER="$gate_output/tint-js-lower"
+  export TINT_NATIVE_COMPILER_RUNTIME_ROOT="$gate_root"
+  echo "host-compiler ($host_bundle_name) stage1=$host_stage1_actual js-lower=$host_js_lower_actual verified"
+}
+
+# Recursively merges SRC into DST, skipping lock-* files and merging any
+# subdirectories shared across shards without dropping existing entries.
+merge_directory_tree() {
+  merge_src=$1
+  merge_dst=$2
+  mkdir -p "$merge_dst"
+  for merge_entry in "$merge_src"/*; do
+    [ -e "$merge_entry" ] || continue
+    merge_base=$(basename -- "$merge_entry")
+    case "$merge_base" in lock-*) continue ;; esac
+    if [ ! -e "$merge_dst/$merge_base" ]; then
+      mv "$merge_entry" "$merge_dst/$merge_base"
+    elif [ -d "$merge_entry" ] && [ -d "$merge_dst/$merge_base" ]; then
+      (merge_directory_tree "$merge_entry" "$merge_dst/$merge_base")
+    fi
+  done
+}
+
+# Merges sharded fixture-cache tarballs produced by native-prebuild or
+# cross-prebuild into TINT_FIXTURE_CACHE_DIRECTORY, verifying every shard's
+# commit attestation and exact expected shard count.
+merge_fixture_cache_shards() {
+  mkdir -p "${TINT_FIXTURE_CACHE_DIRECTORY:=$gate_output/fixture-cache}"
+  merged_fixture_shards=0
+  for shard_tar in "$bundles/fixture-cache-shards"/fixture-cache-*.tar; do
+    [ -f "$shard_tar" ] || continue
+    shard_tmp="$gate_output/fixture-cache-shard-unpack"
+    rm -rf "$shard_tmp"
+    mkdir -p "$shard_tmp"
+    tar -xmf "$shard_tar" -C "$shard_tmp"
+    shard_head=$(cat "$shard_tmp/.tint-bootstrap/"*.head)
+    if [ "$shard_head" != "$gate_head" ]; then
+      printf 'Fixture cache shard %s was built from %s, not %s.\n' \
+        "$shard_tar" "$shard_head" "$gate_head" >&2
+      exit 1
+    fi
+    if [ -d "$shard_tmp/fixture-cache" ]; then
+      merge_directory_tree "$shard_tmp/fixture-cache" "$TINT_FIXTURE_CACHE_DIRECTORY"
+    fi
+    rm -rf "$shard_tmp"
+    merged_fixture_shards=$((merged_fixture_shards + 1))
+  done
+  if [ -n "${TINT_CI_FIXTURE_CACHE_SHARD_COUNT:-}" ] && [ "$merged_fixture_shards" -ne "$TINT_CI_FIXTURE_CACHE_SHARD_COUNT" ]; then
+    printf 'Expected %s fixture-cache shard(s), found %s.\n' \
+      "$TINT_CI_FIXTURE_CACHE_SHARD_COUNT" "$merged_fixture_shards" >&2
+    exit 1
+  fi
+  export TINT_FIXTURE_CACHE_DIRECTORY
+  echo "fixture-cache merged $merged_fixture_shards shard(s) into $TINT_FIXTURE_CACHE_DIRECTORY"
+}
+
 case "$job" in
   static)
     test "$#" -eq 0 || usage
@@ -163,7 +238,18 @@ case "$job" in
     test "$#" -le 1 || usage
     ensure_build
     compiler_cache_hit=false
-    if [ -n "${TINT_CI_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" ]; then
+    if [ -n "${TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256:-}" ]; then
+      TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256="$TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256" \
+        unpack_native_compiler
+      stage1_sha=$(sha256 "$gate_output/stage1")
+      js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
+      cache_log "cache native-compiler REUSE target=${TINT_CI_TARGET:-host} stage1_sha256=$stage1_sha js_lower_sha256=$js_lower_sha"
+      output cache-hit "${TINT_CI_COMPILER_CACHE_HIT:-true}"
+      output stage1-sha256 "$stage1_sha"
+      output js-lower-sha256 "$js_lower_sha"
+      output native-compiler-bundle-sha256 "$TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256"
+      compiler_cache_hit=true
+    elif [ -n "${TINT_CI_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" ]; then
       if node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
         "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" >/dev/null; then
         cp "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$gate_output/stage1"
@@ -304,24 +390,36 @@ case "$job" in
   native-prebuild)
     # Pre-compiles heavy sharedFixtureImage suites natively with stage1 +
     # tint-js-lower into a verified fixture-cache bundle for native shards.
-    test "$#" -eq 0 || usage
+    test "$#" -le 1 || usage
     unpack_build
     unpack_native_compiler
-    cache_log "cache fixture-cache status=${TINT_CI_FIXTURE_CACHE_STATUS:-miss} target=${TINT_NATIVE_TARGET:-host} fixture_cache_sha256=${TINT_CI_FIXTURE_CACHE_SHA256:-none} dir=${TINT_CI_FIXTURE_CACHE_DIR:-$gate_output/fixture-cache}"
+    prebuild_shard="${1:-}"
+    if [ -n "$prebuild_shard" ]; then
+      export TINT_GATE_PREBUILD_SHARD="$prebuild_shard"
+    fi
+    case "$(uname -m)" in
+      aarch64|arm64)
+        export TINT_NATIVE_COMPILER_WORKERS="${TINT_NATIVE_COMPILER_WORKERS:-2}"
+        export TINT_NATIVE_COMPILER_WORKER_HEAP_MB="${TINT_NATIVE_COMPILER_WORKER_HEAP_MB:-2048}"
+        ;;
+    esac
+    cache_log "cache fixture-cache status=${TINT_CI_FIXTURE_CACHE_STATUS:-miss} target=${TINT_NATIVE_TARGET:-host} shard=${prebuild_shard:-1/1} fixture_cache_sha256=${TINT_CI_FIXTURE_CACHE_SHA256:-none} dir=${TINT_CI_FIXTURE_CACHE_DIR:-$gate_output/fixture-cache}"
     native_prebuild
     prebuild_parent=$(dirname -- "$prebuild_cache")
     prebuild_base=$(basename -- "$prebuild_cache")
-    pack fixture-cache "$prebuild_parent" "$prebuild_base"
+    if [ -n "$prebuild_shard" ]; then
+      prebuild_shard_idx=$(echo "$prebuild_shard" | cut -d / -f 1)
+      pack "fixture-cache-$prebuild_shard_idx" "$prebuild_parent" "$prebuild_base"
+    else
+      pack fixture-cache "$prebuild_parent" "$prebuild_base"
+    fi
     ;;
-  cross-prebuild)
-    # Cross-compiles heavy sharedFixtureImage suites + Test262 smoke binaries
-    # for TINT_NATIVE_TARGET (e.g. darwin-aarch64) using a native host compiler
-    # on a fast Linux runner (e.g. linux-aarch64 on ubuntu-24.04-arm).
+  cross-host-bootstrap)
+    # Fallback host compiler builder when cross-compile jobs do not receive a
+    # prebuilt Linux host compiler artifact from a sibling bootstrap job.
     test "$#" -eq 0 || usage
     unpack_build
-    find_test262
-    cross_target="${TINT_NATIVE_TARGET:?TINT_NATIVE_TARGET must be set for cross-prebuild}"
-    host_target="${TINT_CI_HOST_TARGET:?TINT_CI_HOST_TARGET must be set for cross-prebuild}"
+    host_target="${TINT_CI_HOST_TARGET:?TINT_CI_HOST_TARGET must be set for cross-host-bootstrap}"
     host_cache_hit=false
     if [ -n "${TINT_CI_HOST_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_HOST_COMPILER_SHA256:-}" ] && [ -f "$TINT_CI_HOST_COMPILER_CACHE_DIR/attestation.json" ]; then
       if node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
@@ -377,48 +475,60 @@ case "$job" in
     else
       pack host-compiler "$gate_output" stage1 tint-js-lower
     fi
-    export TINT_NATIVE_COMPILER="$gate_output/stage1"
-    export TINT_JS_LOWER="$gate_output/tint-js-lower"
-    export TINT_NATIVE_COMPILER_RUNTIME_ROOT="$gate_root"
+    ;;
+  cross-prebuild)
+    # Cross-compiles one shard of heavy sharedFixtureImage suites (plus
+    # Test262 smoke binaries on shard 1) for TINT_NATIVE_TARGET (e.g.
+    # darwin-aarch64) using a verified Linux host compiler.
+    test "$#" -le 1 || usage
+    unpack_build
+    unpack_host_compiler
+    cross_target="${TINT_NATIVE_TARGET:?TINT_NATIVE_TARGET must be set for cross-prebuild}"
     export TINT_NATIVE_TARGET="$cross_target"
-    cache_log "cache fixture-cache status=${TINT_CI_FIXTURE_CACHE_STATUS:-miss} target=$cross_target fixture_cache_sha256=${TINT_CI_FIXTURE_CACHE_SHA256:-none} dir=${TINT_CI_FIXTURE_CACHE_DIR:-$gate_output/fixture-cache}"
-    native_prebuild
-    smoke_out="$prebuild_cache/test262-smoke"
-    if [ "${TINT_CI_FIXTURE_CACHE_STATUS:-miss}" = exact-hit ] && [ -f "$smoke_out/smoke-manifest.json" ]; then
-      echo "test262-smoke-build exact-hit cached at $smoke_out"
-    else
-      rm -rf "$smoke_out"
-      run_step test262-smoke-build unlocked env TZ=UTC \
-        node tools/test262-native-smoke.ts "$test262" \
-        --stage1 "$TINT_NATIVE_COMPILER" \
-        --target "$cross_target" \
-        --runtime-cache-dir "$prebuild_cache" \
-        --build-only "$smoke_out"
+    prebuild_shard="${1:-}"
+    if [ -n "$prebuild_shard" ]; then
+      export TINT_GATE_PREBUILD_SHARD="$prebuild_shard"
     fi
+    case "$(uname -m)" in
+      aarch64|arm64)
+        export TINT_NATIVE_COMPILER_WORKERS="${TINT_NATIVE_COMPILER_WORKERS:-2}"
+        export TINT_NATIVE_COMPILER_WORKER_HEAP_MB="${TINT_NATIVE_COMPILER_WORKER_HEAP_MB:-2048}"
+        ;;
+    esac
+    cache_log "cache fixture-cache status=${TINT_CI_FIXTURE_CACHE_STATUS:-miss} target=$cross_target shard=${prebuild_shard:-1/1} fixture_cache_sha256=${TINT_CI_FIXTURE_CACHE_SHA256:-none} dir=${TINT_CI_FIXTURE_CACHE_DIR:-$gate_output/fixture-cache}"
+    native_prebuild
+    case "$prebuild_shard" in
+      ""|1/*)
+        find_test262
+        smoke_out="$prebuild_cache/test262-smoke"
+        if [ "${TINT_CI_FIXTURE_CACHE_STATUS:-miss}" = exact-hit ] && [ -f "$smoke_out/smoke-manifest.json" ]; then
+          echo "test262-smoke-build exact-hit cached at $smoke_out"
+        else
+          rm -rf "$smoke_out"
+          run_step test262-smoke-build unlocked env TZ=UTC \
+            node tools/test262-native-smoke.ts "$test262" \
+            --stage1 "$TINT_NATIVE_COMPILER" \
+            --target "$cross_target" \
+            --runtime-cache-dir "$prebuild_cache" \
+            --build-only "$smoke_out"
+        fi
+        ;;
+    esac
     prebuild_parent=$(dirname -- "$prebuild_cache")
     prebuild_base=$(basename -- "$prebuild_cache")
-    pack fixture-cache "$prebuild_parent" "$prebuild_base"
+    if [ -n "$prebuild_shard" ]; then
+      prebuild_shard_idx=$(echo "$prebuild_shard" | cut -d / -f 1)
+      pack "fixture-cache-$prebuild_shard_idx" "$prebuild_parent" "$prebuild_base"
+    else
+      pack fixture-cache "$prebuild_parent" "$prebuild_base"
+    fi
     ;;
   cross-build)
     # Cross-compiles one shard of standalone native tests for TINT_NATIVE_TARGET
-    # using the verified host-compiler bundle and base fixture-cache.
+    # using the verified host-compiler bundle (in parallel with cross-prebuild).
     test "$#" -eq 1 || usage
     unpack_build
-    unpack host-compiler "${TINT_CI_HOST_COMPILER_BUNDLE_SHA256:-}" "$gate_output"
-    host_stage1_actual=$(sha256 "$gate_output/stage1")
-    if [ "$host_stage1_actual" != "${TINT_CI_HOST_STAGE1_SHA256:-}" ]; then
-      printf 'host stage1 has SHA-256 %s; expected %s.\n' "$host_stage1_actual" "${TINT_CI_HOST_STAGE1_SHA256:-}" >&2
-      exit 1
-    fi
-    host_js_lower_actual=$(sha256 "$gate_output/tint-js-lower")
-    if [ "$host_js_lower_actual" != "${TINT_CI_HOST_JS_LOWER_SHA256:-}" ]; then
-      printf 'host tint-js-lower has SHA-256 %s; expected %s.\n' "$host_js_lower_actual" "${TINT_CI_HOST_JS_LOWER_SHA256:-}" >&2
-      exit 1
-    fi
-    chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
-    export TINT_NATIVE_COMPILER="$gate_output/stage1"
-    export TINT_JS_LOWER="$gate_output/tint-js-lower"
-    export TINT_NATIVE_COMPILER_RUNTIME_ROOT="$gate_root"
+    unpack_host_compiler
     if [ -n "${TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256:-}" ]; then
       unpack fixture-cache "$TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256" "$gate_output"
       export TINT_FIXTURE_CACHE_DIRECTORY="$gate_output/fixture-cache"
@@ -438,12 +548,15 @@ case "$job" in
     test "$#" -eq 1 || usage
     unpack_build
     unpack_native_compiler
-    if [ -n "${TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256:-}" ]; then
+    if [ -d "$bundles/fixture-cache-shards" ]; then
+      merge_fixture_cache_shards
+    elif [ -n "${TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256:-}" ]; then
       unpack fixture-cache "$TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256" "$gate_output"
       export TINT_FIXTURE_CACHE_DIRECTORY="$gate_output/fixture-cache"
     fi
     if [ -d "$bundles/cross-shards" ]; then
       mkdir -p "${TINT_FIXTURE_CACHE_DIRECTORY:=$gate_output/fixture-cache}"
+      merged_cross_shards=0
       for shard_tar in "$bundles/cross-shards"/cross-shard-*.tar; do
         [ -f "$shard_tar" ] || continue
         shard_tmp="$gate_output/cross-shard-unpack"
@@ -463,7 +576,13 @@ case "$job" in
           fi
         done
         rm -rf "$shard_tmp"
+        merged_cross_shards=$((merged_cross_shards + 1))
       done
+      if [ -n "${TINT_CI_CROSS_SHARD_COUNT:-}" ] && [ "$merged_cross_shards" -ne "$TINT_CI_CROSS_SHARD_COUNT" ]; then
+        printf 'Expected %s cross-build shard(s), found %s.\n' \
+          "$TINT_CI_CROSS_SHARD_COUNT" "$merged_cross_shards" >&2
+        exit 1
+      fi
       export TINT_FIXTURE_CACHE_DIRECTORY
       export TINT_GATE_EXPECT_PREBUILT=1
     fi

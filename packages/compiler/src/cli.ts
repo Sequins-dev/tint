@@ -46,8 +46,10 @@ import { createSourceText } from "@tint/source/text";
 import { decodeModule, parseModule } from "@tint/typescript/syntax";
 import {
   createSourceGraphCache,
+  isCommonJsModuleId,
   loadSourceGraph,
   loadSourceGraphLoader,
+  sourceLanguageForId,
   type SourceGraphCache,
   type SourceInput,
   type SourceModuleLoader,
@@ -1028,7 +1030,15 @@ function prepareProgramSpecRequest(
       report("decode " + specMod.id + ": " + sourceText.error.kind);
       return undefined;
     }
-    const parsedMod = parseModule(sourceText.value);
+    const languageId = modFile ?? specMod.id;
+    if (isCommonJsModuleId(specMod.id) || isCommonJsModuleId(languageId)) {
+      report("CommonJS modules are not supported: " + languageId);
+      return undefined;
+    }
+    const parsedMod = parseModule(
+      sourceText.value,
+      sourceLanguageForId(languageId),
+    );
     if (!parsedMod.ok) {
       report("parse " + specMod.id + ": " + parsedMod.error.message);
       return undefined;
@@ -1124,8 +1134,12 @@ function prepareProgramSpecRequest(
   const cryptoStreamsModule =
     "packages/native-runtime/src/node/crypto-streams.ts";
   const zlibPublicModule = "packages/native-runtime/src/node/zlib-public.ts";
-  // Hostname lookups resolve on the blocking pool.
+  // Hostname lookups and async fs operations run on the blocking pool.
+  // Key fs off fs-promises.ts (imported by node:fs and node:fs/promises), not
+  // fs-turn.ts, because process-stdio -> descriptor-streams -> fs-sync pulls
+  // fs-turn.ts into every Node program even when node:fs is unused.
   const netHostModule = "packages/native-runtime/src/node/net-host.ts";
+  const fsPromisesModule = "packages/native-runtime/src/node/fs-promises.ts";
   const webNetworkModule = "packages/native-runtime/src/node/web-network.ts";
   const syntheticModules = general?.syntheticModules ?? [];
   const networkPrelude = general?.globalPreludes?.find(
@@ -1173,7 +1187,8 @@ function prepareProgramSpecRequest(
         appGraph.ok &&
         (appGraph.value.ids.includes(cryptoStreamsModule) ||
           appGraph.value.ids.includes(zlibPublicModule) ||
-          appGraph.value.ids.includes(netHostModule))
+          appGraph.value.ids.includes(netHostModule) ||
+          appGraph.value.ids.includes(fsPromisesModule))
       ) {
         usesBlockingJobs = true;
       }
@@ -2077,6 +2092,14 @@ export function runCompilerCli(
         spillDir,
         describeCache,
       );
+    }
+
+    if (
+      (parsed.mode === "project" || parsed.mode === "entry") &&
+      isCommonJsModuleId(parsed.root)
+    ) {
+      report("CommonJS modules are not supported: " + parsed.root);
+      return 1;
     }
 
     if (parsed.mode === "project") {

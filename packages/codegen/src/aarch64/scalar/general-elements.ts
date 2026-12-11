@@ -99,6 +99,7 @@ export function planDirectGeneralTargets(
           mid.kind === "global-chain" ||
           mid.kind === "general-element-load" ||
           mid.kind === "general-slot-load" ||
+          mid.kind === "record-slot-read" ||
           mid.kind === "general-wrap" ||
           mid.kind === "general-none" ||
           mid.kind === "general-null" ||
@@ -136,6 +137,15 @@ export function planDirectGeneralTargets(
         mid.kind !== "general-none" &&
         mid.kind !== "general-null" &&
         mid.kind !== "general-is" &&
+        !(
+          mid.kind === "binary" &&
+          (mid.operator === ">=" ||
+            mid.operator === "<=" ||
+            mid.operator === "<" ||
+            mid.operator === ">" ||
+            mid.operator === "===" ||
+            mid.operator === "!==")
+        ) &&
         mid.kind !== "script-argument"
       ) {
         safe = false;

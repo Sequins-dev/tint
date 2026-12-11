@@ -10,8 +10,25 @@ declare module "tint:c/sqlite3" {
     Ptr,
     Address,
     CString,
+    Layout,
     Available,
+    Callback,
+    MayCallback,
   } from "tint:ffi";
+  export type TintSqliteCallbacks_authorizer = Callback<
+    (
+      arg0: Address<void>,
+      arg1: i32,
+      arg2: Address<char>,
+      arg3: Address<char>,
+      arg4: Address<char>,
+      arg5: Address<char>,
+    ) => i32
+  >;
+  export interface TintSqliteCallbacks {
+    authorizer: TintSqliteCallbacks_authorizer;
+  }
+  export const TintSqliteCallbacks: Layout<TintSqliteCallbacks>;
   export function sqlite3_open_v2(
     filename: CString,
     ppDb: Ptr<void>,
@@ -30,18 +47,18 @@ declare module "tint:c/sqlite3" {
     callback: Address<void>,
     arg3: Address<void>,
     errmsg: Address<void>,
-  ): i32;
+  ): MayCallback<i32>;
   export function sqlite3_prepare_v2(
     db: Address<void>,
     zSql: CString,
     nByte: i32,
     ppStmt: Ptr<void>,
     pzTail: Address<void>,
-  ): i32;
+  ): MayCallback<i32>;
   export function sqlite3_finalize(pStmt: Address<void>): i32;
   export function sqlite3_reset(pStmt: Address<void>): i32;
   export function sqlite3_clear_bindings(arg0: Address<void>): i32;
-  export function sqlite3_step(arg0: Address<void>): i32;
+  export function sqlite3_step(arg0: Address<void>): MayCallback<i32>;
   export function sqlite3_bind_parameter_count(arg0: Address<void>): i32;
   export function sqlite3_bind_parameter_name(
     arg0: Address<void>,

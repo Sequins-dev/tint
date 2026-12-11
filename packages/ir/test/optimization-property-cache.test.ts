@@ -3884,3 +3884,381 @@ test("cacheLoopProperties skips dirty-loop epoch guard when every hot call prece
   }
   assert.equal(epochReads, 0);
 });
+
+test("cacheLoopProperties hoists element-length on chained cached property and refreshes after cold mutating call", () => {
+  // Record 8 = ArrayObject (field 0 = shape, field 1 = exoticSlots/elements)
+  // Record 9 = ElementsData (field 0 = length: number)
+  const arrRecords: readonly RecordLayout[] = [
+    ...records,
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "optional-reference", mutable: true },
+        { offset: 16, type: "optional-reference", mutable: true },
+      ],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: true }],
+    },
+  ];
+  // Helper that mutates ElementsData.length (record 9, field 0) — simulates array.push().
+  const mutator: FunctionIR = {
+    id: 1,
+    name: "mutate_elements",
+    exported: false,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "constant", id: 1, value: 99, ...s },
+          { kind: "store", slot: 1, value: 1, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "write",
+          object: 0,
+          record: 9,
+          field: 0,
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "constant", id: 2, value: 0, ...s }],
+        terminator: { kind: "return", value: 2, ...s },
+      },
+      {
+        id: 2,
+        instructions: [],
+        terminator: { kind: "trap", ...s },
+      },
+    ],
+  };
+  // Loop: loads `this.elms` (property-load) then `elms.length` (element-length),
+  // with a cold branch calling `mutate_elements(elemsRef)`.
+  const fn: FunctionIR = {
+    id: 0,
+    name: "hoist_element_length_loop",
+    exported: true,
+    parameters: [0, 1, 2, 3],
+    // slots: 0=this(general), 1=site(ref), 2=elemsRef(ref), 3=coldFlag(bool),
+    //        4=i(number), 5=elms(general), 6=len(general)
+    slots: [
+      "general",
+      "reference",
+      "reference",
+      "boolean",
+      "number",
+      "general",
+      "general",
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...s },
+          { kind: "store", slot: 4, value: 0, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 4, ...s },
+          { kind: "constant", id: 2, value: 10, ...s },
+          { kind: "binary", id: 3, operator: "<", left: 1, right: 2, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 2,
+          alternate: 5,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 4, slot: 0, ...s },
+          { kind: "load", id: 5, slot: 1, ...s },
+          {
+            kind: "property-load",
+            id: 6,
+            object: 4,
+            site: 5,
+            ...propLayout,
+            ...s,
+          },
+          { kind: "store", slot: 5, value: 6, ...s },
+          { kind: "load", id: 7, slot: 5, ...s },
+          {
+            kind: "element-length",
+            id: 8,
+            object: 7,
+            record: 8,
+            field: 1,
+            elementsRecord: 9,
+            lengthField: 0,
+            ...s,
+          },
+          { kind: "store", slot: 6, value: 8, ...s },
+          { kind: "load", id: 9, slot: 3, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 9,
+          consequent: 3,
+          alternate: 4,
+          ...s,
+        },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 10, slot: 2, ...s },
+          { kind: "call", id: 11, target: 1, arguments: [10], ...s },
+        ],
+        terminator: { kind: "jump", target: 4, ...s },
+      },
+      {
+        id: 4,
+        instructions: [
+          { kind: "load", id: 12, slot: 4, ...s },
+          { kind: "constant", id: 13, value: 1, ...s },
+          { kind: "binary", id: 14, operator: "+", left: 12, right: 13, ...s },
+          { kind: "store", slot: 4, value: 14, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 5,
+        instructions: [{ kind: "load", id: 15, slot: 4, ...s }],
+        terminator: { kind: "return", value: 15, ...s },
+      },
+    ],
+  };
+  const module: ModuleIR = { records: arrRecords, functions: [fn, mutator] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const shared = analyzeModulePropertySites(module, 100000);
+  assert.ok(shared !== undefined);
+  const result = cacheLoopProperties(fn, module, 100000, undefined, shared);
+  assert.ok(result !== undefined);
+  assert.ok(result.rewritten >= 2);
+  const outModule: ModuleIR = {
+    records: arrRecords,
+    functions: [result.fn, mutator],
+  };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  // Hot block 2 should no longer contain `element-length` (replaced by `load`).
+  const hotBlock = result.fn.blocks[2];
+  assert.ok(hotBlock !== undefined);
+  assert.equal(
+    hotBlock.instructions.some((op) => op?.kind === "element-length"),
+    false,
+  );
+  // Preheader + cold mutator refresh should both emit `element-length` (>= 2 total).
+  let totalElementLength = 0;
+  for (const b of result.fn.blocks) {
+    if (b === undefined) continue;
+    for (const op of b.instructions) {
+      if (op?.kind === "element-length") totalElementLength++;
+    }
+  }
+  assert.ok(
+    totalElementLength >= 2,
+    `expected preheader + cold refresh element-length, got ${totalElementLength}`,
+  );
+});
+
+test("cacheLoopProperties hoists loop-invariant callee-identity guard for hoisted property-load", () => {
+  // Record 8 = FunctionCache ($fc) with field 0 = s0: optional-reference (mutable: true)
+  const fcRecords: readonly RecordLayout[] = [
+    ...records,
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "optional-reference", mutable: true }],
+    },
+  ];
+  const fn: FunctionIR = {
+    id: 0,
+    name: "hoist_callee_guard_loop",
+    exported: false,
+    closureEnvironment: 8,
+    parameters: [0, 1],
+    // slots: 0=this(general), 1=site(ref), 2=unused(ref), 3=i(number),
+    //        4=callee(general), 5=noneTmp(general), 6=result(general), 7=optRef(optional-ref)
+    slots: [
+      "general",
+      "reference",
+      "reference",
+      "number",
+      "general",
+      "general",
+      "general",
+      "optional-reference",
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...s },
+          { kind: "store", slot: 3, value: 0, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      // Loop header (block 1): i < 10
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 3, ...s },
+          { kind: "constant", id: 2, value: 10, ...s },
+          { kind: "binary", id: 3, operator: "<", left: 1, right: 2, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 2,
+          alternate: 8,
+          ...s,
+        },
+      },
+      // Guard entry (block 2): property-load(this, site) -> absent check
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 4, slot: 0, ...s },
+          { kind: "load", id: 5, slot: 1, ...s },
+          {
+            kind: "property-load",
+            id: 6,
+            object: 4,
+            site: 5,
+            ...propLayout,
+            ...s,
+          },
+          { kind: "store", slot: 4, value: 6, ...s },
+          { kind: "general-is", id: 7, value: 6, type: "absent", ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 7,
+          consequent: 6,
+          alternate: 3,
+          ...s,
+        },
+      },
+      // Check tag === object (block 3)
+      {
+        id: 3,
+        instructions: [
+          { kind: "general-none", id: 8, ...s },
+          { kind: "store", slot: 5, value: 8, ...s },
+          { kind: "load", id: 9, slot: 4, ...s },
+          { kind: "general-is", id: 10, value: 9, type: "object", ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 10,
+          consequent: 4,
+          alternate: 6,
+          ...s,
+        },
+      },
+      // Unwrap reference, copy noneTmp -> result, compare === $fc.s0 (block 4)
+      {
+        id: 4,
+        instructions: [
+          { kind: "load", id: 11, slot: 4, ...s },
+          { kind: "general-value", id: 12, value: 11, type: "reference", ...s },
+          { kind: "reference-wrap", id: 13, value: 12, ...s },
+          { kind: "store", slot: 7, value: 13, ...s },
+          { kind: "load", id: 14, slot: 5, ...s },
+          { kind: "store", slot: 6, value: 14, ...s },
+          { kind: "closure-environment", id: 15, ...s },
+          {
+            kind: "record-read",
+            id: 16,
+            object: 15,
+            record: 8,
+            field: 0,
+            ...s,
+          },
+          { kind: "load", id: 17, slot: 7, ...s },
+          {
+            kind: "binary",
+            id: 18,
+            operator: "===",
+            left: 17,
+            right: 16,
+            ...s,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 18,
+          consequent: 5,
+          alternate: 6,
+          ...s,
+        },
+      },
+      // Inlined fast path (block 5)
+      {
+        id: 5,
+        instructions: [{ kind: "constant", id: 19, value: 1, ...s }],
+        terminator: { kind: "jump", target: 7, ...s },
+      },
+      // Slow fallback (block 6)
+      {
+        id: 6,
+        instructions: [{ kind: "constant", id: 20, value: 2, ...s }],
+        terminator: { kind: "jump", target: 7, ...s },
+      },
+      // Latch (block 7): i++
+      {
+        id: 7,
+        instructions: [
+          { kind: "load", id: 21, slot: 3, ...s },
+          { kind: "constant", id: 22, value: 1, ...s },
+          { kind: "binary", id: 23, operator: "+", left: 21, right: 22, ...s },
+          { kind: "store", slot: 3, value: 23, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      // Exit (block 8)
+      {
+        id: 8,
+        instructions: [{ kind: "load", id: 24, slot: 3, ...s }],
+        terminator: { kind: "return", value: 24, ...s },
+      },
+    ],
+  };
+  const module: ModuleIR = { records: fcRecords, functions: [fn] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const shared = analyzeModulePropertySites(module, 100000);
+  assert.ok(shared !== undefined);
+  const result = cacheLoopProperties(fn, module, 100000, undefined, shared);
+  assert.ok(result !== undefined);
+  const outModule: ModuleIR = { records: fcRecords, functions: [result.fn] };
+  assert.ok(verify(outModule).ok, JSON.stringify(verify(outModule)));
+  // Block 2 should now branch directly to inlined block 5 on the hoisted boolean matchSlot!
+  const guardBlock = result.fn.blocks[2];
+  assert.ok(guardBlock !== undefined);
+  assert.equal(guardBlock.terminator.kind, "branch");
+  if (guardBlock.terminator.kind === "branch") {
+    assert.equal(guardBlock.terminator.consequent, 5);
+    assert.ok(guardBlock.terminator.alternate >= fn.blocks.length);
+  }
+});

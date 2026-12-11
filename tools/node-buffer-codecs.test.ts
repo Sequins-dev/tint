@@ -225,7 +225,7 @@ test("typed and general paths allocate >32 MiB ArrayBuffers, Buffers, and 100 MB
   // 2. General bigalloc (up to 300 MiB Uint8Array + 100 MiB Buffer.alloc + 100 MB fs.readFileSync)
   runNodeCoreSuiteCase("m3p6-buffer-large-general-300m");
 
-  // 3. Oversize allocation (larger than old capacity) prints RangeError and exits 1 (not 70)
+  // 3. Oversize allocation (exceeding max byte length) prints RangeError and exits 1 (not 70)
   const [result] = await runGeneralRealmSuiteCase(
     "buffer-oversize-range-error",
     { expectedStatus: 1, runs: 1 },

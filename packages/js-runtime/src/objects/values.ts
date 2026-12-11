@@ -29,6 +29,7 @@ import {
   shapeKeyIndex,
   storedValue,
   computeShapeGroupSlots,
+  inlineSlotBits,
   verifyInheritedMethodShape,
   type CallDispatchSite,
   type ConstructSite,
@@ -49,7 +50,7 @@ import {
   propertyAccessor,
 } from "./operations.ts";
 import { arrayElementCount, readArrayElement } from "./array-elements.ts";
-import { callObject, constructObject } from "./call.ts";
+import { callObject, callObjectCore, constructObjectCore } from "./call.ts";
 import { toObjectValue } from "./boxing.ts";
 import {
   createRuntimeError,
@@ -912,10 +913,14 @@ export function probeMethodDispatch(
   if (object === undefined) return -1;
   const shape = object.internalShape;
   if (shape === undefined) return -1;
-  if (shape === site.dispatchShape0) return site.dispatchTarget0;
-  if (shape === site.dispatchShape1) return site.dispatchTarget1;
-  if (shape === site.dispatchShape2) return site.dispatchTarget2;
-  if (shape === site.dispatchShape3) return site.dispatchTarget3;
+  if (shape === site.dispatchShape0)
+    return site.dispatchTarget0 / Number.MIN_VALUE;
+  if (shape === site.dispatchShape1)
+    return site.dispatchTarget1 / Number.MIN_VALUE;
+  if (shape === site.dispatchShape2)
+    return site.dispatchTarget2 / Number.MIN_VALUE;
+  if (shape === site.dispatchShape3)
+    return site.dispatchTarget3 / Number.MIN_VALUE;
   return -1;
 }
 
@@ -963,47 +968,48 @@ export function warmMethodDispatch(
       }
     }
   }
+  const targetBits = inlineSlotBits(targetIndex);
   const epoch = propertyEpoch.value;
   if (site.dispatchEpoch !== epoch) {
     site.dispatchShape0 = shape;
-    site.dispatchTarget0 = targetIndex;
+    site.dispatchTarget0 = targetBits;
     site.dispatchShape1 = undefined;
-    site.dispatchTarget1 = -1;
+    site.dispatchTarget1 = 0;
     site.dispatchShape2 = undefined;
-    site.dispatchTarget2 = -1;
+    site.dispatchTarget2 = 0;
     site.dispatchShape3 = undefined;
-    site.dispatchTarget3 = -1;
+    site.dispatchTarget3 = 0;
     site.dispatchEpoch = epoch;
     return true;
   }
   if (site.dispatchShape0 === shape) {
-    site.dispatchTarget0 = targetIndex;
+    site.dispatchTarget0 = targetBits;
     return true;
   }
   if (site.dispatchShape1 === shape) {
-    site.dispatchTarget1 = targetIndex;
+    site.dispatchTarget1 = targetBits;
     return true;
   }
   if (site.dispatchShape2 === shape) {
-    site.dispatchTarget2 = targetIndex;
+    site.dispatchTarget2 = targetBits;
     return true;
   }
   if (site.dispatchShape3 === shape) {
-    site.dispatchTarget3 = targetIndex;
+    site.dispatchTarget3 = targetBits;
     return true;
   }
   if (site.dispatchShape0 === undefined) {
     site.dispatchShape0 = shape;
-    site.dispatchTarget0 = targetIndex;
+    site.dispatchTarget0 = targetBits;
   } else if (site.dispatchShape1 === undefined) {
     site.dispatchShape1 = shape;
-    site.dispatchTarget1 = targetIndex;
+    site.dispatchTarget1 = targetBits;
   } else if (site.dispatchShape2 === undefined) {
     site.dispatchShape2 = shape;
-    site.dispatchTarget2 = targetIndex;
+    site.dispatchTarget2 = targetBits;
   } else if (site.dispatchShape3 === undefined) {
     site.dispatchShape3 = shape;
-    site.dispatchTarget3 = targetIndex;
+    site.dispatchTarget3 = targetBits;
   } else {
     site.dispatchMisses++;
   }
@@ -1701,7 +1707,14 @@ export function callGeneralValue(
   const object = viewTypeofObject(value);
   if (object === undefined)
     throw new TypeError("Called value is not a function");
-  const result = callObjectValue(value, receiver, arguments_, object);
+  // Retained typed-mode helpers must stay stateless and must not touch
+  // module-instance pending error slots.
+  const result = callObjectCore<ScriptPropertyKey, unknown>(
+    object,
+    receiver,
+    arguments_,
+    undefined,
+  );
   if (result.error !== "none")
     throw new TypeError("Called value is not a function");
   return result.value;
@@ -1714,7 +1727,7 @@ export function constructGeneralValue(
   const object = viewTypeofObject(value);
   if (object === undefined)
     throw new TypeError("Called value is not a constructor");
-  const result = constructObject<ScriptPropertyKey, unknown>(
+  const result = constructObjectCore<ScriptPropertyKey, unknown>(
     object,
     arguments_,
     { value, object },

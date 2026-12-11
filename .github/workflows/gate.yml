@@ -65,6 +65,34 @@ on:
         description: Optional runner that pre-compiles heavy sharedFixtureImage suites natively using stage1 + tint-js-lower before native shards run.
         default: ""
         type: string
+      prebuild-shards:
+        description: JSON array of 1-based prebuild shard indices for native-prebuild and cross-prebuild.
+        default: "[1, 2, 3]"
+        type: string
+      prebuild-shard-count:
+        description: Total number of prebuild shards for native-prebuild and cross-prebuild.
+        default: 3
+        type: number
+      prebuilt-compiler-artifact:
+        description: Optional artifact name of an already-built target native-compiler bundle from a shared bootstrap job.
+        default: ""
+        type: string
+      prebuilt-compiler-bundle-sha256:
+        description: Expected SHA-256 of the prebuilt target native-compiler.tar bundle.
+        default: ""
+        type: string
+      prebuilt-stage1-sha256:
+        description: Expected SHA-256 of the prebuilt target stage1 binary.
+        default: ""
+        type: string
+      prebuilt-js-lower-sha256:
+        description: Expected SHA-256 of the prebuilt target tint-js-lower binary.
+        default: ""
+        type: string
+      prebuilt-compiler-cache-hit:
+        description: Whether the shared bootstrap job restored the target compiler from cache.
+        default: ""
+        type: string
       cross-compile-runner:
         description: Optional Linux runner that cross-compiles Test262 smoke and all standalone native test binaries for inputs.target so the target runner only executes precompiled binaries.
         default: ""
@@ -85,13 +113,29 @@ on:
         description: Content-addressed compiler SHA-256 for the host compiler running on cross-compile-runner.
         default: ""
         type: string
+      cross-host-compiler-artifact:
+        description: Optional artifact name of an already-built host compiler bundle (e.g. linux-arm64-native-compiler) so cross-prebuild and cross-build skip rebuilding it.
+        default: ""
+        type: string
+      cross-host-compiler-bundle-sha256:
+        description: Expected SHA-256 of the prebuilt cross-host compiler bundle.
+        default: ""
+        type: string
+      cross-host-stage1-sha256:
+        description: Expected SHA-256 of the prebuilt cross-host stage1 binary.
+        default: ""
+        type: string
+      cross-host-js-lower-sha256:
+        description: Expected SHA-256 of the prebuilt cross-host tint-js-lower binary.
+        default: ""
+        type: string
       cross-build-shards:
         description: JSON array of 1-based cross-build shard indices when cross-compile-runner is set.
-        default: "[1, 2]"
+        default: "[1, 2, 3, 4]"
         type: string
       cross-build-shard-count:
         description: Total number of cross-build shards when cross-compile-runner is set.
-        default: 2
+        default: 4
         type: number
       run-crypto-conformance:
         description: Run the pinned Node crypto conformance suite in native shard 1.
@@ -102,7 +146,7 @@ on:
         default: false
         type: boolean
       full:
-        description: Run the full target gate (bootstrap, fixpoint, native, test262). When false on pull_request, portable tests still run if run-portable-tests is true while native/fixpoint/test262 defer to GitHub Merge Queue (merge_group).
+        description: Run the full target gate (bootstrap, fixpoint, native, test262). When false, portable tests still run if run-portable-tests is true while native/fixpoint/test262 are skipped.
         default: true
         type: boolean
       warm-cache-only:
@@ -176,8 +220,13 @@ jobs:
         with:
           name: ${{ inputs.build-artifact }}
           path: ${{ runner.temp }}/tint-bundles
+      - if: inputs.prebuilt-compiler-artifact != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.prebuilt-compiler-artifact }}
+          path: ${{ runner.temp }}/tint-bundles
       - name: Restore native compiler cache
-        if: inputs.compiler-sha256 != ''
+        if: inputs.prebuilt-compiler-artifact == '' && inputs.compiler-sha256 != ''
         id: compiler-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -197,11 +246,15 @@ jobs:
           TINT_CI_TARGET: ${{ inputs.target }}
           TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
           TINT_CI_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-compiler-cache
+          TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256: ${{ inputs.prebuilt-compiler-bundle-sha256 }}
+          TINT_CI_STAGE1_SHA256: ${{ inputs.prebuilt-stage1-sha256 }}
+          TINT_CI_JS_LOWER_SHA256: ${{ inputs.prebuilt-js-lower-sha256 }}
+          TINT_CI_COMPILER_CACHE_HIT: ${{ inputs.prebuilt-compiler-cache-hit }}
           TINT_CI_BUILD_TEST_RUNNER: ${{ inputs.run-portable-tests && '1' || '0' }}
           TINT_CI_TEST_RUNNER_SHA256: ${{ inputs.tint-test-runner-sha256 }}
           TINT_CI_TEST_RUNNER_CACHE_DIR: ${{ runner.temp }}/tint-test-runner-cache
       - name: Save native compiler cache
-        if: inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.prebuilt-compiler-artifact == '' && inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -214,7 +267,8 @@ jobs:
         with:
           path: ${{ runner.temp }}/tint-test-runner-cache
           key: tint-test-runner-v1-${{ inputs.id }}-${{ inputs.compiler-sha256 }}-${{ inputs.tint-test-runner-sha256 }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - if: inputs.prebuilt-compiler-artifact == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.id }}-native-compiler
           path: ${{ runner.temp }}/tint-bundles/native-compiler.tar
@@ -257,7 +311,7 @@ jobs:
           tools: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-native-compiler
+          name: ${{ inputs.prebuilt-compiler-artifact || format('{0}-native-compiler', inputs.id) }}
           path: ${{ runner.temp }}/tint-bundles
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -305,7 +359,11 @@ jobs:
     if: inputs.run-portable-tests && inputs.warm-cache-only != true
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
-    name: node oracles
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    name: node oracles (${{ matrix.shard }}/3)
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -319,27 +377,32 @@ jobs:
         with:
           name: ${{ inputs.build-artifact }}
           path: ${{ runner.temp }}/tint-bundles
-      - run: tools/gate/ci.sh node-oracles "1/1"
+      - run: tools/gate/ci.sh node-oracles "$SHARD/3"
         env:
+          SHARD: ${{ matrix.shard }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
-          name: ${{ inputs.id }}-node-oracles
+          name: ${{ inputs.id }}-node-oracles-${{ matrix.shard }}
 
   # Pre-compiles heavy sharedFixtureImage suites (including node-crypto-conformance-suite)
-  # natively with stage1 + tint-js-lower right after bootstrap finishes for non-cross targets.
+  # natively with stage1 + tint-js-lower in parallel shards right after bootstrap finishes
+  # for non-cross targets.
   native-prebuild:
     needs: [bootstrap]
     if: inputs.full && inputs.native-prebuild-runner != '' && inputs.cross-compile-runner == ''
     runs-on: ${{ inputs.native-prebuild-runner || inputs.runner }}
     timeout-minutes: 45
-    outputs:
-      fixture-cache-bundle-sha256: ${{ steps.gate.outputs.fixture-cache-bundle-sha256 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.prebuild-shards) }}
+    name: native-prebuild (${{ matrix.shard }}/${{ inputs.prebuild-shard-count }})
     env:
       TINT_NATIVE_TARGET: ${{ inputs.target }}
       TINT_GATE_MEMORY_SLOTS: ${{ inputs.memory-slots }}
-      TINT_GATE_NATIVE_CONCURRENCY: ${{ inputs.memory-slots }}
+      TINT_GATE_NATIVE_CONCURRENCY: ${{ inputs.arch == 'arm64' && 2 || inputs.memory-slots }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -353,7 +416,7 @@ jobs:
           path: ${{ runner.temp }}/tint-bundles
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-native-compiler
+          name: ${{ inputs.prebuilt-compiler-artifact || format('{0}-native-compiler', inputs.id) }}
           path: ${{ runner.temp }}/tint-bundles
       - name: Restore pinned Node source archive
         id: node-source-cache
@@ -386,12 +449,14 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v1-${{ inputs.id }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v3-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
           restore-keys: |
-            fixture-cache-v1-${{ inputs.id }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-
+            fixture-cache-v3-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-
       - id: gate
-        run: tools/gate/ci.sh native-prebuild
+        run: tools/gate/ci.sh native-prebuild "$SHARD/$SHARD_COUNT"
         env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.prebuild-shard-count }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
           TINT_CI_TARGET: ${{ inputs.target }}
           TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
@@ -403,41 +468,34 @@ jobs:
           TINT_CI_FIXTURE_CACHE_STATUS: ${{ steps.fixture-cache.outputs.cache-hit == 'true' && 'exact-hit' || (steps.fixture-cache.outputs.cache-matched-key != '' && 'partial-hit' || 'miss') }}
           TINT_CI_NODE_SOURCE_ROOT: ${{ runner.temp }}/node-v26.13.1
       - name: Save fixture and runtime-unit cache
-        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v1-${{ inputs.id }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v3-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ needs.bootstrap.outputs.stage1-sha256 }}-${{ inputs.fixture-cache-sha256 }}
       - if: inputs.warm-cache-only != true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.id }}-fixture-cache
-          path: ${{ runner.temp }}/tint-bundles/fixture-cache.tar
+          name: ${{ inputs.id }}-fixture-cache-${{ matrix.shard }}
+          path: ${{ runner.temp }}/tint-bundles/fixture-cache-${{ matrix.shard }}.tar
           compression-level: 1
           retention-days: 3
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
-          name: ${{ inputs.id }}-native-prebuild
+          name: ${{ inputs.id }}-native-prebuild-${{ matrix.shard }}
 
-  # Cross-compiles heavy sharedFixtureImage suites + Test262 smoke binaries for
-  # inputs.target on a fast Linux runner (e.g. macOS arm64 on ubuntu-24.04-arm).
-  # Uses the Linux host compiler rather than bootstrap's target stage1, so it
-  # starts immediately in parallel with bootstrap.
-  cross-prebuild:
-    if: inputs.full && inputs.cross-compile-runner != ''
+  # Fallback host compiler builder for cross-compile targets when the caller
+  # did not pass a prebuilt cross-host-compiler-artifact (e.g. standalone calls).
+  cross-host-bootstrap:
+    if: inputs.full && inputs.cross-compile-runner != '' && inputs.cross-host-compiler-artifact == ''
     runs-on: ${{ inputs.cross-compile-runner }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     outputs:
-      fixture-cache-bundle-sha256: ${{ steps.gate.outputs.fixture-cache-bundle-sha256 }}
       host-compiler-bundle-sha256: ${{ steps.gate.outputs.host-compiler-bundle-sha256 }}
       host-stage1-sha256: ${{ steps.gate.outputs.host-stage1-sha256 }}
       host-js-lower-sha256: ${{ steps.gate.outputs.host-js-lower-sha256 }}
-    env:
-      TINT_NATIVE_TARGET: ${{ inputs.target }}
-      TINT_GATE_MEMORY_SLOTS: 3
-      TINT_GATE_NATIVE_CONCURRENCY: 4
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -445,7 +503,6 @@ jobs:
       - uses: ./.github/actions/gate-setup
         with:
           arch: ${{ inputs.cross-compile-arch || inputs.arch }}
-          test262: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ${{ inputs.build-artifact }}
@@ -457,6 +514,69 @@ jobs:
         with:
           path: ${{ runner.temp }}/tint-host-compiler-cache
           key: native-compiler-v2-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-compiler-sha256 }}
+      - id: gate
+        run: tools/gate/ci.sh cross-host-bootstrap
+        env:
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
+          TINT_CI_HOST_TARGET: ${{ inputs.cross-host-target }}
+          TINT_CI_HOST_COMPILER_SHA256: ${{ inputs.cross-host-compiler-sha256 }}
+          TINT_CI_HOST_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-host-compiler-cache
+      - name: Save cross-host compiler cache
+        if: inputs.cross-host-compiler-sha256 != '' && steps.gate.outputs.host-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-host-compiler-cache
+          key: native-compiler-v2-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-compiler-sha256 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.id }}-host-compiler
+          path: ${{ runner.temp }}/tint-bundles/host-compiler.tar
+          compression-level: 1
+          retention-days: 3
+      - if: always()
+        uses: ./.github/actions/gate-evidence
+        with:
+          name: ${{ inputs.id }}-cross-host-bootstrap
+
+  # Cross-compiles heavy sharedFixtureImage suites + Test262 smoke binaries for
+  # inputs.target on fast Linux runners in parallel shards (e.g. macOS arm64 on
+  # ubuntu-24.04-arm), reusing the Linux host compiler in parallel with cross-build.
+  cross-prebuild:
+    needs: [cross-host-bootstrap]
+    if: >-
+      inputs.full &&
+      inputs.cross-compile-runner != '' &&
+      !failure() && !cancelled() &&
+      (needs.cross-host-bootstrap.result == 'success' ||
+        (inputs.cross-host-compiler-artifact != '' && needs.cross-host-bootstrap.result == 'skipped'))
+    runs-on: ${{ inputs.cross-compile-runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.prebuild-shards) }}
+    name: cross-prebuild (${{ matrix.shard }}/${{ inputs.prebuild-shard-count }})
+    env:
+      TINT_NATIVE_TARGET: ${{ inputs.target }}
+      TINT_GATE_MEMORY_SLOTS: 3
+      TINT_GATE_NATIVE_CONCURRENCY: 2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: ${{ inputs.cross-compile-arch || inputs.arch }}
+          test262: ${{ matrix.shard == 1 }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.build-artifact }}
+          path: ${{ runner.temp }}/tint-bundles
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.cross-host-compiler-artifact || format('{0}-host-compiler', inputs.id) }}
+          path: ${{ runner.temp }}/tint-bundles
       - name: Restore pinned Node source archive
         id: node-source-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -488,66 +608,56 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v3-${{ inputs.id }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v5-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
           restore-keys: |
-            fixture-cache-v3-${{ inputs.id }}-${{ inputs.compiler-sha256 }}-
+            fixture-cache-v5-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-
       - id: gate
-        run: tools/gate/ci.sh cross-prebuild
+        run: tools/gate/ci.sh cross-prebuild "$SHARD/$SHARD_COUNT"
         env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.prebuild-shard-count }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
           TINT_CI_TARGET: ${{ inputs.target }}
           TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
-          TINT_CI_HOST_TARGET: ${{ inputs.cross-host-target }}
-          TINT_CI_HOST_COMPILER_SHA256: ${{ inputs.cross-host-compiler-sha256 }}
-          TINT_CI_HOST_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-host-compiler-cache
+          TINT_CI_HOST_COMPILER_BUNDLE_NAME: ${{ inputs.cross-host-compiler-artifact != '' && 'native-compiler' || 'host-compiler' }}
+          TINT_CI_HOST_COMPILER_BUNDLE_SHA256: ${{ inputs.cross-host-compiler-artifact != '' && inputs.cross-host-compiler-bundle-sha256 || needs.cross-host-bootstrap.outputs.host-compiler-bundle-sha256 }}
+          TINT_CI_HOST_STAGE1_SHA256: ${{ inputs.cross-host-compiler-artifact != '' && inputs.cross-host-stage1-sha256 || needs.cross-host-bootstrap.outputs.host-stage1-sha256 }}
+          TINT_CI_HOST_JS_LOWER_SHA256: ${{ inputs.cross-host-compiler-artifact != '' && inputs.cross-host-js-lower-sha256 || needs.cross-host-bootstrap.outputs.host-js-lower-sha256 }}
           TINT_CI_FIXTURE_CACHE_DIR: ${{ runner.temp }}/tint-cache/fixture-cache
           TINT_CI_FIXTURE_CACHE_SHA256: ${{ inputs.fixture-cache-sha256 }}
           TINT_CI_FIXTURE_CACHE_STATUS: ${{ steps.fixture-cache.outputs.cache-hit == 'true' && 'exact-hit' || (steps.fixture-cache.outputs.cache-matched-key != '' && 'partial-hit' || 'miss') }}
           TINT_CI_NODE_SOURCE_ROOT: ${{ runner.temp }}/node-v26.13.1
-      - name: Save cross-host compiler cache
-        if: inputs.cross-host-compiler-sha256 != '' && steps.gate.outputs.host-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
-        continue-on-error: true
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/tint-host-compiler-cache
-          key: native-compiler-v2-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-compiler-sha256 }}
       - name: Save fixture and runtime-unit cache
-        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/tint-cache/fixture-cache
-          key: fixture-cache-v3-${{ inputs.id }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
+          key: fixture-cache-v5-${{ inputs.id }}-s${{ matrix.shard }}of${{ inputs.prebuild-shard-count }}-${{ inputs.compiler-sha256 }}-${{ inputs.fixture-cache-sha256 }}
       - if: inputs.warm-cache-only != true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.id }}-fixture-cache
-          path: ${{ runner.temp }}/tint-bundles/fixture-cache.tar
-          compression-level: 1
-          retention-days: 3
-      - if: inputs.warm-cache-only != true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ inputs.id }}-host-compiler
-          path: ${{ runner.temp }}/tint-bundles/host-compiler.tar
+          name: ${{ inputs.id }}-fixture-cache-${{ matrix.shard }}
+          path: ${{ runner.temp }}/tint-bundles/fixture-cache-${{ matrix.shard }}.tar
           compression-level: 1
           retention-days: 3
       - if: always()
         uses: ./.github/actions/gate-evidence
         with:
-          name: ${{ inputs.id }}-cross-prebuild
+          name: ${{ inputs.id }}-cross-prebuild-${{ matrix.shard }}
 
   # Cross-compiles standalone native test binaries in parallel on fast Linux
-  # runners so the target host (e.g. a single macOS runner) only executes
-  # precompiled Mach-O binaries.
+  # runners (decoupled from cross-prebuild so both run concurrently) so the
+  # target host (e.g. a single macOS runner) only executes precompiled binaries.
   cross-build:
-    needs: [cross-prebuild]
+    needs: [cross-host-bootstrap]
     if: >-
       inputs.full &&
       inputs.warm-cache-only != true &&
       inputs.cross-compile-runner != '' &&
       !failure() && !cancelled() &&
-      needs.cross-prebuild.result == 'success'
+      (needs.cross-host-bootstrap.result == 'success' ||
+        (inputs.cross-host-compiler-artifact != '' && needs.cross-host-bootstrap.result == 'skipped'))
     runs-on: ${{ inputs.cross-compile-runner }}
     timeout-minutes: 45
     strategy:
@@ -573,11 +683,7 @@ jobs:
           path: ${{ runner.temp }}/tint-bundles
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-host-compiler
-          path: ${{ runner.temp }}/tint-bundles
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ inputs.id }}-fixture-cache
+          name: ${{ inputs.cross-host-compiler-artifact || format('{0}-host-compiler', inputs.id) }}
           path: ${{ runner.temp }}/tint-bundles
       - name: Restore cross-build shard cache
         if: inputs.workspace-sources-sha256 != ''
@@ -593,13 +699,13 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ inputs.cross-build-shard-count }}
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
-          TINT_CI_HOST_COMPILER_BUNDLE_SHA256: ${{ needs.cross-prebuild.outputs.host-compiler-bundle-sha256 }}
-          TINT_CI_HOST_STAGE1_SHA256: ${{ needs.cross-prebuild.outputs.host-stage1-sha256 }}
-          TINT_CI_HOST_JS_LOWER_SHA256: ${{ needs.cross-prebuild.outputs.host-js-lower-sha256 }}
-          TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256: ${{ needs.cross-prebuild.outputs.fixture-cache-bundle-sha256 }}
+          TINT_CI_HOST_COMPILER_BUNDLE_NAME: ${{ inputs.cross-host-compiler-artifact != '' && 'native-compiler' || 'host-compiler' }}
+          TINT_CI_HOST_COMPILER_BUNDLE_SHA256: ${{ inputs.cross-host-compiler-artifact != '' && inputs.cross-host-compiler-bundle-sha256 || needs.cross-host-bootstrap.outputs.host-compiler-bundle-sha256 }}
+          TINT_CI_HOST_STAGE1_SHA256: ${{ inputs.cross-host-compiler-artifact != '' && inputs.cross-host-stage1-sha256 || needs.cross-host-bootstrap.outputs.host-stage1-sha256 }}
+          TINT_CI_HOST_JS_LOWER_SHA256: ${{ inputs.cross-host-compiler-artifact != '' && inputs.cross-host-js-lower-sha256 || needs.cross-host-bootstrap.outputs.host-js-lower-sha256 }}
           TINT_CI_CROSS_SHARD_DIR: ${{ runner.temp }}/tint-cross-shard
       - name: Save cross-build shard cache
-        if: inputs.workspace-sources-sha256 != '' && steps.cross-shard-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.workspace-sources-sha256 != '' && steps.cross-shard-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -652,13 +758,14 @@ jobs:
           path: ${{ runner.temp }}/tint-bundles
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-native-compiler
+          name: ${{ inputs.prebuilt-compiler-artifact || format('{0}-native-compiler', inputs.id) }}
           path: ${{ runner.temp }}/tint-bundles
       - if: inputs.native-prebuild-runner != '' || inputs.cross-compile-runner != ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-fixture-cache
-          path: ${{ runner.temp }}/tint-bundles
+          pattern: ${{ inputs.id }}-fixture-cache-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/tint-bundles/fixture-cache-shards
       - if: inputs.cross-compile-runner != ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -677,7 +784,8 @@ jobs:
           TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256: ${{ needs.bootstrap.outputs.native-compiler-bundle-sha256 }}
           TINT_CI_STAGE1_SHA256: ${{ needs.bootstrap.outputs.stage1-sha256 }}
           TINT_CI_JS_LOWER_SHA256: ${{ needs.bootstrap.outputs.js-lower-sha256 }}
-          TINT_CI_FIXTURE_CACHE_BUNDLE_SHA256: ${{ inputs.cross-compile-runner != '' && needs.cross-prebuild.outputs.fixture-cache-bundle-sha256 || needs.native-prebuild.outputs.fixture-cache-bundle-sha256 }}
+          TINT_CI_FIXTURE_CACHE_SHARD_COUNT: ${{ (inputs.native-prebuild-runner != '' || inputs.cross-compile-runner != '') && inputs.prebuild-shard-count || '' }}
+          TINT_CI_CROSS_SHARD_COUNT: ${{ inputs.cross-compile-runner != '' && inputs.cross-build-shard-count || '' }}
           TINT_CI_RUN_COMBINED_TEST262: ${{ inputs.cross-compile-runner != '' && matrix.shard == 1 && '1' || '0' }}
           TINT_CI_RUN_HOST_TESTS: ${{ inputs.run-portable-tests && '0' || '1' }}
       - name: Restore pinned Node source archive
@@ -737,7 +845,7 @@ jobs:
           path: ${{ runner.temp }}/tint-bundles
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.id }}-native-compiler
+          name: ${{ inputs.prebuilt-compiler-artifact || format('{0}-native-compiler', inputs.id) }}
           path: ${{ runner.temp }}/tint-bundles
       - run: tools/gate/ci.sh test262
         env:
@@ -755,13 +863,22 @@ jobs:
           name: ${{ inputs.id }}-test262
 
   # One status for the target: every job above passed, with zero unattested skips.
-  # When inputs.full is false (ordinary pull_request without ci:full), portable
-  # tests are still enforced when run-portable-tests is true while the full
-  # 3-platform native/fixpoint/test262 gate defers to GitHub's Merge Queue
-  # (merge_group).
+  # When inputs.full is false, portable tests are still enforced when
+  # run-portable-tests is true while native/fixpoint/test262 are skipped.
   result:
     if: always()
-    needs: [bootstrap, tint-tests, node-oracles, native-prebuild, cross-prebuild, cross-build, native, test262]
+    needs:
+      [
+        bootstrap,
+        tint-tests,
+        node-oracles,
+        native-prebuild,
+        cross-host-bootstrap,
+        cross-prebuild,
+        cross-build,
+        native,
+        test262,
+      ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -771,6 +888,8 @@ jobs:
           NATIVE_PREBUILD_ENABLED: ${{ inputs.native-prebuild-runner != '' && inputs.cross-compile-runner == '' }}
           NATIVE_PREBUILD_RESULT: ${{ needs.native-prebuild.result }}
           CROSS_COMPILE_ENABLED: ${{ inputs.cross-compile-runner != '' }}
+          CROSS_HOST_BOOTSTRAP_ENABLED: ${{ inputs.cross-compile-runner != '' && inputs.cross-host-compiler-artifact == '' }}
+          CROSS_HOST_BOOTSTRAP_RESULT: ${{ needs.cross-host-bootstrap.result }}
           CROSS_PREBUILD_RESULT: ${{ needs.cross-prebuild.result }}
           CROSS_BUILD_RESULT: ${{ needs.cross-build.result }}
           PORTABLE_TESTS_ENABLED: ${{ inputs.run-portable-tests }}
@@ -782,9 +901,10 @@ jobs:
           COMPILER_CACHE_HIT: ${{ needs.bootstrap.outputs.cache-hit }}
         run: |
           if [ "$WARM_CACHE_ONLY" = true ]; then
-            echo "warm-cache-only bootstrap=$BOOTSTRAP_RESULT native-prebuild=$NATIVE_PREBUILD_RESULT cross-prebuild=$CROSS_PREBUILD_RESULT tint-tests=$TINT_TESTS_RESULT (portable=$PORTABLE_TESTS_ENABLED cross=$CROSS_COMPILE_ENABLED)"
+            echo "warm-cache-only bootstrap=$BOOTSTRAP_RESULT native-prebuild=$NATIVE_PREBUILD_RESULT cross-host-bootstrap=$CROSS_HOST_BOOTSTRAP_RESULT cross-prebuild=$CROSS_PREBUILD_RESULT tint-tests=$TINT_TESTS_RESULT (portable=$PORTABLE_TESTS_ENABLED cross=$CROSS_COMPILE_ENABLED)"
             test "$BOOTSTRAP_RESULT" = success
             if [ "$NATIVE_PREBUILD_ENABLED" = true ]; then test "$NATIVE_PREBUILD_RESULT" = success; else test "$NATIVE_PREBUILD_RESULT" = skipped; fi
+            if [ "$CROSS_HOST_BOOTSTRAP_ENABLED" = true ]; then test "$CROSS_HOST_BOOTSTRAP_RESULT" = success; else test "$CROSS_HOST_BOOTSTRAP_RESULT" = skipped; fi
             if [ "$CROSS_COMPILE_ENABLED" = true ]; then test "$CROSS_PREBUILD_RESULT" = success; else test "$CROSS_PREBUILD_RESULT" = skipped; fi
             if [ "$PORTABLE_TESTS_ENABLED" = true ]; then test "$TINT_TESTS_RESULT" = success; else test "$TINT_TESTS_RESULT" = skipped; fi
             exit 0
@@ -802,10 +922,11 @@ jobs:
             echo "Deferred full native/fixpoint/test262 gate to GitHub Merge Queue (merge_group); add label ci:full to run full gate on pull_request."
             exit 0
           fi
-          echo "bootstrap=$BOOTSTRAP_RESULT native=$NATIVE_RESULT test262=$TEST262_RESULT cross-prebuild=$CROSS_PREBUILD_RESULT cross-build=$CROSS_BUILD_RESULT (cross=$CROSS_COMPILE_ENABLED cache-hit=$COMPILER_CACHE_HIT) tint-tests=$TINT_TESTS_RESULT node-oracles=$NODE_ORACLES_RESULT native-prebuild=$NATIVE_PREBUILD_RESULT"
+          echo "bootstrap=$BOOTSTRAP_RESULT native=$NATIVE_RESULT test262=$TEST262_RESULT cross-host-bootstrap=$CROSS_HOST_BOOTSTRAP_RESULT cross-prebuild=$CROSS_PREBUILD_RESULT cross-build=$CROSS_BUILD_RESULT (cross=$CROSS_COMPILE_ENABLED cache-hit=$COMPILER_CACHE_HIT) tint-tests=$TINT_TESTS_RESULT node-oracles=$NODE_ORACLES_RESULT native-prebuild=$NATIVE_PREBUILD_RESULT"
           test "$BOOTSTRAP_RESULT" = success
           test "$NATIVE_RESULT" = success
           if [ "$NATIVE_PREBUILD_ENABLED" = true ]; then test "$NATIVE_PREBUILD_RESULT" = success; else test "$NATIVE_PREBUILD_RESULT" = skipped; fi
+          if [ "$CROSS_HOST_BOOTSTRAP_ENABLED" = true ]; then test "$CROSS_HOST_BOOTSTRAP_RESULT" = success; else test "$CROSS_HOST_BOOTSTRAP_RESULT" = skipped; fi
           if [ "$CROSS_COMPILE_ENABLED" = true ]; then
             test "$CROSS_PREBUILD_RESULT" = success
             test "$CROSS_BUILD_RESULT" = success
