@@ -1,5 +1,4 @@
-import { createSourceTextView } from "@tint/source/text";
-import { parseDynamicFunction, parseScript } from "@tint/typescript/syntax";
+import { parseDynamicFunction } from "@tint/typescript/syntax";
 import {
   createGlobalEnvironment,
   type GlobalEnvironment,
@@ -60,14 +59,13 @@ import {
   type OrdinaryObject,
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
-import { lowerScript } from "./lowering/index.ts";
 import {
   createDirectEvaluator,
   createIndirectEvaluator,
-  createScriptEvaluator,
+  createPreparedScriptRunner,
+  type PreparedScript,
   type ScriptEvaluationContext,
   type ScriptEvaluationHost,
-  type ScriptEvaluator,
 } from "./script-evaluation.ts";
 
 type VmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -83,6 +81,7 @@ interface ScriptSource {
   readonly cachedDataProvided: boolean;
   readonly produceCachedData: boolean;
   readonly sourceMapURL: string | undefined;
+  readonly prepared?: PreparedScript;
 }
 function extractSourceMapURL(code: string): string | undefined {
   let result: string | undefined;
@@ -312,7 +311,7 @@ export function createNodeVm(
   if (existing !== undefined) return existing;
   const { realm, global } = current;
   const hooks = global.hooks;
-  const contexts = new Map<VmObject, ScriptEvaluator>();
+  const contexts = new Map<VmObject, ScriptEvaluationContext>();
   const scripts = new Map<VmObject, ScriptSource>();
   const bare = createSymbolValue("vm_context_no_contextify");
   const mainLoaderSymbol = createSymbolValue(
@@ -322,7 +321,7 @@ export function createNodeVm(
   const policyMainLoader: VmImportPolicy = { mode: "main-loader" };
   const policyMissingFlag: VmImportPolicy = { mode: "missing-flag" };
   const baseMainLoader = realm.moduleLoader;
-  const runCurrent = createScriptEvaluator(current, host);
+  const runner = createPreparedScriptRunner(host);
 
   function vmPolicyOf(referrer: ModuleReferrer): VmImportPolicy | undefined {
     if (referrer.kind !== "script") return undefined;
@@ -597,40 +596,33 @@ export function createNodeVm(
   }
   function prepare(code: unknown, options: unknown): ScriptSource {
     const source = sourceFor(stringValueOrThrow(code, hooks, realm), options);
-    const parsed = parseScript(createSourceTextView(source.code));
-    if (!parsed.ok)
-      return syntax(
-        source,
-        parsed.error.message,
-        parsed.error.position.line,
-        parsed.error.position.column,
-      );
-    const lowered = lowerScript(parsed.value, source.code, {
-      runtimeCompiled: true,
-    });
-    if (!lowered.ok && lowered.error.code === "EARLY_ERROR") {
-      const location = createSourceTextView(source.code).positionAt(
-        lowered.error.start,
-      );
-      return syntax(
-        source,
-        lowered.error.message,
-        location.ok ? location.value.line : 1,
-        location.ok ? location.value.column : 1,
-      );
-    }
-    return source;
+    const prepared = runner.prepare(source.code);
+    if (!prepared.ok)
+      return syntax(source, prepared.message, prepared.line, prepared.column);
+    return {
+      code: source.code,
+      filename: source.filename,
+      lineOffset: source.lineOffset,
+      columnOffset: source.columnOffset,
+      importPolicy: source.importPolicy,
+      cachedDataProvided: source.cachedDataProvided,
+      produceCachedData: source.produceCachedData,
+      sourceMapURL: source.sourceMapURL,
+      prepared: prepared.value,
+    };
   }
   function execute(
     source: ScriptSource,
-    evaluate: ScriptEvaluator,
+    targetContext: ScriptEvaluationContext,
     options: unknown,
   ): unknown {
     const display = option(options, "displayErrors");
     if (display !== undefined && typeof display !== "boolean")
       return invalid("options.displayErrors", "of type boolean");
+    const prepared = source.prepared;
+    if (prepared === undefined) throw "VM_PREPARED_SCRIPT_INVARIANT";
     try {
-      return evaluate(source.code, source.importPolicy);
+      return runner.run(prepared, targetContext, source.importPolicy);
     } catch (cause) {
       if (display !== false) {
         const object = viewObjectValue(cause, global.object);
@@ -725,10 +717,13 @@ export function createNodeVm(
       dispatchVmImport(policy, referrer, request, hostDefined, payload);
     };
     const publicContext = sandbox ?? object;
-    contexts.set(publicContext, createScriptEvaluator(child, host));
+    contexts.set(publicContext, child);
     return publicContext;
   }
-  function evaluator(value: unknown, name: string): ScriptEvaluator {
+  function targetContext(
+    value: unknown,
+    name: string,
+  ): ScriptEvaluationContext {
     return (
       contexts.get(objectArg(value, name)) ?? invalid(name, "a vm.Context")
     );
@@ -852,19 +847,19 @@ export function createNodeVm(
     hooks,
   );
   bind(prototype, "runInThisContext", 0, (receiver, args) =>
-    execute(scriptOf(receiver), runCurrent, args[0]),
+    execute(scriptOf(receiver), current, args[0]),
   );
   bind(prototype, "runInContext", 1, (receiver, args) =>
     execute(
       scriptOf(receiver),
-      evaluator(args[0], "contextifiedObject"),
+      targetContext(args[0], "contextifiedObject"),
       args[1],
     ),
   );
   bind(prototype, "runInNewContext", 0, (receiver, args) =>
     execute(
       scriptOf(receiver),
-      evaluator(context(args[0], args[1], "contextName"), "contextObject"),
+      targetContext(context(args[0], args[1], "contextName"), "contextObject"),
       args[1],
     ),
   );
@@ -1001,19 +996,19 @@ export function createNodeVm(
     contexts.has(objectArg(args[0], "object")),
   );
   bind(exports, "runInThisContext", 1, (_receiver, args) =>
-    execute(prepare(args[0], args[1]), runCurrent, args[1]),
+    execute(prepare(args[0], args[1]), current, args[1]),
   );
   bind(exports, "runInContext", 2, (_receiver, args) =>
     execute(
       prepare(args[0], args[2]),
-      evaluator(args[1], "contextifiedObject"),
+      targetContext(args[1], "contextifiedObject"),
       args[2],
     ),
   );
   bind(exports, "runInNewContext", 1, (_receiver, args) =>
     execute(
       prepare(args[0], args[2]),
-      evaluator(context(args[1], args[2], "contextName"), "contextObject"),
+      targetContext(context(args[1], args[2], "contextName"), "contextObject"),
       args[2],
     ),
   );
@@ -1030,10 +1025,10 @@ export function createNodeVm(
       else parameters.push(entry);
     });
     const parsingContext = option(options, "parsingContext");
-    const evaluate =
+    const evalContext =
       parsingContext === undefined
-        ? runCurrent
-        : evaluator(parsingContext, "options.parsingContext");
+        ? current
+        : targetContext(parsingContext, "options.parsingContext");
     const extensions: VmObject[] = [];
     arrayEntries(
       option(options, "contextExtensions"),
@@ -1050,8 +1045,14 @@ export function createNodeVm(
       "function anonymous",
       "function",
     );
+    const evalPrepared = (wrapped: string): unknown => {
+      const prepared = runner.prepare(wrapped);
+      if (!prepared.ok)
+        return syntax(source, prepared.message, prepared.line, prepared.column);
+      return runner.run(prepared.value, evalContext, source.importPolicy);
+    };
     if (extensions.length === 0) {
-      const fn = evaluate(expression, source.importPolicy);
+      const fn = evalPrepared(expression);
       const fnObject = viewObjectValue(fn, global.object);
       if (fnObject !== undefined)
         attachCachedDataProperties(
@@ -1067,9 +1068,8 @@ export function createNodeVm(
       prefix += "with($vmExtensions[" + String(index) + "]){";
       suffix = "}" + suffix;
     }
-    const factory = evaluate(
+    const factory = evalPrepared(
       prefix + "return " + expression + ";" + suffix,
-      source.importPolicy,
     );
     // Supply the extension objects as arguments rather than installing
     // temporary properties on a public realm or copying their values.

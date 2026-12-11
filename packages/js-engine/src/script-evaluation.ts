@@ -6,7 +6,10 @@ import {
   type Expression,
   type DynamicFunctionSyntax,
 } from "@tint/typescript/syntax";
-import { collectScriptDeclarations } from "@tint/typescript/binding";
+import {
+  collectScriptDeclarations,
+  type ScriptDeclarations,
+} from "@tint/typescript/binding";
 import {
   admitGlobalDeclarations,
   type GlobalEnvironment,
@@ -272,6 +275,249 @@ export function createDynamicFunctionBodyCompiler(
 export const maxCachedEvalSources = 256;
 export const maxCachedEvalSourceLength = 2048;
 export const maxCachedEvalLiterals = 64;
+/** Prepared VM script cache bounds. VM scripts are reusable across contexts in
+ * the same host domain and may be larger than typical eval strings. */
+export const maxCachedPreparedScriptSources = 256;
+export const maxCachedPreparedScriptSourceLength = 8192;
+export const maxCachedPreparedScriptLiterals = 128;
+
+export type PreparedScript =
+  | { readonly kind: "literal"; readonly value: unknown }
+  | { readonly kind: "regexp"; readonly literal: RegExpLiteral }
+  | { readonly kind: "unsupported" }
+  | {
+      readonly kind: "lowered";
+      readonly source: string;
+      readonly lowered: Module;
+      readonly declarations: ScriptDeclarations;
+    }
+  | {
+      readonly kind: "compiled";
+      readonly address: number;
+      readonly literals: readonly string[] | undefined;
+      readonly declarations: ScriptDeclarations;
+    };
+
+export type PrepareScriptResult =
+  | { readonly ok: true; readonly value: PreparedScript }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly line: number;
+      readonly column: number;
+    };
+
+export interface PreparedScriptRunner {
+  readonly prepare: (source: string) => PrepareScriptResult;
+  readonly run: (
+    prepared: PreparedScript,
+    context: ScriptEvaluationContext,
+    hostDefined?: unknown,
+  ) => unknown;
+}
+
+/** Shared prepared-script runner for host APIs (such as `node:vm`) that
+ * compile a Script once and execute it across one or more contexts within the
+ * same fixed host domain. GlobalDeclarationInstantiation still runs against
+ * each target context's global environment on every execution. */
+export function createPreparedScriptRunner(
+  host: ScriptEvaluationHost,
+): PreparedScriptRunner {
+  const domain = host.domain();
+  const cache = new Map<string, PreparedScript>();
+
+  function ensureDomain(realm: ErrorRealm): void {
+    if (
+      !Number.isSafeInteger(domain) ||
+      domain <= 0 ||
+      host.domain() !== domain ||
+      host.storage.domain !== domain
+    )
+      rejectUnsupportedExecution(realm);
+  }
+  function fault(realm: ErrorRealm, reason: ScriptEvaluationFault): never {
+    host.fault(reason);
+    return rejectUnsupportedExecution(realm);
+  }
+  function cached(source: string): PreparedScript | undefined {
+    if (source.length > maxCachedPreparedScriptSourceLength) return undefined;
+    const entry = cache.get(source);
+    if (entry === undefined) return undefined;
+    cache.delete(source);
+    cache.set(source, entry);
+    return entry;
+  }
+  function retain(source: string, entry: PreparedScript): void {
+    if (source.length > maxCachedPreparedScriptSourceLength) return;
+    if (
+      entry.kind === "compiled" &&
+      entry.literals !== undefined &&
+      entry.literals.length > maxCachedPreparedScriptLiterals
+    )
+      return;
+    cache.delete(source);
+    cache.set(source, entry);
+    while (cache.size > maxCachedPreparedScriptSources) {
+      let oldest: string | undefined;
+      for (const [candidate, unused] of cache) {
+        if (unused === undefined) throw "PREPARED_SCRIPT_CACHE_INVARIANT";
+        oldest = candidate;
+        break;
+      }
+      if (oldest === undefined) throw "PREPARED_SCRIPT_CACHE_INVARIANT";
+      cache.delete(oldest);
+    }
+  }
+  function invokeCompiled(
+    context: ScriptEvaluationContext,
+    address: number,
+    literals: readonly string[] | undefined,
+    hostDefined: unknown,
+  ): unknown {
+    const realm = context.realm;
+    ensureDomain(realm);
+    const record = createScriptRecord(realm, hostDefined, literals);
+    const frame: ScriptEntryFrame = {
+      $imports: host.table(),
+      $argument0: context.global,
+      $argument1: record,
+    };
+    const outer = realm.agent.activeContext;
+    let raw: unknown;
+    try {
+      raw = host.invoke(address, frame);
+    } catch {
+      return fault(realm, "invoke-threw");
+    }
+    if (realm.agent.activeContext !== outer)
+      return fault(realm, "context-leak");
+    const done = host.completion(raw);
+    if (done === undefined) return fault(realm, "completion-view");
+    if (done.error === "none") return done.value;
+    if (done.error === "throw") throw done.value;
+    if (done.error === "unsupported") return rejectUnsupportedExecution(realm);
+    return fault(realm, "completion-kind");
+  }
+  function prepare(source: string): PrepareScriptResult {
+    const existing = cached(source);
+    if (existing !== undefined) return { ok: true, value: existing };
+    const parsed = parseScript(createSourceTextView(source));
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        message: parsed.error.message,
+        line: parsed.error.position.line,
+        column: parsed.error.position.column,
+      };
+    }
+    const literal = solePrimitiveLiteral(parsed.value);
+    if (literal !== undefined) {
+      const entry: PreparedScript = { kind: "literal", value: literal.value };
+      retain(source, entry);
+      return { ok: true, value: entry };
+    }
+    const regexp = soleRegExpLiteral(parsed.value);
+    if (regexp !== undefined) {
+      const entry: PreparedScript = { kind: "regexp", literal: regexp };
+      retain(source, entry);
+      return { ok: true, value: entry };
+    }
+    const lowered = lowerScript(parsed.value, source, {
+      runtimeCompiled: true,
+    });
+    if (!lowered.ok) {
+      if (lowered.error.code === "EARLY_ERROR") {
+        const location = createSourceTextView(source).positionAt(
+          lowered.error.start,
+        );
+        return {
+          ok: false,
+          message: lowered.error.message,
+          line: location.ok ? location.value.line : 1,
+          column: location.ok ? location.value.column : 1,
+        };
+      }
+      return { ok: true, value: { kind: "unsupported" } };
+    }
+    return {
+      ok: true,
+      value: {
+        kind: "lowered",
+        source,
+        lowered: lowered.value,
+        declarations: collectScriptDeclarations(parsed.value),
+      },
+    };
+  }
+  function run(
+    prepared: PreparedScript,
+    context: ScriptEvaluationContext,
+    hostDefined?: unknown,
+  ): unknown {
+    const realm = context.realm;
+    if (realm.unsupported) return rejectUnsupportedExecution(realm);
+    ensureDomain(realm);
+    if (prepared.kind === "unsupported")
+      return rejectUnsupportedExecution(realm);
+    if (prepared.kind === "literal") return prepared.value;
+    if (prepared.kind === "regexp")
+      return evaluateRegExpLiteral(context, prepared.literal);
+    throwIfRuntimeError(
+      realm,
+      admitGlobalDeclarations<ScriptPropertyKey, unknown>(
+        context.global,
+        prepared.declarations,
+      ),
+    );
+    if (prepared.kind === "compiled") {
+      return invokeCompiled(
+        context,
+        prepared.address,
+        prepared.literals,
+        hostDefined,
+      );
+    }
+    const source = prepared.source;
+    const declarations = prepared.declarations;
+    const lowered = prepared.lowered;
+    const existing = cached(source);
+    if (existing !== undefined && existing.kind === "compiled") {
+      return invokeCompiled(
+        context,
+        existing.address,
+        existing.literals,
+        hostDefined,
+      );
+    }
+    let compiled: ScriptEntryCompilation;
+    try {
+      compiled = host.compile(lowered, "script");
+    } catch (error) {
+      const guard = realm.agent.stackGuard;
+      if (guard !== undefined && guard.isOverflow(error))
+        throw createRuntimeError(realm, "range");
+      if (isEngineAbort(realm, error)) return rejectUnsupportedExecution(realm);
+      return fault(realm, "compile-threw");
+    }
+    if (!compiled.ok) return rejectUnsupportedExecution(realm);
+    ensureDomain(realm);
+    if (compiled.reusable === true) {
+      retain(source, {
+        kind: "compiled",
+        address: compiled.address,
+        literals: compiled.literals,
+        declarations,
+      });
+    }
+    return invokeCompiled(
+      context,
+      compiled.address,
+      compiled.literals,
+      hostDefined,
+    );
+  }
+  return { prepare, run };
+}
 interface CachedEvalSource {
   readonly address: number;
   readonly literals: readonly string[] | undefined;

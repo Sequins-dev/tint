@@ -1414,3 +1414,49 @@ test("createScriptEvaluator attaches optional hostDefined metadata to the Script
   assert.equal(f.frames.length, 2);
   assert.equal(f.frames[1]?.$argument1.hostDefined, undefined);
 });
+
+test("createPreparedScriptRunner compiles once and reuses across contexts while checking declarations", () => {
+  const a = fixture("script", undefined, true),
+    b = fixture("script", undefined, true);
+  const compiled: Module[] = [];
+  const host: ScriptEvaluationHost = {
+    ...a.host,
+    compile: (module) => {
+      compiled.push(module);
+      return { ok: true, address: 4096, reusable: true };
+    },
+  };
+  const runner = evaluation.createPreparedScriptRunner(host);
+  const first = runner.prepare("let x = 1; x + 1");
+  assert.equal(first.ok, true);
+  const policyA = { mode: "missing" };
+  const policyB = { mode: "main-loader" };
+  assert.equal(
+    runner.run(first.value, { realm: a.realm, global: a.global }, policyA),
+    42,
+  );
+  // Second prepare + run on another context reuses the cached compiled entry.
+  const second = runner.prepare("let x = 1; x + 1");
+  assert.equal(second.ok, true);
+  assert.equal(second.value.kind, "compiled");
+  assert.equal(
+    runner.run(second.value, { realm: b.realm, global: b.global }, policyB),
+    42,
+  );
+  assert.equal(compiled.length, 1);
+  assert.equal(a.frames.length, 2);
+  assert.equal(a.frames[0]?.$argument1.realm, a.realm);
+  assert.equal(a.frames[0]?.$argument1.hostDefined, policyA);
+  assert.equal(a.frames[1]?.$argument1.realm, b.realm);
+  assert.equal(a.frames[1]?.$argument1.hostDefined, policyB);
+  // GlobalDeclarationInstantiation still runs on cache hits.
+  records.createMutableBinding(a.global.lexical, "x", false);
+  const dup = caught(() =>
+    runner.run(second.value, { realm: a.realm, global: a.global }, policyA),
+  );
+  assert.equal(
+    runtime.viewObjectValue(dup, a.object)?.prototype,
+    a.realm.prototypes.get("syntax"),
+  );
+  assert.equal(a.frames.length, 2);
+});
