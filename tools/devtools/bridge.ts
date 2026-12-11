@@ -154,6 +154,7 @@ export class Bridge implements BridgeContext {
   private readonly consoleHistory: ConsoleEntry[] = [];
   private readonly lineBuffers = new Map<string, string>();
   private lastThreadId: number | undefined;
+  private pendingStop: DapStoppedEvent | undefined;
   private readonly pendingStops: DapStoppedEvent[] = [];
   private internalDepth = 0;
   private exitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -529,7 +530,11 @@ export class Bridge implements BridgeContext {
       return;
     }
     this.targetState = "paused";
+    this.pendingStop = stopped;
     void this.exclusive(async () => {
+      if (this.pendingStop !== stopped) return;
+      this.pendingStop = undefined;
+      if (!this.isLive()) return;
       if (await this.handleStop(stopped, true)) {
         await this.resumeInternally(
           stopped.threadId ?? (await this.threadId()),
@@ -599,6 +604,7 @@ export class Bridge implements BridgeContext {
     const wasUserPaused = this.pause !== undefined;
     this.targetState = "running";
     this.pause = undefined;
+    this.pendingStop = undefined;
     if (wasUserPaused) void this.emit("Debugger.resumed", {});
   }
 
@@ -611,6 +617,7 @@ export class Bridge implements BridgeContext {
     const wasPaused = this.pause !== undefined;
     this.targetState = "exited";
     this.pause = undefined;
+    this.pendingStop = undefined;
     for (const waiter of this.internalWaiters.splice(0)) waiter("exited");
     for (const [category] of this.lineBuffers) this.flushLine(category, true);
     if (wasPaused) await this.emit("Debugger.resumed", {});
@@ -900,6 +907,7 @@ export class Bridge implements BridgeContext {
       };
       const onStopped = (): void => {
         sawStop = true;
+        if (verifyTimer !== undefined) finish();
       };
       const onContinued = (): void => {
         if (settled) return;
@@ -946,6 +954,7 @@ export class Bridge implements BridgeContext {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (!this.isLive()) return true;
       this.pendingStops.length = 0;
+      this.pendingStop = undefined;
       this.targetState = "running";
       try {
         // LLDB's own Process::Resume() timeout is 10 s; wait longer so
@@ -957,6 +966,10 @@ export class Bridge implements BridgeContext {
       } catch (error) {
         lastError = error;
         if (!this.isLive()) return true;
+        if (this.pendingStop !== undefined) {
+          this.log("resume: " + String(error));
+          return true;
+        }
         const inspect = this.backend.inspectableStop;
         let stillStopped = true;
         if (inspect !== undefined) {
@@ -998,6 +1011,8 @@ export class Bridge implements BridgeContext {
       let interrupted: DapStoppedEvent | undefined;
       this.internalDepth++;
       try {
+        const pending = this.pendingStop;
+        this.pendingStop = undefined;
         if (
           this.targetState === "running" ||
           (verify !== undefined && !(await verify()))
@@ -1009,6 +1024,12 @@ export class Bridge implements BridgeContext {
           if (verify !== undefined) this.pendingStops.length = 0;
           const stopped = await this.pauseInternally(threadId, verify);
           await this.handleStop(stopped, false);
+        } else if (pending !== undefined) {
+          // An external stop arrived while another exclusive task was
+          // finishing and was queued behind this internal operation.
+          // Handle it now before `body` changes stop-handler state (e.g.
+          // stopSampling), and preserve it as a user pause if unhandled.
+          if (!(await this.handleStop(pending, false))) interrupted = pending;
         }
         const operation: InternalOperation = {
           threadId,
@@ -1270,6 +1291,7 @@ export class Bridge implements BridgeContext {
       const threadId = this.pause.threadId;
       this.targetState = "running";
       this.pause = undefined;
+      this.pendingStop = undefined;
       await this.backend.dap.request(command, {
         threadId,
         granularity: "line",
