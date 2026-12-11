@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "./events.ts";
-import { Duplex, type Completion } from "./stream.ts";
+import { Duplex, Readable, type Completion } from "./stream.ts";
 import {
   createServer as tcpServer,
   connect as tcpConnect,
@@ -45,6 +45,39 @@ export const constants = Object.freeze({
   HTTP_STATUS_NOT_FOUND: 404,
   HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
 });
+const nghttp2ErrorNames: readonly string[] = [
+  "NGHTTP2_NO_ERROR",
+  "NGHTTP2_PROTOCOL_ERROR",
+  "NGHTTP2_INTERNAL_ERROR",
+  "NGHTTP2_FLOW_CONTROL_ERROR",
+  "NGHTTP2_SETTINGS_TIMEOUT",
+  "NGHTTP2_STREAM_CLOSED",
+  "NGHTTP2_FRAME_SIZE_ERROR",
+  "NGHTTP2_REFUSED_STREAM",
+  "NGHTTP2_CANCEL",
+  "NGHTTP2_COMPRESSION_ERROR",
+  "NGHTTP2_CONNECT_ERROR",
+  "NGHTTP2_ENHANCE_YOUR_CALM",
+  "NGHTTP2_INADEQUATE_SECURITY",
+  "NGHTTP2_HTTP_1_1_REQUIRED",
+];
+function nghttp2ErrorName(code: number): string {
+  return nghttp2ErrorNames[code] ?? String(code);
+}
+function http2Error<Failure extends Error>(
+  error: Failure,
+  code: string,
+): Failure & { code: string } {
+  return Object.assign(error, { code });
+}
+class SessionProtocolError extends Error {
+  readonly nghttp2Code: number;
+  constructor(message: string, nghttp2Code: number) {
+    super(message);
+    this.nghttp2Code = nghttp2Code;
+  }
+}
+
 const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const maxFrame = 16384;
 const initialWindow = 65535;
@@ -134,7 +167,9 @@ function outgoing(headers: OutgoingHttpHeaders, trailers = false): Field[] {
         Array.isArray(value)
       )
         throw codedError(
-          new TypeError("Invalid pseudo-header " + name),
+          new TypeError(
+            '"' + name + '" is an invalid pseudoheader or is used incorrectly',
+          ),
           "ERR_HTTP2_INVALID_PSEUDOHEADER",
         );
       pseudo.add(name);
@@ -308,10 +343,12 @@ export function getUnpackedSettings(
 type Listener = (...args: unknown[]) => void;
 export interface SessionOptions extends ConnectionOptions {
   settings?: Settings;
+  maxOutstandingPings?: number;
   createConnection?: (authority: URL, options: SessionOptions) => Socket;
 }
 export interface ServerOptions extends TLSOptions {
   settings?: Settings;
+  maxOutstandingPings?: number;
   allowHTTP1?: boolean;
 }
 interface PendingWrite {
@@ -333,6 +370,9 @@ export class Http2Stream extends Duplex {
   #credit = 0;
   #write: PendingWrite | undefined;
   _sendWindow: number;
+  _onTrailers:
+    ((headers: IncomingHttpHeaders, raw: string[]) => void) | undefined =
+    undefined;
   constructor(session: Http2Session, id: number, server: boolean) {
     super({ allowHalfOpen: true });
     this.session = session;
@@ -362,13 +402,16 @@ export class Http2Stream extends Duplex {
   ): void {
     if (!this.#server || this.headersSent)
       throw codedError(
-        new Error("Response headers already sent"),
+        new Error("Response has already been initiated."),
         "ERR_HTTP2_HEADERS_SENT",
       );
     const fields = { ...headers, ":status": headers[":status"] ?? 200 };
     const status = Number(fields[":status"]);
     if (!Number.isInteger(status) || status < 200 || status > 599)
-      throw new RangeError("Invalid HTTP/2 status");
+      throw http2Error(
+        new RangeError("Invalid status code: " + String(fields[":status"])),
+        "ERR_HTTP2_STATUS_INVALID",
+      );
     this._headers(
       fields,
       options.endStream === true || status === 204 || status === 304,
@@ -376,16 +419,24 @@ export class Http2Stream extends Duplex {
     if (this.#localClosed) this.end();
   }
   additionalHeaders(headers: OutgoingHttpHeaders): void {
+    if (!this.#server || this.headersSent)
+      throw codedError(
+        new Error("Response has already been initiated."),
+        "ERR_HTTP2_HEADERS_SENT",
+      );
     const status = Number(headers[":status"]);
     if (
-      !this.#server ||
-      this.headersSent ||
       !Number.isInteger(status) ||
       status < 100 ||
       status > 199 ||
       status === 101
     )
-      throw new Error("Invalid informational HTTP/2 headers");
+      throw http2Error(
+        new RangeError(
+          "Invalid informational status code: " + String(headers[":status"]),
+        ),
+        "ERR_HTTP2_INVALID_INFO_STATUS",
+      );
     this.session._headerFrame(this.id, outgoing(headers), false);
   }
   _headers(headers: OutgoingHttpHeaders, end: boolean): void {
@@ -396,7 +447,28 @@ export class Http2Stream extends Duplex {
   _receiveHeaders(fields: Field[], flags: number): void {
     const first = !this.#receivedHeaders;
     const kind = !first ? "trailers" : this.#server ? "request" : "response";
-    const headers = incoming(fields, kind);
+    let headers: IncomingHttpHeaders;
+    try {
+      headers = incoming(fields, kind);
+    } catch {
+      // RFC 9113 §8.1.1: malformed headers are stream errors, not session errors.
+      this.session._send(
+        3,
+        0,
+        this.id,
+        payload(constants.NGHTTP2_PROTOCOL_ERROR),
+      );
+      this._reset(constants.NGHTTP2_PROTOCOL_ERROR);
+      return;
+    }
+    this._deliverHeaders(headers, fields, flags, first);
+  }
+  _deliverHeaders(
+    headers: IncomingHttpHeaders,
+    fields: Field[],
+    flags: number,
+    first: boolean,
+  ): void {
     if (
       first &&
       !this.#server &&
@@ -407,11 +479,13 @@ export class Http2Stream extends Duplex {
       return;
     }
     this.#receivedHeaders = true;
-    if (!first) this.emit("trailers", headers, flags, fields.flat());
-    else if (this.#server)
-      this.session._incoming(this, headers, flags, fields.flat());
-    else this.emit("response", headers, flags, fields.flat());
-    if ((flags & 1) !== 0) this._receiveEnd();
+    const raw = fields.flat();
+    if (!first) {
+      this._onTrailers?.(headers, raw);
+      this.emit("trailers", headers, flags, raw);
+    } else if (this.#server) this.session._incoming(this, headers, flags, raw);
+    else this.emit("response", headers, flags, raw);
+    if ((flags & 1) !== 0 && !this.destroyed) this._receiveEnd();
   }
   _receiveData(data: Buffer, wireBytes: number): void {
     if (!this.#receivedHeaders || this.#remoteClosed)
@@ -532,7 +606,7 @@ export class Http2Stream extends Duplex {
     if (code !== 0 && code !== constants.NGHTTP2_CANCEL)
       this.destroy(
         codedError(
-          new Error("HTTP/2 stream reset with code " + code),
+          new Error("Stream closed with error code " + nghttp2ErrorName(code)),
           "ERR_HTTP2_STREAM_ERROR",
         ),
       );
@@ -581,21 +655,23 @@ export class Http2Session extends EventEmitter {
   #shutdownStarted = false;
   #localSettings: Settings;
   #remoteSettings = getDefaultSettings();
-  #ping: {
+  readonly #maxOutstandingPings: number;
+  readonly #pings: Array<{
     data: Buffer;
     start: number;
     done: (error: Error | null, duration: number, data: Buffer) => void;
-  } | null = null;
+  }> = [];
   constructor(
     socket: Socket,
     authority: URL | null,
-    options: { settings?: Settings },
+    options: { settings?: Settings; maxOutstandingPings?: number },
   ) {
     super();
     this.socket = socket;
     this.#authority = authority;
     this.type = authority === null ? 0 : 1;
     this.#connecting = authority !== null;
+    this.#maxOutstandingPings = options.maxOutstandingPings ?? 10;
     this.#localSettings = { ...getDefaultSettings(), ...options.settings };
     if (authority !== null) this.#localSettings.enablePush = false;
     this.#decoder = new HpackDecoder(this.#localSettings.headerTableSize);
@@ -778,6 +854,14 @@ export class Http2Session extends EventEmitter {
     this.#sendWindow -= size;
     return size;
   }
+  _onStream:
+    | ((
+        stream: Http2Stream,
+        headers: IncomingHttpHeaders,
+        flags: number,
+        raw: string[],
+      ) => void)
+    | undefined = undefined;
   _incoming(
     stream: Http2Stream,
     headers: IncomingHttpHeaders,
@@ -785,6 +869,7 @@ export class Http2Session extends EventEmitter {
     raw: string[],
   ): void {
     this.emit("stream", stream, headers, flags, raw);
+    this._onStream?.(stream, headers, flags, raw);
   }
   _retire(stream: Http2Stream, reset: boolean, code: number): void {
     if (reset) this._send(3, 0, stream.id, payload(code));
@@ -819,16 +904,32 @@ export class Http2Session extends EventEmitter {
       | ((err: Error | null, duration: number, bytes: Buffer) => void),
     callback?: (err: Error | null, duration: number, bytes: Buffer) => void,
   ): boolean {
-    const bytes =
-      typeof payloadOrCallback === "function"
-        ? Buffer.alloc(8)
-        : Buffer.from(payloadOrCallback);
-    const done =
-      typeof payloadOrCallback === "function" ? payloadOrCallback : callback;
-    if (bytes.length !== 8 || done === undefined)
-      throw new TypeError("Invalid HTTP/2 ping");
-    if (this.#closed || this.#destroyed || this.#ping !== null) return false;
-    this.#ping = { data: bytes, start: Date.now(), done };
+    const hasPayload = typeof payloadOrCallback !== "function";
+    const bytes = hasPayload ? Buffer.from(payloadOrCallback) : Buffer.alloc(8);
+    const done = hasPayload ? callback : payloadOrCallback;
+    if (typeof done !== "function")
+      throw codedError(
+        new TypeError('The "callback" argument must be of type function'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    if (bytes.length !== 8)
+      throw http2Error(
+        new RangeError("HTTP2 ping payload must be 8 bytes"),
+        "ERR_HTTP2_PING_LENGTH",
+      );
+    if (
+      this.#closed ||
+      this.#destroyed ||
+      this.#pings.length >= this.#maxOutstandingPings
+    ) {
+      const error = http2Error(
+        new Error("The pending ping was canceled"),
+        "ERR_HTTP2_PING_CANCEL",
+      );
+      queueMicrotask(() => done(error, 0, empty));
+      return false;
+    }
+    this.#pings.push({ data: bytes, start: Date.now(), done });
     this._send(6, 0, 0, bytes);
     return true;
   }
@@ -860,9 +961,14 @@ export class Http2Session extends EventEmitter {
     for (const stream of this.#streams.values())
       stream._reset(constants.NGHTTP2_CANCEL);
     this.#streams.clear();
-    const ping = this.#ping;
-    this.#ping = null;
-    ping?.done(error ?? new Error("HTTP/2 session closed"), 0, ping.data);
+    const pings = this.#pings.splice(0);
+    const pingError =
+      error ??
+      http2Error(
+        new Error("The pending ping was canceled"),
+        "ERR_HTTP2_PING_CANCEL",
+      );
+    for (const ping of pings) ping.done(pingError, 0, ping.data);
     if (error !== undefined) this.emit("error", error);
     if (this.#connecting || code === 0) this.socket.destroy();
     else this.socket.end(frame(7, 0, 0, payload(this.#last, code)));
@@ -1014,7 +1120,10 @@ export class Http2Session extends EventEmitter {
             ((head[start + 1] ?? 0) << 8) |
             (head[start + 2] ?? 0);
           if (length > maxFrameSize)
-            throw new Error("HTTP/2 frame exceeds maximum size");
+            throw new SessionProtocolError(
+              "HTTP/2 frame exceeds maximum size",
+              constants.NGHTTP2_FRAME_SIZE_ERROR,
+            );
           if (this.#bufferedBytes < 9 + length) return;
           type = head[start + 3] ?? 0;
           flags = head[start + 4] ?? 0;
@@ -1035,7 +1144,10 @@ export class Http2Session extends EventEmitter {
             (this.#peekByte(1) << 8) |
             this.#peekByte(2);
           if (length > maxFrameSize)
-            throw new Error("HTTP/2 frame exceeds maximum size");
+            throw new SessionProtocolError(
+              "HTTP/2 frame exceeds maximum size",
+              constants.NGHTTP2_FRAME_SIZE_ERROR,
+            );
           if (this.#bufferedBytes < 9 + length) return;
           type = this.#peekByte(3);
           flags = this.#peekByte(4);
@@ -1056,12 +1168,16 @@ export class Http2Session extends EventEmitter {
         this.#frame(type, flags, id, data);
       }
     } catch (error) {
+      const ngCode =
+        error instanceof SessionProtocolError
+          ? error.nghttp2Code
+          : constants.NGHTTP2_PROTOCOL_ERROR;
       this.destroy(
         codedError(
           new Error(error instanceof Error ? error.message : String(error)),
           "ERR_HTTP2_ERROR",
         ),
-        constants.NGHTTP2_PROTOCOL_ERROR,
+        ngCode,
       );
     }
   }
@@ -1153,13 +1269,13 @@ export class Http2Session extends EventEmitter {
         this._send(6, 1, 0, data);
         this.emit("ping", data);
       } else {
-        const ping = this.#ping;
-        if (
-          ping !== null &&
-          data.every((byte, index) => byte === ping.data[index])
-        ) {
-          this.#ping = null;
-          ping.done(null, Date.now() - ping.start, data);
+        const index = this.#pings.findIndex((entry) =>
+          entry.data.every((byte, i) => byte === data[i]),
+        );
+        if (index !== -1) {
+          const [ping] = this.#pings.splice(index, 1);
+          if (ping !== undefined)
+            ping.done(null, Date.now() - ping.start, data);
         }
       }
     } else if (type === 7) {
@@ -1168,6 +1284,16 @@ export class Http2Session extends EventEmitter {
       const code = readU32BE(data, 4);
       this.#closed = true;
       this.emit("goaway", code, last, data.subarray(8));
+      if (code !== constants.NGHTTP2_NO_ERROR) {
+        this.destroy(
+          http2Error(
+            new Error("Session closed with error code " + code),
+            "ERR_HTTP2_SESSION_ERROR",
+          ),
+          0,
+        );
+        return;
+      }
       for (const item of this.#streams.values())
         if (this.#authority !== null && item.id > last)
           item._reset(constants.NGHTTP2_REFUSED_STREAM);
@@ -1186,7 +1312,15 @@ export class Http2Session extends EventEmitter {
     const block = this.#header;
     if (block === null) throw new Error("HTTP/2 header block invariant");
     this.#header = null;
-    const fields = this.#decoder.decode(Buffer.concat(block.fragments));
+    let fields: Field[];
+    try {
+      fields = this.#decoder.decode(Buffer.concat(block.fragments));
+    } catch (error) {
+      throw new SessionProtocolError(
+        error instanceof Error ? error.message : String(error),
+        constants.NGHTTP2_COMPRESSION_ERROR,
+      );
+    }
     let stream = this.#streams.get(block.id);
     if (stream === undefined) {
       if (
@@ -1204,17 +1338,307 @@ export class Http2Session extends EventEmitter {
         this._send(3, 0, block.id, payload(constants.NGHTTP2_REFUSED_STREAM));
         return;
       }
+      // RFC 9113 §8.1.1: malformed request headers reset only this stream
+      // without creating/emitting a server stream or terminating the session.
+      let headers: IncomingHttpHeaders;
+      try {
+        headers = incoming(fields, "request");
+      } catch {
+        this._send(3, 0, block.id, payload(constants.NGHTTP2_PROTOCOL_ERROR));
+        return;
+      }
       stream = new Http2Stream(this, block.id, true);
       this.#streams.set(block.id, stream);
+      stream._deliverHeaders(headers, fields, block.flags, true);
+      return;
     }
     stream._receiveHeaders(fields, block.flags);
   }
 }
+
+export class Http2ServerRequest extends Readable<Buffer> {
+  readonly stream: Http2Stream;
+  readonly headers: IncomingHttpHeaders;
+  readonly rawHeaders: string[];
+  trailers: IncomingHttpHeaders = Object.create(null);
+  rawTrailers: string[] = [];
+  readonly httpVersion = "2.0";
+  readonly httpVersionMajor = 2;
+  readonly httpVersionMinor = 0;
+  url: string;
+  complete = false;
+  aborted = false;
+  constructor(
+    stream: Http2Stream,
+    headers: IncomingHttpHeaders,
+    rawHeaders: string[] = [],
+  ) {
+    super();
+    this.stream = stream;
+    this.headers = headers;
+    this.rawHeaders = rawHeaders;
+    this.url = typeof headers[":path"] === "string" ? headers[":path"] : "";
+    stream.on("data", (chunk: unknown) => {
+      if (chunk instanceof Uint8Array) {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        if (!this.push(buf)) stream.pause();
+      }
+    });
+    stream.on("end", () => {
+      this.complete = true;
+      this.push(null);
+    });
+    stream._onTrailers = (trailers, raw) => {
+      this.trailers = trailers;
+      this.rawTrailers = raw;
+    };
+    stream.on("aborted", () => {
+      this.aborted = true;
+      this.emit("aborted");
+    });
+    stream.on("error", (error: unknown) => {
+      if (this.listenerCount("error") > 0)
+        this.destroy(error instanceof Error ? error : new Error(String(error)));
+      else this.destroy();
+    });
+    stream.on("close", () => {
+      if (!this.complete) this.aborted = true;
+      if (!this.destroyed) this.destroy();
+    });
+  }
+  get method(): string {
+    return typeof this.headers[":method"] === "string"
+      ? this.headers[":method"]
+      : "";
+  }
+  get authority(): string {
+    const value = this.headers[":authority"] ?? this.headers["host"];
+    return typeof value === "string" ? value : "";
+  }
+  get scheme(): string {
+    return typeof this.headers[":scheme"] === "string"
+      ? this.headers[":scheme"]
+      : "";
+  }
+  get socket(): Socket {
+    return this.stream.session.socket;
+  }
+  get connection(): Socket {
+    return this.stream.session.socket;
+  }
+  override _read(_size: number): void {
+    if (!this.stream.destroyed) this.stream.resume();
+  }
+  override _destroy(error: Error | null, done: Completion): void {
+    if (!this.stream.destroyed && error !== null) this.stream.destroy(error);
+    done(error);
+  }
+}
+
+export class Http2ServerResponse extends EventEmitter {
+  readonly stream: Http2Stream;
+  statusCode = 200;
+  statusMessage = "";
+  readonly #headers = new Map<string, HeaderValue>();
+  readonly #head: boolean;
+  #writableEnded = false;
+  #writableFinished = false;
+  constructor(stream: Http2Stream, head = false) {
+    super();
+    this.stream = stream;
+    this.#head = head;
+    stream.on("finish", () => {
+      this.#writableFinished = true;
+      this.emit("finish");
+    });
+    stream.on("close", () => {
+      this.emit("close");
+    });
+    stream.on("drain", () => {
+      this.emit("drain");
+    });
+    stream.on("error", (error: unknown) => {
+      if (this.listenerCount("error") > 0) this.emit("error", error);
+    });
+  }
+  get headersSent(): boolean {
+    return this.stream.headersSent;
+  }
+  get socket(): Socket {
+    return this.stream.session.socket;
+  }
+  get connection(): Socket {
+    return this.stream.session.socket;
+  }
+  get finished(): boolean {
+    return this.#writableFinished;
+  }
+  get writableEnded(): boolean {
+    return this.#writableEnded;
+  }
+  get writableFinished(): boolean {
+    return this.#writableFinished;
+  }
+  #assertHeadersNotSent(): void {
+    if (this.headersSent)
+      throw codedError(
+        new Error("Response has already been initiated."),
+        "ERR_HTTP2_HEADERS_SENT",
+      );
+  }
+  setHeader(name: string, value: HeaderValue): this {
+    this.#assertHeadersNotSent();
+    const lower = name.toLowerCase();
+    validateHeaderName(lower);
+    if (Array.isArray(value)) {
+      for (const item of value) validateHeaderValue(lower, item);
+    } else validateHeaderValue(lower, value);
+    this.#headers.set(lower, value);
+    return this;
+  }
+  getHeader(name: string): HeaderValue | undefined {
+    return this.#headers.get(name.toLowerCase());
+  }
+  getHeaders(): Record<string, HeaderValue> {
+    const out: Record<string, HeaderValue> = Object.create(null);
+    for (const [key, value] of this.#headers) out[key] = value;
+    return out;
+  }
+  getHeaderNames(): string[] {
+    return Array.from(this.#headers.keys());
+  }
+  hasHeader(name: string): boolean {
+    return this.#headers.has(name.toLowerCase());
+  }
+  removeHeader(name: string): void {
+    this.#assertHeadersNotSent();
+    this.#headers.delete(name.toLowerCase());
+  }
+  #noBody(): boolean {
+    return this.#head || this.statusCode === 204 || this.statusCode === 304;
+  }
+  #sendHeaders(endStream: boolean): void {
+    const out: Record<string, HeaderValue | undefined> = {
+      ":status": this.statusCode,
+    };
+    for (const [key, value] of this.#headers) out[key] = value;
+    this.stream.respond(out, { endStream: endStream || this.#noBody() });
+  }
+  writeHead(
+    statusCode: number,
+    statusMessageOrHeaders?: string | OutgoingHttpHeaders,
+    headers?: OutgoingHttpHeaders,
+  ): this {
+    this.#assertHeadersNotSent();
+    this.statusCode = statusCode;
+    let map: OutgoingHttpHeaders | undefined;
+    if (typeof statusMessageOrHeaders === "string") {
+      this.statusMessage = statusMessageOrHeaders;
+      map = headers;
+    } else map = statusMessageOrHeaders;
+    if (map !== undefined) {
+      for (const key of Object.keys(map)) {
+        const value = map[key];
+        if (value !== undefined) this.setHeader(key, value);
+      }
+    }
+    this.#sendHeaders(false);
+    return this;
+  }
+  write(
+    chunk: string | Uint8Array,
+    encodingOrCallback?: string | Completion,
+    callback?: Completion,
+  ): boolean {
+    const encoding =
+      typeof encodingOrCallback === "string" ? encodingOrCallback : "utf8";
+    const done =
+      typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
+    if (!this.headersSent) this.#sendHeaders(false);
+    if (this.#noBody()) {
+      if (done !== undefined) queueMicrotask(() => done());
+      return true;
+    }
+    const data =
+      typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    return this.stream.write(data, done);
+  }
+  end(
+    dataOrCallback?: string | Uint8Array | Completion,
+    encodingOrCallback?: string | Completion,
+    callback?: Completion,
+  ): this {
+    let data: string | Uint8Array | undefined;
+    let encoding = "utf8";
+    let done: Completion | undefined;
+    if (typeof dataOrCallback === "function") done = dataOrCallback;
+    else {
+      data = dataOrCallback;
+      if (typeof encodingOrCallback === "function") done = encodingOrCallback;
+      else {
+        if (typeof encodingOrCallback === "string")
+          encoding = encodingOrCallback;
+        done = callback;
+      }
+    }
+    if (this.#writableEnded) {
+      if (done !== undefined) queueMicrotask(() => done());
+      return this;
+    }
+    this.#writableEnded = true;
+    const payloadData =
+      data === undefined
+        ? undefined
+        : typeof data === "string"
+          ? Buffer.from(data, encoding)
+          : data;
+    if (!this.headersSent) {
+      if (
+        payloadData === undefined ||
+        payloadData.length === 0 ||
+        this.#noBody()
+      ) {
+        this.#sendHeaders(true);
+        if (done !== undefined) {
+          if (this.#writableFinished) queueMicrotask(() => done());
+          else this.once("finish", () => done());
+        }
+        return this;
+      }
+      this.#sendHeaders(false);
+    }
+    if (this.#noBody()) {
+      if (done !== undefined) queueMicrotask(() => done());
+      return this;
+    }
+    if (payloadData !== undefined && payloadData.length > 0)
+      this.stream.end(payloadData, done);
+    else this.stream.end(done);
+    return this;
+  }
+}
+
+export type RequestListener = (
+  request: Http2ServerRequest,
+  response: Http2ServerResponse,
+) => void;
+
 function attach(
   server: NetServer,
   secure: boolean,
   options: ServerOptions,
+  onRequestHandler?: RequestListener,
 ): NetServer {
+  if (onRequestHandler !== undefined)
+    server.on("request", (req: unknown, res: unknown) => {
+      if (
+        req instanceof Http2ServerRequest &&
+        res instanceof Http2ServerResponse
+      )
+        onRequestHandler(req, res);
+    });
   server.on(secure ? "secureConnection" : "connection", (input: unknown) => {
     if (!(input instanceof Socket))
       throw new TypeError("Expected HTTP/2 transport socket");
@@ -1227,9 +1651,17 @@ function attach(
       return;
     }
     const session = new Http2Session(socket, null, options);
-    session.on("stream", (...args) => {
-      server.emit("stream", ...args);
-    });
+    session._onStream = (stream, headers, flags, raw) => {
+      server.emit("stream", stream, headers, flags, raw);
+      if (server.listenerCount("request") > 0) {
+        const request = new Http2ServerRequest(stream, headers, raw);
+        const response = new Http2ServerResponse(
+          stream,
+          request.method === "HEAD",
+        );
+        server.emit("request", request, response);
+      }
+    };
     session.on("error", (error) => {
       server.emit("sessionError", error, session);
     });
@@ -1237,16 +1669,27 @@ function attach(
   });
   return server;
 }
-export function createServer(options: ServerOptions = {}): NetServer {
-  return attach(tcpServer(), false, options);
+export function createServer(
+  options?: ServerOptions | RequestListener,
+  onRequestHandler?: RequestListener,
+): NetServer {
+  const opts = typeof options === "function" ? {} : (options ?? {});
+  const handler = typeof options === "function" ? options : onRequestHandler;
+  return attach(tcpServer(), false, opts, handler);
 }
-export function createSecureServer(options: ServerOptions = {}): NetServer {
-  if (options.allowHTTP1 === true)
+export function createSecureServer(
+  options: ServerOptions | RequestListener = {},
+  onRequestHandler?: RequestListener,
+): NetServer {
+  const opts = typeof options === "function" ? {} : options;
+  const handler = typeof options === "function" ? options : onRequestHandler;
+  if (opts.allowHTTP1 === true)
     throw new Error("HTTP/1 fallback on HTTP/2 servers is unsupported");
   return attach(
-    tlsServer({ ...options, ALPNProtocols: ["h2"] }),
+    tlsServer({ ...opts, ALPNProtocols: ["h2"] }),
     true,
-    options,
+    opts,
+    handler,
   );
 }
 export function connect(
@@ -1281,4 +1724,6 @@ export default {
   createSecureServer,
   Http2Session,
   Http2Stream,
+  Http2ServerRequest,
+  Http2ServerResponse,
 };

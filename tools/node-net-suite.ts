@@ -1697,13 +1697,32 @@ export async function run(): Promise<number> {
 `;
 
 export const m4p4Http2Source = `
-import http2, { connect, createServer, createSecureServer } from "node:http2";
+import http2, {
+  connect,
+  constants,
+  createServer,
+  createSecureServer,
+  Http2ServerRequest,
+  Http2ServerResponse,
+} from "node:http2";
 import { once } from "node:events";
+import { connect as netConnect, createServer as netCreateServer } from "node:net";
+import { Buffer } from "node:buffer";
+
 export async function run(): Promise<number> {
   if (http2.connect !== connect) return 1;
-  if (!(await roundtrip(false))) return 2;
-  return (await roundtrip(true)) ? 42 : 3;
+  if (http2.Http2ServerRequest !== Http2ServerRequest) return 2;
+  if (http2.Http2ServerResponse !== Http2ServerResponse) return 3;
+  if (!(await roundtrip(false))) return 4;
+  if (!(await roundtrip(true))) return 5;
+  if (!(await compatRoundtrip(false))) return 6;
+  if (!(await compatRoundtrip(true))) return 7;
+  if (!(await malformedHeaderIsolationServer())) return 8;
+  if (!(await malformedHeaderIsolationClient())) return 9;
+  if (!(await errorMappingAndPings())) return 10;
+  return 42;
 }
+
 async function roundtrip(secure: boolean): Promise<boolean> {
   const key: string = ${pem("server-key")};
   const cert: string = ${pem("server")};
@@ -1733,6 +1752,405 @@ async function roundtrip(secure: boolean): Promise<boolean> {
   server.close();
   await stopped;
   return results.every(Boolean);
+}
+
+async function compatRoundtrip(secure: boolean): Promise<boolean> {
+  const key: string = ${pem("server-key")};
+  const cert: string = ${pem("server")};
+  const ca: string = ${pem("ca")};
+  let metaOk = true;
+  const handler = (req, res) => {
+    if (
+      !(req instanceof Http2ServerRequest) ||
+      !(res instanceof Http2ServerResponse) ||
+      req.httpVersion !== "2.0" ||
+      !req.stream ||
+      !res.stream ||
+      !Array.isArray(req.rawHeaders) ||
+      req.rawHeaders.length === 0 ||
+      req.scheme !== (secure ? "https" : "http") ||
+      typeof req.authority !== "string" ||
+      req.authority.length === 0
+    ) {
+      metaOk = false;
+    }
+    if (req.url === "/compat") {
+      if (res.headersSent) metaOk = false;
+      res.setHeader("X-Temp", "drop");
+      if (res.getHeader("x-temp") !== "drop" || res.getHeaders()["x-temp"] !== "drop") {
+        metaOk = false;
+      }
+      res.removeHeader("X-Temp");
+      if (res.getHeader("x-temp") !== undefined) metaOk = false;
+      res.setHeader("X-Custom", "yes");
+      res.writeHead(201, { "x-extra": "ok" });
+      if (!res.headersSent) metaOk = false;
+      res.write("hello ");
+      res.end("compat");
+      return;
+    }
+    if (req.url === "/echo") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk.toString(); });
+      req.on("end", () => {
+        res.statusCode = 202;
+        res.setHeader("x-method", req.method);
+        res.end("echo:" + body);
+      });
+      return;
+    }
+    if (req.url === "/head") {
+      res.writeHead(200, { "x-head": "1" });
+      res.end();
+      return;
+    }
+    if (req.url === "/204") {
+      res.writeHead(204, { "x-empty": "1" });
+      res.end();
+      return;
+    }
+    res.end("fallback");
+  };
+  const server = secure
+    ? createSecureServer({ key, cert }, handler)
+    : createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const endpoint = (secure ? "https" : "http") + "://127.0.0.1:" + server.address().port;
+  const session = connect(endpoint, secure ? { ca, servername: "localhost" } : {});
+
+  async function reqResp(headers, bodyToSend?: string) {
+    const s = session.request(headers);
+    if (bodyToSend !== undefined) s.end(bodyToSend);
+    const [respHeaders] = await once(s, "response");
+    let body = "";
+    for await (const chunk of s) body += chunk.toString();
+    return { headers: respHeaders, body };
+  }
+
+  const r1 = await reqResp({ ":path": "/compat" });
+  const r2 = await reqResp({ ":method": "POST", ":path": "/echo" }, "payload");
+  const r3 = await reqResp({ ":method": "HEAD", ":path": "/head" });
+  const r4 = await reqResp({ ":path": "/204" });
+
+  const closed = once(session, "close");
+  session.close();
+  await closed;
+  const stopped = once(server, "close");
+  server.close();
+  await stopped;
+
+  return (
+    metaOk &&
+    r1.headers[":status"] === 201 &&
+    r1.headers["x-custom"] === "yes" &&
+    r1.headers["x-extra"] === "ok" &&
+    r1.body === "hello compat" &&
+    r2.headers[":status"] === 202 &&
+    r2.headers["x-method"] === "POST" &&
+    r2.body === "echo:payload" &&
+    r3.headers[":status"] === 200 &&
+    r3.headers["x-head"] === "1" &&
+    r3.body === "" &&
+    r4.headers[":status"] === 204 &&
+    r4.headers["x-empty"] === "1" &&
+    r4.body === ""
+  );
+}
+
+function writeU32BE(out: Uint8Array, offset: number, value: number): void {
+  out[offset] = (value >>> 24) & 0xff;
+  out[offset + 1] = (value >>> 16) & 0xff;
+  out[offset + 2] = (value >>> 8) & 0xff;
+  out[offset + 3] = value & 0xff;
+}
+
+function readU32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) * 16777216 +
+      (((bytes[offset + 1] ?? 0) << 16) |
+        ((bytes[offset + 2] ?? 0) << 8) |
+        (bytes[offset + 3] ?? 0))) >>>
+    0
+  );
+}
+
+function rawFrame(type: number, flags: number, id: number, data: Buffer): Buffer {
+  const out = Buffer.alloc(9 + data.length);
+  out[0] = (data.length >>> 16) & 0xff;
+  out[1] = (data.length >>> 8) & 0xff;
+  out[2] = data.length & 0xff;
+  out[3] = type;
+  out[4] = flags;
+  writeU32BE(out, 5, id & 0x7fffffff);
+  data.copy(out, 9);
+  return out;
+}
+
+function rawLit(name: string, val: string): Buffer {
+  const nb = Buffer.from(name);
+  const vb = Buffer.from(val);
+  return Buffer.concat([Buffer.from([0x00, nb.length]), nb, Buffer.from([vb.length]), vb]);
+}
+
+async function malformedHeaderIsolationServer(): Promise<boolean> {
+  let sessionErrors = 0;
+  const paths: string[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url);
+    res.end("ok:" + req.url);
+  });
+  server.on("sessionError", () => { sessionErrors++; });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+
+  const sock = netConnect(server.address().port, "127.0.0.1");
+  await once(sock, "connect");
+  sock.write("PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n");
+  sock.write(rawFrame(4, 0, 0, Buffer.alloc(0)));
+  // Stream 1: malformed uppercase header; Stream 3: valid request.
+  const bad = Buffer.concat([
+    Buffer.from([0x82, 0x86, 0x84]),
+    rawLit(":authority", "localhost"),
+    rawLit("X-Upper", "1"),
+  ]);
+  const good = Buffer.concat([
+    Buffer.from([0x82, 0x86]),
+    rawLit(":path", "/good"),
+    rawLit(":authority", "localhost"),
+  ]);
+  sock.write(rawFrame(1, 0x05, 1, bad));
+  sock.write(rawFrame(1, 0x05, 3, good));
+
+  let rst1 = -1;
+  let stream3Data = "";
+  let stream3Ended = false;
+  let buf = Buffer.alloc(0);
+  const done = new Promise<void>((resolve) => {
+    sock.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 9) {
+        const len = (buf[0] << 16) | (buf[1] << 8) | buf[2];
+        if (buf.length < 9 + len) break;
+        const type = buf[3];
+        const flags = buf[4];
+        const id = readU32BE(buf, 5) & 0x7fffffff;
+        const body = buf.subarray(9, 9 + len);
+        buf = buf.subarray(9 + len);
+        if (type === 3 && id === 1 && body.length === 4) {
+          rst1 = readU32BE(body, 0);
+        } else if (type === 0 && id === 3) {
+          stream3Data += body.toString();
+          if ((flags & 1) !== 0) stream3Ended = true;
+        }
+        if (rst1 !== -1 && stream3Ended) resolve();
+      }
+    });
+  });
+  await done;
+  sock.destroy();
+  const stopped = once(server, "close");
+  server.close();
+  await stopped;
+  return (
+    sessionErrors === 0 &&
+    paths.length === 1 &&
+    paths[0] === "/good" &&
+    rst1 === constants.NGHTTP2_PROTOCOL_ERROR &&
+    stream3Data === "ok:/good"
+  );
+}
+
+async function malformedHeaderIsolationClient(): Promise<boolean> {
+  let serverSock: any = null;
+  const rawServer = netCreateServer((sock) => {
+    serverSock = sock;
+    sock.write(rawFrame(4, 0, 0, Buffer.alloc(0)));
+    let buf = Buffer.alloc(0);
+    let prefaceSkipped = false;
+    sock.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!prefaceSkipped) {
+        if (buf.length < 24) return;
+        buf = buf.subarray(24);
+        prefaceSkipped = true;
+      }
+      while (buf.length >= 9) {
+        const len = (buf[0] << 16) | (buf[1] << 8) | buf[2];
+        if (buf.length < 9 + len) break;
+        const type = buf[3];
+        const flags = buf[4];
+        const id = readU32BE(buf, 5) & 0x7fffffff;
+        buf = buf.subarray(9 + len);
+        if (type === 4 && (flags & 1) === 0) {
+          sock.write(rawFrame(4, 1, 0, Buffer.alloc(0)));
+        } else if (type === 1 && id === 1) {
+          // Malformed response header (uppercase) on stream 1
+          const badResp = Buffer.concat([Buffer.from([0x88]), rawLit("X-Bad", "1")]);
+          sock.write(rawFrame(1, 0x05, 1, badResp));
+        } else if (type === 1 && id === 3) {
+          // Valid response on stream 3
+          sock.write(rawFrame(1, 0x04, 3, Buffer.from([0x88])));
+          sock.write(rawFrame(0, 0x01, 3, Buffer.from("alive")));
+        }
+      }
+    });
+  });
+  rawServer.listen(0, "127.0.0.1");
+  await once(rawServer, "listening");
+
+  let sessionErr = false;
+  const client = connect("http://127.0.0.1:" + rawServer.address().port);
+  client.on("error", () => { sessionErr = true; });
+  await once(client, "connect");
+
+  const s1 = client.request({ ":path": "/bad" });
+  const s3 = client.request({ ":path": "/ok" });
+
+  const s1ErrPromise = once(s1, "error").then(([err]) => err);
+  const s3Promise = (async () => {
+    const [h] = await once(s3, "response");
+    let body = "";
+    for await (const c of s3) body += c.toString();
+    return { status: h[":status"], body };
+  })();
+
+  const [s1Err, s3Res] = await Promise.all([s1ErrPromise, s3Promise]);
+  client.destroy();
+  if (serverSock !== null) serverSock.destroy();
+  const stopped = once(rawServer, "close");
+  rawServer.close();
+  await stopped;
+
+  return (
+    !sessionErr &&
+    s1Err.code === "ERR_HTTP2_STREAM_ERROR" &&
+    s1Err.message === "Stream closed with error code NGHTTP2_PROTOCOL_ERROR" &&
+    s3Res.status === 200 &&
+    s3Res.body === "alive"
+  );
+}
+
+async function errorMappingAndPings(): Promise<boolean> {
+  let serverChecks = true;
+  let serverSession: any = null;
+  const server = createServer();
+  server.on("session", (session) => {
+    serverSession = session;
+  });
+  server.on("stream", (stream, headers) => {
+    const path = headers[":path"];
+    if (path === "/errors") {
+      try {
+        stream.respond({ ":status": 99 });
+        serverChecks = false;
+      } catch (e: any) {
+        if (e.code !== "ERR_HTTP2_STATUS_INVALID") serverChecks = false;
+      }
+      try {
+        stream.additionalHeaders({ ":status": 200 });
+        serverChecks = false;
+      } catch (e: any) {
+        if (e.code !== "ERR_HTTP2_INVALID_INFO_STATUS") serverChecks = false;
+      }
+      try {
+        stream.respond({ ":foo": "bar" });
+        serverChecks = false;
+      } catch (e: any) {
+        if (e.code !== "ERR_HTTP2_INVALID_PSEUDOHEADER") serverChecks = false;
+      }
+      stream.respond({ ":status": 200 });
+      try {
+        stream.respond({ ":status": 200 });
+        serverChecks = false;
+      } catch (e: any) {
+        if (
+          e.code !== "ERR_HTTP2_HEADERS_SENT" ||
+          e.message !== "Response has already been initiated."
+        ) {
+          serverChecks = false;
+        }
+      }
+      stream.end("ok");
+      return;
+    }
+    if (path === "/refuse") {
+      stream.on("error", () => {});
+      stream.close(constants.NGHTTP2_REFUSED_STREAM);
+      return;
+    }
+    if (path === "/goaway") {
+      stream.on("error", () => {});
+      stream.session.goaway(constants.NGHTTP2_ENHANCE_YOUR_CALM);
+      return;
+    }
+    stream.respond({ ":status": 200 });
+    stream.end("ok");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+
+  const client = connect("http://127.0.0.1:" + server.address().port, {
+    maxOutstandingPings: 2,
+  });
+  await once(client, "connect");
+
+  // Ping length error
+  let pingLenOk = false;
+  try {
+    client.ping(Buffer.alloc(4), () => {});
+  } catch (e: any) {
+    pingLenOk = e.code === "ERR_HTTP2_PING_LENGTH";
+  }
+
+  // Two concurrent pings + 3rd rejected when maxOutstandingPings is 2
+  const p1 = new Promise<{ err: any; payload: string }>((resolve) => {
+    const ok = client.ping(Buffer.from("11111111"), (err, _dur, buf) =>
+      resolve({ err, payload: buf ? buf.toString() : "" }),
+    );
+    if (!ok) resolve({ err: new Error("p1 rejected"), payload: "" });
+  });
+  const p2 = new Promise<{ err: any; payload: string }>((resolve) => {
+    const ok = client.ping(Buffer.from("22222222"), (err, _dur, buf) =>
+      resolve({ err, payload: buf ? buf.toString() : "" }),
+    );
+    if (!ok) resolve({ err: new Error("p2 rejected"), payload: "" });
+  });
+  const p3Accepted = client.ping(Buffer.from("33333333"), () => {});
+  const [r1, r2] = await Promise.all([p1, p2]);
+  const pingsOk =
+    r1.err === null &&
+    r1.payload === "11111111" &&
+    r2.err === null &&
+    r2.payload === "22222222" &&
+    p3Accepted === false;
+
+  // Server-side error checks
+  const sErr = client.request({ ":path": "/errors" });
+  await once(sErr, "response");
+  for await (const _ of sErr) {}
+
+  // Stream RST code name
+  const sRefuse = client.request({ ":path": "/refuse" });
+  const [rstErr] = await once(sRefuse, "error");
+  const rstOk =
+    rstErr.code === "ERR_HTTP2_STREAM_ERROR" &&
+    rstErr.message === "Stream closed with error code NGHTTP2_REFUSED_STREAM";
+
+  // Non-zero GOAWAY -> ERR_HTTP2_SESSION_ERROR
+  const sessionErrPromise = once(client, "error").then(([err]) => err);
+  const sGo = client.request({ ":path": "/goaway" });
+  sGo.on("error", () => {});
+  const goawayErr = await sessionErrPromise;
+  const goawayOk = goawayErr.code === "ERR_HTTP2_SESSION_ERROR";
+
+  client.destroy();
+  if (serverSession !== null) serverSession.destroy();
+  const stopped = once(server, "close");
+  server.close();
+  await stopped;
+
+  return serverChecks && pingLenOk && pingsOk && rstOk && goawayOk;
 }
 `;
 
@@ -2786,7 +3204,7 @@ const netCases: readonly {
     specifier: "./m4p4-http2.ts",
     id: "fixture:m4p4-http2",
     text: m4p4Http2Source,
-    deps: nodeBuiltinDeps(["http2", "events"]),
+    deps: nodeBuiltinDeps(["http2", "events", "net", "buffer"]),
   },
   {
     name: "m4p4-http",
