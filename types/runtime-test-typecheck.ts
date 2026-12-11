@@ -1,7 +1,17 @@
-import test, { describe, it, mock, type TestContext } from "node:test";
+import test, {
+  describe,
+  getTestContext,
+  it,
+  mock,
+  type TestContext,
+} from "node:test";
 
 describe("suite", (context) => {
   context.diagnostic(context.name);
+  const current: TestContext | undefined = getTestContext();
+  const currentFromDefault: TestContext | undefined = test.getTestContext();
+  void current;
+  void currentFromDefault;
   it("item", async (t: TestContext) => {
     t.plan(3, { wait: 20 });
     t.before((child) => child.diagnostic("setup"));
