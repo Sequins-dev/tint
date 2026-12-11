@@ -11,6 +11,7 @@
     "src/**/*.ts",
     "../../types/runtime-buffer.d.ts",
     "../../types/tint-tls-callbacks.d.ts",
+    "../../types/tint-sqlite-callbacks.d.ts",
     "../../types/text-encoding.d.ts",
     "../../types/web-events.d.ts",
     "../../types/web-url.d.ts",
