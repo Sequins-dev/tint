@@ -9,9 +9,10 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { platform, tmpdir } from "node:os";
+import { arch, platform, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import process from "node:process";
 
@@ -982,28 +983,771 @@ function selectShardBundles(
   );
 }
 
-function computeBundleCachePath(
-  bundle: BundleSpec,
-  options: RunnerOptions,
+const bundleCoreNativeRuntimeRoots: readonly string[] = [
+  "packages/native-runtime/src/index.ts",
+  "packages/native-runtime/src/allocators/region/index.ts",
+  "packages/native-runtime/src/intrinsics/weak.ts",
+  "packages/native-runtime/src/intrinsics/value-views.ts",
+  "packages/native-runtime/src/intrinsics/native-array-detach.ts",
+  "packages/native-runtime/src/values/dynamic-object.ts",
+  "packages/foundation/src/collections/number-list.ts",
+  "packages/foundation/src/collections/linked-map.ts",
+  "packages/foundation/src/collections/compact-map.ts",
+  "packages/foundation/src/collections/compact-number-map.ts",
+  "packages/foundation/src/collections/number-key-map.ts",
+  "packages/foundation/src/collections/number-number-map.ts",
+  "packages/foundation/src/collections/string-key-map.ts",
+  "packages/foundation/src/collections/string-number-map.ts",
+  "packages/foundation/src/collections/sparse-list.ts",
+  "packages/foundation/src/collections/linked-set.ts",
+  "packages/foundation/src/collections/compact-set.ts",
+  "packages/foundation/src/collections/number-key-set.ts",
+  "packages/native-runtime/src/values/index.ts",
+  "packages/native-runtime/src/values/bigint.ts",
+  "packages/foundation/src/numeric/number-string-cache.ts",
+  "packages/foundation/src/numeric/number-text/index.ts",
+  "packages/foundation/src/binary/sha256-rounds.ts",
+  "packages/foundation/src/collections/indexed-sort.ts",
+  "packages/foundation/src/collections/list-sort.ts",
+  "packages/foundation/src/text/latin1.ts",
+  "packages/foundation/src/text/utf8.ts",
+  "packages/foundation/src/text/text-encoding/index.ts",
+  "packages/native-runtime/src/intrinsics/fs.ts",
+  "packages/native-runtime/src/intrinsics/process.ts",
+  "packages/native-runtime/src/intrinsics/console.ts",
+  "packages/foundation/src/numeric/math.ts",
+  "packages/foundation/src/numeric/number-format.ts",
+  "packages/foundation/src/binary/data-view.ts",
+  "packages/foundation/src/text/string-builtins.ts",
+  "packages/foundation/src/unicode/casing/compact.ts",
+  "packages/foundation/src/unicode/normalization/index.ts",
+  "packages/js-runtime/src/objects/index.ts",
+  "packages/js-runtime/src/modules/index.ts",
+  "packages/js-runtime/src/environments/global/index.ts",
+  "packages/js-runtime/src/environments/records/index.ts",
+  "packages/native-runtime/src/shared-blocks.ts",
+  "packages/native-runtime/src/intrinsics/clock.ts",
+  "packages/platform/src/files/service.ts",
+  "packages/foundation/src/chrono/tzif/index.ts",
+  "packages/native-runtime/src/intrinsics/random.ts",
+  "packages/native-runtime/src/node/event-loop-globals.ts",
+  "packages/native-runtime/src/event-loop-reactor.ts",
+  "packages/native-runtime/src/node/perf-hooks.ts",
+  "packages/native-runtime/src/node/stream-web.ts",
+  "packages/native-runtime/src/node/web-network.ts",
+  "packages/native-runtime/src/node/process-stdio.ts",
+];
+
+const bundleBlockingJobsTriggers: readonly string[] = [
+  "packages/native-runtime/src/node/crypto-streams.ts",
+  "packages/native-runtime/src/node/zlib-public.ts",
+  "packages/native-runtime/src/node/net-host.ts",
+];
+
+const bundleBlockingJobsRoots: readonly string[] = [
+  "packages/native-runtime/src/intrinsics/shared-atomics.ts",
+  "packages/native-runtime/src/node/crypto-host.ts",
+];
+
+const bundleFfiSysvTriggers: readonly string[] = [
+  "packages/native-runtime/src/ffi/unsafe.ts",
+  "packages/native-runtime/src/ffi/index.ts",
+  "packages/native-runtime/src/node/ffi.ts",
+];
+
+const bundleFfiSysvModule = "packages/native-runtime/src/ffi/dynamic-sysv.ts";
+
+const bundleWorkerRoots: readonly string[] = [
+  "packages/native-runtime/src/node/worker-host.ts",
+  "packages/native-runtime/src/worker-lifecycle.ts",
+  "packages/platform/src/workers.ts",
+  "packages/native-runtime/src/node/worker-threads-native.ts",
+];
+
+const bundleResolveSuffixes: readonly string[] = [
+  ".ts",
+  ".mts",
+  ".js",
+  ".mjs",
+  "/index.ts",
+  "/index.mts",
+  "/index.js",
+  "/index.mjs",
+];
+
+function inferTargetOs(target: string | undefined): "darwin" | "linux" {
+  if (target !== undefined) {
+    if (target.startsWith("darwin") || target.startsWith("macos")) {
+      return "darwin";
+    }
+    if (target.startsWith("linux")) return "linux";
+  }
+  return platform() === "darwin" ? "darwin" : "linux";
+}
+
+function inferTargetArch(target: string | undefined): "aarch64" | "x86_64" {
+  if (target !== undefined) {
+    if (target.includes("x86_64") || target.includes("x86-64")) {
+      return "x86_64";
+    }
+    if (target.includes("aarch64") || target.includes("arm64")) {
+      return "aarch64";
+    }
+  }
+  return arch() === "x64" ? "x86_64" : "aarch64";
+}
+
+function normalizeRepoRelativePath(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, "/");
+  return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+}
+
+function isIdentCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 || // _
+    code === 36 // $
+  );
+}
+
+function skipAsciiWhitespace(text: string, pos: number): number {
+  const len = text.length;
+  while (pos < len) {
+    const code = text.charCodeAt(pos);
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
+      pos++;
+    } else {
+      break;
+    }
+  }
+  return pos;
+}
+
+function readQuotedLiteral(
+  text: string,
+  pos: number,
+): { readonly value: string; readonly end: number } | undefined {
+  if (pos >= text.length) return undefined;
+  const quote = text.charCodeAt(pos);
+  if (quote !== 34 && quote !== 39) return undefined; // " or '
+  const close = text.indexOf(quote === 34 ? '"' : "'", pos + 1);
+  if (close < 0) return undefined;
+  const value = text.slice(pos + 1, close);
+  if (value.length === 0 || value.includes("\n") || value.includes("\r")) {
+    return undefined;
+  }
+  return { value, end: close + 1 };
+}
+
+function extractImportSpecifiers(text: string): readonly string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const add = (specifier: string): void => {
+    if (!seen.has(specifier)) {
+      seen.add(specifier);
+      found.push(specifier);
+    }
+  };
+
+  let pos = 0;
+  while (true) {
+    const idx = text.indexOf("from", pos);
+    if (idx < 0) break;
+    pos = idx + 4;
+    if (idx > 0 && isIdentCharCode(text.charCodeAt(idx - 1))) continue;
+    const after = skipAsciiWhitespace(text, pos);
+    const literal = readQuotedLiteral(text, after);
+    if (literal !== undefined) {
+      add(literal.value);
+      pos = literal.end;
+    }
+  }
+
+  pos = 0;
+  while (true) {
+    const idx = text.indexOf("import", pos);
+    if (idx < 0) break;
+    pos = idx + 6;
+    if (idx > 0 && isIdentCharCode(text.charCodeAt(idx - 1))) continue;
+    const after = skipAsciiWhitespace(text, pos);
+    if (after >= text.length) break;
+    const nextCode = text.charCodeAt(after);
+    if (nextCode === 34 || nextCode === 39) {
+      const literal = readQuotedLiteral(text, after);
+      if (literal !== undefined) {
+        add(literal.value);
+        pos = literal.end;
+      }
+    } else if (nextCode === 40) {
+      // '(' -> dynamic import("...")
+      const argStart = skipAsciiWhitespace(text, after + 1);
+      const literal = readQuotedLiteral(text, argStart);
+      if (literal !== undefined) {
+        add(literal.value);
+        pos = literal.end;
+      }
+    }
+  }
+
+  return found;
+}
+
+function resolvePackageExportCondition(node: unknown): string | undefined {
+  if (typeof node === "string") return node;
+  if (node === null || typeof node !== "object" || Array.isArray(node)) {
+    return undefined;
+  }
+  const obj = node as Record<string, unknown>;
+  for (const key of ["tint", "import", "node", "default"]) {
+    const found = resolvePackageExportCondition(obj[key]);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+interface CachedSourceEntry {
+  readonly specifiers: readonly string[];
+  sha256: string | undefined;
+}
+
+export interface BundleDependencyIndex {
+  readonly runtimeRoot: string;
+  readonly targetOs: "darwin" | "linux";
+  readonly targetArch: "aarch64" | "x86_64";
+  readonly fileOverrides: ReadonlyMap<string, string> | undefined;
+  readonly fileCache: Map<string, CachedSourceEntry>;
+  readonly directDepsCache: Map<string, readonly string[]>;
+  readonly packageExportsCache: Map<string, ReadonlyMap<string, string> | null>;
+  readonly dirFilesCache: Map<string, readonly string[]>;
+  readonly nodeBuiltins: ReadonlyMap<string, string>;
+}
+
+function readIndexFile(
+  index: BundleDependencyIndex,
+  relPath: string,
 ): string | undefined {
-  if (options.bundleCacheDir === undefined) return undefined;
+  const normalized = normalizeRepoRelativePath(relPath);
+  const override = index.fileOverrides?.get(normalized);
+  if (override !== undefined) return override;
+  const abs = resolve(index.runtimeRoot, normalized);
+  if (!existsSync(abs)) return undefined;
+  try {
+    if (!statSync(abs).isFile()) return undefined;
+    return readFileSync(abs, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function indexFileExists(
+  index: BundleDependencyIndex,
+  relPath: string,
+): boolean {
+  const normalized = normalizeRepoRelativePath(relPath);
+  if (index.fileOverrides?.has(normalized)) return true;
+  const abs = resolve(index.runtimeRoot, normalized);
+  if (!existsSync(abs)) return false;
+  try {
+    return statSync(abs).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function collectDirectoryFiles(
+  index: BundleDependencyIndex,
+  relDir: string,
+): readonly string[] {
+  const normalized = normalizeRepoRelativePath(relDir);
+  const cached = index.dirFilesCache.get(normalized);
+  if (cached !== undefined) return cached;
+  const found: string[] = [];
+  const absDir = resolve(index.runtimeRoot, normalized);
+  if (existsSync(absDir)) {
+    const stack: string[] = [normalized];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (current === undefined) continue;
+      const currentAbs = resolve(index.runtimeRoot, current);
+      let entries: string[];
+      try {
+        entries = readdirSync(currentAbs);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        if (name === undefined || name.startsWith(".")) continue;
+        const childRel = `${current}/${name}`;
+        const childAbs = resolve(index.runtimeRoot, childRel);
+        try {
+          const st = statSync(childAbs);
+          if (st.isDirectory()) stack.push(childRel);
+          else if (st.isFile()) found.push(childRel);
+        } catch {
+          // Ignore unreadable entries.
+        }
+      }
+    }
+  }
+  found.sort();
+  index.dirFilesCache.set(normalized, found);
+  return found;
+}
+
+function loadNodeBuiltinMap(
+  runtimeRoot: string,
+  targetOs: "darwin" | "linux",
+  fileOverrides?: ReadonlyMap<string, string>,
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  const resolverPath = "packages/source/src/resolver.ts";
+  let text = fileOverrides?.get(resolverPath);
+  if (text === undefined) {
+    const abs = resolve(runtimeRoot, resolverPath);
+    if (existsSync(abs)) {
+      text = readFileSync(abs, "utf8");
+    }
+  }
+  if (text !== undefined) {
+    const entryPattern =
+      /specifier:\s*["'](node:[^"']+)["']\s*,\s*source:\s*["']([^"']+)["']/g;
+    let match: RegExpExecArray | null = entryPattern.exec(text);
+    while (match !== null) {
+      const specifier = match[1];
+      const source = match[2];
+      if (specifier !== undefined && source !== undefined) {
+        map.set(specifier, source);
+      }
+      match = entryPattern.exec(text);
+    }
+  }
+  map.set("node:os", `packages/native-runtime/src/node/os-${targetOs}.ts`);
+  map.set("node:vm", "packages/js-engine/src/node-vm.ts");
+  return map;
+}
+
+export function createBundleDependencyIndex(
+  runtimeRoot: string,
+  target?: string,
+  fileOverrides?: ReadonlyMap<string, string>,
+): BundleDependencyIndex {
+  const targetOs = inferTargetOs(target);
+  const targetArch = inferTargetArch(target);
+  const resolvedRoot = resolve(runtimeRoot);
+  return {
+    runtimeRoot: resolvedRoot,
+    targetOs,
+    targetArch,
+    fileOverrides,
+    fileCache: new Map(),
+    directDepsCache: new Map(),
+    packageExportsCache: new Map(),
+    dirFilesCache: new Map(),
+    nodeBuiltins: loadNodeBuiltinMap(resolvedRoot, targetOs, fileOverrides),
+  };
+}
+
+function loadPackageExports(
+  index: BundleDependencyIndex,
+  pkgName: string,
+): ReadonlyMap<string, string> | null {
+  const cached = index.packageExportsCache.get(pkgName);
+  if (cached !== undefined) return cached;
+  const manifestPath = `packages/${pkgName}/package.json`;
+  const text = readIndexFile(index, manifestPath);
+  if (text === undefined) {
+    index.packageExportsCache.set(pkgName, null);
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const rawExports = parsed["exports"];
+    const map = new Map<string, string>();
+    if (typeof rawExports === "string") {
+      map.set(".", rawExports);
+    } else if (
+      rawExports !== null &&
+      typeof rawExports === "object" &&
+      !Array.isArray(rawExports)
+    ) {
+      for (const [key, value] of Object.entries(
+        rawExports as Record<string, unknown>,
+      )) {
+        const resolved = resolvePackageExportCondition(value);
+        if (resolved !== undefined) map.set(key, resolved);
+      }
+    }
+    index.packageExportsCache.set(pkgName, map);
+    return map;
+  } catch {
+    index.packageExportsCache.set(pkgName, null);
+    return null;
+  }
+}
+
+function resolveCandidateFile(
+  index: BundleDependencyIndex,
+  relCandidate: string,
+): string | undefined {
+  const normalized = normalizeRepoRelativePath(relCandidate);
+  if (normalized.startsWith("..")) return undefined;
+  if (indexFileExists(index, normalized)) return normalized;
+  if (normalized.endsWith(".js")) {
+    const tsPath = normalized.slice(0, normalized.length - 3) + ".ts";
+    if (indexFileExists(index, tsPath)) return tsPath;
+  } else if (normalized.endsWith(".mjs")) {
+    const mtsPath = normalized.slice(0, normalized.length - 4) + ".mts";
+    if (indexFileExists(index, mtsPath)) return mtsPath;
+  }
+  for (const suffix of bundleResolveSuffixes) {
+    const withSuffix = normalized + suffix;
+    if (indexFileExists(index, withSuffix)) return withSuffix;
+  }
+  return undefined;
+}
+
+function getSourceEntry(
+  index: BundleDependencyIndex,
+  relPath: string,
+): CachedSourceEntry | undefined {
+  const normalized = normalizeRepoRelativePath(relPath);
+  const cached = index.fileCache.get(normalized);
+  if (cached !== undefined) return cached;
+  const content = readIndexFile(index, normalized);
+  if (content === undefined) return undefined;
+  const entry: CachedSourceEntry = {
+    specifiers: extractImportSpecifiers(content),
+    sha256: index.fileOverrides !== undefined ? sha256Hex(content) : undefined,
+  };
+  index.fileCache.set(normalized, entry);
+  return entry;
+}
+
+function batchHashFilesOnDisk(
+  runtimeRoot: string,
+  relPaths: readonly string[],
+): Map<string, string> | undefined {
+  if (relPaths.length === 0) return new Map();
+  const cmd = platform() === "darwin" ? "/usr/bin/shasum" : "sha256sum";
+  const baseArgs = platform() === "darwin" ? ["-a", "256", "--"] : ["--"];
+  const resultMap = new Map<string, string>();
+  const chunkSize = 256;
+  for (let start = 0; start < relPaths.length; start += chunkSize) {
+    const chunk = relPaths.slice(start, start + chunkSize);
+    const res = spawnSync(cmd, [...baseArgs, ...chunk], {
+      cwd: runtimeRoot,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (res.status !== 0 || typeof res.stdout !== "string") {
+      return undefined;
+    }
+    for (const line of res.stdout.split("\n")) {
+      if (line.length < 67) continue;
+      const digest = line.slice(0, 64);
+      const filePath = normalizeRepoRelativePath(line.slice(66));
+      resultMap.set(filePath, digest);
+    }
+  }
+  return resultMap;
+}
+
+function ensureFileHashes(
+  index: BundleDependencyIndex,
+  relPaths: readonly string[],
+): void {
+  const missing: string[] = [];
+  for (const relPath of relPaths) {
+    const normalized = normalizeRepoRelativePath(relPath);
+    const entry = getSourceEntry(index, normalized);
+    if (entry !== undefined && entry.sha256 === undefined) {
+      missing.push(normalized);
+    }
+  }
+  if (missing.length === 0) return;
+  const batch =
+    index.fileOverrides === undefined
+      ? batchHashFilesOnDisk(index.runtimeRoot, missing)
+      : undefined;
+  for (const normalized of missing) {
+    const entry = index.fileCache.get(normalized);
+    if (entry === undefined || entry.sha256 !== undefined) continue;
+    const fromBatch = batch?.get(normalized);
+    if (fromBatch !== undefined) {
+      entry.sha256 = fromBatch;
+    } else {
+      const content = readIndexFile(index, normalized);
+      if (content !== undefined) {
+        entry.sha256 = sha256Hex(content);
+      }
+    }
+  }
+}
+
+function resolveDirectDependencies(
+  index: BundleDependencyIndex,
+  relPath: string,
+): readonly string[] {
+  const normalized = normalizeRepoRelativePath(relPath);
+  const cached = index.directDepsCache.get(normalized);
+  if (cached !== undefined) return cached;
+  const entry = getSourceEntry(index, normalized);
+  if (entry === undefined) {
+    index.directDepsCache.set(normalized, []);
+    return [];
+  }
+  const deps: string[] = [];
+  const seen = new Set<string>();
+  const addDep = (dep: string): void => {
+    const clean = normalizeRepoRelativePath(dep);
+    if (!clean.startsWith("..") && !seen.has(clean)) {
+      seen.add(clean);
+      deps.push(clean);
+    }
+  };
+  const importerAbsDir = dirname(resolve(index.runtimeRoot, normalized));
+
+  for (const specifier of entry.specifiers) {
+    if (
+      specifier.startsWith("./") ||
+      specifier.startsWith("../") ||
+      specifier.startsWith("/")
+    ) {
+      const targetAbs = specifier.startsWith("/")
+        ? specifier
+        : resolve(importerAbsDir, specifier);
+      const targetRel = relative(index.runtimeRoot, targetAbs).replace(
+        /\\/g,
+        "/",
+      );
+      const resolved = resolveCandidateFile(index, targetRel);
+      if (resolved !== undefined) addDep(resolved);
+      continue;
+    }
+
+    if (specifier.startsWith("@tint/")) {
+      const rest = specifier.slice("@tint/".length);
+      const slash = rest.indexOf("/");
+      const pkgName = slash < 0 ? rest : rest.slice(0, slash);
+      const subpath = slash < 0 ? "" : rest.slice(slash + 1);
+      if (pkgName.length === 0) continue;
+      const manifestPath = `packages/${pkgName}/package.json`;
+      if (indexFileExists(index, manifestPath)) addDep(manifestPath);
+      const exportsMap = loadPackageExports(index, pkgName);
+      const exportKey = subpath.length === 0 ? "." : `./${subpath}`;
+      const targetRelative = exportsMap?.get(exportKey);
+      let resolved: string | undefined;
+      if (targetRelative !== undefined) {
+        if (
+          targetRelative.startsWith("./dist/") &&
+          targetRelative.endsWith(".js")
+        ) {
+          const stem = targetRelative.slice(
+            "./dist/".length,
+            targetRelative.length - ".js".length,
+          );
+          resolved = resolveCandidateFile(
+            index,
+            `packages/${pkgName}/src/${stem}.ts`,
+          );
+        } else {
+          resolved = resolveCandidateFile(
+            index,
+            normalizeRepoRelativePath(
+              relative(
+                index.runtimeRoot,
+                resolve(
+                  index.runtimeRoot,
+                  `packages/${pkgName}`,
+                  targetRelative,
+                ),
+              ),
+            ),
+          );
+        }
+      }
+      if (resolved !== undefined) {
+        addDep(resolved);
+      } else {
+        // Conservative fallback: hash the entire package src/ if an export
+        // mapping cannot be resolved statically.
+        for (const file of collectDirectoryFiles(
+          index,
+          `packages/${pkgName}/src`,
+        )) {
+          addDep(file);
+        }
+      }
+      continue;
+    }
+
+    if (specifier.startsWith("node:")) {
+      if (specifier === "node:worker_threads") {
+        for (const workerFile of bundleWorkerRoots) {
+          if (indexFileExists(index, workerFile)) addDep(workerFile);
+        }
+        continue;
+      }
+      const builtinSource = index.nodeBuiltins.get(specifier);
+      if (
+        builtinSource !== undefined &&
+        indexFileExists(index, builtinSource)
+      ) {
+        addDep(builtinSource);
+      } else {
+        // Conservative fallback for any unmapped node:* specifier.
+        for (const file of collectDirectoryFiles(
+          index,
+          "packages/native-runtime/src/node",
+        )) {
+          addDep(file);
+        }
+      }
+      continue;
+    }
+
+    if (specifier.startsWith("tint:")) {
+      if (specifier === "tint:ffi") {
+        addDep("packages/native-runtime/src/ffi/index.ts");
+      } else if (specifier === "tint:ffi/unsafe") {
+        addDep("packages/native-runtime/src/ffi/unsafe.ts");
+      } else if (specifier.startsWith("tint:c/")) {
+        const headerName = specifier.slice("tint:c/".length);
+        const nrHeader = `packages/native-runtime/src/c/${headerName}.d.ts`;
+        const platHeader = `packages/platform/src/c/${headerName}.d.ts`;
+        if (indexFileExists(index, nrHeader)) addDep(nrHeader);
+        else if (indexFileExists(index, platHeader)) addDep(platHeader);
+        else {
+          for (const file of collectDirectoryFiles(
+            index,
+            "packages/native-runtime/src/c",
+          )) {
+            addDep(file);
+          }
+          for (const file of collectDirectoryFiles(
+            index,
+            "packages/platform/src/c",
+          )) {
+            addDep(file);
+          }
+        }
+      } else {
+        for (const file of collectDirectoryFiles(
+          index,
+          "packages/native-runtime/src/ffi",
+        )) {
+          addDep(file);
+        }
+      }
+    }
+  }
+
+  index.directDepsCache.set(normalized, deps);
+  return deps;
+}
+
+export function traceBundleSourceFiles(
+  bundleFiles: readonly string[],
+  index: BundleDependencyIndex,
+): string[] {
+  const visited = new Set<string>();
+  const queue: string[] = [];
+  const enqueue = (relPath: string): void => {
+    const clean = normalizeRepoRelativePath(relPath);
+    if (!visited.has(clean) && indexFileExists(index, clean)) {
+      visited.add(clean);
+      queue.push(clean);
+    }
+  };
+
+  for (const file of bundleFiles) enqueue(file);
+  for (const root of bundleCoreNativeRuntimeRoots) enqueue(root);
+  enqueue(`packages/platform/src/${index.targetOs}/fs.ts`);
+  enqueue(`packages/platform/src/${index.targetOs}/reactor.ts`);
+
+  let blockingJobsAdded = false;
+  let ffiSysvAdded = false;
+
+  for (let i = 0; i < queue.length; i++) {
+    const current = queue[i];
+    if (current === undefined) continue;
+    for (const dep of resolveDirectDependencies(index, current)) {
+      enqueue(dep);
+    }
+    if (!blockingJobsAdded && bundleBlockingJobsTriggers.includes(current)) {
+      blockingJobsAdded = true;
+      for (const root of bundleBlockingJobsRoots) enqueue(root);
+    }
+    if (
+      !ffiSysvAdded &&
+      index.targetArch === "x86_64" &&
+      bundleFfiSysvTriggers.includes(current)
+    ) {
+      ffiSysvAdded = true;
+      enqueue(bundleFfiSysvModule);
+    }
+  }
+
+  return [...visited].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export interface BundleCacheDigestOptions {
+  readonly cacheKey: string | undefined;
+  readonly target: string | undefined;
+  readonly optimization: string;
+  readonly managedBytes: number;
+  readonly allocationCapacity: number;
+  readonly rootCapacity: number;
+  readonly stackBytes: number;
+}
+
+export function computeBundleCacheDigest(
+  bundleName: string,
+  bundleFiles: readonly string[],
+  options: BundleCacheDigestOptions,
+  index: BundleDependencyIndex,
+): string {
   const parts: string[] = [
-    "tint-bundle-cache-v1",
+    "tint-bundle-cache-v2",
     options.cacheKey ?? "",
     options.target ?? "",
+    index.targetOs,
+    index.targetArch,
     options.optimization,
     String(options.managedBytes),
     String(options.allocationCapacity),
     String(options.rootCapacity),
     String(options.stackBytes),
-    bundle.name,
+    bundleName,
+    String(bundleFiles.length),
+    ...bundleFiles,
   ];
-  for (const file of bundle.files) {
-    const abs = resolve(options.runtimeRoot, file);
-    const content = readFileSync(abs, "utf8");
-    parts.push(file, String(content.length), sha256Hex(content));
+  const transitiveFiles = traceBundleSourceFiles(bundleFiles, index);
+  ensureFileHashes(index, transitiveFiles);
+  parts.push("deps", String(transitiveFiles.length));
+  for (const file of transitiveFiles) {
+    const entry = getSourceEntry(index, file);
+    if (entry !== undefined && entry.sha256 !== undefined) {
+      parts.push(file, entry.sha256);
+    }
   }
-  const digest = sha256Hex(parts.join("\0"));
+  return sha256Hex(parts.join("\0"));
+}
+
+function computeBundleCachePath(
+  bundle: BundleSpec,
+  options: RunnerOptions,
+  depIndex: BundleDependencyIndex,
+): string | undefined {
+  if (options.bundleCacheDir === undefined) return undefined;
+  const digest = computeBundleCacheDigest(
+    bundle.name,
+    bundle.files,
+    options,
+    depIndex,
+  );
   return join(
     options.bundleCacheDir,
     `${bundle.name}-${digest.slice(0, 24)}.bin`,
@@ -1068,8 +1812,15 @@ async function main(): Promise<void> {
   const compileFailures: FileRunResult[] = [];
 
   try {
+    const depIndex =
+      options.bundleCacheDir === undefined
+        ? undefined
+        : createBundleDependencyIndex(options.runtimeRoot, options.target);
     for (const bundle of bundles) {
-      const cachePath = computeBundleCachePath(bundle, options);
+      const cachePath =
+        depIndex === undefined
+          ? undefined
+          : computeBundleCachePath(bundle, options, depIndex);
       if (cachePath !== undefined) {
         bundleCachePaths.set(bundle.name, cachePath);
         if (existsSync(cachePath)) {
@@ -1460,4 +2211,6 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+if (!isNodeRuntime() || import.meta.main) {
+  void main();
+}

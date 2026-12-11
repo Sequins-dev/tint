@@ -93,7 +93,10 @@ export interface ScriptEvaluationHost {
   readonly completion: (value: unknown) => ScriptCompletionRecord | undefined;
   readonly fault: (reason: ScriptEvaluationFault) => void;
 }
-export type ScriptEvaluator = (source: unknown) => unknown;
+export type ScriptEvaluator = (
+  source: unknown,
+  hostDefined?: unknown,
+) => unknown;
 /** Host Script evaluation: no caller environment, inherited strictness, job
  * checkpoint or code cache. Unsupported execution remains sticky across catches. */
 export function createScriptEvaluator(
@@ -430,7 +433,7 @@ function createEntryEvaluator(
 ): ScriptEvaluator {
   const realm = context.realm,
     runner = createEntryRunner(context, host);
-  return (source: unknown): unknown => {
+  return (source: unknown, hostDefined?: unknown): unknown => {
     if (realm.unsupported || typeof source !== "string")
       return rejectUnsupportedExecution(realm);
     runner.ensureDomain();
@@ -472,7 +475,7 @@ function createEntryEvaluator(
       );
     const done = runner.run(
       lowered.value,
-      undefined,
+      kind === "script" ? hostDefined : undefined,
       kind === "indirect-eval",
       kind,
       kind === "indirect-eval" ? source : undefined,

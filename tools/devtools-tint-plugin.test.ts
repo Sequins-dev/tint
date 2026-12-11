@@ -3,11 +3,12 @@
 // names, heap snapshots streamed as chunks, sampling heap profiles through
 // the allocation hook, and forced major collections at a safepoint.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import test from "node:test";
 import { testNativeLaunch } from "./gate/native-launch-test.ts";
 import { findLldbDap } from "./devtools/backend.ts";
 import { Bridge } from "./devtools/bridge.ts";
-import { DapClient } from "./devtools/dap-client.ts";
+import { DapClient, DapError } from "./devtools/dap-client.ts";
 import { TintPlugin, tintFrameName } from "./devtools/tint-plugin.ts";
 import {
   fixtureLines,
@@ -215,6 +216,443 @@ test("Debugger.resume still continues after a late continued event leaves the in
         (message) => message.method === "Runtime.executionContextDestroyed",
       ),
     );
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Debugger.resume retries when a stale continued event arrives before continue fails", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let stopped = false;
+  let continues = 0;
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "stackTrace") return { stackFrames: [] } as T;
+    if (command === "continue") {
+      continues++;
+      if (continues === 1) {
+        // A stale `continued` event arrives while the inferior is still
+        // stopped, and this `continue` request subsequently fails.
+        dap.emit("event:continued", { threadId: 1, allThreadsContinued: true });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        throw new DapError("continue", "Resume timed out.");
+      }
+      stopped = false;
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => stopped,
+      close: () => dap.kill(),
+    },
+  });
+  try {
+    await bridge.ready;
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: { reason: "pause", threadId: 1 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await bridge.dispatch({ id: 1, method: "Debugger.resume" });
+    assert.equal(continues, 2);
+    assert.equal(stopped, false);
+    assert.equal(bridge.state(), "running");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Debugger.resume still continues when inspectableStop fails after a late continued event", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let stopped = false;
+  let continues = 0;
+  let inspectCalls = 0;
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "stackTrace") return { stackFrames: [] } as T;
+    if (command === "continue") {
+      continues++;
+      stopped = false;
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => {
+        if (++inspectCalls === 1) throw new Error("transient inspect error");
+        return stopped;
+      },
+      close: () => dap.kill(),
+    },
+  });
+  try {
+    await bridge.ready;
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: { reason: "pause", threadId: 1 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Clear `this.pause` with a stale `continued` event while still stopped.
+    dap.emit("event", {
+      event: "continued",
+      body: { threadId: 1, allThreadsContinued: true },
+    });
+    await bridge.dispatch({ id: 1, method: "Debugger.resume" });
+    assert.equal(inspectCalls, 1);
+    assert.equal(continues, 1);
+    assert.equal(stopped, false);
+    assert.equal(bridge.state(), "running");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("internal operations retry clearing function breakpoints on cleanup failure", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let clearAttempts = 0;
+  let activeBreakpoints: string[] = [];
+  dap.request = async <T>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "pause") {
+      dap.emit("event", {
+        event: "stopped",
+        body: { reason: "pause", threadId: 1 },
+      });
+    }
+    if (command === "setFunctionBreakpoints") {
+      const names = ((args?.breakpoints as { name: string }[]) ?? []).map(
+        (entry) => entry.name,
+      );
+      if (names.length === 0 && ++clearAttempts === 1)
+        throw new DapError("setFunctionBreakpoints", "transient failure");
+      activeBreakpoints = names;
+      return {
+        breakpoints: names.map((_, index) => ({ id: index + 1 })),
+      } as T;
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => true,
+      close: () => dap.kill(),
+    },
+  });
+  try {
+    await bridge.ready;
+    await bridge.internal(async (operation) => {
+      const ids = await operation.setFunctionBreakpoints([
+        "__tint_allocation_sample_thunk",
+      ]);
+      assert.deepEqual(ids, [1]);
+      assert.deepEqual(activeBreakpoints, ["__tint_allocation_sample_thunk"]);
+    });
+    assert.equal(clearAttempts, 2);
+    assert.deepEqual(activeBreakpoints, []);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("sampling stop queued behind stopSampling does not leak Debugger.paused into collectGarbage", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let stopped = false;
+  let sampleRecords = 0;
+  let releaseFirstSampleContinue: (() => void) | undefined;
+  let onFirstSampleContinue: (() => void) | undefined;
+  const firstSampleContinue = new Promise<void>((resolve) => {
+    onFirstSampleContinue = resolve;
+  });
+  let samplingBpId = -1;
+  let thunkBpId = -1;
+  let nextBpId = 1;
+  let inCollect = false;
+
+  dap.request = async <T>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "stackTrace") return { stackFrames: [] } as T;
+    if (command === "pause") {
+      stopped = true;
+      dap.emit("event", {
+        event: "stopped",
+        body: { reason: "pause", threadId: 1 },
+      });
+    }
+    if (command === "setFunctionBreakpoints") {
+      const names = ((args?.breakpoints as { name: string }[]) ?? []).map(
+        (entry) => entry.name,
+      );
+      samplingBpId = -1;
+      thunkBpId = -1;
+      const breakpoints = names.map((name) => {
+        const id = nextBpId++;
+        if (name === "__tint_allocation_sample") samplingBpId = id;
+        if (name === "__tint_allocation_sample_thunk") thunkBpId = id;
+        return { id };
+      });
+      return { breakpoints } as T;
+    }
+    if (command === "continue") {
+      stopped = false;
+      if (sampleRecords === 1 && releaseFirstSampleContinue === undefined) {
+        await new Promise<void>((resolve) => {
+          releaseFirstSampleContinue = resolve;
+          onFirstSampleContinue?.();
+        });
+        return {} as T;
+      }
+      if (thunkBpId > 0) {
+        queueMicrotask(() => {
+          stopped = true;
+          dap.emit("event", {
+            event: "stopped",
+            body: {
+              reason: "breakpoint",
+              threadId: 1,
+              hitBreakpointIds: [thunkBpId],
+            },
+          });
+        });
+      }
+    }
+    return {} as T;
+  };
+
+  const sent: Record<string, unknown>[] = [];
+  const bridge = new Bridge({
+    attachPid: 1,
+    plugins: [new TintPlugin()],
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => stopped,
+      command: async (text) => {
+        if (text === "tint-heap sample-record") {
+          sampleRecords++;
+          return "";
+        }
+        const out = /--out '([^']+)'/.exec(text);
+        if (
+          text.startsWith("tint-heap sample-stop") &&
+          out?.[1] !== undefined
+        ) {
+          writeFileSync(
+            out[1],
+            JSON.stringify({
+              interval: 65536,
+              image: { loadAddress: 4096, path: "test", uuid: "0" },
+            }) + "\n",
+          );
+          return "";
+        }
+        if (text === "tint-heap collect-begin") {
+          inCollect = true;
+          return "";
+        }
+        if (text === "tint-heap collect-end") {
+          assert.ok(inCollect);
+          inCollect = false;
+          return "status=1 reclaimed=1024\n";
+        }
+        return "";
+      },
+      close: () => dap.kill(),
+    },
+  });
+  bridge.connect({
+    send: async (message) => {
+      sent.push(message as Record<string, unknown>);
+    },
+  });
+
+  try {
+    await bridge.ready;
+    await bridge.dispatch({ id: 1, method: "Runtime.enable" });
+    await bridge.dispatch({ id: 2, method: "Debugger.enable" });
+    await bridge.dispatch({
+      id: 3,
+      method: "HeapProfiler.startSampling",
+      params: { samplingInterval: 65536 },
+    });
+    assert.ok(samplingBpId > 0);
+
+    // Hit sampling stop #1; pause its `continue` request in flight.
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: {
+        reason: "breakpoint",
+        threadId: 1,
+        hitBreakpointIds: [samplingBpId],
+      },
+    });
+    await firstSampleContinue;
+
+    // Queue stopSampling ahead of sampling stop #2, then deliver stop #2
+    // while stop #1's continue is still awaiting its DAP response.
+    const stopSampling = bridge.dispatch({
+      id: 4,
+      method: "HeapProfiler.stopSampling",
+    });
+    await Promise.resolve();
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: {
+        reason: "breakpoint",
+        threadId: 1,
+        hitBreakpointIds: [samplingBpId],
+      },
+    });
+    releaseFirstSampleContinue?.();
+    await stopSampling;
+
+    const mark = sent.length;
+    await bridge.dispatch({ id: 5, method: "HeapProfiler.collectGarbage" });
+    assert.ok(
+      !sent.slice(mark).some((event) => event.method === "Debugger.paused"),
+      "running collectGarbage after stopSampling must not leak Debugger.paused",
+    );
+    assert.equal(sampleRecords, 2, "stop #2 was recorded before stopping");
+    assert.equal(bridge.state(), "running");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("user stop queued behind an internal operation is still presented once", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let stopped = false;
+  let releaseSampleContinue: (() => void) | undefined;
+  let onSampleContinue: (() => void) | undefined;
+  const sampleContinue = new Promise<void>((resolve) => {
+    onSampleContinue = resolve;
+  });
+  let samplingActive = true;
+
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "stackTrace") return { stackFrames: [] } as T;
+    if (command === "continue") {
+      stopped = false;
+      if (releaseSampleContinue === undefined) {
+        await new Promise<void>((resolve) => {
+          releaseSampleContinue = resolve;
+          onSampleContinue?.();
+        });
+      }
+    }
+    return {} as T;
+  };
+
+  const sent: Record<string, unknown>[] = [];
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => stopped,
+      close: () => dap.kill(),
+    },
+  });
+  bridge.addStopHandler(
+    async (event) =>
+      samplingActive && (event.hitBreakpointIds ?? []).includes(1),
+  );
+  bridge.connect({
+    send: async (message) => {
+      sent.push(message as Record<string, unknown>);
+    },
+  });
+
+  try {
+    await bridge.ready;
+    await bridge.dispatch({ id: 1, method: "Runtime.enable" });
+    await bridge.dispatch({ id: 2, method: "Debugger.enable" });
+
+    // Sampling stop #1 holds the exclusive queue in resumeInternally.
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: { reason: "breakpoint", threadId: 1, hitBreakpointIds: [1] },
+    });
+    await sampleContinue;
+
+    // Queue an internal operation ahead of a user breakpoint stop.
+    const internalOp = bridge.internal(async () => {
+      samplingActive = false;
+    });
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: { reason: "breakpoint", threadId: 1, hitBreakpointIds: [99] },
+    });
+    releaseSampleContinue?.();
+    await internalOp;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const pauses = sent.filter((event) => event.method === "Debugger.paused");
+    assert.equal(pauses.length, 1, "user breakpoint presented exactly once");
+    assert.equal(stopped, true, "inferior remains paused at user breakpoint");
+    assert.equal(bridge.state(), "paused");
   } finally {
     await bridge.close();
   }

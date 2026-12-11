@@ -40,7 +40,8 @@ export function getScriptIteratorUnstarted(
   objectHooks: ObjectHooks<unknown>,
 ): ScriptIterator {
   const hooks = createScriptIteratorHooks(realm, objectHooks);
-  if (!hooks.isObject(value)) throw createRuntimeError(realm, "type");
+  if (!hooks.isObject(value))
+    throw createRuntimeError(realm, "type", "Iterator must be an object");
   return {
     record: { iterator: value, nextMethod: undefined, done: false },
     hooks,
@@ -53,7 +54,8 @@ export function getScriptIteratorDirect(
   objectHooks: ObjectHooks<unknown>,
 ): ScriptIterator {
   const hooks = createScriptIteratorHooks(realm, objectHooks);
-  if (!hooks.isObject(value)) throw createRuntimeError(realm, "type");
+  if (!hooks.isObject(value))
+    throw createRuntimeError(realm, "type", "Iterator must be an object");
   return {
     record: {
       iterator: value,
@@ -73,7 +75,11 @@ export function getScriptCallbackIterator(
   const pending = getScriptIteratorUnstarted(value, realm, objectHooks);
   const hooks = pending.hooks;
   if (!hooks.isCallable(callback)) {
-    const error = createRuntimeError(realm, "type");
+    const error = createRuntimeError(
+      realm,
+      "type",
+      "Callback is not a function",
+    );
     closeScriptIterator(pending, true);
     throw error;
   }
@@ -97,7 +103,16 @@ export function createScriptIteratorHooks(
       const result = getObjectValueProperty(object, key, objectHooks, realm);
       if (result.error === "unsupported")
         return rejectUnsupportedExecution(realm);
-      if (result.error !== "none") throw createRuntimeError(realm, "type");
+      if (result.error !== "none")
+        throw createRuntimeError(
+          realm,
+          "type",
+          "Cannot read properties of " +
+            (object === null ? "null" : "undefined") +
+            " (reading '" +
+            (typeof key === "string" ? key : "Symbol(...)") +
+            "')",
+        );
       return result.value;
     },
     call: (method, receiver, args): unknown => {
@@ -107,7 +122,8 @@ export function createScriptIteratorHooks(
         args,
         realm.objectPrototype,
       );
-      if (result.error !== "none") throw createRuntimeError(realm, "type");
+      if (result.error !== "none")
+        throw createRuntimeError(realm, "type", "Value is not a function");
       return result.value;
     },
     isObject: (object): boolean =>
@@ -118,7 +134,8 @@ export function createScriptIteratorHooks(
       ),
     isNullish: (item): boolean => item === null || item === undefined,
     truthy: (item): boolean => scriptBoolean(item, realm.objectPrototype),
-    typeError: (): unknown => createRuntimeError(realm, "type"),
+    typeError: (): unknown =>
+      createRuntimeError(realm, "type", "Value is not iterable"),
     checkError: (error): void => {
       rejectEngineAbort(realm, error);
     },
@@ -137,7 +154,12 @@ export function getScriptIterator(
     realm,
   );
   if (method.error === "unsupported") return rejectUnsupportedExecution(realm);
-  if (method.error !== "none") throw createRuntimeError(realm, "type");
+  if (method.error !== "none")
+    throw createRuntimeError(
+      realm,
+      "type",
+      (value === null ? "null" : "undefined") + " is not iterable",
+    );
   return {
     record: getIteratorFromMethod<unknown>(value, method.value, hooks),
     hooks,
@@ -155,7 +177,7 @@ export function getScriptIteratorFlattenable(
     !hooks.isObject(value) &&
     !(strings === "iterate" && typeof value === "string")
   )
-    throw createRuntimeError(realm, "type");
+    throw createRuntimeError(realm, "type", "Value is not iterable");
   const method = getObjectValueProperty(
     value,
     wellKnownSymbol(realm.symbolRegistry, "iterator"),
@@ -163,13 +185,19 @@ export function getScriptIteratorFlattenable(
     realm,
   );
   if (method.error === "unsupported") return rejectUnsupportedExecution(realm);
-  if (method.error !== "none") throw createRuntimeError(realm, "type");
+  if (method.error !== "none")
+    throw createRuntimeError(
+      realm,
+      "type",
+      (value === null ? "null" : "undefined") + " is not iterable",
+    );
   if (method.value !== undefined && method.value !== null)
     return {
       record: getIteratorFromMethod<unknown>(value, method.value, hooks),
       hooks,
     };
-  if (!hooks.isObject(value)) throw createRuntimeError(realm, "type");
+  if (!hooks.isObject(value))
+    throw createRuntimeError(realm, "type", "Iterator must be an object");
   return {
     record: {
       iterator: value,

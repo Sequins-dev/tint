@@ -36,7 +36,8 @@ export const crossBuildExcludedFollowers = new Set<string>([
   "tools/node-assert-console-text-os-parity.test.ts",
   "tools/node-child-process-parity.test.ts",
   "tools/node-crypto-zlib-parity.test.ts",
-  "tools/node-fs-async.test.ts",
+  // tools/node-fs-async.test.ts (fs-blocking-pool-native) builds a standalone
+  // fixture; Slice 2 will re-add it here once folded into node-fs-core-suite.
   "tools/node-fs-parity-and-perf.test.ts",
   "tools/node-fs-sync.test.ts",
   // tools/node-http.test.ts (node-http-als-keepalive) and

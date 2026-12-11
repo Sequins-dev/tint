@@ -157,6 +157,9 @@ interface CheneyState {
   /** This isolate's typed SharedArrayBuffer hold table for this collection. */
   sharedBlockTable: number;
   sharedBlockMask: number;
+  /** This isolate's off-heap large typed-array hold table for this collection. */
+  externalArrayTable: number;
+  externalArrayMask: number;
 }
 
 // Zeroes for bulk clears. `set` copies a block with one memmove where `fill`
@@ -307,12 +310,17 @@ function evacuate(
         destination + nativeArrayInlineOffset,
       );
     else if (flags === 1) {
-      if (state.sharedBlockTable !== 0)
-        markSharedBlock(
-          state.sharedBlockTable,
-          state.sharedBlockMask,
-          read(address + nativeArrayDataOffset),
-        );
+      if (state.sharedBlockTable !== 0 || state.externalArrayTable !== 0) {
+        const data = read(address + nativeArrayDataOffset);
+        if (state.sharedBlockTable !== 0)
+          markSharedBlock(state.sharedBlockTable, state.sharedBlockMask, data);
+        if (state.externalArrayTable !== 0)
+          markSharedBlock(
+            state.externalArrayTable,
+            state.externalArrayMask,
+            data,
+          );
+      }
     } else if (flags === 2) {
       // The source still holds the original data and owner words.
       const owner = read(address + nativeArrayOwnerOffset),
@@ -572,6 +580,7 @@ export function createCheneyCollector(
   managedLength: number,
   shared: SharedStringSpace = noSharedStrings(),
   sharedBlocks: SharedBlockSpace = noSharedBlocks(),
+  externalArrays: SharedBlockSpace = noSharedBlocks(),
 ): CheneyCollector {
   // Created once with the collector: a collection must not allocate.
   const state: CheneyState = {
@@ -591,6 +600,8 @@ export function createCheneyCollector(
     sharedMarks: shared.marks,
     sharedBlockTable: 0,
     sharedBlockMask: 0,
+    externalArrayTable: 0,
+    externalArrayMask: 0,
   };
   let currentStarts: Uint32Array = new Uint32Array(0);
   const scanRemembered = (address: number): void => {
@@ -631,6 +642,8 @@ export function createCheneyCollector(
       state.sharedShift = shared.shift;
       state.sharedBlockTable = sharedBlocks.table;
       state.sharedBlockMask = sharedBlocks.mask;
+      state.externalArrayTable = externalArrays.table;
+      state.externalArrayMask = externalArrays.mask;
       currentStarts = startBits;
       const start = destinationStart;
       if (
@@ -717,6 +730,8 @@ export interface CompactRegion {
   readonly sharedMarks: Uint8Array;
   sharedBlockTable: number;
   sharedBlockMask: number;
+  externalArrayTable: number;
+  externalArrayMask: number;
 }
 interface CompactState extends CompactRegion {
   starts: Uint32Array;
@@ -821,12 +836,19 @@ function markChildren(state: CompactState, address: number): void {
     if (flags === 2) {
       state.sawView = true;
       markReference(state, read(address + nativeArrayOwnerOffset));
-    } else if (flags === 1 && state.sharedBlockTable !== 0) {
-      markSharedBlock(
-        state.sharedBlockTable,
-        state.sharedBlockMask,
-        read(address + nativeArrayDataOffset),
-      );
+    } else if (
+      flags === 1 &&
+      (state.sharedBlockTable !== 0 || state.externalArrayTable !== 0)
+    ) {
+      const data = read(address + nativeArrayDataOffset);
+      if (state.sharedBlockTable !== 0)
+        markSharedBlock(state.sharedBlockTable, state.sharedBlockMask, data);
+      if (state.externalArrayTable !== 0)
+        markSharedBlock(
+          state.externalArrayTable,
+          state.externalArrayMask,
+          data,
+        );
     }
   } else if (marker === 1 && headerFlags(header) >= nativeStringSlicedFlag)
     markReference(state, read(address + nativeStringParentOffset));
@@ -1078,6 +1100,7 @@ export function createCompactor(
   parallelMinimum: number = 0,
   shared: SharedStringSpace = noSharedStrings(),
   sharedBlocks: SharedBlockSpace = noSharedBlocks(),
+  externalArrays: SharedBlockSpace = noSharedBlocks(),
 ): Compactor {
   // Created once with the collector: a collection must not allocate.
   const empty = new Uint32Array(0);
@@ -1093,6 +1116,8 @@ export function createCompactor(
     sharedMarks: shared.marks,
     sharedBlockTable: 0,
     sharedBlockMask: 0,
+    externalArrayTable: 0,
+    externalArrayMask: 0,
     stack: empty,
     depth: 0,
     overflowed: false,
@@ -1130,6 +1155,8 @@ export function createCompactor(
       state.sharedShift = shared.shift;
       state.sharedBlockTable = sharedBlocks.table;
       state.sharedBlockMask = sharedBlocks.mask;
+      state.externalArrayTable = externalArrays.table;
+      state.externalArrayMask = externalArrays.mask;
       state.starts = starts;
       state.live = live;
       state.offsets = offsets;
