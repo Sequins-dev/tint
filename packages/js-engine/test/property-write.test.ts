@@ -13,7 +13,11 @@ for (const [source, printed, completion] of [
     "none",
   ],
   ["var o=Object.freeze({a:1});o.a=2;print(o.a);", ["1"], "none"],
-  ['"use strict";var o=Object.freeze({a:1});o.a=2;', [], "TypeError"],
+  [
+    '"use strict";var o=Object.freeze({a:1});o.a=2;',
+    [],
+    "TypeError: Cannot assign to read only property 'a' of object '#<Object>'",
+  ],
   [
     "var p={set a(v){print('set '+v)}};var o=Object.create(p);o.a=4;print(Object.prototype.hasOwnProperty.call(o,'a'));",
     ["set 4", "false"],
@@ -33,7 +37,7 @@ for (const [source, printed, completion] of [
   [
     '"use strict";var a=[1];Object.defineProperty(a,"length",{writable:false});a.length=5;',
     [],
-    "TypeError",
+    "TypeError: Cannot assign to read only property 'length' of object '#<Object>'",
   ],
   ["function f(x){arguments[0]=9;return x}print(f(1));", ["9"], "none"],
   ["function f(x){x=8;return arguments[0]}print(f(1));", ["8"], "none"],

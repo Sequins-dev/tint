@@ -5,7 +5,6 @@ import {
   BIO_write,
   SSL_set_alpn_protos,
   SSL_SESSION_get_id,
-  X509_NAME_get_text_by_NID,
   TintTlsCallbacks_alpn,
   TintTlsCallbacks_sni,
   TintTlsCallbacks_verify,
@@ -25,6 +24,7 @@ import {
   setNumber,
   type ForeignFunction,
   type ForeignType,
+  type LibraryHandle,
 } from "tint:ffi/unsafe";
 import {
   callObjectValueOrThrow,
@@ -41,15 +41,54 @@ const voidType: ForeignType = { kind: "void" };
 const pointerType: ForeignType = { kind: "pointer", pointee: voidType };
 const intType: ForeignType = { kind: "scalar", scalar: "i32" };
 
-let loaded = false;
-let ctxSet1CertStoreFn: ForeignFunction | undefined = undefined;
-let x509StoreNewFn: ForeignFunction | undefined = undefined;
-let x509StoreDefaultPathsFn: ForeignFunction | undefined = undefined;
-let x509StoreFreeFn: ForeignFunction | undefined = undefined;
-let defaultCertStore = 0;
+let tlsLibrary: LibraryHandle | undefined = undefined;
+const tlsFunctions = new Map<string, ForeignFunction>();
+
+function tlsForeignType(kind: string): ForeignType {
+  if (kind === "p") return pointerType;
+  if (kind === "i") return intType;
+  return voidType;
+}
+
+// Keep the trusted binding boundary primitive. Certificate objects and
+// ownership decisions live in tls-host.ts.
+export function tlsInvoke(
+  name: string,
+  signature: string,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+): number {
+  let fn = tlsFunctions.get(name);
+  if (fn === undefined) {
+    const library = tlsLibrary;
+    if (library === undefined) throw new Error("OpenSSL TLS is unavailable");
+    const symbol = findSymbol(library, name);
+    if (symbol === 0)
+      throw new Error("OpenSSL TLS symbol is unavailable: " + name);
+    const parameters: ForeignType[] = [];
+    for (let i = 1; i < signature.length; i++)
+      parameters.push(tlsForeignType(signature.charAt(i)));
+    fn = foreignFunction(symbol, {
+      parameters,
+      result: tlsForeignType(signature.charAt(0)),
+      fixedParameters: parameters.length,
+      callClass: "leaf",
+      errno: "none",
+    });
+    tlsFunctions.set(name, fn);
+  }
+  if (signature.length > 1) setNumber(fn, 0, a);
+  if (signature.length > 2) setNumber(fn, 1, b);
+  if (signature.length > 3) setNumber(fn, 2, c);
+  if (signature.length > 4) setNumber(fn, 3, d);
+  invoke(fn);
+  return signature.charAt(0) === "v" ? 0 : resultNumber(fn);
+}
 
 export function loadTLS(): void {
-  if (loaded) return;
+  if (tlsLibrary !== undefined) return;
   const crypto = systemOpenSSL();
   const base = crypto.path.lastIndexOf("/") + 1;
   const name = crypto.path.slice(base);
@@ -70,88 +109,19 @@ export function loadTLS(): void {
         "ERR_NO_CRYPTO",
       );
     findSymbol(tls, "SSL_do_handshake");
-    const set1Sym = findSymbol(tls, "SSL_CTX_set1_cert_store");
-    const storeNewSym = findSymbol(crypto.handle, "X509_STORE_new");
-    const storePathsSym = findSymbol(
-      crypto.handle,
-      "X509_STORE_set_default_paths",
-    );
-    const storeFreeSym = findSymbol(crypto.handle, "X509_STORE_free");
-    if (
-      set1Sym !== 0 &&
-      storeNewSym !== 0 &&
-      storePathsSym !== 0 &&
-      storeFreeSym !== 0
-    ) {
-      ctxSet1CertStoreFn = foreignFunction(set1Sym, {
-        parameters: [pointerType, pointerType],
-        result: voidType,
-        fixedParameters: 2,
-        callClass: "leaf",
-        errno: "none",
-      });
-      x509StoreNewFn = foreignFunction(storeNewSym, {
-        parameters: [],
-        result: pointerType,
-        fixedParameters: 0,
-        callClass: "leaf",
-        errno: "none",
-      });
-      x509StoreDefaultPathsFn = foreignFunction(storePathsSym, {
-        parameters: [pointerType],
-        result: intType,
-        fixedParameters: 1,
-        callClass: "leaf",
-        errno: "none",
-      });
-      x509StoreFreeFn = foreignFunction(storeFreeSym, {
-        parameters: [pointerType],
-        result: voidType,
-        fixedParameters: 1,
-        callClass: "leaf",
-        errno: "none",
-      });
-    }
     registerOptionalLibrary("tint:system-openssl-tls", tls);
-    loaded = true;
+    tlsLibrary = tls;
   } catch (failure) {
     closeLibrary(tls);
     throw failure;
   }
 }
 
-/** Attach the process-wide cached default OpenSSL trust store to `ctx` via
- * `SSL_CTX_set1_cert_store` (which increments the store's reference count). */
-export function applyDefaultCertStore(ctx: number): boolean {
-  const set1 = ctxSet1CertStoreFn;
-  const storeNew = x509StoreNewFn;
-  const storePaths = x509StoreDefaultPathsFn;
-  const storeFree = x509StoreFreeFn;
-  if (
-    set1 === undefined ||
-    storeNew === undefined ||
-    storePaths === undefined ||
-    storeFree === undefined
-  )
-    return false;
-  let store = defaultCertStore;
-  if (store === 0) {
-    invoke(storeNew);
-    store = resultNumber(storeNew);
-    if (store === 0) return false;
-    setNumber(storePaths, 0, store);
-    invoke(storePaths);
-    if (resultNumber(storePaths) !== 1) {
-      setNumber(storeFree, 0, store);
-      invoke(storeFree);
-      return false;
-    }
-    defaultCertStore = store;
-  }
-  setNumber(set1, 0, ctx);
-  setNumber(set1, 1, store);
-  invoke(set1);
-  return true;
+export function tlsPointerAt(base: number): number {
+  const window = bytesAt(base, 8);
+  return Number(
+    new DataView(window.buffer, window.byteOffset, 8).getBigUint64(0, true),
+  );
 }
 
 export function tlsAllocate(length: number): unknown {
@@ -206,10 +176,6 @@ export function alpnProtocols(
   count: number,
 ): number {
   return SSL_set_alpn_protos(connection, bytes(input), count);
-}
-export function nameEntry(name: number, nid: number, output: unknown): number {
-  const data = bytes(output);
-  return X509_NAME_get_text_by_NID(name, nid, data, data.length);
 }
 export function sessionId(session: number): unknown {
   const length = new Uint8Array(4);

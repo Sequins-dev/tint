@@ -24,11 +24,47 @@ import {
   type NativeExecutionUnit,
 } from "../check-test-files.ts";
 
+/** Pure followers of suites already prebuilt by `tools/gate/prebuild-native.ts`
+ * or by the leader file kept in the cross-build pool (`node-http2`, `node-events`).
+ * None of these files may trigger a fresh native build on macOS CI. */
+export const crossBuildExcludedFollowers = new Set<string>([
+  "tools/native-general-elements.test.ts",
+  "tools/native-general-intrinsics.test.ts",
+  "tools/native-general-numbers.test.ts",
+  "tools/native-general-property-caches.test.ts",
+  "tools/native-realm-array-projection.test.ts",
+  "tools/node-assert-console-text-os-parity.test.ts",
+  "tools/node-child-process-parity.test.ts",
+  "tools/node-crypto-zlib-parity.test.ts",
+  "tools/node-fs-async.test.ts",
+  "tools/node-fs-parity-and-perf.test.ts",
+  "tools/node-fs-sync.test.ts",
+  // tools/node-http.test.ts (node-http-als-keepalive) and
+  // tools/node-secure-network.test.ts (node-tls-verification-parity) still
+  // build standalone fixtures; Slice 2 will re-add them here once folded into
+  // node-net-core-suite.
+  "tools/node-module-runtime.test.ts",
+  "tools/node-network.test.ts",
+  "tools/node-observability.test.ts",
+  "tools/node-path-url.test.ts",
+  "tools/node-process-timers-console.test.ts",
+  "tools/node-process-tty-runtime.test.ts",
+  "tools/node-readline-runtime.test.ts",
+  "tools/node-sqlite-runtime.test.ts",
+  "tools/node-streams-events-parity.test.ts",
+  "tools/node-streams.test.ts",
+  "tools/node-test-runtime.test.ts",
+  "tools/node-url-path-util-parity.test.ts",
+  "tools/node-util-assert-codecs.test.ts",
+  "tools/node-web-network.test.ts",
+  "tools/node-websocket.test.ts",
+]);
+
 /** Native test files skipped during Linux->Darwin cross-build because they
  * either invoke host-only toolchains (`clang`, `lldb`), are x86-64/Linux-only,
  * run fast unit checks without compiling Tint images, or are pure followers of
  * suites already prebuilt by `tools/gate/prebuild-native.ts`. */
-const crossBuildExcluded = new Set<string>([
+export const crossBuildExcluded = new Set<string>([
   // Host-only clang / lldb / Darwin-only / x86-64-only / pure unit checks.
   "packages/abi/test/c-abi-oracle.test.ts",
   "packages/image/test/elf-linux.test.ts",
@@ -44,7 +80,6 @@ const crossBuildExcluded = new Set<string>([
   "tools/native-heap-arm-inflight.test.ts",
   "tools/native-process-launch.test.ts",
   "tools/native-run-control.test.ts",
-  "tools/native-script-cases.test.ts",
   "tools/native-target-runner.test.ts",
   "tools/native-variant-selection.test.ts",
   "tools/native-weak.test.ts",
@@ -57,30 +92,7 @@ const crossBuildExcluded = new Set<string>([
   "tools/test262-node.test.ts",
   "tools/x64-hosted.test.ts",
   "tools/x64-scalar.test.ts",
-  // Pure followers of suites already prebuilt by prebuild-native.ts or by the
-  // leader file kept in the cross-build pool (node-http2, node-events).
-  "tools/native-general-elements.test.ts",
-  "tools/native-general-intrinsics.test.ts",
-  "tools/native-general-numbers.test.ts",
-  "tools/native-general-property-caches.test.ts",
-  "tools/native-realm-array-projection.test.ts",
-  "tools/node-fs-async.test.ts",
-  "tools/node-fs-parity-and-perf.test.ts",
-  "tools/node-http.test.ts",
-  "tools/node-module-runtime.test.ts",
-  "tools/node-network.test.ts",
-  "tools/node-observability.test.ts",
-  "tools/node-path-url.test.ts",
-  "tools/node-process-timers-console.test.ts",
-  "tools/node-process-tty-runtime.test.ts",
-  "tools/node-readline-runtime.test.ts",
-  "tools/node-secure-network.test.ts",
-  "tools/node-sqlite-runtime.test.ts",
-  "tools/node-streams.test.ts",
-  "tools/node-test-runtime.test.ts",
-  "tools/node-util-assert-codecs.test.ts",
-  "tools/node-web-network.test.ts",
-  "tools/node-websocket.test.ts",
+  ...crossBuildExcludedFollowers,
 ]);
 
 function runChild(
@@ -310,4 +322,6 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+if (import.meta.main) {
+  await main();
+}
