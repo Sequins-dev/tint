@@ -80,6 +80,41 @@ function readU32LE(buffer: Uint8Array, offset: number): number {
   );
 }
 
+function writeChange(
+  buffer: Uint8Array,
+  slot: number,
+  identifier: number,
+  filter: number,
+  flags: number,
+  filterFlags: number,
+  token: number,
+): void {
+  const base = slot * EVENT_BYTES;
+  if (
+    !writeU32LE(buffer, base, identifier) ||
+    !writeI16LE(buffer, base + 8, filter) ||
+    !writeU16LE(buffer, base + 10, flags) ||
+    !writeU32LE(buffer, base + 12, filterFlags) ||
+    !writeU32LE(buffer, base + 24, token)
+  )
+    throw new RangeError("invalid kqueue registration");
+}
+
+function submitChanges(
+  queue: number,
+  buffer: Uint8Array,
+  count: number,
+  allowMissing: boolean = false,
+): void {
+  let status: number = INTERRUPTED;
+  while (status === INTERRUPTED)
+    status = kevent64$change(queue, buffer, count, 0, 0, 0, 0);
+  if (status < 0) {
+    if (allowMissing && (status === ENOENT || status === ESRCH)) return;
+    throw new Error("kevent change failed: " + String(status));
+  }
+}
+
 function change(
   queue: number,
   event: Uint8Array,
@@ -90,21 +125,8 @@ function change(
   token: number,
   allowMissing: boolean = false,
 ): void {
-  if (
-    !writeU32LE(event, 0, identifier) ||
-    !writeI16LE(event, 8, filter) ||
-    !writeU16LE(event, 10, flags) ||
-    !writeU32LE(event, 12, filterFlags) ||
-    !writeU32LE(event, 24, token)
-  )
-    throw new RangeError("invalid kqueue registration");
-  let status: number = INTERRUPTED;
-  while (status === INTERRUPTED)
-    status = kevent64$change(queue, event, 1, 0, 0, 0, 0);
-  if (status < 0) {
-    if (allowMissing && (status === ENOENT || status === ESRCH)) return;
-    throw new Error("kevent change failed: " + String(status));
-  }
+  writeChange(event, 0, identifier, filter, flags, filterFlags, token);
+  submitChanges(queue, event, 1, allowMissing);
 }
 
 /** EVFILT_USER retains a trigger until poll retrieves it. A producer can
@@ -116,7 +138,7 @@ export function signalReactor(control: number): void {
 export function createReactor(): NativeReactor {
   const queue = kqueue();
   if (queue < 0) throw new Error("kqueue failed: " + String(queue));
-  const changes = new Uint8Array(EVENT_BYTES);
+  const changes = new Uint8Array(EVENT_BYTES * 2);
   const events = new Uint8Array(EVENT_BYTES * BATCH);
   const time = new Uint8Array(16);
   try {
@@ -134,40 +156,88 @@ export function createReactor(): NativeReactor {
   function ensureOpen(): void {
     if (closed) throw new Error("kqueue is closed");
   }
+  const register = (fd: number, token: number, mask: number): void => {
+    ensureOpen();
+    if (token === 0) throw new RangeError("reactor token zero is reserved");
+    if (mask === PROCESS_EXIT) {
+      change(queue, changes, fd, PROC, ADD | ONESHOT, NOTE_EXIT, token, true);
+      return;
+    }
+    if (mask === SIGNAL_EVENT) {
+      change(queue, changes, fd, SIGNAL, ADD | CLEAR, 0, token, false);
+      return;
+    }
+    let count = 0;
+    if ((mask & 1) !== 0)
+      writeChange(changes, count++, fd, READ, ADD, 0, token);
+    if ((mask & 2) !== 0)
+      writeChange(changes, count++, fd, WRITE, ADD, 0, token);
+    if (count === 0) return;
+    try {
+      submitChanges(queue, changes, count, false);
+    } catch (error) {
+      if (count === 2) {
+        writeChange(changes, 0, fd, READ, DELETE, 0, 0);
+        submitChanges(queue, changes, 1, true);
+      }
+      throw error;
+    }
+  };
+  const unregister = (fd: number, mask: number): void => {
+    ensureOpen();
+    if (mask === PROCESS_EXIT) {
+      change(queue, changes, fd, PROC, DELETE, 0, 0, true);
+      return;
+    }
+    if (mask === SIGNAL_EVENT) {
+      change(queue, changes, fd, SIGNAL, DELETE, 0, 0, true);
+      return;
+    }
+    let count = 0;
+    if ((mask & 1) !== 0) writeChange(changes, count++, fd, READ, DELETE, 0, 0);
+    if ((mask & 2) !== 0)
+      writeChange(changes, count++, fd, WRITE, DELETE, 0, 0);
+    if (count === 0) return;
+    submitChanges(queue, changes, count, false);
+  };
+  const update = (
+    fd: number,
+    token: number,
+    previous: number,
+    next: number,
+  ): void => {
+    ensureOpen();
+    if (token === 0) throw new RangeError("reactor token zero is reserved");
+    if (previous === next) return;
+    if (
+      previous === PROCESS_EXIT ||
+      next === PROCESS_EXIT ||
+      previous === SIGNAL_EVENT ||
+      next === SIGNAL_EVENT
+    ) {
+      if (previous !== 0) unregister(fd, previous);
+      if (next !== 0) register(fd, token, next);
+      return;
+    }
+    const added = next & ~previous;
+    const removed = previous & ~next;
+    let count = 0;
+    if ((added & 1) !== 0)
+      writeChange(changes, count++, fd, READ, ADD, 0, token);
+    else if ((removed & 1) !== 0)
+      writeChange(changes, count++, fd, READ, DELETE, 0, 0);
+    if ((added & 2) !== 0)
+      writeChange(changes, count++, fd, WRITE, ADD, 0, token);
+    else if ((removed & 2) !== 0)
+      writeChange(changes, count++, fd, WRITE, DELETE, 0, 0);
+    if (count === 0) return;
+    submitChanges(queue, changes, count, false);
+  };
   return {
     control: queue,
-    register: (fd, token, mask): void => {
-      ensureOpen();
-      if (token === 0) throw new RangeError("reactor token zero is reserved");
-      if (mask === PROCESS_EXIT) {
-        change(queue, changes, fd, PROC, ADD | ONESHOT, NOTE_EXIT, token, true);
-        return;
-      }
-      if (mask === SIGNAL_EVENT) {
-        change(queue, changes, fd, SIGNAL, ADD | CLEAR, 0, token, false);
-        return;
-      }
-      if ((mask & 1) !== 0) change(queue, changes, fd, READ, ADD, 0, token);
-      try {
-        if ((mask & 2) !== 0) change(queue, changes, fd, WRITE, ADD, 0, token);
-      } catch (error) {
-        if ((mask & 1) !== 0) change(queue, changes, fd, READ, DELETE, 0, 0);
-        throw error;
-      }
-    },
-    unregister: (fd, mask): void => {
-      ensureOpen();
-      if (mask === PROCESS_EXIT) {
-        change(queue, changes, fd, PROC, DELETE, 0, 0, true);
-        return;
-      }
-      if (mask === SIGNAL_EVENT) {
-        change(queue, changes, fd, SIGNAL, DELETE, 0, 0, true);
-        return;
-      }
-      if ((mask & 1) !== 0) change(queue, changes, fd, READ, DELETE, 0, 0);
-      if ((mask & 2) !== 0) change(queue, changes, fd, WRITE, DELETE, 0, 0);
-    },
+    register,
+    unregister,
+    update,
     poll: (timeout, publish): void => {
       ensureOpen();
       let received = 0;
