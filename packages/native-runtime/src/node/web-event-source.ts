@@ -6,6 +6,16 @@ interface EventSourceInit {
   withCredentials?: boolean;
   node?: { reconnectionTime?: number };
 }
+interface SseParserState {
+  readonly origin: string;
+  skipLF: boolean;
+  carryParts: string[];
+  hasData: boolean;
+  dataFirst: string;
+  dataExtra: string[] | null;
+  eventType: string;
+  id: string;
+}
 export class EventSource extends EventTarget {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
@@ -106,85 +116,22 @@ export class EventSource extends EventTarget {
       const origin = new URL(response.url).origin;
       const decoder = new TextDecoder();
       const reader = body.getReader();
-      const bufferedParts: string[] = [];
-      let skipLF = false;
-      let data: string[] = [];
-      let kind = "";
-      let id = this.#lastId;
-      const line = (value: string): void => {
-        if (value === "") {
-          this.#lastId = id;
-          if (data.length !== 0)
-            this.dispatchEvent(
-              new MessageEvent(kind || "message", {
-                data: data.join("\n"),
-                origin,
-                lastEventId: id,
-              }),
-            );
-          data = [];
-          kind = "";
-          return;
-        }
-        if (value.charCodeAt(0) === 58) return;
-        const split = value.indexOf(":");
-        const field = split < 0 ? value : value.slice(0, split);
-        let text = split < 0 ? "" : value.slice(split + 1);
-        if (text.length > 0 && text.charCodeAt(0) === 32) text = text.slice(1);
-        if (field === "event") kind = text;
-        else if (field === "data") data.push(text);
-        else if (field === "id" && !text.includes("\0")) id = text;
-        else if (field === "retry" && /^[0-9]+$/.test(text))
-          this.#delay = Math.min(Number(text), 2147483647);
+      const state: SseParserState = {
+        origin,
+        skipLF: false,
+        carryParts: [],
+        hasData: false,
+        dataFirst: "",
+        dataExtra: null,
+        eventType: "",
+        id: this.#lastId,
       };
       try {
-        while (!this.#abort.signal.aborted) {
+        while (this.#state !== 2) {
           const chunk = await reader.read();
-          if (chunk.done) break;
+          if (chunk.done || this.#state === 2) break;
           const text = decoder.decode(chunk.value, { stream: true });
-          const len = text.length;
-          if (len === 0) continue;
-          let pos = 0;
-          if (skipLF) {
-            skipLF = false;
-            if (text.charCodeAt(0) === 10) pos = 1;
-          }
-          let nextLF = text.indexOf("\n", pos);
-          let nextCR = text.indexOf("\r", pos);
-          while (pos < len && !this.#abort.signal.aborted) {
-            if (nextLF !== -1 && nextLF < pos) nextLF = text.indexOf("\n", pos);
-            if (nextCR !== -1 && nextCR < pos) nextCR = text.indexOf("\r", pos);
-            const brk =
-              nextLF === -1
-                ? nextCR
-                : nextCR === -1
-                  ? nextLF
-                  : nextLF < nextCR
-                    ? nextLF
-                    : nextCR;
-            if (brk === -1) {
-              bufferedParts.push(pos === 0 ? text : text.slice(pos));
-              break;
-            }
-            const piece = text.slice(pos, brk);
-            let full: string;
-            if (bufferedParts.length > 0) {
-              if (piece.length > 0) bufferedParts.push(piece);
-              full = bufferedParts.join("");
-              bufferedParts.length = 0;
-            } else {
-              full = piece;
-            }
-            pos = brk + 1;
-            if (brk === nextCR) {
-              if (pos < len) {
-                if (text.charCodeAt(pos) === 10) pos++;
-              } else {
-                skipLF = true;
-              }
-            }
-            line(full);
-          }
+          if (text.length !== 0) this.#processSseText(text, state);
         }
       } finally {
         reader.releaseLock();
@@ -193,6 +140,165 @@ export class EventSource extends EventTarget {
       // Network failures and interrupted streams follow the same reconnect path.
     }
     this.#reconnect();
+  }
+  #processSseText(text: string, state: SseParserState): void {
+    const len = text.length;
+    let pos = 0;
+    if (state.skipLF) {
+      state.skipLF = false;
+      if (text.charCodeAt(0) === 10) pos = 1;
+    }
+    const carryParts = state.carryParts;
+    let nextLF = text.indexOf("\n", pos);
+    let nextCR = text.indexOf("\r", pos);
+    while (pos < len) {
+      if (nextLF !== -1 && nextLF < pos) nextLF = text.indexOf("\n", pos);
+      if (nextCR !== -1 && nextCR < pos) nextCR = text.indexOf("\r", pos);
+      const brk =
+        nextLF === -1
+          ? nextCR
+          : nextCR === -1
+            ? nextLF
+            : nextLF < nextCR
+              ? nextLF
+              : nextCR;
+      if (brk === -1) {
+        carryParts.push(pos === 0 ? text : text.slice(pos));
+        return;
+      }
+      let lineStr: string;
+      let lineStart: number;
+      let lineEnd: number;
+      if (carryParts.length > 0) {
+        if (brk > pos) carryParts.push(text.slice(pos, brk));
+        lineStr = carryParts.join("");
+        carryParts.length = 0;
+        lineStart = 0;
+        lineEnd = lineStr.length;
+      } else {
+        lineStr = text;
+        lineStart = pos;
+        lineEnd = brk;
+      }
+      pos = brk + 1;
+      if (brk === nextCR) {
+        if (pos < len) {
+          if (text.charCodeAt(pos) === 10) pos++;
+        } else {
+          state.skipLF = true;
+        }
+      }
+      const lineLen = lineEnd - lineStart;
+      if (lineLen === 0) {
+        this.#lastId = state.id;
+        if (state.hasData) {
+          let payload: string;
+          if (state.dataExtra === null) {
+            payload = state.dataFirst;
+          } else {
+            payload = state.dataFirst + "\n" + state.dataExtra.join("\n");
+            state.dataExtra = null;
+          }
+          const eventName = state.eventType || "message";
+          state.hasData = false;
+          state.dataFirst = "";
+          state.eventType = "";
+          this.dispatchEvent(
+            new MessageEvent(eventName, {
+              data: payload,
+              origin: state.origin,
+              lastEventId: state.id,
+            }),
+          );
+          if (this.#state === 2) return;
+        } else {
+          state.eventType = "";
+        }
+        continue;
+      }
+      const c0 = lineStr.charCodeAt(lineStart);
+      if (c0 === 58) continue;
+      if (
+        c0 === 100 &&
+        lineLen >= 4 &&
+        lineStr.charCodeAt(lineStart + 1) === 97 &&
+        lineStr.charCodeAt(lineStart + 2) === 116 &&
+        lineStr.charCodeAt(lineStart + 3) === 97 &&
+        (lineLen === 4 || lineStr.charCodeAt(lineStart + 4) === 58)
+      ) {
+        let valStart = lineLen === 4 ? lineEnd : lineStart + 5;
+        if (valStart < lineEnd && lineStr.charCodeAt(valStart) === 32)
+          valStart++;
+        const val =
+          valStart === lineEnd ? "" : lineStr.slice(valStart, lineEnd);
+        if (!state.hasData) {
+          state.hasData = true;
+          state.dataFirst = val;
+        } else if (state.dataExtra === null) {
+          state.dataExtra = [val];
+        } else {
+          state.dataExtra.push(val);
+        }
+      } else if (
+        c0 === 101 &&
+        lineLen >= 5 &&
+        lineStr.charCodeAt(lineStart + 1) === 118 &&
+        lineStr.charCodeAt(lineStart + 2) === 101 &&
+        lineStr.charCodeAt(lineStart + 3) === 110 &&
+        lineStr.charCodeAt(lineStart + 4) === 116 &&
+        (lineLen === 5 || lineStr.charCodeAt(lineStart + 5) === 58)
+      ) {
+        let valStart = lineLen === 5 ? lineEnd : lineStart + 6;
+        if (valStart < lineEnd && lineStr.charCodeAt(valStart) === 32)
+          valStart++;
+        state.eventType =
+          valStart === lineEnd ? "" : lineStr.slice(valStart, lineEnd);
+      } else if (
+        c0 === 105 &&
+        lineLen >= 2 &&
+        lineStr.charCodeAt(lineStart + 1) === 100 &&
+        (lineLen === 2 || lineStr.charCodeAt(lineStart + 2) === 58)
+      ) {
+        let valStart = lineLen === 2 ? lineEnd : lineStart + 3;
+        if (valStart < lineEnd && lineStr.charCodeAt(valStart) === 32)
+          valStart++;
+        if (valStart === lineEnd) {
+          state.id = "";
+        } else {
+          const val = lineStr.slice(valStart, lineEnd);
+          if (!val.includes("\0")) state.id = val;
+        }
+      } else if (
+        c0 === 114 &&
+        lineLen >= 5 &&
+        lineStr.charCodeAt(lineStart + 1) === 101 &&
+        lineStr.charCodeAt(lineStart + 2) === 116 &&
+        lineStr.charCodeAt(lineStart + 3) === 114 &&
+        lineStr.charCodeAt(lineStart + 4) === 121 &&
+        lineLen > 5 &&
+        lineStr.charCodeAt(lineStart + 5) === 58
+      ) {
+        let valStart = lineStart + 6;
+        if (valStart < lineEnd && lineStr.charCodeAt(valStart) === 32)
+          valStart++;
+        if (valStart < lineEnd) {
+          let ms = 0;
+          let ok = true;
+          for (let i = valStart; i < lineEnd; i++) {
+            const d = lineStr.charCodeAt(i) - 48;
+            if (d < 0 || d > 9) {
+              ok = false;
+              break;
+            }
+            if (ms < 2147483647) {
+              ms = ms * 10 + d;
+              if (ms > 2147483647) ms = 2147483647;
+            }
+          }
+          if (ok) this.#delay = ms;
+        }
+      }
+    }
   }
 }
 Object.defineProperty(EventSource.prototype, Symbol.toStringTag, {

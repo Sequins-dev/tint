@@ -13,12 +13,28 @@ export class MessageEvent<T = unknown> extends Event {
   readonly origin: string;
   readonly lastEventId: string;
   readonly source = null;
-  readonly ports = Object.freeze([]);
+  #ports: readonly unknown[] | null = null;
   constructor(type: string, init: MessageEventInit<T> = {}) {
     super(type, init);
     this.data = init.data ?? null;
-    this.origin = String(init.origin ?? "");
-    this.lastEventId = String(init.lastEventId ?? "");
+    const origin = init.origin;
+    this.origin =
+      origin === undefined
+        ? ""
+        : typeof origin === "string"
+          ? origin
+          : String(origin);
+    const lastEventId = init.lastEventId;
+    this.lastEventId =
+      lastEventId === undefined
+        ? ""
+        : typeof lastEventId === "string"
+          ? lastEventId
+          : String(lastEventId);
+  }
+  get ports(): readonly unknown[] {
+    if (this.#ports === null) this.#ports = Object.freeze([]);
+    return this.#ports;
   }
 }
 export class CloseEvent extends Event {
@@ -68,6 +84,13 @@ Object.defineProperty(ErrorEvent.prototype, Symbol.toStringTag, {
   configurable: true,
 });
 
+function invokeEventHandler(
+  callback: Function,
+  target: EventTarget,
+  event: Event,
+): void {
+  callback.call(target, event);
+}
 export type EventCallback<T extends Event> = ((event: T) => unknown) | null;
 export class EventHandler<T extends Event> {
   #callback: EventCallback<T> = null;
@@ -79,7 +102,7 @@ export class EventHandler<T extends Event> {
     this.#name = name;
     this.#invoke = (event: Event): void => {
       const current = this.#callback;
-      if (current !== null) Reflect.apply(current, target, [event]);
+      if (current !== null) invokeEventHandler(current, target, event);
     };
   }
   get(): EventCallback<T> {

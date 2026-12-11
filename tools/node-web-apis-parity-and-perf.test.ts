@@ -296,6 +296,18 @@ export async function run(isNodeOracle = false): Promise<number> {
           res.write("\\ndata: tail\\r\\n\\r\\n");
           res.end();
         }, 5);
+      } else if (req.url === "/sse-bom-nul") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(Buffer.from([0xef]));
+        setTimeout(() => {
+          res.write(
+            Buffer.concat([
+              Buffer.from([0xbb, 0xbf]),
+              Buffer.from("id: good\\nid: bad\\0id\\nretry: 50\\nretry: nope\\ndata\\ndata: bom-ok\\n\\n"),
+            ]),
+          );
+          res.end();
+        }, 5);
       } else {
         res.writeHead(404);
         res.end();
@@ -375,10 +387,21 @@ export async function run(isNodeOracle = false): Promise<number> {
         ev.lastEventId !== "99" ||
         ev.data !== "A".repeat(40000) + "\\ntail"
       ) return 51;
+
+      // EventSource split UTF-8 BOM, id containing NUL ignored, bare data field
+      const esBom = new globalThis.EventSource(base + "/sse-bom-nul");
+      const evBom: any = await new Promise((resolve, reject) => {
+        esBom.onmessage = resolve;
+        esBom.onerror = () => reject(new Error("es bom error"));
+      });
+      esBom.close();
+      if (evBom.lastEventId !== "good" || evBom.data !== "\\nbom-ok")
+        return 70;
     } finally {
+      const serverClosed = once(server, "close");
       server.close();
       server.closeAllConnections();
-      await once(server, "close");
+      await serverClosed;
     }
   }
 
@@ -471,6 +494,54 @@ export async function run(isNodeOracle = false): Promise<number> {
     await new Promise<void>((r) => { ws.onclose = () => r(); });
     wsServer.close();
     await once(wsServer, "close");
+
+    // Reused fatal UTF-8 TextDecoder: invalid UTF-8 frame followed by valid UTF-8 message
+    let utf8Phase = 0;
+    const utf8Sockets: any[] = [];
+    const utf8Server = createServer();
+    utf8Server.on("upgrade", (req: any, socket: any) => {
+      utf8Sockets.push(socket);
+      const key = createHash("sha1")
+        .update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " +
+          key +
+          "\\r\\n\\r\\n",
+      );
+      if (utf8Phase++ === 0) {
+        socket.write(buildServerFrame(1, new Uint8Array([0xff, 0xfe]), true));
+        socket.on("data", () => socket.destroy());
+      } else {
+        socket.write(buildServerFrame(1, Buffer.from("hello \\u{1F30D}", "utf8"), true));
+        socket.end(Buffer.from([0x88, 2, 3, 232]));
+      }
+      socket.on("error", () => {});
+    });
+    utf8Server.listen(0, "127.0.0.1");
+    await once(utf8Server, "listening");
+    const utf8Port = (utf8Server.address() as any).port;
+    const wsBad = new globalThis.WebSocket("ws://127.0.0.1:" + utf8Port);
+    const badResult = await new Promise<number>((resolve) => {
+      let sawError = false;
+      wsBad.onerror = () => { sawError = true; };
+      wsBad.onclose = (ev: any) => resolve(sawError && ev.code === 1006 ? 1 : 0);
+    });
+    if (badResult !== 1) return 71;
+    const wsGood = new globalThis.WebSocket("ws://127.0.0.1:" + utf8Port);
+    const goodClosed = new Promise<void>((r) => { wsGood.onclose = () => r(); });
+    const goodText: string = await new Promise((resolve, reject) => {
+      wsGood.onmessage = (ev: any) => resolve(ev.data);
+      wsGood.onerror = () => reject(new Error("ws good error"));
+    });
+    if (wsGood.readyState < 2) wsGood.close(1000);
+    await goodClosed;
+    const utf8ServerClosed = once(utf8Server, "close");
+    for (const s of utf8Sockets) s.destroy();
+    utf8Server.close();
+    utf8Server.closeAllConnections();
+    await utf8ServerClosed;
+    if (goodText !== "hello \\u{1F30D}") return 72;
   }
 
   // === 5. ReadableStream.pipeTo overlap (S23) + TransformStream pipeThrough ===
