@@ -1134,8 +1134,12 @@ function prepareProgramSpecRequest(
   const cryptoStreamsModule =
     "packages/native-runtime/src/node/crypto-streams.ts";
   const zlibPublicModule = "packages/native-runtime/src/node/zlib-public.ts";
-  // Hostname lookups resolve on the blocking pool.
+  // Hostname lookups and async fs operations run on the blocking pool.
+  // Key fs off fs-promises.ts (imported by node:fs and node:fs/promises), not
+  // fs-turn.ts, because process-stdio -> descriptor-streams -> fs-sync pulls
+  // fs-turn.ts into every Node program even when node:fs is unused.
   const netHostModule = "packages/native-runtime/src/node/net-host.ts";
+  const fsPromisesModule = "packages/native-runtime/src/node/fs-promises.ts";
   const webNetworkModule = "packages/native-runtime/src/node/web-network.ts";
   const syntheticModules = general?.syntheticModules ?? [];
   const networkPrelude = general?.globalPreludes?.find(
@@ -1183,7 +1187,8 @@ function prepareProgramSpecRequest(
         appGraph.ok &&
         (appGraph.value.ids.includes(cryptoStreamsModule) ||
           appGraph.value.ids.includes(zlibPublicModule) ||
-          appGraph.value.ids.includes(netHostModule))
+          appGraph.value.ids.includes(netHostModule) ||
+          appGraph.value.ids.includes(fsPromisesModule))
       ) {
         usesBlockingJobs = true;
       }
