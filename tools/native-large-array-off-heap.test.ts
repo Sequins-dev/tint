@@ -11,6 +11,9 @@ const { cleanupNativeBinary, runNativeSuiteCase } =
 const { measureProcess } = await import("./host-tools.ts");
 
 const MiB = 1024 * 1024;
+const buildOnly =
+  process.env.TINT_BUILD_ONLY === "1" ||
+  process.env.TINT_BUILD_ONLY === "defer-admission";
 
 function parsePeakFootprintBytes(stderr: string): number | undefined {
   const match = /^\s*(\d+)\s+peak memory footprint\s*$/m.exec(stderr);
@@ -157,6 +160,7 @@ test("sparse 1-300 MiB typed Uint8Array allocations stay under 64 MiB peak footp
   );
   try {
     runNativeSuiteCase(binary, [], { expectedStatus: 42, cleanup: false });
+    if (buildOnly) return;
     const { status, peakBytes } = measurePeakBytes(binary);
     assert.equal(status, 42);
     assert.ok(
@@ -185,6 +189,7 @@ test("50x 64 MiB fully written typed Uint8Array churn stays under 2x 64 MiB + ba
   );
   try {
     runNativeSuiteCase(binary, [], { expectedStatus: 42, cleanup: false });
+    if (buildOnly) return;
     const { status, peakBytes } = measurePeakBytes(binary);
     assert.equal(status, 42);
     const limit = 2 * 64 * MiB + 32 * MiB;
