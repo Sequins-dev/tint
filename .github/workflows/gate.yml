@@ -109,6 +109,14 @@ on:
         description: Cache id prefix of the host compiler on cross-compile-runner (e.g. linux-arm64).
         default: ""
         type: string
+      cross-host-stage1-cache-sha256:
+        description: Content-addressed stage1 SHA-256 for the host compiler running on cross-compile-runner.
+        default: ""
+        type: string
+      cross-host-js-lower-cache-sha256:
+        description: Content-addressed tint-js-lower SHA-256 for the host compiler running on cross-compile-runner.
+        default: ""
+        type: string
       cross-host-compiler-sha256:
         description: Content-addressed compiler SHA-256 for the host compiler running on cross-compile-runner.
         default: ""
@@ -169,6 +177,14 @@ on:
         description: Content-addressed SHA-256 of tools/tint-test-runner.ts and workspace sources.
         default: ""
         type: string
+      stage1-sha256:
+        description: Content-addressed transitive SHA-256 for stage1 (excluding js-engine).
+        default: ""
+        type: string
+      js-lower-sha256:
+        description: Content-addressed transitive SHA-256 for tint-js-lower (including stage1 compiler inputs).
+        default: ""
+        type: string
       compiler-sha256:
         description: Content-addressed transitive SHA-256 for stage1 + tint-js-lower.
         default: ""
@@ -193,15 +209,18 @@ env:
 
 jobs:
   # Cross-compiles stage1 and sibling tint-js-lower in parallel on the abundant
-  # Linux x86-64 bootstrap runner (or restores both from actions/cache on an
-  # exact transitive compiler-sha256 hit). When run-portable-tests is enabled,
-  # also compiles (or restores) the self-hosted native tint-test-runner binary.
+  # Linux x86-64 bootstrap runner (or restores stage1 and tint-js-lower
+  # independently from actions/cache on exact stage1-sha256 / js-lower-sha256
+  # hits). When run-portable-tests is enabled, also compiles (or restores) the
+  # self-hosted native tint-test-runner binary.
   bootstrap:
     if: inputs.full || inputs.run-portable-tests
     runs-on: ${{ inputs.bootstrap-runner }}
     timeout-minutes: 30
     outputs:
       cache-hit: ${{ steps.gate.outputs.cache-hit }}
+      stage1-cache-hit: ${{ steps.gate.outputs.stage1-cache-hit }}
+      js-lower-cache-hit: ${{ steps.gate.outputs.js-lower-cache-hit }}
       stage1-sha256: ${{ steps.gate.outputs.stage1-sha256 }}
       js-lower-sha256: ${{ steps.gate.outputs.js-lower-sha256 }}
       native-compiler-bundle-sha256: ${{ steps.gate.outputs.native-compiler-bundle-sha256 }}
@@ -225,13 +244,20 @@ jobs:
         with:
           name: ${{ inputs.prebuilt-compiler-artifact }}
           path: ${{ runner.temp }}/tint-bundles
-      - name: Restore native compiler cache
-        if: inputs.prebuilt-compiler-artifact == '' && inputs.compiler-sha256 != ''
-        id: compiler-cache
+      - name: Restore native stage1 cache
+        if: inputs.prebuilt-compiler-artifact == '' && inputs.stage1-sha256 != ''
+        id: stage1-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ runner.temp }}/tint-compiler-cache
-          key: native-compiler-v2-${{ inputs.id }}-${{ inputs.compiler-sha256 }}
+          path: ${{ runner.temp }}/tint-stage1-cache
+          key: native-stage1-v1-${{ inputs.id }}-${{ inputs.stage1-sha256 }}
+      - name: Restore native tint-js-lower cache
+        if: inputs.prebuilt-compiler-artifact == '' && inputs.js-lower-sha256 != ''
+        id: js-lower-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-js-lower-cache
+          key: native-js-lower-v1-${{ inputs.id }}-${{ inputs.js-lower-sha256 }}
       - name: Restore native tint-test-runner cache
         if: inputs.run-portable-tests && inputs.compiler-sha256 != '' && inputs.tint-test-runner-sha256 != ''
         id: test-runner-cache
@@ -245,7 +271,10 @@ jobs:
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
           TINT_CI_TARGET: ${{ inputs.target }}
           TINT_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
-          TINT_CI_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-compiler-cache
+          TINT_CI_STAGE1_KEY_SHA256: ${{ inputs.stage1-sha256 }}
+          TINT_CI_STAGE1_CACHE_DIR: ${{ runner.temp }}/tint-stage1-cache
+          TINT_CI_JS_LOWER_KEY_SHA256: ${{ inputs.js-lower-sha256 }}
+          TINT_CI_JS_LOWER_CACHE_DIR: ${{ runner.temp }}/tint-js-lower-cache
           TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256: ${{ inputs.prebuilt-compiler-bundle-sha256 }}
           TINT_CI_STAGE1_SHA256: ${{ inputs.prebuilt-stage1-sha256 }}
           TINT_CI_JS_LOWER_SHA256: ${{ inputs.prebuilt-js-lower-sha256 }}
@@ -253,13 +282,20 @@ jobs:
           TINT_CI_BUILD_TEST_RUNNER: ${{ inputs.run-portable-tests && '1' || '0' }}
           TINT_CI_TEST_RUNNER_SHA256: ${{ inputs.tint-test-runner-sha256 }}
           TINT_CI_TEST_RUNNER_CACHE_DIR: ${{ runner.temp }}/tint-test-runner-cache
-      - name: Save native compiler cache
-        if: inputs.prebuilt-compiler-artifact == '' && inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
+      - name: Save native stage1 cache
+        if: inputs.prebuilt-compiler-artifact == '' && inputs.stage1-sha256 != '' && steps.gate.outputs.stage1-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ runner.temp }}/tint-compiler-cache
-          key: native-compiler-v2-${{ inputs.id }}-${{ inputs.compiler-sha256 }}
+          path: ${{ runner.temp }}/tint-stage1-cache
+          key: native-stage1-v1-${{ inputs.id }}-${{ inputs.stage1-sha256 }}
+      - name: Save native tint-js-lower cache
+        if: inputs.prebuilt-compiler-artifact == '' && inputs.js-lower-sha256 != '' && steps.gate.outputs.js-lower-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-js-lower-cache
+          key: native-js-lower-v1-${{ inputs.id }}-${{ inputs.js-lower-sha256 }}
       - name: Save native tint-test-runner cache
         if: inputs.run-portable-tests && inputs.compiler-sha256 != '' && inputs.tint-test-runner-sha256 != '' && steps.gate.outputs.test-runner-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
@@ -507,27 +543,44 @@ jobs:
         with:
           name: ${{ inputs.build-artifact }}
           path: ${{ runner.temp }}/tint-bundles
-      - name: Restore cross-host compiler cache
-        if: inputs.cross-host-compiler-sha256 != ''
-        id: host-compiler-cache
+      - name: Restore cross-host stage1 cache
+        if: inputs.cross-host-stage1-cache-sha256 != ''
+        id: host-stage1-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ runner.temp }}/tint-host-compiler-cache
-          key: native-compiler-v2-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-compiler-sha256 }}
+          path: ${{ runner.temp }}/tint-host-stage1-cache
+          key: native-stage1-v1-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-stage1-cache-sha256 }}
+      - name: Restore cross-host tint-js-lower cache
+        if: inputs.cross-host-js-lower-cache-sha256 != ''
+        id: host-js-lower-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-host-js-lower-cache
+          key: native-js-lower-v1-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-js-lower-cache-sha256 }}
       - id: gate
         run: tools/gate/ci.sh cross-host-bootstrap
         env:
           TINT_CI_BUILD_BUNDLE_SHA256: ${{ inputs.build-bundle-sha256 }}
           TINT_CI_HOST_TARGET: ${{ inputs.cross-host-target }}
           TINT_CI_HOST_COMPILER_SHA256: ${{ inputs.cross-host-compiler-sha256 }}
-          TINT_CI_HOST_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-host-compiler-cache
-      - name: Save cross-host compiler cache
-        if: inputs.cross-host-compiler-sha256 != '' && steps.gate.outputs.host-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
+          TINT_CI_HOST_STAGE1_KEY_SHA256: ${{ inputs.cross-host-stage1-cache-sha256 }}
+          TINT_CI_HOST_STAGE1_CACHE_DIR: ${{ runner.temp }}/tint-host-stage1-cache
+          TINT_CI_HOST_JS_LOWER_KEY_SHA256: ${{ inputs.cross-host-js-lower-cache-sha256 }}
+          TINT_CI_HOST_JS_LOWER_CACHE_DIR: ${{ runner.temp }}/tint-host-js-lower-cache
+      - name: Save cross-host stage1 cache
+        if: inputs.cross-host-stage1-cache-sha256 != '' && steps.gate.outputs.host-stage1-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ${{ runner.temp }}/tint-host-compiler-cache
-          key: native-compiler-v2-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-compiler-sha256 }}
+          path: ${{ runner.temp }}/tint-host-stage1-cache
+          key: native-stage1-v1-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-stage1-cache-sha256 }}
+      - name: Save cross-host tint-js-lower cache
+        if: inputs.cross-host-js-lower-cache-sha256 != '' && steps.gate.outputs.host-js-lower-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-host-js-lower-cache
+          key: native-js-lower-v1-${{ inputs.cross-host-compiler-id }}-${{ inputs.cross-host-js-lower-cache-sha256 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.id }}-host-compiler

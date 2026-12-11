@@ -35,7 +35,7 @@ import {
   type WorkspaceSourceSnapshot,
 } from "../workspace-sources.ts";
 
-export const ciCacheSchemaVersion = "ci-cache-keys-v2";
+export const ciCacheSchemaVersion = "ci-cache-keys-v3";
 
 export interface CiTargetSpec {
   readonly id: string;
@@ -51,6 +51,10 @@ export const defaultCiTargets: readonly CiTargetSpec[] = [
 export interface TargetCacheKeys {
   readonly id: string;
   readonly target: string;
+  readonly stage1Sha256: string;
+  readonly stage1ModuleCount: number;
+  readonly jsLowerSha256: string;
+  readonly jsLowerModuleCount: number;
   readonly compilerSha256: string;
   readonly compilerModuleCount: number;
   readonly fixtureCacheSha256: string;
@@ -80,6 +84,17 @@ export interface CompilerAttestation {
   readonly compilerSha256: string;
   readonly stage1Sha256: string;
   readonly jsLowerSha256: string;
+}
+
+export type CompilerBinaryKind = "stage1" | "js-lower";
+
+export interface CompilerBinaryAttestation {
+  readonly version: 1;
+  readonly kind: "native-compiler-binary";
+  readonly binary: CompilerBinaryKind;
+  readonly target: string;
+  readonly inputSha256: string;
+  readonly binarySha256: string;
 }
 
 const sha256Pattern = /^[a-f0-9]{64}$/;
@@ -207,6 +222,42 @@ function hashGraphModules(
       .update(input.bytes);
   }
   return sortedIds.length;
+}
+
+function filterRelevantMappings(
+  mappings: readonly {
+    readonly packageId: string;
+    readonly specifier: string;
+    readonly target: string;
+  }[],
+  moduleIds: ReadonlySet<string>,
+) {
+  return mappings
+    .filter((mapping) => moduleIds.has(mapping.target))
+    .sort((a, b) =>
+      a.packageId !== b.packageId
+        ? a.packageId < b.packageId
+          ? -1
+          : 1
+        : a.specifier !== b.specifier
+          ? a.specifier < b.specifier
+            ? -1
+            : 1
+          : a.target < b.target
+            ? -1
+            : a.target > b.target
+              ? 1
+              : 0,
+    );
+}
+
+function filterRelevantLibraries<T extends { readonly id: string }>(
+  libraries: readonly T[],
+  moduleIds: ReadonlySet<string>,
+): T[] {
+  return libraries
+    .filter((library) => moduleIds.has(library.id))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 const commonEnvFiles = ["package.json", "pnpm-lock.yaml"] as const;
@@ -444,10 +495,9 @@ export function computeCiCacheKeys(
         `ci-cache-keys(${id}): tint-js-lower graph failed: ${JSON.stringify(jsLowerGraph.error)}`,
       );
     }
-    const compilerUnion = new Set<string>([
-      ...stage1Graph.value.ids,
-      ...jsLowerGraph.value.ids,
-    ]);
+    const stage1Ids = new Set<string>(stage1Graph.value.ids);
+    const jsLowerIds = new Set<string>(jsLowerGraph.value.ids);
+    const compilerUnion = new Set<string>([...stage1Ids, ...jsLowerIds]);
     const compilerInputsById = new Map<string, SourceInput>();
     for (const input of compilerForeign.value.inputs) {
       compilerInputsById.set(input.id, input);
@@ -459,63 +509,102 @@ export function computeCiCacheKeys(
       mappings: compilerMappings,
       libraries: compilerForeign.value.libraries,
     });
-    const compilerRelevantMappings = compilerMappings
-      .filter((mapping) => compilerUnion.has(mapping.target))
-      .sort((a, b) =>
-        a.packageId !== b.packageId
-          ? a.packageId < b.packageId
-            ? -1
-            : 1
-          : a.specifier !== b.specifier
-            ? a.specifier < b.specifier
-              ? -1
-              : 1
-            : a.target < b.target
-              ? -1
-              : a.target > b.target
-                ? 1
-                : 0,
-      );
-    const compilerRelevantLibraries = compilerForeign.value.libraries
-      .filter((library) => compilerUnion.has(library.id))
-      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-    const compilerHash = createHash("sha256");
-    compilerHash.update(
+    // 1a. Independent stage1 cache key (compiler + runtime closure, excluding js-engine).
+    const stage1RelevantMappings = filterRelevantMappings(
+      compilerMappings,
+      stage1Ids,
+    );
+    const stage1RelevantLibraries = filterRelevantLibraries(
+      compilerForeign.value.libraries,
+      stage1Ids,
+    );
+    const stage1Hash = createHash("sha256");
+    stage1Hash.update(
       JSON.stringify([
         ciCacheSchemaVersion,
-        "compiler",
+        "stage1",
         target.name,
         nodeVersion,
       ]),
     );
     hashFileList(
-      compilerHash,
+      stage1Hash,
       "env-files",
       rootDirectory,
       commonEnvFiles,
       overrides,
     );
     hashFileList(
-      compilerHash,
+      stage1Hash,
       "bootstrap-tools",
       rootDirectory,
       bootstrapTools,
       overrides,
     );
-    compilerHash.update(
-      JSON.stringify(["compiler-mappings", compilerRelevantMappings]),
+    stage1Hash.update(
+      JSON.stringify(["stage1-mappings", stage1RelevantMappings]),
     );
-    compilerHash.update(
-      JSON.stringify(["compiler-libraries", compilerRelevantLibraries]),
+    stage1Hash.update(
+      JSON.stringify(["stage1-libraries", stage1RelevantLibraries]),
     );
-    const compilerModuleCount = hashGraphModules(
-      compilerHash,
-      "compiler-modules",
-      compilerUnion,
+    const stage1ModuleCount = hashGraphModules(
+      stage1Hash,
+      "stage1-modules",
+      stage1Ids,
       compilerInputsById,
     );
+    const stage1Sha256 = stage1Hash.digest("hex");
+
+    // 1b. Independent tint-js-lower cache key: depends on stage1Sha256 (since
+    // bootstrap-compiler.ts compiles tint-js-lower with the Node-hosted
+    // compiler) plus its own transitive js-lower module graph.
+    const jsLowerRelevantMappings = filterRelevantMappings(
+      compilerMappings,
+      jsLowerIds,
+    );
+    const jsLowerRelevantLibraries = filterRelevantLibraries(
+      compilerForeign.value.libraries,
+      jsLowerIds,
+    );
+    const jsLowerHash = createHash("sha256");
+    jsLowerHash.update(
+      JSON.stringify([
+        ciCacheSchemaVersion,
+        "js-lower",
+        target.name,
+        nodeVersion,
+        stage1Sha256,
+      ]),
+    );
+    jsLowerHash.update(
+      JSON.stringify(["js-lower-mappings", jsLowerRelevantMappings]),
+    );
+    jsLowerHash.update(
+      JSON.stringify(["js-lower-libraries", jsLowerRelevantLibraries]),
+    );
+    const jsLowerModuleCount = hashGraphModules(
+      jsLowerHash,
+      "js-lower-modules",
+      jsLowerIds,
+      compilerInputsById,
+    );
+    const jsLowerSha256 = jsLowerHash.digest("hex");
+
+    // 1c. Composite compiler key (stage1 + tint-js-lower) for downstream
+    // artifacts/caches that execute both binaries together.
+    const compilerHash = createHash("sha256");
+    compilerHash.update(
+      JSON.stringify([
+        ciCacheSchemaVersion,
+        "compiler",
+        target.name,
+        stage1Sha256,
+        jsLowerSha256,
+      ]),
+    );
     const compilerSha256 = compilerHash.digest("hex");
+    const compilerModuleCount = compilerUnion.size;
 
     // 2. Fixture prebuild cache key (exact workspace sources + compiler + prebuild suites + pinned Node source SHA).
     const fixtureHash = createHash("sha256");
@@ -541,6 +630,10 @@ export function computeCiCacheKeys(
     results[id] = {
       id,
       target: target.name,
+      stage1Sha256,
+      stage1ModuleCount,
+      jsLowerSha256,
+      jsLowerModuleCount,
       compilerSha256,
       compilerModuleCount,
       fixtureCacheSha256,
@@ -636,26 +729,14 @@ export function computeCiCacheKeys(
     }
 
     const runnerModuleIds = new Set(runnerGraph.value.map((mod) => mod.id));
-    const runnerRelevantMappings = data.mappings
-      .filter((mapping) => runnerModuleIds.has(mapping.target))
-      .sort((a, b) =>
-        a.packageId !== b.packageId
-          ? a.packageId < b.packageId
-            ? -1
-            : 1
-          : a.specifier !== b.specifier
-            ? a.specifier < b.specifier
-              ? -1
-              : 1
-            : a.target < b.target
-              ? -1
-              : a.target > b.target
-                ? 1
-                : 0,
-      );
-    const runnerRelevantLibraries = data.libraries
-      .filter((library) => runnerModuleIds.has(library.id))
-      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const runnerRelevantMappings = filterRelevantMappings(
+      data.mappings,
+      runnerModuleIds,
+    );
+    const runnerRelevantLibraries = filterRelevantLibraries(
+      data.libraries,
+      runnerModuleIds,
+    );
 
     runnerHash.update(JSON.stringify(["runner-target", data.target.name]));
     runnerHash.update(
@@ -758,6 +839,93 @@ export function verifyCompilerAttestation(
   return attestation as CompilerAttestation;
 }
 
+function compilerBinaryFileName(binary: CompilerBinaryKind): string {
+  return binary === "stage1" ? "stage1" : "tint-js-lower";
+}
+
+function parseCompilerBinaryKind(value: string): CompilerBinaryKind {
+  if (value === "stage1" || value === "js-lower") return value;
+  throw Error(
+    `Invalid compiler binary kind: ${value} (expected "stage1" or "js-lower")`,
+  );
+}
+
+export function writeCompilerBinaryAttestation(
+  directory: string,
+  binary: CompilerBinaryKind,
+  target: string,
+  inputSha256: string,
+  binaryPath: string,
+): CompilerBinaryAttestation {
+  if (!sha256Pattern.test(inputSha256)) {
+    throw Error(`Invalid ${binary} inputSha256: ${inputSha256}`);
+  }
+  const attestation: CompilerBinaryAttestation = {
+    version: 1,
+    kind: "native-compiler-binary",
+    binary,
+    target,
+    inputSha256,
+    binarySha256: sha256File(binaryPath),
+  };
+  writeFileSync(
+    join(directory, "attestation.json"),
+    JSON.stringify(attestation, null, 2) + "\n",
+  );
+  return attestation;
+}
+
+export function verifyCompilerBinaryAttestation(
+  directory: string,
+  expectedBinary: CompilerBinaryKind,
+  expectedTarget: string,
+  expectedInputSha256: string,
+): CompilerBinaryAttestation {
+  const attestationPath = join(directory, "attestation.json");
+  const binaryPath = join(directory, compilerBinaryFileName(expectedBinary));
+  for (const required of [attestationPath, binaryPath]) {
+    if (!existsSync(required) || statSync(required).size === 0) {
+      throw Error(
+        `Missing or empty ${expectedBinary} cache artifact: ${required}`,
+      );
+    }
+  }
+  const raw: unknown = JSON.parse(readFileSync(attestationPath, "utf8"));
+  if (typeof raw !== "object" || raw === null) {
+    throw Error(`Invalid ${expectedBinary} attestation JSON`);
+  }
+  const attestation = raw as Partial<CompilerBinaryAttestation>;
+  if (
+    attestation.version !== 1 ||
+    attestation.kind !== "native-compiler-binary" ||
+    attestation.binary !== expectedBinary
+  ) {
+    throw Error(
+      `Compiler binary attestation is not a valid v1 ${expectedBinary} record`,
+    );
+  }
+  if (attestation.target !== expectedTarget) {
+    throw Error(
+      `Compiler binary attestation target mismatch: got ${String(attestation.target)}, expected ${expectedTarget}`,
+    );
+  }
+  if (
+    !sha256Pattern.test(expectedInputSha256) ||
+    attestation.inputSha256 !== expectedInputSha256
+  ) {
+    throw Error(
+      `Compiler binary attestation hash mismatch: got ${String(attestation.inputSha256)}, expected ${expectedInputSha256}`,
+    );
+  }
+  const actualBinary = sha256File(binaryPath);
+  if (actualBinary !== attestation.binarySha256) {
+    throw Error(
+      `Cached ${expectedBinary} SHA-256 mismatch: disk=${actualBinary} attestation=${String(attestation.binarySha256)}`,
+    );
+  }
+  return attestation as CompilerBinaryAttestation;
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const subcommand = args[0];
@@ -784,6 +952,35 @@ if (import.meta.main) {
       );
     }
     const verified = verifyCompilerAttestation(dir, target, compilerSha256);
+    console.log(JSON.stringify(verified));
+  } else if (subcommand === "write-binary-attestation") {
+    const [, dir, binaryArg, target, inputSha256, binaryPath] = args;
+    if (!dir || !binaryArg || !target || !inputSha256 || !binaryPath) {
+      throw Error(
+        "Usage: ci-cache-keys.ts write-binary-attestation <dir> <stage1|js-lower> <target> <input-sha256> <binary>",
+      );
+    }
+    const written = writeCompilerBinaryAttestation(
+      dir,
+      parseCompilerBinaryKind(binaryArg),
+      target,
+      inputSha256,
+      binaryPath,
+    );
+    console.log(JSON.stringify(written));
+  } else if (subcommand === "verify-binary-attestation") {
+    const [, dir, binaryArg, target, inputSha256] = args;
+    if (!dir || !binaryArg || !target || !inputSha256) {
+      throw Error(
+        "Usage: ci-cache-keys.ts verify-binary-attestation <dir> <stage1|js-lower> <target> <input-sha256>",
+      );
+    }
+    const verified = verifyCompilerBinaryAttestation(
+      dir,
+      parseCompilerBinaryKind(binaryArg),
+      target,
+      inputSha256,
+    );
     console.log(JSON.stringify(verified));
   } else {
     let targetName: string | undefined;
@@ -823,6 +1020,8 @@ if (import.meta.main) {
         `tint-test-runner-sha256=${result.tintTestRunnerSha256}`,
       ];
       for (const entry of Object.values(result.targets)) {
+        lines.push(`${entry.id}-stage1-sha256=${entry.stage1Sha256}`);
+        lines.push(`${entry.id}-js-lower-sha256=${entry.jsLowerSha256}`);
         lines.push(`${entry.id}-compiler-sha256=${entry.compilerSha256}`);
         lines.push(
           `${entry.id}-fixture-cache-sha256=${entry.fixtureCacheSha256}`,
@@ -838,7 +1037,7 @@ if (import.meta.main) {
       );
       for (const entry of Object.values(result.targets)) {
         console.log(
-          `  ${entry.id} (${entry.target}): compiler=${entry.compilerSha256} (${entry.compilerModuleCount} modules) fixture-cache=${entry.fixtureCacheSha256}`,
+          `  ${entry.id} (${entry.target}): stage1=${entry.stage1Sha256} (${entry.stage1ModuleCount} modules) js-lower=${entry.jsLowerSha256} (${entry.jsLowerModuleCount} modules) compiler=${entry.compilerSha256} (${entry.compilerModuleCount} modules) fixture-cache=${entry.fixtureCacheSha256}`,
         );
       }
     }

@@ -231,13 +231,12 @@ case "$job" in
     ;;
   bootstrap)
     # TARGET cross-builds stage1 + sibling tint-js-lower in parallel; Node
-    # compiles both identically on any host. Restores from actions/cache when
-    # the exact transitive compiler-sha256 matches, otherwise builds both in
-    # parallel and writes the attested cache dir before packing
-    # native-compiler.tar.
+    # compiles both identically on any host. Restores stage1 and tint-js-lower
+    # independently from actions/cache when their respective transitive keys
+    # match, builds only any missing binary, writes per-binary attestations,
+    # and packs the combined native-compiler.tar bundle with attestation.json.
     test "$#" -le 1 || usage
     ensure_build
-    compiler_cache_hit=false
     if [ -n "${TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256:-}" ]; then
       TINT_CI_NATIVE_COMPILER_BUNDLE_SHA256="$TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256" \
         unpack_native_compiler
@@ -245,62 +244,96 @@ case "$job" in
       js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
       cache_log "cache native-compiler REUSE target=${TINT_CI_TARGET:-host} stage1_sha256=$stage1_sha js_lower_sha256=$js_lower_sha"
       output cache-hit "${TINT_CI_COMPILER_CACHE_HIT:-true}"
+      output stage1-cache-hit "${TINT_CI_COMPILER_CACHE_HIT:-true}"
+      output js-lower-cache-hit "${TINT_CI_COMPILER_CACHE_HIT:-true}"
       output stage1-sha256 "$stage1_sha"
       output js-lower-sha256 "$js_lower_sha"
       output native-compiler-bundle-sha256 "$TINT_CI_PREBUILT_COMPILER_BUNDLE_SHA256"
-      compiler_cache_hit=true
-    elif [ -n "${TINT_CI_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" ]; then
-      if node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
-        "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" >/dev/null; then
-        cp "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$gate_output/stage1"
-        cp "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower" "$gate_output/tint-js-lower"
-        cp "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" "$gate_output/attestation.json"
-        chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
-        stage1_sha=$(sha256 "$gate_output/stage1")
-        js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
-        cache_log "cache native-compiler HIT target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_sha js_lower_sha256=$js_lower_sha"
-        output cache-hit true
-        output stage1-sha256 "$stage1_sha"
-        output js-lower-sha256 "$js_lower_sha"
-        pack native-compiler "$gate_output" stage1 tint-js-lower attestation.json
-        compiler_cache_hit=true
-      else
-        cache_log "cache native-compiler INVALID target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 (rebuilding)"
+    else
+      stage1_cache_hit=false
+      if [ -n "${TINT_CI_STAGE1_CACHE_DIR:-}" ] && [ -n "${TINT_CI_STAGE1_KEY_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$TINT_CI_STAGE1_CACHE_DIR/attestation.json" ]; then
+        if node tools/gate/ci-cache-keys.ts verify-binary-attestation \
+          "$TINT_CI_STAGE1_CACHE_DIR" stage1 "$TINT_CI_TARGET" "$TINT_CI_STAGE1_KEY_SHA256" >/dev/null; then
+          cp "$TINT_CI_STAGE1_CACHE_DIR/stage1" "$gate_output/stage1"
+          chmod +x "$gate_output/stage1"
+          stage1_cache_hit=true
+        else
+          cache_log "cache stage1 INVALID target=$TINT_CI_TARGET stage1_key_sha256=$TINT_CI_STAGE1_KEY_SHA256 (rebuilding)"
+        fi
       fi
-    fi
-    if [ "$compiler_cache_hit" != true ]; then
-      cache_log "cache native-compiler MISS target=${TINT_CI_TARGET:-${1:-host}} compiler_sha256=${TINT_CI_COMPILER_SHA256:-none} (building stage1 + tint-js-lower in parallel)"
-      bootstrap unlocked "${1:-}" &
-      pid_stage1=$!
-      bootstrap_js_lower unlocked "${1:-}" &
-      pid_js_lower=$!
-      status_stage1=0
-      wait "$pid_stage1" || status_stage1=$?
-      status_js_lower=0
-      wait "$pid_js_lower" || status_js_lower=$?
-      if [ "$status_stage1" -ne 0 ]; then
-        echo "bootstrap stage1 failed with exit=$status_stage1" >&2
-        exit "$status_stage1"
+      js_lower_cache_hit=false
+      if [ -n "${TINT_CI_JS_LOWER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_JS_LOWER_KEY_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ] && [ -f "$TINT_CI_JS_LOWER_CACHE_DIR/attestation.json" ]; then
+        if node tools/gate/ci-cache-keys.ts verify-binary-attestation \
+          "$TINT_CI_JS_LOWER_CACHE_DIR" js-lower "$TINT_CI_TARGET" "$TINT_CI_JS_LOWER_KEY_SHA256" >/dev/null; then
+          cp "$TINT_CI_JS_LOWER_CACHE_DIR/tint-js-lower" "$gate_output/tint-js-lower"
+          chmod +x "$gate_output/tint-js-lower"
+          js_lower_cache_hit=true
+        else
+          cache_log "cache js-lower INVALID target=$TINT_CI_TARGET js_lower_key_sha256=$TINT_CI_JS_LOWER_KEY_SHA256 (rebuilding)"
+        fi
       fi
-      if [ "$status_js_lower" -ne 0 ]; then
-        echo "bootstrap tint-js-lower failed with exit=$status_js_lower" >&2
-        exit "$status_js_lower"
+      if [ "$stage1_cache_hit" != true ] && [ "$js_lower_cache_hit" != true ]; then
+        cache_log "cache native-compiler MISS target=${TINT_CI_TARGET:-${1:-host}} stage1_key_sha256=${TINT_CI_STAGE1_KEY_SHA256:-none} js_lower_key_sha256=${TINT_CI_JS_LOWER_KEY_SHA256:-none} (building stage1 + tint-js-lower in parallel)"
+        bootstrap unlocked "${1:-}" &
+        pid_stage1=$!
+        bootstrap_js_lower unlocked "${1:-}" &
+        pid_js_lower=$!
+        status_stage1=0
+        wait "$pid_stage1" || status_stage1=$?
+        status_js_lower=0
+        wait "$pid_js_lower" || status_js_lower=$?
+        if [ "$status_stage1" -ne 0 ]; then
+          echo "bootstrap stage1 failed with exit=$status_stage1" >&2
+          exit "$status_stage1"
+        fi
+        if [ "$status_js_lower" -ne 0 ]; then
+          echo "bootstrap tint-js-lower failed with exit=$status_js_lower" >&2
+          exit "$status_js_lower"
+        fi
+      elif [ "$stage1_cache_hit" != true ]; then
+        cache_log "cache stage1 MISS / js-lower HIT target=${TINT_CI_TARGET:-${1:-host}} stage1_key_sha256=${TINT_CI_STAGE1_KEY_SHA256:-none} (building stage1 only)"
+        bootstrap unlocked "${1:-}"
+      elif [ "$js_lower_cache_hit" != true ]; then
+        cache_log "cache stage1 HIT / js-lower MISS target=${TINT_CI_TARGET:-${1:-host}} js_lower_key_sha256=${TINT_CI_JS_LOWER_KEY_SHA256:-none} (building tint-js-lower only)"
+        bootstrap_js_lower unlocked "${1:-}"
       fi
       chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
       stage1_sha=$(sha256 "$gate_output/stage1")
       js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
-      if [ -n "${TINT_CI_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ]; then
-        mkdir -p "$TINT_CI_COMPILER_CACHE_DIR"
-        cp "$gate_output/stage1" "$TINT_CI_COMPILER_CACHE_DIR/stage1"
-        cp "$gate_output/tint-js-lower" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
-        chmod +x "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
-        node tools/gate/ci-cache-keys.ts write-compiler-attestation \
-          "$TINT_CI_COMPILER_CACHE_DIR" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" \
-          "$TINT_CI_COMPILER_CACHE_DIR/stage1" "$TINT_CI_COMPILER_CACHE_DIR/tint-js-lower"
-        cp "$TINT_CI_COMPILER_CACHE_DIR/attestation.json" "$gate_output/attestation.json"
-        cache_log "cache native-compiler SAVE target=$TINT_CI_TARGET compiler_sha256=$TINT_CI_COMPILER_SHA256 stage1_sha256=$stage1_sha js_lower_sha256=$js_lower_sha"
+      if [ "$stage1_cache_hit" = true ]; then
+        cache_log "cache stage1 HIT target=$TINT_CI_TARGET stage1_key_sha256=$TINT_CI_STAGE1_KEY_SHA256 stage1_sha256=$stage1_sha"
+      elif [ -n "${TINT_CI_STAGE1_CACHE_DIR:-}" ] && [ -n "${TINT_CI_STAGE1_KEY_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ]; then
+        mkdir -p "$TINT_CI_STAGE1_CACHE_DIR"
+        cp "$gate_output/stage1" "$TINT_CI_STAGE1_CACHE_DIR/stage1"
+        chmod +x "$TINT_CI_STAGE1_CACHE_DIR/stage1"
+        node tools/gate/ci-cache-keys.ts write-binary-attestation \
+          "$TINT_CI_STAGE1_CACHE_DIR" stage1 "$TINT_CI_TARGET" "$TINT_CI_STAGE1_KEY_SHA256" \
+          "$TINT_CI_STAGE1_CACHE_DIR/stage1" >/dev/null
+        cache_log "cache stage1 SAVE target=$TINT_CI_TARGET stage1_key_sha256=$TINT_CI_STAGE1_KEY_SHA256 stage1_sha256=$stage1_sha"
       fi
-      output cache-hit false
+      if [ "$js_lower_cache_hit" = true ]; then
+        cache_log "cache js-lower HIT target=$TINT_CI_TARGET js_lower_key_sha256=$TINT_CI_JS_LOWER_KEY_SHA256 js_lower_sha256=$js_lower_sha"
+      elif [ -n "${TINT_CI_JS_LOWER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_JS_LOWER_KEY_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ]; then
+        mkdir -p "$TINT_CI_JS_LOWER_CACHE_DIR"
+        cp "$gate_output/tint-js-lower" "$TINT_CI_JS_LOWER_CACHE_DIR/tint-js-lower"
+        chmod +x "$TINT_CI_JS_LOWER_CACHE_DIR/tint-js-lower"
+        node tools/gate/ci-cache-keys.ts write-binary-attestation \
+          "$TINT_CI_JS_LOWER_CACHE_DIR" js-lower "$TINT_CI_TARGET" "$TINT_CI_JS_LOWER_KEY_SHA256" \
+          "$TINT_CI_JS_LOWER_CACHE_DIR/tint-js-lower" >/dev/null
+        cache_log "cache js-lower SAVE target=$TINT_CI_TARGET js_lower_key_sha256=$TINT_CI_JS_LOWER_KEY_SHA256 js_lower_sha256=$js_lower_sha"
+      fi
+      if [ -n "${TINT_CI_COMPILER_SHA256:-}" ] && [ -n "${TINT_CI_TARGET:-}" ]; then
+        node tools/gate/ci-cache-keys.ts write-compiler-attestation \
+          "$gate_output" "$TINT_CI_TARGET" "$TINT_CI_COMPILER_SHA256" \
+          "$gate_output/stage1" "$gate_output/tint-js-lower" >/dev/null
+      fi
+      combined_cache_hit=false
+      if [ "$stage1_cache_hit" = true ] && [ "$js_lower_cache_hit" = true ]; then
+        combined_cache_hit=true
+      fi
+      output cache-hit "$combined_cache_hit"
+      output stage1-cache-hit "$stage1_cache_hit"
+      output js-lower-cache-hit "$js_lower_cache_hit"
       output stage1-sha256 "$stage1_sha"
       output js-lower-sha256 "$js_lower_sha"
       if [ -f "$gate_output/attestation.json" ]; then
@@ -420,25 +453,30 @@ case "$job" in
     test "$#" -eq 0 || usage
     unpack_build
     host_target="${TINT_CI_HOST_TARGET:?TINT_CI_HOST_TARGET must be set for cross-host-bootstrap}"
-    host_cache_hit=false
-    if [ -n "${TINT_CI_HOST_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_HOST_COMPILER_SHA256:-}" ] && [ -f "$TINT_CI_HOST_COMPILER_CACHE_DIR/attestation.json" ]; then
-      if node tools/gate/ci-cache-keys.ts verify-compiler-attestation \
-        "$TINT_CI_HOST_COMPILER_CACHE_DIR" "$host_target" "$TINT_CI_HOST_COMPILER_SHA256" >/dev/null; then
-        cp "$TINT_CI_HOST_COMPILER_CACHE_DIR/stage1" "$gate_output/stage1"
-        cp "$TINT_CI_HOST_COMPILER_CACHE_DIR/tint-js-lower" "$gate_output/tint-js-lower"
-        cp "$TINT_CI_HOST_COMPILER_CACHE_DIR/attestation.json" "$gate_output/attestation.json"
-        chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
-        host_stage1_sha=$(sha256 "$gate_output/stage1")
-        host_js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
-        cache_log "cache host-compiler HIT target=$host_target compiler_sha256=$TINT_CI_HOST_COMPILER_SHA256 stage1_sha256=$host_stage1_sha js_lower_sha256=$host_js_lower_sha"
-        output host-cache-hit true
-        host_cache_hit=true
+    host_stage1_cache_hit=false
+    if [ -n "${TINT_CI_HOST_STAGE1_CACHE_DIR:-}" ] && [ -n "${TINT_CI_HOST_STAGE1_KEY_SHA256:-}" ] && [ -f "$TINT_CI_HOST_STAGE1_CACHE_DIR/attestation.json" ]; then
+      if node tools/gate/ci-cache-keys.ts verify-binary-attestation \
+        "$TINT_CI_HOST_STAGE1_CACHE_DIR" stage1 "$host_target" "$TINT_CI_HOST_STAGE1_KEY_SHA256" >/dev/null; then
+        cp "$TINT_CI_HOST_STAGE1_CACHE_DIR/stage1" "$gate_output/stage1"
+        chmod +x "$gate_output/stage1"
+        host_stage1_cache_hit=true
       else
-        cache_log "cache host-compiler INVALID target=$host_target compiler_sha256=$TINT_CI_HOST_COMPILER_SHA256 (rebuilding)"
+        cache_log "cache host-stage1 INVALID target=$host_target stage1_key_sha256=$TINT_CI_HOST_STAGE1_KEY_SHA256 (rebuilding)"
       fi
     fi
-    if [ "$host_cache_hit" != true ]; then
-      cache_log "cache host-compiler MISS target=$host_target compiler_sha256=${TINT_CI_HOST_COMPILER_SHA256:-none} (building host stage1 + tint-js-lower in parallel)"
+    host_js_lower_cache_hit=false
+    if [ -n "${TINT_CI_HOST_JS_LOWER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_HOST_JS_LOWER_KEY_SHA256:-}" ] && [ -f "$TINT_CI_HOST_JS_LOWER_CACHE_DIR/attestation.json" ]; then
+      if node tools/gate/ci-cache-keys.ts verify-binary-attestation \
+        "$TINT_CI_HOST_JS_LOWER_CACHE_DIR" js-lower "$host_target" "$TINT_CI_HOST_JS_LOWER_KEY_SHA256" >/dev/null; then
+        cp "$TINT_CI_HOST_JS_LOWER_CACHE_DIR/tint-js-lower" "$gate_output/tint-js-lower"
+        chmod +x "$gate_output/tint-js-lower"
+        host_js_lower_cache_hit=true
+      else
+        cache_log "cache host-js-lower INVALID target=$host_target js_lower_key_sha256=$TINT_CI_HOST_JS_LOWER_KEY_SHA256 (rebuilding)"
+      fi
+    fi
+    if [ "$host_stage1_cache_hit" != true ] && [ "$host_js_lower_cache_hit" != true ]; then
+      cache_log "cache host-compiler MISS target=$host_target stage1_key_sha256=${TINT_CI_HOST_STAGE1_KEY_SHA256:-none} js_lower_key_sha256=${TINT_CI_HOST_JS_LOWER_KEY_SHA256:-none} (building host stage1 + tint-js-lower in parallel)"
       (
         unset TINT_NATIVE_TARGET
         bootstrap unlocked "$host_target" &
@@ -452,22 +490,56 @@ case "$job" in
         if [ "$status_stage1" -ne 0 ]; then exit "$status_stage1"; fi
         if [ "$status_js_lower" -ne 0 ]; then exit "$status_js_lower"; fi
       )
-      chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
-      host_stage1_sha=$(sha256 "$gate_output/stage1")
-      host_js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
-      if [ -n "${TINT_CI_HOST_COMPILER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_HOST_COMPILER_SHA256:-}" ]; then
-        mkdir -p "$TINT_CI_HOST_COMPILER_CACHE_DIR"
-        cp "$gate_output/stage1" "$TINT_CI_HOST_COMPILER_CACHE_DIR/stage1"
-        cp "$gate_output/tint-js-lower" "$TINT_CI_HOST_COMPILER_CACHE_DIR/tint-js-lower"
-        chmod +x "$TINT_CI_HOST_COMPILER_CACHE_DIR/stage1" "$TINT_CI_HOST_COMPILER_CACHE_DIR/tint-js-lower"
-        node tools/gate/ci-cache-keys.ts write-compiler-attestation \
-          "$TINT_CI_HOST_COMPILER_CACHE_DIR" "$host_target" "$TINT_CI_HOST_COMPILER_SHA256" \
-          "$TINT_CI_HOST_COMPILER_CACHE_DIR/stage1" "$TINT_CI_HOST_COMPILER_CACHE_DIR/tint-js-lower"
-        cp "$TINT_CI_HOST_COMPILER_CACHE_DIR/attestation.json" "$gate_output/attestation.json"
-        cache_log "cache host-compiler SAVE target=$host_target compiler_sha256=$TINT_CI_HOST_COMPILER_SHA256 stage1_sha256=$host_stage1_sha js_lower_sha256=$host_js_lower_sha"
-      fi
-      output host-cache-hit false
+    elif [ "$host_stage1_cache_hit" != true ]; then
+      cache_log "cache host-stage1 MISS / host-js-lower HIT target=$host_target stage1_key_sha256=${TINT_CI_HOST_STAGE1_KEY_SHA256:-none} (building host stage1 only)"
+      (
+        unset TINT_NATIVE_TARGET
+        bootstrap unlocked "$host_target"
+      )
+    elif [ "$host_js_lower_cache_hit" != true ]; then
+      cache_log "cache host-stage1 HIT / host-js-lower MISS target=$host_target js_lower_key_sha256=${TINT_CI_HOST_JS_LOWER_KEY_SHA256:-none} (building host tint-js-lower only)"
+      (
+        unset TINT_NATIVE_TARGET
+        bootstrap_js_lower unlocked "$host_target"
+      )
     fi
+    chmod +x "$gate_output/stage1" "$gate_output/tint-js-lower"
+    host_stage1_sha=$(sha256 "$gate_output/stage1")
+    host_js_lower_sha=$(sha256 "$gate_output/tint-js-lower")
+    if [ "$host_stage1_cache_hit" = true ]; then
+      cache_log "cache host-stage1 HIT target=$host_target stage1_key_sha256=$TINT_CI_HOST_STAGE1_KEY_SHA256 stage1_sha256=$host_stage1_sha"
+    elif [ -n "${TINT_CI_HOST_STAGE1_CACHE_DIR:-}" ] && [ -n "${TINT_CI_HOST_STAGE1_KEY_SHA256:-}" ]; then
+      mkdir -p "$TINT_CI_HOST_STAGE1_CACHE_DIR"
+      cp "$gate_output/stage1" "$TINT_CI_HOST_STAGE1_CACHE_DIR/stage1"
+      chmod +x "$TINT_CI_HOST_STAGE1_CACHE_DIR/stage1"
+      node tools/gate/ci-cache-keys.ts write-binary-attestation \
+        "$TINT_CI_HOST_STAGE1_CACHE_DIR" stage1 "$host_target" "$TINT_CI_HOST_STAGE1_KEY_SHA256" \
+        "$TINT_CI_HOST_STAGE1_CACHE_DIR/stage1" >/dev/null
+      cache_log "cache host-stage1 SAVE target=$host_target stage1_key_sha256=$TINT_CI_HOST_STAGE1_KEY_SHA256 stage1_sha256=$host_stage1_sha"
+    fi
+    if [ "$host_js_lower_cache_hit" = true ]; then
+      cache_log "cache host-js-lower HIT target=$host_target js_lower_key_sha256=$TINT_CI_HOST_JS_LOWER_KEY_SHA256 js_lower_sha256=$host_js_lower_sha"
+    elif [ -n "${TINT_CI_HOST_JS_LOWER_CACHE_DIR:-}" ] && [ -n "${TINT_CI_HOST_JS_LOWER_KEY_SHA256:-}" ]; then
+      mkdir -p "$TINT_CI_HOST_JS_LOWER_CACHE_DIR"
+      cp "$gate_output/tint-js-lower" "$TINT_CI_HOST_JS_LOWER_CACHE_DIR/tint-js-lower"
+      chmod +x "$TINT_CI_HOST_JS_LOWER_CACHE_DIR/tint-js-lower"
+      node tools/gate/ci-cache-keys.ts write-binary-attestation \
+        "$TINT_CI_HOST_JS_LOWER_CACHE_DIR" js-lower "$host_target" "$TINT_CI_HOST_JS_LOWER_KEY_SHA256" \
+        "$TINT_CI_HOST_JS_LOWER_CACHE_DIR/tint-js-lower" >/dev/null
+      cache_log "cache host-js-lower SAVE target=$host_target js_lower_key_sha256=$TINT_CI_HOST_JS_LOWER_KEY_SHA256 js_lower_sha256=$host_js_lower_sha"
+    fi
+    if [ -n "${TINT_CI_HOST_COMPILER_SHA256:-}" ]; then
+      node tools/gate/ci-cache-keys.ts write-compiler-attestation \
+        "$gate_output" "$host_target" "$TINT_CI_HOST_COMPILER_SHA256" \
+        "$gate_output/stage1" "$gate_output/tint-js-lower" >/dev/null
+    fi
+    host_combined_cache_hit=false
+    if [ "$host_stage1_cache_hit" = true ] && [ "$host_js_lower_cache_hit" = true ]; then
+      host_combined_cache_hit=true
+    fi
+    output host-cache-hit "$host_combined_cache_hit"
+    output host-stage1-cache-hit "$host_stage1_cache_hit"
+    output host-js-lower-cache-hit "$host_js_lower_cache_hit"
     output host-stage1-sha256 "$host_stage1_sha"
     output host-js-lower-sha256 "$host_js_lower_sha"
     if [ -f "$gate_output/attestation.json" ]; then
