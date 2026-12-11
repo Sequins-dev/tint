@@ -1,3 +1,4 @@
+import { nativeStringLiteralField } from "@tint/abi/host";
 import { darwinHostABI } from "@tint/platform/darwin/host-abi";
 import { frameRoots } from "./frame-roots.ts";
 import { test } from "node:test";
@@ -2284,7 +2285,11 @@ test("literal throw pools preserve UTF-16, deduplicate strings and respect outpu
   const literal = r.value.strings[0];
   assert.ok(literal);
   const view = new DataView(r.value.code.buffer, r.value.code.byteOffset);
-  assert.equal(view.getBigUint64(literal.offset + 8, true), 3n);
+  assert.equal(view.getUint32(literal.offset + 8, true), 3);
+  assert.equal(
+    view.getUint32(literal.offset + 12, true),
+    nativeStringLiteralField(value),
+  );
   assert.deepEqual(
     [...r.value.code.slice(literal.offset + 16, literal.offset + 22)],
     [120, 0, 0, 216, 0, 0],
@@ -2461,9 +2466,13 @@ test("ordinary string literals use immutable UTF-16 objects and participate in r
   const literal = r.value.strings[0];
   assert.ok(literal);
   const view = new DataView(r.value.code.buffer, r.value.code.byteOffset);
-  // One header word (marker 1), the length, then the units.
+  // One header word (marker 1), the length + precomputed hash, then the units.
   assert.equal(view.getBigUint64(literal.offset, true), 1n);
-  assert.equal(view.getBigUint64(literal.offset + 8, true), 3n);
+  assert.equal(view.getUint32(literal.offset + 8, true), 3);
+  assert.equal(
+    view.getUint32(literal.offset + 12, true),
+    nativeStringLiteralField("A\u0000\ud800"),
+  );
   assert.deepEqual(
     [...r.value.code.slice(literal.offset + 16, literal.offset + 22)],
     [65, 0, 0, 0, 0, 216],

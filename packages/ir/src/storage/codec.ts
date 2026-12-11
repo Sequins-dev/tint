@@ -888,6 +888,11 @@ export function encodeInstruction(
       writeSigned(writer, op.string);
       writeSigned(writer, op.value);
       return true;
+    case "string-hash":
+      writePrefix(writer, 152, op, 0);
+      writeSigned(writer, op.id);
+      writeSigned(writer, op.string);
+      return true;
     case "string-split-cached":
       writePrefix(writer, 101, op, 0);
       writeSigned(writer, op.id);
@@ -3411,6 +3416,18 @@ export function decodeInstruction(
         kind: "string-index-cache",
         string,
         value,
+        start,
+        end,
+        ...(inline === undefined ? {} : { inline }),
+      };
+    }
+    case 152: {
+      const id = readSigned(reader),
+        string = readSigned(reader);
+      return {
+        kind: "string-hash",
+        id,
+        string,
         start,
         end,
         ...(inline === undefined ? {} : { inline }),

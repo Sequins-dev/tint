@@ -186,6 +186,8 @@ export type HostOperation =
   /** Strings' cached array indices (the same module), likewise bound. */
   | "string-index-cached"
   | "string-index-cache"
+  /** Cached 20-bit UTF-16 code-unit string hash (`key-index.ts` `hashString`). */
+  | "string-hash"
   /** String transfer primitives (the IR instructions of the same names):
    * whether a string is flat, and its flat image written into a raw
    * window. */
@@ -358,6 +360,7 @@ export function hostParameters(
     case "number-string-cache":
       return ["number", "string"];
     case "string-index-cached":
+    case "string-hash":
       return ["string"];
     case "string-index-cache":
       return ["string", "number"];
@@ -518,6 +521,14 @@ export function hostInstruction(
         kind: "string-index-cache",
         string: first,
         value: second,
+        start: 0,
+        end: 0,
+      };
+    case "string-hash":
+      return {
+        kind: "string-hash",
+        id,
+        string: first,
         start: 0,
         end: 0,
       };

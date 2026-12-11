@@ -239,9 +239,10 @@ function supported(
     // The string-transfer primitives (#15's realm bindings).
     case "string-flat":
     case "string-flatten-into":
-    // Strings' cached array indices (a load, and a store into the field).
+    // Strings' cached array indices and hashes.
     case "string-index-cached":
     case "string-index-cache":
+    case "string-hash":
       return true;
     case "general-null":
     case "general-equal":
@@ -1686,6 +1687,7 @@ export function inlineSmallFunctions(
                 break;
               case "string-flat":
               case "string-index-cached":
+              case "string-hash":
                 cloned.push({
                   ...instruction,
                   id: value(instruction.id),

@@ -1,3 +1,5 @@
+import { hashString } from "./key-index.ts";
+
 // Compact insertion-ordered open-addressed hash map specialized for
 // Map<string, number>: keys live in a dense string[], values live in a direct
 // Float64Array, stored mixed hashes live in a Uint32Array (0xffffffff marks a
@@ -39,10 +41,7 @@ const maxSafeOrder = 9007199254740991;
 /** Mixes a string's UTF-16 hash for power-of-two open addressing, reserving
  * `removedHash` as the deletion marker. */
 function hashKey(key: string): number {
-  let raw = 0;
-  const n = key.length;
-  for (let i = 0; i < n; i++) raw = ((raw << 5) - raw + key.charCodeAt(i)) | 0;
-  const h = Math.imul(raw, 0x9e3779b1),
+  const h = Math.imul(hashString(key), 0x9e3779b1),
     value = (h ^ (h >>> 16)) >>> 0;
   return value === removedHash ? 0 : value;
 }
@@ -201,12 +200,7 @@ export function getMap(map: StringNumberMap, key: string): number | undefined {
     return undefined;
   const capacity = slots.length;
   if (capacity < 1 || capacity > maximumSlots) return undefined;
-  let raw = 0;
-  const n = key.length;
-  for (let i = 0; i < n; i++) raw = ((raw << 5) - raw + key.charCodeAt(i)) | 0;
-  const h = Math.imul(raw, 0x9e3779b1),
-    unmasked = (h ^ (h >>> 16)) >>> 0,
-    hash = unmasked === removedHash ? 0 : unmasked,
+  const hash = hashKey(key),
     mask = capacity - 1;
   let at = hash & mask;
   while (true) {
@@ -306,13 +300,8 @@ export function setMap(
   const slots = map.slots,
     keys = map.strKeys,
     values = map.numValues,
-    hashes = map.hashes;
-  let raw = 0;
-  const n = key.length;
-  for (let i = 0; i < n; i++) raw = ((raw << 5) - raw + key.charCodeAt(i)) | 0;
-  const h = Math.imul(raw, 0x9e3779b1),
-    unmasked = (h ^ (h >>> 16)) >>> 0,
-    hash = unmasked === removedHash ? 0 : unmasked;
+    hashes = map.hashes,
+    hash = hashKey(key);
   if (
     slots !== undefined &&
     keys !== undefined &&

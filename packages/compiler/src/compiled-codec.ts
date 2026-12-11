@@ -519,6 +519,7 @@ const leafHelperKinds: readonly LeafHelperKind[] = [
   "string-ascii-upper",
   "string-ascii-lower",
   "string-utf8-length",
+  "string-hash",
   "string-write-utf8",
   "bytes-utf8-measure",
   "bytes-utf8-decode",

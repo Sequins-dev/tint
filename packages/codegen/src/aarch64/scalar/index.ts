@@ -31,7 +31,7 @@ import {
   nativeHeaderFlagsShift,
   nativeBuiltinMarkerLimit,
   nativeStringLengthOffset,
-  nativeStringIndexField,
+  nativeStringLiteralField,
   nativeStringIndexFieldOffset,
   nativeStringDataOffset,
   nativeStringOneByteFlag,
@@ -6829,6 +6829,7 @@ function emitModuleForms(
               } else if (
                 op.kind === "array-length" ||
                 op.kind === "string-length" ||
+                op.kind === "string-hash" ||
                 op.kind === "shape-dispatch" ||
                 (op.kind === "unary" &&
                   (op.operator === "~" ||
@@ -6940,6 +6941,7 @@ function emitModuleForms(
                 op.kind === "element-count" ||
                 op.kind === "string-length" ||
                 op.kind === "string-code-unit" ||
+                op.kind === "string-hash" ||
                 (op.kind === "unary" &&
                   (op.operator === "~" ||
                     op.operator === "uint32" ||
@@ -7427,6 +7429,7 @@ function emitModuleForms(
             }
           } else if (
             op.kind === "string-length" ||
+            op.kind === "string-hash" ||
             op.kind === "array-length" ||
             op.kind === "element-count" ||
             (op.kind === "bytes-load" &&
@@ -8962,6 +8965,7 @@ function emitModuleForms(
               case "string-flat":
               case "string-flatten-into":
               case "string-index-cached":
+              case "string-hash":
               case "gc-epoch":
               case "reference-hash":
                 id = op.id;
@@ -18472,18 +18476,16 @@ function emitModuleForms(
         "little",
       );
       if (!lengthWritten.ok) fail("ENCODING", lengthWritten.error);
-      // Pool literals are read-only: their index field is precomputed.
-      const indexField = nativeStringIndexField(literal.value);
-      if (indexField !== 0) {
-        const fieldWritten = writeUnsigned(
-          code,
-          literal.offset + nativeStringIndexFieldOffset,
-          4,
-          indexField,
-          "little",
-        );
-        if (!fieldWritten.ok) fail("ENCODING", fieldWritten.error);
-      }
+      // Pool literals are read-only: their index/hash field is precomputed.
+      const literalField = nativeStringLiteralField(literal.value);
+      const fieldWritten = writeUnsigned(
+        code,
+        literal.offset + nativeStringIndexFieldOffset,
+        4,
+        literalField,
+        "little",
+      );
+      if (!fieldWritten.ok) fail("ENCODING", fieldWritten.error);
       for (let i = 0; i < n; i++) {
         const unit = literal.value.charCodeAt(i);
         if (oneByte) code[literal.offset + nativeStringDataOffset + i] = unit;

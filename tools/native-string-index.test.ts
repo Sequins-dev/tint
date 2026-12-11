@@ -91,12 +91,82 @@ function keys(): number {
   const parsed = Number("01");
   if (parsed !== 1 || (map.get("0" + "1") ?? -1) !== 1001) return 15;
   return checksum;
+}
+function hashedKeys(): number {
+  // Exercise cached string hashing across: read-only pool literals, empty
+  // string, one-byte and two-byte flat strings, sliced strings (length >= 9),
+  // narrowed slices from two-byte parents, array-index strings (both
+  // index-first and hash-first), and Map/Set delete + rehash + GC.
+  const numMap = new Map<string, number>();
+  const strMap = new Map<string, string>();
+  const set = new Set<string>();
+  const longOne = "prefix_one_byte_caf\\u00e9_middle_segment_suffix";
+  const longTwo = "prefix_two_byte_\\u4e16\\u754c_middle_segment_suffix";
+  const oneSlice = longOne.slice(7, 30);
+  const oneCopy = "one_byte_" + "caf\\u00e9_middle";
+  const twoSlice = longTwo.slice(7, 25);
+  const twoCopy = "two_byte_" + "\\u4e16\\u754c_middle";
+  const narrowedSlice = longTwo.slice(0, 16);
+  const narrowedCopy = "prefix_" + "two_byte_";
+  const emptyDyn = longOne.slice(5, 5);
+  // Pre-cache array index on one copy, hash first on another.
+  const idxFirst = "42" + "";
+  const idxBuilt = "4" + "2";
+  if (Number(idxFirst) !== 42) return 21;
+  numMap.set("", 100);
+  numMap.set(oneSlice, 101);
+  numMap.set(twoSlice, 102);
+  numMap.set(narrowedSlice, 103);
+  numMap.set(idxFirst, 104);
+  numMap.set("literal_key_alpha", 105);
+  numMap.set("literal_two_\\u4e16\\u754c", 106);
+  // Look up via distinct representations (literal, flat copy, slice, index-cached).
+  if (numMap.get(emptyDyn) !== 100 || numMap.get("") !== 100) return 22;
+  if (numMap.get(oneCopy) !== 101 || numMap.get(oneSlice) !== 101) return 23;
+  if (numMap.get(twoCopy) !== 102 || numMap.get(twoSlice) !== 102) return 24;
+  if (numMap.get(narrowedCopy) !== 103 || numMap.get(narrowedSlice) !== 103) return 25;
+  if (numMap.get(idxBuilt) !== 104 || numMap.get("42") !== 104) return 26;
+  if (Number(idxBuilt) !== 42) return 27;
+  if (numMap.get("literal_key_" + "alpha") !== 105) return 28;
+  if (numMap.get("literal_two_" + "\\u4e16\\u754c") !== 106) return 29;
+  // StringKeyMap<string> and Set<string> with delete/rehash churn + GC.
+  let checksum = 0;
+  for (let round = 0; round < 3; round++) {
+    for (let i = 0; i < 160; i++) {
+      const k = (i % 2 === 0 ? "k_one_" : "k_two_\\u4e16_") + String(i);
+      const sliced = ("zz_" + k + "_tail").slice(3, 3 + k.length);
+      numMap.set(k, i + round * 1000);
+      strMap.set(sliced, k);
+      set.add(k);
+    }
+    if (churn(100) <= 0) return 30;
+    for (let i = 0; i < 160; i++) {
+      const k = (i % 2 === 0 ? "k_one_" : "k_two_\\u4e16_") + String(i);
+      const sliced = ("yy_" + k + "_end").slice(3, 3 + k.length);
+      if (numMap.get(sliced) !== i + round * 1000) return 31;
+      if (strMap.get(k) !== k) return 32;
+      if (!set.has(sliced)) return 33;
+      if (i % 3 === 0) {
+        if (!numMap.delete(sliced)) return 34;
+        if (!strMap.delete(k)) return 35;
+        if (!set.delete(sliced)) return 36;
+      } else {
+        checksum = (Math.imul(checksum, 31) + (numMap.get(k) ?? 0)) | 0;
+      }
+    }
+    for (let i = 0; i < 160; i += 3) {
+      const k = (i % 2 === 0 ? "k_one_" : "k_two_\\u4e16_") + String(i);
+      if (numMap.has(k) || strMap.has(k) || set.has(k)) return 37;
+    }
+  }
+  return checksum;
 }`;
 // Node runs the same text (types stripped) for the expected results.
 const reference = new Function(
-  stripTypeScriptTypes(kernelSource) + "\nreturn [indices(), keys()];",
-) as () => [number, number];
-const [indicesExpected, keysExpected] = reference();
+  stripTypeScriptTypes(kernelSource) +
+    "\nreturn [indices(), keys(), hashedKeys()];",
+) as () => [number, number, number];
+const [indicesExpected, keysExpected, hashedKeysExpected] = reference();
 
 test("array-index strings parse through their index field", () => {
   verifyHostedFixture(
@@ -104,6 +174,7 @@ test("array-index strings parse through their index field", () => {
 export function run(): number {
   if (indices() !== ${indicesExpected}) return 1;
   if (keys() !== ${keysExpected}) return 2;
+  if (hashedKeys() !== ${hashedKeysExpected}) return 3;
   return 42;
 }
 `,

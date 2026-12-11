@@ -42,6 +42,10 @@ test("runtime providers preserve stable namespaces independently of package path
   const sources = projectBuildRequest([], () => {}).runtimes;
   assert.deepEqual(sources, [
     {
+      namespace: "key-index",
+      module: "packages/foundation/src/collections/key-index.ts",
+    },
+    {
       namespace: "number-list",
       module: "packages/foundation/src/collections/number-list.ts",
     },

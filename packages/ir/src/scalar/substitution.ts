@@ -690,7 +690,8 @@ export function substituteInstructionValues(
         ? op
         : { ...op, value, string };
     }
-    case "string-index-cached": {
+    case "string-index-cached":
+    case "string-hash": {
       const string = substitutedValue(values, op.string);
       return string === op.string ? op : { ...op, string };
     }

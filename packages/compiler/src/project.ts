@@ -34,6 +34,10 @@ export const projectModuleLoader: boolean = true;
 export function runtimeSources(): RuntimeSource[] {
   return [
     {
+      module: "packages/foundation/src/collections/key-index.ts",
+      namespace: "key-index",
+    },
+    {
       module: "packages/foundation/src/collections/number-list.ts",
       namespace: "number-list",
     },
@@ -280,7 +284,8 @@ export function projectBuildRequest(
     process = "packages/native-runtime/src/intrinsics/process.ts",
     latin1 = "packages/foundation/src/text/latin1.ts",
     utf8 = "packages/foundation/src/text/utf8.ts",
-    numberStrings = "packages/foundation/src/numeric/number-string-cache.ts";
+    numberStrings = "packages/foundation/src/numeric/number-string-cache.ts",
+    keyIndex = "packages/foundation/src/collections/key-index.ts";
   const bindings: NativeHostBinding[] = [
     { module: fs, name: "openRead", operation: "open-read" },
     { module: fs, name: "openExclusive", operation: "open-exclusive" },
@@ -396,6 +401,11 @@ export function projectBuildRequest(
       name: "cacheArrayIndex",
       operation: "string-index-cache",
     },
+    {
+      module: keyIndex,
+      name: "hashString",
+      operation: "string-hash",
+    },
   ];
   const selected = requestModules(sourceRequest, [
     fs,
@@ -404,6 +414,7 @@ export function projectBuildRequest(
     latin1,
     utf8,
     numberStrings,
+    keyIndex,
   ]);
   for (const intrinsic of intrinsics) {
     if (intrinsic === undefined) throw "intrinsic binding invariant";

@@ -733,6 +733,14 @@ export type Instruction = Span &
         readonly string: number;
         readonly value: number;
       }
+    /** Nonzero 20-bit UTF-16 code-unit hash of `string` (in [1, 0xfffff]),
+     * read from its offset-12 field when cached (even nonzero: `hash << 1`),
+     * otherwise computed and lazily cached on unset writable strings. */
+    | {
+        readonly kind: "string-hash";
+        readonly id: number;
+        readonly string: number;
+      }
     /** The string-split cache (nativeStringSplitCacheWord): the cached
      * immutable snapshot list matching `(string, separator)` with the same
      * record header as `template`, or none (0). */

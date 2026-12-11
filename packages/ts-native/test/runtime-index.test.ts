@@ -85,10 +85,10 @@ function fixture(body: string, nestedRuntime = false) {
             : "  const hash = hashKey(key);\n  let target = -1;",
         )
         .replace(
-          "    hashes = map.hashes;\n  let raw = 0;",
+          "    hashes = map.hashes,\n    hash = hashKey(key);",
           nestedRuntime
-            ? "    hashes = map.hashes;\n  const scratch: {key:string}[] = [{key}]; const seen = new Set<string>(); seen.add(key);\n  let raw = 0;"
-            : "    hashes = map.hashes;\n  let raw = 0;",
+            ? "    hashes = map.hashes,\n    hash = hashKey(key);\n  const scratch: {key:string}[] = [{key}]; const seen = new Set<string>(); seen.add(key);"
+            : "    hashes = map.hashes,\n    hash = hashKey(key);",
         )
         .replace(
           "export function createSet<T>(): LinkedSet<T> {",
