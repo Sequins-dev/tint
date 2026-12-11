@@ -15,6 +15,10 @@ declare module "node:readline" {
   export interface QuestionOptions {
     signal?: AbortSignal;
   }
+  export interface CursorPos {
+    rows: number;
+    cols: number;
+  }
   export interface Key {
     name?: string;
     sequence?: string;
@@ -29,20 +33,30 @@ declare module "node:readline" {
     resume: [];
     history: [history: string[]];
     SIGINT: [];
+    error: [error: Error];
   }
   export class InterfaceCore
     extends EventEmitter<InterfaceEvents>
     implements AsyncIterable<string>
   {
     constructor(options: InterfaceOptions);
+    constructor(
+      input: Readable,
+      output?: Writable,
+      completer?: InterfaceOptions["completer"],
+      terminal?: boolean,
+    );
     readonly input: Readable;
     readonly output: Writable | undefined;
     readonly terminal: boolean;
     readonly history: string[];
+    readonly line: string;
+    readonly cursor: number;
     readonly closed: boolean;
     readonly paused: boolean;
     setPrompt(prompt: string): void;
     getPrompt(): string;
+    getCursorPos(): CursorPos;
     prompt(preserveCursor?: boolean): void;
     pause(): this;
     resume(): this;
@@ -99,15 +113,36 @@ declare module "node:readline" {
 }
 
 declare module "node:readline/promises" {
+  import type { Readable, Writable } from "node:stream";
   import {
     InterfaceCore,
+    type CursorPos,
     type InterfaceOptions,
     type QuestionOptions,
   } from "node:readline";
+  export type { CursorPos, InterfaceOptions, QuestionOptions };
+  export interface ReadlineOptions {
+    autoCommit?: boolean;
+  }
+  export class Readline {
+    constructor(stream: Writable, options?: ReadlineOptions | null);
+    clearLine(dir: -1 | 0 | 1): this;
+    clearScreenDown(): this;
+    cursorTo(x: number, y?: number): this;
+    moveCursor(dx: number, dy: number): this;
+    rollback(): this;
+    commit(): Promise<void>;
+  }
   export class Interface extends InterfaceCore {
     question(query: string, options?: QuestionOptions): Promise<string>;
   }
   export function createInterface(options: InterfaceOptions): Interface;
+  export function createInterface(
+    input: Readable,
+    output?: Writable,
+    completer?: InterfaceOptions["completer"],
+    terminal?: boolean,
+  ): Interface;
   const readline: Omit<typeof import("node:readline/promises"), "default">;
   export default readline;
 }
