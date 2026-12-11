@@ -36,14 +36,11 @@ export const crossBuildExcludedFollowers = new Set<string>([
   "tools/node-assert-console-text-os-parity.test.ts",
   "tools/node-child-process-parity.test.ts",
   "tools/node-crypto-zlib-parity.test.ts",
-  // tools/node-fs-async.test.ts (fs-blocking-pool-native) builds a standalone
-  // fixture; Slice 2 will re-add it here once folded into node-fs-core-suite.
+  "tools/node-fs-async.test.ts",
   "tools/node-fs-parity-and-perf.test.ts",
   "tools/node-fs-sync.test.ts",
-  // tools/node-http.test.ts (node-http-als-keepalive) and
-  // tools/node-secure-network.test.ts (node-tls-verification-parity) still
-  // build standalone fixtures; Slice 2 will re-add them here once folded into
-  // node-net-core-suite.
+  "tools/node-http-tls-perf.test.ts",
+  "tools/node-http.test.ts",
   "tools/node-module-runtime.test.ts",
   "tools/node-network.test.ts",
   "tools/node-observability.test.ts",
@@ -51,12 +48,16 @@ export const crossBuildExcludedFollowers = new Set<string>([
   "tools/node-process-timers-console.test.ts",
   "tools/node-process-tty-runtime.test.ts",
   "tools/node-readline-runtime.test.ts",
+  "tools/node-secure-network.test.ts",
   "tools/node-sqlite-runtime.test.ts",
+  "tools/node-sqlite-surface.test.ts",
+  "tools/node-stream-coverage-parity.test.ts",
   "tools/node-streams-events-parity.test.ts",
   "tools/node-streams.test.ts",
   "tools/node-test-runtime.test.ts",
   "tools/node-url-path-util-parity.test.ts",
   "tools/node-util-assert-codecs.test.ts",
+  "tools/node-web-apis-parity-and-perf.test.ts",
   "tools/node-web-network.test.ts",
   "tools/node-websocket.test.ts",
 ]);

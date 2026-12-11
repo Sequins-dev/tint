@@ -24,9 +24,18 @@ import type { NativeResult } from "./native-target-runner.ts";
 import { m1p5AssertConsoleTextOsParitySource } from "./node-assert-console-text-os-parity-fixture.ts";
 import { m3p3ChildProcessParitySource } from "./node-child-process-parity-fixture.ts";
 import { m3p5CryptoZlibParitySource } from "./node-crypto-zlib-parity-fixture.ts";
+import { m3p2FsBlockingPoolSource } from "./node-fs-blocking-pool-fixture.ts";
 import { m3p6FsParitySource } from "./node-fs-parity-fixture.ts";
+import { m3p4SqliteSurfaceSource } from "./node-sqlite-surface-fixture.ts";
+import { m1p8StreamCoverageParitySource } from "./node-stream-coverage-parity-fixture.ts";
 import { m1p8StreamsEventsParitySource } from "./node-streams-events-parity-fixture.ts";
 import { m1p4UrlPathUtilParitySource } from "./node-url-path-util-parity-fixture.ts";
+
+export {
+  m1p8StreamCoverageParitySource,
+  m3p2FsBlockingPoolSource,
+  m3p4SqliteSurfaceSource,
+};
 
 const runtime = "packages/native-runtime/src/node/";
 
@@ -3352,6 +3361,7 @@ export type NodeCoreSuiteCaseName =
   | "m1p5-util-assert-codecs"
   | "m1p6-process-timers-console"
   | "m1p8-streams"
+  | "m1p8-stream-coverage-parity"
   | "m1p8-streams-events-parity"
   | "m1p8-streams-readable"
   | "m2p1-node-test"
@@ -3360,6 +3370,7 @@ export type NodeCoreSuiteCaseName =
   | "m2p4-node-module"
   | "m3p1-fs-cloexec-fcntl"
   | "m3p1-node-fs-sync"
+  | "m3p2-fs-blocking-pool"
   | "m3p2-node-fs-async"
   | "m3p3-child-process-parity"
   | "m3p3-node-process-tty"
@@ -3367,6 +3378,7 @@ export type NodeCoreSuiteCaseName =
   | "m3p4-typed"
   | "m3p4-untyped"
   | "m3p4-node-sqlite"
+  | "m3p4-sqlite-surface"
   | "m3p5-compression"
   | "m3p5-crypto-zlib-parity"
   | "m3p5-stdio"
@@ -3505,6 +3517,22 @@ const coreCases: readonly {
     ],
   },
   {
+    name: "m1p8-stream-coverage-parity",
+    specifier: "./m1p8-stream-coverage-parity.ts",
+    id: "fixture:m1p8-stream-coverage-parity",
+    text: m1p8StreamCoverageParitySource,
+    deps: [
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:process", nodeProcessModule],
+      ["node:console", runtime + "console.ts"],
+      ["node:events", runtime + "events.ts"],
+      ["node:stream", runtime + "stream.ts"],
+      ["node:stream/promises", runtime + "stream-promises.ts"],
+      ["node:stream/consumers", runtime + "stream-consumers.ts"],
+      ["node:stream/web", runtime + "stream-web.ts"],
+    ],
+  },
+  {
     name: "m1p8-streams-events-parity",
     specifier: "./m1p8-streams-events-parity.ts",
     id: "fixture:m1p8-streams-events-parity",
@@ -3612,6 +3640,17 @@ const coreCases: readonly {
     ],
   },
   {
+    name: "m3p2-fs-blocking-pool",
+    specifier: "./m3p2-fs-blocking-pool.ts",
+    id: "fixture:m3p2-fs-blocking-pool",
+    text: m3p2FsBlockingPoolSource,
+    deps: [
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:fs", runtime + "fs.ts"],
+      ["node:fs/promises", runtime + "fs-promises.ts"],
+    ],
+  },
+  {
     name: "m3p2-node-fs-async",
     specifier: "./m3p2-node-fs-async.ts",
     id: "fixture:m3p2-node-fs-async",
@@ -3694,6 +3733,17 @@ const coreCases: readonly {
       sqliteDep,
       ["node:fs", runtime + "fs.ts"],
       ["node:url", runtime + "url.ts"],
+    ],
+  },
+  {
+    name: "m3p4-sqlite-surface",
+    specifier: "./m3p4-sqlite-surface.ts",
+    id: "fixture:m3p4-sqlite-surface",
+    text: m3p4SqliteSurfaceSource,
+    deps: [
+      ["node:fs", runtime + "fs.ts"],
+      ["node:url", runtime + "url.ts"],
+      sqliteDep,
     ],
   },
   {
