@@ -1,12 +1,10 @@
 name: Warm CI Caches
 
-# Seeds refs/heads/main with compiler, tint-test-runner, fixture-cache,
-# tint-test-bundles, and pinned Node source archive caches on every push to
-# main so subsequent pull_request and merge_group runs inherit warm caches.
+# Manual workflow to seed refs/heads/main with compiler, tint-test-runner,
+# fixture-cache, tint-test-bundles, and pinned Node source archive caches.
+# Normal pushes to main run the full CI workflow (ci.yml), which already saves
+# these caches directly.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:

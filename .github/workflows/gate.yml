@@ -146,7 +146,7 @@ on:
         default: false
         type: boolean
       full:
-        description: Run the full target gate (bootstrap, fixpoint, native, test262). When false on pull_request, portable tests still run if run-portable-tests is true while native/fixpoint/test262 defer to GitHub Merge Queue (merge_group).
+        description: Run the full target gate (bootstrap, fixpoint, native, test262). When false, portable tests still run if run-portable-tests is true while native/fixpoint/test262 are skipped.
         default: true
         type: boolean
       warm-cache-only:
@@ -254,7 +254,7 @@ jobs:
           TINT_CI_TEST_RUNNER_SHA256: ${{ inputs.tint-test-runner-sha256 }}
           TINT_CI_TEST_RUNNER_CACHE_DIR: ${{ runner.temp }}/tint-test-runner-cache
       - name: Save native compiler cache
-        if: inputs.prebuilt-compiler-artifact == '' && inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.prebuilt-compiler-artifact == '' && inputs.compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -468,7 +468,7 @@ jobs:
           TINT_CI_FIXTURE_CACHE_STATUS: ${{ steps.fixture-cache.outputs.cache-hit == 'true' && 'exact-hit' || (steps.fixture-cache.outputs.cache-matched-key != '' && 'partial-hit' || 'miss') }}
           TINT_CI_NODE_SOURCE_ROOT: ${{ runner.temp }}/node-v26.13.1
       - name: Save fixture and runtime-unit cache
-        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -522,7 +522,7 @@ jobs:
           TINT_CI_HOST_COMPILER_SHA256: ${{ inputs.cross-host-compiler-sha256 }}
           TINT_CI_HOST_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-host-compiler-cache
       - name: Save cross-host compiler cache
-        if: inputs.cross-host-compiler-sha256 != '' && steps.gate.outputs.host-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.cross-host-compiler-sha256 != '' && steps.gate.outputs.host-cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -628,7 +628,7 @@ jobs:
           TINT_CI_FIXTURE_CACHE_STATUS: ${{ steps.fixture-cache.outputs.cache-hit == 'true' && 'exact-hit' || (steps.fixture-cache.outputs.cache-matched-key != '' && 'partial-hit' || 'miss') }}
           TINT_CI_NODE_SOURCE_ROOT: ${{ runner.temp }}/node-v26.13.1
       - name: Save fixture and runtime-unit cache
-        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.fixture-cache-sha256 != '' && steps.fixture-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -705,7 +705,7 @@ jobs:
           TINT_CI_HOST_JS_LOWER_SHA256: ${{ inputs.cross-host-compiler-artifact != '' && inputs.cross-host-js-lower-sha256 || needs.cross-host-bootstrap.outputs.host-js-lower-sha256 }}
           TINT_CI_CROSS_SHARD_DIR: ${{ runner.temp }}/tint-cross-shard
       - name: Save cross-build shard cache
-        if: inputs.workspace-sources-sha256 != '' && steps.cross-shard-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+        if: inputs.workspace-sources-sha256 != '' && steps.cross-shard-cache.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -863,13 +863,22 @@ jobs:
           name: ${{ inputs.id }}-test262
 
   # One status for the target: every job above passed, with zero unattested skips.
-  # When inputs.full is false (ordinary pull_request without ci:full), portable
-  # tests are still enforced when run-portable-tests is true while the full
-  # 3-platform native/fixpoint/test262 gate defers to GitHub's Merge Queue
-  # (merge_group).
+  # When inputs.full is false, portable tests are still enforced when
+  # run-portable-tests is true while native/fixpoint/test262 are skipped.
   result:
     if: always()
-    needs: [bootstrap, tint-tests, node-oracles, native-prebuild, cross-host-bootstrap, cross-prebuild, cross-build, native, test262]
+    needs:
+      [
+        bootstrap,
+        tint-tests,
+        node-oracles,
+        native-prebuild,
+        cross-host-bootstrap,
+        cross-prebuild,
+        cross-build,
+        native,
+        test262,
+      ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
