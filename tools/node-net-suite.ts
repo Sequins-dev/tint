@@ -122,7 +122,16 @@ export async function run(): Promise<number> {
       const q = buf.subarray(2, 2 + len);
       const txid = (q[0] << 8) | q[1];
       const parsed = readQuestion(q);
-      const answer = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 75, 0, 4, 203, 0, 113, 8]);
+      let answer: Uint8Array;
+      if (parsed.qtype === 16) {
+        const txt = Buffer.from([3, 116, 99, 112, 4, 100, 97, 116, 97]);
+        answer = Buffer.concat([Buffer.from([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, txt.length]), txt]);
+      } else if (parsed.qtype === 15) {
+        const mx = Buffer.from([0, 15, 3, 116, 99, 112, 0xc0, 12]);
+        answer = Buffer.concat([Buffer.from([0xc0, 12, 0, 15, 0, 1, 0, 0, 0, 60, 0, mx.length]), mx]);
+      } else {
+        answer = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 75, 0, 4, 203, 0, 113, 8]);
+      }
       const reply = buildDnsPacket(txid, 0x8180, parsed.raw, [answer]);
       const framed = Buffer.alloc(2 + reply.length);
       framed[0] = (reply.length >>> 8) & 0xff;
@@ -156,7 +165,7 @@ export async function run(): Promise<number> {
       udp.send(buildDnsPacket(txid, 0x8183, parsed.raw, []), peer.port, peer.address);
       return;
     }
-    if (parsed.name === "nodata.test") {
+    if (parsed.name === "" || parsed.name === "nodata.test") {
       udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, []), peer.port, peer.address);
       return;
     }
@@ -196,6 +205,70 @@ export async function run(): Promise<number> {
       const cnameRr = Buffer.concat([Buffer.from([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 90, 0, target.length]), target]);
       const aRr = Buffer.concat([target, Buffer.from([0, 1, 0, 1, 0, 0, 0, 45, 0, 4, 198, 51, 100, 9])]);
       udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [cnameRr, aRr]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "txt.test" && parsed.qtype === 16) {
+      const txt1 = Buffer.from([3, 111, 110, 101, 3, 116, 119, 111]);
+      const txt2 = Buffer.from([5, 116, 104, 105, 114, 100]);
+      const txt3 = Buffer.from([0]);
+      const answers = [txt1, txt2, txt3].map((data) =>
+        Buffer.concat([Buffer.from([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, data.length]), data]),
+      );
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, answers), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "txt-bytes.test" && parsed.qtype === 16) {
+      const raw = Buffer.from([4, 0x61, 0xc3, 0xa9, 0xff]);
+      const ans = Buffer.concat([Buffer.from([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, raw.length]), raw]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [ans]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "txt-zero-rdata.test" && parsed.qtype === 16) {
+      const ans = Buffer.from([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 0]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [ans]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "txt-bad.test" && parsed.qtype === 16) {
+      const bad = Buffer.from([5, 65, 66]);
+      const ans = Buffer.concat([Buffer.from([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, bad.length]), bad]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [ans]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "mx.test" && parsed.qtype === 15) {
+      const mx1 = Buffer.from([0, 20, 3, 109, 120, 50, 0xc0, 12]);
+      const mx2 = Buffer.from([0, 10, 4, 77, 97, 105, 108, 0xc0, 12]);
+      const answers = [mx1, mx2].map((data) =>
+        Buffer.concat([Buffer.from([0xc0, 12, 0, 15, 0, 1, 0, 0, 0, 60, 0, data.length]), data]),
+      );
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, answers), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "nullmx.test" && parsed.qtype === 15) {
+      const nullMx = Buffer.from([0, 0, 0]);
+      const ans = Buffer.concat([Buffer.from([0xc0, 12, 0, 15, 0, 1, 0, 0, 0, 60, 0, nullMx.length]), nullMx]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [ans]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "mx-bad.test" && parsed.qtype === 15) {
+      const bad = Buffer.from([0]);
+      const ans = Buffer.concat([Buffer.from([0xc0, 12, 0, 15, 0, 1, 0, 0, 0, 60, 0, bad.length]), bad]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [ans]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "cname-txt.test" && parsed.qtype === 16) {
+      const target = Buffer.from([6, 116, 97, 114, 103, 101, 116, 4, 116, 101, 115, 116, 0]);
+      const cnameRr = Buffer.concat([Buffer.from([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 90, 0, target.length]), target]);
+      const goodData = Buffer.from([9, 118, 105, 97, 45, 99, 110, 97, 109, 101]);
+      const goodRr = Buffer.concat([target, Buffer.from([0, 16, 0, 1, 0, 0, 0, 60, 0, goodData.length]), goodData]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [cnameRr, goodRr]), peer.port, peer.address);
+      return;
+    }
+    if (parsed.name === "cname-mx.test" && parsed.qtype === 15) {
+      const target = Buffer.from([6, 116, 97, 114, 103, 101, 116, 4, 116, 101, 115, 116, 0]);
+      const cnameRr = Buffer.concat([Buffer.from([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 90, 0, target.length]), target]);
+      const goodEx = Buffer.from([0, 5, 4, 109, 97, 105, 108, 6, 116, 97, 114, 103, 101, 116, 4, 116, 101, 115, 116, 0]);
+      const goodRr = Buffer.concat([target, Buffer.from([0, 15, 0, 1, 0, 0, 0, 60, 0, goodEx.length]), goodEx]);
+      udp.send(buildDnsPacket(txid, 0x8180, parsed.raw, [cnameRr, goodRr]), peer.port, peer.address);
       return;
     }
   });
@@ -290,6 +363,108 @@ export async function run(): Promise<number> {
       dns.resolve4("multi4.test", (error, records) => resolve({ error, records }));
     });
     if (defaultCb.error !== null || defaultCb.records.join(",") !== "192.0.2.7,192.0.2.8") return 31;
+
+    // TXT & MX wire resolution: configured Promise & Callback resolvers, default resolvers,
+    // generic resolve(), CNAME filtering, TCP fallback, cancel(), empty/bad answers.
+    const txtRes = await wire.resolveTxt("txt.test");
+    if (JSON.stringify(txtRes) !== '[["one","two"],["third"],[""]]') return 33;
+    const txtGeneric = await wire.resolve("txt.test", "TXT");
+    if (JSON.stringify(txtGeneric) !== '[["one","two"],["third"],[""]]') return 34;
+    const txtBytes = await wire.resolveTxt("txt-bytes.test");
+    if (
+      txtBytes.length !== 1 ||
+      txtBytes[0].length !== 1 ||
+      txtBytes[0][0].length !== 4 ||
+      txtBytes[0][0].charCodeAt(0) !== 0x61 ||
+      txtBytes[0][0].charCodeAt(1) !== 0xc3 ||
+      txtBytes[0][0].charCodeAt(2) !== 0xa9 ||
+      txtBytes[0][0].charCodeAt(3) !== 0xff
+    ) return 35;
+
+    const mxRes = await wire.resolveMx("mx.test");
+    if (
+      mxRes.length !== 2 ||
+      Object.keys(mxRes[0]).join(",") !== "exchange,priority,type" ||
+      mxRes[0].exchange !== "mx2.mx.test" ||
+      mxRes[0].priority !== 20 ||
+      mxRes[0].type !== "MX" ||
+      mxRes[1].exchange !== "Mail.mx.test" ||
+      mxRes[1].priority !== 10 ||
+      mxRes[1].type !== "MX"
+    ) return 36;
+    const mxGeneric: any = await wire.resolve("mx.test", "MX");
+    if (JSON.stringify(mxGeneric) !== JSON.stringify(mxRes)) return 37;
+    const nullMx = await wire.resolveMx("nullmx.test");
+    if (JSON.stringify(nullMx) !== '[{"exchange":"","priority":0,"type":"MX"}]') return 38;
+
+    // CNAME chain + unrelated owner filtering for TXT and MX
+    if (JSON.stringify(await wire.resolveTxt("cname-txt.test")) !== '[["via-cname"]]') return 39;
+    if (JSON.stringify(await wire.resolveMx("cname-mx.test")) !== '[{"exchange":"mail.target.test","priority":5,"type":"MX"}]') return 40;
+
+    // Error shape & malformed RDATA for TXT and MX
+    const expectDnsErr = async (p: Promise<unknown>, code: string, syscall: string, hostname?: string): Promise<boolean> => {
+      try {
+        await p;
+        return false;
+      } catch (e: any) {
+        return e?.code === code && e?.syscall === syscall && e?.hostname === hostname;
+      }
+    };
+    if (!(await expectDnsErr(wire.resolveTxt("nodata.test"), "ENODATA", "queryTxt", "nodata.test"))) return 41;
+    if (!(await expectDnsErr(wire.resolveMx("nodata.test"), "ENODATA", "queryMx", "nodata.test"))) return 43;
+    if (!(await expectDnsErr(wire.resolveTxt(""), "ENODATA", "queryTxt", undefined))) return 44;
+    if (!(await expectDnsErr(wire.resolveMx(""), "ENODATA", "queryMx", undefined))) return 45;
+    if (!(await expectDnsErr(wire.resolveTxt("a..b"), "EBADNAME", "queryTxt", "a..b"))) return 46;
+    if (!(await expectDnsErr(wire.resolveMx("a..b"), "EBADNAME", "queryMx", "a..b"))) return 47;
+    if (!(await expectDnsErr(wire.resolveTxt("txt-zero-rdata.test"), "EBADRESP", "queryTxt", "txt-zero-rdata.test"))) return 48;
+    if (!(await expectDnsErr(wire.resolveTxt("txt-bad.test"), "EBADRESP", "queryTxt", "txt-bad.test"))) return 49;
+    if (!(await expectDnsErr(wire.resolveMx("mx-bad.test"), "EBADRESP", "queryMx", "mx-bad.test"))) return 50;
+
+    // TCP fallback for TXT and MX
+    if (JSON.stringify(await tcpWire.resolveTxt("large.test")) !== '[["tcp","data"]]') return 51;
+    if (JSON.stringify(await tcpWire.resolveMx("large.test")) !== '[{"exchange":"tcp.large.test","priority":15,"type":"MX"}]') return 52;
+
+    // Cancellation for TXT and MX (Promise + Callback)
+    const cancelTxt = wire.resolveTxt("timeout.test").then(() => "ok", (e: any) => e?.code + ":" + e?.syscall);
+    const cancelMx = wire.resolveMx("timeout.test").then(() => "ok", (e: any) => e?.code + ":" + e?.syscall);
+    wire.cancel();
+    if ((await cancelTxt) !== "ECANCELLED:queryTxt" || (await cancelMx) !== "ECANCELLED:queryMx") return 53;
+
+    // Configured CallbackResolver uses its own servers (not default)
+    const cbTxt: any = await new Promise((resolve) => {
+      cbResolver.resolveTxt("txt.test", (error, records) => resolve({ error, records }));
+    });
+    if (cbTxt.error !== null || JSON.stringify(cbTxt.records) !== '[["one","two"],["third"],[""]]') return 54;
+    const cbMx: any = await new Promise((resolve) => {
+      cbResolver.resolveMx("mx.test", (error, records) => resolve({ error, records }));
+    });
+    if (cbMx.error !== null || JSON.stringify(cbMx.records) !== JSON.stringify(mxRes)) return 55;
+    const cbTxtGeneric: any = await new Promise((resolve) => {
+      cbResolver.resolve("txt.test", "TXT", (error, records) => resolve({ error, records }));
+    });
+    if (cbTxtGeneric.error !== null || JSON.stringify(cbTxtGeneric.records) !== '[["one","two"],["third"],[""]]') return 56;
+    const cbMxGeneric: any = await new Promise((resolve) => {
+      cbResolver.resolve("mx.test", "MX", (error, records) => resolve({ error, records }));
+    });
+    if (cbMxGeneric.error !== null || JSON.stringify(cbMxGeneric.records) !== JSON.stringify(mxRes)) return 57;
+
+    // Default module-level TXT & MX (both Promise and Callback, explicit and generic)
+    if (JSON.stringify(await promises.resolveTxt("txt.test")) !== '[["one","two"],["third"],[""]]') return 58;
+    if (JSON.stringify(await promises.resolveMx("mx.test")) !== JSON.stringify(mxRes)) return 59;
+    if (JSON.stringify(await promises.resolve("txt.test", "TXT")) !== '[["one","two"],["third"],[""]]') return 60;
+    if (JSON.stringify(await promises.resolve("mx.test", "MX")) !== JSON.stringify(mxRes)) return 61;
+    const defCbTxt: any = await new Promise((resolve) => {
+      dns.resolveTxt("txt.test", (error, records) => resolve({ error, records }));
+    });
+    if (defCbTxt.error !== null || JSON.stringify(defCbTxt.records) !== '[["one","two"],["third"],[""]]') return 62;
+    const defCbMx: any = await new Promise((resolve) => {
+      dns.resolveMx("mx.test", (error, records) => resolve({ error, records }));
+    });
+    if (defCbMx.error !== null || JSON.stringify(defCbMx.records) !== JSON.stringify(mxRes)) return 63;
+    const defCbGenericMx: any = await new Promise((resolve) => {
+      dns.resolve("mx.test", "MX", (error, records) => resolve({ error, records }));
+    });
+    if (defCbGenericMx.error !== null || JSON.stringify(defCbGenericMx.records) !== JSON.stringify(mxRes)) return 64;
   } finally {
     setServers(savedServers);
     const c1 = once(udp, "close"); udp.close();
@@ -607,11 +782,73 @@ export async function run(): Promise<number> {
 `;
 
 export const m4p1TypedSource = `
-import { lookup } from "node:dns/promises";
+import { Resolver as CallbackResolver } from "node:dns";
+import { lookup, Resolver, type MxRecord } from "node:dns/promises";
+import { createSocket } from "node:dgram";
+import { Buffer } from "node:buffer";
+import { once } from "node:events";
+
 export async function run(): Promise<number> {
   const host: string = "::1";
   const answer: { address: string; family: number } = await lookup(host, 6);
-  return answer.family === 6 && answer.address === host ? 42 : 2;
+  if (answer.family !== 6 || answer.address !== host) return 2;
+
+  const server = createSocket("udp4");
+  server.on("message", (query: Uint8Array, peer: { address: string; port: number }) => {
+    let origin = 12;
+    while (query[origin]) origin += 1 + query[origin];
+    const type = ((query[origin + 1] ?? 0) << 8) | (query[origin + 2] ?? 0);
+    const txt1 = Buffer.from([3, 111, 110, 101, 3, 116, 119, 111]);
+    const txt2 = Buffer.from([5, 116, 104, 105, 114, 100]);
+    const mx = Buffer.from([0, 10, 4, 109, 97, 105, 108, 0xc0, 12]);
+    const records: Uint8Array[] = type === 16 ? [txt1, txt2] : type === 15 ? [mx] : [];
+    const header = Buffer.from([query[0] ?? 0, query[1] ?? 0, 0x81, 0x80, 0, 1, 0, records.length, 0, 0, 0, 0]);
+    const answers = records.map((data: Uint8Array) =>
+      Buffer.concat([Buffer.from([0xc0, 12, 0, type, 0, 1, 0, 0, 0, 60, 0, data.length]), data]),
+    );
+    server.send(Buffer.concat([header, query.subarray(12, origin + 5), ...answers]), peer.port, peer.address);
+  });
+  server.bind(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const port: number = (server.address() as { port: number }).port;
+    const servers: string[] = ["127.0.0.1:" + String(port)];
+    const promiseResolver = new Resolver({ timeout: 500, tries: 1 });
+    promiseResolver.setServers(servers);
+    const cbResolver = new CallbackResolver({ timeout: 500, tries: 1 });
+    cbResolver.setServers(servers);
+
+    const txt: string[][] = await promiseResolver.resolveTxt("audit.test");
+    if (txt.length !== 2 || txt[0]?.join(",") !== "one,two" || txt[1]?.join(",") !== "third") return 3;
+    const txtViaResolve: string[][] = await promiseResolver.resolve("audit.test", "TXT");
+    if (txtViaResolve.length !== 2 || txtViaResolve[0]?.[0] !== "one") return 4;
+
+    const mx: MxRecord[] = await promiseResolver.resolveMx("audit.test");
+    if (mx.length !== 1 || mx[0]?.priority !== 10 || mx[0]?.exchange !== "mail.audit.test" || mx[0]?.type !== "MX") return 5;
+    const mxViaResolve: MxRecord[] = await promiseResolver.resolve("audit.test", "MX");
+    if (mxViaResolve.length !== 1 || mxViaResolve[0]?.exchange !== "mail.audit.test") return 6;
+
+    const cbMx: MxRecord[] = await new Promise<MxRecord[]>((resolve, reject) => {
+      cbResolver.resolveMx("audit.test", (err: Error | null, rows: MxRecord[]) => {
+        if (err) reject(err);
+        else resolve(rows);
+      });
+    });
+    if (cbMx.length !== 1 || cbMx[0]?.priority !== 10 || cbMx[0]?.exchange !== "mail.audit.test" || cbMx[0]?.type !== "MX") return 7;
+
+    const cbTxt: string[][] = await new Promise<string[][]>((resolve, reject) => {
+      cbResolver.resolve("audit.test", "TXT", (err: Error | null, rows: string[][]) => {
+        if (err) reject(err);
+        else resolve(rows);
+      });
+    });
+    if (cbTxt.length !== 2 || cbTxt[1]?.[0] !== "third") return 8;
+    return 42;
+  } finally {
+    const closed = once(server, "close");
+    server.close();
+    await closed;
+  }
 }
 `;
 
@@ -2458,7 +2695,7 @@ const netCases: readonly {
     specifier: "./m4p1-typed.ts",
     id: "fixture:m4p1-typed",
     text: m4p1TypedSource,
-    deps: nodeBuiltinDeps(["dns/promises"]),
+    deps: nodeBuiltinDeps(["dns", "dns/promises", "dgram", "buffer", "events"]),
   },
   {
     name: "m4p1-dns",

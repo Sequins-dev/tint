@@ -91,7 +91,10 @@ async function profileC(
   sampler: "pprofessor" | "perf" | "backend",
   interval: number,
   onAdmitted: () => void,
-  options?: { readonly failContinueOnceAfterFirstSample?: boolean },
+  options?: {
+    readonly failContinueOnceAfterFirstSample?: boolean;
+    readonly dropContinueResponseOnceAfterFirstSample?: boolean;
+  },
 ): Promise<{
   profile: CpuProfile;
   url: string;
@@ -136,13 +139,20 @@ async function profileC(
         // One slow debugger round trip can consume the old two-second window.
         if (first) {
           first = false;
-          if (!options?.failContinueOnceAfterFirstSample) await delay(2100);
+          if (
+            !options?.failContinueOnceAfterFirstSample &&
+            !options?.dropContinueResponseOnceAfterFirstSample
+          )
+            await delay(2100);
         }
         const frames = await stack(threadId);
         sampledOnce = true;
         return frames;
       };
-      if (options?.failContinueOnceAfterFirstSample) {
+      if (
+        options?.failContinueOnceAfterFirstSample ||
+        options?.dropContinueResponseOnceAfterFirstSample
+      ) {
         const dap = backend.dap;
         const originalRequest = dap.request.bind(dap);
         dap.request = (<T = Record<string, unknown>>(
@@ -156,6 +166,22 @@ async function profileC(
             simulatedContinueFailures === 0
           ) {
             simulatedContinueFailures++;
+            if (options?.dropContinueResponseOnceAfterFirstSample) {
+              // Forward `continue` so lldb-dap resumes the inferior and emits
+              // `event:continued`, but stall the DAP response until timeout.
+              originalRequest<T>(command, args, timeoutMs).catch(() => {});
+              return new Promise<T>((_resolve, reject) => {
+                const ms = timeoutMs ?? 15000;
+                const timer = setTimeout(
+                  () =>
+                    reject(
+                      new DapError("continue", `timed out after ${ms} ms`),
+                    ),
+                  ms,
+                );
+                timer.unref();
+              });
+            }
             return Promise.reject(
               new DapError("continue", "Resume timed out."),
             );
@@ -300,6 +326,34 @@ testNativeLaunch(
       total >= minimumBackendSamples,
       `${total} samples${logs.length > 0 ? "\n" + logs.join("\n") : ""}`,
     );
+    assert.ok(under > total * 0.6, `${under} of ${total} under spin`);
+    assert.equal(
+      profile.nodes.find((node) => node.callFrame.functionName === "spin")
+        ?.callFrame.url,
+      url,
+    );
+  },
+);
+
+testNativeLaunch(
+  "backend stack sampling accepts continued event when continue response stalls",
+  { skip: !debuggable && "needs clang and lldb-dap", timeout: 180000 },
+  async (onAdmitted) => {
+    const started = performance.now();
+    const { profile, url, paused, logs, simulatedContinueFailures } =
+      await profileC("backend", 20000, onAdmitted, {
+        dropContinueResponseOnceAfterFirstSample: true,
+      });
+    const elapsedMs = performance.now() - started;
+    assert.equal(simulatedContinueFailures, 1);
+    assert.ok(!paused, "sampling stops are internal");
+    assert.deepEqual(logs, []);
+    assert.ok(
+      elapsedMs < 10_000,
+      `expected continued event to unblock resume immediately, took ${Math.round(elapsedMs)} ms`,
+    );
+    const { total, under } = checkProfile(profile, "spin");
+    assert.ok(total >= minimumBackendSamples, `${total} samples`);
     assert.ok(under > total * 0.6, `${under} of ${total} under spin`);
     assert.equal(
       profile.nodes.find((node) => node.callFrame.functionName === "spin")

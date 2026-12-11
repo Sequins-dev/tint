@@ -217,7 +217,7 @@ const path = buildNativeFixture("jit-debug", () => {
         "jit-debug-" + cacheId! + "\n",
       );
     }
-    return path;
+    return { path, cacheHit: true };
   }
   const storage = functionStorageFromEnvironment();
   const built = buildMacOSProgram({
