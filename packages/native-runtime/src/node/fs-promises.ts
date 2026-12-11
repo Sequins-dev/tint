@@ -12,37 +12,39 @@ import {
 } from "./fs-common.ts";
 import sync, {
   cpAsync,
-  fstatFdSync,
-  performAccessSync,
-  performChmodSync,
-  performCloseSync,
-  performCopyFileSync,
-  performFchmodSync,
-  performFchownSync,
-  performFtruncateSync,
-  performFutimesSync,
-  performMkdirSync,
-  performMkdtempSync,
-  performOpendirSync,
-  performOpenSync,
-  performOwnershipSync,
-  performReaddirSync,
-  performReadFileSync,
-  performReadlinkSync,
-  performReadSync,
-  performRealpathSync,
-  performRmdirSync,
-  performRmSync,
-  performTimesSync,
-  performTruncateSync,
-  performTwoPathsSync,
-  performUnlinkSync,
-  performVectorSync,
-  performWriteFileSync,
-  performWriteSync,
-  readFileDescriptorSync,
-  statfsPathSync,
-  statPathSync,
+  fstatFdAsync,
+  performAccessAsync,
+  performChmodAsync,
+  performCloseAsync,
+  performCopyFileAsync,
+  performFchmodAsync,
+  performFchownAsync,
+  performFdatasyncAsync,
+  performFsyncAsync,
+  performFtruncateAsync,
+  performFutimesAsync,
+  performMkdirAsync,
+  performMkdtempAsync,
+  performOpendirAsync,
+  performOpenAsync,
+  performOwnershipAsync,
+  performReaddirAsync,
+  performReadFileAsync,
+  performReadlinkAsync,
+  performReadAsync,
+  performRealpathAsync,
+  performRmdirAsync,
+  performRmAsync,
+  performTimesAsync,
+  performTruncateAsync,
+  performTwoPathsAsync,
+  performUnlinkAsync,
+  performVectorAsync,
+  performWriteFileAsync,
+  performWriteAsync,
+  readFileDescriptorAsync,
+  statfsPathAsync,
+  statPathAsync,
   validateDirectoryOptions,
   validateEncoding,
   validateFileData,
@@ -59,7 +61,7 @@ import sync, {
   validateTruncateLength,
   validateVectorViews,
   validateWriteArgs,
-  writeAllBytesSync,
+  writeAllBytesAsync,
   type Bytes,
   type CopyOptions,
   type DirectoryOptions,
@@ -70,7 +72,7 @@ import sync, {
   type Time,
 } from "./fs-sync.ts";
 import type { StatOptions } from "./fs-stats.ts";
-import { defaultRead, fsPromise, validateFsSignal } from "./fs-turn.ts";
+import { defaultRead, validateFsSignal } from "./fs-turn.ts";
 import {
   createReadStream,
   createWriteStream,
@@ -129,19 +131,16 @@ async function writeIterableToDescriptor(
   for await (const chunk of iterable) {
     if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
     const bytes = normalizeChunk(chunk, selected);
-    if (bytes.length > 0)
-      await fsPromise(() => writeAllBytesSync(handle, bytes));
+    if (bytes.length > 0) await writeAllBytesAsync(handle, bytes, signal);
   }
-  if (flush) await fsPromise(() => sync.fsyncSync(handle));
+  if (flush) await performFsyncAsync(handle);
 }
 
 export function stat(path: PathLike, options?: StatOptions) {
   try {
     const source = pathArgument(path);
     const validated = validateStatOptions(options);
-    return fsPromise(() =>
-      statPathSync("stat", source, validated.bigint, true),
-    );
+    return statPathAsync("stat", source, validated.bigint, true);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -151,9 +150,7 @@ export function lstat(path: PathLike, options?: StatOptions) {
   try {
     const source = pathArgument(path);
     const validated = validateStatOptions(options);
-    return fsPromise(() =>
-      statPathSync("lstat", source, validated.bigint, true),
-    );
+    return statPathAsync("lstat", source, validated.bigint, true);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -163,7 +160,7 @@ export function statfs(path: PathLike, options?: { bigint?: boolean }) {
   try {
     const source = pathArgument(path);
     const validated = validateStatOptions(options);
-    return fsPromise(() => statfsPathSync(source, validated.bigint));
+    return statfsPathAsync(source, validated.bigint);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -176,7 +173,7 @@ export function access(
   try {
     const source = pathArgument(path);
     const parsed = integer(flags, "mode", 0, 7);
-    return fsPromise(() => performAccessSync(source, parsed));
+    return performAccessAsync(source, parsed);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -189,7 +186,7 @@ export function mkdir(
   try {
     const source = pathArgument(path);
     const { recursive, permissions } = validateMkdirOptions(options);
-    return fsPromise(() => performMkdirSync(source, recursive, permissions));
+    return performMkdirAsync(source, recursive, permissions);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -203,7 +200,7 @@ export function mkdtemp(
     const source = pathArgument(prefix, "prefix");
     const settings = validateDirectoryOptions(options);
     const selected = validateEncoding(settings.encoding, true);
-    return fsPromise(() => performMkdtempSync(source, selected));
+    return performMkdtempAsync(source, selected);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -216,9 +213,7 @@ export function opendir(
   try {
     const source = pathArgument(path);
     const validated = validateOpendirOptions(options);
-    return fsPromise(() =>
-      performOpendirSync(source, validated.encoding, validated.recursive),
-    );
+    return performOpendirAsync(source, validated.encoding, validated.recursive);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -232,7 +227,7 @@ export function readdir(
     const source = pathArgument(path);
     const settings = validateDirectoryOptions(options);
     const selected = validateEncoding(settings.encoding, true);
-    return fsPromise(() => performReaddirSync(source, settings, selected));
+    return performReaddirAsync(source, settings, selected);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -241,7 +236,7 @@ export function readdir(
 export function rmdir(path: PathLike): Promise<void> {
   try {
     const source = pathArgument(path);
-    return fsPromise(() => performRmdirSync(source));
+    return performRmdirAsync(source);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -259,7 +254,7 @@ export function rm(
   try {
     const source = pathArgument(path);
     const validated = validateRmOptions(options);
-    return fsPromise(() => performRmSync(source, validated));
+    return performRmAsync(source, validated);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -268,7 +263,7 @@ export function rm(
 export function unlink(path: PathLike): Promise<void> {
   try {
     const source = pathArgument(path);
-    return fsPromise(() => performUnlinkSync(source));
+    return performUnlinkAsync(source);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -278,7 +273,7 @@ export function rename(oldPath: PathLike, newPath: PathLike): Promise<void> {
   try {
     const from = pathArgument(oldPath, "oldPath");
     const to = pathArgument(newPath, "newPath");
-    return fsPromise(() => performTwoPathsSync("rename", from, to));
+    return performTwoPathsAsync("rename", from, to);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -293,7 +288,7 @@ export function copyFile(
     const source = pathArgument(src, "src");
     const target = pathArgument(dest, "dest");
     const parsed = integer(flags, "mode", 0, 7);
-    return fsPromise(() => performCopyFileSync(source, target, parsed));
+    return performCopyFileAsync(source, target, parsed);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -311,7 +306,7 @@ export function link(existingPath: PathLike, newPath: PathLike): Promise<void> {
   try {
     const from = pathArgument(existingPath, "existingPath");
     const to = pathArgument(newPath, "newPath");
-    return fsPromise(() => performTwoPathsSync("link", from, to));
+    return performTwoPathsAsync("link", from, to);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -326,7 +321,7 @@ export function symlink(
     const from = pathArgument(target, "target");
     const to = pathArgument(path, "path");
     validateSymlinkType(type);
-    return fsPromise(() => performTwoPathsSync("symlink", from, to));
+    return performTwoPathsAsync("symlink", from, to);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -340,7 +335,7 @@ export function readlink(
     const source = pathArgument(path);
     const settings = validateDirectoryOptions(options);
     const selected = validateEncoding(settings.encoding, true);
-    return fsPromise(() => performReadlinkSync(source, selected));
+    return performReadlinkAsync(source, selected);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -354,7 +349,7 @@ export function realpath(
     const source = pathArgument(path);
     const settings = validateDirectoryOptions(options);
     const selected = validateEncoding(settings.encoding, true);
-    return fsPromise(() => performRealpathSync(source, selected));
+    return performRealpathAsync(source, selected);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -364,7 +359,7 @@ export function truncate(path: PathLike, length = 0): Promise<void> {
   try {
     const source = pathArgument(path);
     const parsed = validateTruncateLength(length);
-    return fsPromise(() => performTruncateSync(source, parsed));
+    return performTruncateAsync(source, parsed);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -377,7 +372,7 @@ export function chmod(
   try {
     const source = pathArgument(path);
     const parsed = validateMode(permissions, undefined, "mode");
-    return fsPromise(() => performChmodSync(source, parsed));
+    return performChmodAsync(source, parsed);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -388,7 +383,7 @@ export function chown(path: PathLike, uid: number, gid: number): Promise<void> {
     const source = pathArgument(path);
     const u = validateOwner(uid, "uid");
     const g = validateOwner(gid, "gid");
-    return fsPromise(() => performOwnershipSync("chown", source, u, g));
+    return performOwnershipAsync("chown", source, u, g);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -403,7 +398,7 @@ export function lchown(
     const source = pathArgument(path);
     const u = validateOwner(uid, "uid");
     const g = validateOwner(gid, "gid");
-    return fsPromise(() => performOwnershipSync("lchown", source, u, g));
+    return performOwnershipAsync("lchown", source, u, g);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -414,7 +409,7 @@ export function utimes(path: PathLike, a: Time, m: Time): Promise<void> {
     const source = pathArgument(path);
     const atime = validateTimeSeconds(a, "atime");
     const mtime = validateTimeSeconds(m, "mtime");
-    return fsPromise(() => performTimesSync("utimes", source, atime, mtime));
+    return performTimesAsync("utimes", source, atime, mtime);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -425,7 +420,7 @@ export function lutimes(path: PathLike, a: Time, m: Time): Promise<void> {
     const source = pathArgument(path);
     const atime = validateTimeSeconds(a, "atime");
     const mtime = validateTimeSeconds(m, "mtime");
-    return fsPromise(() => performTimesSync("lutimes", source, atime, mtime));
+    return performTimesAsync("lutimes", source, atime, mtime);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -439,11 +434,7 @@ export function readFile(path: PathLike | FileHandle, options?: FileEncoding) {
     const selected = validateEncoding(settings.encoding);
     const flags = openFlags(settings.flag ?? "r");
     const signal = validateFsSignal(settings);
-    return fsPromise(() => {
-      if (signal !== undefined && signal.aborted)
-        throw abortError(signal.reason);
-      return performReadFileSync(source, flags, selected);
-    });
+    return performReadFileAsync(source, flags, selected, signal);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -465,25 +456,24 @@ async function writeFilePath(
 
   if (typeof data === "string" || ArrayBuffer.isView(data)) {
     const bytes = validateFileData(data, selected);
-    await fsPromise(() => {
-      if (signal !== undefined && signal.aborted)
-        throw abortError(signal.reason);
-      performWriteFileSync(source, bytes, flags, permissions, flush);
-    });
+    await performWriteFileAsync(
+      source,
+      bytes,
+      flags,
+      permissions,
+      flush,
+      signal,
+    );
     return;
   }
 
   if (isIterableData(data)) {
     if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
-    const handle = await fsPromise(() => {
-      if (signal !== undefined && signal.aborted)
-        throw abortError(signal.reason);
-      return performOpenSync(source, flags, permissions);
-    });
+    const handle = await performOpenAsync(source, flags, permissions);
     try {
       await writeIterableToDescriptor(handle, data, selected, signal, flush);
     } finally {
-      await fsPromise(() => performCloseSync(handle));
+      await performCloseAsync(handle);
     }
     return;
   }
@@ -531,12 +521,23 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       throw closedHandleError(syscall);
     return descriptor;
   }
-  #operate<T>(syscall: string, operation: (fd: number) => T): Promise<T> {
+  #operate<T>(
+    syscall: string,
+    operation: (fd: number) => Promise<T>,
+  ): Promise<T> {
     const descriptor = this.#descriptor;
     if (descriptor === -1 || this.#closing !== undefined)
       return Promise.reject(closedHandleError(syscall));
     this.#pending++;
-    return fsPromise(() => operation(descriptor)).finally(() => {
+    let task: Promise<T>;
+    try {
+      task = operation(descriptor);
+    } catch (error) {
+      this.#pending--;
+      if (this.#pending === 0) this.#finish?.();
+      return Promise.reject(error);
+    }
+    return task.finally(() => {
       this.#pending--;
       if (this.#pending === 0) this.#finish?.();
     });
@@ -616,7 +617,7 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       this.#finish = () => {
         this.#finish = undefined;
         this.#descriptor = -1;
-        fsPromise(() => performCloseSync(descriptor)).then(
+        performCloseAsync(descriptor).then(
           () => {
             this.emit("close");
             resolve();
@@ -649,8 +650,8 @@ class FileHandle extends EventEmitter<{ close: [] }> {
             arguments.length + 1,
           )
         : validateReadRange(buffer, bufferOrOptions, undefined, undefined, 3);
-      return this.#operate("read", (descriptor) => ({
-        bytesRead: performReadSync(descriptor, slice, where),
+      return this.#operate("read", async (descriptor) => ({
+        bytesRead: await performReadAsync(descriptor, slice, where),
         buffer,
       }));
     } catch (error) {
@@ -671,8 +672,8 @@ class FileHandle extends EventEmitter<{ close: [] }> {
         length,
         position,
       );
-      return this.#operate("write", (descriptor) => ({
-        bytesWritten: performWriteSync(descriptor, slice, where),
+      return this.#operate("write", async (descriptor) => ({
+        bytesWritten: await performWriteAsync(descriptor, slice, where),
         buffer,
       }));
     } catch (error) {
@@ -684,8 +685,8 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       this.#checkOpen("readv");
       const windows = validateVectorViews(buffers);
       const where = validatePosition(position);
-      return this.#operate("readv", (descriptor) => ({
-        bytesRead: performVectorSync(descriptor, windows, where, false),
+      return this.#operate("readv", async (descriptor) => ({
+        bytesRead: await performVectorAsync(descriptor, windows, where, false),
         buffers,
       }));
     } catch (error) {
@@ -697,8 +698,13 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       this.#checkOpen("writev");
       const windows = validateVectorViews(buffers);
       const where = validatePosition(position);
-      return this.#operate("writev", (descriptor) => ({
-        bytesWritten: performVectorSync(descriptor, windows, where, true),
+      return this.#operate("writev", async (descriptor) => ({
+        bytesWritten: await performVectorAsync(
+          descriptor,
+          windows,
+          where,
+          true,
+        ),
         buffers,
       }));
     } catch (error) {
@@ -710,7 +716,7 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       this.#checkOpen("fstat");
       const validated = validateStatOptions(options);
       return this.#operate("fstat", (descriptor) =>
-        fstatFdSync(descriptor, validated.bigint),
+        fstatFdAsync(descriptor, validated.bigint),
       );
     } catch (error) {
       return Promise.reject(error);
@@ -721,18 +727,20 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       this.#checkOpen("ftruncate");
       const parsed = validateTruncateLength(length);
       return this.#operate("ftruncate", (descriptor) =>
-        performFtruncateSync(descriptor, parsed),
+        performFtruncateAsync(descriptor, parsed),
       );
     } catch (error) {
       return Promise.reject(error);
     }
   }
   sync() {
-    return this.#operate("fsync", (descriptor) => sync.fsyncSync(descriptor));
+    return this.#operate("fsync", (descriptor) =>
+      performFsyncAsync(descriptor),
+    );
   }
   datasync() {
     return this.#operate("fdatasync", (descriptor) =>
-      sync.fdatasyncSync(descriptor),
+      performFdatasyncAsync(descriptor),
     );
   }
   chmod(permissions: number | string) {
@@ -740,7 +748,7 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       this.#checkOpen("fchmod");
       const parsed = validateMode(permissions, undefined, "mode");
       return this.#operate("fchmod", (descriptor) =>
-        performFchmodSync(descriptor, parsed),
+        performFchmodAsync(descriptor, parsed),
       );
     } catch (error) {
       return Promise.reject(error);
@@ -752,7 +760,7 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       const u = validateOwner(uid, "uid");
       const g = validateOwner(gid, "gid");
       return this.#operate("fchown", (descriptor) =>
-        performFchownSync(descriptor, u, g),
+        performFchownAsync(descriptor, u, g),
       );
     } catch (error) {
       return Promise.reject(error);
@@ -764,7 +772,7 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       const a = validateTimeSeconds(atime, "atime");
       const m = validateTimeSeconds(mtime, "mtime");
       return this.#operate("futimes", (descriptor) =>
-        performFutimesSync(descriptor, a, m),
+        performFutimesAsync(descriptor, a, m),
       );
     } catch (error) {
       return Promise.reject(error);
@@ -776,11 +784,9 @@ class FileHandle extends EventEmitter<{ close: [] }> {
       const settings = validateFileOptions(options);
       const selected = validateEncoding(settings.encoding);
       const signal = validateFsSignal(settings);
-      return this.#operate("readFile", (descriptor) => {
-        if (signal !== undefined && signal.aborted)
-          throw abortError(signal.reason);
-        return readFileDescriptorSync(descriptor, selected);
-      });
+      return this.#operate("readFile", (descriptor) =>
+        readFileDescriptorAsync(descriptor, selected, signal),
+      );
     } catch (error) {
       return Promise.reject(error);
     }
@@ -797,11 +803,11 @@ class FileHandle extends EventEmitter<{ close: [] }> {
 
     if (typeof data === "string" || ArrayBuffer.isView(data)) {
       const bytes = validateFileData(data, selected);
-      await this.#operate("writeFile", (fd) => {
+      await this.#operate("writeFile", async (fd) => {
         if (signal !== undefined && signal.aborted)
           throw abortError(signal.reason);
-        writeAllBytesSync(fd, bytes);
-        if (flush) sync.fsyncSync(fd);
+        await writeAllBytesAsync(fd, bytes, signal);
+        if (flush) await performFsyncAsync(fd);
       });
       return;
     }
@@ -846,8 +852,8 @@ export function open(
     const source = pathArgument(path);
     const parsedFlags = openFlags(flags);
     const parsedMode = validateMode(permissions, 0o666, "mode");
-    return fsPromise(
-      () => new FileHandle(performOpenSync(source, parsedFlags, parsedMode)),
+    return performOpenAsync(source, parsedFlags, parsedMode).then(
+      (fd) => new FileHandle(fd),
     );
   } catch (error) {
     return Promise.reject(error);

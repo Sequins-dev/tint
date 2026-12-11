@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { codedError, fsSystemError } from "./coded-errors.ts";
+import { abortError, codedError, fsSystemError } from "./coded-errors.ts";
 import {
   call,
   checked,
@@ -33,13 +33,23 @@ import {
   type PathLike,
 } from "./fs-common.ts";
 import { fsScan, fsScanNames, fsVector } from "./fs-syscalls.ts";
-import { fsPromise } from "./fs-turn.ts";
 import {
+  callAsync,
+  checkedAsync,
+  fsCopyFileOffload,
+  fsPromise,
+  scanAsync,
+  vectorAsync,
+} from "./fs-turn.ts";
+import {
+  fstatFdAsync,
   fstatFdSync,
   fstatSync,
   lstatSync,
+  statfsPathAsync,
   statfsPathSync,
   statfsSync,
+  statPathAsync,
   statPathSync,
   statSync,
   validateStatOptions,
@@ -2128,6 +2138,147 @@ export function cpSync(
   copyEntrySync(srcStat, destStat, source, destination, validated, true);
 }
 
+async function statForCpAsync(
+  path: string,
+  dereference: boolean,
+  throwIfNoEntry: boolean,
+): Promise<CpStat | undefined> {
+  return statPathAsync(
+    dereference ? "stat" : "lstat",
+    pathArgument(path),
+    true,
+    throwIfNoEntry,
+  );
+}
+
+async function checkCpParentPathsAsync(
+  src: string,
+  srcStat: CpStat,
+  dest: string,
+): Promise<void> {
+  let cursor = resolve(dest);
+  for (;;) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return;
+    const parentStat = await statPathAsync(
+      "stat",
+      pathArgument(parent),
+      true,
+      false,
+    );
+    if (parentStat !== undefined && areIdentical(srcStat, parentStat))
+      throw cpErrorSubdir(src, dest, true);
+    cursor = parent;
+  }
+}
+
+async function checkCpPathsAsync(
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+): Promise<{
+  readonly srcStat: CpStat;
+  readonly destStat: CpStat | undefined;
+}> {
+  const srcStat = await statForCpAsync(src, options.dereference, true);
+  if (srcStat === undefined)
+    checked(
+      -ERR_ENOENT,
+      options.dereference ? "stat" : "lstat",
+      pathArgument(src),
+    );
+  if (srcStat === undefined) throw new Error("Missing source stat");
+  const destStat = await statForCpAsync(dest, options.dereference, false);
+  if (destStat !== undefined && areIdentical(srcStat, destStat))
+    throw cpErrorSame(src, true);
+  if (
+    srcStat.isDirectory() &&
+    destStat !== undefined &&
+    !destStat.isDirectory()
+  )
+    throw cpErrorDirToNonDir(src, dest, true);
+  if (
+    !srcStat.isDirectory() &&
+    destStat !== undefined &&
+    destStat.isDirectory()
+  )
+    throw cpErrorNonDirToDir(src, dest, true);
+  if (srcStat.isDirectory() && isSrcSubdir(src, dest))
+    throw cpErrorSubdir(src, dest, true);
+  return { srcStat, destStat };
+}
+
+async function copySingleFileAsync(
+  srcStat: CpStat,
+  destStat: CpStat | undefined,
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+): Promise<void> {
+  if (destStat !== undefined) {
+    if (!options.force) {
+      if (options.errorOnExist) throw cpErrorEexist(dest);
+      return;
+    }
+    await performUnlinkAsync(pathArgument(dest));
+  }
+  await performCopyFileAsync(
+    pathArgument(src, "src"),
+    pathArgument(dest, "dest"),
+    options.mode,
+  );
+  if (options.preserveTimestamps) {
+    await performTimesAsync(
+      "utimes",
+      pathArgument(dest),
+      validateTimeSeconds(srcStat.atime, "atime"),
+      validateTimeSeconds(srcStat.mtime, "mtime"),
+    );
+  }
+}
+
+async function copySingleLinkAsync(
+  destStat: CpStat | undefined,
+  src: string,
+  dest: string,
+  options: ValidatedCopyOptions,
+): Promise<void> {
+  const rawTarget = await performReadlinkAsync(pathArgument(src), undefined);
+  if (typeof rawTarget !== "string") throw new Error("Invalid symbolic link");
+  const target = options.verbatimSymlinks
+    ? rawTarget
+    : resolve(dirname(src), rawTarget);
+  if (destStat === undefined) {
+    await performTwoPathsAsync(
+      "symlink",
+      pathArgument(target, "target"),
+      pathArgument(dest, "path"),
+    );
+    return;
+  }
+  if (!options.force) {
+    if (options.errorOnExist) throw cpErrorEexist(dest);
+    return;
+  }
+  if (destStat.isSymbolicLink()) {
+    const existingTarget = await performReadlinkAsync(
+      pathArgument(dest),
+      undefined,
+    );
+    if (typeof existingTarget === "string") {
+      const resolvedDestTarget = resolve(dirname(dest), existingTarget);
+      if (isSrcSubdir(target, resolvedDestTarget))
+        throw cpErrorSymlinkToSubdir(src, dest, true);
+    }
+  }
+  await performUnlinkAsync(pathArgument(dest));
+  await performTwoPathsAsync(
+    "symlink",
+    pathArgument(target, "target"),
+    pathArgument(dest, "path"),
+  );
+}
+
 async function copyEntryAsync(
   srcStat: CpStat,
   destStat: CpStat | undefined,
@@ -2136,16 +2287,18 @@ async function copyEntryAsync(
   options: ValidatedCopyOptions,
 ): Promise<void> {
   if (srcStat.isFile()) {
-    await fsPromise(() =>
-      copySingleFile(srcStat, destStat, src, dest, options),
-    );
+    await copySingleFileAsync(srcStat, destStat, src, dest, options);
     return;
   }
   if (srcStat.isDirectory()) {
     if (!options.recursive) throw cpErrorIsDir(src, true);
     if (destStat === undefined)
-      await fsPromise(() => mkdirSync(dest, { recursive: true }));
-    const entries = await fsPromise(() => readdirSync(src));
+      await performMkdirAsync(pathArgument(dest), true, 0o777);
+    const entries = await performReaddirAsync(
+      pathArgument(src),
+      { withFileTypes: false, recursive: false },
+      undefined,
+    );
     for (const item of entries) {
       if (typeof item !== "string") continue;
       const srcChild = src + sep + item;
@@ -2154,9 +2307,7 @@ async function copyEntryAsync(
         const include = await options.filter(srcChild, destChild);
         if (!include) continue;
       }
-      const childPaths = await fsPromise(() =>
-        checkCpPaths(srcChild, destChild, options, true),
-      );
+      const childPaths = await checkCpPathsAsync(srcChild, destChild, options);
       await copyEntryAsync(
         childPaths.srcStat,
         childPaths.destStat,
@@ -2165,15 +2316,19 @@ async function copyEntryAsync(
         options,
       );
     }
-    await fsPromise(() => {
-      chmodSync(dest, Number(srcStat.mode) & 0o777);
-      if (options.preserveTimestamps)
-        utimesSync(dest, srcStat.atime, srcStat.mtime);
-    });
+    await performChmodAsync(pathArgument(dest), Number(srcStat.mode) & 0o777);
+    if (options.preserveTimestamps) {
+      await performTimesAsync(
+        "utimes",
+        pathArgument(dest),
+        validateTimeSeconds(srcStat.atime, "atime"),
+        validateTimeSeconds(srcStat.mtime, "mtime"),
+      );
+    }
     return;
   }
   if (srcStat.isSymbolicLink()) {
-    await fsPromise(() => copySingleLink(destStat, src, dest, options, true));
+    await copySingleLinkAsync(destStat, src, dest, options);
     return;
   }
   throw cpErrorSpecial(srcStat, dest, true);
@@ -2199,18 +2354,757 @@ export async function performCpAsync(
     const include = await validated.filter(source, destination);
     if (!include) return;
   }
-  const { srcStat, destStat } = await fsPromise(() =>
-    checkCpPaths(source, destination, validated, true),
+  const { srcStat, destStat } = await checkCpPathsAsync(
+    source,
+    destination,
+    validated,
   );
-  await fsPromise(() => {
-    checkCpParentPaths(source, srcStat, destination, true);
-    const parent = dirname(destination);
-    if (!existsSync(parent)) mkdirSync(parent, { recursive: true });
-  });
+  await checkCpParentPathsAsync(source, srcStat, destination);
+  const parent = dirname(destination);
+  if (!(await existsAsync(parent)))
+    await performMkdirAsync(pathArgument(parent), true, 0o777);
   await copyEntryAsync(srcStat, destStat, source, destination, validated);
 }
 
-export { validateStatOptions, statPathSync, fstatFdSync, statfsPathSync };
+// ---------------------------------------------------------------------------
+// Off-isolate asynchronous filesystem operations (blocking-pool backed).
+// ---------------------------------------------------------------------------
+
+const K_ASYNC_READ_CHUNK_SIGNAL = 512 * 1024;
+const K_ASYNC_READ_CHUNK_NOSIGNAL = 4 * 1024 * 1024;
+
+export function performOpenAsync(
+  file: PathArgument,
+  flags: number,
+  permissions: number,
+): Promise<number> {
+  return checkedAsync("open", file.bytes, flags, permissions, "open", file);
+}
+
+export async function performCloseAsync(handle: number): Promise<void> {
+  await checkedAsync("close", handle, undefined, undefined, "close");
+}
+
+export async function performAccessAsync(
+  file: PathArgument,
+  flags: number,
+): Promise<void> {
+  await checkedAsync("access", file.bytes, flags, undefined, "access", file);
+}
+
+export async function existsAsync(path: PathLike): Promise<boolean> {
+  let file: PathArgument;
+  try {
+    file = pathArgument(path);
+  } catch {
+    return false;
+  }
+  return (await callAsync("access", file.bytes, constants.F_OK)) === 0;
+}
+
+export function performReadAsync(
+  handle: number,
+  slice: Uint8Array,
+  where: number,
+): Promise<number> {
+  return checkedAsync("read", handle, slice, where, "read");
+}
+
+export function performWriteAsync(
+  handle: number,
+  slice: Uint8Array,
+  where: number,
+): Promise<number> {
+  return checkedAsync("write", handle, slice, where, "write");
+}
+
+export async function performVectorAsync(
+  handle: number,
+  windows: Uint8Array[],
+  where: number,
+  writing: boolean,
+): Promise<number> {
+  const status = await vectorAsync(handle, windows, where, writing);
+  return checked(status, writing ? "write" : "read");
+}
+
+export async function performFsyncAsync(handle: number): Promise<void> {
+  await checkedAsync("fsync", handle, undefined, undefined, "fsync");
+}
+
+export async function performFdatasyncAsync(handle: number): Promise<void> {
+  await checkedAsync("fdatasync", handle, undefined, undefined, "fdatasync");
+}
+
+export async function performFtruncateAsync(
+  handle: number,
+  length: number,
+): Promise<void> {
+  await checkedAsync("ftruncate", handle, length, undefined, "ftruncate");
+}
+
+export async function performTruncateAsync(
+  target: PathArgument | number,
+  length: number,
+): Promise<void> {
+  if (typeof target === "number") {
+    await performFtruncateAsync(target, length);
+    return;
+  }
+  await checkedAsync(
+    "truncate",
+    target.bytes,
+    length,
+    undefined,
+    "truncate",
+    target,
+  );
+}
+
+export async function readFileDescriptorAsync(
+  handle: number,
+  selected: string | undefined,
+  signal?: AbortSignal,
+): Promise<string | Buffer> {
+  if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+  const info = await fstatFdAsync(handle, false);
+  if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+  if (info.isDirectory()) checked(-ERR_EISDIR, "read");
+  const size = Number(info.size);
+  const chunkSize =
+    signal !== undefined
+      ? K_ASYNC_READ_CHUNK_SIGNAL
+      : K_ASYNC_READ_CHUNK_NOSIGNAL;
+  if (info.isFile() && size > 0) {
+    if (size > K_IO_MAX_LENGTH) throw fsFileTooLarge(size);
+    const buffer = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      if (signal !== undefined && signal.aborted)
+        throw abortError(signal.reason);
+      const end = Math.min(size, offset + chunkSize);
+      const target =
+        offset === 0 && end === size ? buffer : buffer.subarray(offset, end);
+      const count = await checkedAsync("read", handle, target, -1, "read");
+      if (signal !== undefined && signal.aborted)
+        throw abortError(signal.reason);
+      if (count === 0) break;
+      offset += count;
+    }
+    const result = offset < size ? buffer.subarray(0, offset) : buffer;
+    return selected === undefined ? result : result.toString(selected);
+  }
+  const first = Buffer.allocUnsafe(K_READ_FILE_UNKNOWN_BUFFER_LENGTH);
+  const firstCount = await checkedAsync("read", handle, first, -1, "read");
+  if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+  if (firstCount === 0) return selected === undefined ? Buffer.alloc(0) : "";
+  const second = Buffer.allocUnsafe(65536);
+  const secondCount = await checkedAsync("read", handle, second, -1, "read");
+  if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+  if (secondCount === 0) {
+    let result: Buffer;
+    if (firstCount === first.length) result = first;
+    else {
+      result = Buffer.allocUnsafe(firstCount);
+      result.set(first.subarray(0, firstCount));
+    }
+    return selected === undefined ? result : result.toString(selected);
+  }
+  const blocks: Uint8Array[] = [
+    first.subarray(0, firstCount),
+    second.subarray(0, secondCount),
+  ];
+  let total = firstCount + secondCount;
+  for (;;) {
+    if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+    const chunk = Buffer.allocUnsafe(65536);
+    const count = await checkedAsync("read", handle, chunk, -1, "read");
+    if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+    if (count === 0) break;
+    total += count;
+    if (total > K_IO_MAX_LENGTH) throw fsFileTooLarge(total);
+    blocks.push(chunk.subarray(0, count));
+  }
+  const result = Buffer.concat(blocks, total);
+  return selected === undefined ? result : result.toString(selected);
+}
+
+export async function performReadFileAsync(
+  target: PathArgument | number,
+  flags: number,
+  selected: string | undefined,
+  signal?: AbortSignal,
+): Promise<string | Buffer> {
+  if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+  const opened = typeof target !== "number";
+  const handle =
+    typeof target === "number"
+      ? target
+      : await performOpenAsync(target, flags, 0o666);
+  try {
+    return await readFileDescriptorAsync(handle, selected, signal);
+  } finally {
+    if (opened) await performCloseAsync(handle);
+  }
+}
+
+export async function writeAllBytesAsync(
+  handle: number,
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  const chunkSize =
+    signal !== undefined
+      ? K_ASYNC_READ_CHUNK_SIGNAL
+      : K_ASYNC_READ_CHUNK_NOSIGNAL;
+  let offset = 0;
+  while (offset < bytes.length) {
+    if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+    const end = Math.min(bytes.length, offset + chunkSize);
+    const slice =
+      offset === 0 && end === bytes.length
+        ? bytes
+        : bytes.subarray(offset, end);
+    const count = await checkedAsync("write", handle, slice, -1, "write");
+    if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+    if (count === 0) checked(-ERR_EIO, "write");
+    offset += count;
+  }
+}
+
+export async function performWriteFileAsync(
+  target: PathArgument | number,
+  bytes: Uint8Array,
+  flags: number,
+  permissions: number,
+  flush: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal !== undefined && signal.aborted) throw abortError(signal.reason);
+  const opened = typeof target !== "number";
+  const handle =
+    typeof target === "number"
+      ? target
+      : await performOpenAsync(target, flags, permissions);
+  try {
+    await writeAllBytesAsync(handle, bytes, signal);
+    if (flush) await performFsyncAsync(handle);
+  } finally {
+    if (opened) await performCloseAsync(handle);
+  }
+}
+
+export async function performMkdirAsync(
+  source: PathArgument,
+  recursive: boolean,
+  permissions: number,
+): Promise<string | undefined> {
+  const status = await callAsync("mkdir", source.bytes, permissions);
+  if (status === 0) return recursive ? source.text : undefined;
+  if (!recursive) checked(status, "mkdir", source);
+  if (
+    status === -ERR_EEXIST &&
+    (await statPathAsync("stat", source, false, false))?.isDirectory() === true
+  )
+    return undefined;
+  if (status !== -ERR_ENOENT) checked(status, "mkdir", source);
+  const parent = dirname(source.text);
+  if (parent === source.text) checked(status, "mkdir", source);
+  const first = await performMkdirAsync(
+    pathArgument(parent),
+    true,
+    permissions,
+  );
+  const retried = await callAsync("mkdir", source.bytes, permissions);
+  if (
+    retried === -ERR_EEXIST &&
+    (await statPathAsync("stat", source, false, false))?.isDirectory() === true
+  )
+    return first;
+  checked(retried, "mkdir", source);
+  return first ?? source.text;
+}
+
+export async function performMkdtempAsync(
+  source: PathArgument,
+  selected: string | undefined,
+): Promise<string | Buffer> {
+  const template = new Uint8Array(source.bytes.length + 6);
+  const length = source.bytes.length - 1;
+  template.set(source.bytes.subarray(0, length));
+  template.fill(88, length, length + 6);
+  const templateArg: PathArgument = {
+    bytes: template,
+    text: source.text + "XXXXXX",
+  };
+  await checkedAsync(
+    "mkdtemp",
+    template,
+    undefined,
+    undefined,
+    "mkdtemp",
+    templateArg,
+  );
+  return encoded(template.subarray(0, -1), selected, "utf8");
+}
+
+async function scanPathAsync(
+  source: PathArgument,
+  syscall = "scandir",
+  includePath = true,
+): Promise<Entry[]> {
+  let bytes = new Uint8Array(65536);
+  let length = checked(
+    await scanAsync(source.bytes, bytes, false),
+    syscall,
+    includePath ? source : undefined,
+  );
+  if (length > bytes.length) {
+    bytes = new Uint8Array(length);
+    length = checked(
+      await scanAsync(source.bytes, bytes, false),
+      syscall,
+      includePath ? source : undefined,
+    );
+  }
+  const result: Entry[] = [];
+  const bare = source.bytes.subarray(0, -1);
+  for (let i = 0; i < length;) {
+    const kind = bytes[i] ?? 0;
+    const width = (bytes[i + 1] ?? 0) + ((bytes[i + 2] ?? 0) << 8);
+    const name = bytes.subarray(i + 3, i + 3 + width);
+    i += 3 + width;
+    const known = directoryMode(kind);
+    let modeValue = known;
+    if (modeValue === 0) {
+      const info = await statPathAsync(
+        "lstat",
+        pathArgument(joinBytes(bare, name)),
+        false,
+        false,
+      );
+      modeValue = Number(info?.mode ?? 0);
+    }
+    result.push({ name, mode: modeValue });
+  }
+  return result;
+}
+
+async function scanUtf8NamesAsync(
+  source: PathArgument,
+  syscall = "scandir",
+  includePath = true,
+): Promise<string[]> {
+  let bytes = new Uint8Array(65536);
+  let length = checked(
+    await scanAsync(source.bytes, bytes, true),
+    syscall,
+    includePath ? source : undefined,
+  );
+  if (length === 0) return [];
+  if (length > bytes.length) {
+    bytes = new Uint8Array(length);
+    length = checked(
+      await scanAsync(source.bytes, bytes, true),
+      syscall,
+      includePath ? source : undefined,
+    );
+    if (length === 0) return [];
+  }
+  return utf8Decoder.decode(bytes.subarray(0, length)).split("\0");
+}
+
+async function listPathAsync(
+  root: PathArgument,
+  options: ListFlags,
+  selected: string | undefined,
+  followSymlinks: boolean,
+  syscall = "scandir",
+  includePath = true,
+): Promise<DirectoryResult[]> {
+  const withFileTypes = options.withFileTypes === true;
+  const recursive = options.recursive === true;
+  const isUtf8 =
+    selected === undefined || selected === "utf8" || selected === "utf-8";
+
+  if (!recursive) {
+    if (isUtf8 && !withFileTypes) {
+      return scanUtf8NamesAsync(root, syscall, includePath);
+    }
+    const entries = await scanPathAsync(root, syscall, includePath);
+    const items: DirectoryResult[] = [];
+    if (withFileTypes) {
+      const parent = root.text;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry === undefined) continue;
+        items.push(
+          new Dirent(encoded(entry.name, selected, "utf8"), parent, entry.mode),
+        );
+      }
+    } else {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry !== undefined)
+          items.push(encoded(entry.name, selected, "utf8"));
+      }
+    }
+    return items;
+  }
+
+  const items: DirectoryResult[] = [];
+  const queue: QueueItem[] = [{ source: root, relative: undefined }];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    if (current === undefined) break;
+    const source = current.source;
+    const bare = source.bytes.subarray(0, -1);
+    const entries = await scanPathAsync(
+      source,
+      head === 0 ? syscall : "scandir",
+      head === 0 ? includePath : true,
+    );
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry === undefined) continue;
+      const complete =
+        current.relative === undefined
+          ? entry.name
+          : joinBytes(current.relative, entry.name);
+      if (withFileTypes)
+        items.push(
+          new Dirent(
+            encoded(entry.name, selected, "utf8"),
+            source.text,
+            entry.mode,
+          ),
+        );
+      else items.push(encoded(complete, selected, "utf8"));
+      const child = joinBytes(bare, entry.name);
+      let recurse = entry.mode === constants.S_IFDIR;
+      if (!recurse && followSymlinks && entry.mode === constants.S_IFLNK) {
+        try {
+          const target = await statPathAsync(
+            "stat",
+            pathArgument(child),
+            false,
+            false,
+          );
+          recurse = target !== undefined && target.isDirectory();
+        } catch {
+          recurse = false;
+        }
+      }
+      if (recurse) {
+        const savedRelative =
+          current.relative === undefined
+            ? new Uint8Array(entry.name)
+            : complete;
+        queue.push({ source: pathArgument(child), relative: savedRelative });
+      }
+    }
+  }
+  return items;
+}
+
+export function performReaddirAsync(
+  source: PathArgument,
+  settings: ListFlags,
+  selected: string | undefined,
+): Promise<DirectoryResult[]> {
+  return listPathAsync(source, settings, selected, true);
+}
+
+export async function performOpendirAsync(
+  source: PathArgument,
+  selected: string | undefined,
+  recursive: boolean,
+): Promise<Dir> {
+  const entries = await listPathAsync(
+    source,
+    {
+      withFileTypes: true,
+      recursive,
+    },
+    selected,
+    false,
+    "opendir",
+    false,
+  );
+  return new Dir(
+    source.text,
+    entries.filter((entry) => entry instanceof Dirent),
+  );
+}
+
+export async function performRmdirAsync(source: PathArgument): Promise<void> {
+  await checkedAsync(
+    "rmdir",
+    source.bytes,
+    undefined,
+    undefined,
+    "rmdir",
+    source,
+  );
+}
+
+export async function performUnlinkAsync(source: PathArgument): Promise<void> {
+  await checkedAsync(
+    "unlink",
+    source.bytes,
+    undefined,
+    undefined,
+    "unlink",
+    source,
+  );
+}
+
+export async function performRmAsync(
+  source: PathArgument,
+  validated: ValidatedRmOptions,
+): Promise<void> {
+  const info = await statPathAsync("lstat", source, false, false);
+  if (info === undefined) {
+    if (validated.force) return;
+    checked(-ERR_ENOENT, "lstat", source);
+    return;
+  }
+  if (!info.isDirectory()) {
+    await performUnlinkAsync(source);
+    return;
+  }
+  if (!validated.recursive)
+    throw fsSystemError("ERR_FS_EISDIR", "Path is a directory", {
+      code: "EISDIR",
+      message: "is a directory",
+      path: source.text,
+      syscall: "rm",
+      errno: ERR_EISDIR,
+    });
+  interface RmFrame {
+    readonly source: PathArgument;
+    readonly bare: Uint8Array;
+    readonly entered: boolean;
+  }
+  const stack: RmFrame[] = [
+    { source, bare: source.bytes.subarray(0, -1), entered: false },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+    if (frame.entered) {
+      await performRmdirAsync(frame.source);
+      continue;
+    }
+    stack.push({ source: frame.source, bare: frame.bare, entered: true });
+    for (const child of await scanPathAsync(frame.source)) {
+      const childBytes = joinBytes(frame.bare, child.name);
+      const childArg = pathArgument(childBytes);
+      const childInfo = await statPathAsync("lstat", childArg, false, false);
+      if (childInfo === undefined) {
+        if (validated.force) continue;
+        checked(-ERR_ENOENT, "lstat", childArg);
+        return;
+      }
+      if (childInfo.isDirectory()) {
+        stack.push({
+          source: childArg,
+          bare: childBytes,
+          entered: false,
+        });
+      } else {
+        await performUnlinkAsync(childArg);
+      }
+    }
+  }
+}
+
+export async function performTwoPathsAsync(
+  operation: string,
+  from: PathArgument,
+  to: PathArgument,
+): Promise<void> {
+  await checkedAsync(
+    operation,
+    from.bytes,
+    to.bytes,
+    undefined,
+    operation,
+    from,
+    to,
+  );
+}
+
+export async function performReadlinkAsync(
+  source: PathArgument,
+  selected: string | undefined,
+): Promise<string | Buffer> {
+  for (let size = 256; size <= 1048576; size *= 2) {
+    const buffer = new Uint8Array(size);
+    const count = await checkedAsync(
+      "readlink",
+      source.bytes,
+      buffer,
+      undefined,
+      "readlink",
+      source,
+    );
+    if (count < size)
+      return encoded(buffer.subarray(0, count), selected, "utf8");
+  }
+  checked(-ERR_ENAMETOOLONG, "readlink", source);
+  throw new Error("Invalid readlink result");
+}
+
+export async function performRealpathAsync(
+  input: PathArgument,
+  selected: string | undefined,
+): Promise<string | Buffer> {
+  if (input.text === "") checked(-ERR_ENOENT, "realpath", input);
+  const absolute = resolve(input.text);
+  let pending = absolute.split("/");
+  const resolved: string[] = [];
+  let links = 0;
+  while (pending.length > 0) {
+    const part = pending.shift();
+    if (part === undefined || part === "" || part === ".") continue;
+    if (part === "..") {
+      resolved.pop();
+      continue;
+    }
+    const next = "/" + [...resolved, part].join("/");
+    const info = await statPathAsync("lstat", pathArgument(next), false, true);
+    if (info?.isSymbolicLink() === true) {
+      if (++links > 40) checked(-ERR_ELOOP, "realpath", input);
+      const target = await performReadlinkAsync(pathArgument(next), undefined);
+      if (typeof target !== "string") throw new Error("Invalid symbolic link");
+      if (target.startsWith("/")) resolved.length = 0;
+      pending = [...target.split("/"), ...pending];
+    } else {
+      if (pending.length > 0 && info?.isDirectory() !== true)
+        checked(-ERR_ENOTDIR, "realpath", input);
+      resolved.push(part);
+    }
+  }
+  const finalPath = "/" + resolved.join("/");
+  if (selected === undefined || selected === "utf8" || selected === "utf-8")
+    return finalPath;
+  return encoded(Buffer.from(finalPath), selected, "utf8");
+}
+
+export async function performRealpathNativeAsync(
+  source: PathArgument,
+  selected: string | undefined,
+): Promise<string | Buffer> {
+  const output = new Uint8Array(PATH_MAX);
+  await checkedAsync(
+    "realpath",
+    source.bytes,
+    output,
+    undefined,
+    "realpath",
+    source,
+  );
+  const end = output.indexOf(0);
+  return encoded(
+    output.subarray(0, end < 0 ? output.length : end),
+    selected,
+    "utf8",
+  );
+}
+
+export async function performChmodAsync(
+  source: PathArgument,
+  permissions: number,
+): Promise<void> {
+  await checkedAsync(
+    "chmod",
+    source.bytes,
+    permissions,
+    undefined,
+    "chmod",
+    source,
+  );
+}
+
+export async function performFchmodAsync(
+  handle: number,
+  permissions: number,
+): Promise<void> {
+  await checkedAsync("fchmod", handle, permissions, undefined, "fchmod");
+}
+
+export async function performOwnershipAsync(
+  operation: "chown" | "lchown",
+  source: PathArgument,
+  uid: number,
+  gid: number,
+): Promise<void> {
+  await checkedAsync(operation, source.bytes, uid, gid, operation, source);
+}
+
+export async function performFchownAsync(
+  handle: number,
+  uid: number,
+  gid: number,
+): Promise<void> {
+  await checkedAsync("fchown", handle, uid, gid, "fchown");
+}
+
+export async function performTimesAsync(
+  operation: "utimes" | "lutimes",
+  source: PathArgument,
+  a: number,
+  m: number,
+): Promise<void> {
+  await checkedAsync(operation, source.bytes, a, m, operation, source);
+}
+
+export async function performFutimesAsync(
+  handle: number,
+  a: number,
+  m: number,
+): Promise<void> {
+  await checkedAsync("futimes", handle, a, m, "futimes");
+}
+
+export function performCopyFileAsync(
+  source: PathArgument,
+  target: PathArgument,
+  flags: number,
+): Promise<void> {
+  return new Promise<void>((resolvePromise, rejectPromise) => {
+    const submitted = fsCopyFileOffload(
+      source.bytes,
+      target.bytes,
+      flags,
+      (status: number) => {
+        try {
+          checked(status, "copyfile", source, target);
+          resolvePromise();
+        } catch (error) {
+          rejectPromise(error);
+        }
+      },
+    );
+    if (!submitted) {
+      fsPromise(() => performCopyFileSync(source, target, flags)).then(
+        resolvePromise,
+        rejectPromise,
+      );
+    }
+  });
+}
+
+export {
+  validateStatOptions,
+  statPathSync,
+  fstatFdSync,
+  statfsPathSync,
+  statPathAsync,
+  fstatFdAsync,
+  statfsPathAsync,
+};
 
 export default {
   constants,
