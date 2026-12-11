@@ -121,6 +121,7 @@ export class Socket extends EventEmitter {
   readonly #options: SocketOptions;
   #fd = -1;
   #watch: Watch | undefined = undefined;
+  #interestMask = 0;
   #reference = true;
   #bound = false;
   #binding = false;
@@ -190,6 +191,7 @@ export class Socket extends EventEmitter {
       port,
     );
     this.#bound = true;
+    this.#interestMask = readReady;
     this.#watch = watch(this.#fd, readReady, (flags) => {
       if ((flags & failed) !== 0) {
         const status = socketError(this.#fd);
@@ -431,7 +433,11 @@ export class Socket extends EventEmitter {
       }
     } finally {
       this.#draining = false;
-      this.#watch?.update(blocked ? readReady | writeReady : readReady);
+      const next = blocked ? readReady | writeReady : readReady;
+      if (this.#watch !== undefined && next !== this.#interestMask) {
+        this.#interestMask = next;
+        this.#watch.update(next);
+      }
     }
   }
   #receive(): void {

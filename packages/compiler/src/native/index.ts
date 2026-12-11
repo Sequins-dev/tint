@@ -2897,6 +2897,8 @@ const baseTypedGlobals: readonly string[] = [
   "String",
   "Number",
   "BigInt",
+  "parseInt",
+  "parseFloat",
   "Math",
   "JSON",
   "Atomics",

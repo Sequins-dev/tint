@@ -1,4 +1,3 @@
-import { abortError } from "./coded-errors.ts";
 import {
   constants,
   fd,
@@ -9,39 +8,42 @@ import {
   pathArgument,
   type PathLike,
 } from "./fs-common.ts";
-import sync, {
-  fstatFdSync,
-  performAccessSync,
-  performChmodSync,
-  performCloseSync,
-  performCopyFileSync,
+import {
+  existsAsync,
+  fstatFdAsync,
+  performAccessAsync,
+  performChmodAsync,
+  performCloseAsync,
+  performCopyFileAsync,
   performCpAsync,
-  performFchmodSync,
-  performFchownSync,
-  performFtruncateSync,
-  performFutimesSync,
-  performMkdirSync,
-  performMkdtempSync,
-  performOpendirSync,
-  performOpenSync,
-  performOwnershipSync,
-  performReaddirSync,
-  performReadFileSync,
-  performReadlinkSync,
-  performReadSync,
-  performRealpathNativeSync,
-  performRealpathSync,
-  performRmdirSync,
-  performRmSync,
-  performTimesSync,
-  performTruncateSync,
-  performTwoPathsSync,
-  performUnlinkSync,
-  performVectorSync,
-  performWriteFileSync,
-  performWriteSync,
-  statfsPathSync,
-  statPathSync,
+  performFchmodAsync,
+  performFchownAsync,
+  performFdatasyncAsync,
+  performFsyncAsync,
+  performFtruncateAsync,
+  performFutimesAsync,
+  performMkdirAsync,
+  performMkdtempAsync,
+  performOpendirAsync,
+  performOpenAsync,
+  performOwnershipAsync,
+  performReaddirAsync,
+  performReadFileAsync,
+  performReadlinkAsync,
+  performReadAsync,
+  performRealpathNativeAsync,
+  performRealpathAsync,
+  performRmdirAsync,
+  performRmAsync,
+  performTimesAsync,
+  performTruncateAsync,
+  performTwoPathsAsync,
+  performUnlinkAsync,
+  performVectorAsync,
+  performWriteFileAsync,
+  performWriteAsync,
+  statfsPathAsync,
+  statPathAsync,
   validateCopyOptions,
   validateDirectoryOptions,
   validateEncoding,
@@ -61,7 +63,7 @@ import sync, {
   validateWriteArgs,
   type CopyOptions,
 } from "./fs-sync.ts";
-import { defaultRead, fsTurn, validateFsSignal } from "./fs-turn.ts";
+import { defaultRead, fsNextTick, validateFsSignal } from "./fs-turn.ts";
 
 type Callback = (...args: unknown[]) => void;
 
@@ -80,23 +82,27 @@ function defaultCloseCallback(error?: unknown): void {
 
 function submit(
   callback: Callback,
-  operation: () => unknown,
+  task: Promise<unknown>,
   value: boolean,
   buffer?: unknown,
 ): void {
-  fsTurn(() => {
-    let result: unknown;
-    try {
-      result = operation();
-    } catch (error) {
-      if (buffer === undefined) callback(error);
-      else callback(error, 0, buffer);
-      return;
-    }
-    if (buffer !== undefined) callback(null, result, buffer);
-    else if (value) callback(null, result);
-    else callback(null);
-  });
+  task.then(
+    (result) => {
+      // Deliver outside the Promise reaction so callback throws surface as
+      // uncaughtException rather than unhandledRejection.
+      fsNextTick(() => {
+        if (buffer !== undefined) callback(null, result, buffer);
+        else if (value) callback(null, result);
+        else callback(null);
+      });
+    },
+    (error: unknown) => {
+      fsNextTick(() => {
+        if (buffer === undefined) callback(error);
+        else callback(error, 0, buffer);
+      });
+    },
+  );
 }
 
 export function open(...args: unknown[]): void {
@@ -108,7 +114,7 @@ export function open(...args: unknown[]): void {
     0o666,
     "mode",
   );
-  submit(callback, () => performOpenSync(file, flags, permissions), true);
+  submit(callback, performOpenAsync(file, flags, permissions), true);
 }
 
 export function close(handle: number, callback?: unknown): void {
@@ -120,43 +126,35 @@ export function close(handle: number, callback?: unknown): void {
       Reflect.apply(callback, undefined, values);
     };
   else throw fsInvalidArgType("callback", "of type function", callback);
-  submit(done, () => performCloseSync(descriptor), false);
+  submit(done, performCloseAsync(descriptor), false);
 }
 
 export function stat(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
   const options = validateStatOptions(args[1]);
-  submit(
-    callback,
-    () => statPathSync("stat", source, options.bigint, true),
-    true,
-  );
+  submit(callback, statPathAsync("stat", source, options.bigint, true), true);
 }
 
 export function lstat(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
   const options = validateStatOptions(args[1]);
-  submit(
-    callback,
-    () => statPathSync("lstat", source, options.bigint, true),
-    true,
-  );
+  submit(callback, statPathAsync("lstat", source, options.bigint, true), true);
 }
 
 export function fstat(...args: unknown[]): void {
   const callback = takeCallback(args);
   const descriptor = fd(args[0]);
   const options = validateStatOptions(args[1]);
-  submit(callback, () => fstatFdSync(descriptor, options.bigint), true);
+  submit(callback, fstatFdAsync(descriptor, options.bigint), true);
 }
 
 export function statfs(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
   const options = validateStatOptions(args[1]);
-  submit(callback, () => statfsPathSync(source, options.bigint), true);
+  submit(callback, statfsPathAsync(source, options.bigint), true);
 }
 
 export function access(...args: unknown[]): void {
@@ -168,18 +166,14 @@ export function access(...args: unknown[]): void {
     0,
     7,
   );
-  submit(callback, () => performAccessSync(file, flags), false);
+  submit(callback, performAccessAsync(file, flags), false);
 }
 
 export function mkdir(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
   const { recursive, permissions } = validateMkdirOptions(args[1]);
-  submit(
-    callback,
-    () => performMkdirSync(source, recursive, permissions),
-    true,
-  );
+  submit(callback, performMkdirAsync(source, recursive, permissions), true);
 }
 
 export function mkdtemp(...args: unknown[]): void {
@@ -187,7 +181,7 @@ export function mkdtemp(...args: unknown[]): void {
   const source = pathArgument(args[0], "prefix");
   const settings = validateDirectoryOptions(args[1]);
   const selected = validateEncoding(settings.encoding, true);
-  submit(callback, () => performMkdtempSync(source, selected), true);
+  submit(callback, performMkdtempAsync(source, selected), true);
 }
 
 export function opendir(...args: unknown[]): void {
@@ -196,7 +190,7 @@ export function opendir(...args: unknown[]): void {
   const validated = validateOpendirOptions(args[1]);
   submit(
     callback,
-    () => performOpendirSync(source, validated.encoding, validated.recursive),
+    performOpendirAsync(source, validated.encoding, validated.recursive),
     true,
   );
 }
@@ -206,33 +200,33 @@ export function readdir(...args: unknown[]): void {
   const source = pathArgument(args[0]);
   const settings = validateDirectoryOptions(args[1]);
   const selected = validateEncoding(settings.encoding, true);
-  submit(callback, () => performReaddirSync(source, settings, selected), true);
+  submit(callback, performReaddirAsync(source, settings, selected), true);
 }
 
 export function rmdir(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
-  submit(callback, () => performRmdirSync(source), false);
+  submit(callback, performRmdirAsync(source), false);
 }
 
 export function rm(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
   const validated = validateRmOptions(args[1]);
-  submit(callback, () => performRmSync(source, validated), false);
+  submit(callback, performRmAsync(source, validated), false);
 }
 
 export function unlink(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
-  submit(callback, () => performUnlinkSync(source), false);
+  submit(callback, performUnlinkAsync(source), false);
 }
 
 export function rename(...args: unknown[]): void {
   const callback = takeCallback(args);
   const from = pathArgument(args[0], "oldPath");
   const to = pathArgument(args[1], "newPath");
-  submit(callback, () => performTwoPathsSync("rename", from, to), false);
+  submit(callback, performTwoPathsAsync("rename", from, to), false);
 }
 
 export function copyFile(...args: unknown[]): void {
@@ -245,7 +239,7 @@ export function copyFile(...args: unknown[]): void {
     0,
     7,
   );
-  submit(callback, () => performCopyFileSync(source, target, flags), false);
+  submit(callback, performCopyFileAsync(source, target, flags), false);
 }
 
 export function cp(
@@ -266,17 +260,14 @@ export function cp(
       ? undefined
       : optionsOrCallback;
   const validated = validateCopyOptions(rawOptions);
-  performCpAsync(source, destination, validated).then(
-    () => callback(null),
-    (error: unknown) => callback(error),
-  );
+  submit(callback, performCpAsync(source, destination, validated), false);
 }
 
 export function link(...args: unknown[]): void {
   const callback = takeCallback(args);
   const from = pathArgument(args[0], "existingPath");
   const to = pathArgument(args[1], "newPath");
-  submit(callback, () => performTwoPathsSync("link", from, to), false);
+  submit(callback, performTwoPathsAsync("link", from, to), false);
 }
 
 export function symlink(...args: unknown[]): void {
@@ -284,7 +275,7 @@ export function symlink(...args: unknown[]): void {
   const from = pathArgument(args[0], "target");
   const to = pathArgument(args[1], "path");
   validateSymlinkType(args[2]);
-  submit(callback, () => performTwoPathsSync("symlink", from, to), false);
+  submit(callback, performTwoPathsAsync("symlink", from, to), false);
 }
 
 export function readlink(...args: unknown[]): void {
@@ -292,7 +283,7 @@ export function readlink(...args: unknown[]): void {
   const source = pathArgument(args[0]);
   const settings = validateDirectoryOptions(args[1]);
   const selected = validateEncoding(settings.encoding, true);
-  submit(callback, () => performReadlinkSync(source, selected), true);
+  submit(callback, performReadlinkAsync(source, selected), true);
 }
 
 export function truncate(...args: unknown[]): void {
@@ -300,40 +291,40 @@ export function truncate(...args: unknown[]): void {
   const target =
     typeof args[0] === "number" ? fd(args[0]) : pathArgument(args[0]);
   const length = validateTruncateLength(args[1]);
-  submit(callback, () => performTruncateSync(target, length), false);
+  submit(callback, performTruncateAsync(target, length), false);
 }
 
 export function ftruncate(...args: unknown[]): void {
   const callback = takeCallback(args);
   const descriptor = fd(args[0]);
   const length = validateTruncateLength(args[1]);
-  submit(callback, () => performFtruncateSync(descriptor, length), false);
+  submit(callback, performFtruncateAsync(descriptor, length), false);
 }
 
 export function fsync(...args: unknown[]): void {
   const callback = takeCallback(args);
   const descriptor = fd(args[0]);
-  submit(callback, () => sync.fsyncSync(descriptor), false);
+  submit(callback, performFsyncAsync(descriptor), false);
 }
 
 export function fdatasync(...args: unknown[]): void {
   const callback = takeCallback(args);
   const descriptor = fd(args[0]);
-  submit(callback, () => sync.fdatasyncSync(descriptor), false);
+  submit(callback, performFdatasyncAsync(descriptor), false);
 }
 
 export function chmod(...args: unknown[]): void {
   const callback = takeCallback(args);
   const source = pathArgument(args[0]);
   const permissions = mode(args[1], undefined, "mode");
-  submit(callback, () => performChmodSync(source, permissions), false);
+  submit(callback, performChmodAsync(source, permissions), false);
 }
 
 export function fchmod(...args: unknown[]): void {
   const callback = takeCallback(args);
   const descriptor = fd(args[0]);
   const permissions = mode(args[1], undefined, "mode");
-  submit(callback, () => performFchmodSync(descriptor, permissions), false);
+  submit(callback, performFchmodAsync(descriptor, permissions), false);
 }
 
 export function chown(...args: unknown[]): void {
@@ -341,11 +332,7 @@ export function chown(...args: unknown[]): void {
   const source = pathArgument(args[0]);
   const uid = validateOwner(args[1], "uid");
   const gid = validateOwner(args[2], "gid");
-  submit(
-    callback,
-    () => performOwnershipSync("chown", source, uid, gid),
-    false,
-  );
+  submit(callback, performOwnershipAsync("chown", source, uid, gid), false);
 }
 
 export function lchown(...args: unknown[]): void {
@@ -353,11 +340,7 @@ export function lchown(...args: unknown[]): void {
   const source = pathArgument(args[0]);
   const uid = validateOwner(args[1], "uid");
   const gid = validateOwner(args[2], "gid");
-  submit(
-    callback,
-    () => performOwnershipSync("lchown", source, uid, gid),
-    false,
-  );
+  submit(callback, performOwnershipAsync("lchown", source, uid, gid), false);
 }
 
 export function fchown(...args: unknown[]): void {
@@ -365,7 +348,7 @@ export function fchown(...args: unknown[]): void {
   const descriptor = fd(args[0]);
   const uid = validateOwner(args[1], "uid");
   const gid = validateOwner(args[2], "gid");
-  submit(callback, () => performFchownSync(descriptor, uid, gid), false);
+  submit(callback, performFchownAsync(descriptor, uid, gid), false);
 }
 
 export function utimes(...args: unknown[]): void {
@@ -373,7 +356,7 @@ export function utimes(...args: unknown[]): void {
   const source = pathArgument(args[0]);
   const a = validateTimeSeconds(args[1], "atime");
   const m = validateTimeSeconds(args[2], "mtime");
-  submit(callback, () => performTimesSync("utimes", source, a, m), false);
+  submit(callback, performTimesAsync("utimes", source, a, m), false);
 }
 
 export function futimes(...args: unknown[]): void {
@@ -381,7 +364,7 @@ export function futimes(...args: unknown[]): void {
   const descriptor = fd(args[0]);
   const a = validateTimeSeconds(args[1], "atime");
   const m = validateTimeSeconds(args[2], "mtime");
-  submit(callback, () => performFutimesSync(descriptor, a, m), false);
+  submit(callback, performFutimesAsync(descriptor, a, m), false);
 }
 
 export function lutimes(...args: unknown[]): void {
@@ -389,7 +372,7 @@ export function lutimes(...args: unknown[]): void {
   const source = pathArgument(args[0]);
   const a = validateTimeSeconds(args[1], "atime");
   const m = validateTimeSeconds(args[2], "mtime");
-  submit(callback, () => performTimesSync("lutimes", source, a, m), false);
+  submit(callback, performTimesAsync("lutimes", source, a, m), false);
 }
 
 export function readFile(...args: unknown[]): void {
@@ -400,15 +383,7 @@ export function readFile(...args: unknown[]): void {
   const selected = validateEncoding(settings.encoding);
   const flags = openFlags(settings.flag ?? "r");
   const signal = validateFsSignal(settings);
-  submit(
-    callback,
-    () => {
-      if (signal !== undefined && signal.aborted)
-        throw abortError(signal.reason);
-      return performReadFileSync(target, flags, selected);
-    },
-    true,
-  );
+  submit(callback, performReadFileAsync(target, flags, selected, signal), true);
 }
 
 function submitWriteFile(args: unknown[], append: boolean): void {
@@ -424,11 +399,7 @@ function submitWriteFile(args: unknown[], append: boolean): void {
   const flush = settings.flush === true;
   submit(
     callback,
-    () => {
-      if (signal !== undefined && signal.aborted)
-        throw abortError(signal.reason);
-      performWriteFileSync(target, bytes, flags, permissions, flush);
-    },
+    performWriteFileAsync(target, bytes, flags, permissions, flush, signal),
     false,
   );
 }
@@ -446,7 +417,7 @@ function realpathCallback(...args: unknown[]): void {
   const input = pathArgument(args[0]);
   const settings = validateDirectoryOptions(args[1]);
   const selected = validateEncoding(settings.encoding, true);
-  submit(callback, () => performRealpathSync(input, selected), true);
+  submit(callback, performRealpathAsync(input, selected), true);
 }
 
 function realpathNativeCallback(...args: unknown[]): void {
@@ -454,7 +425,7 @@ function realpathNativeCallback(...args: unknown[]): void {
   const source = pathArgument(args[0]);
   const settings = validateDirectoryOptions(args[1]);
   const selected = validateEncoding(settings.encoding, true);
-  submit(callback, () => performRealpathNativeSync(source, selected), true);
+  submit(callback, performRealpathNativeAsync(source, selected), true);
 }
 
 export const realpath = Object.assign(realpathCallback, {
@@ -464,7 +435,11 @@ export const realpath = Object.assign(realpathCallback, {
 export function exists(path: PathLike, callback: unknown): void {
   if (typeof callback !== "function")
     throw fsInvalidArgType("callback", "of type function", callback);
-  fsTurn(() => callback(sync.existsSync(path)));
+  void existsAsync(path).then((present) => {
+    fsNextTick(() => {
+      Reflect.apply(callback, undefined, [present]);
+    });
+  });
 }
 
 export function read(...args: unknown[]): void {
@@ -475,12 +450,7 @@ export function read(...args: unknown[]): void {
   const { slice, where } = ArrayBuffer.isView(value)
     ? validateReadRange(buffer, args[2], args[3], args[4], args.length)
     : validateReadRange(buffer, value, undefined, undefined, 3);
-  submit(
-    callback,
-    () => performReadSync(descriptor, slice, where),
-    true,
-    buffer,
-  );
+  submit(callback, performReadAsync(descriptor, slice, where), true, buffer);
 }
 
 export function write(...args: unknown[]): void {
@@ -488,12 +458,7 @@ export function write(...args: unknown[]): void {
   const descriptor = fd(args[0]);
   const data = args[1];
   const { slice, where } = validateWriteArgs(data, args[2], args[3], args[4]);
-  submit(
-    callback,
-    () => performWriteSync(descriptor, slice, where),
-    true,
-    data,
-  );
+  submit(callback, performWriteAsync(descriptor, slice, where), true, data);
 }
 
 export function readv(...args: unknown[]): void {
@@ -504,7 +469,7 @@ export function readv(...args: unknown[]): void {
   const where = validatePosition(args[2]);
   submit(
     callback,
-    () => performVectorSync(descriptor, windows, where, false),
+    performVectorAsync(descriptor, windows, where, false),
     true,
     buffers,
   );
@@ -518,7 +483,7 @@ export function writev(...args: unknown[]): void {
   const where = validatePosition(args[2]);
   submit(
     callback,
-    () => performVectorSync(descriptor, windows, where, true),
+    performVectorAsync(descriptor, windows, where, true),
     true,
     buffers,
   );

@@ -640,7 +640,11 @@ export function stringifyJSON(
     }
     if (object === undefined) {
       if (viewBigIntValue(current) !== undefined)
-        throw createRuntimeError(realm, "type");
+        throw createRuntimeError(
+          realm,
+          "type",
+          "Do not know how to serialize a BigInt",
+        );
       return false;
     }
     const exotic = object.internalRareSlots?.internalExoticSlots;
@@ -651,7 +655,12 @@ export function stringifyJSON(
     }
     if (isCallableObject<ScriptPropertyKey, unknown>(object)) return false;
     for (let i = 0; i < stack.length; i++) {
-      if (stack[i] === object) throw createRuntimeError(realm, "type");
+      if (stack[i] === object)
+        throw createRuntimeError(
+          realm,
+          "type",
+          "Converting circular structure to JSON",
+        );
     }
     stack.push(object);
     try {

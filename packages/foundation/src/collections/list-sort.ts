@@ -1,2 +1,6 @@
-export { sortNumberList } from "./list-sort/numeric.ts";
-export { sortList } from "./list-sort/sparse.ts";
+export { sortNumberList, sortNumberListDefault } from "./list-sort/numeric.ts";
+export {
+  sortList,
+  sortStringListDefault,
+  sortBooleanListDefault,
+} from "./list-sort/sparse.ts";

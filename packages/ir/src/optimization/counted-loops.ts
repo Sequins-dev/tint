@@ -101,7 +101,10 @@ export function boundCountedLoops(
   }
   // Counters already proven words (a length or other word bound) keep their
   // bound: the bound's own facts (such as string-length relations) matter.
-  const proven = provenInductionWords(fn);
+  // Computed lazily on the first recognized candidate so functions whose loops
+  // are all structurally unsuitable avoid the function-wide proof.
+  let proven: Uint8Array | undefined,
+    provenComputed = false;
   let current = fn,
     bounded = 0,
     guardedBounded = false;
@@ -113,7 +116,12 @@ export function boundCountedLoops(
       if (id !== undefined && touched[id] === 1) overlap = true;
     if (overlap) continue;
     const candidate = countedLoop(current, loop, predecessors);
-    if (candidate === undefined || proven?.[candidate.counter] === 1) continue;
+    if (candidate === undefined) continue;
+    if (!provenComputed) {
+      proven = provenInductionWords(fn);
+      provenComputed = true;
+    }
+    if (proven?.[candidate.counter] === 1) continue;
     visited += candidate.visited;
     if (visited > budget) return undefined;
     const missed = (message: string): void => {

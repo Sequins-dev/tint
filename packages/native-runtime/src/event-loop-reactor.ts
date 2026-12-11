@@ -14,6 +14,10 @@ export interface NativeReactor {
    * and write (2). Poll also reports EOF (4), error (8), and hangup (16). */
   register(fd: number, token: number, interest: number): void;
   unregister(fd: number, interest: number): void;
+  /** Optional incremental interest update that keeps `token` stable across
+   * interest flips (`previous` is the currently registered mask, `next` is the
+   * desired mask). */
+  update?(fd: number, token: number, previous: number, next: number): void;
   /** Relative milliseconds, or Infinity. publish only enqueues owner work. */
   poll(timeout: number, publish: (token: number, mask: number) => void): void;
   close(): void;
@@ -78,8 +82,14 @@ const readinessMilliseconds = 1;
 const idleReduceMinimumTimeoutMs = 50;
 
 interface ReadWatch {
+  readonly fd: number;
+  readonly token: number;
   readonly callback: (mask: number) => void;
   readonly reference: EventLoopHandle;
+  registered: number;
+  desired: number;
+  pending: boolean;
+  closed: boolean;
 }
 
 export function createReactorEventLoop(
@@ -91,6 +101,7 @@ export function createReactorEventLoop(
   let activeWatches = 0;
   let readyCount = 0;
   const reads = createKeyIndex<number, ReadWatch>((token): number => token);
+  const pendingUpdates: ReadWatch[] = [];
   let idleSources: ReactorIdleSource[] = [];
   // The sources armed for the current idle poll, reused across polls.
   const armed: ReactorIdleSource[] = [];
@@ -139,6 +150,33 @@ export function createReactorEventLoop(
     reactor = created;
     return created;
   }
+  function flushPending(): void {
+    const count = pendingUpdates.length;
+    if (count === 0) return;
+    const active = reactor;
+    const update = active?.update;
+    let i = 0;
+    try {
+      if (update !== undefined) {
+        for (; i < count; i++) {
+          const entry = pendingUpdates[i];
+          if (entry === undefined) continue;
+          entry.pending = false;
+          if (entry.closed || entry.desired === entry.registered) continue;
+          const previous = entry.registered;
+          const next = entry.desired;
+          update(entry.fd, entry.token, previous, next);
+          entry.registered = next;
+        }
+      }
+    } finally {
+      for (; i < count; i++) {
+        const entry = pendingUpdates[i];
+        if (entry !== undefined) entry.pending = false;
+      }
+      pendingUpdates.length = 0;
+    }
+  }
   const onToken = (token: number, mask: number): void => {
     readyCount++;
     if (token === 0) {
@@ -148,7 +186,9 @@ export function createReactorEventLoop(
     const watch = reads.get(token);
     if (watch !== undefined)
       loop.enqueueIO((): void => {
-        if (reads.has(token)) watch.callback(mask);
+        if (watch.closed || watch.desired === 0) return;
+        if ((mask & (watch.desired | 4 | 8 | 16)) === 0) return;
+        watch.callback(mask);
       });
   };
   const loop: EventLoop = createEventLoop({
@@ -168,6 +208,7 @@ export function createReactorEventLoop(
       const wait =
         timeout !== 0 && idleSources.length !== 0 ? idleWait(timeout) : timeout;
       if (wait === undefined) return;
+      flushPending();
       let pollWait = wait;
       const onIdle = options.onIdle;
       if (onIdle !== undefined && pollWait >= idleReduceMinimumTimeoutMs) {
@@ -191,6 +232,8 @@ export function createReactorEventLoop(
   });
 
   const closeReadWatch = (watch: ReadWatch, _token: number): void => {
+    watch.closed = true;
+    watch.pending = false;
     watch.reference.close();
   };
   function generation(): number {
@@ -209,12 +252,21 @@ export function createReactorEventLoop(
       mask === 32 ? processWatches : mask === 64 ? signalWatches : descriptors;
     if (table.has(fd)) throw new Error("file descriptor is already watched");
     const active = activeReactor();
-    let token = generation();
-    let interest = mask;
-    if (interest !== 0) active.register(fd, token, interest);
+    const initialToken = generation();
+    if (mask !== 0) active.register(fd, initialToken, mask);
     table.set(fd, true);
     const reference = loop.retain();
-    reads.set(token, { callback, reference });
+    let entry: ReadWatch = {
+      fd,
+      token: initialToken,
+      callback,
+      reference,
+      registered: mask,
+      desired: mask,
+      pending: false,
+      closed: false,
+    };
+    reads.set(entry.token, entry);
     activeWatches++;
     const watch: DescriptorWatch = {
       kind: "handle",
@@ -228,23 +280,50 @@ export function createReactorEventLoop(
       },
       hasRef: (): boolean => reference.hasRef(),
       update: (next): void => {
-        if (!reads.has(token) || next === interest) return;
+        if (entry.closed || next === entry.desired) return;
+        if (active.update !== undefined) {
+          entry.desired = next;
+          if (!entry.pending) {
+            entry.pending = true;
+            pendingUpdates.push(entry);
+          }
+          return;
+        }
+        // Fallback for reactors without incremental update(): rotate token.
         const replacement = generation();
-        if (interest !== 0) active.unregister(fd, interest);
-        reads.delete(token);
-        interest = 0;
-        token = replacement;
-        reads.set(token, { callback, reference });
-        if (next !== 0) active.register(fd, token, next);
-        interest = next;
+        if (entry.registered !== 0) active.unregister(fd, entry.registered);
+        entry.closed = true;
+        reads.delete(entry.token);
+        const nextEntry: ReadWatch = {
+          fd,
+          token: replacement,
+          callback,
+          reference,
+          registered: 0,
+          desired: next,
+          pending: false,
+          closed: false,
+        };
+        entry = nextEntry;
+        reads.set(replacement, nextEntry);
+        if (next !== 0) active.register(fd, replacement, next);
+        nextEntry.registered = next;
       },
       close: (): void => {
-        if (!reads.has(token)) return;
-        reads.delete(token);
+        if (entry.closed) return;
+        entry.closed = true;
+        reads.delete(entry.token);
         activeWatches--;
         table.delete(fd);
         reference.close();
-        if (interest !== 0) active.unregister(fd, interest);
+        if (entry.registered !== 0) {
+          const current = entry.registered;
+          entry.registered = 0;
+          entry.desired = 0;
+          active.unregister(fd, current);
+        } else {
+          entry.desired = 0;
+        }
       },
     };
     return watch;
@@ -275,6 +354,7 @@ export function createReactorEventLoop(
       reactor = undefined;
       reads.forEach(closeReadWatch);
       reads.clear();
+      pendingUpdates.length = 0;
       activeWatches = 0;
       descriptors.clear();
       processWatches.clear();

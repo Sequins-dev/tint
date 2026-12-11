@@ -39,6 +39,7 @@ const noDemand: RuntimeRequirements = {
   sets: [],
   maps: [],
   sorts: [],
+  defaultSorts: [],
   unsupported: [],
 };
 import {
@@ -84,6 +85,8 @@ export interface CollectionRuntimePlan {
   readonly setStarts: readonly number[];
   readonly mapStarts: readonly number[];
   readonly sortStarts: readonly number[];
+  readonly defaultSortString?: number;
+  readonly defaultSortBoolean?: number;
 }
 interface PreparedCollectionRuntime {
   readonly checked: CheckedClosures;
@@ -224,7 +227,8 @@ function requirementCount(demand: RuntimeRequirements): number {
     demand.lists.length +
     demand.sets.length +
     demand.maps.length +
-    demand.sorts.length
+    demand.sorts.length +
+    demand.defaultSorts.length
   );
 }
 export type CollectionPlanAttempt =
@@ -519,6 +523,22 @@ function prepareCollectionPass(
           request("list-sort", ["sortList"], [elementType(sort.element)]),
         );
     }
+    let defaultSortString: number | undefined = undefined,
+      defaultSortBoolean: number | undefined = undefined;
+    for (const kind of demand.defaultSorts) {
+      if (kind === "string")
+        defaultSortString = request(
+          "list-sort",
+          ["sortStringListDefault"],
+          [primitive("string")],
+        );
+      else if (kind === "boolean")
+        defaultSortBoolean = request(
+          "list-sort",
+          ["sortBooleanListDefault"],
+          [primitive("boolean")],
+        );
+    }
     // Exact contract equivalence (compiler-issued) lets requests whose type
     // arguments differ only in graph identity share one reified root. Every
     // request keeps its own plan root, so seeded plans retain their layout.
@@ -582,6 +602,8 @@ function prepareCollectionPass(
         setStarts: setStarts.slice(),
         mapStarts: mapStarts.slice(),
         sortStarts: sortStarts.slice(),
+        ...(defaultSortString !== undefined ? { defaultSortString } : {}),
+        ...(defaultSortBoolean !== undefined ? { defaultSortBoolean } : {}),
       };
     }
     // A seeded pass adopts the plan's requests in place of observed demand.
@@ -1267,12 +1289,32 @@ function prepareCollectionPass(
       "unicode-normalization:normalizeString",
       "text-encoding:isWellFormedUTF16",
       "text-encoding:toWellFormedUTF16",
+      "number-text:parseIntegerText",
+      "number-text:parseFloatText",
+      "list-sort:sortNumberListDefault",
     ];
     for (const key of optionalHelperKeys) {
       if (key === undefined) throw "builtin helper key invariant";
       const linkedName = helpers.get(key);
       if (linkedName !== undefined)
         builtinHelpers.set(key, functionId(linkedName));
+    }
+    for (const kind of current.defaultSorts) {
+      if (kind === "string") {
+        if (plan.defaultSortString === undefined)
+          missing("no specialized string default sort helper");
+        builtinHelpers.set(
+          "list-sort:sortStringListDefault",
+          root(plan.defaultSortString, 0),
+        );
+      } else if (kind === "boolean") {
+        if (plan.defaultSortBoolean === undefined)
+          missing("no specialized boolean default sort helper");
+        builtinHelpers.set(
+          "list-sort:sortBooleanListDefault",
+          root(plan.defaultSortBoolean, 0),
+        );
+      }
     }
     const identityHashGcEpoch =
       helpers.get("linked-map:gcEpoch") ??

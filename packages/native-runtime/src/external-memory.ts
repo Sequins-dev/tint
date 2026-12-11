@@ -37,6 +37,7 @@ import {
   configureExternalMemory,
   currentContextDomain,
   loadAcquireMemoryWord,
+  mapMemory,
   permanentArrayAddress,
   readMemoryWord,
   releaseMemory,
@@ -770,16 +771,87 @@ export interface SharedBlockHolds {
   shutdown(): void;
 }
 
+function readHoldWord(table: number, offset: number): number {
+  return readMemoryWord(table + offset, 8, 0);
+}
+function writeHoldWord(table: number, offset: number, value: number): void {
+  writeMemoryWord(table + offset, 8, 0, value);
+}
+function compactHoldTableDeadSlots(table: number, capacity: number): void {
+  const mask = capacity - 1;
+  for (let slot = 0; slot < capacity; slot++) {
+    const slotOffset =
+      sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+    while (
+      readHoldWord(table, slotOffset + sharedBlockHoldEntryAddressOffset) !==
+        0 &&
+      readHoldWord(table, slotOffset + sharedBlockHoldEntryStateOffset) === 0
+    ) {
+      let hole = slot;
+      let probe = (hole + 1) & mask;
+      for (;;) {
+        const probeOffset =
+          sharedBlockHoldHeaderBytes + probe * sharedBlockHoldEntryBytes;
+        const probeAddress = readHoldWord(
+          table,
+          probeOffset + sharedBlockHoldEntryAddressOffset,
+        );
+        if (probeAddress === 0) break;
+        const ideal = sharedBlockHoldSlot(probeAddress, mask);
+        if (((hole - ideal) & mask) < ((probe - ideal) & mask)) {
+          const holeOffset =
+            sharedBlockHoldHeaderBytes + hole * sharedBlockHoldEntryBytes;
+          writeHoldWord(
+            table,
+            holeOffset + sharedBlockHoldEntryAddressOffset,
+            probeAddress,
+          );
+          writeHoldWord(
+            table,
+            holeOffset + sharedBlockHoldEntryHandleOffset,
+            readHoldWord(table, probeOffset + sharedBlockHoldEntryHandleOffset),
+          );
+          writeHoldWord(
+            table,
+            holeOffset + sharedBlockHoldEntryReservationOffset,
+            readHoldWord(
+              table,
+              probeOffset + sharedBlockHoldEntryReservationOffset,
+            ),
+          );
+          writeHoldWord(
+            table,
+            holeOffset + sharedBlockHoldEntryStateOffset,
+            readHoldWord(table, probeOffset + sharedBlockHoldEntryStateOffset),
+          );
+          writeHoldWord(
+            table,
+            holeOffset + sharedBlockHoldEntryMarkedOffset,
+            readHoldWord(table, probeOffset + sharedBlockHoldEntryMarkedOffset),
+          );
+          hole = probe;
+        }
+        probe = (probe + 1) & mask;
+      }
+      const clearOffset =
+        sharedBlockHoldHeaderBytes + hole * sharedBlockHoldEntryBytes;
+      writeHoldWord(table, clearOffset + sharedBlockHoldEntryAddressOffset, 0);
+      writeHoldWord(table, clearOffset + sharedBlockHoldEntryHandleOffset, 0);
+      writeHoldWord(
+        table,
+        clearOffset + sharedBlockHoldEntryReservationOffset,
+        0,
+      );
+      writeHoldWord(table, clearOffset + sharedBlockHoldEntryStateOffset, 0);
+      writeHoldWord(table, clearOffset + sharedBlockHoldEntryMarkedOffset, 0);
+    }
+  }
+}
+
 export function createSharedBlockHolds(): SharedBlockHolds {
   const space: SharedBlockSpace = { table: 0, mask: 0 };
   let activeTable = 0;
   let activeCapacity = 0;
-  function readTable(table: number, offset: number): number {
-    return readMemoryWord(table + offset, 8, 0);
-  }
-  function writeTable(table: number, offset: number, value: number): void {
-    writeMemoryWord(table + offset, 8, 0, value);
-  }
   function currentTable(): number {
     const page = currentContextDomain();
     if (page <= 0) return 0;
@@ -790,80 +862,11 @@ export function createSharedBlockHolds(): SharedBlockHolds {
     );
     if (table <= 0) return 0;
     if (
-      readTable(table, sharedBlockHoldMagicOffset) !== sharedBlockHoldMagicValue
+      readHoldWord(table, sharedBlockHoldMagicOffset) !==
+      sharedBlockHoldMagicValue
     )
       throw "SHARED_BLOCK_HOLD_MAGIC";
     return table;
-  }
-  function compactDeadSlots(table: number, capacity: number): void {
-    const mask = capacity - 1;
-    for (let slot = 0; slot < capacity; slot++) {
-      const slotOffset =
-        sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
-      while (
-        readTable(table, slotOffset + sharedBlockHoldEntryAddressOffset) !==
-          0 &&
-        readTable(table, slotOffset + sharedBlockHoldEntryStateOffset) === 0
-      ) {
-        let hole = slot;
-        let probe = (hole + 1) & mask;
-        for (;;) {
-          const probeOffset =
-            sharedBlockHoldHeaderBytes + probe * sharedBlockHoldEntryBytes;
-          const probeAddress = readTable(
-            table,
-            probeOffset + sharedBlockHoldEntryAddressOffset,
-          );
-          if (probeAddress === 0) break;
-          const ideal = sharedBlockHoldSlot(probeAddress, mask);
-          if (((hole - ideal) & mask) < ((probe - ideal) & mask)) {
-            const holeOffset =
-              sharedBlockHoldHeaderBytes + hole * sharedBlockHoldEntryBytes;
-            writeTable(
-              table,
-              holeOffset + sharedBlockHoldEntryAddressOffset,
-              probeAddress,
-            );
-            writeTable(
-              table,
-              holeOffset + sharedBlockHoldEntryHandleOffset,
-              readTable(table, probeOffset + sharedBlockHoldEntryHandleOffset),
-            );
-            writeTable(
-              table,
-              holeOffset + sharedBlockHoldEntryReservationOffset,
-              readTable(
-                table,
-                probeOffset + sharedBlockHoldEntryReservationOffset,
-              ),
-            );
-            writeTable(
-              table,
-              holeOffset + sharedBlockHoldEntryStateOffset,
-              readTable(table, probeOffset + sharedBlockHoldEntryStateOffset),
-            );
-            writeTable(
-              table,
-              holeOffset + sharedBlockHoldEntryMarkedOffset,
-              readTable(table, probeOffset + sharedBlockHoldEntryMarkedOffset),
-            );
-            hole = probe;
-          }
-          probe = (probe + 1) & mask;
-        }
-        const clearOffset =
-          sharedBlockHoldHeaderBytes + hole * sharedBlockHoldEntryBytes;
-        writeTable(table, clearOffset + sharedBlockHoldEntryAddressOffset, 0);
-        writeTable(table, clearOffset + sharedBlockHoldEntryHandleOffset, 0);
-        writeTable(
-          table,
-          clearOffset + sharedBlockHoldEntryReservationOffset,
-          0,
-        );
-        writeTable(table, clearOffset + sharedBlockHoldEntryStateOffset, 0);
-        writeTable(table, clearOffset + sharedBlockHoldEntryMarkedOffset, 0);
-      }
-    }
   }
   return {
     space,
@@ -876,7 +879,7 @@ export function createSharedBlockHolds(): SharedBlockHolds {
         space.mask = 0;
         return;
       }
-      const capacity = readTable(table, sharedBlockHoldCapacityOffset);
+      const capacity = readHoldWord(table, sharedBlockHoldCapacityOffset);
       if (capacity <= 0 || (capacity & (capacity - 1)) !== 0)
         throw "SHARED_BLOCK_HOLD_CAPACITY";
       activeTable = table;
@@ -890,37 +893,41 @@ export function createSharedBlockHolds(): SharedBlockHolds {
       const page = currentContextDomain();
       const registryBase = page > 0 ? loadAcquireMemoryWord(page, 16, 0) : 0;
       const registryBytes = page > 0 ? loadAcquireMemoryWord(page, 16, 8) : 0;
-      const pendingHandle = readTable(table, sharedBlockHoldPendingOffset);
-      let count = readTable(table, sharedBlockHoldCountOffset);
-      let heldBytes = readTable(table, sharedBlockHoldBytesOffset);
+      const pendingHandle = readHoldWord(table, sharedBlockHoldPendingOffset);
+      let count = readHoldWord(table, sharedBlockHoldCountOffset);
+      let heldBytes = readHoldWord(table, sharedBlockHoldBytesOffset);
       let freed = 0;
       for (let slot = 0; slot < activeCapacity; slot++) {
         const entryOffset =
           sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
-        const address = readTable(
+        const address = readHoldWord(
           table,
           entryOffset + sharedBlockHoldEntryAddressOffset,
         );
         if (address === 0) continue;
-        const handle = readTable(
+        const handle = readHoldWord(
           table,
           entryOffset + sharedBlockHoldEntryHandleOffset,
         );
-        const reservation = readTable(
+        const reservation = readHoldWord(
           table,
           entryOffset + sharedBlockHoldEntryReservationOffset,
         );
-        const state = readTable(
+        const state = readHoldWord(
           table,
           entryOffset + sharedBlockHoldEntryStateOffset,
         );
-        const marked = readTable(
+        const marked = readHoldWord(
           table,
           entryOffset + sharedBlockHoldEntryMarkedOffset,
         );
-        writeTable(table, entryOffset + sharedBlockHoldEntryMarkedOffset, 0);
+        writeHoldWord(table, entryOffset + sharedBlockHoldEntryMarkedOffset, 0);
         if (marked !== 0) {
-          writeTable(table, entryOffset + sharedBlockHoldEntryStateOffset, 2);
+          writeHoldWord(
+            table,
+            entryOffset + sharedBlockHoldEntryStateOffset,
+            2,
+          );
           continue;
         }
         if (pendingHandle !== 0 && handle === pendingHandle) {
@@ -929,18 +936,18 @@ export function createSharedBlockHolds(): SharedBlockHolds {
           continue;
         }
         if (minor && state === 2) continue;
-        writeTable(table, entryOffset + sharedBlockHoldEntryStateOffset, 0);
+        writeHoldWord(table, entryOffset + sharedBlockHoldEntryStateOffset, 0);
         count -= 1;
         heldBytes -= reservation;
         freed += 1;
         releaseCollectorSharedBlock(registryBase, registryBytes, handle);
       }
       if (pendingHandle !== 0)
-        writeTable(table, sharedBlockHoldPendingOffset, 0);
+        writeHoldWord(table, sharedBlockHoldPendingOffset, 0);
       if (freed > 0) {
-        compactDeadSlots(table, activeCapacity);
-        writeTable(table, sharedBlockHoldCountOffset, count);
-        writeTable(table, sharedBlockHoldBytesOffset, heldBytes);
+        compactHoldTableDeadSlots(table, activeCapacity);
+        writeHoldWord(table, sharedBlockHoldCountOffset, count);
+        writeHoldWord(table, sharedBlockHoldBytesOffset, heldBytes);
       }
       if (!minor) {
         const nextCollect = Math.max(
@@ -948,8 +955,8 @@ export function createSharedBlockHolds(): SharedBlockHolds {
           heldBytes * 2,
         );
         const nextSweep = Math.max(sharedBlockHoldInitialSweepCount, count * 2);
-        writeTable(table, sharedBlockHoldCollectAtOffset, nextCollect);
-        writeTable(table, sharedBlockHoldSweepAtOffset, nextSweep);
+        writeHoldWord(table, sharedBlockHoldCollectAtOffset, nextCollect);
+        writeHoldWord(table, sharedBlockHoldSweepAtOffset, nextSweep);
       }
     },
     shutdown(): void {
@@ -958,17 +965,20 @@ export function createSharedBlockHolds(): SharedBlockHolds {
       const page = currentContextDomain();
       const registryBase = page > 0 ? loadAcquireMemoryWord(page, 16, 0) : 0;
       const registryBytes = page > 0 ? loadAcquireMemoryWord(page, 16, 8) : 0;
-      const capacity = readTable(table, sharedBlockHoldCapacityOffset);
-      const mappingBytes = readTable(table, sharedBlockHoldMappingBytesOffset);
+      const capacity = readHoldWord(table, sharedBlockHoldCapacityOffset);
+      const mappingBytes = readHoldWord(
+        table,
+        sharedBlockHoldMappingBytesOffset,
+      );
       for (let slot = 0; slot < capacity; slot++) {
         const entryOffset =
           sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
-        const address = readTable(
+        const address = readHoldWord(
           table,
           entryOffset + sharedBlockHoldEntryAddressOffset,
         );
         if (address === 0) continue;
-        const handle = readTable(
+        const handle = readHoldWord(
           table,
           entryOffset + sharedBlockHoldEntryHandleOffset,
         );
@@ -986,6 +996,246 @@ export function createSharedBlockHolds(): SharedBlockHolds {
       activeCapacity = 0;
       space.table = 0;
       space.mask = 0;
+    },
+  };
+}
+
+// --- Off-heap large typed-array / ArrayBuffer backing holds -----------------
+//
+// Large numeric typed arrays (>= 1 MiB) are backed by private anonymous
+// mappings (`mapMemory`) instead of inline managed heap payloads, leaving a
+// 24-byte `flags === 1` wrapper in the nursery. This collector-owned hold
+// table tracks those mappings completely separately from SharedArrayBuffer's
+// shared block service: minor collections unmap dead nursery wrappers and
+// promote survivors to old; major collections unmap dead old wrappers;
+// shutdown unmaps any remaining mappings and the table itself.
+
+export const externalArrayOffHeapBytes = 1048576;
+export const externalArrayInitialCapacity = 256;
+export const externalArrayInitialCollectBytes = 33554432;
+export const externalArrayInitialSweepCount = 256;
+
+export interface ExternalArrayHolds {
+  readonly space: SharedBlockSpace;
+  register(address: number, mappedBytes: number): boolean;
+  begin(): void;
+  finish(minor: boolean): void;
+  shutdown(): void;
+  liveBytes(): number;
+  youngBytes(): number;
+  oldBytes(): number;
+  liveCount(): number;
+  collectAt(): number;
+  sweepAt(): number;
+}
+
+export function createExternalArrayHolds(
+  pageBytes: number,
+): ExternalArrayHolds {
+  const space: SharedBlockSpace = { table: 0, mask: 0 };
+  let table = 0;
+  let capacity = 0;
+  let mappingBytes = 0;
+  let count = 0;
+  let liveBytes = 0;
+  let youngBytes = 0;
+  let collectAt: number = externalArrayInitialCollectBytes;
+  let sweepAt: number = externalArrayInitialSweepCount;
+
+  function roundTableBytes(entries: number): number {
+    const raw =
+      sharedBlockHoldHeaderBytes + entries * sharedBlockHoldEntryBytes;
+    return Math.ceil(raw / pageBytes) * pageBytes;
+  }
+
+  function insertEntry(
+    target: number,
+    targetCapacity: number,
+    address: number,
+    mappedBytes: number,
+    state: number,
+  ): void {
+    const mask = targetCapacity - 1;
+    let slot = sharedBlockHoldSlot(address, mask);
+    for (;;) {
+      const offset =
+        sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+      if (
+        readHoldWord(target, offset + sharedBlockHoldEntryAddressOffset) === 0
+      ) {
+        writeHoldWord(
+          target,
+          offset + sharedBlockHoldEntryAddressOffset,
+          address,
+        );
+        writeHoldWord(target, offset + sharedBlockHoldEntryHandleOffset, 0);
+        writeHoldWord(
+          target,
+          offset + sharedBlockHoldEntryReservationOffset,
+          mappedBytes,
+        );
+        writeHoldWord(target, offset + sharedBlockHoldEntryStateOffset, state);
+        writeHoldWord(target, offset + sharedBlockHoldEntryMarkedOffset, 0);
+        return;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  function ensureCapacity(): boolean {
+    if (table === 0) {
+      const nextCapacity = externalArrayInitialCapacity;
+      const nextBytes = roundTableBytes(nextCapacity);
+      const nextTable = mapMemory(nextBytes);
+      if (nextTable <= 0) return false;
+      table = nextTable;
+      capacity = nextCapacity;
+      mappingBytes = nextBytes;
+      return true;
+    }
+    if ((count + 1) * 2 <= capacity) return true;
+    const nextCapacity = capacity * 2;
+    const nextBytes = roundTableBytes(nextCapacity);
+    const nextTable = mapMemory(nextBytes);
+    if (nextTable <= 0) return false;
+    for (let slot = 0; slot < capacity; slot++) {
+      const offset =
+        sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+      const address = readHoldWord(
+        table,
+        offset + sharedBlockHoldEntryAddressOffset,
+      );
+      if (address === 0) continue;
+      const mappedBytes = readHoldWord(
+        table,
+        offset + sharedBlockHoldEntryReservationOffset,
+      );
+      const state = readHoldWord(
+        table,
+        offset + sharedBlockHoldEntryStateOffset,
+      );
+      insertEntry(nextTable, nextCapacity, address, mappedBytes, state);
+    }
+    unmapMemory(table, mappingBytes);
+    table = nextTable;
+    capacity = nextCapacity;
+    mappingBytes = nextBytes;
+    return true;
+  }
+
+  return {
+    space,
+    register(address: number, mappedBytes: number): boolean {
+      if (address <= 0 || mappedBytes <= 0) return false;
+      if (!ensureCapacity()) return false;
+      insertEntry(table, capacity, address, mappedBytes, 1);
+      count += 1;
+      liveBytes += mappedBytes;
+      youngBytes += mappedBytes;
+      return true;
+    },
+    begin(): void {
+      if (table === 0 || count === 0) {
+        space.table = 0;
+        space.mask = 0;
+      } else {
+        space.table = table;
+        space.mask = capacity - 1;
+      }
+    },
+    finish(minor: boolean): void {
+      if (table === 0 || count === 0) return;
+      let freed = 0;
+      for (let slot = 0; slot < capacity; slot++) {
+        const entryOffset =
+          sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+        const address = readHoldWord(
+          table,
+          entryOffset + sharedBlockHoldEntryAddressOffset,
+        );
+        if (address === 0) continue;
+        const mappedBytes = readHoldWord(
+          table,
+          entryOffset + sharedBlockHoldEntryReservationOffset,
+        );
+        const state = readHoldWord(
+          table,
+          entryOffset + sharedBlockHoldEntryStateOffset,
+        );
+        const marked = readHoldWord(
+          table,
+          entryOffset + sharedBlockHoldEntryMarkedOffset,
+        );
+        writeHoldWord(table, entryOffset + sharedBlockHoldEntryMarkedOffset, 0);
+        if (marked !== 0) {
+          if (state === 1) {
+            writeHoldWord(
+              table,
+              entryOffset + sharedBlockHoldEntryStateOffset,
+              2,
+            );
+            youngBytes -= mappedBytes;
+          }
+          continue;
+        }
+        if (minor && state === 2) continue;
+        writeHoldWord(table, entryOffset + sharedBlockHoldEntryStateOffset, 0);
+        count -= 1;
+        liveBytes -= mappedBytes;
+        if (state === 1) youngBytes -= mappedBytes;
+        freed += 1;
+        if (unmapMemory(address, mappedBytes) !== 0)
+          throw "EXTERNAL_ARRAY_UNMAP_FAILED";
+      }
+      if (freed > 0) compactHoldTableDeadSlots(table, capacity);
+      if (!minor) {
+        collectAt = Math.max(externalArrayInitialCollectBytes, liveBytes * 2);
+        sweepAt = Math.max(externalArrayInitialSweepCount, count * 2);
+      }
+    },
+    shutdown(): void {
+      if (table === 0) return;
+      for (let slot = 0; slot < capacity; slot++) {
+        const entryOffset =
+          sharedBlockHoldHeaderBytes + slot * sharedBlockHoldEntryBytes;
+        const address = readHoldWord(
+          table,
+          entryOffset + sharedBlockHoldEntryAddressOffset,
+        );
+        if (address === 0) continue;
+        const mappedBytes = readHoldWord(
+          table,
+          entryOffset + sharedBlockHoldEntryReservationOffset,
+        );
+        if (mappedBytes > 0) unmapMemory(address, mappedBytes);
+      }
+      if (mappingBytes > 0) unmapMemory(table, mappingBytes);
+      table = 0;
+      capacity = 0;
+      mappingBytes = 0;
+      count = 0;
+      liveBytes = 0;
+      youngBytes = 0;
+      space.table = 0;
+      space.mask = 0;
+    },
+    liveBytes(): number {
+      return liveBytes;
+    },
+    youngBytes(): number {
+      return youngBytes;
+    },
+    oldBytes(): number {
+      return liveBytes - youngBytes;
+    },
+    liveCount(): number {
+      return count;
+    },
+    collectAt(): number {
+      return collectAt;
+    },
+    sweepAt(): number {
+      return sweepAt;
     },
   };
 }

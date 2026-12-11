@@ -23,6 +23,7 @@ import {
   nativeArrayInlineOffset,
   nativeArrayLengthOffset,
   nativeArrayOwnerOffset,
+  nativeArrayBorrowedByteLength,
   nativeArrayViewByteLength,
   nativeBuiltinMarkerLimit,
   nativeHeaderFlagsShift,
@@ -3387,6 +3388,78 @@ export function emitModule(
       });
       emit({ op: "cmp", dst: r9, src: scratch });
       branch(emit, "a", denied);
+      if (generational && marker !== 6) {
+        const inline = site + ":inline";
+        const offHeap = site + ":offheap";
+        const done = site + ":done";
+        emit({
+          op: "lea",
+          dst: r10,
+          src: {
+            kind: "mem",
+            width: 64,
+            address: {
+              kind: "base",
+              index: 9,
+              scale: width,
+              disp: 0,
+            },
+          },
+        });
+        emit({ op: "cmp", dst: r10, src: imm(1048576) });
+        branch(emit, "b", inline);
+        emit({ op: "mov", dst: scratch, src: mem(3, allocationStateOffset) });
+        emit({ op: "test", dst: scratch, src: scratch });
+        branch(emit, "e", inline);
+        emit({
+          op: "cmp",
+          dst: word(10),
+          src: { ...mem(11, nativeGenerationalLargeObjectOffset), width: 32 },
+        });
+        branch(emit, "ae", offHeap);
+        emit({ op: "label", name: inline });
+        emit({
+          op: "lea",
+          dst: r10,
+          src: {
+            kind: "mem",
+            width: 64,
+            address: {
+              kind: "base",
+              base: 10,
+              disp: nativeArrayInlineOffset + 7,
+            },
+          },
+        });
+        emit({ op: "and", dst: r10, src: imm(-8) });
+        allocate(block, index, site, denied);
+        exactInteger(emit, frame(home(length)), r9, trapLabel);
+        emit({ op: "mov", dst: mem(0, 0), src: imm(marker) });
+        emit({ op: "mov", dst: mem(0, nativeArrayLengthOffset), src: r9 });
+        emit({ op: "lea", dst: r10, src: mem(0, nativeArrayInlineOffset) });
+        emit({ op: "mov", dst: mem(0, nativeArrayDataOffset), src: r10 });
+        emit({ op: "jmp", target: label(done) });
+        emit({ op: "label", name: offHeap });
+        emit({ op: "mov", dst: frame(savedAllocationSize), src: r10 });
+        pollWorkerStop();
+        emit({ op: "mov", dst: r10, src: frame(savedAllocationSize) });
+        emit({ op: "neg", dst: r10 });
+        callAllocator(block, index, offHeap);
+        emit({ op: "movsd", dst: x0, src: frame(callResult + resultPayload) });
+        emit({ op: "mov", dst: r10, src: imm(nativeArrayBorrowedByteLength) });
+        emit({ op: "call", target: label(allocateFinishLabel) });
+        exactInteger(emit, frame(home(length)), r9, trapLabel);
+        emit({
+          op: "mov",
+          dst: scratch,
+          src: bits(marker, nativeHeaderFlagUnit / 4294967296),
+        });
+        emit({ op: "mov", dst: mem(0, 0), src: scratch });
+        emit({ op: "mov", dst: mem(0, nativeArrayLengthOffset), src: r9 });
+        emit({ op: "label", name: done });
+        define(id, type);
+        return;
+      }
       emit({
         op: "lea",
         dst: r10,
@@ -8130,12 +8203,16 @@ export function emitModule(
           }
           if (storeEntries > 1) emit({ op: "label", name: hit });
           const existing = site + ":existing";
+          const skipValueBarrier =
+            barrierElision?.skipInstruction.has(op) === true;
+          if (skipValueBarrier) emit({ op: "xor", dst: gpr(8), src: gpr(8) });
           emit({ op: "test", dst: scratch, src: scratch });
           branch(emit, "e", existing);
           emit({ op: "mov", dst: r8, src: mem(10, epochRecord.offset) });
           emit({ op: "cmp", dst: rdx, src: mem(8, current.offset) });
           branch(emit, "ne", missed);
           emit({ op: "mov", dst: mem(9, shape.offset), src: scratch });
+          if (skipValueBarrier) emit({ op: "mov", dst: r8, src: scratch });
           emit({ op: "label", name: existing });
           const word = (disp: number): Memory<64> => ({
             kind: "mem",
@@ -8146,8 +8223,18 @@ export function emitModule(
           emit({ op: "mov", dst: word(0), src: scratch });
           emit({ op: "mov", dst: scratch, src: frame(home(op.value) + 8) });
           emit({ op: "mov", dst: word(8), src: scratch });
-          // An old object may now refer to a young value or shape.
-          remember();
+          // An old object may now refer to a young value or shape. When the
+          // stored value is provably non-young, only a shape transition needs
+          // the generational write barrier.
+          if (skipValueBarrier) {
+            const skipRemember = site + ":skip-remember";
+            emit({ op: "test", dst: r8, src: r8 });
+            branch(emit, "e", skipRemember);
+            remember();
+            emit({ op: "label", name: skipRemember });
+          } else {
+            remember();
+          }
           if (fusedMiss !== undefined) {
             types.set(op.id, "boolean");
             return;
@@ -8417,6 +8504,7 @@ export function emitModule(
             if (target0Field !== undefined) {
               const tf = recordField(op.siteRecord, target0Field + k);
               emit({ op: "mov", dst: rax, src: mem(10, tf.offset) });
+              numberBits();
             } else {
               emit({ op: "mov", dst: rax, src: constant(k) });
             }
