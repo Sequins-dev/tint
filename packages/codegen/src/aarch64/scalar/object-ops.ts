@@ -11,6 +11,7 @@ import {
   type ScalarType,
 } from "@tint/ir/scalar";
 import { float64Immediate, type Branch, type Instruction } from "../isa.ts";
+import type { BarrierElisionPlan } from "../../scalar/barrier-elision.ts";
 import type { FusedPropertyAccess } from "../../scalar/property-fusion.ts";
 import { emitPolymorphicPropertyStore } from "./general-elements.ts";
 
@@ -40,6 +41,7 @@ export interface ObjectOpsEmitContext {
   readonly knownObjectTag: ReadonlySet<number> | undefined;
   readonly knownObjectRecord: ReadonlySet<number> | undefined;
   readonly generalEqualTags: ReadonlyMap<number, number> | undefined;
+  readonly barrierElision: BarrierElisionPlan | undefined;
   readonly skippedCasts: Uint8Array;
   readonly undefinedValues: Uint8Array;
   readonly valueUses: Uint32Array;
@@ -534,6 +536,7 @@ export function emitPropertyAccess(
     emittedDirectStore,
     knownObjectTag,
     generalEqualTags,
+    barrierElision,
     skippedCasts,
     deferRememberSlow,
     value,
@@ -1386,7 +1389,8 @@ export function emitPropertyAccess(
         storeValTag === 0 ||
         storeValTag === 1 ||
         storeValTag === 2 ||
-        storeValTag === 4;
+        storeValTag === 4 ||
+        barrierElision?.skipInstruction.has(op) === true;
       const preserveStoreShape =
         canCacheShape && useColdStubs && shapeProducerIds?.has(op.id) === true;
       const reloadStoreShape = (): void => {

@@ -428,9 +428,12 @@ export function specializeModule(
             if (
               mapped.typeArguments?.length &&
               !(
-                callee.kind === "member" &&
-                (callee.property === "reduce" ||
-                  callee.property === "reduceRight")
+                (callee.kind === "identifier" &&
+                  callee.name === "Array" &&
+                  binding === undefined) ||
+                (callee.kind === "member" &&
+                  (callee.property === "reduce" ||
+                    callee.property === "reduceRight"))
               )
             )
               unsupported(

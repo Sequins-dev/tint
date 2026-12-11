@@ -320,9 +320,35 @@ export function transferByteStorage(
   const current = storage.data;
   if (current === undefined) return { ok: false, error: "detached" };
   const resizable = mode === "preserve-resizability" && storage.resizable;
+  const maxByteLength = resizable ? storage.maxByteLength : length;
+  if (
+    mode !== "immutable" &&
+    length === current.length &&
+    storage.allocator === undefined
+  ) {
+    const error = validAllocation(
+      length,
+      maxByteLength,
+      resizable,
+      storage.allocationLimit,
+    );
+    if (error !== "none") return { ok: false, error };
+    detachByteStorage(storage);
+    return {
+      ok: true,
+      value: storageWithBytes(
+        current,
+        maxByteLength,
+        resizable,
+        storage.allocationLimit,
+        false,
+        undefined,
+      ),
+    };
+  }
   const destination = allocateStorage(
     length,
-    resizable ? storage.maxByteLength : length,
+    maxByteLength,
     resizable,
     storage.allocationLimit,
     mode === "immutable",

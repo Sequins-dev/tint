@@ -5,20 +5,33 @@ import {
   type GlobalEnvironment,
 } from "@tint/js-runtime/environments/global";
 import {
+  finishLoadingImportedModule,
+  type ModuleLoadPayload,
+  type ModuleReferrer,
+  type ModuleRequest,
+} from "@tint/js-runtime/modules";
+import { createResolvingFunctions } from "@tint/js-runtime/promises";
+import {
   builtinFunction,
   builtinProperty,
   callObjectValue,
+  constructObjectValue,
+  createArray0,
+  createArray2,
   createCallableObject,
   createConstructorObject,
   createDataProperty,
   createExoticObject,
   createObject,
   createProgramRealmCore,
+  createPromiseObject,
   createRuntimeError,
+  createScriptPromiseHooks,
   createSymbolValue,
   defineOwnProperty,
   deleteProperty,
   ecmascriptConstructorGroups,
+  exoticSlots,
   getOwnProperty,
   getProperty,
   hasProperty,
@@ -33,10 +46,13 @@ import {
   isArrayValue,
   isCallableObject,
   ownKeys,
+  projectArrayBufferView,
   scriptPropertyKeyOrder,
+  setIntegrityLevel,
   setProperty,
   stringValueOrThrow,
   viewObjectValue,
+  viewSymbolValue,
   wellKnownSymbol,
   type ErrorRealm,
   type ObjectCall,
@@ -55,11 +71,47 @@ import {
 } from "./script-evaluation.ts";
 
 type VmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
+interface VmImportPolicy {
+  readonly mode: "missing" | "main-loader" | "missing-flag";
+}
 interface ScriptSource {
   readonly code: string;
   readonly filename: string;
   readonly lineOffset: number;
   readonly columnOffset: number;
+  readonly importPolicy: VmImportPolicy;
+  readonly cachedDataProvided: boolean;
+  readonly produceCachedData: boolean;
+  readonly sourceMapURL: string | undefined;
+}
+function extractSourceMapURL(code: string): string | undefined {
+  let result: string | undefined;
+  let index = 0;
+  while (index < code.length) {
+    let end = code.indexOf("\n", index);
+    if (end < 0) end = code.length;
+    let lineEnd = end;
+    if (lineEnd > index && code.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+    let start = index;
+    while (
+      start < lineEnd &&
+      (code.charCodeAt(start) === 32 || code.charCodeAt(start) === 9)
+    )
+      start++;
+    if (
+      start + 21 <= lineEnd &&
+      code.charCodeAt(start) === 47 &&
+      code.charCodeAt(start + 1) === 47 &&
+      (code.charCodeAt(start + 2) === 35 ||
+        code.charCodeAt(start + 2) === 64) &&
+      code.slice(start + 3, start + 21) === " sourceMappingURL="
+    ) {
+      const url = code.slice(start + 21, lineEnd).trim();
+      if (url.length > 0) result = url;
+    }
+    index = end + 1;
+  }
+  return result;
 }
 const vmConsoleNoopMethods: readonly string[] = [
   "debug",
@@ -249,17 +301,99 @@ function contextGlobal(
   );
 }
 
+const vmByRealm = new Map<ErrorRealm, VmObject>();
+
 export function createNodeVm(
   current: ScriptEvaluationContext,
   host: ScriptEvaluationHost,
   random?: () => number,
 ): VmObject {
+  const existing = vmByRealm.get(current.realm);
+  if (existing !== undefined) return existing;
   const { realm, global } = current;
   const hooks = global.hooks;
   const contexts = new Map<VmObject, ScriptEvaluator>();
   const scripts = new Map<VmObject, ScriptSource>();
   const bare = createSymbolValue("vm_context_no_contextify");
+  const mainLoaderSymbol = createSymbolValue(
+    "vm_dynamic_import_main_context_default",
+  );
+  const policyMissing: VmImportPolicy = { mode: "missing" };
+  const policyMainLoader: VmImportPolicy = { mode: "main-loader" };
+  const policyMissingFlag: VmImportPolicy = { mode: "missing-flag" };
+  const baseMainLoader = realm.moduleLoader;
   const runCurrent = createScriptEvaluator(current, host);
+
+  function vmPolicyOf(referrer: ModuleReferrer): VmImportPolicy | undefined {
+    if (referrer.kind !== "script") return undefined;
+    const hostDefined = referrer.hostDefined;
+    if (hostDefined === policyMissing) return policyMissing;
+    if (hostDefined === policyMainLoader) return policyMainLoader;
+    if (hostDefined === policyMissingFlag) return policyMissingFlag;
+    return undefined;
+  }
+  function dispatchVmImport(
+    policy: VmImportPolicy,
+    referrer: ModuleReferrer,
+    request: ModuleRequest,
+    hostDefined: unknown,
+    payload: ModuleLoadPayload,
+  ): void {
+    if (policy === policyMissing) {
+      finishLoadingImportedModule(referrer, request, payload, {
+        ok: false,
+        error: error(
+          "type",
+          "A dynamic import callback was not specified.",
+          "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",
+        ),
+      });
+      return;
+    }
+    if (policy === policyMissingFlag) {
+      finishLoadingImportedModule(referrer, request, payload, {
+        ok: false,
+        error: error(
+          "type",
+          "A dynamic import callback was invoked without --experimental-vm-modules",
+          "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG",
+        ),
+      });
+      return;
+    }
+    if (baseMainLoader === undefined) {
+      finishLoadingImportedModule(referrer, request, payload, {
+        ok: false,
+        error: error(
+          "type",
+          "Cannot find module '" + request.specifier + "'",
+          "ERR_MODULE_NOT_FOUND",
+        ),
+      });
+      return;
+    }
+    baseMainLoader(referrer, request, hostDefined, payload);
+  }
+  realm.moduleLoader = (
+    referrer: ModuleReferrer,
+    request: ModuleRequest,
+    hostDefined: unknown,
+    payload: ModuleLoadPayload,
+  ): void => {
+    const policy = vmPolicyOf(referrer);
+    if (policy !== undefined) {
+      dispatchVmImport(policy, referrer, request, hostDefined, payload);
+      return;
+    }
+    if (baseMainLoader === undefined) {
+      finishLoadingImportedModule(referrer, request, payload, {
+        ok: false,
+        error: createRuntimeError(realm, "type"),
+      });
+      return;
+    }
+    baseMainLoader(referrer, request, hostDefined, payload);
+  };
 
   function valueAt(object: VmObject, name: ScriptPropertyKey): unknown {
     return getProperty<ScriptPropertyKey, unknown>(object, name, object, hooks);
@@ -326,6 +460,105 @@ export function createNodeVm(
       );
     return value;
   }
+  function parseImportModuleDynamically(options: unknown): VmImportPolicy {
+    const value = option(options, "importModuleDynamically");
+    if (value === undefined) return policyMissing;
+    if (viewSymbolValue(value) === mainLoaderSymbol) return policyMainLoader;
+    const callableTarget = viewObjectValue(value, global.object);
+    if (
+      callableTarget !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(callableTarget)
+    )
+      return policyMissingFlag;
+    return invalid("options.importModuleDynamically", "of type function");
+  }
+  function parseCachedDataOption(options: unknown): boolean {
+    const value = option(options, "cachedData");
+    if (value === undefined) return false;
+    if (projectArrayBufferView(value, global.object) === undefined)
+      return invalid(
+        "options.cachedData",
+        "an instance of Buffer, TypedArray, or DataView",
+      );
+    return true;
+  }
+  function parseProduceCachedDataOption(options: unknown): boolean {
+    const value = option(options, "produceCachedData");
+    if (value === undefined) return false;
+    if (typeof value !== "boolean")
+      return invalid("options.produceCachedData", "of type boolean");
+    return value;
+  }
+  function emptyBuffer(): VmObject {
+    const bufferCtor = viewObjectValue(
+      valueAt(global.object, "Buffer"),
+      global.object,
+    );
+    if (bufferCtor !== undefined) {
+      const alloc = viewObjectValue(
+        valueAt(bufferCtor, "alloc"),
+        global.object,
+      );
+      if (
+        alloc !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(alloc)
+      ) {
+        const allocated = callObjectValue(
+          alloc,
+          bufferCtor,
+          [0],
+          global.object,
+        );
+        if (allocated.error === "none") {
+          const view = viewObjectValue(allocated.value, global.object);
+          if (view !== undefined) return view;
+        }
+      }
+    }
+    const uint8Ctor = viewObjectValue(
+      valueAt(global.object, "Uint8Array"),
+      global.object,
+    );
+    if (
+      uint8Ctor !== undefined &&
+      uint8Ctor.internalRareSlots?.internalConstruct !== undefined
+    ) {
+      const constructed = constructObjectValue(uint8Ctor, [0], uint8Ctor);
+      if (constructed.error === "none") {
+        const view = viewObjectValue(constructed.value, global.object);
+        if (view !== undefined) return view;
+      }
+    }
+    return createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
+  }
+  function attachCachedDataProperties(
+    target: VmObject,
+    cachedDataProvided: boolean,
+    produceCachedData: boolean,
+  ): void {
+    if (cachedDataProvided) {
+      createDataProperty<ScriptPropertyKey, unknown>(
+        target,
+        "cachedDataRejected",
+        true,
+        hooks,
+      );
+    }
+    if (produceCachedData) {
+      createDataProperty<ScriptPropertyKey, unknown>(
+        target,
+        "cachedData",
+        emptyBuffer(),
+        hooks,
+      );
+      createDataProperty<ScriptPropertyKey, unknown>(
+        target,
+        "cachedDataProduced",
+        true,
+        hooks,
+      );
+    }
+  }
   function sourceFor(code: string, options: unknown): ScriptSource {
     return {
       code,
@@ -335,6 +568,10 @@ export function createNodeVm(
           : textOption(options, "filename", "evalmachine.<anonymous>"),
       lineOffset: offset(options, "lineOffset"),
       columnOffset: offset(options, "columnOffset"),
+      importPolicy: parseImportModuleDynamically(options),
+      cachedDataProvided: parseCachedDataOption(options),
+      produceCachedData: parseProduceCachedDataOption(options),
+      sourceMapURL: extractSourceMapURL(code),
     };
   }
   function syntax(
@@ -393,7 +630,7 @@ export function createNodeVm(
     if (display !== undefined && typeof display !== "boolean")
       return invalid("options.displayErrors", "of type boolean");
     try {
-      return evaluate(source.code);
+      return evaluate(source.code, source.importPolicy);
     } catch (cause) {
       if (display !== false) {
         const object = viewObjectValue(cause, global.object);
@@ -418,7 +655,7 @@ export function createNodeVm(
     nameOption: string,
   ): VmObject {
     const sandbox =
-      value === bare
+      viewSymbolValue(value) === bare
         ? undefined
         : value === undefined
           ? createObject<ScriptPropertyKey, unknown>(realm.objectPrototype)
@@ -426,6 +663,7 @@ export function createNodeVm(
     if (sandbox !== undefined && contexts.has(sandbox)) return sandbox;
     if (nameOption === "name" && options !== undefined)
       objectArg(options, "options");
+    let contextPolicy = policyMissing;
     if (options !== undefined && typeof options !== "string") {
       textOption(options, nameOption, "");
       textOption(
@@ -433,6 +671,7 @@ export function createNodeVm(
         nameOption === "name" ? "origin" : "contextOrigin",
         "",
       );
+      contextPolicy = parseImportModuleDynamically(options);
     }
     const core = createProgramRealmCore(realm);
     for (const group of ecmascriptConstructorGroups)
@@ -476,6 +715,15 @@ export function createNodeVm(
     installEvalIntrinsic(backing, inner, core.hooks);
     installEvalCompiler(inner, createIndirectEvaluator(child, host));
     installDirectEvalCompiler(inner, createDirectEvaluator(child, host));
+    inner.moduleLoader = (
+      referrer: ModuleReferrer,
+      request: ModuleRequest,
+      hostDefined: unknown,
+      payload: ModuleLoadPayload,
+    ): void => {
+      const policy = vmPolicyOf(referrer) ?? contextPolicy;
+      dispatchVmImport(policy, referrer, request, hostDefined, payload);
+    };
     const publicContext = sandbox ?? object;
     contexts.set(publicContext, createScriptEvaluator(child, host));
     return publicContext;
@@ -502,6 +750,7 @@ export function createNodeVm(
       body,
       realm.executionContext,
     );
+    exoticSlots(fn).internalInitialName = name;
     createDataProperty<ScriptPropertyKey, unknown>(fn, "name", name, hooks);
     createDataProperty<ScriptPropertyKey, unknown>(fn, "length", arity, hooks);
     return fn;
@@ -522,23 +771,66 @@ export function createNodeVm(
   const prototype = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
   );
+  function constructScript(
+    code: unknown,
+    options: unknown,
+    proto: VmObject,
+  ): VmObject {
+    const source = prepare(code, options);
+    const object = createObject<ScriptPropertyKey, unknown>(proto);
+    scripts.set(object, source);
+    attachCachedDataProperties(
+      object,
+      source.cachedDataProvided,
+      source.produceCachedData,
+    );
+    if (source.sourceMapURL !== undefined) {
+      createDataProperty<ScriptPropertyKey, unknown>(
+        object,
+        "sourceMapURL",
+        source.sourceMapURL,
+        hooks,
+      );
+    }
+    return object;
+  }
   const Script = createConstructorObject<ScriptPropertyKey, unknown>(
     realm.functionPrototype,
-    undefined,
+    (_receiver, _args): unknown => {
+      throw error(
+        "type",
+        "Class constructor Script cannot be invoked without 'new'",
+      );
+    },
     (args, newTarget): unknown => {
-      const source = prepare(args[0], args[1]);
       const constructor = viewObjectValue(newTarget, global.object);
       const inherited =
         constructor === undefined
           ? undefined
           : viewObjectValue(valueAt(constructor, "prototype"), global.object);
-      const object = createObject<ScriptPropertyKey, unknown>(
-        inherited ?? prototype,
-      );
-      scripts.set(object, source);
-      return object;
+      return constructScript(args[0], args[1], inherited ?? prototype);
     },
     realm.executionContext,
+  );
+  const createScript = createConstructorObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    (_receiver, args): unknown => constructScript(args[0], args[1], prototype),
+    (args, _newTarget): unknown => constructScript(args[0], args[1], prototype),
+    realm.executionContext,
+  );
+  exoticSlots(Script).internalInitialName = "Script";
+  exoticSlots(createScript).internalInitialName = "createScript";
+  createDataProperty<ScriptPropertyKey, unknown>(
+    createScript,
+    "name",
+    "createScript",
+    hooks,
+  );
+  createDataProperty<ScriptPropertyKey, unknown>(
+    createScript,
+    "length",
+    2,
+    hooks,
   );
   createDataProperty<ScriptPropertyKey, unknown>(
     Script,
@@ -576,6 +868,10 @@ export function createNodeVm(
       args[1],
     ),
   );
+  bind(prototype, "createCachedData", 0, (receiver, _args) => {
+    scriptOf(receiver);
+    return emptyBuffer();
+  });
   const exports = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
   );
@@ -589,6 +885,18 @@ export function createNodeVm(
     hooks,
   );
   createDataProperty<ScriptPropertyKey, unknown>(
+    constants,
+    "USE_MAIN_CONTEXT_DEFAULT_LOADER",
+    mainLoaderSymbol,
+    hooks,
+  );
+  setIntegrityLevel<ScriptPropertyKey, unknown>(
+    constants,
+    true,
+    hooks,
+    (key): number => scriptPropertyKeyOrder(key),
+  );
+  createDataProperty<ScriptPropertyKey, unknown>(
     exports,
     "constants",
     constants,
@@ -600,6 +908,92 @@ export function createNodeVm(
     Script,
     hooks,
   );
+  createDataProperty<ScriptPropertyKey, unknown>(
+    exports,
+    "createScript",
+    createScript,
+    hooks,
+  );
+  function memoryEstimateObject(): VmObject {
+    const estimate = createObject<ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      estimate,
+      "jsMemoryEstimate",
+      0,
+      hooks,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      estimate,
+      "jsMemoryRange",
+      createArray2(0, 0, realm),
+      hooks,
+    );
+    return estimate;
+  }
+  bind(exports, "measureMemory", 0, (_receiver, args) => {
+    const options = args[0];
+    let mode = "summary";
+    if (options !== undefined) {
+      const opts = objectArg(options, "options");
+      const modeValue = valueAt(opts, "mode");
+      if (modeValue !== undefined) {
+        if (modeValue !== "summary" && modeValue !== "detailed")
+          throw error(
+            "type",
+            "The property 'options.mode' must be one of: 'summary', 'detailed'",
+            "ERR_INVALID_ARG_VALUE",
+          );
+        mode = modeValue;
+      }
+      const executionValue = valueAt(opts, "execution");
+      if (
+        executionValue !== undefined &&
+        executionValue !== "default" &&
+        executionValue !== "eager"
+      )
+        throw error(
+          "type",
+          "The property 'options.execution' must be one of: 'default', 'eager'",
+          "ERR_INVALID_ARG_VALUE",
+        );
+    }
+    const result = createObject<ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      result,
+      "total",
+      memoryEstimateObject(),
+      hooks,
+    );
+    if (mode === "detailed") {
+      createDataProperty<ScriptPropertyKey, unknown>(
+        result,
+        "current",
+        memoryEstimateObject(),
+        hooks,
+      );
+      createDataProperty<ScriptPropertyKey, unknown>(
+        result,
+        "other",
+        createArray0(realm),
+        hooks,
+      );
+    }
+    const promise = createPromiseObject(realm.promisePrototype);
+    const record = exoticSlots(promise).internalPromiseData;
+    if (record === undefined) throw "VM_MEASURE_MEMORY_PROMISE_INVARIANT";
+    const protocol = createScriptPromiseHooks(
+      realm,
+      hooks,
+      (tracked, operation): void =>
+        realm.promiseRejectionTracker(tracked, operation),
+    );
+    createResolvingFunctions<unknown>(record, protocol).resolve(result);
+    return promise;
+  });
   bind(exports, "createContext", 0, (_receiver, args) =>
     context(args[0], args[1], "name"),
   );
@@ -656,14 +1050,27 @@ export function createNodeVm(
       "function anonymous",
       "function",
     );
-    if (extensions.length === 0) return evaluate(expression);
+    if (extensions.length === 0) {
+      const fn = evaluate(expression, source.importPolicy);
+      const fnObject = viewObjectValue(fn, global.object);
+      if (fnObject !== undefined)
+        attachCachedDataProperties(
+          fnObject,
+          source.cachedDataProvided,
+          source.produceCachedData,
+        );
+      return fn;
+    }
     let prefix = "(function($vmExtensions){",
       suffix = "})";
     for (let index = 0; index < extensions.length; index++) {
       prefix += "with($vmExtensions[" + String(index) + "]){";
       suffix = "}" + suffix;
     }
-    const factory = evaluate(prefix + "return " + expression + ";" + suffix);
+    const factory = evaluate(
+      prefix + "return " + expression + ";" + suffix,
+      source.importPolicy,
+    );
     // Supply the extension objects as arguments rather than installing
     // temporary properties on a public realm or copying their values.
     const array = createObject<ScriptPropertyKey, unknown>(
@@ -678,8 +1085,16 @@ export function createNodeVm(
       );
     const result = callObjectValue(factory, undefined, [array], global.object);
     if (result.error !== "none") throw result.value;
+    const resultObject = viewObjectValue(result.value, global.object);
+    if (resultObject !== undefined)
+      attachCachedDataProperties(
+        resultObject,
+        source.cachedDataProvided,
+        source.produceCachedData,
+      );
     return result.value;
   });
+  vmByRealm.set(realm, exports);
   return exports;
 
   function arrayEntries(

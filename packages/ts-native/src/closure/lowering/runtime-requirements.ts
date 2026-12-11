@@ -1,11 +1,13 @@
 import type { CheckedClosures } from "@tint/typescript/checker";
 import type { CollectionElement } from "../../scalar.ts";
 import { arrayElement, setElement, mapEncoding } from "./records.ts";
+import { scalarType } from "./planning.ts";
 export interface RuntimeRequirements {
   readonly sorts: readonly {
     readonly type: number;
     readonly element: CollectionElement;
   }[];
+  readonly defaultSorts: readonly ("string" | "boolean")[];
   readonly lists: readonly {
     readonly type: number;
     readonly element: CollectionElement;
@@ -110,18 +112,34 @@ export function collectRuntimeRequirements(
     }
   }
   const sorts: { type: number; element: CollectionElement }[] = [];
+  const defaultSorts: ("string" | "boolean")[] = [];
   checked.intrinsics.forEach((operation, node) => {
-    if (operation !== "list-sort" || node.kind !== "call") return;
+    if (
+      (operation !== "list-sort" && operation !== "list-sort-default") ||
+      node.kind !== "call"
+    )
+      return;
     let target = node.callee;
-    while (target.kind === "group") target = target.expression;
+    while (target.kind === "group" || target.kind === "satisfies")
+      target = target.expression;
     if (target.kind !== "member") throw "sort receiver invariant";
     const type = checked.expressions.get(target.object);
     const element =
       type === undefined ? undefined : arrayElement(checked, type);
     if (type === undefined || element === undefined)
       throw "sort element invariant";
-    if (!sorts.some((sort) => sort !== undefined && sort.element === element))
-      sorts.push({ type, element });
+    if (operation === "list-sort") {
+      if (!sorts.some((sort) => sort !== undefined && sort.element === element))
+        sorts.push({ type, element });
+    } else if (element === "string") {
+      if (!defaultSorts.includes("string")) defaultSorts.push("string");
+    } else if (
+      typeof element === "number" &&
+      (scalarType(checked, element) === "boolean" ||
+        scalarType(checked, element) === "optional-boolean")
+    ) {
+      if (!defaultSorts.includes("boolean")) defaultSorts.push("boolean");
+    }
   });
-  return { lists, sets, maps, sorts, unsupported };
+  return { lists, sets, maps, sorts, defaultSorts, unsupported };
 }

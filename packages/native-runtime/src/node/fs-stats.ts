@@ -12,6 +12,7 @@ import {
   type PathArgument,
   type PathLike,
 } from "./fs-common.ts";
+import { callAsync } from "./fs-turn.ts";
 
 const STAT_SIZEOF = c("TINT_STAT_SIZEOF");
 const STATFS_SIZEOF = c("TINT_STATFS_SIZEOF");
@@ -460,6 +461,43 @@ export function statfsPathSync(
   return bigint
     ? readStatFsBigInt(statfsScratchView)
     : readStatFsNumber(statfsScratchView);
+}
+
+export async function statPathAsync(
+  operation: "stat" | "lstat",
+  path: PathArgument,
+  bigint: boolean,
+  throwIfNoEntry: boolean,
+): Promise<Stats | BigIntStats | undefined> {
+  const buffer = new Uint8Array(STAT_SIZEOF);
+  const status = await callAsync(operation, path.bytes, buffer);
+  if ((status === -ERR_ENOENT || status === -ERR_ENOTDIR) && !throwIfNoEntry)
+    return undefined;
+  checked(status, operation, path);
+  const view = new DataView(buffer.buffer);
+  return bigint ? new BigIntStats(view) : new Stats(view);
+}
+
+export async function fstatFdAsync(
+  handle: number,
+  bigint: boolean,
+): Promise<Stats | BigIntStats> {
+  const buffer = new Uint8Array(STAT_SIZEOF);
+  const status = await callAsync("fstat", handle, buffer);
+  checked(status, "fstat");
+  const view = new DataView(buffer.buffer);
+  return bigint ? new BigIntStats(view) : new Stats(view);
+}
+
+export async function statfsPathAsync(
+  source: PathArgument,
+  bigint: boolean,
+): Promise<StatFs<number> | StatFs<bigint>> {
+  const buffer = new Uint8Array(STATFS_SIZEOF);
+  const status = await callAsync("statfs", source.bytes, buffer);
+  checked(status, "statfs", source);
+  const view = new DataView(buffer.buffer);
+  return bigint ? readStatFsBigInt(view) : readStatFsNumber(view);
 }
 
 export function statSync(

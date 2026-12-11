@@ -51,7 +51,9 @@ import {
   nativeArrayDataOffset,
   nativeArrayInlineOffset,
   nativeArrayOwnerOffset,
+  nativeArrayBorrowedByteLength,
   nativeArrayViewByteLength,
+  nativeGenerationalLargeObjectOffset,
 } from "@tint/abi/host";
 import {
   nativeWeakSlotMarker,
@@ -14881,6 +14883,44 @@ function emitModuleForms(
           marker: number,
           skipZero: boolean = false,
         ): void {
+          const offHeapThreshold = 1048576;
+          const emitOffHeapAllocation = (
+            loadDataBytes: (rd: number) => void,
+            loadElementCount: (rd: number) => void,
+          ): void => {
+            pollWorkerStop();
+            rawLoad(0, contextOffset);
+            address(3, resultOffset);
+            loadDataBytes(9);
+            callHelper("allocate-call");
+            emit({ op: "fneg", rd: 0, rn: 0 });
+            emit({ op: "blr", rn: 16 });
+            safepoint();
+            emit({
+              op: "sub-imm",
+              width: 32,
+              rd: "zr",
+              rn: 0,
+              immediate: 1,
+              shift: 0,
+              setFlags: true,
+            });
+            exceptionalBranch({ op: "b.cond", condition: "ne" });
+            rawLoad(9, resultOffset + 16);
+            imm(10, nativeArrayBorrowedByteLength);
+            rawLoad(11, contextOffset);
+            callHelper("allocate-finish");
+            loadElementCount(10);
+            imm64(12, marker, nativeHeaderFlagUnit / 4294967296);
+            emit({ op: "str", width: 64, rt: 12, rn: 9, offset: 0 });
+            emit({
+              op: "str",
+              width: 64,
+              rt: 10,
+              rn: 9,
+              offset: nativeArrayLengthOffset,
+            });
+          };
           const constLen = numberConstant(length);
           if (
             constLen !== undefined &&
@@ -14889,9 +14929,82 @@ function emitModuleForms(
             constLen <= 0xffffffff &&
             !(constLen === 0 && 1 / constLen < 0)
           ) {
-            const rawExtent =
-              nativeArrayInlineOffset + 7 + constLen * (1 << elementShift);
+            const dataBytes = constLen * (1 << elementShift);
+            const rawExtent = nativeArrayInlineOffset + 7 + dataBytes;
             if (rawExtent <= 0xffffffff) {
+              if (
+                generationalBarriers &&
+                marker !== 6 &&
+                dataBytes >= offHeapThreshold
+              ) {
+                rawLoad(14, contextOffset);
+                emit({
+                  op: "ldr",
+                  width: 64,
+                  rt: 14,
+                  rn: 14,
+                  offset: nativeAllocationStateOffset,
+                });
+                clearWordCaches();
+                const noStateBranch = instructions.length;
+                emit({ op: "cbz", width: 64, rt: 14, displacement: 0 });
+                emit({
+                  op: "ldr",
+                  width: 32,
+                  rt: 14,
+                  rn: 14,
+                  offset: nativeGenerationalLargeObjectOffset,
+                });
+                imm(13, dataBytes);
+                emit({
+                  op: "sub-reg",
+                  width: 64,
+                  rd: "zr",
+                  rn: 13,
+                  rm: 14,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: true,
+                });
+                const inlineBranch = instructions.length;
+                emit({ op: "b.cond", condition: "cc", displacement: 0 });
+                emitOffHeapAllocation(
+                  (rd) => imm(rd, dataBytes),
+                  (rd) => imm(rd, constLen),
+                );
+                clearWordCaches();
+                const doneBranch = instructions.length;
+                emit({ op: "b", displacement: 0 });
+                patchInstruction(noStateBranch, {
+                  op: "cbz",
+                  width: 64,
+                  rt: 14,
+                  displacement: (instructions.length - noStateBranch) * 4,
+                });
+                patchInstruction(inlineBranch, {
+                  op: "b.cond",
+                  condition: "cc",
+                  displacement: (instructions.length - inlineBranch) * 4,
+                });
+                const byteLen = Math.floor(rawExtent / 8) * 8;
+                allocate(
+                  () => {},
+                  (rd) => imm(rd, byteLen),
+                  false,
+                  byteLen,
+                );
+                imm(10, constLen);
+                imm(11, byteLen);
+                imm(12, marker);
+                callHelper("array-initialize");
+                clearWordCaches();
+                patchInstruction(doneBranch, {
+                  op: "b",
+                  displacement: (instructions.length - doneBranch) * 4,
+                });
+                saveRaw(9, id);
+                return;
+              }
               const byteLen = Math.floor(rawExtent / 8) * 8;
               allocate(
                 () => {},
@@ -14995,6 +15108,145 @@ function emitModuleForms(
               saveRaw(9, id);
               return;
             }
+          }
+          if (generationalBarriers && marker !== 6) {
+            rawValue(9, length);
+            callHelper("to-uint32");
+            emit({ op: "ucvtf-d-w", rd: 0, rn: 9 });
+            floatLoad(1, length);
+            emit({ op: "fcmp", rn: 0, rm: 1 });
+            trapIf({ op: "b.cond", condition: "ne" });
+            rawStore(9, allocationOffset + 8);
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 13,
+              rn: "zr",
+              rm: 9,
+              shift: "lsl",
+              amount: elementShift,
+              setFlags: false,
+            });
+            emit({
+              op: "add-imm",
+              width: 64,
+              rd: 11,
+              rn: 13,
+              immediate: nativeArrayInlineOffset + 7,
+              shift: 0,
+              setFlags: false,
+            });
+            imm(12, 0xffffffff);
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 11,
+              rm: 12,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            trapIf({ op: "b.cond", condition: "hi" });
+            emit({
+              op: "sub-imm",
+              width: 64,
+              rd: "zr",
+              rn: 13,
+              immediate: offHeapThreshold >>> 12,
+              shift: 12,
+              setFlags: true,
+            });
+            clearWordCaches();
+            const smallBranch = instructions.length;
+            emit({ op: "b.cond", condition: "cc", displacement: 0 });
+            rawLoad(14, contextOffset);
+            emit({
+              op: "ldr",
+              width: 64,
+              rt: 14,
+              rn: 14,
+              offset: nativeAllocationStateOffset,
+            });
+            const noStateBranch = instructions.length;
+            emit({ op: "cbz", width: 64, rt: 14, displacement: 0 });
+            emit({
+              op: "ldr",
+              width: 32,
+              rt: 14,
+              rn: 14,
+              offset: nativeGenerationalLargeObjectOffset,
+            });
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 13,
+              rm: 14,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            const offHeapBranch = instructions.length;
+            emit({ op: "b.cond", condition: "cs", displacement: 0 });
+            patchInstruction(smallBranch, {
+              op: "b.cond",
+              condition: "cc",
+              displacement: (instructions.length - smallBranch) * 4,
+            });
+            patchInstruction(noStateBranch, {
+              op: "cbz",
+              width: 64,
+              rt: 14,
+              displacement: (instructions.length - noStateBranch) * 4,
+            });
+            emit({
+              op: "ubfm",
+              width: 64,
+              rd: 11,
+              rn: 11,
+              immr: 3,
+              imms: 63,
+            });
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 11,
+              rn: "zr",
+              rm: 11,
+              shift: "lsl",
+              amount: 3,
+              setFlags: false,
+            });
+            rawStore(11, allocationOffset);
+            allocate(
+              () => {},
+              (rd) => rawLoad(rd, allocationOffset),
+            );
+            rawLoad(10, allocationOffset + 8);
+            rawLoad(11, allocationOffset);
+            imm(12, marker);
+            callHelper("array-initialize");
+            clearWordCaches();
+            const doneBranch = instructions.length;
+            emit({ op: "b", displacement: 0 });
+            patchInstruction(offHeapBranch, {
+              op: "b.cond",
+              condition: "cs",
+              displacement: (instructions.length - offHeapBranch) * 4,
+            });
+            rawStore(13, allocationOffset);
+            emitOffHeapAllocation(
+              (rd) => rawLoad(rd, allocationOffset),
+              (rd) => rawLoad(rd, allocationOffset + 8),
+            );
+            clearWordCaches();
+            patchInstruction(doneBranch, {
+              op: "b",
+              displacement: (instructions.length - doneBranch) * 4,
+            });
+            saveRaw(9, id);
+            return;
           }
           allocate(
             () => {
@@ -16791,6 +17043,7 @@ function emitModuleForms(
             knownObjectRecord,
             knownObjectTag,
             generalEqualTags,
+            barrierElision,
             skippedCasts,
             undefinedValues,
             valueUses,

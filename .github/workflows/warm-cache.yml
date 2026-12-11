@@ -1,12 +1,10 @@
 name: Warm CI Caches
 
-# Seeds refs/heads/main with compiler, tint-test-runner, fixture-cache,
-# tint-test-bundles, and pinned Node source archive caches on every push to
-# main so subsequent pull_request and merge_group runs inherit warm caches.
+# Manual workflow to seed refs/heads/main with compiler, tint-test-runner,
+# fixture-cache, tint-test-bundles, and pinned Node source archive caches.
+# Normal pushes to main run the full CI workflow (ci.yml), which already saves
+# these caches directly.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -51,12 +49,66 @@ jobs:
           compression-level: 1
           retention-days: 1
 
+  bootstrap-linux-arm64:
+    name: Warm Linux arm64 compiler
+    needs: static
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      TINT_GATE_STAGE_TIMEOUT: 2700
+    outputs:
+      cache-hit: ${{ steps.gate.outputs.cache-hit }}
+      stage1-sha256: ${{ steps.gate.outputs.stage1-sha256 }}
+      js-lower-sha256: ${{ steps.gate.outputs.js-lower-sha256 }}
+      native-compiler-bundle-sha256: ${{ steps.gate.outputs.native-compiler-bundle-sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: arm64
+      - if: needs.static.outputs.build-bundle-sha256 != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: workspace-build
+          path: ${{ runner.temp }}/tint-bundles
+      - name: Restore native compiler cache
+        if: needs.static.outputs.linux-arm64-compiler-sha256 != ''
+        id: compiler-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-compiler-cache
+          key: native-compiler-v2-linux-arm64-${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
+      - id: gate
+        run: tools/gate/ci.sh bootstrap
+        env:
+          TINT_CI_BUILD_BUNDLE_SHA256: ${{ needs.static.outputs.build-bundle-sha256 }}
+          TINT_CI_TARGET: linux-aarch64
+          TINT_CI_COMPILER_SHA256: ${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
+          TINT_CI_COMPILER_CACHE_DIR: ${{ runner.temp }}/tint-compiler-cache
+          TINT_CI_BUILD_TEST_RUNNER: "0"
+      - name: Save native compiler cache
+        if: needs.static.outputs.linux-arm64-compiler-sha256 != '' && steps.gate.outputs.cache-hit != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/tint-compiler-cache
+          key: native-compiler-v2-linux-arm64-${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-arm64-native-compiler
+          path: ${{ runner.temp }}/tint-bundles/native-compiler.tar
+          compression-level: 1
+          retention-days: 1
+
   # Warms Darwin's cross-compiled stage1 + tint-js-lower compiler cache (on
   # ubuntu-24.04) AND Darwin's cross-compiled Mach-O fixture-cache + Test262
   # smoke bundle (on ubuntu-24.04-arm) using ZERO macOS runners.
   macos-arm64:
     name: Warm macOS arm64
-    needs: static
+    needs: [static, bootstrap-linux-arm64]
     uses: ./.github/workflows/gate.yml
     with:
       id: macos-arm64
@@ -68,11 +120,17 @@ jobs:
       bootstrap-target: darwin-aarch64
       memory-slots: 2
       node-max-old-space-size: 5120
+      prebuild-shards: "[1, 2, 3]"
+      prebuild-shard-count: 3
       cross-compile-runner: ubuntu-24.04-arm
       cross-compile-arch: arm64
       cross-host-target: linux-aarch64
       cross-host-compiler-id: linux-arm64
       cross-host-compiler-sha256: ${{ needs.static.outputs.linux-arm64-compiler-sha256 }}
+      cross-host-compiler-artifact: linux-arm64-native-compiler
+      cross-host-compiler-bundle-sha256: ${{ needs.bootstrap-linux-arm64.outputs.native-compiler-bundle-sha256 }}
+      cross-host-stage1-sha256: ${{ needs.bootstrap-linux-arm64.outputs.stage1-sha256 }}
+      cross-host-js-lower-sha256: ${{ needs.bootstrap-linux-arm64.outputs.js-lower-sha256 }}
       full: true
       warm-cache-only: true
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
@@ -93,6 +151,8 @@ jobs:
       memory-slots: 3
       node-max-old-space-size: 6144
       native-prebuild-runner: ubuntu-24.04
+      prebuild-shards: "[1, 2, 3]"
+      prebuild-shard-count: 3
       full: true
       warm-cache-only: true
       build-bundle-sha256: ${{ needs.static.outputs.build-bundle-sha256 }}
@@ -101,7 +161,7 @@ jobs:
 
   linux-arm64:
     name: Warm Linux arm64
-    needs: static
+    needs: [static, bootstrap-linux-arm64]
     uses: ./.github/workflows/gate.yml
     with:
       id: linux-arm64
@@ -113,6 +173,13 @@ jobs:
       memory-slots: 3
       node-max-old-space-size: 6144
       native-prebuild-runner: ubuntu-24.04-arm
+      prebuild-shards: "[1, 2, 3]"
+      prebuild-shard-count: 3
+      prebuilt-compiler-artifact: linux-arm64-native-compiler
+      prebuilt-compiler-bundle-sha256: ${{ needs.bootstrap-linux-arm64.outputs.native-compiler-bundle-sha256 }}
+      prebuilt-stage1-sha256: ${{ needs.bootstrap-linux-arm64.outputs.stage1-sha256 }}
+      prebuilt-js-lower-sha256: ${{ needs.bootstrap-linux-arm64.outputs.js-lower-sha256 }}
+      prebuilt-compiler-cache-hit: ${{ needs.bootstrap-linux-arm64.outputs.cache-hit }}
       run-portable-tests: true
       full: true
       warm-cache-only: true

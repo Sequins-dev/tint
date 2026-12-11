@@ -138,7 +138,15 @@ export type ClosureIntrinsic =
   | "list-write"
   | "list-length"
   | "list-join"
+  | "list-to-string"
+  | "array-to-string"
   | "list-sort"
+  | "list-sort-default"
+  | "list-new-length"
+  | "list-new-elements"
+  | "parse-int"
+  | "parse-float"
+  | "object-is"
   | "list-filter"
   | "list-map"
   | "indexed-for-each"
@@ -575,6 +583,8 @@ function checkClosureModuleLayout(
     "Number",
     "String",
     "BigInt",
+    "parseInt",
+    "parseFloat",
     "Object",
     "Math",
     "JSON",
@@ -7853,9 +7863,27 @@ function checkClosureModuleLayout(
                 if (iterableType?.kind === "set")
                   element = iterableType.element;
                 else if (isArray(iterable)) element = number;
-                else if (isList(iterable))
-                  element = listReadType(iterable, input);
-                else
+                else if (isList(iterable)) {
+                  const source = ungroup(input);
+                  const sourceBinding =
+                    source.kind === "identifier"
+                      ? references.get(source)
+                      : undefined;
+                  const denseSource =
+                    (source.kind === "array" &&
+                      !source.elements.some(
+                        (item) =>
+                          item === undefined ||
+                          item.kind === "elision" ||
+                          item.kind === "spread",
+                      )) ||
+                    (sourceBinding !== undefined &&
+                      freshNumericLists.get(sourceBinding.node) === 1);
+                  element =
+                    annotation !== undefined || denseSource
+                      ? listElement(iterable, input)
+                      : listReadType(iterable, input);
+                } else
                   unsupported(
                     input,
                     "collection-construction",
@@ -7970,6 +7998,55 @@ function checkClosureModuleLayout(
             result = primitive("DataView");
             intrinsics.set(node, "data-view-new");
             break;
+          }
+          if (
+            target.kind === "identifier" &&
+            !references.has(target) &&
+            target.name === "Array" &&
+            node.typeArguments.length <= 1 &&
+            node.arguments.every(
+              (arg) => arg !== undefined && arg.kind !== "spread",
+            )
+          ) {
+            let element: number | undefined;
+            if (node.typeArguments.length === 1) {
+              const typeArg = node.typeArguments[0];
+              if (typeArg === undefined) throw "Array type argument invariant";
+              element = typeOf(typeArg);
+            } else if (expected !== undefined && isList(expected)) {
+              element = listElement(expected, node);
+            }
+            if (element !== undefined) {
+              if (node.arguments.length === 0) {
+                intrinsics.set(node, "list-new-length");
+              } else if (node.arguments.length === 1) {
+                const arg = node.arguments[0];
+                if (arg === undefined) throw "Array argument invariant";
+                const argType = expression(arg, owner);
+                if (system.assignable(argType, number)) {
+                  intrinsics.set(node, "list-new-length");
+                } else if (
+                  system.assignable(argType, element) &&
+                  !system.assignable(number, argType)
+                ) {
+                  intrinsics.set(node, "list-new-elements");
+                } else {
+                  unsupported(
+                    arg,
+                    "collection-construction",
+                    "Array constructor argument requires unambiguous length or element type",
+                  );
+                }
+              } else {
+                for (const arg of node.arguments) {
+                  if (arg === undefined) throw "Array argument invariant";
+                  requireType(expression(arg, owner, element), element, arg);
+                }
+                intrinsics.set(node, "list-new-elements");
+              }
+              result = arrayOf(element, node);
+              break;
+            }
           }
 
           if (
@@ -8106,9 +8183,12 @@ function checkClosureModuleLayout(
           if (
             node.typeArguments?.length &&
             !(
-              callCallee.kind === "member" &&
-              (callCallee.property === "reduce" ||
-                callCallee.property === "reduceRight")
+              (callCallee.kind === "identifier" &&
+                callCallee.name === "Array" &&
+                !references.has(callCallee)) ||
+              (callCallee.kind === "member" &&
+                (callCallee.property === "reduce" ||
+                  callCallee.property === "reduceRight"))
             )
           )
             fail(node, "UNSUPPORTED", "generic calls require specialization");
@@ -8421,13 +8501,64 @@ function checkClosureModuleLayout(
               );
             const argument = node.arguments[0];
             let realmConversion = false;
+            let stringIntrinsic:
+              | "string-convert"
+              | "dynamic-object-string"
+              | "list-to-string"
+              | "array-to-string" = "string-convert";
             if (argument !== undefined) {
               const input = expression(argument, owner);
-              if (
-                ![number, string, boolean, undefinedType, bigint].some((type) =>
-                  system.assignable(input, type),
+              function isBasicPrimitiveUnion(id: number): boolean {
+                if (
+                  [number, string, boolean, undefinedType, nullType].some(
+                    (type) => system.assignable(id, type),
+                  )
                 )
+                  return true;
+                const entry = types[id];
+                return (
+                  entry?.kind === "union" &&
+                  entry.members.length > 0 &&
+                  entry.members.every(
+                    (member) =>
+                      member !== undefined && isBasicPrimitiveUnion(member),
+                  )
+                );
+              }
+              const optionalBigInt = unionSubset([bigint, undefinedType], node);
+              const optionalString = unionSubset([string, undefinedType], node);
+              const optionalBoolean = unionSubset(
+                [boolean, undefinedType],
+                node,
+              );
+              if (
+                isBasicPrimitiveUnion(input) ||
+                system.assignable(input, optionalBigInt)
               ) {
+                stringIntrinsic = "string-convert";
+              } else if (isArray(input)) {
+                stringIntrinsic = "array-to-string";
+              } else if (
+                isList(input) &&
+                (system.assignable(
+                  listElement(input, argument),
+                  optionalNumber,
+                ) ||
+                  system.assignable(
+                    listElement(input, argument),
+                    optionalBoolean,
+                  ) ||
+                  system.assignable(
+                    listElement(input, argument),
+                    optionalString,
+                  ) ||
+                  system.assignable(
+                    listElement(input, argument),
+                    optionalBigInt,
+                  ))
+              ) {
+                stringIntrinsic = "list-to-string";
+              } else {
                 // An unknown value (a caught value, a general result) is
                 // converted by the program realm: ToString, or a Symbol's
                 // description.
@@ -8439,14 +8570,108 @@ function checkClosureModuleLayout(
                     "String requires a primitive or unknown input",
                   );
                 realmConversion = true;
+                stringIntrinsic = "dynamic-object-string";
               }
             }
             intrinsics.set(
               node,
-              realmConversion ? "dynamic-object-string" : "string-convert",
+              realmConversion ? "dynamic-object-string" : stringIntrinsic,
             );
             result = string;
             break;
+          }
+          if (
+            target.kind === "identifier" &&
+            (target.name === "parseInt" || target.name === "parseFloat") &&
+            !references.has(target)
+          ) {
+            const isInt = target.name === "parseInt";
+            const maxArgs = isInt ? 2 : 1;
+            if (node.arguments.length < 1 || node.arguments.length > maxArgs)
+              fail(
+                node,
+                "ARITY",
+                target.name +
+                  (isInt
+                    ? " requires one or two arguments"
+                    : " requires one argument"),
+              );
+            const first = node.arguments[0];
+            if (first === undefined || first.kind === "spread")
+              fail(
+                node,
+                "UNSUPPORTED",
+                target.name + " requires plain arguments",
+              );
+            requireType(expression(first, owner), string, first);
+            if (isInt) {
+              const radix = node.arguments[1];
+              if (radix !== undefined) {
+                if (radix.kind === "spread")
+                  fail(
+                    node,
+                    "UNSUPPORTED",
+                    "parseInt requires plain arguments",
+                  );
+                requireType(expression(radix, owner), optionalNumber, radix);
+              }
+            }
+            intrinsics.set(node, isInt ? "parse-int" : "parse-float");
+            result = number;
+            break;
+          }
+          if (
+            target.kind === "identifier" &&
+            target.name === "Array" &&
+            !references.has(target) &&
+            (node.typeArguments === undefined ||
+              node.typeArguments.length <= 1) &&
+            node.arguments.every(
+              (arg) => arg !== undefined && arg.kind !== "spread",
+            )
+          ) {
+            let element: number | undefined;
+            if (
+              node.typeArguments !== undefined &&
+              node.typeArguments.length === 1
+            ) {
+              const typeArg = node.typeArguments[0];
+              if (typeArg === undefined) throw "Array type argument invariant";
+              element = typeOf(typeArg);
+            } else if (expected !== undefined && isList(expected)) {
+              element = listElement(expected, node);
+            }
+            if (element !== undefined) {
+              if (node.arguments.length === 0) {
+                intrinsics.set(node, "list-new-length");
+              } else if (node.arguments.length === 1) {
+                const arg = node.arguments[0];
+                if (arg === undefined) throw "Array argument invariant";
+                const argType = expression(arg, owner);
+                if (system.assignable(argType, number)) {
+                  intrinsics.set(node, "list-new-length");
+                } else if (
+                  system.assignable(argType, element) &&
+                  !system.assignable(number, argType)
+                ) {
+                  intrinsics.set(node, "list-new-elements");
+                } else {
+                  unsupported(
+                    arg,
+                    "collection-construction",
+                    "Array constructor argument requires unambiguous length or element type",
+                  );
+                }
+              } else {
+                for (const arg of node.arguments) {
+                  if (arg === undefined) throw "Array argument invariant";
+                  requireType(expression(arg, owner, element), element, arg);
+                }
+                intrinsics.set(node, "list-new-elements");
+              }
+              result = arrayOf(element, node);
+              break;
+            }
           }
           if (
             target.kind === "identifier" &&
@@ -8804,6 +9029,70 @@ function checkClosureModuleLayout(
               !references.has(receiver)
                 ? mathUnaryIntrinsic(target.property)
                 : undefined;
+            if (
+              receiver.kind === "identifier" &&
+              !references.has(receiver) &&
+              receiver.name === "Number" &&
+              (target.property === "parseInt" ||
+                target.property === "parseFloat")
+            ) {
+              const isInt = target.property === "parseInt";
+              const maxArgs = isInt ? 2 : 1;
+              if (node.arguments.length < 1 || node.arguments.length > maxArgs)
+                fail(
+                  node,
+                  "ARITY",
+                  "Number." +
+                    target.property +
+                    (isInt
+                      ? " requires one or two arguments"
+                      : " requires one argument"),
+                );
+              const first = node.arguments[0];
+              if (first === undefined || first.kind === "spread")
+                fail(
+                  node,
+                  "UNSUPPORTED",
+                  "Number." + target.property + " requires plain arguments",
+                );
+              requireType(expression(first, owner), string, first);
+              if (isInt) {
+                const radix = node.arguments[1];
+                if (radix !== undefined) {
+                  if (radix.kind === "spread")
+                    fail(
+                      node,
+                      "UNSUPPORTED",
+                      "Number.parseInt requires plain arguments",
+                    );
+                  requireType(expression(radix, owner), optionalNumber, radix);
+                }
+              }
+              intrinsics.set(node, isInt ? "parse-int" : "parse-float");
+              result = number;
+              break;
+            }
+            if (
+              receiver.kind === "identifier" &&
+              !references.has(receiver) &&
+              receiver.name === "Object" &&
+              target.property === "is"
+            ) {
+              for (const arg of node.arguments) {
+                if (arg === undefined || arg.kind === "spread")
+                  fail(
+                    node,
+                    "UNSUPPORTED",
+                    "Object.is requires plain arguments",
+                  );
+                const value = expression(arg, owner);
+                if (value === voidType)
+                  fail(arg, "TYPE_MISMATCH", "void result is not a value");
+              }
+              intrinsics.set(node, "object-is");
+              result = boolean;
+              break;
+            }
             if (
               receiver.kind === "identifier" &&
               !references.has(receiver) &&
@@ -9538,6 +9827,41 @@ function checkClosureModuleLayout(
                   target.property === "find" ||
                   target.property === "findLast" ||
                   findingIndex;
+              if (sorting && isList(obj) && node.arguments.length <= 1) {
+                const firstArg = node.arguments[0];
+                const firstArgInner =
+                  firstArg !== undefined && firstArg.kind !== "spread"
+                    ? ungroup(firstArg)
+                    : undefined;
+                const defaultCompare =
+                  firstArg === undefined ||
+                  (firstArgInner !== undefined &&
+                    firstArgInner.kind === "identifier" &&
+                    firstArgInner.name === "undefined" &&
+                    !references.has(firstArgInner));
+                if (defaultCompare) {
+                  const element = listElement(obj, target.object);
+                  const optionalString = unionSubset(
+                    [string, undefinedType],
+                    node,
+                  );
+                  const optionalBoolean = unionSubset(
+                    [boolean, undefinedType],
+                    node,
+                  );
+                  if (
+                    system.assignable(element, optionalNumber) ||
+                    system.assignable(element, optionalString) ||
+                    system.assignable(element, optionalBoolean)
+                  ) {
+                    if (firstArg !== undefined) expression(firstArg, owner);
+                    intrinsics.set(node, "list-sort-default");
+                    invalidateCalls();
+                    result = obj;
+                    break;
+                  }
+                }
+              }
               if (node.arguments.length !== 1)
                 fail(
                   node,
@@ -9779,6 +10103,44 @@ function checkClosureModuleLayout(
               intrinsics.set(node, isList(obj) ? "list-join" : "array-join");
               result = string;
               break;
+            }
+            if (
+              (isList(obj) || isArray(obj)) &&
+              target.property === "toString" &&
+              node.arguments.length === 0
+            ) {
+              const optionalString = unionSubset([string, undefinedType], node);
+              const optionalBoolean = unionSubset(
+                [boolean, undefinedType],
+                node,
+              );
+              const optionalBigInt = unionSubset([bigint, undefinedType], node);
+              if (
+                isArray(obj) ||
+                system.assignable(
+                  listElement(obj, target.object),
+                  optionalNumber,
+                ) ||
+                system.assignable(
+                  listElement(obj, target.object),
+                  optionalBoolean,
+                ) ||
+                system.assignable(
+                  listElement(obj, target.object),
+                  optionalString,
+                ) ||
+                system.assignable(
+                  listElement(obj, target.object),
+                  optionalBigInt,
+                )
+              ) {
+                intrinsics.set(
+                  node,
+                  isList(obj) ? "list-to-string" : "array-to-string",
+                );
+                result = string;
+                break;
+              }
             }
             if (isList(obj) && target.property === "splice") {
               requireMutableList(obj, target.object);
@@ -11308,6 +11670,7 @@ function checkClosureModuleLayout(
               "*",
               "/",
               "%",
+              "**",
               "|",
               "&",
               "^",
@@ -11322,6 +11685,7 @@ function checkClosureModuleLayout(
           ) {
             requireType(left, number, node.left);
             requireType(right, number, node.right);
+            if (node.operator === "**") intrinsics.set(node, "math-pow");
             result = ["<", ">", "<=", ">="].includes(node.operator)
               ? boolean
               : number;

@@ -227,7 +227,7 @@ export function verifyClassFieldContracts(
       const rule = schema.types[schema.root];
       if (rule?.kind !== "class-field" || rule.name !== name) continue;
       if (!validateDescriptor(name, desc, schema, pending, realm, true))
-        reject(realm);
+        rejectDescriptorWrite(realm, name, desc, schema);
     }
     if (pending.objects.length > 0) commit(pending, realm);
   } finally {
@@ -828,11 +828,178 @@ function subSchema(
   return existing;
 }
 
-function reject(realm: ErrorRealm): never {
+function describeContractKey(key: ScriptPropertyKey): string {
+  return typeof key === "string" ? key : "Symbol(...)";
+}
+function describeContractValueType(value: unknown): string {
+  return value === null ? "null" : typeof value;
+}
+function describeLiteralValue(value: string | number | boolean): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return value ? "true" : "false";
+  return String(value);
+}
+function describeContractRule(
+  schema: ObjectShapeContract,
+  index: number,
+  depth: number = 0,
+): string {
+  const rule = schema.types[index];
+  if (rule === undefined) return "unknown";
+  if (rule.kind === "literal") return describeLiteralValue(rule.value);
+  if (rule.kind === "builtin-instance") return rule.name;
+  if (rule.kind === "instance") return "instance";
+  if (rule.kind === "array-elements") {
+    if (depth >= 2) return "array";
+    return describeContractRule(schema, rule.element, depth + 1) + "[]";
+  }
+  if (rule.kind === "tuple") return "tuple";
+  if (rule.kind === "map") return "Map";
+  if (rule.kind === "set") return "Set";
+  if (rule.kind === "union") {
+    if (depth >= 2) return "union";
+    let text = "";
+    const limit = rule.members.length < 4 ? rule.members.length : 4;
+    for (let i = 0; i < limit; i++) {
+      const member = rule.members[i];
+      if (member === undefined) continue;
+      if (text !== "") text += " | ";
+      text += describeContractRule(schema, member, depth + 1);
+    }
+    if (rule.members.length > limit) text += " | ...";
+    return text === "" ? "never" : text;
+  }
+  if (rule.kind === "class-field") {
+    if (rule.valueRule !== undefined)
+      return describeContractRule(schema, rule.valueRule, depth + 1);
+    return "contracted field";
+  }
+  if (rule.kind === "class-method") return "method";
+  return rule.kind;
+}
+function reject(realm: ErrorRealm, message?: string): never {
   const context = realm.agent.activeContext;
   throw createRuntimeError(
     context === undefined ? realm : context.realm,
     "type",
+    message,
+  );
+}
+function rejectFieldWrite(
+  realm: ErrorRealm,
+  key: ScriptPropertyKey,
+  value: unknown,
+  expected: string,
+): never {
+  return reject(
+    realm,
+    "Cannot assign " +
+      describeContractValueType(value) +
+      " to '" +
+      describeContractKey(key) +
+      "' (" +
+      expected +
+      ") of contracted object",
+  );
+}
+function rejectReadonlyProperty(
+  realm: ErrorRealm,
+  key: ScriptPropertyKey,
+): never {
+  return reject(
+    realm,
+    "Cannot assign to readonly property '" +
+      describeContractKey(key) +
+      "' of contracted object",
+  );
+}
+function rejectArrayElement(
+  realm: ErrorRealm,
+  value: unknown,
+  schema: ObjectShapeContract,
+  elemIndex: number,
+): never {
+  return reject(
+    realm,
+    "Cannot assign " +
+      describeContractValueType(value) +
+      " to element (" +
+      describeContractRule(schema, elemIndex) +
+      ") of contracted array",
+  );
+}
+function rejectDescriptorWrite(
+  realm: ErrorRealm,
+  key: ScriptPropertyKey,
+  descriptor: Descriptor<unknown>,
+  schema: ObjectShapeContract,
+): never {
+  const rule = schema.types[schema.root];
+  if (rule?.kind === "object" && typeof key === "string") {
+    const field = fieldFor(rule, key);
+    if (rule.readonlyIndex || field?.readonly === true)
+      return rejectReadonlyProperty(realm, key);
+    if (field !== undefined)
+      return rejectFieldWrite(
+        realm,
+        key,
+        descriptor.accessor ? undefined : descriptor.value,
+        describeContractRule(schema, field.value),
+      );
+    if (rule.stringIndex >= 0)
+      return rejectFieldWrite(
+        realm,
+        key,
+        descriptor.accessor ? undefined : descriptor.value,
+        describeContractRule(schema, rule.stringIndex),
+      );
+  }
+  if (rule?.kind === "class-field") {
+    if (rule.readonly === true) return rejectReadonlyProperty(realm, key);
+    return rejectFieldWrite(
+      realm,
+      key,
+      descriptor.accessor ? undefined : descriptor.value,
+      describeContractRule(schema, schema.root),
+    );
+  }
+  if (rule?.kind === "array-elements") {
+    if (rule.readonly) return rejectReadonlyProperty(realm, key);
+    return rejectArrayElement(
+      realm,
+      descriptor.accessor ? undefined : descriptor.value,
+      schema,
+      rule.element,
+    );
+  }
+  if (rule?.kind === "tuple") {
+    if (rule.readonly) return rejectReadonlyProperty(realm, key);
+    return rejectFieldWrite(
+      realm,
+      key,
+      descriptor.accessor ? undefined : descriptor.value,
+      "tuple element",
+    );
+  }
+  return rejectFieldWrite(
+    realm,
+    key,
+    descriptor.accessor ? undefined : descriptor.value,
+    describeContractRule(schema, schema.root),
+  );
+}
+function rejectValueContract(
+  realm: ErrorRealm,
+  value: unknown,
+  schema: ObjectShapeContract,
+): never {
+  return reject(
+    realm,
+    "Value of type " +
+      describeContractValueType(value) +
+      " does not satisfy contract (" +
+      describeContractRule(schema, schema.root) +
+      ")",
   );
 }
 function fieldFor(
@@ -1863,15 +2030,17 @@ function validateArrayElementWrite(
   if (elemRule !== undefined) {
     if (elemRule.kind === "unknown") return;
     if (elemRule.kind === "null") {
-      if (value !== null) reject(realm);
+      if (value !== null) rejectArrayElement(realm, value, schema, elemIndex);
       return;
     }
     if (elemRule.kind === "undefined") {
-      if (value !== undefined) reject(realm);
+      if (value !== undefined)
+        rejectArrayElement(realm, value, schema, elemIndex);
       return;
     }
     if (elemRule.kind === "literal") {
-      if (value !== elemRule.value) reject(realm);
+      if (value !== elemRule.value)
+        rejectArrayElement(realm, value, schema, elemIndex);
       return;
     }
     if (
@@ -1884,14 +2053,16 @@ function validateArrayElementWrite(
       const rawObj = viewObjectValue(value, realm.objectPrototype);
       if (rawObj !== undefined) {
         const obj = unwrapProxyTarget(rawObj);
-        if (obj === undefined) reject(realm);
+        if (obj === undefined)
+          rejectArrayElement(realm, value, schema, elemIndex);
         if (attached(obj, elemSchema, false)) return;
       }
     } else if (elemRule.kind === "union") {
       const mask = ensureUnionMetadata(elemSchema, elemRule.members);
       if (value === undefined) {
         if ((mask & 16) !== 0) return;
-        if (elemSchema.unionPrimitiveOnly) reject(realm);
+        if (elemSchema.unionPrimitiveOnly)
+          rejectArrayElement(realm, value, schema, elemIndex);
       } else if (
         typeof value === "number" ||
         typeof value === "string" ||
@@ -1913,12 +2084,15 @@ function validateArrayElementWrite(
             if (m?.kind === "literal" && m.value === value) return;
           }
         }
-        if (elemSchema.unionPrimitiveOnly) reject(realm);
+        if (elemSchema.unionPrimitiveOnly)
+          rejectArrayElement(realm, value, schema, elemIndex);
       } else if (value === null) {
         if ((mask & 8) !== 0) return;
-        if (elemSchema.unionPrimitiveOnly) reject(realm);
+        if (elemSchema.unionPrimitiveOnly)
+          rejectArrayElement(realm, value, schema, elemIndex);
       } else {
-        if (elemSchema.unionPrimitiveOnly) reject(realm);
+        if (elemSchema.unionPrimitiveOnly)
+          rejectArrayElement(realm, value, schema, elemIndex);
         const objMember = elemSchema.unionObjectMember;
         if (objMember !== undefined) {
           const rawObj = viewObjectValue(value, realm.objectPrototype);
@@ -1932,7 +2106,8 @@ function validateArrayElementWrite(
   }
   const pending = acquirePending();
   try {
-    if (!validateValue(value, schema, elemIndex, pending, realm)) reject(realm);
+    if (!validateValue(value, schema, elemIndex, pending, realm))
+      rejectArrayElement(realm, value, schema, elemIndex);
     if (pending.objects.length > 0) commit(pending, realm);
   } finally {
     releasePending(pending);
@@ -1965,11 +2140,17 @@ function buildSingleSchemaContract(
         beforeDefine: (key, descriptor, _writesValue): void => {
           if (typeof key !== "string") return;
           if (descriptor.accessor || typeof descriptor.value !== expected)
-            reject(realm);
+            rejectFieldWrite(
+              realm,
+              key,
+              descriptor.accessor ? undefined : descriptor.value,
+              expected,
+            );
         },
         beforeSetValue: (key, value): void => {
           if (typeof key !== "string") return;
-          if (typeof value !== expected) reject(realm);
+          if (typeof value !== expected)
+            rejectFieldWrite(realm, key, value, expected);
         },
         canDelete: (_key): boolean => true,
       };
@@ -1991,10 +2172,16 @@ function buildSingleSchemaContract(
           if (typeof key !== "string" || scriptPropertyKeyOrder(key) < 0)
             return;
           if (descriptor.accessor || typeof descriptor.value !== expected)
-            reject(realm);
+            rejectArrayElement(
+              realm,
+              descriptor.accessor ? undefined : descriptor.value,
+              schema,
+              elemIndex,
+            );
         },
         beforeElementWrite: (value): void => {
-          if (typeof value !== expected) reject(realm);
+          if (typeof value !== expected)
+            rejectArrayElement(realm, value, schema, elemIndex);
         },
         canDelete: (_key): boolean => true,
       };
@@ -2031,7 +2218,7 @@ function buildSingleSchemaContract(
               writesValue,
             )
           )
-            reject(realm);
+            rejectDescriptorWrite(realm, key, descriptor, schema);
           if (pending.objects.length > 0) commit(pending, realm);
         } finally {
           releasePending(pending);
@@ -2067,7 +2254,7 @@ function buildSingleSchemaContract(
             !initializing && writesValue,
           )
         )
-          reject(realm);
+          rejectDescriptorWrite(realm, key, descriptor, schema);
         if (pending.objects.length > 0) commit(pending, realm);
       } finally {
         releasePending(pending);
@@ -2080,7 +2267,7 @@ function buildSingleSchemaContract(
             const field = fieldFor(objectRule, key);
             if (objectRule.stringIndex < 0 && field === undefined) return;
             if (objectRule.readonlyIndex || field?.readonly === true)
-              reject(realm);
+              rejectReadonlyProperty(realm, key);
             if (objectRule.stringIndex < 0 && field !== undefined) {
               if (!field.required && value === undefined) return;
               const frule = schema.types[field.value];
@@ -2090,19 +2277,28 @@ function buildSingleSchemaContract(
                   frule.kind === "string" ||
                   frule.kind === "boolean"
                 ) {
-                  if (typeof value !== frule.kind) reject(realm);
+                  if (typeof value !== frule.kind)
+                    rejectFieldWrite(realm, key, value, frule.kind);
                   return;
                 }
                 if (frule.kind === "null") {
-                  if (value !== null) reject(realm);
+                  if (value !== null)
+                    rejectFieldWrite(realm, key, value, "null");
                   return;
                 }
                 if (frule.kind === "undefined") {
-                  if (value !== undefined) reject(realm);
+                  if (value !== undefined)
+                    rejectFieldWrite(realm, key, value, "undefined");
                   return;
                 }
                 if (frule.kind === "literal") {
-                  if (value !== frule.value) reject(realm);
+                  if (value !== frule.value)
+                    rejectFieldWrite(
+                      realm,
+                      key,
+                      value,
+                      describeLiteralValue(frule.value),
+                    );
                   return;
                 }
                 if (frule.kind === "union") {
@@ -2110,7 +2306,13 @@ function buildSingleSchemaContract(
                   const mask = ensureUnionMetadata(unionSchema, frule.members);
                   if (value === undefined) {
                     if ((mask & 16) !== 0) return;
-                    if (unionSchema.unionPrimitiveOnly) reject(realm);
+                    if (unionSchema.unionPrimitiveOnly)
+                      rejectFieldWrite(
+                        realm,
+                        key,
+                        value,
+                        describeContractRule(schema, field.value),
+                      );
                   } else if (
                     typeof value === "number" ||
                     typeof value === "string" ||
@@ -2132,12 +2334,29 @@ function buildSingleSchemaContract(
                         if (m?.kind === "literal" && m.value === value) return;
                       }
                     }
-                    if (unionSchema.unionPrimitiveOnly) reject(realm);
+                    if (unionSchema.unionPrimitiveOnly)
+                      rejectFieldWrite(
+                        realm,
+                        key,
+                        value,
+                        describeContractRule(schema, field.value),
+                      );
                   } else if (value === null) {
                     if ((mask & 8) !== 0) return;
-                    if (unionSchema.unionPrimitiveOnly) reject(realm);
+                    if (unionSchema.unionPrimitiveOnly)
+                      rejectFieldWrite(
+                        realm,
+                        key,
+                        value,
+                        describeContractRule(schema, field.value),
+                      );
                   } else if (unionSchema.unionPrimitiveOnly) {
-                    reject(realm);
+                    rejectFieldWrite(
+                      realm,
+                      key,
+                      value,
+                      describeContractRule(schema, field.value),
+                    );
                   }
                 }
               }
@@ -2145,19 +2364,32 @@ function buildSingleSchemaContract(
             const pending = acquirePending();
             try {
               if (
-                (objectRule.stringIndex >= 0 &&
-                  !validateValue(
-                    value,
-                    schema,
-                    objectRule.stringIndex,
-                    pending,
-                    realm,
-                  )) ||
-                (field !== undefined &&
-                  (field.required || value !== undefined) &&
-                  !validateValue(value, schema, field.value, pending, realm))
+                objectRule.stringIndex >= 0 &&
+                !validateValue(
+                  value,
+                  schema,
+                  objectRule.stringIndex,
+                  pending,
+                  realm,
+                )
               )
-                reject(realm);
+                rejectFieldWrite(
+                  realm,
+                  key,
+                  value,
+                  describeContractRule(schema, objectRule.stringIndex),
+                );
+              if (
+                field !== undefined &&
+                (field.required || value !== undefined) &&
+                !validateValue(value, schema, field.value, pending, realm)
+              )
+                rejectFieldWrite(
+                  realm,
+                  key,
+                  value,
+                  describeContractRule(schema, field.value),
+                );
               if (pending.objects.length > 0) commit(pending, realm);
             } finally {
               releasePending(pending);
@@ -2232,7 +2464,7 @@ function installCollectionContract(
     const mapData = exoticSlots(object).internalMapData;
     if (mapData !== undefined) {
       mapData.beforeSet = (key: unknown, value: unknown): void => {
-        if (mapReadonly) reject(realm);
+        if (mapReadonly) reject(realm, "Cannot mutate readonly contracted Map");
         const pending = acquirePending();
         try {
           for (let i = 0; i < schemas.length; i++) {
@@ -2240,11 +2472,24 @@ function installCollectionContract(
             if (schema === undefined) continue;
             const rule = schema.types[schema.root];
             if (rule?.kind !== "map") continue;
-            if (
-              !validateValue(key, schema, rule.key, pending, realm) ||
-              !validateValue(value, schema, rule.value, pending, realm)
-            )
-              reject(realm);
+            if (!validateValue(key, schema, rule.key, pending, realm))
+              reject(
+                realm,
+                "Cannot assign key of type " +
+                  describeContractValueType(key) +
+                  " (" +
+                  describeContractRule(schema, rule.key) +
+                  ") to contracted Map",
+              );
+            if (!validateValue(value, schema, rule.value, pending, realm))
+              reject(
+                realm,
+                "Cannot assign value of type " +
+                  describeContractValueType(value) +
+                  " (" +
+                  describeContractRule(schema, rule.value) +
+                  ") to contracted Map",
+              );
           }
           if (pending.objects.length > 0) commit(pending, realm);
         } finally {
@@ -2253,7 +2498,7 @@ function installCollectionContract(
       };
       if (mapReadonly) {
         mapData.beforeMutate = (): void => {
-          reject(realm);
+          reject(realm, "Cannot mutate readonly contracted Map");
         };
       }
     }
@@ -2262,7 +2507,7 @@ function installCollectionContract(
     const setData = exoticSlots(object).internalSetData;
     if (setData !== undefined) {
       setData.beforeSet = (value: unknown, _unused: unknown): void => {
-        if (setReadonly) reject(realm);
+        if (setReadonly) reject(realm, "Cannot mutate readonly contracted Set");
         const pending = acquirePending();
         try {
           for (let i = 0; i < schemas.length; i++) {
@@ -2271,7 +2516,14 @@ function installCollectionContract(
             const rule = schema.types[schema.root];
             if (rule?.kind !== "set") continue;
             if (!validateValue(value, schema, rule.element, pending, realm))
-              reject(realm);
+              reject(
+                realm,
+                "Cannot add value of type " +
+                  describeContractValueType(value) +
+                  " (" +
+                  describeContractRule(schema, rule.element) +
+                  ") to contracted Set",
+              );
           }
           if (pending.objects.length > 0) commit(pending, realm);
         } finally {
@@ -2280,7 +2532,7 @@ function installCollectionContract(
       };
       if (setReadonly) {
         setData.beforeMutate = (): void => {
-          reject(realm);
+          reject(realm, "Cannot mutate readonly contracted Set");
         };
       }
     }
@@ -2345,7 +2597,7 @@ function publish(
                 !initializing && writesValue,
               )
             )
-              reject(realm);
+              rejectDescriptorWrite(realm, key, descriptor, schema);
           }
           if (pending.objects.length > 0) commit(pending, realm);
         } finally {
@@ -2404,7 +2656,12 @@ export function attachClassFieldContract(
   readonly?: boolean,
 ): void {
   if (!acceptsPropertyContract<ScriptPropertyKey, unknown>(object, true))
-    reject(realm);
+    reject(
+      realm,
+      "Cannot attach contract to class field '" +
+        describeContractKey(name) +
+        "'",
+    );
   let schema: ObjectShapeContract;
   if (valueSchema !== undefined) {
     const types: PropertyValueRule[] = valueSchema.types.slice();
@@ -2442,7 +2699,12 @@ export function attachClassMethodContract(
   realm: ErrorRealm,
 ): void {
   if (!acceptsPropertyContract<ScriptPropertyKey, unknown>(object, true))
-    reject(realm);
+    reject(
+      realm,
+      "Cannot attach contract to class method '" +
+        describeContractKey(name) +
+        "'",
+    );
   const schema: ObjectShapeContract = {
     types: [{ kind: "class-method", name, call }],
     root: 0,
@@ -2544,7 +2806,8 @@ export function enrollObjectPropertyContract(
 ): void {
   const pending = acquirePending();
   try {
-    if (!validateObject(object, schema, pending, realm)) reject(realm);
+    if (!validateObject(object, schema, pending, realm))
+      rejectValueContract(realm, object, schema);
     if (pending.objects.length > 0) commit(pending, realm);
   } finally {
     releasePending(pending);
@@ -2565,7 +2828,7 @@ export function finishObjectPropertyContract(
 ): void {
   const rule = schema.types[schema.root];
   if (rule?.kind === "object" && !requiredFieldsPresent(object, rule))
-    reject(realm);
+    reject(realm, "Object is missing required contracted properties");
   publishSingle(object, schema, realm, false);
 }
 function matchesUnionMemberFast(
@@ -2689,27 +2952,30 @@ export function projectPropertyContract(
   if (root !== undefined) {
     if (root.kind === "unknown") return value;
     if (root.kind === "boolean") {
-      if (typeof value !== "boolean") reject(realm);
+      if (typeof value !== "boolean")
+        rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "number") {
-      if (typeof value !== "number") reject(realm);
+      if (typeof value !== "number")
+        rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "string") {
-      if (typeof value !== "string") reject(realm);
+      if (typeof value !== "string")
+        rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "null") {
-      if (value !== null) reject(realm);
+      if (value !== null) rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "undefined") {
-      if (value !== undefined) reject(realm);
+      if (value !== undefined) rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "literal") {
-      if (value !== root.value) reject(realm);
+      if (value !== root.value) rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "function") {
@@ -2718,19 +2984,19 @@ export function projectPropertyContract(
         obj === undefined ||
         !isCallableObject<ScriptPropertyKey, unknown>(obj)
       )
-        reject(realm);
+        rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "builtin-instance") {
       const obj = viewObjectValue(value, realm.objectPrototype);
       if (obj === undefined || !matchesBuiltinInstance(obj, root.name, realm))
-        reject(realm);
+        rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (root.kind === "instance") {
       const obj = viewObjectValue(value, realm.objectPrototype);
       if (obj === undefined || !matchesInstanceTarget(obj, root.target, realm))
-        reject(realm);
+        rejectValueContract(realm, value, activeSchema);
       return value;
     }
     if (
@@ -2743,7 +3009,7 @@ export function projectPropertyContract(
       const rawObj = viewObjectValue(value, realm.objectPrototype);
       if (rawObj !== undefined) {
         const obj = unwrapProxyTarget(rawObj);
-        if (obj === undefined) reject(realm);
+        if (obj === undefined) rejectValueContract(realm, value, activeSchema);
         if (attached(obj, activeSchema, ignoreReadonly)) return value;
         if (!enroll) {
           if (isObservedValid(obj, activeSchema, false)) return value;
@@ -2761,7 +3027,8 @@ export function projectPropertyContract(
                 const expected = elemRule.kind;
                 let entry = setData.head;
                 while (entry !== undefined) {
-                  if (typeof entry.key !== expected) reject(realm);
+                  if (typeof entry.key !== expected)
+                    rejectValueContract(realm, entry.key, activeSchema);
                   entry = entry.next;
                 }
                 return value;
@@ -2775,7 +3042,8 @@ export function projectPropertyContract(
       const mask = ensureUnionMetadata(activeSchema, root.members);
       if (value === undefined) {
         if ((mask & 16) !== 0) return value;
-        if (activeSchema.unionPrimitiveOnly) reject(realm);
+        if (activeSchema.unionPrimitiveOnly)
+          rejectValueContract(realm, value, activeSchema);
       } else if (
         typeof value === "number" ||
         typeof value === "string" ||
@@ -2797,12 +3065,15 @@ export function projectPropertyContract(
             if (m?.kind === "literal" && m.value === value) return value;
           }
         }
-        if (activeSchema.unionPrimitiveOnly) reject(realm);
+        if (activeSchema.unionPrimitiveOnly)
+          rejectValueContract(realm, value, activeSchema);
       } else if (value === null) {
         if ((mask & 8) !== 0) return value;
-        if (activeSchema.unionPrimitiveOnly) reject(realm);
+        if (activeSchema.unionPrimitiveOnly)
+          rejectValueContract(realm, value, activeSchema);
       } else {
-        if (activeSchema.unionPrimitiveOnly) reject(realm);
+        if (activeSchema.unionPrimitiveOnly)
+          rejectValueContract(realm, value, activeSchema);
         const objMember = activeSchema.unionObjectMember;
         if (objMember !== undefined) {
           const rawObj = viewObjectValue(value, realm.objectPrototype);
@@ -2962,7 +3233,7 @@ export function projectPropertyContract(
   const pending = acquirePending(ignoreReadonly, !enroll);
   try {
     if (!validateValue(value, activeSchema, activeSchema.root, pending, realm))
-      reject(realm);
+      rejectValueContract(realm, value, activeSchema);
     if (pending.objects.length > 0) {
       if (enroll) commit(pending, realm);
       else commitObserved(pending);

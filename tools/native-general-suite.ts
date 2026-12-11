@@ -2805,8 +2805,8 @@ import process from "node:process";
 if (typeof Reflect !== "object") {
   process.exitCode = 3;
 } else {
-  const a = new Uint8Array(512 * 1048576);
-  process.exitCode = a.length;
+  const a = new Uint8Array(2048 * 1048576);
+  process.exitCode = a.length > 0 ? 2 : 0;
 }
 `;
 

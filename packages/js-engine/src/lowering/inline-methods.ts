@@ -181,6 +181,14 @@ export interface InlineEmitterContext {
     evaluatedArgs: readonly Expression[],
     span: Span,
   ) => Expression;
+  readonly emitCallDispatch?: (
+    out: Statement[],
+    receiver: Expression,
+    propName: string,
+    emitArgs: (argOut: Statement[]) => readonly Expression[] | undefined,
+    span: Span,
+    onMiss?: (missOut: Statement[]) => void,
+  ) => Expression | undefined;
   readonly emitFallbackConstruct: (
     out: Statement[],
     target: Expression,
@@ -4216,6 +4224,7 @@ export function emitInlineCandidates(
         | undefined
       )[]
     | undefined = undefined,
+  verifiedThisObjVar: string | undefined = undefined,
 ): Statement[] | undefined {
   if (depth > maxInlineDepth || candidates.length === 0) return undefined;
 
@@ -4333,6 +4342,7 @@ export function emitInlineCandidates(
       resultIsBoolean,
       verifiedMethods,
       verifiedExactOut,
+      verifiedThisObjVar,
     );
     let usedCommitted: boolean = cand.committed || outerCommitted;
     if (
@@ -4682,6 +4692,7 @@ function emitSingleCandidate(
     | undefined = undefined,
   verifiedThisExactOut:
     { keys?: readonly string[]; writtenMask?: number } | undefined = undefined,
+  verifiedThisObjVar: string | undefined = undefined,
 ): Statement[] | undefined {
   const committed: boolean =
     constructSpec === undefined && (cand.committed || outerCommitted);
@@ -7910,6 +7921,55 @@ function emitSingleCandidate(
                 callee,
               );
             } else {
+              const isInlineMemberIntrinsic =
+                (callee.property === "push" && expr.arguments.length === 1) ||
+                (callee.property === "pop" && expr.arguments.length === 0) ||
+                (rawRecv.kind === "identifier" &&
+                  rawRecv.name === "Math" &&
+                  (callee.property === "sqrt" ||
+                    callee.property === "floor" ||
+                    callee.property === "abs"));
+              const emitCallDispatch = ctx.emitCallDispatch;
+              if (
+                committed &&
+                !preCanInline &&
+                !isInlineMemberIntrinsic &&
+                emitCallDispatch !== undefined
+              ) {
+                const obj = emitExpr(out, callee.object);
+                if (obj === undefined) return undefined;
+                objTemp = emitIntoTemp(out, obj, callee.object);
+                const callArgs = expr.arguments;
+                const callSpan: Span = expr;
+                const dispatched = emitCallDispatch(
+                  out,
+                  objTemp,
+                  callee.property,
+                  (argOut: Statement[]) => {
+                    const args: Expression[] = [];
+                    for (const arg of callArgs) {
+                      if (arg === undefined) {
+                        emitFailed = true;
+                        return undefined;
+                      }
+                      const v = emitExpr(argOut, arg);
+                      if (v === undefined) return undefined;
+                      args.push(emitIntoTemp(argOut, v, arg));
+                    }
+                    return args;
+                  },
+                  callSpan,
+                  (missOut: Statement[]) => {
+                    missOut.push(
+                      assignStmt(icCleanName, bool(false, callSpan), callSpan),
+                    );
+                  },
+                );
+                if (dispatched === undefined) return undefined;
+                clearAllReads();
+                out.push(assignStmt(icCleanName, bool(false, expr), expr));
+                return dispatched;
+              }
               const obj = emitExpr(out, callee.object);
               if (obj === undefined) return undefined;
               objTemp = emitIntoTemp(out, obj, callee.object);
@@ -10315,29 +10375,36 @@ function emitSingleCandidate(
       ) {
         verifiedThisExactOut.keys = keys;
         verifiedThisExactOut.writtenMask = writtenMask;
-        const rawObjVar = ctx.freshName("$isgo");
-        const narrowedVar = ctx.freshName("$isgr");
-        stmts.push(
-          constVar(
-            rawObjVar,
-            callHelper("viewTypeofObject", [targetExpr], callSpan),
-            callSpan,
-          ),
-        );
-        stmts.push(
-          ifStmt(
-            bin(
-              "===",
-              ident(rawObjVar, callSpan),
-              ident("undefined", callSpan),
+        let narrowedVar: string;
+        if (verifiedThisObjVar !== undefined) {
+          narrowedVar = verifiedThisObjVar;
+        } else {
+          const rawObjVar = ctx.freshName("$isgo");
+          narrowedVar = ctx.freshName("$isgr");
+          stmts.push(
+            constVar(
+              rawObjVar,
+              callHelper("viewTypeofObject", [targetExpr], callSpan),
               callSpan,
             ),
-            breakTo(bailLabel, callSpan),
-            undefined,
-            callSpan,
-          ),
-        );
-        stmts.push(constVar(narrowedVar, ident(rawObjVar, callSpan), callSpan));
+          );
+          stmts.push(
+            ifStmt(
+              bin(
+                "===",
+                ident(rawObjVar, callSpan),
+                ident("undefined", callSpan),
+                callSpan,
+              ),
+              breakTo(bailLabel, callSpan),
+              undefined,
+              callSpan,
+            ),
+          );
+          stmts.push(
+            constVar(narrowedVar, ident(rawObjVar, callSpan), callSpan),
+          );
+        }
         const sg: InlineShapeGroup = {
           keys,
           writtenMask,

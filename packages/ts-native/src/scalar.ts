@@ -2290,6 +2290,40 @@ export function lowerFunction(
       current = done;
       return result;
     }
+    if (slots[slot] === "primitive") {
+      const boxed = save(
+        coerce(load(slot, node), "general", node),
+        "general",
+        node,
+      );
+      return unknownToString(boxed, node);
+    }
+    if (bigIntSlots[slot] === 1 && slots[slot] === "optional-reference") {
+      const present = nextValue++;
+      emit({
+        kind: "unary",
+        operator: "truthy",
+        id: present,
+        operand: load(slot, node),
+        start: node.start,
+        end: node.end,
+      });
+      const result = stringSlot("undefined", node),
+        yes = block(),
+        done = block();
+      choose(present, yes, done, node);
+      current = yes;
+      const unwrappedId = nextValue++;
+      emitUnwrap(unwrappedId, load(slot, node), "reference", node);
+      const unwrapped = save(unwrappedId, "reference", node);
+      bigIntSlots[unwrapped] = 1;
+      const text = runtimeCall(bigIntRuntime().toString, [unwrapped], node);
+      if (text === undefined) throw "BigInt string conversion invariant";
+      store(result, load(text, node), node);
+      jump(done.id, node);
+      current = done;
+      return result;
+    }
     if (speculativeSlots[slot] === 1) {
       const helper = dynamicObjects?.speculativeString;
       if (helper === undefined)
@@ -7007,6 +7041,190 @@ export function lowerFunction(
     );
     return bytes;
   }
+  function emitJoin(
+    receiverExpr: Expression,
+    receiver: number,
+    supplied: number | undefined,
+    isListJoin: boolean,
+    node: Expression,
+  ): number {
+    if (!isListJoin) rejectDetachedReceiver(receiver, node);
+    const runtime = isListJoin ? listRuntime(receiverExpr) : undefined;
+    function literal(text: string): number {
+      const id = nextValue++;
+      emit({
+        kind: "string-literal",
+        id,
+        value: text,
+        start: node.start,
+        end: node.end,
+      });
+      return save(id, "string", node);
+    }
+    const separator = literal(",");
+    if (supplied !== undefined && undefinedSlots[supplied] !== 1) {
+      if (slots[supplied] === "string")
+        store(separator, load(supplied, node), node);
+      else {
+        const present = nextValue++;
+        emit({
+          kind: "string-present",
+          id: present,
+          value: load(supplied, node),
+          start: node.start,
+          end: node.end,
+        });
+        const yes = block(),
+          merge = block();
+        choose(present, yes, merge, node);
+        current = yes;
+        const extracted = nextValue++;
+        emit({
+          kind: "string-value",
+          id: extracted,
+          value: load(supplied, node),
+          start: node.start,
+          end: node.end,
+        });
+        store(separator, extracted, node);
+        jump(merge.id, node);
+        current = merge;
+      }
+    }
+    // Two passes over the elements: sum the separator and element lengths,
+    // allocate the result once, then write every unit.
+    const length =
+      runtime === undefined
+        ? arrayLength(receiver, node)
+        : listValue(runtime, "length", [receiver], node);
+    function lengthOf(string: number): number {
+      const id = nextValue++;
+      emit({
+        kind: "string-length",
+        id,
+        string: load(string, node),
+        start: node.start,
+        end: node.end,
+      });
+      return save(id, "number", node);
+    }
+    function add(total: number, amount: number): void {
+      store(total, load(binarySlot("+", total, amount, node), node), node);
+    }
+    function visitParts(visit: (part: number) => void): void {
+      const index = numberSlot(0, node),
+        zero = numberSlot(0, node);
+      const head = block(),
+        body = block(),
+        exit = block();
+      jump(head.id, node);
+      current = head;
+      choose(
+        load(binarySlot("<", index, length, node), node),
+        body,
+        exit,
+        node,
+      );
+      current = body;
+      const delimiter = block(),
+        element = block();
+      choose(
+        load(binarySlot(">", index, zero, node), node),
+        delimiter,
+        element,
+        node,
+      );
+      current = delimiter;
+      visit(separator);
+      jump(element.id, node);
+      current = element;
+      let item: number;
+      if (runtime === undefined) item = readArrayElement(receiver, index, node);
+      else item = listValue(runtime, "read", [receiver, index], node);
+      const present = nextValue++,
+        itemSlotType = slots[item],
+        isOptionalRef = itemSlotType === "optional-reference",
+        isString = itemSlotType === "optional-string";
+      if (isOptionalRef)
+        emit({
+          kind: "unary",
+          operator: "truthy",
+          id: present,
+          operand: load(item, node),
+          start: node.start,
+          end: node.end,
+        });
+      else emitPresence(present, load(item, node), isString, node);
+      const include = block(),
+        advance = block();
+      choose(present, include, advance, node);
+      current = include;
+      const extracted = nextValue++;
+      const elementType = isOptionalRef
+        ? "reference"
+        : isString
+          ? "string"
+          : itemSlotType === "optional-boolean"
+            ? "boolean"
+            : "number";
+      emitUnwrap(extracted, load(item, node), elementType, node);
+      const unwrappedSlot = save(extracted, elementType, node);
+      if (isOptionalRef)
+        visit(bigIntCall(bigIntRuntime().toString, [unwrappedSlot], node));
+      else visit(stringOperand(unwrappedSlot, node));
+      jump(advance.id, node);
+      current = advance;
+      store(
+        index,
+        load(binarySlot("+", index, numberSlot(1, node), node), node),
+        node,
+      );
+      jump(head.id, node);
+      current = exit;
+    }
+    const total = numberSlot(0, node),
+      twoByte = booleanSlot(false, node);
+    visitParts((part) => {
+      add(total, lengthOf(part));
+      const wide = nextValue++;
+      emit({
+        kind: "string-two-byte",
+        id: wide,
+        string: load(part, node),
+        start: node.start,
+        end: node.end,
+      });
+      conditionalStore(
+        save(wide, "boolean", node),
+        twoByte,
+        () => booleanSlot(true, node),
+        node,
+      );
+    });
+    const allocated = nextValue++;
+    emit({
+      kind: "string-allocate",
+      id: allocated,
+      length: load(total, node),
+      twoByte: load(twoByte, node),
+      start: node.start,
+      end: node.end,
+    });
+    const result = save(allocated, "string", node),
+      offset = numberSlot(0, node);
+    visitParts((part) => {
+      emit({
+        kind: "string-write",
+        target: load(result, node),
+        offset: load(offset, node),
+        source: load(part, node),
+        start: node.start,
+        end: node.end,
+      });
+      add(offset, lengthOf(part));
+    });
+    return result;
+  }
   function setListLength(
     runtime: ListRuntime,
     receiver: number,
@@ -10591,6 +10809,7 @@ export function lowerFunction(
           const set = runtimeCall(runtime.create, [], node);
           if (set === undefined) throw "set constructor result invariant";
           if (input !== undefined && source !== undefined) {
+            const expectedElement = signatures[runtime.add]?.parameters[1];
             arrayValues(
               input,
               node,
@@ -10606,6 +10825,48 @@ export function lowerFunction(
                     end: node.end,
                   });
                   element = save(extracted, "number", node);
+                } else if (
+                  expectedElement !== undefined &&
+                  ((slots[item] === "optional-number" &&
+                    expectedElement === "number") ||
+                    (slots[item] === "optional-string" &&
+                      expectedElement === "string") ||
+                    (slots[item] === "optional-boolean" &&
+                      expectedElement === "boolean") ||
+                    (slots[item] === "optional-reference" &&
+                      expectedElement === "reference"))
+                ) {
+                  const present = nextValue++;
+                  if (slots[item] === "optional-reference")
+                    emit({
+                      kind: "unary",
+                      operator: "truthy",
+                      id: present,
+                      operand: load(item, node),
+                      start: node.start,
+                      end: node.end,
+                    });
+                  else
+                    emitPresence(
+                      present,
+                      load(item, node),
+                      slots[item] === "optional-string",
+                      node,
+                    );
+                  requireCondition(
+                    save(present, "boolean", node),
+                    "TypeError",
+                    "Set element cannot be undefined",
+                    node,
+                  );
+                  const extracted = nextValue++;
+                  emitUnwrap(
+                    extracted,
+                    load(item, node),
+                    expectedElement,
+                    node,
+                  );
+                  element = save(extracted, expectedElement, node);
                 }
                 if (info(node).setElement === "number")
                   element = binarySlot("+", element, numberSlot(0, node), node);
@@ -10615,6 +10876,35 @@ export function lowerFunction(
             );
           }
           return set;
+        }
+        if (
+          info(node).builtin === "list-new-length" ||
+          info(node).builtin === "list-new-elements"
+        ) {
+          const runtime = listRuntime(node);
+          const args = node.arguments.map(value);
+          const list = listValue(
+            runtime,
+            "create",
+            [
+              numberSlot(
+                info(node).builtin === "list-new-elements" ? args.length : 0,
+                node,
+              ),
+            ],
+            node,
+          );
+          if (info(node).builtin === "list-new-length") {
+            const lengthArg = args[0];
+            if (lengthArg !== undefined)
+              setListLength(runtime, list, lengthArg, node);
+          } else {
+            for (const arg of args) {
+              if (arg === undefined) throw "Array constructor arg invariant";
+              listValue(runtime, "push", [list, arg], node);
+            }
+          }
+          return list;
         }
         if (info(node).builtin === "array-buffer-new")
           return arrayBufferNew(node);
@@ -11990,6 +12280,20 @@ export function lowerFunction(
           const lowered = bigIntBinary(node, left, right);
           if (lowered !== undefined) return lowered;
         }
+        if (node.operator === "**" && builtin === "helper-call") {
+          const target = info(node).callee;
+          if (target === undefined) throw "exponentiation helper invariant";
+          const id = nextValue++;
+          emit({
+            kind: "call",
+            id,
+            target,
+            arguments: [load(left, node.left), load(right, node.right)],
+            start: node.start,
+            end: node.end,
+          });
+          return save(id, "number", node);
+        }
         const errorContext = realmErrors;
         if (
           errorContext !== undefined &&
@@ -12789,12 +13093,21 @@ export function lowerFunction(
         if (builtin === "string-convert") {
           const argument = node.arguments[0];
           const input = argument === undefined ? undefined : value(argument);
-          if (argument === undefined || info(argument).undefinedValue) {
+          if (
+            argument === undefined ||
+            info(argument).undefinedValue ||
+            info(argument).nullValue
+          ) {
             const id = nextValue++;
             emit({
               kind: "string-literal",
               id,
-              value: argument === undefined ? "" : "undefined",
+              value:
+                argument === undefined
+                  ? ""
+                  : info(argument).nullValue
+                    ? "null"
+                    : "undefined",
               start: node.start,
               end: node.end,
             });
@@ -12804,6 +13117,346 @@ export function lowerFunction(
           if (speculativeSlots[input] === 1) return stringOperand(input, node);
           if (slots[input] === "general") return unknownToString(input, node);
           return stringOperand(input, node);
+        }
+        if (builtin === "list-to-string" || builtin === "array-to-string") {
+          const target = ungroup(node.callee);
+          const sourceExpr =
+            target.kind === "member" ? target.object : node.arguments[0];
+          if (sourceExpr === undefined)
+            throw "list-to-string receiver invariant";
+          const receiver = value(sourceExpr);
+          if (target.kind === "member") node.arguments.map(value);
+          return emitJoin(
+            sourceExpr,
+            receiver,
+            undefined,
+            builtin === "list-to-string",
+            node,
+          );
+        }
+        if (builtin === "parse-int") {
+          const target = info(node).callee;
+          if (target === undefined) throw "parseInt helper invariant";
+          const firstArg = node.arguments[0];
+          if (firstArg === undefined) throw "parseInt text invariant";
+          const text = value(firstArg);
+          const radixArg = node.arguments[1];
+          let radix: number;
+          if (radixArg === undefined) {
+            radix = numberSlot(0, node);
+          } else {
+            const raw = value(radixArg);
+            if (info(radixArg).undefinedValue || undefinedSlots[raw] === 1) {
+              radix = numberSlot(0, node);
+            } else if (slots[raw] === "number") {
+              radix = raw;
+            } else if (slots[raw] === "optional-number") {
+              const present = nextValue++;
+              emitPresence(present, load(raw, radixArg), false, node);
+              radix = numberSlot(0, node);
+              const yes = block(),
+                done = block();
+              choose(present, yes, done, node);
+              current = yes;
+              const unwrapped = nextValue++;
+              emitUnwrap(unwrapped, load(raw, radixArg), "number", node);
+              store(radix, unwrapped, node);
+              jump(done.id, node);
+              current = done;
+            } else {
+              radix = save(numericInput(raw, radixArg), "number", node);
+            }
+          }
+          const id = nextValue++;
+          emit({
+            kind: "call",
+            id,
+            target,
+            arguments: [load(text, firstArg), load(radix, node)],
+            start: node.start,
+            end: node.end,
+          });
+          return save(id, "number", node);
+        }
+        if (builtin === "parse-float") {
+          const target = info(node).callee;
+          if (target === undefined) throw "parseFloat helper invariant";
+          const firstArg = node.arguments[0];
+          if (firstArg === undefined) throw "parseFloat text invariant";
+          const text = value(firstArg);
+          const id = nextValue++;
+          emit({
+            kind: "call",
+            id,
+            target,
+            arguments: [load(text, firstArg)],
+            start: node.start,
+            end: node.end,
+          });
+          return save(id, "number", node);
+        }
+        if (builtin === "object-is") {
+          const args = node.arguments.map(value);
+          const a = args[0],
+            b = args[1];
+          const sameNumber = (x: number, y: number): number => {
+            const result = temporary("boolean"),
+              eq = block(),
+              neq = block(),
+              done = block();
+            choose(load(binarySlot("===", x, y, node), node), eq, neq, node);
+            current = eq;
+            const nonZero = binarySlot("!==", x, numberSlot(0, node), node);
+            const isNz = block(),
+              checkZero = block();
+            choose(load(nonZero, node), isNz, checkZero, node);
+            current = isNz;
+            store(result, load(booleanSlot(true, node), node), node);
+            jump(done.id, node);
+            current = checkZero;
+            const one = numberSlot(1, node);
+            const invEq = binarySlot(
+              "===",
+              binarySlot("/", one, x, node),
+              binarySlot("/", one, y, node),
+              node,
+            );
+            store(result, load(invEq, node), node);
+            jump(done.id, node);
+            current = neq;
+            const bothNaN = temporary("boolean"),
+              xNaN = block(),
+              notNaN = block(),
+              nanDone = block();
+            choose(
+              load(binarySlot("!==", x, x, node), node),
+              xNaN,
+              notNaN,
+              node,
+            );
+            current = xNaN;
+            store(bothNaN, load(binarySlot("!==", y, y, node), node), node);
+            jump(nanDone.id, node);
+            current = notNaN;
+            store(bothNaN, load(booleanSlot(false, node), node), node);
+            jump(nanDone.id, node);
+            current = nanDone;
+            store(result, load(bothNaN, node), node);
+            jump(done.id, node);
+            current = done;
+            return result;
+          };
+          const aUndef = a === undefined || undefinedSlots[a] === 1;
+          const bUndef = b === undefined || undefinedSlots[b] === 1;
+          if (aUndef && bUndef) return booleanSlot(true, node);
+          if (aUndef || bUndef) {
+            const other = aUndef ? b : a;
+            if (other === undefined) return booleanSlot(true, node);
+            const t = slots[other];
+            if (
+              t === "optional-number" ||
+              t === "optional-string" ||
+              t === "optional-boolean"
+            ) {
+              const present = nextValue++;
+              emitPresence(
+                present,
+                load(other, node),
+                t === "optional-string",
+                node,
+              );
+              return unarySlot(
+                "!",
+                save(present, "boolean", node),
+                "boolean",
+                node,
+              );
+            }
+            if (t === "optional-reference") {
+              const present = nextValue++;
+              emit({
+                kind: "unary",
+                operator: "truthy",
+                id: present,
+                operand: load(other, node),
+                start: node.start,
+                end: node.end,
+              });
+              return unarySlot(
+                "!",
+                save(present, "boolean", node),
+                "boolean",
+                node,
+              );
+            }
+            if (t === "general" || t === "primitive") {
+              const id = nextValue++;
+              emit({
+                kind: "general-is",
+                id,
+                value: coerce(load(other, node), "general", node),
+                type: "undefined",
+                start: node.start,
+                end: node.end,
+              });
+              return save(id, "boolean", node);
+            }
+            return booleanSlot(false, node);
+          }
+          if (a === undefined || b === undefined)
+            throw "Object.is arg invariant";
+          const ta = slots[a],
+            tb = slots[b];
+          if (ta === "number" && tb === "number") return sameNumber(a, b);
+          function optNumPresent(
+            slot: number,
+            kind: ScalarType | undefined,
+          ): number {
+            if (kind === "number") return booleanSlot(true, node);
+            const p = nextValue++;
+            emitPresence(p, load(slot, node), false, node);
+            return save(p, "boolean", node);
+          }
+          function optNumUnwrap(
+            slot: number,
+            kind: ScalarType | undefined,
+          ): number {
+            if (kind === "number") return slot;
+            const u = nextValue++;
+            emitUnwrap(u, load(slot, node), "number", node);
+            return save(u, "number", node);
+          }
+          if (
+            (ta === "number" || ta === "optional-number") &&
+            (tb === "number" || tb === "optional-number")
+          ) {
+            const aPres = optNumPresent(a, ta);
+            const bPres = optNumPresent(b, tb);
+            const result = temporary("boolean"),
+              aYes = block(),
+              aNo = block(),
+              bothYes = block(),
+              mismatch = block(),
+              done = block();
+            choose(load(aPres, node), aYes, aNo, node);
+            current = aYes;
+            choose(load(bPres, node), bothYes, mismatch, node);
+            current = bothYes;
+            const ax = optNumUnwrap(a, ta);
+            const bx = optNumUnwrap(b, tb);
+            store(result, load(sameNumber(ax, bx), node), node);
+            jump(done.id, node);
+            current = mismatch;
+            store(result, load(booleanSlot(false, node), node), node);
+            jump(done.id, node);
+            current = aNo;
+            store(
+              result,
+              load(unarySlot("!", bPres, "boolean", node), node),
+              node,
+            );
+            jump(done.id, node);
+            current = done;
+            return result;
+          }
+          if (
+            ta === "general" ||
+            tb === "general" ||
+            ta === "primitive" ||
+            tb === "primitive"
+          ) {
+            const ga = save(
+              coerce(load(a, node), "general", node),
+              "general",
+              node,
+            );
+            const gb = save(
+              coerce(load(b, node), "general", node),
+              "general",
+              node,
+            );
+            const aNum = nextValue++;
+            emit({
+              kind: "general-is",
+              id: aNum,
+              value: load(ga, node),
+              type: "number",
+              start: node.start,
+              end: node.end,
+            });
+            const result = temporary("boolean"),
+              checkB = block(),
+              bothNum = block(),
+              fallback = block(),
+              done = block();
+            choose(aNum, checkB, fallback, node);
+            current = checkB;
+            const bNum = nextValue++;
+            emit({
+              kind: "general-is",
+              id: bNum,
+              value: load(gb, node),
+              type: "number",
+              start: node.start,
+              end: node.end,
+            });
+            choose(bNum, bothNum, fallback, node);
+            current = bothNum;
+            const na = save(
+              coerce(load(ga, node), "number", node),
+              "number",
+              node,
+            );
+            const nb = save(
+              coerce(load(gb, node), "number", node),
+              "number",
+              node,
+            );
+            store(result, load(sameNumber(na, nb), node), node);
+            jump(done.id, node);
+            current = fallback;
+            store(result, load(binarySlot("===", ga, gb, node), node), node);
+            jump(done.id, node);
+            current = done;
+            return result;
+          }
+          if (
+            ta === tb ||
+            (ta === "string" && tb === "optional-string") ||
+            (ta === "optional-string" && tb === "string") ||
+            (ta === "boolean" && tb === "optional-boolean") ||
+            (ta === "optional-boolean" && tb === "boolean") ||
+            (ta === "reference" && tb === "optional-reference") ||
+            (ta === "optional-reference" && tb === "reference")
+          )
+            return binarySlot("===", a, b, node);
+          return booleanSlot(false, node);
+        }
+        if (builtin === "list-new-length" || builtin === "list-new-elements") {
+          const runtime = listRuntime(node);
+          const args = node.arguments.map(value);
+          const list = listValue(
+            runtime,
+            "create",
+            [
+              numberSlot(
+                builtin === "list-new-elements" ? args.length : 0,
+                node,
+              ),
+            ],
+            node,
+          );
+          if (builtin === "list-new-length") {
+            const lengthArg = args[0];
+            if (lengthArg !== undefined)
+              setListLength(runtime, list, lengthArg, node);
+          } else {
+            for (const arg of args) {
+              if (arg === undefined) throw "Array constructor arg invariant";
+              listValue(runtime, "push", [list, arg], node);
+            }
+          }
+          return list;
         }
         if (builtin === "bigint-from-string") {
           const argument = node.arguments[0];
@@ -13757,198 +14410,13 @@ export function lowerFunction(
           if (builtin === "list-join" || builtin === "array-join") {
             const receiver = value(target.object),
               args = node.arguments.map(value);
-            if (builtin === "array-join")
-              rejectDetachedReceiver(receiver, node);
-            const runtime =
-              builtin === "list-join" ? listRuntime(target.object) : undefined;
-            function literal(text: string): number {
-              const id = nextValue++;
-              emit({
-                kind: "string-literal",
-                id,
-                value: text,
-                start: node.start,
-                end: node.end,
-              });
-              return save(id, "string", node);
-            }
-            const separator = literal(",");
-            const supplied = args[0];
-            if (supplied !== undefined && undefinedSlots[supplied] !== 1) {
-              if (slots[supplied] === "string")
-                store(separator, load(supplied, node), node);
-              else {
-                const present = nextValue++;
-                emit({
-                  kind: "string-present",
-                  id: present,
-                  value: load(supplied, node),
-                  start: node.start,
-                  end: node.end,
-                });
-                const yes = block(),
-                  merge = block();
-                choose(present, yes, merge, node);
-                current = yes;
-                const extracted = nextValue++;
-                emit({
-                  kind: "string-value",
-                  id: extracted,
-                  value: load(supplied, node),
-                  start: node.start,
-                  end: node.end,
-                });
-                store(separator, extracted, node);
-                jump(merge.id, node);
-                current = merge;
-              }
-            }
-            // Two passes over the elements: sum the separator and element
-            // lengths, allocate the result once, then write every unit. A
-            // concatenating loop copies its growing prefix per element, which
-            // is quadratic in the joined length.
-            const length =
-              runtime === undefined
-                ? arrayLength(receiver, node)
-                : listValue(runtime, "length", [receiver], node);
-            function lengthOf(string: number): number {
-              const id = nextValue++;
-              emit({
-                kind: "string-length",
-                id,
-                string: load(string, node),
-                start: node.start,
-                end: node.end,
-              });
-              return save(id, "number", node);
-            }
-            function add(total: number, amount: number): void {
-              store(
-                total,
-                load(binarySlot("+", total, amount, node), node),
-                node,
-              );
-            }
-            /** Visit the separator before each element after the first, and
-             * each present element converted to a string. */
-            function visitParts(visit: (part: number) => void): void {
-              const index = numberSlot(0, node),
-                zero = numberSlot(0, node);
-              const head = block(),
-                body = block(),
-                exit = block();
-              jump(head.id, node);
-              current = head;
-              choose(
-                load(binarySlot("<", index, length, node), node),
-                body,
-                exit,
-                node,
-              );
-              current = body;
-              const delimiter = block(),
-                element = block();
-              choose(
-                load(binarySlot(">", index, zero, node), node),
-                delimiter,
-                element,
-                node,
-              );
-              current = delimiter;
-              visit(separator);
-              jump(element.id, node);
-              current = element;
-              let item: number;
-              if (runtime === undefined)
-                item = readArrayElement(receiver, index, node);
-              else item = listValue(runtime, "read", [receiver, index], node);
-              const present = nextValue++,
-                itemSlotType = slots[item],
-                isOptionalRef = itemSlotType === "optional-reference",
-                isString = itemSlotType === "optional-string";
-              if (isOptionalRef)
-                emit({
-                  kind: "unary",
-                  operator: "truthy",
-                  id: present,
-                  operand: load(item, node),
-                  start: node.start,
-                  end: node.end,
-                });
-              else emitPresence(present, load(item, node), isString, node);
-              const include = block(),
-                advance = block();
-              choose(present, include, advance, node);
-              current = include;
-              const extracted = nextValue++;
-              const elementType = isOptionalRef
-                ? "reference"
-                : isString
-                  ? "string"
-                  : itemSlotType === "optional-boolean"
-                    ? "boolean"
-                    : "number";
-              emitUnwrap(extracted, load(item, node), elementType, node);
-              const unwrappedSlot = save(extracted, elementType, node);
-              if (isOptionalRef)
-                visit(
-                  bigIntCall(bigIntRuntime().toString, [unwrappedSlot], node),
-                );
-              else visit(stringOperand(unwrappedSlot, node));
-              jump(advance.id, node);
-              current = advance;
-              store(
-                index,
-                load(binarySlot("+", index, numberSlot(1, node), node), node),
-                node,
-              );
-              jump(head.id, node);
-              current = exit;
-            }
-            // The result is two-byte exactly when some part is (strings
-            // are canonical).
-            const total = numberSlot(0, node),
-              twoByte = booleanSlot(false, node);
-            visitParts((part) => {
-              add(total, lengthOf(part));
-              const wide = nextValue++;
-              emit({
-                kind: "string-two-byte",
-                id: wide,
-                string: load(part, node),
-                start: node.start,
-                end: node.end,
-              });
-              conditionalStore(
-                save(wide, "boolean", node),
-                twoByte,
-                () => booleanSlot(true, node),
-                node,
-              );
-            });
-            const allocated = nextValue++;
-            emit({
-              kind: "string-allocate",
-              id: allocated,
-              length: load(total, node),
-              twoByte: load(twoByte, node),
-              start: node.start,
-              end: node.end,
-            });
-            const result = save(allocated, "string", node),
-              offset = numberSlot(0, node);
-            visitParts((part) => {
-              emit({
-                kind: "string-write",
-                target: load(result, node),
-                offset: load(offset, node),
-                source: load(part, node),
-                start: node.start,
-                end: node.end,
-              });
-              add(offset, lengthOf(part));
-            });
-            return result;
+            return emitJoin(
+              target.object,
+              receiver,
+              args[0],
+              builtin === "list-join",
+              node,
+            );
           }
           if (builtin === "list-slice") {
             const receiver = value(target.object),
@@ -14276,6 +14744,14 @@ export function lowerFunction(
               helper = listRuntime(target.object).sort;
             if (helper === undefined) throw "sort runtime invariant";
             return runtimeCall(helper, [receiver, comparator], node);
+          }
+          if (builtin === "list-sort-default") {
+            const receiver = value(target.object),
+              firstArg = node.arguments[0];
+            if (firstArg !== undefined) value(firstArg);
+            const helper = info(node).callee;
+            if (helper === undefined) throw "default sort helper invariant";
+            return runtimeCall(helper, [receiver], node);
           }
           if (builtin === "list-push") {
             const receiver = value(target.object),

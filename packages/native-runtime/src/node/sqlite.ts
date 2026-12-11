@@ -1,11 +1,15 @@
 import { codedError, invalidArgument } from "./coded-errors.ts";
-import { fileURLToPath } from "./url.ts";
 import {
   sqliteOpen,
   sqliteConfigure,
   sqlitePrepareStatement,
   sqliteFinalizeStatement,
   sqliteStatementHandle,
+  sqliteStmtStat,
+  sqliteResetStmtStats,
+  sqliteSetAuthorizer,
+  sqliteSerialize,
+  sqliteDeserialize,
   sqliteRun,
   sqliteAll,
   sqliteGet,
@@ -32,6 +36,34 @@ export interface DatabaseOptions {
 
 function invalidState(message: string): Error {
   return codedError(new Error(message), "ERR_INVALID_STATE");
+}
+function invalidPath(): TypeError {
+  return codedError(
+    new TypeError(
+      'The "path" argument must be a string, Uint8Array, or URL without null bytes.',
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+function resolveDatabasePath(path: unknown): string {
+  if (path instanceof URL) {
+    if (path.protocol !== "file:")
+      throw codedError(
+        new TypeError("The URL must be of scheme file:"),
+        "ERR_INVALID_URL_SCHEME",
+      );
+    return path.href;
+  }
+  if (path instanceof Uint8Array) {
+    for (let i = 0; i < path.length; i++)
+      if (path[i] === 0) throw invalidPath();
+    return new TextDecoder().decode(path);
+  }
+  if (typeof path === "string") {
+    if (path.includes(String.fromCharCode(0))) throw invalidPath();
+    return path;
+  }
+  throw invalidPath();
 }
 function validateString(value: string, name: string): void {
   if (typeof value !== "string") throw invalidArgument(name, "a string", value);
@@ -74,19 +106,28 @@ function resultPair(result: string): number[] {
   return result.split(",").map((value) => Number(value));
 }
 
-export class DatabaseSync {
+const SQLITE_OPEN_READONLY = 1;
+const SQLITE_OPEN_READWRITE = 2;
+const SQLITE_OPEN_CREATE = 4;
+const SQLITE_OPEN_URI = 64;
+
+const statementFinalizers = new WeakMap<StatementSync, () => void>();
+
+export type AuthorizerCallback = (
+  actionCode: number,
+  arg1: string | null,
+  arg2: string | null,
+  arg3: string | null,
+  arg4: string | null,
+) => number;
+
+class DatabaseSyncImpl {
   readonly #path: string;
   readonly #options: DatabaseOptions;
   #address = 0;
   readonly #statements = new Set<StatementSync>();
   constructor(path: string | URL | Uint8Array, options: DatabaseOptions = {}) {
-    const filename =
-      path instanceof URL
-        ? fileURLToPath(path)
-        : path instanceof Uint8Array
-          ? new TextDecoder().decode(path)
-          : path;
-    validateString(filename, "path");
+    const filename = resolveDatabasePath(path);
     if (options === null || typeof options !== "object")
       throw invalidArgument("options", "an object", options);
     for (const key of [
@@ -131,9 +172,11 @@ export class DatabaseSync {
     if (this.isOpen) throw invalidState("database is already open");
     const options = this.#options;
     const timeout = options.timeout ?? 0;
-    const [result, handle] = resultPair(
-      sqliteOpen(this.#path, options.readOnly === true ? 1 : 6),
-    );
+    const flags =
+      (options.readOnly === true
+        ? SQLITE_OPEN_READONLY
+        : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) | SQLITE_OPEN_URI;
+    const [result, handle] = resultPair(sqliteOpen(this.#path, flags));
     const db = handle ?? 0;
     try {
       check(db, result ?? 1);
@@ -165,7 +208,8 @@ export class DatabaseSync {
   }
   close(): void {
     const db = this.#handle();
-    for (const statement of this.#statements) statement.disposeStatement();
+    for (const statement of this.#statements)
+      statementFinalizers.get(statement)?.();
     this.#statements.clear();
     check(db, status("close", db));
     this.#address = 0;
@@ -187,9 +231,105 @@ export class DatabaseSync {
     const db = this.#handle();
     validateString(sql, "sql");
     const state = sqlitePrepareStatement(db, sql);
-    const statement = new StatementSync(state, this.#options, statementToken);
-    this.#statements.add(statement);
+    const statements = this.#statements;
+    const statement = new StatementSync(
+      state,
+      this.#options,
+      statementToken,
+      () => {
+        statements.delete(statement);
+      },
+    );
+    statements.add(statement);
     return statement;
+  }
+  enableDefensive(active: boolean): void {
+    const db = this.#handle();
+    if (typeof active !== "boolean")
+      throw codedError(
+        new TypeError('The "active" argument must be a boolean.'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    check(db, sqliteConfigure(db, 1010, active ? 1 : 0));
+  }
+  setAuthorizer(callback: AuthorizerCallback | null): void {
+    const db = this.#handle();
+    if (callback !== null && typeof callback !== "function")
+      throw codedError(
+        new TypeError('The "callback" argument must be a function or null.'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    sqliteSetAuthorizer(db, callback);
+  }
+  serialize(dbName = "main"): Uint8Array {
+    const db = this.#handle();
+    if (typeof dbName !== "string")
+      throw codedError(
+        new TypeError('The "dbName" argument must be a string.'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    if (dbName.includes(String.fromCharCode(0)))
+      throw codedError(
+        new TypeError(
+          'The "dbName" argument must be a string without null bytes.',
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    const result = sqliteSerialize(db, dbName);
+    if (!(result instanceof Uint8Array))
+      throw new Error("Invalid SQLite result");
+    return result;
+  }
+  deserialize(buffer: Uint8Array, options?: { dbName?: string }): void {
+    const db = this.#handle();
+    if (!(buffer instanceof Uint8Array))
+      throw codedError(
+        new TypeError('The "buffer" argument must be a Uint8Array.'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    if (buffer.byteLength === 0)
+      throw codedError(
+        new TypeError('The "buffer" argument must not be empty.'),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    let dbName = "main";
+    if (options !== undefined) {
+      if (options === null || typeof options !== "object")
+        throw codedError(
+          new TypeError('The "options" argument must be an object.'),
+          "ERR_INVALID_ARG_TYPE",
+        );
+      if (options.dbName !== undefined) {
+        if (typeof options.dbName !== "string")
+          throw codedError(
+            new TypeError('The "options.dbName" argument must be a string.'),
+            "ERR_INVALID_ARG_TYPE",
+          );
+        dbName = options.dbName;
+      }
+    }
+    sqliteDeserialize(db, dbName, buffer);
+  }
+  createTagStore(maxSize = 1000): SQLTagStore {
+    this.#handle();
+    if (typeof maxSize !== "number" || !Number.isInteger(maxSize))
+      throw codedError(
+        new TypeError('The "maxSize" argument must be a positive integer.'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    if (maxSize < 1)
+      throw codedError(
+        new RangeError('The "maxSize" argument must be a positive integer.'),
+        "ERR_OUT_OF_RANGE",
+      );
+    return new SQLTagStore(this, maxSize, tagStoreToken);
+  }
+  createModule(_name: string, _module: unknown): void {
+    this.#handle();
+    throw codedError(
+      new Error("The createModule method is not implemented"),
+      "ERR_METHOD_NOT_IMPLEMENTED",
+    );
   }
   enableLoadExtension(_enabled: boolean): void {
     this.#handle();
@@ -200,6 +340,122 @@ export class DatabaseSync {
   }
 }
 
+export interface DatabaseSync extends DatabaseSyncImpl {}
+export function DatabaseSync(
+  this: unknown,
+  path: string | URL | Uint8Array,
+  options: DatabaseOptions = {},
+): DatabaseSync {
+  if (!new.target)
+    throw Object.assign(
+      new TypeError("Cannot call constructor without `new`"),
+      { code: "ERR_CONSTRUCT_CALL_REQUIRED" },
+    );
+  const instance = new DatabaseSyncImpl(path, options);
+  if (new.target !== DatabaseSync)
+    Object.setPrototypeOf(instance, new.target.prototype);
+  return instance;
+}
+DatabaseSync.prototype = DatabaseSyncImpl.prototype;
+Object.defineProperty(DatabaseSyncImpl.prototype, "constructor", {
+  value: DatabaseSync,
+  writable: true,
+  configurable: true,
+});
+
+const tagStoreToken = Symbol("SQLite tag store");
+class SQLTagStore {
+  readonly #db: DatabaseSyncImpl;
+  readonly #capacity: number;
+  readonly #cache = new Map<string, StatementSync>();
+  constructor(db: DatabaseSyncImpl, capacity: number, token?: symbol) {
+    if (token !== tagStoreToken)
+      throw codedError(
+        new TypeError("Illegal constructor"),
+        "ERR_ILLEGAL_CONSTRUCTOR",
+      );
+    this.#db = db;
+    this.#capacity = capacity;
+  }
+  get db(): DatabaseSyncImpl {
+    return this.#db;
+  }
+  get capacity(): number {
+    return this.#capacity;
+  }
+  get size(): number {
+    return this.#cache.size;
+  }
+  #resolve(strings: readonly string[]): StatementSync {
+    if (!Array.isArray(strings))
+      throw codedError(
+        new TypeError(
+          "First argument must be an array of strings (template literal).",
+        ),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    for (let i = 0; i < strings.length; i++)
+      if (typeof strings[i] !== "string")
+        throw codedError(
+          new TypeError(
+            "First argument must be an array of strings (template literal).",
+          ),
+          "ERR_INVALID_ARG_TYPE",
+        );
+    if (!this.#db.isOpen) throw invalidState("database is not open");
+    const sql = strings.join("?");
+    const cached = this.#cache.get(sql);
+    if (cached !== undefined) {
+      this.#cache.delete(sql);
+      this.#cache.set(sql, cached);
+      return cached;
+    }
+    const statement = this.#db.prepare(sql);
+    if (this.#cache.size >= this.#capacity) {
+      const oldest = this.#cache.keys().next();
+      if (!oldest.done) {
+        const evicted = this.#cache.get(oldest.value);
+        this.#cache.delete(oldest.value);
+        if (evicted !== undefined) statementFinalizers.get(evicted)?.();
+      }
+    }
+    this.#cache.set(sql, statement);
+    return statement;
+  }
+  all(strings: readonly string[], ...values: unknown[]): unknown[] {
+    return this.#resolve(strings).all(...values);
+  }
+  get(strings: readonly string[], ...values: unknown[]): unknown {
+    return this.#resolve(strings).get(...values);
+  }
+  iterate(
+    strings: readonly string[],
+    ...values: unknown[]
+  ): IterableIterator<unknown> {
+    return this.#resolve(strings).iterate(...values);
+  }
+  run(strings: readonly string[], ...values: unknown[]): unknown {
+    return this.#resolve(strings).run(...values);
+  }
+  clear(): void {
+    for (const statement of this.#cache.values())
+      statementFinalizers.get(statement)?.();
+    this.#cache.clear();
+  }
+}
+
+const statementStatCounters = new Map<string, number>([
+  ["fullscanStep", 1],
+  ["sort", 2],
+  ["autoindex", 3],
+  ["vmStep", 4],
+  ["reprepare", 5],
+  ["run", 6],
+  ["filterMiss", 7],
+  ["filterHit", 8],
+  ["memused", 99],
+]);
+
 const statementToken = Symbol("SQLite statement");
 export class StatementSync {
   #state: number;
@@ -209,7 +465,13 @@ export class StatementSync {
   #allowUnknown: boolean;
   #executionId = 0;
   #executing = false;
-  constructor(state: number, options: DatabaseOptions, token?: symbol) {
+  readonly #onClose: (() => void) | undefined;
+  constructor(
+    state: number,
+    options: DatabaseOptions,
+    token?: symbol,
+    onClose?: () => void,
+  ) {
     if (token !== statementToken)
       throw codedError(
         new TypeError("Illegal constructor"),
@@ -220,6 +482,10 @@ export class StatementSync {
     this.#returnArrays = options.returnArrays === true;
     this.#allowBare = options.allowBareNamedParameters !== false;
     this.#allowUnknown = options.allowUnknownNamedParameters === true;
+    this.#onClose = onClose;
+    statementFinalizers.set(this, () => {
+      this.#finalize();
+    });
   }
   #handle(): number {
     return sqliteStatementHandle(this.#state);
@@ -231,11 +497,38 @@ export class StatementSync {
     this.#executionId += 1;
     return this.#executionId;
   }
-  disposeStatement(): void {
+  #finalize(): void {
     const state = this.#state;
     if (state === 0) return;
     this.#state = 0;
+    this.#onClose?.();
     sqliteFinalizeStatement(state);
+  }
+  close(): void {
+    this.#handle();
+    this.#finalize();
+  }
+  [Symbol.dispose](): void {
+    if (this.#state !== 0) this.close();
+  }
+  stat(counter: string): number {
+    this.#handle();
+    if (typeof counter !== "string")
+      throw codedError(
+        new TypeError('The "counter" argument must be a string.'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    const op = statementStatCounters.get(counter);
+    if (op === undefined)
+      throw codedError(
+        new TypeError('The "counter" argument is not a valid statistic name.'),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    return sqliteStmtStat(this.#state, op);
+  }
+  resetStats(): void {
+    this.#handle();
+    sqliteResetStmtStats(this.#state);
   }
   get expandedSQL(): string {
     return text("expanded", this.#handle()) ?? "";
@@ -260,29 +553,32 @@ export class StatementSync {
     this.#returnArrays = flag(enabled);
   }
   columns(): {
-    name: string;
     column: string | null;
     database: string | null;
+    name: string;
     table: string | null;
     type: string | null;
   }[] {
     const stmt = this.#handle();
     const output: {
-      name: string;
       column: string | null;
       database: string | null;
+      name: string;
       table: string | null;
       type: string | null;
     }[] = [];
     const count = status("columns", stmt);
-    for (let index = 0; index < count; index++)
-      output.push({
-        name: text("name", stmt, index) ?? "",
+    for (let index = 0; index < count; index++) {
+      const entry = {
         column: text("origin", stmt, index) ?? null,
         database: text("database", stmt, index) ?? null,
+        name: text("name", stmt, index) ?? "",
         table: text("table", stmt, index) ?? null,
         type: text("type", stmt, index) ?? null,
-      });
+      };
+      Object.setPrototypeOf(entry, null);
+      output.push(entry);
+    }
     return output;
   }
   all(...values: unknown[]): unknown[] {
