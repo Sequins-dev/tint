@@ -4,7 +4,76 @@
   "clang": "Debian clang version 19.1.7",
   "aliases": [],
   "types": [],
-  "records": [],
+  "records": [
+    {
+      "name": "TintSqliteCallbacks",
+      "c": "TintSqliteCallbacks",
+      "union": false,
+      "packed": false,
+      "alignment": 0,
+      "size": 8,
+      "align": 8,
+      "fields": [
+        {
+          "name": "authorizer",
+          "type": {
+            "kind": "pointer",
+            "pointee": {
+              "kind": "function",
+              "parameters": [
+                {
+                  "kind": "pointer",
+                  "pointee": { "kind": "void" },
+                  "constPointee": false
+                },
+                { "kind": "scalar", "scalar": "i32", "aliases": [] },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": true
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": true
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": true
+                },
+                {
+                  "kind": "pointer",
+                  "pointee": {
+                    "kind": "scalar",
+                    "scalar": "char",
+                    "aliases": []
+                  },
+                  "constPointee": true
+                }
+              ],
+              "result": { "kind": "scalar", "scalar": "i32", "aliases": [] },
+              "variadic": false
+            },
+            "constPointee": false
+          },
+          "offset": 0
+        }
+      ]
+    }
+  ],
   "functions": [
     {
       "name": "sqlite3_open_v2",

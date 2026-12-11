@@ -16,6 +16,10 @@ import {
   type Expression,
   type Module,
 } from "@tint/typescript/syntax";
+import {
+  isCommonJsModuleId,
+  sourceLanguageForId,
+} from "@tint/typescript/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
 
 const maxSourceFileBytes = 67108864;
@@ -448,6 +452,11 @@ export function loadEntrySourceGraph(
   options: EntryLoadOptions,
 ): EntryLoadResult {
   const normalizedEntry = normalizePosixPath(entryPath);
+  if (isCommonJsModuleId(normalizedEntry))
+    return {
+      ok: false,
+      error: "CommonJS modules are not supported: " + entryPath,
+    };
   const entryBytes = tryReadBytes(host, normalizedEntry);
   if (entryBytes === undefined)
     return { ok: false, error: "cannot read entry file: " + entryPath };
@@ -482,6 +491,14 @@ export function loadEntrySourceGraph(
     required: boolean,
   ): string | undefined {
     if (dependencies.has(specifier)) return undefined;
+    if (isCommonJsModuleId(specifier))
+      return (
+        "resolve " +
+        itemPath +
+        ": CommonJS modules are not supported ('" +
+        specifier +
+        "')"
+      );
 
     if (
       specifier.startsWith("./") ||
@@ -496,6 +513,14 @@ export function loadEntrySourceGraph(
           "resolve " + itemPath + ": cannot find module '" + specifier + "'"
         );
       }
+      if (isCommonJsModuleId(resolved.path))
+        return (
+          "resolve " +
+          itemPath +
+          ": CommonJS modules are not supported ('" +
+          resolved.path +
+          "')"
+        );
       const workspaceId = workspaceIdForPath(
         resolved.path,
         options.workspaceRoot,
@@ -553,6 +578,14 @@ export function loadEntrySourceGraph(
 
     const pkg = resolveNodeModule(host, importerDir, specifier);
     if (pkg !== undefined) {
+      if (isCommonJsModuleId(pkg.path))
+        return (
+          "resolve " +
+          itemPath +
+          ": CommonJS modules are not supported ('" +
+          pkg.path +
+          "')"
+        );
       dependencies.set(specifier, pkg.path);
       if (!seenFiles.has(pkg.path)) {
         seenFiles.add(pkg.path);
@@ -580,7 +613,10 @@ export function loadEntrySourceGraph(
         ok: false,
         error: "decode " + item.path + ": " + sourceText.error.kind,
       };
-    const parsed = parseModule(sourceText.value);
+    const parsed = parseModule(
+      sourceText.value,
+      sourceLanguageForId(item.path),
+    );
     if (!parsed.ok)
       return {
         ok: false,

@@ -1,4 +1,5 @@
 import type { RealmReferrer } from "../modules/referrer.ts";
+import { takePendingErrorMessage } from "../environments/records/index.ts";
 import {
   createIntrinsicFunctions,
   type IntrinsicFunctions,
@@ -488,7 +489,8 @@ export function createErrorRealm(
       if (result.error === "type") throw createRuntimeError(current, "type");
       return result.value;
     },
-    rangeError: (): unknown => createRuntimeError(activeArrayRealm(), "range"),
+    rangeError: (): unknown =>
+      createRuntimeError(activeArrayRealm(), "range", "Invalid array length"),
     internalMethods: undefined,
   };
   const arrayPrototype = createArrayObject<ScriptPropertyKey, unknown>(
@@ -782,21 +784,25 @@ export function createErrorRealm(
   );
   return realm;
 }
-/** Engine-created errors need no user coercion and no own message property. */
+/** Engine-created errors need no user coercion; omit message on allocation-free paths. */
 export function createRuntimeError(
   realm: ErrorRealm,
   kind: string,
+  message?: string,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const pending = takePendingErrorMessage(kind);
+  const text = message ?? pending;
   const prototype = realm.prototypes.get(kind);
   if (prototype === undefined) throw "UNKNOWN_RUNTIME_ERROR_KIND";
   const constructor = realm.constructors.get(kind);
-  return errorFromPrototype(
-    prototype,
-    realm.agent,
+  const name =
     (constructor === undefined
       ? undefined
-      : exoticSlots(constructor).internalInitialName) ?? "Error",
-  );
+      : exoticSlots(constructor).internalInitialName) ?? "Error";
+  const error = errorFromPrototype(prototype, realm.agent, name, text ?? "");
+  if (text !== undefined && text !== "")
+    builtinProperty(error, "message", text, true, true, realm.objectHooks);
+  return error;
 }
 
 /** Dispatch through an adapter-supplied operation without reaching program
@@ -1086,7 +1092,11 @@ export function createSuppressedRuntimeError(
   suppressed: unknown,
   hooks: ObjectHooks<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const result = createRuntimeError(realm, "suppressed");
+  const result = createRuntimeError(
+    realm,
+    "suppressed",
+    "An error was suppressed during disposal",
+  );
   initializeSuppressedError(result, error, suppressed, hooks);
   return result;
 }
@@ -1140,9 +1150,10 @@ function errorFromPrototype(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
   agent: ScriptAgent,
   name: string,
+  message: string = "",
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const error = createObject<ScriptPropertyKey, unknown>(prototype);
-  captureErrorStack(error, agent, prototype, name);
+  captureErrorStack(error, agent, prototype, name, message);
   return error;
 }
 
@@ -1164,10 +1175,17 @@ export function rejectUnsupportedExecution(
 /** Complete a lowered runtime result's error: "none" continues, "unsupported"
  * rejects the execution, and any other kind throws its engine-created error.
  * Lowered Scripts call this once per result instead of inlining both checks. */
-export function throwIfRuntimeError(realm: ErrorRealm, error: string): void {
+export function throwIfRuntimeError(
+  realm: ErrorRealm,
+  error: string,
+  message?: string,
+): void {
   if (error === "none") return;
-  if (error === "unsupported") rejectUnsupportedExecution(realm);
-  throw createRuntimeError(realm, error);
+  if (error === "unsupported") {
+    takePendingErrorMessage();
+    rejectUnsupportedExecution(realm);
+  }
+  throw createRuntimeError(realm, error, message);
 }
 /** Shared result identity for AOT Scripts and runtime-compiled entries. */
 export interface ScriptCompletionRecord {

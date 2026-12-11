@@ -64,30 +64,39 @@ async function testFragmentedHttp1(): Promise<number> {
   let resp = "";
   sock.setEncoding("utf8");
   sock.on("data", (d) => { resp += d; });
-  const ended = once(sock, "end");
+  const closed1 = once(sock, "close");
   for (let i = 0; i < wire.length; i += 3) {
     sock.write(wire.slice(i, i + 3));
     await new Promise((r) => setTimeout(r, 1));
   }
   sock.end();
-  await ended;
+  await closed1;
   if (!resp.endsWith("POST|/frag|val-1|hello world|ok")) return 10;
 
   // 2. Fragmented oversized header triggers 431 across multi-chunk scan
   const sock2 = net.connect(port, "127.0.0.1");
   await once(sock2, "connect");
   let resp2 = "";
+  let sock2Err: (Error & { code?: string }) | undefined;
   sock2.setEncoding("utf8");
   sock2.on("data", (d) => { resp2 += d; });
-  const closed2 = once(sock2, "close");
+  // Closing a server socket after rejecting an oversized header while unread
+  // bytes remain in flight legitimately triggers TCP RST (ECONNRESET/EPIPE).
+  sock2.on("error", (err: Error & { code?: string }) => {
+    if (err.code !== "ECONNRESET" && err.code !== "EPIPE") sock2Err = err;
+  });
+  const closed2 = new Promise<void>((resolve) => {
+    sock2.once("close", () => resolve());
+  });
   sock2.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nX-Big: ");
   const pad = "a".repeat(4096);
-  for (let i = 0; i < 6; i++) {
-    if (sock2.destroyed) break;
+  for (let i = 0; i < 5; i++) {
+    if (sock2.destroyed || resp2.length > 0) break;
     sock2.write(pad);
     await new Promise((r) => setTimeout(r, 2));
   }
   await closed2;
+  if (sock2Err !== undefined) throw sock2Err;
   if (!resp2.startsWith("HTTP/1.1 431")) return 11;
 
   const closed = once(server, "close");

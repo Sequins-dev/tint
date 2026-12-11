@@ -36,8 +36,12 @@ import {
 } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import * as consumers from "node:stream/consumers";
+import * as webStreamNs from "node:stream/web";
 import {
+  ReadableByteStreamController,
   ReadableStream,
+  ReadableStreamBYOBReader,
+  ReadableStreamBYOBRequest,
   TransformStream,
   WritableStream,
 } from "node:stream/web";
@@ -46,7 +50,12 @@ function nextTickAsync(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-export async function run(): Promise<number> {
+export async function run(mode?: string): Promise<number> {
+  if (mode === "from") return runFrom();
+  if (mode === "from-spec") return runFromSpec();
+  if (mode === "tee") return runTee();
+  if (mode === "bytes") return runBytes();
+  if (mode === "bytes-tee") return runBytesTee();
   // === 1. Surface check: public exports present, no pump/pipelineStages leak ===
   {
     const required = [
@@ -885,14 +894,614 @@ export async function run(): Promise<number> {
 
   return 42;
 }
+
+function check(condition: unknown, message: string): void {
+  if (!condition) throw new Error(message);
+}
+
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error("Expected rejection");
+}
+
+async function runFrom(): Promise<number> {
+  check(typeof ReadableStream.from === "function", "ReadableStream.from is missing");
+  const sync = ReadableStream.from([Promise.resolve(1), undefined]).getReader();
+  check((await sync.read()).value === 1, "sync iterator promise was not adopted");
+  const undefinedChunk = await sync.read();
+  check(!undefinedChunk.done && undefinedChunk.value === undefined, "lost undefined chunk");
+  check((await sync.read()).done, "sync iterator did not close the stream");
+
+  let gets = 0;
+  let pulls = 0;
+  let reason: unknown;
+  const iterator = {
+    get next() {
+      gets++;
+      return function () {
+        pulls++;
+        return Promise.resolve({ done: false, value: pulls });
+      };
+    },
+    return(value: unknown) {
+      check(this === iterator, "return receiver");
+      reason = value;
+      return Promise.resolve({ done: true });
+    },
+  };
+  const source = {
+    [Symbol.asyncIterator]() {
+      check(this === source, "async iterator receiver");
+      return iterator;
+    },
+    [Symbol.iterator]() {
+      throw new Error("sync iterator used despite async iterator");
+    },
+  };
+  const stream = ReadableStream.from(source);
+  await nextTickAsync();
+  check(gets === 1 && pulls === 0, "iterator acquisition or lazy pulling");
+  const reader = stream.getReader();
+  const first = reader.read();
+  const second = reader.read();
+  check((await first).value === 1 && (await second).value === 2, "async iterator ordering");
+  await reader.cancel(source);
+  check(reason === source && pulls === 2 && gets === 1, "iterator cancellation");
+  check((await reader.read()).done, "cancel did not close stream");
+
+  let invalid: unknown;
+  try { ReadableStream.from({}); } catch (error) { invalid = error; }
+  check(invalid instanceof TypeError, "non-iterable accepted");
+  const malformed = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return { next: () => Promise.resolve(0) };
+    },
+  }).getReader();
+  check((await rejection(malformed.read())) instanceof TypeError, "non-object next result");
+  const failure = new Error("next failed");
+  const failed = ReadableStream.from({
+    [Symbol.iterator]() { return { next() { throw failure; } }; },
+  }).getReader();
+  check(await rejection(failed.read()) === failure, "iterator error identity");
+  check(await rejection(failed.closed) === failure, "iterator error did not close reader");
+  const badReturn = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return { next: () => Promise.resolve({ done: true }), return: () => 0 };
+    },
+  });
+  check(
+    (await rejection(badReturn.cancel())) instanceof TypeError,
+    "non-object return result",
+  );
+  return 42;
+}
+
+async function runFromSpec(): Promise<number> {
+  let pulls = 0;
+  const stream = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          pulls++;
+          if (pulls <= 2)
+            return Promise.resolve({ done: false, value: Promise.resolve(pulls) });
+          return Promise.resolve({ done: true, value: undefined });
+        },
+      };
+    },
+  });
+  const reader = stream.getReader();
+  const first = reader.read();
+  const second = reader.read();
+  check((await first).value === 1 && (await second).value === 2, "async iterator promise was not adopted");
+  check((await reader.read()).done, "async iterator promise stream did not close");
+
+  const chunkError = new Error("rejected async chunk");
+  const failing = ReadableStream.from({
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          return Promise.resolve({ done: false, value: Promise.reject(chunkError) });
+        },
+      };
+    },
+  }).getReader();
+  check(await rejection(failing.read()) === chunkError, "rejected async chunk error identity");
+  check(await rejection(failing.closed) === chunkError, "rejected async chunk did not close reader");
+
+  const badSyncReturn = ReadableStream.from({
+    [Symbol.iterator]() {
+      return { next: () => ({ done: true }), return: () => 0 };
+    },
+  });
+  check(
+    (await rejection(badSyncReturn.cancel())) instanceof TypeError,
+    "non-object sync return result",
+  );
+  return 42;
+}
+
+async function runTee(): Promise<number> {
+  check(typeof ReadableStream.prototype.tee === "function", "ReadableStream.tee is missing");
+  const object = { id: 1 };
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(object);
+      controller.enqueue(2);
+      controller.enqueue(undefined);
+      controller.close();
+    },
+  });
+  const branches = source.tee();
+  check(source.locked, "tee did not lock source");
+  let lockedError: unknown;
+  try { source.tee(); } catch (error) { lockedError = error; }
+  check(lockedError instanceof TypeError, "tee accepted a locked source");
+  for (const branch of branches) {
+    const reader = branch.getReader();
+    const first = reader.read();
+    const second = reader.read();
+    const third = reader.read();
+    check((await first).value === object, "branch lost reference identity");
+    check((await second).value === 2, "branch lost chunk ordering");
+    check(!(await third).done && (await third).value === undefined, "branch lost undefined chunk");
+    check((await reader.read()).done, "branch did not close");
+  }
+  check(source.locked, "tee released the source lock at EOF");
+
+  let cancelCount = 0;
+  let reasons: unknown;
+  const cancelFailure = new Error("cancel failed");
+  const cancelSource = new ReadableStream({
+    cancel(reason) {
+      cancelCount++;
+      reasons = reason;
+      throw cancelFailure;
+    },
+  });
+  const canceled = cancelSource.tee();
+  let settled = false;
+  const secondCancel = canceled[1].cancel("right");
+  void secondCancel.then(() => { settled = true; }, () => { settled = true; });
+  await nextTickAsync();
+  check(!settled && cancelCount === 0, "one branch canceled the source");
+  const firstCancel = canceled[0].cancel("left");
+  check(await rejection(firstCancel) === cancelFailure, "left cancellation error");
+  check(await rejection(secondCancel) === cancelFailure, "right cancellation error");
+  check(cancelCount === 1 && Array.isArray(reasons) && reasons.join(",") === "left,right",
+    "tee canceled with incorrect reasons");
+
+  let controller: any;
+  const upstreamError = new Error("upstream error");
+  const errorSource = new ReadableStream({ start(value) { controller = value; } });
+  const errored = errorSource.tee();
+  const surviving = errored[1].getReader();
+  const cancel = errored[0].cancel();
+  controller.enqueue(1);
+  await nextTickAsync();
+  controller.error(upstreamError);
+  await cancel;
+  check(await rejection(surviving.closed) === upstreamError, "idle branch missed source error");
+  check(await rejection(surviving.read()) === upstreamError, "error left queued chunks");
+
+  const single = new ReadableStream({ start(value) { value.enqueue(5); value.close(); } }).tee();
+  const abandoned = single[1].cancel();
+  const left = single[0].getReader();
+  check((await left.read()).value === 5 && (await left.read()).done, "left branch lost EOF");
+  await abandoned;
+  return 42;
+}
+
+async function runBytes(): Promise<number> {
+  // 1. Exports & illegal constructors
+  check(typeof ReadableByteStreamController === "function", "ReadableByteStreamController missing");
+  check(typeof ReadableStreamBYOBReader === "function", "ReadableStreamBYOBReader missing");
+  check(typeof ReadableStreamBYOBRequest === "function", "ReadableStreamBYOBRequest missing");
+  check("ReadableByteStreamController" in webStreamNs, "namespace missing ReadableByteStreamController");
+  check("ReadableStreamBYOBReader" in webStreamNs, "namespace missing ReadableStreamBYOBReader");
+  check("ReadableStreamBYOBRequest" in webStreamNs, "namespace missing ReadableStreamBYOBRequest");
+
+  let illegalCtrlErr: unknown;
+  try { new (ReadableByteStreamController as any)(); } catch (e) { illegalCtrlErr = e; }
+  check(illegalCtrlErr instanceof TypeError, "direct ReadableByteStreamController should throw TypeError");
+
+  let illegalReqErr: unknown;
+  try { new (ReadableStreamBYOBRequest as any)(); } catch (e) { illegalReqErr = e; }
+  check(illegalReqErr instanceof TypeError, "direct ReadableStreamBYOBRequest should throw TypeError");
+
+  // strategy.size is forbidden for byte streams
+  let sizeErr: unknown;
+  try { new ReadableStream({ type: "bytes" }, { size: () => 1 } as any); } catch (e) { sizeErr = e; }
+  check(sizeErr instanceof RangeError, "byte stream with strategy.size should throw RangeError");
+
+  // autoAllocateChunkSize: 0 throws TypeError
+  let autoAllocErr: unknown;
+  try { new ReadableStream({ type: "bytes", autoAllocateChunkSize: 0 }); } catch (e) { autoAllocErr = e; }
+  check(autoAllocErr instanceof TypeError, "autoAllocateChunkSize: 0 should throw TypeError");
+
+  // BYOB reader on default stream throws TypeError
+  const defaultStream = new ReadableStream();
+  let byobOnDefaultErr: unknown;
+  try { defaultStream.getReader({ mode: "byob" }); } catch (e) { byobOnDefaultErr = e; }
+  check(byobOnDefaultErr instanceof TypeError, "getReader(byob) on default stream should throw TypeError");
+
+  let byobCtorErr: unknown;
+  try { new ReadableStreamBYOBReader(defaultStream as any); } catch (e) { byobCtorErr = e; }
+  check(byobCtorErr instanceof TypeError, "new ReadableStreamBYOBReader(default) should throw TypeError");
+
+  // Default HWM for byte streams is 0
+  let initialDesired: number | null = -1;
+  let customDesired: number | null = -1;
+  new ReadableStream({
+    type: "bytes",
+    start(c) {
+      check(c instanceof ReadableByteStreamController, "controller instanceof ReadableByteStreamController");
+      initialDesired = c.desiredSize;
+    },
+  });
+  new ReadableStream(
+    {
+      type: "bytes",
+      start(c) { customDesired = c.desiredSize; },
+    },
+    { highWaterMark: 16 },
+  );
+  check(initialDesired === 0, "default byte stream desiredSize should be 0");
+  check(customDesired === 16, "custom byte stream desiredSize should be 16");
+
+  // 2. Default reader + enqueue + detached buffer transfer semantics
+  {
+    const backing = new Uint8Array([10, 20, 30, 40, 50]);
+    const slice = backing.subarray(1, 4); // [20, 30, 40]
+    const stream = new ReadableStream({
+      type: "bytes",
+      start(c) {
+        c.enqueue(slice);
+        check((backing.buffer as any).detached === true, "enqueue must detach chunk.buffer");
+        check(slice.byteLength === 0, "detached view must have byteLength 0");
+        c.close();
+      },
+    });
+    const reader = stream.getReader();
+    const r1 = await reader.read();
+    check(!r1.done && r1.value instanceof Uint8Array, "default read from byte stream");
+    check(r1.value.byteOffset === 1 && r1.value.byteLength === 3, "preserved byteOffset/byteLength");
+    check(r1.value[0] === 20 && r1.value[1] === 30 && r1.value[2] === 40, "correct slice bytes");
+    const r2 = await reader.read();
+    check(r2.done && r2.value === undefined, "EOF after queued byte chunk");
+  }
+
+  // 3. BYOB reader + byobRequest.respond() + buffer transfer
+  {
+    let step = 0;
+    const stream = new ReadableStream({
+      type: "bytes",
+      pull(c) {
+        const req = c.byobRequest;
+        check(req instanceof ReadableStreamBYOBRequest, "byobRequest instanceof ReadableStreamBYOBRequest");
+        check(req !== null && req.view instanceof Uint8Array, "byobRequest.view is Uint8Array");
+        if (step === 0) {
+          step++;
+          req!.view![0] = 65;
+          req!.view![1] = 66;
+          req!.view![2] = 67;
+          req!.respond(3);
+          check(req!.view === null, "byobRequest invalidated after respond");
+          let reuseErr: unknown;
+          try { req!.respond(1); } catch (e) { reuseErr = e; }
+          check(reuseErr instanceof TypeError, "reusing invalidated byobRequest throws TypeError");
+        } else {
+          c.close();
+          req!.respond(0);
+        }
+      },
+    });
+    const reader = stream.getReader({ mode: "byob" });
+    check(reader instanceof ReadableStreamBYOBReader, "reader instanceof ReadableStreamBYOBReader");
+    const buf = new ArrayBuffer(8);
+    const view = new Uint8Array(buf, 2, 4);
+    const read1 = reader.read(view);
+    check((buf as any).detached === true, "byob read must detach caller buffer immediately");
+    const res1 = await read1;
+    check(!res1.done && res1.value instanceof Uint8Array, "byob result is Uint8Array");
+    check(res1.value.byteOffset === 2 && res1.value.byteLength === 3, "byob offset & written length");
+    check(res1.value[0] === 65 && res1.value[1] === 66 && res1.value[2] === 67, "byob written bytes");
+    check(res1.value.buffer.byteLength === 8, "byob preserved backing buffer byteLength");
+
+    // Second read hits close + respond(0)
+    const view2 = new Uint8Array(res1.value.buffer, 2, 4);
+    const res2 = await reader.read(view2);
+    check(res2.done === true && res2.value instanceof Uint8Array, "byob EOF returns view");
+    check(res2.value.byteLength === 0 && res2.value.byteOffset === 2, "byob EOF empty view offset");
+
+    // Reading from already-closed byte stream detaches buffer and returns empty view
+    const closedBuf = new ArrayBuffer(4);
+    const closedRes = await reader.read(new DataView(closedBuf, 1, 2));
+    check((closedBuf as any).detached === true, "read on closed stream detaches buffer");
+    check(closedRes.done === true && closedRes.value instanceof DataView, "closed read preserves DataView");
+    check(closedRes.value.byteOffset === 1 && closedRes.value.byteLength === 0, "closed DataView empty");
+  }
+
+  // 4. Multi-byte element view (Uint16Array) + remainder byte + min option
+  {
+    const stream = new ReadableStream({
+      type: "bytes",
+      start(c) {
+        c.enqueue(new Uint8Array([1, 0, 2])); // 3 bytes
+        c.enqueue(new Uint8Array([0, 3, 0])); // 3 more bytes -> total 6 bytes = 3 uint16s
+        c.close();
+      },
+    });
+    const reader = stream.getReader({ mode: "byob" });
+    const first = await reader.read(new Uint16Array(1));
+    check(!first.done && first.value instanceof Uint16Array && first.value.length === 1, "uint16 first read");
+    check(first.value[0] === 1, "uint16 first element");
+    const second = await reader.read(new Uint16Array(2), { min: 2 });
+    check(!second.done && second.value instanceof Uint16Array && second.value.length === 2, "uint16 min:2 read");
+    check(second.value[0] === 2 && second.value[1] === 3, "uint16 min:2 elements");
+    const end = await reader.read(new Uint16Array(1));
+    check(end.done && end.value instanceof Uint16Array && end.value.length === 0, "uint16 EOF");
+  }
+
+  // 5. Partial element remainder from respond() on Uint16Array
+  {
+    let pullCount = 0;
+    const stream = new ReadableStream({
+      type: "bytes",
+      pull(c) {
+        pullCount++;
+        const req = c.byobRequest!;
+        if (pullCount === 1) {
+          req.view![0] = 7;
+          req.view![1] = 0;
+          req.view![2] = 9; // 1 extra remainder byte
+          req.respond(3);
+        } else if (pullCount === 2) {
+          req.view![0] = 0; // completes second uint16 = 9
+          req.respond(1);
+        } else {
+          c.close();
+          req.respond(0);
+        }
+      },
+    });
+    const reader = stream.getReader({ mode: "byob" });
+    const r1 = await reader.read(new Uint16Array(2));
+    check(!r1.done && r1.value.length === 1 && r1.value[0] === 7, "respond remainder commits aligned elements");
+    const r2 = await reader.read(new Uint16Array(1));
+    check(!r2.done && r2.value.length === 1 && r2.value[0] === 9, "remainder byte carried to next read");
+  }
+
+  // 6. respondWithNewView()
+  {
+    const stream = new ReadableStream({
+      type: "bytes",
+      pull(c) {
+        const req = c.byobRequest!;
+        const replacement = new Uint8Array(new ArrayBuffer(req.view!.buffer.byteLength), req.view!.byteOffset, 2);
+        replacement[0] = 99;
+        replacement[1] = 100;
+        req.respondWithNewView(replacement);
+        check((replacement.buffer as any).detached === true, "respondWithNewView detaches replacement buffer");
+      },
+    });
+    const reader = stream.getReader({ mode: "byob" });
+    const res = await reader.read(new Uint8Array(new ArrayBuffer(6), 1, 4));
+    check(!res.done && res.value.byteOffset === 1 && res.value.byteLength === 2, "respondWithNewView shape");
+    check(res.value[0] === 99 && res.value[1] === 100, "respondWithNewView data");
+  }
+
+  // 7. autoAllocateChunkSize with default reader
+  {
+    let sawSize = -1;
+    let pulls = 0;
+    const stream = new ReadableStream({
+      type: "bytes",
+      autoAllocateChunkSize: 8,
+      pull(c) {
+        pulls++;
+        const req = c.byobRequest;
+        check(req !== null && req.view !== null, "autoAllocateChunkSize creates byobRequest for default reader");
+        if (pulls === 1) {
+          sawSize = req!.view!.byteLength;
+          req!.view![0] = 42;
+          req!.view![1] = 43;
+          req!.respond(2);
+        } else {
+          c.close();
+        }
+      },
+    });
+    const reader = stream.getReader();
+    const r1 = await reader.read();
+    check(sawSize === 8, "autoAllocateChunkSize allocated 8 bytes");
+    check(!r1.done && r1.value.byteLength === 2 && r1.value[0] === 42 && r1.value[1] === 43, "autoAllocate bytes");
+    const r2 = await reader.read();
+    check(r2.done === true && r2.value === undefined, "autoAllocate EOF");
+  }
+
+  // 8. Release lock while byobRequest in flight preserves responded bytes in queue
+  {
+    let savedCtrl!: ReadableByteStreamController;
+    const stream = new ReadableStream({
+      type: "bytes",
+      pull(c) {
+        savedCtrl = c;
+      },
+    });
+    const byob = stream.getReader({ mode: "byob" });
+    const pending = byob.read(new Uint8Array(4));
+    await nextTickAsync();
+    byob.releaseLock();
+    check((await rejection(pending)) instanceof TypeError, "releaseLock rejects pending BYOB read");
+    // Now source responds to the orphaned byobRequest
+    const req = savedCtrl.byobRequest!;
+    req.view![0] = 77;
+    req.view![1] = 88;
+    req.respond(2);
+    // Next reader (default) receives the queued bytes!
+    const def = stream.getReader();
+    const got = await def.read();
+    check(!got.done && got.value.byteLength === 2 && got.value[0] === 77 && got.value[1] === 88,
+      "orphaned byobRequest bytes queued for next reader");
+  }
+
+  // 9. Error, cancel, and validation edge cases
+  {
+    // Cancel resolves pending BYOB read with { done: true, value: undefined }
+    let cancelReason: unknown;
+    const cancelStream = new ReadableStream({
+      type: "bytes",
+      pull() {},
+      cancel(r) { cancelReason = r; },
+    });
+    const cr = cancelStream.getReader({ mode: "byob" });
+    const pendingRead = cr.read(new Uint8Array(4));
+    await cr.cancel("stop-now");
+    const cancelRes = await pendingRead;
+    check(cancelRes.done === true && cancelRes.value === undefined, "cancel resolves pending BYOB read");
+    check(cancelReason === "stop-now", "cancel reason forwarded");
+    await cr.closed;
+
+    // Controller error rejects pending BYOB read and closed
+    let errCtrl!: ReadableByteStreamController;
+    const boom = new Error("byte-boom");
+    const errStream = new ReadableStream({
+      type: "bytes",
+      start(c) { errCtrl = c; },
+    });
+    const er = errStream.getReader({ mode: "byob" });
+    const errRead = er.read(new Uint8Array(4));
+    errCtrl.error(boom);
+    check(await rejection(errRead) === boom, "controller.error rejects BYOB read");
+    check(await rejection(er.closed) === boom, "controller.error rejects closed");
+
+    // Validation rejections on byobReader.read
+    const valStream = new ReadableStream({ type: "bytes" });
+    const vr = valStream.getReader({ mode: "byob" });
+    check((await rejection(vr.read(new Uint8Array(0)))) instanceof TypeError, "0-byte view rejected");
+    check((await rejection(vr.read({} as any))) instanceof TypeError, "non-view rejected");
+    const detachedBuf = new ArrayBuffer(4);
+    const detachedView = new Uint8Array(detachedBuf);
+    (detachedBuf as any).transfer();
+    check((await rejection(vr.read(detachedView))) instanceof TypeError, "detached view rejected");
+    check((await rejection(vr.read(new Uint8Array(4), { min: 0 }))) instanceof TypeError, "min:0 rejected");
+    check((await rejection(vr.read(new Uint8Array(4), { min: 5 }))) instanceof RangeError, "min>len rejected");
+  }
+
+  return 42;
+}
+
+async function runBytesTee(): Promise<number> {
+  // 1. Byte stream tee: branch1 default reader, branch2 BYOB reader, cloned buffers
+  {
+    const src = new ReadableStream({
+      type: "bytes",
+      start(c) {
+        c.enqueue(new Uint8Array([1, 2, 3, 4]));
+        c.enqueue(new Uint8Array([5, 6]));
+        c.close();
+      },
+    });
+    const [b1, b2] = src.tee();
+    const r1 = b1.getReader();
+    const r2 = b2.getReader({ mode: "byob" });
+
+    const c1 = await r1.read();
+    check(!c1.done && c1.value.join(",") === "1,2,3,4", "tee branch1 default chunk1");
+    // Mutate branch1 buffer to verify branch2 received an independent clone
+    c1.value[0] = 255;
+
+    const c2 = await r2.read(new Uint8Array(4));
+    check(!c2.done && c2.value.join(",") === "1,2,3,4", "tee branch2 BYOB chunk1 isolated from mutation");
+
+    const c1b = await r1.read();
+    check(!c1b.done && c1b.value.join(",") === "5,6", "tee branch1 chunk2");
+    const c1e = await r1.read();
+    check(c1e.done, "tee branch1 EOF");
+
+    const c2b = await r2.read(new Uint8Array(4));
+    check(!c2b.done && c2b.value.join(",") === "5,6", "tee branch2 BYOB chunk2");
+    const c2e = await r2.read(new Uint8Array(4));
+    check(c2e.done && c2e.value.byteLength === 0, "tee branch2 BYOB EOF");
+  }
+
+  // 2. Byte stream tee: BYOB pull-through on branch1 while branch2 reads via default
+  {
+    let pulls = 0;
+    const src = new ReadableStream({
+      type: "bytes",
+      pull(c) {
+        pulls++;
+        if (pulls === 1) {
+          const req = c.byobRequest;
+          if (req !== null && req.view !== null) {
+            req.view[0] = 11;
+            req.view[1] = 22;
+            req.respond(2);
+          } else {
+            c.enqueue(new Uint8Array([11, 22]));
+          }
+        } else {
+          c.close();
+          if (c.byobRequest !== null) c.byobRequest.respond(0);
+        }
+      },
+    });
+    const [b1, b2] = src.tee();
+    const r1 = b1.getReader({ mode: "byob" });
+    const r2 = b2.getReader();
+    const res1 = await r1.read(new Uint8Array(2));
+    check(!res1.done && res1.value[0] === 11 && res1.value[1] === 22, "tee BYOB pull branch1");
+    const res2 = await r2.read();
+    check(!res2.done && res2.value[0] === 11 && res2.value[1] === 22, "tee BYOB pull branch2");
+    const eof1 = await r1.read(new Uint8Array(2));
+    check(eof1.done && eof1.value.byteLength === 0, "tee BYOB pull branch1 EOF");
+    const eof2 = await r2.read();
+    check(eof2.done, "tee BYOB pull branch2 EOF");
+  }
+
+  // 3. Byte stream tee cancel & error propagation
+  {
+    let reasons: unknown;
+    const cancelSrc = new ReadableStream({
+      type: "bytes",
+      cancel(r) { reasons = r; },
+    });
+    const [cb1, cb2] = cancelSrc.tee();
+    const p1 = cb1.cancel("r1");
+    const p2 = cb2.cancel("r2");
+    await Promise.all([p1, p2]);
+    check(Array.isArray(reasons) && reasons.join(",") === "r1,r2", "byte tee cancel reasons");
+
+    let ctrl!: ReadableByteStreamController;
+    const err = new Error("byte-tee-err");
+    const errSrc = new ReadableStream({
+      type: "bytes",
+      start(c) { ctrl = c; },
+    });
+    const [eb1, eb2] = errSrc.tee();
+    const er1 = eb1.getReader({ mode: "byob" });
+    const er2 = eb2.getReader();
+    ctrl.error(err);
+    check(await rejection(er1.closed) === err, "byte tee error branch1");
+    check(await rejection(er2.closed) === err, "byte tee error branch2");
+  }
+
+  return 42;
+}
 `;
 
 const nativeEntrySource = `
-import process from "node:process";
+import process, { argv } from "node:process";
 import console from "node:console";
 import { run } from "./coverage.ts";
 try {
-  const code = await run();
+  const code = await run(argv[1]);
   if (code !== 42) console.error("FAILED_STEP:", code);
   process.exitCode = code === 42 ? 42 : 99;
 } catch (error) {
@@ -908,6 +1517,27 @@ test("stream coverage & sync pump parity fixture matches Node", async () => {
   )) as { run(): Promise<number> };
   assert.equal(await fixture.run(), 42);
 });
+
+// Node 24 diverges from current WHATWG Streams + WebIDL async_sequence and
+// ECMAScript AsyncFromSyncIteratorPrototype.return on two ReadableStream.from()
+// edge cases: it does not adopt promise-valued chunks from custom async
+// iterators, and its sync-iterator return() wrapper does not reject non-object
+// results. Node 26+ and Tint both enforce the spec behavior.
+const nodeMajor = Number(process.versions.node.split(".")[0]);
+const fromModes =
+  nodeMajor >= 26
+    ? ["from", "from-spec", "tee", "bytes", "bytes-tee"]
+    : ["from", "tee", "bytes", "bytes-tee"];
+
+for (const mode of fromModes) {
+  test("ReadableStream " + mode + " parity fixture matches Node", async () => {
+    const js = stripTypeScriptTypes(coverageFixtureSource);
+    const fixture = (await import(
+      "data:text/javascript," + encodeURIComponent(js)
+    )) as { run(mode: string): Promise<number> };
+    assert.equal(await fixture.run(mode), 42);
+  });
+}
 
 test("stream coverage & sync pump parity fixture runs natively under LLDB", () => {
   const binary = prepareHostedFixture(
@@ -942,8 +1572,12 @@ test("stream coverage & sync pump parity fixture runs natively under LLDB", () =
     },
   );
   runNativeSuiteCase(binary, [], {
-    cleanup: true,
     expectedStatus: 42,
     runs: 1,
   });
+  runNativeSuiteCase(binary, ["from"], { runs: 1 });
+  runNativeSuiteCase(binary, ["from-spec"], { runs: 1 });
+  runNativeSuiteCase(binary, ["tee"], { runs: 1 });
+  runNativeSuiteCase(binary, ["bytes"], { runs: 1 });
+  runNativeSuiteCase(binary, ["bytes-tee"], { cleanup: true, runs: 1 });
 });
