@@ -1,22 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
-import { after, test } from "node:test";
-import { prepareHostedFixture } from "./hosted-fixture.ts";
-import {
-  cleanupNativeBinary,
-  generalImportDispatcher,
-  nodeProcessModule,
-  parseFixtureModule,
-  runNativeSuiteCase,
-} from "./native-suite-runner.ts";
+import { test } from "node:test";
 import {
   m2p1NodeTestParentFinishedSource,
   m2p1NodeTestSource,
   runNodeCoreSuiteCase,
 } from "./node-core-suite.ts";
-
-const runtime = "packages/native-runtime/src/node/";
+import {
+  m2p1NodeTestCancellationTapSource,
+  m2p1NodeTestRootAfterFailsSource,
+} from "./node-test-tap-fixtures.ts";
 
 function runNodeScript(source: string) {
   const node = process.env.NODE26 ?? process.execPath;
@@ -322,66 +316,6 @@ function parseSummaryCounts(stdout: string): Record<string, number> {
   return counts;
 }
 
-const cancellationAndTapSource = `
-import assert from "node:assert/strict";
-import { test, describe, it, before } from "node:test";
-import { setTimeout } from "node:timers";
-
-test("pass-with-diag", (t) => {
-  t.diagnostic("single line");
-  t.diagnostic("line1\\nline2");
-});
-
-test("skip-with-reason", { skip: "not needed" }, () => {});
-
-test("todo-failing", { todo: "known issue" }, () => {
-  throw new Error("todo failure");
-});
-
-test("multiline-assert", () => {
-  assert.strictEqual("a\\nb", "a\\nc");
-});
-
-test("multiline-error", () => {
-  throw new Error("boom\\nnot ok 99 - fake\\n1..1\\nBail out! nope");
-});
-
-test("timeout-case", { timeout: 20 }, async () => {
-  await new Promise((resolve) => setTimeout(resolve, 200));
-});
-
-const controller = new AbortController();
-test("abort-case", { signal: controller.signal }, async () => {
-  setTimeout(() => controller.abort(), 10);
-  await new Promise((resolve) => setTimeout(resolve, 200));
-});
-
-describe("before-fails", () => {
-  before(() => {
-    throw new Error("before boom");
-  });
-  it("a", () => {});
-  describe("nested", () => {
-    it("b", () => {});
-  });
-});
-
-describe("describe-throws", () => {
-  it("first", () => {});
-  throw new Error("describe body boom");
-});
-`;
-
-const rootAfterFailsSource = `
-import { test, after } from "node:test";
-
-test("ok-before-root-after", () => {});
-
-after(() => {
-  throw new Error("root after boom\\nnot ok 99 - fake");
-});
-`;
-
 function runNodeTapScript(source: string) {
   const node = process.env.NODE26 ?? process.execPath;
   return spawnSync(
@@ -390,7 +324,7 @@ function runNodeTapScript(source: string) {
       "--input-type=module",
       "--test-reporter=tap",
       "-e",
-      stripTypeScriptTypes(source),
+      stripTypeScriptTypes(source) + "\nvoid run();",
     ],
     {
       encoding: "utf8",
@@ -400,63 +334,14 @@ function runNodeTapScript(source: string) {
   );
 }
 
-let tapFixtureBinary: string | undefined;
-
-function getTapFixtureBinary(): string {
-  if (tapFixtureBinary !== undefined) return tapFixtureBinary;
-  const cases = [
-    {
-      name: "cancellation-and-tap",
-      specifier: "./cancellation-and-tap.ts",
-      id: "fixture:cancellation-and-tap",
-      text: cancellationAndTapSource,
-    },
-    {
-      name: "root-after-fails",
-      specifier: "./root-after-fails.ts",
-      id: "fixture:root-after-fails",
-      text: rootAfterFailsSource,
-    },
-  ];
-  const caseModules = cases.map(({ id, text }) =>
-    parseFixtureModule(id, text, [
-      ["node:test", runtime + "test.ts"],
-      ["node:assert/strict", runtime + "assert-strict.ts"],
-      ["node:timers", runtime + "timers.ts"],
-    ]),
-  );
-  tapFixtureBinary = prepareHostedFixture(
-    generalImportDispatcher(cases),
-    "node-test-tap-reporting",
-    [
-      ["node:process", nodeProcessModule],
-      ...cases.map(({ specifier, id }): [string, string] => [specifier, id]),
-    ],
-    caseModules,
-    [],
-    [],
-    {
-      nodeEventLoop: true,
-      runtimeEntry: "initializeGenerationalRuntime",
-      managedBytes: 2147483648,
-      allocationCapacity: 16777216,
-    },
-  );
-  return tapFixtureBinary;
-}
-
-after(() => {
-  cleanupNativeBinary(tapFixtureBinary);
-});
-
 test("native node:test emits strict TAP 13 and matches Node cancellation/summary counts", () => {
-  const nodeResult = runNodeTapScript(cancellationAndTapSource);
+  const nodeResult = runNodeTapScript(m2p1NodeTestCancellationTapSource);
   assert.equal(nodeResult.status, 1, nodeResult.stdout + nodeResult.stderr);
   const expectedCounts = parseSummaryCounts(nodeResult.stdout);
 
-  const [nativeResult] = runNativeSuiteCase(
-    getTapFixtureBinary(),
-    ["cancellation-and-tap"],
+  const [nativeResult] = runNodeCoreSuiteCase(
+    "m2p1-node-test-cancellation-tap",
+    [],
     { runs: 1, expectedStatus: 1 },
   );
   assert.ok(nativeResult !== undefined);
@@ -557,13 +442,13 @@ test("native node:test emits strict TAP 13 and matches Node cancellation/summary
 });
 
 test("native failing root after hook reports error and still prints TAP plan and summary", () => {
-  const nodeResult = runNodeTapScript(rootAfterFailsSource);
+  const nodeResult = runNodeTapScript(m2p1NodeTestRootAfterFailsSource);
   assert.match(nodeResult.stdout, /root after boom/, nodeResult.stderr);
   const expectedCounts = parseSummaryCounts(nodeResult.stdout);
 
-  const [nativeResult] = runNativeSuiteCase(
-    getTapFixtureBinary(),
-    ["root-after-fails"],
+  const [nativeResult] = runNodeCoreSuiteCase(
+    "m2p1-node-test-root-after-fails",
+    [],
     { runs: 1, expectedStatus: 1 },
   );
   assert.ok(nativeResult !== undefined);
