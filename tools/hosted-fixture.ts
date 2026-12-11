@@ -48,6 +48,7 @@ import {
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
   createSourceModuleLoader,
+  type SourceLanguage,
   type SourceModuleText,
 } from "@tint/typescript/modules";
 import type { ModuleIR } from "@tint/ir/scalar";
@@ -823,6 +824,8 @@ function buildHostedFixture(
     /** Verification-only gap before the compiled program. The ordinary
      * allocator, runtime, program, startup and writers still run unchanged. */
     readonly programPaddingBytes?: number;
+    /** Source grammar for the entry fixture module (default: "typescript"). */
+    readonly language?: SourceLanguage;
   } = {
     managedBytes: 4194304,
     allocationCapacity: 65536,
@@ -857,13 +860,14 @@ function buildHostedFixture(
   let fallbackFunctions: readonly GeneralFallbackFunction[] | undefined;
   let fallbackClasses: readonly GeneralFallbackClass[] | undefined;
   const replaySources = options.replaySources;
-  const fixtureSource = "fixture";
+  const fixtureSource =
+    options.language === "javascript" ? "fixture.js" : "fixture";
   const original =
     replaySources === undefined
       ? (() => {
           const source = createSourceText(bytes, bytes.length);
           assert.ok(source.ok);
-          const parsed = parseModule(source.value);
+          const parsed = parseModule(source.value, options.language);
           assert.ok(parsed.ok, JSON.stringify(parsed));
           return {
             id: fixtureSource,
@@ -1107,8 +1111,8 @@ function buildHostedFixture(
           "spec-" + specCacheId,
         );
         return generalFallback === undefined
-          ? hitPath
-          : { path: hitPath, generalFallback };
+          ? { path: hitPath, cacheHit: true }
+          : { path: hitPath, generalFallback, cacheHit: true };
       }
       const directory = mkdtempSync(
         join(
@@ -1374,7 +1378,8 @@ function buildHostedFixture(
       ).ids;
       if (
         appIds.includes("packages/native-runtime/src/node/crypto-streams.ts") ||
-        appIds.includes("packages/native-runtime/src/node/zlib-public.ts")
+        appIds.includes("packages/native-runtime/src/node/zlib-public.ts") ||
+        appIds.includes("packages/native-runtime/src/node/net-host.ts")
       )
         usesBlockingJobs = true;
     }
@@ -1419,7 +1424,14 @@ function buildHostedFixture(
           const workspace = workspaceModuleLoader(roots, foreign.snapshot);
           const fixture = createSourceModuleLoader([
             ...replaySources,
-            { id: fixtureSource, text, dependencies: new Map(dependencies) },
+            {
+              id: fixtureSource,
+              text,
+              dependencies: new Map(dependencies),
+              ...(options.language === undefined
+                ? {}
+                : { language: options.language }),
+            },
           ]);
           const ids = [...workspace.ids, ...fixture.ids];
           assert.equal(

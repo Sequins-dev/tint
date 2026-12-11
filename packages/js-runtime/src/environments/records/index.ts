@@ -40,6 +40,24 @@ export interface BindingResult<Value> {
   readonly error: BindingError;
   readonly value: Value;
 }
+let pendingRuntimeErrorKind: string | undefined = undefined;
+let pendingRuntimeErrorMessage: string | undefined = undefined;
+/** Record a cold diagnostic message for the immediately following runtime error. */
+export function setPendingErrorMessage(message: string, kind?: string): void {
+  pendingRuntimeErrorKind = kind;
+  pendingRuntimeErrorMessage = message;
+}
+/** Consume and clear any pending cold diagnostic message matching `kind`. */
+export function takePendingErrorMessage(kind?: string): string | undefined {
+  const message = pendingRuntimeErrorMessage;
+  if (message === undefined) return undefined;
+  const recordedKind = pendingRuntimeErrorKind;
+  pendingRuntimeErrorKind = undefined;
+  pendingRuntimeErrorMessage = undefined;
+  if (kind !== undefined && recordedKind !== undefined && recordedKind !== kind)
+    return undefined;
+  return message;
+}
 export function createDeclarativeEnvironment<Value>(
   undefinedValue: Value,
 ): DeclarativeEnvironment<Value> {
@@ -232,19 +250,34 @@ export function setMutableBinding<Value>(
   value: Value,
   strict: boolean,
 ): BindingError {
-  if (record.importNames?.has(name)) return "type";
+  if (record.importNames?.has(name)) {
+    setPendingErrorMessage("Assignment to constant variable.", "type");
+    return "type";
+  }
   const binding = findBinding<Value>(record, name);
   if (binding === undefined) {
-    if (strict) return "reference";
+    if (strict) {
+      setPendingErrorMessage(name + " is not defined", "reference");
+      return "reference";
+    }
     createMutableBinding<Value>(record, name, true);
     initializeBinding<Value>(record, name, value);
     return "none";
   }
-  if (!binding.initialized) return "reference";
+  if (!binding.initialized) {
+    setPendingErrorMessage(
+      "Cannot access '" + name + "' before initialization",
+      "reference",
+    );
+    return "reference";
+  }
   if (binding.mutable) {
     const contract = record.contracts?.get(name);
     binding.value = contract === undefined ? value : contract(value);
-  } else if (strict || binding.strict) return "type";
+  } else if (strict || binding.strict) {
+    setPendingErrorMessage("Assignment to constant variable.", "type");
+    return "type";
+  }
   return "none";
 }
 /** Missing names are reported as reference errors; resolution normally checks HasBinding first. */
@@ -253,8 +286,17 @@ export function getBindingValue<Value>(
   name: string,
 ): BindingResult<Value> {
   const binding = findBinding<Value>(record, name);
-  if (binding === undefined || !binding.initialized)
+  if (binding === undefined) {
+    setPendingErrorMessage(name + " is not defined", "reference");
     return { error: "reference", value: record.undefinedValue };
+  }
+  if (!binding.initialized) {
+    setPendingErrorMessage(
+      "Cannot access '" + name + "' before initialization",
+      "reference",
+    );
+    return { error: "reference", value: record.undefinedValue };
+  }
   return { error: "none", value: binding.value };
 }
 export function deleteBinding<Value>(

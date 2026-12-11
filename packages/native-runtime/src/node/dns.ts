@@ -7,7 +7,10 @@ import {
   checkedRrtype,
   readTtlOption,
   lookupOptions,
-  resolveLookup,
+  emptyHostnameError,
+  findAddresses,
+  type Address,
+  type Service,
   checkedService,
   findService,
   getDefaultResultOrder,
@@ -19,6 +22,7 @@ import {
   WireResolver,
   defaultWireResolver,
 } from "./dns-core.ts";
+import { schedulingFunction } from "./scheduling.ts";
 import promises from "./dns-promises.ts";
 import { invalidArgument } from "./coded-errors.ts";
 
@@ -38,6 +42,27 @@ function callback(value: unknown): Callback {
     throw invalidArgument("callback", "a function", value);
   return (...args): unknown => value(...args);
 }
+type Completion<T> = (error: unknown, result: T) => void;
+/** Starts a resolver request so that a result produced before `start`
+ * returns (an IP literal, or resolution without a blocking pool) still
+ * arrives on a later tick, as Node's `process.nextTick` delivery does. */
+function resolveAsynchronously<T>(
+  start: (done: Completion<T>) => void,
+  complete: Completion<T>,
+): void {
+  let returned = false;
+  start((error, result) => {
+    if (returned) {
+      complete(error, result);
+      return;
+    }
+    const finish = (): void => complete(error, result);
+    const nextTick = schedulingFunction("nextTick");
+    if (typeof nextTick === "function") nextTick(finish);
+    else netTurn(finish);
+  });
+  returned = true;
+}
 export function lookup(
   hostname: string,
   options?: unknown,
@@ -47,41 +72,41 @@ export function lookup(
   const deliver = callback(typeof options === "function" ? options : done);
   const config = lookupOptions(
     typeof options === "function" ? undefined : options,
+    true,
   );
-  netTurn(() => {
-    let addresses;
-    try {
-      addresses = resolveLookup(host, config);
-    } catch (error) {
+  if (host === "") throw emptyHostnameError();
+  function complete(error: unknown, addresses: Address[]): void {
+    if (error !== null) {
       deliver(error);
       return;
     }
     if (config.all) deliver(null, addresses);
-    else
-      deliver(
-        null,
-        addresses[0]?.address ?? null,
-        addresses[0]?.family ?? (config.family === 6 ? 6 : 4),
-      );
-  });
+    else deliver(null, addresses[0]?.address, addresses[0]?.family);
+  }
+  resolveAsynchronously<Address[]>(
+    (resolved) =>
+      findAddresses(host, config.family, config.hints, config.order, resolved),
+    complete,
+  );
 }
 export function lookupService(
   address: string,
   port: number,
   done: Callback,
 ): void {
+  if (arguments.length !== 3)
+    throw Object.assign(new TypeError("Missing address, port or callback"), {
+      code: "ERR_MISSING_ARGS",
+    });
   const number = checkedService(address, port);
   const deliver = callback(done);
-  netTurn(() => {
-    let result;
-    try {
-      result = findService(address, number);
-    } catch (error) {
-      deliver(error);
-      return;
-    }
-    deliver(null, result.hostname, result.service);
-  });
+  resolveAsynchronously<Service>(
+    (resolved) => findService(address, number, true, resolved),
+    (error, result) => {
+      if (error !== null) deliver(error);
+      else deliver(null, result.hostname, result.service);
+    },
+  );
 }
 function wire(operation: string, host: string, done: unknown): void {
   const name = checkedWireHostname(host);
@@ -107,6 +132,14 @@ function resolveWith(
     wireResolver.queryAddress("queryAAAA", name, false, deliver);
     return;
   }
+  if (type === "TXT") {
+    wireResolver.queryTxt(name, deliver);
+    return;
+  }
+  if (type === "MX") {
+    wireResolver.queryMx(name, deliver);
+    return;
+  }
   netTurn(() => {
     deliver(wireUnavailable("query" + type, name));
   });
@@ -123,6 +156,24 @@ function resolveAddressWith(
   const deliver = callback(hasCallback ? options : done);
   const ttl = hasCallback ? false : readTtlOption(options);
   wireResolver.queryAddress(operation, name, ttl, deliver);
+}
+function resolveTxtWith(
+  wireResolver: WireResolver,
+  host: string,
+  done: unknown,
+): void {
+  const name = checkedWireHostname(host);
+  const deliver = callback(done);
+  wireResolver.queryTxt(name, deliver);
+}
+function resolveMxWith(
+  wireResolver: WireResolver,
+  host: string,
+  done: unknown,
+): void {
+  const name = checkedWireHostname(host);
+  const deliver = callback(done);
+  wireResolver.queryMx(name, deliver);
 }
 export class Resolver {
   readonly #wire: WireResolver;
@@ -157,7 +208,7 @@ export class Resolver {
     resolveCname(host, done);
   }
   resolveMx(host: string, done: Callback): void {
-    resolveMx(host, done);
+    resolveMxWith(this.#wire, host, done);
   }
   resolveNaptr(host: string, done: Callback): void {
     resolveNaptr(host, done);
@@ -175,7 +226,7 @@ export class Resolver {
     resolveSrv(host, done);
   }
   resolveTxt(host: string, done: Callback): void {
-    resolveTxt(host, done);
+    resolveTxtWith(this.#wire, host, done);
   }
   resolveTlsa(host: string, done: Callback): void {
     resolveTlsa(host, done);
@@ -214,7 +265,7 @@ export function resolveCname(host: string, done: Callback): void {
   wire("queryCNAME", host, done);
 }
 export function resolveMx(host: string, done: Callback): void {
-  wire("queryMX", host, done);
+  resolveMxWith(defaultWireResolver, host, done);
 }
 export function resolveNaptr(host: string, done: Callback): void {
   wire("queryNAPTR", host, done);
@@ -232,7 +283,7 @@ export function resolveSrv(host: string, done: Callback): void {
   wire("querySRV", host, done);
 }
 export function resolveTxt(host: string, done: Callback): void {
-  wire("queryTXT", host, done);
+  resolveTxtWith(defaultWireResolver, host, done);
 }
 export function resolveTlsa(host: string, done: Callback): void {
   wire("queryTLSA", host, done);

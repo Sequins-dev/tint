@@ -267,6 +267,25 @@ function createFakeHost() {
       return () => {};
     },
     loop: {
+      retain(): EventLoopHandle {
+        let refed = true;
+        const handle: EventLoopHandle = {
+          kind: "handle",
+          ref: () => {
+            refed = true;
+            return handle;
+          },
+          unref: () => {
+            refed = false;
+            return handle;
+          },
+          hasRef: () => refed,
+          close: () => {
+            refed = false;
+          },
+        };
+        return handle;
+      },
       enqueueIO(task: () => void): void {
         ioQueue.push(task);
       },
@@ -375,6 +394,10 @@ test("NativeMessagePort guards owned on allocate, release, watch, take, transfer
     () => false,
   );
   const pair = ports.create();
+  // Local channels allocate no OS pages or fds until materialized.
+  assert.equal(host.regions.size, 0);
+  assert.equal(host.openFds.size, 0);
+  assert.ok(pair.first.inspect() !== undefined);
   assert.equal(host.regions.size, 3);
   assert.equal(host.openFds.size, 4);
 
@@ -547,6 +570,7 @@ test("worker-messages send() on closed port serializes on local scratch, detache
       byteStorageData(o.ensureExoticSlots(bufObj).internalArrayBufferData!),
       undefined,
     );
+    ports.close();
     assert.equal(host.regions.size, 0, "no leaked shared regions");
     assert.equal(host.openFds.size, 0, "no leaked fds");
   }
@@ -685,6 +709,288 @@ test("node/worker-threads guards closed MessagePort and exited Worker on JS and 
   assert.equal(gets, 0, "postMessage on exited Worker is an immediate no-op");
   callMethod(worker, "ref");
   callMethod(worker, "unref");
+
+  module.close();
+  assert.equal(host.regions.size, 0);
+  assert.equal(host.openFds.size, 0);
+});
+
+test("lazy local channels use zero fds, auto-close unwatched peers, prune registries, and reclaim abandoned ports on GC", () => {
+  const host = createFakeHost();
+  const { realm, hooks } = createRealmAndHooks();
+  const { backing } = createFakeBacking();
+
+  // Deterministic fake WeakStorageService so we can simulate GC clearing weak slots.
+  interface FakeCell {
+    key: unknown;
+    value: unknown;
+    ephemeron: boolean;
+    cleared: boolean;
+  }
+  const allCells: FakeCell[] = [];
+  const deadKeys = new Set<unknown>();
+  const weakStorage: objects.WeakStorageService = {
+    create(key, value, ephemeron) {
+      const cell: FakeCell = { key, value, ephemeron, cleared: false };
+      allCells.push(cell);
+      return cell;
+    },
+    key(cell) {
+      const c = cell as FakeCell;
+      if (c.cleared || deadKeys.has(c.key)) return undefined;
+      return c.key;
+    },
+    value(cell) {
+      const c = cell as FakeCell;
+      if (c.cleared || deadKeys.has(c.key)) return undefined;
+      return c.value;
+    },
+    setValue(cell, value) {
+      const c = cell as FakeCell;
+      if (!c.cleared) c.value = value;
+    },
+    clear(cell) {
+      const c = cell as FakeCell;
+      c.cleared = true;
+      c.key = undefined;
+      c.value = undefined;
+    },
+  };
+  realm.agent.weakStorage = weakStorage;
+
+  let launchedParentGrant:
+    import("../src/worker-ports.ts").NativeMessagePortGrant | undefined;
+  let triggerWorkerExit: ((code: number) => void) | undefined;
+
+  const module = createNodeWorkerThreads({
+    threadId: 0,
+    control: undefined,
+    realm,
+    memory: host.memory,
+    parking: host.parking,
+    threads: host.threads,
+    reactor: host.reactor,
+    shared: undefined,
+    packets: host.packets,
+    prepare() {
+      return {
+        resourceLimits: {
+          maxYoungGenerationSizeMb: undefined,
+          maxOldGenerationSizeMb: undefined,
+          codeRangeSizeMb: undefined,
+          stackSizeMb: undefined,
+        },
+        launch(request) {
+          launchedParentGrant = request.parentPort;
+          triggerWorkerExit = (code: number) => request.onExit(code);
+          return {
+            threadId: 9,
+            ref() {},
+            unref() {},
+            hasRef() {
+              return true;
+            },
+            requestStop() {},
+          };
+        },
+      };
+    },
+  });
+
+  function callMethod(
+    receiver: ObjectValue,
+    name: string,
+    args: readonly unknown[] = [],
+  ): unknown {
+    const fn = o.getProperty(receiver, name, receiver, hooks);
+    const result = o.callObjectValue(fn, receiver, args, realm.objectPrototype);
+    assert.equal(result.error, "none", `unexpected throw in ${name}`);
+    return result.value;
+  }
+
+  function newChannel(): { port1: ObjectValue; port2: ObjectValue } {
+    const constructed = o.constructObject(
+      module.MessageChannel,
+      [],
+      { value: module.MessageChannel, object: module.MessageChannel },
+      undefined,
+    );
+    assert.equal(constructed.error, "none");
+    const ch = constructed.value as ObjectValue;
+    return {
+      port1: o.getProperty(ch, "port1", ch, hooks) as ObjectValue,
+      port2: o.getProperty(ch, "port2", ch, hooks) as ObjectValue,
+    };
+  }
+
+  // 1. 100 unclosed local channels allocate 0 fds and 0 regions.
+  const openChannels: { port1: ObjectValue; port2: ObjectValue }[] = [];
+  for (let i = 0; i < 100; i++) openChannels.push(newChannel());
+  assert.equal(host.openFds.size, 0, "100 unclosed local channels use 0 fds");
+  assert.equal(
+    host.regions.size,
+    0,
+    "100 unclosed local channels map 0 regions",
+  );
+  assert.equal(module.debugCounts().liveEndpoints, 200);
+
+  // 2. Closing only port1 of each auto-closes unwatched port2 on close phase.
+  for (const ch of openChannels) {
+    callMethod(ch.port1, "close");
+    deadKeys.add(ch.port1);
+    deadKeys.add(ch.port2);
+  }
+  host.drainTasks();
+  assert.equal(host.openFds.size, 0);
+  assert.equal(
+    module.debugCounts().liveEndpoints,
+    0,
+    "closing port1 auto-closes unwatched port2",
+  );
+
+  // 3. Closing both ends in a loop prunes registries and leaves 0 live endpoints.
+  for (let i = 0; i < 200; i++) {
+    const { port1, port2 } = newChannel();
+    const listener = o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      () => undefined,
+      realm.executionContext,
+    );
+    callMethod(port1, "on", ["message", listener]);
+    callMethod(port1, "close");
+    callMethod(port2, "close");
+    deadKeys.add(port1);
+    deadKeys.add(port2);
+  }
+  host.drainTasks();
+  assert.equal(module.debugCounts().liveEndpoints, 0);
+  assert.equal(module.debugCounts().trackedPorts, 0);
+  assert.equal(host.openFds.size, 0);
+
+  // 4. Abandoned unclosed port is reclaimed on GC and notifies surviving peer.
+  {
+    const { port1, port2 } = newChannel();
+    let peerClosed = false;
+    const onClose = o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      () => {
+        peerClosed = true;
+        return undefined;
+      },
+      realm.executionContext,
+    );
+    callMethod(port2, "on", ["close", onClose]);
+    assert.equal(module.debugCounts().liveEndpoints, 2);
+    // Simulate GC collecting port1 (unwatched, unreachable).
+    deadKeys.add(port1);
+    // debugCounts() triggers reapAbandonedPorts(); drainTasks() runs peer close.
+    assert.equal(module.debugCounts().liveEndpoints, 1);
+    host.drainTasks();
+    assert.equal(peerClosed, true, "surviving peer receives close on GC");
+    assert.equal(module.debugCounts().liveEndpoints, 0);
+  }
+
+  // 5. Materialized cross-thread channel releases all 4 fds & 3 regions when
+  //    ONLY the remote end closes (unwatched local peer auto-closes).
+  {
+    const workerCtor = o.constructObject(
+      module.Worker,
+      ["./fake-worker.mjs"],
+      { value: module.Worker, object: module.Worker },
+      undefined,
+    );
+    assert.equal(workerCtor.error, "none");
+    const worker = workerCtor.value as ObjectValue;
+    assert.ok(launchedParentGrant !== undefined);
+    assert.ok(triggerWorkerExit !== undefined);
+    assert.equal(module.debugCounts().liveWorkers, 1);
+
+    // Transfer port2 of a new channel (with a pre-queued message) to the worker.
+    const { port1, port2 } = newChannel();
+    const transferArr = o.createArrayFromList(
+      [port2],
+      0,
+      realm.arrayPrototype,
+      realm,
+      hooks,
+    );
+    callMethod(worker, "postMessage", [port2, transferArr]);
+    // port1 is unwatched! Now adopt the worker's parentPort + transferred port2
+    // and close them both from the child side without touching port1.
+    const childPorts = createNativeMessagePorts(
+      host.memory,
+      host.parking,
+      host.threads,
+      host.reactor,
+      (entry) => {
+        // Discard any transferred port grants in the discarded packet.
+        childMessages.discard(entry);
+      },
+      () => false,
+    );
+    const childMessages = createNativeWorkerMessages({
+      realm,
+      shared: undefined,
+      backing,
+      ports: childPorts,
+      packets: host.packets,
+      portForObject: () => undefined,
+      objectForPort: () => {
+        throw new Error("unexpected objectForPort");
+      },
+    });
+    const childParent = childPorts.adopt(launchedParentGrant);
+    // Drain boot message + transferred port message by closing childParent (which
+    // discards the queued transferred-port grant, closing port2's side!).
+    childParent.close();
+    host.drainTasks();
+    triggerWorkerExit(0);
+    host.drainTasks();
+    // Both the worker AND port1 (unwatched peer of discarded port2) must be closed!
+    assert.equal(
+      host.openFds.size,
+      0,
+      "closing remote end releases all 4 fds of materialized channel",
+    );
+    assert.equal(host.regions.size, 0, "all shared regions unmapped");
+    assert.equal(module.debugCounts().liveWorkers, 0);
+    assert.equal(module.debugCounts().liveEndpoints, 0);
+    deadKeys.add(worker);
+    deadKeys.add(port1);
+    deadKeys.add(port2);
+    assert.equal(module.debugCounts().trackedWorkers, 0);
+    childPorts.close();
+  }
+
+  // 6. port1.postMessage + port1.close() -> receiveMessageOnPort(port2) delivers
+  //    queued message, then returns undefined and auto-closes port2.
+  {
+    const { port1, port2 } = newChannel();
+    callMethod(port1, "postMessage", [123]);
+    callMethod(port1, "close");
+    host.drainTasks();
+    const first = o.callObjectValue(
+      module.receiveMessageOnPort,
+      undefined,
+      [port2],
+      realm.objectPrototype,
+    );
+    assert.equal(first.error, "none");
+    assert.equal(
+      o.getProperty(first.value as ObjectValue, "message", first.value, hooks),
+      123,
+    );
+    const second = o.callObjectValue(
+      module.receiveMessageOnPort,
+      undefined,
+      [port2],
+      realm.objectPrototype,
+    );
+    assert.equal(second.error, "none");
+    assert.equal(second.value, undefined);
+    host.drainTasks();
+    assert.equal(module.debugCounts().liveEndpoints, 0);
+  }
 
   module.close();
   assert.equal(host.regions.size, 0);

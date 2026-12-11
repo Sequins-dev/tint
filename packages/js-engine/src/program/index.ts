@@ -219,7 +219,7 @@ export interface GeneralLoweringOptions {
     readonly jobs: string;
   };
   /** Set false to disable auto-enabling the blocking helper pool for
-   * source-backed node:crypto / node:zlib when threaded startup is disabled. */
+   * source-backed node:crypto, node:zlib and DNS when threaded startup is disabled. */
   readonly blockingPool?: boolean;
   /** A JIT-enabled embedding supplies the managed Script service. */
   readonly nodeVm?: {
@@ -1331,16 +1331,21 @@ function lowerGeneralProgram(
       source !== undefined &&
       source.id === "packages/native-runtime/src/node/zlib-public.ts",
   );
+  const dnsModule = "packages/native-runtime/src/node/net-host.ts";
+  const blockingModule = "packages/native-runtime/src/node/crypto-host.ts";
+  // The resolver host is usually typed, so a general importer sees it only
+  // as a boundary.
+  const usesDns =
+    request.modules.some((source) => source?.id === dnsModule) ||
+    request.boundaries.some((source) => source?.id === dnsModule);
   const blockingJobs =
     crypto !== undefined ||
     (eventLoop !== undefined &&
       options.blockingPool !== false &&
-      (usesCryptoStreams || usesZlibPublic))
+      (usesCryptoStreams || usesZlibPublic || usesDns))
       ? {
-          jobs:
-            crypto !== undefined
-              ? crypto.jobs
-              : "packages/native-runtime/src/node/crypto-host.ts",
+          jobs: crypto !== undefined ? crypto.jobs : blockingModule,
+          dns: usesDns,
           compression: usesZlibPublic,
           cipherCleanup: usesCryptoStreams,
           digestCleanup: crypto !== undefined || usesCryptoStreams,
@@ -1404,6 +1409,7 @@ function lowerGeneralProgram(
   if (crypto !== undefined) hostDependencies.set("node-crypto", crypto.module);
   if (blockingJobs !== undefined) {
     hostDependencies.set("node-crypto-jobs", blockingJobs.jobs);
+    if (blockingJobs.dns) hostDependencies.set("node-dns-jobs", dnsModule);
     if (blockingJobs.compression)
       hostDependencies.set(
         "node-compression-jobs",
@@ -2250,6 +2256,7 @@ function generalHostSource(
   blockingJobs?: {
     readonly jobs: string;
     readonly compression: boolean;
+    readonly dns: boolean;
     readonly cipherCleanup: boolean;
     readonly digestCleanup: boolean;
   },
@@ -2387,9 +2394,11 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
       : `workerHost?.checkpointAtomicWaits();do{${drainJobs}}while((workerHost?.checkpointAtomicWaits()??0)>0);`;
   const hasJobs = blockingJobs !== undefined;
   const helperCall =
-    blockingJobs !== undefined && blockingJobs.compression
-      ? "runCryptoBlockingHelper(argument,signalReactor,performCompressionJob)"
-      : "runCryptoBlockingHelper(argument,signalReactor)";
+    "runCryptoBlockingHelper(argument,signalReactor," +
+    (blockingJobs?.compression === true
+      ? "performCompressionJob"
+      : "undefined") +
+    (blockingJobs?.dns === true ? ",performDnsJob)" : ")");
   const eventSetup = nodeEventLoop
     ? `${workers === undefined ? "" : "let workerHost:NodeWorkerSession|undefined=undefined;const noopWake=():void=>{};"}
  ${!hasJobs ? "" : "let cryptoJobs:CryptoJobs|undefined=undefined;"}
@@ -2414,7 +2423,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
  }
  try {
   installNodeEventLoopGlobals(events.loop,object,realm,hooks,events);
-  ${!hasJobs ? "" : "cryptoJobs=createCryptoJobHost(events);"}
+  ${!hasJobs ? "" : "cryptoJobs=createCryptoJobHost(events);" + (blockingJobs?.dns === true ? "enableLookupJobs();" : "")}
   ${workerRegistry}`
     : `function drainAll():boolean{
   for(;;){
@@ -2464,6 +2473,9 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     (!hasJobs
       ? ""
       : `import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-crypto-jobs";\n`) +
+    (blockingJobs?.dns === true
+      ? `import {enableLookupJobs,performDnsJob} from "node-dns-jobs";\n`
+      : "") +
     (blockingJobs !== undefined && blockingJobs.compression
       ? `import {performCompressionJob} from "node-compression-jobs";\n`
       : "") +

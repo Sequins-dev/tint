@@ -282,7 +282,9 @@ test("class contract extraction resolves inherited accessors, statics, and param
 
 test("class contract extraction rejects unavailable inference and inheritance explicitly", () => {
   for (const [source, pattern] of [
-    ["class C{x=1;}", /field.*annotation/],
+    ["class C{x;}", /field initializer.*inferred representation/],
+    ["class C{x=[1];}", /field initializer.*inferred representation/],
+    ["class C{#x=make();}", /field initializer.*inferred representation/],
     ["class C{m(){return 1;}}", /return.*annotation/],
     ["class C extends Base{}", /extend a non-generic typed class/],
     [

@@ -154,8 +154,10 @@ export class Bridge implements BridgeContext {
   private readonly consoleHistory: ConsoleEntry[] = [];
   private readonly lineBuffers = new Map<string, string>();
   private lastThreadId: number | undefined;
+  private pendingStop: DapStoppedEvent | undefined;
   private readonly pendingStops: DapStoppedEvent[] = [];
   private internalDepth = 0;
+  private exitTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly internalWaiters: ((
     event: DapStoppedEvent | "exited",
   ) => void)[] = [];
@@ -176,6 +178,7 @@ export class Bridge implements BridgeContext {
       plugin.attach?.(this);
     }
     this.backend.dap.on("event", (event: DapEvent) => this.onDapEvent(event));
+    this.backend.dap.on("exit", () => void this.onExited());
     this.ready = this.start();
   }
 
@@ -193,13 +196,22 @@ export class Bridge implements BridgeContext {
   }
   async programEntered(timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs,
-      entered = this.backend.entered?.bind(this.backend);
+      entered = this.backend.entered?.bind(this.backend),
+      inspect = this.backend.inspectableStop;
     while (this.entryWatched && entered !== undefined) {
       if (this.targetState === "exited")
         throw new CdpError(-32000, "the process exited");
       if (this.targetState !== "starting" && (await entered())) {
-        this.entryWatched = false;
-        return;
+        // Wait for LLDB to finish auto-continuing from the one-shot entry
+        // breakpoint before handing the running target to callers.
+        if (
+          this.targetState !== "running" ||
+          inspect === undefined ||
+          !(await inspect().catch(() => false))
+        ) {
+          this.entryWatched = false;
+          return;
+        }
       }
       if (Date.now() > deadline)
         throw new CdpError(
@@ -472,6 +484,10 @@ export class Bridge implements BridgeContext {
       case "exited":
         this.exitCode =
           typeof body.exitCode === "number" ? body.exitCode : undefined;
+        // lldb-dap normally follows `exited` with `terminated` immediately;
+        // fall back if `terminated` is never delivered.
+        this.exitTimer ??= setTimeout(() => void this.onExited(), 1000);
+        this.exitTimer.unref();
         break;
       case "terminated":
         void this.onExited();
@@ -514,12 +530,15 @@ export class Bridge implements BridgeContext {
       return;
     }
     this.targetState = "paused";
+    this.pendingStop = stopped;
     void this.exclusive(async () => {
+      if (this.pendingStop !== stopped) return;
+      this.pendingStop = undefined;
+      if (!this.isLive()) return;
       if (await this.handleStop(stopped, true)) {
-        this.targetState = "running";
-        await this.backend.dap.request("continue", {
-          threadId: stopped.threadId ?? (await this.threadId()),
-        });
+        await this.resumeInternally(
+          stopped.threadId ?? (await this.threadId()),
+        );
         return;
       }
       await this.presentPause(stopped);
@@ -582,16 +601,23 @@ export class Bridge implements BridgeContext {
   }
 
   private onResumed(): void {
+    const wasUserPaused = this.pause !== undefined;
     this.targetState = "running";
     this.pause = undefined;
-    void this.emit("Debugger.resumed", {});
+    this.pendingStop = undefined;
+    if (wasUserPaused) void this.emit("Debugger.resumed", {});
   }
 
   private async onExited(): Promise<void> {
+    if (this.exitTimer !== undefined) {
+      clearTimeout(this.exitTimer);
+      this.exitTimer = undefined;
+    }
     if (this.targetState === "exited") return;
     const wasPaused = this.pause !== undefined;
     this.targetState = "exited";
     this.pause = undefined;
+    this.pendingStop = undefined;
     for (const waiter of this.internalWaiters.splice(0)) waiter("exited");
     for (const [category] of this.lineBuffers) this.flushLine(category, true);
     if (wasPaused) await this.emit("Debugger.resumed", {});
@@ -690,28 +716,73 @@ export class Bridge implements BridgeContext {
     return first;
   }
 
-  /** The next stop during an internal operation: a queued one, or the
-   * next to arrive within `timeoutMs`. */
-  private nextInternalStop(
-    timeoutMs: number,
-    what: string,
-  ): Promise<DapStoppedEvent> {
+  /** Registers a waiter for the next internal stop; `arm` starts its timeout
+   * after the triggering request has been sent/acknowledged. */
+  private beginInternalStop(): {
+    promise: Promise<DapStoppedEvent>;
+    arm: (timeoutMs: number, what: string) => void;
+    cancel: () => void;
+  } {
     const queued = this.pendingStops.shift();
-    if (queued !== undefined) return Promise.resolve(queued);
-    return new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => {
-        const index = this.internalWaiters.indexOf(waiter);
-        if (index >= 0) this.internalWaiters.splice(index, 1);
-        reject(new StopTimeout(what, timeoutMs));
-      }, timeoutMs);
-      const waiter = (event: DapStoppedEvent | "exited"): void => {
+    if (queued !== undefined)
+      return {
+        promise: Promise.resolve(queued),
+        arm: () => {},
+        cancel: () => {},
+      };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    let waiter!: (event: DapStoppedEvent | "exited") => void;
+    let rejectStop!: (error: Error) => void;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
         clearTimeout(timer);
+        timer = undefined;
+      }
+      const index = this.internalWaiters.indexOf(waiter);
+      if (index >= 0) this.internalWaiters.splice(index, 1);
+    };
+    const promise = new Promise<DapStoppedEvent>((resolvePromise, reject) => {
+      rejectStop = reject;
+      waiter = (event: DapStoppedEvent | "exited"): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         if (event === "exited")
           reject(new CdpError(-32000, "the process exited"));
         else resolvePromise(event);
       };
       this.internalWaiters.push(waiter);
     });
+    return {
+      promise,
+      arm: (timeoutMs: number, what: string): void => {
+        if (settled) return;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectStop(new StopTimeout(what, timeoutMs));
+        }, timeoutMs);
+      },
+      cancel: (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+      },
+    };
+  }
+
+  /** The next stop during an internal operation: a queued one, or the
+   * next to arrive within `timeoutMs`. */
+  private nextInternalStop(
+    timeoutMs: number,
+    what: string,
+  ): Promise<DapStoppedEvent> {
+    const stop = this.beginInternalStop();
+    stop.arm(timeoutMs, what);
+    return stop.promise;
   }
 
   /** Stops the running process for an internal operation. A pause sent
@@ -737,8 +808,8 @@ export class Bridge implements BridgeContext {
         this.targetState = "running";
         stopped = queued;
       }
-      const stop = this.nextInternalStop(1000, "pause");
-      stop.catch(() => {});
+      const stop = this.beginInternalStop();
+      stop.promise.catch(() => {});
       const lastError = await this.backend.dap
         .request(
           "pause",
@@ -749,8 +820,9 @@ export class Bridge implements BridgeContext {
           () => "",
           (error: unknown) => String(error),
         );
+      stop.arm(1000, "pause");
       try {
-        stopped = await stop;
+        stopped = await stop.promise;
       } catch (error) {
         if (!(error instanceof StopTimeout)) throw error;
         // A notified stop can become readable without another notification,
@@ -764,6 +836,8 @@ export class Bridge implements BridgeContext {
           this.targetState = "paused";
           return { reason: "pause", threadId };
         }
+      } finally {
+        stop.cancel();
       }
       if (
         stopped !== undefined &&
@@ -788,26 +862,129 @@ export class Bridge implements BridgeContext {
     }
   }
 
-  private async resumeInternally(threadId: number): Promise<void> {
+  private async waitForInspectableStop(
+    verify: (() => Promise<boolean>) | undefined,
+    deadline: number,
+  ): Promise<void> {
+    if (verify === undefined) return;
+    while (this.isLive()) {
+      if (await verify().catch(() => false)) return;
+      if (!this.isLive()) return;
+      if (Date.now() >= deadline)
+        throw new CdpError(
+          -32000,
+          "the debugger could not inspect the stop within the timeout",
+        );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  /** Sends DAP `continue` and resolves as soon as either the `continue`
+   * response confirms the resume, or a DAP `continued` event confirms it
+   * and the inferior is no longer held at an inspectable stop. */
+  private requestContinue(threadId: number, timeoutMs: number): Promise<void> {
     const dap = this.backend.dap;
+    const inspect = this.backend.inspectableStop;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let sawStop = false;
+      let verifyTimer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = (): void => {
+        if (verifyTimer !== undefined) {
+          clearTimeout(verifyTimer);
+          verifyTimer = undefined;
+        }
+        dap.off("event:continued", onContinued);
+        dap.off("event:stopped", onStopped);
+        dap.off("exit", onExit);
+      };
+      const finish = (error?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error === undefined) resolve();
+        else reject(error);
+      };
+      const onStopped = (): void => {
+        sawStop = true;
+        if (verifyTimer !== undefined) finish();
+      };
+      const onContinued = (): void => {
+        if (settled) return;
+        if (!this.isLive() || sawStop || inspect === undefined) {
+          finish();
+          return;
+        }
+        // Defer the inspectable-stop check briefly so a normal `continue`
+        // response settles first with no extra DAP round trip, while a stale
+        // `continued` event cannot mask a failed `continue` that leaves the
+        // inferior stopped.
+        if (verifyTimer !== undefined) clearTimeout(verifyTimer);
+        verifyTimer = setTimeout(() => {
+          verifyTimer = undefined;
+          if (settled) return;
+          if (!this.isLive() || sawStop) {
+            finish();
+            return;
+          }
+          void inspect().then(
+            (stillStopped) => {
+              if (!stillStopped || !this.isLive() || sawStop) finish();
+            },
+            () => {
+              if (!this.isLive() || sawStop) finish();
+            },
+          );
+        }, 50);
+        verifyTimer.unref();
+      };
+      const onExit = (): void => finish();
+      dap.on("event:continued", onContinued);
+      dap.on("event:stopped", onStopped);
+      dap.on("exit", onExit);
+      dap.request("continue", { threadId }, timeoutMs).then(
+        () => finish(),
+        (error: unknown) => finish(error),
+      );
+    });
+  }
+
+  private async resumeInternally(threadId: number): Promise<boolean> {
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (!this.isLive()) return;
+      if (!this.isLive()) return true;
       this.pendingStops.length = 0;
+      this.pendingStop = undefined;
       this.targetState = "running";
       try {
-        await dap.request("continue", { threadId }, 10000);
-        return;
+        // LLDB's own Process::Resume() timeout is 10 s; wait longer so
+        // lldb-dap can return its error cleanly instead of abandoning an
+        // in-flight request, and accept a DAP `continued` event as proof
+        // that the inferior resumed even if the response is delayed.
+        await this.requestContinue(threadId, 15000);
+        return true;
       } catch (error) {
         lastError = error;
-        if (!this.isLive()) return;
+        if (!this.isLive()) return true;
+        if (this.pendingStop !== undefined) {
+          this.log("resume: " + String(error));
+          return true;
+        }
         const inspect = this.backend.inspectableStop;
-        const stillStopped =
-          inspect === undefined ? true : await inspect().catch(() => false);
-        if (!this.isLive()) return;
+        let stillStopped = true;
+        if (inspect !== undefined) {
+          try {
+            stillStopped = await inspect();
+          } catch (inspectError) {
+            if (!this.isLive()) return true;
+            this.log("resume inspect: " + String(inspectError));
+            stillStopped = true;
+          }
+        }
+        if (!this.isLive()) return true;
         if (!stillStopped) {
           this.log("resume: " + String(error));
-          return;
+          return true;
         }
         if (attempt < 2)
           await new Promise((resolve) => setTimeout(resolve, 100));
@@ -816,7 +993,9 @@ export class Bridge implements BridgeContext {
     if (this.isLive()) {
       this.log("resume: " + String(lastError));
       this.targetState = "paused";
+      return false;
     }
+    return true;
   }
 
   internal<T>(
@@ -828,20 +1007,29 @@ export class Bridge implements BridgeContext {
       const dap = this.backend.dap;
       const userPause = this.pause;
       const threadId = await this.threadId();
+      const verify = verifyStop ?? this.backend.inspectableStop;
       let interrupted: DapStoppedEvent | undefined;
       this.internalDepth++;
       try {
+        const pending = this.pendingStop;
+        this.pendingStop = undefined;
         if (
           this.targetState === "running" ||
-          (verifyStop !== undefined && !(await verifyStop()))
+          (verify !== undefined && !(await verify()))
         ) {
           // A stop a handler wants (a sampling stop) is recorded; the
           // process stays stopped for the operation.
           this.requireLive();
           this.targetState = "running";
-          if (verifyStop !== undefined) this.pendingStops.length = 0;
-          const stopped = await this.pauseInternally(threadId, verifyStop);
+          if (verify !== undefined) this.pendingStops.length = 0;
+          const stopped = await this.pauseInternally(threadId, verify);
           await this.handleStop(stopped, false);
+        } else if (pending !== undefined) {
+          // An external stop arrived while another exclusive task was
+          // finishing and was queued behind this internal operation.
+          // Handle it now before `body` changes stop-handler state (e.g.
+          // stopSampling), and preserve it as a user pause if unhandled.
+          if (!(await this.handleStop(pending, false))) interrupted = pending;
         }
         const operation: InternalOperation = {
           threadId,
@@ -862,6 +1050,7 @@ export class Bridge implements BridgeContext {
                 this.targetState = "running";
                 await dap.request("continue", { threadId });
                 const stopped = await stop;
+                await this.waitForInspectableStop(verify, deadline);
                 if (
                   (stopped.hitBreakpointIds ?? []).some((id) =>
                     ids.includes(id),
@@ -875,7 +1064,7 @@ export class Bridge implements BridgeContext {
               }
             } catch (error) {
               if (!(error instanceof StopTimeout)) throw error;
-              await this.pauseInternally(threadId);
+              await this.pauseInternally(threadId, verify);
               throw new CdpError(
                 -32000,
                 "no safepoint was reached within " +
@@ -891,16 +1080,40 @@ export class Bridge implements BridgeContext {
           if (error instanceof UserStopError) interrupted = error.stopped;
           throw error;
         } finally {
-          if (this.functionBreakpointNames.length > 0 && this.isLive())
-            await operation.setFunctionBreakpoints([]).catch(() => []);
+          if (this.functionBreakpointNames.length > 0 && this.isLive()) {
+            this.functionBreakpointNames = [];
+            await this.syncFunctionBreakpoints([]).catch(
+              async (error: unknown) => {
+                if (!this.isLive()) return [];
+                this.log("clear function breakpoints: " + String(error));
+                return this.syncFunctionBreakpoints([]).catch(
+                  (retryError: unknown) => {
+                    if (this.isLive())
+                      this.log(
+                        "clear function breakpoints retry: " +
+                          String(retryError),
+                      );
+                    return [];
+                  },
+                );
+              },
+            );
+          }
         }
       } finally {
-        this.internalDepth--;
         if (this.isLive()) {
-          if (interrupted !== undefined) await this.presentPause(interrupted);
-          else if (userPause !== undefined)
+          if (interrupted !== undefined) {
+            await this.presentPause(interrupted);
+            this.internalDepth--;
+          } else if (userPause !== undefined) {
             await this.presentPause(userPause.stopped, true);
-          else await this.resumeInternally(threadId);
+            this.internalDepth--;
+          } else {
+            this.internalDepth--;
+            await this.resumeInternally(threadId);
+          }
+        } else {
+          this.internalDepth--;
         }
       }
     });
@@ -1047,16 +1260,41 @@ export class Bridge implements BridgeContext {
   ): Promise<void> {
     await this.exclusive(async () => {
       this.requireLive();
-      if (this.pause === undefined) {
-        if (command === "continue") return;
-        throw new CdpError(-32000, "Can only perform operation while paused.");
+      if (command === "continue") {
+        if (this.pause === undefined) {
+          // A late DAP `continued` event can clear `this.pause` while the
+          // adapter still holds the inferior stopped; verify before treating
+          // resume as a no-op.
+          const inspect = this.backend.inspectableStop;
+          let stopped = false;
+          if (inspect !== undefined) {
+            try {
+              stopped = await inspect();
+            } catch (inspectError) {
+              if (!this.isLive()) return;
+              this.log("resume inspect: " + String(inspectError));
+              stopped = true;
+            }
+          }
+          if (!stopped || !this.isLive()) return;
+        }
+        const threadId = await this.threadId();
+        this.pause = undefined;
+        const resumed = await this.resumeInternally(threadId);
+        if (!resumed && this.isLive())
+          throw new CdpError(-32000, "the process did not resume");
+        if (this.isLive()) await this.emit("Debugger.resumed", {});
+        return;
       }
+      if (this.pause === undefined)
+        throw new CdpError(-32000, "Can only perform operation while paused.");
       const threadId = this.pause.threadId;
       this.targetState = "running";
       this.pause = undefined;
+      this.pendingStop = undefined;
       await this.backend.dap.request(command, {
         threadId,
-        ...(command === "continue" ? {} : { granularity: "line" }),
+        granularity: "line",
       });
       await this.emit("Debugger.resumed", {});
     });
@@ -1616,6 +1854,10 @@ export class Bridge implements BridgeContext {
   /** Ends the session: kills a launched process, detaches from an
    * attached one, and stops the adapter. */
   async close(): Promise<void> {
+    if (this.exitTimer !== undefined) {
+      clearTimeout(this.exitTimer);
+      this.exitTimer = undefined;
+    }
     const dap = this.backend.dap;
     if (dap.running)
       await dap

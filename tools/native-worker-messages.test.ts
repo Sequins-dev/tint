@@ -147,6 +147,7 @@ function fixture() {
       discard() {
         throw new Error("unexpected port disposal");
       },
+      close() {},
     },
     portForObject: () => undefined,
     objectForPort: () => {
@@ -165,6 +166,9 @@ function fixture() {
       release: releasePacket,
       send,
       inspect: () => ({ base: 1, side: 0, generation: 0 }),
+      isOpen: () => true,
+      channelId: () => 1,
+      observePeerClose: () => {},
       take: () => undefined,
       watch: () => {
         throw new Error("unexpected watch");

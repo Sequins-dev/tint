@@ -6,6 +6,7 @@ import type {
   ParametersIteratorState,
 } from "./url-intrinsics.ts";
 import { hashString } from "@tint/foundation/collections/key-index";
+import { setPendingErrorMessage } from "../environments/records/index.ts";
 import { canonicalNumericIndex } from "./integer-index.ts";
 import type { ShadowRealmHost } from "./shadow-realm.ts";
 import type { SegmenterState } from "./segmenter-state.ts";
@@ -2352,13 +2353,14 @@ export function ordinaryDeleteProperty<Key, Value>(
       const contracted =
         rare === undefined ? undefined : rare.internalContractedElements;
       if (contracted !== undefined) {
-        if (key === contracted.keys.lengthKey) return false;
+        if (key === contracted.keys.lengthKey)
+          return failPropertyOperation(4, key);
         const index = contracted.keys.index(key);
         if (index >= 0) {
           const count = arrayElementCount<Key, Value>(contracted);
           if (index >= count) return true;
           if (index === count - 1) {
-            if (!contract.canDelete(key)) return false;
+            if (!contract.canDelete(key)) return failPropertyOperation(4, key);
             truncateArrayElements<Key, Value>(contracted, index);
             noteObservedObjectMutation<Key, Value>(object);
             return true;
@@ -2372,7 +2374,7 @@ export function ordinaryDeleteProperty<Key, Value>(
   }
   const elements = object.internalArrayElements;
   if (elements !== undefined) {
-    if (key === elements.keys.lengthKey) return false;
+    if (key === elements.keys.lengthKey) return failPropertyOperation(4, key);
     const index = elements.keys.index(key);
     if (index >= 0) {
       const count = arrayElementCount<Key, Value>(elements);
@@ -2389,17 +2391,19 @@ export function ordinaryDeleteProperty<Key, Value>(
     const index =
       shape === undefined ? -1 : shapeKeyIndex<Key, Value>(shape, key);
     if (shape === undefined || index < 0) return true;
-    if (((shape.kinds[index] ?? 0) & propertyConfigurable) === 0) return false;
+    if (((shape.kinds[index] ?? 0) & propertyConfigurable) === 0)
+      return failPropertyOperation(4, key);
     useDictionaryProperties<Key, Value>(object);
   }
   const rare = object.internalRareSlots;
   const properties = rare === undefined ? undefined : rare.properties;
   const descriptor = properties === undefined ? undefined : properties.get(key);
   if (descriptor === undefined) return true;
-  if (!descriptor.configurable) return false;
+  if (!descriptor.configurable) return failPropertyOperation(4, key);
   const contract =
     rare === undefined ? undefined : rare.internalPropertyContract;
-  if (contract !== undefined && !contract.canDelete(key)) return false;
+  if (contract !== undefined && !contract.canDelete(key))
+    return failPropertyOperation(4, key);
   if (properties !== undefined) properties.delete(key);
   noteObservedObjectMutation<Key, Value>(object);
   const deletedWatch = descriptor.watchState;
@@ -4284,11 +4288,12 @@ export function setProperty<Key, Value>(
       const kind = shape.kinds[index] ?? 0;
       if ((kind & propertyAccessor) !== 0) {
         const setter = fastAccessor<Key, Value>(cursor, shape, index).set;
-        if (hooks.sameValue(setter, hooks.undefinedValue)) return false;
+        if (hooks.sameValue(setter, hooks.undefinedValue))
+          return failPropertyOperation(2, key);
         hooks.call(setter, receiver.value, [value]);
         return true;
       }
-      if ((kind & propertyWritable) === 0) return false;
+      if ((kind & propertyWritable) === 0) return failPropertyOperation(1, key);
       // OrdinarySetWithOwnDescriptor on the receiver redefines only [[Value]].
       if (cursor !== object || receiver.object !== object) break;
       if ((object.internalFlags & objectFlagContracted) !== 0) {
@@ -4324,7 +4329,7 @@ export function setProperty<Key, Value>(
       cursor.internalMethods?.getOwnProperty === undefined
     ) {
       if (key === elements.keys.lengthKey) {
-        if (!elements.lengthWritable) return false;
+        if (!elements.lengthWritable) return failPropertyOperation(1, key);
         break;
       }
       const index = elements.keys.index(key);
@@ -4346,11 +4351,12 @@ export function setProperty<Key, Value>(
     const descriptor = getOwnProperty<Key, Value>(cursor, key);
     if (descriptor !== undefined) {
       if (descriptor.accessor) {
-        if (hooks.sameValue(descriptor.set, hooks.undefinedValue)) return false;
+        if (hooks.sameValue(descriptor.set, hooks.undefinedValue))
+          return failPropertyOperation(2, key);
         hooks.call(descriptor.set, receiver.value, [value]);
         return true;
       }
-      if (!descriptor.writable) return false;
+      if (!descriptor.writable) return failPropertyOperation(1, key);
       // OrdinarySetWithOwnDescriptor on the receiver itself redefines only
       // [[Value]]. An entirely ordinary object without an arguments alias for
       // the key cannot observe that define, so store the result directly.
@@ -4376,6 +4382,37 @@ export function setProperty<Key, Value>(
   }
   return writeReceiverProperty<Key, Value>(key, value, receiver, hooks);
 }
+function failPropertyOperation(reason: number, key: unknown): false {
+  const name = typeof key === "string" ? key : "Symbol(...)";
+  if (reason === 1)
+    setPendingErrorMessage(
+      "Cannot assign to read only property '" +
+        name +
+        "' of object '#<Object>'",
+      "type",
+    );
+  else if (reason === 2)
+    setPendingErrorMessage(
+      "Cannot set property " + name + " of #<Object> which has only a getter",
+      "type",
+    );
+  else if (reason === 3)
+    setPendingErrorMessage(
+      "Cannot add property " + name + ", object is not extensible",
+      "type",
+    );
+  else if (reason === 4)
+    setPendingErrorMessage(
+      "Cannot delete property '" + name + "' of #<Object>",
+      "type",
+    );
+  else
+    setPendingErrorMessage(
+      "Cannot assign to property '" + name + "' of primitive value",
+      "type",
+    );
+  return false;
+}
 function writeReceiverProperty<Key, Value>(
   key: Key,
   value: Value,
@@ -4383,10 +4420,12 @@ function writeReceiverProperty<Key, Value>(
   hooks: ObjectHooks<Value>,
 ): boolean {
   const target = receiver.object;
-  if (target === undefined) return false;
+  if (target === undefined) return failPropertyOperation(5, key);
   const existing = getOwnProperty<Key, Value>(target, key);
-  if (existing !== undefined && (existing.accessor || !existing.writable))
-    return false;
+  if (existing !== undefined) {
+    if (existing.accessor) return failPropertyOperation(2, key);
+    if (!existing.writable) return failPropertyOperation(1, key);
+  }
   const update: DescriptorUpdate<Value> = {
     ...emptyUpdate<Value>(hooks.undefinedValue),
     fields: existing === undefined ? 51 : 1,
@@ -4395,9 +4434,11 @@ function writeReceiverProperty<Key, Value>(
     enumerable: true,
     configurable: true,
   };
-  return (
-    defineOwnProperty<Key, Value>(target, key, update, hooks) === "accepted"
-  );
+  if (defineOwnProperty<Key, Value>(target, key, update, hooks) === "accepted")
+    return true;
+  if (existing === undefined && !isExtensible<Key, Value>(target))
+    return failPropertyOperation(3, key);
+  return failPropertyOperation(1, key);
 }
 /** keyOrder is a pure internal classifier: array index 0..2^32-2, -1 for other
  * strings, -2 for symbols. Stable sorting retains insertion order within the latter groups. */
@@ -4527,11 +4568,12 @@ export function ordinarySetProperty<Key, Value>(
       return setProperty<Key, Value>(parent, key, value, receiver, hooks);
   } else {
     if (descriptor.accessor) {
-      if (hooks.sameValue(descriptor.set, hooks.undefinedValue)) return false;
+      if (hooks.sameValue(descriptor.set, hooks.undefinedValue))
+        return failPropertyOperation(2, key);
       hooks.call(descriptor.set, receiver.value, [value]);
       return true;
     }
-    if (!descriptor.writable) return false;
+    if (!descriptor.writable) return failPropertyOperation(1, key);
   }
   return writeReceiverProperty<Key, Value>(key, value, receiver, hooks);
 }

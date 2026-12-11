@@ -46,8 +46,10 @@ import { createSourceText } from "@tint/source/text";
 import { decodeModule, parseModule } from "@tint/typescript/syntax";
 import {
   createSourceGraphCache,
+  isCommonJsModuleId,
   loadSourceGraph,
   loadSourceGraphLoader,
+  sourceLanguageForId,
   type SourceGraphCache,
   type SourceInput,
   type SourceModuleLoader,
@@ -1028,7 +1030,15 @@ function prepareProgramSpecRequest(
       report("decode " + specMod.id + ": " + sourceText.error.kind);
       return undefined;
     }
-    const parsedMod = parseModule(sourceText.value);
+    const languageId = modFile ?? specMod.id;
+    if (isCommonJsModuleId(specMod.id) || isCommonJsModuleId(languageId)) {
+      report("CommonJS modules are not supported: " + languageId);
+      return undefined;
+    }
+    const parsedMod = parseModule(
+      sourceText.value,
+      sourceLanguageForId(languageId),
+    );
     if (!parsedMod.ok) {
       report("parse " + specMod.id + ": " + parsedMod.error.message);
       return undefined;
@@ -1124,6 +1134,8 @@ function prepareProgramSpecRequest(
   const cryptoStreamsModule =
     "packages/native-runtime/src/node/crypto-streams.ts";
   const zlibPublicModule = "packages/native-runtime/src/node/zlib-public.ts";
+  // Hostname lookups resolve on the blocking pool.
+  const netHostModule = "packages/native-runtime/src/node/net-host.ts";
   const webNetworkModule = "packages/native-runtime/src/node/web-network.ts";
   const syntheticModules = general?.syntheticModules ?? [];
   const networkPrelude = general?.globalPreludes?.find(
@@ -1170,7 +1182,8 @@ function prepareProgramSpecRequest(
       if (
         appGraph.ok &&
         (appGraph.value.ids.includes(cryptoStreamsModule) ||
-          appGraph.value.ids.includes(zlibPublicModule))
+          appGraph.value.ids.includes(zlibPublicModule) ||
+          appGraph.value.ids.includes(netHostModule))
       ) {
         usesBlockingJobs = true;
       }
@@ -2074,6 +2087,14 @@ export function runCompilerCli(
         spillDir,
         describeCache,
       );
+    }
+
+    if (
+      (parsed.mode === "project" || parsed.mode === "entry") &&
+      isCommonJsModuleId(parsed.root)
+    ) {
+      report("CommonJS modules are not supported: " + parsed.root);
+      return 1;
     }
 
     if (parsed.mode === "project") {

@@ -46,6 +46,12 @@ interface PoolState {
   lastId: number;
 }
 
+/** Helper threads a pool may start; each has its own native stack and heap,
+ * so the bound is fixed rather than growing with demand. */
+export const maxBlockingPoolThreads = 32;
+/** Libuv's default thread pool size, shared by crypto, compression and DNS. */
+export const defaultBlockingPoolThreads = 4;
+
 const PAGE = 16384;
 const MAGIC = 0x54425031;
 const REQUESTS = 8;
@@ -68,7 +74,7 @@ export function createNativeBlockingPool(
   if (
     !integer(size) ||
     size < 1 ||
-    size > 32 ||
+    size > maxBlockingPoolThreads ||
     !integer(capacity) ||
     capacity < size ||
     capacity > 65536

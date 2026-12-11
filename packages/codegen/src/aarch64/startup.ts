@@ -933,13 +933,20 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
   // Callback thunks find each thread's callback state under one pthread
   // key, created here before any managed code (or agent) runs. Code that
   // reads the key (callbackKey(), as callback-state setup does) needs it
-  // even when no thunk survived optimization.
+  // even when no thunk survived optimization. Only the root thread creates
+  // it: a later thread replacing the key would orphan every other thread's
+  // callback state.
   if (
     program.callbackThunks !== undefined ||
     [allocator, runtime, program].some((native) =>
       native.imports.some((fixup) => fixup.target.name === "tint:callback-key"),
     )
   ) {
+    if (request.threaded === true) {
+      imm(10, 0);
+      compare(27, 10);
+      branch("callback-key-ready", "ne");
+    }
     callbackKeyReferences.push({
       offset: instructions.length * 4,
       rd: 0,
@@ -953,6 +960,7 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
     imm(10, 0);
     compare(0, 10);
     branch("runtime-failure", "ne");
+    if (request.threaded === true) label("callback-key-ready");
   }
   // Publish the registry before any managed code runs. Mapped control
   // storage is zero: the walk start and unused entries need no stores.

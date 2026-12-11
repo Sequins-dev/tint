@@ -827,3 +827,165 @@ test("generic bounds and defaults link imports and preserve local parameter scop
   assert.equal(second.defaultType.name, "T");
   assert.equal(locateSource(linked.value, first.constraint)?.module, "main");
 });
+
+test("constant enum reads link without module evaluation", () => {
+  const main = input(
+    "main",
+    `
+    enum E { Zero, First = 2, Alias = First, Next, Negative = -1 }
+    enum S { A = "a", B = A + "b" }
+    const enum C { Answer = 42 }
+    export function run(): number {
+      return E.Zero === 0 && E.Alias === 2 && E[2] === "Alias" &&
+        E.Next === 3 && E[-1] === "Negative" &&
+        S.B === "ab" && C.Answer === 42 ? 42 : 1;
+    }
+  `,
+  );
+  const linked = linkModules([main], "main", []);
+  assert.ok(linked.ok, JSON.stringify(linked));
+  const checked = checkClosureModule(linked.value.module);
+  assert.ok(checked.ok, JSON.stringify(checked));
+});
+
+test("constant enums fold after imports and declarations that run no code", () => {
+  const main = input(
+    "main",
+    `
+    import { scale } from "./dep";
+    export const limit = 10, names = ["a", "b"], twice = (n: number): number => n * Kind.Two;
+    let seen: number | undefined;
+    function early(): number { return Kind.Two; }
+    enum Kind { One = 1, Two }
+    export function run(): number { return early() * scale + Kind.One; }
+  `,
+    [["./dep", "dep"]],
+  );
+  const dep = input("dep", "export const scale = 2;");
+  const linked = linkModules([main, dep], "main", [], {
+    evaluation: "instance",
+  });
+  assert.ok(linked.ok, JSON.stringify(linked));
+});
+
+test("an elided enum names the type of its members", () => {
+  const main = input(
+    "main",
+    `
+    enum Kind { One = 1, Two, Negative = -1 }
+    enum Mode { Add = "add", Scale = "scale", Plus = Add }
+    interface Item { kind: Kind; mode: Mode; only: Mode.Add; minus: Kind.Negative }
+    export function run(item: Item): number {
+      return item.kind === Kind.One && item.mode === Mode.Scale ? 42 : 1;
+    }
+  `,
+  );
+  const linked = linkModules([main], "main", []);
+  assert.ok(linked.ok, JSON.stringify(linked));
+  const aliases = new Map<string, unknown>();
+  let item: unknown;
+  for (const statement of linked.value.module.statements) {
+    if (statement.kind === "type-alias")
+      aliases.set(statement.name, statement.type);
+    if (statement.kind === "interface") item = statement;
+  }
+  const shape = (value: unknown): unknown =>
+    JSON.parse(
+      JSON.stringify(value, (key, entry) =>
+        key === "start" || key === "end" || key === "nodeHash"
+          ? undefined
+          : entry,
+      ),
+    );
+  assert.deepEqual([...aliases.values()].map(shape), [
+    { kind: "named", name: "number" },
+    {
+      kind: "union",
+      members: [
+        { kind: "literal", value: "add" },
+        { kind: "literal", value: "scale" },
+      ],
+    },
+  ]);
+  const text = JSON.stringify(shape(item));
+  for (const name of aliases.keys()) assert.ok(text.includes(name), name);
+  assert.ok(text.includes('{"kind":"literal","value":"add"}'));
+  assert.ok(text.includes('{"kind":"literal","value":-1}'));
+  assert.ok(checkClosureModule(linked.value.module).ok);
+});
+
+test("a nested declaration that may shadow an elided enum leaves its type unresolved", () => {
+  const main = input(
+    "main",
+    `
+    enum Kind { One = 1 }
+    export function run(): number {
+      enum Kind { Inner = "inner" }
+      const local: Kind = Kind.Inner;
+      return local === "inner" ? 42 : 1;
+    }
+    export function outer(): number { return (0 as unknown as { Kind: number }).Kind; }
+  `,
+  );
+  const linked = linkModules([main], "main", []);
+  if (linked.ok)
+    for (const statement of linked.value.module.statements)
+      assert.notEqual(statement.kind, "type-alias");
+});
+
+test("a constant enum keeps its runtime form in an import cycle", () => {
+  // The dependency evaluates first and may call back into a function that
+  // reads the enum before its initializer has run.
+  const main = input(
+    "main",
+    `import { scale } from "./dep";
+     enum Kind { One = 1 }
+     export function read(): number { return Kind.One * scale; }`,
+    [["./dep", "dep"]],
+  );
+  const dep = input(
+    "dep",
+    `import { read } from "./main";
+     export const scale = 2;
+     export function again(): number { return read(); }`,
+    [["./main", "main"]],
+  );
+  const linked = linkModules([main, dep], "main", [], {
+    evaluation: "instance",
+  });
+  assert.equal(linked.ok, false);
+});
+
+test("enums with observable objects or earlier evaluation keep their runtime form", () => {
+  for (const source of [
+    "export enum E { A = 1 }",
+    "enum E { A = 1 } export { E };",
+    "enum E { A = 1 } enum E { B = 2 }",
+    "enum E { A = 1 } const alias = E;",
+    "enum E { A = 1 } E.A = 2;",
+    "enum E { A = 1 } delete (E.A);",
+    "enum E { A = 1 } function pick(key: string): number { return E[key]; }",
+    "enum E { A = compute() } function compute(): number { return 1; }",
+    'enum E { "__proto__" = 1 }',
+    "const early = read(); enum E { A = 1 } function read(): number { return E.A; }",
+    "const early = [read()]; enum E { A = 1 } function read(): number { return E.A; }",
+    "class Early { static value = read(); } enum E { A = 1 } function read(): number { return E.A; }",
+    "enum E { A = 1 } function all(): number { return Object.keys(E).length + E.A; }",
+    "enum E { A = 1 } function name(): string { return E.toString(); }",
+  ]) {
+    const result = linkModules([input("main", source)], "main", [], {
+      evaluation: "instance",
+    });
+    assert.equal(result.ok, false, source);
+  }
+});
+
+test("module instances initialize an explicitly typed let without an initializer", () => {
+  const main = input("main", "let cache: number | undefined;");
+  const result = linkModules([main], "main", [], { evaluation: "instance" });
+  assert.ok(result.ok, JSON.stringify(result));
+  const statement = result.value.module.statements[0];
+  assert.equal(statement?.kind, "variable");
+  if (statement?.kind === "variable")
+    assert.equal(statement.declarations[0]?.initializer?.kind, "unary");
+});

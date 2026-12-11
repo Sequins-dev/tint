@@ -1042,6 +1042,206 @@ export function run() {
 }`,
   },
   {
+    name: "enum-constant-members",
+    typed: `enum E { Zero, First = 2, Alias = First, Next, Negative = -1 }
+enum S { A = "a", B = A + "b" }
+const enum C { Answer = 42 }
+export function run(): number {
+  return E.Zero === 0 && E.Alias === 2 && E[2] === "Alias" &&
+    E.Next === 3 && E[-1] === "Negative" &&
+    S.B === "ab" && C.Answer === 42 ? 42 : 1;
+}`,
+    untyped: `const E = { Zero: 0, First: 2, Alias: 2, Next: 3, Negative: -1,
+  0: "Zero", 2: "Alias", 3: "Next", "-1": "Negative" };
+const S = { A: "a", B: "ab" };
+const C = { Answer: 42 };
+export function run() {
+  return E.Zero === 0 && E.Alias === 2 && E[2] === "Alias" &&
+    E.Next === 3 && E[-1] === "Negative" &&
+    S.B === "ab" && C.Answer === 42 ? 42 : 1;
+}`,
+  },
+  {
+    name: "class-primitive-field-initializers",
+    typed: `class Scale { one = 1; ready = true; label = "ok"; }
+export function run(): number {
+  const scale = new Scale();
+  return scale.ready && scale.label === "ok" ? 42 * scale.one : 1;
+}`,
+    untyped: `class Scale { one = 1; ready = true; label = "ok"; }
+export function run() {
+  const scale = new Scale();
+  return scale.ready && scale.label === "ok" ? 42 * scale.one : 1;
+}`,
+  },
+  {
+    name: "enum-after-inert-declarations",
+    typed: `export const limit = 10, names = ["a", "b"];
+const twice = (n: number): number => n * Kind.Two;
+let seen: number | undefined;
+function early(): number { return Kind.Two; }
+enum Kind { One = 1, Two, Label = "label" }
+export function run(): number {
+  if (seen !== undefined) return 1;
+  seen = early();
+  const label: string = Kind.Label;
+  return twice(seen) === 4 && Kind[1] === "One" && label === "label" && names.length === 2
+    ? limit * 4 + Kind.Two : 1;
+}`,
+    untyped: `export const limit = 10, names = ["a", "b"];
+const twice = (n) => n * Kind.Two;
+let seen;
+function early() { return Kind.Two; }
+const Kind = { One: 1, Two: 2, Label: "label", 1: "One", 2: "Two" };
+export function run() {
+  if (seen !== undefined) return 1;
+  seen = early();
+  const label = Kind.Label;
+  return twice(seen) === 4 && Kind[1] === "One" && label === "label" && names.length === 2
+    ? limit * 4 + Kind.Two : 1;
+}`,
+  },
+  {
+    name: "enum-type-annotations",
+    typed: `enum Kind { One = 1, Two }
+enum Mode { Add = "add", Scale = "scale" }
+interface Item { kind: Kind; mode: Mode; weight: number }
+interface Adder { mode: Mode.Add; amount: number }
+function weigh(item: Item): number {
+  switch (item.kind) {
+    case Kind.One: return item.weight;
+    case Kind.Two: return item.weight * 2;
+    default: return 0;
+  }
+}
+function apply(mode: Mode, total: number, value: number): number {
+  return mode === Mode.Add ? total + value : total * value;
+}
+function next(kind: Kind): Kind { return kind === Kind.One ? Kind.Two : Kind.One; }
+export function run(): number {
+  const items: Item[] = [
+    { kind: Kind.One, mode: Mode.Add, weight: 1 },
+    { kind: next(Kind.One), mode: Mode.Scale, weight: 10 },
+  ];
+  let total = 0;
+  for (const item of items) total = apply(item.mode, total, weigh(item));
+  const adder: Adder = { mode: Mode.Add, amount: 22 };
+  const one: Kind.One = Kind.One;
+  return apply(adder.mode, total, adder.amount) * one;
+}`,
+    untyped: `const Kind = { One: 1, Two: 2 };
+const Mode = { Add: "add", Scale: "scale" };
+function weigh(item) {
+  switch (item.kind) {
+    case Kind.One: return item.weight;
+    case Kind.Two: return item.weight * 2;
+    default: return 0;
+  }
+}
+function apply(mode, total, value) {
+  return mode === Mode.Add ? total + value : total * value;
+}
+function next(kind) { return kind === Kind.One ? Kind.Two : Kind.One; }
+export function run() {
+  const items = [
+    { kind: Kind.One, mode: Mode.Add, weight: 1 },
+    { kind: next(Kind.One), mode: Mode.Scale, weight: 10 },
+  ];
+  let total = 0;
+  for (const item of items) total = apply(item.mode, total, weigh(item));
+  const adder = { mode: Mode.Add, amount: 22 };
+  const one = Kind.One;
+  return apply(adder.mode, total, adder.amount) * one;
+}`,
+  },
+  {
+    name: "class-inferred-field-proven-writes",
+    typed: `interface View { value: number }
+class Cell {
+  value = 1;
+  label = "ok";
+  ready = false;
+  static made = 0;
+  #hidden = -2;
+  constructor(start: number) { this.value = start; Cell.made++; }
+  bump(): void { this.value++; this.value += 2; this.ready = !this.ready; this.#hidden -= 1; }
+  hidden(): number { return this.#hidden; }
+}
+export function run(): number {
+  const cell = new Cell(3);
+  const view: View = cell;
+  view.value = 4;
+  cell.bump();
+  [cell.value] = [cell.value + 30];
+  cell.label = cell.label + "!";
+  return cell.ready && cell.label === "ok!" && Cell.made === 1 && cell.hidden() === -3
+    ? cell.value + 5 : 1;
+}`,
+    untyped: `class Cell {
+  value = 1;
+  label = "ok";
+  ready = false;
+  static made = 0;
+  #hidden = -2;
+  constructor(start) { this.value = start; Cell.made++; }
+  bump() { this.value++; this.value += 2; this.ready = !this.ready; this.#hidden -= 1; }
+  hidden() { return this.#hidden; }
+}
+export function run() {
+  const cell = new Cell(3);
+  const view = cell;
+  view.value = 4;
+  cell.bump();
+  [cell.value] = [cell.value + 30];
+  cell.label = cell.label + "!";
+  return cell.ready && cell.label === "ok!" && Cell.made === 1 && cell.hidden() === -3
+    ? cell.value + 5 : 1;
+}`,
+  },
+  {
+    name: "function-overloads-implementation-typed",
+    typed: `function pick(a: number): number;
+function pick(a: number, b: number): number;
+function pick(a: number, b?: number): number { return b === undefined ? a : a + b; }
+export function run(): number { return pick(40) + pick(1, 1); }`,
+    untyped: `function pick(a, b) { return b === undefined ? a : a + b; }
+export function run() { return pick(40) + pick(1, 1); }`,
+  },
+  {
+    name: "module-let-undefined-initializer",
+    typed: `let cached: number | undefined;
+function read(): number | undefined { return cached; }
+export function run(): number {
+  if (read() !== undefined) return 1;
+  cached = 42;
+  return cached;
+}`,
+    untyped: `let cached;
+function read() { return cached; }
+export function run() {
+  if (read() !== undefined) return 1;
+  cached = 42;
+  return cached;
+}`,
+  },
+  {
+    name: "inferred-numeric-array-spread",
+    typed: `export function run(): number {
+  const first: number[] = [1, 2];
+  const all = [...first, 39];
+  let total = 0;
+  for (const item of all) total += item;
+  return total;
+}`,
+    untyped: `export function run() {
+  const first = [1, 2];
+  const all = [...first, 39];
+  let total = 0;
+  for (const item of all) total += item;
+  return total;
+}`,
+  },
+  {
     name: "arguments-object",
     typed: `function count(..._values: number[]): number { return arguments.length; }
 export function run(): number {
