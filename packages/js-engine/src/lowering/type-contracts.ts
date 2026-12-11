@@ -614,18 +614,22 @@ export function substituteTypeNode(
           });
       }
       const idxs = node.indexSignatures;
+      const indexSignatures: IndexSignature[] = [];
+      if (idxs !== undefined) {
+        for (const idx of idxs) {
+          if (idx !== undefined) {
+            indexSignatures.push({
+              ...idx,
+              keyType: substituteTypeNode(idx.keyType, subst),
+              valueType: substituteTypeNode(idx.valueType, subst),
+            });
+          }
+        }
+      }
       return {
         ...node,
         properties,
-        ...(idxs === undefined || idxs.length === 0
-          ? {}
-          : {
-              indexSignatures: idxs.map((idx) => ({
-                ...idx,
-                keyType: substituteTypeNode(idx.keyType, subst),
-                valueType: substituteTypeNode(idx.valueType, subst),
-              })),
-            }),
+        ...(indexSignatures.length === 0 ? {} : { indexSignatures }),
         ...(node.call === undefined
           ? {}
           : { call: substituteTypeNode(node.call, subst) }),
@@ -891,12 +895,17 @@ export function resolveObjectShape(
               : prop.optional === true,
       });
     }
-    return {
-      properties,
-      indexSignatures: shape.indexSignatures.map((idx) => ({
+    const indexSignatures: IndexSignature[] = [];
+    for (const idx of shape.indexSignatures) {
+      if (idx === undefined) continue;
+      indexSignatures.push({
         ...idx,
         readonly: type.name === "Readonly" ? true : idx.readonly,
-      })),
+      });
+    }
+    return {
+      properties,
+      indexSignatures,
       call: shape.call,
       construct: shape.construct,
     };
