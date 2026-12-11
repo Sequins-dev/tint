@@ -828,8 +828,7 @@ export async function run(): Promise<number> {
 });
 
 test("validated general contract TypeError escaping entry reports TypeError and exits 1", () => {
-  const binary = prepareHostedFixture(
-    `function dynamicValue(): any {
+  const source = `function dynamicValue(): any {
   return arguments[0];
 }
 export function run(): number {
@@ -837,17 +836,13 @@ export function run(): number {
   n = dynamicValue("not-a-number");
   return n;
 }
-`,
-    "uncaught-contract",
-    [],
-    [],
-    [],
-    [],
-    {
+`;
+  const binary = sharedFixtureImage("uncaught-contract", [source], () =>
+    prepareHostedFixture(source, "uncaught-contract", [], [], [], [], {
       validateSource: () => [],
       managedBytes: 16 * 1024 * 1024,
       allocationCapacity: 262144,
-    },
+    }),
   );
   if (
     process.env.TINT_BUILD_ONLY === "1" ||
@@ -903,8 +898,7 @@ console.log(lines.join("\\n"));
   assert.equal(nodeRef.status, 0, nodeRef.stderr);
   const expectedNodeStdout = nodeRef.stdout;
 
-  const binary = prepareHostedFixture(
-    `import process from "node:process";
+  const engineErrorSource = `import process from "node:process";
 function untypedWrite(obj: any, key: any, value: any): void {
   obj[key] = value;
 }
@@ -929,17 +923,24 @@ export function run(): number {
   }
   return 42;
 }
-`,
+`;
+  const binary = sharedFixtureImage(
     "engine-error-messages",
-    [["node:process", nodeProcessModule]],
-    [],
-    [],
-    [],
-    {
-      validateSource: () => [],
-      managedBytes: 32 * 1024 * 1024,
-      allocationCapacity: 524288,
-    },
+    [engineErrorSource],
+    () =>
+      prepareHostedFixture(
+        engineErrorSource,
+        "engine-error-messages",
+        [["node:process", nodeProcessModule]],
+        [],
+        [],
+        [],
+        {
+          validateSource: () => [],
+          managedBytes: 32 * 1024 * 1024,
+          allocationCapacity: 524288,
+        },
+      ),
   );
   if (
     process.env.TINT_BUILD_ONLY === "1" ||

@@ -145,7 +145,7 @@ test("prebuilt guard ignores cache-hit builds for large images and followers", (
         JSON.stringify({
           phase: "worker-start",
           worker: 8,
-          file: "tools/node-web-apis-parity-and-perf.test.ts",
+          file: "tools/node-ffi.test.ts",
           at: 0,
         }),
         JSON.stringify({

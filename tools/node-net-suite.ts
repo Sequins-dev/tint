@@ -23,6 +23,11 @@ import {
   parseFixtureModule,
   runNativeSuiteCase,
 } from "./native-suite-runner.ts";
+import type { NativeResult } from "./native-target-runner.ts";
+import { m4p2HttpAlsKeepAliveSource } from "./node-http-als-keepalive-fixture.ts";
+import { m4p4HttpTlsPerfSource } from "./node-http-tls-perf-fixture.ts";
+import { m4p3TlsVerificationParitySource } from "./node-tls-verification-parity-fixture.ts";
+import { m4p4WebApisParitySource } from "./node-web-apis-parity-fixture.ts";
 
 const nodeModules = "packages/native-runtime/src/node/";
 
@@ -32,11 +37,15 @@ function nodeBuiltinDeps(
   return builtins.map((builtin): [string, string] => [
     "node:" + builtin,
     nodeModules +
-      (builtin === "crypto"
-        ? "crypto-streams"
-        : builtin === "dns/promises"
-          ? "dns-promises"
-          : builtin) +
+      (builtin === "async_hooks"
+        ? "async-hooks"
+        : builtin === "crypto"
+          ? "crypto-streams"
+          : builtin === "dns/promises"
+            ? "dns-promises"
+            : builtin === "stream/web"
+              ? "stream-web"
+              : builtin) +
       ".ts",
   ]);
 }
@@ -3085,6 +3094,13 @@ export async function run(): Promise<number> {
 }
 `;
 
+export {
+  m4p2HttpAlsKeepAliveSource,
+  m4p3TlsVerificationParitySource,
+  m4p4HttpTlsPerfSource,
+  m4p4WebApisParitySource,
+};
+
 export type NodeNetSuiteCaseName =
   | "m4p1-typed"
   | "m4p1-dns"
@@ -3093,13 +3109,17 @@ export type NodeNetSuiteCaseName =
   | "m4p2-http-mixed"
   | "m4p2-http-typed"
   | "m4p2-http-untyped"
+  | "m4p2-http-als-keepalive"
   | "m4p3-udp"
   | "m4p3-tls"
   | "m4p3-https"
+  | "m4p3-tls-verification-parity"
   | "m4p4-http2"
   | "m4p4-http"
   | "m4p4-http-formdata-typed"
-  | "m4p4-http-ws";
+  | "m4p4-http-ws"
+  | "m4p4-http-tls-perf"
+  | "m4p4-web-apis-parity";
 
 const netCases: readonly {
   readonly name: NodeNetSuiteCaseName;
@@ -3179,6 +3199,13 @@ const netCases: readonly {
     deps: nodeBuiltinDeps(["http", "net", "events", "buffer"]),
   },
   {
+    name: "m4p2-http-als-keepalive",
+    specifier: "./m4p2-http-als-keepalive.ts",
+    id: "fixture:m4p2-http-als-keepalive",
+    text: m4p2HttpAlsKeepAliveSource,
+    deps: nodeBuiltinDeps(["async_hooks", "events", "http", "https"]),
+  },
+  {
     name: "m4p3-udp",
     specifier: "./m4p3-udp.ts",
     id: "fixture:m4p3-udp",
@@ -3198,6 +3225,13 @@ const netCases: readonly {
     id: "fixture:m4p3-https",
     text: m4p3HttpsSource,
     deps: nodeBuiltinDeps(["https", "events"]),
+  },
+  {
+    name: "m4p3-tls-verification-parity",
+    specifier: "./m4p3-tls-verification-parity.ts",
+    id: "fixture:m4p3-tls-verification-parity",
+    text: m4p3TlsVerificationParitySource,
+    deps: nodeBuiltinDeps(["events", "https", "net", "tls"]),
   },
   {
     name: "m4p4-http2",
@@ -3227,22 +3261,34 @@ const netCases: readonly {
     text: m4p4WebsocketSource,
     deps: nodeBuiltinDeps(["http", "events", "crypto", "buffer"]),
   },
+  {
+    name: "m4p4-http-tls-perf",
+    specifier: "./m4p4-http-tls-perf.ts",
+    id: "fixture:m4p4-http-tls-perf",
+    text: m4p4HttpTlsPerfSource,
+    deps: nodeBuiltinDeps([
+      "http",
+      "https",
+      "http2",
+      "net",
+      "tls",
+      "events",
+      "buffer",
+    ]),
+  },
+  {
+    name: "m4p4-web-apis-parity",
+    specifier: "./m4p4-web-apis-parity.ts",
+    id: "fixture:m4p4-web-apis-parity",
+    text: m4p4WebApisParitySource,
+    deps: nodeBuiltinDeps(["http", "crypto", "events", "buffer", "stream/web"]),
+  },
 ];
 
 const netCoreCases = netCases.filter(
-  (entry) =>
-    entry.name !== "m4p4-http2" &&
-    entry.name !== "m4p4-http" &&
-    entry.name !== "m4p4-http-formdata-typed" &&
-    entry.name !== "m4p4-http-ws",
+  (entry) => !entry.name.startsWith("m4p4-"),
 );
-const netWebCases = netCases.filter(
-  (entry) =>
-    entry.name === "m4p4-http2" ||
-    entry.name === "m4p4-http" ||
-    entry.name === "m4p4-http-formdata-typed" ||
-    entry.name === "m4p4-http-ws",
-);
+const netWebCases = netCases.filter((entry) => entry.name.startsWith("m4p4-"));
 
 function buildNetSuiteImage(
   suiteName: "node-net-core-suite" | "node-net-web-suite",
@@ -3271,10 +3317,10 @@ function buildNetSuiteImage(
           // m4p4-http allocates 3x 16 MiB buffers in checkResponse16() right
           // after checkEchoBig()'s 4 MiB loopback echo; on arm64 semi-space
           // GC, 128 MiB total = 64 MiB semispace, which intermittently OOMs.
-          managedBytes:
-            suiteName === "node-net-web-suite" ? 268435456 : 134217728,
-          allocationCapacity:
-            suiteName === "node-net-web-suite" ? 2097152 : 1048576,
+          // m4p2-http-als-keepalive and m4p3-tls-verification-parity also use
+          // 256 MiB / 2 MiB allocation capacity.
+          managedBytes: 268435456,
+          allocationCapacity: 2097152,
         },
       ),
   );
@@ -3283,16 +3329,21 @@ function buildNetSuiteImage(
 /** Run one M4 networking case natively in its own isolated LLDB process using
  * its shared cached suite binary (`node-net-core-suite` for M4.P1–P3 or
  * `node-net-web-suite` for M4.P4). */
-export function runNodeNetSuiteCase(caseName: NodeNetSuiteCaseName): void {
-  const isWeb =
-    caseName === "m4p4-http2" ||
-    caseName === "m4p4-http" ||
-    caseName === "m4p4-http-formdata-typed" ||
-    caseName === "m4p4-http-ws";
+export function runNodeNetSuiteCase(
+  caseName: NodeNetSuiteCaseName,
+  options: {
+    readonly runs?: number;
+    readonly expectedStatus?: number;
+  } = {},
+): readonly NativeResult[] {
+  const isWeb = caseName.startsWith("m4p4-");
   const binary = isWeb
     ? buildNetSuiteImage("node-net-web-suite", netWebCases)
     : buildNetSuiteImage("node-net-core-suite", netCoreCases);
   const extraArgs =
     caseName === "m4p1-net" ? ["/tmp/tint-net-" + randomUUID()] : [];
-  runNativeSuiteCase(binary, [caseName, ...extraArgs], { cleanup: true });
+  return runNativeSuiteCase(binary, [caseName, ...extraArgs], {
+    ...options,
+    cleanup: true,
+  });
 }

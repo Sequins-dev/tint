@@ -156,6 +156,7 @@ test("shards keep shared-image suites on the same shard", () => {
       "tools/node-observability.test.ts",
       "tools/node-path-url.test.ts",
       "tools/node-process-timers-console.test.ts",
+      "tools/node-stream-coverage-parity.test.ts",
       "tools/node-streams-events-parity.test.ts",
       "tools/node-streams.test.ts",
       "tools/node-test-runtime.test.ts",
@@ -172,6 +173,7 @@ test("shards keep shared-image suites on the same shard", () => {
       "tools/node-process-tty-runtime.test.ts",
       "tools/node-readline-runtime.test.ts",
       "tools/node-sqlite-runtime.test.ts",
+      "tools/node-sqlite-surface.test.ts",
     ],
     [
       "tools/node-http.test.ts",
@@ -179,7 +181,9 @@ test("shards keep shared-image suites on the same shard", () => {
       "tools/node-secure-network.test.ts",
     ],
     [
+      "tools/node-http-tls-perf.test.ts",
       "tools/node-http2.test.ts",
+      "tools/node-web-apis-parity-and-perf.test.ts",
       "tools/node-web-network.test.ts",
       "tools/node-websocket.test.ts",
     ],
