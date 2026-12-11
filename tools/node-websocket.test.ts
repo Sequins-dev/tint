@@ -41,6 +41,16 @@ test("web-network-events exposes ErrorEvent, CloseEvent, and MessageEvent metada
   const msg = new MessageEvent("message", { data: "hi", origin: "ws://host" });
   assert.equal(msg.data, "hi");
   assert.equal(msg.origin, "ws://host");
+  assert.equal(Array.isArray(msg.ports), true);
+  assert.equal(Object.isFrozen(msg.ports), true);
+  assert.equal(msg.ports.length, 0);
+  assert.equal(msg.ports, msg.ports);
+  assert.notEqual(msg.ports, new MessageEvent("message").ports);
+  assert.equal(
+    typeof Object.getOwnPropertyDescriptor(MessageEvent.prototype, "ports")
+      ?.get,
+    "function",
+  );
 });
 
 registerNodeLoopbackFixture("WebSocket", "m4p4-http-ws", m4p4WebsocketSource);
