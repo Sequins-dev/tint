@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { verify, type FunctionIR, type Instruction } from "@tint/ir/scalar";
+import {
+  provenInductionWords,
+  verify,
+  type FunctionIR,
+  type Instruction,
+} from "@tint/ir/scalar";
 import { selectArrayAccesses } from "@tint/ir/optimization";
+import { boundCountedLoops } from "../src/optimization/counted-loops.ts";
 
 const span = { start: 0, end: 0 };
 /** `sum(n)`: a = new Float64Array(length); for (i = 0; i <op> bound; i++)
@@ -1837,4 +1843,373 @@ test("selectArrayAccesses respects versionLoops=false and skips calls or overwri
   assert.ok(callRes);
   assert.deepEqual(verify({ functions: [callRes.fn, helper] }), { ok: true });
   assert.equal(callRes.fn.blocks.length, withCall.blocks.length);
+});
+
+test("boundCountedLoops defers induction proof across unrecognized, already-proven, and recognized loops", () => {
+  // Loop 1 (unrecognized: header uses `<=`): skipped without bounding.
+  // Loop 2 (recognized, counter already proven word against constant bound slot):
+  //   kept untouched once the deferred proof runs.
+  // Loop 3 (recognized, unknown parameter bound): bounded and proven a word.
+  // Slots: 0 = n (param), 1 = u (loop1 counter), 2 = p (loop2 counter),
+  //        3 = constBound (word-sized slot for loop2), 4 = k (loop3 counter),
+  //        5 = acc.
+  const fn: FunctionIR = {
+    id: 0,
+    name: "mixedLoops",
+    exported: true,
+    parameters: [0],
+    slots: ["number", "number", "number", "number", "number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...span },
+          { kind: "constant", id: 1, value: 16, ...span },
+          { kind: "store", slot: 1, value: 0, ...span },
+          { kind: "store", slot: 2, value: 0, ...span },
+          { kind: "store", slot: 3, value: 1, ...span },
+          { kind: "store", slot: 4, value: 0, ...span },
+          { kind: "store", slot: 5, value: 0, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      // Loop 1: unrecognized (`u <= n`).
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 10, slot: 1, ...span },
+          { kind: "load", id: 11, slot: 0, ...span },
+          {
+            kind: "binary",
+            id: 12,
+            operator: "<=",
+            left: 10,
+            right: 11,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 12,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 13, slot: 1, ...span },
+          { kind: "constant", id: 14, value: 1, ...span },
+          {
+            kind: "binary",
+            id: 15,
+            operator: "+",
+            left: 13,
+            right: 14,
+            ...span,
+          },
+          { kind: "store", slot: 1, value: 15, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      // Preheader for Loop 2.
+      {
+        id: 3,
+        instructions: [],
+        terminator: { kind: "jump", target: 4, ...span },
+      },
+      // Loop 2: recognized (`p < constBound`), already proven word.
+      {
+        id: 4,
+        instructions: [
+          { kind: "load", id: 20, slot: 2, ...span },
+          { kind: "load", id: 21, slot: 3, ...span },
+          {
+            kind: "binary",
+            id: 22,
+            operator: "<",
+            left: 20,
+            right: 21,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 22,
+          consequent: 5,
+          alternate: 6,
+          ...span,
+        },
+      },
+      {
+        id: 5,
+        instructions: [
+          { kind: "load", id: 23, slot: 5, ...span },
+          { kind: "load", id: 24, slot: 2, ...span },
+          {
+            kind: "binary",
+            id: 25,
+            operator: "+",
+            left: 23,
+            right: 24,
+            ...span,
+          },
+          { kind: "store", slot: 5, value: 25, ...span },
+          { kind: "constant", id: 26, value: 1, ...span },
+          {
+            kind: "binary",
+            id: 27,
+            operator: "+",
+            left: 24,
+            right: 26,
+            ...span,
+          },
+          { kind: "store", slot: 2, value: 27, ...span },
+        ],
+        terminator: { kind: "jump", target: 4, ...span },
+      },
+      // Preheader for Loop 3.
+      {
+        id: 6,
+        instructions: [],
+        terminator: { kind: "jump", target: 7, ...span },
+      },
+      // Loop 3: recognized (`k < n`), unknown bound -> gets bounded.
+      {
+        id: 7,
+        instructions: [
+          { kind: "load", id: 30, slot: 4, ...span },
+          { kind: "load", id: 31, slot: 0, ...span },
+          {
+            kind: "binary",
+            id: 32,
+            operator: "<",
+            left: 30,
+            right: 31,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 32,
+          consequent: 8,
+          alternate: 9,
+          ...span,
+        },
+      },
+      {
+        id: 8,
+        instructions: [
+          { kind: "load", id: 33, slot: 5, ...span },
+          { kind: "load", id: 34, slot: 4, ...span },
+          {
+            kind: "binary",
+            id: 35,
+            operator: "+",
+            left: 33,
+            right: 34,
+            ...span,
+          },
+          { kind: "store", slot: 5, value: 35, ...span },
+          { kind: "constant", id: 36, value: 1, ...span },
+          {
+            kind: "binary",
+            id: 37,
+            operator: "+",
+            left: 34,
+            right: 36,
+            ...span,
+          },
+          { kind: "store", slot: 4, value: 37, ...span },
+        ],
+        terminator: { kind: "jump", target: 7, ...span },
+      },
+      {
+        id: 9,
+        instructions: [{ kind: "load", id: 40, slot: 5, ...span }],
+        terminator: { kind: "return", value: 40, ...span },
+      },
+    ],
+  };
+  assert.deepEqual(verify({ functions: [fn] }), { ok: true });
+  const initialProof = provenInductionWords(fn);
+  assert.ok(initialProof);
+  assert.equal(initialProof[2], 1, "loop 2 counter is already a proven word");
+  assert.equal(initialProof[4], 0, "loop 3 counter is not yet proven");
+
+  const remarks: { outcome: string; message: string }[] = [];
+  const res = boundCountedLoops(fn, 100000, (r) => remarks.push(r));
+  assert.ok(res);
+  assert.deepEqual(verify({ functions: [res.fn] }), { ok: true });
+  assert.equal(res.bounded, 1);
+  assert.equal(remarks.length, 1);
+  assert.equal(remarks[0]?.outcome, "applied");
+  assert.ok(remarks[0]?.message.includes("s4"));
+  const finalProof = provenInductionWords(res.fn);
+  assert.ok(finalProof);
+  assert.equal(finalProof[2], 1);
+  assert.equal(finalProof[4], 1);
+
+  // Unrecognized-only function is left unchanged with zero remarks.
+  const unrecognizedOnly: FunctionIR = {
+    ...fn,
+    name: "unrecognizedOnly",
+    blocks: [
+      fn.blocks[0]!,
+      fn.blocks[1]!,
+      fn.blocks[2]!,
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 40, slot: 5, ...span }],
+        terminator: { kind: "return", value: 40, ...span },
+      },
+    ],
+  };
+  assert.deepEqual(verify({ functions: [unrecognizedOnly] }), { ok: true });
+  const noRemarks: { outcome: string; message: string }[] = [];
+  const noRes = boundCountedLoops(unrecognizedOnly, 100000, (r) =>
+    noRemarks.push(r),
+  );
+  assert.ok(noRes);
+  assert.equal(noRes.bounded, 0);
+  assert.equal(noRes.fn, unrecognizedOnly);
+  assert.equal(noRemarks.length, 0);
+});
+
+test("boundCountedLoops caches undefined induction proof when proof exhausts work and respects pass budget", () => {
+  // Sparse value ID 200000 causes provenInductionWords to exhaust its work cap
+  // and return undefined. Both recognized loops still run in order, reuse the
+  // cached undefined initial proof, and report the missed verification proof.
+  const fn: FunctionIR = {
+    id: 0,
+    name: "proofExhausted",
+    exported: true,
+    parameters: [0],
+    slots: ["number", "number", "number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...span },
+          { kind: "constant", id: 200000, value: 0, ...span },
+          { kind: "store", slot: 1, value: 0, ...span },
+          { kind: "store", slot: 2, value: 0, ...span },
+          { kind: "store", slot: 3, value: 200000, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      // Loop 1: `i < n`
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 10, slot: 1, ...span },
+          { kind: "load", id: 11, slot: 0, ...span },
+          {
+            kind: "binary",
+            id: 12,
+            operator: "<",
+            left: 10,
+            right: 11,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 12,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 13, slot: 1, ...span },
+          { kind: "constant", id: 14, value: 1, ...span },
+          {
+            kind: "binary",
+            id: 15,
+            operator: "+",
+            left: 13,
+            right: 14,
+            ...span,
+          },
+          { kind: "store", slot: 1, value: 15, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 3,
+        instructions: [],
+        terminator: { kind: "jump", target: 4, ...span },
+      },
+      // Loop 2: `j < n`
+      {
+        id: 4,
+        instructions: [
+          { kind: "load", id: 20, slot: 2, ...span },
+          { kind: "load", id: 21, slot: 0, ...span },
+          {
+            kind: "binary",
+            id: 22,
+            operator: "<",
+            left: 20,
+            right: 21,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 22,
+          consequent: 5,
+          alternate: 6,
+          ...span,
+        },
+      },
+      {
+        id: 5,
+        instructions: [
+          { kind: "load", id: 23, slot: 2, ...span },
+          { kind: "constant", id: 24, value: 1, ...span },
+          {
+            kind: "binary",
+            id: 25,
+            operator: "+",
+            left: 23,
+            right: 24,
+            ...span,
+          },
+          { kind: "store", slot: 2, value: 25, ...span },
+        ],
+        terminator: { kind: "jump", target: 4, ...span },
+      },
+      {
+        id: 6,
+        instructions: [{ kind: "load", id: 30, slot: 3, ...span }],
+        terminator: { kind: "return", value: 30, ...span },
+      },
+    ],
+  };
+  assert.deepEqual(verify({ functions: [fn] }), { ok: true });
+  assert.equal(provenInductionWords(fn), undefined);
+
+  const remarks: { outcome: string; message: string }[] = [];
+  const res = boundCountedLoops(fn, 100000, (r) => remarks.push(r));
+  assert.ok(res);
+  assert.equal(res.bounded, 0);
+  assert.equal(remarks.length, 2);
+  for (const remark of remarks) {
+    assert.equal(remark.outcome, "missed");
+    assert.equal(
+      remark.message,
+      "counter not proven a word against the clamped bound",
+    );
+  }
+  // Bounded exhaustion on the pass budget still returns undefined cleanly.
+  assert.equal(boundCountedLoops(fn, 1), undefined);
 });
