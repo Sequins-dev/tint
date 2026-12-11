@@ -393,6 +393,197 @@ export function run(isNode26: boolean = true): number {
     )) return fail(116);
   }
 
+  // === 6. Internal-slot preview hooks (Promise, Proxy, Map/Set iterators) ===
+  {
+    // 6a. Settled Promise preview: pending, fulfilled, rejected, depth, cycles, props, colors
+    const hasAsyncHookSymbols = Object.getOwnPropertySymbols(Promise.resolve()).some(
+      (sym) => String(sym) === "Symbol(async_id_symbol)",
+    );
+    const normPromise = (text: string): string => {
+      if (!hasAsyncHookSymbols) return text;
+      const stripped = text
+        .replace(/,\n\s*Symbol\((?:async_id_symbol|trigger_async_id_symbol)\): \d+/gu, "")
+        .replace(/, Symbol\((?:async_id_symbol|trigger_async_id_symbol)\): \d+/gu, "");
+      const m = /^(<ref \*\d+> )?Promise \{\n  ([\s\S]+)\n\}$/u.exec(stripped);
+      if (m !== null && m[2] !== undefined && !m[2].includes("\n")) {
+        return (m[1] ?? "") + "Promise { " + m[2] + " }";
+      }
+      return stripped;
+    };
+
+    if (normPromise(inspect(new Promise(() => {}))) !== "Promise { <pending> }")
+      return fail(120, inspect(new Promise(() => {})));
+    if (normPromise(inspect(Promise.resolve(4))) !== "Promise { 4 }")
+      return fail(121, inspect(Promise.resolve(4)));
+    if (normPromise(inspect(Promise.resolve(undefined))) !== "Promise { undefined }")
+      return fail(122, inspect(Promise.resolve(undefined)));
+    if (normPromise(inspect(Promise.resolve({ a: 1, b: { c: 2 } }), { depth: 0 })) !== "Promise { [Object] }")
+      return fail(123, inspect(Promise.resolve({ a: 1, b: { c: 2 } }), { depth: 0 }));
+    if (normPromise(inspect(Promise.resolve({ a: 1, b: { c: 2 } }), { depth: 1 })) !== "Promise { { a: 1, b: [Object] } }")
+      return fail(124, inspect(Promise.resolve({ a: 1, b: { c: 2 } }), { depth: 1 }));
+    if (inspect({ a: { b: { c: Promise.resolve(4) } } }) !== "{ a: { b: { c: [Promise] } } }")
+      return fail(125, inspect({ a: { b: { c: Promise.resolve(4) } } }));
+
+    const pRejNum = Promise.reject(42);
+    pRejNum.catch(() => {});
+    if (normPromise(inspect(pRejNum)) !== "Promise { <rejected> 42 }")
+      return fail(126, inspect(pRejNum));
+    const pRejErr = Promise.reject(
+      Object.assign(new Error("boom"), { stack: "Error: boom\n    at f (a.js:1:1)" }),
+    );
+    pRejErr.catch(() => {});
+    if (normPromise(inspect(pRejErr)) !== "Promise {\n  <rejected> Error: boom\n      at f (a.js:1:1)\n}")
+      return fail(127, inspect(pRejErr));
+    const pRejColored = inspect(pRejNum, { colors: true });
+    if (
+      !hasAsyncHookSymbols &&
+      pRejColored !== "Promise { \u001b[36m<rejected>\u001b[39m \u001b[33m42\u001b[39m }"
+    )
+      return fail(128, pRejColored);
+    if (
+      hasAsyncHookSymbols &&
+      !pRejColored.includes("\u001b[36m<rejected>\u001b[39m \u001b[33m42\u001b[39m")
+    )
+      return fail(128, pRejColored);
+
+    const pProp = Object.assign(Promise.resolve(7), { extra: "hi" });
+    if (
+      !hasAsyncHookSymbols &&
+      inspect(pProp) !== "Promise { 7, extra: 'hi' }"
+    )
+      return fail(129, inspect(pProp));
+    if (
+      hasAsyncHookSymbols &&
+      (!inspect(pProp).includes("7,") || !inspect(pProp).includes("extra: 'hi'"))
+    )
+      return fail(129, inspect(pProp));
+
+    const pBox: { p?: unknown } = {};
+    const pCycle = Promise.resolve(pBox);
+    pBox.p = pCycle;
+    if (normPromise(inspect(pCycle)) !== "<ref *1> Promise { { p: [Circular *1] } }")
+      return fail(130, inspect(pCycle));
+
+    // 6b. Proxy { showProxy: true }, revoked proxy, traps, function proxy, cycles
+    const px = new Proxy({ t: 1 }, { get(o: { t: number }, k: string) { return Reflect.get(o, k); } });
+    if (inspect(px, { showProxy: true }) !== "Proxy [ { t: 1 }, { get: [Function: get] } ]")
+      return fail(131, inspect(px, { showProxy: true }));
+    if (inspect(new Proxy({ t: 1 }, {}), { showProxy: true, depth: 0 }) !== "Proxy [ [Object], {} ]")
+      return fail(132, inspect(new Proxy({ t: 1 }, {}), { showProxy: true, depth: 0 }));
+    if (inspect({ a: { b: { c: new Proxy({ t: 1 }, {}) } } }, { showProxy: true }) !== "{ a: { b: { c: Proxy [Array] } } }")
+      return fail(133, inspect({ a: { b: { c: new Proxy({ t: 1 }, {}) } } }, { showProxy: true }));
+
+    const rev = Proxy.revocable({ r: 1 }, { get() { return 0; } });
+    rev.revoke();
+    if (inspect(rev.proxy) !== "<Revoked Proxy>")
+      return fail(134, inspect(rev.proxy));
+    if (inspect(rev.proxy, { showProxy: true }) !== "<Revoked Proxy>")
+      return fail(135, inspect(rev.proxy, { showProxy: true }));
+    if (inspect(rev.proxy, { colors: true }) !== "\u001b[36m<Revoked Proxy>\u001b[39m")
+      return fail(136, inspect(rev.proxy, { colors: true }));
+
+    const pxFn = new Proxy(function foo() {}, { apply() {} });
+    if (inspect(pxFn, { showProxy: true }) !== "Proxy [ [Function: foo], { apply: [Function: apply] } ]")
+      return fail(137, inspect(pxFn, { showProxy: true }));
+    if (isNode26 && inspect(pxFn) !== "Proxy([Function: foo])")
+      return fail(138, inspect(pxFn));
+
+    const pxNested = new Proxy(new Proxy({ a: 1 }, {}), {});
+    if (inspect(pxNested, { showProxy: true }) !== "Proxy [ Proxy [ { a: 1 }, {} ], {} ]")
+      return fail(139, inspect(pxNested, { showProxy: true }));
+    if (isNode26 && inspect(pxNested) !== "Proxy(Proxy({ a: 1 }))")
+      return fail(140, inspect(pxNested));
+
+    const pxTarget: { self?: unknown } = {};
+    const pxCycle = new Proxy(pxTarget, {});
+    pxTarget.self = pxCycle;
+    if (inspect(pxCycle, { showProxy: true }) !== "Proxy [ <ref *1> { self: Proxy [ [Circular *1], {} ] }, {} ]")
+      return fail(141, inspect(pxCycle, { showProxy: true }));
+    if (isNode26 && inspect(pxCycle) !== "Proxy(<ref *1> { self: [Circular *1] })")
+      return fail(142, inspect(pxCycle));
+
+    const pxTrap = new Proxy({ a: 1 }, {
+      ownKeys() { return ["b"]; },
+      getOwnPropertyDescriptor() { return { enumerable: true, configurable: true, value: 2 }; },
+    });
+    if (isNode26 && inspect(pxTrap) !== "Proxy({ a: 1 })")
+      return fail(143, inspect(pxTrap));
+
+    // 6c. Non-destructive Map / Set iterator preview
+    const m = new Map<number, number>([[1, 2], [3, 4], [5, 6]]);
+    const mEntries = m.entries();
+    if (inspect(mEntries) !== "[Map Entries] { [ 1, 2 ], [ 3, 4 ], [ 5, 6 ] }")
+      return fail(144, inspect(mEntries));
+    // Verify non-destructive: first next() still yields [1, 2]
+    const firstMapStep = mEntries.next();
+    if (firstMapStep.done !== false || firstMapStep.value[0] !== 1 || firstMapStep.value[1] !== 2)
+      return fail(145, JSON.stringify(firstMapStep));
+    if (inspect(mEntries) !== "[Map Entries] { [ 3, 4 ], [ 5, 6 ] }")
+      return fail(146, inspect(mEntries));
+    if (inspect(m.keys()) !== "[Map Iterator] { 1, 3, 5 }")
+      return fail(147, inspect(m.keys()));
+    if (inspect(m.values()) !== "[Map Iterator] { 2, 4, 6 }")
+      return fail(148, inspect(m.values()));
+    if (inspect(m.entries(), { maxArrayLength: 1 }) !== "[Map Entries] { [ 1, 2 ], ... 2 more items }")
+      return fail(149, inspect(m.entries(), { maxArrayLength: 1 }));
+    if (inspect(new Map().entries()) !== "[Map Entries] {  }")
+      return fail(150, inspect(new Map().entries()));
+    const mExhausted = new Map([[1, 2]]).entries();
+    mExhausted.next();
+    mExhausted.next();
+    if (inspect(mExhausted) !== "[Map Entries] {  }")
+      return fail(151, inspect(mExhausted));
+    const mIterProp = Object.assign(new Map([[1, 2]]).entries(), { foo: "bar" });
+    if (inspect(mIterProp) !== "[Map Entries] { [ 1, 2 ], foo: 'bar' }")
+      return fail(152, inspect(mIterProp));
+    if (inspect({ a: { b: { c: m.entries() } } }) !== "{ a: { b: { c: [Object [Map Iterator]] } } }")
+      return fail(153, inspect({ a: { b: { c: m.entries() } } }));
+
+    // Mutated Map after iterator creation (delete + set)
+    const mMut = new Map<number, string>([[1, "a"], [2, "b"], [3, "c"]]);
+    const mMutIt = mMut.entries();
+    mMutIt.next();
+    mMut.delete(2);
+    mMut.set(4, "d");
+    if (inspect(mMutIt) !== "[Map Entries] { [ 3, 'c' ], [ 4, 'd' ] }")
+      return fail(154, inspect(mMutIt));
+    const mutNext = mMutIt.next();
+    if (mutNext.done !== false || mutNext.value[0] !== 3 || mutNext.value[1] !== "c")
+      return fail(155, JSON.stringify(mutNext));
+
+    // Map iterator cycle
+    const mCycle = new Map<string, unknown>();
+    const mCycleIter = mCycle.entries();
+    mCycle.set("self", mCycleIter);
+    if (inspect(mCycleIter) !== "<ref *1> [Map Entries] { [ 'self', [Circular *1] ] }")
+      return fail(156, inspect(mCycleIter));
+
+    // Set iterators: values, entries, keys, non-destructive, maxArrayLength, empty, depth
+    const s = new Set<number>([1, 2, 3]);
+    const sVals = s.values();
+    if (inspect(sVals) !== "[Set Iterator] { 1, 2, 3 }")
+      return fail(157, inspect(sVals));
+    const firstSetStep = sVals.next();
+    if (firstSetStep.done !== false || firstSetStep.value !== 1)
+      return fail(158, JSON.stringify(firstSetStep));
+    if (inspect(sVals) !== "[Set Iterator] { 2, 3 }")
+      return fail(159, inspect(sVals));
+    if (inspect(s.entries()) !== "[Set Entries] { [ 1, 1 ], [ 2, 2 ], [ 3, 3 ] }")
+      return fail(160, inspect(s.entries()));
+    if (inspect(s.keys()) !== "[Set Iterator] { 1, 2, 3 }")
+      return fail(161, inspect(s.keys()));
+    if (inspect(s.values(), { maxArrayLength: 1 }) !== "[Set Iterator] { 1, ... 2 more items }")
+      return fail(162, inspect(s.values(), { maxArrayLength: 1 }));
+    if (inspect(new Set().values()) !== "[Set Iterator] {  }")
+      return fail(163, inspect(new Set().values()));
+    if (inspect({ a: { b: { c: s.values() } } }) !== "{ a: { b: { c: [Object [Set Iterator]] } } }")
+      return fail(164, inspect({ a: { b: { c: s.values() } } }));
+
+    // Ensure util.types enumerable keys are not polluted by internal preview symbol
+    if (Object.keys(util.types).some((k) => k.includes("preview")))
+      return fail(165, Object.keys(util.types).join(","));
+  }
+
   return 42;
 }
 `;
