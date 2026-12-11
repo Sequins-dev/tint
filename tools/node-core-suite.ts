@@ -19,7 +19,14 @@ import {
   parseFixtureModule,
   runNativeSuiteCase,
 } from "./native-suite-runner.ts";
+import { osModule } from "./native-os-fixtures.ts";
+import type { NativeResult } from "./native-target-runner.ts";
+import { m1p5AssertConsoleTextOsParitySource } from "./node-assert-console-text-os-parity-fixture.ts";
+import { m3p3ChildProcessParitySource } from "./node-child-process-parity-fixture.ts";
+import { m3p5CryptoZlibParitySource } from "./node-crypto-zlib-parity-fixture.ts";
 import { m3p6FsParitySource } from "./node-fs-parity-fixture.ts";
+import { m1p8StreamsEventsParitySource } from "./node-streams-events-parity-fixture.ts";
+import { m1p4UrlPathUtilParitySource } from "./node-url-path-util-parity-fixture.ts";
 
 const runtime = "packages/native-runtime/src/node/";
 
@@ -2835,27 +2842,227 @@ function checkCipherOutputEncodings(): number {
 }
 `;
 
+export const m1p3PolymorphicThisSource = `
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+
+class Counting extends EventEmitter {
+  calls = 0;
+  override on(
+    name: string | symbol,
+    listener: (...args: unknown[]) => unknown,
+  ): this {
+    this.calls++;
+    super.on(name, listener);
+    return this;
+  }
+}
+
+class TagReadable extends Readable {
+  enc = "";
+  override setEncoding(encoding: string): this {
+    this.enc = encoding;
+    super.setEncoding(encoding as BufferEncoding);
+    return this;
+  }
+}
+
+export function run(): number {
+  let sum = 0;
+  const emitter = new Counting()
+    .on("tick", (v: unknown) => { sum += Number(v); })
+    .on("tick", (v: unknown) => { sum += Number(v) * 2; });
+  emitter.emit("tick", 5);
+  if (emitter.calls !== 2 || sum !== 15) {
+    throw new Error("Counting EventEmitter mismatch: " + emitter.calls + "/" + sum);
+  }
+
+  const r = new TagReadable({ read() {} }).setEncoding("utf8");
+  if (r.enc !== "utf8") {
+    throw new Error("TagReadable setEncoding mismatch: " + r.enc);
+  }
+  return 42;
+}
+`;
+
+const m1p4MissingNodePathExportSource = `
+import { doesNotExist } from "node:path";
+console.log(doesNotExist);
+export function run(): number {
+  return 0;
+}
+`;
+
+const m1p4UrlPathUtilParityNativeSource =
+  m1p4UrlPathUtilParitySource.replace(
+    "export function run(",
+    "function runParity(",
+  ) +
+  String.raw`
+export function run(): number {
+  if (process.argv[2] === "env") {
+    const log = debuglog("tint_foo");
+    const off = debuglog("tint_bar");
+    log("hello %d", 7);
+    off("should not appear");
+    const old = deprecate((x: number) => x * 2, "old api", "DEP_TINT_ENV");
+    const r1 = old(21);
+    const r2 = old(10);
+    const styled = styleText("red", "colored");
+    console.log(JSON.stringify({
+      enabled: log.enabled,
+      offEnabled: off.enabled,
+      r1,
+      r2,
+      styled,
+      pid: process.pid,
+    }));
+    return 0;
+  }
+  return runParity(true);
+}
+`;
+
+const m1p5AssertConsoleTextOsParityNativeSource = `
+import process from "node:process";
+${m1p5AssertConsoleTextOsParitySource.replace("export async function run(", "async function runCore(")}
+export async function run(): Promise<number> {
+  const args = process.argv.slice(2);
+  const expectedHostname = args[0] ?? "";
+  const expectedTotalmem = Number(args[1] ?? "0");
+  const expectedRelease = args[2] ?? "";
+  const expectedTmpdir = args[3] ?? "";
+  const status = await runCore(expectedHostname, expectedTotalmem, expectedRelease);
+  if (status !== 42) return status;
+  if (expectedTmpdir !== "" && tmpdir() !== expectedTmpdir) return 90;
+  // Emit console warnings to stderr for child-process verification.
+  let sink = "";
+  const noop = () => {};
+  const c = new Console({
+    stdout: {
+      write(s: string) {
+        sink += s;
+        return true;
+      },
+      on: noop,
+      once: noop,
+      removeListener: noop,
+      listenerCount: () => 0,
+    } as any,
+    colorMode: false,
+  });
+  c.time("dup");
+  c.time("dup");
+  c.timeLog("never-started");
+  c.timeEnd("never-started");
+  c.countReset("missing-count");
+  if (sink.length > 0) return 91;
+  return 42;
+}
+`;
+
+const m3p1FsCloexecFcntlSource = `
+import { openSync, closeSync, mkdirSync, mkdtempSync, writeFileSync, opendirSync, rmSync } from "node:fs";
+import { fcntl$get, F_GETFD, FD_CLOEXEC } from "tint:c/posix-process";
+export function run(): number {
+  const dir = mkdtempSync("/tmp/tint-fs-cloexec-");
+  try {
+    const file = dir + "/a";
+    const fd = openSync(file, "w+");
+    try {
+      const flags = fcntl$get(fd, F_GETFD);
+      if (flags < 0 || (flags & FD_CLOEXEC) === 0) return 1;
+    } finally {
+      closeSync(fd);
+    }
+    const sorted = dir + "/sorted";
+    mkdirSync(sorted);
+    for (const name of ["zeta", "Alpha", "beta", "_x", "10", "9", "B", "é"])
+      writeFileSync(sorted + "/" + name, "");
+    const handle = opendirSync(sorted);
+    const names: string[] = [];
+    for (let entry = handle.readSync(); entry !== null; entry = handle.readSync())
+      names.push(String(entry.name));
+    handle.closeSync();
+    if (names.join(" ") !== "10 9 Alpha B _x beta zeta é") return 2;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return 42;
+}
+`;
+
+const m3p3ChildProcessParityNativeSource =
+  m3p3ChildProcessParitySource.replace(
+    "export async function run(",
+    "async function runMode(",
+  ) +
+  '\nexport async function run(): Promise<number> { return runMode(process.argv[2] ?? "main"); }\n';
+
+const m3p6BufferLargeGeneral300mSource = `
+import { Buffer } from "node:buffer";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+
+export function run() {
+  if (typeof Reflect !== "object") return 3;
+  const sizes = [1, 16, 32, 63, 64, 65, 128, 300];
+  let total = 0;
+  for (const mib of sizes) {
+    const a = new Uint8Array(mib * 1048576);
+    a[a.length - 1] = 7;
+    total += a[a.length - 1];
+  }
+  if (total !== 7 * sizes.length) return 4;
+
+  const big = Buffer.alloc(100 * 1048576);
+  big[0] = 0x54;
+  big[big.length - 1] = 0x49;
+  if (big.length !== 100 * 1048576 || big[0] !== 0x54 || big[big.length - 1] !== 0x49) return 5;
+
+  const dir = mkdtempSync("/tmp/tint-big-read-");
+  try {
+    const file = dir + "/big.bin";
+    writeFileSync(file, big);
+    const readBack = readFileSync(file);
+    if (!Buffer.isBuffer(readBack) || readBack.length !== 100 * 1048576) return 6;
+    if (readBack[0] !== 0x54 || readBack[readBack.length - 1] !== 0x49) return 7;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return 42;
+}
+`;
+
 export type NodeCoreSuiteCaseName =
   | "m1p3-events"
+  | "m1p3-polymorphic-this"
+  | "m1p4-missing-node-path-export"
   | "m1p4-path-url"
+  | "m1p4-url-path-util-parity"
+  | "m1p5-assert-console-text-os-parity"
   | "m1p5-util-assert-codecs"
   | "m1p6-process-timers-console"
   | "m1p8-streams"
+  | "m1p8-streams-events-parity"
   | "m1p8-streams-readable"
   | "m2p1-node-test"
   | "m2p3-node-observability"
   | "m2p4-node-module"
+  | "m3p1-fs-cloexec-fcntl"
   | "m3p1-node-fs-sync"
   | "m3p2-node-fs-async"
+  | "m3p3-child-process-parity"
   | "m3p3-node-process-tty"
   | "m3p3-readline"
   | "m3p4-typed"
   | "m3p4-untyped"
   | "m3p4-node-sqlite"
   | "m3p5-compression"
+  | "m3p5-crypto-zlib-parity"
   | "m3p5-stdio"
   | "m3p5-crypto"
   | "m3p5-crypto-typed"
+  | "m3p6-buffer-large-general-300m"
   | "m3p6-node-fs-parity";
 
 const typedEventsHelperId = "fixture:typed-events-helper";
@@ -2887,6 +3094,23 @@ const coreCases: readonly {
     ],
   },
   {
+    name: "m1p3-polymorphic-this",
+    specifier: "./m1p3-polymorphic-this.ts",
+    id: "fixture:m1p3-polymorphic-this",
+    text: m1p3PolymorphicThisSource,
+    deps: [
+      ["node:events", runtime + "events.ts"],
+      ["node:stream", runtime + "stream.ts"],
+    ],
+  },
+  {
+    name: "m1p4-missing-node-path-export",
+    specifier: "./m1p4-missing-node-path-export.ts",
+    id: "fixture:m1p4-missing-node-path-export",
+    text: m1p4MissingNodePathExportSource,
+    deps: [["node:path", runtime + "path.ts"]],
+  },
+  {
     name: "m1p4-path-url",
     specifier: "./m1p4-path-url.ts",
     id: "fixture:m1p4-path-url",
@@ -2900,6 +3124,32 @@ const coreCases: readonly {
       ["node:path/win32", runtime + "path-win32.ts"],
       ["node:process", runtime + "process.ts"],
       ["node:url", runtime + "url.ts"],
+    ],
+  },
+  {
+    name: "m1p4-url-path-util-parity",
+    specifier: "./m1p4-url-path-util-parity.ts",
+    id: "fixture:m1p4-url-path-util-parity",
+    text: m1p4UrlPathUtilParityNativeSource,
+    deps: [
+      ["node:url", runtime + "url.ts"],
+      ["node:path", runtime + "path.ts"],
+      ["node:util", runtime + "util.ts"],
+      ["node:util/types", runtime + "util-types.ts"],
+      ["node:process", runtime + "process.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+    ],
+  },
+  {
+    name: "m1p5-assert-console-text-os-parity",
+    specifier: "./m1p5-assert-console-text-os-parity.ts",
+    id: "fixture:m1p5-assert-console-text-os-parity",
+    text: m1p5AssertConsoleTextOsParityNativeSource,
+    deps: [
+      ["node:assert", runtime + "assert.ts"],
+      ["node:console", runtime + "console.ts"],
+      ["node:os", osModule],
+      ["node:process", runtime + "process.ts"],
     ],
   },
   {
@@ -2942,6 +3192,24 @@ const coreCases: readonly {
       ["node:stream/web", runtime + "stream-web.ts"],
       ["node:timers", runtime + "timers.ts"],
       ["node:buffer", runtime + "buffer.ts"],
+    ],
+  },
+  {
+    name: "m1p8-streams-events-parity",
+    specifier: "./m1p8-streams-events-parity.ts",
+    id: "fixture:m1p8-streams-events-parity",
+    text: m1p8StreamsEventsParitySource,
+    deps: [
+      ["node:events", runtime + "events.ts"],
+      ["node:stream", runtime + "stream.ts"],
+      ["node:stream/web", runtime + "stream-web.ts"],
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:string_decoder", runtime + "string-decoder.ts"],
+      ["node:fs", runtime + "fs.ts"],
+      ["node:net", runtime + "net.ts"],
+      ["node:http", runtime + "http.ts"],
+      ["node:path", runtime + "path.ts"],
+      ["node:os", osModule],
     ],
   },
   {
@@ -2997,6 +3265,19 @@ const coreCases: readonly {
     ],
   },
   {
+    name: "m3p1-fs-cloexec-fcntl",
+    specifier: "./m3p1-fs-cloexec-fcntl.ts",
+    id: "fixture:m3p1-fs-cloexec-fcntl",
+    text: m3p1FsCloexecFcntlSource,
+    deps: [
+      ["node:fs", runtime + "fs.ts"],
+      [
+        "tint:c/posix-process",
+        "packages/native-runtime/src/c/posix-process.d.ts",
+      ],
+    ],
+  },
+  {
     name: "m3p1-node-fs-sync",
     specifier: "./m3p1-node-fs-sync.ts",
     id: "fixture:m3p1-node-fs-sync",
@@ -3024,6 +3305,22 @@ const coreCases: readonly {
       ["node:stream/promises", runtime + "stream-promises.ts"],
       ["node:events", runtime + "events.ts"],
       ["node:child_process", runtime + "child-process.ts"],
+    ],
+  },
+  {
+    name: "m3p3-child-process-parity",
+    specifier: "./m3p3-child-process-parity.ts",
+    id: "fixture:m3p3-child-process-parity",
+    text: m3p3ChildProcessParityNativeSource,
+    deps: [
+      ["node:child_process", runtime + "child-process.ts"],
+      ["node:events", runtime + "events.ts"],
+      ["node:fs", runtime + "fs.ts"],
+      ["node:os", osModule],
+      ["node:path", runtime + "path.ts"],
+      ["node:process", runtime + "process-stdio.ts"],
+      ["node:stream", runtime + "stream.ts"],
+      ["node:util", runtime + "util.ts"],
     ],
   },
   {
@@ -3086,6 +3383,17 @@ const coreCases: readonly {
     deps: [["node:zlib", runtime + "zlib-public.ts"], ...streamDeps],
   },
   {
+    name: "m3p5-crypto-zlib-parity",
+    specifier: "./m3p5-crypto-zlib-parity.ts",
+    id: "fixture:m3p5-crypto-zlib-parity",
+    text: m3p5CryptoZlibParitySource,
+    deps: [
+      ["node:crypto", runtime + "crypto-streams.ts"],
+      ["node:zlib", runtime + "zlib-public.ts"],
+      ...streamDeps,
+    ],
+  },
+  {
     name: "m3p5-stdio",
     specifier: "./m3p5-stdio.ts",
     id: "fixture:m3p5-stdio",
@@ -3109,6 +3417,16 @@ const coreCases: readonly {
     id: "fixture:m3p5-crypto-typed",
     text: m3p5CryptoSource,
     deps: [["node:crypto", runtime + "crypto-streams.ts"], ...streamDeps],
+  },
+  {
+    name: "m3p6-buffer-large-general-300m",
+    specifier: "./m3p6-buffer-large-general-300m.ts",
+    id: "fixture:m3p6-buffer-large-general-300m",
+    text: m3p6BufferLargeGeneral300mSource,
+    deps: [
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:fs", runtime + "fs.ts"],
+    ],
   },
   {
     name: "m3p6-node-fs-parity",
@@ -3140,6 +3458,7 @@ function nodeM1M2SuiteImage(): string {
     [
       dispatcher,
       m1p3TypedEventsHelper,
+      osModule,
       ...m1m2Cases.map((entry) => entry.text),
     ],
     () => {
@@ -3216,7 +3535,7 @@ function nodeM3SuiteImage(): string {
   const dispatcher = generalRunDispatcher(m3Cases);
   return sharedFixtureImage(
     "node-m3-suite",
-    [dispatcher, ...m3Cases.map((entry) => entry.text)],
+    [dispatcher, osModule, ...m3Cases.map((entry) => entry.text)],
     () => {
       let general: readonly string[] | undefined;
       const built = prepareHostedFixture(
@@ -3235,8 +3554,8 @@ function nodeM3SuiteImage(): string {
         {
           nodeEventLoop: true,
           runtimeEntry: "initializeGenerationalRuntime",
-          managedBytes: 268435456,
-          allocationCapacity: 2097152,
+          managedBytes: 2147483648,
+          allocationCapacity: 16777216,
           onGeneralFallback(modules) {
             general = modules;
           },
@@ -3254,11 +3573,35 @@ function nodeM3SuiteImage(): string {
 
 /** Run one M1–M3 Node API case natively in its own isolated LLDB process using
  * its shared cached suite binary (`node-m1m2-suite` or `node-m3-suite`). */
-export function runNodeCoreSuiteCase(caseName: NodeCoreSuiteCaseName): void {
+export function runNodeCoreSuiteCase(
+  caseName: NodeCoreSuiteCaseName,
+  extraArgs: readonly string[] = [],
+  options: {
+    readonly runs?: number;
+    readonly expectedStatus?: number;
+    readonly env?: Readonly<Record<string, string>>;
+  } = {},
+): readonly NativeResult[] {
   const binary = caseName.startsWith("m3")
     ? nodeM3SuiteImage()
     : nodeM1M2SuiteImage();
   const args =
-    caseName === "m1p4-path-url" ? [caseName, process.cwd()] : [caseName];
-  runNativeSuiteCase(binary, args, { cleanup: true });
+    caseName === "m1p4-path-url"
+      ? [caseName, process.cwd(), ...extraArgs]
+      : [caseName, ...extraArgs];
+  const savedEnv: [string, string | undefined][] = [];
+  if (options.env !== undefined) {
+    for (const [key, value] of Object.entries(options.env)) {
+      savedEnv.push([key, process.env[key]]);
+      process.env[key] = value;
+    }
+  }
+  try {
+    return runNativeSuiteCase(binary, args, { ...options, cleanup: true });
+  } finally {
+    for (const [key, previous] of savedEnv) {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }
 }
