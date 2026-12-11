@@ -28,7 +28,7 @@ export interface ContractInterface {
   readonly typeParameters: TypeParameters;
   readonly bases: TypeNode[];
   readonly properties: PropertySignature[];
-  indexSignature: IndexSignature | undefined;
+  readonly indexSignatures: IndexSignature[];
   call: TypeNode | undefined;
   construct: TypeNode | undefined;
   readonly start: number;
@@ -43,7 +43,7 @@ export interface ContractTypeEnvironment {
 
 export interface ResolvedObjectShape {
   readonly properties: readonly PropertySignature[];
-  readonly indexSignature: IndexSignature | undefined;
+  readonly indexSignatures: readonly IndexSignature[];
   readonly call: TypeNode | undefined;
   readonly construct: TypeNode | undefined;
 }
@@ -482,8 +482,9 @@ function registerTypeDeclaration(
       for (const prop of statement.properties) {
         if (prop !== undefined) existing.properties.push(prop);
       }
-      if (statement.indexSignature !== undefined)
-        existing.indexSignature = statement.indexSignature;
+      for (const idx of statement.indexSignatures ?? []) {
+        if (idx !== undefined) existing.indexSignatures.push(idx);
+      }
       if (statement.call !== undefined) existing.call = statement.call;
       if (statement.construct !== undefined)
         existing.construct = statement.construct;
@@ -496,11 +497,15 @@ function registerTypeDeclaration(
       for (const prop of statement.properties) {
         if (prop !== undefined) properties.push(prop);
       }
+      const indexSignatures: IndexSignature[] = [];
+      for (const idx of statement.indexSignatures ?? []) {
+        if (idx !== undefined) indexSignatures.push(idx);
+      }
       env.interfaces.set(name, {
         typeParameters: statement.typeParameters ?? [],
         bases,
         properties,
-        indexSignature: statement.indexSignature,
+        indexSignatures,
         call: statement.call,
         construct: statement.construct,
         start: statement.start,
@@ -608,19 +613,23 @@ export function substituteTypeNode(
             type: substituteTypeNode(prop.type, subst),
           });
       }
-      const idx = node.indexSignature;
+      const idxs = node.indexSignatures;
+      const indexSignatures: IndexSignature[] = [];
+      if (idxs !== undefined) {
+        for (const idx of idxs) {
+          if (idx !== undefined) {
+            indexSignatures.push({
+              ...idx,
+              keyType: substituteTypeNode(idx.keyType, subst),
+              valueType: substituteTypeNode(idx.valueType, subst),
+            });
+          }
+        }
+      }
       return {
         ...node,
         properties,
-        ...(idx === undefined
-          ? {}
-          : {
-              indexSignature: {
-                ...idx,
-                keyType: substituteTypeNode(idx.keyType, subst),
-                valueType: substituteTypeNode(idx.valueType, subst),
-              },
-            }),
+        ...(indexSignatures.length === 0 ? {} : { indexSignatures }),
         ...(node.call === undefined
           ? {}
           : { call: substituteTypeNode(node.call, subst) }),
@@ -761,7 +770,7 @@ function mergeObjectShapes(
 ): ResolvedObjectShape | undefined {
   const byName = new Map<string, PropertySignature>();
   const order: string[] = [];
-  let indexSignature: IndexSignature | undefined = undefined;
+  const indexSignatures: IndexSignature[] = [];
   let call: TypeNode | undefined = undefined;
   let construct: TypeNode | undefined = undefined;
   for (const shape of shapes) {
@@ -771,8 +780,9 @@ function mergeObjectShapes(
       if (!byName.has(prop.name)) order.push(prop.name);
       byName.set(prop.name, prop);
     }
-    if (shape.indexSignature !== undefined)
-      indexSignature = shape.indexSignature;
+    for (const idx of shape.indexSignatures) {
+      if (idx !== undefined) indexSignatures.push(idx);
+    }
     if (shape.call !== undefined) call = shape.call;
     if (shape.construct !== undefined) construct = shape.construct;
   }
@@ -781,7 +791,7 @@ function mergeObjectShapes(
     const prop = byName.get(name);
     if (prop !== undefined) properties.push(prop);
   }
-  return { properties, indexSignature, call, construct };
+  return { properties, indexSignatures, call, construct };
 }
 
 export function resolveObjectShape(
@@ -796,7 +806,7 @@ export function resolveObjectShape(
   if (type.kind === "object") {
     return {
       properties: type.properties,
-      indexSignature: type.indexSignature,
+      indexSignatures: type.indexSignatures ?? [],
       call: type.call,
       construct: type.construct,
     };
@@ -825,14 +835,16 @@ export function resolveObjectShape(
     ) {
       return {
         properties: [],
-        indexSignature: {
-          name: "key",
-          keyType: unwrappedKey,
-          valueType: valueArg,
-          readonly: false,
-          start: type.start,
-          end: type.end,
-        },
+        indexSignatures: [
+          {
+            name: "key",
+            keyType: unwrappedKey,
+            valueType: valueArg,
+            readonly: false,
+            start: type.start,
+            end: type.end,
+          },
+        ],
         call: undefined,
         construct: undefined,
       };
@@ -852,7 +864,7 @@ export function resolveObjectShape(
       }
       return {
         properties,
-        indexSignature: undefined,
+        indexSignatures: [],
         call: undefined,
         construct: undefined,
       };
@@ -883,16 +895,17 @@ export function resolveObjectShape(
               : prop.optional === true,
       });
     }
-    const idx = shape.indexSignature;
+    const indexSignatures: IndexSignature[] = [];
+    for (const idx of shape.indexSignatures) {
+      if (idx === undefined) continue;
+      indexSignatures.push({
+        ...idx,
+        readonly: type.name === "Readonly" ? true : idx.readonly,
+      });
+    }
     return {
       properties,
-      indexSignature:
-        idx === undefined
-          ? undefined
-          : {
-              ...idx,
-              readonly: type.name === "Readonly" ? true : idx.readonly,
-            },
+      indexSignatures,
       call: shape.call,
       construct: shape.construct,
     };
@@ -918,7 +931,7 @@ export function resolveObjectShape(
     }
     return {
       properties,
-      indexSignature: type.name === "Pick" ? undefined : shape.indexSignature,
+      indexSignatures: type.name === "Pick" ? [] : shape.indexSignatures,
       call: undefined,
       construct: undefined,
     };
@@ -973,22 +986,24 @@ export function resolveObjectShape(
           : { ...prop, type: substituteTypeNode(prop.type, subst) },
       );
     }
-    const ifaceIdx = iface.indexSignature;
-    const ownIndex =
-      ifaceIdx === undefined
-        ? undefined
-        : subst === undefined
+    const ownIndices: IndexSignature[] = [];
+    for (const ifaceIdx of iface.indexSignatures) {
+      if (ifaceIdx === undefined) continue;
+      ownIndices.push(
+        subst === undefined
           ? ifaceIdx
           : {
               ...ifaceIdx,
               keyType: substituteTypeNode(ifaceIdx.keyType, subst),
               valueType: substituteTypeNode(ifaceIdx.valueType, subst),
-            };
+            },
+      );
+    }
     const ifaceCall = iface.call;
     const ifaceConstruct = iface.construct;
     shapes.push({
       properties: ownProps,
-      indexSignature: ownIndex,
+      indexSignatures: ownIndices,
       call:
         ifaceCall === undefined || subst === undefined
           ? ifaceCall
@@ -1085,9 +1100,12 @@ export function derivePatternContracts(
           break;
         }
       }
-      if (propType === undefined && shape.indexSignature !== undefined) {
-        propType = shape.indexSignature.valueType;
-        optional = true;
+      if (propType === undefined && shape.indexSignatures.length === 1) {
+        const onlyIdx = shape.indexSignatures[0];
+        if (onlyIdx !== undefined) {
+          propType = onlyIdx.valueType;
+          optional = true;
+        }
       }
       if (propType === undefined) continue;
       const effective =
@@ -1102,12 +1120,12 @@ export function derivePatternContracts(
       for (const sig of shape.properties) {
         if (sig !== undefined && !consumed.has(sig.name)) remaining.push(sig);
       }
-      const idxSig = shape.indexSignature;
-      if (remaining.length > 0 || idxSig !== undefined) {
+      const idxSigs = shape.indexSignatures;
+      if (remaining.length > 0 || idxSigs.length > 0) {
         const restType: TypeNode = {
           kind: "object",
           properties: remaining,
-          ...(idxSig === undefined ? {} : { indexSignature: idxSig }),
+          ...(idxSigs.length === 0 ? {} : { indexSignatures: idxSigs }),
           start: objRest.start,
           end: objRest.end,
         };
@@ -1117,6 +1135,7 @@ export function derivePatternContracts(
     return;
   }
   if (resolved.kind === "tuple") {
+    if (resolved.variadic === true) return;
     for (let i = 0; i < pattern.elements.length; i++) {
       const elem = pattern.elements[i];
       if (elem === undefined) continue;

@@ -106,8 +106,8 @@ export function describeDynamicBoundary(
       case "infer":
         throw abort;
       case "object": {
-        const index = node.indexSignature;
-        if (index !== undefined) indexed = true;
+        const indices = node.indexSignatures;
+        if (indices !== undefined && indices.length > 0) indexed = true;
         if (node.call !== undefined || node.construct !== undefined)
           throw abort;
         return {
@@ -116,14 +116,14 @@ export function describeDynamicBoundary(
             ...p,
             type: map(source, p.type, depth + 1),
           })),
-          ...(index === undefined
+          ...(indices === undefined || indices.length === 0
             ? {}
             : {
-                indexSignature: {
+                indexSignatures: indices.map((index) => ({
                   ...index,
                   keyType: map(source, index.keyType, depth + 1),
                   valueType: map(source, index.valueType, depth + 1),
-                },
+                })),
               }),
         };
       }
@@ -173,9 +173,10 @@ export function describeDynamicBoundary(
           const object: TypeNode = {
             kind: "object",
             properties: definition.properties,
-            ...(definition.indexSignature === undefined
+            ...(definition.indexSignatures === undefined ||
+            definition.indexSignatures.length === 0
               ? {}
-              : { indexSignature: definition.indexSignature }),
+              : { indexSignatures: definition.indexSignatures }),
             ...(definition.call === undefined ? {} : { call: definition.call }),
             ...(definition.construct === undefined
               ? {}

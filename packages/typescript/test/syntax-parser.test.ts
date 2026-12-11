@@ -104,14 +104,23 @@ test("invalid or unimplemented syntax fails explicitly, without a partial AST", 
   if (!r.ok) assert.equal(r.error.code, "LIMIT");
 });
 
-test("contextual TypeScript forms are rejected rather than reinterpreted as JavaScript statements", () => {
+test("contextual TypeScript forms follow ASI rules and reject malformed imports", () => {
+  assert.equal(parse('import foo, from "x";').ok, false);
   for (const text of [
-    'import foo, from "x";',
     "const x = value\nas\nnumber;",
     "const x = value\nsatisfies\nShape;",
-    "declare\nfunction f(): number;",
-  ])
-    assert.equal(parse(text).ok, false, text);
+  ]) {
+    const parsed = parse(text);
+    assert.ok(parsed.ok, text);
+    assert.equal(parsed.value.statements.length, 3, text);
+    assert.equal(parsed.value.statements[1]?.kind, "expression", text);
+    assert.equal(parsed.value.statements[2]?.kind, "expression", text);
+  }
+  const decl = parse("declare\nfunction f(): number { return 1; }");
+  assert.ok(decl.ok);
+  assert.equal(decl.value.statements.length, 2);
+  assert.equal(decl.value.statements[0]?.kind, "expression");
+  assert.equal(decl.value.statements[1]?.kind, "function");
   // `f<number>\nx;` is a valid TypeScript instantiation expression followed by ASI and `x;`, not `(f < number) > x;`.
   const inst = parse("f<number>\nx;");
   assert.equal(inst.ok, true);
@@ -140,10 +149,12 @@ test("type aliases retain structural object and function annotations", () => {
   assert.equal(first.type.kind, "object");
 });
 
-test("a line break after type still starts an alias declaration", () => {
+test("a line break after type ends an expression statement via ASI", () => {
   const r = parse("type\nT=number;");
   assert.ok(r.ok);
-  assert.equal(r.value.statements[0]?.kind, "type-alias");
+  assert.equal(r.value.statements.length, 2);
+  assert.equal(r.value.statements[0]?.kind, "expression");
+  assert.equal(r.value.statements[1]?.kind, "expression");
 });
 
 test("leading union bars preserve the complete annotation span", () => {

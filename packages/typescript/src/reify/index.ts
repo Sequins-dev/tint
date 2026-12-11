@@ -209,7 +209,7 @@ export function reifyTypes(
           properties,
           ...(index === undefined
             ? {}
-            : { indexSignature: signature(index.type, index.readonly) }),
+            : { indexSignatures: [signature(index.type, index.readonly)] }),
           ...(type.call === undefined ? {} : { call: reference(type.call) }),
           ...(type.construct === undefined
             ? {}

@@ -910,7 +910,9 @@ export function insertDynamicObjectRuntime(
   function isDynamicAnnotation(node: TypeNode): boolean {
     switch (node.kind) {
       case "object":
-        return node.indexSignature !== undefined;
+        return (
+          node.indexSignatures !== undefined && node.indexSignatures.length > 0
+        );
       case "group":
         return isDynamicAnnotation(node.type);
       case "intersection":

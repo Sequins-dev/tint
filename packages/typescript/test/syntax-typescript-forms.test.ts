@@ -606,3 +606,81 @@ test("full TypeScript 6.0.3 type grammar parses, round-trips through rewrite/cod
   const erased = eraseTypeSyntax(mod);
   assert.ok(erased.statements.length > 0);
 });
+
+test("contextual keyword ASI for type, declare, as, satisfies, interface, abstract, namespace", () => {
+  for (const language of ["typescript", "javascript"] as const) {
+    const parsed = parseModule(
+      createSourceTextView("let type = 0, Total = 0;\ntype\nTotal = 5;\n"),
+      language,
+    );
+    assert.ok(parsed.ok, `${language}: type ASI`);
+    assert.equal(parsed.value.statements.length, 3);
+    assert.equal(parsed.value.statements[1]?.kind, "expression");
+    assert.equal(parsed.value.statements[2]?.kind, "expression");
+    const erased = eraseTypeSyntax(parsed.value);
+    assert.equal(erased.statements.length, 3);
+    assert.equal(erased.statements[2]?.kind, "expression");
+
+    for (const snippet of [
+      "let declare = 1;\ndeclare\nfunction g() { return 1; }\n",
+      "let declare = 1;\ndeclare\nclass K {}\n",
+      "let x = 1, as = 2;\nx\nas\n;\n",
+      "let x = 1, satisfies = 2;\nx\nsatisfies\n;\n",
+      "let abstract = 1;\nabstract\nclass C {}\n",
+      "let namespace = 1;\nnamespace\nconst n = 2;\n",
+      "let module = 1;\nmodule\nconst m = 2;\n",
+    ]) {
+      const p = parseModule(createSourceTextView(snippet), language);
+      assert.ok(p.ok, `${language}: ${snippet}`);
+      assert.equal(p.value.statements[1]?.kind, "expression");
+    }
+  }
+});
+
+test("export default interface, multiple index signatures, and tuple rest parse and erase", () => {
+  const mod = parse(`
+    export default interface Shape<T> {
+      readonly id: T;
+      [k: string]: unknown;
+      [i: number]: string;
+    }
+    type Multi = {
+      [k: string]: unknown;
+      [i: number]: string;
+      [s: symbol]: boolean;
+      [p: \`k_\${string}\`]: number;
+    };
+    function f(...args: [a: number, b?: string]): number {
+      return args.length;
+    }
+    function g(...[a, b]: [number, string]): number {
+      return a + b.length;
+    }
+    type TupleRestFn = (...args: [number, string?]) => void;
+    export const n = f(1, "x") + g(2, "ab");
+  `);
+  const iface = mod.statements[0];
+  assert.equal(iface?.kind, "interface");
+  if (iface?.kind === "interface") {
+    assert.equal(iface.name, "Shape");
+    assert.equal(iface.exported, true);
+    assert.equal(iface.indexSignatures?.length, 2);
+  }
+  const alias = mod.statements[1];
+  assert.equal(alias?.kind, "type-alias");
+  if (alias?.kind === "type-alias" && alias.type.kind === "object") {
+    assert.equal(alias.type.indexSignatures?.length, 4);
+  }
+  const erased = eraseTypeSyntax(mod);
+  assert.equal(erased.statements[0]?.kind, "empty");
+  assert.equal(erased.statements[1]?.kind, "empty");
+
+  // export default interface is rejected in JavaScript mode
+  assert.equal(
+    parseModule(
+      createSourceTextView("export default interface I {}\n"),
+      "javascript",
+    ).ok,
+    false,
+  );
+});

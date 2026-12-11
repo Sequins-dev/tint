@@ -154,7 +154,8 @@ export function createBoundaryRecords(
     if (
       statement.call !== undefined ||
       statement.construct !== undefined ||
-      statement.indexSignature !== undefined ||
+      (statement.indexSignatures !== undefined &&
+        statement.indexSignatures.length > 0) ||
       typeParameterCount(statement.typeParameters) !== 0 ||
       (statement.bases?.length ?? 0) !== 0
     ) {

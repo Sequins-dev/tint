@@ -2846,19 +2846,36 @@ test("a broad computed key does not establish fixed required fields", () => {
   assert.match(result.error.message, /requires an indexed object context/);
 });
 
-test("typed rest rejects a scalar annotation and the parser rejects tuples", () => {
+test("typed rest rejects a scalar annotation and falls back on tuple rest", () => {
   const scalar = check("function f(...r:number):number{return 42;}");
   assert.ok(!scalar.ok);
   assert.equal(scalar.error.code, "INVALID_TYPE");
   assert.equal(scalar.error.message, "rest parameter requires an array type");
-  const input = new TextEncoder().encode(
+
+  const tupleRest = check(
     "function f(...r:readonly [number]):number{return 42;}",
   );
-  const source = createSourceText(input, input.length);
-  assert.ok(source.ok);
-  const parsed = parseModule(source.value);
-  assert.ok(!parsed.ok);
-  assert.equal(parsed.error.message, "tuple types are not supported");
+  assert.ok(!tupleRest.ok);
+  assert.equal(tupleRest.error.code, "UNSUPPORTED");
+  assert.equal(tupleRest.error.fallback?.capability, "tuple-rest");
+
+  const optionalTupleRest = check(
+    "function f(...args: [a: number, b?: string]): number { return args.length; }",
+  );
+  assert.ok(!optionalTupleRest.ok);
+  assert.equal(optionalTupleRest.error.code, "UNSUPPORTED");
+  assert.equal(optionalTupleRest.error.fallback?.capability, "tuple-rest");
+
+  const multiIndex = check(`
+    interface Dual {
+      [k: string]: unknown;
+      [i: number]: string;
+    }
+    function f(d: Dual): number { return 1; }
+  `);
+  assert.ok(!multiIndex.ok);
+  assert.equal(multiIndex.error.code, "UNSUPPORTED");
+  assert.equal(multiIndex.error.fallback?.capability, "index-key-layout");
 });
 
 test("typed rest rejects realm arrays in the native packed-list ABI", () => {

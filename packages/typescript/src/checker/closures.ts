@@ -823,6 +823,22 @@ function checkClosureModuleLayout(
     for (let index = 0; index < params.length; index++) {
       const p = params[index];
       if (p === undefined) throw "missing parameter";
+      if (p.rest) {
+        let target = p.type;
+        while (target?.kind === "group") target = target.type;
+        if (target?.kind === "tuple")
+          fail(
+            target,
+            "UNSUPPORTED",
+            "tuple-typed rest parameters are not implemented on the typed path",
+            false,
+            {
+              capability: "tuple-rest",
+              ownerKind: "function",
+              owner: node,
+            },
+          );
+      }
       if (p.kind === "pattern-parameter")
         visitBindingExpressions(p.pattern, (expression) => collect(expression));
       const initializer = p.initializer;

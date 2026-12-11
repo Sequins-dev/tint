@@ -238,16 +238,21 @@ export function specializeModule(
             "]"
           );
         case "object": {
-          const index = t.indexSignature;
+          const indices = t.indexSignatures;
           return (
             "o[" +
-            (index === undefined
+            (indices === undefined
               ? ""
-              : (index.readonly ? "ri:" : "i:") +
-                key(index.keyType) +
-                ":" +
-                key(index.valueType) +
-                ";") +
+              : indices
+                  .map(
+                    (index) =>
+                      (index.readonly ? "ri:" : "i:") +
+                      key(index.keyType) +
+                      ":" +
+                      key(index.valueType) +
+                      ";",
+                  )
+                  .join("")) +
             (t.call === undefined ? "" : "call:" + key(t.call) + ";") +
             (t.construct === undefined
               ? ""

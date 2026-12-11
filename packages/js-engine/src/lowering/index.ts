@@ -11823,13 +11823,11 @@ function lowerScriptEntry(
     function buildObjectRule(
       shape: {
         readonly properties: readonly PropertySignature[];
-        readonly indexSignature:
-          | {
-              readonly keyType: TypeNode;
-              readonly valueType: TypeNode;
-              readonly readonly: boolean;
-            }
-          | undefined;
+        readonly indexSignatures: readonly {
+          readonly keyType: TypeNode;
+          readonly valueType: TypeNode;
+          readonly readonly: boolean;
+        }[];
         readonly call: TypeNode | undefined;
         readonly construct: TypeNode | undefined;
       },
@@ -11838,7 +11836,7 @@ function lowerScriptEntry(
       if (
         shape.call !== undefined &&
         shape.properties.length === 0 &&
-        shape.indexSignature === undefined
+        shape.indexSignatures.length === 0
       ) {
         return {
           kind: "function",
@@ -11866,7 +11864,8 @@ function lowerScriptEntry(
           ),
         );
       }
-      const key = shape.indexSignature;
+      if (shape.indexSignatures.length > 1) return undefined;
+      const key = shape.indexSignatures[0];
       if (key !== undefined) {
         const keyType = key.keyType;
         if (keyType.kind !== "named" || keyType.name !== "string")
@@ -11946,6 +11945,7 @@ function lowerScriptEntry(
         return true;
       }
       if (type.kind === "tuple") {
+        if (type.variadic === true) return false;
         const elements: Expression[] = [];
         for (const el of type.elements) {
           if (el === undefined) return false;
@@ -12046,7 +12046,7 @@ function lowerScriptEntry(
         const shape = resolveObjectShape(type.type, typeEnv);
         if (
           shape !== undefined &&
-          shape.indexSignature === undefined &&
+          shape.indexSignatures.length === 0 &&
           shape.properties.length > 0
         ) {
           const members: Expression[] = [];

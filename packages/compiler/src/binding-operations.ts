@@ -223,6 +223,7 @@ export function parseFallbackCapability(
     case "intersection-layout":
     case "indexed-access-layout":
     case "tuple-layout":
+    case "tuple-rest":
     case "template-call":
     case "generic-contract":
     case "qualified-type-name":
