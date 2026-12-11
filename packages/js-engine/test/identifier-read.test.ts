@@ -38,7 +38,7 @@ for (const [source, printed, completion] of [
   ["let g1=3;print(g1);", ["3"], "none"],
   ["this.gp=4;print(gp);", ["4"], "none"],
   ["print(typeof notDeclared);", ["undefined"], "none"],
-  ["notDeclared;", [], "ReferenceError"],
+  ["notDeclared;", [], "ReferenceError: notDeclared is not defined"],
   ["{print(typeof x);let x=1;}", [], "ReferenceError"],
   ["function h(){return y}h();let y=1;", [], "ReferenceError"],
   [
@@ -74,7 +74,11 @@ for (const [source, printed, completion] of [
   ["function g(){return this}print(g()===this);", ["true"], "none"],
   ['"use strict";function g(){return this}print(g());', ["undefined"], "none"],
   ["var o={m(){return this}};with(o){print(m()===o)}", ["true"], "none"],
-  ["undeclaredFunction();", [], "ReferenceError"],
+  [
+    "undeclaredFunction();",
+    [],
+    "ReferenceError: undeclaredFunction is not defined",
+  ],
   [
     "var f=function(){print('first')};f(f=function(){print('second')});",
     ["first"],
@@ -123,7 +127,11 @@ for (const [source, printed, completion] of [
     ["set 11"],
     "none",
   ],
-  ['"use strict";missingGlobal+=1;', [], "ReferenceError"],
+  [
+    '"use strict";missingGlobal+=1;',
+    [],
+    "ReferenceError: missingGlobal is not defined",
+  ],
   [
     "var log=[];var p=new Proxy(Object.prototype,{has(t,k){if(k==='zz')log.push('has');return Reflect.has(t,k)||k==='zz'},get(t,k,r){if(k==='zz'){log.push('get');return 7}return Reflect.get(t,k,r)},set(t,k,v,r){return true}});Object.setPrototypeOf(globalThis,p);zz+=1;Object.setPrototypeOf(globalThis,Object.prototype);print(log.join());",
     ["has,has,get"],

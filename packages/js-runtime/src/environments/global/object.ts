@@ -6,7 +6,11 @@ import {
   type OrdinaryObject,
   type ObjectHooks,
 } from "../../objects/index.ts";
-import type { BindingError, BindingResult } from "../records/index.ts";
+import {
+  setPendingErrorMessage,
+  type BindingError,
+  type BindingResult,
+} from "../records/index.ts";
 
 export interface ObjectEnvironmentHooks<Key, Value> extends ObjectHooks<Value> {
   readonly keyForName: (name: string) => Key;
@@ -59,11 +63,13 @@ export function getObjectBinding<Key, Value>(
   strict: boolean,
 ): BindingResult<Value> {
   const key = record.hooks.keyForName(name);
-  if (!hasProperty<Key, Value>(record.object, key))
+  if (!hasProperty<Key, Value>(record.object, key)) {
+    if (strict) setPendingErrorMessage(name + " is not defined");
     return {
       error: strict ? "reference" : "none",
       value: record.hooks.undefinedValue,
     };
+  }
   return {
     error: "none",
     value: getProperty<Key, Value>(
@@ -82,8 +88,10 @@ export function setObjectBinding<Key, Value>(
   strict: boolean,
 ): BindingError {
   const key = record.hooks.keyForName(name);
-  if (!hasProperty<Key, Value>(record.object, key) && strict)
+  if (!hasProperty<Key, Value>(record.object, key) && strict) {
+    setPendingErrorMessage(name + " is not defined");
     return "reference";
+  }
   const accepted = setProperty<Key, Value>(
     record.object,
     key,

@@ -90,7 +90,8 @@ export function resolveDisposalMethod(
   hooks: ObjectHooks<unknown>,
 ): unknown {
   const object = viewObjectValue(value, realm.objectPrototype);
-  if (object === undefined) throw createRuntimeError(realm, "type");
+  if (object === undefined)
+    throw createRuntimeError(realm, "type", "Object is not disposable");
   const target = object;
   function method(name: string): unknown {
     const result = getProperty<ScriptPropertyKey, unknown>(
@@ -105,7 +106,11 @@ export function resolveDisposalMethod(
         viewObjectValue(result, realm.objectPrototype),
       )
     )
-      throw createRuntimeError(realm, "type");
+      throw createRuntimeError(
+        realm,
+        "type",
+        "Symbol." + name + " is not a function",
+      );
     return result;
   }
   if (!asynchronous) return method("dispose");

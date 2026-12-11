@@ -809,6 +809,7 @@
     "tools/package-exports.test.ts",
     "tools/pass-bench.test.ts",
     "tools/platform-framework.test.ts",
+    "tools/prebuild-native.test.ts",
     "tools/primitive-union.test.ts",
     "tools/production-descriptor-contract.test.ts",
     "tools/profiling-core.test.ts",
@@ -921,6 +922,7 @@
     "tools/devtools-tint-plugin.test.ts",
     "tools/devtools-tint.test.ts",
     "tools/enum-semantics.test.ts",
+    "tools/js-source-grammar.test.ts",
     "tools/large-image.test.ts",
     "tools/native-allocation-temporaries.test.ts",
     "tools/native-atomics.test.ts",
@@ -1028,6 +1030,7 @@
 
     "tools/node-readline-runtime.test.ts",
     "tools/node-sqlite-runtime.test.ts",
+    "tools/node-sqlite-surface.test.ts",
     "tools/node-compression-streams.test.ts",
     "tools/node-crypto-zlib-parity.test.ts",
     "tools/node-http.test.ts",

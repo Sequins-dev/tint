@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   checkTestArguments,
@@ -11,6 +15,10 @@ import {
   planNativeExecutionLanes,
   shardCheckTests,
 } from "./check-test-files.ts";
+import {
+  crossBuildExcluded,
+  crossBuildExcludedFollowers,
+} from "./gate/cross-build-native.ts";
 
 test("every workspace check test has exactly one resource classification", () => {
   const files = checkTestFiles();
@@ -142,18 +150,24 @@ test("shards keep shared-image suites on the same shard", () => {
       "tools/node-buffer-codecs.test.ts",
     ],
     [
+      "tools/node-assert-console-text-os-parity.test.ts",
       "tools/node-events.test.ts",
       "tools/node-module-runtime.test.ts",
       "tools/node-observability.test.ts",
       "tools/node-path-url.test.ts",
       "tools/node-process-timers-console.test.ts",
+      "tools/node-streams-events-parity.test.ts",
       "tools/node-streams.test.ts",
       "tools/node-test-runtime.test.ts",
+      "tools/node-url-path-util-parity.test.ts",
       "tools/node-util-assert-codecs.test.ts",
     ],
     [
+      "tools/node-child-process-parity.test.ts",
       "tools/node-compression-streams.test.ts",
+      "tools/node-crypto-zlib-parity.test.ts",
       "tools/node-fs-async.test.ts",
+      "tools/node-fs-parity-and-perf.test.ts",
       "tools/node-fs-sync.test.ts",
       "tools/node-process-tty-runtime.test.ts",
       "tools/node-readline-runtime.test.ts",
@@ -275,4 +289,55 @@ test("native execution lanes dispatch heaviest-first and isolate heavy builds on
     smallHost.lightQueue.map((unit) => unit.files),
     [["tools/b-medium.test.ts"], ["tools/a-light.test.ts"]],
   );
+});
+
+test("crossBuildExcludedFollowers stay valid native tests and fresh follower builds fail prebuilt guard", () => {
+  const nativePool = new Set(classifiedCheckTests().native);
+  for (const file of crossBuildExcludedFollowers) {
+    assert.ok(
+      nativePool.has(file),
+      `crossBuildExcluded follower must be in native: ${file}`,
+    );
+  }
+  assert.ok(
+    !crossBuildExcluded.has("tools/native-script-cases.test.ts"),
+    "native-script-cases.test.ts must be cross-built and cached for macOS",
+  );
+  const dir = mkdtempSync(join(tmpdir(), "tint-prebuilt-guard-"));
+  try {
+    const journal = join(dir, "native-images.jsonl");
+    writeFileSync(
+      journal,
+      [
+        JSON.stringify({
+          phase: "worker-start",
+          worker: 42,
+          file: "tools/node-fs-sync.test.ts",
+          at: 0,
+        }),
+        JSON.stringify({
+          phase: "build",
+          worker: 42,
+          fixture: "leaked-fixture",
+          path: "/tmp/leaked",
+          bytes: 1024,
+        }),
+      ].join("\n") + "\n",
+    );
+    const guard = spawnSync(
+      process.execPath,
+      ["tools/gate/native-fixture.ts", journal],
+      {
+        encoding: "utf8",
+        env: { ...process.env, TINT_GATE_EXPECT_PREBUILT: "1" },
+      },
+    );
+    assert.equal(guard.status, 1, guard.stdout + "\n" + guard.stderr);
+    assert.match(
+      guard.stdout,
+      /crossBuildExcluded follower triggered a fresh native build: tools\/node-fs-sync\.test\.ts/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

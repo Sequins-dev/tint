@@ -39,15 +39,28 @@ export interface SourceModuleLoader {
   ) => LoadSourceGraphLoaderResult | undefined;
 }
 
+export type SourceLanguage = "typescript" | "javascript";
+
+export function isCommonJsModuleId(id: string): boolean {
+  return id.endsWith(".cjs") || id.endsWith(".cts");
+}
+
+export function sourceLanguageForId(id: string): SourceLanguage {
+  if (id.endsWith(".js") || id.endsWith(".mjs")) return "javascript";
+  return "typescript";
+}
+
 export interface SourceModuleText {
   readonly id: string;
   readonly text: string;
   readonly dependencies: ReadonlyMap<string, string>;
+  readonly language?: SourceLanguage;
 }
 interface DecodedModule {
   readonly id: string;
   readonly source: SourceTextView;
   readonly dependencies: ReadonlyMap<string, string>;
+  readonly language: SourceLanguage;
 }
 function positionProvider(source: SourceTextView): SourcePosition {
   return (offset) => {
@@ -56,7 +69,7 @@ function positionProvider(source: SourceTextView): SourcePosition {
   };
 }
 function parseDecodedModule(input: DecodedModule): SourceModule {
-  const parsed = parseModule(input.source);
+  const parsed = parseModule(input.source, input.language);
   if (!parsed.ok) throw input.id + ": " + parsed.error.message;
   return {
     id: input.id,
@@ -124,10 +137,13 @@ export function createSourceModuleLoader(
     const dependencies = new Map<string, string>();
     for (const [specifier, target] of input.dependencies)
       dependencies.set(specifier, target);
+    if (isCommonJsModuleId(input.id))
+      throw input.id + ": CommonJS modules are not supported";
     decoded.push({
       id: input.id,
       source: createSourceTextView(input.text),
       dependencies,
+      language: input.language ?? sourceLanguageForId(input.id),
     });
   }
   return decodedModuleLoader(decoded);
@@ -192,6 +208,7 @@ export interface SourceInput {
   readonly id: string;
   readonly packageId: string;
   readonly bytes: Uint8Array;
+  readonly language?: SourceLanguage;
 }
 /** Decoded and parsed sources reused across loads of one snapshot. Entries
  * are keyed by object identity: only the same inputs (and their decoded
@@ -243,11 +260,12 @@ function fail(
 /** Parse a decoded source, or reuse its parse from the cache. */
 function cachedModule(
   source: ModuleSource,
+  language: SourceLanguage,
   cache: SourceGraphCache | undefined,
 ): Result<Module> {
   const known = cache?.modules.get(source);
   if (known !== undefined) return { ok: true, value: known };
-  const parsed = parseModule(source.source);
+  const parsed = parseModule(source.source, language);
   if (parsed.ok) cache?.modules.set(source, parsed.value);
   return parsed;
 }
@@ -292,8 +310,10 @@ function resolveSourceGraph(
   decoded?: DecodedModule[],
 ): LoadResult {
   const entries: CatalogEntry<ModuleSource>[] = [];
+  const languages = new Map<string, SourceLanguage>();
   for (const input of inputs) {
     if (input === undefined) throw "source input invariant";
+    languages.set(input.id, input.language ?? sourceLanguageForId(input.id));
     const known = cache?.sources.get(input);
     if (known !== undefined) {
       entries.push({ id: input.id, value: known });
@@ -333,9 +353,12 @@ function resolveSourceGraph(
     if (id === undefined) throw "pending module invariant";
     if (seen.has(id)) continue;
     seen.add(id);
+    if (isCommonJsModuleId(id))
+      return fail("resolve", id, "CommonJS modules are not supported");
     const item = catalog.value.lookup(id);
     if (!item.found) return fail("resolve", id, "MISSING_MODULE");
-    const module = cachedModule(item.value, cache);
+    const language = languages.get(id) ?? sourceLanguageForId(id);
+    const module = cachedModule(item.value, language, cache);
     if (!module.ok)
       return fail(
         "parse",
@@ -350,6 +373,15 @@ function resolveSourceGraph(
     for (const declaration of module.value.imports) {
       if (declaration === undefined) throw "module import invariant";
       const span = declaration.specifierSpan;
+      if (isCommonJsModuleId(declaration.specifier))
+        return fail(
+          "resolve",
+          id,
+          "CommonJS modules are not supported: " + declaration.specifier,
+          span.start,
+          span.end,
+          "utf16",
+        );
       const resolved = resolver.value.resolve({
         importer: id,
         specifier: declaration.specifier,
@@ -366,6 +398,15 @@ function resolveSourceGraph(
           span.end,
           "utf16",
         );
+      if (isCommonJsModuleId(resolved.value.target))
+        return fail(
+          "resolve",
+          id,
+          "CommonJS modules are not supported: " + resolved.value.target,
+          span.start,
+          span.end,
+          "utf16",
+        );
       dependencies.set(declaration.specifier, resolved.value.target);
       pending.push(resolved.value.target);
     }
@@ -377,7 +418,7 @@ function resolveSourceGraph(
         dependencies,
         sourcePosition: positionProvider(sourceText),
       });
-    else decoded.push({ id, source: sourceText, dependencies });
+    else decoded.push({ id, source: sourceText, dependencies, language });
   }
   return { ok: true, value: modules };
 }

@@ -355,6 +355,11 @@ export interface RecordWithTtl {
   address: string;
   ttl: number;
 }
+export interface MxRecord {
+  exchange: string;
+  priority: number;
+  type: "MX";
+}
 export interface ResolverConfig {
   readonly timeout: number;
   readonly tries: number;
@@ -362,6 +367,14 @@ export interface ResolverConfig {
 export type WireAddressCallback = (
   error: Error | null,
   records?: string[] | RecordWithTtl[],
+) => void;
+export type WireTxtCallback = (
+  error: Error | null,
+  records?: string[][],
+) => void;
+export type WireMxCallback = (
+  error: Error | null,
+  records?: MxRecord[],
 ) => void;
 
 const validRrtypes = new Set<string>([
@@ -381,6 +394,8 @@ const validRrtypes = new Set<string>([
 ]);
 const DNS_TYPE_A = 1;
 const DNS_TYPE_CNAME = 5;
+const DNS_TYPE_MX = 15;
+const DNS_TYPE_TXT = 16;
 const DNS_TYPE_AAAA = 28;
 const DNS_CLASS_IN = 1;
 const DEFAULT_WIRE_TIMEOUT_MS = 5000;
@@ -697,7 +712,14 @@ function decodeLabel(bytes: Uint8Array, start: number, len: number): string {
   }
   return utf8Decoder.decode(bytes.subarray(start, start + len));
 }
+function decodeTxtChunk(bytes: Uint8Array, start: number, len: number): string {
+  let out = "";
+  for (let i = 0; i < len; i++)
+    out += String.fromCharCode(bytes[start + i] ?? 0);
+  return out;
+}
 interface DecodedName {
+  readonly name: string;
   readonly canonical: string;
   readonly nextOffset: number;
 }
@@ -738,8 +760,10 @@ function decodeDnsName(packet: Uint8Array, offset: number): DecodedName | null {
     labels.push(decodeLabel(packet, current + 1, len));
     current += 1 + len;
   }
+  const name = labels.join(".");
   return {
-    canonical: asciiLower(labels.join(".")),
+    name,
+    canonical: asciiLower(name),
     nextOffset,
   };
 }
@@ -768,8 +792,12 @@ function encodeQueryPacket(
   packet[tail + 3] = DNS_CLASS_IN;
   return packet;
 }
+type ParsedSuccess =
+  | { readonly kind: "ok-address"; readonly records: RecordWithTtl[] }
+  | { readonly kind: "ok-txt"; readonly records: string[][] }
+  | { readonly kind: "ok-mx"; readonly records: MxRecord[] };
 type ParsedResponse =
-  | { readonly kind: "ok"; readonly records: RecordWithTtl[] }
+  | ParsedSuccess
   | { readonly kind: "truncated" }
   | {
       readonly kind: "error";
@@ -826,7 +854,10 @@ function parseDnsResponse(
     return { kind: "error", code: "EBADRESP", retryable: true };
   }
   const cnames = new Map<string, string>();
-  const candidates: { owner: string; address: string; ttl: number }[] = [];
+  const addressCandidates: { owner: string; address: string; ttl: number }[] =
+    [];
+  const txtCandidates: { owner: string; chunks: string[] }[] = [];
+  const mxCandidates: { owner: string; record: MxRecord }[] = [];
   for (let i = 0; i < ancount; i++) {
     const owner = decodeDnsName(packet, offset);
     if (owner === null || owner.nextOffset + 10 > packet.length)
@@ -850,7 +881,7 @@ function parseDnsResponse(
         if (expectedQtype === DNS_TYPE_A) {
           if (rdlength !== 4)
             return { kind: "error", code: "EBADRESP", retryable: true };
-          candidates.push({
+          addressCandidates.push({
             owner: owner.canonical,
             address: formatIPv4(packet, rdataStart),
             ttl,
@@ -858,10 +889,39 @@ function parseDnsResponse(
         } else if (expectedQtype === DNS_TYPE_AAAA) {
           if (rdlength !== 16)
             return { kind: "error", code: "EBADRESP", retryable: true };
-          candidates.push({
+          addressCandidates.push({
             owner: owner.canonical,
             address: formatIPv6(packet, rdataStart),
             ttl,
+          });
+        } else if (expectedQtype === DNS_TYPE_TXT) {
+          if (rdlength === 0)
+            return { kind: "error", code: "EBADRESP", retryable: true };
+          const chunks: string[] = [];
+          let pos = rdataStart;
+          while (pos < rdataEnd) {
+            const chunkLen = packet[pos] ?? 0;
+            pos += 1;
+            if (pos + chunkLen > rdataEnd)
+              return { kind: "error", code: "EBADRESP", retryable: true };
+            chunks.push(decodeTxtChunk(packet, pos, chunkLen));
+            pos += chunkLen;
+          }
+          txtCandidates.push({ owner: owner.canonical, chunks });
+        } else if (expectedQtype === DNS_TYPE_MX) {
+          if (rdlength < 3)
+            return { kind: "error", code: "EBADRESP", retryable: true };
+          const priority = readU16(packet, rdataStart);
+          const exchange = decodeDnsName(packet, rdataStart + 2);
+          if (exchange === null || exchange.nextOffset !== rdataEnd)
+            return { kind: "error", code: "EBADRESP", retryable: true };
+          mxCandidates.push({
+            owner: owner.canonical,
+            record: {
+              exchange: exchange.name,
+              priority,
+              type: "MX",
+            },
           });
         }
       }
@@ -876,14 +936,32 @@ function parseDnsResponse(
     allowedOwners.add(next);
     cursor = next;
   }
+  if (expectedQtype === DNS_TYPE_TXT) {
+    const records: string[][] = [];
+    for (const item of txtCandidates) {
+      if (allowedOwners.has(item.owner)) records.push(item.chunks);
+    }
+    if (records.length === 0)
+      return { kind: "error", code: "ENODATA", retryable: false };
+    return { kind: "ok-txt", records };
+  }
+  if (expectedQtype === DNS_TYPE_MX) {
+    const records: MxRecord[] = [];
+    for (const item of mxCandidates) {
+      if (allowedOwners.has(item.owner)) records.push(item.record);
+    }
+    if (records.length === 0)
+      return { kind: "error", code: "ENODATA", retryable: false };
+    return { kind: "ok-mx", records };
+  }
   const records: RecordWithTtl[] = [];
-  for (const item of candidates) {
+  for (const item of addressCandidates) {
     if (allowedOwners.has(item.owner))
       records.push({ address: item.address, ttl: item.ttl });
   }
   if (records.length === 0)
     return { kind: "error", code: "ENODATA", retryable: false };
-  return { kind: "ok", records };
+  return { kind: "ok-address", records };
 }
 
 export class WireResolver {
@@ -912,13 +990,12 @@ export class WireResolver {
     this.#active.clear();
     for (const stop of pending) stop();
   }
-  queryAddress(
-    operation: "queryA" | "queryAAAA",
+  #query(
+    operation: "queryA" | "queryAAAA" | "queryTxt" | "queryMx",
+    qtype: number,
     host: string,
-    ttl: boolean,
-    deliver: WireAddressCallback,
+    deliver: (error: Error | null, answer?: ParsedSuccess) => void,
   ): void {
-    const qtype = operation === "queryA" ? DNS_TYPE_A : DNS_TYPE_AAAA;
     if (host === "") {
       netTurn(() => {
         deliver(dnsError("ENODATA", operation));
@@ -994,12 +1071,12 @@ export class WireResolver {
       if (defer) netTurn(() => deliver(failure));
       else deliver(failure);
     };
-    const finishOk = (records: RecordWithTtl[]): void => {
+    const finishOk = (answer: ParsedSuccess): void => {
       if (settled) return;
       settled = true;
       closeAttempt();
       this.#active.delete(cancelHook);
-      deliver(null, ttl ? records : records.map((record) => record.address));
+      deliver(null, answer);
     };
     const advanceOrFail = (fallbackCode: string, defer: boolean): void => {
       if (settled) return;
@@ -1128,15 +1205,15 @@ export class WireResolver {
                 advanceOrFail("EBADRESP", false);
                 return;
               }
-              if (parsed.kind === "ok") {
-                finishOk(parsed.records);
+              if (parsed.kind === "error") {
+                if (!parsed.retryable) {
+                  finishError(parsed.code, false);
+                  return;
+                }
+                advanceOrFail(parsed.code, false);
                 return;
               }
-              if (!parsed.retryable) {
-                finishError(parsed.code, false);
-                return;
-              }
-              advanceOrFail(parsed.code, false);
+              finishOk(parsed);
               return;
             }
           }
@@ -1216,19 +1293,19 @@ export class WireResolver {
                 qtype,
               );
               if (parsed === null) continue;
-              if (parsed.kind === "ok") {
-                finishOk(parsed.records);
-                return;
-              }
               if (parsed.kind === "truncated") {
                 startTcpFallback(server, txid, queryPacket);
                 return;
               }
-              if (!parsed.retryable) {
-                finishError(parsed.code, false);
+              if (parsed.kind === "error") {
+                if (!parsed.retryable) {
+                  finishError(parsed.code, false);
+                  return;
+                }
+                advanceOrFail(parsed.code, false);
                 return;
               }
-              advanceOrFail(parsed.code, false);
+              finishOk(parsed);
               return;
             }
           }
@@ -1260,6 +1337,40 @@ export class WireResolver {
 
     startUdpAttempt(true);
   }
+  queryAddress(
+    operation: "queryA" | "queryAAAA",
+    host: string,
+    ttl: boolean,
+    deliver: WireAddressCallback,
+  ): void {
+    const qtype = operation === "queryA" ? DNS_TYPE_A : DNS_TYPE_AAAA;
+    this.#query(operation, qtype, host, (error, answer) => {
+      if (error !== null) {
+        deliver(error);
+        return;
+      }
+      const records = answer?.kind === "ok-address" ? answer.records : [];
+      deliver(null, ttl ? records : records.map((record) => record.address));
+    });
+  }
+  queryTxt(host: string, deliver: WireTxtCallback): void {
+    this.#query("queryTxt", DNS_TYPE_TXT, host, (error, answer) => {
+      if (error !== null) {
+        deliver(error);
+        return;
+      }
+      deliver(null, answer?.kind === "ok-txt" ? answer.records : []);
+    });
+  }
+  queryMx(host: string, deliver: WireMxCallback): void {
+    this.#query("queryMx", DNS_TYPE_MX, host, (error, answer) => {
+      if (error !== null) {
+        deliver(error);
+        return;
+      }
+      deliver(null, answer?.kind === "ok-mx" ? answer.records : []);
+    });
+  }
   queryAddressPromise(
     operation: "queryA" | "queryAAAA",
     host: string,
@@ -1287,6 +1398,22 @@ export class WireResolver {
           }
           resolve(out);
         }
+      });
+    });
+  }
+  queryTxtPromise(host: string): Promise<string[][]> {
+    return new Promise<string[][]>((resolve, reject) => {
+      this.queryTxt(host, (error, records) => {
+        if (error !== null) reject(error);
+        else resolve(records ?? []);
+      });
+    });
+  }
+  queryMxPromise(host: string): Promise<MxRecord[]> {
+    return new Promise<MxRecord[]>((resolve, reject) => {
+      this.queryMx(host, (error, records) => {
+        if (error !== null) reject(error);
+        else resolve(records ?? []);
       });
     });
   }

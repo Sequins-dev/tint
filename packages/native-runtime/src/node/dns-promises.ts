@@ -21,6 +21,7 @@ import {
   WireResolver,
   defaultWireResolver,
   type Address,
+  type MxRecord,
   type RecordWithTtl,
   type Service,
 } from "./dns-core.ts";
@@ -93,12 +94,14 @@ function resolveWith(
   wireResolver: WireResolver,
   host: string,
   rrtype: unknown = "A",
-): Promise<string[]> {
+): Promise<string[] | string[][] | MxRecord[]> {
   const name = checkedWireHostname(host);
   const type = checkedRrtype(rrtype);
   if (type === "A") return wireResolver.queryAddressesPromise("queryA", name);
   if (type === "AAAA")
     return wireResolver.queryAddressesPromise("queryAAAA", name);
+  if (type === "TXT") return wireResolver.queryTxtPromise(name);
+  if (type === "MX") return wireResolver.queryMxPromise(name);
   return turn(() => {
     throw wireUnavailable("query" + type, name);
   });
@@ -112,6 +115,20 @@ function resolveAddressWith(
   const name = checkedWireHostname(host);
   const ttl = readTtlOption(options);
   return wireResolver.queryAddressPromise(operation, name, ttl);
+}
+function resolveTxtWith(
+  wireResolver: WireResolver,
+  host: string,
+): Promise<string[][]> {
+  const name = checkedWireHostname(host);
+  return wireResolver.queryTxtPromise(name);
+}
+function resolveMxWith(
+  wireResolver: WireResolver,
+  host: string,
+): Promise<MxRecord[]> {
+  const name = checkedWireHostname(host);
+  return wireResolver.queryMxPromise(name);
 }
 export class Resolver {
   readonly #wire: WireResolver;
@@ -127,7 +144,10 @@ export class Resolver {
   cancel(): void {
     this.#wire.cancel();
   }
-  resolve(host: string, rrtype: string = "A"): Promise<string[]> {
+  resolve(
+    host: string,
+    rrtype: string = "A",
+  ): Promise<string[] | string[][] | MxRecord[]> {
     return resolveWith(this.#wire, host, rrtype);
   }
   resolve4(
@@ -151,8 +171,8 @@ export class Resolver {
   resolveCname(host: string): Promise<never> {
     return resolveCname(host);
   }
-  resolveMx(host: string): Promise<never> {
-    return resolveMx(host);
+  resolveMx(host: string): Promise<MxRecord[]> {
+    return resolveMxWith(this.#wire, host);
   }
   resolveNaptr(host: string): Promise<never> {
     return resolveNaptr(host);
@@ -169,8 +189,8 @@ export class Resolver {
   resolveSrv(host: string): Promise<never> {
     return resolveSrv(host);
   }
-  resolveTxt(host: string): Promise<never> {
-    return resolveTxt(host);
+  resolveTxt(host: string): Promise<string[][]> {
+    return resolveTxtWith(this.#wire, host);
   }
   resolveTlsa(host: string): Promise<never> {
     return resolveTlsa(host);
@@ -179,7 +199,10 @@ export class Resolver {
     return wire("getHostByAddr", host);
   }
 }
-export function resolve(host: string, rrtype: string = "A"): Promise<string[]> {
+export function resolve(
+  host: string,
+  rrtype: string = "A",
+): Promise<string[] | string[][] | MxRecord[]> {
   return resolveWith(defaultWireResolver, host, rrtype);
 }
 export function resolve4(
@@ -206,8 +229,8 @@ export function resolveCaa(host: string): Promise<never> {
 export function resolveCname(host: string): Promise<never> {
   return wire("queryCNAME", host);
 }
-export function resolveMx(host: string): Promise<never> {
-  return wire("queryMX", host);
+export function resolveMx(host: string): Promise<MxRecord[]> {
+  return resolveMxWith(defaultWireResolver, host);
 }
 export function resolveNaptr(host: string): Promise<never> {
   return wire("queryNAPTR", host);
@@ -224,8 +247,8 @@ export function resolveSoa(host: string): Promise<never> {
 export function resolveSrv(host: string): Promise<never> {
   return wire("querySRV", host);
 }
-export function resolveTxt(host: string): Promise<never> {
-  return wire("queryTXT", host);
+export function resolveTxt(host: string): Promise<string[][]> {
+  return resolveTxtWith(defaultWireResolver, host);
 }
 export function resolveTlsa(host: string): Promise<never> {
   return wire("queryTLSA", host);
