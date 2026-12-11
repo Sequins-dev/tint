@@ -132,6 +132,14 @@ function resolveWith(
     wireResolver.queryAddress("queryAAAA", name, false, deliver);
     return;
   }
+  if (type === "TXT") {
+    wireResolver.queryTxt(name, deliver);
+    return;
+  }
+  if (type === "MX") {
+    wireResolver.queryMx(name, deliver);
+    return;
+  }
   netTurn(() => {
     deliver(wireUnavailable("query" + type, name));
   });
@@ -148,6 +156,24 @@ function resolveAddressWith(
   const deliver = callback(hasCallback ? options : done);
   const ttl = hasCallback ? false : readTtlOption(options);
   wireResolver.queryAddress(operation, name, ttl, deliver);
+}
+function resolveTxtWith(
+  wireResolver: WireResolver,
+  host: string,
+  done: unknown,
+): void {
+  const name = checkedWireHostname(host);
+  const deliver = callback(done);
+  wireResolver.queryTxt(name, deliver);
+}
+function resolveMxWith(
+  wireResolver: WireResolver,
+  host: string,
+  done: unknown,
+): void {
+  const name = checkedWireHostname(host);
+  const deliver = callback(done);
+  wireResolver.queryMx(name, deliver);
 }
 export class Resolver {
   readonly #wire: WireResolver;
@@ -182,7 +208,7 @@ export class Resolver {
     resolveCname(host, done);
   }
   resolveMx(host: string, done: Callback): void {
-    resolveMx(host, done);
+    resolveMxWith(this.#wire, host, done);
   }
   resolveNaptr(host: string, done: Callback): void {
     resolveNaptr(host, done);
@@ -200,7 +226,7 @@ export class Resolver {
     resolveSrv(host, done);
   }
   resolveTxt(host: string, done: Callback): void {
-    resolveTxt(host, done);
+    resolveTxtWith(this.#wire, host, done);
   }
   resolveTlsa(host: string, done: Callback): void {
     resolveTlsa(host, done);
@@ -239,7 +265,7 @@ export function resolveCname(host: string, done: Callback): void {
   wire("queryCNAME", host, done);
 }
 export function resolveMx(host: string, done: Callback): void {
-  wire("queryMX", host, done);
+  resolveMxWith(defaultWireResolver, host, done);
 }
 export function resolveNaptr(host: string, done: Callback): void {
   wire("queryNAPTR", host, done);
@@ -257,7 +283,7 @@ export function resolveSrv(host: string, done: Callback): void {
   wire("querySRV", host, done);
 }
 export function resolveTxt(host: string, done: Callback): void {
-  wire("queryTXT", host, done);
+  resolveTxtWith(defaultWireResolver, host, done);
 }
 export function resolveTlsa(host: string, done: Callback): void {
   wire("queryTLSA", host, done);

@@ -1111,8 +1111,8 @@ function buildHostedFixture(
           "spec-" + specCacheId,
         );
         return generalFallback === undefined
-          ? hitPath
-          : { path: hitPath, generalFallback };
+          ? { path: hitPath, cacheHit: true }
+          : { path: hitPath, generalFallback, cacheHit: true };
       }
       const directory = mkdtempSync(
         join(

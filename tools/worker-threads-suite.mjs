@@ -12,6 +12,14 @@ import {
 
 if (!isMainThread && workerData.mode === "noop") {
   parentPort.close();
+} else if (!isMainThread && workerData.mode === "drain-transferred") {
+  parentPort.once("message", (port) => {
+    port.on("message", (value) => {
+      parentPort.postMessage("drained:" + String(value));
+      port.close();
+      parentPort.close();
+    });
+  });
 } else if (!isMainThread && workerData.mode === "notify") {
   const words = new Int32Array(workerData.shared);
   Atomics.wait(words, 1, 0, 5000);
@@ -443,6 +451,91 @@ async function verifyClosedPosts(filename) {
   return 42;
 }
 
+async function verifyChannelLifecycle(filename) {
+  // 1. Queued message before peer close is still readable via receiveMessageOnPort.
+  {
+    const { port1, port2 } = new MessageChannel();
+    port1.postMessage(123);
+    port1.close();
+    const first = receiveMessageOnPort(port2);
+    if (first === undefined || first.message !== 123) return 35;
+    if (receiveMessageOnPort(port2) !== undefined) return 36;
+  }
+
+  // 2. Queued message before peer close delivers message then 'close' when watched.
+  {
+    const { port1, port2 } = new MessageChannel();
+    const order = [];
+    port1.postMessage(10);
+    port1.close();
+    const closed = once(port2, "close").then(() => order.push("close"));
+    port2.on("message", (v) => order.push("m:" + String(v)));
+    await closed;
+    if (order.join(",") !== "m:10,close") return 37;
+  }
+
+  // 3. Synchronously added 'close' listener on peer after port1.close() fires;
+  //    a listener added after the close phase does not.
+  {
+    const { port1, port2 } = new MessageChannel();
+    port1.close();
+    let fired = false;
+    port2.on("close", () => {
+      fired = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    if (!fired) return 38;
+    // Already-closed port ignores invalid close callback argument.
+    port1.close(123);
+  }
+  {
+    const { port1, port2 } = new MessageChannel();
+    port1.close();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    let lateFired = false;
+    port2.on("close", () => {
+      lateFired = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    if (lateFired) return 39;
+  }
+
+  // 4. Transferring a local port that already has a queued message migrates it.
+  {
+    const worker = new Worker(filename, {
+      workerData: { mode: "drain-transferred" },
+    });
+    try {
+      const exit = once(worker, "exit");
+      const reply = once(worker, "message");
+      const { port1, port2 } = new MessageChannel();
+      port1.postMessage("queued-before-transfer");
+      worker.postMessage(port2, [port2]);
+      if ((await reply) !== "drained:queued-before-transfer") return 40;
+      port1.close();
+      if ((await exit) !== 0) return 41;
+    } finally {
+      await worker.terminate();
+    }
+  }
+
+  // 5. High-volume create+close (both ends and single end) must not exhaust fds
+  //    or managed heap.
+  for (let i = 0; i < 10000; i++) {
+    const { port1, port2 } = new MessageChannel();
+    port1.on("message", () => {});
+    port1.close();
+    port2.close();
+  }
+  for (let i = 0; i < 2000; i++) {
+    const { port1 } = new MessageChannel();
+    port1.close();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  return 42;
+}
+
 /** Hosts give Worker the module designation for this same source. */
 export async function run(filename) {
   if (
@@ -462,6 +555,8 @@ export async function run(filename) {
   if (lifecycle !== 42) return lifecycle;
   const closed = await verifyClosedPosts(filename);
   if (closed !== 42) return closed;
+  const channelLifecycle = await verifyChannelLifecycle(filename);
+  if (channelLifecycle !== 42) return channelLifecycle;
   const wait = await verifyWaitAsync(filename);
   return wait === 42 ? verifyOutOfMemory(filename) : wait;
 }

@@ -1,4 +1,5 @@
-import type { ScriptPropertyKey } from "./symbols.ts";
+import { viewSymbolValue, type ScriptPropertyKey } from "./symbols.ts";
+import { bigIntToString, viewBigIntValue } from "./bigints.ts";
 import type { ObjectHooks, OrdinaryObject } from "./operations.ts";
 import { throwIfRuntimeError, type ErrorRealm } from "./errors.ts";
 import {
@@ -76,6 +77,30 @@ export function stringValueOrThrow(
   return result.value;
 }
 
+function propertyKeyText(key: ScriptPropertyKey): string {
+  if (typeof key === "string") return key;
+  const description = key.description;
+  return description === undefined ? "Symbol()" : "Symbol(" + description + ")";
+}
+
+function describeRuntimeValue(value: unknown): string {
+  if (value === undefined) return "undefined";
+  if (value === null) return "null";
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return String(value);
+  const symbol = viewSymbolValue(value);
+  if (symbol !== undefined) {
+    const description = symbol.description;
+    return description === undefined
+      ? "Symbol()"
+      : "Symbol(" + description + ")";
+  }
+  const bigint = viewBigIntValue(value);
+  if (bigint !== undefined) return bigIntToString(bigint, 10) ?? "BigInt";
+  return "Value";
+}
+
 export function getObjectValuePropertyOrThrow(
   value: unknown,
   key: ScriptPropertyKey,
@@ -83,7 +108,17 @@ export function getObjectValuePropertyOrThrow(
   realm: ErrorRealm,
 ): unknown {
   const result = getObjectValueProperty(value, key, hooks, realm);
-  throwIfRuntimeError(realm, result.error);
+  if (result.error !== "none") {
+    const message =
+      value === null || value === undefined
+        ? "Cannot read properties of " +
+          (value === null ? "null" : "undefined") +
+          " (reading '" +
+          propertyKeyText(key) +
+          "')"
+        : undefined;
+    throwIfRuntimeError(realm, result.error, message);
+  }
   return result.value;
 }
 
@@ -101,7 +136,17 @@ export function getObjectValuePropertyWithReceiverOrThrow(
     hooks,
     realm,
   );
-  throwIfRuntimeError(realm, result.error);
+  if (result.error !== "none") {
+    const message =
+      base === null || base === undefined
+        ? "Cannot read properties of " +
+          (base === null ? "null" : "undefined") +
+          " (reading '" +
+          propertyKeyText(key) +
+          "')"
+        : undefined;
+    throwIfRuntimeError(realm, result.error, message);
+  }
   return result.value;
 }
 
@@ -113,10 +158,18 @@ export function setObjectValuePropertyOrThrow(
   hooks: ObjectHooks<unknown>,
   realm: ErrorRealm,
 ): void {
-  throwIfRuntimeError(
-    realm,
-    setObjectValueProperty(base, key, value, strict, hooks, realm),
-  );
+  const error = setObjectValueProperty(base, key, value, strict, hooks, realm);
+  if (error !== "none") {
+    const message =
+      base === null || base === undefined
+        ? "Cannot set properties of " +
+          (base === null ? "null" : "undefined") +
+          " (setting '" +
+          propertyKeyText(key) +
+          "')"
+        : undefined;
+    throwIfRuntimeError(realm, error, message);
+  }
 }
 
 export function setObjectValuePropertyWithReceiverOrThrow(
@@ -128,18 +181,26 @@ export function setObjectValuePropertyWithReceiverOrThrow(
   hooks: ObjectHooks<unknown>,
   realm: ErrorRealm,
 ): void {
-  throwIfRuntimeError(
+  const error = setObjectValuePropertyWithReceiver(
+    base,
+    key,
+    value,
+    receiver,
+    strict,
+    hooks,
     realm,
-    setObjectValuePropertyWithReceiver(
-      base,
-      key,
-      value,
-      receiver,
-      strict,
-      hooks,
-      realm,
-    ),
   );
+  if (error !== "none") {
+    const message =
+      base === null || base === undefined
+        ? "Cannot set properties of " +
+          (base === null ? "null" : "undefined") +
+          " (setting '" +
+          propertyKeyText(key) +
+          "')"
+        : undefined;
+    throwIfRuntimeError(realm, error, message);
+  }
 }
 
 export function sloppyCallReceiverOrThrow(
@@ -161,7 +222,13 @@ export function deleteObjectValuePropertyOrThrow(
   realm: ErrorRealm,
 ): boolean {
   const result = deleteObjectValueProperty(base, key, strict, witness);
-  throwIfRuntimeError(realm, result.error);
+  if (result.error !== "none") {
+    const message =
+      base === null || base === undefined
+        ? "Cannot convert undefined or null to object"
+        : undefined;
+    throwIfRuntimeError(realm, result.error, message);
+  }
   return result.value;
 }
 
@@ -173,7 +240,12 @@ export function callObjectValueOrThrow(
   realm: ErrorRealm,
 ): unknown {
   const result = callObjectValue(value, receiver, arguments_, witness);
-  throwIfRuntimeError(realm, result.error);
+  if (result.error !== "none")
+    throwIfRuntimeError(
+      realm,
+      result.error,
+      describeRuntimeValue(value) + " is not a function",
+    );
   return result.value;
 }
 
@@ -188,6 +260,11 @@ export function constructObjectValueOrThrow(
   witness: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): unknown {
   const result = constructObjectValue(value, arguments_, witness);
-  throwIfRuntimeError(realm, result.error);
+  if (result.error !== "none")
+    throwIfRuntimeError(
+      realm,
+      result.error,
+      describeRuntimeValue(value) + " is not a constructor",
+    );
   return result.value;
 }

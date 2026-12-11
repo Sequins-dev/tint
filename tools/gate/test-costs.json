@@ -145,6 +145,7 @@
   "tools/node-websocket.test.ts": 1,
   "tools/number-text-native.test.ts": 4,
   "tools/perf-profile.test.ts": 0,
+  "tools/prebuild-native.test.ts": 1,
   "tools/runtime-diagnostics.test.ts": 362,
   "tools/scorecard.test.ts": 1,
   "tools/script-runtime-surface.test.ts": 54,

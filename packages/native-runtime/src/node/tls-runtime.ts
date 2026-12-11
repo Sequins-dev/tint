@@ -8,6 +8,7 @@ import {
   NativeTLS,
   checkServerIdentity,
   getCiphers,
+  rootCertificates,
   error,
   DEFAULT_MIN_VERSION,
   DEFAULT_MAX_VERSION,
@@ -47,11 +48,11 @@ export interface ServerOptions extends ConnectionOptions {
   handshakeTimeout?: number;
 }
 export const DEFAULT_ECDH_CURVE = "auto";
-export const rootCertificates: readonly string[] = Object.freeze([]);
 export {
   SecureContext,
   checkServerIdentity,
   getCiphers,
+  rootCertificates,
   DEFAULT_MIN_VERSION,
   DEFAULT_MAX_VERSION,
 };
@@ -194,6 +195,7 @@ export class TLSSocket extends Socket {
   readonly #options: ConnectionOptions;
   #pendingWrite: Pending | undefined = undefined;
   #pendingEnd: Completion | undefined = undefined;
+  #endingTransport: Completion | undefined = undefined;
   #authenticated = false;
   #blockedRead = false;
   #blockedWrite = false;
@@ -202,6 +204,7 @@ export class TLSSocket extends Socket {
   #sentClose = false;
   #receivedClose = false;
   #transportEOF = false;
+  #transportClosed = false;
   readonly #data = (chunk: unknown): void => {
     if (this.destroyed || !(chunk instanceof Uint8Array)) return;
     try {
@@ -211,30 +214,37 @@ export class TLSSocket extends Socket {
       this.destroy(exception(failure));
     }
   };
+  #completeBenignShutdown(failure: Error): boolean {
+    if (!this.#receivedClose || !this.#sentClose) return false;
+    const finish = this.#endingTransport ?? this.#pendingEnd;
+    if (finish === undefined) return false;
+    const code = Reflect.get(failure, "code");
+    if (code !== "ENOTCONN" && code !== "EPIPE" && code !== "ECONNRESET")
+      return false;
+    this.#endingTransport = undefined;
+    this.#pendingEnd = undefined;
+    finish();
+    return true;
+  }
   readonly #error = (failure: unknown): void => {
-    this.destroy(exception(failure));
+    const err = exception(failure);
+    if (this.#completeBenignShutdown(err)) return;
+    this.destroy(err);
   };
   readonly #end = (): void => {
     this.#transportEOF = true;
     this.#pump();
   };
   readonly #close = (): void => {
-    if (!this.destroyed) {
-      if (!this.#authenticated)
-        this.destroy(
-          error(
-            "ECONNRESET",
-            "Socket disconnected before TLS handshake completed",
-          ),
-        );
-      else if (!this.#receivedClose)
-        this.destroy(
-          error(
-            "ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
-            "Unexpected EOF in TLS stream",
-          ),
-        );
+    this.#transportClosed = true;
+    this.#transportEOF = true;
+    this.#blockedWrite = false;
+    if (this.#endingTransport !== undefined) {
+      const finish = this.#endingTransport;
+      this.#endingTransport = undefined;
+      finish();
     }
+    this.#pump();
   };
   readonly #drain = (): void => {
     this.#blockedWrite = false;
@@ -246,6 +256,7 @@ export class TLSSocket extends Socket {
   readonly #connect = (): void => {
     this.connecting = true;
     this.emit("connect");
+    if (!this.destroyed) this.emit("ready");
     this.#pump();
   };
   constructor(socket: Socket, options: ConnectionOptions = {}) {
@@ -264,9 +275,7 @@ export class TLSSocket extends Socket {
         : acquireSecureContext(options);
     const context = acquired.context;
     const verify = !server || options.requestCert === true;
-    const strict = !server
-      ? options.rejectUnauthorized !== false
-      : options.rejectUnauthorized === true;
+    const strict = options.rejectUnauthorized !== false;
     const name = options.servername ?? "";
     if (name.includes("\0")) {
       if (acquired.ephemeral) context._unpin();
@@ -282,7 +291,10 @@ export class TLSSocket extends Socket {
         strict,
         protocols,
         {
-          selectALPN: (offer) => select(protocols, offer),
+          selectALPN:
+            protocols.length === 0
+              ? undefined
+              : (offer) => select(protocols, offer),
           serverName: (value) => this.#selectContext(value),
           session: (id, data) => {
             if (!this.destroyed) this.emit("session", data, id);
@@ -360,7 +372,7 @@ export class TLSSocket extends Socket {
         if (options.checkServerIdentity === undefined) {
           failure = this.#security.verifyPeerIdentity(name);
         } else {
-          const certificate = this.getPeerCertificate();
+          const certificate = this.#security.getPeerCertificate(true);
           if (certificate.raw === undefined)
             failure = error(
               "ERR_TLS_PEER_DID_NOT_RETURN_A_CERTIFICATE",
@@ -374,13 +386,9 @@ export class TLSSocket extends Socket {
       this.authorizationError = String(
         Reflect.get(failure, "code") ?? failure.message,
       );
-      if (
-        server
-          ? options.rejectUnauthorized === true
-          : options.rejectUnauthorized !== false
-      )
-        throw failure;
+      if (options.rejectUnauthorized !== false) throw failure;
     }
+    if (this.destroyed) return;
     this.authorized = wantsPeer && failure === undefined;
     this.alpnProtocol = this.#security.alpn;
     this.servername = this.#security.servername || false;
@@ -388,9 +396,30 @@ export class TLSSocket extends Socket {
     this.connecting = false;
     this.pending = false;
     this.emit(server ? "secure" : "secureConnect");
-    if (!this.destroyed) this.emit("ready");
+  }
+  #finishReadable(): void {
+    if (this.#receivedClose) return;
+    this.#receivedClose = true;
+    this.push(null);
+    this.read(0);
+  }
+  #handshakeEOF(): void {
+    const options = this.#options;
+    const failure = Object.assign(
+      error(
+        "ECONNRESET",
+        "Client network socket disconnected before secure TLS connection was established",
+      ),
+      { host: options.host, port: options.port, path: options.path },
+    );
+    if (options.isServer === true) this.destroy(failure);
+    else {
+      this.prependOnceListener("end", () => this.destroy(failure));
+      this.#finishReadable();
+    }
   }
   #flush(): boolean {
+    if (this.#transportClosed) return true;
     while (!this.#blockedWrite && !this.destroyed) {
       const output = this.#security.output();
       if (output === null) return true;
@@ -411,17 +440,21 @@ export class TLSSocket extends Socket {
         this.#pumpAgain = false;
         if (!this.#flush()) return;
         if (!this.#authenticated) {
-          const ready = this.#security.handshake();
+          if (this.#receivedClose) return;
+          let ready: boolean;
+          try {
+            ready = this.#security.handshake();
+          } catch (failure) {
+            // OpenSSL queues protocol alerts in the write BIO on handshake failure.
+            this.#flush();
+            throw failure;
+          }
           if (!this.#flush()) {
             if (ready) this.#authenticate();
             return;
           }
           if (!ready) {
-            if (this.#transportEOF)
-              throw error(
-                "ECONNRESET",
-                "Socket disconnected before TLS handshake completed",
-              );
+            if (this.#transportEOF) this.#handshakeEOF();
             return;
           }
           this.#authenticate();
@@ -433,18 +466,8 @@ export class TLSSocket extends Socket {
           !this.#receivedClose
         ) {
           const data = this.#security.read();
-          if (data === undefined) {
-            if (this.#transportEOF)
-              throw error(
-                "ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
-                "Unexpected EOF in TLS stream",
-              );
-            break;
-          }
-          if (data === null) {
-            this.#receivedClose = true;
-            this.push(null);
-            this.read(0);
+          if (data === null || data === undefined) {
+            if (data === null || this.#transportEOF) this.#finishReadable();
             break;
           }
           this.bytesRead += data.length;
@@ -453,6 +476,8 @@ export class TLSSocket extends Socket {
         if (!this.destroyed && !this.#blockedWrite) this.#flush();
         const pending = this.#pendingWrite;
         if (pending !== undefined) {
+          if (this.#transportClosed)
+            throw error("EPIPE", "TLS transport is closed");
           const chunks = pending.chunks;
           if (chunks !== undefined) {
             while (
@@ -522,14 +547,22 @@ export class TLSSocket extends Socket {
           !this.#blockedWrite &&
           this.#pendingEnd !== undefined
         ) {
-          if (!this.#sentClose) {
+          if (!this.#sentClose && !this.#transportClosed) {
             this.#security.shutdown();
             this.#sentClose = true;
           }
           if (this.#flush()) {
             const finish = this.#pendingEnd;
             this.#pendingEnd = undefined;
-            this.#transport.end(finish);
+            if (this.#transportClosed) finish();
+            else {
+              this.#endingTransport = finish;
+              this.#transport.end(() => {
+                if (this.#endingTransport !== finish) return;
+                this.#endingTransport = undefined;
+                finish();
+              });
+            }
           }
         } else if (!this.destroyed) this.#flush();
       } while (this.#pumpAgain && !this.destroyed);
@@ -642,10 +675,11 @@ export class TLSSocket extends Socket {
       });
     this.#pendingWrite = undefined;
     this.#pendingEnd = undefined;
+    this.#endingTransport = undefined;
     done(failure);
   }
-  getPeerCertificate(_detailed?: boolean): Certificate {
-    return this.destroyed ? {} : this.#security.getPeerCertificate();
+  getPeerCertificate(detailed = false): Certificate | null {
+    return this.destroyed ? null : this.#security.getPeerCertificate(detailed);
   }
   getCipher(): Cipher | undefined {
     return this.destroyed ? undefined : this.#security.getCipher();

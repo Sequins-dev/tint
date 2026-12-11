@@ -19,12 +19,23 @@
 // object; Node computes the expected observations for that section. Every
 // section throws a distinct value on the first wrong observation.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
+import { withGateLock } from "./gate/lock.ts";
 import { withNativeFixtureMemory } from "./gate/native-fixture.ts";
 import { nativeFixtureTarget } from "./native-host-target.ts";
 import { executionPlan } from "./test262-execution.ts";
@@ -38,7 +49,10 @@ import {
   test262ScriptHost,
   type NativeScriptHost,
 } from "./test262-native.ts";
-import { workspaceSources } from "./workspace-sources.ts";
+import {
+  workspaceSources,
+  workspaceSourceIdentity,
+} from "./workspace-sources.ts";
 
 const htmlDDACases: readonly {
   readonly source: string;
@@ -611,35 +625,115 @@ const cases: readonly {
   ...htmlDDACases,
   ...callSources.map((source) => ({ source, host: test262ScriptHost })),
 ];
-const deferred = cases.map(({ source, host }) => {
-  const plan = executionPlan(source, "raw", {
-    flags: ["raw"],
-    features: [],
-    includes: [],
-  });
-  const prepared = prepareNativeScripts(plan, "raw", [], host);
-  assert.ok(prepared.ok, JSON.stringify(prepared));
-  return deferNativeCase({
-    scripts: prepared.modules,
-    asynchronous: plan.asynchronous,
-  });
-});
-// None of these fixtures invoke eval or Function, so omit the embedded
-// dynamic-evaluation compiler from the test host image.
-const built = withNativeFixtureMemory(() =>
-  createNativeBatchBuilder(
-    workspaceSources(),
-    false,
+function recordScriptCacheEvent(envVar: string, entryName: string): void {
+  const log = process.env[envVar];
+  if (log) appendFileSync(log, entryName + "\n");
+}
+
+function scriptCasesCacheDirectory(): string | undefined {
+  if (process.env.TINT_FIXTURE_CACHE === "0") return undefined;
+  const directory = process.env.TINT_FIXTURE_CACHE_DIRECTORY;
+  if (directory) return directory;
+  const journal = process.env.TINT_GATE_NATIVE_IMAGES;
+  return journal ? join(dirname(journal), "fixture-cache") : undefined;
+}
+
+function buildOrRestoreScriptCasesImage(): Uint8Array {
+  const snapshot = workspaceSources();
+  const target = nativeFixtureTarget();
+  const entryName =
+    "image-" +
+    createHash("sha256")
+      .update(
+        JSON.stringify([
+          "tint-native-script-cases-v1",
+          workspaceSourceIdentity(snapshot).sha256,
+          target.name,
+          process.env.TINT_NATIVE_SCRIPT_CALLS ?? "",
+          cases.map(({ source, host }) => [
+            source,
+            host.htmlDDAObjects,
+            host.nativeScriptCalls ?? null,
+          ]),
+        ]),
+      )
+      .digest("hex");
+  const cacheDir = scriptCasesCacheDirectory();
+  const cachedFile =
+    cacheDir === undefined
+      ? undefined
+      : join(cacheDir, entryName, "native-script-cases.bin");
+
+  const compile = (): Uint8Array => {
+    const deferred = cases.map(({ source, host }) => {
+      const plan = executionPlan(source, "raw", {
+        flags: ["raw"],
+        features: [],
+        includes: [],
+      });
+      const prepared = prepareNativeScripts(plan, "raw", [], host);
+      assert.ok(prepared.ok, JSON.stringify(prepared));
+      return deferNativeCase({
+        scripts: prepared.modules,
+        asynchronous: plan.asynchronous,
+      });
+    });
+    // None of these fixtures invoke eval or Function, so omit the embedded
+    // dynamic-evaluation compiler from the test host image.
+    const built = withNativeFixtureMemory(() =>
+      createNativeBatchBuilder(
+        snapshot,
+        false,
+        undefined,
+        false,
+        false,
+      )(deferred),
+    );
+    if (!built.ok) assert.fail(JSON.stringify(built.outcome));
+    return built.bytes;
+  };
+
+  if (cacheDir === undefined || cachedFile === undefined) {
+    return compile();
+  }
+  mkdirSync(cacheDir, { recursive: true });
+  const bytes = withGateLock(
+    [join(cacheDir, "lock-" + entryName)],
+    "shared-fixture",
     undefined,
-    false,
-    false,
-  )(deferred),
-);
-if (!built.ok) assert.fail(JSON.stringify(built.outcome));
-const image = new NativeImageRunner(built.bytes, nativeTestResources.timeoutMs);
-after(() => image.close());
+    () => {
+      if (existsSync(cachedFile)) {
+        return new Uint8Array(readFileSync(cachedFile));
+      }
+      const fresh = compile();
+      const staging = mkdtempSync(
+        join(cacheDir, "tint-shared-native-script-cases-"),
+      );
+      try {
+        writeFileSync(join(staging, "native-script-cases.bin"), fresh);
+        renameSync(staging, dirname(cachedFile));
+        recordScriptCacheEvent("TINT_FIXTURE_CACHE_CREATED_LOG", entryName);
+      } catch {
+        rmSync(staging, { recursive: true, force: true });
+      }
+      return fresh;
+    },
+  );
+  recordScriptCacheEvent("TINT_FIXTURE_CACHE_USED_LOG", entryName);
+  return bytes;
+}
+
+const buildOnly =
+  process.env.TINT_BUILD_ONLY === "1" ||
+  process.env.TINT_BUILD_ONLY === "defer-admission";
+const imageBytes = buildOrRestoreScriptCasesImage();
+const image: NativeImageRunner | undefined = buildOnly
+  ? undefined
+  : new NativeImageRunner(imageBytes, nativeTestResources.timeoutMs);
+after(() => image?.close());
 
 test("Scripts lowered without the IsHTMLDDA capability refuse a host that creates one", () => {
+  if (image === undefined) return;
   for (const [index, { expected }] of htmlDDACases.entries()) {
     const outcome = image.run(index);
     console.log(JSON.stringify({ index, outcome }));
@@ -648,8 +742,9 @@ test("Scripts lowered without the IsHTMLDDA capability refuse a host that create
 });
 
 test("native entries keep traces, caller reflection, tail calls and forwarding", () => {
+  if (image === undefined) return;
   for (let index = 0; index < callSources.length; index++) {
-    const outcome = image.run(htmlDDACases.length + index);
+    const outcome: unknown = image.run(htmlDDACases.length + index);
     assert.deepEqual(
       outcome,
       { kind: "completed" },

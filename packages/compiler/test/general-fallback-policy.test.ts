@@ -637,10 +637,6 @@ test("qualified type names, typeof queries, import() types, and keyof trigger ex
       "abstract-constructor-type",
     ],
     [
-      "export function run(x: number): number;\nexport function run(x: number): number { return x; }",
-      "function-overloads",
-    ],
-    [
       "namespace N { export const x = 1; } export function run(): number { return N.x; }",
       "namespace",
     ],

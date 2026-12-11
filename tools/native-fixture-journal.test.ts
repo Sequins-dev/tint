@@ -96,3 +96,93 @@ test("the gate summary counts general fallbacks and large images", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("prebuilt guard ignores cache-hit builds for large images and followers", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tint-native-journal-"));
+  try {
+    const journal = join(directory, "native-images.jsonl"),
+      image = join(directory, "image");
+    writeFileSync(image, "not an image");
+    const env = {
+      TINT_GATE_NATIVE_IMAGES: journal,
+      TINT_GATE_MEMORY_DIRECTORY: join(directory, "memory"),
+      TINT_GATE_MEMORY_SLOTS: "1",
+    };
+    assert.equal(
+      buildNativeFixture(
+        "cached",
+        () => ({ path: image, cacheHit: true }),
+        env,
+      ),
+      image,
+    );
+    const recorded = readFileSync(journal, "utf8")
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.phase === "build");
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].cacheHit, true);
+
+    const guardJournal = join(directory, "guard.jsonl");
+    writeFileSync(
+      guardJournal,
+      [
+        JSON.stringify({
+          phase: "worker-start",
+          worker: 7,
+          file: "tools/node-fs-sync.test.ts",
+          at: 0,
+        }),
+        JSON.stringify({
+          phase: "build",
+          worker: 7,
+          fixture: "cached-follower-large",
+          path: join(directory, "cached-follower-large"),
+          bytes: 80000000,
+          cacheHit: true,
+        }),
+        JSON.stringify({
+          phase: "worker-start",
+          worker: 8,
+          file: "tools/node-web-apis-parity-and-perf.test.ts",
+          at: 0,
+        }),
+        JSON.stringify({
+          phase: "build",
+          worker: 8,
+          fixture: "fresh-large",
+          path: join(directory, "fresh-large"),
+          bytes: 32000000,
+        }),
+      ].join("\n") + "\n",
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        new URL("./gate/native-fixture.ts", import.meta.url).pathname,
+        guardJournal,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, TINT_GATE_EXPECT_PREBUILT: "1" },
+      },
+    );
+    assert.equal(result.status, 0, result.stdout + "\n" + result.stderr);
+    assert.doesNotMatch(result.stdout, /cached-follower-large.*fresh/);
+    assert.doesNotMatch(
+      result.stdout,
+      /crossBuildExcluded follower triggered a fresh native build/,
+    );
+    assert.match(
+      result.stdout,
+      /fresh large native image built on prebuilt host: fresh-large: 32000000 bytes/,
+    );
+    assert.doesNotMatch(
+      result.stdout,
+      /fresh large native image built on prebuilt host: cached-follower-large/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

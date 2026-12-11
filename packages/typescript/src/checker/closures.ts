@@ -525,7 +525,6 @@ export interface ClosureFallback {
     | "operator-layout"
     | "class-erasure"
     | "class-heritage"
-    | "function-overloads"
     | "instantiation-expression"
     | "namespace"
     | "import-equals";
@@ -620,6 +619,17 @@ function checkClosureModuleLayout(
   );
   const uninitialized = new Set<Span>(),
     varAssignments = new Set<Span>();
+  // `const` bindings initialized with a hole-free numeric array literal, with
+  // their reference counts. One referenced exactly once is still dense at
+  // that reference, so spreading it there yields numbers only.
+  const freshNumericLists = createKeyIndex<Span, number>(syntaxHash);
+  function denseNumericLiteral(input: Expression): boolean {
+    const node = ungroup(input);
+    return (
+      node.kind === "array" &&
+      node.elements.every((element) => element?.kind === "number")
+    );
+  }
   const varInitializers = createKeyIndex<Span, Expression>(syntaxHash);
   const bindingInitializations = createKeyIndex<Span, BindingInitialization>(
     syntaxHash,
@@ -991,18 +1001,8 @@ function checkClosureModuleLayout(
           }
           break;
         case "function":
-          if (node.overloads !== undefined && node.overloads.length !== 0)
-            fail(
-              node.overloads[0] ?? node,
-              "UNSUPPORTED",
-              "function overload signatures are not typed yet",
-              false,
-              {
-                capability: "function-overloads",
-                ownerKind: "function",
-                owner: node,
-              },
-            );
+          // Overload signatures only constrain callers. The implementation
+          // signature carries the contracts, and calls are checked against it.
           if (node.async)
             fail(
               node,
@@ -1150,6 +1150,8 @@ function checkClosureModuleLayout(
             annotation(d, d.type);
             const initializer = d.initializer;
             if (initializer !== undefined) {
+              if (node.mode === "const" && denseNumericLiteral(initializer))
+                freshNumericLists.set(d, 0);
               collect(initializer);
               if (node.mode === "var") {
                 varAssignments.add(d);
@@ -1847,6 +1849,8 @@ function checkClosureModuleLayout(
       const b = graph.bindings[r.binding];
       if (b === undefined) throw "reference invariant";
       references.set(r.node, b);
+      const reads = freshNumericLists.get(b.node);
+      if (reads !== undefined) freshNumericLists.set(b.node, reads + 1);
     }
   }
   const privateAccesses = createKeyIndex<Expression, PrivateMemberAccess>(
@@ -6799,14 +6803,24 @@ function checkClosureModuleLayout(
               return type.element;
             if (isArray(iterable)) return number;
             if (isList(iterable)) {
-              if (context !== undefined && expected !== undefined) {
-                const item = listIterationElement(iterable, element);
-                if (
-                  system.assignable(item, number) &&
-                  system.assignable(context, number)
-                )
-                  return item;
-              }
+              const item = listIterationElement(iterable, element);
+              const source = ungroup(element.value);
+              const binding =
+                source.kind === "identifier"
+                  ? references.get(source)
+                  : undefined;
+              const dense =
+                denseNumericLiteral(source) ||
+                (binding !== undefined &&
+                  freshNumericLists.get(binding.node) === 1);
+              if (
+                system.assignable(item, number) &&
+                (dense ||
+                  (expected !== undefined &&
+                    context !== undefined &&
+                    system.assignable(context, number)))
+              )
+                return item;
               return listReadType(iterable, element);
             }
             unsupported(

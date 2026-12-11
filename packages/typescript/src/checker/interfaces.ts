@@ -1193,6 +1193,34 @@ export function resolveInterfaceTypes(
         owner: { start: definition.start, end: definition.end },
       });
     }
+    /** The widened primitive type of an unannotated field's literal
+     * initializer. The slot stays open: this only selects its representation,
+     * and the typed path declines any write it cannot prove to match. */
+    function inferredFieldType(
+      member: ClassElement & { readonly kind: "field" },
+    ): number {
+      let initializer = member.initializer;
+      while (initializer?.kind === "group")
+        initializer = initializer.expression;
+      if (
+        initializer?.kind === "unary" &&
+        (initializer.operator === "+" || initializer.operator === "-") &&
+        initializer.operand.kind === "number"
+      )
+        initializer = initializer.operand;
+      const kind = initializer?.kind;
+      const inferred =
+        kind === "number" || kind === "string" || kind === "boolean"
+          ? names.get(kind)
+          : undefined;
+      if (inferred === undefined || member.ambient !== undefined)
+        unsupportedClass(
+          member,
+          "class-field-inference",
+          "class field initializer does not have a supported inferred representation",
+        );
+      return inferred;
+    }
     if (
       (definition.decorators?.length ?? 0) !== 0 ||
       definition.elements.some(
@@ -1525,13 +1553,10 @@ export function resolveInterfaceTypes(
                 "typed auto-accessors require private storage and accessor lowering",
               );
             const annotation = member.type;
-            if (annotation === undefined)
-              unsupportedClass(
-                member,
-                "class-field-inference",
-                "class field requires annotation until initializer inference is available",
-              );
-            let fieldType = resolve(annotation);
+            let fieldType =
+              annotation === undefined
+                ? inferredFieldType(member)
+                : resolve(annotation);
             if (member.optional === true && canonical(fieldType) !== 2)
               fieldType = add(
                 { kind: "union", members: [fieldType, 2] },
@@ -1687,13 +1712,10 @@ export function resolveInterfaceTypes(
             "typed auto-accessors require private storage and accessor lowering",
           );
         const annotation = member.type;
-        if (annotation === undefined)
-          unsupportedClass(
-            member,
-            "class-field-inference",
-            "class field requires annotation until initializer inference is available",
-          );
-        type = resolve(annotation);
+        type =
+          annotation === undefined
+            ? inferredFieldType(member)
+            : resolve(annotation);
         // `x?: T` is defined as undefined at construction: always present,
         // with a value that may be undefined.
         if (member.optional === true && canonical(type) !== 2)
