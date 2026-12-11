@@ -1,6 +1,9 @@
 import {
   nativeAllocatorIdleRequest,
   nativeAllocatorShutdownRequest,
+  nativeArrayBorrowedByteLength,
+  nativeArrayDataOffset,
+  nativeArrayLengthOffset,
   nativeExhaustionHeapBytes,
   nativeGcEpochWord,
   nativeGenerationalCapacityLimit,
@@ -8,6 +11,7 @@ import {
   nativeGenerationalOldTopOffset,
   nativeGenerationalStateWords,
   nativeGenerationalYoungBaseOffset,
+  nativeHeaderFlagUnit,
   nativeIdentityExhaustionReasonOffset,
   nativeIdentityWorkerRecordOffset,
   nativeNumberStringCacheWord,
@@ -17,8 +21,11 @@ import {
   nativeWorkerYoungBytesOffset,
 } from "@tint/abi/host";
 import {
+  createExternalArrayHolds,
   createSharedBlockHolds,
   createSharedStringHolds,
+  externalArrayInitialCollectBytes,
+  externalArrayOffHeapBytes,
   initializeExternalMemory,
 } from "./external-memory.ts";
 import {
@@ -50,11 +57,14 @@ import {
   configureGenerationalAllocation,
   engineRangeError,
   loadAcquireMemoryWord,
+  mapMemory,
   memoryPageBytes,
   monotonicTime,
   processorCount,
   releaseMemory,
   storeReleaseMemoryWord,
+  unmapMemory,
+  writeMemoryWord,
 } from "./intrinsics/memory.ts";
 /** Stop-the-world nursery promotion into a packed old prefix; majors compact
  * the whole space in place (mark-compact). Collections run only when the
@@ -357,11 +367,13 @@ function createGenerationalRuntime(
   );
   const sharedStrings = holds !== undefined ? holds.space : noSharedStrings();
   const blockHolds = createSharedBlockHolds();
+  const externalArrays = createExternalArrayHolds(releasePage);
   const heap = createCheneyCollector(
     managedBase,
     managedLength,
     sharedStrings,
     blockHolds.space,
+    externalArrays.space,
   );
   // Pool evacuation for collections large enough to repay waking workers;
   // smaller ones, and any the pool cannot fit with LAB waste, stay serial.
@@ -380,6 +392,7 @@ function createGenerationalRuntime(
     dirty,
     sharedStrings,
     blockHolds.space,
+    externalArrays.space,
   );
   // Majors mark and forward on the same pool (inside the pause) when the
   // space is large enough to repay waking it.
@@ -390,6 +403,7 @@ function createGenerationalRuntime(
     parallelMinimum,
     sharedStrings,
     blockHolds.space,
+    externalArrays.space,
   );
   // Survivors of a major collection that no longer fit the old prefix would
   // overlap the nursery: the heap is then exhausted for good, and the young
@@ -486,14 +500,19 @@ function createGenerationalRuntime(
     collecting = true;
     holds?.begin();
     blockHolds.begin();
+    externalArrays.begin();
     if (youngTop > 0 && youngTop <= oldCapacity - oldTop) {
       evacuateNursery(youngTop, oldTop);
       const promotedTop = readState64(allocation, oldTopWord);
       if (promotedTop > oldHighWater) oldHighWater = promotedTop;
       if (fixedNursery) {
-        if (!forceMajor && promotedTop < majorThreshold) {
+        if (
+          !forceMajor &&
+          promotedTop + externalArrays.oldBytes() < majorThreshold
+        ) {
           holds?.finish(true);
           blockHolds.finish(true);
+          externalArrays.finish(true);
           collecting = false;
           return true;
         }
@@ -522,11 +541,15 @@ function createGenerationalRuntime(
             minorDurationMs,
           ),
         );
-        if (!forceMajor && promotedTop < majorThreshold) {
+        if (
+          !forceMajor &&
+          promotedTop + externalArrays.oldBytes() < majorThreshold
+        ) {
           setActiveYoungCapacity(nextActive);
           releaseExcessNursery();
           holds?.finish(true);
           blockHolds.finish(true);
+          externalArrays.finish(true);
           collecting = false;
           return true;
         }
@@ -607,10 +630,21 @@ function createGenerationalRuntime(
     }
     oldHighWater = bytes;
     nurseryHighWater = 0;
+    // Compaction marked every live arena reference: finish holds before
+    // computing the next major threshold so surviving external bytes count
+    // toward live working set instead of shrinking headroom.
+    holds?.finish(false);
+    blockHolds.finish(false);
+    externalArrays.finish(false);
+    const totalLiveBytes = bytes + externalArrays.liveBytes();
     if (fixedNursery) {
       majorThreshold = Math.min(
         oldCapacity,
-        Math.max(initialMajorThreshold, bytes * 2, bytes + maxYoungCapacity),
+        Math.max(
+          initialMajorThreshold,
+          totalLiveBytes * 2,
+          totalLiveBytes + maxYoungCapacity,
+        ),
       );
     } else {
       const majorEndMs = monotonicTime(),
@@ -645,15 +679,12 @@ function createGenerationalRuntime(
       );
       setActiveYoungCapacity(nextActive);
       majorThreshold = computeDynamicSoftOldLimit(
-        bytes,
+        totalLiveBytes,
         activeYoungCapacity,
         oldCapacity,
         factor,
       );
     }
-    // Compaction marked every live arena reference: a full finish.
-    holds?.finish(false);
-    blockHolds.finish(false);
     allocation[0] = exhausted
       ? Math.max(activeYoungCapacity, allocation[1] ?? 0)
       : 0;
@@ -702,16 +733,100 @@ function createGenerationalRuntime(
     }
     return top;
   }
+  function allocateOffHeapArray(dataBytes: number): number {
+    const mappedBytes = Math.ceil(dataBytes / releasePage) * releasePage;
+    if (!Number.isSafeInteger(mappedBytes) || mappedBytes <= 0)
+      throw engineRangeError();
+    const youngExternalLimit = fixedNursery
+      ? activeYoungCapacity
+      : Math.max(externalArrayInitialCollectBytes, activeYoungCapacity);
+    if (
+      externalArrays.youngBytes() > 0 &&
+      (externalArrays.youngBytes() + mappedBytes >= youngExternalLimit ||
+        externalArrays.liveCount() >= externalArrays.sweepAt())
+    ) {
+      if (!collect(false)) failExhausted();
+    }
+    const majorExternalLimit = fixedNursery
+      ? Math.max(majorThreshold, externalArrays.collectAt())
+      : externalArrays.collectAt();
+    if (
+      externalArrays.oldBytes() > 0 &&
+      (externalArrays.oldBytes() + mappedBytes >= majorExternalLimit ||
+        readState64(allocation, oldTopWord) +
+          externalArrays.oldBytes() +
+          mappedBytes >=
+          majorThreshold)
+    ) {
+      if (!collect(true)) failExhausted();
+    }
+    let address = mapMemory(mappedBytes);
+    if (address <= 0) {
+      if (!collect(true)) failExhausted();
+      address = mapMemory(mappedBytes);
+      if (address <= 0) throw engineRangeError();
+    }
+    const size = nativeArrayBorrowedByteLength;
+    if (size > activeYoungCapacity - (allocation[0] ?? 0) && !collect(false)) {
+      unmapMemory(address, mappedBytes);
+      failExhausted();
+    }
+    const top = allocation[0] ?? 0;
+    if (size > activeYoungCapacity - top) {
+      unmapMemory(address, mappedBytes);
+      failExhausted();
+    }
+    const nextYoungTop = top + size;
+    allocation[0] = nextYoungTop;
+    if (nextYoungTop > nurseryHighWater) nurseryHighWater = nextYoungTop;
+    const offset = oldCapacity + top;
+    writeMemoryWord(
+      managedBase,
+      managedLength,
+      offset,
+      2 + nativeHeaderFlagUnit,
+    );
+    writeMemoryWord(
+      managedBase,
+      managedLength,
+      offset + nativeArrayLengthOffset,
+      0,
+    );
+    writeMemoryWord(
+      managedBase,
+      managedLength,
+      offset + nativeArrayDataOffset,
+      0,
+    );
+    if (!externalArrays.register(address, mappedBytes)) {
+      unmapMemory(address, mappedBytes);
+      throw engineRangeError();
+    }
+    writeMemoryWord(
+      managedBase,
+      managedLength,
+      offset + nativeArrayDataOffset,
+      address,
+    );
+    if (exhaustionRecorded) {
+      exhaustionRecorded = false;
+      recordHeapExhaustion(0);
+    }
+    return offset;
+  }
   // Exhaustion throws, so compiled callers unwind through their exceptional
   // edges (an embedded compilation fails instead of trapping). Reentrant or
   // malformed requests remain invariant failures (undefined traps).
   // Request size 0 is reserved for a forced full collection (the Test262
   // host's $262.gc); nativeAllocatorIdleRequest (-2) is an advisory idle
-  // memory reduction; both return +0 and allocate nothing.
+  // memory reduction; both return +0 and allocate nothing. Negative requests
+  // <= -externalArrayOffHeapBytes allocate a 24-byte borrowed wrapper backed
+  // by an off-heap anonymous mapping.
   return (bytes) => {
     if (bytes === nativeAllocatorShutdownRequest && !collecting) {
       holds?.shutdown();
       blockHolds.shutdown();
+      externalArrays.shutdown();
       if (parallel !== undefined) parallel.dispose();
       return 0;
     }
@@ -761,6 +876,13 @@ function createGenerationalRuntime(
       }
       return 0;
     }
+    if (
+      bytes <= -externalArrayOffHeapBytes &&
+      !collecting &&
+      Number.isInteger(bytes) &&
+      -bytes <= 4294967295
+    )
+      return allocateOffHeapArray(-bytes);
     if (collecting || !Number.isInteger(bytes) || bytes <= 0) return undefined;
     // No collection can make room for this request (an impossible string
     // length lands here too): a catchable RangeError, not an engine abort.
