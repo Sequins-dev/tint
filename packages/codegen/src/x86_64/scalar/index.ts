@@ -8130,12 +8130,16 @@ export function emitModule(
           }
           if (storeEntries > 1) emit({ op: "label", name: hit });
           const existing = site + ":existing";
+          const skipValueBarrier =
+            barrierElision?.skipInstruction.has(op) === true;
+          if (skipValueBarrier) emit({ op: "xor", dst: gpr(8), src: gpr(8) });
           emit({ op: "test", dst: scratch, src: scratch });
           branch(emit, "e", existing);
           emit({ op: "mov", dst: r8, src: mem(10, epochRecord.offset) });
           emit({ op: "cmp", dst: rdx, src: mem(8, current.offset) });
           branch(emit, "ne", missed);
           emit({ op: "mov", dst: mem(9, shape.offset), src: scratch });
+          if (skipValueBarrier) emit({ op: "mov", dst: r8, src: scratch });
           emit({ op: "label", name: existing });
           const word = (disp: number): Memory<64> => ({
             kind: "mem",
@@ -8146,8 +8150,18 @@ export function emitModule(
           emit({ op: "mov", dst: word(0), src: scratch });
           emit({ op: "mov", dst: scratch, src: frame(home(op.value) + 8) });
           emit({ op: "mov", dst: word(8), src: scratch });
-          // An old object may now refer to a young value or shape.
-          remember();
+          // An old object may now refer to a young value or shape. When the
+          // stored value is provably non-young, only a shape transition needs
+          // the generational write barrier.
+          if (skipValueBarrier) {
+            const skipRemember = site + ":skip-remember";
+            emit({ op: "test", dst: r8, src: r8 });
+            branch(emit, "e", skipRemember);
+            remember();
+            emit({ op: "label", name: skipRemember });
+          } else {
+            remember();
+          }
           if (fusedMiss !== undefined) {
             types.set(op.id, "boolean");
             return;
@@ -8417,6 +8431,7 @@ export function emitModule(
             if (target0Field !== undefined) {
               const tf = recordField(op.siteRecord, target0Field + k);
               emit({ op: "mov", dst: rax, src: mem(10, tf.offset) });
+              numberBits();
             } else {
               emit({ op: "mov", dst: rax, src: constant(k) });
             }
