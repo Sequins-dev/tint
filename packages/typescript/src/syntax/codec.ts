@@ -38,7 +38,7 @@ const codecMagic3 = 0x31; // '1'
 interface ObjectTypeNode extends Span {
   readonly kind: "object";
   readonly properties: readonly PropertySignature[];
-  readonly indexSignature?: IndexSignature;
+  readonly indexSignatures?: readonly IndexSignature[];
   readonly call?: TypeNode;
   readonly construct?: TypeNode;
 }
@@ -170,7 +170,7 @@ interface MemberExpressionNode extends Span {
 }
 interface InterfaceStatementNode extends Span {
   readonly kind: "interface";
-  readonly indexSignature?: IndexSignature;
+  readonly indexSignatures?: readonly IndexSignature[];
   readonly call?: TypeNode;
   readonly construct?: TypeNode;
   readonly typeParameters?: TypeParameters;
@@ -726,11 +726,15 @@ function writeTypeNode(w: SyntaxBinaryWriter, node: TypeNode): void {
         if (p === undefined) throw "syntax codec object type prop invariant";
         writePropertySignature(w, p);
       }
-      const idxSig = node.indexSignature;
-      if (idxSig === undefined) writeByte(w, 0);
+      const idxSigs = node.indexSignatures;
+      if (idxSigs === undefined || idxSigs.length === 0) writeUint(w, 0);
       else {
-        writeByte(w, 1);
-        writeIndexSignature(w, idxSig);
+        writeUint(w, idxSigs.length);
+        for (let i = 0; i < idxSigs.length; i++) {
+          const s = idxSigs[i];
+          if (s === undefined) throw "syntax codec object index sig invariant";
+          writeIndexSignature(w, s);
+        }
       }
       writeOptTypeNode(w, node.call);
       writeOptTypeNode(w, node.construct);
@@ -903,8 +907,13 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
       const properties: PropertySignature[] = [];
       for (let i = 0; i < propCount; i++)
         properties.push(readPropertySignature(r));
-      const indexSignature =
-        readByte(r) === 0 ? undefined : readIndexSignature(r);
+      const idxCount = readUint(r);
+      let indexSignatures: IndexSignature[] | undefined;
+      if (idxCount > 0) {
+        indexSignatures = [];
+        for (let i = 0; i < idxCount; i++)
+          indexSignatures.push(readIndexSignature(r));
+      }
       const call = readOptTypeNode(r);
       const construct = readOptTypeNode(r);
       let out: ObjectTypeNode = {
@@ -912,7 +921,7 @@ function readTypeNode(r: SyntaxBinaryReader): TypeNode {
         kind: "object",
         properties,
       };
-      if (indexSignature !== undefined) out = { ...out, indexSignature };
+      if (indexSignatures !== undefined) out = { ...out, indexSignatures };
       if (call !== undefined) out = { ...out, call };
       if (construct !== undefined) out = { ...out, construct };
       return out;
@@ -2363,11 +2372,16 @@ function writeStatement(w: SyntaxBinaryWriter, stmt: Statement): void {
     case "interface":
       writeByte(w, 5);
       writeSpan(w, stmt);
-      const idxSig = stmt.indexSignature;
-      if (idxSig === undefined) writeByte(w, 0);
+      const idxSigs = stmt.indexSignatures;
+      if (idxSigs === undefined || idxSigs.length === 0) writeUint(w, 0);
       else {
-        writeByte(w, 1);
-        writeIndexSignature(w, idxSig);
+        writeUint(w, idxSigs.length);
+        for (let i = 0; i < idxSigs.length; i++) {
+          const s = idxSigs[i];
+          if (s === undefined)
+            throw "syntax codec interface index sig invariant";
+          writeIndexSignature(w, s);
+        }
       }
       writeOptTypeNode(w, stmt.call);
       writeOptTypeNode(w, stmt.construct);
@@ -2612,8 +2626,13 @@ function readStatement(r: SyntaxBinaryReader): Statement {
     case 4:
       return { ...span, kind: "block", statements: readStatementList(r) };
     case 5: {
-      const indexSignature =
-        readByte(r) === 0 ? undefined : readIndexSignature(r);
+      const idxCount = readUint(r);
+      let indexSignatures: IndexSignature[] | undefined;
+      if (idxCount > 0) {
+        indexSignatures = [];
+        for (let i = 0; i < idxCount; i++)
+          indexSignatures.push(readIndexSignature(r));
+      }
       const call = readOptTypeNode(r);
       const construct = readOptTypeNode(r);
       const typeParameters = readTypeParameters(r);
@@ -2631,7 +2650,7 @@ function readStatement(r: SyntaxBinaryReader): Statement {
         exported,
         properties,
       };
-      if (indexSignature !== undefined) out = { ...out, indexSignature };
+      if (indexSignatures !== undefined) out = { ...out, indexSignatures };
       if (call !== undefined) out = { ...out, call };
       if (construct !== undefined) out = { ...out, construct };
       if (typeParameters !== undefined) out = { ...out, typeParameters };

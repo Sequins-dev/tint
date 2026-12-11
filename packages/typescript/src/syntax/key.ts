@@ -120,7 +120,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         optionalType(node.constraint);
         return;
       case "object":
-        indexSignature(node.indexSignature);
+        indexSignatures(node.indexSignatures);
         signatures(node.properties);
         optionalType(node.call);
         optionalType(node.construct);
@@ -203,14 +203,20 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         return;
     }
   }
-  function indexSignature(index: IndexSignature | undefined): void {
-    const signature = index;
-    if (signature === undefined) return;
-    sink.put("index-signature");
-    text(signature.name);
-    flag(signature.readonly);
-    type(signature.keyType);
-    type(signature.valueType);
+  function indexSignatures(
+    signatures: readonly IndexSignature[] | undefined,
+  ): void {
+    if (signatures === undefined || signatures.length === 0) return;
+    sink.put("index-signatures");
+    sink.count(signatures.length);
+    for (const signature of signatures) {
+      if (signature === undefined) throw "syntax key index signature invariant";
+      sink.put("index-signature");
+      text(signature.name);
+      flag(signature.readonly);
+      type(signature.keyType);
+      type(signature.valueType);
+    }
   }
   function literal(value: string | number | boolean): void {
     if (typeof value === "string") {
@@ -657,7 +663,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
         types(node.bases);
         text(node.name);
         flag(node.exported);
-        indexSignature(node.indexSignature);
+        indexSignatures(node.indexSignatures);
         signatures(node.properties);
         return;
       case "type-alias":

@@ -100,8 +100,9 @@ export function visitModule(module: Module, visitor: SyntaxVisitor): void {
         if (node.type !== undefined) type(node.type);
         break;
       case "object":
-        if (node.indexSignature !== undefined)
-          indexSignature(node.indexSignature);
+        if (node.indexSignatures !== undefined)
+          for (const sig of node.indexSignatures)
+            if (sig !== undefined) indexSignature(sig);
         if (node.call !== undefined) type(node.call);
         if (node.construct !== undefined) type(node.construct);
         for (const p of node.properties) if (p !== undefined) type(p.type);
@@ -394,8 +395,9 @@ export function visitModule(module: Module, visitor: SyntaxVisitor): void {
       case "interface":
         if (visitTypeCb !== undefined) {
           generics(node);
-          if (node.indexSignature !== undefined)
-            indexSignature(node.indexSignature);
+          if (node.indexSignatures !== undefined)
+            for (const sig of node.indexSignatures)
+              if (sig !== undefined) indexSignature(sig);
           if (node.call !== undefined) type(node.call);
           if (node.construct !== undefined) type(node.construct);
           for (const p of node.properties) if (p !== undefined) type(p.type);
@@ -544,9 +546,9 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
         case "object":
           mapped = {
             ...node,
-            ...(node.indexSignature === undefined
+            ...(node.indexSignatures === undefined
               ? {}
-              : { indexSignature: indexSignature(node.indexSignature) }),
+              : { indexSignatures: node.indexSignatures.map(indexSignature) }),
             ...(node.call === undefined ? {} : { call: type(node.call) }),
             ...(node.construct === undefined
               ? {}
@@ -1054,9 +1056,11 @@ export function rewriteModule(module: Module, rewrite: SyntaxRewrite): Module {
             mapped = {
               ...node,
               ...generics(node),
-              ...(node.indexSignature === undefined
+              ...(node.indexSignatures === undefined
                 ? {}
-                : { indexSignature: indexSignature(node.indexSignature) }),
+                : {
+                    indexSignatures: node.indexSignatures.map(indexSignature),
+                  }),
               ...(node.call === undefined ? {} : { call: type(node.call) }),
               ...(node.construct === undefined
                 ? {}

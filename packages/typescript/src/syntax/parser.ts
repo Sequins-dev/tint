@@ -685,12 +685,6 @@ function parseSource(
     const body = index + after + (arrow ? 1 : 0);
     return tokenAt(body).value === "{" && directiveStrict(body + 1);
   }
-  function rejectTupleRest(annotation: TypeNode | undefined): void {
-    let target = annotation;
-    while (target?.kind === "group") target = target.type;
-    if (target?.kind === "tuple")
-      fail("tuple types are not supported", "SYNTAX_ERROR", target);
-  }
   function parameters(
     requireTypes: boolean = false,
     allowReceiver: boolean = true,
@@ -748,7 +742,6 @@ function parseSource(
           throw "parameter pattern invariant";
         if (requireTypes && pattern.type === undefined)
           fail("function type parameter requires annotation");
-        if (rest) rejectTupleRest(pattern.type);
         if (rest && pattern.initializer !== undefined)
           fail("rest parameter cannot have an initializer");
         for (const identifier of bindingIdentifiers(pattern)) {
@@ -787,7 +780,6 @@ function parseSource(
       names.add(p.value);
       const optional = eat("?"),
         annotation = eat(":") ? type() : undefined;
-      if (rest) rejectTupleRest(annotation);
       if (rest && (optional || at("=")))
         fail(
           "rest parameter cannot be optional or have an initializer",
@@ -1219,9 +1211,9 @@ function parseSource(
     }
   }
   function propertiesBody(): TypeMembers {
-    const properties: PropertySignature[] = [];
-    let indexSignature: IndexSignature | undefined,
-      callSignature: TypeNode | undefined,
+    const properties: PropertySignature[] = [],
+      indexSignatures: IndexSignature[] = [];
+    let callSignature: TypeNode | undefined,
       constructSignature: TypeNode | undefined;
     while (!at("}")) {
       const start = current().start;
@@ -1267,11 +1259,6 @@ function parseSource(
           ? (take(), true)
           : false;
       if (at("[") && current(1).kind === "identifier" && at(":", 2)) {
-        if (indexSignature !== undefined)
-          fail(
-            "multiple index signatures are not implemented",
-            "UNSUPPORTED_SYNTAX",
-          );
         expect("[");
         const parameter = name();
         expect(":");
@@ -1279,14 +1266,14 @@ function parseSource(
         expect("]");
         expect(":");
         const valueType = type();
-        indexSignature = {
+        indexSignatures.push({
           name: parameter.value,
           keyType,
           valueType,
           readonly,
           start,
           end: end(),
-        };
+        });
         if (!eat(";") && !eat(",") && !at("}") && !current().lineBreakBefore)
           fail("expected property separator");
         continue;
@@ -1411,7 +1398,7 @@ function parseSource(
     expect("}");
     return {
       properties,
-      ...(indexSignature === undefined ? {} : { indexSignature }),
+      ...(indexSignatures.length === 0 ? {} : { indexSignatures }),
       ...(callSignature === undefined ? {} : { call: callSignature }),
       ...(constructSignature === undefined
         ? {}
@@ -2463,7 +2450,11 @@ function parseSource(
       semi();
       return { kind: "empty", start: begin, end: end() };
     }
-    if (at("type") && current(1).kind === "identifier") {
+    if (
+      at("type") &&
+      !current(1).lineBreakBefore &&
+      current(1).kind === "identifier"
+    ) {
       take();
       name();
       typeParameters(false);
@@ -2472,7 +2463,7 @@ function parseSource(
       semi();
       return { kind: "empty", start: begin, end: end() };
     }
-    if (at("interface")) {
+    if (at("interface") && !current(1).lineBreakBefore) {
       take();
       name();
       typeParameters(false);
@@ -2484,7 +2475,10 @@ function parseSource(
       propertiesBody();
       return { kind: "empty", start: begin, end: end() };
     }
-    if (at("function") || (at("async") && at("function", 1))) {
+    if (
+      at("function") ||
+      (at("async") && at("function", 1) && !current(1).lineBreakBefore)
+    ) {
       eat("async");
       expect("function");
       name(false);
@@ -2494,7 +2488,10 @@ function parseSource(
       semi();
       return { kind: "empty", start: begin, end: end() };
     }
-    if (at("class") || (at("abstract") && at("class", 1))) {
+    if (
+      at("class") ||
+      (at("abstract") && at("class", 1) && !current(1).lineBreakBefore)
+    ) {
       eat("abstract");
       expect("class");
       name(false);
@@ -3858,12 +3855,6 @@ function parseSource(
           continue;
         }
         if (!allowCalls && typeArgumentKind() !== "none") break;
-        if (
-          at("satisfies") &&
-          current().lineBreakBefore &&
-          language !== "javascript"
-        )
-          fail("line break before satisfies");
         if (at("satisfies") && !current().lineBreakBefore) {
           if (min > 9) break;
           typescriptSyntax();
@@ -3878,8 +3869,6 @@ function parseSource(
           };
           continue;
         }
-        if (at("as") && current().lineBreakBefore && language !== "javascript")
-          fail("line break before a type assertion", "UNSUPPORTED_SYNTAX");
         if (at("as") && !current().lineBreakBefore) {
           if (min > 9) break;
           typescriptSyntax();
@@ -4743,6 +4732,33 @@ function parseSource(
       end: end(),
     };
   }
+  function interfaceDeclaration(
+    declBegin: number,
+    declExported: boolean,
+    allowDeclaration: boolean,
+  ): Statement {
+    typescriptSyntax();
+    if (!allowDeclaration) fail("interface declaration requires a block");
+    const id = name(),
+      parameters = typeParameters(false),
+      bases: TypeNode[] = [];
+    if (eat("extends"))
+      do {
+        bases.push(typeReference());
+      } while (eat(","));
+    expect("{");
+    const members = propertiesBody();
+    return {
+      kind: "interface",
+      typeParameters: parameters,
+      bases,
+      name: id.value,
+      exported: declExported,
+      ...members,
+      start: declBegin,
+      end: end(),
+    };
+  }
   function statement(
     top: boolean,
     allowDeclaration: boolean = true,
@@ -4789,6 +4805,7 @@ function parseSource(
       let exported = false;
       if (
         at("declare") &&
+        !current(1).lineBreakBefore &&
         [
           "function",
           "class",
@@ -4805,13 +4822,6 @@ function parseSource(
           "async",
         ].includes(current(1).value)
       ) {
-        // TypeScript allows no line break after `declare`; JavaScript would
-        // read an expression statement instead.
-        if (current(1).lineBreakBefore)
-          fail(
-            "line break after declare in an ambient declaration",
-            "UNSUPPORTED_SYNTAX",
-          );
         return ambientDeclaration(begin);
       }
       if (at("import") && !at("(", 1) && !at(".", 1)) {
@@ -4827,22 +4837,33 @@ function parseSource(
         if (!top) fail("imports must be top-level");
         return importDeclaration();
       }
+      const leadingDecorators = at("@") ? decorators() : undefined;
       if (eat("export")) {
         if (goal !== "module" && namespaceDepth === 0)
           fail("export declarations require module source", "SYNTAX_ERROR");
         if (!top && namespaceDepth === 0) fail("exports must be top-level");
         exported = true;
-        if (language !== "javascript" && at("="))
+        if (language !== "javascript" && at("=")) {
+          if (leadingDecorators !== undefined)
+            fail("decorators require a class", "SYNTAX_ERROR");
           fail(
             "CommonJS 'export =' is not supported in ESM; use 'export default' or named exports instead",
             "UNSUPPORTED_SYNTAX",
           );
-        if (language !== "javascript" && at("as") && at("namespace", 1))
+        }
+        if (language !== "javascript" && at("as") && at("namespace", 1)) {
+          if (leadingDecorators !== undefined)
+            fail("decorators require a class", "SYNTAX_ERROR");
           fail(
             "UMD 'export as namespace' is not supported in ESM; use standard ES module exports instead",
             "UNSUPPORTED_SYNTAX",
           );
-        if (isImportEqualsStart()) return importEqualsDeclaration(begin, true);
+        }
+        if (isImportEqualsStart()) {
+          if (leadingDecorators !== undefined)
+            fail("decorators require a class", "SYNTAX_ERROR");
+          return importEqualsDeclaration(begin, true);
+        }
         if (eat("default")) {
           if (namespaceDepth > 0)
             fail(
@@ -4850,24 +4871,49 @@ function parseSource(
               "SYNTAX_ERROR",
             );
           const start = current().start;
+          const afterExportDecorators = at("@") ? decorators() : undefined;
+          if (
+            leadingDecorators !== undefined &&
+            afterExportDecorators !== undefined
+          )
+            fail(
+              "decorators cannot appear both before and after 'export'",
+              "SYNTAX_ERROR",
+            );
+          const defaultDecorators = leadingDecorators ?? afterExportDecorators;
           const asynchronous =
             at("async") && at("function", 1) && !current(1).lineBreakBefore;
           let value: Expression;
           let declaration = true;
           let isAbstract = false;
-          if (language !== "javascript" && at("abstract") && at("class", 1)) {
+          if (
+            language !== "javascript" &&
+            at("abstract") &&
+            at("class", 1) &&
+            !current(1).lineBreakBefore
+          ) {
+            typescriptSyntax();
             take();
             isAbstract = true;
           }
+          if (defaultDecorators !== undefined && !at("class"))
+            fail("decorators require a class", "SYNTAX_ERROR");
           if (eat("class")) {
             const definition = classDefinition(
               start,
               false,
-              [],
+              defaultDecorators ?? [],
               undefined,
               isAbstract,
             );
             value = { kind: "class-expression", definition, start, end: end() };
+          } else if (
+            at("interface") &&
+            !current(1).lineBreakBefore &&
+            current(1).kind === "identifier"
+          ) {
+            take();
+            return interfaceDeclaration(begin, true, allowDeclaration);
           } else if (asynchronous || at("function")) {
             return exportDefaultFunction(begin, start, asynchronous);
           } else {
@@ -4883,34 +4929,106 @@ function parseSource(
             end: end(),
           };
         }
-        if (at("{") || at("*") || (at("type") && (at("{", 1) || at("*", 1)))) {
-          if (namespaceDepth > 0)
+        if (leadingDecorators !== undefined) {
+          if (at("@"))
             fail(
-              "export lists and re-exports are not allowed in a namespace",
+              "decorators cannot appear both before and after 'export'",
               "SYNTAX_ERROR",
             );
-          return exportDeclaration(begin);
+          if (
+            !at("class") &&
+            !(
+              language !== "javascript" &&
+              at("abstract") &&
+              at("class", 1) &&
+              !current(1).lineBreakBefore
+            )
+          )
+            fail("decorators require a class", "SYNTAX_ERROR");
+        } else {
+          if (
+            at("{") ||
+            at("*") ||
+            (at("type") && (at("{", 1) || at("*", 1)))
+          ) {
+            if (namespaceDepth > 0)
+              fail(
+                "export lists and re-exports are not allowed in a namespace",
+                "SYNTAX_ERROR",
+              );
+            return exportDeclaration(begin);
+          }
+          if (
+            at("declare") &&
+            !current(1).lineBreakBefore &&
+            language !== "javascript"
+          )
+            return ambientDeclaration(begin);
+          if (
+            !at("function") &&
+            !(
+              at("async") &&
+              at("function", 1) &&
+              !current(1).lineBreakBefore
+            ) &&
+            !at("class") &&
+            !at("@") &&
+            !(
+              language !== "javascript" &&
+              at("abstract") &&
+              at("class", 1) &&
+              !current(1).lineBreakBefore
+            ) &&
+            !(language !== "javascript" && at("enum")) &&
+            !(language !== "javascript" && at("const") && at("enum", 1)) &&
+            !isNamespaceStart() &&
+            !at("const") &&
+            !at("let") &&
+            !at("var") &&
+            !(at("interface") && !current(1).lineBreakBefore) &&
+            !(at("type") && !current(1).lineBreakBefore)
+          )
+            fail(
+              "invalid or unsupported export form",
+              language === "javascript" ? "SYNTAX_ERROR" : "UNSUPPORTED_SYNTAX",
+            );
         }
-        if (at("declare") && language !== "javascript")
-          return ambientDeclaration(begin);
+      }
+      if (leadingDecorators !== undefined || (exported && at("@"))) {
+        const classDecorators = leadingDecorators ?? decorators();
+        let isAbstract = false;
         if (
-          !at("function") &&
-          !(at("async") && at("function", 1) && !current(1).lineBreakBefore) &&
-          !at("class") &&
-          !(language !== "javascript" && at("abstract") && at("class", 1)) &&
-          !(language !== "javascript" && at("enum")) &&
-          !(language !== "javascript" && at("const") && at("enum", 1)) &&
-          !isNamespaceStart() &&
-          !at("const") &&
-          !at("let") &&
-          !at("var") &&
-          !at("interface") &&
-          !at("type")
-        )
-          fail(
-            "invalid or unsupported export form",
-            language === "javascript" ? "SYNTAX_ERROR" : "UNSUPPORTED_SYNTAX",
-          );
+          language !== "javascript" &&
+          at("abstract") &&
+          at("class", 1) &&
+          !current(1).lineBreakBefore
+        ) {
+          typescriptSyntax();
+          take();
+          isAbstract = true;
+        }
+        if (!at("class")) fail("decorators require a class", "SYNTAX_ERROR");
+        const classStart = current().start;
+        take();
+        if (!allowDeclaration)
+          fail("class declaration requires a block", "SYNTAX_ERROR");
+        const definition = classDefinition(
+          exported ? classStart : begin,
+          true,
+          classDecorators,
+          undefined,
+          isAbstract,
+        );
+        const className = definition.name;
+        if (className === undefined) throw "CLASS_NAME_INVARIANT";
+        return {
+          kind: "class",
+          name: className,
+          exported,
+          definition,
+          start: begin,
+          end: end(),
+        };
       }
       if (isNamespaceStart()) {
         if (!allowDeclaration) fail("namespace declaration requires a block");
@@ -4919,6 +5037,7 @@ function parseSource(
       if (
         (language !== "javascript" || exported) &&
         at("type") &&
+        !current(1).lineBreakBefore &&
         current(1).kind === "identifier" &&
         (at("=", 2) || at("<", 2))
       ) {
@@ -4959,9 +5078,6 @@ function parseSource(
         take();
         isAbstract = true;
       }
-      const classDecorators = at("@") ? decorators() : undefined;
-      if (classDecorators !== undefined && !at("class"))
-        fail("decorators require a class");
       const classStart = current().start;
       if (eat("class")) {
         if (!allowDeclaration)
@@ -4969,7 +5085,7 @@ function parseSource(
         const definition = classDefinition(
           exported ? classStart : begin,
           true,
-          classDecorators,
+          undefined,
           undefined,
           isAbstract,
         );
@@ -4986,29 +5102,14 @@ function parseSource(
       }
       // JavaScript has no interface declarations: outside `export`, a leading
       // `interface` is an identifier (sloppy) or a strict-mode reserved word.
-      if ((language !== "javascript" || exported) && eat("interface")) {
-        typescriptSyntax();
-        if (!allowDeclaration) fail("interface declaration requires a block");
-        const id = name(),
-          parameters = typeParameters(false),
-          bases: TypeNode[] = [];
-        if (eat("extends"))
-          do {
-            bases.push(typeReference());
-          } while (eat(","));
-        expect("{");
-        const members = propertiesBody();
-        return {
-          kind: "interface",
-          typeParameters: parameters,
-          bases,
-          name: id.value,
-          exported,
-          ...members,
-          start: begin,
-          end: end(),
-        };
-      }
+      if (
+        (language !== "javascript" || exported) &&
+        at("interface") &&
+        !current(1).lineBreakBefore &&
+        (exported || current(1).kind === "identifier") &&
+        eat("interface")
+      )
+        return interfaceDeclaration(begin, exported, allowDeclaration);
       if (eat("{")) {
         const statements: Statement[] = [];
         enumScopes.push({ enums: new Map<string, EnumInfo | undefined>() });

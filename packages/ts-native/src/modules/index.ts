@@ -1344,12 +1344,12 @@ export function linkModules(
               return mark<TypeNode>(
                 {
                   ...node,
-                  ...(node.indexSignature === undefined
+                  ...(node.indexSignatures === undefined ||
+                  node.indexSignatures.length === 0
                     ? {}
                     : {
-                        indexSignature: indexSignature(
-                          node.indexSignature,
-                          parameters,
+                        indexSignatures: node.indexSignatures.map((sig) =>
+                          indexSignature(sig, parameters),
                         ),
                       }),
                   ...(node.call === undefined
@@ -1961,12 +1961,12 @@ export function linkModules(
                   exported: false,
                   properties,
                   ...generics(node, params),
-                  ...(node.indexSignature === undefined
+                  ...(node.indexSignatures === undefined ||
+                  node.indexSignatures.length === 0
                     ? {}
                     : {
-                        indexSignature: indexSignature(
-                          node.indexSignature,
-                          params,
+                        indexSignatures: node.indexSignatures.map((sig) =>
+                          indexSignature(sig, params),
                         ),
                       }),
                   ...(node.bases === undefined

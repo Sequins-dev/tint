@@ -146,8 +146,8 @@ export function printReifiedTypes(
     }
     if (node.kind === "object") {
       const parts: string[] = [];
-      const index = node.indexSignature;
-      if (index !== undefined) {
+      for (const index of node.indexSignatures ?? []) {
+        if (index === undefined) return reject("missing index signature");
         if (!identifier(index.name))
           return reject("invalid generated index parameter");
         const key = render(index.keyType, depth + 1),

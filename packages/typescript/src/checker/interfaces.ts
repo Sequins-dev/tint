@@ -202,6 +202,7 @@ export interface InterfaceFallback {
     | "intersection-layout"
     | "indexed-access-layout"
     | "tuple-layout"
+    | "tuple-rest"
     | "template-call"
     | "generic-contract"
     | "qualified-type-name"
@@ -769,13 +770,17 @@ export function resolveInterfaceTypes(
       case "type-predicate":
         return node.parameter === "this" || typeContainsThis(node.type);
       case "object": {
-        const idxSig = node.indexSignature;
+        const idxSigs = node.indexSignatures;
         return (
           typeContainsThis(node.call) ||
           typeContainsThis(node.construct) ||
-          (idxSig !== undefined &&
-            (typeContainsThis(idxSig.keyType) ||
-              typeContainsThis(idxSig.valueType))) ||
+          (idxSigs !== undefined &&
+            idxSigs.some(
+              (idxSig) =>
+                idxSig !== undefined &&
+                (typeContainsThis(idxSig.keyType) ||
+                  typeContainsThis(idxSig.valueType)),
+            )) ||
           node.properties.some(
             (p) => p !== undefined && typeContainsThis(p.type),
           )
@@ -1160,7 +1165,7 @@ export function resolveInterfaceTypes(
           resolvedDeclaration.bases,
           resolvedDeclaration.call,
           resolvedDeclaration.construct,
-          resolvedDeclaration.indexSignature,
+          resolvedDeclaration.indexSignatures,
           true,
           reserved,
         );
@@ -2340,6 +2345,16 @@ export function resolveInterfaceTypes(
           "INVALID_TYPE",
           "function type parameter requires annotation",
         );
+      if (p.rest) {
+        let target = annotation;
+        while (target.kind === "group") target = target.type;
+        if (target.kind === "tuple")
+          unsupportedContract(
+            target,
+            "tuple-rest",
+            "tuple-typed rest parameters are not implemented on the typed path",
+          );
+      }
       const value = resolve(annotation);
       if (p.rest) {
         const array = types[canonical(value)];
@@ -2437,7 +2452,7 @@ export function resolveInterfaceTypes(
     bases: readonly TypeNode[] = [],
     callSyntax: TypeNode | undefined = undefined,
     constructSyntax: TypeNode | undefined = undefined,
-    indexSyntax: IndexSignature | undefined = undefined,
+    indexSyntaxes: readonly IndexSignature[] | undefined = undefined,
     interfaceDeclaration: boolean = false,
     interfaceThisType: number | undefined = undefined,
   ): number {
@@ -2585,19 +2600,29 @@ export function resolveInterfaceTypes(
     if (callSyntax !== undefined) callSignature = resolve(callSyntax);
     if (constructSyntax !== undefined)
       constructSignature = resolve(constructSyntax);
-    const signature = indexSyntax;
-    if (signature !== undefined) {
-      if (canonical(resolve(signature.keyType)) !== 3)
+    if (indexSyntaxes !== undefined && indexSyntaxes.length > 0) {
+      if (indexSyntaxes.length > 1) {
+        const extra = indexSyntaxes[1] ?? indexSyntaxes[0] ?? node;
         unsupportedContract(
-          signature,
+          extra,
           "index-key-layout",
-          "only string index signatures are implemented",
+          "multiple index signatures are not implemented on the typed path",
         );
-      stringIndex = {
-        type: resolve(signature.valueType),
-        readonly: signature.readonly,
-        origin: "signature",
-      };
+      }
+      const signature = indexSyntaxes[0];
+      if (signature !== undefined) {
+        if (canonical(resolve(signature.keyType)) !== 3)
+          unsupportedContract(
+            signature,
+            "index-key-layout",
+            "only string index signatures are implemented",
+          );
+        stringIndex = {
+          type: resolve(signature.valueType),
+          readonly: signature.readonly,
+          origin: "signature",
+        };
+      }
     }
     const index = stringIndex;
     const id = indexedObject(
@@ -2883,7 +2908,7 @@ export function resolveInterfaceTypes(
             [],
             node.call,
             node.construct,
-            node.indexSignature,
+            node.indexSignatures,
           );
         case "named": {
           const args = node.arguments;

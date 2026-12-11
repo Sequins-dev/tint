@@ -31,9 +31,15 @@ export { defaultVal as exportedVal } from "./dep.js";
 export interface Box<T extends number = 1> {
   readonly value?: T;
   [k: string]: unknown;
+  [i: number]: string;
   (x: number): boolean;
   new (x: string): Box<number>;
 }
+
+export type MultiIndex = {
+  [k: string]: unknown;
+  [i: number]: string;
+};
 
 export type Alias<A, B> = readonly [A, B] | (A & B) | A["k"];
 
