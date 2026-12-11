@@ -9,6 +9,7 @@ import {
   outOfRange,
 } from "./coded-errors.ts";
 import { MockFunctionContext, MockTracker } from "./test-mock.ts";
+import { AsyncLocalStorage } from "./async-hooks.ts";
 
 interface TimeOptions {
   readonly signal?: AbortSignal;
@@ -218,7 +219,7 @@ class Scope {
   setup(context: TestContext): Promise<void> | undefined {
     if (this.before.length === 0 || this.#beforeFinished) return undefined;
     this.#beforeRun ??= Promise.resolve()
-      .then(() => runHooks(this.before, this.owner ?? context))
+      .then(() => runHooks(this.before, this.owner ?? context, this))
       .then(() => {
         this.#beforeFinished = true;
       });
@@ -228,11 +229,13 @@ class Scope {
 async function runHooks(
   hooks: readonly Hook[],
   context: TestContext,
+  scope: Scope,
   signal?: AbortSignal,
 ): Promise<void> {
   for (const hook of hooks) {
     if (signal?.aborted) throw signal.reason;
-    if (hook !== undefined) await runHook(hook, context);
+    if (hook !== undefined)
+      await activeScope.run(scope, () => runHook(hook, context));
   }
 }
 class TestCase {
@@ -263,7 +266,7 @@ class TestCase {
   }
 }
 const root = new Scope();
-let declaring: Scope | undefined;
+const activeScope = new AsyncLocalStorage<Scope>();
 let rootIndex = 0;
 let pumping = false;
 const onlyMode = process.argv.includes("--test-only");
@@ -457,6 +460,12 @@ class TestContext {
         "testCodeFailure",
       );
   }
+  isEnded(): boolean {
+    return this.#ended;
+  }
+  isSuite(): boolean {
+    return this.#node.suite;
+  }
   test(
     name?: string | TestOptions | Body,
     options?: TestOptions | Body,
@@ -468,19 +477,12 @@ class TestContext {
       false,
     );
     this.count();
-    this.children.children.push(child);
     if (this.#ended) {
-      child.outcome = {
-        failed: true,
-        error: testFailure(
-          "test started after parent finished",
-          "parentAlreadyFinished",
-        ),
-        skip: false,
-        todo: false,
-      };
-      child.complete();
-    } else void this.startChildren();
+      failParentAlreadyFinished(child);
+    } else {
+      this.children.children.push(child);
+      void this.startChildren();
+    }
     return child.completion;
   }
   startChildren(): Promise<void> {
@@ -635,10 +637,12 @@ async function runCase(node: TestCase): Promise<void> {
       } else {
         for (const scope of ancestors)
           if (scope !== undefined && scope.beforeEach.length > 0)
-            await runHooks(scope.beforeEach, context, context.signal);
+            await runHooks(scope.beforeEach, context, scope, context.signal);
         if (context.signal.aborted) throw context.signal.reason;
         timer = deadline((error) => node.cancel(error), config.timeout);
-        await callBody(node.details.body, context);
+        await activeScope.run(context.children, () =>
+          callBody(node.details.body, context),
+        );
         await context.waitForChildren();
         await context.checkPlan();
         await context.waitForChildren();
@@ -655,9 +659,11 @@ async function runCase(node: TestCase): Promise<void> {
       if (!node.suite)
         for (let i = ancestors.length - 1; i >= 0; i--) {
           const scope = ancestors[i];
-          if (scope !== undefined) await runHooks(scope.afterEach, context);
+          if (scope !== undefined && scope.afterEach.length > 0)
+            await runHooks(scope.afterEach, context, scope);
         }
-      await runHooks(context.children.after, context);
+      if (context.children.after.length > 0)
+        await runHooks(context.children.after, context, context.children);
     } catch (cause) {
       if (!failed) error = cause;
       failed = true;
@@ -768,19 +774,28 @@ function printSummary(): void {
   console.log("# skipped " + counts.skipped);
   console.log("# todo " + counts.todo);
 }
-async function drainRoot(): Promise<void> {
-  const context = (root.owner ??= new TestContext(
+function currentScope(): Scope {
+  return activeScope.getStore() ?? root;
+}
+function ensureRootContext(): TestContext {
+  return (root.owner ??= new TestContext(
     new TestCase({ name: "<root>", body: noBody, options: {} }, root, true),
   ));
+}
+async function drainRoot(): Promise<void> {
+  const context = ensureRootContext();
   try {
     do {
       while (rootIndex < root.children.length) {
         const node = root.children[rootIndex++];
         if (node === undefined) continue;
-        await runCase(node);
+        if (node.outcome === undefined) await runCase(node);
+        else if (node.outcome.failed && !node.outcome.todo)
+          process.exitCode = 1;
         printResult(node, rootIndex, 0);
       }
-      if (root.after.length > 0) await runHooks(root.after.splice(0), context);
+      if (root.after.length > 0)
+        await runHooks(root.after.splice(0), context, root);
     } while (rootIndex < root.children.length);
     printSummary();
   } catch (error) {
@@ -790,14 +805,37 @@ async function drainRoot(): Promise<void> {
     pumping = false;
   }
 }
-function enqueue(node: TestCase): void {
-  node.parent.children.push(node);
-  if (node.parent === root && !pumping) {
+function enqueueOnRoot(node: TestCase): void {
+  root.children.push(node);
+  if (!pumping) {
     pumping = true;
     schedule(() => {
-      void drainRoot();
+      void activeScope.exit(() => drainRoot());
     });
   }
+}
+function failParentAlreadyFinished(node: TestCase): void {
+  node.outcome = {
+    failed: true,
+    error: testFailure(
+      "test could not be started because its parent finished",
+      "parentAlreadyFinished",
+    ),
+    skip: false,
+    todo: false,
+  };
+  process.exitCode = 1;
+  node.complete();
+  enqueueOnRoot(node);
+}
+function enqueue(node: TestCase): void {
+  if (node.parent === root) {
+    enqueueOnRoot(node);
+    return;
+  }
+  node.parent.children.push(node);
+  const owner = node.parent.owner;
+  if (owner !== undefined && !owner.isSuite()) void owner.startChildren();
 }
 function add(
   kind: "test" | "suite",
@@ -811,26 +849,31 @@ function add(
     flag === undefined
       ? value.options
       : { ...value.options, [flag]: value.options[flag] || true };
+  const parent = currentScope();
   const node = new TestCase(
     { name: value.name, options: opts, body: value.body },
-    declaring ?? root,
+    parent,
     kind === "suite",
   );
+  if (parent.owner?.isEnded()) {
+    failParentAlreadyFinished(node);
+    return node.completion;
+  }
   if (node.suite) {
     const context = new TestContext(node);
     node.context = context;
     if (!opts.skip) {
-      const previous = declaring;
-      declaring = context.children;
-      try {
-        context.setSuiteSetup(
-          Promise.resolve(Reflect.apply(value.body, context, [context])),
-        );
-      } catch (error) {
-        context.setSuiteSetup(Promise.reject(error));
-      } finally {
-        declaring = previous;
-      }
+      context.setSuiteSetup(
+        activeScope.run(context.children, () => {
+          try {
+            return Promise.resolve(
+              Reflect.apply(value.body, context, [context]),
+            );
+          } catch (error) {
+            return Promise.reject(error);
+          }
+        }),
+      );
     }
   }
   enqueue(node);
@@ -864,17 +907,20 @@ function register(kind: "test" | "suite") {
 }
 export const describe = register("suite");
 export const suite = describe;
+export function getTestContext(): TestContext | undefined {
+  return activeScope.getStore()?.owner;
+}
 export function before(fn?: Function, options?: TimeOptions): void {
-  (declaring ?? root).hook("before", fn, options);
+  currentScope().hook("before", fn, options);
 }
 export function after(fn?: Function, options?: TimeOptions): void {
-  (declaring ?? root).hook("after", fn, options);
+  currentScope().hook("after", fn, options);
 }
 export function beforeEach(fn?: Function, options?: TimeOptions): void {
-  (declaring ?? root).hook("beforeEach", fn, options);
+  currentScope().hook("beforeEach", fn, options);
 }
 export function afterEach(fn?: Function, options?: TimeOptions): void {
-  (declaring ?? root).hook("afterEach", fn, options);
+  currentScope().hook("afterEach", fn, options);
 }
 export const mock = new MockTracker();
 const runTest = register("test");
@@ -891,6 +937,7 @@ export const test = Object.assign(runTest, {
   after,
   beforeEach,
   afterEach,
+  getTestContext,
   mock,
 });
 export default test;

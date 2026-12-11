@@ -42,9 +42,9 @@ export function runCryptoBlockingHelper(
   signal: (owner: number) => void,
   performCompression?: (request: string) => string,
   performDns?: (request: string) => string,
+  performFs?: (request: string) => string,
 ): number {
-  // A program without the compression performer never submits "z:" requests;
-  // one without the resolver performer never enables lookup jobs.
+  // A program without a given performer never submits its prefix.
   const compression =
     performCompression ??
     ((request: string): string => performCryptoJob("z:" + request));
@@ -53,11 +53,17 @@ export function runCryptoBlockingHelper(
     ((request: string): string => {
       throw new Error("no resolver helper for " + request);
     });
+  const fs =
+    performFs ??
+    ((request: string): string => {
+      throw new Error("no filesystem helper for " + request);
+    });
   return runNativeBlockingHelper(
     nativeSharedMemoryHost(),
     nativeWaiterParkingHost(),
     address,
     (request: string): string => {
+      if (request.startsWith("f:")) return fs(request.slice(2));
       if (request.startsWith("d:")) return dns(request.slice(2));
       if (request.startsWith("z:")) return compression(request.slice(2));
       return performCryptoJob(request);

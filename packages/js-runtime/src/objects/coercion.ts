@@ -4,6 +4,7 @@ import {
   throwIfRuntimeError,
   type ErrorRealm,
 } from "./errors.ts";
+import { setPendingErrorMessage } from "../environments/records/index.ts";
 import { appendPackedElement } from "./array-append.ts";
 import { viewSymbolValue, wellKnownSymbol } from "./symbols.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
@@ -39,6 +40,36 @@ import {
   writeArrayElement,
 } from "./array-elements.ts";
 
+function nullishPropertyMessage(
+  verb: "read" | "set",
+  gerund: "reading" | "setting",
+  base: unknown,
+  key: unknown,
+): string {
+  const target = base === null ? "null" : "undefined";
+  const keyText =
+    typeof key === "string"
+      ? key
+      : typeof key === "boolean"
+        ? key
+          ? "true"
+          : "false"
+        : typeof key === "number"
+          ? String(key)
+          : undefined;
+  return keyText === undefined
+    ? "Cannot " + verb + " properties of " + target
+    : "Cannot " +
+        verb +
+        " properties of " +
+        target +
+        " (" +
+        gerund +
+        " '" +
+        keyText +
+        "')";
+}
+
 /** Property references reject nullish bases before ToPropertyKey. */
 export function objectPropertyKey(
   base: unknown,
@@ -49,7 +80,12 @@ export function objectPropertyKey(
   readonly error: "none" | "type" | "unsupported";
   readonly value: ScriptPropertyKey;
 } {
-  if (base === null || base === undefined) return { error: "type", value: "" };
+  if (base === null || base === undefined) {
+    setPendingErrorMessage(
+      nullishPropertyMessage("read", "reading", base, key),
+    );
+    return { error: "type", value: "" };
+  }
   return propertyKeyValue(key, hooks, realm);
 }
 
@@ -64,7 +100,11 @@ export function readObjectValuePropertyKey(
   realm: ErrorRealm,
 ): unknown {
   if (base === null || base === undefined)
-    throw createRuntimeError(realm, "type");
+    throw createRuntimeError(
+      realm,
+      "type",
+      nullishPropertyMessage("read", "reading", base, key),
+    );
   let converted: ScriptPropertyKey;
   if (typeof key === "string") converted = key;
   else if (typeof key === "number") {
@@ -183,7 +223,11 @@ export function writeObjectValuePropertyKey(
   realm: ErrorRealm,
 ): void {
   if (base === null || base === undefined)
-    throw createRuntimeError(realm, "type");
+    throw createRuntimeError(
+      realm,
+      "type",
+      nullishPropertyMessage("set", "setting", base, key),
+    );
   if (typeof key === "number") {
     const object = viewObjectValue(base, realm.objectPrototype);
     if (object !== undefined) {
@@ -199,7 +243,14 @@ export function writeObjectValuePropertyKey(
               realm,
               hooks,
             );
-          else if (strict) throw createRuntimeError(realm, "type");
+          else if (strict)
+            throw createRuntimeError(
+              realm,
+              "type",
+              "Cannot assign to read only property '" +
+                String(key) +
+                "' of object '#<TypedArray>'",
+            );
           return;
         }
       }
@@ -277,7 +328,14 @@ export function writeObjectValuePropertyKey(
               writePropertyCell<unknown>(cell, value);
               if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
                 propertyEpoch.value++;
-            } else if (strict) throw createRuntimeError(realm, "type");
+            } else if (strict)
+              throw createRuntimeError(
+                realm,
+                "type",
+                "Cannot assign to read only property '" +
+                  String(key) +
+                  "' of object '#<Object>'",
+              );
             return;
           }
         }

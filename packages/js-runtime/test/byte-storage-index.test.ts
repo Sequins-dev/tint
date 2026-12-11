@@ -287,3 +287,27 @@ test("immutable copies survive source mutation and failed destination allocation
     undefined,
   );
 });
+
+test("same-length mutable transfer without a custom allocator hands over backing storage without copying", () => {
+  const source = create(8, 16, true, 16);
+  const backing = storage.byteStorageData(source, "write")!;
+  backing.set([1, 2, 3, 4, 5, 6, 7, 8]);
+  let detached = 0;
+  source.onDetach = (): void => {
+    detached++;
+  };
+  const moved = storage.transferByteStorage(source, 8, "preserve-resizability");
+  assert.ok(moved.ok);
+  assert.equal(detached, 1);
+  assert.equal(storage.byteStorageData(source), undefined);
+  assert.equal(storage.byteStorageData(moved.value), backing);
+  assert.equal(moved.value.resizable, true);
+  assert.equal(moved.value.maxByteLength, 16);
+
+  const fixed = storage.transferByteStorage(moved.value, 8, "fixed-length");
+  assert.ok(fixed.ok);
+  assert.equal(storage.byteStorageData(moved.value), undefined);
+  assert.equal(storage.byteStorageData(fixed.value), backing);
+  assert.equal(fixed.value.resizable, false);
+  assert.equal(fixed.value.maxByteLength, 8);
+});

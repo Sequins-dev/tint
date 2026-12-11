@@ -213,6 +213,7 @@ import { close, fchmod, rename, unlink } from "tint:c/libsystem";
 import { allocate, address, release } from "tint:ffi";
 import { bytesAt, viewAt } from "tint:ffi/unsafe";
 import {
+  callObjectValue,
   exoticSlots,
   getProperty,
   lengthOfArrayLike,
@@ -221,6 +222,7 @@ import {
   viewObjectValue,
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
+import { submitRawBlockingJob } from "./crypto-jobs.ts";
 
 /** Generated target constants, in one bridge call. */
 export function fsConfiguration(): string {
@@ -558,7 +560,7 @@ export function fsVector(
   const count = lengthOfArrayLike(list, core.realm, core.hooks);
   if (count === 0) return 0;
   const slices: Uint8Array[] = [];
-  let total = 0;
+  let total: number = 0;
   for (let i = 0; i < count; i++) {
     const item = getProperty<ScriptPropertyKey, unknown>(
       list,
@@ -725,14 +727,14 @@ function sortScanRecords(
   if (i < right) sortScanRecords(records, i, right);
 }
 
-function scanSorted(
-  path: unknown,
-  output: unknown,
+function scanSortedBytes(
+  pathBytes: Uint8Array,
+  destination: Uint8Array,
   namesOnly: boolean,
+  slotStorage: Uint8Array,
 ): number {
-  const destination = bytes(output);
-  const slot = PointerSlot.view(scanSlotScratch);
-  const count = scandir(bytes(path), slot, 0, 0);
+  const slot = PointerSlot.view(slotStorage);
+  const count = scandir(pathBytes, slot, 0, 0);
   if (count < 0) return count;
   const table = slot.value;
   if (count === 0) {
@@ -806,6 +808,19 @@ function scanSorted(
   }
 }
 
+function scanSorted(
+  path: unknown,
+  output: unknown,
+  namesOnly: boolean,
+): number {
+  return scanSortedBytes(
+    bytes(path),
+    bytes(output),
+    namesOnly,
+    scanSlotScratch,
+  );
+}
+
 /** scandir's pointer table and every dirent belong to libc. Return a sorted packed
  * byte stream so filenames never pass through a UTF-8 decoder at the ABI. */
 export function fsScan(path: unknown, output: unknown): number {
@@ -815,4 +830,810 @@ export function fsScan(path: unknown, output: unknown): number {
 /** Return sorted NUL-delimited filenames for single-buffer UTF-8 readdir decoding. */
 export function fsScanNames(path: unknown, output: unknown): number {
   return scanSorted(path, output, true);
+}
+
+// ---------------------------------------------------------------------------
+// Off-isolate blocking-pool filesystem jobs.
+// Helper threads never access the isolate heap or module-level scratch buffers;
+// all inputs and outputs travel through isolate-owned native payloads.
+// ---------------------------------------------------------------------------
+
+const FS_HEADER_SIZE = 40;
+
+const OP_OPEN = 1;
+const OP_CLOSE = 2;
+const OP_ACCESS = 3;
+const OP_READ = 4;
+const OP_WRITE = 5;
+const OP_STAT = 6;
+const OP_LSTAT = 7;
+const OP_FSTAT = 8;
+const OP_STATFS = 9;
+const OP_TRUNCATE = 10;
+const OP_FTRUNCATE = 11;
+const OP_FSYNC = 12;
+const OP_FDATASYNC = 13;
+const OP_MKDIR = 14;
+const OP_MKDTEMP = 15;
+const OP_RMDIR = 16;
+const OP_UNLINK = 17;
+const OP_RENAME = 18;
+const OP_LINK = 19;
+const OP_SYMLINK = 20;
+const OP_READLINK = 21;
+const OP_REALPATH = 22;
+const OP_CHMOD = 23;
+const OP_FCHMOD = 24;
+const OP_CHOWN = 25;
+const OP_LCHOWN = 26;
+const OP_FCHOWN = 27;
+const OP_UTIMES = 28;
+const OP_LUTIMES = 29;
+const OP_FUTIMES = 30;
+const OP_SCANDIR = 31;
+const OP_COPYFILE = 32;
+
+function readU32(buf: Uint8Array, at: number): number {
+  return (
+    (buf[at] ?? 0) +
+    (buf[at + 1] ?? 0) * 256 +
+    (buf[at + 2] ?? 0) * 65536 +
+    (buf[at + 3] ?? 0) * 16777216
+  );
+}
+
+function writeU32(buf: Uint8Array, at: number, value: number): void {
+  buf[at] = value & 255;
+  buf[at + 1] = (value >>> 8) & 255;
+  buf[at + 2] = (value >>> 16) & 255;
+  buf[at + 3] = (value >>> 24) & 255;
+}
+
+function readU64(buf: Uint8Array, at: number): number {
+  return readU32(buf, at) + readU32(buf, at + 4) * 4294967296;
+}
+
+function writeU64(buf: Uint8Array, at: number, value: number): void {
+  writeU32(buf, at, value >>> 0);
+  writeU32(buf, at + 4, Math.floor(value / 4294967296) >>> 0);
+}
+
+function readStatFieldUnsigned(
+  buf: Uint8Array,
+  at: number,
+  width: number,
+): number {
+  if (width === 2) return (buf[at] ?? 0) + (buf[at + 1] ?? 0) * 256;
+  if (width === 4) return readU32(buf, at);
+  return readU64(buf, at);
+}
+
+function equalSlice(
+  a: Uint8Array,
+  aOffset: number,
+  b: Uint8Array,
+  bOffset: number,
+  width: number,
+): boolean {
+  for (let i = 0; i < width; i++) {
+    if ((a[aOffset + i] ?? 0) !== (b[bOffset + i] ?? 0)) return false;
+  }
+  return true;
+}
+
+function performCopyFileOnHelper(
+  srcBytes: Uint8Array,
+  destBytes: Uint8Array,
+  flags: number,
+): number {
+  // COPYFILE_FICLONE_FORCE = 4
+  if ((flags & 4) !== 0) return TINT_IS_DARWIN !== 0 ? -ENOSYS : -ENOTSUP;
+  const input = open(srcBytes, O_RDONLY | O_CLOEXEC, 0);
+  if (input < 0) return input;
+  try {
+    const before = new Uint8Array(TINT_STAT_SIZEOF);
+    const beforeStatus = fstat(input, before);
+    if (beforeStatus < 0) return beforeStatus;
+    const beforeMode = readStatFieldUnsigned(
+      before,
+      TINT_STAT_MODE,
+      TINT_STAT_MODE_WIDTH,
+    );
+    if ((beforeMode & S_IFMT) === S_IFDIR)
+      return TINT_IS_DARWIN !== 0 ? -ENOTSUP : -EISDIR;
+    // COPYFILE_EXCL = 1
+    const openMode =
+      O_WRONLY | O_CREAT | ((flags & 1) !== 0 ? O_EXCL : 0) | O_CLOEXEC;
+    const output = open(destBytes, openMode, beforeMode & 0o777);
+    if (output < 0) return output;
+    try {
+      const after = new Uint8Array(TINT_STAT_SIZEOF);
+      const afterStatus = fstat(output, after);
+      if (afterStatus < 0) return afterStatus;
+      if (
+        equalSlice(
+          before,
+          TINT_STAT_DEV,
+          after,
+          TINT_STAT_DEV,
+          TINT_STAT_DEV_WIDTH,
+        ) &&
+        equalSlice(
+          before,
+          TINT_STAT_INO,
+          after,
+          TINT_STAT_INO,
+          TINT_STAT_INO_WIDTH,
+        )
+      )
+        return 0;
+      const truncStatus = ftruncate(output, 0);
+      if (truncStatus < 0) return truncStatus;
+      const chunk = new Uint8Array(65536);
+      for (;;) {
+        let count: number = -EINTR;
+        while (count === -EINTR) count = read(input, chunk, chunk.length);
+        if (count < 0) return count;
+        if (count === 0) break;
+        let written: number = 0;
+        while (written < count) {
+          const slice =
+            written === 0
+              ? chunk.subarray(0, count)
+              : chunk.subarray(written, count);
+          let step: number = -EINTR;
+          while (step === -EINTR) step = write(output, slice, slice.length);
+          if (step < 0) return step;
+          if (step === 0) return -EIO;
+          written += step;
+        }
+      }
+      const chmodStatus = fchmod(output, beforeMode & 0o777);
+      if (chmodStatus < 0) return chmodStatus;
+      return 0;
+    } finally {
+      close(output);
+    }
+  } finally {
+    close(input);
+  }
+}
+
+/** Execute one off-isolate filesystem request on a blocking-pool helper thread. */
+export function performFsJob(request: string): string {
+  const base = Number(request);
+  const header = bytesAt(base, FS_HEADER_SIZE);
+  const op = readU32(header, 0);
+  const arg1 = readU32(header, 4) | 0;
+  const arg2 = readU32(header, 8);
+  const arg3 = readU32(header, 12);
+  const posOrLen = readU64(header, 16);
+  const buf1Offset = readU32(header, 24);
+  const buf1Len = readU32(header, 28);
+  const buf2Offset = readU32(header, 32);
+  const buf2Len = readU32(header, 36);
+
+  let status: number = -EIO;
+  switch (op) {
+    case OP_OPEN:
+      status = open(
+        bytesAt(base + buf1Offset, buf1Len),
+        arg1 | O_CLOEXEC,
+        arg2,
+      );
+      break;
+    case OP_CLOSE:
+      status = close(arg1);
+      break;
+    case OP_ACCESS:
+      status = access(bytesAt(base + buf1Offset, buf1Len), arg2);
+      break;
+    case OP_READ: {
+      const target = bytesAt(base + buf2Offset, buf2Len);
+      status =
+        arg3 === 0
+          ? read(arg1, target, buf2Len)
+          : pread(arg1, target, buf2Len, posOrLen);
+      break;
+    }
+    case OP_WRITE: {
+      const source = bytesAt(base + buf1Offset, buf1Len);
+      status =
+        arg3 === 0
+          ? write(arg1, source, buf1Len)
+          : pwrite(arg1, source, buf1Len, posOrLen);
+      break;
+    }
+    case OP_STAT:
+      status = stat(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+      );
+      break;
+    case OP_LSTAT:
+      status = lstat(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+      );
+      break;
+    case OP_FSTAT:
+      status = fstat(arg1, bytesAt(base + buf2Offset, buf2Len));
+      break;
+    case OP_STATFS:
+      status = statfs(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+      );
+      break;
+    case OP_TRUNCATE:
+      status = truncate(bytesAt(base + buf1Offset, buf1Len), posOrLen);
+      break;
+    case OP_FTRUNCATE:
+      status = ftruncate(arg1, posOrLen);
+      break;
+    case OP_FSYNC:
+      status = fsync(arg1);
+      break;
+    case OP_FDATASYNC:
+      status = hasDataSync() ? fdatasync(arg1) : fsync(arg1);
+      break;
+    case OP_MKDIR:
+      status = mkdir(bytesAt(base + buf1Offset, buf1Len), arg2);
+      break;
+    case OP_MKDTEMP: {
+      const errno = errnoAddress();
+      status =
+        mkdtemp(bytesAt(base + buf1Offset, buf1Len)) === 0
+          ? lastError(errno)
+          : 0;
+      break;
+    }
+    case OP_RMDIR:
+      status = rmdir(bytesAt(base + buf1Offset, buf1Len));
+      break;
+    case OP_UNLINK:
+      status = unlink(bytesAt(base + buf1Offset, buf1Len));
+      break;
+    case OP_RENAME:
+      status = rename(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+      );
+      break;
+    case OP_LINK:
+      status = link(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+      );
+      break;
+    case OP_SYMLINK:
+      status = symlink(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+      );
+      break;
+    case OP_READLINK:
+      status = readlink(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+        buf2Len,
+      );
+      break;
+    case OP_REALPATH: {
+      const errno = errnoAddress();
+      status =
+        realpath(
+          bytesAt(base + buf1Offset, buf1Len),
+          bytesAt(base + buf2Offset, buf2Len),
+        ) === 0
+          ? lastError(errno)
+          : 0;
+      break;
+    }
+    case OP_CHMOD:
+      status = chmod(bytesAt(base + buf1Offset, buf1Len), arg2);
+      break;
+    case OP_FCHMOD:
+      status = fchmod(arg1, arg2);
+      break;
+    case OP_CHOWN:
+      status = chown(bytesAt(base + buf1Offset, buf1Len), arg2, arg3);
+      break;
+    case OP_LCHOWN:
+      status = lchown(bytesAt(base + buf1Offset, buf1Len), arg2, arg3);
+      break;
+    case OP_FCHOWN:
+      status = fchown(arg1, arg2, arg3);
+      break;
+    case OP_UTIMES:
+      status = utimensat(
+        -TINT_CWD_FD,
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+        0,
+      );
+      break;
+    case OP_LUTIMES:
+      status = utimensat(
+        -TINT_CWD_FD,
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+        AT_SYMLINK_NOFOLLOW,
+      );
+      break;
+    case OP_FUTIMES:
+      status = futimens(arg1, bytesAt(base + buf2Offset, buf2Len));
+      break;
+    case OP_SCANDIR:
+      status = scanSortedBytes(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+        arg3 !== 0,
+        new Uint8Array(PointerSlot.size),
+      );
+      break;
+    case OP_COPYFILE:
+      status = performCopyFileOnHelper(
+        bytesAt(base + buf1Offset, buf1Len),
+        bytesAt(base + buf2Offset, buf2Len),
+        arg1,
+      );
+      break;
+    default:
+      throw "FS_ASYNC_OP_INVARIANT";
+  }
+  return String(status);
+}
+
+let fsJobsEnabled: boolean = false;
+
+/** Called once on the loop thread by the generated host when the blocking pool
+ * dispatches filesystem jobs. */
+export function enableFsJobs(): void {
+  fsJobsEnabled = true;
+}
+
+function invokeDone(done: unknown, status: number): void {
+  const called = callObjectValue(
+    done,
+    undefined,
+    [status],
+    programRealmCore().object,
+  );
+  if (called.error !== "none") throw called.value;
+}
+
+function writeTimePairInto(
+  dest: Uint8Array,
+  offset: number,
+  a: number,
+  b: number,
+): void {
+  const pair = TimePair.view(dest.subarray(offset, offset + TimePair.size));
+  const first = Math.floor(a);
+  const second = Math.floor(b);
+  pair.first.tv_sec = first;
+  pair.first.tv_nsec = Math.floor((a - first) * 1e9);
+  pair.second.tv_sec = second;
+  pair.second.tv_nsec = Math.floor((b - second) * 1e9);
+}
+
+function submitFsPayload(
+  payload: Uint8Array,
+  done: unknown,
+  onCopyOut?: (status: number) => void,
+): boolean {
+  let submitted: boolean = false;
+  try {
+    submitted = submitRawBlockingJob("f:" + String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        let status: number = -EIO;
+        try {
+          if (!failed) {
+            status = Number(result);
+            if (onCopyOut !== undefined) onCopyOut(status);
+          }
+        } finally {
+          release(payload);
+        }
+        invokeDone(done, status);
+      },
+      onAbort(): void {
+        release(payload);
+      },
+    });
+    return submitted;
+  } catch {
+    return false;
+  } finally {
+    if (!submitted) release(payload);
+  }
+}
+
+/** Submit a single POSIX filesystem syscall to the off-isolate blocking pool.
+ * Returns true if queued (and `done(status)` will fire asynchronously on the
+ * event loop), or false if the blocking pool is disabled/saturated. */
+export function fsCallAsync(
+  operation: string,
+  a: unknown,
+  b: unknown,
+  c: unknown,
+  done: unknown,
+): boolean {
+  if (!fsJobsEnabled) return false;
+  let op: number = 0;
+  let arg1: number = 0;
+  let arg2: number = 0;
+  let arg3: number = 0;
+  let posOrLen: number = 0;
+  let in1: Uint8Array | undefined = undefined;
+  let in2: Uint8Array | undefined = undefined;
+  let outBuf: Uint8Array | undefined = undefined;
+  let copyOutKind: number = 0; // 0: none, 1: full outBuf on >=0, 2: status bytes on >0, 3: in1 in-place (mkdtemp) on ===0
+  let timeA: number = 0;
+  let timeB: number = 0;
+  let hasTime: boolean = false;
+
+  switch (operation) {
+    case "open":
+      op = OP_OPEN;
+      in1 = bytes(a);
+      arg1 = number(b);
+      arg2 = number(c);
+      break;
+    case "close":
+      op = OP_CLOSE;
+      arg1 = number(a);
+      break;
+    case "access":
+      op = OP_ACCESS;
+      in1 = bytes(a);
+      arg2 = number(b);
+      break;
+    case "read": {
+      op = OP_READ;
+      arg1 = number(a);
+      outBuf = bytes(b);
+      const pos = number(c);
+      if (pos >= 0) {
+        arg3 = 1;
+        posOrLen = pos;
+      }
+      copyOutKind = 2;
+      break;
+    }
+    case "write": {
+      op = OP_WRITE;
+      arg1 = number(a);
+      in1 = bytes(b);
+      const pos = number(c);
+      if (pos >= 0) {
+        arg3 = 1;
+        posOrLen = pos;
+      }
+      break;
+    }
+    case "stat":
+      op = OP_STAT;
+      in1 = bytes(a);
+      outBuf = bytes(b);
+      copyOutKind = 1;
+      break;
+    case "lstat":
+      op = OP_LSTAT;
+      in1 = bytes(a);
+      outBuf = bytes(b);
+      copyOutKind = 1;
+      break;
+    case "fstat":
+      op = OP_FSTAT;
+      arg1 = number(a);
+      outBuf = bytes(b);
+      copyOutKind = 1;
+      break;
+    case "statfs":
+      op = OP_STATFS;
+      in1 = bytes(a);
+      outBuf = bytes(b);
+      copyOutKind = 1;
+      break;
+    case "truncate":
+      op = OP_TRUNCATE;
+      in1 = bytes(a);
+      posOrLen = number(b);
+      break;
+    case "ftruncate":
+      op = OP_FTRUNCATE;
+      arg1 = number(a);
+      posOrLen = number(b);
+      break;
+    case "fsync":
+      op = OP_FSYNC;
+      arg1 = number(a);
+      break;
+    case "fdatasync":
+      op = OP_FDATASYNC;
+      arg1 = number(a);
+      break;
+    case "mkdir":
+      op = OP_MKDIR;
+      in1 = bytes(a);
+      arg2 = number(b);
+      break;
+    case "mkdtemp":
+      op = OP_MKDTEMP;
+      in1 = bytes(a);
+      outBuf = in1;
+      copyOutKind = 3;
+      break;
+    case "rmdir":
+      op = OP_RMDIR;
+      in1 = bytes(a);
+      break;
+    case "unlink":
+      op = OP_UNLINK;
+      in1 = bytes(a);
+      break;
+    case "rename":
+      op = OP_RENAME;
+      in1 = bytes(a);
+      in2 = bytes(b);
+      break;
+    case "link":
+      op = OP_LINK;
+      in1 = bytes(a);
+      in2 = bytes(b);
+      break;
+    case "symlink":
+      op = OP_SYMLINK;
+      in1 = bytes(a);
+      in2 = bytes(b);
+      break;
+    case "readlink":
+      op = OP_READLINK;
+      in1 = bytes(a);
+      outBuf = bytes(b);
+      copyOutKind = 2;
+      break;
+    case "realpath":
+      op = OP_REALPATH;
+      in1 = bytes(a);
+      outBuf = bytes(b);
+      copyOutKind = 1;
+      break;
+    case "chmod":
+      op = OP_CHMOD;
+      in1 = bytes(a);
+      arg2 = number(b);
+      break;
+    case "fchmod":
+      op = OP_FCHMOD;
+      arg1 = number(a);
+      arg2 = number(b);
+      break;
+    case "chown":
+      op = OP_CHOWN;
+      in1 = bytes(a);
+      arg2 = number(b);
+      arg3 = number(c);
+      break;
+    case "lchown":
+      op = OP_LCHOWN;
+      in1 = bytes(a);
+      arg2 = number(b);
+      arg3 = number(c);
+      break;
+    case "fchown":
+      op = OP_FCHOWN;
+      arg1 = number(a);
+      arg2 = number(b);
+      arg3 = number(c);
+      break;
+    case "utimes":
+      op = OP_UTIMES;
+      in1 = bytes(a);
+      timeA = number(b);
+      timeB = number(c);
+      hasTime = true;
+      break;
+    case "lutimes":
+      op = OP_LUTIMES;
+      in1 = bytes(a);
+      timeA = number(b);
+      timeB = number(c);
+      hasTime = true;
+      break;
+    case "futimes":
+      op = OP_FUTIMES;
+      arg1 = number(a);
+      timeA = number(b);
+      timeB = number(c);
+      hasTime = true;
+      break;
+    default:
+      throw "FS_SYSCALL_INVARIANT";
+  }
+
+  const buf1Len = in1 !== undefined ? in1.length : 0;
+  const buf2Len = hasTime
+    ? TimePair.size
+    : in2 !== undefined
+      ? in2.length
+      : copyOutKind === 1 || copyOutKind === 2
+        ? outBuf !== undefined
+          ? outBuf.length
+          : 0
+        : 0;
+  const buf1Offset = FS_HEADER_SIZE;
+  const buf2Offset = buf1Offset + buf1Len;
+  const totalBytes = Math.max(FS_HEADER_SIZE, buf2Offset + buf2Len);
+  const payload = allocate(totalBytes);
+  writeU32(payload, 0, op);
+  writeU32(payload, 4, arg1 >>> 0);
+  writeU32(payload, 8, arg2 >>> 0);
+  writeU32(payload, 12, arg3 >>> 0);
+  writeU64(payload, 16, posOrLen);
+  writeU32(payload, 24, buf1Offset);
+  writeU32(payload, 28, buf1Len);
+  writeU32(payload, 32, buf2Offset);
+  writeU32(payload, 36, buf2Len);
+  if (in1 !== undefined && buf1Len > 0) payload.set(in1, buf1Offset);
+  if (hasTime) writeTimePairInto(payload, buf2Offset, timeA, timeB);
+  else if (in2 !== undefined && buf2Len > 0) payload.set(in2, buf2Offset);
+
+  const dest = outBuf;
+  const kind = copyOutKind;
+  if (dest === undefined) return submitFsPayload(payload, done);
+  if (kind === 0) return submitFsPayload(payload, done);
+  const target: Uint8Array = dest;
+  return submitFsPayload(payload, done, (status: number): void => {
+    if (kind === 1 && status >= 0 && buf2Len > 0) {
+      target.set(payload.subarray(buf2Offset, buf2Offset + buf2Len));
+    } else if (kind === 2 && status > 0) {
+      const count = status < target.length ? status : target.length;
+      target.set(payload.subarray(buf2Offset, buf2Offset + count));
+    } else if (kind === 3 && status === 0 && buf1Len > 0) {
+      target.set(payload.subarray(buf1Offset, buf1Offset + buf1Len));
+    }
+  });
+}
+
+/** Off-isolate scatter/gather readv/writev. */
+export function fsVectorAsync(
+  fd: number,
+  values: unknown,
+  position: number,
+  writing: boolean,
+  done: unknown,
+): boolean {
+  if (!fsJobsEnabled) return false;
+  const core = programRealmCore();
+  const list = viewObjectValue(values, core.object);
+  if (list === undefined) throw new TypeError("Expected a view list");
+  const count = lengthOfArrayLike(list, core.realm, core.hooks);
+  const slices: Uint8Array[] = [];
+  let total: number = 0;
+  for (let i = 0; i < count; i++) {
+    const item = getProperty<ScriptPropertyKey, unknown>(
+      list,
+      String(i),
+      list,
+      core.hooks,
+    );
+    const slice = bytes(item);
+    if (slice.length > 0) {
+      slices.push(slice);
+      total += slice.length;
+    }
+  }
+  const payload = allocate(FS_HEADER_SIZE + total);
+  writeU32(payload, 0, writing ? OP_WRITE : OP_READ);
+  writeU32(payload, 4, fd >>> 0);
+  writeU32(payload, 8, 0);
+  writeU32(payload, 12, position >= 0 ? 1 : 0);
+  writeU64(payload, 16, position >= 0 ? position : 0);
+  if (writing) {
+    writeU32(payload, 24, FS_HEADER_SIZE);
+    writeU32(payload, 28, total);
+    writeU32(payload, 32, FS_HEADER_SIZE);
+    writeU32(payload, 36, 0);
+    let offset: number = FS_HEADER_SIZE;
+    for (let i = 0; i < slices.length; i++) {
+      const slice = slices[i];
+      if (slice === undefined) continue;
+      payload.set(slice, offset);
+      offset += slice.length;
+    }
+  } else {
+    writeU32(payload, 24, FS_HEADER_SIZE);
+    writeU32(payload, 28, 0);
+    writeU32(payload, 32, FS_HEADER_SIZE);
+    writeU32(payload, 36, total);
+  }
+  return submitFsPayload(
+    payload,
+    done,
+    writing
+      ? undefined
+      : (status: number): void => {
+          if (status <= 0) return;
+          let offset: number = 0;
+          for (let i = 0; i < slices.length; i++) {
+            if (offset >= status) break;
+            const slice = slices[i];
+            if (slice === undefined) continue;
+            const remaining = status - offset;
+            const copied = slice.length < remaining ? slice.length : remaining;
+            slice.set(
+              payload.subarray(
+                FS_HEADER_SIZE + offset,
+                FS_HEADER_SIZE + offset + copied,
+              ),
+            );
+            offset += copied;
+          }
+        },
+  );
+}
+
+/** Off-isolate sorted directory scan. */
+export function fsScanAsync(
+  path: unknown,
+  output: unknown,
+  namesOnly: boolean,
+  done: unknown,
+): boolean {
+  if (!fsJobsEnabled) return false;
+  const pathBytes = bytes(path);
+  const destination = bytes(output);
+  const buf1Offset = FS_HEADER_SIZE;
+  const buf1Len = pathBytes.length;
+  const buf2Offset = buf1Offset + buf1Len;
+  const buf2Len = destination.length;
+  const payload = allocate(Math.max(FS_HEADER_SIZE, buf2Offset + buf2Len));
+  writeU32(payload, 0, OP_SCANDIR);
+  writeU32(payload, 4, 0);
+  writeU32(payload, 8, 0);
+  writeU32(payload, 12, namesOnly ? 1 : 0);
+  writeU64(payload, 16, 0);
+  writeU32(payload, 24, buf1Offset);
+  writeU32(payload, 28, buf1Len);
+  writeU32(payload, 32, buf2Offset);
+  writeU32(payload, 36, buf2Len);
+  if (buf1Len > 0) payload.set(pathBytes, buf1Offset);
+  return submitFsPayload(payload, done, (status: number): void => {
+    if (status > 0 && buf2Len > 0) {
+      const count = status < buf2Len ? status : buf2Len;
+      destination.set(payload.subarray(buf2Offset, buf2Offset + count));
+    }
+  });
+}
+
+/** Off-isolate whole-file copy in a single blocking-pool job. */
+export function fsCopyFileAsync(
+  src: unknown,
+  dest: unknown,
+  flags: number,
+  done: unknown,
+): boolean {
+  if (!fsJobsEnabled) return false;
+  const srcBytes = bytes(src);
+  const destBytes = bytes(dest);
+  const buf1Offset = FS_HEADER_SIZE;
+  const buf1Len = srcBytes.length;
+  const buf2Offset = buf1Offset + buf1Len;
+  const buf2Len = destBytes.length;
+  const payload = allocate(Math.max(FS_HEADER_SIZE, buf2Offset + buf2Len));
+  writeU32(payload, 0, OP_COPYFILE);
+  writeU32(payload, 4, flags >>> 0);
+  writeU32(payload, 8, 0);
+  writeU32(payload, 12, 0);
+  writeU64(payload, 16, 0);
+  writeU32(payload, 24, buf1Offset);
+  writeU32(payload, 28, buf1Len);
+  writeU32(payload, 32, buf2Offset);
+  writeU32(payload, 36, buf2Len);
+  if (buf1Len > 0) payload.set(srcBytes, buf1Offset);
+  if (buf2Len > 0) payload.set(destBytes, buf2Offset);
+  return submitFsPayload(payload, done);
 }

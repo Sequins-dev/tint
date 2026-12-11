@@ -53,7 +53,12 @@ function captureAssertion(fn: () => void): {
 
 function captureConsole(
   fn: (c: InstanceType<typeof Console>) => void,
-  opts?: { colorMode?: boolean | "auto"; isTTY?: boolean; hasColors?: () => boolean },
+  opts?: {
+    colorMode?: boolean | "auto";
+    isTTY?: boolean;
+    hasColors?: () => boolean;
+    getColorDepth?: () => number;
+  },
 ): { out: string; err: string } {
   let out = "";
   let err = "";
@@ -80,6 +85,7 @@ function captureConsole(
   };
   if (opts?.isTTY !== undefined) stdout.isTTY = opts.isTTY;
   if (opts?.hasColors !== undefined) stdout.hasColors = opts.hasColors;
+  if (opts?.getColorDepth !== undefined) stdout.getColorDepth = opts.getColorDepth;
   const c = new Console({
     stdout,
     stderr,
@@ -377,6 +383,22 @@ function checkConsole(): number {
   }).out;
   if (autoNoColor !== "1\\n")
     return fail(40, "colorMode auto non-TTY: " + JSON.stringify(autoNoColor));
+
+  const autoTtyDepth1 = captureConsole((c) => c.log(1), {
+    colorMode: "auto",
+    isTTY: true,
+    getColorDepth: () => 1,
+  }).out;
+  if (autoTtyDepth1 !== "1\\n")
+    return fail(43, "colorMode auto TTY depth 1: " + JSON.stringify(autoTtyDepth1));
+
+  const autoTtyDepth4 = captureConsole((c) => c.log(1), {
+    colorMode: "auto",
+    isTTY: true,
+    getColorDepth: () => 4,
+  }).out;
+  if (!autoTtyDepth4.includes("\\u001b["))
+    return fail(44, "colorMode auto TTY depth 4: " + JSON.stringify(autoTtyDepth4));
 
   // clear() on TTY vs non-TTY
   const clearNonTty = captureConsole((c) => c.clear(), { isTTY: false }).out;

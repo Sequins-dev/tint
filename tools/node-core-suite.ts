@@ -1231,16 +1231,24 @@ export async function run(): Promise<number> {
 
 export const m2p1NodeTestSource = `
 import test, { test as namedTest, describe, suite, it, before, after, beforeEach, afterEach, mock, skip, todo, only } from "node:test";
-import { setImmediate } from "node:timers";
+import { setImmediate, setTimeout } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 export async function run(): Promise<number> {
+  const ns = await import("node:test");
   if (test !== namedTest || test !== it || test.describe !== describe || suite !== describe ||
       test.mock !== mock || test.it !== it || test.skip !== skip || test.todo !== todo ||
-      test.only !== only || (await import("node:test")).test !== test) return 1;
+      test.only !== only || ns.test !== test) return 1;
+  const getTestContext = test.getTestContext;
+  if (getTestContext !== ns.getTestContext) return 10;
+  const hasGetTestContext = typeof getTestContext === "function";
+  if (hasGetTestContext && getTestContext() !== undefined) return 11;
   const trace: string[] = [];
   let correct = false;
-  before(function (root) { assert.equal(root.name, "<root>"); });
+  before(function (root) {
+    assert.equal(root.name, "<root>");
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "<root>");
+  });
   await test("parent", async function (t) {
     assert.equal(this, t);
     t.before(() => trace.push("before"));
@@ -1325,13 +1333,140 @@ export async function run(): Promise<number> {
     });
   });
   if (unawaited.join(",") !== "before,sync,after,async") return 7;
-  after(function (root) { assert.equal(root.name, "<root>"); });
+  const asyncSuiteTrace: string[] = [];
+  describe("async-suite", async () => {
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    await Promise.resolve();
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    before(() => {
+      asyncSuiteTrace.push("before");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    beforeEach(() => {
+      asyncSuiteTrace.push("beforeEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    afterEach(() => {
+      asyncSuiteTrace.push("afterEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    after(() => {
+      asyncSuiteTrace.push("after");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "async-suite");
+    });
+    it("late-it", async (t) => {
+      asyncSuiteTrace.push("late-it");
+      if (hasGetTestContext) {
+        assert.equal(getTestContext(), t);
+        await new Promise<void>((resolve) => {
+          setTimeout(() => {
+            assert.equal(getTestContext(), t);
+            assert.equal(getTestContext()?.name, "late-it");
+            asyncSuiteTrace.push("timeout");
+            resolve();
+          }, 1);
+        });
+      }
+    });
+  });
+  await test("after-async-suite", () => {
+    asyncSuiteTrace.push("later-root");
+  });
+  const expectedAsyncSuite = hasGetTestContext
+    ? "before,beforeEach,late-it,timeout,afterEach,after,later-root"
+    : "before,beforeEach,late-it,afterEach,after,later-root";
+  if (asyncSuiteTrace.join(",") !== expectedAsyncSuite) return 8;
+  const helperTrace: string[] = [];
+  const registerHelper = (): Promise<void> => {
+    before(() => {
+      helperTrace.push("helper-before");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    beforeEach(() => {
+      helperTrace.push("helper-beforeEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    afterEach(() => {
+      helperTrace.push("helper-afterEach");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    after(() => {
+      helperTrace.push("helper-after");
+      if (hasGetTestContext) assert.equal(getTestContext()?.name, "outer-helper");
+    });
+    return test("nested-via-top-level", (child) => {
+      helperTrace.push("nested");
+      if (hasGetTestContext) assert.equal(getTestContext(), child);
+    });
+  };
+  await test("outer-helper", async (t) => {
+    if (hasGetTestContext) assert.equal(getTestContext(), t);
+    await registerHelper();
+    await test("second-via-top-level", async (child) => {
+      await Promise.resolve();
+      helperTrace.push("second");
+      if (hasGetTestContext) assert.equal(getTestContext(), child);
+    });
+  });
+  const unawaitedTopLevel: string[] = [];
+  await test("unawaited-top-level-outer", () => {
+    unawaitedTopLevel.push("before");
+    void test("unawaited-top-level-child", async () => {
+      await Promise.resolve();
+      unawaitedTopLevel.push("child");
+    });
+    unawaitedTopLevel.push("after");
+  });
+  if (unawaitedTopLevel.join(",") !== "before,after,child") return 12;
+  await test("later-root-after-helper", (t) => {
+    helperTrace.push("later-root");
+    if (hasGetTestContext) assert.equal(getTestContext(), t);
+  });
+  if (
+    helperTrace.join(",") !==
+    "helper-before,helper-beforeEach,nested,helper-afterEach,helper-beforeEach,second,helper-afterEach,helper-after,later-root"
+  )
+    return 9;
+  after(function (root) {
+    assert.equal(root.name, "<root>");
+    if (hasGetTestContext) assert.equal(getTestContext()?.name, "<root>");
+  });
   await test("root cleanup", (t) => {
     if (typeof t.assert.callCount === "function") {
       t.assert.callCount(tracer, 2);
       t.assert.lastCalledWith(tracer, 8);
     }
   });
+  console.log("hasGetTestContext=" + String(hasGetTestContext));
+  return 42;
+}
+`;
+
+export const m2p1NodeTestParentFinishedSource = `
+import test, { describe, it } from "node:test";
+import { setTimeout } from "node:timers";
+import { setTimeout as delay } from "node:timers/promises";
+export async function run(): Promise<number> {
+  let suiteChildRan = false;
+  test("finishes-fast", (t) => {
+    setTimeout(() => {
+      void test("after-test-finished", () => {});
+      void t.test("after-ctx-finished", () => {});
+    }, 5);
+  });
+  describe("suite-finishes-fast", () => {
+    setTimeout(() => {
+      void it("after-suite-finished", () => {});
+    }, 5);
+    it("in-suite", () => {
+      suiteChildRan = true;
+    });
+  });
+  await test("waiter", async () => {
+    await delay(30);
+  });
+  await test("barrier", () => {});
+  if (!suiteChildRan) return 2;
   return 42;
 }
 `;
@@ -2098,8 +2233,12 @@ async function checkPromisifyExec(): Promise<number> {
 `;
 
 export const m3p3ReadlineSource = String.raw`
-import readline, { createInterface } from "node:readline";
-import promises from "node:readline/promises";
+import readline, { Interface, createInterface } from "node:readline";
+import promises, {
+  Interface as PromisesInterface,
+  Readline,
+  createInterface as createPromisesInterface,
+} from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
 import { Buffer } from "node:buffer";
 
@@ -2164,6 +2303,176 @@ export async function run(): Promise<number> {
   try { await canceled; return 4; }
   catch (error) { if (error.code !== "ABORT_ERR") return 5; }
   questions.close();
+
+  // 1. Positional arguments for readline/promises and Interface constructors
+  if (
+    promises.createInterface !== createPromisesInterface ||
+    promises.Interface !== PromisesInterface ||
+    promises.Readline !== Readline
+  ) return 8;
+  {
+    const posIn = new Readable({ read() {} });
+    const posOut = new Writable({ write(_c, _e, done) { done(); } });
+    const posRl = promises.createInterface(posIn, posOut);
+    const posAnswer = posRl.question("Pos? ");
+    posIn.push("pos\n");
+    if ((await posAnswer) !== "pos") return 9;
+    posRl.close();
+
+    const ctorIn1 = new Readable({ read() {} });
+    const ctorOut1 = new Writable({ write(_c, _e, done) { done(); } });
+    const ctorRl1 = new PromisesInterface(ctorIn1, ctorOut1);
+    if (ctorRl1.input !== ctorIn1 || ctorRl1.output !== ctorOut1) return 10;
+    ctorRl1.close();
+
+    const ctorIn2 = new Readable({ read() {} });
+    const ctorOut2 = new Writable({ write(_c, _e, done) { done(); } });
+    const ctorRl2 = new Interface(ctorIn2, ctorOut2);
+    if (ctorRl2.input !== ctorIn2 || ctorRl2.output !== ctorOut2) return 11;
+    ctorRl2.close();
+  }
+
+  // 2. Input stream 'error' forwarding, async-iterator rejection, and close cleanup
+  {
+    const errIn = new Readable({ read() {} });
+    const errRl = createInterface({ input: errIn });
+    const seen = [];
+    errRl.on("error", (err) => { seen.push(err.message); });
+    errIn.destroy(new Error("boom"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (seen.length !== 1 || seen[0] !== "boom") return 12;
+    errRl.close();
+  }
+  {
+    const iterIn = new Readable({ read() {} });
+    const iterRl = createInterface({ input: iterIn });
+    const iterPromise = (async () => {
+      for await (const _line of iterRl) {
+        // should reject before yielding
+      }
+    })();
+    queueMicrotask(() => iterIn.destroy(new Error("iter boom")));
+    let rejected = "";
+    try {
+      await iterPromise;
+      return 13;
+    } catch (err) {
+      rejected = err.message;
+    }
+    if (rejected !== "iter boom") return 14;
+  }
+  {
+    const cleanupIn = new Readable({ read() {} });
+    const cleanupRl = createInterface({ input: cleanupIn });
+    let rlErrored = false;
+    cleanupRl.on("error", () => { rlErrored = true; });
+    cleanupRl.close();
+    let inputErrored = false;
+    cleanupIn.on("error", () => { inputErrored = true; });
+    cleanupIn.emit("error", new Error("after close"));
+    if (rlErrored || !inputErrored) return 15;
+  }
+
+  // 3. rl.line, rl.cursor, and rl.getCursorPos()
+  {
+    const curIn = new Readable({ read() {} });
+    const curOut = new Writable({ write(_c, _e, done) { done(); } });
+    curOut.columns = 10;
+    const curRl = createInterface({ input: curIn, output: curOut, terminal: true, prompt: "> " });
+    if (curRl.line !== "" || curRl.cursor !== 0) return 16;
+    const p0 = curRl.getCursorPos();
+    if (p0.rows !== 0 || p0.cols !== 2) return 17;
+    curRl.write("abc");
+    if (curRl.line !== "abc" || curRl.cursor !== 3) return 18;
+    const p1 = curRl.getCursorPos();
+    if (p1.rows !== 0 || p1.cols !== 5) return 19;
+    curRl.write("defgh");
+    const p2 = curRl.getCursorPos();
+    if (p2.rows !== 1 || p2.cols !== 0) return 20;
+    curRl.write("i");
+    const p3 = curRl.getCursorPos();
+    if (p3.rows !== 1 || p3.cols !== 1) return 21;
+    curRl.write(undefined, { name: "return" });
+    if (curRl.line !== "" || curRl.cursor !== 0) return 22;
+    curRl.setPrompt("1234567890\n> ");
+    const p4 = curRl.getCursorPos();
+    if (p4.rows !== 1 || p4.cols !== 2) return 23;
+    curRl.close();
+  }
+
+  // 4. readline/promises.Readline
+  {
+    const chunks = [];
+    const out = new Writable({
+      write(chunk, _enc, done) {
+        chunks.push(typeof chunk === "string" ? chunk : chunk.toString());
+        done();
+      },
+    });
+    const writer = new Readline(out);
+    if (
+      writer.cursorTo(1, 2) !== writer ||
+      writer.moveCursor(1, -1) !== writer ||
+      writer.clearLine(0) !== writer ||
+      writer.clearScreenDown() !== writer
+    ) return 24;
+    if (chunks.length !== 0) return 25;
+    await writer.commit();
+    if (chunks.join("") !== "\u001b[3;2H\u001b[1C\u001b[1A\u001b[2K\u001b[0J") return 26;
+
+    chunks.length = 0;
+    if (writer.cursorTo(0).clearLine(-1).rollback() !== writer) return 27;
+    await writer.commit();
+    if (chunks.join("") !== "") return 28;
+
+    const autoChunks = [];
+    const autoOut = new Writable({
+      write(chunk, _enc, done) {
+        autoChunks.push(typeof chunk === "string" ? chunk : chunk.toString());
+        done();
+      },
+    });
+    const autoWriter = new Readline(autoOut, { autoCommit: true });
+    autoWriter.cursorTo(0).clearLine(1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (autoChunks.length !== 2 || autoChunks[0] !== "\u001b[1G" || autoChunks[1] !== "\u001b[0K") return 29;
+
+    const checkThrow = (fn, expectedCode) => {
+      try {
+        fn();
+        return false;
+      } catch (err) {
+        return err.code === expectedCode;
+      }
+    };
+    if (!checkThrow(() => new Readline(null), "ERR_INVALID_ARG_TYPE")) return 30;
+    if (!checkThrow(() => new Readline(out, { autoCommit: 1 }), "ERR_INVALID_ARG_TYPE")) return 31;
+    if (!checkThrow(() => new Readline(out).cursorTo("a"), "ERR_INVALID_ARG_TYPE")) return 32;
+    if (!checkThrow(() => new Readline(out).cursorTo(1.5), "ERR_OUT_OF_RANGE")) return 33;
+    if (!checkThrow(() => new Readline(out).clearLine(2), "ERR_OUT_OF_RANGE")) return 34;
+  }
+
+  // 5. historySize validation
+  {
+    const hIn = new Readable({ read() {} });
+    const hZero = createInterface({ input: hIn, historySize: 0 });
+    hZero.close();
+
+    const checkHistoryErr = (value, expectedName, expectedCode) => {
+      const i = new Readable({ read() {} });
+      try {
+        const r = createInterface({ input: i, historySize: value });
+        r.close();
+        return false;
+      } catch (err) {
+        return err.name === expectedName && err.code === expectedCode;
+      }
+    };
+    if (!checkHistoryErr(-1, "RangeError", "ERR_OUT_OF_RANGE")) return 35;
+    if (!checkHistoryErr(NaN, "RangeError", "ERR_OUT_OF_RANGE")) return 36;
+    if (!checkHistoryErr("10", "TypeError", "ERR_INVALID_ARG_TYPE")) return 37;
+  }
+
   return 42;
 }
 `;
@@ -3046,6 +3355,7 @@ export type NodeCoreSuiteCaseName =
   | "m1p8-streams-events-parity"
   | "m1p8-streams-readable"
   | "m2p1-node-test"
+  | "m2p1-node-test-parent-finished"
   | "m2p3-node-observability"
   | "m2p4-node-module"
   | "m3p1-fs-cloexec-fcntl"
@@ -3235,6 +3545,17 @@ const coreCases: readonly {
     deps: [
       ["node:test", runtime + "test.ts"],
       ["node:assert/strict", runtime + "assert-strict.ts"],
+      ["node:timers", runtime + "timers.ts"],
+      ["node:timers/promises", runtime + "timers-promises.ts"],
+    ],
+  },
+  {
+    name: "m2p1-node-test-parent-finished",
+    specifier: "./m2p1-node-test-parent-finished.ts",
+    id: "fixture:m2p1-node-test-parent-finished",
+    text: m2p1NodeTestParentFinishedSource,
+    deps: [
+      ["node:test", runtime + "test.ts"],
       ["node:timers", runtime + "timers.ts"],
       ["node:timers/promises", runtime + "timers-promises.ts"],
     ],

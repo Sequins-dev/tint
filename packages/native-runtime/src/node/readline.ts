@@ -3,13 +3,18 @@ import { Readable, Writable, type Completion } from "./stream.ts";
 import { StringDecoder } from "./string-decoder.ts";
 import {
   InterfaceCore,
+  csiClearLine,
+  csiClearScreenDown,
+  csiCursorTo,
+  csiMoveCursor,
+  type CursorPos,
   type InterfaceOptions,
   type QuestionOptions,
 } from "./readline-core.ts";
 import promises from "./readline-promises.ts";
 
 export { promises };
-export type { InterfaceOptions, QuestionOptions };
+export type { CursorPos, InterfaceOptions, QuestionOptions };
 
 export class Interface extends InterfaceCore {
   question(
@@ -34,11 +39,7 @@ export function createInterface(
   completer?: (line: string) => unknown,
   terminal?: boolean,
 ): Interface {
-  return new Interface(
-    options instanceof Readable
-      ? { input: options, output, completer, terminal }
-      : options,
-  );
+  return new Interface(options, output, completer, terminal);
 }
 
 function control(
@@ -52,23 +53,18 @@ function control(
   }
   return output.write(text, callback);
 }
-const esc = "\x1b[";
 export function clearLine(
   output: Writable | null | undefined,
   direction: number,
   callback?: Completion,
 ): boolean {
-  return control(
-    output,
-    esc + (direction < 0 ? "1K" : direction > 0 ? "0K" : "2K"),
-    callback,
-  );
+  return control(output, csiClearLine(direction), callback);
 }
 export function clearScreenDown(
   output: Writable | null | undefined,
   callback?: Completion,
 ): boolean {
-  return control(output, esc + "0J", callback);
+  return control(output, csiClearScreenDown(), callback);
 }
 export function cursorTo(
   output: Writable | null | undefined,
@@ -78,10 +74,7 @@ export function cursorTo(
 ): boolean {
   return control(
     output,
-    esc +
-      (typeof y === "number"
-        ? String(y + 1) + ";" + String(x + 1) + "H"
-        : String(x + 1) + "G"),
+    csiCursorTo(x, typeof y === "number" ? y : undefined),
     typeof y === "function" ? y : callback,
   );
 }
@@ -91,9 +84,7 @@ export function moveCursor(
   dy: number,
   callback?: Completion,
 ): boolean {
-  const x = dx === 0 ? "" : esc + String(Math.abs(dx)) + (dx > 0 ? "C" : "D");
-  const y = dy === 0 ? "" : esc + String(Math.abs(dy)) + (dy > 0 ? "B" : "A");
-  return control(output, x + y, callback);
+  return control(output, csiMoveCursor(dx, dy), callback);
 }
 const keypressInputs = new WeakSet<Readable>();
 export function emitKeypressEvents(input: Readable): void {

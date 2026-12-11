@@ -25,3 +25,11 @@ export function sortNumberList(
   sortIndexed<number>(access, compare);
   return list;
 }
+/** Default ECMAScript Array.prototype.sort() order: UTF-16 ToString code unit order. */
+export function sortNumberListDefault(list: NumberList): NumberList {
+  return sortNumberList(list, (a: number, b: number): number => {
+    const sa = String(a);
+    const sb = String(b);
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
+  });
+}
