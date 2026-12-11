@@ -97,6 +97,129 @@ test("an internal heap operation waits for an inspectable stop", async () => {
   }
 });
 
+test("internal operations use backend.inspectableStop by default", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let pauseRequests = 0;
+  let inspectable = false;
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "pause") {
+      inspectable = ++pauseRequests > 1;
+      if (pauseRequests === 1)
+        dap.emit("event", {
+          event: "stopped",
+          body: { reason: "pause", threadId: 1 },
+        });
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => inspectable,
+      command: async () => {
+        assert.ok(inspectable, "the debugger cannot read a running process");
+        return "armed";
+      },
+      close: () => dap.kill(),
+    },
+  });
+  try {
+    await bridge.ready;
+    assert.equal(
+      await bridge.internal((operation) =>
+        operation.command("tint-heap arm 1"),
+      ),
+      "armed",
+    );
+    assert.equal(pauseRequests, 2);
+    assert.equal(bridge.state(), "running");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("Debugger.resume still continues after a late continued event leaves the inferior stopped", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  let stopped = false;
+  let continues = 0;
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    if (command === "stackTrace") return { stackFrames: [] } as T;
+    if (command === "continue") {
+      continues++;
+      stopped = false;
+    }
+    return {} as T;
+  };
+  const sent: Record<string, unknown>[] = [];
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      inspectableStop: async () => stopped,
+      close: () => dap.kill(),
+    },
+  });
+  bridge.connect({
+    send: async (message) => {
+      sent.push(message as Record<string, unknown>);
+    },
+  });
+  try {
+    await bridge.ready;
+    await bridge.dispatch({ id: 1, method: "Runtime.enable" });
+    await bridge.dispatch({ id: 2, method: "Debugger.enable" });
+    stopped = true;
+    dap.emit("event", {
+      event: "stopped",
+      body: { reason: "pause", threadId: 1 },
+    });
+    // Wait for presentPause to finish, then inject a stale DAP `continued`
+    // while the inferior is actually still stopped.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    dap.emit("event", {
+      event: "continued",
+      body: { threadId: 1, allThreadsContinued: true },
+    });
+    await bridge.dispatch({ id: 3, method: "Debugger.resume" });
+    assert.equal(continues, 1);
+    assert.equal(stopped, false);
+    // Exiting the adapter after `exited` without `terminated` still destroys
+    // the execution context.
+    dap.emit("event", { event: "exited", body: { exitCode: 42 } });
+    dap.kill();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(bridge.exitStatus(), 42);
+    assert.ok(
+      sent.some(
+        (message) => message.method === "Runtime.executionContextDestroyed",
+      ),
+    );
+  } finally {
+    await bridge.close();
+  }
+});
+
 testNativeLaunch(
   "Tint plugin formats strings, lists, records, Map, Set and generals",
   { skip: tintDebugSkip, timeout: 300000 },

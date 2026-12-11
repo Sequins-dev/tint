@@ -24,6 +24,11 @@ declare module "node:dns" {
     address: string;
     ttl: number;
   }
+  export interface MxRecord {
+    exchange: string;
+    priority: number;
+    type: "MX";
+  }
   export interface ResolverOptions {
     timeout?: number;
     tries?: number;
@@ -39,6 +44,12 @@ declare module "node:dns" {
   type AddressRecords = (
     error: Error | null,
     addresses: string[] | RecordWithTtl[],
+  ) => void;
+  type MxRecords = (error: Error | null, addresses: MxRecord[]) => void;
+  type TxtRecords = (error: Error | null, addresses: string[][]) => void;
+  type AnyResolveRecords = (
+    error: Error | null,
+    addresses: string[] | string[][] | MxRecord[],
   ) => void;
   export function lookup(hostname: string, callback: Single): void;
   export function lookup(
@@ -68,8 +79,18 @@ declare module "node:dns" {
   ): void;
   export function resolve(
     hostname: string,
+    rrtype: "MX",
+    callback: MxRecords,
+  ): void;
+  export function resolve(
+    hostname: string,
+    rrtype: "TXT",
+    callback: TxtRecords,
+  ): void;
+  export function resolve(
+    hostname: string,
     rrtype: string,
-    callback: Records,
+    callback: AnyResolveRecords,
   ): void;
   export function resolve4(hostname: string, callback: Records): void;
   export function resolve4(
@@ -106,10 +127,7 @@ declare module "node:dns" {
     hostname: string,
     callback: (error: Error | null, records: unknown) => void,
   ): void;
-  export function resolveMx(
-    hostname: string,
-    callback: (error: Error | null, records: unknown) => void,
-  ): void;
+  export function resolveMx(hostname: string, callback: MxRecords): void;
   export function resolveNaptr(
     hostname: string,
     callback: (error: Error | null, records: unknown) => void,
@@ -130,10 +148,7 @@ declare module "node:dns" {
     hostname: string,
     callback: (error: Error | null, records: unknown) => void,
   ): void;
-  export function resolveTxt(
-    hostname: string,
-    callback: (error: Error | null, records: unknown) => void,
-  ): void;
+  export function resolveTxt(hostname: string, callback: TxtRecords): void;
   export function resolveTlsa(
     hostname: string,
     callback: (error: Error | null, records: unknown) => void,
@@ -167,12 +182,14 @@ declare module "node:dns/promises" {
   import type {
     LookupOptions,
     LookupAddress,
+    MxRecord,
     ResolveOptions,
     ResolveWithTtlOptions,
     RecordWithTtl,
     ResolverOptions,
   } from "node:dns";
   export type {
+    MxRecord,
     ResolveOptions,
     ResolveWithTtlOptions,
     RecordWithTtl,
@@ -208,7 +225,12 @@ declare module "node:dns/promises" {
     hostname: string,
     rrtype: "A" | "AAAA",
   ): Promise<string[]>;
-  export function resolve(hostname: string, rrtype?: string): Promise<string[]>;
+  export function resolve(hostname: string, rrtype: "MX"): Promise<MxRecord[]>;
+  export function resolve(hostname: string, rrtype: "TXT"): Promise<string[][]>;
+  export function resolve(
+    hostname: string,
+    rrtype?: string,
+  ): Promise<string[] | string[][] | MxRecord[]>;
   export function resolve4(hostname: string): Promise<string[]>;
   export function resolve4(
     hostname: string,
@@ -231,13 +253,13 @@ declare module "node:dns/promises" {
   export function resolveAny(hostname: string): Promise<unknown>;
   export function resolveCaa(hostname: string): Promise<unknown>;
   export function resolveCname(hostname: string): Promise<unknown>;
-  export function resolveMx(hostname: string): Promise<unknown>;
+  export function resolveMx(hostname: string): Promise<MxRecord[]>;
   export function resolveNaptr(hostname: string): Promise<unknown>;
   export function resolveNs(hostname: string): Promise<unknown>;
   export function resolvePtr(hostname: string): Promise<unknown>;
   export function resolveSoa(hostname: string): Promise<unknown>;
   export function resolveSrv(hostname: string): Promise<unknown>;
-  export function resolveTxt(hostname: string): Promise<unknown>;
+  export function resolveTxt(hostname: string): Promise<string[][]>;
   export function resolveTlsa(hostname: string): Promise<unknown>;
   export class Resolver {
     constructor(options?: ResolverOptions);
