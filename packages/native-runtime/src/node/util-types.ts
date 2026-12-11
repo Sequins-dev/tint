@@ -1,11 +1,14 @@
 import {
   builtinFunction,
   builtinProperty,
+  createArray2,
+  createArrayFromList,
   createObject,
   exoticSlots,
   hasPrototype,
   objectFlagExtensible,
   programRealmCore,
+  registeredSymbol,
   viewObjectValue,
   wellKnownSymbol,
   type ObjectCall,
@@ -357,6 +360,181 @@ publish("isUint16Array", isUint16Array);
 publish("isUint32Array", isUint32Array);
 publish("isWeakMap", isWeakMap);
 publish("isWeakSet", isWeakSet);
+
+const previewModule = createObject<ScriptPropertyKey, unknown>(
+  core.realm.objectPrototype,
+);
+const getPromiseDetailsFn = builtinFunction(
+  core.realm.functionPrototype,
+  "getPromiseDetails",
+  1,
+  (_receiver, args): unknown => {
+    const object = viewObjectValue(args[0], core.object);
+    if (object === undefined) return undefined;
+    const data = exoticSlots(object).internalPromiseData;
+    if (data === undefined) return undefined;
+    const state =
+      data.state === "pending" ? 0 : data.state === "fulfilled" ? 1 : 2;
+    return createArray2(
+      state,
+      state === 0 ? undefined : data.result,
+      core.realm,
+    );
+  },
+  hooks,
+);
+const getProxyDetailsFn = builtinFunction(
+  core.realm.functionPrototype,
+  "getProxyDetails",
+  1,
+  (_receiver, args): unknown => {
+    const object = viewObjectValue(args[0], core.object);
+    if (object === undefined) return undefined;
+    const data = exoticSlots(object).internalProxyData;
+    if (
+      data === undefined ||
+      data.target === undefined ||
+      data.handler === undefined
+    )
+      return undefined;
+    return createArray2(data.target, data.handler, core.realm);
+  },
+  hooks,
+);
+const previewEntriesFn = builtinFunction(
+  core.realm.functionPrototype,
+  "previewEntries",
+  1,
+  (_receiver, args): unknown => {
+    const object = viewObjectValue(args[0], core.object);
+    if (object === undefined) return undefined;
+    const slots = exoticSlots(object);
+    const mapIter = slots.internalMapIteratorData;
+    if (mapIter !== undefined) {
+      const cursor = mapIter.cursor;
+      const map = cursor.map;
+      const isKeyValue = mapIter.kind === "entry";
+      const items: unknown[] = [];
+      if (map !== undefined) {
+        if (map.numDirty) {
+          const buckets = map.buckets;
+          if (buckets !== undefined && map.mask > 0) {
+            const numKind = map.numKind;
+            const numVals = map.numVals;
+            for (let i = 0; i < numKind.length; i++) {
+              if (numKind[i] === 1) {
+                const entry = buckets[i];
+                const value = numVals[i];
+                if (entry !== undefined && value !== undefined)
+                  entry.value = value;
+              }
+            }
+          }
+          map.numDirty = false;
+        }
+        let selected = cursor.next;
+        if (cursor.tail !== map.tail || cursor.size !== map.size) {
+          selected = map.head;
+          while (selected !== undefined && selected.order <= cursor.after) {
+            selected = selected.next;
+          }
+        }
+        while (selected !== undefined) {
+          if (mapIter.kind === "entry") {
+            items.push(selected.key);
+            items.push(selected.value);
+          } else if (mapIter.kind === "key") {
+            items.push(selected.key);
+          } else {
+            items.push(selected.value);
+          }
+          selected = selected.next;
+        }
+      }
+      return createArray2(
+        createArrayFromList(
+          items,
+          0,
+          core.realm.arrayPrototype,
+          core.realm,
+          hooks,
+        ),
+        isKeyValue,
+        core.realm,
+      );
+    }
+    const setIter = slots.internalSetIteratorData;
+    if (setIter !== undefined) {
+      const cursor = setIter.cursor;
+      const map = cursor.map;
+      const isKeyValue = setIter.entries;
+      const items: unknown[] = [];
+      if (map !== undefined) {
+        let selected = cursor.next;
+        if (cursor.tail !== map.tail || cursor.size !== map.size) {
+          selected = map.head;
+          while (selected !== undefined && selected.order <= cursor.after) {
+            selected = selected.next;
+          }
+        }
+        while (selected !== undefined) {
+          if (isKeyValue) {
+            items.push(selected.key);
+            items.push(selected.key);
+          } else {
+            items.push(selected.key);
+          }
+          selected = selected.next;
+        }
+      }
+      return createArray2(
+        createArrayFromList(
+          items,
+          0,
+          core.realm.arrayPrototype,
+          core.realm,
+          hooks,
+        ),
+        isKeyValue,
+        core.realm,
+      );
+    }
+    return undefined;
+  },
+  hooks,
+);
+builtinProperty(
+  previewModule,
+  "getPromiseDetails",
+  getPromiseDetailsFn,
+  false,
+  false,
+  hooks,
+);
+builtinProperty(
+  previewModule,
+  "getProxyDetails",
+  getProxyDetailsFn,
+  false,
+  false,
+  hooks,
+);
+builtinProperty(
+  previewModule,
+  "previewEntries",
+  previewEntriesFn,
+  false,
+  false,
+  hooks,
+);
+builtinProperty(
+  typesModule,
+  registeredSymbol(core.realm.symbolRegistry, "tint.util.inspect.preview"),
+  previewModule,
+  false,
+  false,
+  hooks,
+);
 
 const typesDefault: unknown = typesModule;
 export { typesDefault as default };

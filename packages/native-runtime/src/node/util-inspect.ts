@@ -45,19 +45,88 @@ export interface InspectTypeChecks {
   isGeneratorFunction(value: unknown): boolean;
 }
 
+export interface InspectPreviewHooks {
+  getPromiseDetails(value: unknown): [number, unknown] | undefined;
+  getProxyDetails(value: unknown): [unknown, unknown] | undefined;
+  previewEntries(value: unknown): [unknown[], boolean] | undefined;
+}
+
 export interface InspectHooks {
   readonly types?: InspectTypeChecks;
+  readonly preview?: InspectPreviewHooks;
   readonly isBuffer?: (value: unknown) => value is Uint8Array;
   readonly inspectMaxBytes?: () => number;
 }
 
 let activeHooks: InspectHooks = {};
+let cachedPreviewHooks: InspectPreviewHooks | undefined;
 
 export function registerInspectHooks(hooks: InspectHooks): void {
   activeHooks = hooks;
+  cachedPreviewHooks = undefined;
 }
 
 export const inspectSymbol = Symbol.for("nodejs.util.inspect.custom");
+const inspectPreviewSymbol = Symbol.for("tint.util.inspect.preview");
+
+function readPreviewHooks(): InspectPreviewHooks | undefined {
+  if (activeHooks.preview !== undefined) return activeHooks.preview;
+  if (activeHooks.types === undefined) return undefined;
+  const candidate: unknown = Reflect.get(
+    activeHooks.types,
+    inspectPreviewSymbol,
+  );
+  if (typeof candidate !== "object" || candidate === null) return undefined;
+  const getPromiseDetailsFn: unknown = Reflect.get(
+    candidate,
+    "getPromiseDetails",
+  );
+  const getProxyDetailsFn: unknown = Reflect.get(candidate, "getProxyDetails");
+  const previewEntriesFn: unknown = Reflect.get(candidate, "previewEntries");
+  if (
+    typeof getPromiseDetailsFn !== "function" ||
+    typeof getProxyDetailsFn !== "function" ||
+    typeof previewEntriesFn !== "function"
+  ) {
+    return undefined;
+  }
+  return {
+    getPromiseDetails(value: unknown): [number, unknown] | undefined {
+      const result: unknown = Reflect.apply(getPromiseDetailsFn, candidate, [
+        value,
+      ]);
+      if (!Array.isArray(result) || result.length < 2) return undefined;
+      const state: unknown = result[0];
+      return typeof state === "number" ? [state, result[1]] : undefined;
+    },
+    getProxyDetails(value: unknown): [unknown, unknown] | undefined {
+      const result: unknown = Reflect.apply(getProxyDetailsFn, candidate, [
+        value,
+      ]);
+      if (!Array.isArray(result) || result.length < 2) return undefined;
+      return [result[0], result[1]];
+    },
+    previewEntries(value: unknown): [unknown[], boolean] | undefined {
+      const result: unknown = Reflect.apply(previewEntriesFn, candidate, [
+        value,
+      ]);
+      if (!Array.isArray(result) || result.length < 2) return undefined;
+      const items: unknown = result[0];
+      const isKeyValue: unknown = result[1];
+      return Array.isArray(items) && typeof isKeyValue === "boolean"
+        ? [items, isKeyValue]
+        : undefined;
+    },
+  };
+}
+
+function getPreviewHooks(): InspectPreviewHooks | undefined {
+  if (activeHooks.preview !== undefined) return activeHooks.preview;
+  if (cachedPreviewHooks === undefined) {
+    cachedPreviewHooks = readPreviewHooks();
+  }
+  return cachedPreviewHooks;
+}
 
 const defaultOptions: InspectOptions = {
   showHidden: false,
@@ -657,6 +726,40 @@ function formatProperty(
   return name + ": " + rendered;
 }
 
+function hasVisibleOwnProperty(
+  value: object,
+  ctx: Context,
+  skipIndices: boolean,
+): boolean {
+  let keys: PropertyKey[];
+  try {
+    keys = Reflect.ownKeys(value);
+  } catch {
+    return false;
+  }
+  for (const key of keys) {
+    if (
+      skipIndices &&
+      typeof key === "string" &&
+      /^(0|[1-9][0-9]*)$/u.test(key) &&
+      Number(key) < 4294967295
+    )
+      continue;
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(value, key);
+    } catch {
+      continue;
+    }
+    if (
+      descriptor !== undefined &&
+      (ctx.options.showHidden || descriptor.enumerable)
+    )
+      return true;
+  }
+  return false;
+}
+
 function collectOwnProperties(
   value: object,
   ctx: Context,
@@ -1026,6 +1129,143 @@ function formatBoxedPrimitive(
   return reduceToSingleString(props, base, ["{", "}"], ctx);
 }
 
+function formatProxy(value: object, ctx: Context, depth: number): string {
+  const preview = getPreviewHooks();
+  if (preview !== undefined) {
+    const details = preview.getProxyDetails(value);
+    if (details === undefined) {
+      return ctx.stylize("<Revoked Proxy>", "special");
+    }
+    const target = details[0];
+    const handler = details[1];
+    if (ctx.options.showProxy === true) {
+      if (depth < 0) return ctx.stylize("Proxy [Array]", "special");
+      const prevIndent = ctx.indentationLvl;
+      ctx.indentationLvl += 2;
+      let entries: string[];
+      try {
+        entries = [
+          inspectValue(target, ctx, depth - 1),
+          inspectValue(handler, ctx, depth - 1),
+        ];
+      } finally {
+        ctx.indentationLvl = prevIndent;
+      }
+      return reduceToSingleString(entries, "Proxy", ["[", "]"], ctx);
+    }
+    if (
+      (typeof target === "object" || typeof target === "function") &&
+      target !== null &&
+      ctx.seen.has(target)
+    ) {
+      return inspectValue(target, ctx, depth);
+    }
+    return "Proxy(" + inspectValue(target, ctx, depth) + ")";
+  }
+  ctx.seen.add(value);
+  try {
+    let inner: string;
+    try {
+      Reflect.ownKeys(value);
+      inner =
+        typeof value === "function"
+          ? formatFunction(value, ctx, depth)
+          : inspectObjectInner(value, ctx, depth);
+    } catch {
+      return ctx.stylize("<Revoked Proxy>", "special");
+    }
+    const cycle = ctx.cycles.get(value);
+    const refPrefix = cycle === undefined ? "" : "<ref *" + cycle + "> ";
+    return refPrefix + "Proxy(" + inner + ")";
+  } finally {
+    ctx.seen.delete(value);
+  }
+}
+
+function formatPromise(value: object, ctx: Context, depth: number): string {
+  const ctor = getConstructorName(value) ?? "Promise";
+  const tag = getStringTag(value);
+  const prefix = getPrefix(ctor, tag, "Object").trimEnd();
+  const preview = getPreviewHooks();
+  const details =
+    preview !== undefined ? preview.getPromiseDetails(value) : undefined;
+  const entries: string[] = [];
+  const prevIndent = ctx.indentationLvl;
+  ctx.indentationLvl += 2;
+  try {
+    if (details === undefined || details[0] === 0) {
+      entries.push(ctx.stylize("<pending>", "special"));
+    } else if (details[0] === 1) {
+      entries.push(inspectValue(details[1], ctx, depth - 1));
+    } else {
+      entries.push(
+        ctx.stylize("<rejected>", "special") +
+          " " +
+          inspectValue(details[1], ctx, depth - 1),
+      );
+    }
+    const props = collectOwnProperties(value, ctx, depth, false);
+    for (const prop of props) entries.push(prop);
+  } finally {
+    ctx.indentationLvl = prevIndent;
+  }
+  return reduceToSingleString(entries, prefix, ["{", "}"], ctx);
+}
+
+function formatCollectionIterator(
+  value: object,
+  kind: "Map" | "Set",
+  ctx: Context,
+  depth: number,
+): string {
+  const preview = getPreviewHooks();
+  const result =
+    preview !== undefined ? preview.previewEntries(value) : undefined;
+  const rawItems = result !== undefined ? result[0] : [];
+  const isKeyValue = result !== undefined ? result[1] : kind === "Map";
+  const prefix = "[" + kind + (isKeyValue ? " Entries]" : " Iterator]");
+  const limit =
+    ctx.options.maxArrayLength === null
+      ? Infinity
+      : (ctx.options.maxArrayLength ?? 100);
+  const maxItems = Math.max(0, limit);
+  const entries: string[] = [];
+  const prevIndent = ctx.indentationLvl;
+  ctx.indentationLvl += 2;
+  try {
+    if (isKeyValue) {
+      const pairCount = Math.floor(rawItems.length / 2);
+      const shown = Math.min(pairCount, maxItems);
+      for (let i = 0; i < shown; i++) {
+        const pair = [
+          inspectValue(rawItems[i * 2], ctx, depth - 1),
+          inspectValue(rawItems[i * 2 + 1], ctx, depth - 1),
+        ];
+        entries.push(reduceToSingleString(pair, "", ["[", "]"], ctx));
+      }
+      if (pairCount > shown) {
+        entries.push(formatMore(pairCount - shown, "item"));
+      }
+    } else {
+      const shown = Math.min(rawItems.length, maxItems);
+      for (let i = 0; i < shown; i++) {
+        entries.push(inspectValue(rawItems[i], ctx, depth - 1));
+      }
+      if (rawItems.length > shown) {
+        entries.push(formatMore(rawItems.length - shown, "item"));
+      }
+    }
+    const extra = collectOwnProperties(value, ctx, depth, false);
+    for (const prop of extra) entries.push(prop);
+  } finally {
+    ctx.indentationLvl = prevIndent;
+  }
+  if (entries.length === 0) {
+    return reduceToSingleString([""], prefix, ["{", "}"], ctx);
+  }
+  return reduceToSingleString(entries, prefix, ["{", "}"], ctx);
+}
+
 function inspectValue(value: unknown, ctx: Context, depth: number): string {
   if (typeof value === "string") {
     const max =
@@ -1057,6 +1297,12 @@ function inspectValue(value: unknown, ctx: Context, depth: number): string {
   if (typeof value === "symbol") return ctx.stylize(String(value), "symbol");
   if (value === null) return ctx.stylize("null", "null");
   if (value === undefined) return ctx.stylize("undefined", "undefined");
+  if (
+    (typeof value === "object" || typeof value === "function") &&
+    checkIsProxy(value)
+  ) {
+    return formatProxy(value, ctx, depth);
+  }
   if (typeof value === "function") return formatFunction(value, ctx, depth);
   if (typeof value !== "object") return String(value);
 
@@ -1067,24 +1313,6 @@ function inspectValue(value: unknown, ctx: Context, depth: number): string {
       ctx.cycles.set(value, id);
     }
     return ctx.stylize("[Circular *" + id + "]", "special");
-  }
-
-  if (checkIsProxy(value)) {
-    ctx.seen.add(value);
-    try {
-      let inner: string;
-      try {
-        Reflect.ownKeys(value);
-        inner = inspectObjectInner(value, ctx, depth);
-      } catch {
-        return "Proxy [ <revoked>, null ]";
-      }
-      const cycle = ctx.cycles.get(value);
-      const refPrefix = cycle === undefined ? "" : "<ref *" + cycle + "> ";
-      return refPrefix + "Proxy(" + inner + ")";
-    } finally {
-      ctx.seen.delete(value);
-    }
   }
 
   if (ctx.options.customInspect !== false) {
@@ -1149,13 +1377,18 @@ function inspectValue(value: unknown, ctx: Context, depth: number): string {
   }
 
   if (checkIsPromise(value)) {
-    const ctor = getConstructorName(value) ?? "Promise";
-    const tag = getStringTag(value);
-    if (depth < 0) return ctx.stylize("[" + ctor + "]", "special");
-    const prefix = getPrefix(ctor, tag, "Object").trimEnd();
-    const props = collectOwnProperties(value, ctx, depth, false);
-    const entries = [ctx.stylize("<pending>", "special"), ...props];
-    return reduceToSingleString(entries, prefix, ["{", "}"], ctx);
+    if (depth < 0) {
+      const ctor = getConstructorName(value) ?? "Promise";
+      return ctx.stylize("[" + ctor + "]", "special");
+    }
+    ctx.seen.add(value);
+    try {
+      const rendered = formatPromise(value, ctx, depth);
+      const cycle = ctx.cycles.get(value);
+      return (cycle === undefined ? "" : "<ref *" + cycle + "> ") + rendered;
+    } finally {
+      ctx.seen.delete(value);
+    }
   }
 
   if (checkIsWeakMap(value)) {
@@ -1179,10 +1412,26 @@ function inspectValue(value: unknown, ctx: Context, depth: number): string {
   }
 
   if (checkIsMapIterator(value)) {
-    return "[Map Entries] {}";
+    if (depth < 0) return ctx.stylize("[Object [Map Iterator]]", "special");
+    ctx.seen.add(value);
+    try {
+      const rendered = formatCollectionIterator(value, "Map", ctx, depth);
+      const cycle = ctx.cycles.get(value);
+      return (cycle === undefined ? "" : "<ref *" + cycle + "> ") + rendered;
+    } finally {
+      ctx.seen.delete(value);
+    }
   }
   if (checkIsSetIterator(value)) {
-    return "[Set Iterator] {}";
+    if (depth < 0) return ctx.stylize("[Object [Set Iterator]]", "special");
+    ctx.seen.add(value);
+    try {
+      const rendered = formatCollectionIterator(value, "Set", ctx, depth);
+      const cycle = ctx.cycles.get(value);
+      return (cycle === undefined ? "" : "<ref *" + cycle + "> ") + rendered;
+    } finally {
+      ctx.seen.delete(value);
+    }
   }
 
   if (checkIsTypedArray(value)) {
@@ -1209,6 +1458,15 @@ function inspectValue(value: unknown, ctx: Context, depth: number): string {
   if (depth < 0) {
     if (Array.isArray(value)) {
       const ctor = getConstructorName(value);
+      const tag = getStringTag(value);
+      if (
+        value.length === 0 &&
+        ctor === "Array" &&
+        (tag === undefined || tag === "Array") &&
+        !hasVisibleOwnProperty(value, ctx, true)
+      ) {
+        return "[]";
+      }
       return ctx.stylize(
         "[" + (ctor && ctor !== "Array" ? ctor : "Array") + "]",
         "special",
@@ -1223,6 +1481,14 @@ function inspectValue(value: unknown, ctx: Context, depth: number): string {
       return ctx.stylize("[" + (ctor ?? "Set") + "]", "special");
     }
     const ctor = getConstructorName(value);
+    const tag = getStringTag(value);
+    if (
+      ctor === "Object" &&
+      (tag === undefined || tag === "Object") &&
+      !hasVisibleOwnProperty(value, ctx, false)
+    ) {
+      return "{}";
+    }
     return ctx.stylize("[" + (ctor ?? "Object") + "]", "special");
   }
 
