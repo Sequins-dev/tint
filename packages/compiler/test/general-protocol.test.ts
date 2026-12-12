@@ -100,6 +100,29 @@ describe("general-lowering binary RPC protocol", () => {
     assert.equal(preludeNeededByKind("performance", mod), true);
     assert.equal(preludeNeededByKind("streams", mod), false);
     assert.equal(preludeNeededByKind("network", mod), false);
+    for (const name of [
+      "ReadableByteStreamController",
+      "ReadableStreamBYOBReader",
+      "ReadableStreamBYOBRequest",
+      "TextEncoderStream",
+      "TextDecoderStream",
+      "CompressionStream",
+      "DecompressionStream",
+    ]) {
+      const streamParsed = parseModule(
+        createSourceTextView(`export const ctor = ${name};\n`),
+      );
+      assert.equal(streamParsed.ok, true);
+      assert.equal(
+        preludeNeededByKind("streams", {
+          id: "app.mjs",
+          module: streamParsed.value,
+          dependencies: new Map(),
+        }),
+        true,
+        `expected streams prelude for ${name}`,
+      );
+    }
 
     const req = {
       kind: "lower" as const,

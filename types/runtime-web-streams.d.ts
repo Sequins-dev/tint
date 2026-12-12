@@ -3,11 +3,18 @@ declare const TransformStreamDefaultController: typeof import("node:stream/web")
 declare const ReadableStream: typeof import("node:stream/web").ReadableStream;
 declare const WritableStream: typeof import("node:stream/web").WritableStream;
 declare const ReadableStreamDefaultReader: typeof import("node:stream/web").ReadableStreamDefaultReader;
+declare const ReadableStreamBYOBReader: typeof import("node:stream/web").ReadableStreamBYOBReader;
+declare const ReadableStreamBYOBRequest: typeof import("node:stream/web").ReadableStreamBYOBRequest;
 declare const WritableStreamDefaultWriter: typeof import("node:stream/web").WritableStreamDefaultWriter;
 declare const ReadableStreamDefaultController: typeof import("node:stream/web").ReadableStreamDefaultController;
+declare const ReadableByteStreamController: typeof import("node:stream/web").ReadableByteStreamController;
 declare const WritableStreamDefaultController: typeof import("node:stream/web").WritableStreamDefaultController;
 declare const CountQueuingStrategy: typeof import("node:stream/web").CountQueuingStrategy;
 declare const ByteLengthQueuingStrategy: typeof import("node:stream/web").ByteLengthQueuingStrategy;
+declare const TextEncoderStream: typeof import("node:stream/web").TextEncoderStream;
+declare const TextDecoderStream: typeof import("node:stream/web").TextDecoderStream;
+declare const CompressionStream: typeof import("node:stream/web").CompressionStream;
+declare const DecompressionStream: typeof import("node:stream/web").DecompressionStream;
 
 declare module "node:stream/web" {
   export interface QueuingStrategy<T> {
@@ -15,9 +22,17 @@ declare module "node:stream/web" {
     size?(chunk: T): number;
   }
   export interface UnderlyingSource<T> {
+    type?: undefined;
     start?(controller: ReadableStreamDefaultController<T>): unknown;
     pull?(controller: ReadableStreamDefaultController<T>): unknown;
     cancel?(reason: unknown): unknown;
+  }
+  export interface UnderlyingByteSource {
+    type: "bytes";
+    start?(controller: ReadableByteStreamController): unknown;
+    pull?(controller: ReadableByteStreamController): unknown;
+    cancel?(reason: unknown): unknown;
+    autoAllocateChunkSize?: number;
   }
   export interface UnderlyingSink<T> {
     start?(controller: WritableStreamDefaultController<T>): unknown;
@@ -33,9 +48,17 @@ declare module "node:stream/web" {
   }
   export type ReadableStreamReadResult<T> =
     { done: false; value: T } | { done: true; value: undefined };
+  export type ReadableStreamBYOBReadResult<
+    T extends ArrayBufferView = ArrayBufferView,
+  > = { done: false; value: T } | { done: true; value: T | undefined };
   export class ReadableStream<T = unknown> implements AsyncIterable<T> {
+    constructor(
+      source: UnderlyingByteSource,
+      strategy?: { highWaterMark?: number },
+    );
     constructor(source?: UnderlyingSource<T>, strategy?: QueuingStrategy<T>);
     readonly locked: boolean;
+    getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
     getReader(options?: { mode?: undefined }): ReadableStreamDefaultReader<T>;
     cancel(reason?: unknown): Promise<void>;
     pipeTo(
@@ -46,6 +69,7 @@ declare module "node:stream/web" {
       transform: { writable: WritableStream<T>; readable: ReadableStream<U> },
       options?: PipeOptions,
     ): ReadableStream<U>;
+    tee(): [ReadableStream<T>, ReadableStream<T>];
     values(options?: { preventCancel?: boolean }): AsyncIterableIterator<T>;
     [Symbol.asyncIterator](): AsyncIterableIterator<T>;
   }
@@ -56,10 +80,34 @@ declare module "node:stream/web" {
     close(): void;
     error(reason?: unknown): void;
   }
+  export class ReadableStreamBYOBRequest {
+    private constructor();
+    readonly view: Uint8Array | null;
+    respond(bytesWritten: number): void;
+    respondWithNewView(view: ArrayBufferView): void;
+  }
+  export class ReadableByteStreamController {
+    private constructor();
+    readonly byobRequest: ReadableStreamBYOBRequest | null;
+    readonly desiredSize: number | null;
+    close(): void;
+    enqueue(chunk: ArrayBufferView): void;
+    error(reason?: unknown): void;
+  }
   export class ReadableStreamDefaultReader<T = unknown> {
     constructor(stream: ReadableStream<T>);
     readonly closed: Promise<void>;
     read(): Promise<ReadableStreamReadResult<T>>;
+    cancel(reason?: unknown): Promise<void>;
+    releaseLock(): void;
+  }
+  export class ReadableStreamBYOBReader {
+    constructor(stream: ReadableStream<Uint8Array>);
+    readonly closed: Promise<void>;
+    read<T extends ArrayBufferView>(
+      view: T,
+      options?: { min?: number },
+    ): Promise<ReadableStreamBYOBReadResult<T>>;
     cancel(reason?: unknown): Promise<void>;
     releaseLock(): void;
   }
@@ -157,7 +205,10 @@ declare module "node:stream/web" {
     TransformStreamDefaultController: typeof TransformStreamDefaultController;
     ReadableStream: typeof ReadableStream;
     ReadableStreamDefaultController: typeof ReadableStreamDefaultController;
+    ReadableByteStreamController: typeof ReadableByteStreamController;
     ReadableStreamDefaultReader: typeof ReadableStreamDefaultReader;
+    ReadableStreamBYOBReader: typeof ReadableStreamBYOBReader;
+    ReadableStreamBYOBRequest: typeof ReadableStreamBYOBRequest;
     WritableStream: typeof WritableStream;
     WritableStreamDefaultController: typeof WritableStreamDefaultController;
     WritableStreamDefaultWriter: typeof WritableStreamDefaultWriter;

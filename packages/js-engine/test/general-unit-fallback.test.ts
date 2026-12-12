@@ -235,6 +235,24 @@ test("the Web networking prelude follows network access rather than unrelated re
   assert.equal(needsStreams("ReadableStream;"), true);
   assert.equal(needsStreams("globalThis.WritableStream;"), true);
   assert.equal(needsStreams("'TransformStream' in globalThis;"), true);
+  for (const name of [
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest",
+    "TextEncoderStream",
+    "TextDecoderStream",
+    "CompressionStream",
+    "DecompressionStream",
+  ]) {
+    assert.equal(needsStreams(`${name};`), true, `direct ${name}`);
+    assert.equal(needsStreams(`globalThis.${name};`), true, `member ${name}`);
+    assert.equal(needsStreams(`'${name}' in globalThis;`), true, `in ${name}`);
+    assert.equal(
+      needsStreams(`function f(${name}) { return ${name}; }`),
+      false,
+      `shadowed ${name}`,
+    );
+  }
   assert.equal(needsStreams("fetch(url);"), false);
   assert.equal(needsStreams("'process' in globalThis;"), false);
   assert.equal(
