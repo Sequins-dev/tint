@@ -31,6 +31,7 @@ function contractRules(source: string): string[][] {
   );
   assert.ok(lowered.ok, JSON.stringify(lowered));
   const hoistedSchemas = new Map<string, SchemaNode>();
+  let sharedRules: readonly SchemaNode[] = [];
   rewriteModule(lowered.value as Module, {
     statement(node) {
       if (node.kind === "variable") {
@@ -38,13 +39,17 @@ function contractRules(source: string): string[][] {
           if (
             "name" in decl &&
             typeof decl.name === "string" &&
-            decl.name.startsWith("$cs") &&
             decl.initializer !== undefined
           ) {
-            hoistedSchemas.set(
-              decl.name,
-              decl.initializer as unknown as SchemaNode,
-            );
+            if (decl.name === "$ct") {
+              sharedRules =
+                (decl.initializer as unknown as SchemaNode).elements ?? [];
+            } else if (decl.name.startsWith("$cs")) {
+              hoistedSchemas.set(
+                decl.name,
+                decl.initializer as unknown as SchemaNode,
+              );
+            }
           }
         }
       }
@@ -59,16 +64,51 @@ function contractRules(source: string): string[][] {
         node.callee.kind === "identifier" &&
         node.callee.name === "projectPropertyContract"
       ) {
-        const arg = node.arguments[1] as unknown as SchemaNode & {
-          readonly name?: string;
-        };
+        const arg = node.arguments[1] as unknown as SchemaNode;
         const schema =
           arg?.kind === "identifier" && arg.name !== undefined
             ? hoistedSchemas.get(arg.name)
             : arg;
-        const types = field(schema, "types");
+        const typesNode = field(schema, "types");
+        const rules =
+          typesNode?.kind === "identifier" && typesNode.name === "$ct"
+            ? sharedRules
+            : (typesNode?.elements ?? []);
+        const root = field(schema, "root")?.value;
+        const reachable: SchemaNode[] = [];
+        if (typeof root === "number") {
+          const seen = new Set<number>();
+          const queue = [root];
+          while (queue.length > 0) {
+            const idx = queue.shift()!;
+            if (idx < 0 || seen.has(idx)) continue;
+            const rule = rules[idx];
+            if (rule === undefined) continue;
+            seen.add(idx);
+            reachable.push(rule);
+            const pushNum = (n: SchemaNode | undefined): void => {
+              if (typeof n?.value === "number" && n.value >= 0)
+                queue.push(n.value);
+            };
+            pushNum(field(rule, "stringIndex"));
+            pushNum(field(rule, "numberIndex"));
+            pushNum(field(rule, "callResult"));
+            pushNum(field(rule, "result"));
+            pushNum(field(rule, "element"));
+            pushNum(field(rule, "key"));
+            if (field(rule, "kind")?.value === "map")
+              pushNum(field(rule, "value"));
+            for (const el of field(rule, "elements")?.elements ?? [])
+              pushNum(el);
+            for (const m of field(rule, "members")?.elements ?? []) pushNum(m);
+            for (const f of field(rule, "fields")?.elements ?? [])
+              pushNum(field(f, "value"));
+          }
+        } else {
+          reachable.push(...rules);
+        }
         contracts.push(
-          (types?.elements ?? []).map((rule) => {
+          reachable.map((rule) => {
             const kind = field(rule, "kind")?.value;
             const value = field(rule, "value")?.value;
             return kind === "literal"
@@ -84,6 +124,7 @@ function contractRules(source: string): string[][] {
 }
 interface SchemaNode {
   readonly kind: string;
+  readonly name?: string;
   readonly value?: string | number | boolean;
   readonly elements?: readonly SchemaNode[];
   readonly properties?: readonly {
@@ -540,5 +581,113 @@ test("structural vs nominal user classes and structural Error vs builtin-instanc
   assert.ok(
     rules[8]?.includes("builtin-instance"),
     "Date stays builtin-instance",
+  );
+});
+
+test("program-level contract pool shares imported interface rules without colliding same-named local types", () => {
+  const parse = (src: string): Module => {
+    const p = parseModule(createSourceTextView(src));
+    assert.ok(p.ok, JSON.stringify(p));
+    return p.value;
+  };
+  const sharedMod = parse(
+    "export interface Shared { readonly id: number; name: string } export function mk(x: Shared): Shared { return x; }",
+  );
+  const modA = parse(
+    'import { type Shared, mk } from "./shared.ts"; interface Local { a: number } export function runA(s: Shared, l: Local): number { return mk(s).id + l.a; }',
+  );
+  const modB = parse(
+    'import { type Shared as S } from "./shared.ts"; interface Local { b: string } export function runB(s: S, l: Local): number { return s.id + l.b.length; }',
+  );
+  const entryMod = parse(
+    'import { runA } from "./a.ts"; import { runB } from "./b.ts"; export const out: number = runA({ id: 1, name: "x" }, { a: 2 }) + runB({ id: 3, name: "y" }, { b: "z" });',
+  );
+  const modules = [
+    {
+      id: "entry.ts",
+      module: entryMod,
+      dependencies: new Map([
+        ["./a.ts", "a.ts"],
+        ["./b.ts", "b.ts"],
+      ]),
+    },
+    {
+      id: "a.ts",
+      module: modA,
+      dependencies: new Map([["./shared.ts", "shared.ts"]]),
+    },
+    {
+      id: "b.ts",
+      module: modB,
+      dependencies: new Map([["./shared.ts", "shared.ts"]]),
+    },
+    {
+      id: "shared.ts",
+      module: sharedMod,
+      dependencies: new Map<string, string>(),
+    },
+  ];
+  const loweringProgram = createGeneralLowering({
+    runtime: {
+      objects: "objects",
+      modules: "modules",
+      globalEnvironment: "global",
+      environmentRecords: "records",
+    },
+  });
+  const lowered = loweringProgram.lower({
+    entry: "entry.ts",
+    modules,
+    available: modules,
+    boundaries: [],
+  });
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  const poolMod = lowered.value.modules.find((m) =>
+    m.id.startsWith("$general-contracts:"),
+  );
+  assert.ok(
+    poolMod !== undefined,
+    "emits one shared $general-contracts module",
+  );
+  const rootByMod = new Map<string, number[]>();
+  for (const m of lowered.value.modules) {
+    if (!m.id.startsWith("$general:")) continue;
+    const roots: number[] = [];
+    rewriteModule(m.module as Module, {
+      statement(node) {
+        if (node.kind === "variable") {
+          for (const d of node.declarations) {
+            if (
+              "name" in d &&
+              typeof d.name === "string" &&
+              d.name.startsWith("$cs")
+            ) {
+              const root = field(
+                d.initializer as unknown as SchemaNode,
+                "root",
+              )?.value;
+              if (typeof root === "number") roots.push(root);
+            }
+          }
+        }
+        return node;
+      },
+    });
+    rootByMod.set(m.id, roots);
+  }
+  const sharedRoots = rootByMod.get("$general:shared.ts") ?? [];
+  const aRoots = rootByMod.get("$general:a.ts") ?? [];
+  const bRoots = rootByMod.get("$general:b.ts") ?? [];
+  assert.ok(sharedRoots.length >= 1, "shared.ts has Shared contract root");
+  const sharedRoot = sharedRoots[0]!;
+  assert.ok(
+    aRoots.includes(sharedRoot) && bRoots.includes(sharedRoot),
+    `both a.ts (${JSON.stringify(aRoots)}) and b.ts (${JSON.stringify(bRoots)}) reuse Shared root ${sharedRoot}`,
+  );
+  const localA = aRoots.find((r) => r !== sharedRoot);
+  const localB = bRoots.find((r) => r !== sharedRoot);
+  assert.ok(
+    localA !== undefined && localB !== undefined && localA !== localB,
+    `same-named local interfaces must get distinct rule roots: a=${localA}, b=${localB}`,
   );
 });

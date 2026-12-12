@@ -29,12 +29,18 @@ import {
   literalPropertyName,
   rewriteModule,
   type Expression,
+  type ImportDeclaration,
+  type Module,
   parseModule,
+  type Span,
+  type Statement,
+  type TypeNode,
   typeOnlyDeclarations,
 } from "@tint/typescript/syntax";
 import { bindJavaScriptModule } from "@tint/typescript/binding";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
+  createSharedContractRulePool,
   lowerSourceTextModule,
   propertyCacheBindings,
   propertyCacheNames,
@@ -815,11 +821,40 @@ function lowerGeneralProgram(
       !module.id.startsWith("packages/native-runtime/src/") &&
       moduleHasAnnotatedDecoratedMethod(module.module),
   );
+  const contractPoolId = fresh("$general-contracts:" + request.entry);
+  const contractPool = createSharedContractRulePool(contractPoolId);
+  let usesContractPool = false;
+  // Lower dependencies before dependents so defining modules populate
+  // shared contract rules with full type visibility before importers reuse them.
+  const moduleIndexById = new Map<string, number>();
+  for (let i = 0; i < request.modules.length; i++) {
+    const mod = request.modules[i];
+    if (mod !== undefined) moduleIndexById.set(mod.id, i);
+  }
+  const lowerOrder: number[] = [];
+  const visitState: number[] = [];
+  for (let i = 0; i < request.modules.length; i++) visitState.push(0);
+  function visitLowerOrder(idx: number): void {
+    if (visitState[idx] !== 0) return;
+    visitState[idx] = 1;
+    const mod = request.modules[idx];
+    if (mod !== undefined) {
+      for (const [, target] of mod.dependencies) {
+        const depIdx = moduleIndexById.get(target);
+        if (depIdx !== undefined) visitLowerOrder(depIdx);
+      }
+    }
+    visitState[idx] = 2;
+    lowerOrder.push(idx);
+  }
+  for (let i = 0; i < request.modules.length; i++) visitLowerOrder(i);
   let imports = "",
     creates = "",
     edges = "",
     usesImportMeta = false;
-  for (let index = 0; index < request.modules.length; index++) {
+  for (let orderPos = 0; orderPos < lowerOrder.length; orderPos++) {
+    const index = lowerOrder[orderPos];
+    if (index === undefined) throw "general module invariant";
     const source = request.modules[index];
     if (source === undefined) throw "general module invariant";
     if (options.nodeCrypto !== undefined) {
@@ -886,7 +921,11 @@ function lowerGeneralProgram(
               (stmt.kind === "interface" || stmt.kind === "type-alias") &&
               stmt.name === targetName
             ) {
-              importedTypes.push({ local: binding.local, statement: stmt });
+              importedTypes.push({
+                local: binding.local,
+                statement: stmt,
+                owner: targetId,
+              });
               importedTypeFromTarget = true;
             } else if (
               stmt.kind === "class" &&
@@ -910,7 +949,11 @@ function lowerGeneralProgram(
               (stmt.kind === "interface" || stmt.kind === "type-alias") &&
               !alreadyLocal.has(stmt.name)
             ) {
-              importedTypes.push({ local: stmt.name, statement: stmt });
+              importedTypes.push({
+                local: stmt.name,
+                statement: stmt,
+                owner: targetId,
+              });
             }
           }
         }
@@ -928,6 +971,8 @@ function lowerGeneralProgram(
       options.evalService !== undefined,
       importedTypes.length === 0 ? undefined : importedTypes,
       importedClasses.length === 0 ? undefined : importedClasses,
+      contractPool,
+      source.id,
     );
     if (!lowered.ok)
       return {
@@ -942,29 +987,32 @@ function lowerGeneralProgram(
           lowered.error.message,
       };
     installers.addModule(erased);
-    if (!usesImportMeta) {
-      for (const imp of lowered.value.imports) {
-        if (
-          imp !== undefined &&
-          imp.specifier === "@tint/js-runtime/modules" &&
-          imp.bindings.some(
-            (binding) =>
-              binding !== undefined &&
-              binding.imported === "getActiveImportMeta",
-          )
-        ) {
-          usesImportMeta = true;
-          break;
-        }
+    let importsContractPool = false;
+    for (const imp of lowered.value.imports) {
+      if (imp === undefined) continue;
+      if (imp.specifier === contractPoolId) {
+        importsContractPool = true;
+        usesContractPool = true;
+      }
+      if (
+        !usesImportMeta &&
+        imp.specifier === "@tint/js-runtime/modules" &&
+        imp.bindings.some(
+          (binding) =>
+            binding !== undefined && binding.imported === "getActiveImportMeta",
+        )
+      ) {
+        usesImportMeta = true;
       }
     }
     const id = fresh("$general:" + source.id);
     workerModules?.push(id);
     const numericImports = mixed?.numericImports;
     const dependencies =
-      numericImports === undefined
+      numericImports === undefined && !importsContractPool
         ? runtimeDependencies
         : copyStringMap(runtimeDependencies);
+    if (importsContractPool) dependencies.set(contractPoolId, contractPoolId);
     if (mixed !== undefined && numericImports !== undefined)
       dependencies.set(mixed.typed.id, mixed.typed.id);
     generated.push({
@@ -1018,6 +1066,16 @@ function lowerGeneralProgram(
           targetIndex +
           ");\n";
     }
+  }
+  if (usesContractPool && contractPool.rules.length > 0) {
+    generated.push({
+      id: contractPoolId,
+      module: buildSharedContractRulesModule(contractPool.rules),
+      dependencies: stringMap([
+        { key: "@tint/js-runtime/objects", value: runtime.objects },
+      ]),
+    });
+    workerModules?.push(contractPoolId);
   }
   // Typed modules used by general code: synthetic module records whose
   // functions are checked entries. Each argument is checked against its
@@ -3023,4 +3081,171 @@ function globalPreludeSource(index: number, names: readonly string[]): string {
    }`
    }
  }`;
+}
+
+function buildSharedContractRulesModule(rules: readonly Expression[]): Module {
+  const zero: Span = { start: 0, end: 0 };
+  const chunkSize = 64;
+  const statements: Statement[] = [];
+  const initCalls: Statement[] = [];
+  const propRuleArrayType: TypeNode = {
+    start: 0,
+    end: 0,
+    kind: "array",
+    element: { start: 0, end: 0, kind: "named", name: "PropertyValueRule" },
+  };
+  const voidType: TypeNode = { start: 0, end: 0, kind: "named", name: "void" };
+  for (
+    let offset = 0, chunk = 0;
+    offset < rules.length;
+    offset += chunkSize, chunk++
+  ) {
+    const fnName = "$init" + String(chunk);
+    const bodyStmts: Statement[] = [];
+    const end =
+      offset + chunkSize < rules.length ? offset + chunkSize : rules.length;
+    for (let i = offset; i < end; i++) {
+      const ruleExpr = rules[i];
+      if (ruleExpr === undefined) continue;
+      const pushStmt: Statement = {
+        start: 0,
+        end: 0,
+        kind: "expression",
+        expression: {
+          start: 0,
+          end: 0,
+          kind: "call",
+          callee: {
+            start: 0,
+            end: 0,
+            kind: "member",
+            object: { start: 0, end: 0, kind: "identifier", name: "$t" },
+            property: "push",
+          },
+          arguments: [ruleExpr],
+          typeArguments: [],
+        },
+      };
+      bodyStmts.push(pushStmt);
+    }
+    const fnStmt: Statement = {
+      start: 0,
+      end: 0,
+      kind: "function",
+      name: fnName,
+      exported: false,
+      parameters: [{ start: 0, end: 0, name: "$t", type: propRuleArrayType }],
+      returnType: voidType,
+      body: { start: 0, end: 0, kind: "block", statements: bodyStmts },
+    };
+    statements.push(fnStmt);
+    const callStmt: Statement = {
+      start: 0,
+      end: 0,
+      kind: "expression",
+      expression: {
+        start: 0,
+        end: 0,
+        kind: "call",
+        callee: { start: 0, end: 0, kind: "identifier", name: fnName },
+        arguments: [{ start: 0, end: 0, kind: "identifier", name: "$t" }],
+        typeArguments: [],
+      },
+    };
+    initCalls.push(callStmt);
+  }
+  const buildBodyStmts: Statement[] = [
+    {
+      start: 0,
+      end: 0,
+      kind: "variable",
+      mode: "const",
+      exported: false,
+      declarations: [
+        {
+          start: 0,
+          end: 0,
+          name: "$t",
+          type: propRuleArrayType,
+          initializer: { start: 0, end: 0, kind: "array", elements: [] },
+        },
+      ],
+    },
+  ];
+  for (let i = 0; i < initCalls.length; i++) {
+    const callStmt = initCalls[i];
+    if (callStmt !== undefined) buildBodyStmts.push(callStmt);
+  }
+  buildBodyStmts.push({
+    start: 0,
+    end: 0,
+    kind: "return",
+    expression: { start: 0, end: 0, kind: "identifier", name: "$t" },
+  });
+  const buildFn: Statement = {
+    start: 0,
+    end: 0,
+    kind: "function",
+    name: "$build",
+    exported: false,
+    parameters: [],
+    returnType: propRuleArrayType,
+    body: { start: 0, end: 0, kind: "block", statements: buildBodyStmts },
+  };
+  statements.push(buildFn);
+  const exportCt: Statement = {
+    start: 0,
+    end: 0,
+    kind: "variable",
+    mode: "const",
+    exported: true,
+    declarations: [
+      {
+        start: 0,
+        end: 0,
+        name: "$ct",
+        type: propRuleArrayType,
+        initializer: {
+          start: 0,
+          end: 0,
+          kind: "call",
+          callee: { start: 0, end: 0, kind: "identifier", name: "$build" },
+          arguments: [],
+          typeArguments: [],
+        },
+      },
+    ],
+  };
+  statements.push(exportCt);
+  const importDecl: ImportDeclaration = {
+    start: 0,
+    end: 0,
+    specifier: "@tint/js-runtime/objects",
+    specifierSpan: zero,
+    typeOnly: false,
+    bindings: [
+      {
+        imported: "PropertyValueRule",
+        local: "PropertyValueRule",
+        namespace: false,
+        typeOnly: true,
+      },
+    ],
+  };
+  const allStatements: Statement[] = [
+    { start: 0, end: 0, kind: "import", declaration: importDecl },
+  ];
+  for (let i = 0; i < statements.length; i++) {
+    const s = statements[i];
+    if (s !== undefined) allStatements.push(s);
+  }
+  return rewriteModule(
+    {
+      start: 0,
+      end: 0,
+      imports: [importDecl],
+      statements: allStatements,
+    },
+    { hashes: true },
+  );
 }

@@ -17,6 +17,7 @@ import type {
 export interface ImportedTypeDeclaration {
   readonly local: string;
   readonly statement: Statement;
+  readonly owner?: string;
 }
 
 export interface ContractAlias {

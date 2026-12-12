@@ -307,6 +307,7 @@ export function scriptRuntimeImports(
               "callWithClassMethodContract",
               "freezeReadonlyClassFields",
               "ObjectShapeContract",
+              "PropertyValueRule",
             ]
           : []),
         "objectValueTypeof",
@@ -417,7 +418,8 @@ export function scriptRuntimeImports(
             name === "ClassDecorator" ||
             name === "ClassFieldDecoration" ||
             name === "ClassElementDecoration" ||
-            name === "ObjectShapeContract",
+            name === "ObjectShapeContract" ||
+            name === "PropertyValueRule",
         ),
       ),
     },
