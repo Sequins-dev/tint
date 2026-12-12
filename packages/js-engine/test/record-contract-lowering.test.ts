@@ -129,6 +129,7 @@ test("literal unions, arrays, tuples, functions, extends, generics, collections 
     interface Labeled extends Named { label: string }
     type Box<T> = { value: T };
     class Counter { count: number = 0; }
+    class Secret { #hidden: number = 1; v: number = 0; }
     let kind: Kind = "a";
     let list: number[] = [1];
     let pair: [number, string] = [1, "x"];
@@ -138,7 +139,8 @@ test("literal unions, arrays, tuples, functions, extends, generics, collections 
     const m: Map<string, number> = new Map();
     const s: Set<number> = new Set();
     let c: Counter = new Counter();
-    export function f(): number { return boxed.value + c.count + list.length + pair.length + fn(1) + m.size + s.size + kind.length + named.name.length; }
+    let sec: Secret = new Secret();
+    export function f(): number { return boxed.value + c.count + sec.v + list.length + pair.length + fn(1) + m.size + s.size + kind.length + named.name.length; }
   `);
   const flat = rules.flat();
   for (const expected of [
@@ -475,4 +477,68 @@ test("parameter properties lower as deferred ClassFields before declared fields"
   assert.equal(pushedFields[0]?.hasContract, true);
   assert.equal(pushedFields[1]?.readonly, true);
   assert.equal(pushedFields[2]?.hasContract, false);
+});
+
+test("interfaces with methods, call/construct signatures, number/symbol index signatures, and computed keys keep object contracts", () => {
+  const rules = contractRules(`
+    interface Counter { count: number; inc(): void; read(): number }
+    interface Labeled { (n: number): number; label: string }
+    interface NumIndexed { [k: number]: string; name: string }
+    interface SymIndexed { [k: symbol]: unknown; tag: string }
+    type Ctor = { new (): object; tag: string };
+    const c: Counter = { count: 0, inc() {}, read() { return 1; } };
+    const l: Labeled = Object.assign((n: number): number => n, { label: "x" });
+    const ni: NumIndexed = { name: "a" };
+    const si: SymIndexed = { tag: "t" };
+    class K { static tag = "k"; }
+    const ct: Ctor = K;
+    export function f(): number { return c.count + l(1) + ni.name.length + si.tag.length + ct.tag.length; }
+  `);
+  assert.equal(rules.length, 5, "all five annotations must emit contracts");
+  assert.ok(rules[0]?.includes("object") && rules[0]?.includes("function"));
+  assert.ok(rules[1]?.includes("object") && rules[1]?.includes("string"));
+  assert.ok(rules[2]?.includes("object") && rules[2]?.includes("string"));
+  assert.ok(rules[3]?.includes("object") && rules[3]?.includes("string"));
+  assert.ok(rules[4]?.includes("object") && rules[4]?.includes("string"));
+});
+
+test("structural vs nominal user classes and structural Error vs builtin-instance", () => {
+  const rules = contractRules(`
+    class PublicOnly { x: number = 1; read(): number { return this.x; } }
+    class WithPrivate { private secret: number = 1; x: number = 2; }
+    class WithProtected { protected p: number = 1; }
+    class SubProtected extends WithProtected { y: number = 2; }
+    class WithHash { #h: number = 1; }
+    class ParamPrivate { constructor(private a: number) {} }
+    class ParamPublic { constructor(public a: number) {} }
+    const a: PublicOnly = { x: 1, read: () => 1 };
+    const b: WithPrivate = new WithPrivate();
+    const c: SubProtected = new SubProtected();
+    const d: WithHash = new WithHash();
+    const e: ParamPrivate = new ParamPrivate(1);
+    const f: ParamPublic = { a: 2 };
+    const err: Error = { name: "E", message: "m" };
+    const agg: AggregateError = { name: "A", message: "m", errors: [] };
+    const dt: Date = new Date(0);
+    export function run(): number { return a.x + b.x + c.y + f.a + err.name.length + agg.errors.length + dt.getTime(); }
+  `);
+  assert.equal(rules.length, 9);
+  assert.ok(rules[0]?.includes("object"), "PublicOnly is structural");
+  assert.ok(rules[1]?.includes("instance"), "WithPrivate is nominal");
+  assert.ok(
+    rules[2]?.includes("instance"),
+    "SubProtected inherits protected -> nominal",
+  );
+  assert.ok(rules[3]?.includes("instance"), "WithHash is nominal");
+  assert.ok(rules[4]?.includes("instance"), "ParamPrivate is nominal");
+  assert.ok(rules[5]?.includes("object"), "ParamPublic is structural");
+  assert.ok(rules[6]?.includes("object"), "Error is structural");
+  assert.ok(
+    rules[7]?.includes("object") && rules[7]?.includes("array-elements"),
+    "AggregateError is structural with required errors array",
+  );
+  assert.ok(
+    rules[8]?.includes("builtin-instance"),
+    "Date stays builtin-instance",
+  );
 });

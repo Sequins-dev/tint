@@ -4,6 +4,7 @@ import {
   createConstructorObject,
   createObject,
   getProperty,
+  unwrapContractView,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -62,10 +63,15 @@ function put(
     if (data.kind === "map") data.storage.setValue(existing, value);
     return;
   }
+  const rawObj = viewObjectValue(key, realm.objectPrototype);
+  const weakKey =
+    rawObj !== undefined
+      ? unwrapContractView<ScriptPropertyKey, unknown>(rawObj)
+      : key;
   addWeakCell(
     data,
-    key,
-    data.storage.create(key, value, data.kind === "map"),
+    weakKey,
+    data.storage.create(weakKey, value, data.kind === "map"),
     realm,
   );
 }
