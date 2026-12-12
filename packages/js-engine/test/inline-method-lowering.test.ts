@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createSourceTextView } from "@tint/source/text";
-import { parseScript, rewriteModule } from "@tint/typescript/syntax";
-import { lowerScript } from "../src/lowering/index.ts";
+import {
+  eraseTypeSyntax,
+  parseModule,
+  parseScript,
+  rewriteModule,
+} from "@tint/typescript/syntax";
+import { lowerScript, lowerSourceTextModule } from "../src/lowering/index.ts";
 import { createLoweredRealm } from "./lowered-node-host.ts";
 
 const lowerWithInline = (
@@ -622,4 +627,260 @@ test("MethodDispatch hoists viewTypeofObject once across polymorphic exact-slot 
   const realm = createLoweredRealm(lowerWithInline);
   assert.equal(realm.run(source), "none");
   assert.deepEqual(realm.printed, ["41", "41", "30"]);
+});
+
+test("outer mutable ScalarObjectSlot eliminates Color/blend/limit/shadowInfo allocations and preserves fallback semantics", () => {
+  const source = [
+    "var Class = { create: function() { return function() { this.initialize.apply(this, arguments); }; } };",
+    "var RT = {};",
+    "RT.Color = Class.create();",
+    "RT.Color.prototype = {",
+    "  initialize: function(r, g) {",
+    "    if (!r) r = 0.0; if (!g) g = 0.0;",
+    "    this.red = r; this.green = g; this.blue = r + g;",
+    "  },",
+    "  add: function(c1, c2) {",
+    "    var result = new RT.Color(0, 0);",
+    "    result.red = c1.red + c2.red; result.green = c1.green + c2.green; result.blue = c1.blue + c2.blue;",
+    "    return result;",
+    "  },",
+    "  multiplyScalar: function(c1, f) {",
+    "    var result = new RT.Color(0, 0);",
+    "    result.red = c1.red * f; result.green = c1.green * f; result.blue = c1.blue * f;",
+    "    return result;",
+    "  },",
+    "  blend: function(c1, c2) {",
+    "    var result = new RT.Color(0, 0);",
+    "    result = RT.Color.prototype.add(",
+    "      RT.Color.prototype.multiplyScalar(c1, 0.5),",
+    "      RT.Color.prototype.multiplyScalar(c2, 0.5)",
+    "    );",
+    "    return result;",
+    "  },",
+    "  limit: function() {",
+    "    this.red = (this.red > 0.0) ? ((this.red > 1.0) ? 1.0 : this.red) : 0.0;",
+    "    this.green = (this.green > 0.0) ? ((this.green > 1.0) ? 1.0 : this.green) : 0.0;",
+    "    this.blue = (this.blue > 0.0) ? ((this.blue > 1.0) ? 1.0 : this.blue) : 0.0;",
+    "  }",
+    "};",
+    "RT.Info = Class.create();",
+    "RT.Info.prototype = { isHit: false, initialize: function() { this.color = new RT.Color(0, 0); } };",
+    "var gBase = null, gOther = null, gOverride = null;",
+    "function shade(useOverride) {",
+    "  var color = RT.Color.prototype.multiplyScalar(gBase, 0.5);",
+    "  var oldColor = color;",
+    "  color = RT.Color.prototype.add(color, gOther);",
+    "  color = RT.Color.prototype.blend(color, gOther);",
+    "  var shadowInfo = new RT.Info();",
+    "  if (useOverride) { shadowInfo = gOverride; }",
+    "  if (shadowInfo.isHit) {",
+    "    color = RT.Color.prototype.multiplyScalar(color, 0.5);",
+    "  }",
+    "  color.limit();",
+    "  return color;",
+    "}",
+    "gBase = new RT.Color(0.8, 0.4);",
+    "gOther = new RT.Color(0.2, 0.6);",
+    "var hit = { isHit: true };",
+    "var miss = { isHit: false };",
+    // Hot path with override (hit) and without override (shadowInfo materializes!)
+    "gOverride = hit;",
+    "var r1 = shade(true);",
+    "print(r1.red + ':' + r1.green + ':' + r1.blue);",
+    "var r2 = shade(false);",
+    "print(r2.red + ':' + r2.green + ':' + r2.blue);",
+    "print(r1 instanceof RT.Color);",
+    // Monkey-patch Color.prototype.limit -> must take slow path and observe patched method
+    "gOverride = miss;",
+    "var origLimit = RT.Color.prototype.limit;",
+    "RT.Color.prototype.limit = function() { this.red = 7; };",
+    "var r3 = shade(true);",
+    "print(r3.red + ':' + r3.green);",
+    "RT.Color.prototype.limit = origLimit;",
+    // Monkey-patch Color.prototype.blend -> must fall back cleanly
+    "var origBlend = RT.Color.prototype.blend;",
+    "RT.Color.prototype.blend = function(c1, c2) { return new RT.Color(0.1, 0.2); };",
+    "var r4 = shade(true);",
+    "print(r4.red + ':' + r4.green + ':' + r4.blue);",
+    "RT.Color.prototype.blend = origBlend;",
+    // Monkey-patch RT.Color constructor -> nested new RT.Color() inside new RT.Info() must run patched ctor
+    "var ctorHits = 0;",
+    "var OrigColor = RT.Color;",
+    "RT.Color = function(r, g) { ctorHits = ctorHits + 1; return new OrigColor(r, g); };",
+    "RT.Color.prototype = OrigColor.prototype;",
+    "var r5 = shade(true);",
+    "print(ctorHits > 0);",
+    "RT.Color = OrigColor;",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let inlDoneCount = 0;
+  let inlNewDoneCount = 0;
+  rewriteModule(lowered.value, {
+    statement(node) {
+      if (node.kind === "variable") {
+        for (const d of node.declarations) {
+          if (
+            d !== undefined &&
+            d.kind !== "object-binding" &&
+            d.kind !== "array-binding"
+          ) {
+            if (d.name.startsWith("$inlDone")) inlDoneCount++;
+            if (d.name.startsWith("$inlNewDone")) inlNewDoneCount++;
+          }
+        }
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    inlDoneCount >= 5,
+    "expected multiplyScalar, add, blend, multiplyScalar, and limit to inline into shade",
+  );
+  assert.ok(
+    inlNewDoneCount >= 1,
+    "expected new RT.Info() to inline into scalar slot",
+  );
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "0.2:0.35:0.55",
+    "0.4:0.7:1",
+    "true",
+    "7:0.7",
+    "0.1:0.2:0.30000000000000004",
+    "true",
+  ]);
+});
+
+test("outer ScalarObjectSlot preserves rollback on mutating-method bailout, self-alias, throwing getters, aliases, and prototype setters", () => {
+  const source = [
+    "function Vec(x, y) { this.x = x; this.y = y; this.z = x + y; }",
+    "Vec.prototype.add = function(a, b) { return new Vec(a.x + b.x, a.y + b.y); };",
+    "Vec.prototype.scale = function(a, k) { return new Vec(a.x * k, a.y * k); };",
+    "Vec.prototype.bump = function() { this.x = this.x + 1; this.y = this.y + 1; this.z = this.z + 1; };",
+    "Vec.prototype.copyPlus = function(other) { this.x = this.x + 10; this.y = other.x + 1; };",
+    // 1. Throwing getter in reassigned RHS must NOT corrupt existing scalar local
+    "function testThrowInReassign(v1, bad) {",
+    "  var cur = Vec.prototype.scale(v1, 2);",
+    "  try {",
+    "    cur = Vec.prototype.add(cur, bad);",
+    "  } catch (e) {",
+    "    return cur.x + ':' + cur.y + ':' + cur.z + ':' + e;",
+    "  }",
+    "  return 'no-throw';",
+    "}",
+    "var log = '';",
+    "var badObj = { y: 1, z: 1 };",
+    "Object.defineProperty(badObj, 'x', { get: function() { log = log + 'gx'; throw 'boom'; } });",
+    "print(testThrowInReassign(new Vec(1, 2), badObj) + ':' + log);",
+    // 2. Bailout midway through mutating method must NOT double-mutate `this.x`!
+    "function testMutateBailout(yVal) {",
+    "  var v = new Vec(5, yVal);",
+    "  v.bump();",
+    "  return v.x + ':' + v.y + ':' + v.z;",
+    "}",
+    "var yCalls = 0;",
+    "var weirdY = { valueOf: function() { yCalls = yCalls + 1; return 10; } };",
+    "print(testMutateBailout(10));",
+    "print(testMutateBailout(weirdY) + ':yc=' + yCalls);",
+    // 3. Self-aliased mutating method `v.copyPlus(v)` must observe updated `this.x` via `other.x`
+    "function testSelfAlias() {",
+    "  var v = new Vec(3, 0);",
+    "  v.copyPlus(v);",
+    "  return v.x + ':' + v.y;",
+    "}",
+    "print(testSelfAlias());",
+    // 4. Chained anonymous intermediates + strict left-to-right argument evaluation order
+    "var gKObj = null;",
+    "function testChainOrder(a, b) {",
+    "  var r = Vec.prototype.add(a, Vec.prototype.scale(b, gKObj.k));",
+    "  return r.x + ':' + r.y + ':' + r.z;",
+    "}",
+    "var order = '';",
+    "var aG = { y: 2, z: 3 };",
+    "Object.defineProperty(aG, 'x', { get: function() { order = order + 'ax'; return 1; } });",
+    "gKObj = {};",
+    "Object.defineProperty(gKObj, 'k', { get: function() { order = order + 'k,'; return 10; } });",
+    "print(testChainOrder(aG, new Vec(2, 3)) + ':' + order);",
+    // 5. Prototype setter installed BEFORE construction must be invoked; installed AFTER must not shadow own prop
+    "var setterHits = '';",
+    "function testSetterAfter() {",
+    "  var v = new Vec(1, 2);",
+    "  Object.defineProperty(Vec.prototype, 'x', { set: function(val) { setterHits = setterHits + val + ','; }, configurable: true });",
+    "  v.x = 99;",
+    "  return v.x;",
+    "}",
+    "print(testSetterAfter() + ':after=' + setterHits);",
+    "function testSetterBefore() {",
+    "  var v = new Vec(4, 5);",
+    "  return v.y;",
+    "}",
+    "print(testSetterBefore() + ':before=' + setterHits);",
+    "delete Vec.prototype.x;",
+    // 6. Escape/alias identity preserved across mutation and subsequent scalar reassignment
+    "function testAliasIdentity() {",
+    "  var c = new Vec(1, 2);",
+    "  var alias = c;",
+    "  c.x = 99;",
+    "  c = Vec.prototype.scale(c, 2);",
+    "  return alias.x + ':' + c.x + ':' + (alias === c);",
+    "}",
+    "print(testAliasIdentity());",
+  ].join("\n");
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "2:4:6:boom:gx",
+    "6:11:16",
+    "6:11:16:yc=2",
+    "13:14",
+    "21:32:53:k,ax",
+    "99:after=",
+    "5:before=4,",
+    "99:198:false",
+  ]);
+});
+
+test("outer ScalarObjectSlot respects explicit TypeScript type contracts and does not bypass contract projection", () => {
+  const source = [
+    "function Pt(x: any, y: any) { this.x = x; this.y = y; }",
+    "Pt.prototype.scale = function(a: any, k: any) { return new (Pt as any)(a.x * k, a.y * k); };",
+    "export function checked() {",
+    "  let p: { x: number; y: number } = new (Pt as any)(1, 2);",
+    "  p = Pt.prototype.scale(p, 3);",
+    "  return p.x + p.y;",
+    "}",
+  ].join("\n");
+  const parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerSourceTextModule(
+    eraseTypeSyntax(parsed.value, { typeExport: () => false }),
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+    true,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let contractProjections = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (
+        node.kind === "call" &&
+        node.callee.kind === "identifier" &&
+        node.callee.name === "projectPropertyContract"
+      ) {
+        contractProjections++;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    contractProjections >= 2,
+    "expected projectPropertyContract on both declaration and reassignment of typed local p",
+  );
 });

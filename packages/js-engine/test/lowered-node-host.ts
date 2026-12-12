@@ -370,6 +370,46 @@ function viewDirectEvalSite(value: unknown): unknown {
     : undefined;
 }
 
+const nativeSourceArgStack: (readonly unknown[])[] = [];
+
+function hostSourceArgumentCount(): number {
+  const top = nativeSourceArgStack[nativeSourceArgStack.length - 1];
+  return top === undefined ? 0 : top.length;
+}
+
+function hostSourceArgument(index: number): unknown {
+  const top = nativeSourceArgStack[nativeSourceArgStack.length - 1];
+  return top === undefined || index < 0 || index >= top.length
+    ? undefined
+    : top[index];
+}
+
+function hostCreateNativeSourceFunction(
+  implementation: unknown,
+  scriptInvoke: (...args: unknown[]) => unknown,
+  ...rest: unknown[]
+): unknown {
+  const wrappedInvoke = function (
+    callee: unknown,
+    receiver: unknown,
+    newTarget: unknown,
+    argumentsList: readonly unknown[] | undefined,
+    ...directArgs: unknown[]
+  ): unknown {
+    nativeSourceArgStack.push(
+      argumentsList !== undefined ? argumentsList : directArgs,
+    );
+    try {
+      return scriptInvoke(callee, receiver, newTarget, argumentsList);
+    } finally {
+      nativeSourceArgStack.pop();
+    }
+  };
+  return (
+    runtime.createNativeSourceFunction as (...args: unknown[]) => unknown
+  )(implementation, wrappedInvoke, ...rest);
+}
+
 /** Instantiate a lowered module's printed entry over this checkout's runtime. */
 export function instantiateLoweredModule(module: Module): Entry {
   const printed = printLoweredModule(module);
@@ -383,7 +423,15 @@ export function instantiateLoweredModule(module: Module): Entry {
       if (!(name in source)) continue;
       names.push(name);
       values.push(
-        name === "viewDirectEvalSite" ? viewDirectEvalSite : source[name],
+        name === "viewDirectEvalSite"
+          ? viewDirectEvalSite
+          : name === "sourceArgument"
+            ? hostSourceArgument
+            : name === "sourceArgumentCount"
+              ? hostSourceArgumentCount
+              : name === "createNativeSourceFunction"
+                ? hostCreateNativeSourceFunction
+                : source[name],
       );
     }
   }
