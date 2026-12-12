@@ -266,6 +266,8 @@ export function run(node26: boolean = true, expectedCwd: string = processCwd()):
   if (path !== p || p !== posix || w !== win32 || sep !== "/") return 1;
   if (p.win32 !== w || w.posix !== p || join !== p.join || normalize !== w.normalize) return 2;
   if (join("/a", "b", "../c/") !== "/a/c/" || resolve("foo", "bar") !== p.resolve() + "/foo/bar" || p.resolve() !== expectedCwd) return 3;
+  if (processCwd() !== expectedCwd || processCwd() !== expectedCwd) return 13;
+  if (resolve("a/b") !== expectedCwd + "/a/b" || p.relative("a/b", "c/d") !== "../../c/d") return 14;
   if (w.join("C:/one", "..", "two/") !== "C:\\\\two\\\\") return 4;
   if (w.relative("C:/ONE/a", "c:/one/b") !== "..\\\\b") return 5;
   if (w.parse("//server/share/a.txt").root !== "//server/share/") return 6;

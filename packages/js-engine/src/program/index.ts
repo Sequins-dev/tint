@@ -1900,7 +1900,7 @@ export function ${set}(error:${layout}, view:unknown):void { throw "UNBOUND_ERRO
     adapter(
       "NativeCodedError",
       "NativeCodedError",
-      'createNativeCodedErrorView(program.realm,program.hooks,"error",native.message,native.code,native.errno,false,value,program.object)',
+      'createNativeCodedErrorView(program.realm,program.hooks,"error",native.message,native.code,native.errno,false,value,program.object,native.syscall)',
     );
     adapter(
       "NativeCodedRangeError",

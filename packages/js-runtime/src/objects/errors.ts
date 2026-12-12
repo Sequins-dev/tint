@@ -936,6 +936,7 @@ export function createCodedRuntimeError(
   code: string,
   errno: number | undefined,
   codeFirst: boolean,
+  syscall?: string,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const object = createRuntimeError(realm, kind);
   if (codeFirst)
@@ -957,6 +958,13 @@ export function createCodedRuntimeError(
     );
   if (!codeFirst)
     createDataProperty<ScriptPropertyKey, unknown>(object, "code", code, hooks);
+  if (syscall !== undefined)
+    createDataProperty<ScriptPropertyKey, unknown>(
+      object,
+      "syscall",
+      syscall,
+      hooks,
+    );
   return object;
 }
 
@@ -970,6 +978,7 @@ export function createNativeCodedErrorView(
   codeFirst: boolean,
   native: unknown,
   global: OrdinaryObject<ScriptPropertyKey, unknown>,
+  syscall?: string,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const object = createCodedRuntimeError(
     realm,
@@ -979,6 +988,7 @@ export function createNativeCodedErrorView(
     code,
     errno,
     codeFirst,
+    syscall,
   );
   attachTypedErrorAccess(object, object, native, realm, hooks, global);
   return object;

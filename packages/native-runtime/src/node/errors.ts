@@ -4,6 +4,7 @@ export interface NativeCodedError {
   readonly message: string;
   readonly code: string;
   readonly errno?: number;
+  readonly syscall?: string;
 }
 export interface NativeCodedRangeError {
   readonly message: string;
@@ -26,9 +27,16 @@ export function codedError(
   message: string,
   code: string,
   errno?: number,
+  syscall?: string,
 ): NativeCodedError {
-  if (errno === undefined) return { message, code };
-  return { message, code, errno };
+  if (errno === undefined) {
+    return syscall === undefined
+      ? { message, code }
+      : { message, code, syscall };
+  }
+  return syscall === undefined
+    ? { message, code, errno }
+    : { message, code, errno, syscall };
 }
 
 export function codedRangeError(
