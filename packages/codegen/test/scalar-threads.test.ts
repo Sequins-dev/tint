@@ -6,8 +6,12 @@ import {
   type ModuleIR,
 } from "@tint/ir/scalar";
 import { darwinHostABI } from "@tint/platform/darwin/host-abi";
-import { linuxHostABI } from "@tint/platform/linux/host-abi";
+import {
+  linuxHostABI,
+  linuxX86_64HostFacts,
+} from "@tint/platform/linux/host-abi";
 import { emitModule } from "../src/aarch64/scalar/index.ts";
+import { emitModule as emitX64Module } from "../src/x86_64/scalar/index.ts";
 function bound(operation: HostOperation, count: number): ModuleIR {
   const input: ModuleIR = {
     functions: [
@@ -66,4 +70,41 @@ test("glibc thread leaves use pthread and futex(2) through syscall", () => {
       symbols,
     );
   }
+});
+test("Linux thread-start wraps pthread_create with rt_sigprocmask syscalls on aarch64 and x86-64", () => {
+  const ir = bound("thread-start", 2);
+  const armLinux = emitModule(ir, { hostABI: linuxHostABI() });
+  assert.ok(armLinux.ok, JSON.stringify(armLinux));
+  const armWords = new Uint32Array(
+    armLinux.value.code.buffer,
+    armLinux.value.code.byteOffset,
+    armLinux.value.code.byteLength / 4,
+  );
+  const armSvcCount = Array.from(armWords).filter(
+    (w) => w === 0xd4000001,
+  ).length;
+  assert.equal(armSvcCount, 2);
+
+  const armDarwin = emitModule(ir, { hostABI: darwinHostABI() });
+  assert.ok(armDarwin.ok, JSON.stringify(armDarwin));
+  const darwinWords = new Uint32Array(
+    armDarwin.value.code.buffer,
+    armDarwin.value.code.byteOffset,
+    armDarwin.value.code.byteLength / 4,
+  );
+  const darwinSvcCount = Array.from(darwinWords).filter(
+    (w) => w === 0xd4000001,
+  ).length;
+  assert.equal(darwinSvcCount, 0);
+
+  const x64Linux = emitX64Module(ir, linuxX86_64HostFacts());
+  assert.ok(x64Linux.ok, JSON.stringify(x64Linux));
+  assert.deepEqual([...new Set(x64Linux.value.imports)], ["pthread_create"]);
+  // 0f 05 = syscall; expect two rt_sigprocmask calls around pthread_create.
+  const code = x64Linux.value.code;
+  let syscallCount = 0;
+  for (let i = 0; i + 1 < code.length; i++) {
+    if (code[i] === 0x0f && code[i + 1] === 0x05) syscallCount++;
+  }
+  assert.ok(syscallCount >= 2, `expected >= 2 syscalls, got ${syscallCount}`);
 });
