@@ -27,8 +27,8 @@ import {
   cipherSetTag,
   createSignatureState,
   writeSignatureState,
-  finishSignState,
-  finishVerifyState,
+  finishSignStateEx,
+  finishVerifyStateEx,
   destroySignatureState,
   randomBytes as random,
   randomBytesAsync,
@@ -44,7 +44,37 @@ import {
   deriveHkdfAsync,
   supportedHashes,
   supportedCiphers,
+  adoptPKeyHost,
+  attachPKeyOwner,
+  importPrivateKeyPemHost,
+  importPublicKeyPemHost,
+  importPrivateKeyDerHost,
+  importPublicKeyDerHost,
+  derivePublicKeyHost,
+  importRsaJwkHost,
+  importEcJwkHost,
+  importOkpJwkHost,
+  pkeyInfoJson,
+  pkeyEqualsHost,
+  exportPublicKeyHost,
+  exportPrivateKeyHost,
+  exportJwkJsonHost,
+  generateKeyPairSyncHost,
+  generateKeyPairAsyncHost,
+  oneShotSignHost,
+  oneShotVerifyHost,
+  publicEncryptHost,
+  privateDecryptHost,
+  diffieHellmanHost,
+  createEcdhHost,
+  ecdhGenerateKeysHost,
+  ecdhGetPublicKeyHost,
+  ecdhGetPrivateKeyHost,
+  ecdhSetPrivateKeyHost,
+  ecdhComputeSecretHost,
   type CipherLifetime,
+  type PKeyLifetime,
+  type EcdhLifetime,
 } from "./crypto-stream-host.ts";
 import type { DigestLifetime } from "./crypto.ts";
 
@@ -696,8 +726,12 @@ export class Hash extends DigestStream {
 }
 
 export class Hmac extends DigestStream {
-  constructor(algorithm: string, key: Bytes, options?: HashOptions) {
-    super(algorithm, key, options);
+  constructor(
+    algorithm: string,
+    key: Bytes | KeyObject,
+    options?: HashOptions,
+  ) {
+    super(algorithm, unwrapSecretKey(key, "key"), options);
   }
 }
 
@@ -707,7 +741,7 @@ export function createHash(algorithm: string, options?: HashOptions): Hash {
 
 export function createHmac(
   algorithm: string,
-  key: Bytes,
+  key: Bytes | KeyObject,
   options?: HashOptions,
 ): Hmac {
   return new Hmac(algorithm, key, options);
@@ -752,12 +786,13 @@ class CipherStream extends LazyTransform {
   #decoder: StringDecoder | undefined = undefined;
   constructor(
     algorithm: string,
-    key: Bytes,
+    key: Bytes | KeyObject,
     iv: Bytes | null,
     encrypt: boolean,
     options?: CipherOptions,
   ) {
     super(options);
+    const resolvedKey = unwrapSecretKey(key, "key");
     const name = algorithmName(algorithm);
     const mode = name.toLowerCase();
     const gcm = mode.endsWith("-gcm");
@@ -790,7 +825,7 @@ class CipherStream extends LazyTransform {
     }
     this.#state = createCipherState(
       name,
-      key,
+      resolvedKey,
       options?.encoding,
       iv,
       encrypt,
@@ -938,7 +973,7 @@ class CipherStream extends LazyTransform {
 export class Cipheriv extends CipherStream {
   constructor(
     algorithm: string,
-    key: Bytes,
+    key: Bytes | KeyObject,
     iv: Bytes | null,
     options?: CipherOptions,
   ) {
@@ -949,7 +984,7 @@ export class Cipheriv extends CipherStream {
 export class Decipheriv extends CipherStream {
   constructor(
     algorithm: string,
-    key: Bytes,
+    key: Bytes | KeyObject,
     iv: Bytes | null,
     options?: CipherOptions,
   ) {
@@ -959,7 +994,7 @@ export class Decipheriv extends CipherStream {
 
 export function createCipheriv(
   algorithm: string,
-  key: Bytes,
+  key: Bytes | KeyObject,
   iv: Bytes | null,
   options?: CipherOptions,
 ): Cipheriv {
@@ -968,55 +1003,163 @@ export function createCipheriv(
 
 export function createDecipheriv(
   algorithm: string,
-  key: Bytes,
+  key: Bytes | KeyObject,
   iv: Bytes | null,
   options?: CipherOptions,
 ): Decipheriv {
   return new Decipheriv(algorithm, key, iv, options);
 }
 
-type Key =
-  | Bytes
-  | {
-      key: Bytes;
-      passphrase?: string;
-      padding?: number;
-      saltLength?: number;
-      dsaEncoding?: string;
-    };
+export interface KeyInputObject {
+  readonly key: Bytes | KeyObject | Record<string, unknown>;
+  readonly format?: "pem" | "der" | "jwk";
+  readonly type?: "pkcs1" | "spki" | "pkcs8" | "sec1";
+  readonly passphrase?: Bytes;
+  readonly encoding?: string;
+  readonly padding?: number;
+  readonly saltLength?: number;
+  readonly dsaEncoding?: "der" | "ieee-p1363";
+  readonly oaepHash?: string;
+  readonly oaepLabel?: Bytes;
+}
 
-function unwrapKey(value: Key): Bytes {
+type Key = Bytes | KeyObject | KeyInputObject;
+
+interface ResolvedKey {
+  readonly pkeyState: PKeyLifetime | undefined;
+  readonly keyValue: unknown;
+  readonly passphrase: Bytes | undefined;
+  readonly padding: number | undefined;
+  readonly saltLength: number | undefined;
+  readonly dsaEncoding: string | undefined;
+  readonly oaepHash: string | undefined;
+  readonly oaepLabel: Bytes | undefined;
+}
+
+function resolveKeyInput(value: Key, isPrivate: boolean): ResolvedKey {
+  if (value instanceof KeyObject) {
+    if (isPrivate) {
+      if (!(value instanceof PrivateKeyObject))
+        throw cryptoCodedError(
+          new TypeError(
+            "Invalid key object type " + value.type + ", expected private.",
+          ),
+          "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+        );
+      return {
+        pkeyState: value._pkeyState(),
+        keyValue: undefined,
+        passphrase: undefined,
+        padding: undefined,
+        saltLength: undefined,
+        dsaEncoding: undefined,
+        oaepHash: undefined,
+        oaepLabel: undefined,
+      };
+    }
+    if (!(value instanceof AsymmetricKeyObject))
+      throw cryptoCodedError(
+        new TypeError(
+          "Invalid key object type " +
+            value.type +
+            ", expected public or private.",
+        ),
+        "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+      );
+    return {
+      pkeyState: value._pkeyState(),
+      keyValue: undefined,
+      passphrase: undefined,
+      padding: undefined,
+      saltLength: undefined,
+      dsaEncoding: undefined,
+      oaepHash: undefined,
+      oaepLabel: undefined,
+    };
+  }
   const isSettings =
-    typeof value === "object" && value !== null && "key" in value;
-  const key: Bytes = isSettings ? value.key : value;
+    typeof value === "object" &&
+    value !== null &&
+    !ArrayBuffer.isView(value) &&
+    !(value instanceof ArrayBuffer) &&
+    "key" in value;
+  if (!isSettings) {
+    return {
+      pkeyState: undefined,
+      keyValue: value,
+      passphrase: undefined,
+      padding: undefined,
+      saltLength: undefined,
+      dsaEncoding: undefined,
+      oaepHash: undefined,
+      oaepLabel: undefined,
+    };
+  }
+  const opts = value;
   if (
-    isSettings &&
-    (value.passphrase !== undefined ||
-      value.padding !== undefined ||
-      value.saltLength !== undefined ||
-      (value.dsaEncoding !== undefined && value.dsaEncoding !== "der"))
+    opts.dsaEncoding !== undefined &&
+    opts.dsaEncoding !== "der" &&
+    opts.dsaEncoding !== "ieee-p1363"
   )
     throw cryptoCodedError(
-      new Error("Unsupported PEM key options"),
-      "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+      new TypeError(
+        "The value of 'dsaEncoding' is invalid. Received '" +
+          String(opts.dsaEncoding) +
+          "'",
+      ),
+      "ERR_INVALID_ARG_VALUE",
     );
-  const encrypted =
-    typeof key === "string"
-      ? key.includes("ENCRYPTED")
-      : bytes(key).toString().includes("ENCRYPTED");
-  if (encrypted)
-    throw cryptoCodedError(
-      new Error("Unsupported PEM key options"),
-      "ERR_CRYPTO_UNSUPPORTED_OPERATION",
-    );
-  return key;
+  const inner = opts.key;
+  if (inner instanceof KeyObject) {
+    const base = resolveKeyInput(inner, isPrivate);
+    return {
+      ...base,
+      padding: opts.padding,
+      saltLength: opts.saltLength,
+      dsaEncoding: opts.dsaEncoding,
+      oaepHash: opts.oaepHash,
+      oaepLabel: opts.oaepLabel,
+    };
+  }
+  if (opts.format === "der" || opts.format === "jwk") {
+    const imported = isPrivate ? createPrivateKey(opts) : createPublicKey(opts);
+    if (!(imported instanceof AsymmetricKeyObject))
+      throw invalidState("importKey");
+    return {
+      pkeyState: imported._pkeyState(),
+      keyValue: undefined,
+      passphrase: undefined,
+      padding: opts.padding,
+      saltLength: opts.saltLength,
+      dsaEncoding: opts.dsaEncoding,
+      oaepHash: opts.oaepHash,
+      oaepLabel: opts.oaepLabel,
+    };
+  }
+  const rawKey =
+    typeof inner === "string" && opts.encoding !== undefined
+      ? Buffer.from(inner, opts.encoding)
+      : inner;
+  return {
+    pkeyState: undefined,
+    keyValue: rawKey,
+    passphrase: opts.passphrase,
+    padding: opts.padding,
+    saltLength: opts.saltLength,
+    dsaEncoding: opts.dsaEncoding,
+    oaepHash: opts.oaepHash,
+    oaepLabel: opts.oaepLabel,
+  };
 }
 
 class SignatureStream extends LazyWritable {
   readonly #state: DigestLifetime;
+  readonly #algorithm: string;
   constructor(algorithm: string, options?: WritableOptions) {
     super(options, false);
-    this.#state = createSignatureState(algorithmName(algorithm), this);
+    const name = algorithmName(algorithm);
+    this.#algorithm = name;
+    this.#state = createSignatureState(name, this);
   }
   update(data: Input, encoding?: string): SignatureStream {
     writeSignatureState(this.#state, data, encoding);
@@ -1024,6 +1167,9 @@ class SignatureStream extends LazyWritable {
   }
   _signatureState(): DigestLifetime {
     return this.#state;
+  }
+  _signatureAlgorithm(): string {
+    return this.#algorithm;
   }
   override _write(
     chunk: unknown,
@@ -1050,19 +1196,37 @@ class SignatureStream extends LazyWritable {
 
 export class Sign extends SignatureStream {
   sign(privateKey: Key, encoding?: string): Buffer | string {
+    const resolved = resolveKeyInput(privateKey, true);
     return asBufferOrString(
-      finishSignState(this._signatureState(), unwrapKey(privateKey), encoding),
+      finishSignStateEx(
+        this._signatureState(),
+        this._signatureAlgorithm(),
+        resolved.pkeyState,
+        resolved.keyValue,
+        resolved.passphrase,
+        resolved.padding,
+        resolved.saltLength,
+        resolved.dsaEncoding,
+        encoding,
+      ),
     );
   }
 }
 
 export class Verify extends SignatureStream {
   verify(publicKey: Key, signature: Input, encoding?: string): boolean {
-    return finishVerifyState(
+    const resolved = resolveKeyInput(publicKey, false);
+    return finishVerifyStateEx(
       this._signatureState(),
-      unwrapKey(publicKey),
+      this._signatureAlgorithm(),
+      resolved.pkeyState,
+      resolved.keyValue,
+      resolved.passphrase,
       signature,
       encoding,
+      resolved.padding,
+      resolved.saltLength,
+      resolved.dsaEncoding,
     );
   }
 }
@@ -1643,6 +1807,1067 @@ export const constants: Readonly<Record<string, number | string>> =
     defaultCipherList: defaultCipherListValue,
   });
 
+// ---------------------------------------------------------------------------
+// P1: KeyObject, SecretKeyObject, PublicKeyObject, PrivateKeyObject
+// ---------------------------------------------------------------------------
+
+const keyObjectSentinel = Symbol("KeyObject");
+
+export interface KeyExportOptions {
+  readonly format?: "pem" | "der" | "jwk" | "buffer";
+  readonly type?: "pkcs1" | "spki" | "pkcs8" | "sec1";
+  readonly cipher?: string;
+  readonly passphrase?: Bytes;
+}
+
+export interface AsymmetricKeyDetails {
+  readonly modulusLength?: number;
+  readonly publicExponent?: bigint;
+  readonly hashAlgorithm?: string;
+  readonly mgf1HashAlgorithm?: string;
+  readonly saltLength?: number;
+  readonly namedCurve?: string;
+}
+
+export interface JsonWebKey {
+  readonly kty?: string;
+  readonly crv?: string;
+  readonly x?: string;
+  readonly y?: string;
+  readonly d?: string;
+  readonly n?: string;
+  readonly e?: string;
+  readonly p?: string;
+  readonly q?: string;
+  readonly dp?: string;
+  readonly dq?: string;
+  readonly qi?: string;
+  readonly k?: string;
+  readonly [key: string]: unknown;
+}
+
+function jwkStringProp(obj: object, key: string): string | undefined {
+  const val: unknown = Reflect.get(obj, key);
+  return typeof val === "string" ? val : undefined;
+}
+
+interface MutableAsymmetricKeyDetails {
+  modulusLength?: number;
+  publicExponent?: bigint;
+  hashAlgorithm?: string;
+  mgf1HashAlgorithm?: string;
+  saltLength?: number;
+  namedCurve?: string;
+}
+
+function parsePKeyDetails(json: string): {
+  readonly type: string | undefined;
+  readonly details: AsymmetricKeyDetails;
+} {
+  const parsed: unknown = JSON.parse(json);
+  if (typeof parsed !== "object" || parsed === null)
+    return { type: undefined, details: {} };
+  const keyType = jwkStringProp(parsed, "type");
+  const details: MutableAsymmetricKeyDetails = {};
+  const modLen: unknown = Reflect.get(parsed, "modulusLength");
+  if (typeof modLen === "number") details.modulusLength = modLen;
+  const expHex = jwkStringProp(parsed, "publicExponentHex");
+  if (expHex !== undefined && expHex.length > 0)
+    details.publicExponent = BigInt("0x" + expHex);
+  const hashAlg = jwkStringProp(parsed, "hashAlgorithm");
+  if (hashAlg !== undefined) details.hashAlgorithm = hashAlg;
+  const mgf1Alg = jwkStringProp(parsed, "mgf1HashAlgorithm");
+  if (mgf1Alg !== undefined) details.mgf1HashAlgorithm = mgf1Alg;
+  const saltLen: unknown = Reflect.get(parsed, "saltLength");
+  if (typeof saltLen === "number") details.saltLength = saltLen;
+  const namedCurve = jwkStringProp(parsed, "namedCurve");
+  if (namedCurve !== undefined) details.namedCurve = namedCurve;
+  return { type: keyType, details };
+}
+
+function parseExportedJwk(json: string): JsonWebKey {
+  const parsed: unknown = JSON.parse(json);
+  if (typeof parsed !== "object" || parsed === null)
+    throw new Error("Invalid native JWK result");
+  const out: {
+    kty?: string;
+    crv?: string;
+    x?: string;
+    y?: string;
+    d?: string;
+    n?: string;
+    e?: string;
+    p?: string;
+    q?: string;
+    dp?: string;
+    dq?: string;
+    qi?: string;
+    k?: string;
+  } = {};
+  const kty = jwkStringProp(parsed, "kty");
+  if (kty !== undefined) out.kty = kty;
+  const crv = jwkStringProp(parsed, "crv");
+  if (crv !== undefined) out.crv = crv;
+  const x = jwkStringProp(parsed, "x");
+  if (x !== undefined) out.x = x;
+  const y = jwkStringProp(parsed, "y");
+  if (y !== undefined) out.y = y;
+  const d = jwkStringProp(parsed, "d");
+  if (d !== undefined) out.d = d;
+  const n = jwkStringProp(parsed, "n");
+  if (n !== undefined) out.n = n;
+  const e = jwkStringProp(parsed, "e");
+  if (e !== undefined) out.e = e;
+  const p = jwkStringProp(parsed, "p");
+  if (p !== undefined) out.p = p;
+  const q = jwkStringProp(parsed, "q");
+  if (q !== undefined) out.q = q;
+  const dp = jwkStringProp(parsed, "dp");
+  if (dp !== undefined) out.dp = dp;
+  const dq = jwkStringProp(parsed, "dq");
+  if (dq !== undefined) out.dq = dq;
+  const qi = jwkStringProp(parsed, "qi");
+  if (qi !== undefined) out.qi = qi;
+  const k = jwkStringProp(parsed, "k");
+  if (k !== undefined) out.k = k;
+  return out;
+}
+
+export class KeyObject {
+  readonly #kind: "secret" | "public" | "private";
+  constructor(sentinel: unknown, kind?: "secret" | "public" | "private") {
+    if (sentinel !== keyObjectSentinel || kind === undefined)
+      throw cryptoCodedError(
+        new TypeError(
+          "The argument 'type' is invalid. Received " +
+            describeReceived(sentinel),
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    this.#kind = kind;
+  }
+  get type(): "secret" | "public" | "private" {
+    return this.#kind;
+  }
+  get symmetricKeySize(): number | undefined {
+    return undefined;
+  }
+  get asymmetricKeyType(): string | undefined {
+    return undefined;
+  }
+  get asymmetricKeyDetails(): AsymmetricKeyDetails | undefined {
+    return undefined;
+  }
+  export(_options?: KeyExportOptions): Buffer | string | JsonWebKey {
+    throw invalidState("export");
+  }
+  equals(_otherKeyObject: KeyObject): boolean {
+    throw invalidState("equals");
+  }
+}
+
+class SecretKeyObject extends KeyObject {
+  readonly #key: Buffer;
+  constructor(sentinel: unknown, keyBytes: Buffer) {
+    super(sentinel, "secret");
+    this.#key = keyBytes;
+  }
+  _secretBytes(): Buffer {
+    return this.#key;
+  }
+  override get symmetricKeySize(): number {
+    return this.#key.byteLength;
+  }
+  override export(options?: KeyExportOptions): Buffer | JsonWebKey {
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" || Array.isArray(options))
+        throw invalidArg("options", "of type object", options);
+      if (options.format === "jwk") {
+        return {
+          kty: "oct",
+          k: this.#key.toString("base64url"),
+        };
+      }
+      if (options.format !== undefined && options.format !== "buffer")
+        throw cryptoCodedError(
+          new TypeError(
+            "The argument 'options.format' is invalid. Received '" +
+              String(options.format) +
+              "'",
+          ),
+          "ERR_INVALID_ARG_VALUE",
+        );
+    }
+    return Buffer.from(this.#key);
+  }
+  override equals(otherKeyObject: KeyObject): boolean {
+    if (!(otherKeyObject instanceof KeyObject))
+      throw invalidArg(
+        "otherKeyObject",
+        "an instance of KeyObject",
+        otherKeyObject,
+      );
+    if (!(otherKeyObject instanceof SecretKeyObject)) return false;
+    const otherBytes = otherKeyObject._secretBytes();
+    if (this.#key.byteLength !== otherBytes.byteLength) return false;
+    if (this.#key.byteLength === 0) return true;
+    return timingSafeEqualHost(this.#key, otherBytes);
+  }
+}
+
+class AsymmetricKeyObject extends KeyObject {
+  readonly #state: PKeyLifetime;
+  #cachedInfo:
+    | {
+        readonly type: string | undefined;
+        readonly details: AsymmetricKeyDetails;
+      }
+    | undefined = undefined;
+  constructor(
+    sentinel: unknown,
+    kind: "public" | "private",
+    state: PKeyLifetime,
+  ) {
+    super(sentinel, kind);
+    this.#state = state;
+    attachPKeyOwner(state, this);
+  }
+  _pkeyState(): PKeyLifetime {
+    return this.#state;
+  }
+  #info(): {
+    readonly type: string | undefined;
+    readonly details: AsymmetricKeyDetails;
+  } {
+    let info = this.#cachedInfo;
+    if (info === undefined) {
+      info = parsePKeyDetails(pkeyInfoJson(this.#state));
+      this.#cachedInfo = info;
+    }
+    return info;
+  }
+  override get asymmetricKeyType(): string | undefined {
+    return this.#info().type;
+  }
+  override get asymmetricKeyDetails(): AsymmetricKeyDetails {
+    return { ...this.#info().details };
+  }
+  override equals(otherKeyObject: KeyObject): boolean {
+    if (!(otherKeyObject instanceof KeyObject))
+      throw invalidArg(
+        "otherKeyObject",
+        "an instance of KeyObject",
+        otherKeyObject,
+      );
+    if (otherKeyObject.type !== this.type) return false;
+    if (!(otherKeyObject instanceof AsymmetricKeyObject)) return false;
+    return pkeyEqualsHost(this.#state, otherKeyObject._pkeyState());
+  }
+}
+
+class PublicKeyObject extends AsymmetricKeyObject {
+  constructor(sentinel: unknown, state: PKeyLifetime) {
+    super(sentinel, "public", state);
+  }
+  override export(options?: KeyExportOptions): Buffer | string | JsonWebKey {
+    if (
+      options === undefined ||
+      options === null ||
+      typeof options !== "object" ||
+      Array.isArray(options)
+    )
+      throw invalidArg("options", "of type object", options);
+    const format = options.format ?? "pem";
+    if (format === "jwk") {
+      return parseExportedJwk(exportJwkJsonHost(this._pkeyState(), false));
+    }
+    if (format !== "pem" && format !== "der")
+      throw cryptoCodedError(
+        new TypeError(
+          "The argument 'options.format' is invalid. Received '" +
+            String(format) +
+            "'",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    const keyType = options.type;
+    if (keyType !== "spki" && keyType !== "pkcs1")
+      throw cryptoCodedError(
+        new TypeError(
+          "The argument 'options.type' is invalid. Received " +
+            describeReceived(keyType),
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    return asBufferOrString(
+      exportPublicKeyHost(this._pkeyState(), format, keyType),
+    );
+  }
+}
+
+class PrivateKeyObject extends AsymmetricKeyObject {
+  constructor(sentinel: unknown, state: PKeyLifetime) {
+    super(sentinel, "private", state);
+  }
+  override export(options?: KeyExportOptions): Buffer | string | JsonWebKey {
+    if (
+      options === undefined ||
+      options === null ||
+      typeof options !== "object" ||
+      Array.isArray(options)
+    )
+      throw invalidArg("options", "of type object", options);
+    const format = options.format ?? "pem";
+    if (format === "jwk") {
+      return parseExportedJwk(exportJwkJsonHost(this._pkeyState(), true));
+    }
+    if (format !== "pem" && format !== "der")
+      throw cryptoCodedError(
+        new TypeError(
+          "The argument 'options.format' is invalid. Received '" +
+            String(format) +
+            "'",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    const keyType = options.type;
+    if (keyType !== "pkcs8" && keyType !== "pkcs1" && keyType !== "sec1")
+      throw cryptoCodedError(
+        new TypeError(
+          "The argument 'options.type' is invalid. Received " +
+            describeReceived(keyType),
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    const cipher = options.cipher;
+    const passphrase = options.passphrase;
+    if (cipher !== undefined && passphrase === undefined)
+      throw cryptoCodedError(
+        new TypeError("The argument 'options.passphrase' must be specified"),
+        "ERR_MISSING_OPTION",
+      );
+    if (passphrase !== undefined && cipher === undefined)
+      throw cryptoCodedError(
+        new TypeError("The argument 'options.cipher' must be specified"),
+        "ERR_MISSING_OPTION",
+      );
+    return asBufferOrString(
+      exportPrivateKeyHost(
+        this._pkeyState(),
+        format,
+        keyType,
+        cipher,
+        passphrase,
+      ),
+    );
+  }
+}
+
+function unwrapSecretKey(key: Bytes | KeyObject, _argName: string): Bytes {
+  if (key instanceof KeyObject) {
+    if (key instanceof SecretKeyObject) return key._secretBytes();
+    throw cryptoCodedError(
+      new TypeError(
+        "Invalid key object type " + key.type + ", expected secret.",
+      ),
+      "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+    );
+  }
+  return key;
+}
+
+export function createSecretKey(key: Bytes, encoding?: string): KeyObject {
+  let raw: Buffer;
+  if (typeof key === "string") {
+    const enc = encoding ?? "utf8";
+    if (bufferEncoding(enc) === undefined)
+      throw cryptoCodedError(
+        new TypeError("Unknown encoding: " + enc),
+        "ERR_UNKNOWN_ENCODING",
+      );
+    raw = Buffer.from(key, enc);
+  } else if (ArrayBuffer.isView(key)) {
+    raw = Buffer.from(
+      new Uint8Array(key.buffer, key.byteOffset, key.byteLength),
+    );
+  } else if (key instanceof ArrayBuffer) {
+    raw = Buffer.from(new Uint8Array(key));
+  } else {
+    throw invalidArg(
+      "key",
+      "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
+      key,
+    );
+  }
+  return new SecretKeyObject(keyObjectSentinel, raw);
+}
+
+// ---------------------------------------------------------------------------
+// P2: createPublicKey, createPrivateKey, generateKeyPair(Sync),
+// one-shot sign/verify, publicEncrypt/privateDecrypt, ECDH, diffieHellman
+// ---------------------------------------------------------------------------
+
+function importJwkToPKey(jwk: object, isPrivate: boolean): PKeyLifetime {
+  const kty = jwkStringProp(jwk, "kty");
+  if (kty === "RSA") {
+    const n = jwkStringProp(jwk, "n");
+    const e = jwkStringProp(jwk, "e");
+    if (n === undefined || e === undefined)
+      throw cryptoCodedError(
+        new TypeError("Invalid RSA JWK: missing n or e"),
+        "ERR_CRYPTO_INVALID_JWK",
+      );
+    const d = jwkStringProp(jwk, "d");
+    if (isPrivate && d === undefined)
+      throw cryptoCodedError(
+        new TypeError("Invalid RSA private JWK: missing d"),
+        "ERR_CRYPTO_INVALID_JWK",
+      );
+    return importRsaJwkHost(
+      isPrivate,
+      n,
+      e,
+      isPrivate ? d : undefined,
+      isPrivate ? jwkStringProp(jwk, "p") : undefined,
+      isPrivate ? jwkStringProp(jwk, "q") : undefined,
+      isPrivate ? jwkStringProp(jwk, "dp") : undefined,
+      isPrivate ? jwkStringProp(jwk, "dq") : undefined,
+      isPrivate ? jwkStringProp(jwk, "qi") : undefined,
+      undefined,
+    );
+  }
+  if (kty === "EC") {
+    const crv = jwkStringProp(jwk, "crv");
+    const x = jwkStringProp(jwk, "x");
+    const y = jwkStringProp(jwk, "y");
+    if (crv === undefined || x === undefined || y === undefined)
+      throw cryptoCodedError(
+        new TypeError("Invalid EC JWK: missing crv, x, or y"),
+        "ERR_CRYPTO_INVALID_JWK",
+      );
+    const d = jwkStringProp(jwk, "d");
+    if (isPrivate && d === undefined)
+      throw cryptoCodedError(
+        new TypeError("Invalid EC private JWK: missing d"),
+        "ERR_CRYPTO_INVALID_JWK",
+      );
+    return importEcJwkHost(crv, x, y, isPrivate ? d : undefined, undefined);
+  }
+  if (kty === "OKP") {
+    const crv = jwkStringProp(jwk, "crv");
+    if (crv === undefined)
+      throw cryptoCodedError(
+        new TypeError("Invalid OKP JWK: missing crv"),
+        "ERR_CRYPTO_INVALID_JWK",
+      );
+    const raw = isPrivate ? jwkStringProp(jwk, "d") : jwkStringProp(jwk, "x");
+    if (raw === undefined)
+      throw cryptoCodedError(
+        new TypeError(
+          isPrivate
+            ? "Invalid OKP private JWK: missing d"
+            : "Invalid OKP public JWK: missing x",
+        ),
+        "ERR_CRYPTO_INVALID_JWK",
+      );
+    return importOkpJwkHost(crv, isPrivate, raw, undefined);
+  }
+  throw cryptoCodedError(
+    new TypeError("Unsupported JWK kty: " + String(kty)),
+    "ERR_CRYPTO_INVALID_JWK",
+  );
+}
+
+export function createPublicKey(key: Key): KeyObject {
+  if (key instanceof KeyObject) {
+    if (key instanceof PrivateKeyObject) {
+      const derived = derivePublicKeyHost(key._pkeyState(), undefined);
+      return new PublicKeyObject(keyObjectSentinel, derived);
+    }
+    throw cryptoCodedError(
+      new TypeError(
+        "Invalid key object type " + key.type + ", expected private.",
+      ),
+      "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+    );
+  }
+  if (
+    typeof key === "object" &&
+    key !== null &&
+    !ArrayBuffer.isView(key) &&
+    !(key instanceof ArrayBuffer)
+  ) {
+    const format = key.format ?? "pem";
+    if (format === "jwk") {
+      const jwk = key.key;
+      if (typeof jwk !== "object" || jwk === null)
+        throw invalidArg("key.key", "of type object", jwk);
+      const state = importJwkToPKey(jwk, false);
+      return new PublicKeyObject(keyObjectSentinel, state);
+    }
+    if (format === "der") {
+      const keyType = key.type;
+      if (keyType !== "spki" && keyType !== "pkcs1")
+        throw cryptoCodedError(
+          new TypeError(
+            "The argument 'key.type' is invalid. Received " +
+              describeReceived(keyType),
+          ),
+          "ERR_INVALID_ARG_VALUE",
+        );
+      const state = importPublicKeyDerHost(key.key, keyType, undefined);
+      return new PublicKeyObject(keyObjectSentinel, state);
+    }
+    if (format !== "pem")
+      throw cryptoCodedError(
+        new TypeError(
+          "The argument 'key.format' is invalid. Received '" +
+            String(format) +
+            "'",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    const rawKey =
+      typeof key.key === "string" && key.encoding !== undefined
+        ? Buffer.from(key.key, key.encoding)
+        : key.key;
+    const state = importPublicKeyPemHost(rawKey, key.passphrase, undefined);
+    return new PublicKeyObject(keyObjectSentinel, state);
+  }
+  const state = importPublicKeyPemHost(key, undefined, undefined);
+  return new PublicKeyObject(keyObjectSentinel, state);
+}
+
+export function createPrivateKey(key: Key): KeyObject {
+  if (key instanceof KeyObject) {
+    throw invalidArg(
+      "key",
+      "of type string or an instance of Buffer, TypedArray, DataView, or Object",
+      key,
+    );
+  }
+  if (
+    typeof key === "object" &&
+    key !== null &&
+    !ArrayBuffer.isView(key) &&
+    !(key instanceof ArrayBuffer)
+  ) {
+    const format = key.format ?? "pem";
+    if (format === "jwk") {
+      const jwk = key.key;
+      if (typeof jwk !== "object" || jwk === null)
+        throw invalidArg("key.key", "of type object", jwk);
+      const state = importJwkToPKey(jwk, true);
+      return new PrivateKeyObject(keyObjectSentinel, state);
+    }
+    if (format === "der") {
+      const keyType = key.type;
+      if (keyType !== "pkcs8" && keyType !== "pkcs1" && keyType !== "sec1")
+        throw cryptoCodedError(
+          new TypeError(
+            "The argument 'key.type' is invalid. Received " +
+              describeReceived(keyType),
+          ),
+          "ERR_INVALID_ARG_VALUE",
+        );
+      const state = importPrivateKeyDerHost(
+        key.key,
+        keyType,
+        key.passphrase,
+        undefined,
+      );
+      return new PrivateKeyObject(keyObjectSentinel, state);
+    }
+    if (format !== "pem")
+      throw cryptoCodedError(
+        new TypeError(
+          "The argument 'key.format' is invalid. Received '" +
+            String(format) +
+            "'",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    const rawKey =
+      typeof key.key === "string" && key.encoding !== undefined
+        ? Buffer.from(key.key, key.encoding)
+        : key.key;
+    const state = importPrivateKeyPemHost(rawKey, key.passphrase, undefined);
+    return new PrivateKeyObject(keyObjectSentinel, state);
+  }
+  const state = importPrivateKeyPemHost(key, undefined, undefined);
+  return new PrivateKeyObject(keyObjectSentinel, state);
+}
+
+export interface KeyPairOptions {
+  readonly modulusLength?: number;
+  readonly publicExponent?: number;
+  readonly hashAlgorithm?: string;
+  readonly mgf1HashAlgorithm?: string;
+  readonly saltLength?: number;
+  readonly namedCurve?: string;
+  readonly paramEncoding?: "named" | "explicit";
+  readonly publicKeyEncoding?: KeyExportOptions;
+  readonly privateKeyEncoding?: KeyExportOptions;
+}
+
+interface ParsedKeyPairParams {
+  readonly type: string;
+  readonly modulusLength: number;
+  readonly publicExponent: number;
+  readonly namedCurve: string;
+  readonly paramEncoding: string;
+  readonly hashAlgorithm: string;
+  readonly mgf1HashAlgorithm: string;
+  readonly saltLength: number;
+  readonly publicKeyEncoding: KeyExportOptions | undefined;
+  readonly privateKeyEncoding: KeyExportOptions | undefined;
+}
+
+function parseKeyPairParams(
+  type: string,
+  options?: KeyPairOptions,
+): ParsedKeyPairParams {
+  if (typeof type !== "string")
+    throw invalidArg("type", "of type string", type);
+  if (
+    type !== "rsa" &&
+    type !== "rsa-pss" &&
+    type !== "ec" &&
+    type !== "ed25519" &&
+    type !== "x25519" &&
+    type !== "ed448" &&
+    type !== "x448"
+  )
+    throw cryptoCodedError(
+      new TypeError("The argument 'type' is invalid. Received '" + type + "'"),
+      "ERR_INVALID_ARG_VALUE",
+    );
+  const opts = options ?? {};
+  let modulusLength = 0;
+  let publicExponent = 0x10001;
+  let namedCurve = "";
+  let paramEncoding = "named";
+  let hashAlgorithm = "";
+  let mgf1HashAlgorithm = "";
+  let saltLength = -1;
+  if (type === "rsa" || type === "rsa-pss") {
+    const ml = opts.modulusLength;
+    if (typeof ml !== "number" || !Number.isInteger(ml) || ml < 256)
+      throw invalidArg("options.modulusLength", "of type number", ml);
+    modulusLength = ml;
+    if (opts.publicExponent !== undefined) {
+      if (
+        typeof opts.publicExponent !== "number" ||
+        !Number.isInteger(opts.publicExponent) ||
+        opts.publicExponent < 3
+      )
+        throw invalidArg(
+          "options.publicExponent",
+          "of type number",
+          opts.publicExponent,
+        );
+      publicExponent = opts.publicExponent;
+    }
+    if (type === "rsa-pss") {
+      if (opts.hashAlgorithm !== undefined) hashAlgorithm = opts.hashAlgorithm;
+      if (opts.mgf1HashAlgorithm !== undefined)
+        mgf1HashAlgorithm = opts.mgf1HashAlgorithm;
+      if (opts.saltLength !== undefined) saltLength = opts.saltLength;
+    }
+  } else if (type === "ec") {
+    const curve = opts.namedCurve;
+    if (typeof curve !== "string" || curve.length === 0)
+      throw invalidArg("options.namedCurve", "of type string", curve);
+    namedCurve = curve;
+    if (opts.paramEncoding !== undefined) paramEncoding = opts.paramEncoding;
+  }
+  return {
+    type,
+    modulusLength,
+    publicExponent,
+    namedCurve,
+    paramEncoding,
+    hashAlgorithm,
+    mgf1HashAlgorithm,
+    saltLength,
+    publicKeyEncoding: opts.publicKeyEncoding,
+    privateKeyEncoding: opts.privateKeyEncoding,
+  };
+}
+
+function finalizeKeyPair(
+  privLifetime: PKeyLifetime,
+  publicKeyEncoding: KeyExportOptions | undefined,
+  privateKeyEncoding: KeyExportOptions | undefined,
+): {
+  readonly publicKey: KeyObject | Buffer | string | JsonWebKey;
+  readonly privateKey: KeyObject | Buffer | string | JsonWebKey;
+} {
+  const privObj = new PrivateKeyObject(keyObjectSentinel, privLifetime);
+  const pubLifetime = derivePublicKeyHost(privLifetime, undefined);
+  const pubObj = new PublicKeyObject(keyObjectSentinel, pubLifetime);
+  const publicKey =
+    publicKeyEncoding !== undefined ? pubObj.export(publicKeyEncoding) : pubObj;
+  const privateKey =
+    privateKeyEncoding !== undefined
+      ? privObj.export(privateKeyEncoding)
+      : privObj;
+  return { publicKey, privateKey };
+}
+
+export function generateKeyPairSync(
+  type: string,
+  options?: KeyPairOptions,
+): {
+  readonly publicKey: KeyObject | Buffer | string | JsonWebKey;
+  readonly privateKey: KeyObject | Buffer | string | JsonWebKey;
+} {
+  const params = parseKeyPairParams(type, options);
+  const privLifetime = generateKeyPairSyncHost(
+    params.type,
+    params.modulusLength,
+    params.publicExponent,
+    params.namedCurve,
+    params.paramEncoding,
+    params.hashAlgorithm,
+    params.mgf1HashAlgorithm,
+    params.saltLength,
+  );
+  return finalizeKeyPair(
+    privLifetime,
+    params.publicKeyEncoding,
+    params.privateKeyEncoding,
+  );
+}
+
+export function generateKeyPair(
+  type: string,
+  optionsOrCallback:
+    | KeyPairOptions
+    | ((
+        err: Error | null,
+        publicKey?: KeyObject | Buffer | string | JsonWebKey,
+        privateKey?: KeyObject | Buffer | string | JsonWebKey,
+      ) => void),
+  callback?: (
+    err: Error | null,
+    publicKey?: KeyObject | Buffer | string | JsonWebKey,
+    privateKey?: KeyObject | Buffer | string | JsonWebKey,
+  ) => void,
+): void {
+  const options =
+    typeof optionsOrCallback === "function" ? undefined : optionsOrCallback;
+  const cb =
+    typeof optionsOrCallback === "function" ? optionsOrCallback : callback;
+  if (typeof cb !== "function")
+    throw invalidArg("callback", "of type function", cb);
+  const params = parseKeyPairParams(type, options);
+  const finish = cb;
+  const submitted = generateKeyPairAsyncHost(
+    params.type,
+    params.modulusLength,
+    params.publicExponent,
+    params.namedCurve,
+    params.paramEncoding,
+    params.hashAlgorithm,
+    params.mgf1HashAlgorithm,
+    params.saltLength,
+    (err: unknown, pkeyAddress: unknown): void => {
+      if (err !== null && err !== undefined) {
+        finish(errorValue(err));
+        return;
+      }
+      if (typeof pkeyAddress !== "number" || pkeyAddress === 0) {
+        finish(new Error("Key pair generation failed"));
+        return;
+      }
+      let pair: {
+        readonly publicKey: KeyObject | Buffer | string | JsonWebKey;
+        readonly privateKey: KeyObject | Buffer | string | JsonWebKey;
+      };
+      try {
+        const privLifetime = adoptPKeyHost(pkeyAddress);
+        pair = finalizeKeyPair(
+          privLifetime,
+          params.publicKeyEncoding,
+          params.privateKeyEncoding,
+        );
+      } catch (error) {
+        finish(errorValue(error));
+        return;
+      }
+      finish(null, pair.publicKey, pair.privateKey);
+    },
+  );
+  if (submitted) return;
+  turn(() => {
+    let pair: {
+      readonly publicKey: KeyObject | Buffer | string | JsonWebKey;
+      readonly privateKey: KeyObject | Buffer | string | JsonWebKey;
+    };
+    try {
+      const privLifetime = generateKeyPairSyncHost(
+        params.type,
+        params.modulusLength,
+        params.publicExponent,
+        params.namedCurve,
+        params.paramEncoding,
+        params.hashAlgorithm,
+        params.mgf1HashAlgorithm,
+        params.saltLength,
+      );
+      pair = finalizeKeyPair(
+        privLifetime,
+        params.publicKeyEncoding,
+        params.privateKeyEncoding,
+      );
+    } catch (error) {
+      finish(errorValue(error));
+      return;
+    }
+    finish(null, pair.publicKey, pair.privateKey);
+  });
+}
+
+export function sign(
+  algorithm: string | null | undefined,
+  data: Bytes,
+  key: Key,
+  callback?: (error: Error | null, signature?: Buffer) => void,
+): Buffer | undefined {
+  if (
+    algorithm !== null &&
+    algorithm !== undefined &&
+    typeof algorithm !== "string"
+  )
+    throw invalidArg(
+      "algorithm",
+      "of type string, null, or undefined",
+      algorithm,
+    );
+  const alg = algorithm === null ? undefined : algorithm;
+  const resolved = resolveKeyInput(key, true);
+  if (callback !== undefined) {
+    if (typeof callback !== "function")
+      throw invalidArg("callback", "of type function", callback);
+    const finish = callback;
+    turn(() => {
+      let sig: Buffer;
+      try {
+        sig = asBuffer(
+          oneShotSignHost(
+            alg,
+            data,
+            resolved.pkeyState,
+            resolved.keyValue,
+            resolved.passphrase,
+            resolved.padding,
+            resolved.saltLength,
+            resolved.dsaEncoding,
+          ),
+        );
+      } catch (error) {
+        finish(errorValue(error));
+        return;
+      }
+      finish(null, sig);
+    });
+    return undefined;
+  }
+  return asBuffer(
+    oneShotSignHost(
+      alg,
+      data,
+      resolved.pkeyState,
+      resolved.keyValue,
+      resolved.passphrase,
+      resolved.padding,
+      resolved.saltLength,
+      resolved.dsaEncoding,
+    ),
+  );
+}
+
+export function verify(
+  algorithm: string | null | undefined,
+  data: Bytes,
+  key: Key,
+  signature: Bytes,
+  callback?: (error: Error | null, result?: boolean) => void,
+): boolean | undefined {
+  if (
+    algorithm !== null &&
+    algorithm !== undefined &&
+    typeof algorithm !== "string"
+  )
+    throw invalidArg(
+      "algorithm",
+      "of type string, null, or undefined",
+      algorithm,
+    );
+  const alg = algorithm === null ? undefined : algorithm;
+  const resolved = resolveKeyInput(key, false);
+  if (callback !== undefined) {
+    if (typeof callback !== "function")
+      throw invalidArg("callback", "of type function", callback);
+    const finish = callback;
+    turn(() => {
+      let ok: boolean;
+      try {
+        ok = oneShotVerifyHost(
+          alg,
+          data,
+          resolved.pkeyState,
+          resolved.keyValue,
+          resolved.passphrase,
+          signature,
+          resolved.padding,
+          resolved.saltLength,
+          resolved.dsaEncoding,
+        );
+      } catch (error) {
+        finish(errorValue(error));
+        return;
+      }
+      finish(null, ok);
+    });
+    return undefined;
+  }
+  return oneShotVerifyHost(
+    alg,
+    data,
+    resolved.pkeyState,
+    resolved.keyValue,
+    resolved.passphrase,
+    signature,
+    resolved.padding,
+    resolved.saltLength,
+    resolved.dsaEncoding,
+  );
+}
+
+export function publicEncrypt(key: Key, buffer: Bytes): Buffer {
+  const resolved = resolveKeyInput(key, false);
+  const padding = resolved.padding ?? 4; // RSA_PKCS1_OAEP_PADDING
+  return asBuffer(
+    publicEncryptHost(
+      resolved.pkeyState,
+      resolved.keyValue,
+      resolved.passphrase,
+      buffer,
+      padding,
+      resolved.oaepHash,
+      resolved.oaepLabel,
+    ),
+  );
+}
+
+export function privateDecrypt(key: Key, buffer: Bytes): Buffer {
+  const resolved = resolveKeyInput(key, true);
+  const padding = resolved.padding ?? 4; // RSA_PKCS1_OAEP_PADDING
+  return asBuffer(
+    privateDecryptHost(
+      resolved.pkeyState,
+      resolved.keyValue,
+      resolved.passphrase,
+      buffer,
+      padding,
+      resolved.oaepHash,
+      resolved.oaepLabel,
+    ),
+  );
+}
+
+function parseEcdhFormat(format?: string): number {
+  if (format === undefined || format === "uncompressed") return 4;
+  if (format === "compressed") return 2;
+  if (format === "hybrid") return 6;
+  throw cryptoCodedError(
+    new TypeError("Invalid ECDH format: " + String(format)),
+    "ERR_CRYPTO_ECDH_INVALID_FORMAT",
+  );
+}
+
+export class ECDH {
+  readonly #state: EcdhLifetime;
+  constructor(curveName: string) {
+    if (typeof curveName !== "string")
+      throw invalidArg("curveName", "of type string", curveName);
+    this.#state = createEcdhHost(curveName, this);
+  }
+  generateKeys(encoding?: string | null, format?: string): Buffer | string {
+    const enc = encoding === null ? undefined : encoding;
+    const form = parseEcdhFormat(format);
+    return asBufferOrString(ecdhGenerateKeysHost(this.#state, enc, form));
+  }
+  computeSecret(
+    otherPublicKey: Bytes,
+    inputEncoding?: string | null,
+    outputEncoding?: string | null,
+  ): Buffer | string {
+    const inEnc = inputEncoding === null ? undefined : inputEncoding;
+    const outEnc = outputEncoding === null ? undefined : outputEncoding;
+    return asBufferOrString(
+      ecdhComputeSecretHost(this.#state, otherPublicKey, inEnc, outEnc),
+    );
+  }
+  getPublicKey(encoding?: string | null, format?: string): Buffer | string {
+    const enc = encoding === null ? undefined : encoding;
+    const form = parseEcdhFormat(format);
+    return asBufferOrString(ecdhGetPublicKeyHost(this.#state, enc, form));
+  }
+  getPrivateKey(encoding?: string | null): Buffer | string {
+    const enc = encoding === null ? undefined : encoding;
+    return asBufferOrString(ecdhGetPrivateKeyHost(this.#state, enc));
+  }
+  setPrivateKey(privateKey: Bytes, encoding?: string | null): void {
+    const enc = encoding === null ? undefined : encoding;
+    ecdhSetPrivateKeyHost(this.#state, privateKey, enc);
+  }
+}
+
+export function createECDH(curveName: string): ECDH {
+  return new ECDH(curveName);
+}
+
+export function diffieHellman(options: {
+  readonly privateKey: KeyObject;
+  readonly publicKey: KeyObject;
+}): Buffer {
+  if (options === undefined || options === null || typeof options !== "object")
+    throw invalidArg("options", "of type object", options);
+  const { privateKey, publicKey } = options;
+  if (!(privateKey instanceof KeyObject))
+    throw invalidArg(
+      "options.privateKey",
+      "an instance of KeyObject",
+      privateKey,
+    );
+  if (!(privateKey instanceof PrivateKeyObject))
+    throw cryptoCodedError(
+      new TypeError(
+        "Invalid key object type " + privateKey.type + ", expected private.",
+      ),
+      "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+    );
+  if (!(publicKey instanceof KeyObject))
+    throw invalidArg(
+      "options.publicKey",
+      "an instance of KeyObject",
+      publicKey,
+    );
+  if (!(publicKey instanceof PublicKeyObject))
+    throw cryptoCodedError(
+      new TypeError(
+        "Invalid key object type " + publicKey.type + ", expected public.",
+      ),
+      "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE",
+    );
+  return asBuffer(
+    diffieHellmanHost(privateKey._pkeyState(), publicKey._pkeyState()),
+  );
+}
+
 export default {
   Hash,
   Hmac,
@@ -1650,12 +2875,25 @@ export default {
   Decipheriv,
   Sign,
   Verify,
+  KeyObject,
+  ECDH,
   createHash,
   createHmac,
   createCipheriv,
   createDecipheriv,
   createSign,
   createVerify,
+  createSecretKey,
+  createPublicKey,
+  createPrivateKey,
+  generateKeyPair,
+  generateKeyPairSync,
+  sign,
+  verify,
+  publicEncrypt,
+  privateDecrypt,
+  createECDH,
+  diffieHellman,
   hash,
   randomBytes,
   randomUUID,

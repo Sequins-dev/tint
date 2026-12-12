@@ -27,7 +27,11 @@ declare module "node:crypto" {
     digest(encoding: string): string;
   }
   export class Hmac extends Transform<Input, Buffer> implements Digest {
-    constructor(algorithm: string, key: Bytes, options?: HashOptions);
+    constructor(
+      algorithm: string,
+      key: Bytes | KeyObject,
+      options?: HashOptions,
+    );
     update(data: Input, inputEncoding?: string): this;
     digest(): Buffer;
     digest(encoding: "buffer"): Buffer;
@@ -36,7 +40,7 @@ declare module "node:crypto" {
   export function createHash(algorithm: string, options?: HashOptions): Hash;
   export function createHmac(
     algorithm: string,
-    key: Bytes,
+    key: Bytes | KeyObject,
     options?: HashOptions,
   ): Hmac;
 
@@ -47,7 +51,7 @@ declare module "node:crypto" {
   export class Cipheriv extends Transform<Input, Buffer> {
     constructor(
       algorithm: string,
-      key: Bytes,
+      key: Bytes | KeyObject,
       iv: Bytes | null,
       options?: CipherOptions,
     );
@@ -66,7 +70,7 @@ declare module "node:crypto" {
   export class Decipheriv extends Transform<Input, Buffer> {
     constructor(
       algorithm: string,
-      key: Bytes,
+      key: Bytes | KeyObject,
       iv: Bytes | null,
       options?: CipherOptions,
     );
@@ -84,18 +88,186 @@ declare module "node:crypto" {
   }
   export function createCipheriv(
     algorithm: string,
-    key: Bytes,
+    key: Bytes | KeyObject,
     iv: Bytes | null,
     options?: CipherOptions,
   ): Cipheriv;
   export function createDecipheriv(
     algorithm: string,
-    key: Bytes,
+    key: Bytes | KeyObject,
     iv: Bytes | null,
     options?: CipherOptions,
   ): Decipheriv;
 
-  export type SigningKey = Bytes | { key: Bytes; dsaEncoding?: "der" };
+  export interface JsonWebKey {
+    kty?: string;
+    crv?: string;
+    x?: string;
+    y?: string;
+    d?: string;
+    n?: string;
+    e?: string;
+    p?: string;
+    q?: string;
+    dp?: string;
+    dq?: string;
+    qi?: string;
+    k?: string;
+    [key: string]: unknown;
+  }
+  export interface KeyExportOptions {
+    format?: "pem" | "der" | "jwk" | "buffer";
+    type?: "pkcs1" | "spki" | "pkcs8" | "sec1";
+    cipher?: string;
+    passphrase?: Bytes;
+  }
+  export interface AsymmetricKeyDetails {
+    modulusLength?: number;
+    publicExponent?: bigint;
+    hashAlgorithm?: string;
+    mgf1HashAlgorithm?: string;
+    saltLength?: number;
+    namedCurve?: string;
+  }
+  export class KeyObject {
+    readonly type: "secret" | "public" | "private";
+    readonly symmetricKeySize: number | undefined;
+    readonly asymmetricKeyType: string | undefined;
+    readonly asymmetricKeyDetails: AsymmetricKeyDetails | undefined;
+    export(options?: { format?: "buffer" }): Buffer;
+    export(options: { format: "jwk" }): JsonWebKey;
+    export(options: {
+      type: "pkcs1" | "spki" | "pkcs8" | "sec1";
+      format: "pem";
+      cipher?: string;
+      passphrase?: Bytes;
+    }): string;
+    export(options: {
+      type: "pkcs1" | "spki" | "pkcs8" | "sec1";
+      format: "der";
+      cipher?: string;
+      passphrase?: Bytes;
+    }): Buffer;
+    export(options?: KeyExportOptions): Buffer | string | JsonWebKey;
+    equals(otherKeyObject: KeyObject): boolean;
+  }
+  export function createSecretKey(key: Bytes, encoding?: string): KeyObject;
+  export interface KeyInputObject {
+    key: Bytes | KeyObject | JsonWebKey;
+    format?: "pem" | "der" | "jwk";
+    type?: "pkcs1" | "spki" | "pkcs8" | "sec1";
+    passphrase?: Bytes;
+    encoding?: string;
+    padding?: number;
+    saltLength?: number;
+    dsaEncoding?: "der" | "ieee-p1363";
+    oaepHash?: string;
+    oaepLabel?: Bytes;
+  }
+  export type SigningKey = Bytes | KeyObject | KeyInputObject;
+  export function createPublicKey(key: SigningKey): KeyObject;
+  export function createPrivateKey(key: SigningKey): KeyObject;
+  export interface KeyPairOptions {
+    modulusLength?: number;
+    publicExponent?: number;
+    hashAlgorithm?: string;
+    mgf1HashAlgorithm?: string;
+    saltLength?: number;
+    namedCurve?: string;
+    paramEncoding?: "named" | "explicit";
+    publicKeyEncoding?: KeyExportOptions;
+    privateKeyEncoding?: KeyExportOptions;
+  }
+  export function generateKeyPairSync(
+    type: string,
+    options?: KeyPairOptions,
+  ): {
+    publicKey: KeyObject | Buffer | string | JsonWebKey;
+    privateKey: KeyObject | Buffer | string | JsonWebKey;
+  };
+  export function generateKeyPair(
+    type: string,
+    options: KeyPairOptions,
+    callback: (
+      err: Error | null,
+      publicKey: KeyObject | Buffer | string | JsonWebKey,
+      privateKey: KeyObject | Buffer | string | JsonWebKey,
+    ) => void,
+  ): void;
+  export function generateKeyPair(
+    type: string,
+    callback: (
+      err: Error | null,
+      publicKey: KeyObject | Buffer | string | JsonWebKey,
+      privateKey: KeyObject | Buffer | string | JsonWebKey,
+    ) => void,
+  ): void;
+  export function sign(
+    algorithm: string | null | undefined,
+    data: Bytes,
+    key: SigningKey,
+  ): Buffer;
+  export function sign(
+    algorithm: string | null | undefined,
+    data: Bytes,
+    key: SigningKey,
+    callback: (error: Error | null, signature: Buffer) => void,
+  ): void;
+  export function verify(
+    algorithm: string | null | undefined,
+    data: Bytes,
+    key: SigningKey,
+    signature: Bytes,
+  ): boolean;
+  export function verify(
+    algorithm: string | null | undefined,
+    data: Bytes,
+    key: SigningKey,
+    signature: Bytes,
+    callback: (error: Error | null, result: boolean) => void,
+  ): void;
+  export function publicEncrypt(key: SigningKey, buffer: Bytes): Buffer;
+  export function privateDecrypt(key: SigningKey, buffer: Bytes): Buffer;
+  export class ECDH {
+    generateKeys(): Buffer;
+    generateKeys(
+      encoding: string,
+      format?: "compressed" | "uncompressed" | "hybrid",
+    ): string;
+    generateKeys(
+      encoding: null | undefined,
+      format?: "compressed" | "uncompressed" | "hybrid",
+    ): Buffer;
+    computeSecret(otherPublicKey: Bytes): Buffer;
+    computeSecret(otherPublicKey: string, inputEncoding: string): Buffer;
+    computeSecret(
+      otherPublicKey: Bytes,
+      inputEncoding: null | undefined,
+      outputEncoding: string,
+    ): string;
+    computeSecret(
+      otherPublicKey: string,
+      inputEncoding: string,
+      outputEncoding: string,
+    ): string;
+    getPublicKey(): Buffer;
+    getPublicKey(
+      encoding: string,
+      format?: "compressed" | "uncompressed" | "hybrid",
+    ): string;
+    getPublicKey(
+      encoding: null | undefined,
+      format?: "compressed" | "uncompressed" | "hybrid",
+    ): Buffer;
+    getPrivateKey(): Buffer;
+    getPrivateKey(encoding: string): string;
+    setPrivateKey(privateKey: Bytes, encoding?: string): void;
+  }
+  export function createECDH(curveName: string): ECDH;
+  export function diffieHellman(options: {
+    privateKey: KeyObject;
+    publicKey: KeyObject;
+  }): Buffer;
   export class Sign extends Writable<Input> {
     constructor(algorithm: string, options?: WritableOptions<Input>);
     update(data: Input, inputEncoding?: string): this;
@@ -244,12 +416,25 @@ declare module "node:crypto" {
     Decipheriv: typeof Decipheriv;
     Sign: typeof Sign;
     Verify: typeof Verify;
+    KeyObject: typeof KeyObject;
+    ECDH: typeof ECDH;
     createCipheriv: typeof createCipheriv;
     createDecipheriv: typeof createDecipheriv;
     createSign: typeof createSign;
     createVerify: typeof createVerify;
     createHash: typeof createHash;
     createHmac: typeof createHmac;
+    createSecretKey: typeof createSecretKey;
+    createPublicKey: typeof createPublicKey;
+    createPrivateKey: typeof createPrivateKey;
+    generateKeyPair: typeof generateKeyPair;
+    generateKeyPairSync: typeof generateKeyPairSync;
+    sign: typeof sign;
+    verify: typeof verify;
+    publicEncrypt: typeof publicEncrypt;
+    privateDecrypt: typeof privateDecrypt;
+    createECDH: typeof createECDH;
+    diffieHellman: typeof diffieHellman;
     randomBytes: typeof randomBytes;
     randomFill: typeof randomFill;
     randomFillSync: typeof randomFillSync;

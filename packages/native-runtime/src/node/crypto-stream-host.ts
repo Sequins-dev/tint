@@ -25,7 +25,11 @@ import {
 import { allocate, release, address } from "tint:ffi";
 import { memcpy$into } from "tint:c/memory";
 import { asciiEndOfText, copyLatin1 } from "@tint/foundation/text/latin1";
-import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
+import {
+  createUTF8Decoder,
+  decodeUTF8,
+  encodeUTF8,
+} from "@tint/foundation/text/text-encoding";
 import { writeUTF8Bytes } from "@tint/foundation/text/utf8";
 import { byteStorageData } from "@tint/js-runtime/bytes";
 import {
@@ -57,12 +61,60 @@ import {
 } from "./buffer-codecs.ts";
 import { adoptNodeBuffer } from "./buffer.ts";
 import {
+  createEcdhKey,
+  curveToJwkCrv,
   deriveHkdfBytes,
+  derivePublicPkey,
   deriveScryptBytes,
+  derToIeeeP1363,
   digestName,
+  digestSignWithOptions,
   digestSize,
+  digestVerifyWithOptions,
   disposeAddress,
+  ecCurveCoordSize,
+  ecdhComputeSecret,
+  ecdhGenerateKeys,
+  ecdhGetPrivateKey,
+  ecdhGetPublicKey,
+  ecdhSetPrivateKey,
+  ecOrderByteLength,
+  EVP_PKEY_DH,
+  EVP_PKEY_DSA,
+  EVP_PKEY_EC,
+  EVP_PKEY_ED25519,
+  EVP_PKEY_ED448,
+  EVP_PKEY_RSA,
+  EVP_PKEY_RSA_PSS,
+  EVP_PKEY_X25519,
+  EVP_PKEY_X448,
+  exportPrivateKeyDer,
+  exportPrivateKeyPem,
+  exportPublicKeyDer,
+  exportPublicKeyPem,
   fetchDigest,
+  generateEvpKeyPair,
+  ieeeP1363ToDer,
+  importEcJwk,
+  importOkpJwk,
+  importRsaJwk,
+  loadPrivateKeyDer,
+  loadPrivateKeyPem,
+  loadPublicKeyDer,
+  loadPublicKeyPem,
+  oneShotSign,
+  oneShotVerify,
+  pkeyBaseId,
+  pkeyBits,
+  pkeyDeriveSecret,
+  pkeyEquals,
+  pkeyGetBnBytes,
+  pkeyGetIntParam,
+  pkeyGetRawPrivate,
+  pkeyGetRawPublic,
+  pkeyGetUtf8Param,
+  pkeyPrivateDecrypt,
+  pkeyPublicEncrypt,
   readOpenSSLError,
   readPublicKeyFallback,
   resetBio,
@@ -70,6 +122,7 @@ import {
   systemOpenSSL,
   timingSafeCompare,
   verifyFinal,
+  type OpenSSL,
 } from "./openssl.ts";
 import {
   consumeLastCryptoError,
@@ -88,6 +141,7 @@ import {
 import {
   hasBlockingJobs,
   submitHkdfJob,
+  submitKeygenJob,
   submitPbkdf2Job,
   submitRandomBytesJob,
   submitScryptJob,
@@ -172,6 +226,109 @@ export function closeCipherContexts(): void {
   }
   cipherLifetimes = [];
   cipherSweepAt = 256;
+  closePKeyContexts();
+  closeEcdhContexts();
+}
+
+export interface PKeyLifetime {
+  address: number;
+  owner: unknown;
+}
+
+let pkeyLifetimes: PKeyLifetime[] = [];
+let pkeySweepAt = 256;
+
+function sweepPKeys(force: boolean = false): void {
+  if (!force && pkeyLifetimes.length < pkeySweepAt) return;
+  const live: PKeyLifetime[] = [];
+  for (const lifetime of pkeyLifetimes) {
+    if (lifetime === undefined || lifetime.address === 0) continue;
+    if (
+      lifetime.owner !== undefined &&
+      weakSlotKey(lifetime.owner) === undefined
+    ) {
+      EVP_PKEY_free(lifetime.address);
+      lifetime.address = 0;
+    } else live.push(lifetime);
+  }
+  pkeyLifetimes = live;
+  pkeySweepAt = Math.max(256, live.length * 2);
+}
+
+function trackPKey(addr: number, owner: unknown): PKeyLifetime {
+  sweepPKeys();
+  const lifetime: PKeyLifetime = {
+    address: addr,
+    owner:
+      owner === undefined ? undefined : createWeakSlot(owner, undefined, false),
+  };
+  pkeyLifetimes.push(lifetime);
+  return lifetime;
+}
+
+export function attachPKeyOwner(state: PKeyLifetime, owner: unknown): void {
+  state.owner = createWeakSlot(owner, undefined, false);
+}
+
+function closePKeyContexts(): void {
+  for (const lifetime of pkeyLifetimes) {
+    if (lifetime !== undefined && lifetime.address !== 0) {
+      EVP_PKEY_free(lifetime.address);
+      lifetime.address = 0;
+    }
+  }
+  pkeyLifetimes = [];
+  pkeySweepAt = 256;
+}
+
+export interface EcdhLifetime {
+  address: number;
+  owner: unknown;
+}
+
+let ecdhLifetimes: EcdhLifetime[] = [];
+let ecdhSweepAt = 256;
+
+function sweepEcdh(force: boolean = false): void {
+  if (!force && ecdhLifetimes.length < ecdhSweepAt) return;
+  const ffi = systemOpenSSL();
+  const live: EcdhLifetime[] = [];
+  for (const lifetime of ecdhLifetimes) {
+    if (lifetime === undefined || lifetime.address === 0) continue;
+    if (
+      lifetime.owner !== undefined &&
+      weakSlotKey(lifetime.owner) === undefined
+    ) {
+      disposeAddress(ffi.ecKeyFree, lifetime.address);
+      lifetime.address = 0;
+    } else live.push(lifetime);
+  }
+  ecdhLifetimes = live;
+  ecdhSweepAt = Math.max(256, live.length * 2);
+}
+
+function trackEcdh(addr: number, owner: unknown): EcdhLifetime {
+  sweepEcdh();
+  const lifetime: EcdhLifetime = {
+    address: addr,
+    owner:
+      owner === undefined ? undefined : createWeakSlot(owner, undefined, false),
+  };
+  ecdhLifetimes.push(lifetime);
+  return lifetime;
+}
+
+function closeEcdhContexts(): void {
+  if (ecdhLifetimes.length === 0) return;
+  const ffi = systemOpenSSL();
+  for (const lifetime of ecdhLifetimes) {
+    if (lifetime !== undefined && lifetime.address !== 0) {
+      disposeAddress(ffi.ecKeyFree, lifetime.address);
+      lifetime.address = 0;
+    }
+  }
+  ecdhLifetimes = [];
+  ecdhSweepAt = 256;
 }
 
 export function liveCipherContextCount(): number {
@@ -1776,4 +1933,901 @@ export function supportedCiphers(): unknown {
     core.realm,
     core.hooks,
   );
+}
+
+// ---------------------------------------------------------------------------
+// P1 + P2: KeyObject, Asymmetric Keys, Sign/Verify Options, Encrypt/Decrypt,
+// ECDH, and Diffie-Hellman host bindings
+// ---------------------------------------------------------------------------
+
+function optionalPassphraseBytes(passphrase: unknown): Uint8Array | undefined {
+  if (passphrase === undefined || passphrase === null) return undefined;
+  return copyToBytes(passphrase, true, "passphrase");
+}
+
+function resolveTransientPkey(
+  ffi: OpenSSL,
+  pkeyState: PKeyLifetime | undefined,
+  keyValue: unknown,
+  passphrase: unknown,
+  isPrivate: boolean,
+): { readonly pkey: number; readonly owned: boolean } {
+  if (pkeyState !== undefined) {
+    if (pkeyState.address === 0)
+      plainCodedError("KeyObject is invalid", "ERR_CRYPTO_INVALID_STATE");
+    return { pkey: pkeyState.address, owned: false };
+  }
+  const keyBytes = copyToBytes(keyValue, true, "key");
+  const pass = optionalPassphraseBytes(passphrase);
+  const pkey = isPrivate
+    ? loadPrivateKeyPem(ffi, keyBytes, pass)
+    : loadPublicKeyPem(ffi, keyBytes, pass);
+  if (pkey === 0)
+    throwOpenSSLError("Cannot read PEM key", "ERR_OSSL_UNSUPPORTED");
+  return { pkey, owned: true };
+}
+
+export function importPrivateKeyPemHost(
+  data: unknown,
+  passphrase: unknown,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const keyBytes = copyToBytes(data, true, "key");
+  const pass = optionalPassphraseBytes(passphrase);
+  const pkey = loadPrivateKeyPem(ffi, keyBytes, pass);
+  if (pkey === 0)
+    throwOpenSSLError("Cannot read private PEM key", "ERR_OSSL_UNSUPPORTED");
+  return trackPKey(pkey, owner);
+}
+
+export function importPublicKeyPemHost(
+  data: unknown,
+  passphrase: unknown,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const keyBytes = copyToBytes(data, true, "key");
+  const pass = optionalPassphraseBytes(passphrase);
+  const pkey = loadPublicKeyPem(ffi, keyBytes, pass);
+  if (pkey === 0)
+    throwOpenSSLError("Cannot read public PEM key", "ERR_OSSL_UNSUPPORTED");
+  return trackPKey(pkey, owner);
+}
+
+export function importPrivateKeyDerHost(
+  data: unknown,
+  keyType: string,
+  passphrase: unknown,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const keyBytes = copyToBytes(data, true, "key");
+  const pass = optionalPassphraseBytes(passphrase);
+  const pkey = loadPrivateKeyDer(ffi, keyBytes, keyType, pass);
+  if (pkey === 0)
+    throwOpenSSLError("Cannot read private DER key", "ERR_OSSL_UNSUPPORTED");
+  return trackPKey(pkey, owner);
+}
+
+export function importPublicKeyDerHost(
+  data: unknown,
+  keyType: string,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const keyBytes = copyToBytes(data, true, "key");
+  const pkey = loadPublicKeyDer(ffi, keyBytes, keyType);
+  if (pkey === 0)
+    throwOpenSSLError("Cannot read public DER key", "ERR_OSSL_UNSUPPORTED");
+  return trackPKey(pkey, owner);
+}
+
+export function derivePublicKeyHost(
+  privState: PKeyLifetime,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const derived = derivePublicPkey(ffi, privState.address);
+  if (derived === 0)
+    throwOpenSSLError("Cannot derive public key", "ERR_OSSL_UNSUPPORTED");
+  return trackPKey(derived, owner);
+}
+
+function b64uOpt(value: string | undefined): Uint8Array | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  return bufferBytes(value, "base64url");
+}
+
+export function importRsaJwkHost(
+  isPrivate: boolean,
+  n: string,
+  e: string,
+  d: string | undefined,
+  p: string | undefined,
+  q: string | undefined,
+  dp: string | undefined,
+  dq: string | undefined,
+  qi: string | undefined,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const pkey = importRsaJwk(
+    ffi,
+    isPrivate,
+    bufferBytes(n, "base64url"),
+    bufferBytes(e, "base64url"),
+    b64uOpt(d),
+    b64uOpt(p),
+    b64uOpt(q),
+    b64uOpt(dp),
+    b64uOpt(dq),
+    b64uOpt(qi),
+  );
+  if (pkey === 0)
+    throwOpenSSLError("Invalid RSA JWK", "ERR_CRYPTO_INVALID_JWK");
+  return trackPKey(pkey, owner);
+}
+
+export function importEcJwkHost(
+  curve: string,
+  x: string,
+  y: string,
+  d: string | undefined,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const pkey = importEcJwk(
+    ffi,
+    curve,
+    bufferBytes(x, "base64url"),
+    bufferBytes(y, "base64url"),
+    b64uOpt(d),
+  );
+  if (pkey === 0) throwOpenSSLError("Invalid EC JWK", "ERR_CRYPTO_INVALID_JWK");
+  return trackPKey(pkey, owner);
+}
+
+export function importOkpJwkHost(
+  crv: string,
+  isPrivate: boolean,
+  rawB64u: string,
+  owner: unknown,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  let nid = 0;
+  if (crv === "Ed25519") nid = EVP_PKEY_ED25519;
+  else if (crv === "Ed448") nid = EVP_PKEY_ED448;
+  else if (crv === "X25519") nid = EVP_PKEY_X25519;
+  else if (crv === "X448") nid = EVP_PKEY_X448;
+  else typeError("Invalid JWK crv: " + crv, "ERR_CRYPTO_INVALID_JWK");
+  const pkey = importOkpJwk(
+    ffi,
+    nid,
+    isPrivate,
+    bufferBytes(rawB64u, "base64url"),
+  );
+  if (pkey === 0)
+    throwOpenSSLError("Invalid OKP JWK", "ERR_CRYPTO_INVALID_JWK");
+  return trackPKey(pkey, owner);
+}
+
+function pkeyTypeName(baseId: number): string | undefined {
+  switch (baseId) {
+    case EVP_PKEY_RSA:
+      return "rsa";
+    case EVP_PKEY_RSA_PSS:
+      return "rsa-pss";
+    case EVP_PKEY_DSA:
+      return "dsa";
+    case EVP_PKEY_EC:
+      return "ec";
+    case EVP_PKEY_ED25519:
+      return "ed25519";
+    case EVP_PKEY_ED448:
+      return "ed448";
+    case EVP_PKEY_X25519:
+      return "x25519";
+    case EVP_PKEY_X448:
+      return "x448";
+    case EVP_PKEY_DH:
+      return "dh";
+    default:
+      return undefined;
+  }
+}
+
+function normalizeOpenSSLDigestName(name: string): string {
+  const lower = name.toLowerCase();
+  switch (lower) {
+    case "sha2-224":
+      return "sha224";
+    case "sha2-256":
+      return "sha256";
+    case "sha2-384":
+      return "sha384";
+    case "sha2-512":
+      return "sha512";
+    case "sha2-512/224":
+      return "sha512-224";
+    case "sha2-512/256":
+      return "sha512-256";
+    default:
+      return lower;
+  }
+}
+
+export function pkeyInfoJson(state: PKeyLifetime): string {
+  const ffi = systemOpenSSL();
+  const pkey = state.address;
+  const baseId = pkeyBaseId(ffi, pkey);
+  const type = pkeyTypeName(baseId);
+  const parts: string[] = [];
+  if (type !== undefined) parts.push('"type":' + JSON.stringify(type));
+  if (baseId === EVP_PKEY_RSA || baseId === EVP_PKEY_RSA_PSS) {
+    const bits = pkeyBits(ffi, pkey);
+    parts.push('"modulusLength":' + String(bits));
+    const eBytes = pkeyGetBnBytes(ffi, pkey, "e");
+    if (eBytes !== undefined) {
+      parts.push(
+        '"publicExponentHex":' + JSON.stringify(bufferText(eBytes, "hex")),
+      );
+    }
+    if (baseId === EVP_PKEY_RSA_PSS) {
+      const md = pkeyGetUtf8Param(ffi, pkey, "digest");
+      if (md !== undefined)
+        parts.push(
+          '"hashAlgorithm":' + JSON.stringify(normalizeOpenSSLDigestName(md)),
+        );
+      const mgf1 = pkeyGetUtf8Param(ffi, pkey, "mgf1-digest");
+      if (mgf1 !== undefined)
+        parts.push(
+          '"mgf1HashAlgorithm":' +
+            JSON.stringify(normalizeOpenSSLDigestName(mgf1)),
+        );
+      const saltLen = pkeyGetIntParam(ffi, pkey, "saltlen");
+      if (saltLen !== undefined) parts.push('"saltLength":' + String(saltLen));
+    }
+  } else if (baseId === EVP_PKEY_EC) {
+    const curve = pkeyGetUtf8Param(ffi, pkey, "group");
+    if (curve !== undefined)
+      parts.push('"namedCurve":' + JSON.stringify(curve));
+  }
+  return "{" + parts.join(",") + "}";
+}
+
+export function pkeyEqualsHost(a: PKeyLifetime, b: PKeyLifetime): boolean {
+  const ffi = systemOpenSSL();
+  return pkeyEquals(ffi, a.address, b.address) === 1;
+}
+
+export function exportPublicKeyHost(
+  state: PKeyLifetime,
+  format: string,
+  keyType: string,
+): unknown {
+  const ffi = systemOpenSSL();
+  if (format === "pem") {
+    const raw = exportPublicKeyPem(ffi, state.address, keyType);
+    if (raw === undefined)
+      throwOpenSSLError("Failed to export public key", "ERR_OSSL_UNSUPPORTED");
+    return (
+      decodeUTF8(createUTF8Decoder(false, true), raw) ?? bufferText(raw, "utf8")
+    );
+  }
+  const raw = exportPublicKeyDer(ffi, state.address, keyType);
+  if (raw === undefined)
+    throwOpenSSLError("Failed to export public key", "ERR_OSSL_UNSUPPORTED");
+  return adoptNodeBuffer(programRealmCore(), raw);
+}
+
+export function exportPrivateKeyHost(
+  state: PKeyLifetime,
+  format: string,
+  keyType: string,
+  cipher: string | undefined,
+  passphrase: unknown,
+): unknown {
+  const ffi = systemOpenSSL();
+  const pass = optionalPassphraseBytes(passphrase);
+  if (format === "pem") {
+    const raw = exportPrivateKeyPem(ffi, state.address, keyType, cipher, pass);
+    if (raw === undefined)
+      throwOpenSSLError("Failed to export private key", "ERR_OSSL_UNSUPPORTED");
+    return (
+      decodeUTF8(createUTF8Decoder(false, true), raw) ?? bufferText(raw, "utf8")
+    );
+  }
+  const raw = exportPrivateKeyDer(ffi, state.address, keyType, cipher, pass);
+  if (raw === undefined)
+    throwOpenSSLError("Failed to export private key", "ERR_OSSL_UNSUPPORTED");
+  return adoptNodeBuffer(programRealmCore(), raw);
+}
+
+export function exportJwkJsonHost(
+  state: PKeyLifetime,
+  isPrivate: boolean,
+): string {
+  const ffi = systemOpenSSL();
+  const pkey = state.address;
+  const baseId = pkeyBaseId(ffi, pkey);
+  const fields: string[] = [];
+  if (baseId === EVP_PKEY_RSA || baseId === EVP_PKEY_RSA_PSS) {
+    const n = pkeyGetBnBytes(ffi, pkey, "n");
+    const e = pkeyGetBnBytes(ffi, pkey, "e");
+    if (n === undefined || e === undefined)
+      throwOpenSSLError("Failed to export RSA JWK", "ERR_CRYPTO_INVALID_JWK");
+    fields.push('"kty":"RSA"');
+    fields.push('"n":' + JSON.stringify(bufferText(n, "base64url")));
+    fields.push('"e":' + JSON.stringify(bufferText(e, "base64url")));
+    if (isPrivate) {
+      const d = pkeyGetBnBytes(ffi, pkey, "d");
+      const p = pkeyGetBnBytes(ffi, pkey, "rsa-factor1");
+      const q = pkeyGetBnBytes(ffi, pkey, "rsa-factor2");
+      const dp = pkeyGetBnBytes(ffi, pkey, "rsa-exponent1");
+      const dq = pkeyGetBnBytes(ffi, pkey, "rsa-exponent2");
+      const qi = pkeyGetBnBytes(ffi, pkey, "rsa-coefficient1");
+      if (d !== undefined)
+        fields.push('"d":' + JSON.stringify(bufferText(d, "base64url")));
+      if (p !== undefined)
+        fields.push('"p":' + JSON.stringify(bufferText(p, "base64url")));
+      if (q !== undefined)
+        fields.push('"q":' + JSON.stringify(bufferText(q, "base64url")));
+      if (dp !== undefined)
+        fields.push('"dp":' + JSON.stringify(bufferText(dp, "base64url")));
+      if (dq !== undefined)
+        fields.push('"dq":' + JSON.stringify(bufferText(dq, "base64url")));
+      if (qi !== undefined)
+        fields.push('"qi":' + JSON.stringify(bufferText(qi, "base64url")));
+    }
+    return "{" + fields.join(",") + "}";
+  }
+  if (baseId === EVP_PKEY_EC) {
+    const curve = pkeyGetUtf8Param(ffi, pkey, "group");
+    if (curve === undefined)
+      throwOpenSSLError("Failed to export EC JWK", "ERR_CRYPTO_INVALID_JWK");
+    const coordSize = ecCurveCoordSize(curve);
+    const pad = coordSize > 0 ? coordSize : undefined;
+    const x = pkeyGetBnBytes(ffi, pkey, "qx", pad);
+    const y = pkeyGetBnBytes(ffi, pkey, "qy", pad);
+    if (x === undefined || y === undefined)
+      throwOpenSSLError("Failed to export EC JWK", "ERR_CRYPTO_INVALID_JWK");
+    fields.push('"kty":"EC"');
+    fields.push('"x":' + JSON.stringify(bufferText(x, "base64url")));
+    fields.push('"y":' + JSON.stringify(bufferText(y, "base64url")));
+    fields.push('"crv":' + JSON.stringify(curveToJwkCrv(curve)));
+    if (isPrivate) {
+      const d = pkeyGetBnBytes(ffi, pkey, "priv", pad);
+      if (d !== undefined)
+        fields.push('"d":' + JSON.stringify(bufferText(d, "base64url")));
+    }
+    return "{" + fields.join(",") + "}";
+  }
+  if (
+    baseId === EVP_PKEY_ED25519 ||
+    baseId === EVP_PKEY_ED448 ||
+    baseId === EVP_PKEY_X25519 ||
+    baseId === EVP_PKEY_X448
+  ) {
+    const crv =
+      baseId === EVP_PKEY_ED25519
+        ? "Ed25519"
+        : baseId === EVP_PKEY_ED448
+          ? "Ed448"
+          : baseId === EVP_PKEY_X25519
+            ? "X25519"
+            : "X448";
+    const pub = pkeyGetRawPublic(ffi, pkey);
+    if (pub === undefined)
+      throwOpenSSLError("Failed to export OKP JWK", "ERR_CRYPTO_INVALID_JWK");
+    fields.push('"kty":"OKP"');
+    fields.push('"crv":' + JSON.stringify(crv));
+    fields.push('"x":' + JSON.stringify(bufferText(pub, "base64url")));
+    if (isPrivate) {
+      const priv = pkeyGetRawPrivate(ffi, pkey);
+      if (priv !== undefined)
+        fields.push('"d":' + JSON.stringify(bufferText(priv, "base64url")));
+    }
+    return "{" + fields.join(",") + "}";
+  }
+  plainCodedError(
+    "JWK export is not supported for this key type",
+    "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE",
+  );
+}
+
+export function generateKeyPairSyncHost(
+  type: string,
+  modulusLength: number,
+  publicExponent: number,
+  namedCurve: string,
+  paramEncoding: string,
+  hashAlgorithm: string,
+  mgf1HashAlgorithm: string,
+  saltLength: number,
+): PKeyLifetime {
+  const ffi = systemOpenSSL();
+  const pkey = generateEvpKeyPair(
+    ffi,
+    type,
+    modulusLength,
+    publicExponent,
+    namedCurve,
+    paramEncoding,
+    hashAlgorithm,
+    mgf1HashAlgorithm,
+    saltLength,
+  );
+  if (pkey === 0)
+    throwOpenSSLError(
+      "Key pair generation failed",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return trackPKey(pkey, undefined);
+}
+
+export function adoptPKeyHost(pkeyAddress: number): PKeyLifetime {
+  if (pkeyAddress === 0)
+    plainCodedError("KeyObject is invalid", "ERR_CRYPTO_INVALID_STATE");
+  return trackPKey(pkeyAddress, undefined);
+}
+
+export function generateKeyPairAsyncHost(
+  type: string,
+  modulusLength: number,
+  publicExponent: number,
+  namedCurve: string,
+  paramEncoding: string,
+  hashAlgorithm: string,
+  mgf1HashAlgorithm: string,
+  saltLength: number,
+  callback: unknown,
+): boolean {
+  if (!hasBlockingJobs()) return false;
+  return submitKeygenJob(
+    type,
+    modulusLength,
+    publicExponent,
+    namedCurve,
+    paramEncoding,
+    hashAlgorithm,
+    mgf1HashAlgorithm,
+    saltLength,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      pkeyAddress: number,
+    ): void => {
+      const core = programRealmCore();
+      if (errorCode !== null || pkeyAddress === 0) {
+        const err = createCodedRuntimeError(
+          core.realm,
+          core.hooks,
+          "error",
+          errorMessage ?? "Key pair generation failed",
+          errorCode ?? "ERR_CRYPTO_OPERATION_FAILED",
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      invokeRealmCallback(callback, [null, pkeyAddress]);
+    },
+  );
+}
+
+export function finishSignStateEx(
+  state: DigestLifetime,
+  algorithm: string,
+  pkeyState: PKeyLifetime | undefined,
+  keyValue: unknown,
+  passphrase: unknown,
+  padding: number | undefined,
+  saltLength: number | undefined,
+  dsaEncoding: string | undefined,
+  outputEncoding: string | undefined,
+): unknown {
+  if (digestFinished(state))
+    plainCodedError(
+      "Invalid state for operation signature",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
+  const ffi = systemOpenSSL();
+  let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
+    undefined;
+  try {
+    resolved = resolveTransientPkey(ffi, pkeyState, keyValue, passphrase, true);
+    const pkey = resolved.pkey;
+    let sig: Uint8Array;
+    if (padding !== undefined || saltLength !== undefined) {
+      const raw = digestSignWithOptions(
+        ffi,
+        state.address,
+        algorithm,
+        pkey,
+        padding,
+        saltLength,
+      );
+      if (raw === undefined)
+        throwOpenSSLError("Signing failed", "ERR_CRYPTO_OPERATION_FAILED");
+      sig = raw;
+    } else {
+      const size = EVP_PKEY_get_size(pkey);
+      const out = new Uint8Array(size);
+      signatureOutLenView.setUint32(0, size, true);
+      ERR_clear_error();
+      if (signFinal(ffi, state.address, out, signatureOutLen, pkey) !== 1)
+        throwOpenSSLError("Signing failed", "ERR_CRYPTO_INVALID_STATE");
+      const written = signatureOutLenView.getUint32(0, true);
+      sig = written === out.length ? out : out.subarray(0, written);
+    }
+    if (dsaEncoding === "ieee-p1363" && pkeyBaseId(ffi, pkey) === EVP_PKEY_EC) {
+      const coordLen = ecOrderByteLength(ffi, pkey);
+      const converted = derToIeeeP1363(sig, coordLen);
+      if (converted === undefined)
+        plainCodedError(
+          "Invalid ECDSA signature",
+          "ERR_CRYPTO_OPERATION_FAILED",
+        );
+      sig = converted;
+    }
+    return formatBufferOutput(sig, outputEncoding);
+  } finally {
+    if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+    recycleDigest(state);
+  }
+}
+
+export function finishVerifyStateEx(
+  state: DigestLifetime,
+  algorithm: string,
+  pkeyState: PKeyLifetime | undefined,
+  keyValue: unknown,
+  passphrase: unknown,
+  signatureValue: unknown,
+  signatureEncoding: string | undefined,
+  padding: number | undefined,
+  saltLength: number | undefined,
+  dsaEncoding: string | undefined,
+): boolean {
+  if (digestFinished(state))
+    plainCodedError(
+      "Invalid state for operation signature",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
+  const ffi = systemOpenSSL();
+  let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
+    undefined;
+  try {
+    resolved = resolveTransientPkey(
+      ffi,
+      pkeyState,
+      keyValue,
+      passphrase,
+      false,
+    );
+    const pkey = resolved.pkey;
+    const sigSlice = borrowByteSlice(
+      signatureValue,
+      signatureEncoding,
+      false,
+      keyScratch,
+      "signature",
+    );
+    let sigBytes =
+      sigSlice.length === sigSlice.bytes.length
+        ? sigSlice.bytes
+        : sigSlice.bytes.subarray(0, sigSlice.length);
+    if (dsaEncoding === "ieee-p1363" && pkeyBaseId(ffi, pkey) === EVP_PKEY_EC) {
+      const coordLen = ecOrderByteLength(ffi, pkey);
+      const converted = ieeeP1363ToDer(sigBytes, coordLen);
+      if (converted === undefined) return false;
+      sigBytes = converted;
+    }
+    if (padding !== undefined || saltLength !== undefined) {
+      const status = digestVerifyWithOptions(
+        ffi,
+        state.address,
+        algorithm,
+        pkey,
+        sigBytes,
+        padding,
+        saltLength,
+      );
+      return status === 1;
+    }
+    const status = verifyFinal(
+      ffi,
+      state.address,
+      sigBytes,
+      sigBytes.length,
+      pkey,
+    );
+    if (status !== 1) ERR_clear_error();
+    return status === 1;
+  } finally {
+    if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+    recycleDigest(state);
+  }
+}
+
+export function oneShotSignHost(
+  algorithm: string | undefined,
+  data: unknown,
+  pkeyState: PKeyLifetime | undefined,
+  keyValue: unknown,
+  passphrase: unknown,
+  padding: number | undefined,
+  saltLength: number | undefined,
+  dsaEncoding: string | undefined,
+): unknown {
+  const ffi = systemOpenSSL();
+  const input = copyToBytes(data, true, "data");
+  let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
+    undefined;
+  try {
+    resolved = resolveTransientPkey(ffi, pkeyState, keyValue, passphrase, true);
+    const pkey = resolved.pkey;
+    let sig = oneShotSign(ffi, algorithm, input, pkey, padding, saltLength);
+    if (sig === undefined)
+      throwOpenSSLError("Signing failed", "ERR_CRYPTO_OPERATION_FAILED");
+    if (dsaEncoding === "ieee-p1363" && pkeyBaseId(ffi, pkey) === EVP_PKEY_EC) {
+      const coordLen = ecOrderByteLength(ffi, pkey);
+      const converted = derToIeeeP1363(sig, coordLen);
+      if (converted === undefined)
+        plainCodedError(
+          "Invalid ECDSA signature",
+          "ERR_CRYPTO_OPERATION_FAILED",
+        );
+      sig = converted;
+    }
+    return adoptNodeBuffer(programRealmCore(), sig);
+  } finally {
+    if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+  }
+}
+
+export function oneShotVerifyHost(
+  algorithm: string | undefined,
+  data: unknown,
+  pkeyState: PKeyLifetime | undefined,
+  keyValue: unknown,
+  passphrase: unknown,
+  sigValue: unknown,
+  padding: number | undefined,
+  saltLength: number | undefined,
+  dsaEncoding: string | undefined,
+): boolean {
+  const ffi = systemOpenSSL();
+  const input = copyToBytes(data, true, "data");
+  let sigBytes = copyToBytes(sigValue, true, "signature");
+  let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
+    undefined;
+  try {
+    resolved = resolveTransientPkey(
+      ffi,
+      pkeyState,
+      keyValue,
+      passphrase,
+      false,
+    );
+    const pkey = resolved.pkey;
+    if (dsaEncoding === "ieee-p1363" && pkeyBaseId(ffi, pkey) === EVP_PKEY_EC) {
+      const coordLen = ecOrderByteLength(ffi, pkey);
+      const converted = ieeeP1363ToDer(sigBytes, coordLen);
+      if (converted === undefined) return false;
+      sigBytes = converted;
+    }
+    const status = oneShotVerify(
+      ffi,
+      algorithm,
+      input,
+      pkey,
+      sigBytes,
+      padding,
+      saltLength,
+    );
+    return status === 1;
+  } finally {
+    if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+  }
+}
+
+export function publicEncryptHost(
+  pkeyState: PKeyLifetime | undefined,
+  keyValue: unknown,
+  passphrase: unknown,
+  data: unknown,
+  padding: number,
+  oaepHash: string | undefined,
+  oaepLabel: unknown,
+): unknown {
+  const ffi = systemOpenSSL();
+  const input = copyToBytes(data, true, "buffer");
+  const label =
+    oaepLabel === undefined || oaepLabel === null
+      ? undefined
+      : copyToBytes(oaepLabel, true, "oaepLabel");
+  let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
+    undefined;
+  try {
+    resolved = resolveTransientPkey(
+      ffi,
+      pkeyState,
+      keyValue,
+      passphrase,
+      false,
+    );
+    const out = pkeyPublicEncrypt(
+      ffi,
+      resolved.pkey,
+      input,
+      padding,
+      oaepHash,
+      label,
+    );
+    if (out === undefined)
+      throwOpenSSLError(
+        "Public encryption failed",
+        "ERR_CRYPTO_OPERATION_FAILED",
+      );
+    return adoptNodeBuffer(programRealmCore(), out);
+  } finally {
+    if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+  }
+}
+
+export function privateDecryptHost(
+  pkeyState: PKeyLifetime | undefined,
+  keyValue: unknown,
+  passphrase: unknown,
+  data: unknown,
+  padding: number,
+  oaepHash: string | undefined,
+  oaepLabel: unknown,
+): unknown {
+  const ffi = systemOpenSSL();
+  const input = copyToBytes(data, true, "buffer");
+  const label =
+    oaepLabel === undefined || oaepLabel === null
+      ? undefined
+      : copyToBytes(oaepLabel, true, "oaepLabel");
+  let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
+    undefined;
+  try {
+    resolved = resolveTransientPkey(ffi, pkeyState, keyValue, passphrase, true);
+    const out = pkeyPrivateDecrypt(
+      ffi,
+      resolved.pkey,
+      input,
+      padding,
+      oaepHash,
+      label,
+    );
+    if (out === undefined)
+      throwOpenSSLError(
+        "Private decryption failed",
+        "ERR_CRYPTO_OPERATION_FAILED",
+      );
+    return adoptNodeBuffer(programRealmCore(), out);
+  } finally {
+    if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+  }
+}
+
+export function diffieHellmanHost(
+  privState: PKeyLifetime,
+  pubState: PKeyLifetime,
+): unknown {
+  const ffi = systemOpenSSL();
+  const out = pkeyDeriveSecret(ffi, privState.address, pubState.address);
+  if (out === undefined)
+    throwOpenSSLError("Diffie-Hellman failed", "ERR_CRYPTO_OPERATION_FAILED");
+  return adoptNodeBuffer(programRealmCore(), out);
+}
+
+export function createEcdhHost(
+  curveName: string,
+  owner: unknown,
+): EcdhLifetime {
+  const ffi = systemOpenSSL();
+  const ecKey = createEcdhKey(ffi, curveName);
+  if (ecKey === 0)
+    typeError("Invalid EC curve name", "ERR_CRYPTO_ECDH_INVALID_CURVE_NAME");
+  return trackEcdh(ecKey, owner);
+}
+
+export function ecdhGenerateKeysHost(
+  state: EcdhLifetime,
+  encoding: string | undefined,
+  form: number,
+): unknown {
+  const ffi = systemOpenSSL();
+  if (!ecdhGenerateKeys(ffi, state.address))
+    throwOpenSSLError(
+      "Failed to generate ECDH keys",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  const pub = ecdhGetPublicKey(ffi, state.address, form);
+  if (pub === undefined)
+    throwOpenSSLError(
+      "Failed to export ECDH public key",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return formatBufferOutput(pub, encoding);
+}
+
+export function ecdhGetPublicKeyHost(
+  state: EcdhLifetime,
+  encoding: string | undefined,
+  form: number,
+): unknown {
+  const ffi = systemOpenSSL();
+  const pub = ecdhGetPublicKey(ffi, state.address, form);
+  if (pub === undefined)
+    plainCodedError(
+      "Failed to get ECDH public key",
+      "ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY",
+    );
+  return formatBufferOutput(pub, encoding);
+}
+
+export function ecdhGetPrivateKeyHost(
+  state: EcdhLifetime,
+  encoding: string | undefined,
+): unknown {
+  const ffi = systemOpenSSL();
+  const priv = ecdhGetPrivateKey(ffi, state.address);
+  if (priv === undefined)
+    plainCodedError(
+      "Failed to get ECDH private key",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
+  return formatBufferOutput(priv, encoding);
+}
+
+export function ecdhSetPrivateKeyHost(
+  state: EcdhLifetime,
+  privValue: unknown,
+  encoding: string | undefined,
+): void {
+  const ffi = systemOpenSSL();
+  const slice = borrowByteSlice(privValue, encoding, true, keyScratch, "key");
+  const privBytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  if (!ecdhSetPrivateKey(ffi, state.address, privBytes))
+    throwOpenSSLError(
+      "Private key is not valid for specified curve.",
+      "ERR_CRYPTO_INVALID_KEYVAL",
+    );
+}
+
+export function ecdhComputeSecretHost(
+  state: EcdhLifetime,
+  otherPub: unknown,
+  inputEncoding: string | undefined,
+  outputEncoding: string | undefined,
+): unknown {
+  const ffi = systemOpenSSL();
+  const slice = borrowByteSlice(
+    otherPub,
+    inputEncoding,
+    true,
+    keyScratch,
+    "otherPublicKey",
+  );
+  const pubBytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  const secret = ecdhComputeSecret(ffi, state.address, pubBytes);
+  if (secret === undefined)
+    plainCodedError(
+      "Public key is not valid for specified curve",
+      "ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY",
+    );
+  return formatBufferOutput(secret, outputEncoding);
 }
