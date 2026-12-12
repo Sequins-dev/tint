@@ -133,6 +133,7 @@ export interface EventLoop {
    * A callback that delivers several events runs it between them, as
    * Node's per-callback scope does. */
   checkpointWithin(): void;
+  isAlive(): boolean;
   run(entry: Entry): void;
 }
 
@@ -1022,6 +1023,8 @@ export function createEventLoop(host: EventLoopHost): EventLoop {
       if (!running) throw "EVENT_LOOP_NOT_RUNNING";
       checkpoint("callback");
     },
+    isAlive: (): boolean =>
+      alive() || ticks.size > 0 || check.next < check.items.length,
     run,
   };
 }

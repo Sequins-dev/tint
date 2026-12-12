@@ -41,11 +41,12 @@ import {
   POLLIN,
   POLLOUT,
 } from "tint:c/posix-process";
-import { open, O_RDWR, O_NONBLOCK } from "tint:c/posix-fs";
-import { close } from "tint:c/libsystem";
+import { open, O_RDONLY, O_RDWR, O_NONBLOCK } from "tint:c/posix-fs";
+import { close, getpid } from "tint:c/libsystem";
 import { dlsym, TARGET_AAPCS64 } from "tint:c/dl";
 import { address, allocate, release } from "tint:ffi";
 import {
+  bytesAt,
   closeLibrary,
   cStringAt,
   findSymbol,
@@ -53,12 +54,18 @@ import {
   invoke,
   openProgram,
   resultNumber,
+  setBytes,
   setNumber,
   viewAt,
   type ForeignFunction,
   type ForeignType,
   type LibraryHandle,
 } from "tint:ffi/unsafe";
+import {
+  createUTF8Decoder,
+  decodeUTF8,
+  encodeUTF8,
+} from "@tint/foundation/text/text-encoding";
 import { bytes as byteView } from "./fs-syscalls.ts";
 
 export function isDarwinTarget(): boolean {
@@ -631,4 +638,542 @@ export function launchProcess(
     for (const fd of childFds) close(fd);
     if (!started) for (const fd of parentFds) close(fd);
   }
+}
+
+const voidType: ForeignType = { kind: "void" };
+const pointerType: ForeignType = { kind: "pointer", pointee: voidType };
+const i32Type: ForeignType = { kind: "scalar", scalar: "i32" };
+const u32Type: ForeignType = { kind: "scalar", scalar: "u32" };
+const i64Type: ForeignType = { kind: "scalar", scalar: "i64" };
+const u64Type: ForeignType = { kind: "scalar", scalar: "u64" };
+const usizeType: ForeignType = { kind: "scalar", scalar: "usize" };
+const isizeType: ForeignType = { kind: "scalar", scalar: "isize" };
+
+let cachedProgram: LibraryHandle | undefined = undefined;
+function processProgram(): LibraryHandle {
+  if (cachedProgram === undefined) cachedProgram = openProgram();
+  return cachedProgram;
+}
+
+function bindProcessLibc(
+  name: string,
+  result: ForeignType,
+  parameters: readonly ForeignType[],
+): ForeignFunction {
+  return foreignFunction(findSymbol(processProgram(), name), {
+    parameters,
+    result,
+    fixedParameters: parameters.length,
+    callClass: "leaf",
+    errno: "none",
+  });
+}
+
+let fnErrnoPtr: ForeignFunction | undefined = undefined;
+let fnGetenv: ForeignFunction | undefined = undefined;
+let fnSetenv: ForeignFunction | undefined = undefined;
+let fnUnsetenv: ForeignFunction | undefined = undefined;
+let fnGetppid: ForeignFunction | undefined = undefined;
+let fnGetuid: ForeignFunction | undefined = undefined;
+let fnGeteuid: ForeignFunction | undefined = undefined;
+let fnGetgid: ForeignFunction | undefined = undefined;
+let fnGetegid: ForeignFunction | undefined = undefined;
+let fnGetgroups: ForeignFunction | undefined = undefined;
+let fnChdir: ForeignFunction | undefined = undefined;
+let fnUmask: ForeignFunction | undefined = undefined;
+let fnExit: ForeignFunction | undefined = undefined;
+let fnAbort: ForeignFunction | undefined = undefined;
+let fnSignal: ForeignFunction | undefined = undefined;
+let fnClockGettime: ForeignFunction | undefined = undefined;
+let fnGetrusage: ForeignFunction | undefined = undefined;
+let fnNSGetExecutablePath: ForeignFunction | undefined = undefined;
+let fnRealpath: ForeignFunction | undefined = undefined;
+let fnReadlink: ForeignFunction | undefined = undefined;
+let fnProcPidinfo: ForeignFunction | undefined = undefined;
+let fnSysconf: ForeignFunction | undefined = undefined;
+let fnRead: ForeignFunction | undefined = undefined;
+
+function readU32(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset] ?? 0) +
+    (bytes[offset + 1] ?? 0) * 256 +
+    (bytes[offset + 2] ?? 0) * 65536 +
+    (bytes[offset + 3] ?? 0) * 16777216
+  );
+}
+
+function readI32(bytes: Uint8Array, offset: number): number {
+  const value = readU32(bytes, offset);
+  return value >= 2147483648 ? value - 4294967296 : value;
+}
+
+function readU64(bytes: Uint8Array, offset: number): number {
+  return readU32(bytes, offset) + readU32(bytes, offset + 4) * 4294967296;
+}
+
+function writeU32(bytes: Uint8Array, offset: number, value: number): void {
+  const v = value >>> 0;
+  bytes[offset] = v & 0xff;
+  bytes[offset + 1] = (v >>> 8) & 0xff;
+  bytes[offset + 2] = (v >>> 16) & 0xff;
+  bytes[offset + 3] = (v >>> 24) & 0xff;
+}
+
+function cStringBytes(text: string): Uint8Array {
+  return encodeUTF8(text + "\0");
+}
+
+function decodeCString(bytes: Uint8Array, limit: number): string {
+  let end = 0;
+  const max = Math.min(bytes.length, limit);
+  while (end < max && (bytes[end] ?? 0) !== 0) end++;
+  return (
+    decodeUTF8(createUTF8Decoder(false, true), bytes.subarray(0, end)) ?? ""
+  );
+}
+
+function readLibcErrno(): number {
+  const fn =
+    fnErrnoPtr ??
+    (fnErrnoPtr = bindProcessLibc(
+      isDarwinTarget() ? "__error" : "__errno_location",
+      pointerType,
+      [],
+    ));
+  invoke(fn);
+  const ptr = resultNumber(fn);
+  if (ptr === 0) return 5; // EIO
+  const value = readI32(bytesAt(ptr, 4), 0);
+  return value > 0 ? value : 5;
+}
+
+export function getEnvValue(name: string): string | undefined {
+  if (name.length === 0 || name.indexOf("\0") >= 0 || name.indexOf("=") >= 0)
+    return undefined;
+  const fn =
+    fnGetenv ??
+    (fnGetenv = bindProcessLibc("getenv", pointerType, [pointerType]));
+  setBytes(fn, 0, cStringBytes(name));
+  invoke(fn);
+  const ptr = resultNumber(fn);
+  return ptr === 0 ? undefined : cStringAt(ptr);
+}
+
+export function setEnvValue(name: string, value: string): number {
+  if (name.length === 0 || name.indexOf("\0") >= 0 || name.indexOf("=") >= 0)
+    return -22; // EINVAL
+  const fn =
+    fnSetenv ??
+    (fnSetenv = bindProcessLibc("setenv", i32Type, [
+      pointerType,
+      pointerType,
+      i32Type,
+    ]));
+  setBytes(fn, 0, cStringBytes(name));
+  setBytes(fn, 1, cStringBytes(value));
+  setNumber(fn, 2, 1);
+  invoke(fn);
+  return resultNumber(fn) === 0 ? 0 : -readLibcErrno();
+}
+
+export function unsetEnvValue(name: string): number {
+  if (name.length === 0 || name.indexOf("\0") >= 0 || name.indexOf("=") >= 0)
+    return 0;
+  const fn =
+    fnUnsetenv ??
+    (fnUnsetenv = bindProcessLibc("unsetenv", i32Type, [pointerType]));
+  setBytes(fn, 0, cStringBytes(name));
+  invoke(fn);
+  return resultNumber(fn) === 0 ? 0 : -readLibcErrno();
+}
+
+export function listEnvKeysText(): string {
+  const envp = inheritedEnvironment();
+  if (envp === 0) return "";
+  let out = "";
+  const seen = new Set<string>();
+  for (let offset = 0; ; offset += TintPointerSlot.size) {
+    const entryAddress = viewAt(TintPointerSlot, envp + offset).value;
+    if (entryAddress === 0) break;
+    const entry = cStringAt(entryAddress);
+    const eq = entry.indexOf("=");
+    if (eq > 0) {
+      const key = entry.slice(0, eq);
+      if (!seen.has(key)) {
+        seen.add(key);
+        if (out.length > 0) out += "\0";
+        out += key;
+      }
+    }
+  }
+  return out;
+}
+
+export function parentProcessId(): number {
+  const fn = fnGetppid ?? (fnGetppid = bindProcessLibc("getppid", i32Type, []));
+  invoke(fn);
+  return resultNumber(fn);
+}
+
+export function userId(): number {
+  const fn = fnGetuid ?? (fnGetuid = bindProcessLibc("getuid", u32Type, []));
+  invoke(fn);
+  return resultNumber(fn);
+}
+
+export function effectiveUserId(): number {
+  const fn = fnGeteuid ?? (fnGeteuid = bindProcessLibc("geteuid", u32Type, []));
+  invoke(fn);
+  return resultNumber(fn);
+}
+
+export function groupId(): number {
+  const fn = fnGetgid ?? (fnGetgid = bindProcessLibc("getgid", u32Type, []));
+  invoke(fn);
+  return resultNumber(fn);
+}
+
+export function effectiveGroupId(): number {
+  const fn = fnGetegid ?? (fnGetegid = bindProcessLibc("getegid", u32Type, []));
+  invoke(fn);
+  return resultNumber(fn);
+}
+
+export function processGroupsText(): string {
+  const fn =
+    fnGetgroups ??
+    (fnGetgroups = bindProcessLibc("getgroups", i32Type, [
+      i32Type,
+      pointerType,
+    ]));
+  setNumber(fn, 0, 0);
+  setNumber(fn, 1, 0);
+  invoke(fn);
+  const count = resultNumber(fn);
+  if (count <= 0) return "";
+  const buf = new Uint8Array(count * 4);
+  setNumber(fn, 0, count);
+  setBytes(fn, 1, buf);
+  invoke(fn);
+  const actual = resultNumber(fn);
+  if (actual <= 0) return "";
+  let out = "";
+  for (let i = 0; i < actual; i++) {
+    if (i > 0) out += ",";
+    out += String(readU32(buf, i * 4));
+  }
+  return out;
+}
+
+export function changeDirectory(path: string): number {
+  const fn =
+    fnChdir ?? (fnChdir = bindProcessLibc("chdir", i32Type, [pointerType]));
+  setBytes(fn, 0, cStringBytes(path));
+  invoke(fn);
+  return resultNumber(fn) === 0 ? 0 : -readLibcErrno();
+}
+
+export function processUmask(mask: number): number {
+  const fn =
+    fnUmask ?? (fnUmask = bindProcessLibc("umask", u32Type, [u32Type]));
+  if (mask < 0) {
+    setNumber(fn, 0, 0);
+    invoke(fn);
+    const current = resultNumber(fn) & 0o777;
+    setNumber(fn, 0, current);
+    invoke(fn);
+    return current;
+  }
+  setNumber(fn, 0, mask & 0o777);
+  invoke(fn);
+  return resultNumber(fn) & 0o777;
+}
+
+export function terminateProcess(code: number): void {
+  const fn = fnExit ?? (fnExit = bindProcessLibc("exit", voidType, [i32Type]));
+  setNumber(fn, 0, code & 0xff);
+  invoke(fn);
+}
+
+export function abortProcess(): void {
+  const fn = fnAbort ?? (fnAbort = bindProcessLibc("abort", voidType, []));
+  invoke(fn);
+}
+
+export function setSignalDisposition(signal: number, ignore: boolean): number {
+  const fn =
+    fnSignal ??
+    (fnSignal = bindProcessLibc("signal", pointerType, [i32Type, pointerType]));
+  setNumber(fn, 0, signal);
+  setNumber(fn, 1, ignore ? 1 : 0);
+  invoke(fn);
+  return resultNumber(fn) === -1 ? -1 : 0;
+}
+
+export function executablePath(): string {
+  if (isDarwinTarget()) {
+    const fnExec =
+      fnNSGetExecutablePath ??
+      (fnNSGetExecutablePath = bindProcessLibc(
+        "_NSGetExecutablePath",
+        i32Type,
+        [pointerType, pointerType],
+      ));
+    const sizeBuf = new Uint8Array(4);
+    let capacity = 1024;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      writeU32(sizeBuf, 0, capacity);
+      const buf = new Uint8Array(capacity);
+      setBytes(fnExec, 0, buf);
+      setBytes(fnExec, 1, sizeBuf);
+      invoke(fnExec);
+      if (resultNumber(fnExec) === 0) {
+        const fnReal =
+          fnRealpath ??
+          (fnRealpath = bindProcessLibc("realpath", pointerType, [
+            pointerType,
+            pointerType,
+          ]));
+        const resolved = new Uint8Array(4096);
+        setBytes(fnReal, 0, buf);
+        setBytes(fnReal, 1, resolved);
+        invoke(fnReal);
+        if (resultNumber(fnReal) !== 0)
+          return decodeCString(resolved, resolved.length);
+        return decodeCString(buf, buf.length);
+      }
+      const needed = readU32(sizeBuf, 0);
+      if (needed <= capacity || needed > 65536) return "";
+      capacity = needed;
+    }
+    return "";
+  }
+  const fnLink =
+    fnReadlink ??
+    (fnReadlink = bindProcessLibc("readlink", isizeType, [
+      pointerType,
+      pointerType,
+      usizeType,
+    ]));
+  const procExe = cStringBytes("/proc/self/exe");
+  for (let capacity = 1024; capacity <= 65536; capacity *= 2) {
+    const buf = new Uint8Array(capacity);
+    setBytes(fnLink, 0, procExe);
+    setBytes(fnLink, 1, buf);
+    setNumber(fnLink, 2, capacity);
+    invoke(fnLink);
+    const len = resultNumber(fnLink);
+    if (len < 0) return "";
+    if (len < capacity)
+      return (
+        decodeUTF8(createUTF8Decoder(false, true), buf.subarray(0, len)) ?? ""
+      );
+  }
+  return "";
+}
+
+export function monotonicTimeText(): string {
+  const fn =
+    fnClockGettime ??
+    (fnClockGettime = bindProcessLibc("clock_gettime", i32Type, [
+      i32Type,
+      pointerType,
+    ]));
+  const buf = new Uint8Array(16);
+  setNumber(fn, 0, isDarwinTarget() ? 6 : 1);
+  setBytes(fn, 1, buf);
+  invoke(fn);
+  if (resultNumber(fn) !== 0) return "0,0";
+  return String(readU64(buf, 0)) + "," + String(readU64(buf, 8));
+}
+
+function readSmallProcFile(path: string): string {
+  const fd = open(cStringBytes(path), O_RDONLY, 0);
+  if (fd < 0) return "";
+  try {
+    const fn =
+      fnRead ??
+      (fnRead = bindProcessLibc("read", isizeType, [
+        i32Type,
+        pointerType,
+        usizeType,
+      ]));
+    const buf = new Uint8Array(1024);
+    setNumber(fn, 0, fd);
+    setBytes(fn, 1, buf);
+    setNumber(fn, 2, buf.length);
+    invoke(fn);
+    const n = resultNumber(fn);
+    if (n <= 0) return "";
+    return decodeUTF8(createUTF8Decoder(false, true), buf.subarray(0, n)) ?? "";
+  } finally {
+    close(fd);
+  }
+}
+
+export function residentMemoryBytes(): number {
+  if (isDarwinTarget()) {
+    const fn =
+      fnProcPidinfo ??
+      (fnProcPidinfo = bindProcessLibc("proc_pidinfo", i32Type, [
+        i32Type,
+        i32Type,
+        u64Type,
+        pointerType,
+        i32Type,
+      ]));
+    const info = new Uint8Array(96);
+    setNumber(fn, 0, getpid());
+    setNumber(fn, 1, 4); // PROC_PIDTASKINFO
+    setNumber(fn, 2, 0);
+    setBytes(fn, 3, info);
+    setNumber(fn, 4, info.length);
+    invoke(fn);
+    if (resultNumber(fn) < 16) return 0;
+    return readU64(info, 8);
+  }
+  const text = readSmallProcFile("/proc/self/statm");
+  if (text.length === 0) return 0;
+  const parts = text.trim().split(" ");
+  const rssPages = Number(parts[1] ?? "0");
+  if (!Number.isFinite(rssPages) || rssPages <= 0) return 0;
+  const fn =
+    fnSysconf ?? (fnSysconf = bindProcessLibc("sysconf", i64Type, [i32Type]));
+  setNumber(fn, 0, 30); // _SC_PAGESIZE on Linux
+  invoke(fn);
+  const pageSize = resultNumber(fn);
+  return pageSize > 0 ? rssPages * pageSize : 0;
+}
+
+export function processElapsedSecondsSinceStart(): number {
+  if (isDarwinTarget()) {
+    const fnInfo =
+      fnProcPidinfo ??
+      (fnProcPidinfo = bindProcessLibc("proc_pidinfo", i32Type, [
+        i32Type,
+        i32Type,
+        u64Type,
+        pointerType,
+        i32Type,
+      ]));
+    const info = new Uint8Array(136);
+    setNumber(fnInfo, 0, getpid());
+    setNumber(fnInfo, 1, 3); // PROC_PIDTBSDINFO
+    setNumber(fnInfo, 2, 0);
+    setBytes(fnInfo, 3, info);
+    setNumber(fnInfo, 4, info.length);
+    invoke(fnInfo);
+    if (resultNumber(fnInfo) < 136) return -1;
+    const startSec = readU64(info, 120);
+    const startUsec = readU64(info, 128);
+    const fnClock =
+      fnClockGettime ??
+      (fnClockGettime = bindProcessLibc("clock_gettime", i32Type, [
+        i32Type,
+        pointerType,
+      ]));
+    const nowBuf = new Uint8Array(16);
+    setNumber(fnClock, 0, 0); // CLOCK_REALTIME
+    setBytes(fnClock, 1, nowBuf);
+    invoke(fnClock);
+    if (resultNumber(fnClock) !== 0) return -1;
+    const nowSec = readU64(nowBuf, 0);
+    const nowNsec = readU64(nowBuf, 8);
+    const elapsed = nowSec - startSec + (nowNsec / 1e9 - startUsec / 1e6);
+    return elapsed >= 0 ? elapsed : 0;
+  }
+  const stat = readSmallProcFile("/proc/self/stat");
+  const uptimeText = readSmallProcFile("/proc/uptime");
+  if (stat.length === 0 || uptimeText.length === 0) return -1;
+  let closeParen = -1;
+  for (let i = stat.length - 1; i >= 0; i--) {
+    if (stat.charCodeAt(i) === 41) {
+      closeParen = i;
+      break;
+    }
+  }
+  if (closeParen < 0) return -1;
+  const fields = stat.slice(closeParen + 2).split(" ");
+  // Field 22 in /proc/self/stat is index 19 after ') ' (field 3 is index 0).
+  const startTicks = Number(fields[19] ?? "");
+  const bootUptime = Number(uptimeText.trim().split(" ")[0] ?? "");
+  if (!Number.isFinite(startTicks) || !Number.isFinite(bootUptime)) return -1;
+  const fn =
+    fnSysconf ?? (fnSysconf = bindProcessLibc("sysconf", i64Type, [i32Type]));
+  setNumber(fn, 0, 2); // _SC_CLK_TCK on Linux
+  invoke(fn);
+  const clkTck = resultNumber(fn);
+  if (clkTck <= 0) return -1;
+  const elapsed = bootUptime - startTicks / clkTck;
+  return elapsed >= 0 ? elapsed : 0;
+}
+
+export interface ProcessResourceUsage {
+  userCPUTime: number;
+  systemCPUTime: number;
+  maxRSS: number;
+  sharedMemorySize: number;
+  unsharedDataSize: number;
+  unsharedStackSize: number;
+  minorPageFault: number;
+  majorPageFault: number;
+  swappedOut: number;
+  fsRead: number;
+  fsWrite: number;
+  ipcSent: number;
+  ipcReceived: number;
+  signalsCount: number;
+  voluntaryContextSwitches: number;
+  involuntaryContextSwitches: number;
+}
+
+export function processResourceUsageText(): string {
+  const fn =
+    fnGetrusage ??
+    (fnGetrusage = bindProcessLibc("getrusage", i32Type, [
+      i32Type,
+      pointerType,
+    ]));
+  const buf = new Uint8Array(144);
+  setNumber(fn, 0, 0); // RUSAGE_SELF
+  setBytes(fn, 1, buf);
+  invoke(fn);
+  if (resultNumber(fn) !== 0) {
+    return "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+  }
+  const rawMaxRss = readU64(buf, 32);
+  const maxRss = isDarwinTarget() ? Math.floor(rawMaxRss / 1024) : rawMaxRss;
+  return (
+    String(readU64(buf, 0) * 1000000 + readU32(buf, 8)) +
+    "," +
+    String(readU64(buf, 16) * 1000000 + readU32(buf, 24)) +
+    "," +
+    String(maxRss) +
+    "," +
+    String(readU64(buf, 40)) +
+    "," +
+    String(readU64(buf, 48)) +
+    "," +
+    String(readU64(buf, 56)) +
+    "," +
+    String(readU64(buf, 64)) +
+    "," +
+    String(readU64(buf, 72)) +
+    "," +
+    String(readU64(buf, 80)) +
+    "," +
+    String(readU64(buf, 88)) +
+    "," +
+    String(readU64(buf, 96)) +
+    "," +
+    String(readU64(buf, 104)) +
+    "," +
+    String(readU64(buf, 112)) +
+    "," +
+    String(readU64(buf, 120)) +
+    "," +
+    String(readU64(buf, 128)) +
+    "," +
+    String(readU64(buf, 136))
+  );
 }

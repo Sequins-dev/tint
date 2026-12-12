@@ -458,12 +458,46 @@ export function emitHostCall(request: HostCall): boolean {
       checkedWord(0, start ? rdx : rdi, true);
       emit({ op: "mov", dst: scratch, src: imm(0) });
       if (start) {
-        checkedWord(1, gpr(1), true);
-        emit({ op: "test", dst: rdx, src: rdx });
-        branch(emit, "e", invalidWord);
-        emit({ op: "lea", dst: rdi, src: scratch });
-        emit({ op: "xor", dst: word(6), src: word(6) });
-        libc(threads.createSymbol);
+        if (policy.os === "linux") {
+          const r8 = gpr(8),
+            r9 = gpr(9);
+          // Validate entry & arg before modifying the signal mask.
+          emit({ op: "mov", dst: r8, src: rdx });
+          checkedWord(1, r9, true);
+          emit({ op: "test", dst: r8, src: r8 });
+          branch(emit, "e", invalidWord);
+          // Block asynchronous catchable signals around pthread_create so
+          // background threads inherit them blocked and process-directed
+          // signals route to the main thread / signalfd.
+          emit({ op: "mov", dst: scratchNext, src: imm(0x3ffbfa07) });
+          emit({ op: "mov", dst: request.scratchResult, src: imm(0) });
+          emit({ op: "mov", dst: eax, src: imm(14) }); // SYS_rt_sigprocmask
+          emit({ op: "xor", dst: edi, src: edi }); // SIG_BLOCK = 0
+          emit({ op: "lea", dst: rsi, src: scratchNext });
+          emit({ op: "lea", dst: rdx, src: request.scratchResult });
+          emit({ op: "mov", dst: word(10), src: imm(8) });
+          emit({ op: "syscall" });
+          emit({ op: "lea", dst: rdi, src: scratch });
+          emit({ op: "xor", dst: word(6), src: word(6) });
+          emit({ op: "mov", dst: rdx, src: r8 });
+          emit({ op: "mov", dst: gpr(1), src: r9 });
+          libc(threads.createSymbol);
+          emit({ op: "mov", dst: scratchNext, src: rax });
+          emit({ op: "mov", dst: eax, src: imm(14) }); // SYS_rt_sigprocmask
+          emit({ op: "mov", dst: edi, src: imm(2) }); // SIG_SETMASK = 2
+          emit({ op: "lea", dst: rsi, src: request.scratchResult });
+          emit({ op: "xor", dst: edx, src: edx });
+          emit({ op: "mov", dst: word(10), src: imm(8) });
+          emit({ op: "syscall" });
+          emit({ op: "mov", dst: rax, src: scratchNext });
+        } else {
+          checkedWord(1, gpr(1), true);
+          emit({ op: "test", dst: rdx, src: rdx });
+          branch(emit, "e", invalidWord);
+          emit({ op: "lea", dst: rdi, src: scratch });
+          emit({ op: "xor", dst: word(6), src: word(6) });
+          libc(threads.createSymbol);
+        }
       } else {
         emit({ op: "test", dst: rdi, src: rdi });
         branch(emit, "e", invalidWord);
