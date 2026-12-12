@@ -1460,3 +1460,78 @@ test("createPreparedScriptRunner compiles once and reuses across contexts while 
   );
   assert.equal(a.frames.length, 2);
 });
+
+test("createPreparedScriptRunner attaches per-execution ScriptOrigin without breaking cache reuse", () => {
+  const a = fixture("script", undefined, true),
+    b = fixture("script", undefined, true);
+  const compiled: Module[] = [];
+  const host: ScriptEvaluationHost = {
+    ...a.host,
+    compile: (module) => {
+      compiled.push(module);
+      return { ok: true, address: 4096, reusable: true };
+    },
+  };
+  const runner = evaluation.createPreparedScriptRunner(host);
+  const code = "function inner() { throw new Error('deep'); }\ninner();";
+  const first = runner.prepare(code);
+  assert.equal(first.ok, true);
+  assert.equal(first.value.kind, "lowered");
+  const locations = first.value.locations;
+  assert.deepEqual(locations.topLevel.callSites?.get("inner"), {
+    line: 2,
+    column: 1,
+  });
+  const innerScope = locations.functions.get("inner");
+  assert.ok(innerScope !== undefined);
+  assert.deepEqual(innerScope.throwSite, { line: 1, column: 20 });
+  assert.deepEqual(innerScope.errorSite, { line: 1, column: 26 });
+
+  const originA = {
+    filename: "a.js",
+    lineOffset: 0,
+    columnOffset: 0,
+    wrapperLineOffset: 0,
+    locations,
+  };
+  const originB = {
+    filename: "b.js",
+    lineOffset: 10,
+    columnOffset: 5,
+    wrapperLineOffset: 0,
+    locations,
+  };
+  assert.equal(
+    runner.run(
+      first.value,
+      { realm: a.realm, global: a.global },
+      undefined,
+      originA,
+    ),
+    42,
+  );
+  const second = runner.prepare(code);
+  assert.equal(second.ok, true);
+  assert.equal(second.value.kind, "compiled");
+  assert.equal(
+    runner.run(
+      second.value,
+      { realm: b.realm, global: b.global },
+      undefined,
+      originB,
+    ),
+    42,
+  );
+  assert.equal(compiled.length, 1);
+  assert.equal(a.frames.length, 2);
+  assert.equal(a.frames[0]?.$argument1.origin, originA);
+  assert.equal(a.frames[1]?.$argument1.origin, originB);
+  assert.equal(
+    runtime.lookupScriptOrigin(a.realm.agent, a.frames[0]?.$argument1),
+    originA,
+  );
+  assert.equal(
+    runtime.lookupScriptOrigin(b.realm.agent, a.frames[1]?.$argument1),
+    originB,
+  );
+});

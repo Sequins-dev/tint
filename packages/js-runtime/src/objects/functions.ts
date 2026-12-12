@@ -409,8 +409,9 @@ export function createRegisterSourceFunction(
       callerPolicy,
     );
   }
+  const entryContext = functionExecutionContext(realm);
   fn.internalRegisterCall = {
-    context: functionExecutionContext(realm),
+    context: entryContext,
     traceName: name,
     callerPolicy,
     constructible,
@@ -418,7 +419,11 @@ export function createRegisterSourceFunction(
     invokeWide: undefined,
     scriptInvoke: undefined,
     invoke: (callee, receiver, newTarget, count, first, second): unknown => {
-      const trace = enterExecutionName(agent, name);
+      const trace = enterExecutionName(
+        agent,
+        name,
+        entryContext.scriptOrModule,
+      );
       const depth = enterRegisterSourceCall(
         agent,
         callerPolicy === "opaque" ? undefined : callee,
@@ -479,6 +484,7 @@ export function createWideRegisterSourceFunction(
     home,
     callerPolicy,
   );
+  const entryContext = functionExecutionContext(realm);
   const invoke: ObjectWideRegisterCall<unknown> = (
     callee,
     receiver,
@@ -491,7 +497,7 @@ export function createWideRegisterSourceFunction(
     fifth,
     sixth,
   ): unknown => {
-    const trace = enterExecutionName(agent, name);
+    const trace = enterExecutionName(agent, name, entryContext.scriptOrModule);
     const depth = enterSourceCall(agent, undefined);
     try {
       return implementation(
@@ -512,7 +518,7 @@ export function createWideRegisterSourceFunction(
     }
   };
   fn.internalRegisterCall = {
-    context: functionExecutionContext(realm),
+    context: entryContext,
     traceName: name,
     callerPolicy,
     constructible,

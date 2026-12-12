@@ -16,6 +16,9 @@ import {
 } from "@tint/js-runtime/environments/global";
 import {
   createScriptRecord,
+  enterExecutionName,
+  leaveExecutionName,
+  registerScriptOrigin,
   viewObjectValue,
   type OrdinaryObject,
   createRuntimeError,
@@ -24,11 +27,14 @@ import {
   isEngineAbort,
   throwIfRuntimeError,
   type ErrorRealm,
+  type ScriptOrigin,
   type ScriptPropertyKey,
+  type ScriptSourceLocations,
   type ScriptCompletionRecord,
   type DirectEvalCompiler,
   type ShadowRealmEvaluation,
 } from "@tint/js-runtime/objects";
+import { extractScriptLocations } from "./script-locations.ts";
 import {
   lowerScript,
   lowerEvalScript,
@@ -290,12 +296,14 @@ export type PreparedScript =
       readonly source: string;
       readonly lowered: Module;
       readonly declarations: ScriptDeclarations;
+      readonly locations: ScriptSourceLocations;
     }
   | {
       readonly kind: "compiled";
       readonly address: number;
       readonly literals: readonly string[] | undefined;
       readonly declarations: ScriptDeclarations;
+      readonly locations: ScriptSourceLocations;
     };
 
 export type PrepareScriptResult =
@@ -313,6 +321,7 @@ export interface PreparedScriptRunner {
     prepared: PreparedScript,
     context: ScriptEvaluationContext,
     hostDefined?: unknown,
+    origin?: ScriptOrigin,
   ) => unknown;
 }
 
@@ -373,21 +382,29 @@ export function createPreparedScriptRunner(
     address: number,
     literals: readonly string[] | undefined,
     hostDefined: unknown,
+    origin: ScriptOrigin | undefined,
   ): unknown {
     const realm = context.realm;
     ensureDomain(realm);
-    const record = createScriptRecord(realm, hostDefined, literals);
+    const record = createScriptRecord(realm, hostDefined, literals, origin);
+    if (origin !== undefined) registerScriptOrigin(realm.agent, record, origin);
     const frame: ScriptEntryFrame = {
       $imports: host.table(),
       $argument0: context.global,
       $argument1: record,
     };
     const outer = realm.agent.activeContext;
+    const trace =
+      origin !== undefined && origin.wrapperLineOffset === 0
+        ? enterExecutionName(realm.agent, "", record)
+        : undefined;
     let raw: unknown;
     try {
       raw = host.invoke(address, frame);
     } catch {
       return fault(realm, "invoke-threw");
+    } finally {
+      if (trace !== undefined) leaveExecutionName(realm.agent, trace);
     }
     if (realm.agent.activeContext !== outer)
       return fault(realm, "context-leak");
@@ -401,7 +418,8 @@ export function createPreparedScriptRunner(
   function prepare(source: string): PrepareScriptResult {
     const existing = cached(source);
     if (existing !== undefined) return { ok: true, value: existing };
-    const parsed = parseScript(createSourceTextView(source));
+    const view = createSourceTextView(source);
+    const parsed = parseScript(view);
     if (!parsed.ok) {
       return {
         ok: false,
@@ -427,9 +445,7 @@ export function createPreparedScriptRunner(
     });
     if (!lowered.ok) {
       if (lowered.error.code === "EARLY_ERROR") {
-        const location = createSourceTextView(source).positionAt(
-          lowered.error.start,
-        );
+        const location = view.positionAt(lowered.error.start);
         return {
           ok: false,
           message: lowered.error.message,
@@ -446,6 +462,7 @@ export function createPreparedScriptRunner(
         source,
         lowered: lowered.value,
         declarations: collectScriptDeclarations(parsed.value),
+        locations: extractScriptLocations(parsed.value, view),
       },
     };
   }
@@ -453,6 +470,7 @@ export function createPreparedScriptRunner(
     prepared: PreparedScript,
     context: ScriptEvaluationContext,
     hostDefined?: unknown,
+    origin?: ScriptOrigin,
   ): unknown {
     const realm = context.realm;
     if (realm.unsupported) return rejectUnsupportedExecution(realm);
@@ -475,10 +493,12 @@ export function createPreparedScriptRunner(
         prepared.address,
         prepared.literals,
         hostDefined,
+        origin,
       );
     }
     const source = prepared.source;
     const declarations = prepared.declarations;
+    const locations = prepared.locations;
     const lowered = prepared.lowered;
     const existing = cached(source);
     if (existing !== undefined && existing.kind === "compiled") {
@@ -487,6 +507,7 @@ export function createPreparedScriptRunner(
         existing.address,
         existing.literals,
         hostDefined,
+        origin,
       );
     }
     let compiled: ScriptEntryCompilation;
@@ -507,6 +528,7 @@ export function createPreparedScriptRunner(
         address: compiled.address,
         literals: compiled.literals,
         declarations,
+        locations,
       });
     }
     return invokeCompiled(
@@ -514,6 +536,7 @@ export function createPreparedScriptRunner(
       compiled.address,
       compiled.literals,
       hostDefined,
+      origin,
     );
   }
   return { prepare, run };

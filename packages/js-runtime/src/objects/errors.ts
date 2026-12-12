@@ -17,11 +17,15 @@ import { getFunctionRealm } from "./function-realms.ts";
 import type { PromiseRecord } from "../promises/index.ts";
 import { getScriptIterator, collectScriptIterator } from "./iteration.ts";
 import {
-  activeExecutionNames,
+  activeExecutionFrames,
   createScriptAgent,
+  lookupScriptOrigin,
   runScriptContext,
   type ScriptAgent,
   type ScriptExecutionContext,
+  type ScriptOrigin,
+  type ScriptPosition,
+  type ScriptScopeLocations,
 } from "./jobs.ts";
 import { installAsyncFromSyncIntrinsics } from "./async-iteration.ts";
 import { installAsyncGeneratorIntrinsics } from "./async-generators.ts";
@@ -1119,6 +1123,37 @@ function initializeSuppressedError(
   builtinProperty(target, "error", error, true, true, hooks);
   builtinProperty(target, "suppressed", suppressed, true, true, hooks);
 }
+function selectScriptScope(
+  origin: ScriptOrigin,
+  frameName: string,
+  hasOuterSameScript: boolean,
+): ScriptScopeLocations | undefined {
+  const locations = origin.locations;
+  if (locations === undefined) return undefined;
+  if (frameName !== "")
+    return locations.functions.get(frameName) ?? locations.topLevel;
+  if (
+    (hasOuterSameScript || origin.wrapperLineOffset > 0) &&
+    locations.anonymous !== undefined
+  )
+    return locations.anonymous;
+  return locations.topLevel;
+}
+function lookupPosition(
+  map: ReadonlyMap<string, ScriptPosition> | undefined,
+  key: string,
+): ScriptPosition | undefined {
+  return map === undefined || key === "" ? undefined : map.get(key);
+}
+function formatOriginLocation(
+  origin: ScriptOrigin,
+  pos: ScriptPosition,
+): string {
+  const userLine = Math.max(1, pos.line - origin.wrapperLineOffset);
+  const displayLine = userLine + origin.lineOffset;
+  const displayCol = pos.column + (userLine === 1 ? origin.columnOffset : 0);
+  return origin.filename + ":" + String(displayLine) + ":" + String(displayCol);
+}
 export function captureErrorStack(
   error: OrdinaryObject<ScriptPropertyKey, unknown>,
   agent: ScriptAgent,
@@ -1130,15 +1165,99 @@ export function captureErrorStack(
   slots.internalErrorData = true;
   let trace =
     name === "" ? message : message === "" ? name : name + ": " + message;
-  const frames = activeExecutionNames(agent, prototype);
-  for (const frameName of frames)
-    trace += "\n    at " + (frameName || "<anonymous>");
-  const active = agent.activeContext;
-  if (frames.length === 0 && active !== undefined)
-    trace +=
-      active.scriptOrModule === undefined
-        ? "\n    at <runtime>"
-        : "\n    at <script>";
+  const frames = activeExecutionFrames(agent, prototype);
+  if (frames.length > 0) {
+    for (let index = 0; index < frames.length; index++) {
+      const frame = frames[index];
+      if (frame === undefined) continue;
+      const origin = lookupScriptOrigin(agent, frame.scriptOrModule);
+      if (origin === undefined) {
+        trace += "\n    at " + (frame.name || "<anonymous>");
+        continue;
+      }
+      let hasOuterSameScript = false;
+      for (let outer = index + 1; outer < frames.length; outer++) {
+        const candidate = frames[outer];
+        if (
+          candidate !== undefined &&
+          candidate.scriptOrModule === frame.scriptOrModule
+        ) {
+          hasOuterSameScript = true;
+          break;
+        }
+      }
+      const scope = selectScriptScope(origin, frame.name, hasOuterSameScript);
+      let pos: ScriptPosition = {
+        line: 1 + origin.wrapperLineOffset,
+        column: 1,
+      };
+      if (scope !== undefined) {
+        if (index === 0) {
+          pos =
+            lookupPosition(scope.errorSitesByName, name) ??
+            scope.errorSite ??
+            lookupPosition(scope.throwSitesByName, name) ??
+            scope.throwSite ??
+            scope.start;
+          const throwPos =
+            lookupPosition(scope.throwSitesByName, name) ??
+            scope.throwSite ??
+            pos;
+          slots.internalErrorOrigin = origin;
+          slots.internalErrorThrowLine = throwPos.line;
+          slots.internalErrorThrowColumn = throwPos.column;
+        } else {
+          const callee = frames[index - 1];
+          const calleeName = callee === undefined ? "" : callee.name;
+          pos =
+            lookupPosition(scope.callSites, calleeName) ??
+            scope.firstCallSite ??
+            scope.errorSite ??
+            scope.start;
+        }
+      } else if (index === 0) {
+        slots.internalErrorOrigin = origin;
+        slots.internalErrorThrowLine = pos.line;
+        slots.internalErrorThrowColumn = pos.column;
+      }
+      const location = formatOriginLocation(origin, pos);
+      trace +=
+        frame.name === ""
+          ? "\n    at " + location
+          : "\n    at " + frame.name + " (" + location + ")";
+    }
+  } else {
+    const active = agent.activeContext;
+    if (active !== undefined) {
+      const origin = lookupScriptOrigin(agent, active.scriptOrModule);
+      if (origin !== undefined) {
+        const scope = selectScriptScope(origin, "", false);
+        const pos: ScriptPosition =
+          scope === undefined
+            ? { line: 1 + origin.wrapperLineOffset, column: 1 }
+            : (lookupPosition(scope.errorSitesByName, name) ??
+              scope.errorSite ??
+              lookupPosition(scope.throwSitesByName, name) ??
+              scope.throwSite ??
+              scope.start);
+        const throwPos =
+          scope === undefined
+            ? pos
+            : (lookupPosition(scope.throwSitesByName, name) ??
+              scope.throwSite ??
+              pos);
+        slots.internalErrorOrigin = origin;
+        slots.internalErrorThrowLine = throwPos.line;
+        slots.internalErrorThrowColumn = throwPos.column;
+        trace += "\n    at " + formatOriginLocation(origin, pos);
+      } else {
+        trace +=
+          active.scriptOrModule === undefined
+            ? "\n    at <runtime>"
+            : "\n    at <script>";
+      }
+    }
+  }
   slots.internalErrorStack = trace;
 }
 function updateErrorStackMessage(
