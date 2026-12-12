@@ -88,6 +88,18 @@ export type ScriptEvaluationFault =
   | "completion-view"
   | "completion-kind"
   | "context-leak";
+export interface ScriptInterruptHost {
+  /** Current monotonic clock in milliseconds. */
+  readonly now: () => number;
+  /** Arm or update the watchdog deadline (monotonic ms), or disarm when undefined. */
+  readonly setDeadline: (deadlineMs: number | undefined) => void;
+  /** Whether a thrown value from `invoke` was caused by an execution interrupt. */
+  readonly isInterrupted: (error: unknown) => boolean;
+  /** Whether the active interrupt was caused by SIGINT rather than a timeout. */
+  readonly isSigint?: () => boolean;
+  /** Clear the observed interrupt flag after handling it. */
+  readonly clearInterrupt: () => void;
+}
 /** Embedding authority. Code publication belongs to compile; realms share the
  * existing engine arena, while each evaluator owns its paired realm/global. */
 export interface ScriptEvaluationHost {
@@ -101,6 +113,7 @@ export interface ScriptEvaluationHost {
   readonly invoke: (address: number, frame: ScriptEntryFrame) => unknown;
   readonly completion: (value: unknown) => ScriptCompletionRecord | undefined;
   readonly fault: (reason: ScriptEvaluationFault) => void;
+  readonly interrupt?: ScriptInterruptHost;
 }
 export type ScriptEvaluator = (
   source: unknown,
@@ -322,6 +335,7 @@ export interface PreparedScriptRunner {
     context: ScriptEvaluationContext,
     hostDefined?: unknown,
     origin?: ScriptOrigin,
+    onBeforeInvoke?: () => void,
   ) => unknown;
 }
 
@@ -393,21 +407,54 @@ export function createPreparedScriptRunner(
       $argument0: context.global,
       $argument1: record,
     };
-    const outer = realm.agent.activeContext;
+    const agent = realm.agent;
+    const outer = agent.activeContext;
+    const outerDepth = agent.executionContextDepth;
+    const outerSourceCallDepth = agent.sourceCallDepth;
+    const outerExecutionNameTop = agent.executionNameTop;
+    const outerTailCallFrame = agent.activeTailCallFrame;
     const trace =
       origin !== undefined && origin.wrapperLineOffset === 0
-        ? enterExecutionName(realm.agent, "", record)
+        ? enterExecutionName(agent, "", record)
         : undefined;
     let raw: unknown;
     try {
       raw = host.invoke(address, frame);
-    } catch {
+    } catch (error) {
+      if (host.interrupt !== undefined && host.interrupt.isInterrupted(error)) {
+        agent.activeContext = outer;
+        agent.executionContextDepth = outerDepth;
+        agent.activeTailCallFrame = outerTailCallFrame;
+        while (agent.sourceCallDepth > outerSourceCallDepth) {
+          const top = agent.sourceCallTop;
+          const previous = top.previous;
+          if (previous === undefined) break;
+          top.callee = undefined;
+          top.legacyArguments = undefined;
+          if (top.argumentCount >= 0) {
+            top.argumentCount = -1;
+            top.firstArgument = undefined;
+            top.secondArgument = undefined;
+          }
+          agent.sourceCallTop = previous;
+          agent.sourceCallDepth = agent.sourceCallDepth - 1;
+        }
+        while (agent.executionNameTop !== outerExecutionNameTop) {
+          const previous = agent.executionNameTop.previous;
+          if (previous === undefined) break;
+          leaveExecutionName(agent, previous);
+        }
+        throw error;
+      }
       return fault(realm, "invoke-threw");
     } finally {
-      if (trace !== undefined) leaveExecutionName(realm.agent, trace);
+      if (
+        trace !== undefined &&
+        agent.executionNameTop !== outerExecutionNameTop
+      )
+        leaveExecutionName(agent, trace);
     }
-    if (realm.agent.activeContext !== outer)
-      return fault(realm, "context-leak");
+    if (agent.activeContext !== outer) return fault(realm, "context-leak");
     const done = host.completion(raw);
     if (done === undefined) return fault(realm, "completion-view");
     if (done.error === "none") return done.value;
@@ -471,6 +518,7 @@ export function createPreparedScriptRunner(
     context: ScriptEvaluationContext,
     hostDefined?: unknown,
     origin?: ScriptOrigin,
+    onBeforeInvoke?: () => void,
   ): unknown {
     const realm = context.realm;
     if (realm.unsupported) return rejectUnsupportedExecution(realm);
@@ -488,6 +536,7 @@ export function createPreparedScriptRunner(
       ),
     );
     if (prepared.kind === "compiled") {
+      if (onBeforeInvoke !== undefined) onBeforeInvoke();
       return invokeCompiled(
         context,
         prepared.address,
@@ -502,6 +551,7 @@ export function createPreparedScriptRunner(
     const lowered = prepared.lowered;
     const existing = cached(source);
     if (existing !== undefined && existing.kind === "compiled") {
+      if (onBeforeInvoke !== undefined) onBeforeInvoke();
       return invokeCompiled(
         context,
         existing.address,
@@ -531,6 +581,7 @@ export function createPreparedScriptRunner(
         locations,
       });
     }
+    if (onBeforeInvoke !== undefined) onBeforeInvoke();
     return invokeCompiled(
       context,
       compiled.address,
@@ -681,14 +732,44 @@ function createEntryRunner(
       $argument0: global,
       $argument1: record,
     };
-    const outer = realm.agent.activeContext;
+    const agent = realm.agent;
+    const outer = agent.activeContext;
+    const outerDepth = agent.executionContextDepth;
+    const outerSourceCallDepth = agent.sourceCallDepth;
+    const outerExecutionNameTop = agent.executionNameTop;
+    const outerTailCallFrame = agent.activeTailCallFrame;
     let raw: unknown;
     try {
       raw = host.invoke(compiled.address, frame);
-    } catch {
+    } catch (error) {
+      if (host.interrupt !== undefined && host.interrupt.isInterrupted(error)) {
+        agent.activeContext = outer;
+        agent.executionContextDepth = outerDepth;
+        agent.activeTailCallFrame = outerTailCallFrame;
+        while (agent.sourceCallDepth > outerSourceCallDepth) {
+          const top = agent.sourceCallTop;
+          const previous = top.previous;
+          if (previous === undefined) break;
+          top.callee = undefined;
+          top.legacyArguments = undefined;
+          if (top.argumentCount >= 0) {
+            top.argumentCount = -1;
+            top.firstArgument = undefined;
+            top.secondArgument = undefined;
+          }
+          agent.sourceCallTop = previous;
+          agent.sourceCallDepth = agent.sourceCallDepth - 1;
+        }
+        while (agent.executionNameTop !== outerExecutionNameTop) {
+          const previous = agent.executionNameTop.previous;
+          if (previous === undefined) break;
+          leaveExecutionName(agent, previous);
+        }
+        throw error;
+      }
       return fault("invoke-threw");
     }
-    if (realm.agent.activeContext !== outer) return fault("context-leak");
+    if (agent.activeContext !== outer) return fault("context-leak");
     const done = host.completion(raw);
     if (done === undefined) return fault("completion-view");
     return done;

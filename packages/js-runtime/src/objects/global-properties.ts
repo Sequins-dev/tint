@@ -3,6 +3,7 @@ import { callObjectValue } from "./values.ts";
 import type { OrdinaryObject, ObjectHooks } from "./operations.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import {
+  createRuntimeError,
   rejectUnsupportedExecution,
   type ErrorRealm,
   type EvalCompiler,
@@ -35,6 +36,12 @@ export function installEvalIntrinsic(
     "eval",
     1,
     (receiver, args): unknown => {
+      if (!realm.codeGenerationStrings)
+        throw createRuntimeError(
+          realm,
+          "eval",
+          "Code generation from strings disallowed for this context",
+        );
       const source = args[0];
       if (typeof source !== "string") return source;
       const compiler = realm.evalCompiler;
@@ -136,6 +143,12 @@ function evalCandidate(
     return tailCall
       ? requestSourceTailCall(callee, receiver, arguments_, witness, realm)
       : callObjectValue(callee, receiver, arguments_, witness);
+  if (!realm.codeGenerationStrings)
+    throw createRuntimeError(
+      realm,
+      "eval",
+      "Code generation from strings disallowed for this context",
+    );
   if (arguments_.length === 0) return { error: "none", value: undefined };
   const source = arguments_[0];
   if (typeof source !== "string") return { error: "none", value: source };

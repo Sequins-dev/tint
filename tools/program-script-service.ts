@@ -12,6 +12,8 @@ import { createScriptRuntimeRequest } from "./script-runtime-request.ts";
 import type { WorkspaceSourceSnapshot } from "./workspace-sources.ts";
 
 const memory = "packages/native-runtime/src/intrinsics/memory.ts";
+const sharedAtomics =
+  "packages/native-runtime/src/intrinsics/shared-atomics.ts";
 const host = "test262-script-host";
 const contracts = "packages/compiler/src/native/script-service.ts";
 export const programScriptServiceModule = "program-script-service";
@@ -22,6 +24,7 @@ export function prepareProgramScriptService(
 ) {
   const dependencies = new Map([
     ["memory", memory],
+    ["shared-atomics", sharedAtomics],
     ["contracts", contracts],
     ["storage", "packages/js-engine/src/native/code-storage.ts"],
     [
@@ -47,7 +50,40 @@ import type {ScriptEntryCompilation,ScriptEvaluationHost} from "evaluate";
 import {parseModule,type Module} from "syntax";
 import {createSourceTextView} from "source";
 import type {SourceModule} from "module-model";
-import {currentContextDomain,nativeValueFunctionDescriptor,nativeValueFunctionSignature,readMemoryWord,mapExecutableMemory,registerExternalMemory,registerStackMaps,writeExecutableMemory} from "memory";
+import {currentContextDomain,currentRootHead,nativeValueFunctionDescriptor,nativeValueFunctionSignature,mapMemory,readMemoryWord,monotonicTime,collectorWorkerEntry,permanentFunctionAddress,startNativeThread,parkNativeWord,wakeNativeWord,mapExecutableMemory,registerExternalMemory,registerStackMaps,writeExecutableMemory} from "memory";
+import {readSharedUnsigned,writeSharedUnsigned,writeSharedWord64,compareExchangeSharedUnsigned} from "shared-atomics";
+
+function writeWord64(address:number,byteLength:number,offset:number,value:number):number {
+ const lo=value%4294967296;
+ const hi=Math.floor(value/4294967296);
+ return writeSharedWord64(address,byteLength,offset,1,lo,hi);
+}
+
+function vmWatchdogLoop(ctrl:number):number {
+ writeSharedUnsigned(ctrl,64,32,4,1,1);
+ wakeNativeWord(ctrl+32,1);
+ for(;;){
+  const seq=readSharedUnsigned(ctrl,64,16,4,1);
+  const lo=readSharedUnsigned(ctrl,64,24,4,1);
+  const hi=readSharedUnsigned(ctrl,64,28,4,1);
+  if(readSharedUnsigned(ctrl,64,16,4,1)!==seq)continue;
+  const deadline=lo+hi*4294967296;
+  if(deadline<=0){
+   parkNativeWord(ctrl+16,seq,0);
+   continue;
+  }
+  const now=monotonicTime();
+  if(now>=deadline){
+   compareExchangeSharedUnsigned(ctrl,64,8,4,0,1);
+   parkNativeWord(ctrl+16,seq,0);
+   continue;
+  }
+  const remaining=deadline-now;
+  const parkMs=remaining>1000?1000:remaining;
+  const parkNs=Math.max(100000,Math.ceil(parkMs*1000000));
+  parkNativeWord(ctrl+16,seq,parkNs);
+ }
+}
 
 export function createProgramScriptService():ScriptEvaluationHost {
  const domain=():number=>currentContextDomain();
@@ -88,12 +124,68 @@ export function createProgramScriptService():ScriptEvaluationHost {
   }
   return active(module,shape);
  }
+ let watchdogCtrl=0;
+ let watchdogArmed=false;
+ let savedStopPointer=0;
+ let wakeSeq=0;
+ function ensureWatchdog():number {
+  if(watchdogCtrl!==0)return watchdogCtrl;
+  const ctrl=mapMemory(4096);
+  if(ctrl<=0)throw "VM_WATCHDOG_MAP_FAILED";
+  if(writeWord64(ctrl,64,0,permanentFunctionAddress(vmWatchdogLoop))!==0)throw "VM_WATCHDOG_ENTRY_FAILED";
+  const handle=startNativeThread(collectorWorkerEntry(),ctrl);
+  if(handle<=0)throw "VM_WATCHDOG_THREAD_FAILED";
+  while(readSharedUnsigned(ctrl,64,32,4,1)===0){
+   parkNativeWord(ctrl+32,0,10000000);
+  }
+  watchdogCtrl=ctrl;
+  return ctrl;
+ }
+ function bumpWake(ctrl:number):void {
+  wakeSeq=(wakeSeq+1)%4294967296;
+  writeSharedUnsigned(ctrl,64,16,4,wakeSeq,1);
+  wakeNativeWord(ctrl+16,1);
+ }
+ function setDeadline(deadlineMs:number|undefined):void {
+  if(deadlineMs===undefined){
+   if(watchdogCtrl===0)return;
+   writeWord64(watchdogCtrl,64,24,0);
+   if(watchdogArmed){
+    const registry=currentRootHead();
+    if(registry>8)writeWord64(registry-8,8,0,savedStopPointer);
+    watchdogArmed=false;
+   }
+   writeSharedUnsigned(watchdogCtrl,64,8,4,0,1);
+   bumpWake(watchdogCtrl);
+   return;
+  }
+  const ctrl=ensureWatchdog();
+  const rounded=Math.ceil(deadlineMs);
+  writeWord64(ctrl,64,24,rounded>0?rounded:1);
+  writeSharedUnsigned(ctrl,64,8,4,0,1);
+  if(!watchdogArmed){
+   const registry=currentRootHead();
+   if(registry>8){
+    savedStopPointer=readMemoryWord(registry-8,8,0);
+    if(savedStopPointer<0)savedStopPointer=0;
+    writeWord64(registry-8,8,0,ctrl+8);
+    watchdogArmed=true;
+   }
+  }
+  bumpWake(ctrl);
+ }
  return {
   domain,storage,table:():unknown=>table,
   compile:(module,shape)=>compile(module,shape),
   invoke:(address,frame):unknown=>invoke(address,frame),
   completion:(value)=>completion(value),
   fault:(reason):void=>{throw reason;},
+  interrupt:{
+   now:():number=>monotonicTime(),
+   setDeadline,
+   isInterrupted:(_error:unknown):boolean=>watchdogCtrl!==0&&readSharedUnsigned(watchdogCtrl,64,8,4,1)===2,
+   clearInterrupt:():void=>{if(watchdogCtrl!==0)writeSharedUnsigned(watchdogCtrl,64,8,4,0,1);},
+  },
  };
 }
 `;
@@ -130,7 +222,47 @@ export function createProgramScriptService():ScriptEvaluationHost {
       name: "currentContextDomain",
       operation: "context-domain",
     },
+    { module: memory, name: "currentRootHead", operation: "root-head" },
+    { module: memory, name: "mapMemory", operation: "memory-map" },
     { module: memory, name: "readMemoryWord", operation: "memory-read-word" },
+    {
+      module: sharedAtomics,
+      name: "readSharedUnsigned",
+      operation: "shared-read-unsigned",
+    },
+    {
+      module: sharedAtomics,
+      name: "writeSharedUnsigned",
+      operation: "shared-write-unsigned",
+    },
+    {
+      module: sharedAtomics,
+      name: "writeSharedWord64",
+      operation: "shared-write-word64",
+    },
+    {
+      module: sharedAtomics,
+      name: "compareExchangeSharedUnsigned",
+      operation: "shared-compare-exchange-unsigned",
+    },
+    { module: memory, name: "monotonicTime", operation: "monotonic-time" },
+    {
+      module: memory,
+      name: "collectorWorkerEntry",
+      operation: "collector-worker-entry",
+    },
+    {
+      module: memory,
+      name: "permanentFunctionAddress",
+      operation: "permanent-function-address",
+    },
+    {
+      module: memory,
+      name: "startNativeThread",
+      operation: "thread-start",
+    },
+    { module: memory, name: "parkNativeWord", operation: "word-park" },
+    { module: memory, name: "wakeNativeWord", operation: "word-wake" },
     {
       module: memory,
       name: "mapExecutableMemory",
@@ -187,6 +319,13 @@ export function createProgramScriptService():ScriptEvaluationHost {
         namespace: "native-memory",
         retainedExports: hostBindings
           .filter((binding) => binding.module === memory)
+          .map((binding) => binding.name),
+      },
+      {
+        module: sharedAtomics,
+        namespace: "native-shared-atomics",
+        retainedExports: hostBindings
+          .filter((binding) => binding.module === sharedAtomics)
           .map((binding) => binding.name),
       },
     ],

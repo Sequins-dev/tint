@@ -16,6 +16,13 @@ export function prepareManagedSurfaceEntry(
   const prepared = prepareManagedSurfaceIR(request);
   if (!prepared.ok) return prepared;
   const ir = prepared.value;
+  const interruptible = new Set<string>();
+  for (const fn of ir.module.functions) {
+    if (fn !== undefined && !fn.import) {
+      interruptible.add(fn.name);
+      if (fn.name.endsWith("$direct")) interruptible.add(fn.name.slice(0, -7));
+    }
+  }
   const emitted = emitModule(ir.module, {
     compactManagedReferences: request.initialization !== "factory",
     linearAllocation: request.linearAllocation ?? false,
@@ -23,6 +30,7 @@ export function prepareManagedSurfaceEntry(
     closedRoots: [ir.entry],
     signatureRoots: request.initialization === "factory" ? [ir.entry] : [],
     managedABI: ir.abi,
+    workerFunctions: interruptible,
   });
   if (!emitted.ok) return fail("emit", emitted.error.message);
 

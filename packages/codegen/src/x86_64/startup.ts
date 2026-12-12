@@ -180,8 +180,9 @@ export function appendHostedEntry(request: HostedEntry): HostedImage {
             : codeOffset + table.tableOffset,
       });
     }
-  const registryStart =
-    stackEnd + pageBytes + (request.workerSafepoints ? 16 : 0);
+  // Always reserve the stop-pointer slot before the stack-map registry so both
+  // worker threads and main-isolate vm timeouts can arm stop polls safely.
+  const registryStart = stackEnd + pageBytes + 16;
   const registryCapacity = stackMaps.length + (live ? 16384 : 0);
   const registryBytes =
     nativeStackMapRegistryHeaderBytes +

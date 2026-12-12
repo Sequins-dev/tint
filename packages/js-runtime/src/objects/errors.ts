@@ -129,6 +129,8 @@ export interface ErrorRealm {
   evalCompiler: EvalCompiler | undefined;
   directEvalCompiler: DirectEvalCompiler | undefined;
   dynamicFunctionCompiler: DynamicFunctionCompiler | undefined;
+  /** Whether eval / Function code generation from strings is allowed (Node vm codeGeneration.strings). */
+  codeGenerationStrings: boolean;
   namedTimeZones: NamedTimeZoneProvider | undefined;
   /** Stable, sorted primary-name inventory supplied by the database adapter. */
   availableTimeZoneIdentifiers: (() => readonly string[]) | undefined;
@@ -538,6 +540,7 @@ export function createErrorRealm(
     arrayPopMiss: createObject<ScriptPropertyKey, unknown>(undefined),
     evalCompiler: undefined,
     directEvalCompiler: undefined,
+    codeGenerationStrings: true,
     namedTimeZones: undefined,
     availableTimeZoneIdentifiers: undefined,
     wallClockMilliseconds: undefined,

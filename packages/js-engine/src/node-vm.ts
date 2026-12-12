@@ -29,6 +29,7 @@ import {
   createSymbolValue,
   defineOwnProperty,
   deleteProperty,
+  drainScriptJobs,
   ecmascriptConstructorGroups,
   exoticSlots,
   getOwnProperty,
@@ -71,6 +72,11 @@ import {
 } from "./script-evaluation.ts";
 
 type VmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
+interface ActiveExecutionFrame {
+  readonly deadlineMs: number | undefined;
+  readonly timeoutMs: number | undefined;
+  readonly breakOnSigint: boolean;
+}
 interface VmImportPolicy {
   readonly mode: "missing" | "main-loader" | "missing-flag";
 }
@@ -366,7 +372,37 @@ export function createNodeVm(
   const { realm, global } = current;
   const hooks = global.hooks;
   const contexts = new Map<VmObject, ScriptEvaluationContext>();
+  const afterEvaluateContexts = new Set<ScriptEvaluationContext>();
   const scripts = new Map<VmObject, ScriptSource>();
+  const interrupt = host.interrupt;
+  const localTimeoutSentinel = {};
+  const activeFrames: ActiveExecutionFrame[] = [];
+  function effectiveDeadlineMs(): number | undefined {
+    let earliest: number | undefined;
+    for (const frame of activeFrames) {
+      if (
+        frame !== undefined &&
+        frame.deadlineMs !== undefined &&
+        (earliest === undefined || frame.deadlineMs < earliest)
+      )
+        earliest = frame.deadlineMs;
+    }
+    return earliest;
+  }
+  function hasExpiredOuterFrame(
+    now: number,
+    myDeadline: number | undefined,
+  ): boolean {
+    for (const frame of activeFrames) {
+      if (frame === undefined || frame.deadlineMs === undefined) continue;
+      if (
+        now >= frame.deadlineMs ||
+        (myDeadline !== undefined && frame.deadlineMs <= myDeadline)
+      )
+        return true;
+    }
+    return false;
+  }
   const bare = createSymbolValue("vm_context_no_contextify");
   const mainLoaderSymbol = createSymbolValue(
     "vm_dynamic_import_main_context_default",
@@ -451,16 +487,24 @@ export function createNodeVm(
   function valueAt(object: VmObject, name: ScriptPropertyKey): unknown {
     return getProperty<ScriptPropertyKey, unknown>(object, name, object, hooks);
   }
-  function error(kind: string, message: string, code?: string): VmObject {
-    const result = createRuntimeError(realm, kind, message);
+  function errorIn(
+    targetRealm: ErrorRealm,
+    kind: string,
+    message: string,
+    code?: string,
+  ): VmObject {
+    const result = createRuntimeError(targetRealm, kind, message);
     if (code !== undefined)
       createDataProperty<ScriptPropertyKey, unknown>(
         result,
         "code",
         code,
-        hooks,
+        targetRealm.objectHooks,
       );
     return result;
+  }
+  function error(kind: string, message: string, code?: string): VmObject {
+    return errorIn(realm, kind, message, code);
   }
   function invalid(name: string, expected: string): never {
     throw error(
@@ -535,6 +579,57 @@ export function createNodeVm(
     if (typeof value !== "boolean")
       return invalid("options.produceCachedData", "of type boolean");
     return value;
+  }
+  function parseTimeoutOption(options: unknown): number | undefined {
+    const value = option(options, "timeout");
+    if (value === undefined) return undefined;
+    if (typeof value !== "number")
+      return invalid("options.timeout", "of type number");
+    if (!Number.isInteger(value))
+      throw error(
+        "range",
+        'The value of "options.timeout" is out of range. It must be an integer',
+        "ERR_OUT_OF_RANGE",
+      );
+    if (value < 1 || value > 4294967295)
+      throw error(
+        "range",
+        'The value of "options.timeout" is out of range. It must be >= 1 && <= 4294967295',
+        "ERR_OUT_OF_RANGE",
+      );
+    return value;
+  }
+  function parseBreakOnSigintOption(options: unknown): boolean {
+    const value = option(options, "breakOnSigint");
+    if (value === undefined) return false;
+    if (typeof value !== "boolean")
+      return invalid("options.breakOnSigint", "of type boolean");
+    return value;
+  }
+  function parseMicrotaskModeOption(
+    options: unknown,
+  ): "afterEvaluate" | undefined {
+    const value = option(options, "microtaskMode");
+    if (value === undefined) return undefined;
+    if (value !== "afterEvaluate")
+      throw error(
+        "type",
+        "The property 'options.microtaskMode' must be one of: 'afterEvaluate', undefined",
+        "ERR_INVALID_ARG_VALUE",
+      );
+    return value;
+  }
+  function parseCodeGenerationOption(options: unknown, name: string): boolean {
+    const value = option(options, name);
+    if (value === undefined) return true;
+    const obj = objectArg(value, "options." + name);
+    const strings = valueAt(obj, "strings");
+    if (strings !== undefined && typeof strings !== "boolean")
+      return invalid("options." + name + ".strings", "of type boolean");
+    const wasm = valueAt(obj, "wasm");
+    if (wasm !== undefined && typeof wasm !== "boolean")
+      return invalid("options." + name + ".wasm", "of type boolean");
+    return strings !== false;
   }
   function emptyBuffer(): VmObject {
     const bufferCtor = viewObjectValue(
@@ -670,6 +765,14 @@ export function createNodeVm(
     const display = option(options, "displayErrors");
     if (display !== undefined && typeof display !== "boolean")
       return invalid("options.displayErrors", "of type boolean");
+    const timeout = parseTimeoutOption(options);
+    const breakOnSigint = parseBreakOnSigintOption(options);
+    if (timeout !== undefined && interrupt === undefined)
+      throw error(
+        "error",
+        "Script execution timeout is not supported by this host",
+        "ERR_METHOD_NOT_IMPLEMENTED",
+      );
     const prepared = source.prepared;
     if (prepared === undefined) throw "VM_PREPARED_SCRIPT_INVARIANT";
     const locations = preparedLocations(prepared);
@@ -680,9 +783,102 @@ export function createNodeVm(
       wrapperLineOffset: 0,
       locations,
     };
+    let myDeadline: number | undefined = undefined;
+    let pushed = false;
+    let popped = false;
+    const armExecution = (): void => {
+      if (pushed) return;
+      pushed = true;
+      myDeadline =
+        timeout !== undefined && interrupt !== undefined
+          ? interrupt.now() + timeout
+          : undefined;
+      activeFrames.push({
+        deadlineMs: myDeadline,
+        timeoutMs: timeout,
+        breakOnSigint,
+      });
+      if (interrupt !== undefined && myDeadline !== undefined)
+        interrupt.setDeadline(effectiveDeadlineMs());
+    };
     try {
-      return runner.run(prepared, targetContext, source.importPolicy, origin);
+      const value = runner.run(
+        prepared,
+        targetContext,
+        source.importPolicy,
+        origin,
+        armExecution,
+      );
+      if (afterEvaluateContexts.has(targetContext)) {
+        const deadline = effectiveDeadlineMs();
+        drainScriptJobs(
+          targetContext.realm.agent,
+          (jobError): void => {
+            if (
+              jobError === localTimeoutSentinel ||
+              (interrupt !== undefined && interrupt.isInterrupted(jobError))
+            )
+              throw jobError;
+          },
+          interrupt === undefined
+            ? undefined
+            : (): void => {
+                if (
+                  interrupt.isInterrupted(undefined) ||
+                  (deadline !== undefined && interrupt.now() >= deadline)
+                )
+                  throw localTimeoutSentinel;
+              },
+          true,
+        );
+      }
+      return value;
     } catch (cause) {
+      const isLocalTimeout = cause === localTimeoutSentinel;
+      const isHostInterrupt =
+        !isLocalTimeout &&
+        interrupt !== undefined &&
+        interrupt.isInterrupted(cause);
+      if (isLocalTimeout || isHostInterrupt) {
+        if (pushed && !popped) {
+          activeFrames.pop();
+          popped = true;
+        }
+        const checkSigint =
+          isHostInterrupt && interrupt !== undefined
+            ? interrupt.isSigint
+            : undefined;
+        const isSigint = checkSigint !== undefined ? checkSigint() : false;
+        if (isSigint) {
+          if (breakOnSigint) {
+            if (interrupt !== undefined) {
+              interrupt.clearInterrupt();
+              interrupt.setDeadline(effectiveDeadlineMs());
+            }
+            throw errorIn(
+              targetContext.realm,
+              "error",
+              "Script execution was interrupted by SIGINT",
+              "ERR_SCRIPT_EXECUTION_INTERRUPTED",
+            );
+          }
+          throw cause;
+        }
+        const now = interrupt !== undefined ? interrupt.now() : 0;
+        if (myDeadline === undefined || hasExpiredOuterFrame(now, myDeadline)) {
+          throw cause;
+        }
+        if (interrupt !== undefined) {
+          interrupt.clearInterrupt();
+          interrupt.setDeadline(effectiveDeadlineMs());
+        }
+        throw errorIn(
+          targetContext.realm,
+          "error",
+          "Script execution timed out after " + String(timeout) + "ms",
+          "ERR_SCRIPT_EXECUTION_TIMEOUT",
+        );
+      }
       if (display !== false) {
         const object = viewObjectValue(cause, global.object);
         if (object !== undefined) {
@@ -723,6 +919,12 @@ export function createNodeVm(
         }
       }
       throw cause;
+    } finally {
+      if (pushed && !popped) {
+        activeFrames.pop();
+        if (interrupt !== undefined && myDeadline !== undefined)
+          interrupt.setDeadline(effectiveDeadlineMs());
+      }
     }
   }
   function context(
@@ -740,6 +942,8 @@ export function createNodeVm(
     if (nameOption === "name" && options !== undefined)
       objectArg(options, "options");
     let contextPolicy = policyMissing;
+    let microtaskMode: "afterEvaluate" | undefined = undefined;
+    let codeGenerationStrings = true;
     if (options !== undefined && typeof options !== "string") {
       textOption(options, nameOption, "");
       textOption(
@@ -747,9 +951,18 @@ export function createNodeVm(
         nameOption === "name" ? "origin" : "contextOrigin",
         "",
       );
+      codeGenerationStrings = parseCodeGenerationOption(
+        options,
+        nameOption === "name" ? "codeGeneration" : "contextCodeGeneration",
+      );
+      microtaskMode = parseMicrotaskModeOption(options);
       contextPolicy = parseImportModuleDynamically(options);
     }
-    const core = createProgramRealmCore(realm);
+    const core = createProgramRealmCore(
+      realm,
+      false,
+      microtaskMode === "afterEvaluate",
+    );
     for (const group of ecmascriptConstructorGroups)
       if (group !== undefined) installProgramConstructorGroup(core, group);
     const inner = core.realm;
@@ -791,6 +1004,22 @@ export function createNodeVm(
     installEvalIntrinsic(backing, inner, core.hooks);
     installEvalCompiler(inner, createIndirectEvaluator(child, host));
     installDirectEvalCompiler(inner, createDirectEvaluator(child, host));
+    if (!codeGenerationStrings) {
+      inner.codeGenerationStrings = false;
+      inner.dynamicFunctionCompiler = (
+        _kind,
+        _parameters,
+        _body,
+        _newTarget,
+      ): VmObject => {
+        throw createRuntimeError(
+          inner,
+          "eval",
+          "Code generation from strings disallowed for this context",
+        );
+      };
+    }
+    if (microtaskMode === "afterEvaluate") afterEvaluateContexts.add(child);
     inner.moduleLoader = (
       referrer: ModuleReferrer,
       request: ModuleRequest,
