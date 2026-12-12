@@ -6,7 +6,10 @@ import {
   type FunctionIR,
   type Instruction,
 } from "@tint/ir/scalar";
-import { optimizeModule } from "../src/optimization/index.ts";
+import {
+  optimizeModule,
+  runFunctionLocalCleanup,
+} from "../src/optimization/index.ts";
 const span = { start: 2, end: 7 };
 function module(
   instructions: readonly Instruction[],
@@ -899,4 +902,212 @@ test("constant folding handles sparse high value IDs with exact invalidation and
   // Block 1 load of slot 2 must NOT inherit block 0's local slot fact.
   const ops1 = result.module.functions[0]!.blocks[1]!.instructions;
   assert.equal(ops1[0]?.kind, "load");
+});
+
+test("local cleanup preserves unchanged predecessor/successor block identity and no-op function identity", () => {
+  const fn: FunctionIR = {
+    id: 0,
+    name: "middleChange",
+    exported: true,
+    parameters: [0, 1],
+    slots: ["number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          {
+            kind: "host-call",
+            id: 0,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          {
+            kind: "host-call",
+            id: 1,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+          { kind: "store", slot: 1, value: 1, ...span },
+          { kind: "constant", id: 2, value: 99, ...span },
+          {
+            kind: "host-call",
+            id: 3,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+        ],
+        terminator: { kind: "jump", target: 2, ...span },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 4, slot: 0, ...span }],
+        terminator: { kind: "return", value: 4, ...span },
+      },
+    ],
+  };
+  assert.deepEqual(verify({ functions: [fn] }), { ok: true });
+  const cleaned = runFunctionLocalCleanup(fn, 1000, undefined);
+  assert.ok(cleaned !== undefined);
+  assert.equal(cleaned.rewritten, 2);
+  assert.deepEqual(verify({ functions: [cleaned.fn] }), { ok: true });
+  assert.equal(cleaned.fn.blocks[0], fn.blocks[0]);
+  assert.notEqual(cleaned.fn.blocks[1], fn.blocks[1]);
+  assert.deepEqual(cleaned.fn.blocks[1]!.instructions, [
+    fn.blocks[1]!.instructions[0],
+    fn.blocks[1]!.instructions[3],
+  ]);
+  assert.equal(cleaned.fn.blocks[2], fn.blocks[2]);
+  const noop = runFunctionLocalCleanup(cleaned.fn, 1000, undefined);
+  assert.ok(noop !== undefined);
+  assert.equal(noop.rewritten, 0);
+  assert.equal(noop.fn, cleaned.fn);
+});
+
+test("local cleanup exhausts finite budgets identically across unread-store and dead-scalar scans", () => {
+  const fn: FunctionIR = {
+    id: 0,
+    name: "budgetedCleanup",
+    exported: true,
+    parameters: [0, 1],
+    slots: ["number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          {
+            kind: "host-call",
+            id: 0,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          {
+            kind: "host-call",
+            id: 1,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+          { kind: "store", slot: 1, value: 1, ...span },
+          { kind: "constant", id: 2, value: 99, ...span },
+          {
+            kind: "host-call",
+            id: 3,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+        ],
+        terminator: { kind: "jump", target: 2, ...span },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 4, slot: 0, ...span }],
+        terminator: { kind: "return", value: 4, ...span },
+      },
+    ],
+  };
+  const full = runFunctionLocalCleanup(fn, 1000, undefined);
+  assert.ok(full !== undefined);
+  assert.ok(full.visited > 0);
+  for (let budget = 0; budget < full.visited; budget++) {
+    assert.equal(
+      runFunctionLocalCleanup(fn, budget, undefined),
+      undefined,
+      `budget ${budget}`,
+    );
+  }
+  const exact = runFunctionLocalCleanup(fn, full.visited, undefined);
+  assert.ok(exact !== undefined);
+  assert.equal(exact.rewritten, full.rewritten);
+  assert.equal(exact.visited, full.visited);
+});
+
+test("removed unread store preserves debug value bindings including preceding value ID", () => {
+  const fn: FunctionIR = {
+    id: 0,
+    name: "debugUnreadStore",
+    exported: true,
+    parameters: [0, 1],
+    slots: ["number", "number"],
+    returnType: "number",
+    entry: 0,
+    debug: {
+      variables: [
+        { name: "a", ...span, parameter: true },
+        { name: "b", ...span, parameter: true },
+      ],
+      slots: [{ slot: 1, variable: 1 }],
+      values: [],
+      inlineSites: [],
+    },
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          {
+            kind: "host-call",
+            id: 0,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "store", slot: 1, value: 1, ...span },
+          {
+            kind: "host-call",
+            id: 2,
+            operation: "argument-count",
+            arguments: [],
+            ...span,
+          },
+          { kind: "store", slot: 1, value: 1, ...span },
+          {
+            kind: "binary",
+            id: 3,
+            operator: "+",
+            left: 1,
+            right: 2,
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 3, ...span },
+      },
+    ],
+  };
+  assert.deepEqual(verify({ functions: [fn] }), { ok: true });
+  const cleaned = runFunctionLocalCleanup(fn, 1000, undefined);
+  assert.ok(cleaned !== undefined);
+  assert.equal(cleaned.rewritten, 2);
+  assert.deepEqual(verify({ functions: [cleaned.fn] }), { ok: true });
+  assert.equal(cleaned.fn.blocks[0], fn.blocks[0]);
+  assert.deepEqual(cleaned.fn.debug?.values, [
+    { variable: 1, value: 1, after: -1 },
+    { variable: 1, value: 1, after: 2 },
+  ]);
 });

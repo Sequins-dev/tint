@@ -3710,16 +3710,19 @@ function removeDeadScalars(
   const blocks: Block[] = [];
   for (const block of fn.blocks) {
     if (block === undefined) throw "optimizer block invariant";
-    const instructions: Instruction[] = [];
-    for (const op of block.instructions) {
+    const sourceInstructions = block.instructions;
+    let instructions: Instruction[] | undefined;
+    for (let index = 0; index < sourceInstructions.length; index++) {
+      const op = sourceInstructions[index];
       if (op === undefined) throw "optimizer instruction invariant";
       const id = instructionResult(op);
-      if (id === undefined || !dead.has(id)) instructions.push(op);
+      if (id !== undefined && dead.has(id)) {
+        if (instructions === undefined)
+          instructions = copyInstructionsPrefix(sourceInstructions, index);
+      } else if (instructions !== undefined) instructions.push(op);
     }
     blocks.push(
-      instructions.length === block.instructions.length
-        ? block
-        : { ...block, instructions },
+      instructions === undefined ? block : { ...block, instructions },
     );
   }
   const debug =
@@ -3756,31 +3759,49 @@ function removeUnreadStores(
     )
       read[term.slot] = 1;
   }
-  const blocks: Block[] = [],
+  let blocks: Block[] | undefined,
     // Debug builds: a removed store to a named slot binds its value.
-    variables = slotVariables(fn),
-    bindings: ValueBinding[] = [];
-  for (const block of fn.blocks) {
+    variables: Uint32Array | undefined,
+    bindings: ValueBinding[] | undefined;
+  for (let blockIndex = 0; blockIndex < fn.blocks.length; blockIndex++) {
+    const block = fn.blocks[blockIndex];
     if (block === undefined) throw "optimizer block invariant";
-    const instructions: Instruction[] = [];
+    const sourceInstructions = block.instructions;
+    let instructions: Instruction[] | undefined;
     let previous = -1;
-    for (const op of block.instructions) {
+    for (let index = 0; index < sourceInstructions.length; index++) {
+      const op = sourceInstructions[index];
       if (op === undefined) throw "optimizer instruction invariant";
       if (visited >= budget) return undefined;
       visited++;
       if (op.kind === "store" && read[op.slot] !== 1) {
+        if (instructions === undefined)
+          instructions = copyInstructionsPrefix(sourceInstructions, index);
+        if (removed === 0) {
+          variables = slotVariables(fn);
+          if (variables !== undefined) bindings = [];
+        }
         removed++;
-        removedStoreBinding(variables, op, previous, bindings);
-      } else instructions.push(op);
+        if (bindings !== undefined)
+          removedStoreBinding(variables, op, previous, bindings);
+      } else if (instructions !== undefined) instructions.push(op);
       previous = instructionResult(op) ?? previous;
     }
-    blocks.push(
-      instructions.length === block.instructions.length
-        ? block
-        : { ...block, instructions },
-    );
+    if (instructions === undefined) {
+      if (blocks !== undefined) blocks.push(block);
+    } else {
+      if (blocks === undefined) {
+        blocks = [];
+        for (let i = 0; i < blockIndex; i++) {
+          const previousBlock = fn.blocks[i];
+          if (previousBlock === undefined) throw "optimizer block invariant";
+          blocks.push(previousBlock);
+        }
+      }
+      blocks.push({ ...block, instructions });
+    }
   }
-  if (removed === 0) return { fn, removed, visited };
+  if (blocks === undefined) return { fn, removed, visited };
   const debug =
     fn.debug === undefined
       ? undefined
