@@ -19,7 +19,11 @@ import {
 import { pipeline } from "node:stream/promises";
 import * as consumers from "node:stream/consumers";
 import {
+  CompressionStream,
+  DecompressionStream,
   ReadableStream,
+  TextDecoderStream,
+  TextEncoderStream,
   TransformStream,
   WritableStream,
 } from "node:stream/web";
@@ -128,6 +132,30 @@ const copy: Promise<void> = web.pipeTo(
     },
   }),
 );
+const encoderStream = new TextEncoderStream();
+const decoderStream = new TextDecoderStream("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+const compressedStream: ReadableStream<Uint8Array> = new ReadableStream<string>(
+  {
+    start(controller) {
+      controller.enqueue("hello");
+      controller.close();
+    },
+  },
+)
+  .pipeThrough(encoderStream)
+  .pipeThrough(new CompressionStream("gzip"))
+  .pipeThrough(new DecompressionStream("gzip"));
+const decodedStream: ReadableStream<string> =
+  compressedStream.pipeThrough(decoderStream);
+const encoderEncoding: string = encoderStream.encoding;
+const decoderMeta: [string, boolean, boolean] = [
+  decoderStream.encoding,
+  decoderStream.fatal,
+  decoderStream.ignoreBOM,
+];
 void [
   textInput,
   sizedChunk,
@@ -153,6 +181,9 @@ void [
   toWebD,
   fromD,
   copy,
+  decodedStream,
+  encoderEncoding,
+  decoderMeta,
 ];
 // @ts-expect-error The destination must accept the source element type.
 pipeline(input, new Writable<string>());

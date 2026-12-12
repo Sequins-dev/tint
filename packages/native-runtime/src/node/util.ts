@@ -19,7 +19,7 @@ import { MIMEParams, MIMEType } from "./util-mime.ts";
 import process from "./process.ts";
 import { readEnvironmentText, terminal } from "./posix-process.ts";
 import { Stream } from "./stream.ts";
-import { ReadableStream, WritableStream } from "./stream-web.ts";
+import { ReadableStream, WritableStream } from "./stream-web-core.ts";
 
 let fallbackEnv: Record<string, string | undefined> | undefined;
 function getProcessEnv(): Record<string, string | undefined> {

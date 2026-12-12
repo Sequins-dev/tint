@@ -79,7 +79,7 @@ import {
   type FileStreamOptions,
 } from "./fs-streams.ts";
 import { createInterface, type Interface } from "./readline.ts";
-import { ReadableStream } from "./stream-web.ts";
+import { ReadableStream } from "./stream-web-core.ts";
 import { watchEvents } from "./fs-watch.ts";
 
 export { watchEvents as watch };

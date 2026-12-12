@@ -3591,6 +3591,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/stream-web-core.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/stream-web-disturbance.ts",
       packageId: "native-runtime",
     },

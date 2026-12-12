@@ -28,10 +28,14 @@ import { finished, pipeline } from "node:stream/promises";
 import * as consumers from "node:stream/consumers";
 import * as webStreamNs from "node:stream/web";
 import {
+  CompressionStream,
+  DecompressionStream,
   ReadableByteStreamController,
   ReadableStream,
   ReadableStreamBYOBReader,
   ReadableStreamBYOBRequest,
+  TextDecoderStream,
+  TextEncoderStream,
   TransformStream,
   WritableStream,
 } from "node:stream/web";
@@ -47,6 +51,9 @@ export async function run(mode?: string): Promise<number> {
   if (selected === "tee") return runTee();
   if (selected === "bytes") return runBytes();
   if (selected === "bytes-tee") return runBytesTee();
+  if (selected === "codec") return runCodec();
+  if (selected === "compression") return runCompression();
+  if (selected === "compression-spec") return runCompressionSpec();
   // === 1. Surface check: public exports present, no pump/pipelineStages leak ===
   {
     const required = [
@@ -1483,6 +1490,509 @@ async function runBytesTee(): Promise<number> {
     check(await rejection(er2.closed) === err, "byte tee error branch2");
   }
 
+  return 42;
+}
+
+async function collectStream<T>(stream: ReadableStream<T>): Promise<T[]> {
+  const out: T[] = [];
+  const reader = stream.getReader();
+  while (true) {
+    const next = await reader.read();
+    if (next.done) break;
+    out.push(next.value);
+  }
+  return out;
+}
+
+function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+async function runCodec(): Promise<number> {
+  const check = (cond: boolean, label: string): void => {
+    if (!cond) throw new Error("codec parity failed: " + label);
+  };
+  const rejection = async (promise: Promise<unknown>): Promise<unknown> => {
+    try {
+      await promise;
+      return undefined;
+    } catch (error) {
+      return error;
+    }
+  };
+
+  // 1. Surface check
+  check(typeof webStreamNs.TextEncoderStream === "function", "TextEncoderStream export");
+  check(typeof webStreamNs.TextDecoderStream === "function", "TextDecoderStream export");
+  check(typeof webStreamNs.CompressionStream === "function", "CompressionStream export");
+  check(typeof webStreamNs.DecompressionStream === "function", "DecompressionStream export");
+  const webDefault = (webStreamNs as any).default;
+  check(webDefault.TextEncoderStream === TextEncoderStream, "default TextEncoderStream");
+  check(webDefault.TextDecoderStream === TextDecoderStream, "default TextDecoderStream");
+  check(webDefault.CompressionStream === CompressionStream, "default CompressionStream");
+  check(webDefault.DecompressionStream === DecompressionStream, "default DecompressionStream");
+
+  // 2. TextEncoderStream basics & split surrogates
+  {
+    const tes = new TextEncoderStream();
+    check(tes.encoding === "utf-8", "TextEncoderStream encoding");
+    check(tes.readable instanceof ReadableStream, "TextEncoderStream readable");
+    check(tes.writable instanceof WritableStream, "TextEncoderStream writable");
+
+    const w = tes.writable.getWriter();
+    const collected = collectStream(tes.readable);
+    await w.write("");
+    await w.write("\\uD83D");
+    await w.write(""); // empty chunk must not flush pending high surrogate
+    await w.write("\\uDE00");
+    await w.write("A\\uD83D");
+    await w.write("B");
+    await w.write("\\uDE00");
+    await w.write(123 as any);
+    await w.close();
+    const chunks = await collected;
+    check(chunks.every((c) => c instanceof Uint8Array && !Buffer.isBuffer(c)), "TES plain Uint8Array");
+    const hex = Buffer.from(concatBytes(chunks)).toString("hex");
+    // 😀 (f09f9880) + A (41) + U+FFFD (efbfbd) + B (42) + U+FFFD (efbfbd) + 123 (313233)
+    check(hex === "f09f988041efbfbd42efbfbd313233", "TES split surrogate hex: " + hex);
+  }
+
+  // 3. TextEncoderStream lone high surrogate on flush and consecutive high surrogates
+  {
+    const tes = new TextEncoderStream();
+    const w = tes.writable.getWriter();
+    const collected = collectStream(tes.readable);
+    await w.write("\\uD83D");
+    await w.write("\\uD83D");
+    await w.close();
+    const hex = Buffer.from(concatBytes(await collected)).toString("hex");
+    check(hex === "efbfbdefbfbd", "TES consecutive high surrogates flush: " + hex);
+  }
+
+  // 4. TextEncoderStream throwing toString errors both sides
+  {
+    const tes = new TextEncoderStream();
+    const w = tes.writable.getWriter();
+    const r = collectStream(tes.readable).catch((e) => e);
+    const wErr = await rejection(
+      w.write({
+        toString() {
+          throw new TypeError("bad-string");
+        },
+      } as any),
+    );
+    const rErr = await r;
+    check(wErr instanceof TypeError && rErr instanceof TypeError, "TES throwing toString errors stream");
+  }
+
+  // 5. TextDecoderStream properties, validation, split UTF-8, BOM
+  {
+    const def = new TextDecoderStream();
+    check(def.encoding === "utf-8", "TDS default encoding");
+    check(def.fatal === false, "TDS default fatal");
+    check(def.ignoreBOM === false, "TDS default ignoreBOM");
+
+    const custom = new TextDecoderStream("UTF8", { fatal: true, ignoreBOM: true });
+    check(custom.encoding === "utf-8", "TDS normalized encoding");
+    check(custom.fatal === true, "TDS fatal true");
+    check(custom.ignoreBOM === true, "TDS ignoreBOM true");
+
+    let badLabelErr: unknown;
+    try {
+      new TextDecoderStream("definitely-not-an-encoding");
+    } catch (e) {
+      badLabelErr = e;
+    }
+    check(
+      badLabelErr instanceof RangeError &&
+        Reflect.get(badLabelErr, "code") === "ERR_ENCODING_NOT_SUPPORTED",
+      "TDS invalid label RangeError",
+    );
+
+    // Split BOM + multi-byte UTF-8 byte-by-byte + trailing BOM preserved
+    const tds = new TextDecoderStream();
+    const w = tds.writable.getWriter();
+    const collected = collectStream(tds.readable);
+    const bytes = new Uint8Array([
+      0xef, 0xbb, 0xbf, // leading BOM (stripped)
+      0xc3, 0xa9,       // é
+      0xe2, 0x82, 0xac, // €
+      0xf0, 0x9f, 0x98, 0x80, // 😀
+      0xef, 0xbb, 0xbf, // second BOM (preserved)
+    ]);
+    await w.write(new Uint8Array(0));
+    for (let i = 0; i < bytes.length; i++) {
+      await w.write(bytes.subarray(i, i + 1));
+    }
+    await w.close();
+    const chunks = await collected;
+    check(chunks.every((c) => c.length > 0), "TDS skips empty chunks");
+    check(chunks.join("") === "é€😀\\uFEFF", "TDS split BOM+multibyte: " + chunks.join(""));
+
+    // ignoreBOM: true preserves leading BOM
+    const keepBom = new TextDecoderStream("utf-8", { ignoreBOM: true });
+    const kw = keepBom.writable.getWriter();
+    const kc = collectStream(keepBom.readable);
+    await kw.write(new Uint8Array([0xef]));
+    await kw.write(new Uint8Array([0xbb, 0xbf, 0x68, 0x69]));
+    await kw.close();
+    check((await kc).join("") === "\\uFEFFhi", "TDS ignoreBOM preserves BOM");
+  }
+
+  // 6. TextDecoderStream fatal: false vs fatal: true
+  {
+    const nonFatal = new TextDecoderStream("utf-8", { fatal: false });
+    const nw = nonFatal.writable.getWriter();
+    const nc = collectStream(nonFatal.readable);
+    await nw.write(new Uint8Array([0x61, 0xff, 0x62]));
+    await nw.write(new Uint8Array([0xf0, 0x9f])); // truncated at EOF
+    await nw.close();
+    check((await nc).join("") === "a\\uFFFDb\\uFFFD", "TDS non-fatal replacement");
+
+    const fatalMid = new TextDecoderStream("utf-8", { fatal: true });
+    const fmw = fatalMid.writable.getWriter();
+    const fmc = collectStream(fatalMid.readable).catch((e) => e);
+    const fmWriteErr = await rejection(fmw.write(new Uint8Array([0x61, 0xff, 0x62])));
+    const fmReadErr = await fmc;
+    check(
+      fmWriteErr instanceof TypeError &&
+        Reflect.get(fmWriteErr, "code") === "ERR_ENCODING_INVALID_ENCODED_DATA" &&
+        fmReadErr instanceof TypeError,
+      "TDS fatal mid-stream error",
+    );
+
+    const fatalFlush = new TextDecoderStream("utf-8", { fatal: true });
+    const ffw = fatalFlush.writable.getWriter();
+    const ffc = collectStream(fatalFlush.readable).catch((e) => e);
+    await ffw.write(new Uint8Array([0xf0, 0x9f]));
+    const ffCloseErr = await rejection(ffw.close());
+    const ffReadErr = await ffc;
+    check(
+      ffCloseErr instanceof TypeError &&
+        Reflect.get(ffCloseErr, "code") === "ERR_ENCODING_INVALID_ENCODED_DATA" &&
+        ffReadErr instanceof TypeError,
+      "TDS fatal flush error",
+    );
+  }
+
+  // 7. TextDecoderStream buffer view types, non-buffer rejection, UTF-16LE, pipeThrough
+  {
+    const backing = new Uint8Array([0, 0x68, 0x69, 0]).buffer;
+    const tds = new TextDecoderStream();
+    const w = tds.writable.getWriter();
+    const c = collectStream(tds.readable);
+    await w.write(new DataView(backing, 1, 2));
+    await w.write(new Uint8Array([0x21]).buffer);
+    await w.close();
+    check((await c).join("") === "hi!", "TDS DataView and ArrayBuffer");
+
+    const bad = new TextDecoderStream();
+    const bw = bad.writable.getWriter();
+    const bc = collectStream(bad.readable).catch((e) => e);
+    const bWriteErr = await rejection(bw.write("not-bytes" as any));
+    const bReadErr = await bc;
+    check(bWriteErr instanceof TypeError && bReadErr instanceof TypeError, "TDS rejects string");
+
+    const badUndef = new TextDecoderStream();
+    const buw = badUndef.writable.getWriter();
+    const buc = collectStream(badUndef.readable).catch((e) => e);
+    const buWriteErr = await rejection(buw.write(undefined as any));
+    const buReadErr = await buc;
+    check(buWriteErr instanceof TypeError && buReadErr instanceof TypeError, "TDS rejects undefined");
+
+    // UTF-16LE split across odd byte boundary
+    const u16 = new TextDecoderStream("utf-16le");
+    const u16w = u16.writable.getWriter();
+    const u16c = collectStream(u16.readable);
+    await u16w.write(new Uint8Array([0x41]));
+    await u16w.write(new Uint8Array([0x00, 0x42, 0x00]));
+    await u16w.close();
+    check((await u16c).join("") === "AB", "TDS utf-16le split");
+
+    // pipeThrough round-trip
+    const piped = new ReadableStream<string>({
+      start(ctrl) {
+        ctrl.enqueue("hello \\uD83D");
+        ctrl.enqueue("\\uDE80 world");
+        ctrl.close();
+      },
+    })
+      .pipeThrough(new TextEncoderStream())
+      .pipeThrough(new TextDecoderStream());
+    check((await collectStream(piped)).join("") === "hello 🚀 world", "pipeThrough codec round-trip");
+  }
+
+  return 42;
+}
+
+async function runCompression(): Promise<number> {
+  const check = (cond: boolean, label: string): void => {
+    if (!cond) throw new Error("compression parity failed: " + label);
+  };
+  const rejection = async (promise: Promise<unknown>): Promise<unknown> => {
+    try {
+      await promise;
+      return undefined;
+    } catch (error) {
+      return error;
+    }
+  };
+
+  // 1. Format validation & toStringTag
+  check(
+    Object.prototype.toString.call(new CompressionStream("gzip")) ===
+      "[object CompressionStream]",
+    "CompressionStream toStringTag",
+  );
+  check(
+    Object.prototype.toString.call(new DecompressionStream("gzip")) ===
+      "[object DecompressionStream]",
+    "DecompressionStream toStringTag",
+  );
+
+  for (const badFmt of ["zstd", "br", "GZIP", "", undefined]) {
+    let csErr: unknown;
+    try {
+      new CompressionStream(badFmt as any);
+    } catch (e) {
+      csErr = e;
+    }
+    check(
+      csErr instanceof TypeError &&
+        Reflect.get(csErr, "code") === "ERR_INVALID_ARG_VALUE",
+      "CompressionStream rejects format " + String(badFmt),
+    );
+    let dsErr: unknown;
+    try {
+      new DecompressionStream(badFmt as any);
+    } catch (e) {
+      dsErr = e;
+    }
+    check(
+      dsErr instanceof TypeError &&
+        Reflect.get(dsErr, "code") === "ERR_INVALID_ARG_VALUE",
+      "DecompressionStream rejects format " + String(badFmt),
+    );
+  }
+
+  // 2. Round-trip all 4 formats: chunked, byte-by-byte, empty, large, pipeThrough
+  const formats: ("gzip" | "deflate" | "deflate-raw" | "brotli")[] = [
+    "gzip",
+    "deflate",
+    "deflate-raw",
+    "brotli",
+  ];
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const sampleText = "The quick brown fox jumps over the lazy dog. 🦊\\n".repeat(800);
+  const sampleBytes = encoder.encode(sampleText);
+
+  for (const fmt of formats) {
+    // Chunked compress with Uint8Array subarray, DataView, empty chunk
+    const cs = new CompressionStream(fmt);
+    const cw = cs.writable.getWriter();
+    const cp = collectStream(cs.readable);
+    await cw.write(new Uint8Array(0));
+    const slice1 = sampleBytes.subarray(0, 1000);
+    const slice2 = sampleBytes.subarray(1000, 10000);
+    const slice3 = sampleBytes.subarray(10000);
+    await cw.write(slice1);
+    await cw.write(new DataView(slice2.buffer, slice2.byteOffset, slice2.byteLength));
+    await cw.write(slice3);
+    await cw.close();
+    const compChunks = await cp;
+    check(compChunks.length > 0, fmt + " produced compressed chunks");
+    check(
+      compChunks.every((c) => c instanceof Uint8Array && !Buffer.isBuffer(c)),
+      fmt + " compressed chunks are plain Uint8Array",
+    );
+    const compressed = concatBytes(compChunks);
+    check(compressed.byteLength < sampleBytes.byteLength, fmt + " actually compressed");
+
+    // Chunked decompress
+    const ds = new DecompressionStream(fmt);
+    const dw = ds.writable.getWriter();
+    const dp = collectStream(ds.readable);
+    const step = Math.max(1, Math.floor(compressed.byteLength / 7));
+    for (let i = 0; i < compressed.byteLength; i += step) {
+      await dw.write(compressed.subarray(i, Math.min(compressed.byteLength, i + step)));
+    }
+    await dw.close();
+    const decompChunks = await dp;
+    check(
+      decompChunks.every((c) => c instanceof Uint8Array && !Buffer.isBuffer(c)),
+      fmt + " decompressed chunks are plain Uint8Array",
+    );
+    check(decoder.decode(concatBytes(decompChunks)) === sampleText, fmt + " chunked round-trip");
+
+    // Empty input round-trip
+    const ecs = new CompressionStream(fmt);
+    const ecw = ecs.writable.getWriter();
+    const ecp = collectStream(ecs.readable);
+    await ecw.close();
+    const emptyComp = concatBytes(await ecp);
+    check(emptyComp.byteLength > 0, fmt + " empty compress emits frame");
+    const eds = new DecompressionStream(fmt);
+    const edw = eds.writable.getWriter();
+    const edp = collectStream(eds.readable);
+    await edw.write(emptyComp);
+    await edw.close();
+    check(concatBytes(await edp).byteLength === 0, fmt + " empty round-trip");
+
+    // Full pipeThrough pipeline (TextEncoderStream -> CompressionStream -> DecompressionStream -> TextDecoderStream)
+    const pipelineOut = await collectStream(
+      new ReadableStream<string>({
+        start(ctrl) {
+          ctrl.enqueue("chunk-1-\\uD83D");
+          ctrl.enqueue("\\uDE00-chunk-2");
+          ctrl.close();
+        },
+      })
+        .pipeThrough(new TextEncoderStream())
+        .pipeThrough(new CompressionStream(fmt))
+        .pipeThrough(new DecompressionStream(fmt))
+        .pipeThrough(new TextDecoderStream()),
+    );
+    check(pipelineOut.join("") === "chunk-1-😀-chunk-2", fmt + " full pipeThrough");
+
+    // Error: empty input directly to DecompressionStream
+    {
+      const dsEmpty = new DecompressionStream(fmt);
+      const w = dsEmpty.writable.getWriter();
+      const r = collectStream(dsEmpty.readable).catch((e) => e);
+      await w.close().catch(() => {});
+      const err = await r;
+      check(err instanceof TypeError, fmt + " empty decompress TypeError");
+    }
+
+    // Error: truncated compressed data
+    {
+      const smallCs = new CompressionStream(fmt);
+      const sw = smallCs.writable.getWriter();
+      const sp = collectStream(smallCs.readable);
+      await sw.write(encoder.encode("hello world ".repeat(20)));
+      await sw.close();
+      const smallComp = concatBytes(await sp);
+      const truncated = smallComp.subarray(0, Math.max(1, Math.floor(smallComp.byteLength / 2)));
+
+      const dsTrunc = new DecompressionStream(fmt);
+      const w = dsTrunc.writable.getWriter();
+      const r = collectStream(dsTrunc.readable).catch((e) => e);
+      await w.write(truncated).catch(() => {});
+      await w.close().catch(() => {});
+      const err = await r;
+      check(err instanceof TypeError, fmt + " truncated decompress TypeError");
+    }
+
+    // Error: corrupt bytes
+    {
+      const dsBad = new DecompressionStream(fmt);
+      const w = dsBad.writable.getWriter();
+      const r = collectStream(dsBad.readable).catch((e) => e);
+      await w.write(new Uint8Array([0xff, 0xfe, 0xfd, 0xfc, 0xfb])).catch(() => {});
+      await w.close().catch(() => {});
+      const err = await r;
+      check(err instanceof Error, fmt + " corrupt decompress Error");
+    }
+  }
+
+  // 3. Invalid chunk types & early cancel cleanup
+  {
+    for (const badChunk of [null, 123, undefined, {}]) {
+      const cs = new CompressionStream("gzip");
+      const w = cs.writable.getWriter();
+      const r = cs.readable.getReader();
+      void r.read().catch(() => {});
+      const wErr = await rejection(w.write(badChunk as any));
+      check(wErr instanceof TypeError, "CS rejects " + String(badChunk));
+      await r.cancel().catch(() => {});
+    }
+
+    const cancelCs = new CompressionStream("gzip");
+    await cancelCs.readable.cancel("done-early");
+    const cancelDs = new DecompressionStream("brotli");
+    await cancelDs.writable.abort("abort-early");
+  }
+
+  return 42;
+}
+
+async function runCompressionSpec(): Promise<number> {
+  const check = (cond: boolean, label: string): void => {
+    if (!cond) throw new Error("compression-spec parity failed: " + label);
+  };
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const ab = encoder.encode("hello arraybuffer compression").buffer;
+  for (const fmt of ["gzip", "deflate", "deflate-raw", "brotli"] as const) {
+    const cs = new CompressionStream(fmt);
+    const cw = cs.writable.getWriter();
+    const cp = collectStream(cs.readable);
+    await cw.write(ab);
+    await cw.close();
+    const compressed = concatBytes(await cp);
+
+    const ds = new DecompressionStream(fmt);
+    const dw = ds.writable.getWriter();
+    const dp = collectStream(ds.readable);
+    await dw.write(compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength));
+    await dw.close();
+    check(
+      decoder.decode(concatBytes(await dp)) === "hello arraybuffer compression",
+      fmt + " ArrayBuffer round-trip",
+    );
+
+    // Corrupt bytes must throw TypeError (Node 26+ & WHATWG Compression Streams)
+    {
+      const dsBad = new DecompressionStream(fmt);
+      const w = dsBad.writable.getWriter();
+      const r = collectStream(dsBad.readable).catch((e) => e);
+      await w.write(new Uint8Array([0xff, 0xfe, 0xfd, 0xfc, 0xfb])).catch(() => {});
+      await w.close().catch(() => {});
+      const err = await r;
+      check(err instanceof TypeError, fmt + " corrupt decompress TypeError");
+    }
+
+    // Trailing junk in same chunk (Node 26+ & WHATWG Compression Streams)
+    {
+      const withJunk = concatBytes([compressed, new Uint8Array([1, 2, 3, 4])]);
+      const dsJunk = new DecompressionStream(fmt);
+      const w = dsJunk.writable.getWriter();
+      const r = collectStream(dsJunk.readable).catch((e) => e);
+      await w.write(withJunk).catch(() => {});
+      await w.close().catch(() => {});
+      const err = await r;
+      check(
+        err instanceof TypeError &&
+          Reflect.get(err, "code") === "ERR_TRAILING_JUNK_AFTER_STREAM_END",
+        fmt + " same-chunk trailing junk error",
+      );
+    }
+
+    // Trailing junk in subsequent chunk
+    {
+      const dsJunk2 = new DecompressionStream(fmt);
+      const w = dsJunk2.writable.getWriter();
+      const r = collectStream(dsJunk2.readable).catch((e) => e);
+      await w.write(compressed).catch(() => {});
+      await w.write(new Uint8Array([1, 2, 3, 4])).catch(() => {});
+      await w.close().catch(() => {});
+      const err = await r;
+      check(
+        err instanceof TypeError &&
+          Reflect.get(err, "code") === "ERR_TRAILING_JUNK_AFTER_STREAM_END",
+        fmt + " next-chunk trailing junk error",
+      );
+    }
+  }
   return 42;
 }
 `;

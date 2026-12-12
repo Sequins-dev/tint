@@ -2,7 +2,7 @@ import { request as httpRequest } from "./http-client.ts";
 import { request as httpsRequest } from "./https.ts";
 import { addAbortListener } from "./events.ts";
 import { codedError } from "./coded-errors.ts";
-import { ReadableStream } from "./stream-web.ts";
+import { ReadableStream } from "./stream-web-core.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
 import { Socket } from "./net.ts";
 import {
