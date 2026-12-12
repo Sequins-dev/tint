@@ -3825,19 +3825,34 @@ function contractViewPreventExtensions(view: ObjectRecord): boolean {
   return preventExtensions<ScriptPropertyKey, unknown>(data.target);
 }
 
-const contractViewMethods: ObjectInternalMethods<ScriptPropertyKey, unknown> = {
-  getOwnProperty: contractViewGetOwnProperty,
-  defineOwnProperty: contractViewDefineOwnProperty,
-  deleteProperty: contractViewDeleteProperty,
-  hasProperty: contractViewHasProperty,
-  get: contractViewGet,
-  set: contractViewSet,
-  ownKeys: contractViewOwnKeys,
-  getPrototype: contractViewGetPrototype,
-  setPrototype: contractViewSetPrototype,
-  isExtensible: contractViewIsExtensible,
-  preventExtensions: contractViewPreventExtensions,
-};
+let cachedContractViewMethods:
+  ObjectInternalMethods<ScriptPropertyKey, unknown> | undefined = undefined;
+
+function getContractViewMethods(): ObjectInternalMethods<
+  ScriptPropertyKey,
+  unknown
+> {
+  if (cachedContractViewMethods !== undefined) return cachedContractViewMethods;
+  const methods: ObjectInternalMethods<ScriptPropertyKey, unknown> = {
+    getOwnProperty: (view, key) => contractViewGetOwnProperty(view, key),
+    defineOwnProperty: (view, key, update, hooks) =>
+      contractViewDefineOwnProperty(view, key, update, hooks),
+    deleteProperty: (view, key) => contractViewDeleteProperty(view, key),
+    hasProperty: (view, key) => contractViewHasProperty(view, key),
+    get: (view, key, receiver, hooks) =>
+      contractViewGet(view, key, receiver, hooks),
+    set: (view, key, value, receiver, hooks) =>
+      contractViewSet(view, key, value, receiver, hooks),
+    ownKeys: (view) => contractViewOwnKeys(view),
+    getPrototype: (view) => contractViewGetPrototype(view),
+    setPrototype: (view, prototype) =>
+      contractViewSetPrototype(view, prototype),
+    isExtensible: (view) => contractViewIsExtensible(view),
+    preventExtensions: (view) => contractViewPreventExtensions(view),
+  };
+  cachedContractViewMethods = methods;
+  return methods;
+}
 
 function createContractView(
   rawObject: ObjectRecord,
@@ -3912,7 +3927,7 @@ function createContractView(
   const view = createContractViewObject<ScriptPropertyKey, unknown>(
     target,
     schema,
-    contractViewMethods,
+    getContractViewMethods(),
     internalCall,
     internalConstruct,
   );
