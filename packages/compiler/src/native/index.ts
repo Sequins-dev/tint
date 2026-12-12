@@ -651,6 +651,7 @@ function withForeignRuntimes(
     ids.has(foreignRuntimeModules.nodeUtilTypes) ||
     ids.has(foreignRuntimeModules.nodeProcess) ||
     ids.has(foreignRuntimeModules.nodeProcessState) ||
+    ids.has(foreignRuntimeModules.nodeProcessHost) ||
     ids.has(scheduling) ||
     ids.has(foreignRuntimeModules.nodeModuleHost) ||
     ids.has(foreignRuntimeModules.nodeFsSyscalls) ||
@@ -684,7 +685,8 @@ function withForeignRuntimes(
     nodeUtilTypes = reachable.includes(foreignRuntimeModules.nodeUtilTypes);
     nodeProcess =
       reachable.includes(foreignRuntimeModules.nodeProcess) ||
-      reachable.includes(foreignRuntimeModules.nodeProcessState);
+      reachable.includes(foreignRuntimeModules.nodeProcessState) ||
+      reachable.includes(foreignRuntimeModules.nodeProcessHost);
     nodeScheduling =
       reachable.includes(scheduling) ||
       (request.generalLowering?.globalPreludes !== undefined &&
@@ -1056,7 +1058,7 @@ function withNodeRuntimes(
   if (nodeProcess) {
     const processModule = foreignRuntimeModules.processIntrinsics;
     retain({
-      module: "packages/native-runtime/src/node/process-host.ts",
+      module: foreignRuntimeModules.nodeProcessHost,
       namespace: "node-process-host",
       retainedExports: [],
     });

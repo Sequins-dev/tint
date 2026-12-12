@@ -77,6 +77,7 @@ export const foreignRuntimeModules = {
   nodeUtilTypes: nodeBuiltins.utilTypes.source,
   nodeProcess: nodeBuiltins.process.source,
   nodeProcessState: nodeProcessStateSource,
+  nodeProcessHost: "packages/native-runtime/src/node/process-host.ts",
   nodeModuleHost: "packages/native-runtime/src/node/module-host.ts",
   nodeScheduling: "packages/native-runtime/src/node/scheduling.ts",
   nodeFsSyscalls: "packages/native-runtime/src/node/fs-syscalls.ts",

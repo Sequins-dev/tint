@@ -57,7 +57,7 @@ import type {
 } from "./native/boundary.ts";
 
 export interface GeneralPreludeEntry {
-  readonly kind: "performance" | "network" | "streams";
+  readonly kind: "performance" | "network" | "streams" | "console";
   readonly module: string;
 }
 
@@ -97,6 +97,8 @@ export type GeneralRpcResponse =
   | { readonly kind: "describe"; readonly value: GeneralDescribeResponse }
   | { readonly kind: "program"; readonly result: GeneralProgram }
   | { readonly kind: "error"; readonly message: string };
+
+const consoleGlobals: readonly string[] = ["console"];
 
 const performanceGlobals: readonly string[] = [
   "performance",
@@ -211,12 +213,13 @@ function usesScopedGlobals(
 }
 
 export function preludeNeededByKind(
-  kind: "performance" | "network" | "streams",
+  kind: "performance" | "network" | "streams" | "console",
   source: SourceModule,
 ): boolean {
   if (kind === "performance")
     return usesPreludeGlobals(source, performanceGlobals);
   if (kind === "streams") return usesScopedGlobals(source, streamGlobals);
+  if (kind === "console") return usesScopedGlobals(source, consoleGlobals);
   return usesScopedGlobals(source, networkGlobals);
 }
 
@@ -1062,7 +1065,16 @@ export function encodeGeneralRpcResponse(res: GeneralRpcResponse): Uint8Array {
     for (let i = 0; i < res.value.globalPreludes.length; i++) {
       const p = res.value.globalPreludes[i];
       if (p === undefined) throw "general protocol prelude invariant";
-      writeByte(w, p.kind === "performance" ? 1 : p.kind === "streams" ? 3 : 2);
+      writeByte(
+        w,
+        p.kind === "performance"
+          ? 1
+          : p.kind === "streams"
+            ? 3
+            : p.kind === "console"
+              ? 4
+              : 2,
+      );
       writeStr(w, p.module);
     }
     writeBool(w, res.value.hasPrepareTypedWorkers);
@@ -1095,8 +1107,14 @@ export function decodeGeneralRpcResponse(
     const globalPreludes: GeneralPreludeEntry[] = [];
     for (let i = 0; i < preludeCount; i++) {
       const kindByte = readByte(r);
-      const kind: "performance" | "network" | "streams" =
-        kindByte === 1 ? "performance" : kindByte === 3 ? "streams" : "network";
+      const kind: "performance" | "network" | "streams" | "console" =
+        kindByte === 1
+          ? "performance"
+          : kindByte === 3
+            ? "streams"
+            : kindByte === 4
+              ? "console"
+              : "network";
       const module = readStr(r);
       globalPreludes.push({ kind, module });
     }

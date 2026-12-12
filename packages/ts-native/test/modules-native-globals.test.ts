@@ -142,3 +142,20 @@ test("a shadowing console binding keeps its own calls", () => {
     ["log$native:|/1"],
   );
 });
+
+test("console calls with format specifiers or dynamic heads fall through to full formatting", () => {
+  assert.deepEqual(
+    consoleCalls(
+      'console.log("%s", 1); console.log("%%", 1); console.log(x, 1); console.log("%s"); console.log(1, 2); console.log(`plain`, 1); console.log(`%d`, 1);',
+    ),
+    [
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "log$native:|/1",
+      "log$native:| |/2",
+      "log$native:| |/2",
+      "unchanged",
+    ],
+  );
+});

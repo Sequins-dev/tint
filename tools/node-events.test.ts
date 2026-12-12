@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { prepareHostedFixture } from "./hosted-fixture.ts";
@@ -252,6 +253,10 @@ test("ambient setImmediate, Web Streams, and unref'd AbortSignal.timeout work wi
     !general.includes("packages/native-runtime/src/node/web-network.ts"),
     "expected web-network.ts to stay excluded when no network globals are used",
   );
+  assert.ok(
+    !general.includes("packages/native-runtime/src/node/console.ts"),
+    "expected console.ts to stay excluded when console is not referenced",
+  );
   const started = Date.now();
   const results = runNativeSuiteCase(binary, [], {
     cleanup: true,
@@ -317,6 +322,208 @@ test("missing named export from node:path reports descriptive SyntaxError on std
         res.stderr,
         /SyntaxError: The requested module 'node:path' does not provide an export named 'doesNotExist'/,
       );
+    }
+  }
+});
+
+const noImportConsoleTypedSource = `
+class Box {
+  value: number;
+  constructor(value: number) {
+    this.value = value;
+  }
+}
+
+const methods: readonly string[] = [
+  "log",
+  "error",
+  "warn",
+  "info",
+  "debug",
+  "table",
+  "time",
+  "timeLog",
+  "timeEnd",
+  "dir",
+  "dirxml",
+  "trace",
+  "group",
+  "groupCollapsed",
+  "groupEnd",
+  "count",
+  "countReset",
+  "assert",
+  "clear",
+];
+for (const name of methods) {
+  if (typeof (console as unknown as Record<string, unknown>)[name] !== "function") {
+    throw new Error("missing console method: " + name);
+  }
+}
+if (typeof (console as unknown as Record<string, unknown>)["Console"] !== "function") {
+  throw new Error("missing console.Console");
+}
+
+console.log("objs", { a: 1 }, [1, 2], new Map<number, number>([[1, 2]]), new Box(7));
+console.log("%s", 1);
+console.log("%s %d %i %f %j %o %O %c %%", "hi", 3.5, 4.9, 2.25, { k: 1 }, { p: 2 }, { q: 3 }, "color:red");
+console.info("info-out", { i: 1 });
+console.debug("debug-out", [3, 4]);
+console.warn("warn-err", { w: 2 });
+console.error("err-out", "%s=%d", "e", 9);
+console.trace("trace-msg", 42);
+console.table([{ a: 1, b: "x" }, { a: 2, b: "y" }]);
+console.time("t1");
+console.timeLog("t1", "mid");
+console.timeEnd("t1");
+console.group("G1");
+console.log("in-g1");
+console.groupCollapsed("G2");
+console.log("in-g2");
+console.groupEnd();
+console.groupEnd();
+console.log("after-g");
+console.count("c1");
+console.count("c1");
+console.countReset("c1");
+console.count("c1");
+console.assert(true, "never");
+console.assert(false, "x %s", "y");
+console.dir({ a: { b: { c: 1 } } }, { depth: 0 });
+`;
+
+const noImportConsoleUntypedSource = `
+class Box {
+  constructor(value) {
+    this.value = value;
+  }
+}
+
+const c: any = console;
+const methods = [
+  "log",
+  "error",
+  "warn",
+  "info",
+  "debug",
+  "table",
+  "time",
+  "timeLog",
+  "timeEnd",
+  "dir",
+  "dirxml",
+  "trace",
+  "group",
+  "groupCollapsed",
+  "groupEnd",
+  "count",
+  "countReset",
+  "assert",
+  "clear",
+];
+for (const name of methods) {
+  if (typeof c[name] !== "function") {
+    throw new Error("missing console method: " + name);
+  }
+}
+if (typeof c.Console !== "function") {
+  throw new Error("missing console.Console");
+}
+
+c.log("objs", { a: 1 }, [1, 2], new Map([[1, 2]]), new Box(7));
+c.log("%s", 1);
+c.log("%s %d %i %f %j %o %O %c %%", "hi", 3.5, 4.9, 2.25, { k: 1 }, { p: 2 }, { q: 3 }, "color:red");
+c.info("info-out", { i: 1 });
+c.debug("debug-out", [3, 4]);
+c.warn("warn-err", { w: 2 });
+c.error("err-out", "%s=%d", "e", 9);
+c.trace("trace-msg", 42);
+c.table([{ a: 1, b: "x" }, { a: 2, b: "y" }]);
+c.time("t1");
+c.timeLog("t1", "mid");
+c.timeEnd("t1");
+c.group("G1");
+c.log("in-g1");
+c.groupCollapsed("G2");
+c.log("in-g2");
+c.groupEnd();
+c.groupEnd();
+c.log("after-g");
+c.count("c1");
+c.count("c1");
+c.countReset("c1");
+c.count("c1");
+c.assert(true, "never");
+c.assert(false, "x %s", "y");
+c.dir({ a: { b: { c: 1 } } }, { depth: 0 });
+`;
+
+function normalizeConsoleOutput(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => !/^\s+at\s/.test(line))
+    .join("\n")
+    .replace(/(t1: )\d+(?:\.\d+)?(?:ms|s)/g, "$1<time>");
+}
+
+test("global console works without importing node:console in typed and untyped programs", () => {
+  for (const [label, source] of [
+    ["node-no-import-console-typed", noImportConsoleTypedSource],
+    ["node-no-import-console-untyped", noImportConsoleUntypedSource],
+  ] as const) {
+    const js = stripTypeScriptTypes(source);
+    const nodeRun = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", js],
+      { encoding: "utf8" },
+    );
+    assert.equal(
+      nodeRun.status,
+      0,
+      `${label} Node oracle failed: ${nodeRun.stderr}`,
+    );
+
+    let general: readonly string[] | undefined;
+    const binary = prepareHostedFixture(source, label, [], [], [], [], {
+      nodeEventLoop: true,
+      managedBytes: 67108864,
+      allocationCapacity: 524288,
+      onGeneralFallback(modules) {
+        general = modules;
+      },
+    });
+    assert.ok(general !== undefined, `${label}: expected general fallback`);
+    assert.ok(
+      general.includes("packages/native-runtime/src/node/console.ts"),
+      `${label}: expected console.ts prelude to be included`,
+    );
+    assert.ok(
+      !general.includes("packages/native-runtime/src/node/web-network.ts"),
+      `${label}: expected web-network.ts to stay excluded`,
+    );
+    assert.ok(
+      !general.includes("packages/native-runtime/src/node/stream-web.ts"),
+      `${label}: expected stream-web.ts to stay excluded`,
+    );
+    const results = runNativeSuiteCase(binary, [], {
+      cleanup: true,
+      expectedStatus: 0,
+      runs: 1,
+    });
+    for (const res of results) {
+      assert.equal(res.kind, "exited");
+      if (res.kind === "exited") {
+        assert.equal(
+          normalizeConsoleOutput(res.stdout),
+          normalizeConsoleOutput(nodeRun.stdout),
+          `${label}: stdout mismatch vs Node`,
+        );
+        assert.equal(
+          normalizeConsoleOutput(res.stderr),
+          normalizeConsoleOutput(nodeRun.stderr),
+          `${label}: stderr mismatch vs Node`,
+        );
+      }
     }
   }
 });

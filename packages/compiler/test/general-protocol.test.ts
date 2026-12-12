@@ -62,6 +62,10 @@ describe("general-lowering binary RPC protocol", () => {
         syntheticModules: ["node:worker_threads", "node:crypto"],
         globalPreludes: [
           {
+            kind: "console" as const,
+            module: "packages/native-runtime/src/node/console.ts",
+          },
+          {
             kind: "performance" as const,
             module: "packages/native-runtime/src/node/perf-hooks.ts",
           },
@@ -97,9 +101,29 @@ describe("general-lowering binary RPC protocol", () => {
         ["node:path", "packages/native-runtime/src/node/path.ts"],
       ]),
     };
+    assert.equal(preludeNeededByKind("console", mod), true);
     assert.equal(preludeNeededByKind("performance", mod), true);
     assert.equal(preludeNeededByKind("streams", mod), false);
     assert.equal(preludeNeededByKind("network", mod), false);
+    for (const [source, expected] of [
+      ["export const x = 42;\n", false],
+      ["export function f(console: unknown) { return console; }\n", false],
+      ["export const c = globalThis.console;\n", true],
+      ["export const has = 'console' in globalThis;\n", true],
+      ["export const has = 'process' in globalThis;\n", false],
+    ] as const) {
+      const consoleParsed = parseModule(createSourceTextView(source));
+      assert.equal(consoleParsed.ok, true);
+      assert.equal(
+        preludeNeededByKind("console", {
+          id: "app.mjs",
+          module: consoleParsed.value,
+          dependencies: new Map(),
+        }),
+        expected,
+        `unexpected console prelude result for ${source}`,
+      );
+    }
     for (const name of [
       "ReadableByteStreamController",
       "ReadableStreamBYOBReader",
