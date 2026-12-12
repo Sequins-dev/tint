@@ -1,6 +1,5 @@
 import { Buffer } from "node:buffer";
-import { createHash } from "./crypto-streams.ts";
-import { randomBytes } from "./crypto-stream-host.ts";
+import { oneShotHash, randomBytes } from "./crypto-stream-host.ts";
 import { request as httpRequest } from "./http-client.ts";
 import { request as httpsRequest } from "./https.ts";
 import { Socket } from "./net.ts";
@@ -219,9 +218,13 @@ export class WebSocket extends EventTarget {
       (secure ? "https:" : "http:") + url.href.slice(url.protocol.length),
     );
     const key = secureBytes(16).toString("base64");
-    const accept = createHash("sha1")
-      .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-      .digest("base64");
+    const accept = String(
+      oneShotHash(
+        "sha1",
+        key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+        "base64",
+      ),
+    );
     const dispatch = secure ? httpsRequest : httpRequest;
     const headers: Record<string, string> = {
       upgrade: "websocket",

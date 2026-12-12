@@ -765,6 +765,300 @@ function loadLibrary(path: string): OpenSSL {
 
 let selected: OpenSSL | undefined = undefined;
 
+interface OpenSSLP3 {
+  // P3: CCM raw update, EC builtin curves, BIGNUM prime gen/check, DH, X509, SPKAC
+  readonly evpCipherUpdateRaw: ForeignFunction;
+  readonly cryptoFree: ForeignFunction;
+  readonly ecGetBuiltinCurves: ForeignFunction;
+  readonly objNid2sn: ForeignFunction;
+  readonly objObj2txt: ForeignFunction;
+  readonly bnNew: ForeignFunction;
+  readonly bnCtxNew: ForeignFunction;
+  readonly bnCtxFree: ForeignFunction;
+  readonly bnGeneratePrimeEx2: ForeignFunction;
+  readonly bnCheckPrime: ForeignFunction;
+  readonly bnIsPrimeEx: ForeignFunction;
+  readonly bnBn2hex: ForeignFunction;
+  readonly bnSetWord: ForeignFunction;
+  readonly bnRfc2409Prime768: ForeignFunction;
+  readonly bnRfc2409Prime1024: ForeignFunction;
+  readonly bnRfc3526Prime1536: ForeignFunction;
+  readonly bnRfc3526Prime2048: ForeignFunction;
+  readonly bnRfc3526Prime3072: ForeignFunction;
+  readonly bnRfc3526Prime4096: ForeignFunction;
+  readonly bnRfc3526Prime6144: ForeignFunction;
+  readonly bnRfc3526Prime8192: ForeignFunction;
+  readonly dhNew: ForeignFunction;
+  readonly dhFree: ForeignFunction;
+  readonly dhGenerateParametersEx: ForeignFunction;
+  readonly dhSet0Pqg: ForeignFunction;
+  readonly dhGenerateKey: ForeignFunction;
+  readonly dhComputeKey: ForeignFunction;
+  readonly dhSize: ForeignFunction;
+  readonly dhGet0P: ForeignFunction;
+  readonly dhGet0G: ForeignFunction;
+  readonly dhGet0PubKey: ForeignFunction;
+  readonly dhGet0PrivKey: ForeignFunction;
+  readonly dhSet0Key: ForeignFunction;
+  readonly dhCheck: ForeignFunction;
+  readonly d2iX509Bio: ForeignFunction;
+  readonly i2dX509Bio: ForeignFunction;
+  readonly pemWriteBioX509: ForeignFunction;
+  readonly x509Digest: ForeignFunction;
+  readonly x509GetSerialNumber: ForeignFunction;
+  readonly asn1IntegerToBn: ForeignFunction;
+  readonly x509GetSubjectName: ForeignFunction;
+  readonly x509GetIssuerName: ForeignFunction;
+  readonly x509NamePrintEx: ForeignFunction;
+  readonly x509Get0NotBefore: ForeignFunction;
+  readonly x509Get0NotAfter: ForeignFunction;
+  readonly asn1TimePrint: ForeignFunction;
+  readonly x509CheckCa: ForeignFunction;
+  readonly x509CheckHost: ForeignFunction;
+  readonly x509CheckEmail: ForeignFunction;
+  readonly x509CheckIpAsc: ForeignFunction;
+  readonly x509CheckIssued: ForeignFunction;
+  readonly x509CheckPrivateKey: ForeignFunction;
+  readonly x509Verify: ForeignFunction;
+  readonly x509GetExtByNid: ForeignFunction;
+  readonly x509GetExt: ForeignFunction;
+  readonly x509v3ExtPrint: ForeignFunction;
+  readonly x509GetExtD2i: ForeignFunction;
+  readonly skNum: ForeignFunction;
+  readonly skValue: ForeignFunction;
+  readonly extendedKeyUsageFree: ForeignFunction;
+  readonly netscapeSpkiB64Decode: ForeignFunction;
+  readonly netscapeSpkiFree: ForeignFunction;
+  readonly netscapeSpkiVerify: ForeignFunction;
+  readonly netscapeSpkiGetPubkey: ForeignFunction;
+  readonly i2dNetscapeSpki: ForeignFunction;
+}
+
+let selectedP3: OpenSSLP3 | undefined = undefined;
+let selectedP3Handle: LibraryHandle | undefined = undefined;
+
+function systemOpenSSLP3(ffi: OpenSSL): OpenSSLP3 {
+  const loaded = selectedP3;
+  if (loaded !== undefined && selectedP3Handle === ffi.handle) return loaded;
+  const library = ffi.handle;
+  const ext: OpenSSLP3 = {
+    evpCipherUpdateRaw: bind(library, "EVP_CipherUpdate", integer, [
+      pointer,
+      pointer,
+      pointer,
+      pointer,
+      integer,
+    ]),
+    cryptoFree: bind(library, "CRYPTO_free", voidType, [
+      pointer,
+      pointer,
+      integer,
+    ]),
+    ecGetBuiltinCurves: bind(library, "EC_get_builtin_curves", usizeType, [
+      pointer,
+      usizeType,
+    ]),
+    objNid2sn: bind(library, "OBJ_nid2sn", pointer, [integer]),
+    objObj2txt: bind(library, "OBJ_obj2txt", integer, [
+      pointer,
+      integer,
+      pointer,
+      integer,
+    ]),
+    bnNew: bind(library, "BN_new", pointer, []),
+    bnCtxNew: bind(library, "BN_CTX_new", pointer, []),
+    bnCtxFree: bind(library, "BN_CTX_free", voidType, [pointer]),
+    bnGeneratePrimeEx2: bind(library, "BN_generate_prime_ex2", integer, [
+      pointer,
+      integer,
+      integer,
+      pointer,
+      pointer,
+      pointer,
+      pointer,
+    ]),
+    bnCheckPrime: bind(library, "BN_check_prime", integer, [
+      pointer,
+      pointer,
+      pointer,
+    ]),
+    bnIsPrimeEx: bind(library, "BN_is_prime_ex", integer, [
+      pointer,
+      integer,
+      pointer,
+      pointer,
+    ]),
+    bnBn2hex: bind(library, "BN_bn2hex", pointer, [pointer]),
+    bnSetWord: bind(library, "BN_set_word", integer, [pointer, u64Type]),
+    bnRfc2409Prime768: bind(library, "BN_get_rfc2409_prime_768", pointer, [
+      pointer,
+    ]),
+    bnRfc2409Prime1024: bind(library, "BN_get_rfc2409_prime_1024", pointer, [
+      pointer,
+    ]),
+    bnRfc3526Prime1536: bind(library, "BN_get_rfc3526_prime_1536", pointer, [
+      pointer,
+    ]),
+    bnRfc3526Prime2048: bind(library, "BN_get_rfc3526_prime_2048", pointer, [
+      pointer,
+    ]),
+    bnRfc3526Prime3072: bind(library, "BN_get_rfc3526_prime_3072", pointer, [
+      pointer,
+    ]),
+    bnRfc3526Prime4096: bind(library, "BN_get_rfc3526_prime_4096", pointer, [
+      pointer,
+    ]),
+    bnRfc3526Prime6144: bind(library, "BN_get_rfc3526_prime_6144", pointer, [
+      pointer,
+    ]),
+    bnRfc3526Prime8192: bind(library, "BN_get_rfc3526_prime_8192", pointer, [
+      pointer,
+    ]),
+    dhNew: bind(library, "DH_new", pointer, []),
+    dhFree: bind(library, "DH_free", voidType, [pointer]),
+    dhGenerateParametersEx: bind(
+      library,
+      "DH_generate_parameters_ex",
+      integer,
+      [pointer, integer, integer, pointer],
+    ),
+    dhSet0Pqg: bind(library, "DH_set0_pqg", integer, [
+      pointer,
+      pointer,
+      pointer,
+      pointer,
+    ]),
+    dhGenerateKey: bind(library, "DH_generate_key", integer, [pointer]),
+    dhComputeKey: bind(library, "DH_compute_key", integer, [
+      pointer,
+      pointer,
+      pointer,
+    ]),
+    dhSize: bind(library, "DH_size", integer, [pointer]),
+    dhGet0P: bind(library, "DH_get0_p", pointer, [pointer]),
+    dhGet0G: bind(library, "DH_get0_g", pointer, [pointer]),
+    dhGet0PubKey: bind(library, "DH_get0_pub_key", pointer, [pointer]),
+    dhGet0PrivKey: bind(library, "DH_get0_priv_key", pointer, [pointer]),
+    dhSet0Key: bind(library, "DH_set0_key", integer, [
+      pointer,
+      pointer,
+      pointer,
+    ]),
+    dhCheck: bind(library, "DH_check", integer, [pointer, pointer]),
+    d2iX509Bio: bind(library, "d2i_X509_bio", pointer, [pointer, pointer]),
+    i2dX509Bio: bind(library, "i2d_X509_bio", integer, [pointer, pointer]),
+    pemWriteBioX509: bind(library, "PEM_write_bio_X509", integer, [
+      pointer,
+      pointer,
+    ]),
+    x509Digest: bind(library, "X509_digest", integer, [
+      pointer,
+      pointer,
+      pointer,
+      pointer,
+    ]),
+    x509GetSerialNumber: bind(library, "X509_get_serialNumber", pointer, [
+      pointer,
+    ]),
+    asn1IntegerToBn: bind(library, "ASN1_INTEGER_to_BN", pointer, [
+      pointer,
+      pointer,
+    ]),
+    x509GetSubjectName: bind(library, "X509_get_subject_name", pointer, [
+      pointer,
+    ]),
+    x509GetIssuerName: bind(library, "X509_get_issuer_name", pointer, [
+      pointer,
+    ]),
+    x509NamePrintEx: bind(library, "X509_NAME_print_ex", integer, [
+      pointer,
+      pointer,
+      integer,
+      u64Type,
+    ]),
+    x509Get0NotBefore: bind(library, "X509_get0_notBefore", pointer, [pointer]),
+    x509Get0NotAfter: bind(library, "X509_get0_notAfter", pointer, [pointer]),
+    asn1TimePrint: bind(library, "ASN1_TIME_print", integer, [
+      pointer,
+      pointer,
+    ]),
+    x509CheckCa: bind(library, "X509_check_ca", integer, [pointer]),
+    x509CheckHost: bind(library, "X509_check_host", integer, [
+      pointer,
+      pointer,
+      usizeType,
+      major,
+      pointer,
+    ]),
+    x509CheckEmail: bind(library, "X509_check_email", integer, [
+      pointer,
+      pointer,
+      usizeType,
+      major,
+    ]),
+    x509CheckIpAsc: bind(library, "X509_check_ip_asc", integer, [
+      pointer,
+      pointer,
+      major,
+    ]),
+    x509CheckIssued: bind(library, "X509_check_issued", integer, [
+      pointer,
+      pointer,
+    ]),
+    x509CheckPrivateKey: bind(library, "X509_check_private_key", integer, [
+      pointer,
+      pointer,
+    ]),
+    x509Verify: bind(library, "X509_verify", integer, [pointer, pointer]),
+    x509GetExtByNid: bind(library, "X509_get_ext_by_NID", integer, [
+      pointer,
+      integer,
+      integer,
+    ]),
+    x509GetExt: bind(library, "X509_get_ext", pointer, [pointer, integer]),
+    x509v3ExtPrint: bind(library, "X509V3_EXT_print", integer, [
+      pointer,
+      pointer,
+      u64Type,
+      integer,
+    ]),
+    x509GetExtD2i: bind(library, "X509_get_ext_d2i", pointer, [
+      pointer,
+      integer,
+      pointer,
+      pointer,
+    ]),
+    skNum: bind(library, "OPENSSL_sk_num", integer, [pointer]),
+    skValue: bind(library, "OPENSSL_sk_value", pointer, [pointer, integer]),
+    extendedKeyUsageFree: bind(library, "EXTENDED_KEY_USAGE_free", voidType, [
+      pointer,
+    ]),
+    netscapeSpkiB64Decode: bind(library, "NETSCAPE_SPKI_b64_decode", pointer, [
+      pointer,
+      integer,
+    ]),
+    netscapeSpkiFree: bind(library, "NETSCAPE_SPKI_free", voidType, [pointer]),
+    netscapeSpkiVerify: bind(library, "NETSCAPE_SPKI_verify", integer, [
+      pointer,
+      pointer,
+    ]),
+    netscapeSpkiGetPubkey: bind(library, "NETSCAPE_SPKI_get_pubkey", pointer, [
+      pointer,
+    ]),
+    i2dNetscapeSpki: bind(library, "i2d_NETSCAPE_SPKI", integer, [
+      pointer,
+      pointer,
+    ]),
+  };
+  selectedP3 = ext;
+  selectedP3Handle = library;
+  return ext;
+}
+
+export function disposeDh(ffi: OpenSSL, address: number): void {
+  disposeAddress(systemOpenSSLP3(ffi).dhFree, address);
+}
+
 export function systemOpenSSL(): OpenSSL {
   const loaded = selected;
   if (loaded !== undefined) return loaded;
@@ -3262,4 +3556,1207 @@ export function ecdhComputeSecret(
   } finally {
     leaveDefaultLibCtx(ffi, prevCtx);
   }
+}
+
+// ---------------------------------------------------------------------------
+// P3: CCM plaintextLength, getCurves, generatePrime/checkPrime, DH, X509,
+// SPKAC Certificate, and EC raw public key import/export
+// ---------------------------------------------------------------------------
+
+export function setCipherCcmPlaintextLength(
+  ffi: OpenSSL,
+  ctx: number,
+  plaintextLength: number,
+): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const outLenBuf = new Uint8Array(4);
+  setNumber(ext.evpCipherUpdateRaw, 0, ctx);
+  setNumber(ext.evpCipherUpdateRaw, 1, 0);
+  setBytes(ext.evpCipherUpdateRaw, 2, outLenBuf);
+  setNumber(ext.evpCipherUpdateRaw, 3, 0);
+  setNumber(ext.evpCipherUpdateRaw, 4, plaintextLength);
+  try {
+    invoke(ext.evpCipherUpdateRaw);
+    return resultNumber(ext.evpCipherUpdateRaw) === 1;
+  } finally {
+    setNumber(ext.evpCipherUpdateRaw, 2, 0);
+  }
+}
+
+export function listBuiltinCurves(ffi: OpenSSL): string[] {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.ecGetBuiltinCurves, 0, 0);
+    setNumber(ext.ecGetBuiltinCurves, 1, 0);
+    invoke(ext.ecGetBuiltinCurves);
+    const count = resultNumber(ext.ecGetBuiltinCurves);
+    if (count <= 0) return [];
+    const buf = new Uint8Array(count * 16);
+    setBytes(ext.ecGetBuiltinCurves, 0, buf);
+    setNumber(ext.ecGetBuiltinCurves, 1, count);
+    let actual = 0;
+    try {
+      invoke(ext.ecGetBuiltinCurves);
+      actual = resultNumber(ext.ecGetBuiltinCurves);
+    } finally {
+      setNumber(ext.ecGetBuiltinCurves, 0, 0);
+    }
+    const result: string[] = [];
+    for (let i = 0; i < actual; i++) {
+      const nid = readI32(buf, i * 16);
+      setNumber(ext.objNid2sn, 0, nid);
+      invoke(ext.objNid2sn);
+      const namePtr = resultNumber(ext.objNid2sn);
+      if (namePtr !== 0) result.push(cStringAt(namePtr));
+    }
+    return result;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+function bnToPaddedBytes(
+  ffi: OpenSSL,
+  bn: number,
+  padLength: number,
+): Uint8Array | undefined {
+  const out = new Uint8Array(padLength);
+  setNumber(ffi.bnBn2binpad, 0, bn);
+  setBytes(ffi.bnBn2binpad, 1, out);
+  setNumber(ffi.bnBn2binpad, 2, padLength);
+  try {
+    invoke(ffi.bnBn2binpad);
+    if (resultNumber(ffi.bnBn2binpad) < 0) return undefined;
+    return out;
+  } finally {
+    setNumber(ffi.bnBn2binpad, 1, 0);
+  }
+}
+
+function bnToMinimalBytes(ffi: OpenSSL, bn: number): Uint8Array | undefined {
+  setNumber(ffi.bnNumBits, 0, bn);
+  invoke(ffi.bnNumBits);
+  const bits = resultNumber(ffi.bnNumBits);
+  const len = (bits + 7) >> 3;
+  if (len === 0) return new Uint8Array(1);
+  const out = new Uint8Array(len);
+  setNumber(ffi.bnBn2bin, 0, bn);
+  setBytes(ffi.bnBn2bin, 1, out);
+  try {
+    invoke(ffi.bnBn2bin);
+    const written = resultNumber(ffi.bnBn2bin);
+    if (written < 0) return undefined;
+    return written === len ? out : out.subarray(0, written);
+  } finally {
+    setNumber(ffi.bnBn2bin, 1, 0);
+  }
+}
+
+export function generatePrimeBytes(
+  ffi: OpenSSL,
+  bits: number,
+  safe: boolean,
+  addBytes: Uint8Array | undefined,
+  remBytes: Uint8Array | undefined,
+): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let bn = 0;
+  let bnCtx = 0;
+  let addBn = 0;
+  let remBn = 0;
+  try {
+    invoke(ffi.clearErrors);
+    invoke(ext.bnNew);
+    bn = resultNumber(ext.bnNew);
+    if (bn === 0) return undefined;
+    invoke(ext.bnCtxNew);
+    bnCtx = resultNumber(ext.bnCtxNew);
+    if (bnCtx === 0) return undefined;
+    if (addBytes !== undefined) {
+      addBn = bytesToBn(ffi, addBytes);
+      if (addBn === 0) return undefined;
+    }
+    if (remBytes !== undefined) {
+      remBn = bytesToBn(ffi, remBytes);
+      if (remBn === 0) return undefined;
+    }
+    setNumber(ext.bnGeneratePrimeEx2, 0, bn);
+    setNumber(ext.bnGeneratePrimeEx2, 1, bits);
+    setNumber(ext.bnGeneratePrimeEx2, 2, safe ? 1 : 0);
+    setNumber(ext.bnGeneratePrimeEx2, 3, addBn);
+    setNumber(ext.bnGeneratePrimeEx2, 4, remBn);
+    setNumber(ext.bnGeneratePrimeEx2, 5, 0);
+    setNumber(ext.bnGeneratePrimeEx2, 6, bnCtx);
+    invoke(ext.bnGeneratePrimeEx2);
+    if (resultNumber(ext.bnGeneratePrimeEx2) !== 1) return undefined;
+    const byteLen = Math.max(1, (bits + 7) >> 3);
+    return bnToPaddedBytes(ffi, bn, byteLen);
+  } finally {
+    if (remBn !== 0) disposeAddress(ffi.bnFree, remBn);
+    if (addBn !== 0) disposeAddress(ffi.bnFree, addBn);
+    if (bnCtx !== 0) disposeAddress(ext.bnCtxFree, bnCtx);
+    if (bn !== 0) disposeAddress(ffi.bnFree, bn);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function checkPrimeBytes(
+  ffi: OpenSSL,
+  candidateBytes: Uint8Array,
+  checks: number,
+): number {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let bn = 0;
+  let bnCtx = 0;
+  try {
+    invoke(ffi.clearErrors);
+    bn = bytesToBn(ffi, candidateBytes);
+    if (bn === 0) return -1;
+    invoke(ext.bnCtxNew);
+    bnCtx = resultNumber(ext.bnCtxNew);
+    if (bnCtx === 0) return -1;
+    if (checks > 0) {
+      setNumber(ext.bnIsPrimeEx, 0, bn);
+      setNumber(ext.bnIsPrimeEx, 1, checks);
+      setNumber(ext.bnIsPrimeEx, 2, bnCtx);
+      setNumber(ext.bnIsPrimeEx, 3, 0);
+      invoke(ext.bnIsPrimeEx);
+      return resultNumber(ext.bnIsPrimeEx);
+    }
+    setNumber(ext.bnCheckPrime, 0, bn);
+    setNumber(ext.bnCheckPrime, 1, bnCtx);
+    setNumber(ext.bnCheckPrime, 2, 0);
+    invoke(ext.bnCheckPrime);
+    return resultNumber(ext.bnCheckPrime);
+  } finally {
+    if (bnCtx !== 0) disposeAddress(ext.bnCtxFree, bnCtx);
+    if (bn !== 0) disposeAddress(ffi.bnFree, bn);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DiffieHellman / DiffieHellmanGroup
+// ---------------------------------------------------------------------------
+
+export function createDhByLength(
+  ffi: OpenSSL,
+  primeLength: number,
+  generator: number,
+): number {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    invoke(ext.dhNew);
+    const dh = resultNumber(ext.dhNew);
+    if (dh === 0) return 0;
+    setNumber(ext.dhGenerateParametersEx, 0, dh);
+    setNumber(ext.dhGenerateParametersEx, 1, primeLength);
+    setNumber(ext.dhGenerateParametersEx, 2, generator);
+    setNumber(ext.dhGenerateParametersEx, 3, 0);
+    invoke(ext.dhGenerateParametersEx);
+    if (resultNumber(ext.dhGenerateParametersEx) !== 1) {
+      disposeAddress(ext.dhFree, dh);
+      return 0;
+    }
+    return dh;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function createDhByGroup(ffi: OpenSSL, groupName: string): number {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    let primeFn: ForeignFunction | undefined = undefined;
+    if (groupName === "modp1") primeFn = ext.bnRfc2409Prime768;
+    else if (groupName === "modp2") primeFn = ext.bnRfc2409Prime1024;
+    else if (groupName === "modp5") primeFn = ext.bnRfc3526Prime1536;
+    else if (groupName === "modp14") primeFn = ext.bnRfc3526Prime2048;
+    else if (groupName === "modp15") primeFn = ext.bnRfc3526Prime3072;
+    else if (groupName === "modp16") primeFn = ext.bnRfc3526Prime4096;
+    else if (groupName === "modp17") primeFn = ext.bnRfc3526Prime6144;
+    else if (groupName === "modp18") primeFn = ext.bnRfc3526Prime8192;
+    if (primeFn === undefined) return 0;
+    setNumber(primeFn, 0, 0);
+    invoke(primeFn);
+    const p = resultNumber(primeFn);
+    if (p === 0) return 0;
+    invoke(ext.bnNew);
+    const g = resultNumber(ext.bnNew);
+    if (g === 0) {
+      disposeAddress(ffi.bnFree, p);
+      return 0;
+    }
+    setNumber(ext.bnSetWord, 0, g);
+    setNumber(ext.bnSetWord, 1, 2);
+    invoke(ext.bnSetWord);
+    if (resultNumber(ext.bnSetWord) !== 1) {
+      disposeAddress(ffi.bnFree, p);
+      disposeAddress(ffi.bnFree, g);
+      return 0;
+    }
+    invoke(ext.dhNew);
+    const dh = resultNumber(ext.dhNew);
+    if (dh === 0) {
+      disposeAddress(ffi.bnFree, p);
+      disposeAddress(ffi.bnFree, g);
+      return 0;
+    }
+    setNumber(ext.dhSet0Pqg, 0, dh);
+    setNumber(ext.dhSet0Pqg, 1, p);
+    setNumber(ext.dhSet0Pqg, 2, 0);
+    setNumber(ext.dhSet0Pqg, 3, g);
+    invoke(ext.dhSet0Pqg);
+    if (resultNumber(ext.dhSet0Pqg) !== 1) {
+      disposeAddress(ffi.bnFree, p);
+      disposeAddress(ffi.bnFree, g);
+      disposeAddress(ext.dhFree, dh);
+      return 0;
+    }
+    return dh;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function createDhFromParams(
+  ffi: OpenSSL,
+  primeBytes: Uint8Array,
+  genBytes: Uint8Array,
+): number {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const p = bytesToBn(ffi, primeBytes);
+    if (p === 0) return 0;
+    const g = bytesToBn(ffi, genBytes);
+    if (g === 0) {
+      disposeAddress(ffi.bnFree, p);
+      return 0;
+    }
+    invoke(ext.dhNew);
+    const dh = resultNumber(ext.dhNew);
+    if (dh === 0) {
+      disposeAddress(ffi.bnFree, p);
+      disposeAddress(ffi.bnFree, g);
+      return 0;
+    }
+    setNumber(ext.dhSet0Pqg, 0, dh);
+    setNumber(ext.dhSet0Pqg, 1, p);
+    setNumber(ext.dhSet0Pqg, 2, 0);
+    setNumber(ext.dhSet0Pqg, 3, g);
+    invoke(ext.dhSet0Pqg);
+    if (resultNumber(ext.dhSet0Pqg) !== 1) {
+      disposeAddress(ffi.bnFree, p);
+      disposeAddress(ffi.bnFree, g);
+      disposeAddress(ext.dhFree, dh);
+      return 0;
+    }
+    return dh;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhVerifyError(ffi: OpenSSL, dh: number): number {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const codesBuf = new Uint8Array(4);
+    setNumber(ext.dhCheck, 0, dh);
+    setBytes(ext.dhCheck, 1, codesBuf);
+    try {
+      invoke(ext.dhCheck);
+      if (resultNumber(ext.dhCheck) !== 1) return 1;
+      return readI32(codesBuf, 0);
+    } finally {
+      setNumber(ext.dhCheck, 1, 0);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhGenerateKeys(ffi: OpenSSL, dh: number): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ext.dhGenerateKey, 0, dh);
+    invoke(ext.dhGenerateKey);
+    return resultNumber(ext.dhGenerateKey) === 1;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhGetPrime(ffi: OpenSSL, dh: number): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.dhGet0P, 0, dh);
+    invoke(ext.dhGet0P);
+    const p = resultNumber(ext.dhGet0P);
+    if (p === 0) return undefined;
+    return bnToMinimalBytes(ffi, p);
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhGetGenerator(
+  ffi: OpenSSL,
+  dh: number,
+): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.dhGet0G, 0, dh);
+    invoke(ext.dhGet0G);
+    const g = resultNumber(ext.dhGet0G);
+    if (g === 0) return undefined;
+    return bnToMinimalBytes(ffi, g);
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhGetPublicKey(
+  ffi: OpenSSL,
+  dh: number,
+): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.dhGet0PubKey, 0, dh);
+    invoke(ext.dhGet0PubKey);
+    const pub = resultNumber(ext.dhGet0PubKey);
+    if (pub === 0) return undefined;
+    setNumber(ext.dhSize, 0, dh);
+    invoke(ext.dhSize);
+    const size = resultNumber(ext.dhSize);
+    if (size <= 0) return bnToMinimalBytes(ffi, pub);
+    return bnToPaddedBytes(ffi, pub, size);
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhGetPrivateKey(
+  ffi: OpenSSL,
+  dh: number,
+): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.dhGet0PrivKey, 0, dh);
+    invoke(ext.dhGet0PrivKey);
+    const priv = resultNumber(ext.dhGet0PrivKey);
+    if (priv === 0) return undefined;
+    return bnToMinimalBytes(ffi, priv);
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhSetPublicKey(
+  ffi: OpenSSL,
+  dh: number,
+  pubBytes: Uint8Array,
+): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const pub = bytesToBn(ffi, pubBytes);
+    if (pub === 0) return false;
+    setNumber(ext.dhSet0Key, 0, dh);
+    setNumber(ext.dhSet0Key, 1, pub);
+    setNumber(ext.dhSet0Key, 2, 0);
+    invoke(ext.dhSet0Key);
+    if (resultNumber(ext.dhSet0Key) !== 1) {
+      disposeAddress(ffi.bnFree, pub);
+      return false;
+    }
+    return true;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhSetPrivateKey(
+  ffi: OpenSSL,
+  dh: number,
+  privBytes: Uint8Array,
+): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const priv = bytesToBn(ffi, privBytes);
+    if (priv === 0) return false;
+    setNumber(ext.dhSet0Key, 0, dh);
+    setNumber(ext.dhSet0Key, 1, 0);
+    setNumber(ext.dhSet0Key, 2, priv);
+    invoke(ext.dhSet0Key);
+    if (resultNumber(ext.dhSet0Key) !== 1) {
+      disposeAddress(ffi.bnFree, priv);
+      return false;
+    }
+    return true;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function dhComputeSecret(
+  ffi: OpenSSL,
+  dh: number,
+  otherPubBytes: Uint8Array,
+): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let pubBn = 0;
+  try {
+    invoke(ffi.clearErrors);
+    pubBn = bytesToBn(ffi, otherPubBytes);
+    if (pubBn === 0) return undefined;
+    setNumber(ext.dhSize, 0, dh);
+    invoke(ext.dhSize);
+    const size = resultNumber(ext.dhSize);
+    if (size <= 0) return undefined;
+    const out = new Uint8Array(size);
+    setBytes(ext.dhComputeKey, 0, out);
+    setNumber(ext.dhComputeKey, 1, pubBn);
+    setNumber(ext.dhComputeKey, 2, dh);
+    let written = -1;
+    try {
+      invoke(ext.dhComputeKey);
+      written = resultNumber(ext.dhComputeKey);
+    } finally {
+      setNumber(ext.dhComputeKey, 0, 0);
+    }
+    if (written <= 0) return undefined;
+    if (written === size) return out;
+    // Left-pad to DH_size(dh) to match Node.js DiffieHellman.computeSecret
+    const padded = new Uint8Array(size);
+    padded.set(out.subarray(0, written), size - written);
+    return padded;
+  } finally {
+    if (pubBn !== 0) disposeAddress(ffi.bnFree, pubBn);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// X509Certificate
+// ---------------------------------------------------------------------------
+
+export function parseX509Cert(ffi: OpenSSL, data: Uint8Array): number {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const bioPem = createReadBio(ffi, data);
+    if (bioPem === 0) return 0;
+    try {
+      invoke(ffi.clearErrors);
+      setNumber(ffi.pemReadBioX509, 0, bioPem);
+      setNumber(ffi.pemReadBioX509, 1, 0);
+      setNumber(ffi.pemReadBioX509, 2, 0);
+      setNumber(ffi.pemReadBioX509, 3, 0);
+      invoke(ffi.pemReadBioX509);
+      const pemCert = resultNumber(ffi.pemReadBioX509);
+      if (pemCert !== 0) return pemCert;
+    } finally {
+      freeBio(ffi, bioPem);
+    }
+    const bioDer = createReadBio(ffi, data);
+    if (bioDer === 0) return 0;
+    try {
+      invoke(ffi.clearErrors);
+      setNumber(ext.d2iX509Bio, 0, bioDer);
+      setNumber(ext.d2iX509Bio, 1, 0);
+      invoke(ext.d2iX509Bio);
+      return resultNumber(ext.d2iX509Bio);
+    } finally {
+      freeBio(ffi, bioDer);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509ToPem(ffi: OpenSSL, cert: number): string | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  const bio = createMemBio(ffi);
+  if (bio === 0) {
+    leaveDefaultLibCtx(ffi, prevCtx);
+    return undefined;
+  }
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ext.pemWriteBioX509, 0, bio);
+    setNumber(ext.pemWriteBioX509, 1, cert);
+    invoke(ext.pemWriteBioX509);
+    if (resultNumber(ext.pemWriteBioX509) !== 1) return undefined;
+    const raw = readBioBytes(ffi, bio);
+    return decodeUTF8(createUTF8Decoder(false, false), raw) ?? "";
+  } finally {
+    freeBio(ffi, bio);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509ToDer(ffi: OpenSSL, cert: number): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  const bio = createMemBio(ffi);
+  if (bio === 0) {
+    leaveDefaultLibCtx(ffi, prevCtx);
+    return undefined;
+  }
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ext.i2dX509Bio, 0, bio);
+    setNumber(ext.i2dX509Bio, 1, cert);
+    invoke(ext.i2dX509Bio);
+    if (resultNumber(ext.i2dX509Bio) !== 1) return undefined;
+    return readBioBytes(ffi, bio);
+  } finally {
+    freeBio(ffi, bio);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509Fingerprint(
+  ffi: OpenSSL,
+  cert: number,
+  mdName: string,
+): string | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  const md = fetchDigest(ffi, mdName);
+  if (md === 0) {
+    leaveDefaultLibCtx(ffi, prevCtx);
+    return undefined;
+  }
+  try {
+    invoke(ffi.clearErrors);
+    const out = new Uint8Array(64);
+    const lenBuf = new Uint8Array(4);
+    setNumber(ext.x509Digest, 0, cert);
+    setNumber(ext.x509Digest, 1, md);
+    setBytes(ext.x509Digest, 2, out);
+    setBytes(ext.x509Digest, 3, lenBuf);
+    let ok = 0;
+    try {
+      invoke(ext.x509Digest);
+      ok = resultNumber(ext.x509Digest);
+    } finally {
+      setNumber(ext.x509Digest, 2, 0);
+      setNumber(ext.x509Digest, 3, 0);
+    }
+    if (ok !== 1) return undefined;
+    const len = readI32(lenBuf, 0);
+    const hex = bytesToHex(out.subarray(0, len)).toUpperCase();
+    const parts: string[] = [];
+    for (let i = 0; i < hex.length; i += 2) {
+      parts.push(hex.slice(i, i + 2));
+    }
+    return parts.join(":");
+  } finally {
+    disposeAddress(ffi.digestFree, md);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509SerialNumber(ffi: OpenSSL, cert: number): string {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let bn = 0;
+  let hexPtr = 0;
+  try {
+    setNumber(ext.x509GetSerialNumber, 0, cert);
+    invoke(ext.x509GetSerialNumber);
+    const serial = resultNumber(ext.x509GetSerialNumber);
+    if (serial === 0) return "";
+    setNumber(ext.asn1IntegerToBn, 0, serial);
+    setNumber(ext.asn1IntegerToBn, 1, 0);
+    invoke(ext.asn1IntegerToBn);
+    bn = resultNumber(ext.asn1IntegerToBn);
+    if (bn === 0) return "";
+    setNumber(ext.bnBn2hex, 0, bn);
+    invoke(ext.bnBn2hex);
+    hexPtr = resultNumber(ext.bnBn2hex);
+    if (hexPtr === 0) return "";
+    return cStringAt(hexPtr);
+  } finally {
+    if (hexPtr !== 0) {
+      setNumber(ext.cryptoFree, 0, hexPtr);
+      setNumber(ext.cryptoFree, 1, 0);
+      setNumber(ext.cryptoFree, 2, 0);
+      invoke(ext.cryptoFree);
+    }
+    if (bn !== 0) disposeAddress(ffi.bnFree, bn);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+function x509PrintName(ffi: OpenSSL, namePtr: number): string {
+  const ext = systemOpenSSLP3(ffi);
+  if (namePtr === 0) return "";
+  const bio = createMemBio(ffi);
+  if (bio === 0) return "";
+  try {
+    // XN_FLAG_SEP_MULTILINE | XN_FLAG_FN_SN | ASN1_STRFLGS_ESC_CTRL |
+    // ASN1_STRFLGS_UTF8_CONVERT | XN_FLAG_DUMP_UNKNOWN_FIELDS
+    const flags = 0x1040012;
+    setNumber(ext.x509NamePrintEx, 0, bio);
+    setNumber(ext.x509NamePrintEx, 1, namePtr);
+    setNumber(ext.x509NamePrintEx, 2, 0);
+    setNumber(ext.x509NamePrintEx, 3, flags);
+    invoke(ext.x509NamePrintEx);
+    const raw = readBioBytes(ffi, bio);
+    return decodeUTF8(createUTF8Decoder(false, false), raw) ?? "";
+  } finally {
+    freeBio(ffi, bio);
+  }
+}
+
+export function x509Subject(ffi: OpenSSL, cert: number): string {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.x509GetSubjectName, 0, cert);
+    invoke(ext.x509GetSubjectName);
+    return x509PrintName(ffi, resultNumber(ext.x509GetSubjectName));
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509Issuer(ffi: OpenSSL, cert: number): string {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.x509GetIssuerName, 0, cert);
+    invoke(ext.x509GetIssuerName);
+    return x509PrintName(ffi, resultNumber(ext.x509GetIssuerName));
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+function x509PrintTime(ffi: OpenSSL, timePtr: number): string {
+  const ext = systemOpenSSLP3(ffi);
+  if (timePtr === 0) return "";
+  const bio = createMemBio(ffi);
+  if (bio === 0) return "";
+  try {
+    setNumber(ext.asn1TimePrint, 0, bio);
+    setNumber(ext.asn1TimePrint, 1, timePtr);
+    invoke(ext.asn1TimePrint);
+    const raw = readBioBytes(ffi, bio);
+    return decodeUTF8(createUTF8Decoder(false, false), raw) ?? "";
+  } finally {
+    freeBio(ffi, bio);
+  }
+}
+
+export function x509ValidFrom(ffi: OpenSSL, cert: number): string {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.x509Get0NotBefore, 0, cert);
+    invoke(ext.x509Get0NotBefore);
+    return x509PrintTime(ffi, resultNumber(ext.x509Get0NotBefore));
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509ValidTo(ffi: OpenSSL, cert: number): string {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.x509Get0NotAfter, 0, cert);
+    invoke(ext.x509Get0NotAfter);
+    return x509PrintTime(ffi, resultNumber(ext.x509Get0NotAfter));
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509IsCa(ffi: OpenSSL, cert: number): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.x509CheckCa, 0, cert);
+    invoke(ext.x509CheckCa);
+    return resultNumber(ext.x509CheckCa) > 0;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509GetPublicKey(ffi: OpenSSL, cert: number): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.x509GetPubkey, 0, cert);
+    invoke(ffi.x509GetPubkey);
+    return resultNumber(ffi.x509GetPubkey);
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509ExtensionText(
+  ffi: OpenSSL,
+  cert: number,
+  nid: number,
+): string | undefined {
+  const p3 = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(p3.x509GetExtByNid, 0, cert);
+    setNumber(p3.x509GetExtByNid, 1, nid);
+    setNumber(p3.x509GetExtByNid, 2, -1);
+    invoke(p3.x509GetExtByNid);
+    const idx = resultNumber(p3.x509GetExtByNid);
+    if (idx < 0) return undefined;
+    setNumber(p3.x509GetExt, 0, cert);
+    setNumber(p3.x509GetExt, 1, idx);
+    invoke(p3.x509GetExt);
+    const ext = resultNumber(p3.x509GetExt);
+    if (ext === 0) return undefined;
+    const bio = createMemBio(ffi);
+    if (bio === 0) return undefined;
+    try {
+      setNumber(p3.x509v3ExtPrint, 0, bio);
+      setNumber(p3.x509v3ExtPrint, 1, ext);
+      setNumber(p3.x509v3ExtPrint, 2, 0);
+      setNumber(p3.x509v3ExtPrint, 3, 0);
+      invoke(p3.x509v3ExtPrint);
+      if (resultNumber(p3.x509v3ExtPrint) !== 1) return undefined;
+      const raw = readBioBytes(ffi, bio);
+      const text = decodeUTF8(createUTF8Decoder(false, false), raw) ?? "";
+      return text.endsWith("\n") ? text.slice(0, -1) : text;
+    } finally {
+      freeBio(ffi, bio);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509KeyUsage(ffi: OpenSSL, cert: number): string[] | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    // NID_ext_key_usage = 126
+    setNumber(ext.x509GetExtD2i, 0, cert);
+    setNumber(ext.x509GetExtD2i, 1, 126);
+    setNumber(ext.x509GetExtD2i, 2, 0);
+    setNumber(ext.x509GetExtD2i, 3, 0);
+    invoke(ext.x509GetExtD2i);
+    const eku = resultNumber(ext.x509GetExtD2i);
+    if (eku === 0) return undefined;
+    try {
+      setNumber(ext.skNum, 0, eku);
+      invoke(ext.skNum);
+      const count = resultNumber(ext.skNum);
+      const result: string[] = [];
+      const buf = new Uint8Array(256);
+      for (let i = 0; i < count; i++) {
+        setNumber(ext.skValue, 0, eku);
+        setNumber(ext.skValue, 1, i);
+        invoke(ext.skValue);
+        const obj = resultNumber(ext.skValue);
+        if (obj === 0) continue;
+        setBytes(ext.objObj2txt, 0, buf);
+        setNumber(ext.objObj2txt, 1, buf.length);
+        setNumber(ext.objObj2txt, 2, obj);
+        setNumber(ext.objObj2txt, 3, 1);
+        let written = 0;
+        try {
+          invoke(ext.objObj2txt);
+          written = resultNumber(ext.objObj2txt);
+        } finally {
+          setNumber(ext.objObj2txt, 0, 0);
+        }
+        if (written > 0) {
+          const end = Math.min(written, buf.length - 1);
+          const oid =
+            decodeUTF8(createUTF8Decoder(false, false), buf.subarray(0, end)) ??
+            "";
+          if (oid.length > 0) result.push(oid);
+        }
+      }
+      return result;
+    } finally {
+      disposeAddress(ext.extendedKeyUsageFree, eku);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509CheckHost(
+  ffi: OpenSSL,
+  cert: number,
+  name: string,
+  flags: number,
+): string | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const nameBytes = encodeUTF8(name);
+    const input = nameBytes.length === 0 ? emptyByteScratch : nameBytes;
+    const peerBuf = new Uint8Array(8);
+    setNumber(ext.x509CheckHost, 0, cert);
+    setBytes(ext.x509CheckHost, 1, input);
+    setNumber(ext.x509CheckHost, 2, nameBytes.length);
+    setNumber(ext.x509CheckHost, 3, flags);
+    setBytes(ext.x509CheckHost, 4, peerBuf);
+    let status = 0;
+    try {
+      invoke(ext.x509CheckHost);
+      status = resultNumber(ext.x509CheckHost);
+    } finally {
+      setNumber(ext.x509CheckHost, 1, 0);
+      setNumber(ext.x509CheckHost, 4, 0);
+    }
+    const peerPtr = readPtr64(peerBuf, 0);
+    if (status === 1) {
+      if (peerPtr !== 0) {
+        const matched = cStringAt(peerPtr);
+        setNumber(ext.cryptoFree, 0, peerPtr);
+        setNumber(ext.cryptoFree, 1, 0);
+        setNumber(ext.cryptoFree, 2, 0);
+        invoke(ext.cryptoFree);
+        return matched;
+      }
+      return name;
+    }
+    if (peerPtr !== 0) {
+      setNumber(ext.cryptoFree, 0, peerPtr);
+      setNumber(ext.cryptoFree, 1, 0);
+      setNumber(ext.cryptoFree, 2, 0);
+      invoke(ext.cryptoFree);
+    }
+    return undefined;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509CheckEmail(
+  ffi: OpenSSL,
+  cert: number,
+  email: string,
+  flags: number,
+): string | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const emailBytes = encodeUTF8(email);
+    const input = emailBytes.length === 0 ? emptyByteScratch : emailBytes;
+    setNumber(ext.x509CheckEmail, 0, cert);
+    setBytes(ext.x509CheckEmail, 1, input);
+    setNumber(ext.x509CheckEmail, 2, emailBytes.length);
+    setNumber(ext.x509CheckEmail, 3, flags);
+    let status = 0;
+    try {
+      invoke(ext.x509CheckEmail);
+      status = resultNumber(ext.x509CheckEmail);
+    } finally {
+      setNumber(ext.x509CheckEmail, 1, 0);
+    }
+    return status === 1 ? email : undefined;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509CheckIP(
+  ffi: OpenSSL,
+  cert: number,
+  ip: string,
+  flags: number,
+): string | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const ipBytes = cstr(ip);
+    setNumber(ext.x509CheckIpAsc, 0, cert);
+    setBytes(ext.x509CheckIpAsc, 1, ipBytes);
+    setNumber(ext.x509CheckIpAsc, 2, flags);
+    let status = 0;
+    try {
+      invoke(ext.x509CheckIpAsc);
+      status = resultNumber(ext.x509CheckIpAsc);
+    } finally {
+      setNumber(ext.x509CheckIpAsc, 1, 0);
+    }
+    return status === 1 ? ip : undefined;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509CheckIssued(
+  ffi: OpenSSL,
+  subjectCert: number,
+  issuerCert: number,
+): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ext.x509CheckIssued, 0, issuerCert);
+    setNumber(ext.x509CheckIssued, 1, subjectCert);
+    invoke(ext.x509CheckIssued);
+    return resultNumber(ext.x509CheckIssued) === 0;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509CheckPrivateKey(
+  ffi: OpenSSL,
+  cert: number,
+  pkey: number,
+): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ext.x509CheckPrivateKey, 0, cert);
+    setNumber(ext.x509CheckPrivateKey, 1, pkey);
+    invoke(ext.x509CheckPrivateKey);
+    const ok = resultNumber(ext.x509CheckPrivateKey) === 1;
+    if (!ok) invoke(ffi.clearErrors);
+    return ok;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function x509Verify(ffi: OpenSSL, cert: number, pkey: number): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ext.x509Verify, 0, cert);
+    setNumber(ext.x509Verify, 1, pkey);
+    invoke(ext.x509Verify);
+    const ok = resultNumber(ext.x509Verify) === 1;
+    if (!ok) invoke(ffi.clearErrors);
+    return ok;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Certificate (SPKAC)
+// ---------------------------------------------------------------------------
+
+export function spkacVerify(ffi: OpenSSL, b64Bytes: Uint8Array): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  if (b64Bytes.length === 0) return false;
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let spki = 0;
+  let pkey = 0;
+  try {
+    invoke(ffi.clearErrors);
+    setBytes(ext.netscapeSpkiB64Decode, 0, b64Bytes);
+    setNumber(ext.netscapeSpkiB64Decode, 1, b64Bytes.length);
+    try {
+      invoke(ext.netscapeSpkiB64Decode);
+      spki = resultNumber(ext.netscapeSpkiB64Decode);
+    } finally {
+      setNumber(ext.netscapeSpkiB64Decode, 0, 0);
+    }
+    if (spki === 0) {
+      invoke(ffi.clearErrors);
+      return false;
+    }
+    setNumber(ext.netscapeSpkiGetPubkey, 0, spki);
+    invoke(ext.netscapeSpkiGetPubkey);
+    pkey = resultNumber(ext.netscapeSpkiGetPubkey);
+    if (pkey === 0) {
+      invoke(ffi.clearErrors);
+      return false;
+    }
+    setNumber(ext.netscapeSpkiVerify, 0, spki);
+    setNumber(ext.netscapeSpkiVerify, 1, pkey);
+    invoke(ext.netscapeSpkiVerify);
+    const ok = resultNumber(ext.netscapeSpkiVerify) === 1;
+    if (!ok) invoke(ffi.clearErrors);
+    return ok;
+  } finally {
+    if (pkey !== 0) disposeAddress(ffi.pkeyFree, pkey);
+    if (spki !== 0) disposeAddress(ext.netscapeSpkiFree, spki);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function spkacExportPublicKey(
+  ffi: OpenSSL,
+  b64Bytes: Uint8Array,
+): Uint8Array | undefined {
+  const ext = systemOpenSSLP3(ffi);
+  if (b64Bytes.length === 0) return undefined;
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let spki = 0;
+  let pkey = 0;
+  try {
+    invoke(ffi.clearErrors);
+    setBytes(ext.netscapeSpkiB64Decode, 0, b64Bytes);
+    setNumber(ext.netscapeSpkiB64Decode, 1, b64Bytes.length);
+    try {
+      invoke(ext.netscapeSpkiB64Decode);
+      spki = resultNumber(ext.netscapeSpkiB64Decode);
+    } finally {
+      setNumber(ext.netscapeSpkiB64Decode, 0, 0);
+    }
+    if (spki === 0) {
+      invoke(ffi.clearErrors);
+      return undefined;
+    }
+    setNumber(ext.netscapeSpkiGetPubkey, 0, spki);
+    invoke(ext.netscapeSpkiGetPubkey);
+    pkey = resultNumber(ext.netscapeSpkiGetPubkey);
+    if (pkey === 0) {
+      invoke(ffi.clearErrors);
+      return undefined;
+    }
+    return exportPublicKeyPem(ffi, pkey, "spki");
+  } finally {
+    if (pkey !== 0) disposeAddress(ffi.pkeyFree, pkey);
+    if (spki !== 0) disposeAddress(ext.netscapeSpkiFree, spki);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function spkacIsValid(ffi: OpenSSL, b64Bytes: Uint8Array): boolean {
+  const ext = systemOpenSSLP3(ffi);
+  if (b64Bytes.length === 0) return false;
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let spki = 0;
+  try {
+    invoke(ffi.clearErrors);
+    setBytes(ext.netscapeSpkiB64Decode, 0, b64Bytes);
+    setNumber(ext.netscapeSpkiB64Decode, 1, b64Bytes.length);
+    try {
+      invoke(ext.netscapeSpkiB64Decode);
+      spki = resultNumber(ext.netscapeSpkiB64Decode);
+    } finally {
+      setNumber(ext.netscapeSpkiB64Decode, 0, 0);
+    }
+    if (spki === 0) {
+      invoke(ffi.clearErrors);
+      return false;
+    }
+    return true;
+  } finally {
+    if (spki !== 0) disposeAddress(ext.netscapeSpkiFree, spki);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Raw EC public key import/export (for WebCrypto)
+// ---------------------------------------------------------------------------
+
+export function importEcRawPublicKey(
+  ffi: OpenSSL,
+  curveName: string,
+  rawPoint: Uint8Array,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  let ecKey = 0;
+  let point = 0;
+  try {
+    invoke(ffi.clearErrors);
+    const nid = resolveCurveNid(ffi, curveName);
+    if (nid <= 0) return 0;
+    setNumber(ffi.ecKeyNewByCurveName, 0, nid);
+    invoke(ffi.ecKeyNewByCurveName);
+    ecKey = resultNumber(ffi.ecKeyNewByCurveName);
+    if (ecKey === 0) return 0;
+    setNumber(ffi.ecKeySetAsn1Flag, 0, ecKey);
+    setNumber(ffi.ecKeySetAsn1Flag, 1, 1); // OPENSSL_EC_NAMED_CURVE
+    invoke(ffi.ecKeySetAsn1Flag);
+    setNumber(ffi.ecKeyGet0Group, 0, ecKey);
+    invoke(ffi.ecKeyGet0Group);
+    const group = resultNumber(ffi.ecKeyGet0Group);
+    if (group === 0) return 0;
+    setNumber(ffi.ecPointNew, 0, group);
+    invoke(ffi.ecPointNew);
+    point = resultNumber(ffi.ecPointNew);
+    if (point === 0) return 0;
+    const input = rawPoint.length === 0 ? emptyByteScratch : rawPoint;
+    setNumber(ffi.ecPointOct2point, 0, group);
+    setNumber(ffi.ecPointOct2point, 1, point);
+    setBytes(ffi.ecPointOct2point, 2, input);
+    setNumber(ffi.ecPointOct2point, 3, rawPoint.length);
+    setNumber(ffi.ecPointOct2point, 4, 0);
+    let ok = 0;
+    try {
+      invoke(ffi.ecPointOct2point);
+      ok = resultNumber(ffi.ecPointOct2point);
+    } finally {
+      setNumber(ffi.ecPointOct2point, 2, 0);
+    }
+    if (ok !== 1) return 0;
+    setNumber(ffi.ecKeySetPublicKey, 0, ecKey);
+    setNumber(ffi.ecKeySetPublicKey, 1, point);
+    invoke(ffi.ecKeySetPublicKey);
+    if (resultNumber(ffi.ecKeySetPublicKey) !== 1) return 0;
+    invoke(ffi.pkeyNew);
+    const pkey = resultNumber(ffi.pkeyNew);
+    if (pkey === 0) return 0;
+    setNumber(ffi.pkeySet1ECKey, 0, pkey);
+    setNumber(ffi.pkeySet1ECKey, 1, ecKey);
+    invoke(ffi.pkeySet1ECKey);
+    if (resultNumber(ffi.pkeySet1ECKey) !== 1) {
+      disposeAddress(ffi.pkeyFree, pkey);
+      return 0;
+    }
+    return pkey;
+  } finally {
+    if (point !== 0) disposeAddress(ffi.ecPointFree, point);
+    if (ecKey !== 0) disposeAddress(ffi.ecKeyFree, ecKey);
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function exportEcRawPublicKey(
+  ffi: OpenSSL,
+  pkey: number,
+): Uint8Array | undefined {
+  const curve = pkeyGetUtf8Param(ffi, pkey, "group");
+  if (curve === undefined) return undefined;
+  const coordSize = ecCurveCoordSize(curve);
+  if (coordSize <= 0) return undefined;
+  const x = pkeyGetBnBytes(ffi, pkey, "qx", coordSize);
+  const y = pkeyGetBnBytes(ffi, pkey, "qy", coordSize);
+  if (x === undefined || y === undefined) return undefined;
+  const out = new Uint8Array(1 + coordSize * 2);
+  out[0] = 4; // uncompressed EC point
+  out.set(x, 1);
+  out.set(y, 1 + coordSize);
+  return out;
 }
