@@ -237,6 +237,7 @@ test("ambient setImmediate, Web Streams, and unref'd AbortSignal.timeout work wi
     [],
     {
       nodeEventLoop: true,
+      optimization: "none",
       managedBytes: 67108864,
       allocationCapacity: 524288,
       onGeneralFallback(modules) {
@@ -486,6 +487,7 @@ test("global console works without importing node:console in typed and untyped p
     let general: readonly string[] | undefined;
     const binary = prepareHostedFixture(source, label, [], [], [], [], {
       nodeEventLoop: true,
+      optimization: "none",
       managedBytes: 67108864,
       allocationCapacity: 524288,
       onGeneralFallback(modules) {
