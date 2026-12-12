@@ -4324,3 +4324,135 @@ test("exponentiation, parseInt/parseFloat, Object.is, String unions/arrays, defa
   `);
   assert.equal(typedArraySort.ok, false);
 });
+
+test("typed callbacks accept shorter arity, pad contextual literals, preserve length, and reject longer callbacks", () => {
+  // Contextual shorter arrows and function expressions pad to the context's
+  // physical arity without requiring prefix-arity relaxation on indirect calls.
+  const contextual = check(`
+    type Handler = (event: string, detail: number) => void;
+    function mapSum(xs: number[], f: (x: number, i: number) => number): number {
+      let s = 0;
+      for (let i = 0; i < xs.length; i++) {
+        const x = xs[i];
+        if (x !== undefined) s += f(x, i);
+      }
+      return s;
+    }
+    function on(h: Handler): number {
+      h("click", 7);
+      return h.length;
+    }
+    function run(): number {
+      const a = mapSum([1, 2, 3], (x) => x * 2);
+      const b = mapSum([1, 2, 3], function(x) { return x + 1; });
+      const c = on(() => {});
+      const d = on((e) => { if (e.length === 0) throw "empty"; });
+      const f: (x: number, i: number) => number = (x) => x * 3;
+      return a + b + c + d + f.length + f["length"];
+    }
+  `);
+  assert.ok(contextual.ok, JSON.stringify(contextual));
+  assert.equal(contextual.value.shorterArityCallback, false);
+  const paddedBodies = [...contextual.value.bodies.values()].filter(
+    (b) => (b.extraParameters?.length ?? 0) > 0,
+  );
+  assert.equal(paddedBodies.length, 5);
+  assert.equal(paddedBodies[0]?.parameters.length, 1);
+  assert.equal(paddedBodies[0]?.extraParameters?.length, 1);
+
+  // Non-literal named function flowing into a wider function type sets shorterArityCallback.
+  const named = check(`
+    function dbl(x: number): number { return x * 2; }
+    function zero(): number { return 1; }
+    function mapSum(xs: number[], f: (x: number, i: number) => number): number {
+      let s = 0;
+      for (let i = 0; i < xs.length; i++) {
+        const x = xs[i];
+        if (x !== undefined) s += f(x, i);
+      }
+      return s;
+    }
+    function run(): number {
+      const g: (x: number, i: number) => number = dbl;
+      const list: ((x: number, i: number) => number)[] = [dbl, zero];
+      const first = list[0];
+      return mapSum([1, 2, 3], dbl) + g(4, 9) + (first === undefined ? 0 : first(2, 5)) + g.length;
+    }
+  `);
+  assert.ok(named.ok, JSON.stringify(named));
+  assert.equal(named.value.shorterArityCallback, true);
+
+  // Method reference receiver rules remain unchanged: an object method property
+  // without a receiver contract flows to a wider callback, a class method with
+  // matching `this` flows to a wider `this`-typed callback, and an unbound
+  // class method is rejected against a receiverless callback.
+  const methodOk = check(`
+    const obj: { readonly m: (x: number) => number } = { m: (x) => x * 2 };
+    class Helper {
+      factor: number = 2;
+      scale(x: number): number { return x * this.factor; }
+    }
+    function apply(f: (x: number, i: number) => number): number { return f(3, 1); }
+    function applyWithReceiver(
+      h: Helper,
+      f: (this: Helper, x: number, i: number) => number,
+    ): number {
+      return f.call(h, 3, 1);
+    }
+    function run(): number {
+      const h = new Helper();
+      return apply(obj.m) + applyWithReceiver(h, h.scale);
+    }
+  `);
+  assert.ok(methodOk.ok, JSON.stringify(methodOk));
+
+  const methodBadReceiver = check(`
+    class Counter {
+      factor: number = 2;
+      scale(x: number): number { return x * this.factor; }
+    }
+    function apply(f: (x: number, i: number) => number): number { return f(3, 1); }
+    function run(): number {
+      const c = new Counter();
+      return apply(c.scale);
+    }
+  `);
+  assert.equal(methodBadReceiver.ok, false);
+
+  // Negative cases: longer callbacks (contextual or named) must still be rejected.
+  const longerArrow = check(`
+    function apply(f: (x: number, i: number) => number): number { return f(1, 2); }
+    function run(): number { return apply((x, i, extra) => x + i + extra); }
+  `);
+  assert.equal(longerArrow.ok, false);
+
+  const longerFnExpr = check(`
+    function apply(f: (x: number, i: number) => number): number { return f(1, 2); }
+    function run(): number { return apply(function(x, i, extra) { return x + i + extra; }); }
+  `);
+  assert.equal(longerFnExpr.ok, false);
+
+  const longerNamed = check(`
+    function tri(x: number, i: number, z: number): number { return x + i + z; }
+    function apply(f: (x: number, i: number) => number): number { return f(1, 2); }
+    function run(): number { return apply(tri); }
+  `);
+  assert.equal(longerNamed.ok, false);
+
+  // Explicit parameter annotations on shorter callbacks stay enforced contracts.
+  const wrongParamType = check(`
+    function apply(f: (x: number, i: number) => number): number { return f(1, 2); }
+    function run(): number { return apply((x: string) => x.length); }
+  `);
+  assert.equal(wrongParamType.ok, false);
+
+  // Rest layouts keep their exact-match rule.
+  const restMismatch = check(`
+    function single(x: number): number { return x; }
+    function run(): void {
+      const f: (x: number, ...rest: number[]) => number = single;
+      f(1, 2, 3);
+    }
+  `);
+  assert.equal(restMismatch.ok, false);
+});

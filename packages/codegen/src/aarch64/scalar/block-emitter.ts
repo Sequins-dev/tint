@@ -282,6 +282,9 @@ export interface BlockEmitContext {
   readonly directIntTarget: Uint8Array;
   readonly directReturns: Uint8Array | undefined;
   readonly discardResultTargets: KeyIndex<string, number[]>;
+  readonly prefixSignatureTargets: KeyIndex<string, number>;
+  readonly prefixParameterTargets: KeyIndex<string, number[]>;
+  readonly signatureIds: Uint32Array;
   readonly dispatch: RecordDispatchPlan | undefined;
   readonly dispatchDescriptor: (
     pointer: number,
@@ -4444,13 +4447,29 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             rn: 9,
             offset: nativeFunctionSignatureOffset,
           });
-          emit({
-            op: "str",
-            width: 64,
-            rt: "zr",
-            rn: 9,
-            offset: nativeFunctionReservedOffset,
-          });
+          const targetFn = module.functions[op.target];
+          const fnLength =
+            targetFn === undefined
+              ? 0
+              : (targetFn.declaredLength ?? targetFn.parameters.length);
+          if (fnLength === 0)
+            emit({
+              op: "str",
+              width: 64,
+              rt: "zr",
+              rn: 9,
+              offset: nativeFunctionReservedOffset,
+            });
+          else {
+            imm(10, fnLength);
+            emit({
+              op: "str",
+              width: 64,
+              rt: 10,
+              rn: 9,
+              offset: nativeFunctionReservedOffset,
+            });
+          }
           saveRaw(9, op.id);
           break;
         }

@@ -196,6 +196,8 @@ export interface TypeSystem {
   readonly assignable: (actual: number, expected: number) => boolean;
   /** Whether any relation considered ignoring a physically returned result. */
   readonly usesVoidResultDiscard: () => boolean;
+  /** Whether any relation considered a function with fewer parameters than its target. */
+  readonly usesShorterArityCallback: () => boolean;
   /** Kind set of a type as a bit mask: assignable(a, b) implies that
    * kindMask(a) is a subset of kindMask(b). Unions hold their members' kinds,
    * literals their value's kind, never none, and unknown every kind; objects
@@ -941,6 +943,7 @@ export function createTypeSystemWithBudget(
     }
   }
   let voidResultDiscard = false;
+  let shorterArityCallback = false;
   function solveRelation(actual: number, expected: number): boolean {
     // AND-of-OR dependencies converge from true to the greatest fixed point.
     relationIds.clear();
@@ -1171,7 +1174,9 @@ export function createTypeSystemWithBudget(
             target.parameters.length - (target.rest === true ? 1 : 0);
         if (
           (source.rest === true) !== (target.rest === true) ||
-          source.parameters.length !== target.parameters.length ||
+          (exact || source.rest === true
+            ? source.parameters.length !== target.parameters.length
+            : source.parameters.length > target.parameters.length) ||
           !(exact
             ? sourceMinimum === targetMinimum
             : sourceMinimum <= targetMinimum)
@@ -1179,6 +1184,8 @@ export function createTypeSystemWithBudget(
           nodeValues[i] = 0;
           continue;
         }
+        if (!exact && source.parameters.length < target.parameters.length)
+          shorterArityCallback = true;
         const sourceReceiver = source.receiver,
           targetReceiver = target.receiver;
         if (sourceReceiver !== undefined && target.method === true) {
@@ -1876,6 +1883,7 @@ export function createTypeSystemWithBudget(
       append,
       assignable,
       usesVoidResultDiscard: () => voidResultDiscard,
+      usesShorterArityCallback: () => shorterArityCallback,
       kindMask: (id: number): number =>
         valid(id) ? kindMask(canonicalIds[id] ?? id) : 0x3ffff,
       exactShape: (id: number): number =>

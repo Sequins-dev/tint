@@ -66,6 +66,8 @@ export interface Preparation {
   readonly signatureGroups: Uint32Array;
   readonly signatureIds: Uint32Array;
   readonly discardResultTargets: KeyIndex<string, number[]>;
+  readonly prefixSignatureTargets: KeyIndex<string, number>;
+  readonly prefixParameterTargets: KeyIndex<string, number[]>;
   readonly parameterKeys: readonly string[];
   readonly stableLayouts: boolean;
   readonly stableGuards: boolean;
@@ -498,6 +500,7 @@ const hostOps: readonly HostOperation[] = [
   "environment-copy",
   "native-function-descriptor",
   "native-function-signature",
+  "native-function-length",
   "native-value-function-descriptor",
   "native-value-function-signature",
   "native-array-detach",
@@ -779,6 +782,24 @@ export function packPreparationWithIndex(
     writeString(metadata, key);
     writeRows<number>(metadata, values, writeUnsigned);
   });
+  let prefixSigs = 0;
+  prepared.prefixSignatureTargets.forEach((_value, _key): void => {
+    prefixSigs++;
+  });
+  writeUnsigned(metadata, prefixSigs);
+  prepared.prefixSignatureTargets.forEach((value, key): void => {
+    writeString(metadata, key);
+    writeUnsigned(metadata, value);
+  });
+  let prefixParams = 0;
+  prepared.prefixParameterTargets.forEach((_values, _key): void => {
+    prefixParams++;
+  });
+  writeUnsigned(metadata, prefixParams);
+  prepared.prefixParameterTargets.forEach((values, key): void => {
+    writeString(metadata, key);
+    writeRows<number>(metadata, values, writeUnsigned);
+  });
   writeRows<string>(metadata, prepared.parameterKeys, writeString);
   writeByte(metadata, prepared.stableLayouts ? 1 : 0);
   writeByte(metadata, prepared.stableGuards ? 1 : 0);
@@ -922,6 +943,17 @@ export function openPreparation(input: PreparedFragments): PreparedBackend {
       readString(reader),
       readRows<number>(reader, readUnsigned),
     );
+  const prefixSignatureTargets = createStringIndex<number>();
+  const prefixSigCount = count(reader);
+  for (let i = 0; i < prefixSigCount; i++)
+    prefixSignatureTargets.set(readString(reader), readUnsigned(reader));
+  const prefixParameterTargets = createStringIndex<number[]>();
+  const prefixParamCount = count(reader);
+  for (let i = 0; i < prefixParamCount; i++)
+    prefixParameterTargets.set(
+      readString(reader),
+      readRows<number>(reader, readUnsigned),
+    );
   const parameterKeys = readRows<string>(reader, readString);
   const stableLayouts = readBool(reader);
   const stableGuards = readBool(reader);
@@ -999,6 +1031,8 @@ export function openPreparation(input: PreparedFragments): PreparedBackend {
     signatureGroups,
     signatureIds,
     discardResultTargets,
+    prefixSignatureTargets,
+    prefixParameterTargets,
     parameterKeys,
     stableLayouts,
     stableGuards,

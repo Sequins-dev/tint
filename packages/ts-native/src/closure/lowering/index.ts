@@ -962,19 +962,27 @@ function lowerEntries(
     const signatures: FunctionSignature[] = entries.map((id) => {
       const body = bodyByFunction[id];
       if (body === undefined) fail("unknown source function");
+      const parameters: ScalarType[] = [];
+      for (const p of body.parameters) {
+        if (p === undefined) fail("unknown source parameter");
+        const b = checked.bindings.bindings[bindingId(p)];
+        const type = scalar(
+          b === undefined ? undefined : checked.bindingTypes[b.id],
+        );
+        if (p.initializer !== undefined) {
+          if (layout !== undefined)
+            fail("default parameters require managed module entries");
+          parameters.push(defaultInput(type));
+        } else parameters.push(type);
+      }
+      const extraParameters = body.extraParameters;
+      if (extraParameters !== undefined)
+        for (const extra of extraParameters) {
+          if (extra === undefined) fail("unknown padded parameter");
+          parameters.push(scalar(extra));
+        }
       return {
-        parameters: body.parameters.map((p) => {
-          const b = checked.bindings.bindings[bindingId(p)];
-          const type = scalar(
-            b === undefined ? undefined : checked.bindingTypes[b.id],
-          );
-          if (p.initializer !== undefined) {
-            if (layout !== undefined)
-              fail("default parameters require managed module entries");
-            return defaultInput(type);
-          }
-          return type;
-        }),
+        parameters,
         returnType:
           initializer?.function === id
             ? "boolean"
@@ -1069,24 +1077,37 @@ function lowerEntries(
       const signature = signatures[target];
       if (signature === undefined) throw "void callback signature invariant";
       const parameters = signature.parameters;
-      const results = new Set<FunctionSignature["returnType"]>();
-      for (const candidate of signatures) {
+      const allowPrefix =
+        checked.shorterArityCallback === true && !scriptSignatures.has(target);
+      const seen = new Set<string>();
+      const witnesses: number[] = [];
+      const count = signatures.length;
+      for (let index = 0; index < count; index++) {
+        const candidate = signatures[index];
         if (candidate === undefined) throw "void result signature invariant";
         if (
-          candidate.parameters.length === parameters.length &&
-          candidate.parameters.every(
-            (type, index) => type === parameters[index],
+          allowPrefix
+            ? scriptSignatures.has(index) ||
+              candidate.parameters.length > parameters.length
+            : candidate.parameters.length !== parameters.length
+        )
+          continue;
+        if (
+          !candidate.parameters.every(
+            (type, position) => type === parameters[position],
           )
         )
-          results.add(candidate.returnType);
-      }
-      const witnesses: number[] = [];
-      for (const result of results) {
-        if (result === undefined) throw "void callback result invariant";
+          continue;
+        const key = signatureKey(candidate.parameters, candidate.returnType);
+        if (seen.has(key)) continue;
+        seen.add(key);
         witnesses.push(signatures.length);
         // The stub supplies an environment-free signature address for the
         // guard. Dispatch always calls the closure's own entry.
-        signatures.push({ parameters, returnType: result });
+        signatures.push({
+          parameters: candidate.parameters,
+          returnType: candidate.returnType,
+        });
       }
       voidResultsBySignature.set(target, witnesses);
       return witnesses;
@@ -3033,6 +3054,8 @@ function lowerEntries(
                 builtin = "string-length";
               else if (checked.intrinsics.get(node) === "array-length")
                 builtin = "array-length";
+              else if (checked.intrinsics.get(node) === "function-length")
+                builtin = "function-length";
               if (checked.intrinsics.get(node) === "record-read") {
                 const property = checkedPropertyName(
                   node.index,
@@ -3169,6 +3192,11 @@ function lowerEntries(
               }
               if (checked.intrinsics.get(node) === "string-length") {
                 builtin = "string-length";
+                expr(node.object);
+                break;
+              }
+              if (checked.intrinsics.get(node) === "function-length") {
+                builtin = "function-length";
                 expr(node.object);
                 break;
               }
@@ -4735,6 +4763,12 @@ function lowerEntries(
             type === "void" &&
             (checked.voidResultDiscard === true ||
               (checked.voidValueReturns?.size ?? 0) !== 0),
+          prefixArityCall:
+            indirect &&
+            checked.shorterArityCallback === true &&
+            callee !== undefined &&
+            !scriptSignatures.has(callee) &&
+            (signatures[callee]?.parameters.length ?? 0) > 0,
           speculative,
           nonNullAssertion: nonNullScalar !== undefined,
           nonNullTarget:
@@ -5348,19 +5382,22 @@ function lowerEntries(
           ? local.type
           : defaultInput(local.type);
       });
-      if (constructorContext !== undefined) {
+      if (
+        constructorContext !== undefined ||
+        body.extraParameters !== undefined
+      ) {
         const targetId = targetIds[sourceId];
         const targetSignature =
           targetId === undefined ? undefined : signatures[targetId];
         if (targetSignature === undefined)
-          throw "constructor body signature invariant";
+          throw "padded body signature invariant";
         for (
           let index = adaptedParameters.length;
           index < targetSignature.parameters.length;
           index++
         ) {
           const hidden = targetSignature.parameters[index];
-          if (hidden === undefined) throw "constructor hidden param invariant";
+          if (hidden === undefined) throw "padded hidden param invariant";
           adaptedParameters.push(hidden);
         }
       }

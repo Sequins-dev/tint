@@ -432,6 +432,7 @@ function allExpressionBuiltins(): readonly ExpressionBuiltin[] {
     "string-from-code-points",
     "string-length",
     "array-length",
+    "function-length",
     "string-starts-with",
     "string-ends-with",
     "string-includes",
@@ -1090,6 +1091,7 @@ const infoHasChainReceiverType = 262144;
 const infoHasArraySetSource = 524288;
 const infoHasBigIntRecord = 1048576;
 const infoHasPropertyKey = 2097152;
+const infoPrefixArityCall = 4194304;
 
 function hasUnsupportedExpressionInfo(info: ExpressionInfo): boolean {
   return (
@@ -1973,6 +1975,7 @@ export function encodePreparedLoweringEntry(
     if (info.indirect === true) mask |= infoIndirect;
     if (info.methodReceiver === true) mask |= infoMethodReceiver;
     if (info.discardCallResult === true) mask |= infoDiscardCallResult;
+    if (info.prefixArityCall === true) mask |= infoPrefixArityCall;
     if (info.never === true) mask |= infoNever;
     if (info.voidValueCall === true) mask |= infoVoidValueCall;
     if (iVoidResults !== undefined) mask |= infoHasVoidCallResults;
@@ -3079,6 +3082,7 @@ export function decodePreparedLoweringEntry(
       methodReceiver: (mask & infoMethodReceiver) !== 0 ? true : undefined,
       discardCallResult:
         (mask & infoDiscardCallResult) !== 0 ? true : undefined,
+      prefixArityCall: (mask & infoPrefixArityCall) !== 0 ? true : undefined,
       never: (mask & infoNever) !== 0,
       voidValueCall: (mask & infoVoidValueCall) !== 0 ? true : undefined,
       voidCallResults,

@@ -5864,6 +5864,7 @@ function emitModuleForms(
       const writeShapes: (ListWriteShape | undefined)[] = [];
       let hasFunctionOperations = false,
         hasResultDiscard = false,
+        hasPrefixArity = false,
         hasTypeErrors = false,
         hasPlainErrors = false,
         hasReferenceErrors = false;
@@ -5885,6 +5886,8 @@ function emitModuleForms(
                 hasFunctionOperations = true;
                 if (op.kind === "call-indirect" && op.discardResult === true)
                   hasResultDiscard = true;
+                if (op.kind === "call-indirect" && op.prefixArity === true)
+                  hasPrefixArity = true;
                 if (scanWitnesses)
                   witnesses[op.target] =
                     (witnesses[op.target] ?? 0) |
@@ -5894,6 +5897,7 @@ function emitModuleForms(
                 (op.kind === "host-call" &&
                   (op.operation === "native-function-descriptor" ||
                     op.operation === "native-function-signature" ||
+                    op.operation === "native-function-length" ||
                     op.operation === "native-value-function-descriptor" ||
                     op.operation === "native-value-function-signature"))
               )
@@ -6004,8 +6008,11 @@ function emitModuleForms(
       const signatureIds = new Uint32Array(module.functions.length);
       const signatureKeys = createStringIndex<number>();
       const discardResultTargets = createStringIndex<number[]>();
+      const prefixSignatureTargets = createStringIndex<number>();
+      const prefixParameterTargets = createStringIndex<number[]>();
       const parameterKeys: string[] = [];
       const seenDiscardSignatures = new Set<number>();
+      const seenPrefixSignatures = new Set<number>();
       for (const f of module.functions) {
         if (f === undefined) throw "function invariant";
         let parameters = f.scriptEntry === true ? ":javascript:" : ":";
@@ -6037,6 +6044,21 @@ function emitModuleForms(
           const targets = discardResultTargets.get(parameters);
           if (targets === undefined)
             discardResultTargets.set(parameters, [f.id]);
+          else targets.push(f.id);
+        }
+        if (
+          hasPrefixArity &&
+          f.scriptEntry !== true &&
+          addressTaken[f.id] === 1 &&
+          group === 0 &&
+          !signatureImports.has(f.id) &&
+          !seenPrefixSignatures.has(first)
+        ) {
+          seenPrefixSignatures.add(first);
+          prefixSignatureTargets.set(key, f.id);
+          const targets = prefixParameterTargets.get(parameters);
+          if (targets === undefined)
+            prefixParameterTargets.set(parameters, [f.id]);
           else targets.push(f.id);
         }
       }
@@ -6124,6 +6146,8 @@ function emitModuleForms(
         typeErrorRecord,
         signatureIds,
         discardResultTargets,
+        prefixSignatureTargets,
+        prefixParameterTargets,
         parameterKeys,
         stableLayouts,
         stableGuards,
@@ -6163,6 +6187,8 @@ function emitModuleForms(
       typeErrorRecord,
       signatureIds,
       discardResultTargets,
+      prefixSignatureTargets,
+      prefixParameterTargets,
       parameterKeys,
       stableLayouts,
       stableGuards,
@@ -17557,6 +17583,9 @@ function emitModuleForms(
           directIntTarget,
           directReturns,
           discardResultTargets,
+          prefixSignatureTargets,
+          prefixParameterTargets,
+          signatureIds,
           dispatch,
           dispatchDescriptor,
           dispatchRecordSwitch,

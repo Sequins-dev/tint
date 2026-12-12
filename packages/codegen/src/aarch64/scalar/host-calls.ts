@@ -35,6 +35,7 @@ import {
 } from "@tint/abi/host";
 import {
   nativeFunctionDescriptorOffset,
+  nativeFunctionReservedOffset,
   nativeFunctionSignatureOffset,
 } from "@tint/abi/function";
 import type { WordBuffer } from "@tint/foundation/binary/word-buffer";
@@ -2888,6 +2889,23 @@ function emitHostCallSystem(
       op: "b",
       displacement: (done - skip) * 4,
     });
+    floatStore(0, resultId);
+    return true;
+  }
+  if (operation === "native-function-length") {
+    const callback = op.arguments[0];
+    if (callback === undefined)
+      throw "native function length argument invariant";
+    rawValue(9, callback);
+    guardDescriptor(9, functionRecord);
+    emit({
+      op: "ldr",
+      width: 64,
+      rt: 9,
+      rn: 9,
+      offset: nativeFunctionReservedOffset,
+    });
+    emit({ op: "scvtf-d-x", rd: 0, rn: 9 });
     floatStore(0, resultId);
     return true;
   }

@@ -605,6 +605,9 @@ export function devirtualizeClosureCalls(
       name: fn.name + "$direct",
       exported: false,
       parameters,
+      ...(fn.declaredLength === undefined
+        ? {}
+        : { declaredLength: fn.declaredLength }),
       slots,
       returnType: fn.returnType,
       entry: fn.entry,
@@ -688,6 +691,9 @@ export function devirtualizeClosureCalls(
         ? {}
         : { closureEnvironment: fn.closureEnvironment }),
       parameters,
+      ...(fn.declaredLength === undefined
+        ? {}
+        : { declaredLength: fn.declaredLength }),
       slots,
       returnType: fn.returnType,
       entry: 0,
@@ -1806,8 +1812,14 @@ export function devirtualizeClosureCalls(
         : target.returnType !== witness.returnType)
     )
       return false;
+    const arityMatches =
+      op.prefixArity === true &&
+      target.scriptEntry !== true &&
+      witness.scriptEntry !== true
+        ? target.parameters.length <= op.arguments.length
+        : target.parameters.length === op.arguments.length;
     if (
-      target.parameters.length !== op.arguments.length ||
+      !arityMatches ||
       (target.closureEnvironment === undefined) === closure.environment ||
       (target.receiverSlot === undefined) !== (op.receiver === undefined)
     )
@@ -2540,10 +2552,18 @@ export function devirtualizeClosureCalls(
             });
           continue;
         }
+        const arityMatches =
+          target !== undefined &&
+          witness !== undefined &&
+          (op.prefixArity === true &&
+          target.scriptEntry !== true &&
+          witness.scriptEntry !== true
+            ? target.parameters.length <= op.arguments.length
+            : target.parameters.length === op.arguments.length);
         if (
           target === undefined ||
           witness === undefined ||
-          target.parameters.length !== op.arguments.length ||
+          !arityMatches ||
           (target.closureEnvironment === undefined) === closure.environment ||
           (target.receiverSlot === undefined) !== (op.receiver === undefined)
         ) {
@@ -2558,7 +2578,7 @@ export function devirtualizeClosureCalls(
                 "indirect call stays indirect: " +
                 (target === undefined
                   ? "unknown target"
-                  : target.parameters.length !== op.arguments.length
+                  : !arityMatches
                     ? target.name +
                       " takes " +
                       String(target.parameters.length) +
@@ -2587,7 +2607,10 @@ export function devirtualizeClosureCalls(
         if (instructions === undefined)
           instructions = block.instructions.slice(0, i);
         else instructions.pop();
-        const args = op.arguments.slice();
+        // All caller argument expressions were already evaluated in source
+        // order before this call; a shorter-arity direct target takes only its
+        // matching prefix.
+        const args = op.arguments.slice(0, target.parameters.length);
         // A method's twin takes the call's receiver as a parameter.
         const receiver = op.receiver;
         if (receiver !== undefined) args.push(receiver);

@@ -510,7 +510,8 @@ export function encodeInstruction(
           bit(id !== undefined, 4) +
           bit(op.discardResult === true, 8) +
           bit(op.scriptArguments !== undefined, 16) +
-          bit(op.tail === true, 32),
+          bit(op.tail === true, 32) +
+          bit(op.prefixArity === true, 64),
       );
       if (receiver !== undefined) writeSigned(writer, receiver);
       if (id !== undefined) writeSigned(writer, id);
@@ -1705,6 +1706,7 @@ export function decodeInstruction(
         kind: "call-indirect",
         ...(receiver === undefined ? {} : { receiver }),
         ...(flagged(flags, 8) ? { discardResult: true } : {}),
+        ...(flagged(flags, 64) ? { prefixArity: true } : {}),
         id,
         target,
         callee,
@@ -4309,7 +4311,8 @@ const importFlag = 1,
 /** Second function flags byte. */
 const safeIntegerSlotsFlag = 1,
   nonzeroSlotsFlag = 2,
-  noLegacyArgumentsFlag = 4;
+  noLegacyArgumentsFlag = 4,
+  declaredLengthFlag = 8;
 /** Appends one function record to `writer`. */
 export function encodeFunction(
   writer: ByteWriter,
@@ -4319,6 +4322,7 @@ export function encodeFunction(
   const receiver = fn.receiverSlot,
     closure = fn.closureEnvironment,
     environment = fn.environment,
+    declaredLength = fn.declaredLength,
     integerSlots = fn.integerSlots,
     safeIntegerSlots = fn.safeIntegerSlots,
     safeIntegerBounds = fn.safeIntegerBounds,
@@ -4341,7 +4345,8 @@ export function encodeFunction(
     writer,
     bit(safeIntegerSlots !== undefined, safeIntegerSlotsFlag) +
       bit(nonzeroSlots !== undefined, nonzeroSlotsFlag) +
-      bit(fn.noLegacyArguments === true, noLegacyArgumentsFlag),
+      bit(fn.noLegacyArguments === true, noLegacyArgumentsFlag) +
+      bit(declaredLength !== undefined, declaredLengthFlag),
   );
   writeSigned(writer, fn.id);
   writeString(writer, fn.name);
@@ -4351,6 +4356,7 @@ export function encodeFunction(
   if (closure !== undefined) writeSigned(writer, closure);
   if (environment !== undefined) encodeEnvironment(writer, environment);
   writeList(writer, fn.parameters);
+  if (declaredLength !== undefined) writeUnsigned(writer, declaredLength);
   writeUnsigned(writer, fn.slots.length);
   for (const type of fn.slots) {
     if (type === undefined) throw "packed IR slot invariant";
@@ -4403,6 +4409,9 @@ export function decodeFunction(
       ? decodeEnvironment(reader)
       : undefined,
     parameters = readList(reader),
+    declaredLength = flagged(moreFlags, declaredLengthFlag)
+      ? readUnsigned(reader)
+      : undefined,
     slotCount = readUnsigned(reader);
   const slots: ScalarType[] = [];
   for (let index = 0; index < slotCount; index++)
@@ -4439,6 +4448,7 @@ export function decodeFunction(
   if (flagged(flags, scriptEntryFlag)) fn = { ...fn, scriptEntry: true };
   if (flagged(moreFlags, noLegacyArgumentsFlag))
     fn = { ...fn, noLegacyArguments: true };
+  if (declaredLength !== undefined) fn = { ...fn, declaredLength };
   if (receiverSlot !== undefined) fn = { ...fn, receiverSlot };
   if (closureEnvironment !== undefined) fn = { ...fn, closureEnvironment };
   if (environment !== undefined) fn = { ...fn, environment };

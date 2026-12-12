@@ -1655,3 +1655,45 @@ test("packed functions round-trip large UTF-16 string literals across chunk boun
   };
   assert.deepStrictEqual(withoutUndefined(roundTrip(fn)), withoutUndefined(fn));
 });
+
+test("packed functions round-trip declaredLength and prefixArity call-indirect metadata", () => {
+  const fn: FunctionIR = {
+    id: 0,
+    name: "padded-callback",
+    exported: false,
+    parameters: [0, 1],
+    declaredLength: 1,
+    returnType: "number",
+    slots: ["number", "number"],
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          {
+            kind: "call-indirect",
+            prefixArity: true,
+            id: 1,
+            target: 1,
+            callee: 2,
+            arguments: [0, 3],
+            ...span,
+          },
+          {
+            kind: "call-indirect",
+            discardResult: true,
+            prefixArity: true,
+            id: undefined,
+            target: 1,
+            callee: 2,
+            arguments: [0, 3],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 1, ...span },
+      },
+    ],
+  };
+  assert.deepStrictEqual(withoutUndefined(roundTrip(fn)), withoutUndefined(fn));
+});

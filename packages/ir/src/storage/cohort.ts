@@ -465,6 +465,7 @@ const hostOps: readonly HostOperation[] = [
   "environment-copy",
   "native-function-descriptor",
   "native-function-signature",
+  "native-function-length",
   "native-value-function-descriptor",
   "native-value-function-signature",
   "native-array-detach",

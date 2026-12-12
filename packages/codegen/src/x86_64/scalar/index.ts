@@ -754,6 +754,7 @@ export function emitModule(
 
   const signatures: { parameters: string; name: string }[] = [];
   const discardSignatures = new Map<string, Set<string>>();
+  const addressTakenSignatures = new Set<string>();
   // Pre-classify cacheListVectors helpers so x86-64 inlines them directly
   // instead of emitting nested full-frame calls inside loops.
   // listReadModes: 1 = unchecked readu, 2 = cached readv.
@@ -3098,19 +3099,57 @@ export function emitModule(
           });
           address(scratch, signature(op.target));
           emit({ op: "cmp", dst: rax, src: scratch });
-          if (op.discardResult === true && !signatureImports.has(op.target)) {
+          if (
+            (op.discardResult === true || op.prefixArity === true) &&
+            !signatureImports.has(op.target)
+          ) {
             const shape = signatures[op.target];
             if (shape === undefined)
               throw "discarded result signature invariant";
             const valid = fnLabel + ":signature:" + String(instructionCount);
-            const matches = discardSignatures.get(shape.parameters);
-            if (matches !== undefined)
-              for (const match of matches) {
-                if (match === undefined || match === shape.name) continue;
-                branch(emit, "e", valid);
-                emit({ op: "lea", dst: scratch, src: rip(match) });
-                emit({ op: "cmp", dst: rax, src: scratch });
+            const candidates: string[] = [];
+            const seen = new Set<string>([shape.name]);
+            if (op.prefixArity === true && callee.scriptEntry !== true) {
+              let prefix = "";
+              for (let k = 0; k <= args.length; k++) {
+                if (op.discardResult === true) {
+                  const matches = discardSignatures.get(prefix);
+                  if (matches !== undefined)
+                    for (const match of matches) {
+                      if (match !== undefined && !seen.has(match)) {
+                        seen.add(match);
+                        candidates.push(match);
+                      }
+                    }
+                } else if (k < args.length) {
+                  const candidateName =
+                    "signature:" + callee.returnType + prefix;
+                  if (
+                    addressTakenSignatures.has(candidateName) &&
+                    !seen.has(candidateName)
+                  ) {
+                    seen.add(candidateName);
+                    candidates.push(candidateName);
+                  }
+                }
+                const arg = args[k];
+                if (arg !== undefined) prefix += ":" + arg.type;
               }
+            } else if (op.discardResult === true) {
+              const matches = discardSignatures.get(shape.parameters);
+              if (matches !== undefined)
+                for (const match of matches) {
+                  if (match !== undefined && !seen.has(match)) {
+                    seen.add(match);
+                    candidates.push(match);
+                  }
+                }
+            }
+            for (const match of candidates) {
+              branch(emit, "e", valid);
+              emit({ op: "lea", dst: scratch, src: rip(match) });
+              emit({ op: "cmp", dst: rax, src: scratch });
+            }
             branch(emit, "ne", trapLabel);
             emit({ op: "label", name: valid });
           } else branch(emit, "ne", trapLabel);
@@ -6231,6 +6270,20 @@ export function emitModule(
             emit({ op: "and", dst: eax, src: word(10) });
             emit({ op: "cvtsi2sd", dst: x0, src: eax });
             floatBits(emit, rax, x0);
+            define(id, "number");
+            return;
+          }
+          if (operation === "native-function-length") {
+            const input = args[0];
+            if (id === undefined || input === undefined)
+              throw "function length invariant";
+            guardRecord(input, functionRecord, trapLabel);
+            emit({
+              op: "mov",
+              dst: rax,
+              src: mem(9, nativeFunctionReservedOffset),
+            });
+            numberBits();
             define(id, "number");
             return;
           }
@@ -9436,10 +9489,15 @@ export function emitModule(
             dst: mem(9, nativeFunctionSignatureOffset),
             src: rax,
           });
+          const targetFn = module.functions[op.target];
+          const fnLength =
+            targetFn === undefined
+              ? 0
+              : (targetFn.declaredLength ?? targetFn.parameters.length);
           emit({
             op: "mov",
             dst: mem(9, nativeFunctionReservedOffset),
-            src: imm(0),
+            src: imm(fnLength),
           });
           emit({ op: "mov", dst: rax, src: r9 });
           define(op.id, "reference");
@@ -11707,6 +11765,7 @@ export function emitModule(
           const shape = signatures[op.target];
           if (shape === undefined) throw "function signature invariant";
           signature(op.target);
+          addressTakenSignatures.add(shape.name);
           let matches = discardSignatures.get(shape.parameters);
           if (matches === undefined) {
             matches = new Set<string>();

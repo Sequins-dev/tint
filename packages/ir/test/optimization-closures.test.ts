@@ -3313,3 +3313,139 @@ test("closure-argument specialization keeps generic callee for unknown callers a
     ),
   );
 });
+
+test("devirtualizeClosureCalls devirtualizes and specializes known shorter-arity targets at prefixArity calls", () => {
+  // fn 0: witness (number, number) -> number
+  // fn 1: shorter target dbl(x: number) -> number
+  // fn 2: HOF applyTwice(cb, x, i) calling cb(x, i) twice with prefixArity: true
+  // fn 3: entry calling applyTwice(dbl, 5, 99) AND calling dbl directly via local closure
+  const mod: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "witness",
+        exported: false,
+        parameters: [0, 1],
+        slots: ["number", "number"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [],
+            terminator: { kind: "trap", ...span },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "dbl",
+        exported: false,
+        parameters: [0],
+        slots: ["number"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "constant", id: 1, value: 2, ...span },
+              {
+                kind: "binary",
+                id: 2,
+                operator: "*",
+                left: 0,
+                right: 1,
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 2, ...span },
+          },
+        ],
+      },
+      {
+        id: 2,
+        name: "applyTwice",
+        exported: false,
+        parameters: [0, 1, 2],
+        slots: ["reference", "number", "number"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              { kind: "load", id: 2, slot: 2, ...span },
+              {
+                kind: "call-indirect",
+                prefixArity: true,
+                id: 3,
+                target: 0,
+                callee: 0,
+                arguments: [1, 2],
+                ...span,
+              },
+              { kind: "load", id: 4, slot: 0, ...span },
+              {
+                kind: "call-indirect",
+                prefixArity: true,
+                id: 5,
+                target: 0,
+                callee: 4,
+                arguments: [3, 2],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 5, ...span },
+          },
+        ],
+      },
+      {
+        id: 3,
+        name: "entry",
+        exported: true,
+        parameters: [],
+        slots: [],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "function-new", id: 0, target: 1, ...span },
+              { kind: "constant", id: 1, value: 5, ...span },
+              { kind: "constant", id: 2, value: 99, ...span },
+              { kind: "call", id: 3, target: 2, arguments: [0, 1, 2], ...span },
+              {
+                kind: "call-indirect",
+                prefixArity: true,
+                id: 4,
+                target: 0,
+                callee: 0,
+                arguments: [3, 2],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 4, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const result = devirtualizeClosureCalls(mod, 100000, true);
+  assert.ok(result);
+  assert.ok(verify(result.module).ok, JSON.stringify(verify(result.module)));
+  assert.equal(result.rewritten, 3);
+  const directCalls = result.module.functions
+    .flatMap((fn) => fn.blocks.flatMap((b) => b.instructions))
+    .filter((op) => op.kind === "call" && op.target === 1);
+  assert.equal(directCalls.length, 3);
+  for (const call of directCalls) {
+    assert.equal(call.kind, "call");
+    if (call.kind === "call") assert.equal(call.arguments.length, 1);
+  }
+});
