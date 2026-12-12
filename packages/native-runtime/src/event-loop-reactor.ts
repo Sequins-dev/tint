@@ -55,6 +55,22 @@ export interface DescriptorWatch extends EventLoopHandle {
   update(mask: number): void;
 }
 
+export interface ReactorTimingMilestones {
+  readonly timeOriginMonotonic: number;
+  readonly nodeStart: number;
+  readonly v8Start: number;
+  readonly environment: number;
+  readonly bootstrapComplete: number;
+  readonly loopStart: number;
+  readonly loopExit: number;
+}
+
+export interface ReactorUvMetrics {
+  readonly loopCount: number;
+  readonly events: number;
+  readonly eventsWaiting: number;
+}
+
 export interface ReactorEventLoop {
   readonly loop: EventLoop;
   /** The owner grants the wake descriptor only while its reactor is live. */
@@ -67,6 +83,10 @@ export interface ReactorEventLoop {
   ): DescriptorWatch;
   /** Poll `source` before blocking until the returned function runs. */
   pollWhileIdle(source: ReactorIdleSource): () => void;
+  timingMilestones(): ReactorTimingMilestones;
+  uvMetrics(): ReactorUvMetrics;
+  markEnvironment(): void;
+  markBootstrapComplete(): void;
   close(): void;
 }
 
@@ -95,11 +115,20 @@ interface ReadWatch {
 export function createReactorEventLoop(
   options: ReactorEventLoopOptions,
 ): ReactorEventLoop {
+  const timeOriginMonotonic = options.now();
+  const nodeStartTime = timeOriginMonotonic;
   let reactor: NativeReactor | undefined;
   let closed = false;
   let nextToken = 1;
   let activeWatches = 0;
   let readyCount = 0;
+  let uvLoopCount = 0;
+  let uvEvents = 0;
+  let uvEventsWaiting = 0;
+  let environmentTime = -1;
+  let bootstrapCompleteTime = -1;
+  let loopStartTime = -1;
+  let loopExitTime = -1;
   const reads = createKeyIndex<number, ReadWatch>((token): number => token);
   const pendingUpdates: ReadWatch[] = [];
   let idleSources: ReactorIdleSource[] = [];
@@ -180,19 +209,24 @@ export function createReactorEventLoop(
   }
   const onToken = (token: number, mask: number): void => {
     readyCount++;
+    uvEvents++;
     if (token === 0) {
       options.onWake();
       return;
     }
     const watch = reads.get(token);
-    if (watch !== undefined)
-      loop.enqueueIO((): void => {
+    if (watch !== undefined) {
+      uvEventsWaiting++;
+      innerLoop.enqueueIO((): void => {
+        if (uvEventsWaiting > 0) uvEventsWaiting--;
         if (watch.closed || watch.desired === 0) return;
         if ((mask & (watch.desired | 4 | 8 | 16)) === 0) return;
         watch.callback(mask);
       });
+    }
   };
-  const loop: EventLoop = createEventLoop({
+  const v8StartTime = options.now();
+  const innerLoop: EventLoop = createEventLoop({
     now: (): number => options.now(),
     drainMicrotasks: (): void => options.drainMicrotasks(),
     processRejections: (): boolean => {
@@ -205,6 +239,7 @@ export function createReactorEventLoop(
     },
     poll: (timeout): void => {
       if (closed) throw new Error("event loop is closed");
+      uvLoopCount++;
       if (reactor === undefined && timeout === 0) return;
       const wait =
         timeout !== 0 && idleSources.length !== 0 ? idleWait(timeout) : timeout;
@@ -231,6 +266,57 @@ export function createReactorEventLoop(
       activeReactor().poll(pollWait, onToken);
     },
   });
+  const loop: EventLoop = {
+    monotonicTime: innerLoop.monotonicTime,
+    idleTime: innerLoop.idleTime,
+    nextTick: innerLoop.nextTick,
+    enqueuePending: innerLoop.enqueuePending,
+    enqueueIO: innerLoop.enqueueIO,
+    enqueueClose: innerLoop.enqueueClose,
+    retain: innerLoop.retain,
+    setImmediate: innerLoop.setImmediate,
+    clearImmediate: innerLoop.clearImmediate,
+    setTimeout: innerLoop.setTimeout,
+    scheduleDeadline: innerLoop.scheduleDeadline,
+    clearTimeout: innerLoop.clearTimeout,
+    setInterval: innerLoop.setInterval,
+    clearInterval: innerLoop.clearInterval,
+    scheduleTimeoutRecord: innerLoop.scheduleTimeoutRecord,
+    scheduleIntervalRecord: innerLoop.scheduleIntervalRecord,
+    scheduleImmediateRecord: innerLoop.scheduleImmediateRecord,
+    scheduleTimeoutTag: innerLoop.scheduleTimeoutTag,
+    scheduleIntervalTag: innerLoop.scheduleIntervalTag,
+    scheduleImmediateTag: innerLoop.scheduleImmediateTag,
+    refTimerRecord: innerLoop.refTimerRecord,
+    unrefTimerRecord: innerLoop.unrefTimerRecord,
+    refreshTimerRecord: innerLoop.refreshTimerRecord,
+    closeTimerRecord: innerLoop.closeTimerRecord,
+    releaseTimerRecord: innerLoop.releaseTimerRecord,
+    refImmediateRecord: innerLoop.refImmediateRecord,
+    unrefImmediateRecord: innerLoop.unrefImmediateRecord,
+    closeImmediateRecord: innerLoop.closeImmediateRecord,
+    releaseImmediateRecord: innerLoop.releaseImmediateRecord,
+    scheduleCompactTimeout: innerLoop.scheduleCompactTimeout,
+    scheduleCompactInterval: innerLoop.scheduleCompactInterval,
+    refCompactTimer: innerLoop.refCompactTimer,
+    unrefCompactTimer: innerLoop.unrefCompactTimer,
+    refreshCompactTimer: innerLoop.refreshCompactTimer,
+    isCompactTimerInHeap: innerLoop.isCompactTimerInHeap,
+    closeCompactTimer: innerLoop.closeCompactTimer,
+    releaseCompactTimer: innerLoop.releaseCompactTimer,
+    checkpoint: innerLoop.checkpoint,
+    checkpointWithin: innerLoop.checkpointWithin,
+    isAlive: innerLoop.isAlive,
+    run: (entry): void => {
+      if (loopStartTime < 0) loopStartTime = options.now();
+      loopExitTime = -1;
+      try {
+        innerLoop.run(entry);
+      } finally {
+        loopExitTime = options.now();
+      }
+    },
+  };
 
   const closeReadWatch = (watch: ReadWatch, _token: number): void => {
     watch.closed = true;
@@ -353,6 +439,26 @@ export function createReactorEventLoop(
     watchReadable: (fd, callback): EventLoopHandle =>
       watchFD(fd, 1, (_mask): void => callback()),
     watchFD,
+    timingMilestones: (): ReactorTimingMilestones => ({
+      timeOriginMonotonic,
+      nodeStart: nodeStartTime,
+      v8Start: v8StartTime,
+      environment: environmentTime,
+      bootstrapComplete: bootstrapCompleteTime,
+      loopStart: loopStartTime,
+      loopExit: loopExitTime,
+    }),
+    uvMetrics: (): ReactorUvMetrics => ({
+      loopCount: uvLoopCount,
+      events: uvEvents,
+      eventsWaiting: uvEventsWaiting,
+    }),
+    markEnvironment: (): void => {
+      if (environmentTime < 0) environmentTime = options.now();
+    },
+    markBootstrapComplete: (): void => {
+      if (bootstrapCompleteTime < 0) bootstrapCompleteTime = options.now();
+    },
     close: (): void => {
       if (closed) return;
       closed = true;

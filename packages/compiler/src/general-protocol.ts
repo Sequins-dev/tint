@@ -107,6 +107,8 @@ const performanceGlobals: readonly string[] = [
   "PerformanceMark",
   "PerformanceMeasure",
   "PerformanceObserver",
+  "PerformanceObserverEntryList",
+  "PerformanceResourceTiming",
 ];
 
 const streamGlobals: readonly string[] = [

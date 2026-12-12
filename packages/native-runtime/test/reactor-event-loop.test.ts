@@ -578,3 +578,72 @@ test("incremental reactor preserves stale-token filtering on fd reuse and keeps 
   runtime.close();
   assert.deepEqual(delivered, [1, 2]);
 });
+
+test("reactor tracks timing milestones and uvMetrics across loop execution", () => {
+  let clock = 100;
+  let token = 0;
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 1,
+      register: (_fd, assigned) => {
+        token = assigned;
+      },
+      unregister: () => {},
+      poll: (_wait, emit) => {
+        clock += 5;
+        if (token !== 0) {
+          emit(token, 1);
+          token = 0;
+        }
+      },
+      close: () => {},
+    }),
+    now: () => clock,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+  });
+
+  const beforeEnv = runtime.timingMilestones();
+  assert.equal(beforeEnv.timeOriginMonotonic, 100);
+  assert.equal(beforeEnv.nodeStart, 100);
+  assert.equal(beforeEnv.v8Start, 100);
+  assert.equal(beforeEnv.environment, -1);
+  assert.equal(beforeEnv.bootstrapComplete, -1);
+  assert.equal(beforeEnv.loopStart, -1);
+  assert.equal(beforeEnv.loopExit, -1);
+  assert.deepEqual(runtime.uvMetrics(), {
+    loopCount: 0,
+    events: 0,
+    eventsWaiting: 0,
+  });
+
+  clock = 105;
+  runtime.markEnvironment();
+  clock = 110;
+  runtime.markBootstrapComplete();
+  let inLoopMetrics = { loopCount: 0, events: 0, eventsWaiting: 0 };
+  let inLoopStart = -1;
+  let inLoopExit = 0;
+
+  const watch = runtime.watchFD(12, 1, () => {
+    inLoopMetrics = runtime.uvMetrics();
+    const m = runtime.timingMilestones();
+    inLoopStart = m.loopStart;
+    inLoopExit = m.loopExit;
+    watch.close();
+  });
+
+  clock = 120;
+  runtime.loop.run("callback");
+  const after = runtime.timingMilestones();
+  assert.equal(inLoopStart, 120);
+  assert.equal(inLoopExit, -1);
+  assert.equal(inLoopMetrics.loopCount, 1);
+  assert.equal(inLoopMetrics.events, 1);
+  assert.equal(inLoopMetrics.eventsWaiting, 0);
+  assert.equal(after.environment, 105);
+  assert.equal(after.bootstrapComplete, 110);
+  assert.equal(after.loopStart, 120);
+  assert.ok(after.loopExit >= 125);
+  runtime.close();
+});

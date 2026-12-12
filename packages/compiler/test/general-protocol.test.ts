@@ -105,6 +105,24 @@ describe("general-lowering binary RPC protocol", () => {
     assert.equal(preludeNeededByKind("performance", mod), true);
     assert.equal(preludeNeededByKind("streams", mod), false);
     assert.equal(preludeNeededByKind("network", mod), false);
+    for (const name of [
+      "PerformanceObserverEntryList",
+      "PerformanceResourceTiming",
+    ]) {
+      const perfParsed = parseModule(
+        createSourceTextView(`export const ctor = ${name};\n`),
+      );
+      assert.equal(perfParsed.ok, true);
+      assert.equal(
+        preludeNeededByKind("performance", {
+          id: "app.mjs",
+          module: perfParsed.value,
+          dependencies: new Map(),
+        }),
+        true,
+        `expected performance prelude for ${name}`,
+      );
+    }
     for (const [source, expected] of [
       ["export const x = 42;\n", false],
       ["export function f(console: unknown) { return console; }\n", false],

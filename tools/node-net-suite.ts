@@ -3044,6 +3044,29 @@ export async function run() {
     await brotliAbortPromise;
     if (!brAborted || !brotliAbortClosed) return 50;
 
+    stage = "fetch-resource-timing";
+    performance.clearResourceTimings();
+    const rtUrl = base + "/answer";
+    const rtResp = await fetch(rtUrl);
+    const rtText = await rtResp.text();
+    if (!rtText) return 51;
+    await new Promise((resolve) => setImmediate(resolve));
+    const rtEntries = performance.getEntriesByType("resource");
+    if (rtEntries.length < 1) return 52;
+    const rtEntry = rtEntries.find((e) => e.name === rtUrl);
+    if (!rtEntry || rtEntry.entryType !== "resource" || rtEntry.initiatorType !== "fetch") return 53;
+    if (!(rtEntry instanceof PerformanceResourceTiming)) return 54;
+    if (rtEntry.responseStatus !== 200 || rtEntry.decodedBodySize < rtText.length) return 55;
+    const observedRt = await new Promise((resolve) => {
+      const obs = new PerformanceObserver((list) => {
+        obs.disconnect();
+        resolve(list.getEntries().map((e) => e.entryType + ":" + e.name + ":" + e.initiatorType));
+      });
+      obs.observe({ type: "resource", buffered: true });
+    });
+    if (!observedRt.includes("resource:" + rtUrl + ":fetch")) return 56;
+    performance.clearResourceTimings();
+
     return 42;
   } catch (error) {
     const cause =

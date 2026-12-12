@@ -791,3 +791,211 @@ test("timer delay warnings and ERR_INVALID_ARG_TYPE messages match Node 26", () 
     }
   }
 });
+
+test("perf-hooks histograms, nodeTiming, resource timing, and timerify match Node 26", async () => {
+  let clockMs = 1000;
+  let idleMs = 10;
+  let loopStartMs = -1;
+  let loopCount = 0;
+  const immediates: Array<() => void> = [];
+  const { installNodeScheduling, installNodeTimingScheduling } =
+    await import("../src/node/scheduling.ts");
+  installNodeScheduling({
+    watchFD: () => undefined,
+    getAsyncContext: () => undefined,
+    setAsyncContext: () => undefined,
+    monotonicTime: () => clockMs,
+    idleTime: () => idleMs,
+    nextTick: (cb: () => void) => queueMicrotask(cb),
+    setImmediate: (cb: () => void) => {
+      immediates.push(cb);
+      return immediates.length;
+    },
+    clearImmediate: () => undefined,
+    nextAsyncId: undefined,
+    executionAsyncId: undefined,
+    triggerAsyncId: undefined,
+    executionAsyncResource: undefined,
+    setAsyncExecution: undefined,
+    setAsyncHooks: undefined,
+    fatalAsyncHookError: undefined,
+  });
+  installNodeTimingScheduling((id: number) => {
+    switch (id) {
+      case 0:
+        return 1000;
+      case 1:
+        return 1002;
+      case 2:
+        return 1005;
+      case 3:
+        return 1010;
+      case 4:
+        return 1015;
+      case 5:
+        return loopStartMs;
+      case 6:
+        return -1;
+      case 7:
+        return loopCount;
+      case 8:
+        return 0;
+      case 9:
+        return 0;
+    }
+    return 0;
+  }, undefined);
+  const ph = await import("../src/node/perf-hooks.ts");
+
+  // Fixed-set HDR histogram values match Node 26 hdrhistogram_c exactly
+  const h = ph.createHistogram({ lowest: 1, highest: 1000000, figures: 3 });
+  assert.equal(h.count, 0);
+  assert.equal(h.min, 0);
+  assert.equal(h.max, 0);
+  assert.equal(h.mean, 0);
+  assert.equal(h.stddev, 0);
+  assert.equal(h.percentile(50), 0);
+  assert.deepEqual([...h.percentiles.entries()], [[100, 0]]);
+
+  for (const v of [
+    1, 2, 3, 5, 10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000,
+  ]) {
+    h.record(v);
+  }
+  assert.equal(h.count, 13);
+  assert.equal(h.countBigInt, 13n);
+  assert.equal(h.min, 1);
+  assert.equal(h.max, 100031);
+  assert.equal(h.mean, 12821.307692307691);
+  assert.ok(Math.abs(h.stddev - 28405.50536667311) < 1e-6);
+  assert.equal(h.percentile(10), 1);
+  assert.equal(h.percentile(50), 100);
+  assert.equal(h.percentile(90), 50015);
+  assert.equal(h.percentile(99), 100031);
+  assert.equal(h.percentile(100), 100031);
+  assert.deepEqual(
+    [...h.percentiles.entries()],
+    [
+      [0, 1],
+      [50, 100],
+      [75, 5000],
+      [87.5, 49984],
+      [93.75, 99968],
+      [100, 99968],
+    ],
+  );
+
+  // Exceeds and export/import round-trip
+  h.record(2000000);
+  assert.equal(h.exceeds, 1);
+  assert.equal(h.count, 13);
+  const imported = ph.importHistogram(h.export());
+  assert.equal(imported.count, 13);
+  assert.equal(imported.exceeds, 1);
+  assert.equal(imported.max, 100031);
+  assert.equal(imported.percentile(50), 100);
+
+  // Validation errors
+  assert.throws(() => ph.createHistogram({ lowest: 0 }), {
+    code: "ERR_OUT_OF_RANGE",
+  });
+  assert.throws(() => ph.createHistogram({ lowest: 10, highest: 19 }), {
+    code: "ERR_OUT_OF_RANGE",
+  });
+  assert.throws(() => ph.createHistogram({ figures: 6 }), {
+    code: "ERR_OUT_OF_RANGE",
+  });
+  assert.throws(() => h.percentile(0), { code: "ERR_OUT_OF_RANGE" });
+  assert.throws(() => h.percentile(101), { code: "ERR_OUT_OF_RANGE" });
+  assert.throws(
+    () =>
+      ph.timerify(() => 1, {
+        histogram: { record() {} } as unknown as ReturnType<
+          typeof ph.createHistogram
+        >,
+      }),
+    { code: "ERR_INVALID_ARG_TYPE" },
+  );
+
+  // SlidingWindowHistogram
+  const sw = ph.createSlidingWindowHistogram({ chunks: 2, recordsPerChunk: 2 });
+  sw.record(10);
+  sw.record(20);
+  sw.record(30);
+  sw.record(40);
+  let snap = sw.snapshot();
+  assert.equal(snap.count, 4);
+  assert.equal(snap.min, 10);
+  assert.equal(snap.max, 40);
+  sw.record(100);
+  snap = sw.snapshot();
+  assert.equal(snap.count, 3);
+  assert.equal(snap.min, 30);
+  assert.equal(snap.max, 100);
+
+  // nodeTiming & ELU before and after loopStart
+  assert.equal(ph.performance.nodeTiming.name, "node");
+  assert.equal(ph.performance.nodeTiming.entryType, "node");
+  assert.equal(ph.performance.nodeTiming.loopStart, -1);
+  assert.deepEqual(ph.eventLoopUtilization(), {
+    idle: 0,
+    active: 0,
+    utilization: 0,
+  });
+  const bootMeasure = ph.performance.measure(
+    "boot",
+    "nodeStart",
+    "bootstrapComplete",
+  );
+  assert.equal(bootMeasure.startTime, 2);
+  assert.equal(bootMeasure.duration, 13);
+
+  loopStartMs = 1020;
+  loopCount = 1;
+  clockMs = 1050;
+  idleMs = 20;
+  assert.equal(ph.performance.nodeTiming.loopStart, 20);
+  assert.equal(ph.performance.nodeTiming.uvMetricsInfo.loopCount, 1);
+  const elu = ph.eventLoopUtilization();
+  assert.equal(elu.idle, 10);
+  assert.equal(elu.active, 20);
+
+  // Resource timing buffer full
+  ph.performance.clearResourceTimings();
+  ph.performance.setResourceTimingBufferSize(1);
+  let fullCount = 0;
+  ph.performance.onresourcetimingbufferfull = () => {
+    fullCount++;
+    if (fullCount === 1) ph.performance.clearResourceTimings();
+  };
+  ph.performance.markResourceTiming(
+    { startTime: 1, endTime: 2, encodedBodySize: 10, decodedBodySize: 10 },
+    "http://one",
+    "fetch",
+    globalThis,
+    "",
+    {},
+    200,
+  );
+  ph.performance.markResourceTiming(
+    { startTime: 3, endTime: 4, encodedBodySize: 20, decodedBodySize: 20 },
+    "http://two",
+    "fetch",
+    globalThis,
+    "",
+    {},
+    200,
+  );
+  assert.equal(ph.performance.getEntriesByType("resource").length, 1);
+  while (immediates.length > 0) immediates.shift()?.();
+  assert.equal(fullCount, 1);
+  assert.equal(ph.performance.getEntriesByType("resource").length, 1);
+  assert.equal(
+    ph.performance.getEntriesByType("resource")[0]?.name,
+    "http://two",
+  );
+  ph.performance.onresourcetimingbufferfull = null;
+  ph.performance.clearResourceTimings();
+  ph.performance.setResourceTimingBufferSize(250);
+  ph.performance.clearMeasures();
+});

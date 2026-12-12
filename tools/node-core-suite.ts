@@ -1644,6 +1644,12 @@ import asyncHooks, {
 import diagnostics, { channel, tracingChannel } from "node:diagnostics_channel";
 import EventEmitter, { EventEmitterAsyncResource } from "node:events";
 import proc, { nextTick } from "node:process";
+import perfDefault, {
+  createHistogram,
+  monitorEventLoopDelay,
+  PerformanceObserverEntryList as NamedPerformanceObserverEntryList,
+  PerformanceResourceTiming as NamedPerformanceResourceTiming,
+} from "node:perf_hooks";
 import { setImmediate } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -1891,6 +1897,22 @@ export async function run(): Promise<number> {
   expect(perf.PerformanceMark, PerformanceMark);
   expect(perf.PerformanceMeasure, PerformanceMeasure);
   expect(perf.PerformanceObserver, PerformanceObserver);
+  expect(perf.PerformanceObserverEntryList, NamedPerformanceObserverEntryList);
+  expect(perf.PerformanceResourceTiming, NamedPerformanceResourceTiming);
+  expect(perf.createHistogram, createHistogram);
+  expect(perf.monitorEventLoopDelay, monitorEventLoopDelay);
+  expect(perfDefault.createHistogram, createHistogram);
+  expect(perfDefault.monitorEventLoopDelay, monitorEventLoopDelay);
+  expect(perfDefault.PerformanceResourceTiming, NamedPerformanceResourceTiming);
+  expect(perf.PerformanceObserverEntryList, globalThis.PerformanceObserverEntryList);
+  expect(perf.PerformanceResourceTiming, globalThis.PerformanceResourceTiming);
+  expect(PerformanceObserverEntryList, NamedPerformanceObserverEntryList);
+  expect(PerformanceResourceTiming, NamedPerformanceResourceTiming);
+  expect(typeof perf.createHistogram, "function");
+  expect(typeof perf.monitorEventLoopDelay, "function");
+  expect(typeof clock.nodeTiming, "object");
+  expect(typeof clock.markResourceTiming, "function");
+  expect(typeof clock.setResourceTimingBufferSize, "function");
   expect((await import(perfName)).performance, clock);
   const storage: AsyncLocalStorage<string> = new AsyncLocalStorage();
   const other = new AsyncLocalStorage({ defaultValue: "default" });
@@ -2128,6 +2150,224 @@ export async function run(): Promise<number> {
   await delay(10);
   const elapsed = clock.eventLoopUtilization(utilization);
   expect(elapsed.idle > 0 && elapsed.utilization >= 0 && elapsed.utilization <= 1, true);
+
+  // --- PerformanceNodeTiming, milestone measure, toJSON ---
+  const nt = clock.nodeTiming;
+  expect(nt.name, "node");
+  expect(nt.entryType, "node");
+  expect(nt.startTime, 0);
+  expect(nt.duration > 0, true);
+  expect(nt.nodeStart >= 0, true);
+  expect(nt.v8Start >= 0, true);
+  expect(nt.environment >= 0, true);
+  expect(nt.bootstrapComplete >= 0, true);
+  expect(nt.loopStart >= 0, true);
+  expect(nt.loopExit, -1);
+  expect(nt.idleTime >= 0, true);
+  expect(typeof nt.uvMetricsInfo.loopCount, "number");
+  expect(nt.uvMetricsInfo.loopCount >= 1, true);
+  expect(typeof nt.uvMetricsInfo.events, "number");
+  expect(typeof nt.uvMetricsInfo.eventsWaiting, "number");
+  const perfJsonKeys = Object.keys(clock.toJSON()).sort().join(",");
+  expect(perfJsonKeys, "eventLoopUtilization,nodeTiming,timeOrigin");
+  const bootMeasure = clock.measure("boot-check", "nodeStart", "loopStart");
+  expect(bootMeasure.duration >= 0, true);
+  clock.clearMeasures("boot-check");
+
+  // --- createHistogram & RecordableHistogram ---
+  const hist = perf.createHistogram({ lowest: 1, highest: 1000000, figures: 3 });
+  const isNode26Plus = isTint || typeof perf.createSlidingWindowHistogram === "function";
+  if (isNode26Plus) {
+    expect(hist.min, 0);
+    expect(hist.max, 0);
+    expect(hist.mean, 0);
+    expect(hist.stddev, 0);
+  }
+  const fixedInput = [1, 2, 3, 5, 10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000];
+  for (const val of fixedInput) hist.record(val);
+  expect(hist.count, 13);
+  expect(hist.countBigInt, 13n);
+  expect(hist.min, 1);
+  expect(hist.max, 100031);
+  expect(Math.abs(hist.mean - 12821.307692307691) < 1e-6, true);
+  expect(Math.abs(hist.stddev - 28405.50536667311) < 1e-6, true);
+  expect(hist.percentile(10), 1);
+  expect(hist.percentile(50), 100);
+  expect(hist.percentile(90), 50015);
+  expect(hist.percentile(99), 100031);
+  expect(hist.percentile(100), 100031);
+  expect(hist.percentiles.get(50), 100);
+  expect(hist.percentiles.get(75), 5000);
+  hist.record(2000000);
+  expect(hist.exceeds, 1);
+  expect(hist.exceedsBigInt, 1n);
+
+  // add() and reset()
+  const otherHist = perf.createHistogram({ lowest: 1, highest: 1000000, figures: 3 });
+  otherHist.record(100);
+  otherHist.record(200);
+  hist.add(otherHist);
+  expect(hist.count, 15);
+  otherHist.reset();
+  expect(otherHist.count, 0);
+
+  // recordDelta()
+  const deltaHist = perf.createHistogram();
+  deltaHist.recordDelta();
+  const busyStart = clock.now();
+  while (clock.now() - busyStart < 2) {}
+  deltaHist.recordDelta();
+  expect(deltaHist.count, 1);
+  expect(deltaHist.min > 0, true);
+
+  // structuredClone on RecordableHistogram & ELDHistogram
+  const clonedHist = structuredClone(hist);
+  expect(clonedHist.count, hist.count);
+  expect(clonedHist.min, hist.min);
+  expect(clonedHist.max, hist.max);
+  expect(clonedHist.percentile(50), hist.percentile(50));
+
+  // Histogram validation errors
+  for (const bad of [
+    () => perf.createHistogram({ lowest: 0 }),
+    () => perf.createHistogram({ lowest: 10, highest: 19 }),
+    () => perf.createHistogram({ figures: 6 }),
+    () => hist.percentile(0),
+    () => hist.percentile(101),
+  ]) {
+    let code = "";
+    try { bad(); } catch (err: any) { code = err?.code ?? ""; }
+    expect(code, "ERR_OUT_OF_RANGE");
+  }
+
+  // timerify histogram validation + recording
+  let timerifyBadCode = "";
+  try {
+    perf.timerify(() => 1, { histogram: { record() {} } as any });
+  } catch (err: any) {
+    timerifyBadCode = err?.code ?? "";
+  }
+  expect(timerifyBadCode, "ERR_INVALID_ARG_TYPE");
+  const tfHist = perf.createHistogram();
+  const tfFn = perf.timerify((n: number) => {
+    const t0 = clock.now();
+    while (clock.now() - t0 < 1) {}
+    return n * 2;
+  }, { histogram: tfHist });
+  expect(tfFn(21), 42);
+  expect(tfHist.count, 1);
+  expect(tfHist.min > 0, true);
+
+  // Node 26+ createSlidingWindowHistogram & importHistogram
+  if (isNode26Plus) {
+    const sw = perf.createSlidingWindowHistogram({ chunks: 2, recordsPerChunk: 2 });
+    sw.record(10);
+    sw.record(20);
+    sw.record(30);
+    sw.record(40);
+    const snap1 = sw.snapshot();
+    expect(snap1.count, 4);
+    expect(snap1.min, 10);
+    expect(snap1.max, 40);
+    sw.record(100);
+    const snap2 = sw.snapshot();
+    expect(snap2.count, 3);
+    expect(snap2.min, 30);
+    expect(snap2.max, 100);
+    let swCloneErr = "";
+    try { structuredClone(sw); } catch (err: any) { swCloneErr = err?.name ?? ""; }
+    expect(swCloneErr, "DataCloneError");
+
+    const exported = hist.export();
+    expect(exported instanceof Uint8Array, true);
+    const reimported = perf.importHistogram(exported);
+    expect(reimported.count, hist.count);
+    expect(reimported.max, hist.max);
+  }
+
+  // --- monitorEventLoopDelay ---
+  const eld = perf.monitorEventLoopDelay({ resolution: 10 });
+  expect(eld.enable(), true);
+  expect(eld.enable(), false);
+  await delay(15);
+  const blockStart = clock.now();
+  while (clock.now() - blockStart < 60) {}
+  await delay(25);
+  expect(eld.disable(), true);
+  expect(eld.disable(), false);
+  expect(eld.count > 0, true);
+  expect(eld.max >= 50e6, true);
+  const clonedEld = structuredClone(eld);
+  expect(clonedEld.count, eld.count);
+  expect(clonedEld.max, eld.max);
+  expect(typeof (clonedEld as any).enable, "undefined");
+
+  // --- PerformanceResourceTiming, markResourceTiming, buffer size, onresourcetimingbufferfull ---
+  clock.clearResourceTimings();
+  const resEntry = clock.markResourceTiming(
+    {
+      startTime: 10,
+      endTime: 25,
+      redirectStartTime: 0,
+      redirectEndTime: 0,
+      postRedirectStartTime: 10,
+      finalServiceWorkerStartTime: 0,
+      finalNetworkRequestStartTime: 12,
+      finalNetworkResponseStartTime: 20,
+      encodedBodySize: 100,
+      decodedBodySize: 200,
+      finalConnectionTimingInfo: {
+        domainLookupStartTime: 10.5,
+        domainLookupEndTime: 11,
+        connectionStartTime: 11,
+        connectionEndTime: 11.5,
+        secureConnectionStartTime: 11.2,
+        ALPNNegotiatedProtocol: "http/1.1",
+      },
+    },
+    "https://example.test/resource",
+    "fetch",
+    undefined,
+    "",
+    { encodedBodySize: 100, decodedBodySize: 200, contentType: "text/plain" },
+    200,
+    "",
+  );
+  expect(resEntry instanceof perf.PerformanceResourceTiming, true);
+  expect(resEntry instanceof PerformanceEntry, true);
+  expect(resEntry.name, "https://example.test/resource");
+  expect(resEntry.entryType, "resource");
+  expect(resEntry.initiatorType, "fetch");
+  expect(resEntry.duration, 15);
+  expect(resEntry.transferSize, 400);
+  expect(resEntry.encodedBodySize, 100);
+  expect(resEntry.decodedBodySize, 200);
+  expect(resEntry.responseStatus, 200);
+  expect(resEntry.nextHopProtocol, "http/1.1");
+  if (isNode26Plus) expect(resEntry.renderBlockingStatus, "non-blocking");
+  expect(clock.getEntriesByType("resource").length, 1);
+
+  clock.clearResourceTimings();
+  clock.setResourceTimingBufferSize(1);
+  let bufferFullEvents = 0;
+  const fullFired = new Promise<void>((resolve) => {
+    clock.onresourcetimingbufferfull = () => {
+      bufferFullEvents++;
+      if (bufferFullEvents === 1) {
+        clock.clearResourceTimings();
+        resolve();
+      }
+    };
+  });
+  clock.markResourceTiming({ startTime: 1, endTime: 2, encodedBodySize: 1, decodedBodySize: 1 }, "http://buf/1", "fetch", undefined, "", {}, 200);
+  clock.markResourceTiming({ startTime: 2, endTime: 3, encodedBodySize: 1, decodedBodySize: 1 }, "http://buf/2", "fetch", undefined, "", {}, 200);
+  await fullFired;
+  await delay(5);
+  expect(bufferFullEvents >= 1, true);
+  clock.onresourcetimingbufferfull = null;
+  expect(clock.onresourcetimingbufferfull, null);
+  clock.clearResourceTimings();
+  clock.setResourceTimingBufferSize(250);
   return 42;
 }
 `;
@@ -4322,6 +4562,7 @@ const coreCases: readonly {
       ["node:async_hooks", runtime + "async-hooks.ts"],
       ["node:diagnostics_channel", runtime + "diagnostics-channel.ts"],
       ["node:events", runtime + "events.ts"],
+      ["node:perf_hooks", runtime + "perf-hooks.ts"],
       ["node:process", nodeProcessModule],
       ["node:timers", runtime + "timers.ts"],
       ["node:timers/promises", runtime + "timers-promises.ts"],
