@@ -535,6 +535,7 @@ const hostOps: readonly HostOperation[] = [
   "number-string-cache",
   "string-index-cached",
   "string-index-cache",
+  "string-hash",
   "string-flat",
   "string-flatten-into",
 ];

@@ -2380,6 +2380,94 @@ export function emitStringCacheOp(
       floatStore(floatTarget(op.id, 0), op.id);
       break;
     }
+    case "string-hash": {
+      // Fast path: load the offset-12 word; if even and nonzero, return
+      // word >>> 1 immediately. Otherwise call the leaf helper `string-hash`
+      // (x9 string, w10 offset-12 word -> x10 20-bit nonzero hash).
+      const string = rawRegister(op.string, 9);
+      emit({
+        op: "ldr",
+        width: 32,
+        rt: 10,
+        rn: string,
+        offset: nativeStringIndexFieldOffset,
+      });
+      const zero = instructions.length;
+      emit({ op: "cbz", width: 32, rt: 10, displacement: 0 });
+      const odd = instructions.length;
+      emit({ op: "tbnz", rt: 10, bit: 0, displacement: 0 });
+      if (wantsInteger(op.id)) {
+        const target = rawTarget(op.id, 10);
+        emit({
+          op: "ubfm",
+          width: 64,
+          rd: target,
+          rn: 10,
+          immr: 1,
+          imms: 31,
+        });
+        const done = instructions.length;
+        emit({ op: "b", displacement: 0 });
+        const slow = instructions.length;
+        patchInstruction(zero, {
+          op: "cbz",
+          width: 32,
+          rt: 10,
+          displacement: (slow - zero) * 4,
+        });
+        patchInstruction(odd, {
+          op: "tbnz",
+          rt: 10,
+          bit: 0,
+          displacement: (slow - odd) * 4,
+        });
+        if (string !== 9)
+          emit({ op: "orr-reg", width: 64, rd: 9, rn: "zr", rm: string });
+        callHelper("string-hash");
+        if (target !== 10)
+          emit({ op: "orr-reg", width: 64, rd: target, rn: "zr", rm: 10 });
+        patchInstruction(done, {
+          op: "b",
+          displacement: (instructions.length - done) * 4,
+        });
+        saveRaw(target, op.id);
+        markInteger(op.id);
+        break;
+      }
+      emit({
+        op: "ubfm",
+        width: 64,
+        rd: 10,
+        rn: 10,
+        immr: 1,
+        imms: 31,
+      });
+      const done = instructions.length;
+      emit({ op: "b", displacement: 0 });
+      const slow = instructions.length;
+      patchInstruction(zero, {
+        op: "cbz",
+        width: 32,
+        rt: 10,
+        displacement: (slow - zero) * 4,
+      });
+      patchInstruction(odd, {
+        op: "tbnz",
+        rt: 10,
+        bit: 0,
+        displacement: (slow - odd) * 4,
+      });
+      if (string !== 9)
+        emit({ op: "orr-reg", width: 64, rd: 9, rn: "zr", rm: string });
+      callHelper("string-hash");
+      patchInstruction(done, {
+        op: "b",
+        displacement: (instructions.length - done) * 4,
+      });
+      emit({ op: "ucvtf-d-w", rd: floatTarget(op.id, 0), rn: 10 });
+      floatStore(floatTarget(op.id, 0), op.id);
+      break;
+    }
     case "gc-epoch": {
       rawLoad(9, contextOffset);
       emit({

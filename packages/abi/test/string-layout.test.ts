@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import {
   nativeStringIsFlat,
   nativeFlatStringExtent,
+  nativeStringHash,
+  nativeStringHashMask,
+  nativeStringIndexField,
+  nativeStringLiteralField,
   nativeStringTwoByteHeader,
   nativeStringOneByteHeader,
   nativeStringSlicedTwoByteHeader,
@@ -46,4 +50,43 @@ test("flat string extents come from the header and length alone", () => {
   assert.equal(nativeFlatStringExtent(nativeStringSlicedOneByteHeader, 20), -1);
   assert.equal(nativeFlatStringExtent(nativeStringSlicedTwoByteHeader, 20), -1);
   assert.equal(nativeFlatStringExtent(6, 4), -1);
+});
+
+test("string hash and precomputed literal fields stay below 2^21", () => {
+  const samples = [
+    "",
+    "a",
+    "Aa",
+    "BB",
+    "key0",
+    "key1999",
+    "0",
+    "42",
+    "1048575",
+    "1048576",
+    "01",
+    "caf\u00e9",
+    "two-byte \u4e16\u754c",
+    "\ud800\udc00",
+    "x".repeat(64),
+  ];
+  assert.equal(nativeStringHash(""), 1);
+  assert.equal(nativeStringHash("Aa"), nativeStringHash("BB"));
+  for (const text of samples) {
+    const hash = nativeStringHash(text);
+    assert.ok(
+      Number.isInteger(hash) && hash >= 1 && hash <= nativeStringHashMask,
+    );
+    const literalField = nativeStringLiteralField(text);
+    assert.ok(literalField > 0 && literalField < 2 ** 21, text);
+    const indexField = nativeStringIndexField(text);
+    if (indexField !== 0) {
+      assert.equal(literalField, indexField);
+      assert.equal(literalField & 1, 1);
+    } else {
+      assert.equal(literalField, hash * 2);
+      assert.equal(literalField & 1, 0);
+      assert.equal(literalField >>> 1, hash);
+    }
+  }
 });

@@ -3376,6 +3376,7 @@ function cacheOpResultType(
     case "string-flat":
     case "string-flatten-into":
     case "string-index-cached":
+    case "string-hash":
     case "gc-epoch":
     case "reference-hash":
     case "optional-value":
@@ -8662,6 +8663,7 @@ function repairUnprovenRecordReads(
       case "string-code-unit":
       case "string-flat":
       case "string-index-cached":
+      case "string-hash":
       case "gc-epoch":
       case "reference-hash":
       case "array-length":

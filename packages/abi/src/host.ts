@@ -440,20 +440,25 @@ export function nativeTypedArrayElementBytes(marker: number): number {
  * which inline comparisons read unchecked. */
 export const nativeStringLengthOffset = 8;
 /** The word at nativeStringLengthOffset holds the length in its low 32
- * bits and the string's index field (a u32 at this offset) in its high
+ * bits and the string's index/hash field (a u32 at this offset) in its high
  * ones; readers take the length as 32 bits (the word modulo 2^32). The
  * field stays below 2^21, so the word is an exact number. It is 0 until
- * computed; `(value << 1) | 1` when the string is the canonical decimal of
- * an array index `value` below nativeStringIndexLimit (digits only, no
- * leading zero but "0" itself), as V8 caches array indices in a string's
- * hash field; even nonzero values are reserved. Every producer writes the
- * whole word, so a new string's field is 0. It is written lazily, once,
- * by a relaxed 32-bit store of the one value its text determines, and only
- * while it is still 0; pool literals, which are read-only, carry it
- * precomputed. Copies keep it, or clear it to 0. */
+ * computed; `(value << 1) | 1` (odd) when the string is the canonical
+ * decimal of an array index `value` below nativeStringIndexLimit (digits
+ * only, no leading zero but "0" itself), as V8 caches array indices in a
+ * string's hash field; `(hash << 1)` (even nonzero, with `1 <= hash <=
+ * nativeStringHashMask`) holds the cached 20-bit code-unit hash. Every
+ * producer writes the whole word, so a new string's field is 0. It is
+ * written lazily, once, by a relaxed 32-bit store of the value its text
+ * determines, and only while it is still 0; pool literals, which are
+ * read-only, carry it precomputed (array index if applicable, else cached
+ * hash). Copies keep it, or clear it to 0. */
 export const nativeStringIndexFieldOffset = 12;
 /** Array indices cached in a string's index field are below 2^20. */
 export const nativeStringIndexLimit = 1048576;
+/** Bit mask for the 20-bit cached string hash (stored shifted left by 1,
+ * always nonzero in [1, nativeStringHashMask], so the field stays < 2^21). */
+export const nativeStringHashMask = 0xfffff;
 /** The index field `text` carries: `(value << 1) | 1` when `text` is the
  * canonical decimal of an array index below nativeStringIndexLimit, else
  * 0 (as for pool literals, which are precomputed). */
@@ -468,6 +473,23 @@ export function nativeStringIndexField(text: string): number {
     value = value * 10 + digit;
   }
   return value < nativeStringIndexLimit ? value * 2 + 1 : 0;
+}
+/** Nonzero 20-bit UTF-16 code-unit hash of `text` (in [1, 0xfffff]),
+ * matching the native `string-hash` instruction across one-byte, two-byte
+ * and sliced representations. */
+export function nativeStringHash(text: string): number {
+  let raw = 0;
+  for (let i = 0; i < text.length; i++)
+    raw = (Math.imul(raw, 31) + text.charCodeAt(i)) >>> 0;
+  const folded = (raw ^ (raw >>> 20)) & nativeStringHashMask;
+  return folded === 0 ? 1 : folded;
+}
+/** The precomputed offset-12 field for a read-only pool literal: its odd
+ * array-index encoding when `text` is a canonical array index below
+ * nativeStringIndexLimit, else its even nonzero cached hash (`hash << 1`). */
+export function nativeStringLiteralField(text: string): number {
+  const indexField = nativeStringIndexField(text);
+  return indexField !== 0 ? indexField : nativeStringHash(text) * 2;
 }
 export const nativeStringDataOffset = 16;
 export const nativeStringMinimumDataBytes = 8;

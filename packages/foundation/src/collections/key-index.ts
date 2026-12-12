@@ -275,12 +275,15 @@ export function createKeyIndex<K, V>(
   };
 }
 
-/** Stable hash of JavaScript UTF-16 code units; equality still resolves collisions. */
+/** Stable 20-bit nonzero hash of JavaScript UTF-16 code units (in [1, 0xfffff]);
+ * native builds bind this to the cached `string-hash` IR instruction.
+ * Equality still resolves collisions. */
 export function hashString(value: string): number {
   let hash = 0;
   for (let i = 0; i < value.length; i++)
-    hash = (hash * 31 + value.charCodeAt(i)) >>> 0;
-  return hash;
+    hash = (Math.imul(hash, 31) + value.charCodeAt(i)) >>> 0;
+  const folded = (hash ^ (hash >>> 20)) & 0xfffff;
+  return folded === 0 ? 1 : folded;
 }
 
 /** String-keyed indexes keep hashing and its callback within the owning module. */

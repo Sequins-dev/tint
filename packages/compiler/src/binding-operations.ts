@@ -104,6 +104,7 @@ export function parseHostOperation(name: string): HostOperation | undefined {
     case "number-string-cache":
     case "string-index-cached":
     case "string-index-cache":
+    case "string-hash":
     case "string-flat":
     case "string-flatten-into":
       return name;

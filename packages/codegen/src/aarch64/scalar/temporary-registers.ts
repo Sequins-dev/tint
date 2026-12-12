@@ -47,6 +47,7 @@ function transparent(op: Instruction): boolean {
     // via the leaf helper) touch x9..x15 and d0/d1 only.
     op.kind === "string-length" ||
     op.kind === "string-code-unit" ||
+    op.kind === "string-hash" ||
     op.kind === "array-read" ||
     op.kind === "array-element" ||
     op.kind === "array-write" ||

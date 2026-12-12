@@ -4185,6 +4185,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         case "string-from-latin1":
         case "string-from-utf8":
         case "string-index-cached":
+        case "string-hash":
         case "gc-epoch":
         case "reference-hash":
         case "string-index-cache":

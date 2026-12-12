@@ -608,6 +608,7 @@ const instructions: Instruction[] = [
   { kind: "number-string-cache", value: 2, string: 3, ...span },
   { kind: "string-index-cached", id: 1, string: 2, ...span },
   { kind: "string-index-cache", string: 2, value: 3, ...span },
+  { kind: "string-hash", id: 1, string: 2, ...span },
   {
     kind: "string-split-cached",
     id: 1,
@@ -1123,6 +1124,7 @@ const instructionKinds: { readonly [K in Instruction["kind"]]: true } = {
   "number-string-cache": true,
   "string-index-cached": true,
   "string-index-cache": true,
+  "string-hash": true,
   "string-split-cached": true,
   "string-split-cache": true,
   "gc-epoch": true,

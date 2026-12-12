@@ -30,7 +30,8 @@ import {
   nativeHeaderFlagUnit,
   nativeStringDataOffset,
   nativeStringLengthOffset,
-  nativeStringIndexField,
+  nativeStringHashMask,
+  nativeStringLiteralField,
   nativeStringIndexFieldOffset,
   nativeStringMinimumDataBytes,
   nativeStringParentOffset,
@@ -1815,6 +1816,7 @@ export function emitModule(
           case "string-flat":
           case "string-length":
           case "string-index-cached":
+          case "string-hash":
           case "array-length":
           case "array-byte-length":
           case "reference-vector-is":
@@ -7744,6 +7746,125 @@ export function emitModule(
           emit({ op: "label", name: set });
           return;
         }
+        // Cached 20-bit UTF-16 code-unit string hash at offset 12:
+        // even nonzero `(hash << 1)` hits immediately; otherwise compute
+        // across one-byte / two-byte / sliced representations and lazily
+        // cache when the offset-12 field was 0 (preserving cached array
+        // indices and read-only pool literals). Uses rax/rcx/rdx/r8..r11 only.
+        case "string-hash": {
+          if (host === undefined) break;
+          const site = fnLabel + ":string-hash:" + String(op.id),
+            slow = site + ":slow",
+            flat = site + ":flat",
+            oneLoop = site + ":one",
+            twoByte = site + ":two",
+            twoLoop = site + ":two-loop",
+            fold = site + ":fold",
+            nonzero = site + ":nonzero",
+            done = site + ":done",
+            rcx = gpr(1),
+            ecx = word(1);
+          loadGpr(scratch, op.string);
+          emit({ op: "mov", dst: eax, src: indexField32(11) });
+          emit({ op: "test", dst: eax, src: eax });
+          branch(emit, "e", slow);
+          emit({ op: "test", dst: eax, src: imm(1) });
+          branch(emit, "ne", slow);
+          emit({ op: "shr", dst: eax, count: 1 });
+          emit({ op: "jmp", target: label(done) });
+          emit({ op: "label", name: slow });
+          emit({ op: "mov", dst: r9d, src: eax });
+          emit({ op: "mov", dst: edx, src: length32(11) });
+          emit({ op: "mov", dst: r8, src: mem(11, 0) });
+          emit({
+            op: "lea",
+            dst: r10,
+            src: mem(11, nativeStringDataOffset),
+          });
+          // Resolve sliced strings to parent + start + dataOffset.
+          emit({ op: "mov", dst: rcx, src: r8 });
+          emit({ op: "shr", dst: rcx, count: nativeHeaderFlagsShift + 1 });
+          emit({ op: "and", dst: rcx, src: imm(1) });
+          branch(emit, "e", flat);
+          emit({
+            op: "mov",
+            dst: rcx,
+            src: mem(11, nativeStringSlicedStartOffset),
+          });
+          emit({
+            op: "mov",
+            dst: r10,
+            src: mem(11, nativeStringParentOffset),
+          });
+          emit({
+            op: "lea",
+            dst: r10,
+            src: {
+              kind: "mem",
+              width: 64,
+              address: {
+                kind: "base",
+                base: 10,
+                index: 1,
+                scale: 1,
+                disp: nativeStringDataOffset,
+              },
+            },
+          });
+          emit({ op: "label", name: flat });
+          emit({ op: "xor", dst: eax, src: eax });
+          emit({ op: "test", dst: rdx, src: rdx });
+          branch(emit, "e", fold);
+          emit({ op: "mov", dst: rcx, src: r8 });
+          emit({ op: "shr", dst: rcx, count: nativeHeaderFlagsShift });
+          emit({ op: "and", dst: rcx, src: imm(1) });
+          branch(emit, "e", twoByte);
+          emit({ op: "label", name: oneLoop });
+          emit({
+            op: "movzx",
+            dst: ecx,
+            src: { ...mem(10, 0), width: 8 },
+          });
+          emit({ op: "mov", dst: r8d, src: eax });
+          emit({ op: "shl", dst: eax, count: 5 });
+          emit({ op: "sub", dst: eax, src: r8d });
+          emit({ op: "add", dst: eax, src: ecx });
+          emit({ op: "add", dst: r10, src: imm(1) });
+          emit({ op: "sub", dst: rdx, src: imm(1) });
+          branch(emit, "ne", oneLoop);
+          emit({ op: "jmp", target: label(fold) });
+          emit({ op: "label", name: twoByte });
+          emit({ op: "label", name: twoLoop });
+          emit({
+            op: "movzx",
+            dst: ecx,
+            src: { ...mem(10, 0), width: 16 },
+          });
+          emit({ op: "mov", dst: r8d, src: eax });
+          emit({ op: "shl", dst: eax, count: 5 });
+          emit({ op: "sub", dst: eax, src: r8d });
+          emit({ op: "add", dst: eax, src: ecx });
+          emit({ op: "add", dst: r10, src: imm(2) });
+          emit({ op: "sub", dst: rdx, src: imm(1) });
+          branch(emit, "ne", twoLoop);
+          emit({ op: "label", name: fold });
+          emit({ op: "mov", dst: ecx, src: eax });
+          emit({ op: "shr", dst: ecx, count: 20 });
+          emit({ op: "xor", dst: eax, src: ecx });
+          emit({ op: "and", dst: eax, src: imm(nativeStringHashMask) });
+          emit({ op: "test", dst: eax, src: eax });
+          branch(emit, "ne", nonzero);
+          emit({ op: "mov", dst: eax, src: imm(1) });
+          emit({ op: "label", name: nonzero });
+          emit({ op: "test", dst: r9d, src: r9d });
+          branch(emit, "ne", done);
+          emit({ op: "mov", dst: ecx, src: eax });
+          emit({ op: "add", dst: ecx, src: ecx });
+          emit({ op: "mov", dst: indexField32(11), src: ecx });
+          emit({ op: "label", name: done });
+          defineIntFromRax(op.id);
+          return;
+        }
         case "string-length": {
           if (host === undefined) break;
           const strReg = gprRegOf.get(op.string);
@@ -11754,19 +11875,18 @@ export function emitModule(
           ).ok
         )
           throw "x86-64 literal length invariant";
-        // Pool literals are read-only: their index field is precomputed.
-        const indexField = nativeStringIndexField(item.value);
+        // Pool literals are read-only: their index/hash field is precomputed.
+        const literalField = nativeStringLiteralField(item.value);
         if (
-          indexField !== 0 &&
           !writeUnsigned(
             target,
             start + nativeStringIndexFieldOffset,
             4,
-            indexField,
+            literalField,
             "little",
           ).ok
         )
-          throw "x86-64 literal index field invariant";
+          throw "x86-64 literal index/hash field invariant";
         for (let i = 0; i < item.value.length; i++)
           if (
             !writeUnsigned(

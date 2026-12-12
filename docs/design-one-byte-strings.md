@@ -34,8 +34,14 @@ the storage.
   can narrow and so must scan: slices of two-byte strings, and strings built
   from computed code units. Consumers branch once on the kind flag.
 - **Hashes stay defined on code units**, so equal strings hash equally
-  whatever their kind. A cached hash word is a separate, later decision,
-  coordinated with PR #12.
+  whatever their kind. The high 32-bit word at offset 12
+  (`nativeStringIndexFieldOffset`) caches either an array index (odd:
+  `(index << 1) | 1`, below `2^21`) or a 20-bit nonzero code-unit hash
+  (even nonzero: `hash << 1`, in `[2, 0x1ffffe]`, also below `2^21` so the
+  combined 64-bit length+field word remains an exact IEEE-754 integer).
+  Read-only pool literals carry the field precomputed at image build time;
+  heap strings cache lazily with an idempotent relaxed 32-bit store only
+  when the field is 0.
 - **No indirect strings in the first slices.** Ropes and sliced strings are
   separate representations (marker 8 and above), considered after the flat
   kinds land; see [Indirect strings](#indirect-strings).
@@ -226,9 +232,15 @@ With the canonical invariant:
   - a two-byte needle in a one-byte haystack can never match;
   - a one-byte needle in a two-byte haystack uses a widening compare;
   - the same kind uses a first-unit scan, then a compare.
-- **Hash**: code-unit values only. Equal strings have equal kinds, so a
-  native hash may load bytes or halfwords as long as it mixes the same
-  unit values.
+- **Hash**: code-unit values only (`string-hash`, bound to
+  `foundation/collections/key-index.ts` `hashString`). The fast path reads
+  offset 12 (`nativeStringIndexFieldOffset`) and returns `word >>> 1` when
+  even and nonzero; on a miss (0 or odd array-index field) it computes the
+  32-bit `* 31` polynomial code-unit hash over one-byte, two-byte, or
+  sliced storage, folds to 20 nonzero bits `((raw ^ (raw >>> 20)) &
+  0xfffff) || 1`, and lazily stores `hash << 1` with a relaxed 32-bit
+  store only when the field was 0. Pool literals carry their array index
+  or hash precomputed at image build time.
 
 ## Flattening and indirect strings {#indirect-strings}
 
@@ -406,7 +418,7 @@ and compare work for Latin-1 text, but the large gaps are algorithmic:
 | `codeUnits` (~3.4x)                                | `charCodeAt` on a double index converts and calls a helper                                                | Integer index with an inline kind test; hoist the kind test out of loops                                      |
 | `concat`, `equality`, `create` (2–2.6x)            | Flat copies, helper calls, allocation                                                                     | One-byte halves the bytes; inline compares; builders or ropes                                                 |
 | `upperCase` (~1700x), `json` (~28x), general suite | General-runtime per-character work                                                                        | Latin-1 case-mapping fast path; JSON quoting scans; general-runtime call costs belong to PR #12               |
-| `mapKeys` (~1.3x)                                  | `hashString` in TypeScript per lookup                                                                     | A native code-unit hash helper; a cached hash coordinated with PR #12                                         |
+| `mapKeys` (~1.3x)                                  | `hashString` in TypeScript per lookup                                                                     | Implemented: `string-hash` native intrinsic with offset-12 cached hash (`hash << 1`)                          |
 
 ## Memory
 
@@ -512,7 +524,10 @@ Each slice must include:
    past a string's length are never read). Open: ropes, if the builder
    does not reach parity; two-byte parts (inline two-byte writes cost the
    one-byte kernels more than they saved).
-6. **Hashing:** a native code-unit hash, and a cached hash with PR #12.
+6. **Hashing (done on AArch64 and x86-64):** native `string-hash`
+   intrinsic bound to `hashString` with lazy even-nonzero offset-12 caching
+   (`hash << 1`, `< 2^21`) and compile-time precomputation on read-only
+   pool literals.
 7. **Workers:** the one-byte wire encoding in PR #15's codec.
 8. **SIMD:** NEON and SSE2 instructions where scalar loops still trail Node.
 

@@ -191,6 +191,7 @@ function inferOpType(
     case "gc-epoch":
     case "reference-hash":
     case "string-index-cached":
+    case "string-hash":
     case "reference-vector-length":
     case "shape-dispatch":
     case "element-count":
@@ -347,6 +348,7 @@ export function x64PreservesXmm(
     case "string-code-unit":
     case "string-index-cache":
     case "string-index-cached":
+    case "string-hash":
     case "string-flat":
     case "array-length":
     case "array-byte-length":

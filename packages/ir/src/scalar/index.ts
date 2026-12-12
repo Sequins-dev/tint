@@ -1980,6 +1980,7 @@ export function verify(
               equal(use(op.string), "string");
               break;
             case "string-index-cached":
+            case "string-hash":
               equal(use(op.string), "string");
               define(op.id, "number");
               break;

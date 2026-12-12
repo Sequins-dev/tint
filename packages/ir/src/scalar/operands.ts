@@ -262,6 +262,7 @@ export function visitInstructionOperands(
       visit(op.string);
       return;
     case "string-index-cached":
+    case "string-hash":
       visit(op.string);
       return;
     case "string-index-cache":

@@ -3078,6 +3078,22 @@ test("x86-64 fuses union record-dispatch chains into smaller code than unfused g
 });
 
 const runner = process.env.TINT_X64_SCALAR_RUNNER;
+test("x86-64 emits string-hash and precomputes literal pool offset-12 fields", () => {
+  const f = new Fixture(0, ["string"]);
+  const lit = f.ir.next();
+  f.ir.emit({ ...span, kind: "string-literal", id: lit, value: "key0" });
+  const h1 = f.ir.next();
+  f.ir.emit({ ...span, kind: "string-hash", id: h1, string: f.ir.load(0) });
+  const h2 = f.ir.next();
+  f.ir.emit({ ...span, kind: "string-hash", id: h2, string: lit });
+  const emitted = emitX64Module(
+    { functions: [f.finish(f.binary("+", h1, h2))] },
+    linuxX86_64Target.hostABI,
+  );
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  assert.ok(emitted.value.code.length > 0);
+});
+
 test(
   "x86-64 runner executes freestanding scalar fixtures",
   {

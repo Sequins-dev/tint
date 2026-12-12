@@ -1,6 +1,7 @@
 import type { Instruction } from "../isa.ts";
 import {
   nativeStringLengthOffset,
+  nativeStringIndexFieldOffset,
   nativeStringDataOffset,
   nativeStringTwoByteHeader,
   nativeStringSlicedStartOffset,
@@ -28,6 +29,7 @@ export type StringHelper =
   | "string-ascii-upper"
   | "string-ascii-lower"
   | "string-utf8-length"
+  | "string-hash"
   | "string-write-utf8"
   | "bytes-utf8-measure"
   | "bytes-utf8-decode";
@@ -2408,7 +2410,7 @@ export function stringHelper(kind: StringHelper): readonly Instruction[] {
     branch("two-pad");
     label("done");
     emit({ op: "ret", rn: 30 });
-  } else {
+  } else if (kind === "string-code-unit") {
     // x9 object, d0 numeric index -> d0 Number using charCodeAt's integer
     // conversion. Clobbers x9-x12, d0/d1 and flags. Flat allocation bounds
     // keep valid indices < 2^31.
@@ -2465,6 +2467,169 @@ export function stringHelper(kind: StringHelper): readonly Instruction[] {
     label("invalid");
     emit({ op: "movz", width: 64, rd: 10, immediate: 0x7ff8, shift: 48 });
     emit({ op: "fmov-d-x", rd: 0, rn: 10 });
+    emit({ op: "ret", rn: 30 });
+  } else if (kind === "string-hash") {
+    // Slow path for `string-hash`: x9 = string pointer, w10 = offset-12 field
+    // (0 for uncached writable string, or odd for a cached array index).
+    // Returns the nonzero 20-bit UTF-16 code-unit hash in x10 (in [1, 0xfffff])
+    // and lazily caches `(hash << 1)` at offset 12 only when the field was 0.
+    // Clobbers x9..x15 and flags only (no floats, no x4..x8, no callee-saved).
+    emit({ op: "orr-reg", width: 32, rd: 14, rn: "zr", rm: 10 });
+    emit({ op: "ldr", width: 64, rt: 11, rn: 9, offset: 0 });
+    emit({
+      op: "ldr",
+      width: 32,
+      rt: 12,
+      rn: 9,
+      offset: nativeStringLengthOffset,
+    });
+    emit({
+      op: "add-imm",
+      width: 64,
+      rd: 13,
+      rn: 9,
+      immediate: nativeStringDataOffset,
+      shift: 0,
+      setFlags: false,
+    });
+    sliceData("hash", 9, 11, 13, 15);
+    emit({ op: "movz", width: 64, rd: 10, immediate: 0, shift: 0 });
+    asm.zeroBranch("fold", 12, false);
+    testTwoByte(11);
+    branch("two-byte", "eq");
+    label("one-byte-loop");
+    emit({ op: "ldrb", rt: 15, rn: 13, offset: 0 });
+    emit({
+      op: "add-reg",
+      width: 32,
+      rd: 11,
+      rn: "zr",
+      rm: 10,
+      shift: "lsl",
+      amount: 5,
+      setFlags: false,
+    });
+    emit({
+      op: "sub-reg",
+      width: 32,
+      rd: 10,
+      rn: 11,
+      rm: 10,
+      shift: "lsl",
+      amount: 0,
+      setFlags: false,
+    });
+    emit({
+      op: "add-reg",
+      width: 32,
+      rd: 10,
+      rn: 10,
+      rm: 15,
+      shift: "lsl",
+      amount: 0,
+      setFlags: false,
+    });
+    emit({
+      op: "add-imm",
+      width: 64,
+      rd: 13,
+      rn: 13,
+      immediate: 1,
+      shift: 0,
+      setFlags: false,
+    });
+    emit({
+      op: "sub-imm",
+      width: 64,
+      rd: 12,
+      rn: 12,
+      immediate: 1,
+      shift: 0,
+      setFlags: true,
+    });
+    branch("one-byte-loop", "ne");
+    branch("fold");
+    label("two-byte");
+    label("two-byte-loop");
+    emit({ op: "ldrh", rt: 15, rn: 13, offset: 0 });
+    emit({
+      op: "add-reg",
+      width: 32,
+      rd: 11,
+      rn: "zr",
+      rm: 10,
+      shift: "lsl",
+      amount: 5,
+      setFlags: false,
+    });
+    emit({
+      op: "sub-reg",
+      width: 32,
+      rd: 10,
+      rn: 11,
+      rm: 10,
+      shift: "lsl",
+      amount: 0,
+      setFlags: false,
+    });
+    emit({
+      op: "add-reg",
+      width: 32,
+      rd: 10,
+      rn: 10,
+      rm: 15,
+      shift: "lsl",
+      amount: 0,
+      setFlags: false,
+    });
+    emit({
+      op: "add-imm",
+      width: 64,
+      rd: 13,
+      rn: 13,
+      immediate: 2,
+      shift: 0,
+      setFlags: false,
+    });
+    emit({
+      op: "sub-imm",
+      width: 64,
+      rd: 12,
+      rn: 12,
+      immediate: 1,
+      shift: 0,
+      setFlags: true,
+    });
+    branch("two-byte-loop", "ne");
+    label("fold");
+    // Fold 32-bit raw hash into 20 nonzero bits: ((raw ^ (raw >>> 20)) & 0xfffff) || 1.
+    emit({ op: "ubfm", width: 32, rd: 11, rn: 10, immr: 20, imms: 31 });
+    emit({ op: "eor-reg", width: 32, rd: 10, rn: 10, rm: 11 });
+    emit({ op: "ubfm", width: 32, rd: 10, rn: 10, immr: 0, imms: 19 });
+    asm.zeroBranch("nonzero", 10, true);
+    emit({ op: "movz", width: 64, rd: 10, immediate: 1, shift: 0 });
+    label("nonzero");
+    // Store `(hash << 1)` only if the original offset-12 field was 0
+    // (preserves cached array indices and never writes read-only pool literals).
+    asm.zeroBranch("skip-store", 14, true);
+    emit({
+      op: "add-reg",
+      width: 32,
+      rd: 11,
+      rn: 10,
+      rm: 10,
+      shift: "lsl",
+      amount: 0,
+      setFlags: false,
+    });
+    emit({
+      op: "str",
+      width: 32,
+      rt: 11,
+      rn: 9,
+      offset: nativeStringIndexFieldOffset,
+    });
+    label("skip-store");
     emit({ op: "ret", rn: 30 });
   }
   return asm.finish();
