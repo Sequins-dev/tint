@@ -2,6 +2,7 @@
 // handle so opaque contexts and their deleters always use the same library.
 import { TARGET_AAPCS64 } from "tint:c/dl";
 import {
+  bytesAt,
   closeLibrary,
   cStringAt,
   findSymbol,
@@ -129,6 +130,101 @@ export interface OpenSSL {
   readonly pemReadBioX509: ForeignFunction;
   readonly x509GetPubkey: ForeignFunction;
   readonly x509Free: ForeignFunction;
+  // BIO memory I/O
+  readonly bioSMem: ForeignFunction;
+  readonly bioNew: ForeignFunction;
+  readonly bioNewMemBuf: ForeignFunction;
+  readonly bioWrite: ForeignFunction;
+  readonly bioFree: ForeignFunction;
+  // PEM / DER key I/O
+  readonly pemReadBioPrivateKey: ForeignFunction;
+  readonly pemReadBioPubkey: ForeignFunction;
+  readonly pemWriteBioPubkey: ForeignFunction;
+  readonly pemWriteBioPkcs8PrivateKey: ForeignFunction;
+  readonly pemWriteBioPrivateKeyTraditional: ForeignFunction;
+  readonly pemWriteBioRSAPublicKey: ForeignFunction;
+  readonly d2iPubkeyBio: ForeignFunction;
+  readonly i2dPubkeyBio: ForeignFunction;
+  readonly d2iPrivateKeyBio: ForeignFunction;
+  readonly d2iPkcs8PrivateKeyBio: ForeignFunction;
+  readonly i2dPkcs8PrivateKeyBio: ForeignFunction;
+  readonly i2dPrivateKeyBio: ForeignFunction;
+  readonly d2iRSAPublicKeyBio: ForeignFunction;
+  readonly i2dRSAPublicKeyBio: ForeignFunction;
+  // EVP_PKEY inspection, equality & lifecycle
+  readonly pkeyFree: ForeignFunction;
+  readonly pkeyGetBaseId: ForeignFunction;
+  readonly pkeyGetBits: ForeignFunction;
+  readonly pkeyGetSize: ForeignFunction;
+  readonly pkeyEq: ForeignFunction;
+  readonly pkeyGetBnParam: ForeignFunction;
+  readonly pkeyGetUtf8StringParam: ForeignFunction;
+  readonly pkeyGetIntParam: ForeignFunction;
+  readonly pkeyGetRawPublicKey: ForeignFunction;
+  readonly pkeyGetRawPrivateKey: ForeignFunction;
+  readonly pkeyNewRawPublicKey: ForeignFunction;
+  readonly pkeyNewRawPrivateKey: ForeignFunction;
+  readonly pkeyGet1RSA: ForeignFunction;
+  readonly pkeySet1ECKey: ForeignFunction;
+  // BIGNUM
+  readonly bnFree: ForeignFunction;
+  readonly bnBn2bin: ForeignFunction;
+  readonly bnBn2binpad: ForeignFunction;
+  readonly bnNumBits: ForeignFunction;
+  readonly bnBin2bn: ForeignFunction;
+  // EVP_PKEY_CTX keygen / sign / verify / encrypt / decrypt / derive
+  readonly pkeyCtxNewId: ForeignFunction;
+  readonly pkeyCtxNewFromName: ForeignFunction;
+  readonly pkeyCtxNew: ForeignFunction;
+  readonly pkeyCtxFree: ForeignFunction;
+  readonly pkeyKeygenInit: ForeignFunction;
+  readonly pkeyKeygen: ForeignFunction;
+  readonly pkeyCtxCtrlStr: ForeignFunction;
+  readonly mdCtxNew: ForeignFunction;
+  readonly mdCtxFree: ForeignFunction;
+  readonly digestFinalEx: ForeignFunction;
+  readonly digestSignInit: ForeignFunction;
+  readonly digestSign: ForeignFunction;
+  readonly digestVerifyInit: ForeignFunction;
+  readonly digestVerify: ForeignFunction;
+  readonly pkeySignInit: ForeignFunction;
+  readonly pkeySign: ForeignFunction;
+  readonly pkeyVerifyInit: ForeignFunction;
+  readonly pkeyVerify: ForeignFunction;
+  readonly pkeyEncryptInit: ForeignFunction;
+  readonly pkeyEncrypt: ForeignFunction;
+  readonly pkeyDecryptInit: ForeignFunction;
+  readonly pkeyDecrypt: ForeignFunction;
+  readonly pkeyDeriveInit: ForeignFunction;
+  readonly pkeyDeriveSetPeer: ForeignFunction;
+  readonly pkeyDerive: ForeignFunction;
+  // EC / ECDH / RSA construction
+  readonly objTxt2nid: ForeignFunction;
+  readonly ecGroupNewByCurveName: ForeignFunction;
+  readonly ecGroupFree: ForeignFunction;
+  readonly ecGroupOrderBits: ForeignFunction;
+  readonly ecGroupGetDegree: ForeignFunction;
+  readonly ecPointNew: ForeignFunction;
+  readonly ecPointFree: ForeignFunction;
+  readonly ecPointOct2point: ForeignFunction;
+  readonly ecPointPoint2oct: ForeignFunction;
+  readonly ecPointMul: ForeignFunction;
+  readonly ecPointSetAffineCoordinates: ForeignFunction;
+  readonly ecKeyNewByCurveName: ForeignFunction;
+  readonly ecKeyFree: ForeignFunction;
+  readonly ecKeyGenerateKey: ForeignFunction;
+  readonly ecKeySetPrivateKey: ForeignFunction;
+  readonly ecKeySetPublicKey: ForeignFunction;
+  readonly ecKeyGet0PrivateKey: ForeignFunction;
+  readonly ecKeyGet0PublicKey: ForeignFunction;
+  readonly ecKeyGet0Group: ForeignFunction;
+  readonly ecKeySetAsn1Flag: ForeignFunction;
+  readonly ecdhComputeKey: ForeignFunction;
+  readonly rsaNew: ForeignFunction;
+  readonly rsaSet0Key: ForeignFunction;
+  readonly rsaSet0Factors: ForeignFunction;
+  readonly rsaSet0CrtParams: ForeignFunction;
+  readonly evpGetCipherByName: ForeignFunction;
 }
 
 export interface OpenSSLErrorInfo {
@@ -293,6 +389,355 @@ function loadLibrary(path: string): OpenSSL {
       ]),
       x509GetPubkey: bind(library, "X509_get_pubkey", pointer, [pointer]),
       x509Free: bind(library, "X509_free", voidType, [pointer]),
+      bioSMem: bind(library, "BIO_s_mem", pointer, []),
+      bioNew: bind(library, "BIO_new", pointer, [pointer]),
+      bioNewMemBuf: bind(library, "BIO_new_mem_buf", pointer, [
+        pointer,
+        integer,
+      ]),
+      bioWrite: bind(library, "BIO_write", integer, [
+        pointer,
+        pointer,
+        integer,
+      ]),
+      bioFree: bind(library, "BIO_free", integer, [pointer]),
+      pemReadBioPrivateKey: bind(library, "PEM_read_bio_PrivateKey", pointer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      pemReadBioPubkey: bind(library, "PEM_read_bio_PUBKEY", pointer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      pemWriteBioPubkey: bind(library, "PEM_write_bio_PUBKEY", integer, [
+        pointer,
+        pointer,
+      ]),
+      pemWriteBioPkcs8PrivateKey: bind(
+        library,
+        "PEM_write_bio_PKCS8PrivateKey",
+        integer,
+        [pointer, pointer, pointer, pointer, integer, pointer, pointer],
+      ),
+      pemWriteBioPrivateKeyTraditional: bind(
+        library,
+        "PEM_write_bio_PrivateKey_traditional",
+        integer,
+        [pointer, pointer, pointer, pointer, integer, pointer, pointer],
+      ),
+      pemWriteBioRSAPublicKey: bind(
+        library,
+        "PEM_write_bio_RSAPublicKey",
+        integer,
+        [pointer, pointer],
+      ),
+      d2iPubkeyBio: bind(library, "d2i_PUBKEY_bio", pointer, [
+        pointer,
+        pointer,
+      ]),
+      i2dPubkeyBio: bind(library, "i2d_PUBKEY_bio", integer, [
+        pointer,
+        pointer,
+      ]),
+      d2iPrivateKeyBio: bind(library, "d2i_PrivateKey_bio", pointer, [
+        pointer,
+        pointer,
+      ]),
+      d2iPkcs8PrivateKeyBio: bind(library, "d2i_PKCS8PrivateKey_bio", pointer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      i2dPkcs8PrivateKeyBio: bind(library, "i2d_PKCS8PrivateKey_bio", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        integer,
+        pointer,
+        pointer,
+      ]),
+      i2dPrivateKeyBio: bind(library, "i2d_PrivateKey_bio", integer, [
+        pointer,
+        pointer,
+      ]),
+      d2iRSAPublicKeyBio: bind(library, "d2i_RSAPublicKey_bio", pointer, [
+        pointer,
+        pointer,
+      ]),
+      i2dRSAPublicKeyBio: bind(library, "i2d_RSAPublicKey_bio", integer, [
+        pointer,
+        pointer,
+      ]),
+      pkeyFree: bind(library, "EVP_PKEY_free", voidType, [pointer]),
+      pkeyGetBaseId: bind(library, "EVP_PKEY_get_base_id", integer, [pointer]),
+      pkeyGetBits: bind(library, "EVP_PKEY_get_bits", integer, [pointer]),
+      pkeyGetSize: bind(library, "EVP_PKEY_get_size", integer, [pointer]),
+      pkeyEq: bind(library, "EVP_PKEY_eq", integer, [pointer, pointer]),
+      pkeyGetBnParam: bind(library, "EVP_PKEY_get_bn_param", integer, [
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      pkeyGetUtf8StringParam: bind(
+        library,
+        "EVP_PKEY_get_utf8_string_param",
+        integer,
+        [pointer, pointer, pointer, usizeType, pointer],
+      ),
+      pkeyGetIntParam: bind(library, "EVP_PKEY_get_int_param", integer, [
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      pkeyGetRawPublicKey: bind(
+        library,
+        "EVP_PKEY_get_raw_public_key",
+        integer,
+        [pointer, pointer, pointer],
+      ),
+      pkeyGetRawPrivateKey: bind(
+        library,
+        "EVP_PKEY_get_raw_private_key",
+        integer,
+        [pointer, pointer, pointer],
+      ),
+      pkeyNewRawPublicKey: bind(
+        library,
+        "EVP_PKEY_new_raw_public_key",
+        pointer,
+        [integer, pointer, pointer, usizeType],
+      ),
+      pkeyNewRawPrivateKey: bind(
+        library,
+        "EVP_PKEY_new_raw_private_key",
+        pointer,
+        [integer, pointer, pointer, usizeType],
+      ),
+      pkeyGet1RSA: bind(library, "EVP_PKEY_get1_RSA", pointer, [pointer]),
+      pkeySet1ECKey: bind(library, "EVP_PKEY_set1_EC_KEY", integer, [
+        pointer,
+        pointer,
+      ]),
+      bnFree: bind(library, "BN_free", voidType, [pointer]),
+      bnBn2bin: bind(library, "BN_bn2bin", integer, [pointer, pointer]),
+      bnBn2binpad: bind(library, "BN_bn2binpad", integer, [
+        pointer,
+        pointer,
+        integer,
+      ]),
+      bnNumBits: bind(library, "BN_num_bits", integer, [pointer]),
+      bnBin2bn: bind(library, "BN_bin2bn", pointer, [
+        pointer,
+        integer,
+        pointer,
+      ]),
+      pkeyCtxNewId: bind(library, "EVP_PKEY_CTX_new_id", pointer, [
+        integer,
+        pointer,
+      ]),
+      pkeyCtxNewFromName: bind(library, "EVP_PKEY_CTX_new_from_name", pointer, [
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      pkeyCtxNew: bind(library, "EVP_PKEY_CTX_new", pointer, [
+        pointer,
+        pointer,
+      ]),
+      pkeyCtxFree: bind(library, "EVP_PKEY_CTX_free", voidType, [pointer]),
+      pkeyKeygenInit: bind(library, "EVP_PKEY_keygen_init", integer, [pointer]),
+      pkeyKeygen: bind(library, "EVP_PKEY_keygen", integer, [pointer, pointer]),
+      pkeyCtxCtrlStr: bind(library, "EVP_PKEY_CTX_ctrl_str", integer, [
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      mdCtxNew: bind(library, "EVP_MD_CTX_new", pointer, []),
+      mdCtxFree: bind(library, "EVP_MD_CTX_free", voidType, [pointer]),
+      digestFinalEx: bind(library, "EVP_DigestFinal_ex", integer, [
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      digestSignInit: bind(library, "EVP_DigestSignInit", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      digestSign: bind(library, "EVP_DigestSign", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        usizeType,
+      ]),
+      digestVerifyInit: bind(library, "EVP_DigestVerifyInit", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      digestVerify: bind(library, "EVP_DigestVerify", integer, [
+        pointer,
+        pointer,
+        usizeType,
+        pointer,
+        usizeType,
+      ]),
+      pkeySignInit: bind(library, "EVP_PKEY_sign_init", integer, [pointer]),
+      pkeySign: bind(library, "EVP_PKEY_sign", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        usizeType,
+      ]),
+      pkeyVerifyInit: bind(library, "EVP_PKEY_verify_init", integer, [pointer]),
+      pkeyVerify: bind(library, "EVP_PKEY_verify", integer, [
+        pointer,
+        pointer,
+        usizeType,
+        pointer,
+        usizeType,
+      ]),
+      pkeyEncryptInit: bind(library, "EVP_PKEY_encrypt_init", integer, [
+        pointer,
+      ]),
+      pkeyEncrypt: bind(library, "EVP_PKEY_encrypt", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        usizeType,
+      ]),
+      pkeyDecryptInit: bind(library, "EVP_PKEY_decrypt_init", integer, [
+        pointer,
+      ]),
+      pkeyDecrypt: bind(library, "EVP_PKEY_decrypt", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        usizeType,
+      ]),
+      pkeyDeriveInit: bind(library, "EVP_PKEY_derive_init", integer, [pointer]),
+      pkeyDeriveSetPeer: bind(library, "EVP_PKEY_derive_set_peer", integer, [
+        pointer,
+        pointer,
+      ]),
+      pkeyDerive: bind(library, "EVP_PKEY_derive", integer, [
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      objTxt2nid: bind(library, "OBJ_txt2nid", integer, [pointer]),
+      ecGroupNewByCurveName: bind(
+        library,
+        "EC_GROUP_new_by_curve_name",
+        pointer,
+        [integer],
+      ),
+      ecGroupFree: bind(library, "EC_GROUP_free", voidType, [pointer]),
+      ecGroupOrderBits: bind(library, "EC_GROUP_order_bits", integer, [
+        pointer,
+      ]),
+      ecGroupGetDegree: bind(library, "EC_GROUP_get_degree", integer, [
+        pointer,
+      ]),
+      ecPointNew: bind(library, "EC_POINT_new", pointer, [pointer]),
+      ecPointFree: bind(library, "EC_POINT_free", voidType, [pointer]),
+      ecPointOct2point: bind(library, "EC_POINT_oct2point", integer, [
+        pointer,
+        pointer,
+        pointer,
+        usizeType,
+        pointer,
+      ]),
+      ecPointPoint2oct: bind(library, "EC_POINT_point2oct", usizeType, [
+        pointer,
+        pointer,
+        integer,
+        pointer,
+        usizeType,
+        pointer,
+      ]),
+      ecPointMul: bind(library, "EC_POINT_mul", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      ecPointSetAffineCoordinates: bind(
+        library,
+        "EC_POINT_set_affine_coordinates",
+        integer,
+        [pointer, pointer, pointer, pointer, pointer],
+      ),
+      ecKeyNewByCurveName: bind(library, "EC_KEY_new_by_curve_name", pointer, [
+        integer,
+      ]),
+      ecKeyFree: bind(library, "EC_KEY_free", voidType, [pointer]),
+      ecKeyGenerateKey: bind(library, "EC_KEY_generate_key", integer, [
+        pointer,
+      ]),
+      ecKeySetPrivateKey: bind(library, "EC_KEY_set_private_key", integer, [
+        pointer,
+        pointer,
+      ]),
+      ecKeySetPublicKey: bind(library, "EC_KEY_set_public_key", integer, [
+        pointer,
+        pointer,
+      ]),
+      ecKeyGet0PrivateKey: bind(library, "EC_KEY_get0_private_key", pointer, [
+        pointer,
+      ]),
+      ecKeyGet0PublicKey: bind(library, "EC_KEY_get0_public_key", pointer, [
+        pointer,
+      ]),
+      ecKeyGet0Group: bind(library, "EC_KEY_get0_group", pointer, [pointer]),
+      ecKeySetAsn1Flag: bind(library, "EC_KEY_set_asn1_flag", voidType, [
+        pointer,
+        integer,
+      ]),
+      ecdhComputeKey: bind(library, "ECDH_compute_key", integer, [
+        pointer,
+        usizeType,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      rsaNew: bind(library, "RSA_new", pointer, []),
+      rsaSet0Key: bind(library, "RSA_set0_key", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      rsaSet0Factors: bind(library, "RSA_set0_factors", integer, [
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      rsaSet0CrtParams: bind(library, "RSA_set0_crt_params", integer, [
+        pointer,
+        pointer,
+        pointer,
+        pointer,
+      ]),
+      evpGetCipherByName: bind(library, "EVP_get_cipherbyname", pointer, [
+        pointer,
+      ]),
     };
     invoke(contextNew);
     const context = resultNumber(contextNew);
@@ -776,4 +1221,2045 @@ export function readPublicKeyFallback(ffi: OpenSSL, bio: number): number {
     if (pubkey !== 0) return pubkey;
   }
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// OpenSSL 3 EVP key, signing, encryption, and ECDH helpers
+// ---------------------------------------------------------------------------
+
+export const EVP_PKEY_RSA = 6;
+export const EVP_PKEY_RSA_PSS = 912;
+export const EVP_PKEY_DSA = 116;
+export const EVP_PKEY_EC = 408;
+export const EVP_PKEY_ED25519 = 1087;
+export const EVP_PKEY_ED448 = 1088;
+export const EVP_PKEY_X25519 = 1034;
+export const EVP_PKEY_X448 = 1035;
+export const EVP_PKEY_DH = 28;
+
+const emptyCStr = new Uint8Array([0]);
+
+function readPtr64(buf: Uint8Array, offset: number = 0): number {
+  const lo =
+    (buf[offset] ?? 0) +
+    (buf[offset + 1] ?? 0) * 256 +
+    (buf[offset + 2] ?? 0) * 65536 +
+    (buf[offset + 3] ?? 0) * 16777216;
+  const hi =
+    (buf[offset + 4] ?? 0) +
+    (buf[offset + 5] ?? 0) * 256 +
+    (buf[offset + 6] ?? 0) * 65536 +
+    (buf[offset + 7] ?? 0) * 16777216;
+  return lo + hi * 4294967296;
+}
+
+function writeUsize64(
+  buf: Uint8Array,
+  value: number,
+  offset: number = 0,
+): void {
+  const lo = value >>> 0;
+  const hi = Math.floor(value / 4294967296) >>> 0;
+  buf[offset] = lo & 255;
+  buf[offset + 1] = (lo >>> 8) & 255;
+  buf[offset + 2] = (lo >>> 16) & 255;
+  buf[offset + 3] = (lo >>> 24) & 255;
+  buf[offset + 4] = hi & 255;
+  buf[offset + 5] = (hi >>> 8) & 255;
+  buf[offset + 6] = (hi >>> 16) & 255;
+  buf[offset + 7] = (hi >>> 24) & 255;
+}
+
+function readI32(buf: Uint8Array, offset: number = 0): number {
+  const u =
+    (buf[offset] ?? 0) |
+    ((buf[offset + 1] ?? 0) << 8) |
+    ((buf[offset + 2] ?? 0) << 16) |
+    ((buf[offset + 3] ?? 0) << 24);
+  return u | 0;
+}
+
+function cstr(value: string): Uint8Array {
+  return encodeUTF8(value + "\0");
+}
+
+function passphraseCStr(passphrase: Uint8Array | undefined): Uint8Array {
+  if (passphrase === undefined || passphrase.length === 0) return emptyCStr;
+  const out = new Uint8Array(passphrase.length + 1);
+  out.set(passphrase, 0);
+  out[passphrase.length] = 0;
+  return out;
+}
+
+function enterDefaultLibCtx(ffi: OpenSSL): number {
+  setNumber(ffi.setThreadContext, 0, ffi.libraryContext);
+  invoke(ffi.setThreadContext);
+  return resultNumber(ffi.setThreadContext);
+}
+
+function leaveDefaultLibCtx(ffi: OpenSSL, previous: number): void {
+  setNumber(ffi.setThreadContext, 0, previous);
+  invoke(ffi.setThreadContext);
+}
+
+export function createMemBio(ffi: OpenSSL): number {
+  invoke(ffi.bioSMem);
+  const method = resultNumber(ffi.bioSMem);
+  if (method === 0) return 0;
+  setNumber(ffi.bioNew, 0, method);
+  invoke(ffi.bioNew);
+  return resultNumber(ffi.bioNew);
+}
+
+export function createReadBio(ffi: OpenSSL, data: Uint8Array): number {
+  const bio = createMemBio(ffi);
+  if (bio === 0) return 0;
+  if (data.length > 0) {
+    setNumber(ffi.bioWrite, 0, bio);
+    setBytes(ffi.bioWrite, 1, data);
+    setNumber(ffi.bioWrite, 2, data.length);
+    try {
+      invoke(ffi.bioWrite);
+      if (resultNumber(ffi.bioWrite) <= 0) {
+        freeBio(ffi, bio);
+        return 0;
+      }
+    } finally {
+      setNumber(ffi.bioWrite, 1, 0);
+    }
+  }
+  return bio;
+}
+
+export function freeBio(ffi: OpenSSL, bio: number): void {
+  if (bio === 0) return;
+  setNumber(ffi.bioFree, 0, bio);
+  invoke(ffi.bioFree);
+}
+
+export function readBioBytes(ffi: OpenSSL, bio: number): Uint8Array {
+  const ptrOut = new Uint8Array(8);
+  setNumber(ffi.bioCtrl, 0, bio);
+  setNumber(ffi.bioCtrl, 1, 3); // BIO_CTRL_INFO (BIO_get_mem_data)
+  setNumber(ffi.bioCtrl, 2, 0);
+  setBytes(ffi.bioCtrl, 3, ptrOut);
+  try {
+    invoke(ffi.bioCtrl);
+    const len = resultNumber(ffi.bioCtrl);
+    if (len <= 0) return new Uint8Array(0);
+    const dataPtr = readPtr64(ptrOut, 0);
+    if (dataPtr === 0) return new Uint8Array(0);
+    const view = bytesAt(dataPtr, len);
+    const copy = new Uint8Array(len);
+    copy.set(view);
+    return copy;
+  } finally {
+    setNumber(ffi.bioCtrl, 3, 0);
+  }
+}
+
+export function normalizeCurveName(curve: string): string {
+  switch (curve) {
+    case "P-256":
+      return "prime256v1";
+    case "P-384":
+      return "secp384r1";
+    case "P-521":
+      return "secp521r1";
+    default:
+      return curve;
+  }
+}
+
+export function curveToJwkCrv(opensslName: string): string {
+  switch (opensslName) {
+    case "prime256v1":
+    case "P-256":
+      return "P-256";
+    case "secp384r1":
+    case "P-384":
+      return "P-384";
+    case "secp521r1":
+    case "P-521":
+      return "P-521";
+    case "secp256k1":
+      return "secp256k1";
+    default:
+      return opensslName;
+  }
+}
+
+export function ecCurveCoordSize(opensslName: string): number {
+  switch (opensslName) {
+    case "prime256v1":
+    case "P-256":
+    case "secp256k1":
+      return 32;
+    case "secp384r1":
+    case "P-384":
+      return 48;
+    case "secp521r1":
+    case "P-521":
+      return 66;
+    default:
+      return 0;
+  }
+}
+
+export function loadPrivateKeyPem(
+  ffi: OpenSSL,
+  data: Uint8Array,
+  passphrase?: Uint8Array,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const bio = createReadBio(ffi, data);
+    if (bio === 0) return 0;
+    const pass = passphraseCStr(passphrase);
+    try {
+      invoke(ffi.clearErrors);
+      setNumber(ffi.pemReadBioPrivateKey, 0, bio);
+      setNumber(ffi.pemReadBioPrivateKey, 1, 0);
+      setNumber(ffi.pemReadBioPrivateKey, 2, 0);
+      setBytes(ffi.pemReadBioPrivateKey, 3, pass);
+      try {
+        invoke(ffi.pemReadBioPrivateKey);
+        return resultNumber(ffi.pemReadBioPrivateKey);
+      } finally {
+        setNumber(ffi.pemReadBioPrivateKey, 3, 0);
+      }
+    } finally {
+      pass.fill(0);
+      freeBio(ffi, bio);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function loadPublicKeyPem(
+  ffi: OpenSSL,
+  data: Uint8Array,
+  passphrase?: Uint8Array,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const pass = passphraseCStr(passphrase);
+    try {
+      // 1. Try SPKI PUBLIC KEY
+      let bio = createReadBio(ffi, data);
+      if (bio !== 0) {
+        try {
+          invoke(ffi.clearErrors);
+          setNumber(ffi.pemReadBioPubkey, 0, bio);
+          setNumber(ffi.pemReadBioPubkey, 1, 0);
+          setNumber(ffi.pemReadBioPubkey, 2, 0);
+          setBytes(ffi.pemReadBioPubkey, 3, pass);
+          try {
+            invoke(ffi.pemReadBioPubkey);
+            const pub = resultNumber(ffi.pemReadBioPubkey);
+            if (pub !== 0) return pub;
+          } finally {
+            setNumber(ffi.pemReadBioPubkey, 3, 0);
+          }
+        } finally {
+          freeBio(ffi, bio);
+        }
+      }
+      // 2. Try private key PEM (derives public key)
+      bio = createReadBio(ffi, data);
+      if (bio !== 0) {
+        try {
+          invoke(ffi.clearErrors);
+          setNumber(ffi.pemReadBioPrivateKey, 0, bio);
+          setNumber(ffi.pemReadBioPrivateKey, 1, 0);
+          setNumber(ffi.pemReadBioPrivateKey, 2, 0);
+          setBytes(ffi.pemReadBioPrivateKey, 3, pass);
+          try {
+            invoke(ffi.pemReadBioPrivateKey);
+            const priv = resultNumber(ffi.pemReadBioPrivateKey);
+            if (priv !== 0) {
+              const derived = derivePublicPkey(ffi, priv);
+              disposeAddress(ffi.pkeyFree, priv);
+              if (derived !== 0) return derived;
+            }
+          } finally {
+            setNumber(ffi.pemReadBioPrivateKey, 3, 0);
+          }
+        } finally {
+          freeBio(ffi, bio);
+        }
+      }
+      // 3. Try PKCS#1 RSA PUBLIC KEY
+      bio = createReadBio(ffi, data);
+      if (bio !== 0) {
+        try {
+          invoke(ffi.clearErrors);
+          setNumber(ffi.pemReadBioRSAPublicKey, 0, bio);
+          setNumber(ffi.pemReadBioRSAPublicKey, 1, 0);
+          setNumber(ffi.pemReadBioRSAPublicKey, 2, 0);
+          setNumber(ffi.pemReadBioRSAPublicKey, 3, 0);
+          invoke(ffi.pemReadBioRSAPublicKey);
+          const rsa = resultNumber(ffi.pemReadBioRSAPublicKey);
+          if (rsa !== 0) {
+            invoke(ffi.pkeyNew);
+            const pkey = resultNumber(ffi.pkeyNew);
+            if (pkey !== 0) {
+              setNumber(ffi.pkeySet1RSA, 0, pkey);
+              setNumber(ffi.pkeySet1RSA, 1, rsa);
+              invoke(ffi.pkeySet1RSA);
+              const ok = resultNumber(ffi.pkeySet1RSA);
+              disposeAddress(ffi.rsaFree, rsa);
+              if (ok === 1) return pkey;
+              disposeAddress(ffi.pkeyFree, pkey);
+            } else {
+              disposeAddress(ffi.rsaFree, rsa);
+            }
+          }
+        } finally {
+          freeBio(ffi, bio);
+        }
+      }
+      // 4. Try X.509 CERTIFICATE
+      bio = createReadBio(ffi, data);
+      if (bio !== 0) {
+        try {
+          invoke(ffi.clearErrors);
+          setNumber(ffi.pemReadBioX509, 0, bio);
+          setNumber(ffi.pemReadBioX509, 1, 0);
+          setNumber(ffi.pemReadBioX509, 2, 0);
+          setNumber(ffi.pemReadBioX509, 3, 0);
+          invoke(ffi.pemReadBioX509);
+          const cert = resultNumber(ffi.pemReadBioX509);
+          if (cert !== 0) {
+            setNumber(ffi.x509GetPubkey, 0, cert);
+            invoke(ffi.x509GetPubkey);
+            const pubkey = resultNumber(ffi.x509GetPubkey);
+            disposeAddress(ffi.x509Free, cert);
+            if (pubkey !== 0) return pubkey;
+          }
+        } finally {
+          freeBio(ffi, bio);
+        }
+      }
+      return 0;
+    } finally {
+      pass.fill(0);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function loadPrivateKeyDer(
+  ffi: OpenSSL,
+  data: Uint8Array,
+  keyType: string,
+  passphrase?: Uint8Array,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const pass = passphraseCStr(passphrase);
+    try {
+      if (keyType === "pkcs8" && passphrase !== undefined) {
+        const encBio = createReadBio(ffi, data);
+        if (encBio !== 0) {
+          try {
+            invoke(ffi.clearErrors);
+            setNumber(ffi.d2iPkcs8PrivateKeyBio, 0, encBio);
+            setNumber(ffi.d2iPkcs8PrivateKeyBio, 1, 0);
+            setNumber(ffi.d2iPkcs8PrivateKeyBio, 2, 0);
+            setBytes(ffi.d2iPkcs8PrivateKeyBio, 3, pass);
+            try {
+              invoke(ffi.d2iPkcs8PrivateKeyBio);
+              const enc = resultNumber(ffi.d2iPkcs8PrivateKeyBio);
+              if (enc !== 0) return enc;
+            } finally {
+              setNumber(ffi.d2iPkcs8PrivateKeyBio, 3, 0);
+            }
+          } finally {
+            freeBio(ffi, encBio);
+          }
+        }
+      }
+      const bio = createReadBio(ffi, data);
+      if (bio === 0) return 0;
+      try {
+        invoke(ffi.clearErrors);
+        setNumber(ffi.d2iPrivateKeyBio, 0, bio);
+        setNumber(ffi.d2iPrivateKeyBio, 1, 0);
+        invoke(ffi.d2iPrivateKeyBio);
+        const pkey = resultNumber(ffi.d2iPrivateKeyBio);
+        if (pkey === 0) return 0;
+        if (keyType === "pkcs8") return pkey;
+        const baseId = pkeyBaseId(ffi, pkey);
+        if (keyType === "pkcs1" && baseId !== EVP_PKEY_RSA) {
+          disposeAddress(ffi.pkeyFree, pkey);
+          return 0;
+        }
+        if (keyType === "sec1" && baseId !== EVP_PKEY_EC) {
+          disposeAddress(ffi.pkeyFree, pkey);
+          return 0;
+        }
+        return pkey;
+      } finally {
+        freeBio(ffi, bio);
+      }
+    } finally {
+      pass.fill(0);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function loadPublicKeyDer(
+  ffi: OpenSSL,
+  data: Uint8Array,
+  keyType: string,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const bio = createReadBio(ffi, data);
+    if (bio === 0) return 0;
+    try {
+      invoke(ffi.clearErrors);
+      if (keyType === "pkcs1") {
+        setNumber(ffi.d2iRSAPublicKeyBio, 0, bio);
+        setNumber(ffi.d2iRSAPublicKeyBio, 1, 0);
+        invoke(ffi.d2iRSAPublicKeyBio);
+        const rsa = resultNumber(ffi.d2iRSAPublicKeyBio);
+        if (rsa === 0) return 0;
+        invoke(ffi.pkeyNew);
+        const pkey = resultNumber(ffi.pkeyNew);
+        if (pkey === 0) {
+          disposeAddress(ffi.rsaFree, rsa);
+          return 0;
+        }
+        setNumber(ffi.pkeySet1RSA, 0, pkey);
+        setNumber(ffi.pkeySet1RSA, 1, rsa);
+        invoke(ffi.pkeySet1RSA);
+        const ok = resultNumber(ffi.pkeySet1RSA);
+        disposeAddress(ffi.rsaFree, rsa);
+        if (ok !== 1) {
+          disposeAddress(ffi.pkeyFree, pkey);
+          return 0;
+        }
+        return pkey;
+      }
+      setNumber(ffi.d2iPubkeyBio, 0, bio);
+      setNumber(ffi.d2iPubkeyBio, 1, 0);
+      invoke(ffi.d2iPubkeyBio);
+      return resultNumber(ffi.d2iPubkeyBio);
+    } finally {
+      freeBio(ffi, bio);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function derivePublicPkey(ffi: OpenSSL, privKey: number): number {
+  const der = exportPublicKeyDer(ffi, privKey, "spki");
+  if (der === undefined) return 0;
+  return loadPublicKeyDer(ffi, der, "spki");
+}
+
+export function exportPublicKeyPem(
+  ffi: OpenSSL,
+  pkey: number,
+  keyType: string,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const bio = createMemBio(ffi);
+    if (bio === 0) return undefined;
+    try {
+      invoke(ffi.clearErrors);
+      if (keyType === "pkcs1") {
+        setNumber(ffi.pkeyGet1RSA, 0, pkey);
+        invoke(ffi.pkeyGet1RSA);
+        const rsa = resultNumber(ffi.pkeyGet1RSA);
+        if (rsa === 0) return undefined;
+        try {
+          setNumber(ffi.pemWriteBioRSAPublicKey, 0, bio);
+          setNumber(ffi.pemWriteBioRSAPublicKey, 1, rsa);
+          invoke(ffi.pemWriteBioRSAPublicKey);
+          if (resultNumber(ffi.pemWriteBioRSAPublicKey) !== 1) return undefined;
+        } finally {
+          disposeAddress(ffi.rsaFree, rsa);
+        }
+      } else {
+        setNumber(ffi.pemWriteBioPubkey, 0, bio);
+        setNumber(ffi.pemWriteBioPubkey, 1, pkey);
+        invoke(ffi.pemWriteBioPubkey);
+        if (resultNumber(ffi.pemWriteBioPubkey) !== 1) return undefined;
+      }
+      return readBioBytes(ffi, bio);
+    } finally {
+      freeBio(ffi, bio);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function exportPublicKeyDer(
+  ffi: OpenSSL,
+  pkey: number,
+  keyType: string,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const bio = createMemBio(ffi);
+    if (bio === 0) return undefined;
+    try {
+      invoke(ffi.clearErrors);
+      if (keyType === "pkcs1") {
+        setNumber(ffi.pkeyGet1RSA, 0, pkey);
+        invoke(ffi.pkeyGet1RSA);
+        const rsa = resultNumber(ffi.pkeyGet1RSA);
+        if (rsa === 0) return undefined;
+        try {
+          setNumber(ffi.i2dRSAPublicKeyBio, 0, bio);
+          setNumber(ffi.i2dRSAPublicKeyBio, 1, rsa);
+          invoke(ffi.i2dRSAPublicKeyBio);
+          if (resultNumber(ffi.i2dRSAPublicKeyBio) !== 1) return undefined;
+        } finally {
+          disposeAddress(ffi.rsaFree, rsa);
+        }
+      } else {
+        setNumber(ffi.i2dPubkeyBio, 0, bio);
+        setNumber(ffi.i2dPubkeyBio, 1, pkey);
+        invoke(ffi.i2dPubkeyBio);
+        if (resultNumber(ffi.i2dPubkeyBio) !== 1) return undefined;
+      }
+      return readBioBytes(ffi, bio);
+    } finally {
+      freeBio(ffi, bio);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+function resolveOpenSSLCipher(ffi: OpenSSL, cipherName: string): number {
+  const nameBytes = cstr(cipherName);
+  setBytes(ffi.evpGetCipherByName, 0, nameBytes);
+  try {
+    invoke(ffi.evpGetCipherByName);
+    return resultNumber(ffi.evpGetCipherByName);
+  } finally {
+    setNumber(ffi.evpGetCipherByName, 0, 0);
+  }
+}
+
+export function exportPrivateKeyPem(
+  ffi: OpenSSL,
+  pkey: number,
+  keyType: string,
+  cipherName?: string,
+  passphrase?: Uint8Array,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const bio = createMemBio(ffi);
+    if (bio === 0) return undefined;
+    let cipher = 0;
+    if (cipherName !== undefined) {
+      cipher = resolveOpenSSLCipher(ffi, cipherName);
+      if (cipher === 0) {
+        freeBio(ffi, bio);
+        return undefined;
+      }
+    }
+    const passBuf =
+      passphrase !== undefined && passphrase.length > 0
+        ? passphrase
+        : emptyCStr;
+    const passLen = passphrase !== undefined ? passphrase.length : 0;
+    try {
+      invoke(ffi.clearErrors);
+      const fn =
+        keyType === "pkcs1" || keyType === "sec1"
+          ? ffi.pemWriteBioPrivateKeyTraditional
+          : ffi.pemWriteBioPkcs8PrivateKey;
+      setNumber(fn, 0, bio);
+      setNumber(fn, 1, pkey);
+      setNumber(fn, 2, cipher);
+      if (cipher !== 0) {
+        setBytes(fn, 3, passBuf);
+        setNumber(fn, 4, passLen);
+      } else {
+        setNumber(fn, 3, 0);
+        setNumber(fn, 4, 0);
+      }
+      setNumber(fn, 5, 0);
+      setNumber(fn, 6, 0);
+      try {
+        invoke(fn);
+        if (resultNumber(fn) !== 1) return undefined;
+      } finally {
+        setNumber(fn, 3, 0);
+      }
+      return readBioBytes(ffi, bio);
+    } finally {
+      freeBio(ffi, bio);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function exportPrivateKeyDer(
+  ffi: OpenSSL,
+  pkey: number,
+  keyType: string,
+  cipherName?: string,
+  passphrase?: Uint8Array,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    const bio = createMemBio(ffi);
+    if (bio === 0) return undefined;
+    try {
+      invoke(ffi.clearErrors);
+      if (keyType === "pkcs1" || keyType === "sec1") {
+        setNumber(ffi.i2dPrivateKeyBio, 0, bio);
+        setNumber(ffi.i2dPrivateKeyBio, 1, pkey);
+        invoke(ffi.i2dPrivateKeyBio);
+        if (resultNumber(ffi.i2dPrivateKeyBio) !== 1) return undefined;
+        return readBioBytes(ffi, bio);
+      }
+      let cipher = 0;
+      if (cipherName !== undefined) {
+        cipher = resolveOpenSSLCipher(ffi, cipherName);
+        if (cipher === 0) return undefined;
+      }
+      const passBuf =
+        passphrase !== undefined && passphrase.length > 0
+          ? passphrase
+          : emptyCStr;
+      const passLen = passphrase !== undefined ? passphrase.length : 0;
+      setNumber(ffi.i2dPkcs8PrivateKeyBio, 0, bio);
+      setNumber(ffi.i2dPkcs8PrivateKeyBio, 1, pkey);
+      setNumber(ffi.i2dPkcs8PrivateKeyBio, 2, cipher);
+      if (cipher !== 0) {
+        setBytes(ffi.i2dPkcs8PrivateKeyBio, 3, passBuf);
+        setNumber(ffi.i2dPkcs8PrivateKeyBio, 4, passLen);
+      } else {
+        setNumber(ffi.i2dPkcs8PrivateKeyBio, 3, 0);
+        setNumber(ffi.i2dPkcs8PrivateKeyBio, 4, 0);
+      }
+      setNumber(ffi.i2dPkcs8PrivateKeyBio, 5, 0);
+      setNumber(ffi.i2dPkcs8PrivateKeyBio, 6, 0);
+      try {
+        invoke(ffi.i2dPkcs8PrivateKeyBio);
+        if (resultNumber(ffi.i2dPkcs8PrivateKeyBio) !== 1) return undefined;
+      } finally {
+        setNumber(ffi.i2dPkcs8PrivateKeyBio, 3, 0);
+      }
+      return readBioBytes(ffi, bio);
+    } finally {
+      freeBio(ffi, bio);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function pkeyBaseId(ffi: OpenSSL, pkey: number): number {
+  setNumber(ffi.pkeyGetBaseId, 0, pkey);
+  invoke(ffi.pkeyGetBaseId);
+  return resultNumber(ffi.pkeyGetBaseId);
+}
+
+export function pkeyBits(ffi: OpenSSL, pkey: number): number {
+  setNumber(ffi.pkeyGetBits, 0, pkey);
+  invoke(ffi.pkeyGetBits);
+  return resultNumber(ffi.pkeyGetBits);
+}
+
+export function pkeySize(ffi: OpenSSL, pkey: number): number {
+  setNumber(ffi.pkeyGetSize, 0, pkey);
+  invoke(ffi.pkeyGetSize);
+  return resultNumber(ffi.pkeyGetSize);
+}
+
+export function pkeyEquals(ffi: OpenSSL, a: number, b: number): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    setNumber(ffi.pkeyEq, 0, a);
+    setNumber(ffi.pkeyEq, 1, b);
+    invoke(ffi.pkeyEq);
+    return resultNumber(ffi.pkeyEq);
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function pkeyGetBnBytes(
+  ffi: OpenSSL,
+  pkey: number,
+  paramName: string,
+  padLen?: number,
+): Uint8Array | undefined {
+  const bnOut = new Uint8Array(8);
+  const name = cstr(paramName);
+  setNumber(ffi.pkeyGetBnParam, 0, pkey);
+  setBytes(ffi.pkeyGetBnParam, 1, name);
+  setBytes(ffi.pkeyGetBnParam, 2, bnOut);
+  try {
+    invoke(ffi.pkeyGetBnParam);
+    if (resultNumber(ffi.pkeyGetBnParam) !== 1) {
+      invoke(ffi.clearErrors);
+      return undefined;
+    }
+  } finally {
+    setNumber(ffi.pkeyGetBnParam, 1, 0);
+    setNumber(ffi.pkeyGetBnParam, 2, 0);
+  }
+  const bn = readPtr64(bnOut, 0);
+  if (bn === 0) return undefined;
+  try {
+    setNumber(ffi.bnNumBits, 0, bn);
+    invoke(ffi.bnNumBits);
+    const bits = resultNumber(ffi.bnNumBits);
+    const byteLen =
+      padLen !== undefined ? padLen : Math.max(1, (bits + 7) >> 3);
+    const out = new Uint8Array(byteLen);
+    if (padLen !== undefined) {
+      setNumber(ffi.bnBn2binpad, 0, bn);
+      setBytes(ffi.bnBn2binpad, 1, out);
+      setNumber(ffi.bnBn2binpad, 2, byteLen);
+      try {
+        invoke(ffi.bnBn2binpad);
+        if (resultNumber(ffi.bnBn2binpad) < 0) return undefined;
+      } finally {
+        setNumber(ffi.bnBn2binpad, 1, 0);
+      }
+    } else {
+      setNumber(ffi.bnBn2bin, 0, bn);
+      setBytes(ffi.bnBn2bin, 1, out);
+      try {
+        invoke(ffi.bnBn2bin);
+        const written = resultNumber(ffi.bnBn2bin);
+        if (written < 0) return undefined;
+        if (written < byteLen) return out.subarray(0, written);
+      } finally {
+        setNumber(ffi.bnBn2bin, 1, 0);
+      }
+    }
+    return out;
+  } finally {
+    disposeAddress(ffi.bnFree, bn);
+  }
+}
+
+export function pkeyGetUtf8Param(
+  ffi: OpenSSL,
+  pkey: number,
+  paramName: string,
+): string | undefined {
+  const buf = new Uint8Array(128);
+  const outSz = new Uint8Array(8);
+  const name = cstr(paramName);
+  setNumber(ffi.pkeyGetUtf8StringParam, 0, pkey);
+  setBytes(ffi.pkeyGetUtf8StringParam, 1, name);
+  setBytes(ffi.pkeyGetUtf8StringParam, 2, buf);
+  setNumber(ffi.pkeyGetUtf8StringParam, 3, buf.length);
+  setBytes(ffi.pkeyGetUtf8StringParam, 4, outSz);
+  try {
+    invoke(ffi.pkeyGetUtf8StringParam);
+    if (resultNumber(ffi.pkeyGetUtf8StringParam) !== 1) {
+      invoke(ffi.clearErrors);
+      return undefined;
+    }
+    const len = readPtr64(outSz, 0);
+    return decodeUTF8(createUTF8Decoder(false, true), buf.subarray(0, len));
+  } finally {
+    setNumber(ffi.pkeyGetUtf8StringParam, 1, 0);
+    setNumber(ffi.pkeyGetUtf8StringParam, 2, 0);
+    setNumber(ffi.pkeyGetUtf8StringParam, 4, 0);
+  }
+}
+
+export function pkeyGetIntParam(
+  ffi: OpenSSL,
+  pkey: number,
+  paramName: string,
+): number | undefined {
+  const out = new Uint8Array(4);
+  const name = cstr(paramName);
+  setNumber(ffi.pkeyGetIntParam, 0, pkey);
+  setBytes(ffi.pkeyGetIntParam, 1, name);
+  setBytes(ffi.pkeyGetIntParam, 2, out);
+  try {
+    invoke(ffi.pkeyGetIntParam);
+    if (resultNumber(ffi.pkeyGetIntParam) !== 1) {
+      invoke(ffi.clearErrors);
+      return undefined;
+    }
+    return readI32(out, 0);
+  } finally {
+    setNumber(ffi.pkeyGetIntParam, 1, 0);
+    setNumber(ffi.pkeyGetIntParam, 2, 0);
+  }
+}
+
+export function pkeyGetRawPublic(
+  ffi: OpenSSL,
+  pkey: number,
+): Uint8Array | undefined {
+  const lenBuf = new Uint8Array(8);
+  setNumber(ffi.pkeyGetRawPublicKey, 0, pkey);
+  setNumber(ffi.pkeyGetRawPublicKey, 1, 0);
+  setBytes(ffi.pkeyGetRawPublicKey, 2, lenBuf);
+  try {
+    invoke(ffi.pkeyGetRawPublicKey);
+    if (resultNumber(ffi.pkeyGetRawPublicKey) !== 1) return undefined;
+  } finally {
+    setNumber(ffi.pkeyGetRawPublicKey, 2, 0);
+  }
+  const len = readPtr64(lenBuf, 0);
+  const out = new Uint8Array(len);
+  writeUsize64(lenBuf, len, 0);
+  setNumber(ffi.pkeyGetRawPublicKey, 0, pkey);
+  setBytes(ffi.pkeyGetRawPublicKey, 1, out);
+  setBytes(ffi.pkeyGetRawPublicKey, 2, lenBuf);
+  try {
+    invoke(ffi.pkeyGetRawPublicKey);
+    if (resultNumber(ffi.pkeyGetRawPublicKey) !== 1) return undefined;
+    return out;
+  } finally {
+    setNumber(ffi.pkeyGetRawPublicKey, 1, 0);
+    setNumber(ffi.pkeyGetRawPublicKey, 2, 0);
+  }
+}
+
+export function pkeyGetRawPrivate(
+  ffi: OpenSSL,
+  pkey: number,
+): Uint8Array | undefined {
+  const lenBuf = new Uint8Array(8);
+  setNumber(ffi.pkeyGetRawPrivateKey, 0, pkey);
+  setNumber(ffi.pkeyGetRawPrivateKey, 1, 0);
+  setBytes(ffi.pkeyGetRawPrivateKey, 2, lenBuf);
+  try {
+    invoke(ffi.pkeyGetRawPrivateKey);
+    if (resultNumber(ffi.pkeyGetRawPrivateKey) !== 1) return undefined;
+  } finally {
+    setNumber(ffi.pkeyGetRawPrivateKey, 2, 0);
+  }
+  const len = readPtr64(lenBuf, 0);
+  const out = new Uint8Array(len);
+  writeUsize64(lenBuf, len, 0);
+  setNumber(ffi.pkeyGetRawPrivateKey, 0, pkey);
+  setBytes(ffi.pkeyGetRawPrivateKey, 1, out);
+  setBytes(ffi.pkeyGetRawPrivateKey, 2, lenBuf);
+  try {
+    invoke(ffi.pkeyGetRawPrivateKey);
+    if (resultNumber(ffi.pkeyGetRawPrivateKey) !== 1) return undefined;
+    return out;
+  } finally {
+    setNumber(ffi.pkeyGetRawPrivateKey, 1, 0);
+    setNumber(ffi.pkeyGetRawPrivateKey, 2, 0);
+  }
+}
+
+export function pkeyCtxCtrlStr(
+  ffi: OpenSSL,
+  ctx: number,
+  key: string,
+  val: string,
+): number {
+  const k = cstr(key);
+  const v = cstr(val);
+  setNumber(ffi.pkeyCtxCtrlStr, 0, ctx);
+  setBytes(ffi.pkeyCtxCtrlStr, 1, k);
+  setBytes(ffi.pkeyCtxCtrlStr, 2, v);
+  try {
+    invoke(ffi.pkeyCtxCtrlStr);
+    return resultNumber(ffi.pkeyCtxCtrlStr);
+  } finally {
+    setNumber(ffi.pkeyCtxCtrlStr, 1, 0);
+    setNumber(ffi.pkeyCtxCtrlStr, 2, 0);
+  }
+}
+
+export function generateEvpKeyPair(
+  ffi: OpenSSL,
+  type: string,
+  modulusLength: number,
+  publicExponent: number,
+  namedCurve: string,
+  paramEncoding: string,
+  hashAlgorithm: string,
+  mgf1HashAlgorithm: string,
+  saltLength: number,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    let nid = 0;
+    if (type === "rsa") nid = EVP_PKEY_RSA;
+    else if (type === "rsa-pss") nid = EVP_PKEY_RSA_PSS;
+    else if (type === "ec") nid = EVP_PKEY_EC;
+    else if (type === "ed25519") nid = EVP_PKEY_ED25519;
+    else if (type === "x25519") nid = EVP_PKEY_X25519;
+    else if (type === "ed448") nid = EVP_PKEY_ED448;
+    else if (type === "x448") nid = EVP_PKEY_X448;
+    else return 0;
+
+    setNumber(ffi.pkeyCtxNewId, 0, nid);
+    setNumber(ffi.pkeyCtxNewId, 1, 0);
+    invoke(ffi.pkeyCtxNewId);
+    const ctx = resultNumber(ffi.pkeyCtxNewId);
+    if (ctx === 0) return 0;
+    try {
+      setNumber(ffi.pkeyKeygenInit, 0, ctx);
+      invoke(ffi.pkeyKeygenInit);
+      if (resultNumber(ffi.pkeyKeygenInit) <= 0) return 0;
+
+      if (type === "rsa" || type === "rsa-pss") {
+        if (
+          pkeyCtxCtrlStr(ffi, ctx, "rsa_keygen_bits", String(modulusLength)) <=
+          0
+        )
+          return 0;
+        if (
+          publicExponent > 0 &&
+          pkeyCtxCtrlStr(
+            ffi,
+            ctx,
+            "rsa_keygen_pubexp",
+            String(publicExponent),
+          ) <= 0
+        )
+          return 0;
+        if (type === "rsa-pss") {
+          if (
+            hashAlgorithm.length > 0 &&
+            pkeyCtxCtrlStr(ffi, ctx, "rsa_pss_keygen_md", hashAlgorithm) <= 0
+          )
+            return 0;
+          if (
+            mgf1HashAlgorithm.length > 0 &&
+            pkeyCtxCtrlStr(
+              ffi,
+              ctx,
+              "rsa_pss_keygen_mgf1_md",
+              mgf1HashAlgorithm,
+            ) <= 0
+          )
+            return 0;
+          if (
+            saltLength >= 0 &&
+            pkeyCtxCtrlStr(
+              ffi,
+              ctx,
+              "rsa_pss_keygen_saltlen",
+              String(saltLength),
+            ) <= 0
+          )
+            return 0;
+        }
+      } else if (type === "ec") {
+        const curve = normalizeCurveName(namedCurve);
+        if (pkeyCtxCtrlStr(ffi, ctx, "ec_paramgen_curve", curve) <= 0) return 0;
+        const enc = paramEncoding === "explicit" ? "explicit" : "named_curve";
+        if (pkeyCtxCtrlStr(ffi, ctx, "ec_param_enc", enc) <= 0) return 0;
+      }
+
+      const pkeyOut = new Uint8Array(8);
+      setNumber(ffi.pkeyKeygen, 0, ctx);
+      setBytes(ffi.pkeyKeygen, 1, pkeyOut);
+      try {
+        invoke(ffi.pkeyKeygen);
+        if (resultNumber(ffi.pkeyKeygen) <= 0) return 0;
+      } finally {
+        setNumber(ffi.pkeyKeygen, 1, 0);
+      }
+      return readPtr64(pkeyOut, 0);
+    } finally {
+      disposeAddress(ffi.pkeyCtxFree, ctx);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+function bytesToBn(ffi: OpenSSL, data: Uint8Array): number {
+  setBytes(ffi.bnBin2bn, 0, data.length === 0 ? emptyByteScratch : data);
+  setNumber(ffi.bnBin2bn, 1, data.length);
+  setNumber(ffi.bnBin2bn, 2, 0);
+  try {
+    invoke(ffi.bnBin2bn);
+    return resultNumber(ffi.bnBin2bn);
+  } finally {
+    setNumber(ffi.bnBin2bn, 0, 0);
+  }
+}
+
+export function importRsaJwk(
+  ffi: OpenSSL,
+  isPrivate: boolean,
+  n: Uint8Array,
+  e: Uint8Array,
+  d?: Uint8Array,
+  p?: Uint8Array,
+  q?: Uint8Array,
+  dp?: Uint8Array,
+  dq?: Uint8Array,
+  qi?: Uint8Array,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    invoke(ffi.rsaNew);
+    const rsa = resultNumber(ffi.rsaNew);
+    if (rsa === 0) return 0;
+    const bnN = bytesToBn(ffi, n);
+    const bnE = bytesToBn(ffi, e);
+    const bnD = isPrivate && d !== undefined ? bytesToBn(ffi, d) : 0;
+    if (bnN === 0 || bnE === 0 || (isPrivate && d !== undefined && bnD === 0)) {
+      if (bnN !== 0) disposeAddress(ffi.bnFree, bnN);
+      if (bnE !== 0) disposeAddress(ffi.bnFree, bnE);
+      if (bnD !== 0) disposeAddress(ffi.bnFree, bnD);
+      disposeAddress(ffi.rsaFree, rsa);
+      return 0;
+    }
+    setNumber(ffi.rsaSet0Key, 0, rsa);
+    setNumber(ffi.rsaSet0Key, 1, bnN);
+    setNumber(ffi.rsaSet0Key, 2, bnE);
+    setNumber(ffi.rsaSet0Key, 3, bnD);
+    invoke(ffi.rsaSet0Key);
+    if (resultNumber(ffi.rsaSet0Key) !== 1) {
+      disposeAddress(ffi.bnFree, bnN);
+      disposeAddress(ffi.bnFree, bnE);
+      if (bnD !== 0) disposeAddress(ffi.bnFree, bnD);
+      disposeAddress(ffi.rsaFree, rsa);
+      return 0;
+    }
+    if (isPrivate && p !== undefined && q !== undefined) {
+      const bnP = bytesToBn(ffi, p);
+      const bnQ = bytesToBn(ffi, q);
+      if (bnP === 0 || bnQ === 0) {
+        if (bnP !== 0) disposeAddress(ffi.bnFree, bnP);
+        if (bnQ !== 0) disposeAddress(ffi.bnFree, bnQ);
+        disposeAddress(ffi.rsaFree, rsa);
+        return 0;
+      }
+      setNumber(ffi.rsaSet0Factors, 0, rsa);
+      setNumber(ffi.rsaSet0Factors, 1, bnP);
+      setNumber(ffi.rsaSet0Factors, 2, bnQ);
+      invoke(ffi.rsaSet0Factors);
+      if (resultNumber(ffi.rsaSet0Factors) !== 1) {
+        disposeAddress(ffi.bnFree, bnP);
+        disposeAddress(ffi.bnFree, bnQ);
+        disposeAddress(ffi.rsaFree, rsa);
+        return 0;
+      }
+    }
+    if (isPrivate && dp !== undefined && dq !== undefined && qi !== undefined) {
+      const bnDp = bytesToBn(ffi, dp);
+      const bnDq = bytesToBn(ffi, dq);
+      const bnQi = bytesToBn(ffi, qi);
+      if (bnDp === 0 || bnDq === 0 || bnQi === 0) {
+        if (bnDp !== 0) disposeAddress(ffi.bnFree, bnDp);
+        if (bnDq !== 0) disposeAddress(ffi.bnFree, bnDq);
+        if (bnQi !== 0) disposeAddress(ffi.bnFree, bnQi);
+        disposeAddress(ffi.rsaFree, rsa);
+        return 0;
+      }
+      setNumber(ffi.rsaSet0CrtParams, 0, rsa);
+      setNumber(ffi.rsaSet0CrtParams, 1, bnDp);
+      setNumber(ffi.rsaSet0CrtParams, 2, bnDq);
+      setNumber(ffi.rsaSet0CrtParams, 3, bnQi);
+      invoke(ffi.rsaSet0CrtParams);
+      if (resultNumber(ffi.rsaSet0CrtParams) !== 1) {
+        disposeAddress(ffi.bnFree, bnDp);
+        disposeAddress(ffi.bnFree, bnDq);
+        disposeAddress(ffi.bnFree, bnQi);
+        disposeAddress(ffi.rsaFree, rsa);
+        return 0;
+      }
+    }
+    invoke(ffi.pkeyNew);
+    const pkey = resultNumber(ffi.pkeyNew);
+    if (pkey === 0) {
+      disposeAddress(ffi.rsaFree, rsa);
+      return 0;
+    }
+    setNumber(ffi.pkeySet1RSA, 0, pkey);
+    setNumber(ffi.pkeySet1RSA, 1, rsa);
+    invoke(ffi.pkeySet1RSA);
+    const ok = resultNumber(ffi.pkeySet1RSA);
+    disposeAddress(ffi.rsaFree, rsa);
+    if (ok !== 1) {
+      disposeAddress(ffi.pkeyFree, pkey);
+      return 0;
+    }
+    return pkey;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function resolveCurveNid(ffi: OpenSSL, curveName: string): number {
+  const normalized = normalizeCurveName(curveName);
+  const name = cstr(normalized);
+  setBytes(ffi.objTxt2nid, 0, name);
+  try {
+    invoke(ffi.objTxt2nid);
+    return resultNumber(ffi.objTxt2nid);
+  } finally {
+    setNumber(ffi.objTxt2nid, 0, 0);
+  }
+}
+
+export function importEcJwk(
+  ffi: OpenSSL,
+  curveName: string,
+  x: Uint8Array,
+  y: Uint8Array,
+  d?: Uint8Array,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const nid = resolveCurveNid(ffi, curveName);
+    if (nid === 0) return 0;
+    setNumber(ffi.ecKeyNewByCurveName, 0, nid);
+    invoke(ffi.ecKeyNewByCurveName);
+    const ecKey = resultNumber(ffi.ecKeyNewByCurveName);
+    if (ecKey === 0) return 0;
+    try {
+      setNumber(ffi.ecKeySetAsn1Flag, 0, ecKey);
+      setNumber(ffi.ecKeySetAsn1Flag, 1, 1); // OPENSSL_EC_NAMED_CURVE
+      invoke(ffi.ecKeySetAsn1Flag);
+      setNumber(ffi.ecKeyGet0Group, 0, ecKey);
+      invoke(ffi.ecKeyGet0Group);
+      const group = resultNumber(ffi.ecKeyGet0Group);
+      if (group === 0) return 0;
+
+      setNumber(ffi.ecPointNew, 0, group);
+      invoke(ffi.ecPointNew);
+      const point = resultNumber(ffi.ecPointNew);
+      if (point === 0) return 0;
+      const bnX = bytesToBn(ffi, x);
+      const bnY = bytesToBn(ffi, y);
+      try {
+        if (bnX === 0 || bnY === 0) return 0;
+        setNumber(ffi.ecPointSetAffineCoordinates, 0, group);
+        setNumber(ffi.ecPointSetAffineCoordinates, 1, point);
+        setNumber(ffi.ecPointSetAffineCoordinates, 2, bnX);
+        setNumber(ffi.ecPointSetAffineCoordinates, 3, bnY);
+        setNumber(ffi.ecPointSetAffineCoordinates, 4, 0);
+        invoke(ffi.ecPointSetAffineCoordinates);
+        if (resultNumber(ffi.ecPointSetAffineCoordinates) !== 1) return 0;
+        setNumber(ffi.ecKeySetPublicKey, 0, ecKey);
+        setNumber(ffi.ecKeySetPublicKey, 1, point);
+        invoke(ffi.ecKeySetPublicKey);
+        if (resultNumber(ffi.ecKeySetPublicKey) !== 1) return 0;
+      } finally {
+        if (bnX !== 0) disposeAddress(ffi.bnFree, bnX);
+        if (bnY !== 0) disposeAddress(ffi.bnFree, bnY);
+        disposeAddress(ffi.ecPointFree, point);
+      }
+
+      if (d !== undefined) {
+        const bnD = bytesToBn(ffi, d);
+        if (bnD === 0) return 0;
+        try {
+          setNumber(ffi.ecKeySetPrivateKey, 0, ecKey);
+          setNumber(ffi.ecKeySetPrivateKey, 1, bnD);
+          invoke(ffi.ecKeySetPrivateKey);
+          if (resultNumber(ffi.ecKeySetPrivateKey) !== 1) return 0;
+        } finally {
+          disposeAddress(ffi.bnFree, bnD);
+        }
+      }
+
+      invoke(ffi.pkeyNew);
+      const pkey = resultNumber(ffi.pkeyNew);
+      if (pkey === 0) return 0;
+      setNumber(ffi.pkeySet1ECKey, 0, pkey);
+      setNumber(ffi.pkeySet1ECKey, 1, ecKey);
+      invoke(ffi.pkeySet1ECKey);
+      if (resultNumber(ffi.pkeySet1ECKey) !== 1) {
+        disposeAddress(ffi.pkeyFree, pkey);
+        return 0;
+      }
+      return pkey;
+    } finally {
+      disposeAddress(ffi.ecKeyFree, ecKey);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function importOkpJwk(
+  ffi: OpenSSL,
+  nid: number,
+  isPrivate: boolean,
+  rawBytes: Uint8Array,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const fn = isPrivate ? ffi.pkeyNewRawPrivateKey : ffi.pkeyNewRawPublicKey;
+    setNumber(fn, 0, nid);
+    setNumber(fn, 1, 0);
+    setBytes(fn, 2, rawBytes.length === 0 ? emptyByteScratch : rawBytes);
+    setNumber(fn, 3, rawBytes.length);
+    try {
+      invoke(fn);
+      return resultNumber(fn);
+    } finally {
+      setNumber(fn, 2, 0);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+function applyRsaPadding(
+  ffi: OpenSSL,
+  pctx: number,
+  padding: number | undefined,
+  saltLength: number | undefined,
+): boolean {
+  if (padding !== undefined) {
+    let mode = "";
+    if (padding === 1) mode = "pkcs1";
+    else if (padding === 3) mode = "none";
+    else if (padding === 4) mode = "oaep";
+    else if (padding === 5) mode = "x931";
+    else if (padding === 6) mode = "pss";
+    else return false;
+    if (pkeyCtxCtrlStr(ffi, pctx, "rsa_padding_mode", mode) <= 0) return false;
+  }
+  if (saltLength !== undefined) {
+    let val = "";
+    if (saltLength === -1) val = "digest";
+    else if (saltLength === -2) val = "auto";
+    else if (saltLength === -3) val = "max";
+    else val = String(saltLength);
+    if (pkeyCtxCtrlStr(ffi, pctx, "rsa_pss_saltlen", val) <= 0) return false;
+  }
+  return true;
+}
+
+export function oneShotSign(
+  ffi: OpenSSL,
+  algorithm: string | undefined,
+  data: Uint8Array,
+  pkey: number,
+  padding?: number,
+  saltLength?: number,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    let md = 0;
+    if (algorithm !== undefined) {
+      md = fetchDigest(ffi, digestName(algorithm));
+      if (md === 0) return undefined;
+    }
+    invoke(ffi.mdCtxNew);
+    const mdCtx = resultNumber(ffi.mdCtxNew);
+    if (mdCtx === 0) {
+      if (md !== 0) disposeAddress(ffi.digestFree, md);
+      return undefined;
+    }
+    try {
+      const pctxOut = new Uint8Array(8);
+      setNumber(ffi.digestSignInit, 0, mdCtx);
+      setBytes(ffi.digestSignInit, 1, pctxOut);
+      setNumber(ffi.digestSignInit, 2, md);
+      setNumber(ffi.digestSignInit, 3, 0);
+      setNumber(ffi.digestSignInit, 4, pkey);
+      try {
+        invoke(ffi.digestSignInit);
+        if (resultNumber(ffi.digestSignInit) !== 1) return undefined;
+      } finally {
+        setNumber(ffi.digestSignInit, 1, 0);
+      }
+      const pctx = readPtr64(pctxOut, 0);
+      if (
+        pctx !== 0 &&
+        (padding !== undefined || saltLength !== undefined) &&
+        !applyRsaPadding(ffi, pctx, padding, saltLength)
+      )
+        return undefined;
+
+      const sigLenBuf = new Uint8Array(8);
+      const input = data.length === 0 ? emptyByteScratch : data;
+      setNumber(ffi.digestSign, 0, mdCtx);
+      setNumber(ffi.digestSign, 1, 0);
+      setBytes(ffi.digestSign, 2, sigLenBuf);
+      setBytes(ffi.digestSign, 3, input);
+      setNumber(ffi.digestSign, 4, data.length);
+      try {
+        invoke(ffi.digestSign);
+        if (resultNumber(ffi.digestSign) !== 1) return undefined;
+      } finally {
+        setNumber(ffi.digestSign, 2, 0);
+        setNumber(ffi.digestSign, 3, 0);
+      }
+      const maxLen = readPtr64(sigLenBuf, 0);
+      const out = new Uint8Array(maxLen);
+      writeUsize64(sigLenBuf, maxLen, 0);
+      setNumber(ffi.digestSign, 0, mdCtx);
+      setBytes(ffi.digestSign, 1, out);
+      setBytes(ffi.digestSign, 2, sigLenBuf);
+      setBytes(ffi.digestSign, 3, input);
+      setNumber(ffi.digestSign, 4, data.length);
+      try {
+        invoke(ffi.digestSign);
+        if (resultNumber(ffi.digestSign) !== 1) return undefined;
+      } finally {
+        setNumber(ffi.digestSign, 1, 0);
+        setNumber(ffi.digestSign, 2, 0);
+        setNumber(ffi.digestSign, 3, 0);
+      }
+      const written = readPtr64(sigLenBuf, 0);
+      return written === out.length ? out : out.subarray(0, written);
+    } finally {
+      disposeAddress(ffi.mdCtxFree, mdCtx);
+      if (md !== 0) disposeAddress(ffi.digestFree, md);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function oneShotVerify(
+  ffi: OpenSSL,
+  algorithm: string | undefined,
+  data: Uint8Array,
+  pkey: number,
+  sig: Uint8Array,
+  padding?: number,
+  saltLength?: number,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    let md = 0;
+    if (algorithm !== undefined) {
+      md = fetchDigest(ffi, digestName(algorithm));
+      if (md === 0) return -1;
+    }
+    invoke(ffi.mdCtxNew);
+    const mdCtx = resultNumber(ffi.mdCtxNew);
+    if (mdCtx === 0) {
+      if (md !== 0) disposeAddress(ffi.digestFree, md);
+      return -1;
+    }
+    try {
+      const pctxOut = new Uint8Array(8);
+      setNumber(ffi.digestVerifyInit, 0, mdCtx);
+      setBytes(ffi.digestVerifyInit, 1, pctxOut);
+      setNumber(ffi.digestVerifyInit, 2, md);
+      setNumber(ffi.digestVerifyInit, 3, 0);
+      setNumber(ffi.digestVerifyInit, 4, pkey);
+      try {
+        invoke(ffi.digestVerifyInit);
+        if (resultNumber(ffi.digestVerifyInit) !== 1) return -1;
+      } finally {
+        setNumber(ffi.digestVerifyInit, 1, 0);
+      }
+      const pctx = readPtr64(pctxOut, 0);
+      if (
+        pctx !== 0 &&
+        (padding !== undefined || saltLength !== undefined) &&
+        !applyRsaPadding(ffi, pctx, padding, saltLength)
+      )
+        return -1;
+
+      const input = data.length === 0 ? emptyByteScratch : data;
+      const sigBuf = sig.length === 0 ? emptyByteScratch : sig;
+      setNumber(ffi.digestVerify, 0, mdCtx);
+      setBytes(ffi.digestVerify, 1, sigBuf);
+      setNumber(ffi.digestVerify, 2, sig.length);
+      setBytes(ffi.digestVerify, 3, input);
+      setNumber(ffi.digestVerify, 4, data.length);
+      try {
+        invoke(ffi.digestVerify);
+        const status = resultNumber(ffi.digestVerify);
+        if (status !== 1) invoke(ffi.clearErrors);
+        return status === 1 ? 1 : 0;
+      } finally {
+        setNumber(ffi.digestVerify, 1, 0);
+        setNumber(ffi.digestVerify, 3, 0);
+      }
+    } finally {
+      disposeAddress(ffi.mdCtxFree, mdCtx);
+      if (md !== 0) disposeAddress(ffi.digestFree, md);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function digestSignWithOptions(
+  ffi: OpenSSL,
+  mdCtx: number,
+  algorithm: string,
+  pkey: number,
+  padding?: number,
+  saltLength?: number,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const digestBuf = new Uint8Array(64);
+    const digestLenBuf = new Uint8Array(4);
+    setNumber(ffi.digestFinalEx, 0, mdCtx);
+    setBytes(ffi.digestFinalEx, 1, digestBuf);
+    setBytes(ffi.digestFinalEx, 2, digestLenBuf);
+    try {
+      invoke(ffi.digestFinalEx);
+      if (resultNumber(ffi.digestFinalEx) !== 1) return undefined;
+    } finally {
+      setNumber(ffi.digestFinalEx, 1, 0);
+      setNumber(ffi.digestFinalEx, 2, 0);
+    }
+    const digestLen = readI32(digestLenBuf, 0);
+    setNumber(ffi.pkeyCtxNew, 0, pkey);
+    setNumber(ffi.pkeyCtxNew, 1, 0);
+    invoke(ffi.pkeyCtxNew);
+    const pctx = resultNumber(ffi.pkeyCtxNew);
+    if (pctx === 0) return undefined;
+    try {
+      setNumber(ffi.pkeySignInit, 0, pctx);
+      invoke(ffi.pkeySignInit);
+      if (resultNumber(ffi.pkeySignInit) <= 0) return undefined;
+      if (pkeyCtxCtrlStr(ffi, pctx, "digest", digestName(algorithm)) <= 0)
+        return undefined;
+      if (
+        (padding !== undefined || saltLength !== undefined) &&
+        !applyRsaPadding(ffi, pctx, padding, saltLength)
+      )
+        return undefined;
+      const sigLenBuf = new Uint8Array(8);
+      setNumber(ffi.pkeySign, 0, pctx);
+      setNumber(ffi.pkeySign, 1, 0);
+      setBytes(ffi.pkeySign, 2, sigLenBuf);
+      setBytes(ffi.pkeySign, 3, digestBuf);
+      setNumber(ffi.pkeySign, 4, digestLen);
+      try {
+        invoke(ffi.pkeySign);
+        if (resultNumber(ffi.pkeySign) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeySign, 2, 0);
+        setNumber(ffi.pkeySign, 3, 0);
+      }
+      const maxLen = readPtr64(sigLenBuf, 0);
+      const out = new Uint8Array(maxLen);
+      writeUsize64(sigLenBuf, maxLen, 0);
+      setNumber(ffi.pkeySign, 0, pctx);
+      setBytes(ffi.pkeySign, 1, out);
+      setBytes(ffi.pkeySign, 2, sigLenBuf);
+      setBytes(ffi.pkeySign, 3, digestBuf);
+      setNumber(ffi.pkeySign, 4, digestLen);
+      try {
+        invoke(ffi.pkeySign);
+        if (resultNumber(ffi.pkeySign) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeySign, 1, 0);
+        setNumber(ffi.pkeySign, 2, 0);
+        setNumber(ffi.pkeySign, 3, 0);
+      }
+      const written = readPtr64(sigLenBuf, 0);
+      return written === out.length ? out : out.subarray(0, written);
+    } finally {
+      disposeAddress(ffi.pkeyCtxFree, pctx);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function digestVerifyWithOptions(
+  ffi: OpenSSL,
+  mdCtx: number,
+  algorithm: string,
+  pkey: number,
+  sig: Uint8Array,
+  padding?: number,
+  saltLength?: number,
+): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const digestBuf = new Uint8Array(64);
+    const digestLenBuf = new Uint8Array(4);
+    setNumber(ffi.digestFinalEx, 0, mdCtx);
+    setBytes(ffi.digestFinalEx, 1, digestBuf);
+    setBytes(ffi.digestFinalEx, 2, digestLenBuf);
+    try {
+      invoke(ffi.digestFinalEx);
+      if (resultNumber(ffi.digestFinalEx) !== 1) return -1;
+    } finally {
+      setNumber(ffi.digestFinalEx, 1, 0);
+      setNumber(ffi.digestFinalEx, 2, 0);
+    }
+    const digestLen = readI32(digestLenBuf, 0);
+    setNumber(ffi.pkeyCtxNew, 0, pkey);
+    setNumber(ffi.pkeyCtxNew, 1, 0);
+    invoke(ffi.pkeyCtxNew);
+    const pctx = resultNumber(ffi.pkeyCtxNew);
+    if (pctx === 0) return -1;
+    try {
+      setNumber(ffi.pkeyVerifyInit, 0, pctx);
+      invoke(ffi.pkeyVerifyInit);
+      if (resultNumber(ffi.pkeyVerifyInit) <= 0) return -1;
+      if (pkeyCtxCtrlStr(ffi, pctx, "digest", digestName(algorithm)) <= 0)
+        return -1;
+      if (
+        (padding !== undefined || saltLength !== undefined) &&
+        !applyRsaPadding(ffi, pctx, padding, saltLength)
+      )
+        return -1;
+      const sigBuf = sig.length === 0 ? emptyByteScratch : sig;
+      setNumber(ffi.pkeyVerify, 0, pctx);
+      setBytes(ffi.pkeyVerify, 1, sigBuf);
+      setNumber(ffi.pkeyVerify, 2, sig.length);
+      setBytes(ffi.pkeyVerify, 3, digestBuf);
+      setNumber(ffi.pkeyVerify, 4, digestLen);
+      try {
+        invoke(ffi.pkeyVerify);
+        const status = resultNumber(ffi.pkeyVerify);
+        if (status !== 1) invoke(ffi.clearErrors);
+        return status === 1 ? 1 : 0;
+      } finally {
+        setNumber(ffi.pkeyVerify, 1, 0);
+        setNumber(ffi.pkeyVerify, 3, 0);
+      }
+    } finally {
+      disposeAddress(ffi.pkeyCtxFree, pctx);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+function bytesToHex(data: Uint8Array): string {
+  const hexChars = "0123456789abcdef";
+  let out = "";
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i] ?? 0;
+    out += hexChars.charAt((b >>> 4) & 15) + hexChars.charAt(b & 15);
+  }
+  return out;
+}
+
+function applyEncryptDecryptOptions(
+  ffi: OpenSSL,
+  pctx: number,
+  padding: number,
+  oaepHash?: string,
+  oaepLabel?: Uint8Array,
+): boolean {
+  if (!applyRsaPadding(ffi, pctx, padding, undefined)) return false;
+  if (padding === 4) {
+    if (oaepHash !== undefined) {
+      if (pkeyCtxCtrlStr(ffi, pctx, "rsa_oaep_md", oaepHash) <= 0) return false;
+      if (pkeyCtxCtrlStr(ffi, pctx, "rsa_mgf1_md", oaepHash) <= 0) return false;
+    }
+    if (oaepLabel !== undefined && oaepLabel.length > 0) {
+      if (
+        pkeyCtxCtrlStr(ffi, pctx, "rsa_oaep_label", bytesToHex(oaepLabel)) <= 0
+      )
+        return false;
+    }
+  }
+  return true;
+}
+
+export function pkeyPublicEncrypt(
+  ffi: OpenSSL,
+  pkey: number,
+  data: Uint8Array,
+  padding: number,
+  oaepHash?: string,
+  oaepLabel?: Uint8Array,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.pkeyCtxNew, 0, pkey);
+    setNumber(ffi.pkeyCtxNew, 1, 0);
+    invoke(ffi.pkeyCtxNew);
+    const pctx = resultNumber(ffi.pkeyCtxNew);
+    if (pctx === 0) return undefined;
+    try {
+      setNumber(ffi.pkeyEncryptInit, 0, pctx);
+      invoke(ffi.pkeyEncryptInit);
+      if (resultNumber(ffi.pkeyEncryptInit) <= 0) return undefined;
+      if (!applyEncryptDecryptOptions(ffi, pctx, padding, oaepHash, oaepLabel))
+        return undefined;
+      const outLenBuf = new Uint8Array(8);
+      const input = data.length === 0 ? emptyByteScratch : data;
+      setNumber(ffi.pkeyEncrypt, 0, pctx);
+      setNumber(ffi.pkeyEncrypt, 1, 0);
+      setBytes(ffi.pkeyEncrypt, 2, outLenBuf);
+      setBytes(ffi.pkeyEncrypt, 3, input);
+      setNumber(ffi.pkeyEncrypt, 4, data.length);
+      try {
+        invoke(ffi.pkeyEncrypt);
+        if (resultNumber(ffi.pkeyEncrypt) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeyEncrypt, 2, 0);
+        setNumber(ffi.pkeyEncrypt, 3, 0);
+      }
+      const maxLen = readPtr64(outLenBuf, 0);
+      const out = new Uint8Array(maxLen);
+      writeUsize64(outLenBuf, maxLen, 0);
+      setNumber(ffi.pkeyEncrypt, 0, pctx);
+      setBytes(ffi.pkeyEncrypt, 1, out);
+      setBytes(ffi.pkeyEncrypt, 2, outLenBuf);
+      setBytes(ffi.pkeyEncrypt, 3, input);
+      setNumber(ffi.pkeyEncrypt, 4, data.length);
+      try {
+        invoke(ffi.pkeyEncrypt);
+        if (resultNumber(ffi.pkeyEncrypt) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeyEncrypt, 1, 0);
+        setNumber(ffi.pkeyEncrypt, 2, 0);
+        setNumber(ffi.pkeyEncrypt, 3, 0);
+      }
+      const written = readPtr64(outLenBuf, 0);
+      return written === out.length ? out : out.subarray(0, written);
+    } finally {
+      disposeAddress(ffi.pkeyCtxFree, pctx);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function pkeyPrivateDecrypt(
+  ffi: OpenSSL,
+  pkey: number,
+  data: Uint8Array,
+  padding: number,
+  oaepHash?: string,
+  oaepLabel?: Uint8Array,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.pkeyCtxNew, 0, pkey);
+    setNumber(ffi.pkeyCtxNew, 1, 0);
+    invoke(ffi.pkeyCtxNew);
+    const pctx = resultNumber(ffi.pkeyCtxNew);
+    if (pctx === 0) return undefined;
+    try {
+      setNumber(ffi.pkeyDecryptInit, 0, pctx);
+      invoke(ffi.pkeyDecryptInit);
+      if (resultNumber(ffi.pkeyDecryptInit) <= 0) return undefined;
+      if (!applyEncryptDecryptOptions(ffi, pctx, padding, oaepHash, oaepLabel))
+        return undefined;
+      const outLenBuf = new Uint8Array(8);
+      const input = data.length === 0 ? emptyByteScratch : data;
+      setNumber(ffi.pkeyDecrypt, 0, pctx);
+      setNumber(ffi.pkeyDecrypt, 1, 0);
+      setBytes(ffi.pkeyDecrypt, 2, outLenBuf);
+      setBytes(ffi.pkeyDecrypt, 3, input);
+      setNumber(ffi.pkeyDecrypt, 4, data.length);
+      try {
+        invoke(ffi.pkeyDecrypt);
+        if (resultNumber(ffi.pkeyDecrypt) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeyDecrypt, 2, 0);
+        setNumber(ffi.pkeyDecrypt, 3, 0);
+      }
+      const maxLen = readPtr64(outLenBuf, 0);
+      const out = new Uint8Array(maxLen);
+      writeUsize64(outLenBuf, maxLen, 0);
+      setNumber(ffi.pkeyDecrypt, 0, pctx);
+      setBytes(ffi.pkeyDecrypt, 1, out);
+      setBytes(ffi.pkeyDecrypt, 2, outLenBuf);
+      setBytes(ffi.pkeyDecrypt, 3, input);
+      setNumber(ffi.pkeyDecrypt, 4, data.length);
+      try {
+        invoke(ffi.pkeyDecrypt);
+        if (resultNumber(ffi.pkeyDecrypt) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeyDecrypt, 1, 0);
+        setNumber(ffi.pkeyDecrypt, 2, 0);
+        setNumber(ffi.pkeyDecrypt, 3, 0);
+      }
+      const written = readPtr64(outLenBuf, 0);
+      return written === out.length ? out : out.subarray(0, written);
+    } finally {
+      disposeAddress(ffi.pkeyCtxFree, pctx);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function pkeyDeriveSecret(
+  ffi: OpenSSL,
+  privKey: number,
+  pubKey: number,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.pkeyCtxNew, 0, privKey);
+    setNumber(ffi.pkeyCtxNew, 1, 0);
+    invoke(ffi.pkeyCtxNew);
+    const pctx = resultNumber(ffi.pkeyCtxNew);
+    if (pctx === 0) return undefined;
+    try {
+      setNumber(ffi.pkeyDeriveInit, 0, pctx);
+      invoke(ffi.pkeyDeriveInit);
+      if (resultNumber(ffi.pkeyDeriveInit) <= 0) return undefined;
+      setNumber(ffi.pkeyDeriveSetPeer, 0, pctx);
+      setNumber(ffi.pkeyDeriveSetPeer, 1, pubKey);
+      invoke(ffi.pkeyDeriveSetPeer);
+      if (resultNumber(ffi.pkeyDeriveSetPeer) <= 0) return undefined;
+      const lenBuf = new Uint8Array(8);
+      setNumber(ffi.pkeyDerive, 0, pctx);
+      setNumber(ffi.pkeyDerive, 1, 0);
+      setBytes(ffi.pkeyDerive, 2, lenBuf);
+      try {
+        invoke(ffi.pkeyDerive);
+        if (resultNumber(ffi.pkeyDerive) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeyDerive, 2, 0);
+      }
+      const secretLen = readPtr64(lenBuf, 0);
+      const out = new Uint8Array(secretLen);
+      writeUsize64(lenBuf, secretLen, 0);
+      setNumber(ffi.pkeyDerive, 0, pctx);
+      setBytes(ffi.pkeyDerive, 1, out);
+      setBytes(ffi.pkeyDerive, 2, lenBuf);
+      try {
+        invoke(ffi.pkeyDerive);
+        if (resultNumber(ffi.pkeyDerive) <= 0) return undefined;
+      } finally {
+        setNumber(ffi.pkeyDerive, 1, 0);
+        setNumber(ffi.pkeyDerive, 2, 0);
+      }
+      const written = readPtr64(lenBuf, 0);
+      return written === out.length ? out : out.subarray(0, written);
+    } finally {
+      disposeAddress(ffi.pkeyCtxFree, pctx);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function ecOrderByteLength(ffi: OpenSSL, pkey: number): number {
+  const curve = pkeyGetUtf8Param(ffi, pkey, "group");
+  if (curve !== undefined) {
+    const known = ecCurveCoordSize(curve);
+    if (known > 0) return known;
+    const nid = resolveCurveNid(ffi, curve);
+    if (nid !== 0) {
+      setNumber(ffi.ecGroupNewByCurveName, 0, nid);
+      invoke(ffi.ecGroupNewByCurveName);
+      const group = resultNumber(ffi.ecGroupNewByCurveName);
+      if (group !== 0) {
+        try {
+          setNumber(ffi.ecGroupOrderBits, 0, group);
+          invoke(ffi.ecGroupOrderBits);
+          const bits = resultNumber(ffi.ecGroupOrderBits);
+          if (bits > 0) return (bits + 7) >> 3;
+        } finally {
+          disposeAddress(ffi.ecGroupFree, group);
+        }
+      }
+    }
+  }
+  const bits = pkeyBits(ffi, pkey);
+  return bits > 0 ? (bits + 7) >> 3 : 0;
+}
+
+export function derToIeeeP1363(
+  der: Uint8Array,
+  coordLen: number,
+): Uint8Array | undefined {
+  if (der.length < 6 || der[0] !== 0x30) return undefined;
+  let pos = 1;
+  let seqLen = der[pos++] ?? 0;
+  if (seqLen & 0x80) {
+    const numBytes = seqLen & 0x7f;
+    if (numBytes === 0 || pos + numBytes > der.length) return undefined;
+    seqLen = 0;
+    for (let i = 0; i < numBytes; i++)
+      seqLen = (seqLen << 8) | (der[pos++] ?? 0);
+  }
+  if (pos + seqLen > der.length) return undefined;
+  const out = new Uint8Array(coordLen * 2);
+  for (let part = 0; part < 2; part++) {
+    if (pos + 2 > der.length || der[pos++] !== 0x02) return undefined;
+    const len = der[pos++] ?? 0;
+    if (pos + len > der.length) return undefined;
+    let start = pos;
+    let count = len;
+    while (count > 0 && der[start] === 0) {
+      start++;
+      count--;
+    }
+    if (count > coordLen) return undefined;
+    out.set(
+      der.subarray(start, start + count),
+      part * coordLen + (coordLen - count),
+    );
+    pos += len;
+  }
+  return out;
+}
+
+export function ieeeP1363ToDer(
+  sig: Uint8Array,
+  coordLen: number,
+): Uint8Array | undefined {
+  if (sig.length !== coordLen * 2) return undefined;
+  function encodeInt(slice: Uint8Array): Uint8Array {
+    let i = 0;
+    while (i < slice.length - 1 && slice[i] === 0) i++;
+    const needPad = ((slice[i] ?? 0) & 0x80) !== 0;
+    const len = slice.length - i + (needPad ? 1 : 0);
+    const out = new Uint8Array(2 + len);
+    out[0] = 0x02;
+    out[1] = len;
+    let dst = 2;
+    if (needPad) out[dst++] = 0;
+    out.set(slice.subarray(i), dst);
+    return out;
+  }
+  const rDer = encodeInt(sig.subarray(0, coordLen));
+  const sDer = encodeInt(sig.subarray(coordLen, coordLen * 2));
+  const bodyLen = rDer.length + sDer.length;
+  const headerLen = bodyLen >= 128 ? 3 : 2;
+  const out = new Uint8Array(headerLen + bodyLen);
+  out[0] = 0x30;
+  if (bodyLen >= 128) {
+    out[1] = 0x81;
+    out[2] = bodyLen;
+  } else {
+    out[1] = bodyLen;
+  }
+  out.set(rDer, headerLen);
+  out.set(sDer, headerLen + rDer.length);
+  return out;
+}
+
+export function createEcdhKey(ffi: OpenSSL, curveName: string): number {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    const nid = resolveCurveNid(ffi, curveName);
+    if (nid === 0) return 0;
+    setNumber(ffi.ecKeyNewByCurveName, 0, nid);
+    invoke(ffi.ecKeyNewByCurveName);
+    return resultNumber(ffi.ecKeyNewByCurveName);
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function ecdhGenerateKeys(ffi: OpenSSL, ecKey: number): boolean {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.ecKeyGenerateKey, 0, ecKey);
+    invoke(ffi.ecKeyGenerateKey);
+    return resultNumber(ffi.ecKeyGenerateKey) === 1;
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function ecdhGetPublicKey(
+  ffi: OpenSSL,
+  ecKey: number,
+  form: number,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.ecKeyGet0PublicKey, 0, ecKey);
+    invoke(ffi.ecKeyGet0PublicKey);
+    const point = resultNumber(ffi.ecKeyGet0PublicKey);
+    if (point === 0) return undefined;
+    setNumber(ffi.ecKeyGet0Group, 0, ecKey);
+    invoke(ffi.ecKeyGet0Group);
+    const group = resultNumber(ffi.ecKeyGet0Group);
+    if (group === 0) return undefined;
+    setNumber(ffi.ecPointPoint2oct, 0, group);
+    setNumber(ffi.ecPointPoint2oct, 1, point);
+    setNumber(ffi.ecPointPoint2oct, 2, form);
+    setNumber(ffi.ecPointPoint2oct, 3, 0);
+    setNumber(ffi.ecPointPoint2oct, 4, 0);
+    setNumber(ffi.ecPointPoint2oct, 5, 0);
+    invoke(ffi.ecPointPoint2oct);
+    const len = resultNumber(ffi.ecPointPoint2oct);
+    if (len === 0) return undefined;
+    const out = new Uint8Array(len);
+    setNumber(ffi.ecPointPoint2oct, 0, group);
+    setNumber(ffi.ecPointPoint2oct, 1, point);
+    setNumber(ffi.ecPointPoint2oct, 2, form);
+    setBytes(ffi.ecPointPoint2oct, 3, out);
+    setNumber(ffi.ecPointPoint2oct, 4, len);
+    setNumber(ffi.ecPointPoint2oct, 5, 0);
+    try {
+      invoke(ffi.ecPointPoint2oct);
+      if (resultNumber(ffi.ecPointPoint2oct) !== len) return undefined;
+      return out;
+    } finally {
+      setNumber(ffi.ecPointPoint2oct, 3, 0);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function ecdhGetPrivateKey(
+  ffi: OpenSSL,
+  ecKey: number,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.ecKeyGet0PrivateKey, 0, ecKey);
+    invoke(ffi.ecKeyGet0PrivateKey);
+    const bn = resultNumber(ffi.ecKeyGet0PrivateKey);
+    if (bn === 0) return undefined;
+    setNumber(ffi.ecKeyGet0Group, 0, ecKey);
+    invoke(ffi.ecKeyGet0Group);
+    const group = resultNumber(ffi.ecKeyGet0Group);
+    if (group === 0) return undefined;
+    setNumber(ffi.ecGroupOrderBits, 0, group);
+    invoke(ffi.ecGroupOrderBits);
+    const orderBits = resultNumber(ffi.ecGroupOrderBits);
+    const padLen = Math.max(1, (orderBits + 7) >> 3);
+    const out = new Uint8Array(padLen);
+    setNumber(ffi.bnBn2binpad, 0, bn);
+    setBytes(ffi.bnBn2binpad, 1, out);
+    setNumber(ffi.bnBn2binpad, 2, padLen);
+    try {
+      invoke(ffi.bnBn2binpad);
+      if (resultNumber(ffi.bnBn2binpad) < 0) return undefined;
+      return out;
+    } finally {
+      setNumber(ffi.bnBn2binpad, 1, 0);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function ecdhSetPrivateKey(
+  ffi: OpenSSL,
+  ecKey: number,
+  privBytes: Uint8Array,
+): boolean {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.ecKeyGet0Group, 0, ecKey);
+    invoke(ffi.ecKeyGet0Group);
+    const group = resultNumber(ffi.ecKeyGet0Group);
+    if (group === 0) return false;
+    const bn = bytesToBn(ffi, privBytes);
+    if (bn === 0) return false;
+    setNumber(ffi.ecPointNew, 0, group);
+    invoke(ffi.ecPointNew);
+    const point = resultNumber(ffi.ecPointNew);
+    if (point === 0) {
+      disposeAddress(ffi.bnFree, bn);
+      return false;
+    }
+    try {
+      setNumber(ffi.ecPointMul, 0, group);
+      setNumber(ffi.ecPointMul, 1, point);
+      setNumber(ffi.ecPointMul, 2, bn);
+      setNumber(ffi.ecPointMul, 3, 0);
+      setNumber(ffi.ecPointMul, 4, 0);
+      setNumber(ffi.ecPointMul, 5, 0);
+      invoke(ffi.ecPointMul);
+      if (resultNumber(ffi.ecPointMul) !== 1) return false;
+      setNumber(ffi.ecKeySetPrivateKey, 0, ecKey);
+      setNumber(ffi.ecKeySetPrivateKey, 1, bn);
+      invoke(ffi.ecKeySetPrivateKey);
+      if (resultNumber(ffi.ecKeySetPrivateKey) !== 1) return false;
+      setNumber(ffi.ecKeySetPublicKey, 0, ecKey);
+      setNumber(ffi.ecKeySetPublicKey, 1, point);
+      invoke(ffi.ecKeySetPublicKey);
+      return resultNumber(ffi.ecKeySetPublicKey) === 1;
+    } finally {
+      disposeAddress(ffi.bnFree, bn);
+      disposeAddress(ffi.ecPointFree, point);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
+}
+
+export function ecdhComputeSecret(
+  ffi: OpenSSL,
+  ecKey: number,
+  otherPubBytes: Uint8Array,
+): Uint8Array | undefined {
+  const prevCtx = enterDefaultLibCtx(ffi);
+  try {
+    invoke(ffi.clearErrors);
+    setNumber(ffi.ecKeyGet0Group, 0, ecKey);
+    invoke(ffi.ecKeyGet0Group);
+    const group = resultNumber(ffi.ecKeyGet0Group);
+    if (group === 0) return undefined;
+    setNumber(ffi.ecPointNew, 0, group);
+    invoke(ffi.ecPointNew);
+    const peerPoint = resultNumber(ffi.ecPointNew);
+    if (peerPoint === 0) return undefined;
+    try {
+      const input =
+        otherPubBytes.length === 0 ? emptyByteScratch : otherPubBytes;
+      setNumber(ffi.ecPointOct2point, 0, group);
+      setNumber(ffi.ecPointOct2point, 1, peerPoint);
+      setBytes(ffi.ecPointOct2point, 2, input);
+      setNumber(ffi.ecPointOct2point, 3, otherPubBytes.length);
+      setNumber(ffi.ecPointOct2point, 4, 0);
+      try {
+        invoke(ffi.ecPointOct2point);
+        if (resultNumber(ffi.ecPointOct2point) !== 1) return undefined;
+      } finally {
+        setNumber(ffi.ecPointOct2point, 2, 0);
+      }
+      setNumber(ffi.ecGroupGetDegree, 0, group);
+      invoke(ffi.ecGroupGetDegree);
+      const degree = resultNumber(ffi.ecGroupGetDegree);
+      const secretLen = (degree + 7) >> 3;
+      const out = new Uint8Array(secretLen);
+      setBytes(ffi.ecdhComputeKey, 0, out);
+      setNumber(ffi.ecdhComputeKey, 1, secretLen);
+      setNumber(ffi.ecdhComputeKey, 2, peerPoint);
+      setNumber(ffi.ecdhComputeKey, 3, ecKey);
+      setNumber(ffi.ecdhComputeKey, 4, 0);
+      try {
+        invoke(ffi.ecdhComputeKey);
+        const written = resultNumber(ffi.ecdhComputeKey);
+        if (written <= 0) return undefined;
+        return written === out.length ? out : out.subarray(0, written);
+      } finally {
+        setNumber(ffi.ecdhComputeKey, 0, 0);
+      }
+    } finally {
+      disposeAddress(ffi.ecPointFree, peerPoint);
+    }
+  } finally {
+    leaveDefaultLibCtx(ffi, prevCtx);
+  }
 }

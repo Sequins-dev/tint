@@ -20,6 +20,7 @@ import {
   digestName,
   disposeAddress,
   fetchDigest,
+  generateEvpKeyPair,
   readOpenSSLError,
   systemOpenSSL,
 } from "./openssl.ts";
@@ -53,6 +54,13 @@ const pbkdf2HeaderSize = 16;
 const scryptHeaderSize = 56;
 const hkdfHeaderSize = 32;
 const randomHeaderSize = 8;
+const keygenHeaderSize = 48;
+
+export type KeygenJobCallback = (
+  errorCode: string | null,
+  errorMessage: string | null,
+  pkeyAddress: number,
+) => void;
 
 let active: CryptoJobs | undefined = undefined;
 
@@ -585,11 +593,122 @@ function performRandomBytesJob(base: number): string {
   }
 }
 
+export function submitKeygenJob(
+  type: string,
+  modulusLength: number,
+  publicExponent: number,
+  namedCurve: string,
+  paramEncoding: string,
+  hashAlgorithm: string,
+  mgf1HashAlgorithm: string,
+  saltLength: number,
+  callback: KeygenJobCallback,
+): boolean {
+  if (active === undefined) return false;
+  const typeBytes = encodeUTF8(type + "\0");
+  const curveBytes = encodeUTF8(namedCurve + "\0");
+  const encBytes = encodeUTF8(paramEncoding + "\0");
+  const hashBytes = encodeUTF8(hashAlgorithm + "\0");
+  const mgf1Bytes = encodeUTF8(mgf1HashAlgorithm + "\0");
+  const typeOff = keygenHeaderSize;
+  const curveOff = typeOff + typeBytes.length;
+  const encOff = curveOff + curveBytes.length;
+  const hashOff = encOff + encBytes.length;
+  const mgf1Off = hashOff + hashBytes.length;
+  const total = mgf1Off + mgf1Bytes.length;
+  const payload = allocate(Math.max(keygenHeaderSize, total));
+  let submitted = false;
+  try {
+    writeWord(payload, 0, modulusLength);
+    writeWord(payload, 4, publicExponent);
+    writeWord(payload, 8, saltLength < 0 ? 0xffffffff : saltLength);
+    writeWord(payload, 12, typeOff);
+    writeWord(payload, 16, curveOff);
+    writeWord(payload, 20, encOff);
+    writeWord(payload, 24, hashOff);
+    writeWord(payload, 28, mgf1Off);
+    writeWord64(payload, 32, 0); // output pkey address
+    writeWord64(payload, 40, 0);
+    payload.set(typeBytes, typeOff);
+    payload.set(curveBytes, curveOff);
+    payload.set(encBytes, encOff);
+    payload.set(hashBytes, hashOff);
+    payload.set(mgf1Bytes, mgf1Off);
+    submitted = submitRawBlockingJob("k:" + String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            const sep = result.indexOf("\x00");
+            const code =
+              sep > 0 ? result.slice(0, sep) : "ERR_CRYPTO_OPERATION_FAILED";
+            const msg = sep > 0 ? result.slice(sep + 1) : result;
+            callback(code, msg, 0);
+            return;
+          }
+          const pkey = readWord64(payload, 32);
+          callback(null, null, pkey);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        const pkey = readWord64(payload, 32);
+        if (pkey !== 0) disposeAddress(systemOpenSSL().pkeyFree, pkey);
+        wipeAndRelease(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) wipeAndRelease(payload);
+  }
+}
+
+function performKeygenJob(base: number): string {
+  const header = bytesAt(base, keygenHeaderSize);
+  const modulusLength = readWord(header, 0);
+  const publicExponent = readWord(header, 4);
+  const rawSalt = readWord(header, 8);
+  const saltLength = rawSalt === 0xffffffff ? -1 : rawSalt;
+  const typeOff = readWord(header, 12);
+  const curveOff = readWord(header, 16);
+  const encOff = readWord(header, 20);
+  const hashOff = readWord(header, 24);
+  const mgf1Off = readWord(header, 28);
+  const type = cStringAt(base + typeOff);
+  const namedCurve = cStringAt(base + curveOff);
+  const paramEncoding = cStringAt(base + encOff);
+  const hashAlgorithm = cStringAt(base + hashOff);
+  const mgf1HashAlgorithm = cStringAt(base + mgf1Off);
+  const ffi = systemOpenSSL();
+  const pkey = generateEvpKeyPair(
+    ffi,
+    type,
+    modulusLength,
+    publicExponent,
+    namedCurve,
+    paramEncoding,
+    hashAlgorithm,
+    mgf1HashAlgorithm,
+    saltLength,
+  );
+  if (pkey === 0) {
+    const info = readOpenSSLError(ffi);
+    const code = info !== undefined ? info.code : "ERR_CRYPTO_OPERATION_FAILED";
+    const msg =
+      info !== undefined ? info.message : "Key pair generation failed";
+    throw code + "\0" + msg;
+  }
+  writeWord64(header, 32, pkey);
+  return "";
+}
+
 export function performCryptoJob(request: string): string {
   if (request.startsWith("s:"))
     return performScryptJob(Number(request.slice(2)));
   if (request.startsWith("h:")) return performHkdfJob(Number(request.slice(2)));
   if (request.startsWith("r:"))
     return performRandomBytesJob(Number(request.slice(2)));
+  if (request.startsWith("k:"))
+    return performKeygenJob(Number(request.slice(2)));
   return performPbkdf2Job(Number(request));
 }

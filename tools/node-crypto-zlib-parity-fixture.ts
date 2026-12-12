@@ -6,12 +6,25 @@ const fixtureRsaPublicKey =
 
 export const m3p5CryptoZlibParitySource = `
 import crypto, {
+  KeyObject,
+  ECDH,
   createHash,
   createHmac,
   createCipheriv,
   createDecipheriv,
   createSign,
   createVerify,
+  createSecretKey,
+  createPublicKey,
+  createPrivateKey,
+  generateKeyPair,
+  generateKeyPairSync,
+  sign,
+  verify,
+  publicEncrypt,
+  privateDecrypt,
+  createECDH,
+  diffieHellman,
   hash,
   randomBytes,
   randomInt,
@@ -66,8 +79,14 @@ export async function run(): Promise<number> {
   // -------------------------------------------------------------------------
   const requiredNames = [
     "Hash", "Hmac", "Cipheriv", "Decipheriv", "Sign", "Verify",
+    "KeyObject", "ECDH",
     "createHash", "createHmac", "createCipheriv", "createDecipheriv",
-    "createSign", "createVerify", "hash", "randomBytes", "randomUUID",
+    "createSign", "createVerify",
+    "createSecretKey", "createPublicKey", "createPrivateKey",
+    "generateKeyPair", "generateKeyPairSync",
+    "sign", "verify", "publicEncrypt", "privateDecrypt",
+    "createECDH", "diffieHellman",
+    "hash", "randomBytes", "randomUUID",
     "randomInt", "randomFill", "randomFillSync", "getRandomValues",
     "timingSafeEqual", "pbkdf2", "pbkdf2Sync", "scrypt", "scryptSync",
     "hkdf", "hkdfSync", "getHashes", "getCiphers", "constants",
@@ -77,6 +96,19 @@ export async function run(): Promise<number> {
     if (typeof ns[name] === "undefined") return fail(1, "missing default." + name);
   }
   if (
+    ns.KeyObject !== KeyObject ||
+    ns.ECDH !== ECDH ||
+    ns.createSecretKey !== createSecretKey ||
+    ns.createPublicKey !== createPublicKey ||
+    ns.createPrivateKey !== createPrivateKey ||
+    ns.generateKeyPair !== generateKeyPair ||
+    ns.generateKeyPairSync !== generateKeyPairSync ||
+    ns.sign !== sign ||
+    ns.verify !== verify ||
+    ns.publicEncrypt !== publicEncrypt ||
+    ns.privateDecrypt !== privateDecrypt ||
+    ns.createECDH !== createECDH ||
+    ns.diffieHellman !== diffieHellman ||
     ns.pbkdf2Sync !== pbkdf2Sync ||
     ns.timingSafeEqual !== timingSafeEqual ||
     ns.scryptSync !== scryptSync ||
@@ -491,6 +523,373 @@ export async function run(): Promise<number> {
   midDestroy.write(compressedFourMeg);
   midDestroy.destroy();
   await new Promise<void>((r) => setTimeout(r, 20));
+
+  // -------------------------------------------------------------------------
+  // 10. P1: KeyObject & SecretKeyObject + HMAC/Cipher integration
+  // -------------------------------------------------------------------------
+  const rawSecret = Buffer.from("0123456789abcdef");
+  const secretKey = createSecretKey(rawSecret);
+  if (
+    !(secretKey instanceof KeyObject) ||
+    secretKey.type !== "secret" ||
+    secretKey.symmetricKeySize !== 16 ||
+    secretKey.asymmetricKeyType !== undefined ||
+    secretKey.asymmetricKeyDetails !== undefined
+  ) {
+    return fail(90, "SecretKeyObject metadata mismatch");
+  }
+  rawSecret[0] = 0xff; // mutating input must not affect KeyObject
+  const exportedSecret = secretKey.export();
+  if (!Buffer.isBuffer(exportedSecret) || exportedSecret.toString("utf8") !== "0123456789abcdef")
+    return fail(91, "SecretKeyObject export copy mismatch");
+  const secretJwk: any = secretKey.export({ format: "jwk" });
+  if (secretJwk.kty !== "oct" || secretJwk.k !== Buffer.from("0123456789abcdef").toString("base64url"))
+    return fail(92, "SecretKeyObject JWK export mismatch");
+  const secretKeyStr = createSecretKey("0123456789abcdef", "utf8");
+  const secretKeyHex = createSecretKey(Buffer.from("0123456789abcdef").toString("hex"), "hex");
+  const secretKeyOther = createSecretKey("fedcba9876543210");
+  if (!secretKey.equals(secretKeyStr) || !secretKey.equals(secretKeyHex) || secretKey.equals(secretKeyOther))
+    return fail(93, "SecretKeyObject equals mismatch");
+  const eqBadErr = captureError(() => secretKey.equals({} as any));
+  if (!eqBadErr || eqBadErr.code !== "ERR_INVALID_ARG_TYPE")
+    return fail(94, "SecretKeyObject equals bad arg");
+
+  // HMAC with SecretKeyObject
+  const hmacRaw = createHmac("sha256", "0123456789abcdef").update("hello").digest("hex");
+  const hmacKeyObj = createHmac("sha256", secretKey).update("hello").digest("hex");
+  if (hmacRaw !== hmacKeyObj) return fail(95, "HMAC KeyObject mismatch");
+
+  // Cipheriv / Decipheriv with SecretKeyObject
+  const cIv = Buffer.alloc(16, 7);
+  const cObj = createCipheriv("aes-128-cbc", secretKey, cIv);
+  const encObj = Buffer.concat([cObj.update("secret-key-cipher"), cObj.final()]);
+  const dObj = createDecipheriv("aes-128-cbc", secretKey, cIv);
+  const decObj = Buffer.concat([dObj.update(encObj), dObj.final()]).toString("utf8");
+  if (decObj !== "secret-key-cipher") return fail(96, "Cipheriv KeyObject roundtrip mismatch");
+
+  // -------------------------------------------------------------------------
+  // 11. P2: generateKeyPairSync, createPublicKey, createPrivateKey (PEM/DER/JWK)
+  // -------------------------------------------------------------------------
+  const rsaPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const rsaPub = rsaPair.publicKey as KeyObject;
+  const rsaPriv = rsaPair.privateKey as KeyObject;
+  if (
+    !(rsaPub instanceof KeyObject) ||
+    !(rsaPriv instanceof KeyObject) ||
+    rsaPub.type !== "public" ||
+    rsaPriv.type !== "private" ||
+    rsaPub.asymmetricKeyType !== "rsa" ||
+    rsaPub.asymmetricKeyDetails?.modulusLength !== 2048 ||
+    rsaPub.asymmetricKeyDetails?.publicExponent !== 65537n
+  ) {
+    return fail(97, "RSA KeyObject metadata mismatch");
+  }
+  // Reject non-secret KeyObject in HMAC / Cipher
+  const hmacPubErr = captureError(() => createHmac("sha256", rsaPub));
+  if (!hmacPubErr || hmacPubErr.code !== "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE")
+    return fail(98, "HMAC publicKey should throw ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE");
+  const ciphPubErr = captureError(() => createCipheriv("aes-128-cbc", rsaPub, cIv));
+  if (!ciphPubErr || ciphPubErr.code !== "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE")
+    return fail(99, "Cipheriv publicKey should throw ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE");
+
+  // createPublicKey from PrivateKeyObject + error on PublicKeyObject
+  if (!createPublicKey(rsaPriv).equals(rsaPub))
+    return fail(100, "createPublicKey(priv) equals pub failed");
+  const cpkPubErr = captureError(() => createPublicKey(rsaPub));
+  if (!cpkPubErr || cpkPubErr.code !== "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE")
+    return fail(101, "createPublicKey(pub) error mismatch");
+  const cprPrivErr = captureError(() => createPrivateKey(rsaPriv));
+  if (!cprPrivErr || cprPrivErr.code !== "ERR_INVALID_ARG_TYPE")
+    return fail(102, "createPrivateKey(priv) error mismatch");
+
+  // PEM + encrypted PEM + DER (spki, pkcs1, pkcs8) + JWK roundtrips for RSA
+  const rsaSpkiPem = rsaPub.export({ type: "spki", format: "pem" }) as string;
+  const rsaPkcs1PubPem = rsaPub.export({ type: "pkcs1", format: "pem" }) as string;
+  const rsaSpkiDer = rsaPub.export({ type: "spki", format: "der" }) as Buffer;
+  const rsaPkcs1PubDer = rsaPub.export({ type: "pkcs1", format: "der" }) as Buffer;
+  const rsaPkcs8Pem = rsaPriv.export({ type: "pkcs8", format: "pem" }) as string;
+  const rsaPkcs8EncPem = rsaPriv.export({
+    type: "pkcs8",
+    format: "pem",
+    cipher: "aes-256-cbc",
+    passphrase: "top secret",
+  }) as string;
+  const rsaPkcs8Der = rsaPriv.export({ type: "pkcs8", format: "der" }) as Buffer;
+  const rsaPkcs1PrivDer = rsaPriv.export({ type: "pkcs1", format: "der" }) as Buffer;
+  const rsaPubJwk = rsaPub.export({ format: "jwk" });
+  const rsaPrivJwk = rsaPriv.export({ format: "jwk" });
+
+  if (
+    !createPublicKey(rsaSpkiPem).equals(rsaPub) ||
+    !createPublicKey(rsaPkcs1PubPem).equals(rsaPub) ||
+    !createPublicKey({ key: rsaSpkiDer, format: "der", type: "spki" }).equals(rsaPub) ||
+    !createPublicKey({ key: rsaPkcs1PubDer, format: "der", type: "pkcs1" }).equals(rsaPub) ||
+    !createPublicKey({ key: rsaPubJwk, format: "jwk" }).equals(rsaPub) ||
+    !createPrivateKey(rsaPkcs8Pem).equals(rsaPriv) ||
+    !createPrivateKey({ key: rsaPkcs8EncPem, passphrase: "top secret" }).equals(rsaPriv) ||
+    !createPrivateKey({ key: rsaPkcs8Der, format: "der", type: "pkcs8" }).equals(rsaPriv) ||
+    !createPrivateKey({ key: rsaPkcs1PrivDer, format: "der", type: "pkcs1" }).equals(rsaPriv) ||
+    !createPrivateKey({ key: rsaPrivJwk, format: "jwk" }).equals(rsaPriv)
+  ) {
+    return fail(103, "RSA PEM/DER/JWK roundtrip failed");
+  }
+  // Wrong passphrase or missing passphrase on encrypted PEM must throw cleanly
+  if (!captureError(() => createPrivateKey({ key: rsaPkcs8EncPem, passphrase: "wrong" })))
+    return fail(104, "wrong passphrase should throw");
+  if (!captureError(() => createPrivateKey(rsaPkcs8EncPem)))
+    return fail(105, "missing passphrase on encrypted PEM should throw");
+
+  // RSA-PSS keygen
+  const pssPair = generateKeyPairSync("rsa-pss", {
+    modulusLength: 2048,
+    hashAlgorithm: "sha256",
+    mgf1HashAlgorithm: "sha256",
+    saltLength: 32,
+  });
+  const pssPub = pssPair.publicKey as KeyObject;
+  if (
+    pssPub.asymmetricKeyType !== "rsa-pss" ||
+    pssPub.asymmetricKeyDetails?.modulusLength !== 2048 ||
+    pssPub.asymmetricKeyDetails?.hashAlgorithm !== "sha256" ||
+    pssPub.asymmetricKeyDetails?.saltLength !== 32
+  ) {
+    return fail(106, "RSA-PSS metadata mismatch");
+  }
+
+  // EC (P-256) keygen + SEC1 DER + JWK roundtrip
+  const ecPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const ecPub = ecPair.publicKey as KeyObject;
+  const ecPriv = ecPair.privateKey as KeyObject;
+  if (ecPub.asymmetricKeyType !== "ec" || ecPub.asymmetricKeyDetails?.namedCurve !== "prime256v1")
+    return fail(107, "EC metadata mismatch");
+  const ecSec1Der = ecPriv.export({ type: "sec1", format: "der" }) as Buffer;
+  const ecPubJwk = ecPub.export({ format: "jwk" });
+  const ecPrivJwk = ecPriv.export({ format: "jwk" });
+  if (
+    !createPrivateKey({ key: ecSec1Der, format: "der", type: "sec1" }).equals(ecPriv) ||
+    !createPublicKey({ key: ecPubJwk, format: "jwk" }).equals(ecPub) ||
+    !createPrivateKey({ key: ecPrivJwk, format: "jwk" }).equals(ecPriv)
+  ) {
+    return fail(108, "EC SEC1/JWK roundtrip failed");
+  }
+
+  // Ed25519 + X25519 keygen + JWK roundtrip
+  const edPair = generateKeyPairSync("ed25519");
+  const edPub = edPair.publicKey as KeyObject;
+  const edPriv = edPair.privateKey as KeyObject;
+  if (edPub.asymmetricKeyType !== "ed25519") return fail(109, "Ed25519 type mismatch");
+  if (
+    !createPublicKey({ key: edPub.export({ format: "jwk" }), format: "jwk" }).equals(edPub) ||
+    !createPrivateKey({ key: edPriv.export({ format: "jwk" }), format: "jwk" }).equals(edPriv)
+  ) {
+    return fail(110, "Ed25519 JWK roundtrip failed");
+  }
+
+  const xPair1 = generateKeyPairSync("x25519");
+  const xPair2 = generateKeyPairSync("x25519");
+  const xPub1 = xPair1.publicKey as KeyObject;
+  const xPriv1 = xPair1.privateKey as KeyObject;
+  const xPub2 = xPair2.publicKey as KeyObject;
+  const xPriv2 = xPair2.privateKey as KeyObject;
+  if (xPub1.asymmetricKeyType !== "x25519") return fail(111, "X25519 type mismatch");
+  if (
+    !createPublicKey({ key: xPub1.export({ format: "jwk" }), format: "jwk" }).equals(xPub1) ||
+    !createPrivateKey({ key: xPriv1.export({ format: "jwk" }), format: "jwk" }).equals(xPriv1)
+  ) {
+    return fail(112, "X25519 JWK roundtrip failed");
+  }
+
+  // Async generateKeyPair (off-loop)
+  const asyncPair = await new Promise<{ pub: string; priv: string }>((resolve, reject) => {
+    generateKeyPair(
+      "ec",
+      {
+        namedCurve: "P-256",
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: {
+          type: "pkcs8",
+          format: "pem",
+          cipher: "aes-256-cbc",
+          passphrase: "async-pass",
+        },
+      },
+      (err, pub, priv) => {
+        if (err) reject(err);
+        else resolve({ pub: pub as string, priv: priv as string });
+      },
+    );
+  });
+  if (
+    !asyncPair.pub.includes("BEGIN PUBLIC KEY") ||
+    !asyncPair.priv.includes("BEGIN ENCRYPTED PRIVATE KEY") ||
+    !createPublicKey({ key: asyncPair.priv, passphrase: "async-pass" }).equals(createPublicKey(asyncPair.pub))
+  ) {
+    return fail(113, "async generateKeyPair mismatch");
+  }
+
+  // -------------------------------------------------------------------------
+  // 12. P2: One-shot sign/verify + streaming Sign/Verify options
+  // -------------------------------------------------------------------------
+  const msg = Buffer.from("hello asymmetric world");
+  // Ed25519 with algorithm = null (sync & async)
+  const edSig = sign(null, msg, edPriv);
+  if (!Buffer.isBuffer(edSig) || edSig.length !== 64 || !verify(null, msg, edPub, edSig))
+    return fail(114, "Ed25519 one-shot sign/verify failed");
+  if (verify(null, Buffer.from("tampered"), edPub, edSig))
+    return fail(115, "Ed25519 verify should fail on tampered data");
+  const edAsyncOk = await new Promise<boolean>((resolve, reject) => {
+    sign(null, msg, edPriv, (err, sig) => {
+      if (err) reject(err);
+      else verify(null, msg, edPub, sig, (err2, ok) => err2 ? reject(err2) : resolve(ok));
+    });
+  });
+  if (!edAsyncOk) return fail(116, "Ed25519 async sign/verify failed");
+
+  // RSA-PSS padding + saltLength + encrypted PEM passphrase (one-shot & streaming)
+  const pssSig = sign("sha256", msg, {
+    key: rsaPkcs8EncPem,
+    passphrase: "top secret",
+    padding: constants.RSA_PKCS1_PSS_PADDING as number,
+    saltLength: constants.RSA_PSS_SALTLEN_DIGEST as number,
+  });
+  const pssOk = verify(
+    "sha256",
+    msg,
+    {
+      key: rsaPub,
+      padding: constants.RSA_PKCS1_PSS_PADDING as number,
+      saltLength: constants.RSA_PSS_SALTLEN_DIGEST as number,
+    },
+    pssSig,
+  );
+  if (!pssOk) return fail(117, "RSA-PSS one-shot sign/verify failed");
+
+  const streamPssSig = createSign("sha256")
+    .update(msg)
+    .sign({
+      key: rsaPkcs8EncPem,
+      passphrase: "top secret",
+      padding: constants.RSA_PKCS1_PSS_PADDING as number,
+      saltLength: constants.RSA_PSS_SALTLEN_DIGEST as number,
+    });
+  const streamPssOk = createVerify("sha256")
+    .update(msg)
+    .verify(
+      {
+        key: rsaPub,
+        padding: constants.RSA_PKCS1_PSS_PADDING as number,
+        saltLength: constants.RSA_PSS_SALTLEN_DIGEST as number,
+      },
+      streamPssSig,
+    );
+  if (!streamPssOk) return fail(118, "RSA-PSS streaming sign/verify failed");
+
+  // ECDSA ieee-p1363 (one-shot & streaming)
+  const p1363Sig = sign("sha256", msg, { key: ecPriv, dsaEncoding: "ieee-p1363" });
+  if (
+    p1363Sig.length !== 64 ||
+    !verify("sha256", msg, { key: ecPub, dsaEncoding: "ieee-p1363" }, p1363Sig)
+  ) {
+    return fail(119, "ECDSA one-shot ieee-p1363 failed");
+  }
+  const streamP1363Sig = createSign("sha256")
+    .update(msg)
+    .sign({ key: ecPriv, dsaEncoding: "ieee-p1363" }) as Buffer;
+  if (
+    streamP1363Sig.length !== 64 ||
+    !createVerify("sha256")
+      .update(msg)
+      .verify({ key: ecPub, dsaEncoding: "ieee-p1363" }, streamP1363Sig)
+  ) {
+    return fail(120, "ECDSA streaming ieee-p1363 failed");
+  }
+
+  // -------------------------------------------------------------------------
+  // 13. P2: publicEncrypt & privateDecrypt (OAEP, oaepHash, oaepLabel, PKCS1)
+  // -------------------------------------------------------------------------
+  const plain = Buffer.from("confidential message");
+  const ctDefault = publicEncrypt(rsaPub, plain);
+  const ptDefault = privateDecrypt(rsaPriv, ctDefault);
+  if (!ptDefault.equals(plain)) return fail(121, "RSA OAEP default roundtrip failed");
+
+  const label = Buffer.from("custom-label");
+  const ctOaep = publicEncrypt(
+    {
+      key: rsaPub,
+      padding: constants.RSA_PKCS1_OAEP_PADDING as number,
+      oaepHash: "sha256",
+      oaepLabel: label,
+    },
+    plain,
+  );
+  const ptOaep = privateDecrypt(
+    {
+      key: rsaPkcs8EncPem,
+      passphrase: "top secret",
+      padding: constants.RSA_PKCS1_OAEP_PADDING as number,
+      oaepHash: "sha256",
+      oaepLabel: label,
+    },
+    ctOaep,
+  );
+  if (!ptOaep.equals(plain)) return fail(122, "RSA OAEP sha256+label roundtrip failed");
+  if (
+    !captureError(() =>
+      privateDecrypt(
+        {
+          key: rsaPriv,
+          padding: constants.RSA_PKCS1_OAEP_PADDING as number,
+          oaepHash: "sha256",
+          oaepLabel: Buffer.from("wrong-label"),
+        },
+        ctOaep,
+      ),
+    )
+  ) {
+    return fail(123, "RSA OAEP wrong label should fail");
+  }
+
+  const ctPkcs1 = publicEncrypt(
+    { key: rsaPub, padding: constants.RSA_PKCS1_PADDING as number },
+    plain,
+  );
+  const ptPkcs1 = privateDecrypt(
+    { key: rsaPriv, padding: constants.RSA_PKCS1_PADDING as number },
+    ctPkcs1,
+  );
+  if (!ptPkcs1.equals(plain)) return fail(124, "RSA PKCS1 encrypt/decrypt failed");
+
+  // -------------------------------------------------------------------------
+  // 14. P2: createECDH & diffieHellman
+  // -------------------------------------------------------------------------
+  const alice = createECDH("prime256v1");
+  const bob = createECDH("prime256v1");
+  if (!(alice instanceof ECDH)) return fail(125, "createECDH instanceof ECDH failed");
+  const alicePub = alice.generateKeys() as Buffer;
+  const bobPub = bob.generateKeys() as Buffer;
+  const aliceComp = alice.getPublicKey(null, "compressed") as Buffer;
+  if (alicePub.length !== 65 || aliceComp.length !== 33 || (alice.getPrivateKey() as Buffer).length !== 32)
+    return fail(126, "ECDH key sizes mismatch");
+  const aliceSec = alice.computeSecret(bobPub) as Buffer;
+  const bobSec = bob.computeSecret(aliceComp) as Buffer;
+  if (aliceSec.length !== 32 || !aliceSec.equals(bobSec))
+    return fail(127, "ECDH computeSecret mismatch");
+  const aliceClone = createECDH("prime256v1");
+  aliceClone.setPrivateKey(alice.getPrivateKey("hex") as string, "hex");
+  if (!(aliceClone.getPublicKey() as Buffer).equals(alicePub))
+    return fail(128, "ECDH setPrivateKey mismatch");
+
+  // diffieHellman with X25519 & EC
+  const xSec1 = diffieHellman({ privateKey: xPriv1, publicKey: xPub2 });
+  const xSec2 = diffieHellman({ privateKey: xPriv2, publicKey: xPub1 });
+  if (xSec1.length !== 32 || !xSec1.equals(xSec2))
+    return fail(129, "diffieHellman X25519 mismatch");
+
+  const ecPair2 = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const ecSec1 = diffieHellman({ privateKey: ecPriv, publicKey: ecPair2.publicKey as KeyObject });
+  const ecSec2 = diffieHellman({ privateKey: ecPair2.privateKey as KeyObject, publicKey: ecPub });
+  if (ecSec1.length !== 32 || !ecSec1.equals(ecSec2))
+    return fail(130, "diffieHellman EC mismatch");
 
   return 42;
 }
