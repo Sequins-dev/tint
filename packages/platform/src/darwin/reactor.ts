@@ -16,6 +16,7 @@ const BATCH = 16;
 const USER = -10;
 const READ = -1;
 const WRITE = -2;
+const VNODE = -4;
 const PROC = -5;
 const SIGNAL = -6;
 const ADD = 1;
@@ -23,9 +24,13 @@ const DELETE = 2;
 const ONESHOT = 0x10;
 const CLEAR = 0x20;
 const NOTE_EXIT = 0x80000000;
+const VNODE_ALL_NOTES = 0x7f;
+const VNODE_RENAME_NOTES = 0x61;
 const TRIGGER = 0x01000000;
 const PROCESS_EXIT = 32;
 const SIGNAL_EVENT = 64;
+const VNODE_EVENT = 128;
+const VNODE_RENAME = 256;
 // kevent64's KEVENT_FLAG_IMMEDIATE. A zero timespec is not a poll: it takes
 // the timed-wait path and reschedules the thread, about 11 us per call on
 // macOS arm64, against 0.15 us for an immediate poll.
@@ -167,6 +172,19 @@ export function createReactor(): NativeReactor {
       change(queue, changes, fd, SIGNAL, ADD | CLEAR, 0, token, false);
       return;
     }
+    if (mask === VNODE_EVENT) {
+      change(
+        queue,
+        changes,
+        fd,
+        VNODE,
+        ADD | CLEAR,
+        VNODE_ALL_NOTES,
+        token,
+        false,
+      );
+      return;
+    }
     let count = 0;
     if ((mask & 1) !== 0)
       writeChange(changes, count++, fd, READ, ADD, 0, token);
@@ -193,6 +211,10 @@ export function createReactor(): NativeReactor {
       change(queue, changes, fd, SIGNAL, DELETE, 0, 0, true);
       return;
     }
+    if (mask === VNODE_EVENT) {
+      change(queue, changes, fd, VNODE, DELETE, 0, 0, true);
+      return;
+    }
     let count = 0;
     if ((mask & 1) !== 0) writeChange(changes, count++, fd, READ, DELETE, 0, 0);
     if ((mask & 2) !== 0)
@@ -213,7 +235,9 @@ export function createReactor(): NativeReactor {
       previous === PROCESS_EXIT ||
       next === PROCESS_EXIT ||
       previous === SIGNAL_EVENT ||
-      next === SIGNAL_EVENT
+      next === SIGNAL_EVENT ||
+      previous === VNODE_EVENT ||
+      next === VNODE_EVENT
     ) {
       if (previous !== 0) unregister(fd, previous);
       if (next !== 0) register(fd, token, next);
@@ -268,12 +292,17 @@ export function createReactor(): NativeReactor {
             ? PROCESS_EXIT
             : lane === 65530
               ? SIGNAL_EVENT
-              : (lane === 65535 ? 1 : lane === 65534 ? 2 : 0) |
-                (end ? (lane === 65534 ? 16 : 4) : 0) |
-                ((flags & 16384) !== 0 ||
-                (end && readU32LE(events, base + 12) !== 0)
-                  ? 8
-                  : 0);
+              : lane === 65532
+                ? VNODE_EVENT |
+                  ((readU32LE(events, base + 12) & VNODE_RENAME_NOTES) !== 0
+                    ? VNODE_RENAME
+                    : 0)
+                : (lane === 65535 ? 1 : lane === 65534 ? 2 : 0) |
+                  (end ? (lane === 65534 ? 16 : 4) : 0) |
+                  ((flags & 16384) !== 0 ||
+                  (end && readU32LE(events, base + 12) !== 0)
+                    ? 8
+                    : 0);
         publish(readU32LE(events, base + 24), ready);
       }
     },

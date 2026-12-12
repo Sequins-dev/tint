@@ -1102,7 +1102,9 @@ function withNodeRuntimes(
         hostBindings.push(binding);
     }
   }
-  if (!nodeFfi && !nodeBuffer && !nodeUtilTypes)
+  const needsFfiBindings =
+    nodeFfi || ids.has(foreignRuntimeModules.nodeFsSyscalls);
+  if (!needsFfiBindings && !nodeBuffer && !nodeUtilTypes)
     return { ...request, runtimes, hostBindings };
   if (nodeFfi)
     retain({
@@ -1143,38 +1145,41 @@ function withNodeRuntimes(
         recordBindings.push({ module: objects, name, operation: "view" });
     }
   }
-  if (!nodeFfi) return { ...request, runtimes, recordBindings, hostBindings };
-  const unaryView = "viewUnaryNumberClosure";
-  retain({
-    module: nativeValueViewsModule,
-    namespace: "native-value-views",
-    retainedExports: [unaryView],
-  });
-  if (
-    !recordBindings.some(
-      (binding) =>
-        binding?.module === nativeValueViewsModule &&
-        binding.name === unaryView,
-    )
-  )
-    recordBindings.push({
-      module: nativeValueViewsModule,
-      name: unaryView,
-      operation: "view",
-    });
-  const finalizerView = "viewWeakRegistryOwner";
-  if (!recordBindings.some((binding) => binding?.name === finalizerView)) {
-    const values = "packages/js-runtime/src/objects/values.ts";
+  if (!needsFfiBindings)
+    return { ...request, runtimes, recordBindings, hostBindings };
+  if (nodeFfi) {
+    const unaryView = "viewUnaryNumberClosure";
     retain({
-      module: values,
-      namespace: "node-ffi-finalization",
-      retainedExports: [finalizerView],
+      module: nativeValueViewsModule,
+      namespace: "native-value-views",
+      retainedExports: [unaryView],
     });
-    recordBindings.push({
-      module: values,
-      name: finalizerView,
-      operation: "view",
-    });
+    if (
+      !recordBindings.some(
+        (binding) =>
+          binding?.module === nativeValueViewsModule &&
+          binding.name === unaryView,
+      )
+    )
+      recordBindings.push({
+        module: nativeValueViewsModule,
+        name: unaryView,
+        operation: "view",
+      });
+    const finalizerView = "viewWeakRegistryOwner";
+    if (!recordBindings.some((binding) => binding?.name === finalizerView)) {
+      const values = "packages/js-runtime/src/objects/values.ts";
+      retain({
+        module: values,
+        namespace: "node-ffi-finalization",
+        retainedExports: [finalizerView],
+      });
+      recordBindings.push({
+        module: values,
+        name: finalizerView,
+        operation: "view",
+      });
+    }
   }
 
   const ffi = foreignRuntimeBindings(ids);

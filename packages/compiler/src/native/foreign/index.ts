@@ -194,7 +194,9 @@ export function foreignRuntimeBindings(loaded: ReadonlySet<string>): {
         operation: "set-value",
       },
     );
-  if (loaded.has(modules.nodeFfi) && loaded.has(modules.addressWords)) {
+  const hasScalarCallbacks =
+    loaded.has(modules.nodeFfi) || loaded.has(modules.nodeFsSyscalls);
+  if (hasScalarCallbacks && loaded.has(modules.addressWords)) {
     runtimes.push({
       module: modules.addressWords,
       namespace: "ffi-address-words",
@@ -228,7 +230,7 @@ export function foreignRuntimeBindings(loaded: ReadonlySet<string>): {
       },
     );
   }
-  if (loaded.has(modules.nodeFfi) && loaded.has(modules.callbackStubs)) {
+  if (hasScalarCallbacks && loaded.has(modules.callbackStubs)) {
     runtimes.push({
       module: modules.callbackStubs,
       namespace: "ffi-callback-stubs",
