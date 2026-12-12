@@ -20,9 +20,37 @@ declare module "node:test" {
   export interface TestPlanOptions {
     wait?: boolean | number;
   }
+  export interface WaitForOptions {
+    interval?: number;
+    timeout?: number;
+  }
   export interface MockOptions {
     times?: number;
   }
+  export interface MockGetterOptions extends MockOptions {
+    getter: true;
+    setter?: false;
+  }
+  export interface MockSetterOptions extends MockOptions {
+    setter: true;
+    getter?: false;
+  }
+  export interface MockPropertyAccess<V = unknown> {
+    readonly type: "get" | "set";
+    readonly value: V;
+    readonly stack: Error;
+  }
+  export interface MockPropertyContext<V = unknown> {
+    readonly accesses: MockPropertyAccess<V>[];
+    accessCount(): number;
+    resetAccesses(): void;
+    mockImplementation(value: V): void;
+    mockImplementationOnce(value: V, onAccess?: number): void;
+    restore(): void;
+  }
+  export type MockProperty<T extends object, K extends keyof T> = T & {
+    readonly mock: MockPropertyContext<T[K]>;
+  };
   type Callable = (...args: any[]) => any;
   type Constructor = abstract new (...args: any[]) => any;
   type Mockable = Callable | Constructor;
@@ -66,6 +94,7 @@ declare module "node:test" {
   }[keyof T];
   type Method<T, K extends keyof T> = Extract<T[K], Callable>;
   export interface MockTracker {
+    readonly timers: unknown;
     fn(): Mock<() => undefined>;
     fn<F extends Mockable>(original: F, options?: MockOptions): Mock<F>;
     fn<F extends Mockable>(
@@ -84,6 +113,55 @@ declare module "node:test" {
       implementation: NoInfer<Method<T, K>>,
       options?: MockOptions,
     ): Mock<Method<T, K>>;
+    method<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      options: MockGetterOptions,
+    ): Mock<() => T[K]>;
+    method<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      implementation: (this: T) => T[K],
+      options: MockGetterOptions,
+    ): Mock<() => T[K]>;
+    method<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      options: MockSetterOptions,
+    ): Mock<(value: T[K]) => void>;
+    method<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      implementation: (this: T, value: T[K]) => void,
+      options: MockSetterOptions,
+    ): Mock<(value: T[K]) => void>;
+    getter<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      options?: MockOptions,
+    ): Mock<() => T[K]>;
+    getter<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      implementation: (this: T) => T[K],
+      options?: MockOptions,
+    ): Mock<() => T[K]>;
+    setter<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      options?: MockOptions,
+    ): Mock<(value: T[K]) => void>;
+    setter<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      implementation: (this: T, value: T[K]) => void,
+      options?: MockOptions,
+    ): Mock<(value: T[K]) => void>;
+    property<T extends object, K extends PropertyKey & keyof T>(
+      object: T,
+      name: K,
+      value?: T[K],
+    ): MockProperty<T, K>;
     restoreAll(): void;
     reset(): void;
   }
@@ -116,7 +194,11 @@ declare module "node:test" {
   ) => unknown;
   export interface SuiteContext {
     readonly name: string;
+    readonly fullName: string;
+    readonly filePath: string | undefined;
     readonly signal: AbortSignal;
+    readonly passed: boolean;
+    readonly attempt: number;
     diagnostic(message: string): void;
   }
   export type SuiteFn = (this: SuiteContext, context: SuiteContext) => unknown;
@@ -135,7 +217,12 @@ declare module "node:test" {
   }
   export interface TestContext {
     readonly name: string;
+    readonly fullName: string;
+    readonly filePath: string | undefined;
     readonly signal: AbortSignal;
+    readonly passed: boolean;
+    readonly error: unknown;
+    readonly attempt: number;
     readonly assert: TestContextAssert;
     readonly mock: MockTracker;
     test: Register<TestFn>;
@@ -148,12 +235,20 @@ declare module "node:test" {
     runOnly(shouldRunOnlyTests: boolean): void;
     diagnostic(message: string): void;
     plan(count: number, options?: TestPlanOptions): void;
+    waitFor<T>(
+      condition: () => T | PromiseLike<T>,
+      options?: WaitForOptions,
+    ): Promise<T>;
+  }
+  export interface TestAssert {
+    register(name: string, fn: (...args: any[]) => any): void;
   }
   interface Test extends WithFlags<TestFn> {
     test: Test;
     it: Test;
     describe: WithFlags<SuiteFn>;
     suite: WithFlags<SuiteFn>;
+    assert: TestAssert;
     mock: MockTracker;
     before: TestHook;
     after: TestHook;
@@ -170,6 +265,7 @@ declare module "node:test" {
   export const beforeEach: TestHook;
   export const afterEach: TestHook;
   export function getTestContext(): TestContext | undefined;
+  export const assert: TestAssert;
   export const skip: Register<TestFn>;
   export const todo: Register<TestFn>;
   export const only: Register<TestFn>;

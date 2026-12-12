@@ -1,4 +1,4 @@
-import assert from "./assert-strict.ts";
+import nodeAssert from "./assert-strict.ts";
 import process, { nextTick } from "./process.ts";
 import { clearTimeout, setTimeout } from "./timers.ts";
 import { addAbortListener } from "./events.ts";
@@ -6,6 +6,7 @@ import {
   abortError,
   codedError,
   invalidArgument,
+  invalidProperty,
   outOfRange,
 } from "./coded-errors.ts";
 import { MockFunctionContext, MockTracker } from "./test-mock.ts";
@@ -58,6 +59,15 @@ interface Registration {
 interface PlanOptions {
   readonly wait?: boolean | number;
 }
+export interface WaitForOptions {
+  readonly interval?: number;
+  readonly timeout?: number;
+}
+const entryFilePath: string | undefined =
+  typeof process.argv[0] === "string" && process.argv[0].length > 0
+    ? process.argv[0]
+    : undefined;
+const customAssertions = new Map<string, Function>();
 const noBody = (): void => {};
 
 function registration(
@@ -188,11 +198,25 @@ function wrapHookFailure(cause: unknown): unknown {
   const message = cause instanceof Error ? cause.message : String(cause);
   return testFailure(message, "hookFailed", cause);
 }
+function wrapTestError(cause: unknown): Error {
+  if (
+    cause instanceof Error &&
+    Reflect.get(cause, "code") === "ERR_TEST_FAILURE" &&
+    typeof Reflect.get(cause, "failureType") === "string"
+  ) {
+    return cause;
+  }
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return testFailure(message, "testCodeFailure", cause);
+}
 function schedule(callback: () => void): void {
   if (typeof nextTick === "function") nextTick(callback);
   else void Promise.resolve().then(callback);
 }
-function callBody(fn: Function, context: TestContext): Promise<unknown> {
+function callBody(
+  fn: Function,
+  context: TestContext | SuiteContext,
+): Promise<unknown> {
   if (fn.length < 2)
     return Promise.resolve(Reflect.apply(fn, context, [context]));
   return new Promise<unknown>((resolve, reject) => {
@@ -260,7 +284,10 @@ function deadline(
     );
   }, timeout);
 }
-async function runHook(hook: Hook, context: TestContext): Promise<void> {
+async function runHook(
+  hook: Hook,
+  context: TestContext | SuiteContext,
+): Promise<void> {
   const controller = new AbortController();
   const timer = deadline(
     (error) => controller.abort(error),
@@ -312,8 +339,12 @@ class Scope {
   }
   setup(context: TestContext): Promise<void> | undefined {
     if (this.before.length === 0 || this.#beforeFinished) return undefined;
+    const owner = this.owner ?? context;
+    const hookContext: TestContext | SuiteContext = owner.isSuite()
+      ? owner.getSuiteContext()
+      : owner;
     this.#beforeRun ??= Promise.resolve()
-      .then(() => runHooks(this.before, this.owner ?? context, this))
+      .then(() => runHooks(this.before, hookContext, this))
       .then(() => {
         this.#beforeFinished = true;
       });
@@ -322,7 +353,7 @@ class Scope {
 }
 async function runHooks(
   hooks: readonly Hook[],
-  context: TestContext,
+  context: TestContext | SuiteContext,
   scope: Scope,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -410,13 +441,67 @@ function getMockContext(fn: unknown): MockFunctionContext {
   return context;
 }
 
+function computeFullName(parent: Scope, name: string, isRoot: boolean): string {
+  if (isRoot) return "";
+  const parts: string[] = [];
+  for (const scope of lineage(parent)) {
+    if (scope !== root && scope.owner !== undefined) {
+      parts.push(scope.owner.name);
+    }
+  }
+  parts.push(name);
+  return parts.join(" > ");
+}
+
+function validateWaitForDelay(name: string, value: unknown): number {
+  if (typeof value !== "number")
+    throw invalidProperty(name, "of type number", value);
+  if (!Number.isFinite(value) || value < 0 || value > 2147483647)
+    throw outOfRange(name, ">= 0 && <= 2147483647", value);
+  return value;
+}
+
+class SuiteContext {
+  readonly #context: TestContext;
+  constructor(context: TestContext) {
+    this.#context = context;
+  }
+  get name(): string {
+    return this.#context.name;
+  }
+  get fullName(): string {
+    return this.#context.fullName;
+  }
+  get filePath(): string | undefined {
+    return this.#context.filePath;
+  }
+  get signal(): AbortSignal {
+    return this.#context.signal;
+  }
+  get passed(): boolean {
+    return this.#context.passed;
+  }
+  get attempt(): number {
+    return this.#context.attempt;
+  }
+  diagnostic(message: string): void {
+    this.#context.diagnostic(message);
+  }
+}
+
 class TestContext {
   readonly name: string;
+  readonly fullName: string;
+  readonly filePath: string | undefined;
   readonly signal: AbortSignal;
+  readonly attempt = 0;
   readonly mock = new MockTracker();
   readonly assert: Record<string, Function>;
   readonly children: Scope;
   readonly #node: TestCase;
+  #suiteContext: SuiteContext | undefined;
+  #passed = false;
+  #error: unknown = null;
   #skip: boolean | string = false;
   #todo: boolean | string = false;
   #expected: number | undefined;
@@ -427,9 +512,11 @@ class TestContext {
   #draining: Promise<void> | undefined;
   #ended = false;
   #suiteSetup: Promise<unknown> | undefined;
-  constructor(node: TestCase) {
+  constructor(node: TestCase, isRoot = false) {
     this.#node = node;
     this.name = node.details.name;
+    this.fullName = computeFullName(node.parent, node.details.name, isRoot);
+    this.filePath = entryFilePath;
     this.signal = node.controller.signal;
     this.children = new Scope(node.parent, this);
     this.#todo = node.details.options.todo ?? false;
@@ -437,7 +524,7 @@ class TestContext {
       this.plan(node.details.options.plan);
     }
     this.assert = Object.create(null);
-    for (const name of Object.keys(assert)) {
+    for (const name of Object.keys(nodeAssert)) {
       if (
         name === undefined ||
         name === "strict" ||
@@ -445,19 +532,19 @@ class TestContext {
         name === "AssertionError"
       )
         continue;
-      const fn: unknown = Reflect.get(assert, name);
+      const fn: unknown = Reflect.get(nodeAssert, name);
       if (typeof fn !== "function") continue;
       this.addAssertion(name, fn);
     }
     this.addAssertion("called", (fn: unknown, message?: string): void => {
-      assert.ok(getMockContext(fn).callCount() > 0, message);
+      nodeAssert.ok(getMockContext(fn).callCount() > 0, message);
     });
     this.addAssertion(
       "callCount",
       (fn: unknown, times: number, message?: string): void => {
         if (!Number.isSafeInteger(times) || times < 0)
           throw outOfRange("times", "a non-negative integer", times);
-        assert.strictEqual(getMockContext(fn).callCount(), times, message);
+        nodeAssert.strictEqual(getMockContext(fn).callCount(), times, message);
       },
     );
     this.addAssertion(
@@ -465,7 +552,7 @@ class TestContext {
       (fn: unknown, n: number, ...args: unknown[]): void => {
         if (!Number.isSafeInteger(n) || n < 1)
           throw outOfRange("n", "a positive integer", n);
-        assert.deepStrictEqual(
+        nodeAssert.deepStrictEqual(
           getMockContext(fn).calls[n - 1]?.arguments,
           args,
         );
@@ -475,15 +562,145 @@ class TestContext {
       "lastCalledWith",
       (fn: unknown, ...args: unknown[]): void => {
         const calls = getMockContext(fn).calls;
-        assert.deepStrictEqual(calls[calls.length - 1]?.arguments, args);
+        nodeAssert.deepStrictEqual(calls[calls.length - 1]?.arguments, args);
       },
     );
+    for (const [name, fn] of customAssertions) {
+      this.addAssertion(name, fn);
+    }
+  }
+  get passed(): boolean {
+    return this.#passed;
+  }
+  get error(): unknown {
+    return this.#error;
+  }
+  setOutcome(passed: boolean, error?: unknown): void {
+    this.#passed = passed;
+    this.#error = error === undefined ? null : wrapTestError(error);
+  }
+  getSuiteContext(): SuiteContext {
+    return (this.#suiteContext ??= new SuiteContext(this));
   }
   private addAssertion(name: string, fn: Function): void {
     this.assert[name] = (...args: unknown[]): unknown => {
       this.count();
-      return Reflect.apply(fn, assert, args);
+      return Reflect.apply(fn, nodeAssert, args);
     };
+  }
+  waitFor<T>(
+    condition: () => T | PromiseLike<T>,
+    options?: WaitForOptions,
+  ): Promise<T> {
+    if (typeof condition !== "function")
+      throw invalidArgument("condition", "of type function", condition);
+    if (
+      options !== undefined &&
+      (typeof options !== "object" || options === null)
+    )
+      throw invalidArgument("options", "of type object", options);
+    const interval =
+      options?.interval === undefined
+        ? 50
+        : validateWaitForDelay("options.interval", options.interval);
+    const timeout =
+      options?.timeout === undefined
+        ? 1000
+        : validateWaitForDelay("options.timeout", options.timeout);
+    return this.runWaitFor(condition, interval, timeout);
+  }
+  private async runWaitFor<T>(
+    condition: () => T | PromiseLike<T>,
+    interval: number,
+    timeout: number,
+  ): Promise<T> {
+    const deadlineTime = Date.now() + timeout;
+    const timeoutSentinel = Symbol("waitForTimeout");
+    let lastError: unknown;
+    let hasError = false;
+    while (true) {
+      if (this.signal.aborted) throw this.signal.reason;
+      const remaining = deadlineTime - Date.now();
+      let callTimer: TintTimerHandle | undefined;
+      try {
+        const result = await interruptible(
+          this.signal,
+          () =>
+            new Promise<T>((resolve, reject) => {
+              let settled = false;
+              const onResolve = (value: T | PromiseLike<T>): void => {
+                if (settled) return;
+                settled = true;
+                resolve(value);
+              };
+              const onReject = (reason: unknown): void => {
+                if (settled) return;
+                settled = true;
+                reject(reason);
+              };
+              let syncResult: T | PromiseLike<T>;
+              try {
+                syncResult = condition();
+              } catch (cause) {
+                onReject(cause);
+                return;
+              }
+              if (
+                isObjectLike(syncResult) &&
+                typeof Reflect.get(syncResult, "then") === "function"
+              ) {
+                callTimer = setTimeout(
+                  () => {
+                    onReject(timeoutSentinel);
+                  },
+                  Math.max(0, remaining),
+                );
+                void Promise.resolve(syncResult).then(onResolve, onReject);
+              } else {
+                onResolve(syncResult);
+              }
+            }),
+        );
+        return result;
+      } catch (cause) {
+        if (this.signal.aborted) throw this.signal.reason;
+        if (cause === timeoutSentinel) {
+          throw new Error(
+            "waitFor() timed out",
+            hasError ? { cause: lastError } : undefined,
+          );
+        }
+        lastError = cause;
+        hasError = true;
+      } finally {
+        clearTimeout(callTimer);
+      }
+      const left = deadlineTime - Date.now();
+      if (left <= 0) {
+        throw new Error(
+          "waitFor() timed out",
+          hasError ? { cause: lastError } : undefined,
+        );
+      }
+      let sleepTimer: TintTimerHandle | undefined;
+      try {
+        await interruptible(
+          this.signal,
+          () =>
+            new Promise<void>((resolve) => {
+              sleepTimer = setTimeout(resolve, Math.min(interval, left));
+            }),
+        );
+      } finally {
+        clearTimeout(sleepTimer);
+      }
+      if (Date.now() >= deadlineTime) {
+        throw new Error(
+          "waitFor() timed out",
+          hasError ? { cause: lastError } : undefined,
+        );
+      }
+    }
   }
   before(fn?: Function, options?: TimeOptions): void {
     this.children.hook("before", fn, options);
@@ -829,6 +1046,55 @@ async function runCase(node: TestCase): Promise<void> {
     clearTimeout(timer);
     subscription?.[Symbol.dispose]?.();
     await context.finishChildren();
+    if (
+      !failed &&
+      expectedFailure === undefined &&
+      context.children.children.some(
+        (child) =>
+          child?.outcome?.failed === true &&
+          !child.outcome.todo &&
+          !child.outcome.omitted,
+      )
+    ) {
+      failed = true;
+      error = testFailure("subtests failed", "subtestsFailed");
+    }
+    let expectedFailureApplied = false;
+    if (!node.suite) {
+      if (expectedFailure !== undefined) {
+        expectedFailureApplied = true;
+        if (failed) {
+          const originalError = error;
+          if (expectedFailure.match !== undefined) {
+            try {
+              nodeAssert.throws(() => {
+                throw originalError;
+              }, expectedFailure.match);
+              failed = false;
+              error = undefined;
+              context.setOutcome(true, originalError);
+            } catch (mismatch) {
+              failed = true;
+              error = mismatch;
+              context.setOutcome(false, mismatch);
+            }
+          } else {
+            failed = false;
+            error = undefined;
+            context.setOutcome(true, originalError);
+          }
+        } else {
+          failed = true;
+          error = testFailure(
+            "test was expected to fail but passed",
+            "expectedFailure",
+          );
+          context.setOutcome(false, error);
+        }
+      } else {
+        context.setOutcome(!failed, failed ? error : undefined);
+      }
+    }
     try {
       if (!node.suite)
         for (let i = ancestors.length - 1; i >= 0; i--) {
@@ -836,23 +1102,29 @@ async function runCase(node: TestCase): Promise<void> {
           if (scope !== undefined && scope.afterEach.length > 0)
             await runHooks(scope.afterEach, context, scope);
         }
-      if (context.children.after.length > 0)
-        await runHooks(context.children.after, context, context.children);
+      if (context.children.after.length > 0) {
+        const afterContext: TestContext | SuiteContext = node.suite
+          ? context.getSuiteContext()
+          : context;
+        await runHooks(context.children.after, afterContext, context.children);
+      }
     } catch (cause) {
       if (!failed) error = cause;
       failed = true;
+      context.setOutcome(false, error);
     }
     try {
       context.mock.reset();
     } catch (cause) {
       if (!failed) error = cause;
       failed = true;
+      context.setOutcome(false, error);
     }
-    if (expectedFailure !== undefined) {
+    if (expectedFailure !== undefined && !expectedFailureApplied) {
       if (failed) {
         if (expectedFailure.match !== undefined) {
           try {
-            assert.throws(() => {
+            nodeAssert.throws(() => {
               throw error;
             }, expectedFailure.match);
             failed = false;
@@ -872,17 +1144,9 @@ async function runCase(node: TestCase): Promise<void> {
           "expectedFailure",
         );
       }
-    } else if (
-      !failed &&
-      context.children.children.some(
-        (child) =>
-          child?.outcome?.failed === true &&
-          !child.outcome.todo &&
-          !child.outcome.omitted,
-      )
-    ) {
-      failed = true;
-      error = testFailure("subtests failed", "subtestsFailed");
+    }
+    if (node.suite) {
+      context.setOutcome(!failed, failed ? error : undefined);
     }
     node.outcome = context.markers(
       error,
@@ -1167,6 +1431,7 @@ function currentScope(): Scope {
 function ensureRootContext(): TestContext {
   return (root.owner ??= new TestContext(
     new TestCase({ name: "<root>", body: noBody, options: {} }, root, true),
+    true,
   ));
 }
 async function drainRoot(): Promise<void> {
@@ -1188,7 +1453,7 @@ async function drainRoot(): Promise<void> {
       }
       if (root.after.length > 0) {
         try {
-          await runHooks(root.after.splice(0), context, root);
+          await runHooks(root.after.splice(0), context.getSuiteContext(), root);
         } catch (error) {
           process.exitCode = 1;
           ensureTapHeader();
@@ -1279,13 +1544,14 @@ function add(
   }
   if (node.suite) {
     const context = new TestContext(node);
+    const suiteContext = context.getSuiteContext();
     node.context = context;
     if (!opts.skip) {
       context.setSuiteSetup(
         activeScope.run(context.children, () => {
           try {
             return Promise.resolve(
-              Reflect.apply(value.body, context, [context]),
+              Reflect.apply(value.body, suiteContext, [suiteContext]),
             );
           } catch (error) {
             return Promise.reject(error);
@@ -1345,6 +1611,15 @@ export function beforeEach(fn?: Function, options?: TimeOptions): void {
 export function afterEach(fn?: Function, options?: TimeOptions): void {
   currentScope().hook("afterEach", fn, options);
 }
+export const assert = {
+  register(name: string, fn: Function): void {
+    if (typeof name !== "string")
+      throw invalidArgument("name", "of type string", name);
+    if (typeof fn !== "function")
+      throw invalidArgument("fn", "of type function", fn);
+    customAssertions.set(name, fn);
+  },
+};
 export const mock = new MockTracker();
 const runTest = register("test");
 export const it = runTest;
@@ -1362,6 +1637,7 @@ export const test = Object.assign(runTest, {
   beforeEach,
   afterEach,
   getTestContext,
+  assert,
   mock,
 });
 export default test;
