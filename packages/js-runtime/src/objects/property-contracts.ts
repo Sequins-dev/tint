@@ -160,7 +160,8 @@ export interface ObjectShapeContract {
   unionObjectMember?: ObjectShapeContract | undefined;
   cachedRealm?: ErrorRealm | undefined;
   hasResultCheckedFields?: boolean | undefined;
-  assignableToCache?: Map<number, boolean> | undefined;
+  assignableLastTargetId?: number | undefined;
+  assignableLastResult?: boolean | undefined;
   cachedContract?:
     PropertyWriteContract<ScriptPropertyKey, unknown> | undefined;
   cachedInitContract?:
@@ -1064,6 +1065,7 @@ function fieldFor(
   return undefined;
 }
 let schemaIds: Map<string, number> | undefined = undefined;
+let declaredAssignabilityCache: Map<string, number> | undefined = undefined;
 let nextSchemaId = 1;
 
 function sortStrings(items: string[]): void {
@@ -1779,10 +1781,19 @@ function isDeclaredSchemaAssignableTo(
 ): boolean {
   if (sameSchema(sourceSchema, targetSchema)) return true;
   const targetId = targetSchema.canonicalId ?? ensureSchemaId(targetSchema);
-  let cache = sourceSchema.assignableToCache;
+  if (sourceSchema.assignableLastTargetId === targetId)
+    return sourceSchema.assignableLastResult === true;
+  const sourceId = sourceSchema.canonicalId ?? ensureSchemaId(sourceSchema);
+  const pairKey = String(sourceId) + ":" + String(targetId);
+  let cache = declaredAssignabilityCache;
   if (cache !== undefined) {
-    const cached = cache.get(targetId);
-    if (cached !== undefined) return cached;
+    const cached = cache.get(pairKey);
+    if (cached !== undefined) {
+      const ok = cached === 1;
+      sourceSchema.assignableLastTargetId = targetId;
+      sourceSchema.assignableLastResult = ok;
+      return ok;
+    }
   }
   const result = isDeclaredRuleAssignableTo(
     sourceSchema,
@@ -1793,10 +1804,12 @@ function isDeclaredSchemaAssignableTo(
     true,
   );
   if (cache === undefined) {
-    cache = new Map<number, boolean>();
-    sourceSchema.assignableToCache = cache;
+    cache = new Map<string, number>();
+    declaredAssignabilityCache = cache;
   }
-  cache.set(targetId, result);
+  cache.set(pairKey, result ? 1 : 0);
+  sourceSchema.assignableLastTargetId = targetId;
+  sourceSchema.assignableLastResult = result;
   return result;
 }
 
