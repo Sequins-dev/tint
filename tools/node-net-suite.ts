@@ -553,6 +553,7 @@ import net, {
   setDefaultAutoSelectFamilyAttemptTimeout,
 } from "node:net";
 import { get as httpGet, createServer as createHttpServer } from "node:http";
+import { createSocket as createDgramSocket } from "node:dgram";
 import { setDefaultResultOrder } from "node:dns";
 import { lookup as lookupAsync } from "node:dns/promises";
 import { Buffer } from "node:buffer";
@@ -830,6 +831,329 @@ export async function run(): Promise<number> {
       setDefaultResultOrder("verbatim");
     }
   }
+  // Check F: new net.Server(connectionListener) overload
+  {
+    let directCalled = false;
+    const directServer = new net.Server((sock) => {
+      directCalled = true;
+      sock.end();
+    });
+    directServer.listen(0, "127.0.0.1");
+    await once(directServer, "listening");
+    const directAddr = directServer.address();
+    // Check D: server.address() and socket.address() key order
+    if (
+      JSON.stringify(directAddr) !==
+      '{"address":"127.0.0.1","family":"IPv4","port":' + directAddr.port + "}"
+    )
+      return 30;
+    const directClient = connect(directAddr.port, "127.0.0.1");
+    directClient.resume();
+    await once(directClient, "connect");
+    if (
+      JSON.stringify(directClient.address()) !==
+      '{"address":"127.0.0.1","family":"IPv4","port":' +
+        directClient.localPort +
+        "}"
+    )
+      return 31;
+    await once(directClient, "close");
+    const directClosed = once(directServer, "close");
+    directServer.close();
+    await directClosed;
+    if (!directCalled) return 32;
+  }
+
+  // Check E: server.close(cb) when not listening emits 'close' and passes ERR_SERVER_NOT_RUNNING
+  {
+    const idle = new net.Server();
+    const order: string[] = [];
+    idle.on("close", () => order.push("close-event"));
+    const idleErr: any = await new Promise((resolve) => {
+      idle.close((err) => {
+        order.push("cb");
+        resolve(err);
+      });
+    });
+    if (
+      !idleErr ||
+      idleErr.code !== "ERR_SERVER_NOT_RUNNING" ||
+      idleErr.message !== "Server is not running." ||
+      order.join(",") !== "close-event,cb"
+    )
+      return 33;
+    const idleNoCb = new net.Server();
+    const noCbClosed = once(idleNoCb, "close");
+    idleNoCb.close();
+    await noCbClosed;
+  }
+
+  // Check G: server.listen({ host }) & port-range error messages
+  {
+    let hostOnlyErr: any;
+    try {
+      new net.Server().listen({ host: "127.0.0.1" });
+    } catch (e) {
+      hostOnlyErr = e;
+    }
+    if (
+      !(hostOnlyErr instanceof TypeError) ||
+      hostOnlyErr.code !== "ERR_INVALID_ARG_VALUE" ||
+      hostOnlyErr.message !==
+        "The argument 'options' must have the property \\"port\\" or \\"path\\". Received { host: '127.0.0.1' }"
+    )
+      return 34;
+
+    let emptyOptsErr: any;
+    try {
+      new net.Server().listen({});
+    } catch (e) {
+      emptyOptsErr = e;
+    }
+    if (
+      !(emptyOptsErr instanceof TypeError) ||
+      emptyOptsErr.code !== "ERR_INVALID_ARG_VALUE" ||
+      emptyOptsErr.message !==
+        "The argument 'options' must have the property \\"port\\" or \\"path\\". Received {}"
+    )
+      return 35;
+
+    let badPortNeg: any;
+    try {
+      new net.Server().listen({ port: -1 });
+    } catch (e) {
+      badPortNeg = e;
+    }
+    if (
+      !(badPortNeg instanceof RangeError) ||
+      badPortNeg.code !== "ERR_SOCKET_BAD_PORT" ||
+      badPortNeg.message !==
+        "options.port should be >= 0 and < 65536. Received type number (-1)."
+    )
+      return 36;
+
+    let badPortHigh: any;
+    try {
+      new net.Server().listen({ port: 65536 });
+    } catch (e) {
+      badPortHigh = e;
+    }
+    if (
+      !(badPortHigh instanceof RangeError) ||
+      badPortHigh.code !== "ERR_SOCKET_BAD_PORT" ||
+      badPortHigh.message !==
+        "options.port should be >= 0 and < 65536. Received type number (65536)."
+    )
+      return 37;
+
+    let badPortStr: any;
+    try {
+      new net.Server().listen({ port: "abc" });
+    } catch (e) {
+      badPortStr = e;
+    }
+    if (
+      !(badPortStr instanceof RangeError) ||
+      badPortStr.code !== "ERR_SOCKET_BAD_PORT" ||
+      badPortStr.message !==
+        "options.port should be >= 0 and < 65536. Received type string ('abc')."
+    )
+      return 38;
+
+    let connectNoPort: any;
+    try {
+      connect({ host: "127.0.0.1" } as any);
+    } catch (e) {
+      connectNoPort = e;
+    }
+    if (
+      !(connectNoPort instanceof TypeError) ||
+      connectNoPort.code !== "ERR_MISSING_ARGS" ||
+      connectNoPort.message !==
+        'The "options" or "port" or "path" argument must be specified'
+    )
+      return 39;
+
+    let connectBadPort: any;
+    try {
+      connect({ port: -1 });
+    } catch (e) {
+      connectBadPort = e;
+    }
+    if (
+      !(connectBadPort instanceof RangeError) ||
+      connectBadPort.code !== "ERR_SOCKET_BAD_PORT" ||
+      connectBadPort.message !==
+        "Port should be >= 0 and < 65536. Received type number (-1)."
+    )
+      return 40;
+  }
+
+  // Check T: 'drop' event payload on maxConnections
+  {
+    const dropServer = createServer(() => {});
+    dropServer.maxConnections = 1;
+    dropServer.listen(0, "127.0.0.1");
+    await once(dropServer, "listening");
+    const dropPort = dropServer.address().port;
+    const c1 = connect(dropPort, "127.0.0.1");
+    const [srvSock1] = await once(dropServer, "connection");
+    const dropPromise = once(dropServer, "drop");
+    const c2 = connect(dropPort, "127.0.0.1");
+    c2.on("error", () => {});
+    const [dropData] = await dropPromise;
+    if (
+      !dropData ||
+      Object.keys(dropData).join(",") !==
+        "localAddress,localPort,localFamily,remoteAddress,remotePort,remoteFamily" ||
+      dropData.localAddress !== "127.0.0.1" ||
+      dropData.localPort !== dropPort ||
+      dropData.localFamily !== "IPv4" ||
+      dropData.remoteAddress !== "127.0.0.1" ||
+      typeof dropData.remotePort !== "number" ||
+      dropData.remotePort <= 0 ||
+      dropData.remoteFamily !== "IPv4"
+    )
+      return 41;
+    c1.destroy();
+    c2.destroy();
+    srvSock1.destroy();
+    const dropClosed = once(dropServer, "close");
+    dropServer.close();
+    await dropClosed;
+  }
+
+  // Check Q: dgram address() and rinfo key order + ERR_SOCKET_BAD_PORT
+  {
+    const u = createDgramSocket("udp4");
+    u.bind(0, "127.0.0.1");
+    await once(u, "listening");
+    const uAddr = u.address();
+    if (
+      JSON.stringify(uAddr) !==
+      '{"address":"127.0.0.1","family":"IPv4","port":' + uAddr.port + "}"
+    )
+      return 43;
+    const msgP = once(u, "message");
+    u.send("test", uAddr.port, "127.0.0.1");
+    const [, rinfo] = await msgP;
+    if (
+      JSON.stringify(rinfo) !==
+      '{"address":"127.0.0.1","family":"IPv4","port":' +
+        uAddr.port +
+        ',"size":4}'
+    )
+      return 44;
+    let dgramPortErr: any;
+    try {
+      u.send("hi", 0, "127.0.0.1");
+    } catch (e) {
+      dgramPortErr = e;
+    }
+    if (
+      !(dgramPortErr instanceof RangeError) ||
+      dgramPortErr.code !== "ERR_SOCKET_BAD_PORT" ||
+      dgramPortErr.message !==
+        "Port should be > 0 and < 65536. Received type number (0)."
+    )
+      return 45;
+    const uClosed = once(u, "close");
+    u.close();
+    await uClosed;
+  }
+
+  // Check S: fresh readyState, destroySoon(), resetAndDestroy() (unconnected, destroyed, connected RST)
+  {
+    const fresh = new net.Socket();
+    if (
+      fresh.readyState !== "open" ||
+      typeof fresh.destroySoon !== "function" ||
+      typeof fresh.resetAndDestroy !== "function" ||
+      typeof net.getDefaultAutoSelectFamily !== "function"
+    )
+      return 46;
+    const freshErrP = new Promise<any>((resolve) =>
+      fresh.once("error", resolve),
+    );
+    const freshCloseP = new Promise<void>((resolve) =>
+      fresh.once("close", () => resolve()),
+    );
+    const resetRet = fresh.resetAndDestroy();
+    const freshErr = await freshErrP;
+    await freshCloseP;
+    if (
+      resetRet !== fresh ||
+      !fresh.destroyed ||
+      fresh.readyState !== "closed" ||
+      freshErr?.code !== "ERR_SOCKET_CLOSED" ||
+      freshErr?.message !== "Socket is closed"
+    )
+      return 47;
+    // resetAndDestroy on already-destroyed socket is a no-op returning this
+    let extraErr = false;
+    fresh.on("error", () => {
+      extraErr = true;
+    });
+    if (fresh.resetAndDestroy() !== fresh) return 48;
+    await new Promise((r) => setTimeout(r, 15));
+    if (extraErr) return 49;
+
+    // destroySoon() on fresh socket
+    const soonFresh = new net.Socket();
+    const soonFreshClosed = once(soonFresh, "close");
+    if (soonFresh.destroySoon() !== undefined) return 50;
+    await soonFreshClosed;
+    if (!soonFresh.destroyed) return 51;
+
+    // destroySoon() on connected socket flushes writes before destroying
+    let soonReceived = "";
+    let resolveSoonEnd!: () => void;
+    const soonServerEnded = new Promise<void>((resolve) => {
+      resolveSoonEnd = resolve;
+    });
+    const soonServer = createServer((sock) => {
+      sock.on("data", (d) => {
+        soonReceived += d.toString();
+      });
+      sock.on("end", () => {
+        resolveSoonEnd();
+      });
+    });
+    soonServer.listen(0, "127.0.0.1");
+    await once(soonServer, "listening");
+    const soonClient = connect(soonServer.address().port, "127.0.0.1");
+    await once(soonClient, "connect");
+    soonClient.write("flush-me");
+    soonClient.destroySoon();
+    await Promise.all([once(soonClient, "close"), soonServerEnded]);
+    const soonServerClosed = once(soonServer, "close");
+    soonServer.close();
+    await soonServerClosed;
+    if (!soonClient.destroyed || !soonClient.writableFinished || soonReceived !== "flush-me")
+      return 52;
+
+    // resetAndDestroy() on connected socket sends TCP RST -> peer sees ECONNRESET
+    let rstRetOk = false;
+    const rstServer = createServer((sock) => {
+      sock.on("data", () => {
+        rstRetOk = sock.resetAndDestroy() === sock;
+      });
+    });
+    rstServer.listen(0, "127.0.0.1");
+    await once(rstServer, "listening");
+    const rstClient = connect(rstServer.address().port, "127.0.0.1");
+    const peerErrP = new Promise<any>((resolve) =>
+      rstClient.once("error", resolve),
+    );
+    rstClient.write("trigger-rst");
+    const peerErr = await peerErrP;
+    rstClient.destroy();
+    const rstServerClosed = once(rstServer, "close");
+    rstServer.close();
+    await rstServerClosed;
+    if (!rstRetOk || peerErr?.code !== "ECONNRESET") return 53;
+  }
+
   const unreferenced = createServer().unref().listen(0, "127.0.0.1");
   await once(unreferenced, "listening");
   return 42;
@@ -1614,7 +1938,13 @@ export async function run(): Promise<number> {
   const received = once(server, "message");
   client.send("hello");
   const [message, peer] = await received;
-  if (message.toString() !== "hello" || message.buffer.byteLength !== 5 || peer.port !== client.address().port || peer.size !== 5) return 3;
+  if (
+    message.toString() !== "hello" ||
+    message.buffer.byteLength !== 5 ||
+    peer.port !== client.address().port ||
+    peer.size !== 5 ||
+    Object.keys(peer).join(",") !== "address,family,port,size"
+  ) return 3;
   // Mutating a delivered datagram must not corrupt subsequent receives.
   message[0] = 0x58;
   const secondPromise = once(server, "message");
@@ -3214,6 +3544,7 @@ const netCases: readonly {
       ...nodeBuiltinDeps([
         "net",
         "http",
+        "dgram",
         "dns",
         "dns/promises",
         "buffer",

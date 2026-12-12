@@ -38,6 +38,7 @@ import {
   socketReadChunk,
   socketWrite,
   socketOption,
+  socketLingerZero,
   socketError,
 } from "./net-host.ts";
 
@@ -82,20 +83,45 @@ function property(object: unknown, name: string): unknown {
     ? Reflect.get(object, name)
     : undefined;
 }
-function invalidPort(value: unknown): never {
-  throw Object.assign(new RangeError("Invalid port: " + String(value)), {
-    code: "ERR_SOCKET_BAD_PORT",
-  });
+function describeReceived(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "string") return "type string ('" + value + "')";
+  if (typeof value === "function") return "type function";
+  if (typeof value === "object") return "an instance of Object";
+  return "type " + typeof value + " (" + String(value) + ")";
 }
-function portNumber(value: unknown): number {
+function formatOptionsObject(value: object): string {
+  const entries = Object.entries(value);
+  if (entries.length === 0) return "{}";
+  const parts: string[] = [];
+  for (const [key, item] of entries) {
+    const rendered = typeof item === "string" ? "'" + item + "'" : String(item);
+    parts.push(key + ": " + rendered);
+  }
+  return "{ " + parts.join(", ") + " }";
+}
+function invalidPort(value: unknown, name: string = "options.port"): never {
+  throw Object.assign(
+    new RangeError(
+      name +
+        " should be >= 0 and < 65536. Received " +
+        describeReceived(value) +
+        ".",
+    ),
+    {
+      code: "ERR_SOCKET_BAD_PORT",
+    },
+  );
+}
+function portNumber(value: unknown, name: string = "options.port"): number {
   if (
     typeof value !== "number" &&
     (typeof value !== "string" || value.trim() === "")
   )
-    return invalidPort(value);
+    return invalidPort(value, name);
   const port = Number(value);
   if (!Number.isInteger(port) || port < 0 || port > 65535)
-    return invalidPort(value);
+    return invalidPort(value, name);
   return port;
 }
 let defaultAutoSelectFamily = true;
@@ -153,8 +179,16 @@ function interleaveAddresses(
   }
   return ordered;
 }
-function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
+function endpoint(
+  first: unknown,
+  second: unknown,
+  third: unknown,
+  isServer: boolean,
+): Endpoint {
+  const portName = isServer ? "options.port" : "Port";
   if (first !== null && typeof first === "object") {
+    const hasPath = "path" in first;
+    const hasPort = "port" in first;
     const path = property(first, "path");
     const host = property(first, "host");
     const port = property(first, "port");
@@ -162,6 +196,37 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
     const backlog = property(first, "backlog") ?? 511;
     const autoSelectFamily = property(first, "autoSelectFamily");
     const rawAttemptTimeout = property(first, "autoSelectFamilyAttemptTimeout");
+    if (!hasPath && !hasPort) {
+      if (isServer)
+        throw Object.assign(
+          new TypeError(
+            'The argument \'options\' must have the property "port" or "path". Received ' +
+              formatOptionsObject(first),
+          ),
+          { code: "ERR_INVALID_ARG_VALUE" },
+        );
+      throw Object.assign(
+        new TypeError(
+          'The "options" or "port" or "path" argument must be specified',
+        ),
+        { code: "ERR_MISSING_ARGS" },
+      );
+    }
+    if (isServer && hasPath && path === undefined && !hasPort)
+      throw Object.assign(
+        new TypeError(
+          "The argument 'options' is invalid. Received " +
+            formatOptionsObject(first),
+        ),
+        { code: "ERR_INVALID_ARG_VALUE" },
+      );
+    if (!isServer && path === undefined && port === undefined)
+      throw Object.assign(
+        new TypeError(
+          'The "options" or "port" or "path" argument must be specified',
+        ),
+        { code: "ERR_MISSING_ARGS" },
+      );
     if (path !== undefined && typeof path !== "string")
       throw invalidArgument("path", "a string", path);
     if (host !== undefined && typeof host !== "string")
@@ -179,10 +244,16 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
             rawAttemptTimeout,
             "autoSelectFamilyAttemptTimeout",
           );
+    const resolvedPort =
+      path !== undefined
+        ? 0
+        : isServer && port === undefined
+          ? 0
+          : portNumber(port, portName);
     return {
       path,
       host,
-      port: path === undefined ? portNumber(port) : 0,
+      port: resolvedPort,
       family,
       backlog,
       ipv6Only: property(first, "ipv6Only") === true,
@@ -208,7 +279,7 @@ function endpoint(first: unknown, second: unknown, third: unknown): Endpoint {
   return {
     path: undefined,
     host: typeof second === "string" ? second : undefined,
-    port: portNumber(first),
+    port: portNumber(first, portName),
     family: 0,
     backlog:
       typeof third === "number"
@@ -261,8 +332,8 @@ function addressOf(fd: number, peer: boolean): Address | undefined {
   if (address === undefined) return undefined;
   return {
     address,
-    port: Number(port),
     family: version === "4" ? "IPv4" : "IPv6",
+    port: Number(port),
   };
 }
 function errorValue(error: unknown): Error {
@@ -364,11 +435,7 @@ export class Socket extends Duplex {
   }
   get readyState(): string {
     if (this.connecting) return "opening";
-    if (
-      !this.#ready ||
-      this.destroyed ||
-      (this.#peerEnded && this.writableEnded)
-    )
+    if (this.destroyed || (this.#peerEnded && this.writableEnded))
       return "closed";
     if (!this.#peerEnded && !this.writableEnded) return "open";
     return this.#peerEnded ? "writeOnly" : "readOnly";
@@ -400,7 +467,7 @@ export class Socket extends Duplex {
       throw Object.assign(new Error("Socket is already in use"), {
         code: "ERR_SOCKET_ALREADY_BOUND",
       });
-    const config = endpoint(first, second, third);
+    const config = endpoint(first, second, third, false);
     const callback = listener(third) ?? listener(second);
     if (callback !== undefined) this.once("connect", callback);
     this.connecting = true;
@@ -1037,6 +1104,36 @@ export class Socket extends Duplex {
     }
     done(error);
   }
+  destroySoon(): void {
+    if (!this.#ready && !this.connecting) {
+      this.destroy();
+      return;
+    }
+    if (this.writable) this.end();
+    if (this.writableFinished) this.destroy();
+    else
+      this.once("finish", () => {
+        if (!this.destroyed) this.destroy();
+      });
+  }
+  resetAndDestroy(): Socket {
+    if (this.destroyed) return this;
+    if (this.connecting) {
+      this.destroy();
+      return this;
+    }
+    if (this.#fd < 0) {
+      this.destroy(
+        Object.assign(new Error("Socket is closed"), {
+          code: "ERR_SOCKET_CLOSED",
+        }),
+      );
+      return this;
+    }
+    if (this.#local !== undefined) socketLingerZero(this.#fd);
+    this.destroy();
+    return this;
+  }
   #scheduleTimer(delay: number): void {
     const target = Date.now() + delay;
     if (this.#timer !== undefined) clearTimeout(this.#timer);
@@ -1145,10 +1242,16 @@ export class Server extends EventEmitter {
   #address: Address | undefined = undefined;
   readonly #connections = new Set<Socket>();
   maxConnections: number | undefined = undefined;
-  constructor(options: ServerOptions = {}, callback?: Listener) {
+  constructor(options?: ServerOptions | Listener, callback?: Listener) {
     super();
-    this.#options = options;
-    if (callback !== undefined) this.on("connection", callback);
+    if (typeof options === "function") {
+      this.#options = {};
+      this.on("connection", options);
+    } else {
+      this.#options =
+        options !== null && typeof options === "object" ? options : {};
+      if (typeof callback === "function") this.on("connection", callback);
+    }
   }
   get listening(): boolean {
     return this.#fd >= 0;
@@ -1163,7 +1266,7 @@ export class Server extends EventEmitter {
       throw Object.assign(new Error("Listen called more than once"), {
         code: "ERR_SERVER_ALREADY_LISTEN",
       });
-    const config = endpoint(first, second, third);
+    const config = endpoint(first, second, third, true);
     const callback =
       listener(fourth) ??
       listener(third) ??
@@ -1258,8 +1361,17 @@ export class Server extends EventEmitter {
         this.maxConnections !== undefined &&
         this.#connections.size >= this.maxConnections
       ) {
+        const local = addressOf(fd, false);
+        const remote = addressOf(fd, true);
         socketClose(fd);
-        this.emit("drop");
+        this.emit("drop", {
+          localAddress: local?.address,
+          localPort: local?.port,
+          localFamily: local?.family,
+          remoteAddress: remote?.address,
+          remotePort: remote?.port,
+          remoteFamily: remote?.family,
+        });
         continue;
       }
       const socket = new Socket({
@@ -1294,14 +1406,17 @@ export class Server extends EventEmitter {
   }
   close(callback?: Listener): Server {
     if (!this.listening && !this.#starting && !this.#closing) {
-      if (callback !== undefined)
-        netTurn(() => {
-          callback(
-            Object.assign(new Error("Server is not running"), {
-              code: "ERR_SERVER_NOT_RUNNING",
-            }),
-          );
+      if (typeof callback === "function") {
+        const err = Object.assign(new Error("Server is not running."), {
+          code: "ERR_SERVER_NOT_RUNNING",
         });
+        this.once("close", () => {
+          callback(err);
+        });
+      }
+      netTurn(() => {
+        this.emit("close");
+      });
       return this;
     }
     if (callback !== undefined) this.once("close", callback);
@@ -1351,9 +1466,7 @@ export function createServer(
   options?: ServerOptions | Listener,
   callback?: Listener,
 ): Server {
-  return typeof options === "function"
-    ? new Server({}, options)
-    : new Server(options, callback);
+  return new Server(options, callback);
 }
 export function connect(
   first: unknown,

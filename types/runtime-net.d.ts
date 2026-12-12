@@ -37,12 +37,20 @@ declare module "node:net" {
     backlog?: number;
     ipv6Only?: boolean;
   }
+  export interface DropArgument {
+    localAddress?: string;
+    localPort?: number;
+    localFamily?: string;
+    remoteAddress?: string;
+    remotePort?: number;
+    remoteFamily?: string;
+  }
   interface ServerEvents {
     listening: [];
     connection: [socket: Socket];
     error: [error: Error];
     close: [];
-    drop: [];
+    drop: [data?: DropArgument];
   }
   export class Socket<
     Events extends Record<keyof Events, unknown[]> = {},
@@ -73,6 +81,8 @@ declare module "node:net" {
     setTimeout(milliseconds: number, callback?: () => void): this;
     setNoDelay(enable?: boolean): this;
     setKeepAlive(enable?: boolean, delay?: number): this;
+    destroySoon(): void;
+    resetAndDestroy(): this;
     ref(): this;
     unref(): this;
     on(
@@ -109,7 +119,11 @@ declare module "node:net" {
   export class Server<
     Events extends Record<keyof Events, unknown[]> = {},
   > extends EventEmitter<ServerEvents & Events> {
-    constructor(options?: ServerOpts, callback?: (socket: Socket) => void);
+    constructor(connectionListener?: (socket: Socket) => void);
+    constructor(
+      options?: ServerOpts,
+      connectionListener?: (socket: Socket) => void,
+    );
     readonly listening: boolean;
     maxConnections?: number;
     address(): AddressInfo | string | null;

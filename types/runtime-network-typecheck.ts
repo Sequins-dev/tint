@@ -1,4 +1,14 @@
-import { createServer, connect, SocketAddress } from "node:net";
+import {
+  createServer,
+  connect,
+  Server,
+  Socket,
+  SocketAddress,
+  getDefaultAutoSelectFamily,
+  setDefaultAutoSelectFamily,
+  getDefaultAutoSelectFamilyAttemptTimeout,
+  setDefaultAutoSelectFamilyAttemptTimeout,
+} from "node:net";
 import {
   lookup,
   resolve4,
@@ -19,6 +29,20 @@ const server = createServer({ allowHalfOpen: true }, (socket) => {
 server.listen({ host: "::1", port: 0 }).unref();
 const client = connect({ path: "/tmp/fixture.sock", allowHalfOpen: false });
 client.setKeepAlive().setNoDelay().write("hello");
+client.destroySoon();
+const resetResult: Socket = new Socket().resetAndDestroy();
+const directServer = new Server((socket) => {
+  socket.end();
+});
+directServer.on("drop", (data) => {
+  const remotePort: number | undefined = data?.remotePort;
+  void remotePort;
+});
+const autoSelect: boolean = getDefaultAutoSelectFamily();
+setDefaultAutoSelectFamily(autoSelect);
+const attemptTimeout: number = getDefaultAutoSelectFamilyAttemptTimeout();
+setDefaultAutoSelectFamilyAttemptTimeout(attemptTimeout);
+void [resetResult, directServer];
 const flowlabel: number | undefined =
   SocketAddress.parse("[::1]:80")?.flowlabel;
 lookup("localhost", { all: true }, (error, addresses) => {
