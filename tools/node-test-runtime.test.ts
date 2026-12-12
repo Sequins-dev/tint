@@ -9,8 +9,10 @@ import {
 } from "./node-core-suite.ts";
 import {
   m2p1NodeTestCancellationTapSource,
+  m2p1NodeTestContextSurfaceSource,
   m2p1NodeTestExpectFailureFailSource,
   m2p1NodeTestExpectFailurePassSource,
+  m2p1NodeTestMockSurfaceSource,
   m2p1NodeTestOnlySource,
   m2p1NodeTestPlanSource,
   m2p1NodeTestRootAfterFailsSource,
@@ -729,4 +731,103 @@ test("native node:test expectFailure fails with exitCode 1 on unexpected pass or
       );
     }
   }
+});
+
+test("native node:test TestContext, SuiteContext, waitFor, and assert.register match Node", () => {
+  const nodeResult = runNodeTapScript(m2p1NodeTestContextSurfaceSource);
+  assert.equal(nodeResult.status, 1, nodeResult.stdout + nodeResult.stderr);
+  const expectedCounts = parseSummaryCounts(nodeResult.stdout);
+
+  const [nativeResult] = runNodeCoreSuiteCase(
+    "m2p1-node-test-context-surface",
+    [],
+    { runs: 1, expectedStatus: 1 },
+  );
+  assert.ok(nativeResult !== undefined);
+
+  const parsed = parseTap13(nativeResult.stdout);
+  assert.equal(parsed.plan, 2);
+  for (const key of [
+    "tests",
+    "suites",
+    "pass",
+    "fail",
+    "cancelled",
+    "skipped",
+    "todo",
+  ] as const) {
+    assert.equal(
+      parsed.summary[key],
+      expectedCounts[key],
+      `summary count mismatch for ${key}: native=${parsed.summary[key]} node=${expectedCounts[key]}\n--- native ---\n${nativeResult.stdout}\n--- node ---\n${nodeResult.stdout}`,
+    );
+  }
+
+  assert.ok(
+    parsed.comments.some((c) => c === "suite-meta:0:false:string"),
+    `expected SuiteContext metadata with filePath string: ${JSON.stringify(parsed.comments)}`,
+  );
+  const hooksLine = parsed.comments.find((c) => c.startsWith("hooks:"));
+  assert.ok(
+    hooksLine !== undefined,
+    `expected hooks diagnostic: ${JSON.stringify(parsed.comments)}`,
+  );
+  assert.match(hooksLine, /before:outer/);
+  assert.match(
+    hooksLine,
+    /afterEach:outer > passing-test > nested-sub:passed=true:err=null/,
+  );
+  assert.match(
+    hooksLine,
+    /afterEach:outer > passing-test:passed=true:err=null/,
+  );
+  assert.match(hooksLine, /t\.after:passing-test:passed=true/);
+  assert.match(
+    hooksLine,
+    /afterEach:outer > failing-test:passed=false:err=ERR_TEST_FAILURE:testCodeFailure:boom-fail/,
+  );
+  assert.match(hooksLine, /t\.after:failing-test:passed=false/);
+
+  const waitforPoint = parsed.tests.find(
+    (point) => point.name === "waitfor-and-custom-assert",
+  );
+  assert.equal(waitforPoint?.ok, true);
+});
+
+test("native node:test MockTracker getter, setter, property, and timers match Node", () => {
+  const nodeResult = runNodeTapScript(m2p1NodeTestMockSurfaceSource);
+  assert.equal(nodeResult.status, 0, nodeResult.stdout + nodeResult.stderr);
+  const expectedCounts = parseSummaryCounts(nodeResult.stdout);
+
+  const [nativeResult] = runNodeCoreSuiteCase(
+    "m2p1-node-test-mock-surface",
+    [],
+    { runs: 1, expectedStatus: 0 },
+  );
+  assert.ok(nativeResult !== undefined);
+
+  const parsed = parseTap13(nativeResult.stdout);
+  assert.equal(parsed.plan, 3);
+  for (const key of [
+    "tests",
+    "suites",
+    "pass",
+    "fail",
+    "cancelled",
+    "skipped",
+    "todo",
+  ] as const) {
+    assert.equal(
+      parsed.summary[key],
+      expectedCounts[key],
+      `summary count mismatch for ${key}: native=${parsed.summary[key]} node=${expectedCounts[key]}\n--- native ---\n${nativeResult.stdout}\n--- node ---\n${nodeResult.stdout}`,
+    );
+  }
+  for (const point of parsed.tests) {
+    assert.equal(point.ok, true, `${point.name} should pass`);
+  }
+  assert.ok(
+    parsed.comments.some((c) => c === "timers-mode:not-implemented"),
+    `expected timers-mode:not-implemented diagnostic: ${JSON.stringify(parsed.comments)}`,
+  );
 });

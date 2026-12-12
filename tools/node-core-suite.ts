@@ -32,8 +32,10 @@ import { m1p8StreamsEventsParitySource } from "./node-streams-events-parity-fixt
 import { m1p4UrlPathUtilParitySource } from "./node-url-path-util-parity-fixture.ts";
 import {
   m2p1NodeTestCancellationTapSource,
+  m2p1NodeTestContextSurfaceSource,
   m2p1NodeTestExpectFailureFailSource,
   m2p1NodeTestExpectFailurePassSource,
+  m2p1NodeTestMockSurfaceSource,
   m2p1NodeTestOnlySource,
   m2p1NodeTestOptionValidationSource,
   m2p1NodeTestPlanSource,
@@ -3382,6 +3384,8 @@ export type NodeCoreSuiteCaseName =
   | "m2p1-node-test-option-validation"
   | "m2p1-node-test-expect-failure-pass"
   | "m2p1-node-test-expect-failure-fail"
+  | "m2p1-node-test-context-surface"
+  | "m2p1-node-test-mock-surface"
   | "m2p3-node-observability"
   | "m2p4-node-module"
   | "m3p1-fs-cloexec-fcntl"
@@ -3659,6 +3663,26 @@ const coreCases: readonly {
     id: "fixture:m2p1-node-test-expect-failure-fail",
     text: m2p1NodeTestExpectFailureFailSource,
     deps: [["node:test", runtime + "test.ts"]],
+  },
+  {
+    name: "m2p1-node-test-context-surface",
+    specifier: "./m2p1-node-test-context-surface.ts",
+    id: "fixture:m2p1-node-test-context-surface",
+    text: m2p1NodeTestContextSurfaceSource,
+    deps: [
+      ["node:test", runtime + "test.ts"],
+      ["node:assert/strict", runtime + "assert-strict.ts"],
+    ],
+  },
+  {
+    name: "m2p1-node-test-mock-surface",
+    specifier: "./m2p1-node-test-mock-surface.ts",
+    id: "fixture:m2p1-node-test-mock-surface",
+    text: m2p1NodeTestMockSurfaceSource,
+    deps: [
+      ["node:test", runtime + "test.ts"],
+      ["node:assert/strict", runtime + "assert-strict.ts"],
+    ],
   },
   {
     name: "m2p3-node-observability",
