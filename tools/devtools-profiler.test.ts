@@ -130,7 +130,9 @@ async function profileC(
     },
     onAdmitted,
   );
-  const client = await CdpTestClient.connect(session.server.webSocketUrl);
+  const client = await CdpTestClient.connect(session.server.webSocketUrl, () =>
+    session.bridge.diagnostics(),
+  );
   try {
     if (sampler === "backend") {
       const backend = session.bridge.backend;

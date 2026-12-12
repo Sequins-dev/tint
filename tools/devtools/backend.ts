@@ -217,7 +217,7 @@ export class LldbDapBackend implements DebugBackend {
   }
 
   readonly inspectableStop = async (): Promise<boolean> =>
-    devtoolsJson(await this.command("devtools inspectable-stop", 30000)) ===
+    devtoolsJson(await this.command("devtools inspectable-stop", 5000)) ===
     true;
 
   async stack(

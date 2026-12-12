@@ -84,6 +84,11 @@ export class DapClient extends EventEmitter {
     return !this.exited;
   }
 
+  /** Commands of currently in-flight DAP requests, for timeout diagnostics. */
+  pendingCommands(): string[] {
+    return [...this.pending.values()].map((entry) => entry.command);
+  }
+
   private fail(error: Error): void {
     for (const entry of this.pending.values()) entry.reject(error);
     this.pending.clear();

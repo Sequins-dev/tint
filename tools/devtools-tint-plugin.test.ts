@@ -3,12 +3,16 @@
 // names, heap snapshots streamed as chunks, sampling heap profiles through
 // the allocation hook, and forced major collections at a safepoint.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { testNativeLaunch } from "./gate/native-launch-test.ts";
 import { findLldbDap } from "./devtools/backend.ts";
 import { Bridge } from "./devtools/bridge.ts";
 import { DapClient, DapError } from "./devtools/dap-client.ts";
+import { serveDevTools } from "./devtools/server.ts";
+import { CdpTestClient } from "./devtools/test-client.ts";
 import { TintPlugin, tintFrameName } from "./devtools/tint-plugin.ts";
 import {
   fixtureLines,
@@ -658,6 +662,128 @@ test("user stop queued behind an internal operation is still presented once", as
   }
 });
 
+test("tint_heap.arm keeps youngLimit below publishedYoungLimit while armed and clears sampleLimit on disarm", () => {
+  const debuggerDir = fileURLToPath(new URL("./debugger", import.meta.url));
+  const script = `
+import struct, sys
+sys.path.insert(0, sys.argv[1])
+import tint_heap as core
+
+class FakeInferior:
+    def __init__(self):
+        self.mem = bytearray(4096)
+    def read(self, addr, length):
+        return bytes(self.mem[addr:addr + length])
+    def write(self, addr, data):
+        self.mem[addr:addr + len(data)] = data
+
+class FakeDescriptor:
+    def __init__(self, inferior, addr, state_addr):
+        self.inferior = inferior
+        self.address = addr
+        self.state_address = state_addr
+        self.state_index = {"youngLimit": 1}
+    @property
+    def state(self):
+        top = struct.unpack_from("<I", self.inferior.mem, self.state_address)[0]
+        limit = struct.unpack_from("<I", self.inferior.mem, self.state_address + 4)[0]
+        return {"youngTop": top, "youngLimit": limit}
+
+inf = FakeInferior()
+desc_addr = 0
+state_addr = 256
+# Initial nursery: youngTop=0, youngLimit=1 MiB (1048576).
+struct.pack_into("<II", inf.mem, state_addr, 0, 1048576)
+d = FakeDescriptor(inf, desc_addr, state_addr)
+
+# Arming at 65536 stores youngLimit - 1 in sampleLimit so youngLimit stays
+# strictly below publishedYoungLimit even when youngTop + interval >= 1 MiB.
+core.arm(d, 65536)
+assert struct.unpack_from("<Q", inf.mem, desc_addr + 24)[0] == 65536
+assert struct.unpack_from("<Q", inf.mem, desc_addr + 32)[0] == 1048575
+assert struct.unpack_from("<I", inf.mem, state_addr + 4)[0] == 65536
+
+# Near the end of the nursery, clamping to sampleLimit stays below 1048576.
+struct.pack_into("<I", inf.mem, state_addr, 1020000)
+core.arm(d, 65536)
+assert struct.unpack_from("<I", inf.mem, state_addr + 4)[0] == 1048575
+
+# Disarming restores the aligned 1 MiB limit and clears sampleLimit to 0.
+core.arm(d, 0)
+assert struct.unpack_from("<Q", inf.mem, desc_addr + 24)[0] == 0
+assert struct.unpack_from("<Q", inf.mem, desc_addr + 32)[0] == 0
+assert struct.unpack_from("<I", inf.mem, state_addr + 4)[0] == 1048576
+
+# Runtime grows the nursery to 8 MiB; re-arming and disarming preserves 8 MiB.
+struct.pack_into("<II", inf.mem, state_addr, 2000000, 8388608)
+core.arm(d, 1)
+assert struct.unpack_from("<Q", inf.mem, desc_addr + 32)[0] == 8388607
+assert struct.unpack_from("<I", inf.mem, state_addr + 4)[0] == 2000001
+core.arm(d, 0)
+assert struct.unpack_from("<Q", inf.mem, desc_addr + 32)[0] == 0
+assert struct.unpack_from("<I", inf.mem, state_addr + 4)[0] == 8388608
+`;
+  const run = spawnSync("python3", ["-c", script, debuggerDir], {
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0, run.stderr || run.stdout);
+});
+
+test("CdpTestClient.next timeout includes bridge diagnostics and recent events", async () => {
+  const dap = new DapClient(process.execPath, ["-e", "process.stdin.resume()"]);
+  dap.request = async <T>(command: string): Promise<T> => {
+    if (command === "attach") {
+      dap.emit("event:initialized", {});
+      dap.emit("event", {
+        event: "thread",
+        body: { reason: "started", threadId: 1 },
+      });
+    }
+    return {} as T;
+  };
+  const bridge = new Bridge({
+    attachPid: 1,
+    backend: {
+      name: "scripted adapter",
+      dap,
+      launchArguments: () => ({}),
+      attachArguments: () => ({}),
+      close: () => dap.kill(),
+    },
+  });
+  await bridge.ready;
+  const server = await serveDevTools(bridge, { port: 0 });
+  const client = await CdpTestClient.connect(server.webSocketUrl, () =>
+    bridge.diagnostics(),
+  );
+  try {
+    await client.send("Runtime.enable");
+    bridge.log("resume: diagnostic test marker");
+    await assert.rejects(
+      client.next("Runtime.executionContextDestroyed", () => true, 50, 0),
+      (error: unknown) => {
+        const message = String(error);
+        assert.match(
+          message,
+          /timed out waiting for Runtime\.executionContextDestroyed/,
+        );
+        assert.match(
+          message,
+          /eventsSinceMark=\[Runtime\.executionContextCreated\]/,
+        );
+        assert.match(message, /state=running/);
+        assert.match(message, /dapRunning=true/);
+        assert.match(message, /resume: diagnostic test marker/);
+        return true;
+      },
+    );
+  } finally {
+    client.close();
+    await server.close();
+    await bridge.close();
+  }
+});
+
 testNativeLaunch(
   "Tint plugin formats strings, lists, records, Map, Set and generals",
   { skip: tintDebugSkip, timeout: 300000 },
@@ -939,14 +1065,19 @@ testNativeLaunch(
       // data stays in the old space. Let the tail allocate after the running
       // collection above so the pause observes non-empty garbage to reclaim.
       const info = async (): Promise<{
-        state: { youngTop: number; oldTop: number };
+        sampleLimit: number;
+        state: { youngTop: number; youngLimit: number; oldTop: number };
       }> =>
         JSON.parse(
           (await session.bridge.command("tint-heap info --json")).trim(),
         ) as {
-          state: { youngTop: number; oldTop: number };
+          sampleLimit: number;
+          state: { youngTop: number; youngLimit: number; oldTop: number };
         };
-      let before = { state: { youngTop: 0, oldTop: 0 } };
+      let before = {
+        sampleLimit: 0,
+        state: { youngTop: 0, youngLimit: 0, oldTop: 0 },
+      };
       for (let attempt = 0; attempt < 10; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 100));
         mark = client.events.length;
@@ -957,10 +1088,20 @@ testNativeLaunch(
         await client.send("Debugger.resume");
       }
       assert.ok(before.state.youngTop > 0, "tail allocated before pause");
+      assert.equal(
+        before.sampleLimit,
+        0,
+        "stopSampling cleared saved sampleLimit",
+      );
+      assert.ok(
+        before.state.youngTop <= before.state.youngLimit,
+        `youngTop ${before.state.youngTop} exceeds youngLimit ${before.state.youngLimit}`,
+      );
       mark = client.events.length;
       await client.send("HeapProfiler.collectGarbage");
       await client.next("Debugger.paused", () => true, 10000, mark);
       const after = await info();
+      assert.equal(after.sampleLimit, 0, "collectGarbage cleared sampleLimit");
       assert.equal(after.state.youngTop, 0, "nursery evacuated");
       assert.ok(
         after.state.oldTop < 1 << 20,

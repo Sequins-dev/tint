@@ -217,9 +217,12 @@ class Descriptor(object):
         s["youngBase"] = self.managed_base + s["youngBaseOffset"]
         s["oldBase"] = s["youngBase"] - s["oldCapacity"]
         s["startBits"] = s["youngStartBits"] - s["oldCapacity"] // (self.granule * 8)
-        # Unarmed, the limit is the nursery capacity; armed, the tool saved it.
+        # Unarmed, the limit is the nursery capacity; armed, the tool saved it
+        # (minus 1 while armed so `youngLimit` stays below `publishedYoungLimit`
+        # and the runtime does not grow the nursery out from under sampling).
+        saved_limit = self.sample_limit + (self.sample_limit & 1)
         s["youngCapacity"] = (
-            self.sample_limit if self.sample_interval != 0 and self.sample_limit else s["youngLimit"]
+            saved_limit if self.sample_interval != 0 and self.sample_limit else s["youngLimit"]
         )
         self.state = s
 
@@ -614,13 +617,26 @@ def arm(descriptor, interval):
         raise TintError("no live context: the program is not running managed code")
     limit_word = descriptor.state_address + 4 * descriptor.state_index["youngLimit"]
     saved = read_u64(p, d + 32)
-    if saved == 0:
-        saved = s["youngLimit"]
-        write_u64(p, d + 32, saved)
     write_u64(p, d + 24, interval)
     if interval == 0:
-        write_u32(p, limit_word, saved)
+        if saved != 0:
+            restored = saved + (saved & 1)
+            # Never lower the nursery limit below a capacity the runtime
+            # already grew to, and clear sampleLimit so the next arm captures
+            # the current nursery capacity instead of a stale pre-growth value.
+            write_u32(p, limit_word, max(restored, s["youngLimit"]))
+            write_u64(p, d + 32, 0)
     else:
+        if saved == 0:
+            # Store `youngLimit - 1` so `allocation[1]` stays strictly below
+            # `publishedYoungLimit` while sampling is armed, preventing the
+            # generational collector from growing `activeYoungCapacity` behind
+            # the debugger's back (which would leave `allocation[1]` permanently
+            # below `activeYoungCapacity` after disarm and force every allocation
+            # above the stale limit onto the slow path).
+            current = s["youngLimit"]
+            saved = current - 1 if current > 0 and (current & 1) == 0 else current
+            write_u64(p, d + 32, saved)
         write_u32(p, limit_word, min(saved, s["youngTop"] + interval))
 
 
