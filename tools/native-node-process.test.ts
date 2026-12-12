@@ -887,6 +887,10 @@ const lines = [
   capture("instanceof-non-callable", () => { return ({}) instanceof {}; }),
   capture("read-undef", () => { const o = undefined; const k = "p"; return o[k]; }),
   capture("set-undef", () => { const o = undefined; const k = "p"; o[k] = 1; }),
+  capture("local-tdz", () => { function f() { return x; let x = 1; } f(); }),
+  capture("local-const", () => { function f() { const c = 1; c = 2; } f(); }),
+  capture("call-undef", () => { (undefined)(); }),
+  capture("call-null", () => { (null)(); }),
 ];
 console.log(lines.join("\\n"));
 `;
@@ -902,6 +906,47 @@ console.log(lines.join("\\n"));
 function untypedWrite(obj: any, key: any, value: any): void {
   obj[key] = value;
 }
+function callAny(fn: any): any {
+  return fn(1);
+}
+let missingImportReport = "missing-import: PENDING";
+import("./does-not-exist.ts").then(
+  () => {
+    missingImportReport = "missing-import: NO_THROW";
+  },
+  (e: any) => {
+    missingImportReport =
+      "missing-import: " +
+      (e instanceof Error) +
+      "|" +
+      (e instanceof TypeError) +
+      "|" +
+      e.name +
+      "|" +
+      e.code +
+      "|" +
+      e.message;
+  },
+);
+let missingPkgReport = "missing-pkg: PENDING";
+import("does-not-exist-pkg").then(
+  () => {
+    missingPkgReport = "missing-pkg: NO_THROW";
+  },
+  (e: any) => {
+    missingPkgReport =
+      "missing-pkg: " +
+      (e instanceof Error) +
+      "|" +
+      (e instanceof TypeError) +
+      "|" +
+      e.name +
+      "|" +
+      e.code +
+      "|" +
+      e.message;
+  },
+);
 export function run(): number {
   const mode = process.argv[1] ?? "all";
   if (mode === "uncaught-ref") {
@@ -921,6 +966,22 @@ export function run(): number {
   } catch (e: any) {
     console.log("contract: " + e.name + ": " + e.message);
   }
+  try {
+    callAny(42);
+    console.log("call-num: NO_THROW");
+  } catch (e: any) {
+    console.log("call-num: " + e.name + ": " + e.message);
+  }
+  try {
+    let contractedNum: number = 1;
+    const writeBad: any = (v: any) => { contractedNum = v; };
+    writeBad("bad");
+    console.log("prim-contract: NO_THROW " + contractedNum);
+  } catch (e: any) {
+    console.log("prim-contract: " + e.name + ": " + e.message);
+  }
+  console.log(missingImportReport);
+  console.log(missingPkgReport);
   return 42;
 }
 `;
@@ -953,7 +1014,11 @@ export function run(): number {
       expectedStatus: 42,
       expectedStdout:
         expectedNodeStdout +
-        "contract: TypeError: Cannot assign string to 'x' (number) of contracted object\n",
+        "contract: TypeError: Cannot assign string to 'x' (number) of contracted object\n" +
+        "call-num: TypeError: 42 is not a function\n" +
+        "prim-contract: TypeError: Cannot assign string to contracted number\n" +
+        "missing-import: true|false|Error|ERR_MODULE_NOT_FOUND|Cannot find module './does-not-exist.ts'\n" +
+        "missing-pkg: true|false|Error|ERR_MODULE_NOT_FOUND|Cannot find package 'does-not-exist-pkg'\n",
       expectedStderr: "",
     },
     {

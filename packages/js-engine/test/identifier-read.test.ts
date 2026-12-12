@@ -39,8 +39,37 @@ for (const [source, printed, completion] of [
   ["this.gp=4;print(gp);", ["4"], "none"],
   ["print(typeof notDeclared);", ["undefined"], "none"],
   ["notDeclared;", [], "ReferenceError: notDeclared is not defined"],
-  ["{print(typeof x);let x=1;}", [], "ReferenceError"],
-  ["function h(){return y}h();let y=1;", [], "ReferenceError"],
+  [
+    "{print(typeof x);let x=1;}",
+    [],
+    "ReferenceError: Cannot access 'x' before initialization",
+  ],
+  [
+    "function h(){return y}h();let y=1;",
+    [],
+    "ReferenceError: Cannot access 'y' before initialization",
+  ],
+  [
+    "function f(){const c=1;c=2;}f();",
+    [],
+    "TypeError: Assignment to constant variable.",
+  ],
+  [
+    "function f(){const c=1;function g(){c=2;}g();}f();",
+    [],
+    "TypeError: Assignment to constant variable.",
+  ],
+  [
+    "function f(){return v;let v=1;}f();",
+    [],
+    "ReferenceError: Cannot access 'v' before initialization",
+  ],
+  ["function f(x){return x(1);}f(42);", [], "TypeError: 42 is not a function"],
+  [
+    "function f(x){return x(1,2,3);}f(null);",
+    [],
+    "TypeError: null is not a function",
+  ],
   [
     "var o={get v(){print('get');return 5}};with(o){print(v)}",
     ["get", "5"],
@@ -104,7 +133,11 @@ for (const [source, printed, completion] of [
     ["function", "true"],
     "none",
   ],
-  ["print(typeof tdz);let tdz=1;", [], "ReferenceError"],
+  [
+    "print(typeof tdz);let tdz=1;",
+    [],
+    "ReferenceError: Cannot access 'tdz' before initialization",
+  ],
   ["var gv=5;gv=gv+1;print(gv);", ["6"], "none"],
   [
     "var log=[];var p=new Proxy(Object.prototype,{has(t,k){if(k==='zz')log.push('has');return Reflect.has(t,k)||k==='zz'},get(t,k,r){if(k==='zz'){log.push('get');return 7}return Reflect.get(t,k,r)}});Object.setPrototypeOf(globalThis,p);var r=zz;Object.setPrototypeOf(globalThis,Object.prototype);print(r);print(log.join());",

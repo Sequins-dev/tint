@@ -6,6 +6,7 @@ import type {
 } from "@tint/js-runtime/objects";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
 const objects = await import("../src/objects/index.ts");
@@ -599,5 +600,102 @@ test("engine runtime errors populate V8-compatible diagnostic messages", () => {
   assert.equal(
     contractErr.message,
     "Cannot assign string to 'x' (number) of contracted object",
+  );
+
+  // Register call helpers reject primitive and non-callable callees with messages.
+  const callPrim = captureMessage(() =>
+    objects.callRegisterObjectValue(realm, 1, 42, undefined, 1, undefined),
+  );
+  assert.equal(callPrim.name, "TypeError");
+  assert.equal(callPrim.message, "42 is not a function");
+
+  const callNull = captureMessage(() =>
+    objects.callRegisterObjectValue(
+      realm,
+      0,
+      null,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  );
+  assert.equal(callNull.name, "TypeError");
+  assert.equal(callNull.message, "null is not a function");
+
+  const callWideObj = captureMessage(() =>
+    objects.callWideRegisterObjectValue(
+      realm,
+      3,
+      frozen,
+      undefined,
+      1,
+      2,
+      3,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  );
+  assert.equal(callWideObj.name, "TypeError");
+  assert.equal(callWideObj.message, "Value is not a function");
+
+  const callWideUndef = captureMessage(() =>
+    objects.callWideRegisterObjectValue(
+      realm,
+      3,
+      undefined,
+      undefined,
+      1,
+      2,
+      3,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  );
+  assert.equal(callWideUndef.name, "TypeError");
+  assert.equal(callWideUndef.message, "undefined is not a function");
+
+  // Primitive contract violations name the actual value type and allowed types.
+  const primNumErr = captureMessage(() =>
+    objects.checkPrimitiveContract(
+      realm,
+      "bad",
+      primitiveContractBit("number"),
+    ),
+  );
+  assert.equal(primNumErr.name, "TypeError");
+  assert.equal(primNumErr.message, "Cannot assign string to contracted number");
+
+  const primUnionErr = captureMessage(() =>
+    objects.checkPrimitiveContract(
+      realm,
+      true,
+      primitiveContractBit("number") | primitiveContractBit("null"),
+    ),
+  );
+  assert.equal(primUnionErr.name, "TypeError");
+  assert.equal(
+    primUnionErr.message,
+    "Cannot assign boolean to contracted number | null",
+  );
+
+  // Direct property read helpers on null / undefined.
+  const directReadNull = captureMessage(() =>
+    objects.readObjectValueProperty(null, "k", hooks, realm),
+  );
+  assert.equal(directReadNull.name, "TypeError");
+  assert.equal(
+    directReadNull.message,
+    "Cannot read properties of null (reading 'k')",
+  );
+
+  const dynReadUndef = captureMessage(() =>
+    objects.readDynamicObjectProperty(undefined, 0, hooks, realm),
+  );
+  assert.equal(dynReadUndef.name, "TypeError");
+  assert.equal(
+    dynReadUndef.message,
+    "Cannot read properties of undefined (reading '0')",
   );
 });
