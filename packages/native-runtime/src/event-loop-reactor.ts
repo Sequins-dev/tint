@@ -142,6 +142,7 @@ export function createReactorEventLoop(
   const descriptors = createKeyIndex<number, boolean>((fd): number => fd);
   const processWatches = createKeyIndex<number, boolean>((pid): number => pid);
   const signalWatches = createKeyIndex<number, boolean>((sig): number => sig);
+  const vnodeWatches = createKeyIndex<number, boolean>((fd): number => fd);
   function activeReactor(): NativeReactor {
     if (closed) throw new Error("event loop is closed");
     const existing = reactor;
@@ -249,7 +250,13 @@ export function createReactorEventLoop(
     if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647)
       throw new RangeError("invalid file descriptor");
     const table =
-      mask === 32 ? processWatches : mask === 64 ? signalWatches : descriptors;
+      mask === 32
+        ? processWatches
+        : mask === 64
+          ? signalWatches
+          : mask === 128
+            ? vnodeWatches
+            : descriptors;
     if (table.has(fd)) throw new Error("file descriptor is already watched");
     const active = activeReactor();
     const initialToken = generation();
@@ -359,6 +366,7 @@ export function createReactorEventLoop(
       descriptors.clear();
       processWatches.clear();
       signalWatches.clear();
+      vnodeWatches.clear();
     },
   };
 }

@@ -210,8 +210,35 @@ import {
   hasLinuxErrno,
 } from "tint:c/posix-fs-errno";
 import { close, fchmod, rename, unlink } from "tint:c/libsystem";
-import { allocate, address, release } from "tint:ffi";
-import { bytesAt, viewAt } from "tint:ffi/unsafe";
+import { Cell, DynamicScalarFrame } from "tint:c/dl";
+import { pthread_self } from "tint:c/ffi-callbacks";
+import { allocate, address, callbackState, external, release } from "tint:ffi";
+import {
+  allocateCallbackStub,
+  bytesAt,
+  callScalarForeignCallbacks,
+  cStringAt,
+  findSymbol,
+  findSymbolWords,
+  foreignFunction,
+  invoke,
+  openLibrary,
+  openProgram,
+  releaseCallbackStub,
+  resultHigh,
+  resultLow,
+  resultNumber,
+  rethrowCallbackFailure,
+  setBytes,
+  setNumber,
+  setWords,
+  viewAt,
+  type CallbackDispatcher,
+  type ForeignFunction,
+  type ForeignType,
+  type LibraryHandle,
+  type SymbolAddress,
+} from "tint:ffi/unsafe";
 import {
   callObjectValue,
   exoticSlots,
@@ -1636,4 +1663,453 @@ export function fsCopyFileAsync(
   if (buf1Len > 0) payload.set(srcBytes, buf1Offset);
   if (buf2Len > 0) payload.set(destBytes, buf2Offset);
   return submitFsPayload(payload, done);
+}
+
+// --- Kernel filesystem watch bindings (Darwin kqueue/FSEvents, Linux inotify) ---
+
+const DARWIN_O_EVTONLY = 0x8000;
+const LINUX_IN_NONBLOCK = 0x800;
+const LINUX_IN_CLOEXEC = 0x80000;
+
+/** Open a file descriptor suitable for kernel vnode watching. */
+export function fsWatchOpen(path: unknown): number {
+  const flags =
+    TINT_IS_DARWIN !== 0 ? DARWIN_O_EVTONLY | O_CLOEXEC : O_RDONLY | O_CLOEXEC;
+  return open(bytes(path), flags, 0);
+}
+
+interface LinuxInotifyBindings {
+  readonly init1: ForeignFunction;
+  readonly addWatch: ForeignFunction;
+  readonly rmWatch: ForeignFunction;
+}
+
+let inotifyBindings: LinuxInotifyBindings | undefined = undefined;
+let inotifyUnavailable = false;
+
+function getInotifyBindings(): LinuxInotifyBindings | undefined {
+  if (TINT_IS_DARWIN !== 0 || inotifyUnavailable) return undefined;
+  if (inotifyBindings !== undefined) return inotifyBindings;
+  try {
+    const lib = openProgram();
+    const ptrType: ForeignType = { kind: "pointer", pointee: { kind: "void" } };
+    const i32Type: ForeignType = { kind: "scalar", scalar: "i32" };
+    const u32Type: ForeignType = { kind: "scalar", scalar: "u32" };
+    inotifyBindings = {
+      init1: foreignFunction(findSymbol(lib, "inotify_init1"), {
+        parameters: [i32Type],
+        result: i32Type,
+        fixedParameters: 1,
+        callClass: "leaf",
+        errno: "negated-result",
+      }),
+      addWatch: foreignFunction(findSymbol(lib, "inotify_add_watch"), {
+        parameters: [i32Type, ptrType, u32Type],
+        result: i32Type,
+        fixedParameters: 3,
+        callClass: "leaf",
+        errno: "negated-result",
+      }),
+      rmWatch: foreignFunction(findSymbol(lib, "inotify_rm_watch"), {
+        parameters: [i32Type, i32Type],
+        result: i32Type,
+        fixedParameters: 2,
+        callClass: "leaf",
+        errno: "negated-result",
+      }),
+    };
+    return inotifyBindings;
+  } catch {
+    inotifyUnavailable = true;
+    return undefined;
+  }
+}
+
+/** Create a non-blocking, close-on-exec Linux inotify instance. */
+export function fsInotifyInit(): number {
+  const bindings = getInotifyBindings();
+  if (bindings === undefined) return -ENOSYS;
+  setNumber(bindings.init1, 0, LINUX_IN_NONBLOCK | LINUX_IN_CLOEXEC);
+  invoke(bindings.init1);
+  return resultNumber(bindings.init1);
+}
+
+/** Add a Linux inotify watch descriptor for `path` with `mask`. */
+export function fsInotifyAddWatch(
+  fd: number,
+  path: unknown,
+  mask: number,
+): number {
+  const bindings = getInotifyBindings();
+  if (bindings === undefined) return -ENOSYS;
+  setNumber(bindings.addWatch, 0, fd);
+  setBytes(bindings.addWatch, 1, bytes(path));
+  setNumber(bindings.addWatch, 2, mask >>> 0);
+  invoke(bindings.addWatch);
+  return resultNumber(bindings.addWatch);
+}
+
+/** Remove a Linux inotify watch descriptor. */
+export function fsInotifyRmWatch(fd: number, wd: number): number {
+  const bindings = getInotifyBindings();
+  if (bindings === undefined) return -ENOSYS;
+  setNumber(bindings.rmWatch, 0, fd);
+  setNumber(bindings.rmWatch, 1, wd);
+  invoke(bindings.rmWatch);
+  return resultNumber(bindings.rmWatch);
+}
+
+// Darwin FSEvents bindings (loaded dynamically from system frameworks).
+const CF_STRING_ENCODING_UTF8 = 0x08000100;
+const FS_EVENT_CREATE_FLAGS = 0x10 | 0x02 | 0x04; // FileEvents | NoDefer | WatchRoot
+
+interface DarwinFsEventsBindings {
+  readonly cfLib: LibraryHandle;
+  readonly csLib: LibraryHandle;
+  readonly cfStringCreateWithCString: ForeignFunction;
+  readonly cfArrayCreate: ForeignFunction;
+  readonly cfRelease: ForeignFunction;
+  readonly cfRunLoopGetCurrent: ForeignFunction;
+  readonly fsEventsGetCurrentEventId: ForeignFunction;
+  readonly fsEventStreamCreate: ForeignFunction;
+  readonly fsEventStreamScheduleWithRunLoop: ForeignFunction;
+  readonly fsEventStreamStart: ForeignFunction;
+  readonly fsEventStreamStop: ForeignFunction;
+  readonly fsEventStreamInvalidate: ForeignFunction;
+  readonly fsEventStreamRelease: ForeignFunction;
+  readonly cfTypeArrayCallBacks: number;
+  readonly cfRunLoopDefaultMode: number;
+  readonly cfRunLoopRunInMode: SymbolAddress;
+  readonly runLoopFrame: Uint8Array;
+}
+
+interface DarwinFsEventStreamEntry {
+  readonly stream: number;
+  readonly stub: number;
+}
+
+let fsEventsBindings: DarwinFsEventsBindings | undefined = undefined;
+let fsEventsUnavailable = false;
+let nextFsEventId = 1;
+const fsEventStreams = new Map<number, DarwinFsEventStreamEntry>();
+const fsEventsPending: string[] = [];
+const cfArraySlotScratch = new Uint8Array(PointerSlot.size);
+
+const fsEventsDispatcher: CallbackDispatcher = (
+  id: number,
+  frameAddress: number,
+  _a1: number,
+  _a2: number,
+  _a3: number,
+  _a4: number,
+  _a5: number,
+  _a6: number,
+): number => {
+  if (frameAddress === 0) return 0;
+  // ARM64 runtime callback frame stores x0..x7 starting at byte offset 64:
+  // x2 = numEvents, x3 = eventPaths (char **), x4 = eventFlags (uint32_t *).
+  const regs = bytesAt(frameAddress + 64, 48);
+  const numEvents = readPointer64LE(regs, 2);
+  const eventPaths = readPointer64LE(regs, 3);
+  const eventFlags = readPointer64LE(regs, 4);
+  if (numEvents <= 0 || eventPaths === 0 || eventFlags === 0) return 0;
+  const pathsBytes = bytesAt(eventPaths, numEvents * PointerSlot.size);
+  const flagsBytes = bytesAt(eventFlags, numEvents * 4);
+  for (let i = 0; i < numEvents; i++) {
+    const pathPtr = readPointer64LE(pathsBytes, i);
+    if (pathPtr === 0) continue;
+    const base = i * 4;
+    const flags =
+      ((flagsBytes[base] ?? 0) |
+        ((flagsBytes[base + 1] ?? 0) << 8) |
+        ((flagsBytes[base + 2] ?? 0) << 16) |
+        ((flagsBytes[base + 3] ?? 0) << 24)) >>>
+      0;
+    const path = cStringAt(pathPtr);
+    fsEventsPending.push(String(id), String(flags), path);
+  }
+  return 0;
+};
+
+function getDarwinFsEventsBindings(): DarwinFsEventsBindings | undefined {
+  if (TINT_IS_DARWIN === 0 || fsEventsUnavailable) return undefined;
+  if (fsEventsBindings !== undefined) return fsEventsBindings;
+  try {
+    const cfLib = openLibrary(
+      "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+    );
+    const csLib = openLibrary(
+      "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+    );
+    const ptrType: ForeignType = { kind: "pointer", pointee: { kind: "void" } };
+    const voidType: ForeignType = { kind: "void" };
+    const u8Type: ForeignType = { kind: "scalar", scalar: "u8" };
+    const u32Type: ForeignType = { kind: "scalar", scalar: "u32" };
+    const u64Type: ForeignType = { kind: "scalar", scalar: "u64" };
+    const isizeType: ForeignType = { kind: "scalar", scalar: "isize" };
+    const f64Type: ForeignType = { kind: "scalar", scalar: "f64" };
+    const defaultModePtr = findSymbol(cfLib, "kCFRunLoopDefaultMode");
+    const cfRunLoopDefaultMode = readPointer64LE(
+      bytesAt(defaultModePtr, PointerSlot.size),
+      0,
+    );
+    if (cfRunLoopDefaultMode === 0) {
+      fsEventsUnavailable = true;
+      return undefined;
+    }
+    const cfRunLoopRunInMode = findSymbolWords(cfLib, "CFRunLoopRunInMode");
+    const runLoopFrame = external(DynamicScalarFrame.size);
+    const frameView = DynamicScalarFrame.view(runLoopFrame);
+    frameView.target.low = cfRunLoopRunInMode.low;
+    frameView.target.high = cfRunLoopRunInMode.high;
+    frameView.stackBytes = 0;
+
+    fsEventsBindings = {
+      cfLib,
+      csLib,
+      cfStringCreateWithCString: foreignFunction(
+        findSymbol(cfLib, "CFStringCreateWithCString"),
+        {
+          parameters: [ptrType, ptrType, u32Type],
+          result: ptrType,
+          fixedParameters: 3,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      cfArrayCreate: foreignFunction(findSymbol(cfLib, "CFArrayCreate"), {
+        parameters: [ptrType, ptrType, isizeType, ptrType],
+        result: ptrType,
+        fixedParameters: 4,
+        callClass: "leaf",
+        errno: "none",
+      }),
+      cfRelease: foreignFunction(findSymbol(cfLib, "CFRelease"), {
+        parameters: [ptrType],
+        result: voidType,
+        fixedParameters: 1,
+        callClass: "leaf",
+        errno: "none",
+      }),
+      cfRunLoopGetCurrent: foreignFunction(
+        findSymbol(cfLib, "CFRunLoopGetCurrent"),
+        {
+          parameters: [],
+          result: ptrType,
+          fixedParameters: 0,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      fsEventsGetCurrentEventId: foreignFunction(
+        findSymbol(csLib, "FSEventsGetCurrentEventId"),
+        {
+          parameters: [],
+          result: u64Type,
+          fixedParameters: 0,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      fsEventStreamCreate: foreignFunction(
+        findSymbol(csLib, "FSEventStreamCreate"),
+        {
+          parameters: [
+            ptrType,
+            ptrType,
+            ptrType,
+            ptrType,
+            u64Type,
+            f64Type,
+            u32Type,
+          ],
+          result: ptrType,
+          fixedParameters: 7,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      fsEventStreamScheduleWithRunLoop: foreignFunction(
+        findSymbol(csLib, "FSEventStreamScheduleWithRunLoop"),
+        {
+          parameters: [ptrType, ptrType, ptrType],
+          result: voidType,
+          fixedParameters: 3,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      fsEventStreamStart: foreignFunction(
+        findSymbol(csLib, "FSEventStreamStart"),
+        {
+          parameters: [ptrType],
+          result: u8Type,
+          fixedParameters: 1,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      fsEventStreamStop: foreignFunction(
+        findSymbol(csLib, "FSEventStreamStop"),
+        {
+          parameters: [ptrType],
+          result: voidType,
+          fixedParameters: 1,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      fsEventStreamInvalidate: foreignFunction(
+        findSymbol(csLib, "FSEventStreamInvalidate"),
+        {
+          parameters: [ptrType],
+          result: voidType,
+          fixedParameters: 1,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      fsEventStreamRelease: foreignFunction(
+        findSymbol(csLib, "FSEventStreamRelease"),
+        {
+          parameters: [ptrType],
+          result: voidType,
+          fixedParameters: 1,
+          callClass: "leaf",
+          errno: "none",
+        },
+      ),
+      cfTypeArrayCallBacks: findSymbol(cfLib, "kCFTypeArrayCallBacks"),
+      cfRunLoopDefaultMode,
+      cfRunLoopRunInMode,
+      runLoopFrame,
+    };
+    return fsEventsBindings;
+  } catch {
+    fsEventsUnavailable = true;
+    return undefined;
+  }
+}
+
+/** Start a Darwin FSEvents stream for `path` (NUL-terminated UTF-8 bytes).
+ * Returns a positive watcher ID, or -1 if FSEvents is unavailable or failed. */
+export function fsEventsOpen(path: unknown): number {
+  const b = getDarwinFsEventsBindings();
+  if (b === undefined) return -1;
+  callbackState();
+  const pathBytes = bytes(path);
+  const id = nextFsEventId++;
+  const stub = allocateCallbackStub(id, pthread_self(), false);
+  if (stub <= 0) return -1;
+
+  let cfStr = 0;
+  let cfArr = 0;
+  let stream = 0;
+  try {
+    setNumber(b.cfStringCreateWithCString, 0, 0);
+    setBytes(b.cfStringCreateWithCString, 1, pathBytes);
+    setNumber(b.cfStringCreateWithCString, 2, CF_STRING_ENCODING_UTF8);
+    invoke(b.cfStringCreateWithCString);
+    cfStr = resultNumber(b.cfStringCreateWithCString);
+    if (cfStr === 0) {
+      releaseCallbackStub(stub);
+      return -1;
+    }
+
+    PointerSlot.view(cfArraySlotScratch).value = cfStr;
+    setNumber(b.cfArrayCreate, 0, 0);
+    setBytes(b.cfArrayCreate, 1, cfArraySlotScratch);
+    setNumber(b.cfArrayCreate, 2, 1);
+    setNumber(b.cfArrayCreate, 3, b.cfTypeArrayCallBacks);
+    invoke(b.cfArrayCreate);
+    cfArr = resultNumber(b.cfArrayCreate);
+    if (cfArr === 0) {
+      releaseCallbackStub(stub);
+      return -1;
+    }
+
+    invoke(b.fsEventsGetCurrentEventId);
+    const sinceLow = resultLow(b.fsEventsGetCurrentEventId);
+    const sinceHigh = resultHigh(b.fsEventsGetCurrentEventId);
+
+    setNumber(b.fsEventStreamCreate, 0, 0);
+    setNumber(b.fsEventStreamCreate, 1, stub);
+    setNumber(b.fsEventStreamCreate, 2, 0);
+    setNumber(b.fsEventStreamCreate, 3, cfArr);
+    setWords(b.fsEventStreamCreate, 4, sinceLow, sinceHigh);
+    setNumber(b.fsEventStreamCreate, 5, 0.01);
+    setNumber(b.fsEventStreamCreate, 6, FS_EVENT_CREATE_FLAGS);
+    invoke(b.fsEventStreamCreate);
+    stream = resultNumber(b.fsEventStreamCreate);
+    if (stream === 0) {
+      releaseCallbackStub(stub);
+      return -1;
+    }
+
+    invoke(b.cfRunLoopGetCurrent);
+    const runLoop = resultNumber(b.cfRunLoopGetCurrent);
+    setNumber(b.fsEventStreamScheduleWithRunLoop, 0, stream);
+    setNumber(b.fsEventStreamScheduleWithRunLoop, 1, runLoop);
+    setNumber(b.fsEventStreamScheduleWithRunLoop, 2, b.cfRunLoopDefaultMode);
+    invoke(b.fsEventStreamScheduleWithRunLoop);
+
+    setNumber(b.fsEventStreamStart, 0, stream);
+    invoke(b.fsEventStreamStart);
+    const started = resultNumber(b.fsEventStreamStart);
+    if (started === 0) {
+      setNumber(b.fsEventStreamInvalidate, 0, stream);
+      invoke(b.fsEventStreamInvalidate);
+      setNumber(b.fsEventStreamRelease, 0, stream);
+      invoke(b.fsEventStreamRelease);
+      releaseCallbackStub(stub);
+      return -1;
+    }
+
+    fsEventStreams.set(id, { stream, stub });
+    return id;
+  } finally {
+    if (cfArr !== 0) {
+      setNumber(b.cfRelease, 0, cfArr);
+      invoke(b.cfRelease);
+    }
+    if (cfStr !== 0) {
+      setNumber(b.cfRelease, 0, cfStr);
+      invoke(b.cfRelease);
+    }
+  }
+}
+
+/** Drain ready Darwin FSEvents on the current thread's CFRunLoop without blocking.
+ * Returns "" when idle, or NUL-separated triples: id, flags, path. */
+export function fsEventsPoll(): string {
+  const b = fsEventsBindings;
+  if (b === undefined || fsEventStreams.size === 0) return "";
+  fsEventsPending.length = 0;
+  const frame = b.runLoopFrame;
+  Cell.view(frame.subarray(0, 8)).address = b.cfRunLoopDefaultMode;
+  Cell.view(frame.subarray(8, 16)).u64 = 0;
+  Cell.view(frame.subarray(64, 72)).f64 = 0;
+  callScalarForeignCallbacks(callbackState(), fsEventsDispatcher, frame);
+  rethrowCallbackFailure();
+  if (fsEventsPending.length === 0) return "";
+  const encoded = fsEventsPending.join("\0");
+  fsEventsPending.length = 0;
+  return encoded;
+}
+
+/** Stop and release a Darwin FSEvents stream and its callback stub. */
+export function fsEventsClose(id: number): void {
+  const entry = fsEventStreams.get(id);
+  if (entry === undefined) return;
+  fsEventStreams.delete(id);
+  const b = fsEventsBindings;
+  if (b !== undefined) {
+    setNumber(b.fsEventStreamStop, 0, entry.stream);
+    invoke(b.fsEventStreamStop);
+    setNumber(b.fsEventStreamInvalidate, 0, entry.stream);
+    invoke(b.fsEventStreamInvalidate);
+    setNumber(b.fsEventStreamRelease, 0, entry.stream);
+    invoke(b.fsEventStreamRelease);
+  }
+  releaseCallbackStub(entry.stub);
 }

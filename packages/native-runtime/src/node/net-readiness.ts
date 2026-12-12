@@ -7,6 +7,8 @@ export const failed = 8;
 export const hangup = 16;
 export const processExit = 32;
 export const signalEvent = 64;
+export const vnodeEvent = 128;
+export const vnodeRename = 256;
 
 export interface Watch {
   ref(): void;
@@ -33,4 +35,11 @@ export function watchProcessExit(pid: number, callback: () => void): Watch {
 
 export function watchSignal(signal: number, callback: () => void): Watch {
   return watch(signal, signalEvent, (_ready: number): void => callback());
+}
+
+export function watchVnode(
+  fd: number,
+  callback: (ready: number) => void,
+): Watch {
+  return watch(fd, vnodeEvent, callback);
 }

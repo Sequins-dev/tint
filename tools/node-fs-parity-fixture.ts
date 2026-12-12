@@ -745,6 +745,97 @@ export async function run(): Promise<number> {
       fs.chmodSync(lockedDir, 0o700);
     }
 
+    // 11. Kernel-backed fs.watch: single file, non-recursive dir, recursive dir, buffer encoding, AbortSignal
+    stage = "fsWatch-kernel";
+    {
+      const watchRoot = dir + "/kernel-watch";
+      fs.mkdirSync(watchRoot + "/a/b", { recursive: true });
+      const singleFile = watchRoot + "/single.txt";
+      fs.writeFileSync(singleFile, "init");
+
+      // Single-file watch: change + ref/unref + close
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("single-file watch timeout")),
+          5000,
+        );
+        const w = fs.watch(singleFile, (eventType, filename) => {
+          if (filename === "single.txt" && (eventType === "change" || eventType === "rename")) {
+            clearTimeout(timer);
+            w.on("close", () => resolve());
+            w.close();
+          }
+        });
+        check(w.unref() === w && w.ref() === w, "fs.watch ref/unref chaining");
+        setTimeout(() => {
+          fs.appendFileSync(singleFile, "-more");
+        }, 30);
+      });
+
+      // Non-recursive directory watch with encoding: "buffer"
+      const nonRecNested: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("non-recursive dir watch timeout")),
+          5000,
+        );
+        const w = fs.watch(
+          watchRoot,
+          { recursive: false, encoding: "buffer" },
+          (_eventType, filename) => {
+            if (!Buffer.isBuffer(filename)) {
+              clearTimeout(timer);
+              w.close();
+              reject(new Error("expected Buffer filename"));
+              return;
+            }
+            const text = filename.toString("utf8");
+            if (text.includes("/")) nonRecNested.push(text);
+            if (text === "direct.txt") {
+              clearTimeout(timer);
+              w.on("close", () => resolve());
+              w.close();
+            }
+          },
+        );
+        setTimeout(() => {
+          fs.writeFileSync(watchRoot + "/a/b/ignored.txt", "nested");
+          fs.writeFileSync(watchRoot + "/direct.txt", "top");
+        }, 50);
+      });
+      check(
+        nonRecNested.length === 0,
+        "non-recursive fs.watch must not emit nested paths: " +
+          JSON.stringify(nonRecNested),
+      );
+
+      // Recursive directory watch + AbortSignal close
+      const ac = new AbortController();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("recursive dir watch timeout")),
+          5000,
+        );
+        const w = fs.watch(
+          watchRoot,
+          { recursive: true, signal: ac.signal },
+          (eventType, filename) => {
+            if (
+              filename === "a/b/deep.txt" &&
+              (eventType === "rename" || eventType === "change")
+            ) {
+              clearTimeout(timer);
+              w.on("close", () => resolve());
+              ac.abort();
+            }
+          },
+        );
+        setTimeout(() => {
+          fs.writeFileSync(watchRoot + "/a/b/deep.txt", "deep");
+        }, 50);
+      });
+    }
+
     stage = "cwd-cache-and-deleted-error";
     const cwd1 = process.cwd();
     const cwd2 = process.cwd();
