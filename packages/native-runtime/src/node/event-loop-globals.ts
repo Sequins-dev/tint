@@ -35,7 +35,11 @@ import type {
   EventLoopImmediateRecord,
 } from "../event-loop.ts";
 import type { ReactorEventLoop } from "../event-loop-reactor.ts";
-import { installNodeScheduling, processWarningEmitter } from "./scheduling.ts";
+import {
+  installNodeScheduling,
+  processWarningDispatch,
+  processWarningEmitter,
+} from "./scheduling.ts";
 
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 type ScriptCall = (receiver: unknown, args: readonly unknown[]) => unknown;
@@ -333,39 +337,102 @@ export function installNodeEventLoopGlobals(
       getProperty<ScriptPropertyKey, unknown>(global, "process", global, hooks),
       global,
     );
-    if (proc === undefined) return;
-    const emitWarn = viewObjectValue(
-      getProperty<ScriptPropertyKey, unknown>(proc, "emitWarning", proc, hooks),
-      global,
-    );
-    if (
-      emitWarn !== undefined &&
-      isCallableObject<ScriptPropertyKey, unknown>(emitWarn)
-    ) {
-      invoke(emitWarn, proc, [message, name]);
-      return;
+    if (proc !== undefined) {
+      const emitWarn = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(
+          proc,
+          "emitWarning",
+          proc,
+          hooks,
+        ),
+        global,
+      );
+      if (
+        emitWarn !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(emitWarn)
+      ) {
+        invoke(emitWarn, proc, [message, name]);
+        return;
+      }
+      const emitFn = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(proc, "emit", proc, hooks),
+        global,
+      );
+      if (
+        emitFn !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(emitFn)
+      ) {
+        const warning = createRuntimeError(realm, "error");
+        property(warning, "name", name);
+        property(warning, "message", message);
+        const context = realm.agent.asyncContext;
+        loop.nextTick((): void => {
+          const previous = realm.agent.asyncContext;
+          realm.agent.asyncContext = context;
+          try {
+            invoke(emitFn, proc, ["warning", warning]);
+          } finally {
+            realm.agent.asyncContext = previous;
+          }
+        });
+        return;
+      }
     }
-    const emitFn = viewObjectValue(
-      getProperty<ScriptPropertyKey, unknown>(proc, "emit", proc, hooks),
-      global,
-    );
-    if (
-      emitFn !== undefined &&
-      isCallableObject<ScriptPropertyKey, unknown>(emitFn)
-    ) {
-      const warning = createRuntimeError(realm, "error");
-      property(warning, "name", name);
-      property(warning, "message", message);
-      const context = realm.agent.asyncContext;
-      loop.nextTick((): void => {
-        const previous = realm.agent.asyncContext;
-        realm.agent.asyncContext = context;
-        try {
-          invoke(emitFn, proc, ["warning", warning]);
-        } finally {
-          realm.agent.asyncContext = previous;
-        }
-      });
+    const dispatch = processWarningDispatch();
+    if (dispatch !== undefined) {
+      const dispatchFn = viewObjectValue(dispatch, global);
+      if (
+        dispatchFn !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(dispatchFn)
+      ) {
+        const warning = createRuntimeError(realm, "error");
+        property(warning, "name", name);
+        property(warning, "message", message);
+        const context = realm.agent.asyncContext;
+        loop.nextTick((): void => {
+          const previous = realm.agent.asyncContext;
+          realm.agent.asyncContext = context;
+          try {
+            const result = callObjectValue(
+              dispatchFn,
+              undefined,
+              [warning],
+              global,
+            );
+            if (result.error !== "none") throw result.value;
+            if (result.value !== true) {
+              const consoleObj = viewObjectValue(
+                getProperty<ScriptPropertyKey, unknown>(
+                  global,
+                  "console",
+                  global,
+                  hooks,
+                ),
+                global,
+              );
+              if (consoleObj !== undefined) {
+                const errFn = viewObjectValue(
+                  getProperty<ScriptPropertyKey, unknown>(
+                    consoleObj,
+                    "error",
+                    consoleObj,
+                    hooks,
+                  ),
+                  global,
+                );
+                if (
+                  errFn !== undefined &&
+                  isCallableObject<ScriptPropertyKey, unknown>(errFn)
+                ) {
+                  invoke(errFn, consoleObj, [name + ": " + message]);
+                }
+              }
+            }
+          } finally {
+            realm.agent.asyncContext = previous;
+          }
+        });
+      }
     }
   }
 

@@ -18,7 +18,7 @@ import {
 } from "./process-host.ts";
 import { currentDirectory } from "./path-cwd.ts";
 import { monotonicMilliseconds } from "../intrinsics/clock.ts";
-import { schedulingFunction } from "./scheduling.ts";
+import { schedulingFunction, setProcessWarningDispatch } from "./scheduling.ts";
 
 export interface CpuUsage {
   user: number;
@@ -229,4 +229,8 @@ const processObject: NativeProcess = {
   listenerCount,
   emit,
 };
+function dispatchWarning(warning: unknown): boolean {
+  return emit("warning", warning);
+}
+setProcessWarningDispatch(dispatchWarning);
 export { processObject as default };
