@@ -105,6 +105,7 @@ declare module "node:stream/web" {
       controller: TransformStreamDefaultController<O>,
     ): unknown;
     flush?(controller: TransformStreamDefaultController<O>): unknown;
+    cancel?(reason: unknown): unknown;
   }
   export class TransformStream<I = unknown, O = I> {
     constructor(
@@ -122,6 +123,35 @@ declare module "node:stream/web" {
     error(reason?: unknown): void;
     terminate(): void;
   }
+  export interface TextDecoderStreamOptions {
+    readonly fatal?: boolean;
+    readonly ignoreBOM?: boolean;
+  }
+  export class TextEncoderStream {
+    constructor();
+    readonly encoding: string;
+    readonly readable: ReadableStream<Uint8Array>;
+    readonly writable: WritableStream<string>;
+  }
+  export class TextDecoderStream {
+    constructor(label?: string, options?: TextDecoderStreamOptions);
+    readonly encoding: string;
+    readonly fatal: boolean;
+    readonly ignoreBOM: boolean;
+    readonly readable: ReadableStream<string>;
+    readonly writable: WritableStream<ArrayBufferView | ArrayBuffer>;
+  }
+  export type CompressionFormat = "gzip" | "deflate" | "deflate-raw" | "brotli";
+  export class CompressionStream {
+    constructor(format: CompressionFormat);
+    readonly readable: ReadableStream<Uint8Array>;
+    readonly writable: WritableStream<ArrayBufferView | ArrayBuffer>;
+  }
+  export class DecompressionStream {
+    constructor(format: CompressionFormat);
+    readonly readable: ReadableStream<Uint8Array>;
+    readonly writable: WritableStream<ArrayBufferView | ArrayBuffer>;
+  }
   const web: {
     TransformStream: typeof TransformStream;
     TransformStreamDefaultController: typeof TransformStreamDefaultController;
@@ -133,6 +163,10 @@ declare module "node:stream/web" {
     WritableStreamDefaultWriter: typeof WritableStreamDefaultWriter;
     CountQueuingStrategy: typeof CountQueuingStrategy;
     ByteLengthQueuingStrategy: typeof ByteLengthQueuingStrategy;
+    TextEncoderStream: typeof TextEncoderStream;
+    TextDecoderStream: typeof TextDecoderStream;
+    CompressionStream: typeof CompressionStream;
+    DecompressionStream: typeof DecompressionStream;
   };
   export default web;
 }

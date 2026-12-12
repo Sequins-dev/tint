@@ -66,7 +66,8 @@ export type NodeErrorCode =
   | "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS"
   | "ERR_BROTLI_INVALID_PARAM"
   | "ERR_ZSTD_INVALID_PARAM"
-  | "ERR_ZLIB_INITIALIZATION_FAILED";
+  | "ERR_ZLIB_INITIALIZATION_FAILED"
+  | "ERR_TRAILING_JUNK_AFTER_STREAM_END";
 
 export function codedError<Failure extends Error, Code extends NodeErrorCode>(
   error: Failure,

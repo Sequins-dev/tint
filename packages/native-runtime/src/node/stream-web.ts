@@ -1,5 +1,11 @@
 import { addAbortListener } from "./events.ts";
 import { codedError } from "./coded-errors.ts";
+import {
+  closeCodec,
+  codecChunks,
+  openClassic,
+  openCodec,
+} from "./compression-host.ts";
 import { StreamChange } from "./stream-state.ts";
 import { disturbReadableStream } from "./stream-web-disturbance.ts";
 
@@ -2683,26 +2689,31 @@ export interface Transformer<I, O> {
     controller: TransformStreamDefaultController<O>,
   ) => unknown;
   readonly flush?: (controller: TransformStreamDefaultController<O>) => unknown;
+  readonly cancel?: (reason: unknown) => unknown;
 }
 
 export class TransformStreamDefaultController<T = unknown> {
   readonly #readable: ReadableStreamDefaultController<T>;
   readonly #failure: (error: unknown) => void;
   readonly #terminate: () => void;
+  readonly #onEnqueue: (() => void) | undefined;
   constructor(
     readable: ReadableStreamDefaultController<T>,
     failure: (error: unknown) => void,
     terminate: () => void,
+    onEnqueue?: () => void,
   ) {
     this.#readable = readable;
     this.#failure = failure;
     this.#terminate = terminate;
+    this.#onEnqueue = onEnqueue;
   }
   get desiredSize(): number | null {
     return this.#readable.desiredSize;
   }
   enqueue(chunk: T): void {
     this.#readable.enqueue(chunk);
+    this.#onEnqueue?.();
   }
   error(reason?: unknown): void {
     this.#failure(reason);
@@ -2763,7 +2774,11 @@ export class TransformStream<I = unknown, O = I> {
           demanded = true;
           changed.notify();
         },
-        cancel: fail,
+        cancel(cancelReason: unknown): unknown {
+          const result = transformer.cancel?.(cancelReason);
+          fail(cancelReason);
+          return result;
+        },
       },
       { highWaterMark: 0, ...readableStrategy },
     );
@@ -2773,6 +2788,9 @@ export class TransformStream<I = unknown, O = I> {
       readable,
       fail,
       terminate,
+      () => {
+        if ((readable.desiredSize ?? 0) <= 0) demanded = false;
+      },
     );
     this.writable = new WritableStream<I>(
       {
@@ -2788,7 +2806,6 @@ export class TransformStream<I = unknown, O = I> {
         write(chunk): unknown {
           const runTransform = (): unknown => {
             if (failed || terminated) throw reason;
-            demanded = false;
             try {
               if (transformer.transform === undefined) {
                 Reflect.apply(controller.enqueue, controller, [chunk]);
@@ -2836,10 +2853,423 @@ export class TransformStream<I = unknown, O = I> {
             throw error;
           }
         },
-        abort: fail,
+        abort(abortReason: unknown): unknown {
+          const result = transformer.cancel?.(abortReason);
+          fail(abortReason);
+          return result;
+        },
       },
       writableStrategy,
     );
+  }
+}
+
+export class TextEncoderStream {
+  readonly #transform: TransformStream<string, Uint8Array>;
+  readonly #encoder = new TextEncoder();
+  #pendingHighSurrogate: string | null = null;
+
+  constructor() {
+    this.#transform = new TransformStream<string, Uint8Array>({
+      transform: (
+        chunk: string,
+        controller: TransformStreamDefaultController<Uint8Array>,
+      ): void => {
+        let input = typeof chunk === "string" ? chunk : String(chunk);
+        if (input.length === 0) return;
+        if (this.#pendingHighSurrogate !== null) {
+          const first = input.charCodeAt(0);
+          if (first >= 0xdc00 && first <= 0xdfff) {
+            input = this.#pendingHighSurrogate + input;
+          } else {
+            input = "\uFFFD" + input;
+          }
+          this.#pendingHighSurrogate = null;
+        }
+        const last = input.charCodeAt(input.length - 1);
+        if (last >= 0xd800 && last <= 0xdbff) {
+          this.#pendingHighSurrogate = input.slice(-1);
+          input = input.slice(0, -1);
+        }
+        if (input.length === 0) return;
+        const encoded = this.#encoder.encode(input);
+        if (encoded.byteLength > 0) controller.enqueue(encoded);
+      },
+      flush: (
+        controller: TransformStreamDefaultController<Uint8Array>,
+      ): void => {
+        if (this.#pendingHighSurrogate !== null) {
+          this.#pendingHighSurrogate = null;
+          controller.enqueue(new Uint8Array([0xef, 0xbf, 0xbd]));
+        }
+      },
+    });
+  }
+
+  get encoding(): string {
+    return "utf-8";
+  }
+
+  get readable(): ReadableStream<Uint8Array> {
+    return this.#transform.readable;
+  }
+
+  get writable(): WritableStream<string> {
+    return this.#transform.writable;
+  }
+}
+
+type StreamBufferSource = ArrayBufferView | ArrayBuffer;
+
+function isStreamBufferSource(value: unknown): value is StreamBufferSource {
+  if (ArrayBuffer.isView(value)) return true;
+  if (value instanceof ArrayBuffer) return true;
+  if (
+    typeof SharedArrayBuffer !== "undefined" &&
+    value instanceof SharedArrayBuffer
+  )
+    return true;
+  return false;
+}
+
+export interface TextDecoderStreamOptions {
+  readonly fatal?: boolean;
+  readonly ignoreBOM?: boolean;
+}
+
+export class TextDecoderStream {
+  readonly #decoder: TextDecoder;
+  readonly #transform: TransformStream<StreamBufferSource, string>;
+
+  constructor(label: string = "utf-8", options: TextDecoderStreamOptions = {}) {
+    this.#decoder = new TextDecoder(label, options);
+    this.#transform = new TransformStream<StreamBufferSource, string>({
+      transform: (
+        chunk: StreamBufferSource,
+        controller: TransformStreamDefaultController<string>,
+      ): void => {
+        if (!isStreamBufferSource(chunk)) {
+          throw codedError(
+            new TypeError(
+              'The "chunk" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.',
+            ),
+            "ERR_INVALID_ARG_TYPE",
+          );
+        }
+        const text = this.#decoder.decode(chunk, { stream: true });
+        if (text.length > 0) controller.enqueue(text);
+      },
+      flush: (controller: TransformStreamDefaultController<string>): void => {
+        const text = this.#decoder.decode();
+        if (text.length > 0) controller.enqueue(text);
+      },
+    });
+  }
+
+  get encoding(): string {
+    return this.#decoder.encoding;
+  }
+
+  get fatal(): boolean {
+    return this.#decoder.fatal;
+  }
+
+  get ignoreBOM(): boolean {
+    return this.#decoder.ignoreBOM;
+  }
+
+  get readable(): ReadableStream<string> {
+    return this.#transform.readable;
+  }
+
+  get writable(): WritableStream<StreamBufferSource> {
+    return this.#transform.writable;
+  }
+}
+
+export type CompressionFormat = "gzip" | "deflate" | "deflate-raw" | "brotli";
+
+interface CompressionSpec {
+  readonly mode: number;
+  readonly window: number;
+  readonly processOp: number;
+  readonly finishOp: number;
+}
+
+const compressionChunkSize = 16384;
+const compressionMaxOutput = 9007199254740991;
+const compressionEmptyInput = new Uint8Array(0);
+const compressionTextEncoder = new TextEncoder();
+
+function resolveCompressionFormat(
+  ctorName: "CompressionStream" | "DecompressionStream",
+  format: unknown,
+  decompress: boolean,
+): CompressionSpec {
+  if (typeof format === "symbol")
+    throw new TypeError("Cannot convert a Symbol value to a string");
+  if (format === "gzip") {
+    return {
+      mode: decompress ? 4 : 3,
+      window: 31,
+      processOp: 0,
+      finishOp: 4,
+    };
+  }
+  if (format === "deflate") {
+    return {
+      mode: decompress ? 2 : 1,
+      window: 15,
+      processOp: 0,
+      finishOp: 4,
+    };
+  }
+  if (format === "deflate-raw") {
+    return {
+      mode: decompress ? 6 : 5,
+      window: -15,
+      processOp: 0,
+      finishOp: 4,
+    };
+  }
+  if (format === "brotli") {
+    return {
+      mode: decompress ? 9 : 8,
+      window: 0,
+      processOp: 0,
+      finishOp: 2,
+    };
+  }
+  throw codedError(
+    new TypeError(
+      "Failed to construct '" +
+        ctorName +
+        "': 1st argument '" +
+        String(format) +
+        "' is not a valid enum value of type CompressionFormat.",
+    ),
+    "ERR_INVALID_ARG_VALUE",
+  );
+}
+
+function toCompressionInput(chunk: unknown): Uint8Array {
+  if (chunk === null) {
+    throw codedError(
+      new TypeError("May not write null values to stream"),
+      "ERR_STREAM_NULL_VALUES",
+    );
+  }
+  if (typeof chunk === "string") return compressionTextEncoder.encode(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    if (isDetachedBuffer(chunk.buffer)) {
+      throw codedError(
+        new TypeError("Cannot process a detached ArrayBuffer"),
+        "ERR_INVALID_STATE",
+      );
+    }
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (chunk instanceof ArrayBuffer) {
+    if (isDetachedBuffer(chunk)) {
+      throw codedError(
+        new TypeError("Cannot process a detached ArrayBuffer"),
+        "ERR_INVALID_STATE",
+      );
+    }
+    return new Uint8Array(chunk);
+  }
+  if (
+    typeof SharedArrayBuffer !== "undefined" &&
+    chunk instanceof SharedArrayBuffer
+  ) {
+    return new Uint8Array(chunk);
+  }
+  throw codedError(
+    new TypeError(
+      'The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView.',
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+}
+
+function toPlainUint8Array(value: unknown): Uint8Array {
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return compressionEmptyInput;
+}
+
+function toDecompressionError(error: unknown): TypeError {
+  if (error instanceof TypeError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  const code =
+    error !== null && typeof error === "object"
+      ? Reflect.get(error, "code")
+      : undefined;
+  const wrapped = new TypeError(message);
+  if (typeof code === "string" && code.length > 0)
+    return Object.assign(wrapped, { code });
+  return wrapped;
+}
+
+function createCompressionTransform(
+  spec: CompressionSpec,
+  decompress: boolean,
+): TransformStream<StreamBufferSource, Uint8Array> {
+  const mode = spec.mode;
+  let storage: unknown = undefined;
+  let state = 0;
+  let open = false;
+  let ended = false;
+  const flags = new Uint8Array(8);
+  const flagView = new DataView(flags.buffer);
+
+  if (mode <= 7) {
+    storage = openClassic(mode, spec.window, -1, 8, 0, undefined);
+  } else {
+    state = openCodec(mode);
+  }
+  open = true;
+
+  function dispose(): void {
+    if (!open) return;
+    open = false;
+    closeCodec(mode, state, storage);
+    storage = undefined;
+    state = 0;
+  }
+
+  function step(
+    input: Uint8Array,
+    operation: number,
+  ): {
+    readonly output: Uint8Array;
+    readonly consumed: number;
+    readonly finished: boolean;
+  } {
+    const raw = codecChunks(
+      mode,
+      state,
+      storage,
+      input,
+      operation,
+      compressionChunkSize,
+      compressionMaxOutput,
+      flags,
+      undefined,
+      -1,
+      0,
+      false,
+    );
+    const consumed = flagView.getUint32(0, true);
+    const finished = flagView.getUint32(4, true) !== 0;
+    return { output: toPlainUint8Array(raw), consumed, finished };
+  }
+
+  return new TransformStream<StreamBufferSource, Uint8Array>({
+    transform(
+      chunk: StreamBufferSource,
+      controller: TransformStreamDefaultController<Uint8Array>,
+    ): void {
+      const input = toCompressionInput(chunk);
+      if (input.byteLength === 0) return;
+      if (decompress && ended) {
+        dispose();
+        throw codedError(
+          new TypeError(
+            "Trailing junk found after the end of the compressed stream",
+          ),
+          "ERR_TRAILING_JUNK_AFTER_STREAM_END",
+        );
+      }
+      if (!open) {
+        throw codedError(
+          new TypeError("Compression stream is closed"),
+          "ERR_STREAM_DESTROYED",
+        );
+      }
+      try {
+        const result = step(input, spec.processOp);
+        if (result.finished) ended = true;
+        if (decompress && ended && result.consumed < input.byteLength) {
+          dispose();
+          throw codedError(
+            new TypeError(
+              "Trailing junk found after the end of the compressed stream",
+            ),
+            "ERR_TRAILING_JUNK_AFTER_STREAM_END",
+          );
+        }
+        if (result.output.byteLength > 0) controller.enqueue(result.output);
+      } catch (error) {
+        dispose();
+        throw decompress ? toDecompressionError(error) : error;
+      }
+    },
+    flush(controller: TransformStreamDefaultController<Uint8Array>): void {
+      if (!open) return;
+      try {
+        if (!ended) {
+          const result = step(compressionEmptyInput, spec.finishOp);
+          if (result.finished) ended = true;
+          if (result.output.byteLength > 0) controller.enqueue(result.output);
+          if (decompress && !ended) {
+            throw Object.assign(new TypeError("unexpected end of file"), {
+              code: "Z_BUF_ERROR",
+            });
+          }
+        }
+      } catch (error) {
+        throw decompress ? toDecompressionError(error) : error;
+      } finally {
+        dispose();
+      }
+    },
+    cancel(): void {
+      dispose();
+    },
+  });
+}
+
+export class CompressionStream {
+  readonly #transform: TransformStream<StreamBufferSource, Uint8Array>;
+
+  constructor(format: CompressionFormat) {
+    const spec = resolveCompressionFormat("CompressionStream", format, false);
+    this.#transform = createCompressionTransform(spec, false);
+  }
+
+  get readable(): ReadableStream<Uint8Array> {
+    return this.#transform.readable;
+  }
+
+  get writable(): WritableStream<StreamBufferSource> {
+    return this.#transform.writable;
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "CompressionStream";
+  }
+}
+
+export class DecompressionStream {
+  readonly #transform: TransformStream<StreamBufferSource, Uint8Array>;
+
+  constructor(format: CompressionFormat) {
+    const spec = resolveCompressionFormat("DecompressionStream", format, true);
+    this.#transform = createCompressionTransform(spec, true);
+  }
+
+  get readable(): ReadableStream<Uint8Array> {
+    return this.#transform.readable;
+  }
+
+  get writable(): WritableStream<StreamBufferSource> {
+    return this.#transform.writable;
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "DecompressionStream";
   }
 }
 
@@ -2857,5 +3287,9 @@ const web = {
   ByteLengthQueuingStrategy,
   TransformStream,
   TransformStreamDefaultController,
+  TextEncoderStream,
+  TextDecoderStream,
+  CompressionStream,
+  DecompressionStream,
 };
 export default web;

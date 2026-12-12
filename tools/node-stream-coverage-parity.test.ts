@@ -22,8 +22,17 @@ test("stream coverage & sync pump parity fixture matches Node", async () => {
 const nodeMajor = Number(process.versions.node.split(".")[0]);
 const fromModes =
   nodeMajor >= 26
-    ? ["from", "from-spec", "tee", "bytes", "bytes-tee"]
-    : ["from", "tee", "bytes", "bytes-tee"];
+    ? [
+        "from",
+        "from-spec",
+        "tee",
+        "bytes",
+        "bytes-tee",
+        "codec",
+        "compression",
+        "compression-spec",
+      ]
+    : ["from", "tee", "bytes", "bytes-tee", "codec", "compression"];
 
 for (const mode of fromModes) {
   test("ReadableStream " + mode + " parity fixture matches Node", async () => {
@@ -47,6 +56,13 @@ test("stream coverage & sync pump parity fixture runs natively under LLDB", () =
   runNodeCoreSuiteCase("m1p8-stream-coverage-parity", ["tee"], { runs: 1 });
   runNodeCoreSuiteCase("m1p8-stream-coverage-parity", ["bytes"], { runs: 1 });
   runNodeCoreSuiteCase("m1p8-stream-coverage-parity", ["bytes-tee"], {
+    runs: 1,
+  });
+  runNodeCoreSuiteCase("m1p8-stream-coverage-parity", ["codec"], { runs: 1 });
+  runNodeCoreSuiteCase("m1p8-stream-coverage-parity", ["compression"], {
+    runs: 1,
+  });
+  runNodeCoreSuiteCase("m1p8-stream-coverage-parity", ["compression-spec"], {
     runs: 1,
   });
 });
