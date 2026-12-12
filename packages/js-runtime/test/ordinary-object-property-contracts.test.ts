@@ -1,14 +1,23 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   emptyUpdate,
   valueField,
   getField,
 } from "@tint/js-runtime/descriptors";
-import * as operations from "../src/objects/operations.ts";
+import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
+import type { ObjectHooks, ProxyState } from "../src/objects/operations.ts";
+import type { ObjectShapeContract } from "../src/objects/property-contracts.ts";
+import type { ClassField } from "../src/objects/classes.ts";
+import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
+import type { ScriptPropertyKey } from "../src/objects/symbols.ts";
 
-import { createArrayObject } from "../src/objects/arrays.ts";
-import {
+const views = bindHostRecordViews();
+after(() => views.deregister());
+
+const operations = await import("../src/objects/operations.ts");
+const { createArrayObject } = await import("../src/objects/arrays.ts");
+const {
   createScriptMap,
   scriptMapSetFast,
   scriptSetAddFast,
@@ -18,32 +27,27 @@ import {
   clearScriptMap,
   getScriptMap,
   hasScriptMap,
-} from "../src/objects/collection-data.ts";
-import { createErrorRealm } from "../src/objects/errors.ts";
-import {
+} = await import("../src/objects/collection-data.ts");
+const { createErrorRealm } = await import("../src/objects/errors.ts");
+const {
   attachClassFieldContract,
   enrollObjectPropertyContract,
-  type ObjectShapeContract,
-} from "../src/objects/property-contracts.ts";
-import { createRecordView } from "../src/objects/record-views.ts";
-import {
+  projectPropertyContract,
+} = await import("../src/objects/property-contracts.ts");
+const values = await import("../src/objects/values.ts");
+const { createRecordView } = await import("../src/objects/record-views.ts");
+const {
   enterDerivedReadonlyScope,
   exitDerivedReadonlyScope,
   finishReadonlyClassFields,
   freezeReadonlyClassFields,
   initializeClassFields,
   verifyDerivedDeferredFields,
-  type ClassField,
-} from "../src/objects/classes.ts";
-import {
-  createPrivateName,
-  getPrivateElement,
-  setPrivateElement,
-} from "../src/objects/private-elements.ts";
-import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
-import type { ScriptPropertyKey } from "../src/objects/symbols.ts";
+} = await import("../src/objects/classes.ts");
+const { createPrivateName, getPrivateElement, setPrivateElement } =
+  await import("../src/objects/private-elements.ts");
 
-const hooks: operations.ObjectHooks<unknown> = {
+const hooks: ObjectHooks<unknown> = {
   undefinedValue: undefined,
   sameValue: Object.is,
   call: () => undefined,
@@ -1010,7 +1014,7 @@ test("Proxy targets validate without invoking traps and observed objects invalid
     undefined,
     {},
   );
-  const proxyState: operations.ProxyState<ScriptPropertyKey, unknown> = {
+  const proxyState: ProxyState<ScriptPropertyKey, unknown> = {
     target: numbers,
     handler,
   };
@@ -1217,4 +1221,172 @@ test("enrolled objects preserve observation epoch across valid writes and invali
   );
   assert.equal(operations.setPrototype(leaf, otherProto), true);
   assert.equal(operations.contractObservationEpoch.value, epochBeforeWrite + 1);
+});
+
+test("Option 3 ContractView preserves identity while enforcing declared-type provenance and call-boundary return types", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown): boolean =>
+    values.viewObjectValue(error, prototype)?.prototype ===
+    realm.prototypes.get("type");
+  const pointInterfaceSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "x", value: 0, required: true, readonly: false }],
+      },
+    ],
+  };
+  // type PointLit = { x: number } (implicit index signature)
+  const pointLiteralSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        implicitIndex: true,
+        fields: [{ name: "x", value: 0, required: true, readonly: false }],
+      },
+    ],
+  };
+  // { [k: string]: number }
+  const stringIndexSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: 0,
+        readonlyIndex: false,
+        fields: [],
+      },
+    ],
+  };
+
+  const record = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  operations.createDataProperty(record, "x", 1, hooks);
+
+  const alias = projectPropertyContract(
+    record,
+    pointInterfaceSchema,
+    realm,
+    true,
+  );
+  const litAlias = projectPropertyContract(
+    record,
+    pointLiteralSchema,
+    realm,
+    true,
+  );
+
+  // ECMAScript identity is preserved across open alias and contract views.
+  assert.equal(values.scriptStrictEqual(record, alias), true);
+  assert.equal(values.scriptSameValue(record, alias), true);
+  assert.equal(values.scriptStrictEqual(alias, litAlias), true);
+
+  // Open `record` satisfies `{ [k: string]: number }`, while interface-typed `alias`
+  // is rejected (matching TS2345), and type-literal `litAlias` is accepted.
+  projectPropertyContract(record, stringIndexSchema, realm, false);
+  assert.throws(
+    () => projectPropertyContract(alias, stringIndexSchema, realm, false),
+    isRealmTypeError,
+  );
+  // Forwarding through an unannotated variable preserves the declared type ID.
+  const forwarded: unknown = alias;
+  assert.throws(
+    () => projectPropertyContract(forwarded, stringIndexSchema, realm, false),
+    isRealmTypeError,
+  );
+  projectPropertyContract(litAlias, stringIndexSchema, realm, false);
+
+  // Method / function-typed field return-type check at call boundary through ContractView.
+  const producerSchema: ObjectShapeContract = {
+    root: 2,
+    types: [
+      { kind: "number" },
+      { kind: "function", result: 0 },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "read", value: 1, required: true, readonly: false }],
+      },
+    ],
+  };
+  const badProducer = operations.createObject<ScriptPropertyKey, unknown>(
+    prototype,
+  );
+  const badRead = operations.createCallableObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    () => "wrong",
+  );
+  operations.createDataProperty(badProducer, "read", badRead, hooks);
+  const producerView = projectPropertyContract(
+    badProducer,
+    producerSchema,
+    realm,
+    true,
+  );
+  const producerViewObj = values.viewObjectValue(producerView, prototype);
+  assert.ok(producerViewObj !== undefined);
+  const readFn = operations.getProperty(
+    producerViewObj,
+    "read",
+    producerViewObj,
+    hooks,
+  );
+  assert.throws(
+    () => values.callObjectValue(readFn, producerViewObj, [], prototype),
+    isRealmTypeError,
+  );
+  // Writing a non-function into a method slot throws TypeError.
+  assert.throws(
+    () =>
+      operations.setProperty(
+        producerViewObj,
+        "read",
+        5,
+        { object: producerViewObj, value: producerViewObj },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+
+  // Unenrollable values: primitives and functions satisfy `{ length: number }`.
+  const lenSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "length", value: 0, required: true, readonly: false }],
+      },
+    ],
+  };
+  assert.equal(projectPropertyContract("abc", lenSchema, realm, true), "abc");
+  const fnVal = operations.createCallableObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    () => 0,
+  );
+  operations.createDataProperty(fnVal, "length", 2, hooks);
+  const fnView = projectPropertyContract(fnVal, lenSchema, realm, true);
+  assert.equal(values.scriptStrictEqual(fnView, fnVal), true);
+  assert.throws(
+    () => projectPropertyContract(null, lenSchema, realm, true),
+    isRealmTypeError,
+  );
+  assert.throws(
+    () => projectPropertyContract(123, lenSchema, realm, true),
+    isRealmTypeError,
+  );
 });

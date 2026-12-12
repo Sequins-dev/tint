@@ -39,6 +39,7 @@ export interface ContractTypeEnvironment {
   readonly aliases: Map<string, ContractAlias>;
   readonly interfaces: Map<string, ContractInterface>;
   readonly classes: Set<string>;
+  readonly classDefinitions: Map<string, ClassDefinition>;
 }
 
 export interface ResolvedObjectShape {
@@ -46,6 +47,98 @@ export interface ResolvedObjectShape {
   readonly indexSignatures: readonly IndexSignature[];
   readonly call: TypeNode | undefined;
   readonly construct: TypeNode | undefined;
+  readonly implicitIndex: boolean;
+}
+
+export function isStructuralErrorClass(name: string): boolean {
+  switch (name) {
+    case "Error":
+    case "TypeError":
+    case "RangeError":
+    case "ReferenceError":
+    case "SyntaxError":
+    case "URIError":
+    case "EvalError":
+    case "AggregateError":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function resolveIntrinsicErrorShape(
+  name: string,
+  span: { readonly start: number; readonly end: number },
+): ResolvedObjectShape | undefined {
+  if (!isStructuralErrorClass(name)) return undefined;
+  const stringType: TypeNode = {
+    kind: "named",
+    name: "string",
+    start: span.start,
+    end: span.end,
+  };
+  const unknownType: TypeNode = {
+    kind: "named",
+    name: "unknown",
+    start: span.start,
+    end: span.end,
+  };
+  const properties: PropertySignature[] = [
+    {
+      name: "name",
+      readonly: false,
+      optional: false,
+      type: stringType,
+      start: span.start,
+      end: span.end,
+    },
+    {
+      name: "message",
+      readonly: false,
+      optional: false,
+      type: stringType,
+      start: span.start,
+      end: span.end,
+    },
+    {
+      name: "stack",
+      readonly: false,
+      optional: true,
+      type: stringType,
+      start: span.start,
+      end: span.end,
+    },
+    {
+      name: "cause",
+      readonly: false,
+      optional: true,
+      type: unknownType,
+      start: span.start,
+      end: span.end,
+    },
+  ];
+  if (name === "AggregateError") {
+    properties.push({
+      name: "errors",
+      readonly: false,
+      optional: false,
+      type: {
+        kind: "array",
+        element: unknownType,
+        start: span.start,
+        end: span.end,
+      },
+      start: span.start,
+      end: span.end,
+    });
+  }
+  return {
+    properties,
+    indexSignatures: [],
+    call: undefined,
+    construct: undefined,
+    implicitIndex: false,
+  };
 }
 
 export function isIntrinsicContractClass(name: string): boolean {
@@ -514,6 +607,7 @@ function registerTypeDeclaration(
     }
   } else if (statement.kind === "class") {
     env.classes.add(name);
+    env.classDefinitions.set(name, statement.definition);
   }
 }
 
@@ -526,6 +620,7 @@ export function buildContractTypeEnvironment(
     aliases: new Map<string, ContractAlias>(),
     interfaces: new Map<string, ContractInterface>(),
     classes: new Set<string>(),
+    classDefinitions: new Map<string, ClassDefinition>(),
   };
   if (importedTypes !== undefined) {
     for (const entry of importedTypes) {
@@ -767,14 +862,17 @@ function collectStringLiterals(
 
 function mergeObjectShapes(
   shapes: readonly ResolvedObjectShape[],
+  implicitIndexOverride?: boolean,
 ): ResolvedObjectShape | undefined {
   const byName = new Map<string, PropertySignature>();
   const order: string[] = [];
   const indexSignatures: IndexSignature[] = [];
   let call: TypeNode | undefined = undefined;
   let construct: TypeNode | undefined = undefined;
+  let implicitIndex = true;
   for (const shape of shapes) {
     if (shape === undefined) continue;
+    if (!shape.implicitIndex) implicitIndex = false;
     for (const prop of shape.properties) {
       if (prop === undefined) continue;
       if (!byName.has(prop.name)) order.push(prop.name);
@@ -791,7 +889,232 @@ function mergeObjectShapes(
     const prop = byName.get(name);
     if (prop !== undefined) properties.push(prop);
   }
-  return { properties, indexSignatures, call, construct };
+  return {
+    properties,
+    indexSignatures,
+    call,
+    construct,
+    implicitIndex:
+      implicitIndexOverride !== undefined
+        ? implicitIndexOverride
+        : implicitIndex,
+  };
+}
+
+function classElementPropertyName(element: ClassElement): string | undefined {
+  if (element.kind === "static-block" || element.computed) return undefined;
+  const key = element.key;
+  if (key.kind === "string") return key.value;
+  if (key.kind === "identifier") return key.name;
+  return undefined;
+}
+
+function unknownTypeNode(start: number, end: number): TypeNode {
+  return {
+    kind: "named",
+    name: "unknown",
+    start,
+    end,
+  };
+}
+
+export function resolveClassObjectShape(
+  name: string,
+  typeArguments: readonly TypeNode[] | undefined,
+  env: ContractTypeEnvironment,
+  seen: Set<string> = new Set<string>(),
+  depth: number = 0,
+): ResolvedObjectShape | undefined {
+  if (depth > 16) return undefined;
+  const def = env.classDefinitions.get(name);
+  if (def === undefined) return undefined;
+  const argCount = typeArguments?.length ?? 0;
+  const key = "C:" + name + "#" + String(argCount);
+  if (seen.has(key)) return undefined;
+  let subst: Map<string, TypeNode> | undefined = undefined;
+  if (def.typeParameters.length !== 0) {
+    subst = buildSubstitution(def.typeParameters, typeArguments);
+    if (subst === undefined) return undefined;
+  } else if (argCount !== 0) {
+    return undefined;
+  }
+  // Classes with private/protected/#private instance members are nominal in TypeScript.
+  for (const element of def.elements) {
+    if (element === undefined || element.kind === "static-block") continue;
+    if (element.static) continue;
+    if (
+      element.private === true ||
+      element.accessibility === "private" ||
+      element.accessibility === "protected"
+    )
+      return undefined;
+    if (
+      element.kind === "method" &&
+      classElementPropertyName(element) === "constructor"
+    ) {
+      for (const param of element.parameters) {
+        if (
+          param !== undefined &&
+          param.kind !== "pattern-parameter" &&
+          param.parameterProperty !== undefined &&
+          (param.parameterAccessibility === "private" ||
+            param.parameterAccessibility === "protected")
+        )
+          return undefined;
+      }
+    }
+  }
+  seen.add(key);
+  const shapes: ResolvedObjectShape[] = [];
+  const heritage = def.heritage;
+  if (heritage !== undefined) {
+    if (heritage.kind !== "identifier") {
+      seen.delete(key);
+      return undefined;
+    }
+    const baseName = heritage.name;
+    let baseShape: ResolvedObjectShape | undefined = undefined;
+    if (env.classDefinitions.has(baseName)) {
+      let baseArgs: readonly TypeNode[] | undefined = def.heritageTypeArguments;
+      if (baseArgs !== undefined && subst !== undefined) {
+        const nextBaseArgs: TypeNode[] = [];
+        for (const arg of baseArgs) {
+          if (arg !== undefined)
+            nextBaseArgs.push(substituteTypeNode(arg, subst));
+        }
+        baseArgs = nextBaseArgs;
+      }
+      baseShape = resolveClassObjectShape(
+        baseName,
+        baseArgs,
+        env,
+        seen,
+        depth + 1,
+      );
+    } else if (isStructuralErrorClass(baseName)) {
+      baseShape = resolveIntrinsicErrorShape(baseName, def);
+    }
+    if (baseShape === undefined) {
+      seen.delete(key);
+      return undefined;
+    }
+    shapes.push(baseShape);
+  }
+  const getterNames = new Set<string>();
+  const setterNames = new Set<string>();
+  for (const element of def.elements) {
+    if (
+      element === undefined ||
+      element.kind === "static-block" ||
+      element.static
+    )
+      continue;
+    const propName = classElementPropertyName(element);
+    if (propName === undefined) continue;
+    if (element.kind === "get") getterNames.add(propName);
+    else if (element.kind === "set") setterNames.add(propName);
+  }
+  const ownProps: PropertySignature[] = [];
+  for (const element of def.elements) {
+    if (
+      element === undefined ||
+      element.kind === "static-block" ||
+      element.static
+    )
+      continue;
+    const propName = classElementPropertyName(element);
+    if (propName === undefined) continue;
+    if (element.kind === "field") {
+      const rawType =
+        element.type ?? unknownTypeNode(element.start, element.end);
+      ownProps.push({
+        name: propName,
+        readonly: element.readonly === true,
+        optional: element.optional === true,
+        type:
+          subst === undefined ? rawType : substituteTypeNode(rawType, subst),
+        start: element.start,
+        end: element.end,
+      });
+    } else if (element.kind === "method") {
+      if (propName === "constructor") {
+        for (const param of element.parameters) {
+          if (param === undefined || param.kind === "pattern-parameter")
+            continue;
+          const paramProp = param.parameterProperty;
+          if (paramProp === undefined) continue;
+          const rawType = param.type ?? unknownTypeNode(param.start, param.end);
+          ownProps.push({
+            name: paramProp,
+            readonly: param.parameterReadonly === true,
+            optional: param.optional === true,
+            type:
+              subst === undefined
+                ? rawType
+                : substituteTypeNode(rawType, subst),
+            start: param.start,
+            end: param.end,
+          });
+        }
+      } else {
+        const rawReturn =
+          element.returnType ?? unknownTypeNode(element.start, element.end);
+        const fnType: TypeNode = {
+          kind: "function",
+          parameters: element.parameters,
+          returnType:
+            subst === undefined
+              ? rawReturn
+              : substituteTypeNode(rawReturn, subst),
+          start: element.start,
+          end: element.end,
+        };
+        ownProps.push({
+          name: propName,
+          readonly: false,
+          optional: false,
+          method: true,
+          type: fnType,
+          start: element.start,
+          end: element.end,
+        });
+      }
+    } else if (element.kind === "get") {
+      const rawType =
+        element.returnType ?? unknownTypeNode(element.start, element.end);
+      ownProps.push({
+        name: propName,
+        readonly: !setterNames.has(propName),
+        optional: false,
+        type:
+          subst === undefined ? rawType : substituteTypeNode(rawType, subst),
+        start: element.start,
+        end: element.end,
+      });
+    } else if (element.kind === "set" && !getterNames.has(propName)) {
+      const firstParam = element.parameters[0];
+      const rawType =
+        firstParam?.type ?? unknownTypeNode(element.start, element.end);
+      ownProps.push({
+        name: propName,
+        readonly: false,
+        optional: false,
+        type:
+          subst === undefined ? rawType : substituteTypeNode(rawType, subst),
+        start: element.start,
+        end: element.end,
+      });
+    }
+  }
+  shapes.push({
+    properties: ownProps,
+    indexSignatures: [],
+    call: undefined,
+    construct: undefined,
+    implicitIndex: false,
+  });
+  seen.delete(key);
+  return mergeObjectShapes(shapes, false);
 }
 
 export function resolveObjectShape(
@@ -809,6 +1132,7 @@ export function resolveObjectShape(
       indexSignatures: type.indexSignatures ?? [],
       call: type.call,
       construct: type.construct,
+      implicitIndex: true,
     };
   }
   if (type.kind === "intersection") {
@@ -847,6 +1171,7 @@ export function resolveObjectShape(
         ],
         call: undefined,
         construct: undefined,
+        implicitIndex: false,
       };
     }
     const keys: string[] = [];
@@ -867,6 +1192,7 @@ export function resolveObjectShape(
         indexSignatures: [],
         call: undefined,
         construct: undefined,
+        implicitIndex: true,
       };
     }
     return undefined;
@@ -908,6 +1234,7 @@ export function resolveObjectShape(
       indexSignatures,
       call: shape.call,
       construct: shape.construct,
+      implicitIndex: shape.implicitIndex,
     };
   }
   if ((type.name === "Pick" || type.name === "Omit") && argCount === 2) {
@@ -934,6 +1261,7 @@ export function resolveObjectShape(
       indexSignatures: type.name === "Pick" ? [] : shape.indexSignatures,
       call: undefined,
       construct: undefined,
+      implicitIndex: true,
     };
   }
   const alias = env.aliases.get(type.name);
@@ -1012,9 +1340,22 @@ export function resolveObjectShape(
         ifaceConstruct === undefined || subst === undefined
           ? ifaceConstruct
           : substituteTypeNode(ifaceConstruct, subst),
+      implicitIndex: false,
     });
     seen.delete(key);
-    return mergeObjectShapes(shapes);
+    return mergeObjectShapes(shapes, false);
+  }
+  if (env.classDefinitions.has(type.name)) {
+    return resolveClassObjectShape(
+      type.name,
+      type.arguments,
+      env,
+      seen,
+      depth + 1,
+    );
+  }
+  if (argCount === 0 && isStructuralErrorClass(type.name)) {
+    return resolveIntrinsicErrorShape(type.name, type);
   }
   return undefined;
 }

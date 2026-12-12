@@ -102,6 +102,7 @@ interface FieldClassElement extends Span {
   readonly key: Expression;
   readonly decorators?: readonly Expression[] | undefined;
   readonly private?: boolean;
+  readonly accessibility?: "private" | "protected" | undefined;
   readonly computed: boolean;
   readonly static: boolean;
   readonly ambient?: "abstract" | "declare" | undefined;
@@ -117,6 +118,7 @@ interface MethodClassElement extends Span {
   readonly key: Expression;
   readonly decorators?: readonly Expression[] | undefined;
   readonly private?: boolean;
+  readonly accessibility?: "private" | "protected" | undefined;
   readonly computed: boolean;
   readonly static: boolean;
   readonly ambient?: "abstract" | "declare" | undefined;
@@ -1276,6 +1278,14 @@ function writeParameterList(
       writeStr(w, param.name);
       writeOptStr(w, param.parameterProperty);
       writeOptBool(w, param.parameterReadonly);
+      writeByte(
+        w,
+        param.parameterAccessibility === "private"
+          ? 1
+          : param.parameterAccessibility === "protected"
+            ? 2
+            : 0,
+      );
     }
   }
 }
@@ -1309,6 +1319,13 @@ function readParameterList(r: SyntaxBinaryReader): Parameter[] {
       const name = readStr(r);
       const parameterProperty = readOptStr(r);
       const parameterReadonly = readOptBool(r);
+      const paramAccTag = readByte(r);
+      const parameterAccessibility: "private" | "protected" | undefined =
+        paramAccTag === 1
+          ? "private"
+          : paramAccTag === 2
+            ? "protected"
+            : undefined;
       let param: IdentifierParameter = { ...span, name, type };
       if (hasKind) param = { ...param, kind: "binding" };
       if (rest !== undefined) param = { ...param, rest };
@@ -1318,6 +1335,8 @@ function readParameterList(r: SyntaxBinaryReader): Parameter[] {
         param = { ...param, parameterProperty };
       if (parameterReadonly !== undefined)
         param = { ...param, parameterReadonly };
+      if (parameterAccessibility !== undefined)
+        param = { ...param, parameterAccessibility };
       out.push(param);
     }
   }
@@ -1427,6 +1446,14 @@ function writeClassElement(w: SyntaxBinaryWriter, el: ClassElement): void {
   writeExpression(w, el.key);
   writeOptExpressionList(w, el.decorators);
   writeOptBool(w, el.private);
+  writeByte(
+    w,
+    el.accessibility === "private"
+      ? 1
+      : el.accessibility === "protected"
+        ? 2
+        : 0,
+  );
   writeBool(w, el.computed);
   writeBool(w, el.static);
   writeByte(
@@ -1465,6 +1492,9 @@ function readClassElement(r: SyntaxBinaryReader): ClassElement {
   const key = readExpression(r);
   const decorators = readOptExpressionList(r);
   const priv = readOptBool(r);
+  const accTag = readByte(r);
+  const accessibility: "private" | "protected" | undefined =
+    accTag === 1 ? "private" : accTag === 2 ? "protected" : undefined;
   const computed = readBool(r);
   const isStatic = readBool(r);
   const ambientTag = readByte(r);
@@ -1488,6 +1518,7 @@ function readClassElement(r: SyntaxBinaryReader): ClassElement {
     };
     if (decorators !== undefined) out = { ...out, decorators };
     if (priv !== undefined) out = { ...out, private: priv };
+    if (accessibility !== undefined) out = { ...out, accessibility };
     if (ambient !== undefined) out = { ...out, ambient };
     if (accessor !== undefined) out = { ...out, accessor };
     if (readonly !== undefined) out = { ...out, readonly };
@@ -1516,6 +1547,7 @@ function readClassElement(r: SyntaxBinaryReader): ClassElement {
   };
   if (decorators !== undefined) out = { ...out, decorators };
   if (priv !== undefined) out = { ...out, private: priv };
+  if (accessibility !== undefined) out = { ...out, accessibility };
   if (ambient !== undefined) out = { ...out, ambient };
   if (typeParameters !== undefined) out = { ...out, typeParameters };
   if (sourceStart !== undefined) out = { ...out, sourceStart };

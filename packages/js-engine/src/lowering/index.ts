@@ -54,10 +54,14 @@ import {
   derivePatternContracts,
   isBuiltinContractClass,
   isIntrinsicContractClass,
+  isStructuralErrorClass,
+  resolveClassObjectShape,
+  resolveIntrinsicErrorShape,
   resolveObjectShape,
   resolvePrimitiveContractMask,
   substituteTypeNode,
   type ImportedTypeDeclaration,
+  type ResolvedObjectShape,
 } from "./type-contracts.ts";
 import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
 import {
@@ -11824,7 +11828,7 @@ function lowerScriptEntry(
             "]"
           );
         case "function":
-          return "FN";
+          return "FN:" + typeKey(node.returnType, depth + 1);
         default:
           if (node.start === node.end) {
             keyUncacheable = true;
@@ -11860,37 +11864,45 @@ function lowerScriptEntry(
         body,
       };
     }
+    function unknownRuleIndex(): number {
+      const id_ = types.length;
+      ruleKinds.push("unknown");
+      types.push(object(["kind"], [text("unknown", span)], span));
+      return id_;
+    }
     function buildObjectRule(
-      shape: {
-        readonly properties: readonly PropertySignature[];
-        readonly indexSignatures: readonly {
-          readonly keyType: TypeNode;
-          readonly valueType: TypeNode;
-          readonly readonly: boolean;
-        }[];
-        readonly call: TypeNode | undefined;
-        readonly construct: TypeNode | undefined;
-      },
+      shape: ResolvedObjectShape,
       depth: number,
     ): { readonly kind: string; readonly expr: Expression } | undefined {
+      const callSig = shape.call;
       if (
-        shape.call !== undefined &&
+        callSig !== undefined &&
+        shape.construct === undefined &&
         shape.properties.length === 0 &&
         shape.indexSignatures.length === 0
       ) {
+        let resultId = -1;
+        if (callSig.kind === "function") {
+          const res = rule(callSig.returnType, depth + 1);
+          if (res !== undefined && ruleKinds[res] !== "unknown") resultId = res;
+        }
         return {
           kind: "function",
-          expr: object(["kind"], [text("function", span)], span),
+          expr:
+            resultId >= 0
+              ? object(
+                  ["kind", "result"],
+                  [text("function", span), index(resultId)],
+                  span,
+                )
+              : object(["kind"], [text("function", span)], span),
         };
       }
-      if (shape.call !== undefined || shape.construct !== undefined)
-        return undefined;
       const fields: Expression[] = [];
       for (const field of shape.properties) {
-        if (field === undefined || field.computed || field.method)
-          return undefined;
-        const fieldType = rule(field.type, depth + 1);
-        if (fieldType === undefined) return undefined;
+        if (field === undefined || field.computed) continue;
+        let fieldType = rule(field.type, depth + 1);
+        if (fieldType === undefined) fieldType = unknownRuleIndex();
         fields.push(
           object(
             ["name", "value", "required", "readonly"],
@@ -11904,27 +11916,68 @@ function lowerScriptEntry(
           ),
         );
       }
-      if (shape.indexSignatures.length > 1) return undefined;
-      const key = shape.indexSignatures[0];
-      if (key !== undefined) {
-        const keyType = key.keyType;
-        if (keyType.kind !== "named" || keyType.name !== "string")
-          return undefined;
+      let stringIndexId = -1;
+      let readonlyStringIndex = false;
+      let numberIndexId = -1;
+      let readonlyNumberIndex = false;
+      for (const idx of shape.indexSignatures) {
+        if (idx === undefined) continue;
+        let kt = idx.keyType;
+        while (kt.kind === "group") kt = kt.type;
+        if (kt.kind === "named" && kt.name === "string" && stringIndexId < 0) {
+          const valId = rule(idx.valueType, depth + 1);
+          if (valId !== undefined) {
+            stringIndexId = valId;
+            readonlyStringIndex = idx.readonly;
+          }
+        } else if (
+          kt.kind === "named" &&
+          kt.name === "number" &&
+          numberIndexId < 0
+        ) {
+          const valId = rule(idx.valueType, depth + 1);
+          if (valId !== undefined) {
+            numberIndexId = valId;
+            readonlyNumberIndex = idx.readonly;
+          }
+        }
       }
-      const valueType = key === undefined ? -1 : rule(key.valueType, depth + 1);
-      if (valueType === undefined) return undefined;
+      let callResultId = -1;
+      if (callSig !== undefined && callSig.kind === "function") {
+        const res = rule(callSig.returnType, depth + 1);
+        if (res !== undefined && ruleKinds[res] !== "unknown")
+          callResultId = res;
+      }
+      const keys: string[] = ["kind", "stringIndex", "readonlyIndex", "fields"];
+      const vals: Expression[] = [
+        text("object", span),
+        index(stringIndexId),
+        flag(readonlyStringIndex),
+        array(fields),
+      ];
+      if (numberIndexId >= 0) {
+        keys.push("numberIndex", "readonlyNumberIndex");
+        vals.push(index(numberIndexId), flag(readonlyNumberIndex));
+      }
+      if (shape.call !== undefined) {
+        keys.push("callable");
+        vals.push(flag(true));
+        if (callResultId >= 0) {
+          keys.push("callResult");
+          vals.push(index(callResultId));
+        }
+      }
+      if (shape.construct !== undefined) {
+        keys.push("constructible");
+        vals.push(flag(true));
+      }
+      if (shape.implicitIndex) {
+        keys.push("implicitIndex");
+        vals.push(flag(true));
+      }
       return {
         kind: "object",
-        expr: object(
-          ["kind", "stringIndex", "readonlyIndex", "fields"],
-          [
-            text("object", span),
-            index(valueType),
-            flag(key?.readonly === true),
-            array(fields),
-          ],
-          span,
-        ),
+        expr: object(keys, vals, span),
       };
     }
     function emitInto(id_: number, type: TypeNode, depth: number): boolean {
@@ -11948,8 +12001,18 @@ function lowerScriptEntry(
         return true;
       }
       if (type.kind === "function") {
+        let resultId = -1;
+        const res = rule(type.returnType, depth + 1);
+        if (res !== undefined && ruleKinds[res] !== "unknown") resultId = res;
         ruleKinds[id_] = "function";
-        types[id_] = object(["kind"], [text("function", span)], span);
+        types[id_] =
+          resultId >= 0
+            ? object(
+                ["kind", "result"],
+                [text("function", span), index(resultId)],
+                span,
+              )
+            : object(["kind"], [text("function", span)], span);
         return true;
       }
       if (type.kind === "literal") {
@@ -12295,6 +12358,38 @@ function lowerScriptEntry(
         types[id_] = built.expr;
         return true;
       }
+      if (typeEnv.classDefinitions.has(type.name)) {
+        const classShape = resolveClassObjectShape(
+          type.name,
+          type.arguments,
+          typeEnv,
+        );
+        if (classShape !== undefined) {
+          const built = buildObjectRule(classShape, depth);
+          if (built !== undefined) {
+            ruleKinds[id_] = built.kind;
+            types[id_] = built.expr;
+            return true;
+          }
+        }
+      }
+      if (
+        isStructuralErrorClass(type.name) &&
+        !typeEnv.classes.has(type.name) &&
+        !containsWith &&
+        !dynamicBindings &&
+        !declaredBindingNames.has(type.name)
+      ) {
+        const errorShape = resolveIntrinsicErrorShape(type.name, type);
+        if (errorShape !== undefined) {
+          const built = buildObjectRule(errorShape, depth);
+          if (built !== undefined) {
+            ruleKinds[id_] = built.kind;
+            types[id_] = built.expr;
+            return true;
+          }
+        }
+      }
       if (
         isIntrinsicContractClass(type.name) &&
         !typeEnv.classes.has(type.name) &&
@@ -12326,7 +12421,9 @@ function lowerScriptEntry(
       if (type.kind === "group") return rule(type.type, depth + 1);
       if (
         type.kind === "named" &&
-        (typeEnv.aliases.has(type.name) || typeEnv.interfaces.has(type.name))
+        (typeEnv.aliases.has(type.name) ||
+          typeEnv.interfaces.has(type.name) ||
+          typeEnv.classDefinitions.has(type.name))
       ) {
         const key = typeKey(type);
         const existing = seenKeys.get(key);

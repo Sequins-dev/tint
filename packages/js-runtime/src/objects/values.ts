@@ -44,11 +44,13 @@ import {
   type ObjectScriptCall,
   type OrdinaryObject,
   objectFlagArrayData,
+  objectFlagContractView,
   objectFlagDictionary,
   objectFlagExtensible,
   objectFlagGlobalStructure,
   objectFlagUsedAsPrototype,
   propertyAccessor,
+  unwrapContractView,
 } from "./operations.ts";
 import { setPendingErrorMessage } from "../environments/records/index.ts";
 import { arrayElementCount, readArrayElement } from "./array-elements.ts";
@@ -1543,6 +1545,9 @@ export function viewWeakRegistryOwner(
 export function isArrayValue(value: unknown, realm: ErrorRealm): boolean {
   let object = viewObjectValue(value, realm.objectPrototype);
   while (object !== undefined) {
+    if ((object.internalFlags & objectFlagContractView) !== 0) {
+      object = unwrapContractView<ScriptPropertyKey, unknown>(object);
+    }
     const exotic = object.internalRareSlots?.internalExoticSlots;
     const proxy = exotic === undefined ? undefined : exotic.internalProxyData;
     if (proxy === undefined)
@@ -1649,12 +1654,52 @@ export function scriptBoolean(
 }
 export function scriptStrictEqual(left: unknown, right: unknown): boolean {
   if (left === right) return true;
+  if (
+    typeof left === "object" &&
+    left !== null &&
+    typeof right === "object" &&
+    right !== null
+  ) {
+    const lo = viewObjectValue(left);
+    if (lo !== undefined) {
+      const ro = viewObjectValue(right);
+      if (ro !== undefined) {
+        return (
+          ((lo.internalFlags | ro.internalFlags) & objectFlagContractView) !==
+            0 &&
+          unwrapContractView<ScriptPropertyKey, unknown>(lo) ===
+            unwrapContractView<ScriptPropertyKey, unknown>(ro)
+        );
+      }
+      return false;
+    }
+  }
   const a = viewBigIntValue(left),
     b = viewBigIntValue(right);
   return a !== undefined && b !== undefined && compareBigIntValues(a, b) === 0;
 }
 export function scriptSameValue(left: unknown, right: unknown): boolean {
   if (sameValue(left, right)) return true;
+  if (
+    typeof left === "object" &&
+    left !== null &&
+    typeof right === "object" &&
+    right !== null
+  ) {
+    const lo = viewObjectValue(left);
+    if (lo !== undefined) {
+      const ro = viewObjectValue(right);
+      if (ro !== undefined) {
+        return (
+          ((lo.internalFlags | ro.internalFlags) & objectFlagContractView) !==
+            0 &&
+          unwrapContractView<ScriptPropertyKey, unknown>(lo) ===
+            unwrapContractView<ScriptPropertyKey, unknown>(ro)
+        );
+      }
+      return false;
+    }
+  }
   const a = viewBigIntValue(left),
     b = viewBigIntValue(right);
   return a !== undefined && b !== undefined && compareBigIntValues(a, b) === 0;

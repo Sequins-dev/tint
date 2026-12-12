@@ -455,6 +455,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
           sink.put("Pprop");
           text(paramProp);
           flag(value.parameterReadonly);
+          optionalText(value.parameterAccessibility);
         }
       }
     }
@@ -550,6 +551,7 @@ function encodeSyntax(module: Module, sink: SyntaxTokenSink): void {
     if (decoratorsValue === undefined) sink.put("u");
     else expressions(decoratorsValue);
     flag(node.private);
+    optionalText(node.accessibility);
     flag(node.computed);
     flag(node.static);
     optionalText(node.ambient);
