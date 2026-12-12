@@ -132,10 +132,27 @@ export function prepareNativeGlobals(
   };
 }
 
+function safeConsoleFormatHead(argument: Expression): boolean {
+  let expr = argument;
+  while (expr.kind === "group") expr = expr.expression;
+  if (expr.kind === "string") return !expr.value.includes("%");
+  if (expr.kind === "number" || expr.kind === "boolean" || expr.kind === "null")
+    return true;
+  if (expr.kind === "template-expression" && expr.substitutions.length === 0) {
+    for (let i = 0; i < expr.parts.length; i++) {
+      const part = expr.parts[i];
+      if (part !== undefined && part.includes("%")) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 /** `console.log(a, b)` (also `info`/`debug`, and `error`/`warn` on standard
  * error) as one runtime call with the arguments' string conversions joined
- * by spaces, which is how console formats primitives. Other arguments fail
- * typed checking (string conversion of objects), leaving general semantics. */
+ * by spaces, which is how console formats primitives when no `%` format
+ * directive applies. Calls with a potentially formatted first argument or
+ * non-primitive arguments fall through to the full `node:console` formatter. */
 function consoleLine(
   mapped: Expression,
   original: Expression,
@@ -157,6 +174,15 @@ function consoleLine(
         ? nativeConsole.error
         : undefined;
   if (target === undefined) return undefined;
+  if (mapped.arguments.length >= 2) {
+    const first = mapped.arguments[0];
+    if (
+      first !== undefined &&
+      first.kind !== "spread" &&
+      !safeConsoleFormatHead(first)
+    )
+      return undefined;
+  }
   const parts: (string | undefined)[] = [""],
     raw: string[] = [""],
     substitutions: Expression[] = [];

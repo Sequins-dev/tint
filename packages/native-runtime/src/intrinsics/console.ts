@@ -8,6 +8,7 @@ function emit(fd: number, text: string): void {
   let offset = 0;
   while (offset < bytes.length) {
     const written = write(fd, bytes.subarray(offset));
+    if (written === -4) continue;
     if (written <= 0) return;
     offset += written;
   }

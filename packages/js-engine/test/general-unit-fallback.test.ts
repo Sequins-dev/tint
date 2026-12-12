@@ -199,16 +199,21 @@ test("the Web networking prelude follows network access rather than unrelated re
       driver: "driver",
       clock: "clock",
       reactor: "reactor",
+      console: "console",
       webStreams: "streams",
       webNetwork: "network",
     },
   });
+  const nodeConsole = lowering.globalPreludes?.find(
+    ({ module }) => module === "console",
+  );
   const streams = lowering.globalPreludes?.find(
     ({ module }) => module === "streams",
   );
   const network = lowering.globalPreludes?.find(
     ({ module }) => module === "network",
   );
+  assert.ok(nodeConsole);
   assert.ok(streams);
   assert.ok(network);
   function needsPrelude(
@@ -224,10 +229,31 @@ test("the Web networking prelude follows network access rather than unrelated re
       dependencies: new Map(),
     });
   }
+  const needsConsole = (text: string, id = "app/main.ts"): boolean =>
+    needsPrelude(nodeConsole!, text, id);
   const needsNetwork = (text: string, id = "app/main.ts"): boolean =>
     needsPrelude(network!, text, id);
   const needsStreams = (text: string, id = "app/main.ts"): boolean =>
     needsPrelude(streams!, text, id);
+  assert.equal(needsConsole("console.log(1);"), true);
+  assert.equal(needsConsole("globalThis.console;"), true);
+  assert.equal(needsConsole("'console' in globalThis;"), true);
+  assert.equal(
+    needsConsole("function f(console) { return console.log(1); }"),
+    false,
+  );
+  assert.equal(
+    needsConsole("function f(globalThis) { return globalThis.console; }"),
+    false,
+  );
+  assert.equal(needsConsole("fetch(url); 'process' in globalThis;"), false);
+  assert.equal(
+    needsConsole(
+      "Reflect.get(globalThis, 'console');",
+      "packages/native-runtime/src/node/events.ts",
+    ),
+    false,
+  );
   assert.equal(
     needsNetwork("globalThis.ReadableStream; 'process' in globalThis;"),
     false,

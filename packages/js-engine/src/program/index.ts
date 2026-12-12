@@ -65,6 +65,8 @@ import {
   stringMap,
 } from "./format-literal.ts";
 
+const consoleGlobals = ["console"];
+
 const performanceGlobals = [
   "performance",
   "Performance",
@@ -216,6 +218,7 @@ export interface GeneralLoweringOptions {
      * before blocking. */
     readonly memory?: string;
     /** Realm-owned implementation shared by the Web globals and Node module. */
+    readonly console?: string;
     readonly performance?: string;
     readonly webStreams?: string;
     readonly webNetwork?: string;
@@ -361,6 +364,7 @@ export function createGeneralLowering(
       options.dateTime.tzif,
     );
   if (options.random !== undefined) runtimeModules.push(options.random);
+  const consoleModule = eventLoop?.console;
   const perfModule = eventLoop?.performance;
   const streamsModule = eventLoop?.webStreams;
   const networkModule = eventLoop?.webNetwork;
@@ -368,6 +372,14 @@ export function createGeneralLowering(
     readonly module: string;
     readonly neededBy: (source: SourceModule) => boolean;
   }[] = [];
+  if (consoleModule !== undefined) {
+    runtimeModules.push(consoleModule);
+    globalPreludes.push({
+      module: consoleModule,
+      neededBy: (source: SourceModule) =>
+        usesScopedGlobals(source, consoleGlobals),
+    });
+  }
   if (perfModule !== undefined) {
     runtimeModules.push(perfModule);
     globalPreludes.push({
@@ -1293,6 +1305,11 @@ function lowerGeneralProgram(
     options.random !== undefined &&
     (selectedInstallers.includes("installMathIntrinsics") ||
       options.nodeVm !== undefined);
+  const consoleModule = eventLoop?.console;
+  const consoleIndex =
+    consoleModule === undefined
+      ? -1
+      : request.modules.findIndex((module) => module?.id === consoleModule);
   const perfModule = eventLoop?.performance;
   const perfIndex =
     perfModule === undefined
@@ -1399,6 +1416,7 @@ function lowerGeneralProgram(
     perfIndex,
     streamsIndex,
     networkIndex,
+    consoleIndex,
     hookUrls,
     importMetaUrls,
     useRandom,
@@ -2266,6 +2284,7 @@ function generalHostSource(
   perfIndex: number = -1,
   streamsIndex: number = -1,
   networkIndex: number = -1,
+  consoleIndex: number = -1,
   hookUrls?: readonly string[],
   importMetaUrls?: readonly string[],
   useRandom: boolean = false,
@@ -2367,7 +2386,7 @@ function generalHostSource(
       ");\n";
   }
   const write = output
-    ? `function emit(fd:number,text:string):void{const bytes=new TextEncoder().encode(text);let offset=0;while(offset<bytes.length){const written=writeOutput(fd,bytes.subarray(offset));if(written<=0)return;offset+=written;}}`
+    ? `function emit(fd:number,text:string):void{const bytes=new TextEncoder().encode(text);let offset=0;while(offset<bytes.length){const written=writeOutput(fd,bytes.subarray(offset));if(written===-4)continue;if(written<=0)return;offset+=written;}}`
     : `function emit(fd:number,text:string):void{}`;
   const eventImports = nodeEventLoop
     ? `import {installNodeEventLoopGlobals} from "node-event-globals";
@@ -2569,6 +2588,11 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
       ? ""
       : `if(request.specifier===${quoteString(nodeBuiltins.perfHooks.specifier)}){
    finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${perfIndex})});return;
+  }`) +
+    (consoleIndex < 0
+      ? ""
+      : `if(request.specifier===${quoteString(nodeBuiltins.console.specifier)}){
+   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${consoleIndex})});return;
   }`);
   const entryWrapper =
     workers === undefined
@@ -2939,6 +2963,7 @@ ${edges}
   if(target===undefined){finishLoadingImportedModule(referrer,request,payload,{ok:false,error:missingModuleError(request.specifier,from)});return;}
   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(target)});
  };
+ ${globalPreludeSource(consoleIndex, [])}
  ${globalPreludeSource(perfIndex, performanceGlobals)}
  ${globalPreludeSource(streamsIndex, streamGlobals)}
  ${globalPreludeSource(networkIndex, networkGlobals)}
@@ -2980,12 +3005,16 @@ function globalPreludeSource(index: number, names: readonly string[]): string {
    ignorePromise(evalP);
    const evaluated=settledModulePromise(evalP,realm);
    if(evaluated.kind==="rejected"){report(evaluated.error);notifyExit(1);return 1;}
-   if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";
+   if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";${
+     names.length === 0
+       ? ""
+       : `
    const namespace=getModuleNamespace(prelude);
    for(const name of ${quoteStringArray(names)}) {
      const value=getProperty<ScriptPropertyKey,unknown>(namespace,name,namespace,hooks);
      if(name==="performance")createDataProperty<ScriptPropertyKey,unknown>(object,name,value,hooks);
      else builtinProperty(object,name,value,true,true,hooks);
+   }`
    }
  }`;
 }
