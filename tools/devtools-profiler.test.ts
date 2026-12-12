@@ -102,6 +102,7 @@ async function profileC(
   paused: boolean;
   logs: string[];
   simulatedContinueFailures: number;
+  droppedContinueResumeMs: number | undefined;
 }> {
   const dir = stableScratchDirectory("devtools-cpu");
   const file = join(dir, "spin.c"),
@@ -114,6 +115,8 @@ async function profileC(
   });
   const logs: string[] = [];
   let simulatedContinueFailures = 0;
+  let droppedContinueStartedAt: number | undefined;
+  let droppedContinueResumeMs: number | undefined;
   const profiler = new CpuProfiler(sampler);
   const session = await startDevTools(
     {
@@ -153,6 +156,24 @@ async function profileC(
         options?.failContinueOnceAfterFirstSample ||
         options?.dropContinueResponseOnceAfterFirstSample
       ) {
+        if (options?.dropContinueResponseOnceAfterFirstSample) {
+          const originalInternal = session.bridge.internal.bind(session.bridge);
+          session.bridge.internal = (async <T>(
+            body: Parameters<typeof originalInternal>[0],
+            verifyStop?: Parameters<typeof originalInternal>[1],
+          ): Promise<T> => {
+            try {
+              return (await originalInternal(body, verifyStop)) as T;
+            } finally {
+              if (
+                droppedContinueStartedAt !== undefined &&
+                droppedContinueResumeMs === undefined
+              )
+                droppedContinueResumeMs =
+                  performance.now() - droppedContinueStartedAt;
+            }
+          }) as typeof session.bridge.internal;
+        }
         const dap = backend.dap;
         const originalRequest = dap.request.bind(dap);
         dap.request = (<T = Record<string, unknown>>(
@@ -167,6 +188,7 @@ async function profileC(
           ) {
             simulatedContinueFailures++;
             if (options?.dropContinueResponseOnceAfterFirstSample) {
+              droppedContinueStartedAt = performance.now();
               // Forward `continue` so lldb-dap resumes the inferior and emits
               // `event:continued`, but stall the DAP response until timeout.
               originalRequest<T>(command, args, timeoutMs).catch(() => {});
@@ -225,6 +247,7 @@ async function profileC(
         .some((event) => event.method === "Debugger.paused"),
       logs,
       simulatedContinueFailures,
+      droppedContinueResumeMs,
     };
   } finally {
     client.close();
@@ -339,18 +362,22 @@ testNativeLaunch(
   "backend stack sampling accepts continued event when continue response stalls",
   { skip: !debuggable && "needs clang and lldb-dap", timeout: 180000 },
   async (onAdmitted) => {
-    const started = performance.now();
-    const { profile, url, paused, logs, simulatedContinueFailures } =
-      await profileC("backend", 20000, onAdmitted, {
-        dropContinueResponseOnceAfterFirstSample: true,
-      });
-    const elapsedMs = performance.now() - started;
+    const {
+      profile,
+      url,
+      paused,
+      logs,
+      simulatedContinueFailures,
+      droppedContinueResumeMs,
+    } = await profileC("backend", 20000, onAdmitted, {
+      dropContinueResponseOnceAfterFirstSample: true,
+    });
     assert.equal(simulatedContinueFailures, 1);
     assert.ok(!paused, "sampling stops are internal");
     assert.deepEqual(logs, []);
     assert.ok(
-      elapsedMs < 10_000,
-      `expected continued event to unblock resume immediately, took ${Math.round(elapsedMs)} ms`,
+      droppedContinueResumeMs !== undefined && droppedContinueResumeMs < 10_000,
+      `expected continued event to unblock resume immediately, took ${droppedContinueResumeMs === undefined ? "unknown" : Math.round(droppedContinueResumeMs)} ms`,
     );
     const { total, under } = checkProfile(profile, "spin");
     assert.ok(total >= minimumBackendSamples, `${total} samples`);
