@@ -32,8 +32,6 @@ import { nativeArtifact, runNativeBatch } from "./native-target-runner.ts";
 const nodeProcessModule = "packages/native-runtime/src/node/process.ts";
 const nodeProcessStdioModule =
   "packages/native-runtime/src/node/process-stdio.ts";
-const nodeChildProcessModule =
-  "packages/native-runtime/src/node/child-process.ts";
 
 function runBinaryCases(
   binary: string,
@@ -1054,7 +1052,6 @@ test("node:process full surface parity (env, exit/beforeExit, exitCode validatio
       : "packages/native-runtime/src/node/os-linux.ts";
   const paritySource = `import process from "node:process";
 import os from "node:os";
-import { spawnSync } from "node:child_process";
 
 const mode = process.argv[1] ?? "";
 
@@ -1086,11 +1083,6 @@ if (mode === "env") {
   if (savedHome === undefined) delete env.HOME;
   else env.HOME = savedHome;
 
-  env.TINT_CHILD_PROP = "from-parent-42";
-  const child = spawnSync("/bin/sh", ["-c", "printf %s \\"$TINT_CHILD_PROP\\""], {
-    encoding: "utf8",
-  });
-  delete env.TINT_CHILD_PROP;
   delete env.TINT_BOOL;
   delete env.TINT_UNDEF;
 
@@ -1101,9 +1093,7 @@ if (mode === "env") {
     hasKeys &&
     !hasAfter &&
     tmpMatches &&
-    homeMatches &&
-    child.status === 0 &&
-    child.stdout === "from-parent-42";
+    homeMatches;
   console.log("env-ok:" + String(ok));
   process.exitCode = ok ? 42 : 1;
 } else if (mode === "exit-code-validation") {
@@ -1290,13 +1280,13 @@ if (mode === "env") {
         [
           ["node:process", nodeProcessStdioModule],
           ["node:os", nodeOsModule],
-          ["node:child_process", nodeChildProcessModule],
         ],
         [],
         [],
         [],
         {
           nodeEventLoop: true,
+          optimization: "none",
           managedBytes: 64 * 1024 * 1024,
           allocationCapacity: 524288,
         },

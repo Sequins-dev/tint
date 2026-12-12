@@ -360,6 +360,26 @@ async function runMain(): Promise<number> {
       if (emptyEnv.status !== 0 || emptyEnv.stdout !== "hi\n") {
         return fail(29, "empty env echo got status=" + emptyEnv.status + " out=" + emptyEnv.stdout);
       }
+      // Mutations to process.env propagate to spawned child processes
+      process.env.TINT_CHILD_PROP = "from-parent-42";
+      const inheritedEnv = spawnSync(
+        "/bin/sh",
+        ["-c", 'printf %s "$TINT_CHILD_PROP"'],
+        { encoding: "utf8" },
+      );
+      delete process.env.TINT_CHILD_PROP;
+      if (
+        inheritedEnv.status !== 0 ||
+        inheritedEnv.stdout !== "from-parent-42"
+      ) {
+        return fail(
+          30,
+          "inherited process.env got status=" +
+            inheritedEnv.status +
+            " out=" +
+            inheritedEnv.stdout,
+        );
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
