@@ -18,7 +18,7 @@ import {
   ReadableStream as WebReadableStream,
   TransformStream as WebTransformStream,
   WritableStream as WebWritableStream,
-} from "./stream-web.ts";
+} from "./stream-web-core.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
 
 export { getDefaultHighWaterMark, setDefaultHighWaterMark };
