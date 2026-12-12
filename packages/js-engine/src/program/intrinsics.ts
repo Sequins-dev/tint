@@ -96,6 +96,7 @@ const byGlobal: ReadonlyMap<string, readonly string[]> = stringListMap([
   { key: "TextDecoder", value: ["installTextEncodingIntrinsics"] },
   { key: "Event", value: ["installWebEventIntrinsics"] },
   { key: "CustomEvent", value: ["installWebEventIntrinsics"] },
+  { key: "MessageEvent", value: ["installWebEventIntrinsics"] },
   { key: "EventTarget", value: ["installWebEventIntrinsics"] },
   { key: "DOMException", value: ["installWebEventIntrinsics"] },
   { key: "AbortController", value: ["installWebEventIntrinsics"] },
@@ -139,6 +140,9 @@ const typedArrayGlobals = stringSet([
 const dynamicGlobals = stringSet(["globalThis", "eval", "Function"]);
 function isNodeVmSpecifier(specifier: string): boolean {
   return specifier === "node:vm" || specifier === "vm";
+}
+function isNodeWorkerThreadsSpecifier(specifier: string): boolean {
+  return specifier === "node:worker_threads" || specifier === "worker_threads";
 }
 /** Member names whose built-in implementations create objects of a kind
  * the program may not otherwise name: String.prototype.match/matchAll/
@@ -206,6 +210,8 @@ export function createGeneralIntrinsicPlan(): {
         dateUsed = true;
         return;
       }
+      if (isNodeWorkerThreadsSpecifier(declaration.specifier))
+        add("installWebEventIntrinsics");
     }
     const bound = bindJavaScriptModule(module);
     if (!bound.ok) {
@@ -243,6 +249,11 @@ export function createGeneralIntrinsicPlan(): {
             ) {
               everything = true;
               dateUsed = true;
+            } else if (
+              specifier.kind === "string" &&
+              isNodeWorkerThreadsSpecifier(specifier.value)
+            ) {
+              add("installWebEventIntrinsics");
             }
             break;
           }
@@ -270,6 +281,11 @@ export function createGeneralIntrinsicPlan(): {
             if (source !== undefined && isNodeVmSpecifier(source.specifier)) {
               everything = true;
               dateUsed = true;
+            } else if (
+              source !== undefined &&
+              isNodeWorkerThreadsSpecifier(source.specifier)
+            ) {
+              add("installWebEventIntrinsics");
             }
             break;
           }

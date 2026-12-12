@@ -94,8 +94,13 @@ export interface NativeWorkerMessages {
     transfer: readonly unknown[],
   ): void;
   /** Decodes a received packet into this realm and releases the packet to
-   * `port` before returning. */
-  receive(port: NativeMessagePort, entry: NativeAgentPacketEntry): unknown;
+   * `port` before returning. When `transferredPorts` is provided, every
+   * transferred MessagePort in the packet is appended to it in transfer order. */
+  receive(
+    port: NativeMessagePort,
+    entry: NativeAgentPacketEntry,
+    transferredPorts?: unknown[],
+  ): unknown;
   /** Discards the grants of a packet that will never be delivered. */
   discard(entry: NativeAgentPacketEntry): void;
 }
@@ -150,6 +155,8 @@ interface SendState {
 }
 interface ReceiveState {
   packet: NativeAgentPacket;
+  collectPorts: boolean;
+  readonly decodedPorts: (ObjectValue | undefined)[];
   readonly grants: Grant[];
   readonly used: Set<number>;
   readonly source: MutableCloneSource;
@@ -446,6 +453,7 @@ export function createNativeWorkerMessages(
   function createReceiveState(): ReceiveState {
     const grants: Grant[] = [];
     const used = new Set<number>();
+    const decodedPorts: (ObjectValue | undefined)[] = [];
     const source: MutableCloneSource = {
       bytes: emptyBytes,
       readFloat64: (offset): number =>
@@ -477,7 +485,9 @@ export function createNativeWorkerMessages(
           const adopted = ports.adopt(grant.port);
           used.add(index);
           try {
-            return options.objectForPort(adopted);
+            const portObject = options.objectForPort(adopted);
+            if (state.collectPorts) decodedPorts[index] = portObject;
+            return portObject;
           } catch (reason) {
             adopted.close();
             throw reason;
@@ -509,6 +519,8 @@ export function createNativeWorkerMessages(
     };
     const state: ReceiveState = {
       packet: emptyPacket,
+      collectPorts: false,
+      decodedPorts,
       grants,
       used,
       source,
@@ -546,7 +558,7 @@ export function createNativeWorkerMessages(
           const entry = transfer[index];
           const object = viewObjectValue(entry, realm.objectPrototype);
           if (object === undefined)
-            return error("Invalid object in transfer list");
+            return error("Found invalid value in transferList.");
           const id = identity(object);
           if (indices.has(id))
             return error("Duplicate object in transfer list");
@@ -561,12 +573,12 @@ export function createNativeWorkerMessages(
           } else {
             const port = options.portForObject(object);
             if (port === undefined || !port.isOpen())
-              return error("Invalid object in transfer list");
+              return error("Found invalid value in transferList.");
             if (targetOpen && port.channelId() === targetChannel)
               return error("A message port cannot transfer its own channel");
             const grant = port.inspect();
             if (grant === undefined)
-              return error("Invalid object in transfer list");
+              return error("Found invalid value in transferList.");
             const next = {
               base: grant.base,
               side: grant.side,
@@ -713,12 +725,14 @@ export function createNativeWorkerMessages(
   function receive(
     port: NativeMessagePort,
     entry: NativeAgentPacketEntry,
+    transferredPorts?: unknown[],
   ): unknown {
     const packet = entry.packet;
     const active = cachedReceive ?? createReceiveState();
     cachedReceive = undefined;
     active.packet = packet;
-    const { grants, used, source, attachments } = active;
+    active.collectPorts = transferredPorts !== undefined;
+    const { grants, used, decodedPorts, source, attachments } = active;
     try {
       const bytes = packets.view(packet.base, packet.byteLength);
       const end = nativeAgentPacketHeader + entry.used;
@@ -726,13 +740,35 @@ export function createNativeWorkerMessages(
       if (!(table < end && bytes[table] === 0 && table + 1 === end))
         decodeGrantsInto(bytes, table, end, grants);
       source.bytes = bytes;
-      return deserializeWorkerValue(
+      const result = deserializeWorkerValue(
         source,
         payloadStart,
         table,
         realm,
         attachments,
       );
+      if (transferredPorts !== undefined && grants.length !== 0) {
+        for (let index = 0; index < grants.length; index++) {
+          const grant = grants[index];
+          if (grant === undefined || grant.kind !== "p") continue;
+          const existing = decodedPorts[index];
+          if (existing !== undefined) {
+            transferredPorts.push(existing);
+            continue;
+          }
+          if (!used.has(index)) {
+            const adopted = ports.adopt(grant.port);
+            used.add(index);
+            try {
+              transferredPorts.push(options.objectForPort(adopted));
+            } catch (reason) {
+              adopted.close();
+              throw reason;
+            }
+          }
+        }
+      }
+      return result;
     } finally {
       try {
         if (grants.length !== 0) {
@@ -742,7 +778,9 @@ export function createNativeWorkerMessages(
           }
           grants.length = 0;
         }
+        if (decodedPorts.length !== 0) decodedPorts.length = 0;
         if (used.size !== 0) used.clear();
+        active.collectPorts = false;
         active.packet = emptyPacket;
         source.bytes = emptyBytes;
         if (cachedReceive === undefined) cachedReceive = active;

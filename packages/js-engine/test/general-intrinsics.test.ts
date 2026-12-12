@@ -160,6 +160,24 @@ test("usesDate stays false until Date or dynamic global access is referenced", a
   assert.equal(dynamic.usesDate(), true);
 });
 
+test("node:worker_threads imports and MessageEvent select installWebEventIntrinsics", () => {
+  assert.deepEqual(
+    extra(
+      'import { MessageChannel } from "node:worker_threads"; export const c = MessageChannel;',
+    ),
+    ["installWebEventIntrinsics"],
+  );
+  assert.deepEqual(
+    extra(
+      'import { MessagePort } from "worker_threads"; export const p = MessagePort;',
+    ),
+    ["installWebEventIntrinsics"],
+  );
+  assert.deepEqual(extra('export const e = new MessageEvent("message");'), [
+    "installWebEventIntrinsics",
+  ]);
+});
+
 test("general lowering wires weak, shared-memory, and date capabilities selectively", async () => {
   const { createGeneralLowering } = await import("../src/program/index.ts");
   const lowering = createGeneralLowering({

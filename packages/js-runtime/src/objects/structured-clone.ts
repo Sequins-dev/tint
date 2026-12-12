@@ -69,6 +69,7 @@ import { createSetData } from "./set-data.ts";
 import {
   registeredSymbol,
   scriptPropertyKeyOrder,
+  symbolDescriptiveString,
   viewSymbolValue,
   wellKnownSymbol,
   type ScriptPropertyKey,
@@ -232,8 +233,34 @@ function codedCloneTypeError(
 function unsupportedObjectMessage(object: ScriptObject): string {
   const rare = object.internalRareSlots;
   if (rare !== undefined) {
-    if (rare.internalCall !== undefined || rare.internalConstruct !== undefined)
-      return "Function could not be cloned.";
+    if (
+      rare.internalCall !== undefined ||
+      rare.internalConstruct !== undefined
+    ) {
+      const exotic = rare.internalExoticSlots;
+      const source = exotic?.internalSourceText;
+      if (source !== undefined) return source + " could not be cloned.";
+      const name = exotic?.internalInitialName;
+      if (name !== undefined) {
+        const cleaned = name.startsWith("[") && name.endsWith("]") ? "" : name;
+        return (
+          "function " + cleaned + "() { [native code] } could not be cloned."
+        );
+      }
+      if (
+        rare.internalBoundTarget !== undefined ||
+        exotic?.internalProxyData !== undefined
+      )
+        return "function () { [native code] } could not be cloned.";
+      if (rare.internalConstruct === undefined)
+        return "() => {} could not be cloned.";
+      const ownName = getOwnProperty<ScriptPropertyKey, unknown>(
+        object,
+        "name",
+      )?.value;
+      const fnName = typeof ownName === "string" ? ownName : "";
+      return "function " + fnName + "() {} could not be cloned.";
+    }
     const exotic = rare.internalExoticSlots;
     if (exotic !== undefined) {
       const weak = exotic.internalWeakData;
@@ -1094,8 +1121,12 @@ function serializeWorkerGraph(
         return string(digits);
       }
       if (nativeTypedArray(value)) return;
-      if (viewSymbolValue(value) !== undefined)
-        return throwWorkerCloneError(realm, "Symbol could not be cloned.");
+      const sym = viewSymbolValue(value);
+      if (sym !== undefined)
+        return throwWorkerCloneError(
+          realm,
+          symbolDescriptiveString(sym) + " could not be cloned.",
+        );
       return throwWorkerCloneError(realm, "The value could not be cloned");
     }
     if (useFastMark) {

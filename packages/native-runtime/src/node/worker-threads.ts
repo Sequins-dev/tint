@@ -1,29 +1,45 @@
 import type { SharedBlockService } from "@tint/js-runtime/bytes/shared";
 import {
+  addWebEventTargetListener,
   arrayLikeValues,
   builtinAccessor,
   builtinFunction,
   builtinFunctionMetadata,
   builtinProperty,
   callObjectValue,
+  closeScriptIterator,
+  createArrayFromList,
   createCallableObject,
   createConstructorObject,
   createDataProperty,
   createObject,
   createRuntimeError,
+  createWebCustomEvent,
+  createWebMessageEvent,
   ensureExoticSlots,
   exoticSlots,
+  finishWebEventDispatch,
   getProperty,
+  getScriptIterator,
+  getWebEventTargetState,
+  hasProperty,
+  initWebEventTarget,
+  installWebEventIntrinsics,
   isCallableObject,
   newPromiseCapability,
   ownKeys,
+  removeWebEventTargetListener,
   scriptPropertyKeyOrder,
+  stepScriptIterator,
   viewObjectValue,
+  wellKnownSymbol,
   type ErrorRealm,
   type ObjectCall,
   type OrdinaryObject,
   type ScriptPromiseCapability,
   type ScriptPropertyKey,
+  type WebEventListenerEntry,
+  type WebEventTargetState,
   objectFlagArrayData,
 } from "@tint/js-runtime/objects";
 import type { EventLoopHandle } from "../event-loop.ts";
@@ -175,10 +191,15 @@ interface Endpoint {
   portSlot: PortSlot | undefined;
   readonly port: NativeMessagePort;
   readonly listeners: Listener[];
+  targetState: WebEventTargetState | undefined;
+  onmessage: ScriptObject | undefined;
+  onmessageEntry: WebEventListenerEntry | undefined;
+  onmessageerror: ScriptObject | undefined;
+  onmessageerrorEntry: WebEventListenerEntry | undefined;
   watch: EventLoopHandle | undefined;
   started: boolean;
   closed: boolean;
-  reference: number;
+  referenced: boolean;
 }
 interface WorkerState {
   readonly id: number;
@@ -206,8 +227,20 @@ export function createNodeWorkerThreads(
   const { realm, reactor } = options;
   const hooks = realm.objectHooks;
   const backing = createNativeWorkerBacking(options.memory);
+  let eventTargetPrototype = realm.prototypes.get("event-target");
+  if (eventTargetPrototype === undefined) {
+    const globalTarget =
+      realm.constructors.get("web-global") ??
+      createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
+    installWebEventIntrinsics(globalTarget, realm, hooks);
+    eventTargetPrototype =
+      realm.prototypes.get("event-target") ?? realm.objectPrototype;
+  }
+  const nodeEventTargetPrototype = createObject<ScriptPropertyKey, unknown>(
+    eventTargetPrototype,
+  );
   const portPrototype = createObject<ScriptPropertyKey, unknown>(
-    realm.objectPrototype,
+    nodeEventTargetPrototype,
   );
   const workerPrototype = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
@@ -254,10 +287,15 @@ export function createNodeWorkerThreads(
     portSlot: undefined,
     port: closedPort,
     listeners: [],
+    targetState: undefined,
+    onmessage: undefined,
+    onmessageEntry: undefined,
+    onmessageerror: undefined,
+    onmessageerrorEntry: undefined,
     watch: undefined,
     started: false,
     closed: true,
-    reference: 0,
+    referenced: false,
   };
   const exitedWorkerState: WorkerState = {
     id: 0,
@@ -318,6 +356,18 @@ export function createNodeWorkerThreads(
     builtinProperty(error, "message", message, true, true, hooks);
     throw error;
   }
+  function invalidArgType(message: string): never {
+    const error = createRuntimeError(realm, "type");
+    builtinProperty(error, "message", message, true, true, hooks);
+    builtinProperty(error, "code", "ERR_INVALID_ARG_TYPE", true, true, hooks);
+    throw error;
+  }
+  function rangeError(code: string, message: string): never {
+    const error = createRuntimeError(realm, "range");
+    builtinProperty(error, "message", message, true, true, hooks);
+    builtinProperty(error, "code", code, true, true, hooks);
+    throw error;
+  }
   function method(
     object: ScriptObject,
     name: string,
@@ -359,7 +409,8 @@ export function createNodeWorkerThreads(
   }
   function ensureObject(value: unknown): ScriptObject {
     const object = viewObjectValue(value, realm.objectPrototype);
-    if (object === undefined) return typeError("Invalid worker receiver");
+    if (object === undefined)
+      return invalidArgType("The receiver must be an object");
     return object;
   }
   function endpointObject(endpoint: Endpoint): ScriptObject | undefined {
@@ -420,14 +471,29 @@ export function createNodeWorkerThreads(
     return slot.worker;
   }
   function ensurePort(value: unknown): Endpoint {
-    const port = lookupPortObject(ensureObject(value));
-    if (port === undefined) return typeError("Invalid MessagePort receiver");
+    const object = viewObjectValue(value, realm.objectPrototype);
+    const port = object === undefined ? undefined : lookupPortObject(object);
+    if (port === undefined)
+      return invalidArgType(
+        'The "port" argument must be a MessagePort instance',
+      );
     return port;
   }
   function ensureWorker(value: unknown): WorkerState {
-    const worker = lookupWorkerObject(ensureObject(value));
-    if (worker === undefined) return typeError("Invalid Worker receiver");
+    const object = viewObjectValue(value, realm.objectPrototype);
+    const worker =
+      object === undefined ? undefined : lookupWorkerObject(object);
+    if (worker === undefined)
+      return invalidArgType('The "worker" argument must be a Worker instance');
     return worker;
+  }
+  function ensureEventTarget(receiver: unknown): WebEventTargetState {
+    const object = viewObjectValue(receiver, realm.objectPrototype);
+    const state =
+      object === undefined ? undefined : getWebEventTargetState(object);
+    if (state === undefined)
+      return invalidArgType('Value of "this" must be of type EventTarget');
+    return state;
   }
   function markPortClosedInMap(endpoint: Endpoint): void {
     if (endpoint.isWorker || endpoint.id === 0) return;
@@ -522,21 +588,237 @@ export function createNodeWorkerThreads(
       reactor.loop.enqueueClose(flushPeerCloses);
     }
   }
-  function transferList(value: unknown): readonly unknown[] {
-    if (value === undefined) return emptyTransfer;
-    const array = viewObjectValue(value, realm.objectPrototype);
+  function iterateTransferObject(
+    object: ScriptObject,
+    iterSym: ScriptPropertyKey,
+    errorMessage: string,
+  ): readonly unknown[] {
+    const iterMethod = getProperty<ScriptPropertyKey, unknown>(
+      object,
+      iterSym,
+      object,
+      hooks,
+    );
+    if (iterMethod !== undefined && iterMethod !== null) {
+      const iterFn = viewObjectValue(iterMethod, realm.objectPrototype);
+      if (
+        iterFn === undefined ||
+        !isCallableObject<ScriptPropertyKey, unknown>(iterFn)
+      )
+        return invalidArgType(errorMessage);
+      if (
+        (object.internalFlags & objectFlagArrayData) !== 0 &&
+        iterMethod ===
+          getProperty<ScriptPropertyKey, unknown>(
+            realm.arrayPrototype,
+            iterSym,
+            realm.arrayPrototype,
+            hooks,
+          )
+      )
+        return arrayLikeValues(object, realm, hooks);
+      const iterator = getScriptIterator(object, realm, hooks);
+      const values: unknown[] = [];
+      try {
+        for (;;) {
+          const step = stepScriptIterator(iterator);
+          if (step.done) break;
+          values.push(step.value);
+        }
+      } catch (error) {
+        closeScriptIterator(iterator, true);
+        throw error;
+      }
+      return values;
+    }
     if (
-      array === undefined ||
-      (array.internalFlags & objectFlagArrayData) === 0
+      iterMethod === undefined &&
+      (object.internalFlags & objectFlagArrayData) !== 0 &&
+      !hasProperty<ScriptPropertyKey, unknown>(realm.arrayPrototype, iterSym)
     )
-      return typeError("transferList must be an array");
-    return arrayLikeValues(array, realm, hooks);
+      return arrayLikeValues(object, realm, hooks);
+    return invalidArgType(errorMessage);
   }
-  function listenerCount(endpoint: Endpoint, event: ScriptPropertyKey): number {
+  function transferList(
+    value: unknown,
+    allowOptionsBag: boolean,
+  ): readonly unknown[] {
+    if (value === undefined || value === null) return emptyTransfer;
+    const object = viewObjectValue(value, realm.objectPrototype);
+    if (object === undefined)
+      return invalidArgType(
+        "Optional transferList argument must be an iterable",
+      );
+    const iterSym = wellKnownSymbol(realm.symbolRegistry, "iterator");
+    const iterMethod = getProperty<ScriptPropertyKey, unknown>(
+      object,
+      iterSym,
+      object,
+      hooks,
+    );
+    if (
+      (iterMethod !== undefined && iterMethod !== null) ||
+      (iterMethod === undefined &&
+        (object.internalFlags & objectFlagArrayData) !== 0 &&
+        !hasProperty<ScriptPropertyKey, unknown>(realm.arrayPrototype, iterSym))
+    )
+      return iterateTransferObject(
+        object,
+        iterSym,
+        "Optional transferList argument must be an iterable",
+      );
+    if (!allowOptionsBag)
+      return invalidArgType(
+        "Optional transferList argument must be an iterable",
+      );
+    const transfer = getProperty<ScriptPropertyKey, unknown>(
+      object,
+      "transfer",
+      object,
+      hooks,
+    );
+    if (transfer === undefined) return emptyTransfer;
+    const transferObj = viewObjectValue(transfer, realm.objectPrototype);
+    if (transferObj === undefined)
+      return invalidArgType(
+        "Optional options.transfer argument must be an iterable",
+      );
+    return iterateTransferObject(
+      transferObj,
+      iterSym,
+      "Optional options.transfer argument must be an iterable",
+    );
+  }
+  function portListenerCount(endpoint: Endpoint, event: string): number {
+    const state = endpoint.targetState;
+    if (state === undefined) return 0;
     let count = 0;
-    for (const listener of endpoint.listeners)
-      if (listener.active && listener.event === event) count++;
+    for (let i = 0; i < state.listeners.length; i++) {
+      const entry = state.listeners[i];
+      if (entry !== undefined && !entry.removed && entry.type === event)
+        count++;
+    }
     return count;
+  }
+  function hasWebPortListener(endpoint: Endpoint, event: string): boolean {
+    const state = endpoint.targetState;
+    if (state === undefined) return false;
+    for (let i = 0; i < state.listeners.length; i++) {
+      const entry = state.listeners[i];
+      if (
+        entry !== undefined &&
+        !entry.removed &&
+        !entry.nodeStyle &&
+        entry.type === event
+      )
+        return true;
+    }
+    return false;
+  }
+  function callSingleArg(
+    fn: ScriptObject,
+    target: ScriptObject,
+    arg: unknown,
+  ): void {
+    let args: unknown[];
+    if (cachedSingleArg !== undefined) {
+      args = cachedSingleArg;
+      cachedSingleArg = undefined;
+    } else args = [undefined];
+    args[0] = arg;
+    try {
+      const called = callObjectValue(fn, target, args, realm.objectPrototype);
+      if (called.error !== "none") throw called.value;
+    } finally {
+      args[0] = undefined;
+      if (cachedSingleArg === undefined) cachedSingleArg = args;
+    }
+  }
+  function invokeWebEntry(
+    entry: WebEventListenerEntry,
+    target: ScriptObject,
+    eventObject: ScriptObject,
+  ): void {
+    if (isCallableObject<ScriptPropertyKey, unknown>(entry.callback)) {
+      callSingleArg(entry.callback, target, eventObject);
+      return;
+    }
+    const handleEvent = read(entry.callback, "handleEvent");
+    const handleFn = viewObjectValue(handleEvent, realm.objectPrototype);
+    if (
+      handleFn !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(handleFn)
+    )
+      callSingleArg(handleFn, entry.callback, eventObject);
+  }
+  function invokePortEntry(
+    state: WebEventTargetState,
+    entry: WebEventListenerEntry,
+    target: ScriptObject,
+    data: unknown,
+    eventObject: ScriptObject | undefined,
+  ): void {
+    if (entry.removed) return;
+    if (entry.once) removeWebEventTargetListener(state, entry);
+    if (entry.nodeStyle) {
+      const direct = entry.typed;
+      if (direct !== undefined) {
+        direct(data);
+        return;
+      }
+      callSingleArg(entry.callback, target, data);
+      return;
+    }
+    if (eventObject !== undefined) invokeWebEntry(entry, target, eventObject);
+  }
+  function deliverPortEvent(
+    endpoint: Endpoint,
+    event: string,
+    data: unknown,
+    transferredPorts: readonly unknown[] | undefined,
+  ): void {
+    const state = endpoint.targetState;
+    if (state === undefined) return;
+    const all = state.listeners;
+    let first: WebEventListenerEntry | undefined;
+    let snapshot: WebEventListenerEntry[] | undefined;
+    let needsWebEvent = false;
+    for (let index = 0; index < all.length; index++) {
+      const entry = all[index];
+      if (entry === undefined || entry.removed || entry.type !== event)
+        continue;
+      if (!entry.nodeStyle) needsWebEvent = true;
+      if (first === undefined) first = entry;
+      else {
+        if (snapshot === undefined) snapshot = [first];
+        snapshot.push(entry);
+      }
+    }
+    if (first === undefined) return;
+    const target = endpointObject(endpoint);
+    if (target === undefined) return;
+    const eventObject = needsWebEvent
+      ? createWebMessageEvent(
+          realm,
+          event,
+          data,
+          transferredPorts ?? emptyTransfer,
+          target,
+        )
+      : undefined;
+    try {
+      if (snapshot === undefined) {
+        invokePortEntry(state, first, target, data, eventObject);
+        return;
+      }
+      for (let index = 0; index < snapshot.length; index++) {
+        const entry = snapshot[index];
+        if (entry !== undefined)
+          invokePortEntry(state, entry, target, data, eventObject);
+      }
+    } finally {
+      if (eventObject !== undefined) finishWebEventDispatch(eventObject);
+    }
   }
   function invokeListener(
     endpoint: Endpoint,
@@ -546,7 +828,7 @@ export function createNodeWorkerThreads(
   ): void {
     if (listener.once) {
       listener.active = false;
-      updateEndpoint(endpoint);
+      syncPortWatch(endpoint);
     }
     const direct = listener.typed;
     if (direct !== undefined) {
@@ -570,7 +852,7 @@ export function createNodeWorkerThreads(
   ): void {
     if (listener.once) {
       listener.active = false;
-      updateEndpoint(endpoint);
+      syncPortWatch(endpoint);
     }
     const direct = listener.typed;
     if (direct !== undefined) {
@@ -648,14 +930,16 @@ export function createNodeWorkerThreads(
       const endpoint = state(receiver);
       const name = args[0];
       if (typeof name !== "string")
-        return typeError("Worker event name must be a string");
+        return invalidArgType('The "type" argument must be of type string');
       const fn = viewObjectValue(args[1], realm.objectPrototype);
       if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn))
-        return typeError("Worker event listener must be a function");
+        return invalidArgType(
+          'The "listener" argument must be of type function',
+        );
       if (endpoint.closed && (!endpoint.isWorker || exited(receiver)))
         return receiver;
       endpoint.listeners.push({ event: name, fn, once, active: true });
-      updateEndpoint(endpoint);
+      syncPortWatch(endpoint);
       return receiver;
     }
     const on: ObjectCall<unknown> = (receiver, args): unknown =>
@@ -693,7 +977,7 @@ export function createNodeWorkerThreads(
           listener.fn === args[1]
         ) {
           endpoint.listeners.splice(index, 1);
-          updateEndpoint(endpoint);
+          syncPortWatch(endpoint);
           break;
         }
       }
@@ -708,7 +992,7 @@ export function createNodeWorkerThreads(
       (receiver, args): unknown => {
         const endpoint = state(receiver);
         if (exited(receiver)) return undefined;
-        const list = transferList(args[1]);
+        const list = transferList(args[1], true);
         messages.send(endpoint.port, args[0], list);
         if (list.length !== 0) pruneTransferred(list);
         return undefined;
@@ -718,20 +1002,17 @@ export function createNodeWorkerThreads(
     ensureExoticSlots(post).internalIdentity = postId;
     postMethods.push({ identity: postId, state, exited });
   }
-  function updateEndpoint(endpoint: Endpoint): void {
+  function syncPortWatch(endpoint: Endpoint): void {
     if (endpoint.isWorker || endpoint.closed || !endpoint.port.isOpen()) return;
-    const count = listenerCount(endpoint, "message");
-    if (count > 0) endpoint.started = true;
     if (
       endpoint.started ||
-      endpoint.reference > 0 ||
-      listenerCount(endpoint, "close") > 0
+      endpoint.referenced ||
+      portListenerCount(endpoint, "close") > 0
     )
       watch(endpoint, (): void => closePort(endpoint, true));
     const handle = endpoint.watch;
     if (handle !== undefined) {
-      if (endpoint.reference > 0 || (endpoint.reference === 0 && count > 0))
-        handle.ref();
+      if (endpoint.referenced) handle.ref();
       else handle.unref();
     }
   }
@@ -746,36 +1027,77 @@ export function createNodeWorkerThreads(
     )
       pendingPeerCloses.pop();
     const targetObject = endpointObject(endpoint);
-    let closeListeners: Listener[] | undefined;
+    let closeEntries: WebEventListenerEntry[] | undefined;
     if (!endpoint.isWorker) {
+      const state = endpoint.targetState;
       if (
         notify &&
         targetObject !== undefined &&
-        endpoint.listeners.length > 0
+        state !== undefined &&
+        state.listeners.length > 0
       ) {
-        for (let i = 0; i < endpoint.listeners.length; i++) {
-          const entry = endpoint.listeners[i];
-          if (entry !== undefined && entry.active && entry.event === "close") {
-            if (closeListeners === undefined) closeListeners = [entry];
-            else closeListeners.push(entry);
+        for (let i = 0; i < state.listeners.length; i++) {
+          const entry = state.listeners[i];
+          if (entry !== undefined && !entry.removed && entry.type === "close") {
+            if (closeEntries === undefined) closeEntries = [entry];
+            else closeEntries.push(entry);
           }
         }
       }
+      if (state !== undefined) {
+        for (let i = 0; i < state.listeners.length; i++) {
+          const entry = state.listeners[i];
+          if (entry !== undefined) {
+            entry.removed = true;
+            entry.unsubscribe?.();
+          }
+        }
+        state.listeners.length = 0;
+        state.abortListeners = 0;
+      }
+      endpoint.onmessage = undefined;
+      endpoint.onmessageEntry = undefined;
+      endpoint.onmessageerror = undefined;
+      endpoint.onmessageerrorEntry = undefined;
       endpoint.listeners.length = 0;
       endpoint.pinnedObject = undefined;
       endpoint.weakObject = undefined;
       markPortClosedInMap(endpoint);
     }
     endpoint.port.close();
-    if (closeListeners !== undefined && targetObject !== undefined) {
-      const pending = closeListeners;
+    if (closeEntries !== undefined && targetObject !== undefined) {
+      const pending = closeEntries;
       const target = targetObject;
       reactor.loop.enqueueClose((): void => {
+        let closeEvent: ScriptObject | undefined;
         for (let i = 0; i < pending.length; i++) {
-          const listener = pending[i];
-          if (listener !== undefined)
-            invokeListener(endpoint, listener, emptyArgs, target);
+          const entry = pending[i];
+          if (entry === undefined) continue;
+          if (entry.nodeStyle) {
+            const direct = entry.typed;
+            if (direct !== undefined) {
+              direct(undefined);
+              continue;
+            }
+            const called = callObjectValue(
+              entry.callback,
+              target,
+              emptyArgs,
+              realm.objectPrototype,
+            );
+            if (called.error !== "none") throw called.value;
+          } else {
+            if (closeEvent === undefined)
+              closeEvent = createWebCustomEvent(
+                realm,
+                "close",
+                undefined,
+                target,
+              );
+            invokeWebEntry(entry, target, closeEvent);
+          }
         }
+        if (closeEvent !== undefined) finishWebEventDispatch(closeEvent);
       });
     }
   }
@@ -789,19 +1111,39 @@ export function createNodeWorkerThreads(
     if (endpoint.pinnedObject === undefined)
       endpoint.pinnedObject = endpointObject(endpoint);
     endpoint.watch = endpoint.port.watch((entry): void => {
+      if (endpoint.isWorker) {
+        let value: unknown;
+        try {
+          value = messages.receive(endpoint.port, entry);
+        } catch (error) {
+          if (
+            options.control?.heapExhausted() === true ||
+            typeof error === "function"
+          )
+            throw error;
+          emitOne(endpoint, "messageerror", error);
+          return;
+        }
+        emitOne(endpoint, "message", value);
+        return;
+      }
+      const needPorts = hasWebPortListener(endpoint, "message");
+      const transferredPorts: unknown[] | undefined = needPorts
+        ? []
+        : undefined;
       let value: unknown;
       try {
-        value = messages.receive(endpoint.port, entry);
+        value = messages.receive(endpoint.port, entry, transferredPorts);
       } catch (error) {
         if (
           options.control?.heapExhausted() === true ||
           typeof error === "function"
         )
           throw error;
-        emitOne(endpoint, "messageerror", error);
+        deliverPortEvent(endpoint, "messageerror", error, undefined);
         return;
       }
-      emitOne(endpoint, "message", value);
+      deliverPortEvent(endpoint, "message", value, transferredPorts);
     }, onClose);
   }
   function makePort(port: NativeMessagePort): ScriptObject {
@@ -818,11 +1160,36 @@ export function createNodeWorkerThreads(
       portSlot: undefined,
       port,
       listeners: [],
+      targetState: undefined,
+      onmessage: undefined,
+      onmessageEntry: undefined,
+      onmessageerror: undefined,
+      onmessageerrorEntry: undefined,
       watch: undefined,
       started: false,
       closed: false,
-      reference: 0,
+      referenced: false,
     };
+    endpoint.targetState = initWebEventTarget(
+      object,
+      (type, _count): void => {
+        if (endpoint.closed || !endpoint.port.isOpen()) return;
+        if (type === "message") {
+          endpoint.started = true;
+          endpoint.referenced = true;
+          syncPortWatch(endpoint);
+        } else if (type === "close") {
+          syncPortWatch(endpoint);
+        }
+      },
+      (type, count): void => {
+        if (endpoint.closed || !endpoint.port.isOpen()) return;
+        if (type === "message" && count === 0) {
+          endpoint.referenced = false;
+          syncPortWatch(endpoint);
+        }
+      },
+    );
     if (weak === undefined) portObjects.set(id, endpoint);
     else {
       const slot: PortSlot = { weakObject, endpoint };
@@ -863,12 +1230,318 @@ export function createNodeWorkerThreads(
   });
   realm.bufferAllocator = backing.allocate;
 
-  eventMethods(portPrototype, ensurePort, neverExited);
+  function addNodeTargetListener(
+    receiver: unknown,
+    args: readonly unknown[],
+    once: boolean,
+  ): unknown {
+    const state = ensureEventTarget(receiver);
+    const name = args[0];
+    if (typeof name !== "string")
+      return invalidArgType('The "type" argument must be of type string');
+    const fn = viewObjectValue(args[1], realm.objectPrototype);
+    if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn))
+      return invalidArgType('The "listener" argument must be of type function');
+    const port = lookupPortObject(state.owner);
+    if (port !== undefined && port.closed) return receiver;
+    addWebEventTargetListener(state, name, fn, once, true);
+    return receiver;
+  }
+  const nodeTargetOn: ObjectCall<unknown> = (receiver, args): unknown =>
+    addNodeTargetListener(receiver, args, false);
+  const nodeOnFn = method(nodeEventTargetPrototype, "on", 2, nodeTargetOn);
+  const nodeOnId = realm.agent.nextObjectIdentity++;
+  ensureExoticSlots(nodeOnFn).internalIdentity = nodeOnId;
+  listenMethods.push({ identity: nodeOnId, once: false, state: ensurePort });
+  const nodeAddListenerFn = method(
+    nodeEventTargetPrototype,
+    "addListener",
+    2,
+    nodeTargetOn,
+  );
+  const nodeAddListenerId = realm.agent.nextObjectIdentity++;
+  ensureExoticSlots(nodeAddListenerFn).internalIdentity = nodeAddListenerId;
+  listenMethods.push({
+    identity: nodeAddListenerId,
+    once: false,
+    state: ensurePort,
+  });
+  const nodeOnceFn = method(
+    nodeEventTargetPrototype,
+    "once",
+    2,
+    (receiver, args): unknown => addNodeTargetListener(receiver, args, true),
+  );
+  const nodeOnceId = realm.agent.nextObjectIdentity++;
+  ensureExoticSlots(nodeOnceFn).internalIdentity = nodeOnceId;
+  listenMethods.push({ identity: nodeOnceId, once: true, state: ensurePort });
+  const nodeTargetRemove: ObjectCall<unknown> = (receiver, args): unknown => {
+    const state = ensureEventTarget(receiver);
+    const name = args[0];
+    const fn = args[1];
+    for (let index = state.listeners.length - 1; index >= 0; index--) {
+      const entry = state.listeners[index];
+      if (
+        entry !== undefined &&
+        !entry.removed &&
+        entry.type === name &&
+        entry.callback === fn
+      ) {
+        removeWebEventTargetListener(state, entry);
+        break;
+      }
+    }
+    return receiver;
+  };
+  method(nodeEventTargetPrototype, "removeListener", 2, nodeTargetRemove);
+  method(nodeEventTargetPrototype, "off", 2, nodeTargetRemove);
+  method(nodeEventTargetPrototype, "emit", 1, (receiver, args): unknown => {
+    const state = ensureEventTarget(receiver);
+    const name = args[0];
+    if (typeof name !== "string") return false;
+    const matched: WebEventListenerEntry[] = [];
+    let needsWebEvent = false;
+    for (let index = 0; index < state.listeners.length; index++) {
+      const entry = state.listeners[index];
+      if (entry !== undefined && !entry.removed && entry.type === name) {
+        matched.push(entry);
+        if (!entry.nodeStyle) needsWebEvent = true;
+      }
+    }
+    if (matched.length === 0) return false;
+    const rest: unknown[] = [];
+    for (let index = 1; index < args.length; index++) rest.push(args[index]);
+    const customEvent = needsWebEvent
+      ? createWebCustomEvent(realm, name, args[1], state.owner)
+      : undefined;
+    try {
+      for (let index = 0; index < matched.length; index++) {
+        const entry = matched[index];
+        if (entry === undefined || entry.removed) continue;
+        if (entry.once) removeWebEventTargetListener(state, entry);
+        if (entry.nodeStyle) {
+          const direct = entry.typed;
+          if (direct !== undefined) {
+            direct(args[1]);
+            continue;
+          }
+          const called = callObjectValue(
+            entry.callback,
+            state.owner,
+            rest,
+            realm.objectPrototype,
+          );
+          if (called.error !== "none") throw called.value;
+        } else if (customEvent !== undefined) {
+          invokeWebEntry(entry, state.owner, customEvent);
+        }
+      }
+    } finally {
+      if (customEvent !== undefined) finishWebEventDispatch(customEvent);
+    }
+    return true;
+  });
+  method(
+    nodeEventTargetPrototype,
+    "listenerCount",
+    1,
+    (receiver, args): unknown => {
+      const state = ensureEventTarget(receiver);
+      const name = args[0];
+      let count = 0;
+      for (let index = 0; index < state.listeners.length; index++) {
+        const entry = state.listeners[index];
+        if (entry !== undefined && !entry.removed && entry.type === name)
+          count++;
+      }
+      return count;
+    },
+  );
+  method(
+    nodeEventTargetPrototype,
+    "removeAllListeners",
+    0,
+    (receiver, args): unknown => {
+      const state = ensureEventTarget(receiver);
+      const filter = args[0];
+      const toRemove: WebEventListenerEntry[] = [];
+      for (let index = 0; index < state.listeners.length; index++) {
+        const entry = state.listeners[index];
+        if (
+          entry !== undefined &&
+          !entry.removed &&
+          (filter === undefined || entry.type === filter)
+        )
+          toRemove.push(entry);
+      }
+      const port = lookupPortObject(state.owner);
+      for (let index = 0; index < toRemove.length; index++) {
+        const entry = toRemove[index];
+        if (entry === undefined) continue;
+        if (port !== undefined) {
+          if (port.onmessageEntry === entry) {
+            port.onmessage = undefined;
+            port.onmessageEntry = undefined;
+          } else if (port.onmessageerrorEntry === entry) {
+            port.onmessageerror = undefined;
+            port.onmessageerrorEntry = undefined;
+          }
+        }
+        removeWebEventTargetListener(state, entry);
+      }
+      return receiver;
+    },
+  );
+  method(
+    nodeEventTargetPrototype,
+    "eventNames",
+    0,
+    (receiver, _args): unknown => {
+      const state = ensureEventTarget(receiver);
+      const names: unknown[] = [];
+      for (let index = 0; index < state.listeners.length; index++) {
+        const entry = state.listeners[index];
+        if (
+          entry !== undefined &&
+          !entry.removed &&
+          !names.includes(entry.type)
+        )
+          names.push(entry.type);
+      }
+      return createArrayFromList(names, 0, realm.arrayPrototype, realm, hooks);
+    },
+  );
+  method(
+    nodeEventTargetPrototype,
+    "setMaxListeners",
+    1,
+    (receiver, args): unknown => {
+      const state = ensureEventTarget(receiver);
+      const limit = args[0];
+      if (typeof limit !== "number")
+        return invalidArgType('The "n" argument must be of type number.');
+      if (Number.isNaN(limit) || limit < 0)
+        return rangeError(
+          "ERR_OUT_OF_RANGE",
+          'The value of "setMaxListeners" is out of range. It must be >= 0. Received ' +
+            String(limit),
+        );
+      state.maxListeners = limit;
+      return undefined;
+    },
+  );
+  method(
+    nodeEventTargetPrototype,
+    "getMaxListeners",
+    0,
+    (receiver, _args): unknown => ensureEventTarget(receiver).maxListeners,
+  );
+  const NodeEventTarget = createConstructorObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    (_receiver, _args): unknown =>
+      typeError("Illegal NodeEventTarget constructor"),
+    (_receiver, _args): unknown =>
+      typeError("Illegal NodeEventTarget constructor"),
+  );
+  header(NodeEventTarget, nodeEventTargetPrototype, "NodeEventTarget", 0);
+
+  const portPost = method(
+    portPrototype,
+    "postMessage",
+    2,
+    (receiver, args): unknown => {
+      const endpoint = ensurePort(receiver);
+      const list = transferList(args[1], true);
+      messages.send(endpoint.port, args[0], list);
+      if (list.length !== 0) pruneTransferred(list);
+      return undefined;
+    },
+  );
+  const portPostId = realm.agent.nextObjectIdentity++;
+  ensureExoticSlots(portPost).internalIdentity = portPostId;
+  postMethods.push({
+    identity: portPostId,
+    state: ensurePort,
+    exited: neverExited,
+  });
+  function portEventHandler(
+    name: "onmessage" | "onmessageerror",
+    eventType: "message" | "messageerror",
+  ): void {
+    builtinAccessor(
+      portPrototype,
+      name,
+      builtinFunction(
+        realm.functionPrototype,
+        "get " + name,
+        0,
+        (receiver, _args): unknown => {
+          const endpoint = ensurePort(receiver);
+          return (
+            (name === "onmessage"
+              ? endpoint.onmessage
+              : endpoint.onmessageerror) ?? null
+          );
+        },
+        hooks,
+      ),
+      builtinFunction(
+        realm.functionPrototype,
+        "set " + name,
+        1,
+        (receiver, args): unknown => {
+          const endpoint = ensurePort(receiver);
+          const state = endpoint.targetState;
+          const previousEntry =
+            name === "onmessage"
+              ? endpoint.onmessageEntry
+              : endpoint.onmessageerrorEntry;
+          if (previousEntry !== undefined && state !== undefined)
+            removeWebEventTargetListener(state, previousEntry);
+          if (name === "onmessage") {
+            endpoint.onmessage = undefined;
+            endpoint.onmessageEntry = undefined;
+          } else {
+            endpoint.onmessageerror = undefined;
+            endpoint.onmessageerrorEntry = undefined;
+          }
+          const candidate = viewObjectValue(args[0], realm.objectPrototype);
+          if (
+            candidate !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(candidate)
+          ) {
+            const entry =
+              state !== undefined && !endpoint.closed
+                ? addWebEventTargetListener(
+                    state,
+                    eventType,
+                    candidate,
+                    false,
+                    false,
+                  )
+                : undefined;
+            if (name === "onmessage") {
+              endpoint.onmessage = candidate;
+              endpoint.onmessageEntry = entry;
+            } else {
+              endpoint.onmessageerror = candidate;
+              endpoint.onmessageerrorEntry = entry;
+            }
+          }
+          return undefined;
+        },
+        hooks,
+      ),
+      hooks,
+    );
+  }
+  portEventHandler("onmessage", "message");
+  portEventHandler("onmessageerror", "messageerror");
   method(portPrototype, "start", 0, (receiver, _args): unknown => {
     const endpoint = ensurePort(receiver);
     if (endpoint.closed || !endpoint.port.isOpen()) return undefined;
     endpoint.started = true;
-    updateEndpoint(endpoint);
+    syncPortWatch(endpoint);
     return undefined;
   });
   method(portPrototype, "close", 0, (receiver, args): unknown => {
@@ -878,8 +1551,12 @@ export function createNodeWorkerThreads(
     if (callback !== undefined) {
       const fn = viewObjectValue(callback, realm.objectPrototype);
       if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn))
-        return typeError("MessagePort close callback must be a function");
-      port.listeners.push({ event: "close", fn, once: true, active: true });
+        return invalidArgType(
+          'The "callback" argument must be of type function',
+        );
+      const targetState = port.targetState;
+      if (targetState !== undefined)
+        addWebEventTargetListener(targetState, "close", fn, true, true);
     }
     closePort(port, true);
     return undefined;
@@ -887,15 +1564,15 @@ export function createNodeWorkerThreads(
   method(portPrototype, "ref", 0, (receiver, _args): unknown => {
     const port = ensurePort(receiver);
     if (port.closed || !port.port.isOpen()) return receiver;
-    port.reference = 1;
-    updateEndpoint(port);
+    port.referenced = true;
+    syncPortWatch(port);
     return receiver;
   });
   method(portPrototype, "unref", 0, (receiver, _args): unknown => {
     const port = ensurePort(receiver);
     if (port.closed || !port.port.isOpen()) return receiver;
-    port.reference = -1;
-    updateEndpoint(port);
+    port.referenced = false;
+    syncPortWatch(port);
     return receiver;
   });
   method(portPrototype, "hasRef", 0, (receiver, _args): unknown => {
@@ -1010,6 +1687,7 @@ export function createNodeWorkerThreads(
     const data = config === undefined ? undefined : read(config, "workerData");
     const transfer = transferList(
       config === undefined ? undefined : read(config, "transferList"),
+      false,
     );
     const plan = options.prepare(filename, selected);
     const boot = createObject<ScriptPropertyKey, unknown>(
@@ -1031,10 +1709,15 @@ export function createNodeWorkerThreads(
       portSlot: undefined,
       port: pair.first,
       listeners: [],
+      targetState: undefined,
+      onmessage: undefined,
+      onmessageEntry: undefined,
+      onmessageerror: undefined,
+      onmessageerrorEntry: undefined,
       watch: undefined,
       started: true,
       closed: false,
-      reference: 1,
+      referenced: true,
     };
     let status: number | undefined;
     let eof = false;
@@ -1261,14 +1944,26 @@ export function createNodeWorkerThreads(
             },
             realm.executionContext,
           );
-          endpoint.listeners.push({
-            event: name,
-            fn: callback,
-            typed: listener,
-            once,
-            active: true,
-          });
-          updateEndpoint(endpoint);
+          const targetState = endpoint.targetState;
+          if (targetState !== undefined) {
+            addWebEventTargetListener(
+              targetState,
+              name,
+              callback,
+              once,
+              true,
+              listener,
+            );
+          } else {
+            endpoint.listeners.push({
+              event: name,
+              fn: callback,
+              typed: listener,
+              once,
+              active: true,
+            });
+            syncPortWatch(endpoint);
+          }
           return true;
         }
       return false;

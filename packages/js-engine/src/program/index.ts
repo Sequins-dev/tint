@@ -106,7 +106,6 @@ const networkGlobals = [
   "Blob",
   "File",
   "FormData",
-  "MessageEvent",
   "CloseEvent",
 ];
 
@@ -1247,6 +1246,11 @@ function lowerGeneralProgram(
     !selectedInstallers.includes("installPromiseIntrinsics")
   )
     selectedInstallers.push("installPromiseIntrinsics");
+  if (
+    workers !== undefined &&
+    !selectedInstallers.includes("installWebEventIntrinsics")
+  )
+    selectedInstallers.push("installWebEventIntrinsics");
   if (
     typedEntry !== undefined &&
     typedBindings !== undefined &&
@@ -2501,9 +2505,11 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
   const closeAll = hasJobs
     ? "try{cryptoJobs?.close();}finally{" + closeDigests + "}"
     : closeDigests;
+  const rethrowWorkerFailure =
+    workers === undefined ? "" : "if(control!==undefined)throw error;";
   const eventCleanup = nodeEventLoop
-    ? `} catch(error){if(failed){notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();handleUncaught(error,"uncaughtException");const s=failed?fatalStatus:1;notifyExit(s);return s;} finally{${closeAll}}`
-    : `} catch(error){if(failed){notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();handleUncaught(error,"uncaughtException");const s=failed?fatalStatus:1;notifyExit(s);return s;}`;
+    ? `} catch(error){if(failed){${rethrowWorkerFailure}notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();handleUncaught(error,"uncaughtException");const s=failed?fatalStatus:1;notifyExit(s);return s;} finally{${closeAll}}`
+    : `} catch(error){if(failed){${rethrowWorkerFailure}notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();handleUncaught(error,"uncaughtException");const s=failed?fatalStatus:1;notifyExit(s);return s;}`;
   const supportsAsyncEntry = nodeEventLoop;
   const nodeCryptoImport =
     (crypto === undefined

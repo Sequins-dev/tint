@@ -32,9 +32,11 @@ import {
 } from "./operations.ts";
 import {
   registeredSymbol,
+  scriptPropertyKeyOrder,
   wellKnownSymbol,
   type ScriptPropertyKey,
 } from "./symbols.ts";
+import { setIntegrityLevel } from "./integrity.ts";
 import { scriptBoolean, viewObjectValue } from "./values.ts";
 import {
   addWeakCell,
@@ -45,20 +47,32 @@ import {
 } from "./weak-storage.ts";
 
 type RealmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
-interface ListenerEntry {
+export interface WebEventListenerEntry {
   readonly type: string;
   readonly callback: RealmObject;
   readonly capture: boolean;
   readonly once: boolean;
   readonly passive: boolean;
   readonly resistStop: boolean;
+  readonly nodeStyle: boolean;
+  readonly typed: ((value: unknown) => void) | undefined;
   unsubscribe: (() => void) | undefined;
   removed: boolean;
 }
-interface TargetState {
+export interface WebEventTargetState {
   readonly owner: RealmObject;
-  readonly listeners: ListenerEntry[];
+  readonly listeners: WebEventListenerEntry[];
   abortListeners: number;
+  maxListeners: number;
+  onNewListener: ((type: string, count: number) => void) | undefined;
+  onRemoveListener: ((type: string, count: number) => void) | undefined;
+}
+export interface WebMessageEventState {
+  readonly data: unknown;
+  readonly origin: string;
+  readonly lastEventId: string;
+  readonly source: unknown;
+  readonly ports: RealmObject;
 }
 interface EventState {
   type: string;
@@ -92,7 +106,8 @@ interface SignalState {
 }
 export interface WebEventSlots {
   event: EventState | undefined;
-  target: TargetState | undefined;
+  messageEvent: WebMessageEventState | undefined;
+  target: WebEventTargetState | undefined;
   signal: SignalState | undefined;
   controllerSignal: RealmObject | undefined;
   exception: { readonly name: string; readonly message: string } | undefined;
@@ -159,6 +174,7 @@ function eventSlots(object: RealmObject): WebEventSlots {
   if (existing !== undefined) return existing;
   const state: WebEventSlots = {
     event: undefined,
+    messageEvent: undefined,
     target: undefined,
     signal: undefined,
     controllerSignal: undefined,
@@ -166,6 +182,178 @@ function eventSlots(object: RealmObject): WebEventSlots {
   };
   slots.internalWebEvents = state;
   return state;
+}
+
+function countTargetListeners(
+  state: WebEventTargetState,
+  type: string,
+): number {
+  let count = 0;
+  for (let i = 0; i < state.listeners.length; i++) {
+    const entry = state.listeners[i];
+    if (entry !== undefined && !entry.removed && entry.type === type) count++;
+  }
+  return count;
+}
+
+export function initWebEventTarget(
+  object: RealmObject,
+  onNewListener?: (type: string, count: number) => void,
+  onRemoveListener?: (type: string, count: number) => void,
+): WebEventTargetState {
+  const state: WebEventTargetState = {
+    owner: object,
+    listeners: [],
+    abortListeners: 0,
+    maxListeners: 10,
+    onNewListener,
+    onRemoveListener,
+  };
+  eventSlots(object).target = state;
+  return state;
+}
+
+export function getWebEventTargetState(
+  object: RealmObject,
+): WebEventTargetState | undefined {
+  return exoticSlots(object).internalWebEvents?.target;
+}
+
+export function addWebEventTargetListener(
+  state: WebEventTargetState,
+  type: string,
+  callback: RealmObject,
+  once: boolean,
+  nodeStyle: boolean,
+  typed?: (value: unknown) => void,
+): WebEventListenerEntry {
+  const entry: WebEventListenerEntry = {
+    type,
+    callback,
+    capture: false,
+    once,
+    passive: false,
+    resistStop: false,
+    nodeStyle,
+    typed,
+    removed: false,
+    unsubscribe: undefined,
+  };
+  state.listeners.push(entry);
+  if (type === "abort") state.abortListeners += 1;
+  const onNew = state.onNewListener;
+  if (onNew !== undefined) onNew(type, countTargetListeners(state, type));
+  return entry;
+}
+
+export function removeWebEventTargetListener(
+  state: WebEventTargetState,
+  entry: WebEventListenerEntry,
+): void {
+  if (entry.removed) return;
+  entry.removed = true;
+  entry.unsubscribe?.();
+  const index = state.listeners.indexOf(entry);
+  if (index >= 0) state.listeners.splice(index, 1);
+  if (entry.type === "abort") state.abortListeners -= 1;
+  const onRemove = state.onRemoveListener;
+  if (onRemove !== undefined)
+    onRemove(entry.type, countTargetListeners(state, entry.type));
+}
+
+export function createWebMessageEvent(
+  realm: ErrorRealm,
+  type: string,
+  data: unknown,
+  ports: readonly unknown[],
+  targetObject?: RealmObject | null,
+): RealmObject {
+  const hooks = realm.objectHooks;
+  const prototype =
+    realm.prototypes.get("message-event") ??
+    realm.prototypes.get("event") ??
+    realm.objectPrototype;
+  const object = createObject<ScriptPropertyKey, unknown>(prototype);
+  const portsArray = createArrayFromList(
+    ports,
+    0,
+    realm.arrayPrototype,
+    realm,
+    hooks,
+  );
+  setIntegrityLevel<ScriptPropertyKey, unknown>(
+    portsArray,
+    true,
+    hooks,
+    scriptPropertyKeyOrder,
+  );
+  const slots = eventSlots(object);
+  slots.event = {
+    type,
+    bubbles: false,
+    cancelable: false,
+    composed: false,
+    detail: undefined,
+    custom: false,
+    trusted: false,
+    timeStamp: 0,
+    target: targetObject ?? null,
+    currentTarget: targetObject ?? null,
+    dispatching: targetObject !== undefined && targetObject !== null,
+    stopped: false,
+    immediate: false,
+    passive: false,
+    canceled: false,
+  };
+  slots.messageEvent = {
+    data,
+    origin: "",
+    lastEventId: "",
+    source: null,
+    ports: portsArray,
+  };
+  return object;
+}
+
+export function createWebCustomEvent(
+  realm: ErrorRealm,
+  type: string,
+  detail: unknown,
+  targetObject?: RealmObject | null,
+): RealmObject {
+  const prototype =
+    realm.prototypes.get("custom-event") ??
+    realm.prototypes.get("event") ??
+    realm.objectPrototype;
+  const object = createObject<ScriptPropertyKey, unknown>(prototype);
+  eventSlots(object).event = {
+    type,
+    bubbles: false,
+    cancelable: false,
+    composed: false,
+    detail: detail === undefined ? null : detail,
+    custom: true,
+    trusted: false,
+    timeStamp: 0,
+    target: targetObject ?? null,
+    currentTarget: targetObject ?? null,
+    dispatching: targetObject !== undefined && targetObject !== null,
+    stopped: false,
+    immediate: false,
+    passive: false,
+    canceled: false,
+  };
+  return object;
+}
+
+export function finishWebEventDispatch(eventObject: RealmObject): void {
+  const state = exoticSlots(eventObject).internalWebEvents?.event;
+  if (state === undefined) return;
+  state.dispatching = false;
+  state.currentTarget = null;
+  state.stopped = false;
+  state.immediate = false;
+  state.passive = false;
 }
 
 export function installWebEventIntrinsics(
@@ -327,6 +515,7 @@ export function installWebEventIntrinsics(
     },
   );
   realm.constructors.set("dom-exception", domConstructor);
+  realm.prototypes.set("dom-exception", exceptionPrototype);
   getter(
     exceptionPrototype,
     "name",
@@ -358,6 +547,9 @@ export function installWebEventIntrinsics(
     realm.objectPrototype,
   );
   const customPrototype = createObject<ScriptPropertyKey, unknown>(
+    eventPrototype,
+  );
+  const messageEventPrototype = createObject<ScriptPropertyKey, unknown>(
     eventPrototype,
   );
   const timeOrigin = realm.wallClockMilliseconds?.() ?? 0;
@@ -403,10 +595,108 @@ export function installWebEventIntrinsics(
       );
     },
   );
-  constructor("CustomEvent", 1, customPrototype, (object, args): void => {
-    if (args.length === 0) return typeError();
-    eventSlots(object).event = eventRecord(text(args[0]), args[1], true, false);
-  });
+  realm.constructors.set("event", eventConstructor);
+  realm.prototypes.set("event", eventPrototype);
+  const customEventConstructor = constructor(
+    "CustomEvent",
+    1,
+    customPrototype,
+    (object, args): void => {
+      if (args.length === 0) return typeError();
+      eventSlots(object).event = eventRecord(
+        text(args[0]),
+        args[1],
+        true,
+        false,
+      );
+    },
+  );
+  realm.constructors.set("custom-event", customEventConstructor);
+  realm.prototypes.set("custom-event", customPrototype);
+  const messageEventConstructor = constructor(
+    "MessageEvent",
+    1,
+    messageEventPrototype,
+    (object, args): void => {
+      if (args.length === 0) return typeError();
+      const type = text(args[0]);
+      const init = args[1];
+      const rawData = member(init, "data");
+      const rawOrigin = member(init, "origin");
+      const rawLastEventId = member(init, "lastEventId");
+      const rawSource = member(init, "source");
+      const rawPorts = member(init, "ports");
+      const portItems: unknown[] = [];
+      if (rawPorts !== undefined && rawPorts !== null) {
+        const iterator = getScriptIterator(rawPorts, realm, hooks);
+        try {
+          for (;;) {
+            const step = stepScriptIterator(iterator);
+            if (step.done) break;
+            portItems.push(step.value);
+          }
+        } catch (err) {
+          closeScriptIterator(iterator, true);
+          throw err;
+        }
+      }
+      const portsArray = createArrayFromList(
+        portItems,
+        0,
+        realm.arrayPrototype,
+        realm,
+        hooks,
+      );
+      setIntegrityLevel<ScriptPropertyKey, unknown>(
+        portsArray,
+        true,
+        hooks,
+        scriptPropertyKeyOrder,
+      );
+      const slots = eventSlots(object);
+      slots.event = eventRecord(type, init, false, false);
+      slots.messageEvent = {
+        data: rawData === undefined ? null : rawData,
+        origin: rawOrigin === undefined ? "" : text(rawOrigin),
+        lastEventId: rawLastEventId === undefined ? "" : text(rawLastEventId),
+        source: rawSource === undefined ? null : rawSource,
+        ports: portsArray,
+      };
+    },
+  );
+  realm.constructors.set("message-event", messageEventConstructor);
+  realm.prototypes.set("message-event", messageEventPrototype);
+  function messageEvent(receiver: unknown): WebMessageEventState {
+    const state = exoticSlots(objectOf(receiver)).internalWebEvents
+      ?.messageEvent;
+    if (state === undefined) return typeError();
+    return state;
+  }
+  getter(
+    messageEventPrototype,
+    "data",
+    (r, _a): unknown => messageEvent(r).data,
+  );
+  getter(
+    messageEventPrototype,
+    "origin",
+    (r, _a): unknown => messageEvent(r).origin,
+  );
+  getter(
+    messageEventPrototype,
+    "lastEventId",
+    (r, _a): unknown => messageEvent(r).lastEventId,
+  );
+  getter(
+    messageEventPrototype,
+    "source",
+    (r, _a): unknown => messageEvent(r).source,
+  );
+  getter(
+    messageEventPrototype,
+    "ports",
+    (r, _a): unknown => messageEvent(r).ports,
+  );
   function event(receiver: unknown): EventState {
     const state = exoticSlots(objectOf(receiver)).internalWebEvents?.event;
     if (state === undefined) return typeError();
@@ -536,7 +826,7 @@ export function installWebEventIntrinsics(
   const signalPrototype = createObject<ScriptPropertyKey, unknown>(
     targetPrototype,
   );
-  function target(receiver: unknown): TargetState {
+  function target(receiver: unknown): WebEventTargetState {
     const state = exoticSlots(objectOf(receiver)).internalWebEvents?.target;
     if (state === undefined) return typeError();
     return state;
@@ -588,11 +878,14 @@ export function installWebEventIntrinsics(
       setSourcePin(signal(source), object, shouldPin);
     }
   }
-  function syncTargetPin(state: TargetState): void {
+  function syncTargetPin(state: WebEventTargetState): void {
     const signalState = exoticSlots(state.owner).internalWebEvents?.signal;
     if (signalState !== undefined) syncSignalPin(state.owner, signalState);
   }
-  function drop(state: TargetState, entry: ListenerEntry): void {
+  function drop(
+    state: WebEventTargetState,
+    entry: WebEventListenerEntry,
+  ): void {
     if (entry.removed) return;
     entry.removed = true;
     entry.unsubscribe?.();
@@ -602,16 +895,20 @@ export function installWebEventIntrinsics(
       state.abortListeners -= 1;
       syncTargetPin(state);
     }
+    const onRemove = state.onRemoveListener;
+    if (onRemove !== undefined)
+      onRemove(entry.type, countTargetListeners(state, entry.type));
   }
   function find(
-    state: TargetState,
+    state: WebEventTargetState,
     type: string,
     callback: RealmObject,
     capture: boolean,
-  ): ListenerEntry | undefined {
+  ): WebEventListenerEntry | undefined {
     for (const entry of state.listeners) {
       if (
         entry !== undefined &&
+        !entry.nodeStyle &&
         entry.type === type &&
         entry.callback === callback &&
         entry.capture === capture
@@ -621,7 +918,7 @@ export function installWebEventIntrinsics(
     return undefined;
   }
   function add(
-    state: TargetState,
+    state: WebEventTargetState,
     type: string,
     callback: RealmObject,
     capture: boolean,
@@ -630,19 +927,21 @@ export function installWebEventIntrinsics(
     cancellationOwner: RealmObject | undefined,
     cancellation: SignalState | undefined,
     resistStop: boolean = false,
-  ): ListenerEntry | undefined {
+  ): WebEventListenerEntry | undefined {
     if (
       cancellation?.aborted === true ||
       find(state, type, callback, capture) !== undefined
     )
       return undefined;
-    const entry: ListenerEntry = {
+    const entry: WebEventListenerEntry = {
       type,
       callback,
       capture,
       once,
       passive,
       resistStop,
+      nodeStyle: false,
+      typed: undefined,
       removed: false,
       unsubscribe: undefined,
     };
@@ -663,6 +962,8 @@ export function installWebEventIntrinsics(
         syncSignalPin(owner, signalState);
       };
     }
+    const onNew = state.onNewListener;
+    if (onNew !== undefined) onNew(type, countTargetListeners(state, type));
     return entry;
   }
   function captureOption(value: unknown): boolean {
@@ -736,13 +1037,23 @@ export function installWebEventIntrinsics(
     }
     return !state.canceled;
   }
-  constructor("EventTarget", 0, targetPrototype, (object, _args): void => {
-    eventSlots(object).target = {
-      owner: object,
-      listeners: [],
-      abortListeners: 0,
-    };
-  });
+  const targetConstructor = constructor(
+    "EventTarget",
+    0,
+    targetPrototype,
+    (object, _args): void => {
+      eventSlots(object).target = {
+        owner: object,
+        listeners: [],
+        abortListeners: 0,
+        maxListeners: 10,
+        onNewListener: undefined,
+        onRemoveListener: undefined,
+      };
+    },
+  );
+  realm.constructors.set("event-target", targetConstructor);
+  realm.prototypes.set("event-target", targetPrototype);
   method(
     targetPrototype,
     "addEventListener",
@@ -836,7 +1147,14 @@ export function installWebEventIntrinsics(
   function newSignal(composite: boolean): RealmObject {
     const object = createObject<ScriptPropertyKey, unknown>(signalPrototype);
     const slots = eventSlots(object);
-    slots.target = { owner: object, listeners: [], abortListeners: 0 };
+    slots.target = {
+      owner: object,
+      listeners: [],
+      abortListeners: 0,
+      maxListeners: 10,
+      onNewListener: undefined,
+      onRemoveListener: undefined,
+    };
     slots.signal = {
       aborted: false,
       reason: undefined,

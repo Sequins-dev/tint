@@ -139,7 +139,6 @@ const networkGlobals: readonly string[] = [
   "Blob",
   "File",
   "FormData",
-  "MessageEvent",
   "CloseEvent",
 ];
 
