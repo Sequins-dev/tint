@@ -15,10 +15,23 @@ interface TimeOptions {
   readonly signal?: AbortSignal;
   readonly timeout?: number;
 }
+export type ExpectFailureMatcher =
+  RegExp | Function | Error | Record<string, unknown>;
+export interface ExpectFailureOptions {
+  readonly label?: string;
+  readonly match?: ExpectFailureMatcher;
+}
+export type ExpectFailureOption = boolean | string | ExpectFailureOptions;
 export interface TestOptions extends TimeOptions {
   readonly skip?: boolean | string;
   readonly todo?: boolean | string;
   readonly only?: boolean;
+  readonly plan?: number;
+  readonly expectFailure?: ExpectFailureOption;
+}
+interface ParsedExpectFailure {
+  readonly label: string | undefined;
+  readonly match: RegExp | Function | object | undefined;
 }
 type Callback = (error?: unknown) => void;
 type Body = (context: TestContext, done: Callback) => unknown;
@@ -31,8 +44,10 @@ interface Outcome {
   readonly error: unknown;
   readonly failed: boolean;
   readonly cancelled: boolean;
+  readonly omitted: boolean;
   readonly skip: boolean | string;
   readonly todo: boolean | string;
+  readonly expectFailure: boolean | string;
   readonly durationMs: number;
 }
 interface Registration {
@@ -67,7 +82,50 @@ function registration(
   const title =
     typeof name === "string" && name !== "" ? name : fn.name || "<anonymous>";
   validateTime(config);
+  if (config.plan !== undefined) validatePlanCount("options.plan", config.plan);
+  parseExpectFailure(config.expectFailure);
   return { name: title, options: config, body: fn };
+}
+function validatePlanCount(name: string, count: unknown): void {
+  if (typeof count !== "number")
+    throw invalidArgument(name, "of type number", count);
+  if (!Number.isInteger(count) || count < 0 || count > 0xffffffff)
+    throw outOfRange(name, "an unsigned 32-bit integer", count);
+}
+function parseExpectFailure(value: unknown): ParsedExpectFailure | undefined {
+  if (value === undefined || value === false || value === "") return undefined;
+  if (value === true) return { label: undefined, match: undefined };
+  if (typeof value === "string") return { label: value, match: undefined };
+  if (value === null)
+    throw invalidArgument(
+      "options.expectFailure",
+      "a boolean, string, or object",
+      value,
+    );
+  if (typeof value === "object") {
+    if (Object.keys(value).length === 0) {
+      throw codedError(
+        new TypeError(
+          "The property 'options.expectFailure' must not be an empty object. Received {}",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    }
+    const rawLabel: unknown = Reflect.get(value, "label");
+    const label =
+      typeof rawLabel === "string" && rawLabel.length > 0
+        ? rawLabel
+        : undefined;
+    const rawMatch: unknown = Reflect.get(value, "match");
+    const match: RegExp | Function | object | undefined =
+      rawMatch instanceof RegExp ||
+      typeof rawMatch === "function" ||
+      (typeof rawMatch === "object" && rawMatch !== null)
+        ? rawMatch
+        : undefined;
+    return { label, match };
+  }
+  return { label: undefined, match: undefined };
 }
 function validateDelay(name: string, value: unknown): void {
   if (typeof value !== "number")
@@ -222,6 +280,7 @@ async function runHook(hook: Hook, context: TestContext): Promise<void> {
 class Scope {
   readonly parent: Scope | undefined;
   owner: TestContext | undefined;
+  runOnly = false;
   readonly before: Hook[] = [];
   readonly after: Hook[] = [];
   readonly beforeEach: Hook[] = [];
@@ -309,10 +368,12 @@ class TestCase {
 const root = new Scope();
 const activeScope = new AsyncLocalStorage<Scope>();
 let rootIndex = 0;
+let printedRootCount = 0;
 let pumping = false;
 let tapHeaderPrinted = false;
 let rootStartTime: number | undefined;
 const onlyMode = process.argv.includes("--test-only");
+root.runOnly = onlyMode;
 
 function parseNamePatterns(argv: readonly string[]): readonly RegExp[] {
   const patterns: RegExp[] = [];
@@ -372,6 +433,9 @@ class TestContext {
     this.signal = node.controller.signal;
     this.children = new Scope(node.parent, this);
     this.#todo = node.details.options.todo ?? false;
+    if (!node.suite && node.details.options.plan !== undefined) {
+      this.plan(node.details.options.plan);
+    }
     this.assert = Object.create(null);
     for (const name of Object.keys(assert)) {
       if (
@@ -431,11 +495,14 @@ class TestContext {
   async prepareSuite(): Promise<void> {
     await this.#suiteSetup;
   }
-  selectedAncestor(): boolean {
-    return this.#node.details.options.only === true;
+  expectFailureOption(): ExpectFailureOption | undefined {
+    return this.#node.details.options.expectFailure;
   }
   matchedPatternAncestor(): boolean {
     return matchesNamePattern(this.#node.details.name);
+  }
+  runOnly(shouldRunOnlyTests: boolean): void {
+    this.children.runOnly = Boolean(shouldRunOnlyTests);
   }
   after(fn?: Function, options?: TimeOptions): void {
     this.children.hook("after", fn, options);
@@ -455,13 +522,20 @@ class TestContext {
   diagnostic(message: string): void {
     this.#node.diagnostics.push(String(message));
   }
-  markers(error: unknown, failed: boolean, durationMs: number): Outcome {
+  markers(
+    error: unknown,
+    failed: boolean,
+    durationMs: number,
+    expectFailure: boolean | string = false,
+  ): Outcome {
     return {
       error,
       failed,
       cancelled: failed && isCancelledFailure(error),
+      omitted: false,
       skip: this.#skip,
       todo: this.#todo,
+      expectFailure,
       durationMs,
     };
   }
@@ -473,10 +547,7 @@ class TestContext {
   plan(count: number, options: PlanOptions = {}): void {
     if (this.#expected !== undefined)
       throw testFailure("cannot set plan more than once", "testCodeFailure");
-    if (typeof count !== "number")
-      throw invalidArgument("count", "of type number", count);
-    if (!Number.isInteger(count) || count < 0 || count > 0xffffffff)
-      throw outOfRange("count", "an unsigned 32-bit integer", count);
+    validatePlanCount("count", count);
     const wait = options.wait;
     if (wait !== undefined && typeof wait !== "boolean")
       validateDelay("options.wait", wait);
@@ -506,7 +577,10 @@ class TestContext {
     }
     if (this.#actual !== expected)
       throw testFailure(
-        "expected " + expected + " assertions, but ran " + this.#actual,
+        "plan expected " +
+          expected +
+          " assertions but received " +
+          this.#actual,
         "testCodeFailure",
       );
   }
@@ -521,11 +595,20 @@ class TestContext {
     options?: TestOptions | Body,
     fn?: Body,
   ): Promise<void> {
-    const child = new TestCase(
-      registration(name, options, fn),
-      this.children,
-      false,
-    );
+    const reg = registration(name, options, fn);
+    const parentEf = this.#node.details.options.expectFailure;
+    const details: Registration =
+      reg.options.expectFailure === undefined && parentEf !== undefined
+        ? {
+            ...reg,
+            options: { ...reg.options, expectFailure: parentEf },
+          }
+        : reg;
+    const child = new TestCase(details, this.children, false);
+    if (this.children.runOnly && details.options.only !== true) {
+      markOmitted(child);
+      return child.completion;
+    }
     this.count();
     if (this.#ended) {
       failParentAlreadyFinished(child);
@@ -619,15 +702,32 @@ function selectedByPattern(node: TestCase): boolean {
   }
   return false;
 }
-function selected(node: TestCase): boolean {
-  if (!onlyMode || includesOnly(node)) return true;
-  let scope: Scope | undefined = node.parent;
-  while (scope !== undefined) {
-    if (scope.owner !== undefined && scope.owner.selectedAncestor())
-      return true;
-    scope = scope.parent;
+function isExcludedByOnly(node: TestCase): boolean {
+  const parent = node.parent;
+  const isSuiteOrRoot = parent === root || parent.owner?.isSuite() === true;
+  if (!isSuiteOrRoot) {
+    return parent.runOnly && !includesOnly(node);
   }
-  return false;
+  const levelHasOnly =
+    parent.runOnly ||
+    parent.children.some(
+      (sibling) => sibling !== undefined && includesOnly(sibling),
+    );
+  return levelHasOnly && !includesOnly(node);
+}
+function markOmitted(node: TestCase): void {
+  if (node.outcome !== undefined) return;
+  node.outcome = {
+    error: undefined,
+    failed: false,
+    cancelled: false,
+    omitted: true,
+    skip: false,
+    todo: false,
+    expectFailure: false,
+    durationMs: 0,
+  };
+  node.complete();
 }
 function markCancelledByParent(node: TestCase): void {
   if (node.outcome !== undefined) return;
@@ -641,8 +741,10 @@ function markCancelledByParent(node: TestCase): void {
     error: testFailure(CANCELLED_BY_PARENT_MESSAGE, "cancelledByParent"),
     failed: true,
     cancelled: true,
+    omitted: false,
     skip: false,
     todo: false,
+    expectFailure: false,
     durationMs: 0,
   };
   if (!node.controller.signal.aborted) node.controller.abort();
@@ -650,19 +752,23 @@ function markCancelledByParent(node: TestCase): void {
 }
 async function runCase(node: TestCase): Promise<void> {
   const config = node.details.options;
-  const excludedByOnly = !selected(node);
+  if (isExcludedByOnly(node)) {
+    markOmitted(node);
+    return;
+  }
+  const expectedFailure = parseExpectFailure(config.expectFailure);
+  const expectFailureMarker: boolean | string =
+    expectedFailure === undefined ? false : (expectedFailure.label ?? true);
   const excludedByPattern = !selectedByPattern(node);
-  if (config.skip || excludedByOnly || excludedByPattern) {
+  if (config.skip || excludedByPattern) {
     node.outcome = {
       failed: false,
       cancelled: false,
+      omitted: false,
       error: undefined,
-      skip:
-        config.skip ||
-        (excludedByOnly
-          ? "only option not set"
-          : "test name does not match pattern"),
+      skip: config.skip || "test name does not match pattern",
       todo: config.todo ?? false,
+      expectFailure: expectFailureMarker,
       durationMs: 0,
     };
     node.complete();
@@ -742,10 +848,37 @@ async function runCase(node: TestCase): Promise<void> {
       if (!failed) error = cause;
       failed = true;
     }
-    if (
+    if (expectedFailure !== undefined) {
+      if (failed) {
+        if (expectedFailure.match !== undefined) {
+          try {
+            assert.throws(() => {
+              throw error;
+            }, expectedFailure.match);
+            failed = false;
+            error = undefined;
+          } catch (mismatch) {
+            failed = true;
+            error = mismatch;
+          }
+        } else {
+          failed = false;
+          error = undefined;
+        }
+      } else {
+        failed = true;
+        error = testFailure(
+          "test was expected to fail but passed",
+          "expectedFailure",
+        );
+      }
+    } else if (
       !failed &&
       context.children.children.some(
-        (child) => child?.outcome?.failed === true && !child.outcome.todo,
+        (child) =>
+          child?.outcome?.failed === true &&
+          !child.outcome.todo &&
+          !child.outcome.omitted,
       )
     ) {
       failed = true;
@@ -755,6 +888,7 @@ async function runCase(node: TestCase): Promise<void> {
       error,
       failed,
       Math.max(0, Date.now() - start),
+      expectFailureMarker,
     );
     if (node.parent === root && failed && !node.outcome.todo)
       process.exitCode = 1;
@@ -808,6 +942,10 @@ function formatYamlEntry(
   let text: string;
   if (typeof value === "string") {
     text = value;
+  } else if (typeof value === "function") {
+    text = value.name
+      ? "[Function: " + value.name + "]"
+      : "[Function (anonymous)]";
   } else if (typeof value === "object") {
     try {
       const serialized = JSON.stringify(value);
@@ -913,20 +1051,29 @@ function printComment(depth: number, message: string): void {
 }
 function printResult(node: TestCase, index: number, depth: number): void {
   const result = node.outcome;
-  if (result === undefined) return;
+  if (result === undefined || result.omitted) return;
   const indent = "    ".repeat(depth);
   const escapedName = tapEscape(node.details.name);
-  const children = node.context?.children.children ?? [];
+  const visibleChildren = (node.context?.children.children ?? []).filter(
+    (child): child is TestCase =>
+      child !== undefined && !child.outcome?.omitted,
+  );
   console.log(indent + "# Subtest: " + escapedName);
-  if (children.length > 0 && !result.skip) {
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i];
+  if (visibleChildren.length > 0 && !result.skip) {
+    for (let i = 0; i < visibleChildren.length; i++) {
+      const child = visibleChildren[i];
       if (child !== undefined) printResult(child, i + 1, depth + 1);
     }
-    console.log(indent + "    1.." + children.length);
+    console.log(indent + "    1.." + visibleChildren.length);
   }
-  const flag = result.skip ? " # SKIP" : result.todo ? " # TODO" : "";
-  const marker = result.skip || result.todo;
+  const flag = result.skip
+    ? " # SKIP"
+    : result.todo
+      ? " # TODO"
+      : result.expectFailure
+        ? " # EXPECTED FAILURE"
+        : "";
+  const marker = result.skip || result.todo || result.expectFailure;
   const reason = typeof marker === "string" ? " " + tapEscape(marker) : "";
   console.log(
     indent +
@@ -964,7 +1111,7 @@ interface SummaryCounts {
 }
 function collectSummary(node: TestCase, counts: SummaryCounts): void {
   const result = node.outcome;
-  if (result === undefined) return;
+  if (result === undefined || result.omitted) return;
   const children = node.context?.children.children ?? [];
   if (node.suite) {
     counts.suites++;
@@ -989,6 +1136,7 @@ function collectSummary(node: TestCase, counts: SummaryCounts): void {
 }
 function printSummary(): void {
   if (root.children.length === 0) return;
+  ensureTapHeader();
   const counts: SummaryCounts = {
     tests: 0,
     suites: 0,
@@ -1003,7 +1151,7 @@ function printSummary(): void {
   }
   const durationMs =
     rootStartTime === undefined ? 0 : Math.max(0, Date.now() - rootStartTime);
-  console.log("1.." + root.children.length);
+  console.log("1.." + printedRootCount);
   console.log("# tests " + counts.tests);
   console.log("# suites " + counts.suites);
   console.log("# pass " + counts.pass);
@@ -1032,8 +1180,11 @@ async function drainRoot(): Promise<void> {
         if (node.outcome === undefined) await runCase(node);
         else if (node.outcome.failed && !node.outcome.todo)
           process.exitCode = 1;
-        ensureTapHeader();
-        printResult(node, rootIndex, 0);
+        if (!node.outcome?.omitted) {
+          ensureTapHeader();
+          printedRootCount++;
+          printResult(node, printedRootCount, 0);
+        }
       }
       if (root.after.length > 0) {
         try {
@@ -1067,12 +1218,14 @@ function failParentAlreadyFinished(node: TestCase): void {
   node.outcome = {
     failed: true,
     cancelled: false,
+    omitted: false,
     error: testFailure(
       "test could not be started because its parent finished",
       "parentAlreadyFinished",
     ),
     skip: false,
     todo: false,
+    expectFailure: false,
     durationMs: 0,
   };
   process.exitCode = 1;
@@ -1090,17 +1243,22 @@ function enqueue(node: TestCase): void {
 }
 function add(
   kind: "test" | "suite",
-  flag: "skip" | "todo" | "only" | undefined,
+  flag: "skip" | "todo" | "only" | "expectFailure" | undefined,
   name?: string | TestOptions | Body,
   options?: TestOptions | Body,
   fn?: Body,
 ): Promise<void> {
   const value = registration(name, options, fn);
-  const opts =
+  const parent = currentScope();
+  const flagged =
     flag === undefined
       ? value.options
       : { ...value.options, [flag]: value.options[flag] || true };
-  const parent = currentScope();
+  const parentEf = parent.owner?.expectFailureOption();
+  const opts: TestOptions =
+    flagged.expectFailure === undefined && parentEf !== undefined
+      ? { ...flagged, expectFailure: parentEf }
+      : flagged;
   const node = new TestCase(
     { name: value.name, options: opts, body: value.body },
     parent,
@@ -1108,6 +1266,15 @@ function add(
   );
   if (parent.owner?.isEnded()) {
     failParentAlreadyFinished(node);
+    return node.completion;
+  }
+  if (
+    parent !== root &&
+    !parent.owner?.isSuite() &&
+    parent.runOnly &&
+    opts.only !== true
+  ) {
+    markOmitted(node);
     return node.completion;
   }
   if (node.suite) {
@@ -1153,6 +1320,11 @@ function register(kind: "test" | "suite") {
         options?: TestOptions | Body,
         fn?: Body,
       ): Promise<void> => add(kind, "only", name, options, fn),
+      expectFailure: (
+        name?: string | TestOptions | Body,
+        options?: TestOptions | Body,
+        fn?: Body,
+      ): Promise<void> => add(kind, "expectFailure", name, options, fn),
     },
   );
 }
@@ -1179,6 +1351,7 @@ export const it = runTest;
 export const skip = runTest.skip;
 export const todo = runTest.todo;
 export const only = runTest.only;
+export const expectFailure = runTest.expectFailure;
 export const test = Object.assign(runTest, {
   test: runTest,
   describe,

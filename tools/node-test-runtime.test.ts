@@ -9,6 +9,10 @@ import {
 } from "./node-core-suite.ts";
 import {
   m2p1NodeTestCancellationTapSource,
+  m2p1NodeTestExpectFailureFailSource,
+  m2p1NodeTestExpectFailurePassSource,
+  m2p1NodeTestOnlySource,
+  m2p1NodeTestPlanSource,
   m2p1NodeTestRootAfterFailsSource,
 } from "./node-test-tap-fixtures.ts";
 
@@ -101,6 +105,7 @@ interface TapTestPoint {
   readonly index: number;
   readonly name: string;
   readonly directive: string | undefined;
+  readonly directiveReason: string | undefined;
   readonly yaml: Record<string, string>;
   readonly children: readonly TapTestPoint[];
 }
@@ -239,7 +244,7 @@ function parseTap13(output: string): TapDocument {
           `expected test point at depth ${depth}, line ${cursor + 1}: ${JSON.stringify(pointLine)}`,
         );
         const pointMatch =
-          /^(not ok|ok) (\d+) - (.*?)(?: # (SKIP|TODO)(?: (.*))?)?$/.exec(
+          /^(not ok|ok) (\d+) - (.*?)(?: # (SKIP|TODO|EXPECTED FAILURE)(?: (.*))?)?$/.exec(
             pointLine.slice(indent.length),
           );
         assert.ok(
@@ -259,6 +264,7 @@ function parseTap13(output: string): TapDocument {
           index,
           name: pointMatch[3] ?? "",
           directive: pointMatch[4],
+          directiveReason: pointMatch[5],
           yaml,
           children,
         });
@@ -316,11 +322,15 @@ function parseSummaryCounts(stdout: string): Record<string, number> {
   return counts;
 }
 
-function runNodeTapScript(source: string) {
+function runNodeTapScript(
+  source: string,
+  extraNodeArgs: readonly string[] = [],
+) {
   const node = process.env.NODE26 ?? process.execPath;
   return spawnSync(
     node,
     [
+      ...extraNodeArgs,
       "--input-type=module",
       "--test-reporter=tap",
       "-e",
@@ -333,6 +343,10 @@ function runNodeTapScript(source: string) {
     },
   );
 }
+
+const nodeSupportsExpectFailure =
+  process.env.NODE26 !== undefined ||
+  Number(process.versions.node.split(".")[0]) >= 26;
 
 test("native node:test emits strict TAP 13 and matches Node cancellation/summary counts", () => {
   const nodeResult = runNodeTapScript(m2p1NodeTestCancellationTapSource);
@@ -478,5 +492,241 @@ test("native failing root after hook reports error and still prints TAP plan and
       expectedCounts[key],
       `summary count mismatch for ${key}: native=${parsed.summary[key]} node=${expectedCounts[key]}`,
     );
+  }
+});
+
+test("native node:test only and runOnly omit excluded siblings like Node", () => {
+  for (const extraArgs of [[], ["--test-only"]] as const) {
+    const nodeResult = runNodeTapScript(m2p1NodeTestOnlySource, extraArgs);
+    assert.equal(nodeResult.status, 0, nodeResult.stdout + nodeResult.stderr);
+    const expectedCounts = parseSummaryCounts(nodeResult.stdout);
+
+    const [nativeResult] = runNodeCoreSuiteCase(
+      "m2p1-node-test-only",
+      extraArgs,
+      { runs: 1, expectedStatus: 0 },
+    );
+    assert.ok(nativeResult !== undefined);
+    assert.doesNotMatch(nativeResult.stdout, /# SKIP/);
+
+    const parsed = parseTap13(nativeResult.stdout);
+    assert.equal(parsed.plan, 5);
+    assert.deepEqual(
+      parsed.tests.map((point) => [
+        point.name,
+        point.children.map((child) => child.name),
+      ]),
+      [
+        ["b", []],
+        ["s", ["d"]],
+        ["s-all", ["s1", "s2"]],
+        ["e", ["sub1", "sub2"]],
+        ["f", ["sub-only", "sub-after-false"]],
+      ],
+    );
+    for (const key of [
+      "tests",
+      "suites",
+      "pass",
+      "fail",
+      "cancelled",
+      "skipped",
+      "todo",
+    ] as const) {
+      assert.equal(
+        parsed.summary[key],
+        expectedCounts[key],
+        `summary count mismatch for ${key} (${extraArgs.join(" ")}): native=${parsed.summary[key]} node=${expectedCounts[key]}`,
+      );
+    }
+  }
+});
+
+test("native node:test plan option and t.plan match Node failure messages", () => {
+  const nodeResult = runNodeTapScript(m2p1NodeTestPlanSource);
+  assert.equal(nodeResult.status, 1, nodeResult.stdout + nodeResult.stderr);
+  const expectedCounts = parseSummaryCounts(nodeResult.stdout);
+
+  const [nativeResult] = runNodeCoreSuiteCase("m2p1-node-test-plan", [], {
+    runs: 1,
+    expectedStatus: 1,
+  });
+  assert.ok(nativeResult !== undefined);
+
+  const parsed = parseTap13(nativeResult.stdout);
+  assert.equal(parsed.plan, 4);
+  for (const key of [
+    "tests",
+    "suites",
+    "pass",
+    "fail",
+    "cancelled",
+    "skipped",
+    "todo",
+  ] as const) {
+    assert.equal(
+      parsed.summary[key],
+      expectedCounts[key],
+      `summary count mismatch for ${key}: native=${parsed.summary[key]} node=${expectedCounts[key]}`,
+    );
+  }
+
+  const byName = new Map(parsed.tests.map((point) => [point.name, point]));
+  assert.equal(byName.get("plan-option-pass")?.ok, true);
+
+  const planOptionFail = byName.get("plan-option-fail");
+  assert.equal(planOptionFail?.ok, false);
+  assert.equal(planOptionFail?.yaml.failureType, "testCodeFailure");
+  assert.equal(
+    planOptionFail?.yaml.error,
+    "plan expected 2 assertions but received 1",
+  );
+
+  const planMethodFail = byName.get("plan-method-fail");
+  assert.equal(planMethodFail?.ok, false);
+  assert.equal(planMethodFail?.yaml.failureType, "testCodeFailure");
+  assert.equal(
+    planMethodFail?.yaml.error,
+    "plan expected 2 assertions but received 1",
+  );
+
+  const planTwice = byName.get("plan-option-and-method");
+  assert.equal(planTwice?.ok, false);
+  assert.equal(planTwice?.yaml.failureType, "testCodeFailure");
+  assert.equal(planTwice?.yaml.error, "cannot set plan more than once");
+});
+
+test("native node:test validates invalid plan and expectFailure options", () => {
+  const [nativeResult] = runNodeCoreSuiteCase(
+    "m2p1-node-test-option-validation",
+    [],
+    { runs: 1, expectedStatus: 0 },
+  );
+  assert.ok(nativeResult !== undefined);
+  const parsed = parseTap13(nativeResult.stdout);
+  assert.equal(parsed.plan, 1);
+  assert.equal(parsed.tests[0]?.name, "validation-ok");
+  assert.equal(parsed.tests[0]?.ok, true);
+});
+
+test("native node:test expectFailure passes with exitCode 0 when tests fail as expected", () => {
+  const [nativeResult] = runNodeCoreSuiteCase(
+    "m2p1-node-test-expect-failure-pass",
+    [],
+    { runs: 1, expectedStatus: 0 },
+  );
+  assert.ok(nativeResult !== undefined);
+
+  const parsed = parseTap13(nativeResult.stdout);
+  assert.equal(parsed.plan, 10);
+  assert.equal(parsed.summary.tests, 10);
+  assert.equal(parsed.summary.pass, 10);
+  assert.equal(parsed.summary.fail, 0);
+
+  const byName = new Map(parsed.tests.map((point) => [point.name, point]));
+  for (const point of parsed.tests) {
+    assert.equal(point.ok, true, `${point.name} should pass`);
+    assert.equal(point.directive, "EXPECTED FAILURE");
+  }
+  assert.equal(byName.get("ef-true")?.directiveReason, undefined);
+  assert.equal(byName.get("ef-label")?.directiveReason, "known bug");
+  assert.equal(byName.get("ef-obj-label")?.directiveReason, "issue \\#1");
+
+  if (nodeSupportsExpectFailure) {
+    const nodeResult = runNodeTapScript(m2p1NodeTestExpectFailurePassSource);
+    assert.equal(nodeResult.status, 0, nodeResult.stdout + nodeResult.stderr);
+    const expectedCounts = parseSummaryCounts(nodeResult.stdout);
+    for (const key of [
+      "tests",
+      "suites",
+      "pass",
+      "fail",
+      "cancelled",
+      "skipped",
+      "todo",
+    ] as const) {
+      assert.equal(
+        parsed.summary[key],
+        expectedCounts[key],
+        `summary count mismatch for ${key}: native=${parsed.summary[key]} node=${expectedCounts[key]}`,
+      );
+    }
+  }
+});
+
+test("native node:test expectFailure fails with exitCode 1 on unexpected pass or match mismatch", () => {
+  const [nativeResult] = runNodeCoreSuiteCase(
+    "m2p1-node-test-expect-failure-fail",
+    [],
+    { runs: 1, expectedStatus: 1 },
+  );
+  assert.ok(nativeResult !== undefined);
+
+  const parsed = parseTap13(nativeResult.stdout);
+  assert.equal(parsed.plan, 7);
+  assert.equal(parsed.summary.tests, 7);
+  assert.equal(parsed.summary.suites, 1);
+  assert.equal(parsed.summary.pass, 1);
+  assert.equal(parsed.summary.fail, 6);
+
+  const byName = new Map(parsed.tests.map((point) => [point.name, point]));
+
+  const passesTrue = byName.get("ef-passes-true");
+  assert.equal(passesTrue?.ok, false);
+  assert.equal(passesTrue?.directive, "EXPECTED FAILURE");
+  assert.equal(passesTrue?.directiveReason, undefined);
+  assert.equal(passesTrue?.yaml.failureType, "expectedFailure");
+  assert.equal(passesTrue?.yaml.error, "test was expected to fail but passed");
+
+  const passesLabel = byName.get("ef-passes-label");
+  assert.equal(passesLabel?.ok, false);
+  assert.equal(passesLabel?.directive, "EXPECTED FAILURE");
+  assert.equal(passesLabel?.directiveReason, "known bug");
+  assert.equal(passesLabel?.yaml.failureType, "expectedFailure");
+  assert.equal(passesLabel?.yaml.error, "test was expected to fail but passed");
+
+  for (const name of [
+    "ef-match-regex-mismatch",
+    "ef-match-fn-mismatch",
+    "ef-match-class-mismatch",
+    "ef-match-obj-mismatch",
+  ]) {
+    const point = byName.get(name);
+    assert.equal(point?.ok, false, `${name} should fail`);
+    assert.equal(point?.directive, "EXPECTED FAILURE");
+    assert.equal(point?.yaml.failureType, "testCodeFailure");
+    assert.equal(point?.yaml.code, "ERR_ASSERTION");
+  }
+
+  const suitePoint = byName.get("ef-describe-throws");
+  assert.equal(suitePoint?.ok, false);
+  assert.equal(suitePoint?.directive, "EXPECTED FAILURE");
+  assert.equal(suitePoint?.yaml.type, "suite");
+  assert.equal(suitePoint?.yaml.failureType, "expectedFailure");
+  assert.equal(suitePoint?.yaml.error, "test was expected to fail but passed");
+  assert.equal(suitePoint?.children.length, 1);
+  assert.equal(suitePoint?.children[0]?.name, "inner-fail");
+  assert.equal(suitePoint?.children[0]?.ok, true);
+  assert.equal(suitePoint?.children[0]?.directive, "EXPECTED FAILURE");
+
+  if (nodeSupportsExpectFailure) {
+    const nodeResult = runNodeTapScript(m2p1NodeTestExpectFailureFailSource);
+    assert.equal(nodeResult.status, 1, nodeResult.stdout + nodeResult.stderr);
+    const expectedCounts = parseSummaryCounts(nodeResult.stdout);
+    for (const key of [
+      "tests",
+      "suites",
+      "pass",
+      "fail",
+      "cancelled",
+      "skipped",
+      "todo",
+    ] as const) {
+      assert.equal(
+        parsed.summary[key],
+        expectedCounts[key],
+        `summary count mismatch for ${key}: native=${parsed.summary[key]} node=${expectedCounts[key]}`,
+      );
+    }
   }
 });

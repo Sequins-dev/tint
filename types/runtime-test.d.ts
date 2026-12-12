@@ -3,10 +3,19 @@ declare module "node:test" {
     signal?: AbortSignal;
     timeout?: number;
   }
+  export type ExpectFailureMatcher =
+    RegExp | Function | Error | Record<string, unknown>;
+  export interface ExpectFailureOptions {
+    label?: string;
+    match?: ExpectFailureMatcher;
+  }
+  export type ExpectFailureOption = boolean | string | ExpectFailureOptions;
   export interface TestOptions extends HookOptions {
     only?: boolean;
     skip?: boolean | string;
     todo?: boolean | string;
+    plan?: number;
+    expectFailure?: ExpectFailureOption;
   }
   export interface TestPlanOptions {
     wait?: boolean | number;
@@ -122,6 +131,7 @@ declare module "node:test" {
     skip: Register<Fn>;
     todo: Register<Fn>;
     only: Register<Fn>;
+    expectFailure: Register<Fn>;
   }
   export interface TestContext {
     readonly name: string;
@@ -135,6 +145,7 @@ declare module "node:test" {
     afterEach: TestHook;
     skip(message?: string): void;
     todo(message?: string): void;
+    runOnly(shouldRunOnlyTests: boolean): void;
     diagnostic(message: string): void;
     plan(count: number, options?: TestPlanOptions): void;
   }
@@ -162,6 +173,7 @@ declare module "node:test" {
   export const skip: Register<TestFn>;
   export const todo: Register<TestFn>;
   export const only: Register<TestFn>;
+  export const expectFailure: Register<TestFn>;
   export const mock: MockTracker;
   export default test;
 }

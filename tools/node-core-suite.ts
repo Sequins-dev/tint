@@ -32,6 +32,11 @@ import { m1p8StreamsEventsParitySource } from "./node-streams-events-parity-fixt
 import { m1p4UrlPathUtilParitySource } from "./node-url-path-util-parity-fixture.ts";
 import {
   m2p1NodeTestCancellationTapSource,
+  m2p1NodeTestExpectFailureFailSource,
+  m2p1NodeTestExpectFailurePassSource,
+  m2p1NodeTestOnlySource,
+  m2p1NodeTestOptionValidationSource,
+  m2p1NodeTestPlanSource,
   m2p1NodeTestRootAfterFailsSource,
 } from "./node-test-tap-fixtures.ts";
 
@@ -3372,6 +3377,11 @@ export type NodeCoreSuiteCaseName =
   | "m2p1-node-test-parent-finished"
   | "m2p1-node-test-cancellation-tap"
   | "m2p1-node-test-root-after-fails"
+  | "m2p1-node-test-only"
+  | "m2p1-node-test-plan"
+  | "m2p1-node-test-option-validation"
+  | "m2p1-node-test-expect-failure-pass"
+  | "m2p1-node-test-expect-failure-fail"
   | "m2p3-node-observability"
   | "m2p4-node-module"
   | "m3p1-fs-cloexec-fcntl"
@@ -3610,6 +3620,44 @@ const coreCases: readonly {
     specifier: "./m2p1-node-test-root-after-fails.ts",
     id: "fixture:m2p1-node-test-root-after-fails",
     text: m2p1NodeTestRootAfterFailsSource,
+    deps: [["node:test", runtime + "test.ts"]],
+  },
+  {
+    name: "m2p1-node-test-only",
+    specifier: "./m2p1-node-test-only.ts",
+    id: "fixture:m2p1-node-test-only",
+    text: m2p1NodeTestOnlySource,
+    deps: [["node:test", runtime + "test.ts"]],
+  },
+  {
+    name: "m2p1-node-test-plan",
+    specifier: "./m2p1-node-test-plan.ts",
+    id: "fixture:m2p1-node-test-plan",
+    text: m2p1NodeTestPlanSource,
+    deps: [["node:test", runtime + "test.ts"]],
+  },
+  {
+    name: "m2p1-node-test-option-validation",
+    specifier: "./m2p1-node-test-option-validation.ts",
+    id: "fixture:m2p1-node-test-option-validation",
+    text: m2p1NodeTestOptionValidationSource,
+    deps: [
+      ["node:test", runtime + "test.ts"],
+      ["node:assert/strict", runtime + "assert-strict.ts"],
+    ],
+  },
+  {
+    name: "m2p1-node-test-expect-failure-pass",
+    specifier: "./m2p1-node-test-expect-failure-pass.ts",
+    id: "fixture:m2p1-node-test-expect-failure-pass",
+    text: m2p1NodeTestExpectFailurePassSource,
+    deps: [["node:test", runtime + "test.ts"]],
+  },
+  {
+    name: "m2p1-node-test-expect-failure-fail",
+    specifier: "./m2p1-node-test-expect-failure-fail.ts",
+    id: "fixture:m2p1-node-test-expect-failure-fail",
+    text: m2p1NodeTestExpectFailureFailSource,
     deps: [["node:test", runtime + "test.ts"]],
   },
   {
