@@ -30,6 +30,7 @@ const INTERRUPTED = -4;
 const WOULD_BLOCK = -11;
 const SYS_PIDFD_OPEN = 434;
 const SIG_BLOCK = 0;
+const SIG_UNBLOCK = 1;
 const PROCESS_EXIT = 32;
 const SIGNAL_EVENT = 64;
 
@@ -165,6 +166,11 @@ export function createReactor(): NativeReactor {
       signalTokens.delete(entry.token);
       epoll_ctl$delete(queue, DELETE, entry.fd, 0);
       close(entry.fd);
+      if (fd >= 1 && fd <= 64) {
+        const sigmask = new Uint8Array(128);
+        sigmask[(fd - 1) >>> 3] = 1 << ((fd - 1) & 7);
+        sigprocmask(SIG_UNBLOCK, sigmask, 0);
+      }
       return;
     }
     const status = epoll_ctl$delete(queue, DELETE, fd, 0);

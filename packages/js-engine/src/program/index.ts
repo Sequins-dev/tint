@@ -2757,6 +2757,7 @@ export function $tintCallUnit(${signature}):number {
  ${nodeEventLoop ? 'if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}' : "if(!drainAll()){notifyExit(fatalStatus);return fatalStatus;}"}
  if(realm.unsupported)return reportUnsupported();
  if(failed){notifyExit(fatalStatus);return fatalStatus;}
+ if(!drainBeforeExit()){if(realm.unsupported)return reportUnsupported();notifyExit(fatalStatus);return fatalStatus;}
  {const exitCode=${exitCodeExpr};notifyExit(exitCode);return exitCode;}
 `
         : `
@@ -2770,6 +2771,7 @@ export function $tintCallUnit(${signature}):number {
  ${nodeEventLoop ? 'if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}' : "if(!drainAll()){notifyExit(fatalStatus);return fatalStatus;}"}
  if(realm.unsupported)return reportUnsupported();
  if(failed){notifyExit(fatalStatus);return fatalStatus;}
+ if(!drainBeforeExit()){if(realm.unsupported)return reportUnsupported();notifyExit(fatalStatus);return fatalStatus;}
  const value=result.value;
  if(typeof value==="number"){notifyExit(value);return value;}
  const promise=viewObjectValue(value,object)?.internalRareSlots?.internalExoticSlots?.internalPromiseData;
@@ -2928,6 +2930,27 @@ ${adapters}${mixedAdapter}${entryWrapper}
   return ran;
  }
  ${eventSetup}
+ ${
+   processIndex < 0
+     ? "function drainBeforeExit():boolean{return true;}"
+     : `function drainBeforeExit():boolean{
+  while(!failed&&!realm.unsupported&&processListenerCount("beforeExit")>0){
+   const code=readProcessExitCode();
+   try{emitProcess1("beforeExit",code);}
+   catch(error){
+    if(failed)return false;
+    if(isFatalEngineAbort(error))throw error;
+    if(isUnsupportedExecutionAbort(error)||realm.unsupported)throw error;
+    if(!handleUncaught(error,"uncaughtException"))return false;
+   }
+   if(failed||realm.unsupported)return false;
+   const hasWork=${nodeEventLoop ? "events.loop.isAlive()||realm.agent.jobs.size>0" : "realm.agent.jobs.size>0"};
+   if(!hasWork)break;
+   if(!${nodeEventLoop ? 'runLoop("callback")' : "drainAll()"})return false;
+  }
+  return !failed;
+ }`
+ }
  ${nodeCryptoSetup}
  function create(index:number):ModuleRecord{
   switch(index){
