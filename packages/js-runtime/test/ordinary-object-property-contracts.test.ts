@@ -1390,3 +1390,93 @@ test("Option 3 ContractView preserves identity while enforcing declared-type pro
     isRealmTypeError,
   );
 });
+
+test("ContractView union narrowing allows narrowed member admission while rejecting incompatible index and nested field unions", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown): boolean =>
+    values.viewObjectValue(error, prototype)?.prototype ===
+    realm.prototypes.get("type");
+
+  // interface Point { x: number }
+  const pointSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "x", value: 0, required: true, readonly: false }],
+      },
+    ],
+  };
+  // Point | undefined
+  const optionalPointSchema: ObjectShapeContract = {
+    root: 3,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "x", value: 0, required: true, readonly: false }],
+      },
+      { kind: "undefined" },
+      { kind: "union", members: [1, 2] },
+    ],
+  };
+  // { [k: string]: number }
+  const stringIndexSchema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      { kind: "object", stringIndex: 0, readonlyIndex: false, fields: [] },
+    ],
+  };
+
+  const pt = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  operations.createDataProperty(pt, "x", 42, hooks);
+  const optView = projectPropertyContract(
+    pt,
+    optionalPointSchema,
+    realm,
+    false,
+  );
+  // Narrowed `Point | undefined` -> `Point` succeeds.
+  const narrowed = projectPropertyContract(optView, pointSchema, realm, false);
+  assert.equal(values.scriptStrictEqual(narrowed, pt), true);
+  // Interface provenance is still preserved: `Point | undefined` -> `{ [k: string]: number }` rejects.
+  assert.throws(
+    () => projectPropertyContract(optView, stringIndexSchema, realm, false),
+    isRealmTypeError,
+  );
+
+  // Nested union field `{ x: number | string }` -> `{ x: number }` must still reject.
+  const unionFieldSchema: ObjectShapeContract = {
+    root: 3,
+    types: [
+      { kind: "number" },
+      { kind: "string" },
+      { kind: "union", members: [0, 1] },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "x", value: 2, required: true, readonly: false }],
+      },
+    ],
+  };
+  const unionFieldView = projectPropertyContract(
+    pt,
+    unionFieldSchema,
+    realm,
+    false,
+  );
+  assert.throws(
+    () => projectPropertyContract(unionFieldView, pointSchema, realm, false),
+    isRealmTypeError,
+  );
+});

@@ -159,6 +159,8 @@ export interface ObjectShapeContract {
   unionPrimitiveOnly?: boolean | undefined;
   unionObjectMember?: ObjectShapeContract | undefined;
   cachedRealm?: ErrorRealm | undefined;
+  hasResultCheckedFields?: boolean | undefined;
+  assignableToCache?: Map<number, boolean> | undefined;
   cachedContract?:
     PropertyWriteContract<ScriptPropertyKey, unknown> | undefined;
   cachedInitContract?:
@@ -1273,12 +1275,50 @@ function attached(
   }
   return false;
 }
+function isOptionalFieldRuleAssignableTo(
+  sourceSchema: ObjectShapeContract,
+  sourceIndex: number,
+  targetSchema: ObjectShapeContract,
+  targetIndex: number,
+  depth: number,
+): boolean {
+  const sRule = sourceSchema.types[sourceIndex];
+  if (sRule === undefined) return false;
+  if (sRule.kind === "undefined") return true;
+  if (sRule.kind === "union") {
+    for (let i = 0; i < sRule.members.length; i++) {
+      const m = sRule.members[i];
+      if (
+        m === undefined ||
+        !isOptionalFieldRuleAssignableTo(
+          sourceSchema,
+          m,
+          targetSchema,
+          targetIndex,
+          depth + 1,
+        )
+      )
+        return false;
+    }
+    return true;
+  }
+  return isDeclaredRuleAssignableTo(
+    sourceSchema,
+    sourceIndex,
+    targetSchema,
+    targetIndex,
+    depth,
+    false,
+  );
+}
+
 function isDeclaredRuleAssignableTo(
   sourceSchema: ObjectShapeContract,
   sourceIndex: number,
   targetSchema: ObjectShapeContract,
   targetIndex: number,
   depth: number,
+  allowTopUnionNarrowing: boolean,
 ): boolean {
   if (depth > 16) return true;
   if (sourceSchema === targetSchema && sourceIndex === targetIndex) return true;
@@ -1289,6 +1329,28 @@ function isDeclaredRuleAssignableTo(
   if (sRule.kind === "never") return true;
   if (tRule.kind === "never") return false;
   if (sRule.kind === "union") {
+    if (allowTopUnionNarrowing) {
+      // A ContractView holds the source binding's declared union type, which
+      // TypeScript control-flow narrowing (e.g. `if (x !== undefined)`,
+      // `switch (op.kind)`) can narrow to a member before passing it on;
+      // runtime structural validation still verifies the actual value.
+      for (let i = 0; i < sRule.members.length; i++) {
+        const m = sRule.members[i];
+        if (
+          m !== undefined &&
+          isDeclaredRuleAssignableTo(
+            sourceSchema,
+            m,
+            targetSchema,
+            targetIndex,
+            depth + 1,
+            true,
+          )
+        )
+          return true;
+      }
+      return false;
+    }
     for (let i = 0; i < sRule.members.length; i++) {
       const m = sRule.members[i];
       if (
@@ -1299,6 +1361,7 @@ function isDeclaredRuleAssignableTo(
           targetSchema,
           targetIndex,
           depth + 1,
+          false,
         )
       )
         return false;
@@ -1316,13 +1379,14 @@ function isDeclaredRuleAssignableTo(
           targetSchema,
           m,
           depth + 1,
+          false,
         )
       )
         return true;
     }
     return false;
   }
-  if (sRule.kind === "unknown") return false;
+  if (sRule.kind === "unknown") return true;
   if (tRule.kind === "non-primitive") {
     return (
       sRule.kind === "object" ||
@@ -1336,6 +1400,16 @@ function isDeclaredRuleAssignableTo(
       sRule.kind === "non-primitive" ||
       sRule.kind === "array"
     );
+  }
+  if (
+    tRule.kind === "object" &&
+    tRule.stringIndex < 0 &&
+    (tRule.numberIndex === undefined || tRule.numberIndex < 0) &&
+    tRule.fields.length === 0 &&
+    tRule.callable !== true &&
+    tRule.constructible !== true
+  ) {
+    return sRule.kind !== "null" && sRule.kind !== "undefined";
   }
   if (sRule.kind === "literal") {
     if (tRule.kind === "literal") return sRule.value === tRule.value;
@@ -1353,6 +1427,13 @@ function isDeclaredRuleAssignableTo(
     return tRule.kind === sRule.kind;
   }
   if (sRule.kind === "object" && tRule.kind === "object") {
+    if (
+      sameSchema(
+        subSchema(sourceSchema, sourceIndex),
+        subSchema(targetSchema, targetIndex),
+      )
+    )
+      return true;
     if (tRule.stringIndex >= 0) {
       if (sRule.stringIndex >= 0) {
         if (
@@ -1362,6 +1443,7 @@ function isDeclaredRuleAssignableTo(
             targetSchema,
             tRule.stringIndex,
             depth + 1,
+            false,
           )
         )
           return false;
@@ -1376,6 +1458,7 @@ function isDeclaredRuleAssignableTo(
               targetSchema,
               tRule.stringIndex,
               depth + 1,
+              false,
             )
           )
             return false;
@@ -1396,6 +1479,7 @@ function isDeclaredRuleAssignableTo(
             targetSchema,
             tNumIdx,
             depth + 1,
+            false,
           )
         )
           return false;
@@ -1407,6 +1491,7 @@ function isDeclaredRuleAssignableTo(
             targetSchema,
             tNumIdx,
             depth + 1,
+            false,
           )
         )
           return false;
@@ -1429,6 +1514,7 @@ function isDeclaredRuleAssignableTo(
               targetSchema,
               tCallRes,
               depth + 1,
+              false,
             )
           )
             return false;
@@ -1443,16 +1529,23 @@ function isDeclaredRuleAssignableTo(
       const sf = fieldFor(sRule, tf.name);
       if (sf !== undefined) {
         if (tf.required && !sf.required) return false;
-        if (
-          !isDeclaredRuleAssignableTo(
-            sourceSchema,
-            sf.value,
-            targetSchema,
-            tf.value,
-            depth + 1,
-          )
-        )
-          return false;
+        const fieldOk = tf.required
+          ? isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sf.value,
+              targetSchema,
+              tf.value,
+              depth + 1,
+              false,
+            )
+          : isOptionalFieldRuleAssignableTo(
+              sourceSchema,
+              sf.value,
+              targetSchema,
+              tf.value,
+              depth + 1,
+            );
+        if (!fieldOk) return false;
       } else if (sRule.stringIndex >= 0) {
         if (
           !isDeclaredRuleAssignableTo(
@@ -1461,6 +1554,7 @@ function isDeclaredRuleAssignableTo(
             targetSchema,
             tf.value,
             depth + 1,
+            false,
           )
         )
           return false;
@@ -1483,7 +1577,36 @@ function isDeclaredRuleAssignableTo(
           targetSchema,
           tResIdx,
           depth + 1,
+          false,
         );
+      }
+    }
+    return true;
+  }
+  if (
+    sRule.kind === "function" &&
+    tRule.kind === "object" &&
+    tRule.stringIndex < 0 &&
+    (tRule.numberIndex === undefined || tRule.numberIndex < 0) &&
+    tRule.constructible !== true &&
+    tRule.fields.length === 0
+  ) {
+    if (tRule.callable === true) {
+      const tCallRes = tRule.callResult;
+      if (tCallRes !== undefined && tCallRes >= 0) {
+        const tRes = targetSchema.types[tCallRes];
+        if (tRes !== undefined && tRes.kind !== "unknown") {
+          const sResIdx = sRule.result;
+          if (sResIdx === undefined || sResIdx < 0) return false;
+          return isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sResIdx,
+            targetSchema,
+            tCallRes,
+            depth + 1,
+            false,
+          );
+        }
       }
     }
     return true;
@@ -1505,39 +1628,114 @@ function isDeclaredRuleAssignableTo(
           targetSchema,
           tResIdx,
           depth + 1,
+          false,
         );
       }
     }
     return true;
   }
-  if (sRule.kind === "array-elements" && tRule.kind === "array-elements") {
-    return isDeclaredRuleAssignableTo(
-      sourceSchema,
-      sRule.element,
-      targetSchema,
-      tRule.element,
-      depth + 1,
-    );
-  }
-  if (sRule.kind === "tuple" && tRule.kind === "tuple") {
-    if (sRule.elements.length !== tRule.elements.length) return false;
-    for (let i = 0; i < sRule.elements.length; i++) {
-      const se = sRule.elements[i];
-      const te = tRule.elements[i];
+  if (sRule.kind === "array-elements") {
+    if (tRule.kind === "array") return true;
+    if (tRule.kind === "array-elements") {
+      return isDeclaredRuleAssignableTo(
+        sourceSchema,
+        sRule.element,
+        targetSchema,
+        tRule.element,
+        depth + 1,
+        false,
+      );
+    }
+    if (
+      tRule.kind === "object" &&
+      tRule.stringIndex < 0 &&
+      tRule.callable !== true &&
+      tRule.constructible !== true
+    ) {
+      const tNumIdx = tRule.numberIndex;
       if (
-        se === undefined ||
-        te === undefined ||
+        tNumIdx !== undefined &&
+        tNumIdx >= 0 &&
         !isDeclaredRuleAssignableTo(
           sourceSchema,
-          se,
+          sRule.element,
           targetSchema,
-          te,
+          tNumIdx,
           depth + 1,
+          false,
         )
       )
         return false;
+      for (let i = 0; i < tRule.fields.length; i++) {
+        const tf = tRule.fields[i];
+        if (tf === undefined || !tf.required) continue;
+        if (tf.name === "length") {
+          const tLen = targetSchema.types[tf.value];
+          if (
+            tLen === undefined ||
+            (tLen.kind !== "number" && tLen.kind !== "unknown")
+          )
+            return false;
+        } else if (scriptPropertyKeyOrder(tf.name) >= 0) {
+          if (
+            !isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sRule.element,
+              targetSchema,
+              tf.value,
+              depth + 1,
+              false,
+            )
+          )
+            return false;
+        } else {
+          return false;
+        }
+      }
+      return true;
     }
-    return true;
+  }
+  if (sRule.kind === "tuple") {
+    if (tRule.kind === "array") return true;
+    if (tRule.kind === "array-elements") {
+      for (let i = 0; i < sRule.elements.length; i++) {
+        const se = sRule.elements[i];
+        if (
+          se === undefined ||
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            se,
+            targetSchema,
+            tRule.element,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      }
+      return true;
+    }
+    if (tRule.kind === "tuple") {
+      if (sRule.elements.length !== tRule.elements.length) return false;
+      for (let i = 0; i < sRule.elements.length; i++) {
+        const se = sRule.elements[i];
+        const te = tRule.elements[i];
+        if (
+          se === undefined ||
+          te === undefined ||
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            se,
+            targetSchema,
+            te,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      }
+      return true;
+    }
   }
   if (sRule.kind === "map" && tRule.kind === "map") {
     return (
@@ -1547,6 +1745,7 @@ function isDeclaredRuleAssignableTo(
         targetSchema,
         tRule.key,
         depth + 1,
+        false,
       ) &&
       isDeclaredRuleAssignableTo(
         sourceSchema,
@@ -1554,6 +1753,7 @@ function isDeclaredRuleAssignableTo(
         targetSchema,
         tRule.value,
         depth + 1,
+        false,
       )
     );
   }
@@ -1564,6 +1764,7 @@ function isDeclaredRuleAssignableTo(
       targetSchema,
       tRule.element,
       depth + 1,
+      false,
     );
   }
   if (sRule.kind === "builtin-instance" && tRule.kind === "builtin-instance")
@@ -1577,13 +1778,26 @@ function isDeclaredSchemaAssignableTo(
   targetSchema: ObjectShapeContract,
 ): boolean {
   if (sameSchema(sourceSchema, targetSchema)) return true;
-  return isDeclaredRuleAssignableTo(
+  const targetId = targetSchema.canonicalId ?? ensureSchemaId(targetSchema);
+  let cache = sourceSchema.assignableToCache;
+  if (cache !== undefined) {
+    const cached = cache.get(targetId);
+    if (cached !== undefined) return cached;
+  }
+  const result = isDeclaredRuleAssignableTo(
     sourceSchema,
     sourceSchema.root,
     targetSchema,
     targetSchema.root,
     0,
+    true,
   );
+  if (cache === undefined) {
+    cache = new Map<number, boolean>();
+    sourceSchema.assignableToCache = cache;
+  }
+  cache.set(targetId, result);
+  return result;
 }
 
 function validatePrimitiveAgainstObjectRule(
@@ -3719,6 +3933,30 @@ function contractViewHasProperty(
   return hasProperty<ScriptPropertyKey, unknown>(data.target, key);
 }
 
+function schemaHasResultCheckedFields(schema: ObjectShapeContract): boolean {
+  const cached = schema.hasResultCheckedFields;
+  if (cached !== undefined) return cached;
+  let found = false;
+  const rule = schema.types[schema.root];
+  if (rule?.kind === "object") {
+    for (let i = 0; i < rule.fields.length; i++) {
+      const field = rule.fields[i];
+      if (field === undefined) continue;
+      const fieldRule = schema.types[field.value];
+      if (
+        fieldRule?.kind === "function" &&
+        fieldRule.result !== undefined &&
+        fieldRule.result >= 0
+      ) {
+        found = true;
+        break;
+      }
+    }
+  }
+  schema.hasResultCheckedFields = found;
+  return found;
+}
+
 function contractViewGet(
   view: ObjectRecord,
   key: ScriptPropertyKey,
@@ -3734,6 +3972,7 @@ function contractViewGet(
     targetReceiver,
     hooks,
   );
+  if (data.schema.hasResultCheckedFields !== true) return value;
   const realm = data.schema.cachedRealm;
   if (typeof key === "string" && realm !== undefined) {
     const rule = data.schema.types[data.schema.root];
@@ -3861,6 +4100,8 @@ function createContractView(
 ): ObjectRecord {
   const target = unwrapContractView<ScriptPropertyKey, unknown>(rawObject);
   if (schema.cachedRealm === undefined) schema.cachedRealm = realm;
+  if (schema.hasResultCheckedFields === undefined)
+    schemaHasResultCheckedFields(schema);
   const root = schema.types[schema.root];
   let resultRuleIdx = -1;
   if (
