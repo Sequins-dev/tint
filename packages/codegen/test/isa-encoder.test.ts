@@ -319,6 +319,19 @@ test("breakpoint traps have explicit bounded immediates", () => {
   rejected({ op: "brk", immediate: 65536 }, "INVALID_IMMEDIATE");
 });
 
+test("supervisor calls have explicit bounded immediates", () => {
+  assert.deepEqual(encode({ op: "svc", immediate: 0 }), {
+    ok: true,
+    value: 0xd4000001,
+  });
+  assert.deepEqual(encode({ op: "svc", immediate: 65535 }), {
+    ok: true,
+    value: 0xd41fffe1,
+  });
+  rejected({ op: "svc", immediate: -1 }, "INVALID_IMMEDIATE");
+  rejected({ op: "svc", immediate: 65536 }, "INVALID_IMMEDIATE");
+});
+
 test("halfword loads and stores use scaled unsigned offsets", () => {
   assert.deepEqual(encode({ op: "ldrh", rt: 0, rn: 1, offset: 0 }), {
     ok: true,

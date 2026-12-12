@@ -66,6 +66,7 @@ export type Instruction =
       readonly rn: BaseRegister;
     }
   | { readonly op: "brk"; readonly immediate: number }
+  | { readonly op: "svc"; readonly immediate: number }
   | {
       readonly op: "ccmp-imm";
       readonly width: RegisterWidth;
@@ -1218,6 +1219,9 @@ export function encode(instruction: Instruction): EncodingResult<number> {
     case "brk":
       if (!integer(i.immediate, 0, 65535)) return fail("INVALID_IMMEDIATE");
       return word(0xd4200000 + i.immediate * 32);
+    case "svc":
+      if (!integer(i.immediate, 0, 65535)) return fail("INVALID_IMMEDIATE");
+      return word(0xd4000001 + i.immediate * 32);
     case "ldrb":
     case "strb":
     case "ldrh":

@@ -928,11 +928,59 @@ function emitHostCallRuntime(
       fail("UNSUPPORTED", "target has no thread lifecycle ABI");
     rawStore("zr", resultOffset);
     if (operation === "thread-start") {
-      address(0, resultOffset);
-      imm(1, 0);
-      integer(0, 2, true);
-      integer(1, 3, true);
-      foreign(threads.createSymbol);
+      if (host().os === "linux") {
+        // Block asynchronous catchable signals (1..31 except synchronous faults
+        // SIGILL/SIGTRAP/SIGABRT/SIGBUS/SIGFPE/SIGKILL/SIGSEGV/SIGSTOP/SIGSYS
+        // and glibc NPTL RT signals) around pthread_create so background threads
+        // (GC workers, blocking pool, worker_threads) inherit them blocked and
+        // process-directed signals are delivered to the main thread / signalfd.
+        integer(0, 10, true);
+        integer(1, 11, true);
+        imm(9, 0x3ffbfa07);
+        rawStore(9, resultOffset + 8);
+        rawStore("zr", resultOffset + 16);
+        imm(8, 135); // SYS_rt_sigprocmask (linux-aarch64)
+        imm(0, 0); // SIG_BLOCK
+        address(1, resultOffset + 8);
+        address(2, resultOffset + 16);
+        imm(3, 8);
+        emit({ op: "svc", immediate: 0 });
+        address(0, resultOffset);
+        imm(1, 0);
+        emit({
+          op: "add-imm",
+          width: 64,
+          rd: 2,
+          rn: 10,
+          immediate: 0,
+          shift: 0,
+          setFlags: false,
+        });
+        emit({
+          op: "add-imm",
+          width: 64,
+          rd: 3,
+          rn: 11,
+          immediate: 0,
+          shift: 0,
+          setFlags: false,
+        });
+        foreign(threads.createSymbol);
+        rawStore(0, resultOffset + 24);
+        imm(8, 135); // SYS_rt_sigprocmask (linux-aarch64)
+        imm(0, 2); // SIG_SETMASK
+        address(1, resultOffset + 16);
+        imm(2, 0);
+        imm(3, 8);
+        emit({ op: "svc", immediate: 0 });
+        rawLoad(0, resultOffset + 24);
+      } else {
+        address(0, resultOffset);
+        imm(1, 0);
+        integer(0, 2, true);
+        integer(1, 3, true);
+        foreign(threads.createSymbol);
+      }
     } else {
       integer(0, 0, true);
       address(1, resultOffset);

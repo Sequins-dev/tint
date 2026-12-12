@@ -14,7 +14,13 @@
 // reference semantics.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
@@ -24,6 +30,10 @@ import { parseFixtureModule } from "./native-suite-runner.ts";
 import { nativeArtifact, runNativeBatch } from "./native-target-runner.ts";
 
 const nodeProcessModule = "packages/native-runtime/src/node/process.ts";
+const nodeProcessStdioModule =
+  "packages/native-runtime/src/node/process-stdio.ts";
+const nodeChildProcessModule =
+  "packages/native-runtime/src/node/child-process.ts";
 
 function runBinaryCases(
   binary: string,
@@ -1034,4 +1044,369 @@ export function run(): number {
         /TypeError: Cannot assign string to 'x' \(number\) of contracted object[\s\S]*Node\.js v26\.13\.1/,
     },
   ]);
+});
+
+test("node:process full surface parity (env, exit/beforeExit, exitCode validation, signals, hrtime, memoryUsage, cpuUsage, resourceUsage, chdir, umask, kill, metadata)", () => {
+  const target = nativeFixtureTarget();
+  const nodeOsModule =
+    target.os === "darwin"
+      ? "packages/native-runtime/src/node/os-darwin.ts"
+      : "packages/native-runtime/src/node/os-linux.ts";
+  const paritySource = `import process from "node:process";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
+
+const mode = process.argv[1] ?? "";
+
+if (mode === "env") {
+  const env: any = process.env;
+  env.TINT_NUM = 42;
+  env.TINT_BOOL = true;
+  env.TINT_UNDEF = undefined;
+  let symErr = "";
+  try {
+    env.TINT_SYM = Symbol("x");
+  } catch (e: any) {
+    symErr = e.name;
+  }
+  const hasBefore = "TINT_NUM" in env && Object.hasOwn(env, "TINT_NUM");
+  const keys = Object.keys(env);
+  const hasKeys = keys.includes("PATH") && keys.includes("TINT_NUM");
+  delete env.TINT_NUM;
+  const hasAfter = "TINT_NUM" in env;
+
+  const savedTmp = env.TMPDIR;
+  const savedHome = env.HOME;
+  env.TMPDIR = "/tmp/tint-env-tmp";
+  env.HOME = "/tmp/tint-env-home";
+  const tmpMatches = os.tmpdir() === "/tmp/tint-env-tmp";
+  const homeMatches = os.homedir() === "/tmp/tint-env-home";
+  if (savedTmp === undefined) delete env.TMPDIR;
+  else env.TMPDIR = savedTmp;
+  if (savedHome === undefined) delete env.HOME;
+  else env.HOME = savedHome;
+
+  env.TINT_CHILD_PROP = "from-parent-42";
+  const child = spawnSync("/bin/sh", ["-c", "printf %s \\"$TINT_CHILD_PROP\\""], {
+    encoding: "utf8",
+  });
+  delete env.TINT_CHILD_PROP;
+  delete env.TINT_BOOL;
+  delete env.TINT_UNDEF;
+
+  const ok =
+    typeof env.TINT_NUM === "undefined" &&
+    symErr === "TypeError" &&
+    hasBefore &&
+    hasKeys &&
+    !hasAfter &&
+    tmpMatches &&
+    homeMatches &&
+    child.status === 0 &&
+    child.stdout === "from-parent-42";
+  console.log("env-ok:" + String(ok));
+  process.exitCode = ok ? 42 : 1;
+} else if (mode === "exit-code-validation") {
+  const p: any = process;
+  const results: string[] = [];
+  p.exitCode = "3";
+  results.push("str3:" + String(p.exitCode));
+  p.exitCode = "-5";
+  results.push("str-5:" + String(p.exitCode));
+  p.exitCode = null;
+  results.push("null:" + String(p.exitCode));
+  for (const [label, val] of [
+    ["1.5", 1.5],
+    ["NaN", NaN],
+    ["empty", ""],
+    ["abc", "abc"],
+    ["obj", {}],
+  ] as const) {
+    try {
+      p.exitCode = val;
+      results.push(label + ":NO_THROW");
+    } catch (e: any) {
+      results.push(label + ":" + e.name + ":" + e.code);
+    }
+  }
+  console.log(results.join("|"));
+  p.exitCode = "42";
+} else if (mode === "before-exit-revive") {
+  let count = 0;
+  process.on("beforeExit", (code: unknown) => {
+    count++;
+    console.log("beforeExit:" + count + ":" + String(code));
+    if (count === 1) {
+      setTimeout(() => {
+        console.log("revived");
+        process.exitCode = 42;
+      }, 5);
+    }
+  });
+  process.on("exit", (code: unknown) => {
+    console.log("exit:" + String(code));
+  });
+} else if (mode === "explicit-exit") {
+  process.on("beforeExit", () => {
+    console.log("beforeExit-should-not-run");
+  });
+  process.on("exit", (code: unknown) => {
+    console.log("exit:" + String(code));
+  });
+  setTimeout(() => {
+    console.log("timer-should-not-run");
+  }, 50);
+  process.exit(7);
+} else if (mode === "signals") {
+  let killErr = "";
+  let stopErr = "";
+  let unknownSigErr = "";
+  try {
+    process.on("SIGKILL", () => {});
+  } catch (e: any) {
+    killErr = e.code ?? "";
+  }
+  try {
+    process.on("SIGSTOP", () => {});
+  } catch (e: any) {
+    stopErr = e.code ?? "";
+  }
+  try {
+    process.kill(process.pid, "NO_SUCH_SIGNAL");
+  } catch (e: any) {
+    unknownSigErr = e.code ?? "";
+  }
+  const alive = process.kill(process.pid, 0);
+  process.once("SIGUSR1", (sigName: unknown, sigNum: unknown) => {
+    console.log(
+      "sig:" +
+        String(sigName) +
+        ":" +
+        String(typeof sigNum === "number" && sigNum > 0) +
+        ":" +
+        killErr +
+        ":" +
+        stopErr +
+        ":" +
+        unknownSigErr +
+        ":" +
+        String(alive),
+    );
+    process.exitCode = 42;
+  });
+  setTimeout(() => {
+    process.kill(process.pid, "SIGUSR1");
+  }, 5);
+} else if (mode === "metrics-and-metadata") {
+  const hr0 = process.hrtime();
+  const bi0 = process.hrtime.bigint();
+  const cpu0 = process.cpuUsage();
+  let spin = 0;
+  for (let i = 0; i < 20000; i++) spin += i;
+  const hrDiff = process.hrtime(hr0);
+  const bi1 = process.hrtime.bigint();
+  const cpuDiff = process.cpuUsage(cpu0);
+  const mem = process.memoryUsage();
+  const rssDirect = process.memoryUsage.rss();
+  const ru = process.resourceUsage();
+
+  const origCwd = process.cwd();
+  process.chdir("/tmp");
+  const afterChdir = process.cwd();
+  process.chdir(origCwd);
+  let chdirErr = "";
+  try {
+    process.chdir("/nonexistent-tint-dir-xyz");
+  } catch (e: any) {
+    chdirErr = e.code + "|" + e.syscall + "|" + e.message;
+  }
+
+  const oldMask = process.umask(0o027);
+  const newMask = process.umask();
+  process.umask(oldMask);
+
+  let warningInfo = "";
+  process.on("warning", (w: any) => {
+    warningInfo = w.name + ":" + w.code + ":" + w.message;
+  });
+  process.emitWarning("test-warn", "CustomWarning", "WARN001");
+
+  const memKeys = Object.keys(mem).join(",");
+  const ok =
+    spin > 0 &&
+    process.version === "v26.13.1" &&
+    process.versions.node === "26.13.1" &&
+    process.release.name === "node" &&
+    typeof process.execPath === "string" &&
+    process.execPath.length > 0 &&
+    Array.isArray(process.execArgv) &&
+    process.execArgv.length === 0 &&
+    typeof process.title === "string" &&
+    typeof process.ppid === "number" &&
+    process.ppid > 0 &&
+    process.uptime() >= 0 &&
+    hr0.length === 2 &&
+    hrDiff.length === 2 &&
+    hrDiff[0] >= 0 &&
+    hrDiff[1] >= 0 &&
+    typeof bi0 === "bigint" &&
+    bi1 >= bi0 &&
+    memKeys === "rss,heapTotal,heapUsed,external,arrayBuffers" &&
+    mem.rss > 0 &&
+    rssDirect > 0 &&
+    cpuDiff.user >= 0 &&
+    cpuDiff.system >= 0 &&
+    typeof ru.userCPUTime === "number" &&
+    typeof ru.maxRSS === "number" &&
+    typeof ru.involuntaryContextSwitches === "number" &&
+    process.getuid() >= 0 &&
+    process.geteuid() >= 0 &&
+    process.getgid() >= 0 &&
+    process.getegid() >= 0 &&
+    Array.isArray(process.getgroups()) &&
+    afterChdir.endsWith("/tmp") &&
+    process.cwd() === origCwd &&
+    chdirErr ===
+      "ENOENT|chdir|ENOENT: no such file or directory, chdir '" +
+        origCwd +
+        "' -> '/nonexistent-tint-dir-xyz'" &&
+    newMask === 0o027;
+
+  process.nextTick(() => {
+    console.log("meta-ok:" + String(ok) + "|warn:" + warningInfo);
+    process.exitCode = ok && warningInfo === "CustomWarning:WARN001:test-warn" ? 42 : 1;
+  });
+} else {
+  process.exitCode = 99;
+}
+`;
+  const binary = sharedFixtureImage(
+    "node-process-surface-parity",
+    [paritySource, target.name],
+    () =>
+      prepareHostedFixture(
+        paritySource,
+        "node-process-surface-parity",
+        [
+          ["node:process", nodeProcessStdioModule],
+          ["node:os", nodeOsModule],
+          ["node:child_process", nodeChildProcessModule],
+        ],
+        [],
+        [],
+        [],
+        {
+          nodeEventLoop: true,
+          managedBytes: 64 * 1024 * 1024,
+          allocationCapacity: 524288,
+        },
+      ),
+  );
+  if (
+    process.env.TINT_BUILD_ONLY === "1" ||
+    process.env.TINT_BUILD_ONLY === "defer-admission"
+  )
+    return;
+  runBinaryCases(binary, [
+    {
+      args: ["env"],
+      expectedStatus: 42,
+      expectedStdout: "env-ok:true\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["exit-code-validation"],
+      expectedStatus: 42,
+      expectedStdout:
+        "str3:3|str-5:-5|null:undefined|1.5:RangeError:ERR_OUT_OF_RANGE|NaN:RangeError:ERR_OUT_OF_RANGE|empty:TypeError:ERR_INVALID_ARG_TYPE|abc:TypeError:ERR_INVALID_ARG_TYPE|obj:TypeError:ERR_INVALID_ARG_TYPE\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["before-exit-revive"],
+      expectedStatus: 42,
+      expectedStdout: "beforeExit:1:0\nrevived\nbeforeExit:2:42\nexit:42\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["explicit-exit"],
+      expectedStatus: 7,
+      expectedStdout: "exit:7\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["signals"],
+      expectedStatus: 42,
+      expectedStdout:
+        "sig:SIGUSR1:true:EINVAL:EINVAL:ERR_UNKNOWN_SIGNAL:true\n",
+      expectedStderr: "",
+    },
+    {
+      args: ["metrics-and-metadata"],
+      expectedStatus: 42,
+      expectedStdout: "meta-ok:true|warn:CustomWarning:WARN001:test-warn\n",
+      expectedStderr: "",
+    },
+  ]);
+
+  // Cross-check the same semantics against Node 26 (when installed) or the host Node.
+  const node26Path = "/opt/homebrew/opt/node@26/bin/node";
+  const referenceNode = existsSync(node26Path) ? node26Path : process.execPath;
+  const refChecks: readonly {
+    readonly code: string;
+    readonly expectedStatus: number;
+    readonly expectedStdout: string;
+  }[] = [
+    {
+      code: `
+        const p = process;
+        const out = [];
+        p.exitCode = "3"; out.push("str3:" + p.exitCode);
+        p.exitCode = "-5"; out.push("str-5:" + p.exitCode);
+        p.exitCode = null; out.push("null:" + p.exitCode);
+        for (const [label, val] of [["1.5", 1.5], ["NaN", NaN], ["empty", ""], ["abc", "abc"], ["obj", {}]]) {
+          try { p.exitCode = val; out.push(label + ":NO_THROW"); }
+          catch (e) { out.push(label + ":" + e.name + ":" + e.code); }
+        }
+        console.log(out.join("|"));
+        p.exitCode = "42";
+      `,
+      expectedStatus: 42,
+      expectedStdout:
+        "str3:3|str-5:-5|null:undefined|1.5:RangeError:ERR_OUT_OF_RANGE|NaN:RangeError:ERR_OUT_OF_RANGE|empty:TypeError:ERR_INVALID_ARG_TYPE|abc:TypeError:ERR_INVALID_ARG_TYPE|obj:TypeError:ERR_INVALID_ARG_TYPE\n",
+    },
+    {
+      code: `
+        let count = 0;
+        process.on("beforeExit", (code) => {
+          count++;
+          console.log("beforeExit:" + count + ":" + code);
+          if (count === 1) setTimeout(() => { console.log("revived"); process.exitCode = 42; }, 5);
+        });
+        process.on("exit", (code) => console.log("exit:" + code));
+      `,
+      expectedStatus: 42,
+      expectedStdout: "beforeExit:1:0\nrevived\nbeforeExit:2:42\nexit:42\n",
+    },
+    {
+      code: `
+        process.on("beforeExit", () => console.log("beforeExit-should-not-run"));
+        process.on("exit", (code) => console.log("exit:" + code));
+        setTimeout(() => console.log("timer-should-not-run"), 50);
+        process.exit(7);
+      `,
+      expectedStatus: 7,
+      expectedStdout: "exit:7\n",
+    },
+  ];
+  for (const check of refChecks) {
+    const res = spawnSync(
+      referenceNode,
+      ["--input-type=module", "-e", check.code],
+      {
+        encoding: "utf8",
+      },
+    );
+    assert.equal(res.status, check.expectedStatus, res.stderr);
+    assert.equal(res.stdout, check.expectedStdout, res.stderr);
+  }
 });
