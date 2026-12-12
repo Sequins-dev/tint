@@ -375,6 +375,90 @@ export async function run(): Promise<number> {
     if (lines[0] !== "Error: later" || stack.startsWith("later.js:") || !/at boom \\(later\\.js:2:\\d+\\)/.test(stack)) return 97;
   }
 
+  // Option validation: timeout, breakOnSigint, microtaskMode, codeGeneration, contextCodeGeneration, name.
+  const expectErrCode = (thunk: () => unknown, code: string, ctor?: new (...a: unknown[]) => Error): boolean => {
+    try {
+      thunk();
+      return false;
+    } catch (error) {
+      const err = error as Error & { code?: string };
+      if (err.code !== code) return false;
+      if (ctor !== undefined && !(err instanceof ctor)) return false;
+      return true;
+    }
+  };
+  if (!expectErrCode(() => runInThisContext("1", { timeout: "x" as unknown as number }), "ERR_INVALID_ARG_TYPE", TypeError)) return 98;
+  if (!expectErrCode(() => runInThisContext("1", { timeout: 0 }), "ERR_OUT_OF_RANGE", RangeError)) return 99;
+  if (!expectErrCode(() => runInThisContext("1", { timeout: -1 }), "ERR_OUT_OF_RANGE", RangeError)) return 100;
+  if (!expectErrCode(() => runInThisContext("1", { timeout: 1.5 }), "ERR_OUT_OF_RANGE", RangeError)) return 101;
+  if (!expectErrCode(() => runInThisContext("1", { timeout: 4294967296 }), "ERR_OUT_OF_RANGE", RangeError)) return 102;
+  if (!expectErrCode(() => runInThisContext("1", { breakOnSigint: "x" as unknown as boolean }), "ERR_INVALID_ARG_TYPE", TypeError)) return 103;
+  if (!expectErrCode(() => createContext({}, { microtaskMode: "bogus" as unknown as "afterEvaluate" }), "ERR_INVALID_ARG_VALUE", TypeError)) return 104;
+  if (!expectErrCode(() => runInNewContext("1", {}, { microtaskMode: "bogus" as unknown as "afterEvaluate" }), "ERR_INVALID_ARG_VALUE", TypeError)) return 105;
+  if (!expectErrCode(() => createContext({}, { codeGeneration: "no" as unknown as { strings: boolean } }), "ERR_INVALID_ARG_TYPE", TypeError)) return 106;
+  if (!expectErrCode(() => createContext({}, { codeGeneration: { strings: "no" as unknown as boolean } }), "ERR_INVALID_ARG_TYPE", TypeError)) return 107;
+  if (!expectErrCode(() => createContext({}, { codeGeneration: { wasm: "no" as unknown as boolean } }), "ERR_INVALID_ARG_TYPE", TypeError)) return 108;
+  if (!expectErrCode(() => runInNewContext("1", {}, { contextCodeGeneration: { strings: "no" as unknown as boolean } }), "ERR_INVALID_ARG_TYPE", TypeError)) return 109;
+  if (!expectErrCode(() => createContext({}, { name: 1 as unknown as string }), "ERR_INVALID_ARG_TYPE", TypeError)) return 110;
+
+  // codeGeneration / contextCodeGeneration: { strings: false }
+  const noEvalCtx = createContext({ outerEvalError: EvalError }, { codeGeneration: { strings: false } });
+  const noEvalStatus = runInContext(
+    "(() => {" +
+      "const checks = [() => eval('1+1'), () => (0, eval)('1+1'), () => eval(123), () => new Function('return 1')];" +
+      "for (let i = 0; i < checks.length; i++) {" +
+      "  try { checks[i](); return 111; } catch (err) {" +
+      "    if (!(err instanceof EvalError) || err instanceof outerEvalError || err.message !== 'Code generation from strings disallowed for this context') return 112;" +
+      "  }" +
+      "}" +
+      "return 0;" +
+      "})()",
+    noEvalCtx,
+  );
+  if (noEvalStatus !== 0) return noEvalStatus;
+  try {
+    runInNewContext("eval('2+2')", {}, { contextCodeGeneration: { strings: false } });
+    return 113;
+  } catch (error) {
+    const err = error as Error;
+    if (err.name !== "EvalError" || err.message !== "Code generation from strings disallowed for this context") return 114;
+  }
+
+  // microtaskMode: 'afterEvaluate' drains private microtask queue synchronously after evaluation
+  const mtLog: number[] = [];
+  const mtCtx = createContext({ log: mtLog }, { microtaskMode: "afterEvaluate" });
+  runInContext("Promise.resolve().then(() => log.push(1)); log.push(0);", mtCtx);
+  if (mtLog.join(",") !== "0,1") return 115;
+
+  // timeout enforcement: busy loop, infinite loop (non-catchable, skips finally), Script#runInContext, afterEvaluate microtask loop, and nested deadlines
+  const expectTimeout = (thunk: () => unknown, ms: number): boolean => {
+    try {
+      thunk();
+      return false;
+    } catch (error) {
+      const err = error as Error & { code?: string };
+      return err.name === "Error" && err.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" && err.message === "Script execution timed out after " + String(ms) + "ms";
+    }
+  };
+  const finallyBox = { ran: false };
+  const timeoutCtx = createContext({ D: Date, box: finallyBox });
+  if (!expectTimeout(() => runInContext("const s = D.now(); while (D.now() - s < 300) {} 'done'", timeoutCtx, { timeout: 50 }), 50)) return 116;
+  if (!expectTimeout(() => runInContext("try { while (true) {} } catch { box.ran = true; } finally { box.ran = true; }", timeoutCtx, { timeout: 50 }), 50)) return 117;
+  if (finallyBox.ran !== false) return 118;
+  const loopScript = new Script("while (true) {}");
+  if (!expectTimeout(() => loopScript.runInContext(timeoutCtx, { timeout: 50 }), 50)) return 119;
+  if (!expectTimeout(() => runInContext("function loop() { Promise.resolve().then(loop); } loop();", mtCtx, { timeout: 50 }), 50)) return 120;
+
+  // Nested timeouts: inner shorter than outer (inner throws catchable error to outer), and outer shorter than inner (outer unwinds both)
+  const nestedCtx = createContext({ loopScript, targetCtx: timeoutCtx, innerMs: 50, innerErr: "", caughtOuter: "" });
+  const nestedScript = new Script("try { loopScript.runInContext(targetCtx, { timeout: innerMs }); } catch (e) { innerErr = e.code + ':' + e.message; caughtOuter = e.code; }");
+  nestedScript.runInContext(nestedCtx, { timeout: 2000 });
+  if (nestedCtx.innerErr !== "ERR_SCRIPT_EXECUTION_TIMEOUT:Script execution timed out after 50ms") return 121;
+  nestedCtx.innerMs = 5000;
+  nestedCtx.caughtOuter = "";
+  if (!expectTimeout(() => nestedScript.runInContext(nestedCtx, { timeout: 50 }), 50)) return 122;
+  if (nestedCtx.caughtOuter !== "") return 123;
+
   return 42;
 }
 `;
@@ -415,5 +499,5 @@ test("VM contexts and compilation use the native program realm", () => {
       },
     ),
   );
-  verifyHostedFixtureImage(image, "m2p2-node-vm");
+  verifyHostedFixtureImage(image, "m2p2-node-vm", false, 120_000);
 });

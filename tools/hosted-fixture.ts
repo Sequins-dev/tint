@@ -1873,6 +1873,7 @@ export function verifyHostedFixtureImage(
   path: string,
   name: string,
   _nodeWorkerLibrary = false,
+  timeoutMs?: number,
 ): string {
   const mode = process.env.TINT_BUILD_ONLY;
   if (mode === "defer-admission" || mode === "1") return path;
@@ -1882,7 +1883,9 @@ export function verifyHostedFixtureImage(
       path,
       path + ".manifest.json",
     );
-    const results = runNativeBatch([{ artifact }, { artifact }]);
+    const invocation =
+      timeoutMs === undefined ? { artifact } : { artifact, timeoutMs };
+    const results = runNativeBatch([invocation, invocation]);
     writeFileSync(path + ".run.json", JSON.stringify(results, null, 2) + "\n");
     for (const result of results) {
       if (result.kind === "execution-unavailable")

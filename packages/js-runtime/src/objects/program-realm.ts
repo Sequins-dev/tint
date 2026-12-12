@@ -81,10 +81,13 @@ export function programRealmCore(
   return initialized;
 }
 
-/** New intrinsics in the same agent and symbol registry as the parent. */
+/** New intrinsics in the same symbol registry as the parent. When
+ * `separateAgent` is true, creates a private ScriptAgent (and job queue, for
+ * Node vm `microtaskMode: 'afterEvaluate'`) inheriting host capabilities. */
 export function createProgramRealmCore(
   parent: ErrorRealm | undefined,
   canSuspend: boolean = false,
+  separateAgent: boolean = false,
 ): ProgramRealmCore {
   const prototype = createObject<ScriptPropertyKey, unknown>(undefined);
   const object = createObject<ScriptPropertyKey, unknown>(prototype);
@@ -97,11 +100,22 @@ export function createProgramRealmCore(
       return result.value;
     },
   };
+  let agent =
+    parent === undefined || separateAgent
+      ? createScriptAgent(
+          parent === undefined ? canSuspend : parent.agent.canSuspend,
+        )
+      : parent.agent;
+  if (parent !== undefined && separateAgent) {
+    agent.atomicsCapabilities = parent.agent.atomicsCapabilities;
+    agent.weakStorage = parent.agent.weakStorage;
+    agent.stackGuard = parent.agent.stackGuard;
+  }
   const realm = createErrorRealm(
     prototype,
     hooks,
     parent?.symbolRegistry ?? createSymbolRegistry(),
-    parent?.agent ?? createScriptAgent(canSuspend),
+    agent,
   );
   if (parent !== undefined) {
     realm.sharedBlockService = parent.sharedBlockService;

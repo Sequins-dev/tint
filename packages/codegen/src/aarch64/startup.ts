@@ -415,7 +415,9 @@ export function planHostedEntry(request: HostRequest): HostPlanning {
       staticStackMaps.length +
       (request.diagnostics === undefined ? 0 : 1) +
       (request.stackMapCapacity ?? 16384),
-    stackMapRegistry = align(cursor + (request.workerSafepoints ? 8 : 0), 16);
+    // Always reserve the stop-pointer word at stackMapRegistry - 8 so both
+    // worker threads and main-isolate vm timeouts can arm stop polls safely.
+    stackMapRegistry = align(cursor + 8, 16);
   if (!uint(stackMapCapacity) || stackMapCapacity > 1048576)
     return { ok: false, error: "invalid stack map capacity" };
   cursor =

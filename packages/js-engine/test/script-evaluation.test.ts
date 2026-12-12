@@ -1535,3 +1535,206 @@ test("createPreparedScriptRunner attaches per-execution ScriptOrigin without bre
     originB,
   );
 });
+
+test("prepared script runner restores agent state and rethrows host interrupts", () => {
+  const f = fixture();
+  const sentinel = Symbol("vm-interrupt");
+  let interrupted = false;
+  let cleared = false;
+  const host: ScriptEvaluationHost = {
+    ...f.host,
+    invoke: (address, frame) => {
+      assert.equal(address, 4096);
+      // Simulate entering a script context and source call before being interrupted.
+      f.realm.agent.activeContext = {
+        realm: f.realm,
+        scriptOrModule: frame.$argument1,
+      };
+      f.realm.agent.executionContextDepth += 1;
+      interrupted = true;
+      throw sentinel;
+    },
+    interrupt: {
+      now: () => 100,
+      setDeadline: () => {},
+      isInterrupted: (error) => interrupted && error === sentinel,
+      clearInterrupt: () => {
+        cleared = true;
+      },
+    },
+  };
+  const runner = evaluation.createPreparedScriptRunner(host);
+  const prepared = runner.prepare("1 + 2");
+  assert.equal(prepared.ok, true);
+  assert.equal(
+    caught(() =>
+      runner.run(prepared.value, { realm: f.realm, global: f.global }),
+    ),
+    sentinel,
+  );
+  assert.equal(f.realm.agent.activeContext, undefined);
+  assert.equal(f.realm.agent.executionContextDepth, 0);
+  assert.equal(f.realm.unsupported, false);
+  assert.deepEqual(f.faults, []);
+  assert.equal(cleared, false);
+});
+
+test("node:vm validates options, handles timeout/SIGINT interrupts, and rejects unsupported timeout hosts", async () => {
+  const { createNodeVm } = await import("../src/node-vm.ts");
+  const f = fixture();
+  const sentinel = Symbol("interrupt");
+  let now = 1000;
+  let armedDeadline: number | undefined;
+  let interrupted = false;
+  let sigint = false;
+  const host: ScriptEvaluationHost = {
+    ...f.host,
+    invoke: (_address, _frame) => {
+      if (sigint || (armedDeadline !== undefined && now >= armedDeadline)) {
+        interrupted = true;
+        throw sentinel;
+      }
+      return f.state.result;
+    },
+    interrupt: {
+      now: () => now,
+      setDeadline: (deadline) => {
+        armedDeadline = deadline;
+      },
+      isInterrupted: (error) => interrupted && error === sentinel,
+      isSigint: () => sigint,
+      clearInterrupt: () => {
+        interrupted = false;
+        sigint = false;
+      },
+    },
+  };
+  const vmObj = createNodeVm({ realm: f.realm, global: f.global }, host);
+  const callVm = (name: string, args: unknown[]): unknown => {
+    const fn = runtime.getProperty(vmObj, name, vmObj, f.hooks);
+    const res = runtime.callObjectValue(fn, vmObj, args, f.object);
+    if (res.error !== "none") throw res.value;
+    return res.value;
+  };
+  const errCode = (err: unknown): unknown => {
+    const obj = runtime.viewObjectValue(err, f.object);
+    assert.ok(obj !== undefined);
+    return runtime.getProperty(obj, "code", obj, f.hooks);
+  };
+  const errMessage = (err: unknown): unknown => {
+    const obj = runtime.viewObjectValue(err, f.object);
+    assert.ok(obj !== undefined);
+    return runtime.getProperty(obj, "message", obj, f.hooks);
+  };
+  const mkObj = (entries: Record<string, unknown>) => {
+    const obj = runtime.createObject<ScriptPropertyKey, unknown>(
+      f.realm.objectPrototype,
+    );
+    for (const [k, v] of Object.entries(entries))
+      runtime.createDataProperty(obj, k, v, f.hooks);
+    return obj;
+  };
+
+  // Option validation
+  assert.equal(
+    errCode(
+      caught(() =>
+        callVm("runInThisContext", ["1+1", mkObj({ timeout: "x" })]),
+      ),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+  assert.equal(
+    errCode(
+      caught(() => callVm("runInThisContext", ["1+1", mkObj({ timeout: 0 })])),
+    ),
+    "ERR_OUT_OF_RANGE",
+  );
+  assert.equal(
+    errCode(
+      caught(() =>
+        callVm("runInThisContext", ["1+1", mkObj({ timeout: 4294967296 })]),
+      ),
+    ),
+    "ERR_OUT_OF_RANGE",
+  );
+  assert.equal(
+    errCode(
+      caught(() =>
+        callVm("runInThisContext", ["1+1", mkObj({ breakOnSigint: "x" })]),
+      ),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+  assert.equal(
+    errCode(
+      caught(() =>
+        callVm("createContext", [mkObj({}), mkObj({ microtaskMode: "bogus" })]),
+      ),
+    ),
+    "ERR_INVALID_ARG_VALUE",
+  );
+  assert.equal(
+    errCode(
+      caught(() =>
+        callVm("createContext", [mkObj({}), mkObj({ codeGeneration: "no" })]),
+      ),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+  assert.equal(
+    errCode(
+      caught(() =>
+        callVm("createContext", [
+          mkObj({}),
+          mkObj({ codeGeneration: mkObj({ strings: "no" }) }),
+        ]),
+      ),
+    ),
+    "ERR_INVALID_ARG_TYPE",
+  );
+
+  // SIGINT interrupt converts to ERR_SCRIPT_EXECUTION_INTERRUPTED
+  sigint = true;
+  const sigintErr = caught(() =>
+    callVm("runInThisContext", ["1+1", mkObj({ breakOnSigint: true })]),
+  );
+  assert.equal(errCode(sigintErr), "ERR_SCRIPT_EXECUTION_INTERRUPTED");
+  assert.equal(
+    errMessage(sigintErr),
+    "Script execution was interrupted by SIGINT",
+  );
+  assert.equal(interrupted, false);
+
+  // Host without interrupt support rejects timeout with ERR_METHOD_NOT_IMPLEMENTED
+  const fNoInt = fixture();
+  const vmNoInt = createNodeVm(
+    { realm: fNoInt.realm, global: fNoInt.global },
+    fNoInt.host,
+  );
+  const runFn = runtime.getProperty(
+    vmNoInt,
+    "runInThisContext",
+    vmNoInt,
+    fNoInt.hooks,
+  );
+  const opts = runtime.createObject<ScriptPropertyKey, unknown>(
+    fNoInt.realm.objectPrototype,
+  );
+  runtime.createDataProperty(opts, "timeout", 50, fNoInt.hooks);
+  const noIntErr = caught(() => {
+    const res = runtime.callObjectValue(
+      runFn,
+      vmNoInt,
+      ["1+1", opts],
+      fNoInt.object,
+    );
+    if (res.error !== "none") throw res.value;
+  });
+  const noIntObj = runtime.viewObjectValue(noIntErr, fNoInt.object);
+  assert.ok(noIntObj !== undefined);
+  assert.equal(
+    runtime.getProperty(noIntObj, "code", noIntObj, fNoInt.hooks),
+    "ERR_METHOD_NOT_IMPLEMENTED",
+  );
+});

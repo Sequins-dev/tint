@@ -25,6 +25,13 @@ export function prepareX64ManagedSurfaceEntry(
   const prepared = prepareManagedSurfaceIR(request);
   if (!prepared.ok) return prepared;
   const ir = prepared.value;
+  const interruptible = new Set<string>();
+  for (const fn of ir.module.functions) {
+    if (fn !== undefined && !fn.import) {
+      interruptible.add(fn.name);
+      if (fn.name.endsWith("$direct")) interruptible.add(fn.name.slice(0, -7));
+    }
+  }
   const service = request.initialization === "factory";
   const emitted = emitX64(
     ir.module,
@@ -42,6 +49,8 @@ export function prepareX64ManagedSurfaceEntry(
       records: [],
       inlineBytes: true,
     },
+    false,
+    interruptible,
   );
   if (!emitted.ok) return fail("emit", emitted.error.message);
   const native = emitted.value;
