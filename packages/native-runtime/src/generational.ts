@@ -13,6 +13,7 @@ import {
   nativeGenerationalYoungBaseOffset,
   nativeHeaderFlagUnit,
   nativeIdentityExhaustionReasonOffset,
+  nativeIdentitySoftOldLimitOffset,
   nativeIdentityWorkerRecordOffset,
   nativeNumberStringCacheWord,
   nativeStringSplitCacheWord,
@@ -33,6 +34,7 @@ import {
   adaptiveMinGrowthFactor,
   computeDynamicInitialSoftOldLimit,
   computeDynamicSoftOldLimit,
+  computeFixedSoftOldLimit,
   dynamicEffectiveMaxYoungCapacity,
   dynamicLargeObjectThreshold,
   dynamicMaxYoungCapacity,
@@ -232,6 +234,9 @@ function createGenerationalRuntime(
   allocation[18] = largeObjectBytes;
   let collecting = false;
   let majorThreshold = initialMajorThreshold;
+  let softOldCeiling = oldCapacity;
+  let lastSoftCeilingWord = 0;
+  let lastMajorSurvivors = 0;
   let oldHighWater = 0;
   let nurseryHighWater = 0;
   let workerYoungCapApplied = false;
@@ -354,6 +359,37 @@ function createGenerationalRuntime(
       effectiveMaxYoung = dynamicMaxYoungCapacity(maxYoungCapacity, cap);
       if (minYoungCapacity > effectiveMaxYoung)
         minYoungCapacity = effectiveMaxYoung;
+    }
+  }
+  /** Adopt an explicit soft old-space ceiling written to the isolate's
+   * identity page via `setManagedSoftLimit(bytes)` (0 restores `oldCapacity`). */
+  function syncSoftOldCeiling(): void {
+    const domain = currentContextDomain();
+    if (domain <= 0) return;
+    const raw = loadAcquireMemoryWord(
+      domain,
+      nativeIdentitySoftOldLimitOffset + 8,
+      nativeIdentitySoftOldLimitOffset,
+    );
+    if (raw === lastSoftCeilingWord) return;
+    lastSoftCeilingWord = raw;
+    softOldCeiling = raw > 0 ? Math.min(oldCapacity, raw) : oldCapacity;
+    if (softOldCeiling < majorThreshold) {
+      majorThreshold = fixedNursery
+        ? computeFixedSoftOldLimit(
+            lastMajorSurvivors,
+            maxYoungCapacity,
+            oldCapacity,
+            initialMajorThreshold,
+            softOldCeiling,
+          )
+        : computeDynamicSoftOldLimit(
+            lastMajorSurvivors,
+            activeYoungCapacity,
+            oldCapacity,
+            adaptiveMinGrowthFactor,
+            softOldCeiling,
+          );
     }
   }
   // Holds on the process's shared string bodies, in workspaces this runtime
@@ -487,6 +523,7 @@ function createGenerationalRuntime(
   function collect(forceMajor: boolean): boolean {
     if (exhausted) return false;
     applyWorkerYoungCap();
+    syncSoftOldCeiling();
     const startMs = fixedNursery ? 0 : monotonicTime();
     // The number-string and string-split caches are never traced: drop them.
     writeState64(allocation, nativeNumberStringCacheWord, 0);
@@ -637,14 +674,14 @@ function createGenerationalRuntime(
     blockHolds.finish(false);
     externalArrays.finish(false);
     const totalLiveBytes = bytes + externalArrays.liveBytes();
+    lastMajorSurvivors = totalLiveBytes;
     if (fixedNursery) {
-      majorThreshold = Math.min(
+      majorThreshold = computeFixedSoftOldLimit(
+        totalLiveBytes,
+        maxYoungCapacity,
         oldCapacity,
-        Math.max(
-          initialMajorThreshold,
-          totalLiveBytes * 2,
-          totalLiveBytes + maxYoungCapacity,
-        ),
+        initialMajorThreshold,
+        softOldCeiling,
       );
     } else {
       const majorEndMs = monotonicTime(),
@@ -683,6 +720,7 @@ function createGenerationalRuntime(
         activeYoungCapacity,
         oldCapacity,
         factor,
+        softOldCeiling,
       );
     }
     allocation[0] = exhausted
@@ -693,6 +731,7 @@ function createGenerationalRuntime(
     return !exhausted;
   }
   function allocateLarge(size: number): number {
+    syncSoftOldCeiling();
     const currentOldTop = readState64(allocation, oldTopWord);
     if (
       (size > oldCapacity - currentOldTop ||
@@ -710,19 +749,19 @@ function createGenerationalRuntime(
     if (nextOldTop > oldHighWater) oldHighWater = nextOldTop;
     if (nextOldTop >= majorThreshold)
       majorThreshold = fixedNursery
-        ? Math.min(
+        ? computeFixedSoftOldLimit(
+            nextOldTop,
+            maxYoungCapacity,
             oldCapacity,
-            Math.max(
-              initialMajorThreshold,
-              nextOldTop * 2,
-              nextOldTop + maxYoungCapacity,
-            ),
+            initialMajorThreshold,
+            softOldCeiling,
           )
         : computeDynamicSoftOldLimit(
             nextOldTop,
             activeYoungCapacity,
             oldCapacity,
             adaptiveMinGrowthFactor,
+            softOldCeiling,
           );
     // Constructor stores need no separate barrier: every directly old allocation
     // is remembered before initialization, which has no intervening safepoint.
@@ -734,6 +773,7 @@ function createGenerationalRuntime(
     return top;
   }
   function allocateOffHeapArray(dataBytes: number): number {
+    syncSoftOldCeiling();
     const mappedBytes = Math.ceil(dataBytes / releasePage) * releasePage;
     if (!Number.isSafeInteger(mappedBytes) || mappedBytes <= 0)
       throw engineRangeError();

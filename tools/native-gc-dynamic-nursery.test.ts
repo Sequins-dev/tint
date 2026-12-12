@@ -328,3 +328,86 @@ test("fixed nursery policy opt-out compiles and runs on a 4 GiB reservation", ()
     cleanupNativeBinary(binary);
   }
 });
+
+// Exercises setManagedSoftLimit on a 4 GiB heap: caps phased old-space churn
+// well below oldCapacity, then retains live data past the soft ceiling to prove
+// the runtime raises the effective threshold up to oldCapacity without OOM, and
+// finally clears the soft limit with 0.
+const softLimitNativeSource = `import { setManagedSoftLimit } from "memory";
+function makeChunk(seed: number, len: number): number[] {
+  const values: number[] = [];
+  for (let i = 0; i < len; i++) values.push((seed + i * 17) % 10007);
+  return values;
+}
+export function run(): number {
+  setManagedSoftLimit(64 * 1024 * 1024);
+  const kept: number[][] = [];
+  let total = 0;
+  // Phase 1: ~320 MiB churn with ~4 MiB live -> soft limit triggers majors.
+  for (let round = 0; round < 400; round++) {
+    const chunk = makeChunk(round, 100000);
+    if (round % 80 === 0) kept.push(chunk);
+    total = (total * 3 + (chunk[round % 100] ?? 0) + chunk.length) % 1000003;
+  }
+  // Phase 2: retain ~96 MiB (above the 64 MiB soft ceiling) -> must not OOM.
+  const largeLive: number[][] = [];
+  for (let i = 0; i < 120; i++) {
+    largeLive.push(makeChunk(1000 + i, 100000));
+  }
+  if (largeLive.length !== 120) return 2;
+  for (let i = 0; i < largeLive.length; i++) {
+    const arr = largeLive[i];
+    if (arr === undefined || arr.length !== 100000) return 3;
+    total = (total + (arr[0] ?? 0)) % 1000003;
+  }
+  // Phase 3: clear soft limit and verify kept data is intact.
+  setManagedSoftLimit(0);
+  if (kept.length !== 5) return 4;
+  return total > 0 ? 42 : 5;
+}
+`;
+
+test("setManagedSoftLimit bounds phased churn and never OOMs when survivors exceed soft ceiling", () => {
+  const memory = "packages/native-runtime/src/intrinsics/memory.ts";
+  const binary = prepareHostedFixture(
+    softLimitNativeSource,
+    "gc-soft-old-limit",
+    [["memory", memory]],
+    [],
+    [],
+    [
+      {
+        module: memory,
+        namespace: "native-memory",
+        retainedExports: ["setManagedSoftLimit"],
+      },
+    ],
+    {
+      requireTyped: true,
+      runtimeEntry: "initializeGenerationalRuntime",
+      managedBytes: fourGiB,
+      allocationCapacity: fourGiBAllocationCapacity,
+      rootCapacity: 65536,
+      hostBindings: [
+        {
+          module: memory,
+          name: "setManagedSoftLimit",
+          operation: "set-managed-soft-limit",
+        },
+      ],
+    },
+  );
+  try {
+    runNativeSuiteCase(binary, [], { cleanup: false });
+    if (canMeasureHostFootprint) {
+      const measured = measurePeakBytes(binary);
+      assert.equal(measured.status, 42);
+      assert.ok(
+        measured.peakBytes < 320 * MiB,
+        `expected peak footprint < 320 MiB with 64 MiB soft ceiling + 96 MiB live phase, got ${(measured.peakBytes / MiB).toFixed(1)} MiB`,
+      );
+    }
+  } finally {
+    cleanupNativeBinary(binary);
+  }
+});

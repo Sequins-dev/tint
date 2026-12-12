@@ -71,6 +71,7 @@ import {
   cohortPassSelectedLocalCleanup,
   cohortPassSSAConstants,
   cohortSerialOversizedBodyBytesForPass,
+  computeCompilerSoftOldLimitBytes,
   decodeCohortInitMessage,
   decodeCohortJobMessage,
   decodeCohortReplyHeader,
@@ -83,6 +84,7 @@ import {
   decodeReplyHeader,
   defaultCohortPostCommitGcRssBytes,
   defaultCohortPreMapGcRssBytes,
+  defaultCompilerSoftOldLimitBytes,
   defaultLoweringHandoffGcRssBytes,
   defaultResultCreditBytes,
   defaultWorkerStackBytes,
@@ -232,6 +234,36 @@ test("admitEmissionWorkers caps or falls back to serial based on coordinator RSS
   });
   assert.equal(atMin.workers, 1);
   assert.equal(atMin.reason, "budget-capped");
+});
+
+test("computeCompilerSoftOldLimitBytes derives coordinator soft ceiling from budget and workers", () => {
+  // Default (no --memory-budget-mb): 1.25 GiB soft old-space ceiling.
+  assert.equal(
+    computeCompilerSoftOldLimitBytes(undefined, 0),
+    defaultCompilerSoftOldLimitBytes,
+  );
+  assert.equal(
+    computeCompilerSoftOldLimitBytes(undefined, 4),
+    defaultCompilerSoftOldLimitBytes,
+  );
+  // Serial with explicit budget: reserves 256 MiB coordinator overhead, floor 256 MiB.
+  assert.equal(computeCompilerSoftOldLimitBytes(1800 * MiB, 0), 1544 * MiB);
+  assert.equal(computeCompilerSoftOldLimitBytes(400 * MiB, 0), 256 * MiB);
+  // Parallel with room for all requested workers: subtracts worker reserves + credit + overhead.
+  // 4 * (704 + 16 + 32) + 64 + 256 = 3328 MiB reserved; 4096 - 3328 = 768 MiB.
+  assert.equal(
+    computeCompilerSoftOldLimitBytes(4096 * MiB, 4, 704 * MiB),
+    768 * MiB,
+  );
+  // Parallel with tighter budget: falls back to half budget (matching handoff GC ceilings).
+  assert.equal(
+    computeCompilerSoftOldLimitBytes(2400 * MiB, 4, 704 * MiB),
+    1200 * MiB,
+  );
+  assert.equal(
+    computeCompilerSoftOldLimitBytes(400 * MiB, 4, 704 * MiB),
+    256 * MiB,
+  );
 });
 
 test("parallel emission wire messages round-trip init, job, reply, and error payloads", () => {

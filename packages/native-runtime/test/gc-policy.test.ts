@@ -6,6 +6,7 @@ import {
   adaptiveMinGrowthFactor,
   computeDynamicInitialSoftOldLimit,
   computeDynamicSoftOldLimit,
+  computeFixedSoftOldLimit,
   dynamicDefaultMaxYoungBytes,
   dynamicDefaultMinYoungBytes,
   dynamicEffectiveMaxYoungCapacity,
@@ -251,6 +252,151 @@ test("adaptive growth factor and soft old-space limit follow GC time fraction an
   assert.equal(
     computeDynamicSoftOldLimit(1 * MiB, 128 * KiB, 6 * MiB, 2.0),
     6 * MiB,
+  );
+
+  // Explicit softOldCeiling caps growth below oldCapacity while survivors +
+  // 2 * nursery fits below it, and backs off proportionally above the knee so
+  // large live sets never fall into O(N^2) additive-floor major GC thrashing.
+  const largeOld = 32 * GiB;
+  assert.equal(
+    computeDynamicSoftOldLimit(800 * MiB, 128 * MiB, largeOld, 3.0, 1536 * MiB),
+    1536 * MiB,
+  );
+  // 0 restores default oldCapacity ceiling (non-compiler parity).
+  assert.equal(
+    computeDynamicSoftOldLimit(800 * MiB, 128 * MiB, largeOld, 3.0, 0),
+    2400 * MiB,
+  );
+  // Survivors within ceiling + 2 * nursery stay bounded by max(ceiling, survivors + 2 * nursery),
+  // and survivors past that band ramp smoothly back to the uncapped limit.
+  assert.equal(
+    computeDynamicSoftOldLimit(
+      1450 * MiB,
+      128 * MiB,
+      largeOld,
+      2.0,
+      1536 * MiB,
+    ),
+    1706 * MiB,
+  );
+  assert.equal(
+    computeDynamicSoftOldLimit(
+      1792 * MiB,
+      128 * MiB,
+      largeOld,
+      2.0,
+      1536 * MiB,
+    ),
+    2048 * MiB,
+  );
+  assert.equal(
+    computeDynamicSoftOldLimit(
+      2000 * MiB,
+      128 * MiB,
+      largeOld,
+      2.0,
+      1536 * MiB,
+    ),
+    2880 * MiB,
+  );
+  assert.equal(
+    computeDynamicSoftOldLimit(
+      2560 * MiB,
+      128 * MiB,
+      largeOld,
+      2.0,
+      1536 * MiB,
+    ),
+    5120 * MiB,
+  );
+  // Fixed-nursery soft ceiling keeps survivors <= ceiling + 2 * nursery bounded by
+  // max(ceiling, survivors + nursery), and ramps rapidly back to 2x above that band.
+  assert.equal(
+    computeFixedSoftOldLimit(
+      900 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    1280 * MiB,
+  );
+  assert.equal(
+    computeFixedSoftOldLimit(
+      1024 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    1280 * MiB,
+  );
+  assert.equal(
+    computeFixedSoftOldLimit(
+      1792 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    2048 * MiB,
+  );
+  assert.equal(
+    computeFixedSoftOldLimit(
+      2048 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    3072 * MiB,
+  );
+  assert.equal(
+    computeFixedSoftOldLimit(
+      2600 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    5200 * MiB,
+  );
+  assert.equal(
+    computeFixedSoftOldLimit(
+      3072 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    6144 * MiB,
+  );
+  // Over-ceiling backoff stays monotonic and never exceeds the uncapped 2x limit.
+  let prevFixed = 0;
+  for (let mb = 0; mb <= 4096; mb += 64) {
+    const s = mb * MiB;
+    const capped = computeFixedSoftOldLimit(
+      s,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    );
+    const uncapped = computeFixedSoftOldLimit(
+      s,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      0,
+    );
+    assert.ok(capped >= prevFixed, `non-monotonic at ${mb} MiB`);
+    assert.ok(capped <= uncapped, `exceeded uncapped at ${mb} MiB`);
+    assert.ok(capped >= s + 256 * MiB, `below 1-nursery floor at ${mb} MiB`);
+    prevFixed = capped;
+  }
+  assert.equal(
+    computeFixedSoftOldLimit(900 * MiB, 256 * MiB, largeOld, 512 * MiB, 0),
+    1800 * MiB,
   );
 });
 

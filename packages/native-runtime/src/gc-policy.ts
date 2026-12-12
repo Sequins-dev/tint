@@ -244,16 +244,61 @@ export function computeDynamicInitialSoftOldLimit(
 }
 
 /** Soft old-space limit after a major collection under dynamic policy:
- * `clamp(max(minOld, survivors * F), survivors + 2 * activeNursery, oldCapacity)`. */
+ * caps growth at `softOldCeiling` while `survivors <= softOldCeiling + 2 * activeNursery`,
+ * and ramps headroom back up to the uncapped `survivors * growthFactor` target
+ * once the live set itself exceeds that band so large workloads never fall into
+ * O(N^2) additive-floor major GC thrashing. When `softOldCeiling` is unset (0
+ * or >= `oldCapacity`), non-compiler programs keep exact default behavior. */
 export function computeDynamicSoftOldLimit(
   survivors: number,
   activeYoungCapacity: number,
   oldCapacity: number,
   growthFactor: number,
+  softOldCeiling: number = oldCapacity,
 ): number {
-  const minOld = Math.min(oldCapacity, dynamicMinOldBytes);
-  const target = Math.max(minOld, Math.floor(survivors * growthFactor));
-  const floor = survivors + activeYoungCapacity * 2;
+  const ceiling =
+    softOldCeiling > 0 ? Math.min(oldCapacity, softOldCeiling) : oldCapacity;
+  const minOld = Math.min(ceiling, dynamicMinOldBytes);
+  const minFloor = survivors + activeYoungCapacity * 2;
+  const uncapped = Math.max(
+    minOld,
+    Math.floor(survivors * growthFactor),
+    minFloor,
+  );
+  const target = Math.min(ceiling, uncapped);
+  const backoffStart = ceiling + activeYoungCapacity * 2;
+  const excess = survivors > backoffStart ? survivors - backoffStart : 0;
+  const overCeilingHeadroom = Math.floor(
+    excess * Math.max(1, growthFactor * 2 - 1),
+  );
+  const floor = Math.min(uncapped, minFloor + overCeilingHeadroom);
+  return Math.min(oldCapacity, Math.max(target, floor));
+}
+
+/** Soft old-space limit after a major collection under fixed-nursery policy.
+ * Fixed nurseries are already 256 MiB, so one full nursery of headroom avoids
+ * back-to-back majors while `survivors` stays within two nurseries of
+ * `softOldCeiling` (keeping both serial w0 and parallel w4 self-compiles under
+ * the 2,000 MiB RSS/footprint target). Once the live set itself exceeds
+ * `ceiling + 2 * maxYoungCapacity`, headroom ramps rapidly back to the
+ * uncapped 2x limit (`minFloor + 3 * excess`, clamped to `uncapped`) so large
+ * builds and `--batch` compilations recover full geometric growth instead of
+ * thrashing O(N^2) majors. */
+export function computeFixedSoftOldLimit(
+  survivors: number,
+  maxYoungCapacity: number,
+  oldCapacity: number,
+  initialMajorThreshold: number,
+  softOldCeiling: number = oldCapacity,
+): number {
+  const ceiling =
+    softOldCeiling > 0 ? Math.min(oldCapacity, softOldCeiling) : oldCapacity;
+  const minFloor = survivors + maxYoungCapacity;
+  const uncapped = Math.max(initialMajorThreshold, survivors * 2, minFloor);
+  const target = Math.min(ceiling, uncapped);
+  const backoffStart = ceiling + maxYoungCapacity * 2;
+  const excess = survivors > backoffStart ? survivors - backoffStart : 0;
+  const floor = Math.min(uncapped, minFloor + excess * 3);
   return Math.min(oldCapacity, Math.max(target, floor));
 }
 

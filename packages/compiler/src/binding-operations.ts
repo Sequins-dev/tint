@@ -15,6 +15,7 @@ export function parseHostOperation(name: string): HostOperation | undefined {
     case "cpu-pause":
     case "collect-garbage":
     case "idle-collect":
+    case "set-managed-soft-limit":
     case "monotonic-time":
     case "wall-clock-time":
     case "random-word":

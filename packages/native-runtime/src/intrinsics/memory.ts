@@ -12,6 +12,11 @@ export function unmapMemory(address: number, byteLength: number): number {
 export function releaseMemory(address: number, byteLength: number): number {
   throw "HOST_UNAVAILABLE";
 }
+/** Configure a soft old-space major-collection ceiling (bytes) for this
+ * isolate's generational collector. Passing 0 (or any non-positive/non-finite
+ * value) clears the ceiling so majors fall back to `oldCapacity`.
+ * Non-allocating, non-throwing; no-op in Node-hosted runs. */
+export function setManagedSoftLimit(_bytes: number): void {}
 /** The running kernel's page size in bytes: a power of two, fixed for the
  * life of the process. memory-release ranges are aligned to it. */
 export function memoryPageBytes(): number {

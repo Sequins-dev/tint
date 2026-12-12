@@ -5,9 +5,14 @@ import {
   type HostOperation,
   type ModuleIR,
 } from "@tint/ir/scalar";
-import { nativeAllocatorIdleRequest } from "@tint/abi/host";
+import {
+  nativeAllocatorIdleRequest,
+  nativeContextDomainOffset,
+  nativeIdentitySoftOldLimitOffset,
+} from "@tint/abi/host";
 import { emitModule } from "../src/aarch64/scalar/index.ts";
 import { emitModule as emitX64Module } from "../src/x86_64/scalar/index.ts";
+import { linuxX86_64HostFacts } from "@tint/platform/linux/host-abi";
 import { encode } from "../src/aarch64/isa.ts";
 function words(code: Uint8Array): number[] {
   const view = new DataView(code.buffer, code.byteOffset, code.byteLength),
@@ -132,4 +137,68 @@ test("idle-collect calls the runtime allocator with nativeAllocatorIdleRequest o
   assert.ok(x64Gen.ok, JSON.stringify(x64Gen));
   const x64Bounded = emitX64Module(bound.value, undefined, false);
   assert.ok(x64Bounded.ok, JSON.stringify(x64Bounded));
+  const x64Hosted = emitX64Module(bound.value, linuxX86_64HostFacts(), true);
+  assert.ok(x64Hosted.ok, JSON.stringify(x64Hosted));
+});
+
+test("set-managed-soft-limit stores into the identity page on aarch64 and x86-64", () => {
+  const input: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "setManagedSoftLimit",
+        exported: true,
+        parameters: [0],
+        slots: ["number"],
+        returnType: "void",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [],
+            terminator: { kind: "return", value: undefined, start: 0, end: 0 },
+          },
+        ],
+      },
+    ],
+  };
+  const bound = bindHostOperations(input, [
+    { function: 0, operation: "set-managed-soft-limit" as HostOperation },
+  ]);
+  assert.ok(bound.ok);
+
+  const aarch64 = emitModule(bound.value);
+  assert.ok(aarch64.ok, JSON.stringify(aarch64));
+  const code = words(aarch64.value.code);
+  assert.ok(
+    code.includes(
+      word({
+        op: "ldr",
+        width: 64,
+        rt: 10,
+        rn: 10,
+        offset: nativeContextDomainOffset,
+      }),
+    ),
+    "loads identity page from context",
+  );
+  assert.ok(
+    code.includes(
+      word({
+        op: "str",
+        width: 64,
+        rt: 9,
+        rn: 10,
+        offset: nativeIdentitySoftOldLimitOffset,
+      }),
+    ),
+    "stores soft old-space ceiling to identity page",
+  );
+
+  const x64Gen = emitX64Module(bound.value, undefined, true);
+  assert.ok(x64Gen.ok, JSON.stringify(x64Gen));
+  const x64Bounded = emitX64Module(bound.value, undefined, false);
+  assert.ok(x64Bounded.ok, JSON.stringify(x64Bounded));
+  const x64Hosted = emitX64Module(bound.value, linuxX86_64HostFacts(), true);
+  assert.ok(x64Hosted.ok, JSON.stringify(x64Hosted));
 });
