@@ -406,6 +406,7 @@ export interface IdentifierParameter extends ParameterAttributes {
   readonly name: string;
   readonly parameterProperty?: string;
   readonly parameterReadonly?: boolean;
+  readonly parameterAccessibility?: "private" | "protected" | undefined;
 }
 export interface PatternParameter extends ParameterAttributes {
   readonly kind: "pattern-parameter";
@@ -447,6 +448,7 @@ export type ClassElement =
       readonly key: Expression;
       readonly decorators?: readonly Expression[] | undefined;
       readonly private?: boolean;
+      readonly accessibility?: "private" | "protected" | undefined;
       readonly computed: boolean;
       readonly static: boolean;
       /** TypeScript ambient/abstract member: contributes type/contract

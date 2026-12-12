@@ -2,7 +2,12 @@ import {
   createKeyIndex,
   type KeyIndex,
 } from "@tint/foundation/collections/key-index";
-import { ensureExoticSlots, exoticSlots } from "./operations.ts";
+import {
+  ensureExoticSlots,
+  exoticSlots,
+  unwrapContractView,
+} from "./operations.ts";
+import type { ScriptPropertyKey } from "./symbols.ts";
 import { viewObjectValue } from "./values.ts";
 import { viewSymbolValue, registeredSymbolKey } from "./symbols.ts";
 import type { ErrorRealm } from "./errors.ts";
@@ -55,12 +60,13 @@ export function findWeakCell(
   key: unknown,
   realm: ErrorRealm,
 ): unknown {
-  const object = viewObjectValue(key, realm.objectPrototype);
-  if (object !== undefined) {
+  const rawObject = viewObjectValue(key, realm.objectPrototype);
+  if (rawObject !== undefined) {
+    const object = unwrapContractView<ScriptPropertyKey, unknown>(rawObject);
     const identity = exoticSlots(object).internalIdentity;
     if (identity === 0) return undefined;
     const cell = data.objects.get(identity);
-    return cell !== undefined && data.storage.key(cell) === key
+    return cell !== undefined && data.storage.key(cell) === object
       ? cell
       : undefined;
   }
@@ -75,12 +81,13 @@ export function addWeakCell(
   cell: unknown,
   realm: ErrorRealm,
 ): void {
-  const object = viewObjectValue(key, realm.objectPrototype);
-  if (object === undefined) {
+  const rawObject = viewObjectValue(key, realm.objectPrototype);
+  if (rawObject === undefined) {
     purgeSymbolCells(data);
     data.symbols.push(cell);
     return;
   }
+  const object = unwrapContractView<ScriptPropertyKey, unknown>(rawObject);
   let identity = exoticSlots(object).internalIdentity;
   if (identity === 0) {
     identity = realm.agent.nextObjectIdentity;
@@ -99,9 +106,12 @@ export function deleteWeakCell(
   realm: ErrorRealm,
 ): void {
   data.storage.clear(cell);
-  const object = viewObjectValue(key, realm.objectPrototype);
-  if (object !== undefined)
-    data.objects.delete(exoticSlots(object).internalIdentity);
+  const rawObject = viewObjectValue(key, realm.objectPrototype);
+  if (rawObject !== undefined)
+    data.objects.delete(
+      exoticSlots(unwrapContractView<ScriptPropertyKey, unknown>(rawObject))
+        .internalIdentity,
+    );
   else purgeSymbolCells(data);
 }
 function purgeSymbolCells(data: WeakCollectionData): void {

@@ -2,30 +2,54 @@ import {
   acceptsPropertyContract,
   attachPropertyContract,
   contractObservationEpoch,
+  createCallableObject,
+  createContractViewObject,
   createDataProperty,
+  defineOwnProperty,
+  deleteProperty,
   ensureRareSlots,
   exoticSlots,
   getOwnProperty,
+  getProperty,
+  getPrototype,
+  hasProperty,
   hasPrototype,
+  isExtensible,
   observeObjectForContractCache,
   ordinaryHasOwnProperty,
   ownKeys,
+  preventExtensions,
+  setProperty,
+  setPrototype,
   shapeKeyIndex,
   storedValue,
+  unwrapContractView,
+  type ObjectCall,
+  type ObjectConstruct,
   type ObjectHooks,
+  type ObjectInternalMethods,
   type OrdinaryObject,
+  type PropertyDefinitionResult,
   type PropertyWriteContract,
   type ProxyState,
+  type Receiver,
   objectFlagArrayData,
   objectFlagContractObserved,
   objectFlagContractObservedChild,
+  objectFlagContractView,
   objectFlagDictionary,
   propertyAccessor,
 } from "./operations.ts";
 import { arrayElementCount, readArrayElement } from "./array-elements.ts";
-import { isCallableObject } from "./call.ts";
+import { callObject, constructObject, isCallableObject } from "./call.ts";
 import { syncScriptMapNumbers } from "./collection-data.ts";
-import type { Descriptor } from "../descriptors/index.ts";
+import {
+  getField,
+  setField,
+  valueField,
+  type Descriptor,
+  type DescriptorUpdate,
+} from "../descriptors/index.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
 import {
   acceptsPrimitiveContract,
@@ -53,6 +77,12 @@ export interface IndexedObjectRule {
   readonly stringIndex: number;
   readonly readonlyIndex: boolean;
   readonly fields: readonly ContractField[];
+  readonly numberIndex?: number | undefined;
+  readonly readonlyNumberIndex?: boolean | undefined;
+  readonly callable?: boolean | undefined;
+  readonly callResult?: number | undefined;
+  readonly constructible?: boolean | undefined;
+  readonly implicitIndex?: boolean | undefined;
 }
 export type PropertyValueRule =
   | IndexedObjectRule
@@ -101,9 +131,12 @@ export type PropertyValueRule =
   | { readonly kind: "union"; readonly members: readonly number[] }
   | { readonly kind: "literal"; readonly value: string | number | boolean }
   | {
+      readonly kind: "function";
+      readonly result?: number | undefined;
+    }
+  | {
       readonly kind:
         | "array"
-        | "function"
         | "non-primitive"
         | "number"
         | "string"
@@ -126,6 +159,10 @@ export interface ObjectShapeContract {
   unionPrimitiveOnly?: boolean | undefined;
   unionObjectMember?: ObjectShapeContract | undefined;
   cachedRealm?: ErrorRealm | undefined;
+  hasResultCheckedFields?: boolean | undefined;
+  needsContractView?: boolean | undefined;
+  assignableLastTargetId?: number | undefined;
+  assignableLastResult?: boolean | undefined;
   cachedContract?:
     PropertyWriteContract<ScriptPropertyKey, unknown> | undefined;
   cachedInitContract?:
@@ -388,7 +425,7 @@ function mutableSchema(schema: ObjectShapeContract): ObjectShapeContract {
     const rule = schema.types[i];
     if (rule === undefined) continue;
     if (rule.kind === "object") {
-      if (rule.readonlyIndex) {
+      if (rule.readonlyIndex || rule.readonlyNumberIndex === true) {
         hasReadonly = true;
         break;
       }
@@ -434,6 +471,19 @@ function mutableSchema(schema: ObjectShapeContract): ObjectShapeContract {
           stringIndex: rule.stringIndex,
           readonlyIndex: false,
           fields,
+          ...(rule.numberIndex === undefined
+            ? {}
+            : { numberIndex: rule.numberIndex, readonlyNumberIndex: false }),
+          ...(rule.callable === undefined ? {} : { callable: rule.callable }),
+          ...(rule.callResult === undefined
+            ? {}
+            : { callResult: rule.callResult }),
+          ...(rule.constructible === undefined
+            ? {}
+            : { constructible: rule.constructible }),
+          ...(rule.implicitIndex === undefined
+            ? {}
+            : { implicitIndex: rule.implicitIndex }),
         });
       } else if (rule.kind === "array-elements" && rule.readonly) {
         stripped.push({
@@ -586,9 +636,12 @@ const discriminantMissing: unknown = {};
 const discriminantAccessor: unknown = {};
 
 function unwrapProxyTarget(object: ObjectRecord): ObjectRecord | undefined {
-  if (object.internalMethods === undefined) return object;
   let cursor: ObjectRecord | undefined = object;
   while (cursor !== undefined) {
+    if ((cursor.internalFlags & objectFlagContractView) !== 0) {
+      cursor = unwrapContractView<ScriptPropertyKey, unknown>(cursor);
+      continue;
+    }
     if (cursor.internalMethods === undefined) return cursor;
     const proxy: ProxyState<ScriptPropertyKey, unknown> | undefined =
       exoticSlots(cursor).internalProxyData;
@@ -1013,6 +1066,7 @@ function fieldFor(
   return undefined;
 }
 let schemaIds: Map<string, number> | undefined = undefined;
+let declaredAssignabilityCache: Map<string, number> | undefined = undefined;
 let nextSchemaId = 1;
 
 function sortStrings(items: string[]): void {
@@ -1056,11 +1110,25 @@ function canonicalSchemaKey(
     visited[index] = visit;
     switch (rule.kind) {
       case "object": {
+        const numIdx = rule.numberIndex;
+        const callRes = rule.callResult;
         let out =
           "O(" +
           encode(rule.stringIndex) +
           "," +
           (rule.readonlyIndex ? "1" : "0") +
+          "," +
+          (numIdx !== undefined ? encode(numIdx) : "-") +
+          "," +
+          (rule.readonlyNumberIndex === true ? "1" : "0") +
+          "," +
+          (rule.callable === true ? "1" : "0") +
+          "," +
+          (callRes !== undefined ? encode(callRes) : "-") +
+          "," +
+          (rule.constructible === true ? "1" : "0") +
+          "," +
+          (rule.implicitIndex === true ? "1" : "0") +
           ",";
         const fields = rule.fields;
         if (fields.length > 0) {
@@ -1083,6 +1151,10 @@ function canonicalSchemaKey(
           out += encodedFields.join(";");
         }
         return out + ")";
+      }
+      case "function": {
+        const fnRes = rule.result;
+        return "F(" + (fnRes !== undefined ? encode(fnRes) : "-") + ")";
       }
       case "array-elements":
         return (
@@ -1206,6 +1278,638 @@ function attached(
   }
   return false;
 }
+function isOptionalFieldRuleAssignableTo(
+  sourceSchema: ObjectShapeContract,
+  sourceIndex: number,
+  targetSchema: ObjectShapeContract,
+  targetIndex: number,
+  depth: number,
+): boolean {
+  const sRule = sourceSchema.types[sourceIndex];
+  if (sRule === undefined) return false;
+  if (sRule.kind === "undefined") return true;
+  if (sRule.kind === "union") {
+    for (let i = 0; i < sRule.members.length; i++) {
+      const m = sRule.members[i];
+      if (
+        m === undefined ||
+        !isOptionalFieldRuleAssignableTo(
+          sourceSchema,
+          m,
+          targetSchema,
+          targetIndex,
+          depth + 1,
+        )
+      )
+        return false;
+    }
+    return true;
+  }
+  return isDeclaredRuleAssignableTo(
+    sourceSchema,
+    sourceIndex,
+    targetSchema,
+    targetIndex,
+    depth,
+    false,
+  );
+}
+
+function isDeclaredRuleAssignableTo(
+  sourceSchema: ObjectShapeContract,
+  sourceIndex: number,
+  targetSchema: ObjectShapeContract,
+  targetIndex: number,
+  depth: number,
+  allowTopUnionNarrowing: boolean,
+): boolean {
+  if (depth > 16) return true;
+  if (sourceSchema === targetSchema && sourceIndex === targetIndex) return true;
+  const sRule = sourceSchema.types[sourceIndex];
+  const tRule = targetSchema.types[targetIndex];
+  if (sRule === undefined || tRule === undefined) return false;
+  if (tRule.kind === "unknown") return true;
+  if (sRule.kind === "never") return true;
+  if (tRule.kind === "never") return false;
+  if (sRule.kind === "union") {
+    if (allowTopUnionNarrowing) {
+      // A ContractView holds the source binding's declared union type, which
+      // TypeScript control-flow narrowing (e.g. `if (x !== undefined)`,
+      // `switch (op.kind)`) can narrow to a member before passing it on;
+      // runtime structural validation still verifies the actual value.
+      for (let i = 0; i < sRule.members.length; i++) {
+        const m = sRule.members[i];
+        if (
+          m !== undefined &&
+          isDeclaredRuleAssignableTo(
+            sourceSchema,
+            m,
+            targetSchema,
+            targetIndex,
+            depth + 1,
+            true,
+          )
+        )
+          return true;
+      }
+      return false;
+    }
+    for (let i = 0; i < sRule.members.length; i++) {
+      const m = sRule.members[i];
+      if (
+        m === undefined ||
+        !isDeclaredRuleAssignableTo(
+          sourceSchema,
+          m,
+          targetSchema,
+          targetIndex,
+          depth + 1,
+          false,
+        )
+      )
+        return false;
+    }
+    return true;
+  }
+  if (tRule.kind === "union") {
+    for (let i = 0; i < tRule.members.length; i++) {
+      const m = tRule.members[i];
+      if (
+        m !== undefined &&
+        isDeclaredRuleAssignableTo(
+          sourceSchema,
+          sourceIndex,
+          targetSchema,
+          m,
+          depth + 1,
+          false,
+        )
+      )
+        return true;
+    }
+    return false;
+  }
+  if (sRule.kind === "unknown") return true;
+  if (tRule.kind === "non-primitive") {
+    return (
+      sRule.kind === "object" ||
+      sRule.kind === "function" ||
+      sRule.kind === "array-elements" ||
+      sRule.kind === "tuple" ||
+      sRule.kind === "map" ||
+      sRule.kind === "set" ||
+      sRule.kind === "instance" ||
+      sRule.kind === "builtin-instance" ||
+      sRule.kind === "non-primitive" ||
+      sRule.kind === "array"
+    );
+  }
+  if (
+    tRule.kind === "object" &&
+    tRule.stringIndex < 0 &&
+    (tRule.numberIndex === undefined || tRule.numberIndex < 0) &&
+    tRule.fields.length === 0 &&
+    tRule.callable !== true &&
+    tRule.constructible !== true
+  ) {
+    return sRule.kind !== "null" && sRule.kind !== "undefined";
+  }
+  if (sRule.kind === "literal") {
+    if (tRule.kind === "literal") return sRule.value === tRule.value;
+    return typeof sRule.value === tRule.kind;
+  }
+  if (
+    sRule.kind === "number" ||
+    sRule.kind === "string" ||
+    sRule.kind === "boolean" ||
+    sRule.kind === "null" ||
+    sRule.kind === "undefined" ||
+    sRule.kind === "bigint" ||
+    sRule.kind === "symbol"
+  ) {
+    return tRule.kind === sRule.kind;
+  }
+  if (sRule.kind === "object" && tRule.kind === "object") {
+    if (
+      sameSchema(
+        subSchema(sourceSchema, sourceIndex),
+        subSchema(targetSchema, targetIndex),
+      )
+    )
+      return true;
+    if (tRule.stringIndex >= 0) {
+      if (sRule.stringIndex >= 0) {
+        if (
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sRule.stringIndex,
+            targetSchema,
+            tRule.stringIndex,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      } else if (sRule.implicitIndex === true) {
+        for (let i = 0; i < sRule.fields.length; i++) {
+          const sf = sRule.fields[i];
+          if (sf === undefined) continue;
+          if (
+            !isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sf.value,
+              targetSchema,
+              tRule.stringIndex,
+              depth + 1,
+              false,
+            )
+          )
+            return false;
+        }
+      } else {
+        // Interfaces and classes do not have implicit string index signatures (TS2345).
+        return false;
+      }
+    }
+    const tNumIdx = tRule.numberIndex;
+    if (tNumIdx !== undefined && tNumIdx >= 0) {
+      const sNumIdx = sRule.numberIndex;
+      if (sNumIdx !== undefined && sNumIdx >= 0) {
+        if (
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sNumIdx,
+            targetSchema,
+            tNumIdx,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      } else if (sRule.stringIndex >= 0) {
+        if (
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sRule.stringIndex,
+            targetSchema,
+            tNumIdx,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      } else if (sRule.implicitIndex !== true) {
+        return false;
+      }
+    }
+    if (tRule.callable === true) {
+      if (sRule.callable !== true) return false;
+      const tCallRes = tRule.callResult;
+      if (tCallRes !== undefined && tCallRes >= 0) {
+        const tRes = targetSchema.types[tCallRes];
+        if (tRes !== undefined && tRes.kind !== "unknown") {
+          const sCallRes = sRule.callResult;
+          if (
+            sCallRes !== undefined &&
+            sCallRes >= 0 &&
+            !isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sCallRes,
+              targetSchema,
+              tCallRes,
+              depth + 1,
+              false,
+            )
+          )
+            return false;
+        }
+      }
+    }
+    if (tRule.constructible === true && sRule.constructible !== true)
+      return false;
+    for (let i = 0; i < tRule.fields.length; i++) {
+      const tf = tRule.fields[i];
+      if (tf === undefined) continue;
+      const sf = fieldFor(sRule, tf.name);
+      if (sf !== undefined) {
+        if (tf.required && !sf.required) return false;
+        const fieldOk = tf.required
+          ? isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sf.value,
+              targetSchema,
+              tf.value,
+              depth + 1,
+              false,
+            )
+          : isOptionalFieldRuleAssignableTo(
+              sourceSchema,
+              sf.value,
+              targetSchema,
+              tf.value,
+              depth + 1,
+            );
+        if (!fieldOk) return false;
+      } else if (sRule.stringIndex >= 0) {
+        if (
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sRule.stringIndex,
+            targetSchema,
+            tf.value,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      } else if (tf.required) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (sRule.kind === "function" && tRule.kind === "function") {
+    const tResIdx = tRule.result;
+    if (tResIdx !== undefined && tResIdx >= 0) {
+      const tRes = targetSchema.types[tResIdx];
+      if (tRes !== undefined && tRes.kind !== "unknown") {
+        const sResIdx = sRule.result;
+        if (sResIdx !== undefined && sResIdx >= 0)
+          return isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sResIdx,
+            targetSchema,
+            tResIdx,
+            depth + 1,
+            false,
+          );
+      }
+    }
+    return true;
+  }
+  if (
+    sRule.kind === "function" &&
+    tRule.kind === "object" &&
+    tRule.stringIndex < 0 &&
+    (tRule.numberIndex === undefined || tRule.numberIndex < 0) &&
+    tRule.constructible !== true &&
+    tRule.fields.length === 0
+  ) {
+    if (tRule.callable === true) {
+      const tCallRes = tRule.callResult;
+      if (tCallRes !== undefined && tCallRes >= 0) {
+        const tRes = targetSchema.types[tCallRes];
+        if (tRes !== undefined && tRes.kind !== "unknown") {
+          const sResIdx = sRule.result;
+          if (sResIdx !== undefined && sResIdx >= 0)
+            return isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sResIdx,
+              targetSchema,
+              tCallRes,
+              depth + 1,
+              false,
+            );
+        }
+      }
+    }
+    return true;
+  }
+  if (
+    sRule.kind === "object" &&
+    sRule.callable === true &&
+    tRule.kind === "function"
+  ) {
+    const tResIdx = tRule.result;
+    if (tResIdx !== undefined && tResIdx >= 0) {
+      const tRes = targetSchema.types[tResIdx];
+      if (tRes !== undefined && tRes.kind !== "unknown") {
+        const sCallRes = sRule.callResult;
+        if (sCallRes !== undefined && sCallRes >= 0)
+          return isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sCallRes,
+            targetSchema,
+            tResIdx,
+            depth + 1,
+            false,
+          );
+      }
+    }
+    return true;
+  }
+  if (sRule.kind === "array-elements") {
+    if (tRule.kind === "array") return true;
+    if (tRule.kind === "array-elements") {
+      return isDeclaredRuleAssignableTo(
+        sourceSchema,
+        sRule.element,
+        targetSchema,
+        tRule.element,
+        depth + 1,
+        false,
+      );
+    }
+    if (
+      tRule.kind === "object" &&
+      tRule.stringIndex < 0 &&
+      tRule.callable !== true &&
+      tRule.constructible !== true
+    ) {
+      const tNumIdx = tRule.numberIndex;
+      if (
+        tNumIdx !== undefined &&
+        tNumIdx >= 0 &&
+        !isDeclaredRuleAssignableTo(
+          sourceSchema,
+          sRule.element,
+          targetSchema,
+          tNumIdx,
+          depth + 1,
+          false,
+        )
+      )
+        return false;
+      for (let i = 0; i < tRule.fields.length; i++) {
+        const tf = tRule.fields[i];
+        if (tf === undefined || !tf.required) continue;
+        if (tf.name === "length") {
+          const tLen = targetSchema.types[tf.value];
+          if (
+            tLen === undefined ||
+            (tLen.kind !== "number" && tLen.kind !== "unknown")
+          )
+            return false;
+        } else if (scriptPropertyKeyOrder(tf.name) >= 0) {
+          if (
+            !isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sRule.element,
+              targetSchema,
+              tf.value,
+              depth + 1,
+              false,
+            )
+          )
+            return false;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+  if (sRule.kind === "tuple") {
+    if (tRule.kind === "array") return true;
+    if (tRule.kind === "array-elements") {
+      for (let i = 0; i < sRule.elements.length; i++) {
+        const se = sRule.elements[i];
+        if (
+          se === undefined ||
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            se,
+            targetSchema,
+            tRule.element,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      }
+      return true;
+    }
+    if (tRule.kind === "tuple") {
+      if (sRule.elements.length !== tRule.elements.length) return false;
+      for (let i = 0; i < sRule.elements.length; i++) {
+        const se = sRule.elements[i];
+        const te = tRule.elements[i];
+        if (
+          se === undefined ||
+          te === undefined ||
+          !isDeclaredRuleAssignableTo(
+            sourceSchema,
+            se,
+            targetSchema,
+            te,
+            depth + 1,
+            false,
+          )
+        )
+          return false;
+      }
+      return true;
+    }
+  }
+  if (sRule.kind === "map" && tRule.kind === "map") {
+    return (
+      isDeclaredRuleAssignableTo(
+        sourceSchema,
+        sRule.key,
+        targetSchema,
+        tRule.key,
+        depth + 1,
+        false,
+      ) &&
+      isDeclaredRuleAssignableTo(
+        sourceSchema,
+        sRule.value,
+        targetSchema,
+        tRule.value,
+        depth + 1,
+        false,
+      )
+    );
+  }
+  if (sRule.kind === "set" && tRule.kind === "set") {
+    return isDeclaredRuleAssignableTo(
+      sourceSchema,
+      sRule.element,
+      targetSchema,
+      tRule.element,
+      depth + 1,
+      false,
+    );
+  }
+  if (sRule.kind === "builtin-instance" && tRule.kind === "builtin-instance")
+    return sRule.name === tRule.name;
+  if (sRule.kind === "instance" && tRule.kind === "instance") return true;
+  return false;
+}
+
+function isDeclaredSchemaAssignableTo(
+  sourceSchema: ObjectShapeContract,
+  targetSchema: ObjectShapeContract,
+): boolean {
+  if (sameSchema(sourceSchema, targetSchema)) return true;
+  const targetId = targetSchema.canonicalId ?? ensureSchemaId(targetSchema);
+  if (sourceSchema.assignableLastTargetId === targetId)
+    return sourceSchema.assignableLastResult === true;
+  const sourceId = sourceSchema.canonicalId ?? ensureSchemaId(sourceSchema);
+  const pairKey = String(sourceId) + ":" + String(targetId);
+  let cache = declaredAssignabilityCache;
+  if (cache !== undefined) {
+    const cached = cache.get(pairKey);
+    if (cached !== undefined) {
+      const ok = cached === 1;
+      sourceSchema.assignableLastTargetId = targetId;
+      sourceSchema.assignableLastResult = ok;
+      return ok;
+    }
+  }
+  const result = isDeclaredRuleAssignableTo(
+    sourceSchema,
+    sourceSchema.root,
+    targetSchema,
+    targetSchema.root,
+    0,
+    true,
+  );
+  if (cache === undefined) {
+    cache = new Map<string, number>();
+    declaredAssignabilityCache = cache;
+  }
+  cache.set(pairKey, result ? 1 : 0);
+  sourceSchema.assignableLastTargetId = targetId;
+  sourceSchema.assignableLastResult = result;
+  return result;
+}
+
+function validatePrimitiveAgainstObjectRule(
+  value: unknown,
+  schema: ObjectShapeContract,
+  rule: IndexedObjectRule,
+  pending: PendingList,
+  realm: ErrorRealm,
+): boolean {
+  if (value === null || value === undefined) return false;
+  if (rule.callable === true || rule.constructible === true) return false;
+  let proto: ObjectRecord | undefined = undefined;
+  let stringText: string | undefined = undefined;
+  if (typeof value === "string") {
+    proto = realm.stringPrototype;
+    stringText = value;
+  } else if (typeof value === "number") {
+    proto = realm.numberPrototype;
+  } else if (typeof value === "boolean") {
+    proto = realm.booleanPrototype;
+  } else if (viewBigIntValue(value) !== undefined) {
+    proto = realm.bigIntPrototype;
+  } else if (viewSymbolValue(value) !== undefined) {
+    proto = realm.symbolPrototype;
+  } else {
+    return false;
+  }
+  if (rule.stringIndex >= 0) {
+    if (stringText !== undefined) {
+      if (
+        !enqueueValidation(stringText.length, schema, rule.stringIndex, pending)
+      )
+        return false;
+      if (
+        stringText.length > 0 &&
+        !enqueueValidation(
+          stringText.charAt(0),
+          schema,
+          rule.stringIndex,
+          pending,
+        )
+      )
+        return false;
+    }
+  }
+  const ruleNumIdx = rule.numberIndex;
+  if (ruleNumIdx !== undefined && ruleNumIdx >= 0) {
+    if (
+      stringText !== undefined &&
+      stringText.length > 0 &&
+      !enqueueValidation(stringText.charAt(0), schema, ruleNumIdx, pending)
+    )
+      return false;
+  }
+  for (let i = 0; i < rule.fields.length; i++) {
+    const field = rule.fields[i];
+    if (field === undefined) throw "PROPERTY_CONTRACT_FIELD_INVARIANT";
+    if (stringText !== undefined) {
+      if (field.name === "length") {
+        if (!enqueueValidation(stringText.length, schema, field.value, pending))
+          return false;
+        continue;
+      }
+      const idx = scriptPropertyKeyOrder(field.name);
+      if (idx >= 0 && idx < stringText.length) {
+        if (
+          !enqueueValidation(
+            stringText.charAt(idx),
+            schema,
+            field.value,
+            pending,
+          )
+        )
+          return false;
+        continue;
+      }
+    }
+    const desc =
+      getOwnProperty<ScriptPropertyKey, unknown>(proto, field.name) ??
+      lookupPropertyOnPrototype(proto, field.name, pending);
+    if (desc === undefined) {
+      if (field.required) return false;
+      continue;
+    }
+    if (desc.accessor) {
+      if (desc.get === undefined) return false;
+      pending.uncacheable = true;
+    } else if (
+      (field.required || desc.value !== undefined) &&
+      !enqueueValidation(desc.value, schema, field.value, pending)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function requiredFieldsPresent(
   object: ObjectRecord,
   rule: IndexedObjectRule,
@@ -1303,8 +2007,11 @@ function validateObjectStep(
   if (object === undefined) return false;
   if (object.internalMethods?.typedView !== undefined)
     pending.uncacheable = true;
-  if (!acceptsPropertyContract<ScriptPropertyKey, unknown>(object))
-    return false;
+  const rule = schema.types[schema.root];
+  if (rule?.kind !== "object") {
+    if (!acceptsPropertyContract<ScriptPropertyKey, unknown>(object))
+      return false;
+  }
   if (attached(object, schema, pending.ignoreReadonly)) return true;
   if (
     pending.useObservedCache &&
@@ -1312,10 +2019,26 @@ function validateObjectStep(
   )
     return true;
   if (isPending(pending, object, schema)) return true;
-  const rule = schema.types[schema.root];
   if (rule?.kind === "object") {
-    if ((object.internalFlags & objectFlagArrayData) !== 0) return false;
     if (
+      rule.callable === true &&
+      !isCallableObject<ScriptPropertyKey, unknown>(object)
+    )
+      return false;
+    if (
+      rule.constructible === true &&
+      object.internalRareSlots?.internalConstruct === undefined
+    )
+      return false;
+    const canEnroll =
+      acceptsPropertyContract<ScriptPropertyKey, unknown>(object, true) &&
+      (object.internalFlags & objectFlagArrayData) === 0;
+    if (!canEnroll) pending.uncacheable = true;
+    const numIdx = rule.numberIndex ?? -1;
+    const hasNumberIndex = numIdx >= 0;
+    if (
+      canEnroll &&
+      !hasNumberIndex &&
       object.internalMethods === undefined &&
       object.internalArrayElements === undefined &&
       object.internalRareSlots?.internalContractedElements === undefined
@@ -1501,7 +2224,55 @@ function validateObjectStep(
       }
       return true;
     }
-    if (!requiredFieldsPresent(object, rule)) return false;
+    const fields = rule.fields;
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i];
+      if (field === undefined) throw "PROPERTY_CONTRACT_FIELD_INVARIANT";
+      const desc =
+        getOwnProperty<ScriptPropertyKey, unknown>(object, field.name) ??
+        lookupPropertyOnPrototype(object, field.name, pending);
+      if (desc === undefined) {
+        if (field.required) return false;
+        continue;
+      }
+      if (desc.accessor) {
+        if (desc.get === undefined) return false;
+        pending.uncacheable = true;
+      } else if (
+        (field.required || desc.value !== undefined) &&
+        !enqueueValidation(desc.value, schema, field.value, pending)
+      ) {
+        return false;
+      }
+    }
+    if (canEnroll) recordPending(pending, object, schema);
+    if (rule.stringIndex >= 0 || hasNumberIndex) {
+      for (const key of ownKeys<ScriptPropertyKey, unknown>(
+        object,
+        scriptPropertyKeyOrder,
+      )) {
+        if (typeof key !== "string") continue;
+        const desc = getOwnProperty<ScriptPropertyKey, unknown>(object, key);
+        if (desc === undefined) continue;
+        if (desc.accessor) {
+          if (desc.get === undefined) return false;
+          pending.uncacheable = true;
+          continue;
+        }
+        if (
+          rule.stringIndex >= 0 &&
+          !enqueueValidation(desc.value, schema, rule.stringIndex, pending)
+        )
+          return false;
+        if (
+          hasNumberIndex &&
+          scriptPropertyKeyOrder(key) >= 0 &&
+          !enqueueValidation(desc.value, schema, numIdx, pending)
+        )
+          return false;
+      }
+    }
+    return true;
   } else if (rule?.kind === "array-elements") {
     if ((object.internalFlags & objectFlagArrayData) === 0) return false;
     const packed =
@@ -1670,61 +2441,84 @@ function drainValidationWorklist(
       throw "PROPERTY_CONTRACT_WORKLIST_INVARIANT";
     const rule = parent.types[index];
     if (rule === undefined) throw "PROPERTY_CONTRACT_VALUE_INVARIANT";
+    let currentValue: unknown = value;
+    if (typeof currentValue === "object" && currentValue !== null) {
+      const maybeView = viewObjectValue(currentValue, realm.objectPrototype);
+      if (
+        maybeView !== undefined &&
+        (maybeView.internalFlags & objectFlagContractView) !== 0
+      ) {
+        const srcSchema =
+          maybeView.internalRareSlots?.internalContractView?.schema;
+        if (
+          srcSchema !== undefined &&
+          !isDeclaredSchemaAssignableTo(srcSchema, subSchema(parent, index))
+        ) {
+          workValues.length = workBase;
+          workParents.length = workBase;
+          workIndices.length = workBase;
+          return false;
+        }
+        currentValue = unwrapContractView<ScriptPropertyKey, unknown>(
+          maybeView,
+        );
+      }
+    }
     let ok = true;
     switch (rule.kind) {
       case "array":
-        ok = isArrayValue(value, realm);
+        ok = isArrayValue(currentValue, realm);
         break;
       case "function": {
-        const object = viewObjectValue(value, realm.objectPrototype);
+        const object = viewObjectValue(currentValue, realm.objectPrototype);
         ok =
           object !== undefined &&
           isCallableObject<ScriptPropertyKey, unknown>(object);
         break;
       }
       case "non-primitive":
-        ok = viewObjectValue(value, realm.objectPrototype) !== undefined;
+        ok = viewObjectValue(currentValue, realm.objectPrototype) !== undefined;
         break;
       case "unknown":
         ok =
-          value === null ||
-          typeof value !== "object" ||
-          viewObjectValue(value, realm.objectPrototype) !== undefined ||
-          viewBigIntValue(value) !== undefined ||
-          viewSymbolValue(value) !== undefined;
+          currentValue === null ||
+          typeof currentValue !== "object" ||
+          viewObjectValue(currentValue, realm.objectPrototype) !== undefined ||
+          viewBigIntValue(currentValue) !== undefined ||
+          viewSymbolValue(currentValue) !== undefined;
         break;
       case "never":
         ok = false;
         break;
       case "null":
-        ok = value === null;
+        ok = currentValue === null;
         break;
       case "undefined":
-        ok = value === undefined;
+        ok = currentValue === undefined;
         break;
       case "literal":
-        ok = value === rule.value;
+        ok = currentValue === rule.value;
         break;
       case "number":
       case "string":
       case "boolean":
-        ok = typeof value === rule.kind;
+        ok = typeof currentValue === rule.kind;
         break;
       case "bigint":
-        ok = viewBigIntValue(value) !== undefined;
+        ok = viewBigIntValue(currentValue) !== undefined;
         break;
       case "symbol":
-        ok = viewSymbolValue(value) !== undefined;
+        ok = viewSymbolValue(currentValue) !== undefined;
         break;
       case "instance": {
-        const object = viewObjectValue(value, realm.objectPrototype);
+        const object = viewObjectValue(currentValue, realm.objectPrototype);
         ok =
           object !== undefined &&
           matchesInstanceTarget(object, rule.target, realm);
         break;
       }
       case "builtin-instance": {
-        const object = viewObjectValue(value, realm.objectPrototype);
+        const object = viewObjectValue(currentValue, realm.objectPrototype);
         ok =
           object !== undefined &&
           matchesBuiltinInstance(object, rule.name, realm);
@@ -1733,18 +2527,33 @@ function drainValidationWorklist(
       case "array-elements":
       case "tuple":
       case "map":
-      case "set":
-      case "object": {
-        const object = viewObjectValue(value, realm.objectPrototype);
+      case "set": {
+        const object = viewObjectValue(currentValue, realm.objectPrototype);
         ok =
           object !== undefined &&
           validateObjectStep(object, subSchema(parent, index), pending, realm);
         break;
       }
+      case "object": {
+        const object = viewObjectValue(currentValue, realm.objectPrototype);
+        const targetSub = subSchema(parent, index);
+        if (object !== undefined) {
+          ok = validateObjectStep(object, targetSub, pending, realm);
+        } else {
+          ok = validatePrimitiveAgainstObjectRule(
+            currentValue,
+            targetSub,
+            rule,
+            pending,
+            realm,
+          );
+        }
+        break;
+      }
       case "union": {
         let handled = false;
         if (rule.members.length >= 2) {
-          const obj = viewObjectValue(value, realm.objectPrototype);
+          const obj = viewObjectValue(currentValue, realm.objectPrototype);
           const disc = unionDiscriminantFor(parent, index, rule.members);
           if (disc.fieldName !== "") {
             if (obj === undefined) {
@@ -1754,7 +2563,9 @@ function drainValidationWorklist(
               for (const member of disc.fallback) {
                 if (member === undefined)
                   throw "PROPERTY_CONTRACT_MEMBER_INVARIANT";
-                if (validateValue(value, parent, member, pending, realm)) {
+                if (
+                  validateValue(currentValue, parent, member, pending, realm)
+                ) {
                   ok = true;
                   break;
                 }
@@ -1777,7 +2588,7 @@ function drainValidationWorklist(
                   if (only === undefined)
                     throw "PROPERTY_CONTRACT_MEMBER_INVARIANT";
                   handled = true;
-                  ok = enqueueValidation(value, parent, only, pending);
+                  ok = enqueueValidation(currentValue, parent, only, pending);
                 } else {
                   handled = true;
                   ok = false;
@@ -1787,7 +2598,13 @@ function drainValidationWorklist(
                       if (member === undefined)
                         throw "PROPERTY_CONTRACT_MEMBER_INVARIANT";
                       if (
-                        validateValue(value, parent, member, pending, realm)
+                        validateValue(
+                          currentValue,
+                          parent,
+                          member,
+                          pending,
+                          realm,
+                        )
                       ) {
                         ok = true;
                         break;
@@ -1800,7 +2617,13 @@ function drainValidationWorklist(
                       if (member === undefined)
                         throw "PROPERTY_CONTRACT_MEMBER_INVARIANT";
                       if (
-                        validateValue(value, parent, member, pending, realm)
+                        validateValue(
+                          currentValue,
+                          parent,
+                          member,
+                          pending,
+                          realm,
+                        )
                       ) {
                         ok = true;
                         break;
@@ -1819,7 +2642,9 @@ function drainValidationWorklist(
                 for (const member of disc.fallback) {
                   if (member === undefined)
                     throw "PROPERTY_CONTRACT_MEMBER_INVARIANT";
-                  if (validateValue(value, parent, member, pending, realm)) {
+                  if (
+                    validateValue(currentValue, parent, member, pending, realm)
+                  ) {
                     ok = true;
                     break;
                   }
@@ -1835,7 +2660,7 @@ function drainValidationWorklist(
           for (const member of rule.members) {
             if (member === undefined)
               throw "PROPERTY_CONTRACT_MEMBER_INVARIANT";
-            if (validateValue(value, parent, member, pending, realm)) {
+            if (validateValue(currentValue, parent, member, pending, realm)) {
               ok = true;
               break;
             }
@@ -1951,10 +2776,15 @@ function validateDescriptor(
   }
   if (rule?.kind !== "object") throw "PROPERTY_CONTRACT_ROOT_INVARIANT";
   const field = fieldFor(rule, key);
-  if (rule.stringIndex < 0 && field === undefined) return true;
+  const numIdx = rule.numberIndex ?? -1;
+  const hasNumIdx = numIdx >= 0 && scriptPropertyKeyOrder(key) >= 0;
+  if (rule.stringIndex < 0 && !hasNumIdx && field === undefined) return true;
   if (
     descriptor.accessor ||
-    (modifyingValue && (rule.readonlyIndex || field?.readonly === true))
+    (modifyingValue &&
+      (rule.readonlyIndex ||
+        (hasNumIdx && rule.readonlyNumberIndex === true) ||
+        field?.readonly === true))
   )
     return false;
   return (
@@ -1966,6 +2796,8 @@ function validateDescriptor(
         pending,
         realm,
       )) &&
+    (!hasNumIdx ||
+      validateValue(descriptor.value, schema, numIdx, pending, realm)) &&
     (field === undefined ||
       (!field.required && descriptor.value === undefined) ||
       validateValue(descriptor.value, schema, field.value, pending, realm))
@@ -2545,7 +3377,8 @@ function publishSingle(
   initializing: boolean,
 ): void {
   const kind = schema.types[schema.root]?.kind;
-  const allowCallable = kind === "class-field" || kind === "class-method";
+  const allowCallable =
+    kind === "class-field" || kind === "class-method" || kind === "object";
   attachPropertyContract<ScriptPropertyKey, unknown>(
     object,
     singleSchemaContract(schema, realm, initializing),
@@ -2572,7 +3405,11 @@ function publish(
     const schema = schemas[i];
     if (schema === undefined) continue;
     const kind = schema.types[schema.root]?.kind;
-    if (kind === "class-field" || kind === "class-method") {
+    if (
+      kind === "class-field" ||
+      kind === "class-method" ||
+      kind === "object"
+    ) {
       allowCallable = true;
       break;
     }
@@ -2936,6 +3773,477 @@ function matchesUnionMemberFast(
   return false;
 }
 
+function createContractedMethodWrapper(
+  fn: ObjectRecord,
+  resultSchema: ObjectShapeContract,
+  realm: ErrorRealm,
+): ObjectRecord {
+  const call: ObjectCall<unknown> = (
+    receiver: unknown,
+    arguments_: readonly unknown[],
+  ): unknown => {
+    const completed = callObject<ScriptPropertyKey, unknown>(
+      fn,
+      receiver,
+      arguments_,
+      undefined,
+    );
+    if (completed.error !== "none") reject(realm, "Value is not a function");
+    return projectPropertyContract(completed.value, resultSchema, realm, false);
+  };
+  return createCallableObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    call,
+  );
+}
+
+function validateContractViewWrite(
+  schema: ObjectShapeContract,
+  key: ScriptPropertyKey,
+  value: unknown,
+  realm: ErrorRealm,
+): void {
+  if (typeof key !== "string") return;
+  const rule = schema.types[schema.root];
+  if (rule?.kind !== "object") return;
+  const field = fieldFor(rule, key);
+  const numIdx = rule.numberIndex ?? -1;
+  const hasNumIdx = numIdx >= 0 && scriptPropertyKeyOrder(key) >= 0;
+  if (rule.stringIndex < 0 && !hasNumIdx && field === undefined) return;
+  if (
+    rule.readonlyIndex ||
+    (hasNumIdx && rule.readonlyNumberIndex === true) ||
+    field?.readonly === true
+  )
+    rejectReadonlyProperty(realm, key);
+  const pending = acquirePending();
+  try {
+    if (
+      rule.stringIndex >= 0 &&
+      !validateValue(value, schema, rule.stringIndex, pending, realm)
+    )
+      rejectFieldWrite(
+        realm,
+        key,
+        value,
+        describeContractRule(schema, rule.stringIndex),
+      );
+    if (hasNumIdx && !validateValue(value, schema, numIdx, pending, realm))
+      rejectFieldWrite(realm, key, value, describeContractRule(schema, numIdx));
+    if (
+      field !== undefined &&
+      (field.required || value !== undefined) &&
+      !validateValue(value, schema, field.value, pending, realm)
+    )
+      rejectFieldWrite(
+        realm,
+        key,
+        value,
+        describeContractRule(schema, field.value),
+      );
+    if (pending.objects.length > 0) commit(pending, realm);
+  } finally {
+    releasePending(pending);
+  }
+}
+
+function validateContractViewDefine(
+  schema: ObjectShapeContract,
+  key: ScriptPropertyKey,
+  update: DescriptorUpdate<unknown>,
+  realm: ErrorRealm,
+): void {
+  if (typeof key !== "string") return;
+  const rule = schema.types[schema.root];
+  if (rule?.kind !== "object") return;
+  const field = fieldFor(rule, key);
+  const hasNumIdx =
+    rule.numberIndex !== undefined &&
+    rule.numberIndex >= 0 &&
+    scriptPropertyKeyOrder(key) >= 0;
+  if (rule.stringIndex < 0 && !hasNumIdx && field === undefined) return;
+  if ((update.fields & (getField | setField)) !== 0) {
+    reject(
+      realm,
+      "Cannot redefine contracted property '" +
+        describeContractKey(key) +
+        "' as an accessor",
+    );
+  }
+  if ((update.fields & valueField) !== 0) {
+    validateContractViewWrite(schema, key, update.value, realm);
+  }
+}
+
+function validateContractViewDelete(
+  schema: ObjectShapeContract,
+  key: ScriptPropertyKey,
+  realm: ErrorRealm,
+): void {
+  if (typeof key !== "string") return;
+  const rule = schema.types[schema.root];
+  if (rule?.kind !== "object") return;
+  const field = fieldFor(rule, key);
+  const hasNumIdx =
+    rule.numberIndex !== undefined &&
+    rule.numberIndex >= 0 &&
+    scriptPropertyKeyOrder(key) >= 0;
+  if (
+    rule.readonlyIndex ||
+    (hasNumIdx && rule.readonlyNumberIndex === true) ||
+    field?.required === true ||
+    field?.readonly === true
+  )
+    reject(
+      realm,
+      "Cannot delete contracted property '" + describeContractKey(key) + "'",
+    );
+}
+
+function contractViewGetOwnProperty(
+  view: ObjectRecord,
+  key: ScriptPropertyKey,
+): Descriptor<unknown> | undefined {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return undefined;
+  return getOwnProperty<ScriptPropertyKey, unknown>(data.target, key);
+}
+
+function contractViewDefineOwnProperty(
+  view: ObjectRecord,
+  key: ScriptPropertyKey,
+  update: DescriptorUpdate<unknown>,
+  hooks: ObjectHooks<unknown>,
+): PropertyDefinitionResult {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return "rejected";
+  const realm = data.schema.cachedRealm;
+  if (realm !== undefined)
+    validateContractViewDefine(data.schema, key, update, realm);
+  return defineOwnProperty<ScriptPropertyKey, unknown>(
+    data.target,
+    key,
+    update,
+    hooks,
+  );
+}
+
+function contractViewDeleteProperty(
+  view: ObjectRecord,
+  key: ScriptPropertyKey,
+): boolean {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return false;
+  const realm = data.schema.cachedRealm;
+  if (realm !== undefined) validateContractViewDelete(data.schema, key, realm);
+  return deleteProperty<ScriptPropertyKey, unknown>(data.target, key);
+}
+
+function contractViewHasProperty(
+  view: ObjectRecord,
+  key: ScriptPropertyKey,
+): boolean {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return false;
+  return hasProperty<ScriptPropertyKey, unknown>(data.target, key);
+}
+
+function schemaHasResultCheckedFields(schema: ObjectShapeContract): boolean {
+  const cached = schema.hasResultCheckedFields;
+  if (cached !== undefined) return cached;
+  let found = false;
+  const rule = schema.types[schema.root];
+  if (rule?.kind === "object") {
+    for (let i = 0; i < rule.fields.length; i++) {
+      const field = rule.fields[i];
+      if (field === undefined) continue;
+      const fieldRule = schema.types[field.value];
+      if (
+        fieldRule?.kind === "function" &&
+        fieldRule.result !== undefined &&
+        fieldRule.result >= 0
+      ) {
+        found = true;
+        break;
+      }
+    }
+  }
+  schema.hasResultCheckedFields = found;
+  return found;
+}
+
+function contractViewGet(
+  view: ObjectRecord,
+  key: ScriptPropertyKey,
+  receiver: unknown,
+  hooks: ObjectHooks<unknown>,
+): unknown {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return hooks.undefinedValue;
+  const targetReceiver = receiver === view ? data.target : receiver;
+  const value = getProperty<ScriptPropertyKey, unknown>(
+    data.target,
+    key,
+    targetReceiver,
+    hooks,
+  );
+  if (data.schema.hasResultCheckedFields !== true) return value;
+  const realm = data.schema.cachedRealm;
+  if (typeof key === "string" && realm !== undefined) {
+    const rule = data.schema.types[data.schema.root];
+    if (rule?.kind === "object") {
+      const field = fieldFor(rule, key);
+      if (field !== undefined) {
+        const fieldRule = data.schema.types[field.value];
+        const fieldResIdx =
+          fieldRule?.kind === "function" ? fieldRule.result : undefined;
+        if (fieldResIdx !== undefined && fieldResIdx >= 0) {
+          const fnObj = viewObjectValue(value, realm.objectPrototype);
+          if (
+            fnObj !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(fnObj)
+          ) {
+            return createContractedMethodWrapper(
+              fnObj,
+              subSchema(data.schema, fieldResIdx),
+              realm,
+            );
+          }
+        }
+      }
+    }
+  }
+  return value;
+}
+
+function contractViewSet(
+  view: ObjectRecord,
+  key: ScriptPropertyKey,
+  value: unknown,
+  receiver: Receiver<ScriptPropertyKey, unknown>,
+  hooks: ObjectHooks<unknown>,
+): boolean {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return false;
+  const realm = data.schema.cachedRealm;
+  if (realm !== undefined)
+    validateContractViewWrite(data.schema, key, value, realm);
+  const targetReceiver: Receiver<ScriptPropertyKey, unknown> =
+    receiver.value === view
+      ? { object: data.target, value: data.target }
+      : receiver;
+  return setProperty<ScriptPropertyKey, unknown>(
+    data.target,
+    key,
+    value,
+    targetReceiver,
+    hooks,
+  );
+}
+
+function contractViewOwnKeys(view: ObjectRecord): ScriptPropertyKey[] {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return [];
+  return ownKeys<ScriptPropertyKey, unknown>(
+    data.target,
+    scriptPropertyKeyOrder,
+  );
+}
+
+function contractViewGetPrototype(
+  view: ObjectRecord,
+): ObjectRecord | undefined {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return undefined;
+  return getPrototype<ScriptPropertyKey, unknown>(data.target);
+}
+
+function contractViewSetPrototype(
+  view: ObjectRecord,
+  prototype: ObjectRecord | undefined,
+): boolean {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return false;
+  return setPrototype<ScriptPropertyKey, unknown>(data.target, prototype);
+}
+
+function contractViewIsExtensible(view: ObjectRecord): boolean {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return false;
+  return isExtensible<ScriptPropertyKey, unknown>(data.target);
+}
+
+function contractViewPreventExtensions(view: ObjectRecord): boolean {
+  const data = view.internalRareSlots?.internalContractView;
+  if (data === undefined) return false;
+  return preventExtensions<ScriptPropertyKey, unknown>(data.target);
+}
+
+let cachedContractViewMethods:
+  ObjectInternalMethods<ScriptPropertyKey, unknown> | undefined = undefined;
+
+function getContractViewMethods(): ObjectInternalMethods<
+  ScriptPropertyKey,
+  unknown
+> {
+  if (cachedContractViewMethods !== undefined) return cachedContractViewMethods;
+  const methods: ObjectInternalMethods<ScriptPropertyKey, unknown> = {
+    getOwnProperty: (view, key) => contractViewGetOwnProperty(view, key),
+    defineOwnProperty: (view, key, update, hooks) =>
+      contractViewDefineOwnProperty(view, key, update, hooks),
+    deleteProperty: (view, key) => contractViewDeleteProperty(view, key),
+    hasProperty: (view, key) => contractViewHasProperty(view, key),
+    get: (view, key, receiver, hooks) =>
+      contractViewGet(view, key, receiver, hooks),
+    set: (view, key, value, receiver, hooks) =>
+      contractViewSet(view, key, value, receiver, hooks),
+    ownKeys: (view) => contractViewOwnKeys(view),
+    getPrototype: (view) => contractViewGetPrototype(view),
+    setPrototype: (view, prototype) =>
+      contractViewSetPrototype(view, prototype),
+    isExtensible: (view) => contractViewIsExtensible(view),
+    preventExtensions: (view) => contractViewPreventExtensions(view),
+  };
+  cachedContractViewMethods = methods;
+  return methods;
+}
+
+function createContractView(
+  rawObject: ObjectRecord,
+  schema: ObjectShapeContract,
+  realm: ErrorRealm,
+): ObjectRecord {
+  const target = unwrapContractView<ScriptPropertyKey, unknown>(rawObject);
+  if (schema.cachedRealm === undefined) schema.cachedRealm = realm;
+  if (schema.hasResultCheckedFields === undefined)
+    schemaHasResultCheckedFields(schema);
+  const root = schema.types[schema.root];
+  let resultRuleIdx = -1;
+  if (
+    root?.kind === "object" &&
+    root.callResult !== undefined &&
+    root.callResult >= 0
+  )
+    resultRuleIdx = root.callResult;
+  else if (
+    root?.kind === "function" &&
+    root.result !== undefined &&
+    root.result >= 0
+  )
+    resultRuleIdx = root.result;
+  let internalCall: ObjectCall<unknown> | undefined = undefined;
+  if (isCallableObject<ScriptPropertyKey, unknown>(target)) {
+    const resIdx = resultRuleIdx;
+    internalCall = (
+      receiver: unknown,
+      arguments_: readonly unknown[],
+    ): unknown => {
+      const completed = callObject<ScriptPropertyKey, unknown>(
+        target,
+        receiver,
+        arguments_,
+        undefined,
+      );
+      if (completed.error !== "none") reject(realm, "Value is not a function");
+      if (resIdx >= 0) {
+        return projectPropertyContract(
+          completed.value,
+          subSchema(schema, resIdx),
+          realm,
+          false,
+        );
+      }
+      return completed.value;
+    };
+  }
+  let internalConstruct: ObjectConstruct<unknown> | undefined = undefined;
+  if (target.internalRareSlots?.internalConstruct !== undefined) {
+    internalConstruct = (
+      arguments_: readonly unknown[],
+      newTarget: unknown,
+    ): unknown => {
+      const ntObj = viewObjectValue(newTarget, realm.objectPrototype);
+      const unwrappedObj =
+        ntObj === undefined
+          ? undefined
+          : unwrapContractView<ScriptPropertyKey, unknown>(ntObj);
+      const unwrappedVal =
+        unwrappedObj === undefined ? newTarget : unwrappedObj;
+      const completed = constructObject<ScriptPropertyKey, unknown>(
+        target,
+        arguments_,
+        { object: unwrappedObj, value: unwrappedVal },
+        undefined,
+      );
+      if (completed.error !== "none")
+        reject(realm, "Value is not a constructor");
+      return completed.value;
+    };
+  }
+  const view = createContractViewObject<ScriptPropertyKey, unknown>(
+    target,
+    schema,
+    getContractViewMethods(),
+    internalCall,
+    internalConstruct,
+  );
+  return view;
+}
+
+function schemaNeedsContractView(schema: ObjectShapeContract): boolean {
+  const cached = schema.needsContractView;
+  if (cached !== undefined) return cached;
+  let needed = false;
+  const root = schema.types[schema.root];
+  if (root !== undefined) {
+    if (root.kind === "object") needed = true;
+    else if (
+      root.kind === "function" &&
+      root.result !== undefined &&
+      root.result >= 0
+    )
+      needed = true;
+    else if (root.kind === "union") {
+      const members = root.members;
+      for (let i = 0; i < members.length; i++) {
+        const m = members[i];
+        if (m === undefined) continue;
+        const mRule = schema.types[m];
+        if (
+          mRule?.kind === "object" ||
+          (mRule?.kind === "function" &&
+            mRule.result !== undefined &&
+            mRule.result >= 0)
+        ) {
+          needed = true;
+          break;
+        }
+      }
+    }
+  }
+  schema.needsContractView = needed;
+  return needed;
+}
+
+function wrapIfContractViewNeeded(
+  value: unknown,
+  declaredSchema: ObjectShapeContract,
+  realm: ErrorRealm,
+): unknown {
+  if (!schemaNeedsContractView(declaredSchema)) return value;
+  const rawObj = viewObjectValue(value, realm.objectPrototype);
+  if (rawObj === undefined) return value;
+  if ((rawObj.internalFlags & objectFlagContractView) !== 0) {
+    const existing = rawObj.internalRareSlots?.internalContractView?.schema;
+    if (
+      existing !== undefined &&
+      (existing === declaredSchema || sameSchema(existing, declaredSchema))
+    )
+      return value;
+  }
+  return createContractView(rawObj, declaredSchema, realm);
+}
+
 /** Validate the live result of a property read without enrolling its receiver. */
 export function projectPropertyContract(
   value: unknown,
@@ -2948,6 +4256,22 @@ export function projectPropertyContract(
   const activeSchema = ignoreReadonly
     ? (schema.mutableVariant ?? mutableSchema(schema))
     : schema;
+  if (typeof value === "object" && value !== null) {
+    const maybeView = viewObjectValue(value, realm.objectPrototype);
+    if (
+      maybeView !== undefined &&
+      (maybeView.internalFlags & objectFlagContractView) !== 0
+    ) {
+      const srcSchema =
+        maybeView.internalRareSlots?.internalContractView?.schema;
+      if (
+        srcSchema !== undefined &&
+        !isDeclaredSchemaAssignableTo(srcSchema, activeSchema)
+      ) {
+        rejectValueContract(realm, value, activeSchema);
+      }
+    }
+  }
   const root = activeSchema.types[activeSchema.root];
   if (root !== undefined) {
     if (root.kind === "unknown") return value;
@@ -2985,7 +4309,7 @@ export function projectPropertyContract(
         !isCallableObject<ScriptPropertyKey, unknown>(obj)
       )
         rejectValueContract(realm, value, activeSchema);
-      return value;
+      return wrapIfContractViewNeeded(value, schema, realm);
     }
     if (root.kind === "builtin-instance") {
       const obj = viewObjectValue(value, realm.objectPrototype);
@@ -3010,9 +4334,11 @@ export function projectPropertyContract(
       if (rawObj !== undefined) {
         const obj = unwrapProxyTarget(rawObj);
         if (obj === undefined) rejectValueContract(realm, value, activeSchema);
-        if (attached(obj, activeSchema, ignoreReadonly)) return value;
+        if (attached(obj, activeSchema, ignoreReadonly))
+          return wrapIfContractViewNeeded(value, schema, realm);
         if (!enroll) {
-          if (isObservedValid(obj, activeSchema, false)) return value;
+          if (isObservedValid(obj, activeSchema, false))
+            return wrapIfContractViewNeeded(value, schema, realm);
           if (root.kind === "set") {
             const setData = exoticSlots(obj).internalSetData;
             if (setData !== undefined && setData.size <= 32) {
@@ -3080,9 +4406,10 @@ export function projectPropertyContract(
           if (rawObj !== undefined) {
             const obj = unwrapProxyTarget(rawObj);
             if (obj !== undefined) {
-              if (attached(obj, objMember, ignoreReadonly)) return value;
+              if (attached(obj, objMember, ignoreReadonly))
+                return wrapIfContractViewNeeded(value, schema, realm);
               if (!enroll && isObservedValid(obj, objMember, false))
-                return value;
+                return wrapIfContractViewNeeded(value, schema, realm);
             }
           }
         } else if (root.members.length >= 2) {
@@ -3157,7 +4484,7 @@ export function projectPropertyContract(
                         obs1,
                       )
                     )
-                      return value;
+                      return wrapIfContractViewNeeded(value, schema, realm);
                     continue;
                   }
                   if (
@@ -3174,23 +4501,24 @@ export function projectPropertyContract(
                       singleExisting === memberSchema ||
                       singleMut === memberSchema
                     )
-                      return value;
+                      return wrapIfContractViewNeeded(value, schema, realm);
                     const mId =
                       memberSchema.canonicalId ?? ensureSchemaId(memberSchema);
                     if (
                       singleId === mId ||
                       (ignoreReadonly && singleMutId === mId)
                     )
-                      return value;
+                      return wrapIfContractViewNeeded(value, schema, realm);
                   } else if (
                     contract !== undefined &&
                     attached(obj, memberSchema, ignoreReadonly)
                   )
-                    return value;
+                    return wrapIfContractViewNeeded(value, schema, realm);
                   if (obsValid) {
                     const mId =
                       memberSchema.canonicalId ?? ensureSchemaId(memberSchema);
-                    if (obs0 === mId || obs1 === mId) return value;
+                    if (obs0 === mId || obs1 === mId)
+                      return wrapIfContractViewNeeded(value, schema, realm);
                   }
                 }
               } else {
@@ -3217,7 +4545,11 @@ export function projectPropertyContract(
                             (!enroll &&
                               isObservedValid(obj, memberSchema, false))
                           )
-                            return value;
+                            return wrapIfContractViewNeeded(
+                              value,
+                              schema,
+                              realm,
+                            );
                         }
                       }
                     }
@@ -3241,7 +4573,7 @@ export function projectPropertyContract(
   } finally {
     releasePending(pending);
   }
-  return value;
+  return wrapIfContractViewNeeded(value, schema, realm);
 }
 
 export function acceptsPropertyContractValue(
