@@ -10,12 +10,6 @@ import {
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
 import type { NodeWorkerThreads } from "./worker-threads.ts";
-import { channel, type Channel } from "./diagnostics-channel.ts";
-
-let workerThreadsChannel: Channel | undefined = undefined;
-function getWorkerThreadsChannel(): Channel {
-  return (workerThreadsChannel ??= channel("worker_threads"));
-}
 
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 type WorkerListener = (value: unknown) => void;
@@ -278,7 +272,5 @@ export function constructWorker(
     },
     true,
   );
-  const ch = getWorkerThreadsChannel();
-  if (ch.hasSubscribers) ch.publish({ worker });
   return worker;
 }

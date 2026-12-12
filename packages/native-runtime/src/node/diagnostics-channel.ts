@@ -1,5 +1,8 @@
 import { invalidArgument } from "./coded-errors.ts";
-import { schedulingFunction } from "./scheduling.ts";
+import {
+  schedulingFunction,
+  setWorkerThreadsChannelPublish,
+} from "./scheduling.ts";
 
 type Name = string | symbol;
 type Subscriber = (message: unknown, name: Name) => void;
@@ -445,6 +448,11 @@ export function tracingChannel(
 ): TracingChannel {
   return new TracingChannel(nameOrChannels);
 }
+
+setWorkerThreadsChannelPublish((worker: unknown): void => {
+  const ch = channel("worker_threads");
+  if (ch.hasSubscribers) ch.publish({ worker });
+});
 
 export default {
   Channel,
