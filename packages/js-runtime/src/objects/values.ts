@@ -95,7 +95,7 @@ function describePrimitiveContractMask(allowed: number): string {
   return parts.length === 0 ? "never" : parts.join(" | ");
 }
 
-function describeRuntimeValue(value: unknown): string {
+export function describeRuntimeValue(value: unknown): string {
   if (value === undefined) return "undefined";
   if (value === null) return "null";
   if (typeof value === "string") return value;

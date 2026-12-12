@@ -1,6 +1,11 @@
 import type { TypedArrayElementKind } from "./typed-array-data.ts";
 import { getFunctionRealm } from "./function-realms.ts";
-import { checkPrimitiveContract, scriptBoolean } from "./values.ts";
+import {
+  checkPrimitiveContract,
+  describeRuntimeValue,
+  scriptBoolean,
+  viewObjectValue,
+} from "./values.ts";
 import {
   projectPropertyContract,
   type ObjectShapeContract,
@@ -43,7 +48,6 @@ import {
 } from "./operations.ts";
 import { makeMethod } from "./methods.ts";
 import { constructObject } from "./call.ts";
-import { viewObjectValue } from "./values.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
 import { setPendingErrorMessage } from "../environments/records/index.ts";
 import {
@@ -234,8 +238,10 @@ export function requestSourceTailCall(
   if (
     target === undefined ||
     target.internalRareSlots?.internalCall === undefined
-  )
+  ) {
+    setPendingErrorMessage(describeRuntimeValue(value) + " is not a function");
     return { error: "type", value: undefined };
+  }
   const frame = realm.agent.activeTailCallFrame;
   if (frame === undefined || frame.pending !== undefined)
     throw "TAIL_CALL_OWNER_INVARIANT";

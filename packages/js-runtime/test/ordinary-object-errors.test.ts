@@ -680,6 +680,34 @@ test("engine runtime errors populate V8-compatible diagnostic messages", () => {
     "Cannot assign boolean to contracted number | null",
   );
 
+  const tailPrim = objects.requestSourceTailCall(
+    42,
+    undefined,
+    [1],
+    realm.objectPrototype,
+    realm,
+  );
+  assert.equal(tailPrim.error, "type");
+  const tailPrimErr = captureMessage(() =>
+    objects.throwIfRuntimeError(realm, tailPrim.error),
+  );
+  assert.equal(tailPrimErr.name, "TypeError");
+  assert.equal(tailPrimErr.message, "42 is not a function");
+
+  const tailObj = objects.requestSourceTailCall(
+    frozen,
+    undefined,
+    [],
+    realm.objectPrototype,
+    realm,
+  );
+  assert.equal(tailObj.error, "type");
+  const tailObjErr = captureMessage(() =>
+    objects.throwIfRuntimeError(realm, tailObj.error),
+  );
+  assert.equal(tailObjErr.name, "TypeError");
+  assert.equal(tailObjErr.message, "Value is not a function");
+
   // Direct property read helpers on null / undefined.
   const directReadNull = captureMessage(() =>
     objects.readObjectValueProperty(null, "k", hooks, realm),
