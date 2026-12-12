@@ -181,7 +181,9 @@ export async function tintSession(
     },
     onAdmitted,
   );
-  const client = await CdpTestClient.connect(session.server.webSocketUrl);
+  const client = await CdpTestClient.connect(session.server.webSocketUrl, () =>
+    session.bridge.diagnostics(),
+  );
   await client.send("Runtime.enable");
   await client.send("Debugger.enable");
   return {

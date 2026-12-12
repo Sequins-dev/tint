@@ -20,9 +20,11 @@ export class CdpTestClient {
     from: number;
     resolve: (event: CdpEvent) => void;
   }[] = [];
+  private readonly describeState: (() => string) | undefined;
 
-  private constructor(socket: WebSocket) {
+  private constructor(socket: WebSocket, describeState?: () => string) {
     this.socket = socket;
+    this.describeState = describeState;
     socket.addEventListener("message", (event) => {
       const message = JSON.parse(String(event.data)) as {
         id?: number;
@@ -57,14 +59,40 @@ export class CdpTestClient {
     });
   }
 
-  static connect(url: string): Promise<CdpTestClient> {
+  static connect(
+    url: string,
+    describeState?: () => string,
+  ): Promise<CdpTestClient> {
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(url);
-      socket.addEventListener("open", () => resolve(new CdpTestClient(socket)));
+      socket.addEventListener("open", () =>
+        resolve(new CdpTestClient(socket, describeState)),
+      );
       socket.addEventListener("error", () =>
         reject(new Error("cannot connect to " + url)),
       );
     });
+  }
+
+  private timeoutContext(fromIndex?: number): string {
+    const parts: string[] = [];
+    if (fromIndex !== undefined) {
+      const recent = this.events.slice(fromIndex).map((event) => event.method);
+      parts.push(
+        recent.length === 0
+          ? "eventsSinceMark=none"
+          : `eventsSinceMark=[${recent.slice(-10).join(", ")}] (${recent.length})`,
+      );
+    }
+    if (this.describeState !== undefined) {
+      try {
+        const state = this.describeState();
+        if (state !== "") parts.push(state);
+      } catch (error) {
+        parts.push("stateError=" + String(error));
+      }
+    }
+    return parts.length === 0 ? "" : " (" + parts.join("; ") + ")";
   }
 
   send<T = Record<string, unknown>>(
@@ -76,7 +104,7 @@ export class CdpTestClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(method + " timed out"));
+        reject(new Error(method + " timed out" + this.timeoutContext()));
       }, timeoutMs);
       this.pending.set(id, {
         resolve: (value) => {
@@ -105,19 +133,25 @@ export class CdpTestClient {
       .find((event) => event.method === method && filter(event.params));
     if (seen !== undefined) return Promise.resolve(seen);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error("timed out waiting for " + method)),
-        timeoutMs,
-      );
-      this.waiters.push({
+      const waiter = {
         method,
         filter,
         from: fromIndex,
-        resolve: (event) => {
+        resolve: (event: CdpEvent) => {
           clearTimeout(timer);
           resolve(event);
         },
-      });
+      };
+      const timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) this.waiters.splice(index, 1);
+        reject(
+          new Error(
+            "timed out waiting for " + method + this.timeoutContext(fromIndex),
+          ),
+        );
+      }, timeoutMs);
+      this.waiters.push(waiter);
     });
   }
 

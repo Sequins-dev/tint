@@ -161,6 +161,7 @@ export class Bridge implements BridgeContext {
   private readonly internalWaiters: ((
     event: DapStoppedEvent | "exited",
   ) => void)[] = [];
+  private readonly recentLogs: string[] = [];
   private exclusiveTail: Promise<void> = Promise.resolve();
   readonly ready: Promise<void>;
 
@@ -192,7 +193,28 @@ export class Bridge implements BridgeContext {
     return this.targetState;
   }
   log(text: string): void {
+    this.recentLogs.push(text);
+    if (this.recentLogs.length > 20) this.recentLogs.shift();
     this.options.log?.(text);
+  }
+  /** Compact snapshot of bridge and DAP state for timeout diagnostics. */
+  diagnostics(): string {
+    const dapPending = this.backend.dap.pendingCommands();
+    const parts = [
+      `state=${this.targetState}`,
+      `pid=${this.processId ?? "none"}`,
+      `exit=${this.exitCode ?? "none"}`,
+      `pause=${this.pause === undefined ? "none" : (this.pause.stopped.reason ?? "paused")}`,
+      `internalDepth=${this.internalDepth}`,
+      `pendingStop=${this.pendingStop === undefined ? "none" : (this.pendingStop.reason ?? "stopped")}`,
+      `pendingStops=${this.pendingStops.length}`,
+      `internalWaiters=${this.internalWaiters.length}`,
+      `dapRunning=${this.backend.dap.running}`,
+      `dapPending=[${dapPending.join(",")}]`,
+    ];
+    if (this.recentLogs.length > 0)
+      parts.push(`logs=[${this.recentLogs.slice(-5).join(" | ")}]`);
+    return parts.join(" ");
   }
   async programEntered(timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs,
@@ -968,7 +990,7 @@ export class Bridge implements BridgeContext {
       } catch (error) {
         lastError = error;
         if (!this.isLive()) return true;
-        if (this.pendingStop !== undefined) {
+        if (this.pendingStop !== undefined || this.pendingStops.length > 0) {
           this.log("resume: " + String(error));
           return true;
         }
