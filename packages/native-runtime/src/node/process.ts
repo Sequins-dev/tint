@@ -18,7 +18,14 @@ import {
 } from "./process-host.ts";
 import { currentDirectory } from "./path-cwd.ts";
 import { monotonicMilliseconds } from "../intrinsics/clock.ts";
-import { schedulingFunction } from "./scheduling.ts";
+import { schedulingFunction, setProcessWarningEmitter } from "./scheduling.ts";
+
+export interface EmitWarningOptions {
+  readonly type?: string;
+  readonly code?: string;
+  readonly detail?: string;
+  readonly ctor?: (...args: unknown[]) => unknown;
+}
 
 export interface CpuUsage {
   user: number;
@@ -67,6 +74,11 @@ export interface NativeProcess {
   readonly listeners: (event: string) => ProcessEventListener[];
   readonly listenerCount: (event: string) => number;
   readonly emit: (event: string, ...args: unknown[]) => boolean;
+  readonly emitWarning: (
+    warning: string | Error,
+    typeOrOptions?: string | EmitWarningOptions,
+    code?: string,
+  ) => void;
 }
 
 interface ProcessListenerRecord {
@@ -205,6 +217,90 @@ export function threadCpuUsage(previous?: CpuUsage): CpuUsage {
   if (previous === undefined) return { user: micros, system: 0 };
   return { user: micros - previous.user, system: -previous.system };
 }
+export function emitWarning(
+  warning: string | Error,
+  typeOrOptions?: string | EmitWarningOptions,
+  code?: string,
+): void {
+  let warningObj: Error;
+  if (typeof warning === "object" && warning !== null) {
+    warningObj = warning;
+  } else {
+    let warningType = "Warning";
+    let warningCode: string | undefined = code;
+    let warningDetail: string | undefined = undefined;
+    if (typeof typeOrOptions === "string") {
+      if (typeOrOptions.length > 0) warningType = typeOrOptions;
+    } else if (
+      typeOrOptions !== undefined &&
+      typeOrOptions !== null &&
+      typeof typeOrOptions === "object"
+    ) {
+      if (
+        typeof typeOrOptions.type === "string" &&
+        typeOrOptions.type.length > 0
+      )
+        warningType = typeOrOptions.type;
+      if (typeof typeOrOptions.code === "string")
+        warningCode = typeOrOptions.code;
+      if (typeof typeOrOptions.detail === "string")
+        warningDetail = typeOrOptions.detail;
+    }
+    const err = new Error(String(warning));
+    err.name = warningType;
+    if (warningCode !== undefined) Reflect.set(err, "code", warningCode);
+    if (warningDetail !== undefined) Reflect.set(err, "detail", warningDetail);
+    warningObj = err;
+  }
+  if (listenerCount("warning") === 0) {
+    const globalProc: unknown = Reflect.get(globalThis, "process");
+    if (
+      globalProc !== processObject &&
+      globalProc !== null &&
+      globalProc !== undefined &&
+      typeof globalProc === "object"
+    ) {
+      const globalEmit: unknown = Reflect.get(globalProc, "emitWarning");
+      if (typeof globalEmit === "function") {
+        Reflect.apply(globalEmit, globalProc, [warningObj]);
+        return;
+      }
+    }
+  }
+  const deliver = (): void => {
+    const handled = emit("warning", warningObj);
+    if (!handled) {
+      const consoleObj: unknown = Reflect.get(globalThis, "console");
+      if (
+        consoleObj !== null &&
+        consoleObj !== undefined &&
+        typeof consoleObj === "object"
+      ) {
+        const errFn: unknown = Reflect.get(consoleObj, "error");
+        if (typeof errFn === "function") {
+          const codeValue: unknown = Reflect.get(warningObj, "code");
+          const codeTag =
+            typeof codeValue === "string" && codeValue.length > 0
+              ? "[" + codeValue + "] "
+              : "";
+          Reflect.apply(errFn, consoleObj, [
+            "(node:" +
+              pid +
+              ") " +
+              codeTag +
+              warningObj.name +
+              ": " +
+              warningObj.message,
+          ]);
+        }
+      }
+    }
+  };
+  const tick = schedulingFunction("nextTick");
+  if (typeof tick === "function") Reflect.apply(tick, undefined, [deliver]);
+  else void Promise.resolve().then(deliver);
+}
+
 const processObject: NativeProcess = {
   argv,
   exitCode: undefined,
@@ -228,5 +324,7 @@ const processObject: NativeProcess = {
   listeners,
   listenerCount,
   emit,
+  emitWarning,
 };
+setProcessWarningEmitter(emitWarning);
 export { processObject as default };

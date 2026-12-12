@@ -614,6 +614,144 @@ export async function run(tint: boolean = true): Promise<number> {
   if (bulkFired !== bulkCount || !orderOk || intervalTicks < 1) return 20;
   if (orderTrace.slice(0, 3).join(",") !== "10,11,12") return 21;
   if (orderTrace.slice(3).join(",") !== "20,21") return 22;
+
+  // Timeout & Immediate prototype/constructor/own-keys parity.
+  const protoHandle = after(() => {}, 1000);
+  const protoHandleProto = Object.getPrototypeOf(protoHandle);
+  if (
+    protoHandle.constructor?.name !== "Timeout" ||
+    !(protoHandle instanceof protoHandle.constructor) ||
+    protoHandle.constructor.prototype !== protoHandleProto ||
+    !Object.prototype.hasOwnProperty.call(protoHandleProto, "refresh") ||
+    !Object.prototype.hasOwnProperty.call(protoHandleProto, "ref") ||
+    !Object.prototype.hasOwnProperty.call(protoHandleProto, "unref") ||
+    !Object.prototype.hasOwnProperty.call(protoHandleProto, "hasRef") ||
+    !Object.prototype.hasOwnProperty.call(protoHandleProto, "close")
+  ) return 23;
+  const timeoutOwnKeys = Object.keys(protoHandle);
+  for (const k of ["ref", "unref", "hasRef", "refresh", "close"]) {
+    if (timeoutOwnKeys.includes(k)) return 24;
+  }
+  cancel(protoHandle);
+  const protoImm = setImmediate(() => {});
+  const protoImmProto = Object.getPrototypeOf(protoImm);
+  if (
+    protoImm.constructor?.name !== "Immediate" ||
+    !(protoImm instanceof protoImm.constructor) ||
+    protoImm.constructor.prototype !== protoImmProto ||
+    !Object.prototype.hasOwnProperty.call(protoImmProto, "ref") ||
+    !Object.prototype.hasOwnProperty.call(protoImmProto, "unref") ||
+    !Object.prototype.hasOwnProperty.call(protoImmProto, "hasRef")
+  ) return 25;
+  const immOwnKeys = Object.keys(protoImm);
+  for (const k of ["ref", "unref", "hasRef"]) {
+    if (immOwnKeys.includes(k)) return 26;
+  }
+  clearImmediate(protoImm);
+
+  // Process warnings: TimeoutNaNWarning, TimeoutNegativeWarning, TimeoutOverflowWarning.
+  const capturedWarnings: { name: string; message: string; isError: boolean }[] = [];
+  const onWarning = (w: any) => {
+    capturedWarnings.push({
+      name: w.name,
+      message: w.message,
+      isError: w instanceof Error,
+    });
+  };
+  process.on("warning", onWarning);
+  cancel(after(() => {}, NaN));
+  cancel(after(() => {}, NaN));
+  cancel(after(() => {}, -5));
+  cancel(after(() => {}, -2));
+  cancel(after(() => {}, 2147483648));
+  cancel(after(() => {}, 2147483649));
+  cancel(after(() => {}, 0));
+  cancel(after(() => {}, -0));
+  cancel(after(() => {}, undefined));
+  cancel(after(() => {}, null as any));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  process.removeListener("warning", onWarning);
+  if (capturedWarnings.length !== 4) return 27;
+  if (
+    !capturedWarnings[0].isError ||
+    capturedWarnings[0].name !== "TimeoutNaNWarning" ||
+    capturedWarnings[0].message !== "NaN is not a number.\nTimeout duration was set to 1." ||
+    !capturedWarnings[1].isError ||
+    capturedWarnings[1].name !== "TimeoutNegativeWarning" ||
+    capturedWarnings[1].message !== "-5 is a negative number.\nTimeout duration was set to 1." ||
+    !capturedWarnings[2].isError ||
+    capturedWarnings[2].name !== "TimeoutOverflowWarning" ||
+    capturedWarnings[2].message !== "2147483648 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1." ||
+    !capturedWarnings[3].isError ||
+    capturedWarnings[3].name !== "TimeoutOverflowWarning" ||
+    capturedWarnings[3].message !== "2147483649 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1."
+  ) return 28;
+
+  // ERR_INVALID_ARG_TYPE parity across setTimeout, setInterval, setImmediate, queueMicrotask.
+  const argChecks: [unknown, string][] = [
+    ["x", "type string ('x')"],
+    [42, "type number (42)"],
+    [null, "null"],
+    [undefined, "undefined"],
+    [true, "type boolean (true)"],
+    [{}, "an instance of Object"],
+    [[], "an instance of Array"],
+    [Symbol("s"), "type symbol (Symbol(s))"],
+    [1n, "type bigint (1n)"],
+  ];
+  for (const fn of [after, setInterval, setImmediate, queueMicrotask] as any[]) {
+    for (const [bad, received] of argChecks) {
+      let threw = false;
+      try {
+        fn(bad);
+      } catch (err: any) {
+        threw = true;
+        if (
+          !(err instanceof TypeError) ||
+          err.code !== "ERR_INVALID_ARG_TYPE" ||
+          err.message !== 'The "callback" argument must be of type function. Received ' + received
+        ) return 29;
+      }
+      if (!threw) return 30;
+    }
+  }
+
+  // Ordering (5, 1, 0, NaN, -5, "1"), this === handle, delay valueOf RangeError, interval self-clear.
+  let thisMatchesHandle = false;
+  const delayOrder: string[] = [];
+  await new Promise<void>(resolve => {
+    const checkDone = () => { if (delayOrder.length === 6) resolve(); };
+    after(() => { delayOrder.push("a5"); checkDone(); }, 5);
+    const h1 = after(function(this: unknown) {
+      thisMatchesHandle = this === h1;
+      delayOrder.push("b1");
+      checkDone();
+    }, 1);
+    after(() => { delayOrder.push("c0"); checkDone(); }, 0);
+    after(() => { delayOrder.push("dNaN"); checkDone(); }, NaN);
+    after(() => { delayOrder.push("eNeg"); checkDone(); }, -5);
+    after(() => { delayOrder.push("g1str"); checkDone(); }, "1" as any);
+  });
+  if (!thisMatchesHandle || delayOrder.join(",") !== "b1,c0,dNaN,eNeg,g1str,a5") return 31;
+
+  let valueOfError: unknown = undefined;
+  try {
+    after(() => {}, { valueOf() { throw new RangeError("boom"); } } as any);
+  } catch (err) {
+    valueOfError = err;
+  }
+  if (!(valueOfError instanceof RangeError) || valueOfError.message !== "boom") return 32;
+
+  let selfClearCount = 0;
+  await new Promise<void>(resolve => {
+    const iv = setInterval(() => {
+      selfClearCount++;
+      clearInterval(iv);
+      after(resolve, 10);
+    }, 1);
+  });
+  if (selfClearCount !== 1) return 33;
+
   if (tint) after(() => { throw new Error("unref kept the loop alive"); }, 5000).unref();
   return 42;
 }

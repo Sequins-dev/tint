@@ -24,7 +24,8 @@ const { createJobQueue, drainJobs, enqueueJob } =
 const { createEventLoop } = await import("../src/event-loop.ts");
 const { installNodeEventLoopGlobals } =
   await import("../src/node/event-loop-globals.ts");
-const { schedulingFunction } = await import("../src/node/scheduling.ts");
+const { schedulingFunction, setProcessWarningEmitter } =
+  await import("../src/node/scheduling.ts");
 
 function fixture() {
   let now = 0;
@@ -427,6 +428,7 @@ test("Timeout and Immediate handles share prototypes, preserve tags under freeze
   const ctor = viewObjectValue(get(t1, "constructor"), core.object);
   assert(ctor !== undefined);
   assert.equal(get(ctor, "name"), "Timeout");
+  assert.equal(get(ctor, "prototype"), proto1);
   assert.equal(get(t1, "refresh"), get(t2, "refresh"));
 
   // Numeric coercion (+t) returns distinct positive integer IDs and survives clear.
@@ -508,6 +510,7 @@ test("Timeout and Immediate handles share prototypes, preserve tags under freeze
   const imCtor = viewObjectValue(get(im1, "constructor"), core.object);
   assert(imCtor !== undefined);
   assert.equal(get(imCtor, "name"), "Immediate");
+  assert.equal(get(imCtor, "prototype"), getPrototype(im1));
 
   // clearTimeout must not clear an Immediate; Symbol.dispose clears it.
   invoke(clearTimeoutFn, undefined, [im1]);
@@ -635,4 +638,156 @@ test("onIdle runs only before blocking polls and deducts its elapsed time from f
   assert.equal(fired, 2);
   assert.deepEqual(idleTimeouts, [50]);
   assert.deepEqual(pollTimeouts, [0, 40]);
+});
+
+test("timer delay warnings and ERR_INVALID_ARG_TYPE messages match Node 26", () => {
+  const { loop } = fixture();
+  const core = programRealmCore();
+  installNodeEventLoopGlobals(loop, core.object, core.realm, core.hooks);
+
+  type Obj = OrdinaryObject<ScriptPropertyKey, unknown>;
+  const get = (obj: Obj, key: ScriptPropertyKey): unknown =>
+    getProperty<ScriptPropertyKey, unknown>(obj, key, obj, core.hooks);
+  const makeCallback = (
+    body: (receiver: unknown, args: readonly unknown[]) => unknown,
+  ): Obj =>
+    createCallableObject<ScriptPropertyKey, unknown>(
+      core.realm.functionPrototype,
+      body,
+      core.realm.executionContext,
+    );
+  const noop = makeCallback(() => undefined);
+
+  const setTimeoutFn = get(core.object, "setTimeout");
+  const clearTimeoutFn = get(core.object, "clearTimeout");
+  const setIntervalFn = get(core.object, "setInterval");
+  const clearIntervalFn = get(core.object, "clearInterval");
+  const setImmediateFn = get(core.object, "setImmediate");
+  const queueMicrotaskFn = get(core.object, "queueMicrotask");
+
+  // Without a warning emitter installed, unusual delays clamp silently.
+  const silent = callObjectValue(
+    setTimeoutFn,
+    undefined,
+    [noop, 2147483648],
+    core.object,
+  );
+  assert.equal(silent.error, "none");
+  callObjectValue(clearTimeoutFn, undefined, [silent.value], core.object);
+
+  // Install warning emitter and verify exact names, messages, and deduplication.
+  const warnings: { name: string; message: string }[] = [];
+  setProcessWarningEmitter(
+    makeCallback((_r, args) => {
+      warnings.push({
+        message: String(args[0]),
+        name: String(args[1]),
+      });
+      return undefined;
+    }),
+  );
+
+  for (const delay of [
+    NaN,
+    NaN,
+    "abc",
+    -5,
+    -2,
+    -Infinity,
+    2147483648,
+    2147483647.9,
+    Infinity,
+    0,
+    -0,
+    undefined,
+    null,
+    0.5,
+    2147483647,
+  ]) {
+    const res = callObjectValue(
+      setTimeoutFn,
+      undefined,
+      [noop, delay],
+      core.object,
+    );
+    assert.equal(res.error, "none");
+    callObjectValue(clearTimeoutFn, undefined, [res.value], core.object);
+  }
+  const iv = callObjectValue(
+    setIntervalFn,
+    undefined,
+    [noop, 2147483649],
+    core.object,
+  );
+  assert.equal(iv.error, "none");
+  callObjectValue(clearIntervalFn, undefined, [iv.value], core.object);
+
+  assert.deepEqual(warnings, [
+    {
+      name: "TimeoutNaNWarning",
+      message: "NaN is not a number.\nTimeout duration was set to 1.",
+    },
+    {
+      name: "TimeoutNegativeWarning",
+      message: "-5 is a negative number.\nTimeout duration was set to 1.",
+    },
+    {
+      name: "TimeoutOverflowWarning",
+      message:
+        "2147483648 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.",
+    },
+    {
+      name: "TimeoutOverflowWarning",
+      message:
+        "2147483647.9 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.",
+    },
+    {
+      name: "TimeoutOverflowWarning",
+      message:
+        "Infinity does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.",
+    },
+    {
+      name: "TimeoutOverflowWarning",
+      message:
+        "2147483649 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.",
+    },
+  ]);
+
+  // Verify ERR_INVALID_ARG_TYPE messages across scheduling globals.
+  const badValues: [unknown, string][] = [
+    ["x", "type string ('x')"],
+    [42, "type number (42)"],
+    [null, "null"],
+    [undefined, "undefined"],
+    [true, "type boolean (true)"],
+  ];
+  for (const fn of [
+    setTimeoutFn,
+    setIntervalFn,
+    setImmediateFn,
+    queueMicrotaskFn,
+  ]) {
+    for (const [val, expectedReceived] of badValues) {
+      let thrown: unknown = undefined;
+      let didThrow = false;
+      try {
+        const res = callObjectValue(fn, undefined, [val], core.object);
+        assert.equal(res.error, "throw");
+        didThrow = true;
+        thrown = res.value;
+      } catch (err) {
+        didThrow = true;
+        thrown = err;
+      }
+      assert.equal(didThrow, true);
+      const errObj = viewObjectValue(thrown, core.object);
+      assert(errObj !== undefined);
+      assert.equal(get(errObj, "code"), "ERR_INVALID_ARG_TYPE");
+      assert.equal(
+        get(errObj, "message"),
+        'The "callback" argument must be of type function. Received ' +
+          expectedReceived,
+      );
+    }
+  }
 });

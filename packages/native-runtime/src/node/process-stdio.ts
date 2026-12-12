@@ -28,6 +28,7 @@ export {
   listeners,
   listenerCount,
   emit,
+  emitWarning,
 } from "./process.ts";
 
 function readProcessEnv(): Record<string, string | undefined> {

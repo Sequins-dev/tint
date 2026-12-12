@@ -1,4 +1,5 @@
 import {
+  bigIntToString,
   builtinFunction,
   builtinProperty,
   builtinRegisterFunction,
@@ -17,7 +18,10 @@ import {
   numberValue,
   registeredSymbol,
   rejectUnsupportedExecution,
+  symbolDescriptiveString,
+  viewBigIntValue,
   viewObjectValue,
+  viewSymbolValue,
   wellKnownSymbol,
   type ErrorRealm,
   type ObjectHooks,
@@ -31,7 +35,7 @@ import type {
   EventLoopImmediateRecord,
 } from "../event-loop.ts";
 import type { ReactorEventLoop } from "../event-loop-reactor.ts";
-import { installNodeScheduling } from "./scheduling.ts";
+import { installNodeScheduling, processWarningEmitter } from "./scheduling.ts";
 
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 type ScriptCall = (receiver: unknown, args: readonly unknown[]) => unknown;
@@ -243,18 +247,166 @@ export function installNodeEventLoopGlobals(
       unreffed: true,
     };
   }
+  const timeoutMax = 2147483647;
+  let nanWarningEmitted = false;
+  let negativeWarningEmitted = false;
+
+  function describeReceived(value: unknown): string {
+    if (value === null) return "null";
+    if (value === undefined) return "undefined";
+    if (typeof value === "string") return "type string ('" + value + "')";
+    if (typeof value === "number") return "type number (" + String(value) + ")";
+    if (typeof value === "boolean")
+      return "type boolean (" + (value ? "true" : "false") + ")";
+    const sym = viewSymbolValue(value);
+    if (sym !== undefined)
+      return "type symbol (" + symbolDescriptiveString(sym) + ")";
+    const big = viewBigIntValue(value);
+    if (big !== undefined)
+      return "type bigint (" + (bigIntToString(big, 10) ?? "0") + "n)";
+    if (isArrayValue(value, realm)) return "an instance of Array";
+    const obj = viewObjectValue(value, global);
+    if (obj !== undefined) {
+      if (isCallableObject<ScriptPropertyKey, unknown>(obj)) {
+        const name = getProperty<ScriptPropertyKey, unknown>(
+          obj,
+          "name",
+          obj,
+          hooks,
+        );
+        return typeof name === "string" && name.length > 0
+          ? "[Function " + name + "]"
+          : "type function";
+      }
+      const ctor = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(obj, "constructor", obj, hooks),
+        global,
+      );
+      if (ctor !== undefined) {
+        const name = getProperty<ScriptPropertyKey, unknown>(
+          ctor,
+          "name",
+          ctor,
+          hooks,
+        );
+        if (typeof name === "string" && name.length > 0)
+          return "an instance of " + name;
+      }
+      return "an instance of Object";
+    }
+    return "type " + typeof value + " (" + String(value) + ")";
+  }
+
+  function invalidArg(
+    name: string,
+    expected: string,
+    value: unknown,
+  ): ScriptObject {
+    const error = createRuntimeError(realm, "type");
+    property(
+      error,
+      "message",
+      'The "' +
+        name +
+        '" argument must be ' +
+        expected +
+        ". Received " +
+        describeReceived(value),
+    );
+    property(error, "code", "ERR_INVALID_ARG_TYPE");
+    return error;
+  }
+
+  function emitTimerWarning(name: string, message: string): void {
+    const sink = processWarningEmitter();
+    if (sink !== undefined) {
+      const fn = viewObjectValue(sink, global);
+      if (
+        fn !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(fn)
+      ) {
+        invoke(fn, undefined, [message, name]);
+        return;
+      }
+    }
+    const proc = viewObjectValue(
+      getProperty<ScriptPropertyKey, unknown>(global, "process", global, hooks),
+      global,
+    );
+    if (proc === undefined) return;
+    const emitWarn = viewObjectValue(
+      getProperty<ScriptPropertyKey, unknown>(proc, "emitWarning", proc, hooks),
+      global,
+    );
+    if (
+      emitWarn !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(emitWarn)
+    ) {
+      invoke(emitWarn, proc, [message, name]);
+      return;
+    }
+    const emitFn = viewObjectValue(
+      getProperty<ScriptPropertyKey, unknown>(proc, "emit", proc, hooks),
+      global,
+    );
+    if (
+      emitFn !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(emitFn)
+    ) {
+      const warning = createRuntimeError(realm, "error");
+      property(warning, "name", name);
+      property(warning, "message", message);
+      const context = realm.agent.asyncContext;
+      loop.nextTick((): void => {
+        const previous = realm.agent.asyncContext;
+        realm.agent.asyncContext = context;
+        try {
+          invoke(emitFn, proc, ["warning", warning]);
+        } finally {
+          realm.agent.asyncContext = previous;
+        }
+      });
+    }
+  }
+
+  function normalizeTimerDelay(after: number): number {
+    if (Number.isNaN(after)) {
+      if (!nanWarningEmitted) {
+        nanWarningEmitted = true;
+        emitTimerWarning(
+          "TimeoutNaNWarning",
+          "NaN is not a number.\nTimeout duration was set to 1.",
+        );
+      }
+      return 1;
+    }
+    if (after < 0) {
+      if (!negativeWarningEmitted) {
+        negativeWarningEmitted = true;
+        emitTimerWarning(
+          "TimeoutNegativeWarning",
+          String(after) +
+            " is a negative number.\nTimeout duration was set to 1.",
+        );
+      }
+      return 1;
+    }
+    if (after > timeoutMax) {
+      emitTimerWarning(
+        "TimeoutOverflowWarning",
+        String(after) +
+          " does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.",
+      );
+      return 1;
+    }
+    if (after < 1) return 1;
+    return Math.trunc(after);
+  }
+
   function checkedCallback(value: unknown): ScriptObject {
     const fn = viewObjectValue(value, global);
-    if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn)) {
-      const error = createRuntimeError(realm, "type");
-      property(
-        error,
-        "message",
-        "The callback argument must be of type function",
-      );
-      property(error, "code", "ERR_INVALID_ARG_TYPE");
-      throw error;
-    }
+    if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn))
+      throw invalidArg("callback", "of type function", value);
     return fn;
   }
   function invoke(
@@ -280,12 +432,12 @@ export function installNodeEventLoopGlobals(
   }
   function delayOf(value: unknown): number {
     if (value === undefined) return 1;
-    if (typeof value === "number") return value;
+    if (typeof value === "number") return normalizeTimerDelay(value);
     const result = numberValue(value, hooks, realm);
     if (result.error === "unsupported")
       return rejectUnsupportedExecution(realm);
     if (result.error !== "none") throw createRuntimeError(realm, "type");
-    return result.value;
+    return normalizeTimerDelay(result.value);
   }
 
   function allocSlot(): number {
@@ -623,6 +775,14 @@ export function installNodeEventLoopGlobals(
     hooks,
   );
   builtinProperty(
+    timeoutConstructor,
+    "prototype",
+    timeoutPrototype,
+    false,
+    false,
+    hooks,
+  );
+  builtinProperty(
     timeoutPrototype,
     "constructor",
     timeoutConstructor,
@@ -759,6 +919,14 @@ export function installNodeEventLoopGlobals(
     (_receiver, _args): unknown => {
       throw createRuntimeError(realm, "type");
     },
+    hooks,
+  );
+  builtinProperty(
+    immediateConstructor,
+    "prototype",
+    immediatePrototype,
+    false,
+    false,
     hooks,
   );
   builtinProperty(
@@ -999,30 +1167,6 @@ export function installNodeEventLoopGlobals(
     "tint.web.subscribeAbort",
   );
 
-  function invalidArg(
-    name: string,
-    expected: string,
-    value: unknown,
-  ): ScriptObject {
-    let received: string;
-    if (value === null || value === undefined) received = String(value);
-    else if (typeof value === "object") received = "an instance of Object";
-    else received = "type " + typeof value + " (" + String(value) + ")";
-    const error = createRuntimeError(realm, "type");
-    property(
-      error,
-      "message",
-      'The "' +
-        name +
-        '" argument must be ' +
-        expected +
-        ". Received " +
-        received,
-    );
-    property(error, "code", "ERR_INVALID_ARG_TYPE");
-    return error;
-  }
-
   function createAbortError(reason: unknown): ScriptObject {
     const error = createRuntimeError(realm, "error");
     property(error, "message", "The operation was aborted");
@@ -1178,7 +1322,10 @@ export function installNodeEventLoopGlobals(
     };
     const scheduled: EventLoopHandle = immediate
       ? loop.setImmediate(onReady)
-      : loop.setTimeout(onReady, typeof delay === "number" ? delay : 0);
+      : loop.setTimeout(
+          onReady,
+          typeof delay === "number" ? normalizeTimerDelay(delay) : 0,
+        );
     if (ref === false) scheduled.unref();
     if (signalObj !== undefined && subscribeFn !== undefined) {
       const activeSignal = signalObj;

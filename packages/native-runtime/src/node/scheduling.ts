@@ -11,9 +11,19 @@ interface NodeScheduling {
 }
 
 let scheduling: NodeScheduling | undefined = undefined;
+let warningEmitter: unknown = undefined;
 
 export function installNodeScheduling(functions: NodeScheduling): void {
   scheduling = functions;
+  warningEmitter = undefined;
+}
+
+export function setProcessWarningEmitter(emitter: unknown): void {
+  warningEmitter = emitter;
+}
+
+export function processWarningEmitter(): unknown {
+  return warningEmitter;
 }
 
 export function schedulingFunction(name: string): unknown {
