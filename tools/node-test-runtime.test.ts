@@ -764,8 +764,10 @@ test("native node:test TestContext, SuiteContext, waitFor, and assert.register m
   }
 
   assert.ok(
-    parsed.comments.some((c) => c === "suite-meta:0:false:string"),
-    `expected SuiteContext metadata with filePath string: ${JSON.stringify(parsed.comments)}`,
+    parsed.comments.some(
+      (c) => c === "suite-meta:0:false:string:assertSame=true",
+    ),
+    `expected SuiteContext metadata with filePath string and assert identity: ${JSON.stringify(parsed.comments)}`,
   );
   const hooksLine = parsed.comments.find((c) => c.startsWith("hooks:"));
   assert.ok(

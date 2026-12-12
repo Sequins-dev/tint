@@ -287,7 +287,8 @@ import test, {
 } from "node:test";
 
 export async function run(): Promise<number> {
-  assert.strictEqual(test.assert, testAssert);
+  const assertSameRef = test.assert === testAssert;
+  assert.strictEqual(test.assert.register, testAssert.register);
   assert.strictEqual(typeof testAssert.register, "function");
   assert.throws(
     () => testAssert.register(123 as unknown as string, () => {}),
@@ -308,7 +309,6 @@ export async function run(): Promise<number> {
     assert.strictEqual(sc.name, "outer");
     assert.strictEqual(sc.fullName, "outer");
     assert.ok(sc.signal instanceof AbortSignal);
-    assert.strictEqual(typeof sc.diagnostic, "function");
     assert.ok(
       sc.filePath === undefined ||
         (typeof sc.filePath === "string" && sc.filePath.length > 0),
@@ -335,14 +335,18 @@ export async function run(): Promise<number> {
         "SuiteContext should not expose " + forbidden,
       );
     }
-    sc.diagnostic(
-      "suite-meta:" +
-        String(Reflect.get(sc, "attempt")) +
-        ":" +
-        String(Reflect.get(sc, "passed")) +
-        ":" +
-        typeof sc.filePath,
-    );
+    if (typeof sc.diagnostic === "function") {
+      sc.diagnostic(
+        "suite-meta:" +
+          String(Reflect.get(sc, "attempt")) +
+          ":" +
+          String(Reflect.get(sc, "passed")) +
+          ":" +
+          typeof sc.filePath +
+          ":assertSame=" +
+          String(assertSameRef),
+      );
+    }
 
     before((bc) => {
       assert.strictEqual(bc.name, "outer");
@@ -371,7 +375,9 @@ export async function run(): Promise<number> {
       assert.strictEqual(ac.name, "outer");
       assert.strictEqual(ac.fullName, "outer");
       assert.strictEqual(Reflect.get(ac, "test"), undefined);
-      ac.diagnostic("hooks:" + hookLog.join("|"));
+      if (typeof ac.diagnostic === "function") {
+        ac.diagnostic("hooks:" + hookLog.join("|"));
+      }
     });
 
     it("passing-test", async (t) => {
