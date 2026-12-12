@@ -23,6 +23,7 @@ import {
   viewObjectValue,
   viewSymbolValue,
   wellKnownSymbol,
+  type AsyncHookDispatcher,
   type ErrorRealm,
   type ObjectHooks,
   type ObjectRegisterCall,
@@ -68,6 +69,8 @@ const slabMask = 255;
 
 interface TimerSlab {
   readonly id: Float64Array;
+  readonly asyncId: Float64Array;
+  readonly triggerAsyncId: Float64Array;
   readonly flags: Uint8Array;
   readonly delay: Float64Array;
   readonly timer: Int32Array;
@@ -87,6 +90,8 @@ function createSlab(): TimerSlab {
   }
   return {
     id: new Float64Array(slabSize),
+    asyncId: new Float64Array(slabSize),
+    triggerAsyncId: new Float64Array(slabSize),
     flags: new Uint8Array(slabSize),
     delay: new Float64Array(slabSize),
     timer: new Int32Array(slabSize),
@@ -588,13 +593,32 @@ export function installNodeEventLoopGlobals(
     const argsArr = slab.args;
     const parameters =
       argsArr === undefined ? emptyArgs : (argsArr[off] ?? emptyArgs);
-    const previous = realm.agent.asyncContext;
-    if (ctx !== previous) realm.agent.asyncContext = ctx;
+    const asyncId = slab.asyncId[off] ?? 0;
+    const triggerAsyncId = slab.triggerAsyncId[off] ?? 0;
+    const agent = realm.agent;
+    const previous = agent.asyncContext;
+    const prevAsyncId = agent.executionAsyncId;
+    const prevTriggerId = agent.triggerAsyncId;
+    const prevResource = agent.executionAsyncResource;
+    if (ctx !== previous) agent.asyncContext = ctx;
+    agent.executionAsyncId = asyncId;
+    agent.triggerAsyncId = triggerAsyncId;
+    agent.executionAsyncResource = handle;
+    if (agent.asyncHooksActive && asyncId > 0) {
+      const dispatcher = agent.asyncHookDispatcher;
+      if (dispatcher !== undefined) dispatcher.before(asyncId);
+    }
     try {
       invoke(fn, handle, parameters);
     } finally {
-      if (realm.agent.asyncContext !== previous)
-        realm.agent.asyncContext = previous;
+      if (agent.asyncHooksActive && asyncId > 0) {
+        const dispatcher = agent.asyncHookDispatcher;
+        if (dispatcher !== undefined) dispatcher.after(asyncId);
+      }
+      agent.executionAsyncId = prevAsyncId;
+      agent.triggerAsyncId = prevTriggerId;
+      agent.executionAsyncResource = prevResource;
+      if (agent.asyncContext !== previous) agent.asyncContext = previous;
       if (slab.handle[off] === handle) {
         const flags = slab.flags[off] ?? 0;
         if ((flags & flagInterval) === 0) {
@@ -606,9 +630,15 @@ export function installNodeEventLoopGlobals(
           ) {
             const delay = slab.delay[off] ?? 0;
             const referenced = (flags & flagReferenced) !== 0;
+            const destroyId = slab.asyncId[off] ?? 0;
+            slab.asyncId[off] = 0;
             if (timerId !== 0) loop.releaseCompactTimer(timerId);
             releaseSlot(slot);
             stashFiredTimeout(handle, fn, delay, parameters, ctx, referenced);
+            if (agent.asyncHooksActive && destroyId > 0) {
+              const dispatcher = agent.asyncHookDispatcher;
+              if (dispatcher !== undefined) dispatcher.destroy(destroyId);
+            }
           }
         }
       }
@@ -628,19 +658,44 @@ export function installNodeEventLoopGlobals(
     const argsArr = slab.args;
     const parameters =
       argsArr === undefined ? emptyArgs : (argsArr[off] ?? emptyArgs);
-    const previous = realm.agent.asyncContext;
-    if (ctx !== previous) realm.agent.asyncContext = ctx;
+    const asyncId = slab.asyncId[off] ?? 0;
+    const triggerAsyncId = slab.triggerAsyncId[off] ?? 0;
+    const agent = realm.agent;
+    const previous = agent.asyncContext;
+    const prevAsyncId = agent.executionAsyncId;
+    const prevTriggerId = agent.triggerAsyncId;
+    const prevResource = agent.executionAsyncResource;
+    if (ctx !== previous) agent.asyncContext = ctx;
+    agent.executionAsyncId = asyncId;
+    agent.triggerAsyncId = triggerAsyncId;
+    agent.executionAsyncResource = handle;
+    if (agent.asyncHooksActive && asyncId > 0) {
+      const dispatcher = agent.asyncHookDispatcher;
+      if (dispatcher !== undefined) dispatcher.before(asyncId);
+    }
     try {
       invoke(fn, handle, parameters);
     } finally {
-      if (realm.agent.asyncContext !== previous)
-        realm.agent.asyncContext = previous;
+      if (agent.asyncHooksActive && asyncId > 0) {
+        const dispatcher = agent.asyncHookDispatcher;
+        if (dispatcher !== undefined) dispatcher.after(asyncId);
+      }
+      agent.executionAsyncId = prevAsyncId;
+      agent.triggerAsyncId = prevTriggerId;
+      agent.executionAsyncResource = prevResource;
+      if (agent.asyncContext !== previous) agent.asyncContext = previous;
       if (slab.handle[off] === handle) {
+        const destroyId = slab.asyncId[off] ?? 0;
+        slab.asyncId[off] = 0;
         const immArr = slab.immediate;
         const immediateTask = immArr === undefined ? undefined : immArr[off];
         if (immediateTask !== undefined)
           loop.releaseImmediateRecord(immediateTask);
         releaseSlot(slot);
+        if (agent.asyncHooksActive && destroyId > 0) {
+          const dispatcher = agent.asyncHookDispatcher;
+          if (dispatcher !== undefined) dispatcher.destroy(destroyId);
+        }
       }
     }
   };
@@ -651,6 +706,8 @@ export function installNodeEventLoopGlobals(
     const off = slot & slabMask;
     const flags = slab.flags[off] ?? 0;
     slab.flags[off] = flags | flagClosed;
+    const destroyId = slab.asyncId[off] ?? 0;
+    slab.asyncId[off] = 0;
     const timerId = slab.timer[off] ?? 0;
     if (timerId !== 0) {
       slab.timer[off] = 0;
@@ -671,6 +728,10 @@ export function installNodeEventLoopGlobals(
       (flags & flagReferenced) === 0
     )
       setUnreffed(handle, true);
+    if (realm.agent.asyncHooksActive && destroyId > 0) {
+      const dispatcher = realm.agent.asyncHookDispatcher;
+      if (dispatcher !== undefined) dispatcher.destroy(destroyId);
+    }
   }
 
   function closeHandle(object: ScriptObject, immediate: boolean): void {
@@ -705,9 +766,18 @@ export function installNodeEventLoopGlobals(
     const off = slot & slabMask;
     setTimerTag(object, slot);
     slab.id[off] = id;
+    const asyncId = realm.agent.nextAsyncId++;
+    const triggerAsyncId = realm.agent.executionAsyncId;
+    slab.asyncId[off] = asyncId;
+    slab.triggerAsyncId[off] = triggerAsyncId;
     slab.flags[off] = referenced ? flagReferenced : 0;
     slab.delay[off] = delay;
     slab.fn[off] = fn;
+    if (realm.agent.asyncHooksActive) {
+      const dispatcher = realm.agent.asyncHookDispatcher;
+      if (dispatcher !== undefined)
+        dispatcher.init(asyncId, "Timeout", triggerAsyncId, object);
+    }
     if (parameters.length > 0) {
       let argsArr = slab.args;
       if (argsArr === undefined) {
@@ -1060,8 +1130,12 @@ export function installNodeEventLoopGlobals(
     if (slab === undefined) throw "NODE_EVENT_LOOP_SLAB";
     const off = slot & slabMask;
     const id = nextTimerId++;
+    const asyncId = realm.agent.nextAsyncId++;
+    const triggerAsyncId = realm.agent.executionAsyncId;
     setTimerTag(handle, slot);
     slab.id[off] = id;
+    slab.asyncId[off] = asyncId;
+    slab.triggerAsyncId[off] = triggerAsyncId;
     slab.flags[off] =
       (immediate ? flagImmediate : interval ? flagInterval : 0) |
       flagReferenced;
@@ -1084,6 +1158,16 @@ export function installNodeEventLoopGlobals(
       ctxArr[off] = context;
     }
     slab.handle[off] = handle;
+    if (realm.agent.asyncHooksActive) {
+      const dispatcher = realm.agent.asyncHookDispatcher;
+      if (dispatcher !== undefined)
+        dispatcher.init(
+          asyncId,
+          immediate ? "Immediate" : "Timeout",
+          triggerAsyncId,
+          handle,
+        );
+    }
     if (immediate) {
       let immArr = slab.immediate;
       if (immArr === undefined) {
@@ -1159,16 +1243,61 @@ export function installNodeEventLoopGlobals(
 
   function enqueueMicrotaskCallback(fnArg: unknown): undefined {
     const fn = checkedCallback(fnArg);
-    const context = realm.agent.asyncContext;
+    const agent = realm.agent;
+    const context = agent.asyncContext;
+    if (agent.asyncHooksActive) {
+      const asyncId = agent.nextAsyncId++;
+      const triggerAsyncId = agent.executionAsyncId;
+      const resource = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      const dispatcher = agent.asyncHookDispatcher;
+      if (dispatcher !== undefined)
+        dispatcher.init(asyncId, "Microtask", triggerAsyncId, resource);
+      enqueueScriptJob(
+        agent,
+        (): void => {
+          const previous = agent.asyncContext;
+          const prevAsyncId = agent.executionAsyncId;
+          const prevTriggerId = agent.triggerAsyncId;
+          const prevResource = agent.executionAsyncResource;
+          agent.asyncContext = context;
+          agent.executionAsyncId = asyncId;
+          agent.triggerAsyncId = triggerAsyncId;
+          agent.executionAsyncResource = resource;
+          if (agent.asyncHooksActive) {
+            const d = agent.asyncHookDispatcher;
+            if (d !== undefined) d.before(asyncId);
+          }
+          try {
+            invoke(fn, undefined, emptyArgs);
+          } finally {
+            if (agent.asyncHooksActive) {
+              const d = agent.asyncHookDispatcher;
+              if (d !== undefined) {
+                d.after(asyncId);
+                d.destroy(asyncId);
+              }
+            }
+            agent.executionAsyncId = prevAsyncId;
+            agent.triggerAsyncId = prevTriggerId;
+            agent.executionAsyncResource = prevResource;
+            agent.asyncContext = previous;
+          }
+        },
+        realm.executionContext,
+      );
+      return undefined;
+    }
     enqueueScriptJob(
-      realm.agent,
+      agent,
       (): void => {
-        const previous = realm.agent.asyncContext;
-        realm.agent.asyncContext = context;
+        const previous = agent.asyncContext;
+        agent.asyncContext = context;
         try {
           invoke(fn, undefined, emptyArgs);
         } finally {
-          realm.agent.asyncContext = previous;
+          agent.asyncContext = previous;
         }
       },
       realm.executionContext,
@@ -1185,19 +1314,45 @@ export function installNodeEventLoopGlobals(
       if (typeof fd !== "number" || typeof mask !== "number")
         throw new TypeError("invalid descriptor registration");
       const fn = checkedCallback(args[2]);
-      let context = realm.agent.asyncContext;
-      const watch = activeReactor.watchFD(fd, mask, (ready): void => {
-        const previous = realm.agent.asyncContext;
-        realm.agent.asyncContext = context;
-        try {
-          invoke(fn, undefined, [ready]);
-        } finally {
-          realm.agent.asyncContext = previous;
-        }
-      });
+      const agent = realm.agent;
+      let context = agent.asyncContext;
+      const asyncId = agent.nextAsyncId++;
+      const triggerAsyncId = agent.executionAsyncId;
+      let closed = false;
       const wrapper = createObject<ScriptPropertyKey, unknown>(
         realm.objectPrototype,
       );
+      if (agent.asyncHooksActive) {
+        const dispatcher = agent.asyncHookDispatcher;
+        if (dispatcher !== undefined)
+          dispatcher.init(asyncId, "TCPWRAP", triggerAsyncId, wrapper);
+      }
+      const watch = activeReactor.watchFD(fd, mask, (ready): void => {
+        const previous = agent.asyncContext;
+        const prevAsyncId = agent.executionAsyncId;
+        const prevTriggerId = agent.triggerAsyncId;
+        const prevResource = agent.executionAsyncResource;
+        agent.asyncContext = context;
+        agent.executionAsyncId = asyncId;
+        agent.triggerAsyncId = triggerAsyncId;
+        agent.executionAsyncResource = wrapper;
+        if (agent.asyncHooksActive) {
+          const d = agent.asyncHookDispatcher;
+          if (d !== undefined) d.before(asyncId);
+        }
+        try {
+          invoke(fn, undefined, [ready]);
+        } finally {
+          if (agent.asyncHooksActive) {
+            const d = agent.asyncHookDispatcher;
+            if (d !== undefined) d.after(asyncId);
+          }
+          agent.executionAsyncId = prevAsyncId;
+          agent.triggerAsyncId = prevTriggerId;
+          agent.executionAsyncResource = prevResource;
+          agent.asyncContext = previous;
+        }
+      });
       method(wrapper, "ref", (_receiver, _args): unknown => {
         watch.ref();
         return wrapper;
@@ -1208,6 +1363,13 @@ export function installNodeEventLoopGlobals(
       });
       method(wrapper, "close", (_receiver, _args): unknown => {
         watch.close();
+        if (!closed) {
+          closed = true;
+          if (agent.asyncHooksActive) {
+            const d = agent.asyncHookDispatcher;
+            if (d !== undefined) d.destroy(asyncId);
+          }
+        }
         return undefined;
       });
       method(wrapper, "update", (_receiver, args): unknown => {
@@ -1218,7 +1380,7 @@ export function installNodeEventLoopGlobals(
         return undefined;
       });
       method(wrapper, "rebind", (_receiver, _args): unknown => {
-        context = realm.agent.asyncContext;
+        context = agent.asyncContext;
         return wrapper;
       });
       return wrapper;
@@ -1365,7 +1527,23 @@ export function installNodeEventLoopGlobals(
       return capability.promise;
     }
 
-    const context = realm.agent.asyncContext;
+    const agent = realm.agent;
+    const context = agent.asyncContext;
+    const asyncId = agent.nextAsyncId++;
+    const triggerAsyncId = agent.executionAsyncId;
+    const resource = agent.asyncHooksActive
+      ? createObject<ScriptPropertyKey, unknown>(realm.objectPrototype)
+      : undefined;
+    if (agent.asyncHooksActive) {
+      const dispatcher = agent.asyncHookDispatcher;
+      if (dispatcher !== undefined)
+        dispatcher.init(
+          asyncId,
+          immediate ? "Immediate" : "Timeout",
+          triggerAsyncId,
+          resource,
+        );
+    }
     let settled = false;
     let removeAbort: ScriptObject | undefined = undefined;
     function cleanup(): void {
@@ -1379,12 +1557,32 @@ export function installNodeEventLoopGlobals(
       if (settled) return;
       settled = true;
       cleanup();
-      const previous = realm.agent.asyncContext;
-      realm.agent.asyncContext = context;
+      const previous = agent.asyncContext;
+      const prevAsyncId = agent.executionAsyncId;
+      const prevTriggerId = agent.triggerAsyncId;
+      const prevResource = agent.executionAsyncResource;
+      agent.asyncContext = context;
+      agent.executionAsyncId = asyncId;
+      agent.triggerAsyncId = triggerAsyncId;
+      agent.executionAsyncResource = resource;
+      if (agent.asyncHooksActive) {
+        const d = agent.asyncHookDispatcher;
+        if (d !== undefined) d.before(asyncId);
+      }
       try {
         capability.resolve(value);
       } finally {
-        realm.agent.asyncContext = previous;
+        if (agent.asyncHooksActive) {
+          const d = agent.asyncHookDispatcher;
+          if (d !== undefined) {
+            d.after(asyncId);
+            d.destroy(asyncId);
+          }
+        }
+        agent.executionAsyncId = prevAsyncId;
+        agent.triggerAsyncId = prevTriggerId;
+        agent.executionAsyncResource = prevResource;
+        agent.asyncContext = previous;
       }
     };
     const scheduled: EventLoopHandle = immediate
@@ -1401,6 +1599,10 @@ export function installNodeEventLoopGlobals(
         settled = true;
         scheduled.close();
         cleanup();
+        if (agent.asyncHooksActive) {
+          const d = agent.asyncHookDispatcher;
+          if (d !== undefined) d.destroy(asyncId);
+        }
         const reason = getProperty<ScriptPropertyKey, unknown>(
           activeSignal,
           "reason",
@@ -1535,20 +1737,168 @@ export function installNodeEventLoopGlobals(
     nextTick: callable((_receiver, args): unknown => {
       const fn = checkedCallback(args[0]);
       const parameters = args.length <= 1 ? emptyArgs : args.slice(1);
-      const context = realm.agent.asyncContext;
+      const agent = realm.agent;
+      const context = agent.asyncContext;
+      const asyncId = agent.nextAsyncId++;
+      const triggerAsyncId = agent.executionAsyncId;
+      const resource = agent.asyncHooksActive
+        ? createObject<ScriptPropertyKey, unknown>(realm.objectPrototype)
+        : undefined;
+      if (agent.asyncHooksActive) {
+        const dispatcher = agent.asyncHookDispatcher;
+        if (dispatcher !== undefined)
+          dispatcher.init(asyncId, "TickObject", triggerAsyncId, resource);
+      }
       loop.nextTick((): void => {
-        const previous = realm.agent.asyncContext;
-        realm.agent.asyncContext = context;
+        const previous = agent.asyncContext;
+        const prevAsyncId = agent.executionAsyncId;
+        const prevTriggerId = agent.triggerAsyncId;
+        const prevResource = agent.executionAsyncResource;
+        agent.asyncContext = context;
+        agent.executionAsyncId = asyncId;
+        agent.triggerAsyncId = triggerAsyncId;
+        agent.executionAsyncResource = resource;
+        if (agent.asyncHooksActive) {
+          const d = agent.asyncHookDispatcher;
+          if (d !== undefined) d.before(asyncId);
+        }
         try {
           invoke(fn, undefined, parameters);
         } finally {
-          realm.agent.asyncContext = previous;
+          if (agent.asyncHooksActive) {
+            const d = agent.asyncHookDispatcher;
+            if (d !== undefined) {
+              d.after(asyncId);
+              d.destroy(asyncId);
+            }
+          }
+          agent.executionAsyncId = prevAsyncId;
+          agent.triggerAsyncId = prevTriggerId;
+          agent.executionAsyncResource = prevResource;
+          agent.asyncContext = previous;
         }
       });
       return undefined;
     }),
     setImmediate: setImmediateFn,
     clearImmediate: clearImmediateFn,
+    nextAsyncId: callable((_receiver, _args): unknown => {
+      return realm.agent.nextAsyncId++;
+    }),
+    executionAsyncId: callable((_receiver, _args): unknown => {
+      return realm.agent.executionAsyncId;
+    }),
+    triggerAsyncId: callable((_receiver, _args): unknown => {
+      return realm.agent.triggerAsyncId;
+    }),
+    executionAsyncResource: callable((_receiver, _args): unknown => {
+      let resource = realm.agent.executionAsyncResource;
+      if (resource === undefined) {
+        resource = createObject<ScriptPropertyKey, unknown>(
+          realm.objectPrototype,
+        );
+        realm.agent.executionAsyncResource = resource;
+      }
+      return resource;
+    }),
+    setAsyncExecution: callable((_receiver, args): unknown => {
+      const id = args[0];
+      const triggerId = args[1];
+      const resource = args[2];
+      realm.agent.executionAsyncId = typeof id === "number" ? id : 0;
+      realm.agent.triggerAsyncId =
+        typeof triggerId === "number" ? triggerId : 0;
+      realm.agent.executionAsyncResource = resource;
+      return undefined;
+    }),
+    setAsyncHooks: callable((_receiver, args): unknown => {
+      const raw = args[0];
+      const agent = realm.agent;
+      if (raw === undefined || raw === null) {
+        agent.asyncHooksActive = false;
+        agent.asyncHookDispatcher = undefined;
+        return undefined;
+      }
+      const obj = viewObjectValue(raw, global);
+      if (obj === undefined) {
+        agent.asyncHooksActive = false;
+        agent.asyncHookDispatcher = undefined;
+        return undefined;
+      }
+      const initFn = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(obj, "init", obj, hooks),
+        global,
+      );
+      const beforeFn = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(obj, "before", obj, hooks),
+        global,
+      );
+      const afterFn = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(obj, "after", obj, hooks),
+        global,
+      );
+      const destroyFn = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(obj, "destroy", obj, hooks),
+        global,
+      );
+      const resolveFn = viewObjectValue(
+        getProperty<ScriptPropertyKey, unknown>(
+          obj,
+          "promiseResolve",
+          obj,
+          hooks,
+        ),
+        global,
+      );
+      const dispatcher: AsyncHookDispatcher = {
+        init: (asyncId, type, triggerAsyncId, resource): void => {
+          if (
+            initFn !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(initFn)
+          )
+            invoke(initFn, undefined, [
+              asyncId,
+              type,
+              triggerAsyncId,
+              resource,
+            ]);
+        },
+        before: (asyncId): void => {
+          if (
+            beforeFn !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(beforeFn)
+          )
+            invoke(beforeFn, undefined, [asyncId]);
+        },
+        after: (asyncId): void => {
+          if (
+            afterFn !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(afterFn)
+          )
+            invoke(afterFn, undefined, [asyncId]);
+        },
+        destroy: (asyncId): void => {
+          if (
+            destroyFn !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(destroyFn)
+          )
+            invoke(destroyFn, undefined, [asyncId]);
+        },
+        promiseResolve: (asyncId): void => {
+          if (
+            resolveFn !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(resolveFn)
+          )
+            invoke(resolveFn, undefined, [asyncId]);
+        },
+      };
+      agent.asyncHookDispatcher = dispatcher;
+      agent.asyncHooksActive = true;
+      return undefined;
+    }),
+    fatalAsyncHookError: callable((_receiver, _args): unknown => {
+      throw new TypeError("FATAL_ASYNC_HOOK_ERROR");
+    }),
   });
 
   property(global, "setTimeout", setTimeoutFn);

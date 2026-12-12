@@ -21,6 +21,8 @@ export interface PromiseRecord<Value> {
   fulfillReactions: PromiseReaction<Value>[] | undefined;
   rejectReactions: PromiseReaction<Value>[] | undefined;
   handled: boolean;
+  asyncId: number;
+  triggerAsyncId: number;
 }
 export interface PromiseHooks<Value> {
   readonly sameValue: (left: Value, right: Value) => boolean;
@@ -52,6 +54,12 @@ export interface PromiseHooks<Value> {
   /** The reason a promise is rejected with: throws for an engine abort, which
    * must not settle a promise, and converts a stack overflow. */
   readonly checkRejection?: (reason: Value) => Value;
+  readonly onPromiseInit?: (promise: PromiseRecord<Value>) => void;
+  readonly onPromiseResolve?: (promise: PromiseRecord<Value>) => void;
+  readonly runPromiseReaction?: (
+    promise: PromiseRecord<Value>,
+    action: () => void,
+  ) => void;
 }
 export function createPromiseRecord<Value>(
   promise: Value,
@@ -64,6 +72,8 @@ export function createPromiseRecord<Value>(
     fulfillReactions: [],
     rejectReactions: [],
     handled: false,
+    asyncId: 0,
+    triggerAsyncId: 0,
   };
 }
 export function createResolvingFunctions<Value>(
@@ -71,6 +81,10 @@ export function createResolvingFunctions<Value>(
   hooks: PromiseHooks<Value>,
   acceptsFulfillment?: (value: Value) => boolean,
 ): PromiseResolvingFunctions<Value> {
+  if (promise.asyncId === 0) {
+    const onPromiseInit = hooks.onPromiseInit;
+    if (onPromiseInit !== undefined) onPromiseInit(promise);
+  }
   let alreadyResolved = false;
   function reject(reason: Value): void {
     if (alreadyResolved) return;
@@ -149,10 +163,10 @@ export function performPromiseThen<Value>(
     fulfills.push(fulfill);
     rejects.push(reject);
   } else if (promise.state === "fulfilled") {
-    enqueueReaction<Value>(fulfill, promise.result, hooks);
+    enqueueReaction<Value>(promise, fulfill, promise.result, hooks);
   } else {
     if (!promise.handled) hooks.rejectionTracker(promise, "handle");
-    enqueueReaction<Value>(reject, promise.result, hooks);
+    enqueueReaction<Value>(promise, reject, promise.result, hooks);
   }
   promise.handled = true;
 }
@@ -176,35 +190,46 @@ function settle<Value>(
   promise.fulfillReactions = undefined;
   promise.rejectReactions = undefined;
   promise.state = state;
+  if (promise.asyncId > 0) {
+    const onPromiseResolve = hooks.onPromiseResolve;
+    if (onPromiseResolve !== undefined) onPromiseResolve(promise);
+  }
   if (state === "rejected" && !promise.handled)
     hooks.rejectionTracker(promise, "reject");
   for (const reaction of reactions) {
     if (reaction === undefined) throw "PROMISE_REACTION_INVARIANT";
-    enqueueReaction<Value>(reaction, value, hooks);
+    enqueueReaction<Value>(promise, reaction, value, hooks);
   }
 }
 
 function enqueueReaction<Value>(
+  promise: PromiseRecord<Value>,
   reaction: PromiseReaction<Value>,
   value: Value,
   hooks: PromiseHooks<Value>,
 ): void {
+  const runReaction = (): void => {
+    const handler = reaction.handler;
+    let completion: PromiseCompletion<Value>;
+    if (handler === undefined) {
+      if (reaction.kind === "fulfill") completion = { kind: "normal", value };
+      else completion = { kind: "throw", value };
+    } else completion = hooks.callHandler(handler, value);
+    const capability = reaction.capability;
+    if (capability === undefined) {
+      if (completion.kind === "throw")
+        throw "PROMISE_INTERNAL_REACTION_INVARIANT";
+    } else if (completion.kind === "throw") capability.reject(completion.value);
+    else capability.resolve(completion.value);
+  };
+  const runPromiseReaction =
+    promise.asyncId > 0 ? hooks.runPromiseReaction : undefined;
   hooks.enqueue(
-    (): void => {
-      const handler = reaction.handler;
-      let completion: PromiseCompletion<Value>;
-      if (handler === undefined) {
-        if (reaction.kind === "fulfill") completion = { kind: "normal", value };
-        else completion = { kind: "throw", value };
-      } else completion = hooks.callHandler(handler, value);
-      const capability = reaction.capability;
-      if (capability === undefined) {
-        if (completion.kind === "throw")
-          throw "PROMISE_INTERNAL_REACTION_INVARIANT";
-      } else if (completion.kind === "throw")
-        capability.reject(completion.value);
-      else capability.resolve(completion.value);
-    },
+    runPromiseReaction !== undefined
+      ? (): void => {
+          runPromiseReaction(promise, runReaction);
+        }
+      : runReaction,
     reaction.handler,
     reaction.asyncContext,
   );

@@ -111,6 +111,7 @@ export {
   type ScriptContextFrame,
   enqueueScriptJob,
   drainScriptJobs,
+  type AsyncHookDispatcher,
   type ScriptAgent,
   type StackGuard,
   type ScriptExecutionContext,

@@ -194,6 +194,13 @@ test("perf_hooks selective timeline clear matches Node semantics", async () => {
       return immediates.length;
     },
     clearImmediate: () => undefined,
+    nextAsyncId: undefined,
+    executionAsyncId: undefined,
+    triggerAsyncId: undefined,
+    executionAsyncResource: undefined,
+    setAsyncExecution: undefined,
+    setAsyncHooks: undefined,
+    fatalAsyncHookError: undefined,
   });
   const tintPerfHooks =
     await import("../packages/native-runtime/src/node/perf-hooks.ts");
@@ -210,6 +217,90 @@ test("perf_hooks selective timeline clear matches Node semantics", async () => {
     nodePerfHooks as unknown as PerfHooksSurface,
     () => new Promise<void>((resolve) => setImmediate(resolve)),
   );
+});
+
+test("async_hooks createHook non-reentrancy and fatal error handling", async () => {
+  let asyncContext: unknown = undefined;
+  let nextId = 2;
+  let execId = 0;
+  let trigId = 0;
+  let execRes: unknown = undefined;
+  let fatalReceived: unknown = undefined;
+  installNodeScheduling({
+    watchFD: () => undefined,
+    getAsyncContext: () => asyncContext,
+    setAsyncContext: (value: unknown) => {
+      asyncContext = value;
+    },
+    monotonicTime: () => 0,
+    idleTime: () => 0,
+    nextTick: (callback: () => void) => queueMicrotask(callback),
+    setImmediate: () => 1,
+    clearImmediate: () => undefined,
+    nextAsyncId: () => nextId++,
+    executionAsyncId: () => execId,
+    triggerAsyncId: () => trigId,
+    executionAsyncResource: () => {
+      if (execRes === undefined) execRes = {};
+      return execRes;
+    },
+    setAsyncExecution: (id: number, trigger: number, resource: unknown) => {
+      execId = id;
+      trigId = trigger;
+      execRes = resource;
+    },
+    setAsyncHooks: () => undefined,
+    fatalAsyncHookError: (error: unknown) => {
+      fatalReceived = error;
+      throw { fatal: error };
+    },
+  });
+  const tintAsyncHooks =
+    await import("../packages/native-runtime/src/node/async-hooks.ts");
+
+  // Non-reentrancy: creating another AsyncResource inside init must not re-enter init
+  const seenTypes: string[] = [];
+  const nonReentrant = tintAsyncHooks
+    .createHook({
+      init(_id, type) {
+        seenTypes.push(type);
+        if (type === "Outer") {
+          new tintAsyncHooks.AsyncResource("Inner");
+        }
+      },
+    })
+    .enable();
+  new tintAsyncHooks.AsyncResource("Outer");
+  nonReentrant.disable();
+  assert.deepEqual(seenTypes, ["Outer"]);
+
+  // Throwing hook callback routes to fatalAsyncHookError (not swallowed)
+  const boom = new Error("fatal-hook-boom");
+  const throwing = tintAsyncHooks
+    .createHook({
+      init() {
+        throw boom;
+      },
+    })
+    .enable();
+  const originalError = console.error;
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  console.error = () => undefined;
+  try {
+    assert.throws(
+      () => new tintAsyncHooks.AsyncResource("Boom"),
+      (err: unknown) =>
+        typeof err === "object" &&
+        err !== null &&
+        (err as { fatal?: unknown }).fatal === boom,
+    );
+    assert.equal(fatalReceived, boom);
+  } finally {
+    process.stderr.write = originalWrite;
+    console.error = originalError;
+    throwing.disable();
+  }
 });
 
 test("observability semantics match Node", () => {

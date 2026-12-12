@@ -1,4 +1,13 @@
-import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import {
+  AsyncLocalStorage,
+  AsyncResource,
+  asyncWrapProviders,
+  createHook,
+  executionAsyncId,
+  executionAsyncResource,
+  triggerAsyncId,
+} from "node:async_hooks";
+import { EventEmitterAsyncResource } from "node:events";
 import { channel, tracingChannel } from "node:diagnostics_channel";
 import hooks, {
   PerformanceObserver,
@@ -15,6 +24,36 @@ const restore = AsyncLocalStorage.snapshot();
 const retained: string = restore((n: number) => String(n), result);
 const resource = new AsyncResource("work", { triggerAsyncId: 10 });
 const bound = resource.bind((value: number) => value > 0);
+const scope = stores.withScope(99);
+scope.dispose();
+const eaid: number = executionAsyncId();
+const taid: number = triggerAsyncId();
+const ear: object = executionAsyncResource();
+const providerId: number | undefined = asyncWrapProviders.PROMISE;
+const hook = createHook({
+  init(_id, _type, _trigger, _res) {},
+  before(_id) {},
+  after(_id) {},
+  destroy(_id) {},
+  promiseResolve(_id) {},
+});
+hook.enable().disable();
+const emitter = new EventEmitterAsyncResource<{ tick: [number] }>({
+  name: "ticker",
+  triggerAsyncId: eaid,
+  requireManualDestroy: true,
+  captureRejections: true,
+});
+const emitterIds: readonly number[] = [
+  emitter.asyncId,
+  emitter.triggerAsyncId,
+  eaid,
+  taid,
+  providerId ?? 0,
+];
+emitter.emit("tick", 1);
+emitter.emitDestroy();
+void [ear, emitterIds, emitter.asyncResource.eventEmitter];
 const message = channel<{ id: number }>("message");
 message.bindStore(stores, (data) => data.id);
 message.subscribe(({ id }, name) => {
