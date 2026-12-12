@@ -14,9 +14,58 @@ const noImportWebGlobalsSource = `
 if (typeof setImmediate !== "function" || typeof clearImmediate !== "function") {
   throw new Error("missing setImmediate/clearImmediate globals");
 }
-if (typeof ReadableStream !== "function" || typeof WritableStream !== "function" ||
-    typeof TransformStream !== "function" || typeof CountQueuingStrategy !== "function" ||
-    typeof ByteLengthQueuingStrategy !== "function") {
+const webStreamGlobalEntries: readonly [string, unknown][] = [
+  ["ReadableStream", globalThis.ReadableStream],
+  ["ReadableStreamDefaultReader", globalThis.ReadableStreamDefaultReader],
+  [
+    "ReadableStreamDefaultController",
+    globalThis.ReadableStreamDefaultController,
+  ],
+  ["ReadableByteStreamController", globalThis.ReadableByteStreamController],
+  ["ReadableStreamBYOBReader", globalThis.ReadableStreamBYOBReader],
+  ["ReadableStreamBYOBRequest", globalThis.ReadableStreamBYOBRequest],
+  ["WritableStream", globalThis.WritableStream],
+  ["WritableStreamDefaultWriter", globalThis.WritableStreamDefaultWriter],
+  [
+    "WritableStreamDefaultController",
+    globalThis.WritableStreamDefaultController,
+  ],
+  ["TransformStream", globalThis.TransformStream],
+  [
+    "TransformStreamDefaultController",
+    globalThis.TransformStreamDefaultController,
+  ],
+  ["ByteLengthQueuingStrategy", globalThis.ByteLengthQueuingStrategy],
+  ["CountQueuingStrategy", globalThis.CountQueuingStrategy],
+  ["TextEncoderStream", globalThis.TextEncoderStream],
+  ["TextDecoderStream", globalThis.TextDecoderStream],
+  ["CompressionStream", globalThis.CompressionStream],
+  ["DecompressionStream", globalThis.DecompressionStream],
+];
+for (const [name, value] of webStreamGlobalEntries) {
+  if (typeof value !== "function") {
+    throw new Error("missing Web Streams global: " + name);
+  }
+}
+if (
+  typeof ReadableStream !== "function" ||
+  typeof ReadableStreamDefaultReader !== "function" ||
+  typeof ReadableStreamDefaultController !== "function" ||
+  typeof ReadableByteStreamController !== "function" ||
+  typeof ReadableStreamBYOBReader !== "function" ||
+  typeof ReadableStreamBYOBRequest !== "function" ||
+  typeof WritableStream !== "function" ||
+  typeof WritableStreamDefaultWriter !== "function" ||
+  typeof WritableStreamDefaultController !== "function" ||
+  typeof TransformStream !== "function" ||
+  typeof TransformStreamDefaultController !== "function" ||
+  typeof CountQueuingStrategy !== "function" ||
+  typeof ByteLengthQueuingStrategy !== "function" ||
+  typeof TextEncoderStream !== "function" ||
+  typeof TextDecoderStream !== "function" ||
+  typeof CompressionStream !== "function" ||
+  typeof DecompressionStream !== "function"
+) {
   throw new Error("missing Web Streams globals");
 }
 if (typeof AbortSignal.timeout !== "function") {
@@ -41,6 +90,74 @@ for await (const chunk of stream) chunks.push(chunk);
 if (chunks.join("") !== "ab") {
   throw new Error("ReadableStream read mismatch");
 }
+
+// Codec & compression streams round-trip without imports.
+const codecPipeline = new ReadableStream({
+  start(c) {
+    c.enqueue("hello web globals");
+    c.close();
+  },
+})
+  .pipeThrough(new TextEncoderStream())
+  .pipeThrough(new CompressionStream("gzip"))
+  .pipeThrough(new DecompressionStream("gzip"))
+  .pipeThrough(new TextDecoderStream());
+let decoded = "";
+for await (const part of codecPipeline) decoded += part;
+if (decoded !== "hello web globals") {
+  throw new Error("Web codec/compression stream round-trip mismatch: " + decoded);
+}
+
+// BYOB byte stream round-trip without imports.
+let sawByteController = false;
+let sawBYOBRequest = false;
+const byteStream = new ReadableStream({
+  type: "bytes",
+  pull(controller) {
+    sawByteController = controller instanceof ReadableByteStreamController;
+    const req = controller.byobRequest;
+    sawBYOBRequest = req instanceof ReadableStreamBYOBRequest;
+    if (req !== null && req.view !== null) {
+      req.view[0] = 72;
+      req.view[1] = 105;
+      req.respond(2);
+    }
+    controller.close();
+  },
+});
+const byobReader = byteStream.getReader({ mode: "byob" });
+if (!(byobReader instanceof ReadableStreamBYOBReader)) {
+  throw new Error("expected ReadableStreamBYOBReader instance");
+}
+const byobResult = await byobReader.read(new Uint8Array(2));
+if (
+  !sawByteController ||
+  !sawBYOBRequest ||
+  byobResult.done !== false ||
+  byobResult.value === undefined ||
+  byobResult.value[0] !== 72 ||
+  byobResult.value[1] !== 105
+) {
+  throw new Error("BYOB byte stream read mismatch");
+}
+const byobDone = await byobReader.read(new Uint8Array(2));
+if (byobDone.done !== true) {
+  throw new Error("expected BYOB byte stream completion");
+}
+
+// Verify writable and configurable attributes on newly registered globals without escaping globalThis.
+const savedCompression = globalThis.CompressionStream;
+globalThis.CompressionStream = 123;
+if (globalThis.CompressionStream !== 123) {
+  throw new Error("expected globalThis.CompressionStream to be writable");
+}
+if (!delete globalThis.CompressionStream) {
+  throw new Error("expected globalThis.CompressionStream to be configurable");
+}
+if ("CompressionStream" in globalThis) {
+  throw new Error("expected deleted globalThis.CompressionStream to be absent");
+}
+globalThis.CompressionStream = savedCompression;
 
 // Unref'd timeout must not keep the event loop alive on exit.
 const longTimeout = AbortSignal.timeout(60000);

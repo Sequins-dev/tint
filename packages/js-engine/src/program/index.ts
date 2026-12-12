@@ -78,6 +78,9 @@ const streamGlobals = [
   "ReadableStream",
   "ReadableStreamDefaultReader",
   "ReadableStreamDefaultController",
+  "ReadableByteStreamController",
+  "ReadableStreamBYOBReader",
+  "ReadableStreamBYOBRequest",
   "WritableStream",
   "WritableStreamDefaultWriter",
   "WritableStreamDefaultController",
@@ -85,6 +88,10 @@ const streamGlobals = [
   "TransformStreamDefaultController",
   "ByteLengthQueuingStrategy",
   "CountQueuingStrategy",
+  "TextEncoderStream",
+  "TextDecoderStream",
+  "CompressionStream",
+  "DecompressionStream",
 ];
 
 const networkGlobals = [

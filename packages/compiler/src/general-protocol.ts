@@ -111,6 +111,9 @@ const streamGlobals: readonly string[] = [
   "ReadableStream",
   "ReadableStreamDefaultReader",
   "ReadableStreamDefaultController",
+  "ReadableByteStreamController",
+  "ReadableStreamBYOBReader",
+  "ReadableStreamBYOBRequest",
   "WritableStream",
   "WritableStreamDefaultWriter",
   "WritableStreamDefaultController",
@@ -118,6 +121,10 @@ const streamGlobals: readonly string[] = [
   "TransformStreamDefaultController",
   "ByteLengthQueuingStrategy",
   "CountQueuingStrategy",
+  "TextEncoderStream",
+  "TextDecoderStream",
+  "CompressionStream",
+  "DecompressionStream",
 ];
 
 const networkGlobals: readonly string[] = [

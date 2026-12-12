@@ -156,6 +156,23 @@ const decoderMeta: [string, boolean, boolean] = [
   decoderStream.fatal,
   decoderStream.ignoreBOM,
 ];
+const byteStream = new ReadableStream<Uint8Array>({
+  type: "bytes",
+  pull(controller) {
+    const req = controller.byobRequest;
+    if (req !== null && req.view !== null) {
+      req.view[0] = 65;
+      req.respond(1);
+    }
+    controller.close();
+  },
+});
+const byobReader = byteStream.getReader({ mode: "byob" });
+const ambientWebStreamCtors = [
+  ReadableByteStreamController,
+  ReadableStreamBYOBReader,
+  ReadableStreamBYOBRequest,
+];
 void [
   textInput,
   sizedChunk,
@@ -184,6 +201,8 @@ void [
   decodedStream,
   encoderEncoding,
   decoderMeta,
+  byobReader,
+  ambientWebStreamCtors,
 ];
 // @ts-expect-error The destination must accept the source element type.
 pipeline(input, new Writable<string>());

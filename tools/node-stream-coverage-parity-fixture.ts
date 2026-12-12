@@ -85,6 +85,41 @@ export async function run(mode?: string): Promise<number> {
     if ("pump" in streamNs || "pipelineStages" in streamNs) return 103;
     if (typeof streamPromises.pipeline !== "function") return 104;
     if (typeof streamPromises.finished !== "function") return 105;
+
+    const dynamicWebStreamNs = await import("node:stream/web");
+    const webStreamGlobalChecks: readonly [string, unknown][] = [
+      ["ReadableStream", globalThis.ReadableStream],
+      ["ReadableStreamDefaultReader", globalThis.ReadableStreamDefaultReader],
+      [
+        "ReadableStreamDefaultController",
+        globalThis.ReadableStreamDefaultController,
+      ],
+      ["ReadableByteStreamController", globalThis.ReadableByteStreamController],
+      ["ReadableStreamBYOBReader", globalThis.ReadableStreamBYOBReader],
+      ["ReadableStreamBYOBRequest", globalThis.ReadableStreamBYOBRequest],
+      ["WritableStream", globalThis.WritableStream],
+      ["WritableStreamDefaultWriter", globalThis.WritableStreamDefaultWriter],
+      [
+        "WritableStreamDefaultController",
+        globalThis.WritableStreamDefaultController,
+      ],
+      ["TransformStream", globalThis.TransformStream],
+      [
+        "TransformStreamDefaultController",
+        globalThis.TransformStreamDefaultController,
+      ],
+      ["ByteLengthQueuingStrategy", globalThis.ByteLengthQueuingStrategy],
+      ["CountQueuingStrategy", globalThis.CountQueuingStrategy],
+      ["TextEncoderStream", globalThis.TextEncoderStream],
+      ["TextDecoderStream", globalThis.TextDecoderStream],
+      ["CompressionStream", globalThis.CompressionStream],
+      ["DecompressionStream", globalThis.DecompressionStream],
+    ];
+    for (const [key, globalValue] of webStreamGlobalChecks) {
+      if (typeof globalValue !== "function") return 106;
+      if (globalValue !== Reflect.get(webStreamNs, key)) return 108;
+      if (globalValue !== Reflect.get(dynamicWebStreamNs, key)) return 109;
+    }
   }
 
   // === 2. Writable synchronous write parity + Console stdout flush ===
