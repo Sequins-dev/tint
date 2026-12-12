@@ -87,6 +87,7 @@ declare module "node:module" {
     findEntry(lineOffset: number, columnOffset: number): Partial<SourceMapping>;
     findOrigin(lineNumber: number, columnNumber: number): Partial<SourceOrigin>;
   }
+  export function findSourceMap(path: string): SourceMap | undefined;
   export interface SourceMapsSupport {
     readonly enabled: boolean;
     readonly nodeModules: boolean;
@@ -97,6 +98,20 @@ declare module "node:module" {
     enabled: boolean,
     options?: { nodeModules?: boolean; generatedCode?: boolean },
   ): void;
+  export interface CompileCacheOptions {
+    directory?: string | undefined;
+    portable?: boolean | undefined;
+  }
+  export interface EnableCompileCacheResult {
+    readonly status: number;
+    readonly message?: string;
+    readonly directory?: string;
+  }
+  export function enableCompileCache(
+    options?: string | CompileCacheOptions,
+  ): EnableCompileCacheResult;
+  export function getCompileCacheDir(): string | undefined;
+  export function flushCompileCache(): void;
   export const constants: Readonly<{
     compileCacheStatus: Readonly<{
       FAILED: 0;
@@ -111,8 +126,12 @@ declare module "node:module" {
     registerHooks: typeof registerHooks;
     register: typeof register;
     SourceMap: typeof SourceMap;
+    findSourceMap: typeof findSourceMap;
     getSourceMapsSupport: typeof getSourceMapsSupport;
     setSourceMapsSupport: typeof setSourceMapsSupport;
+    enableCompileCache: typeof enableCompileCache;
+    getCompileCacheDir: typeof getCompileCacheDir;
+    flushCompileCache: typeof flushCompileCache;
     constants: typeof constants;
   };
   export default module;

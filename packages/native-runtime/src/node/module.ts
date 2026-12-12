@@ -1,4 +1,8 @@
-import { codedError, invalidArgument } from "./coded-errors.ts";
+import {
+  codedError,
+  describeReceived,
+  invalidArgument,
+} from "./coded-errors.ts";
 import { moduleBuiltinNames, setModuleHookDispatcher } from "./module-host.ts";
 import { SourceMap } from "./source-map.ts";
 
@@ -28,10 +32,23 @@ export function isBuiltin(name: string): boolean {
   return builtinModules.includes(name);
 }
 
-function invalidResult(hook: HookName, key: string, expected: string): Error {
+function invalidResult(
+  hook: HookName,
+  key: string,
+  expected: string,
+  received: unknown,
+): Error {
   return codedError(
     new TypeError(
-      "Expected " + expected + ' for "' + key + '" from the ' + hook + " hook",
+      "Expected " +
+        expected +
+        ' to be returned for the "' +
+        key +
+        '" from the "' +
+        hook +
+        '" hook but got ' +
+        describeReceived(received) +
+        ".",
     ),
     "ERR_INVALID_RETURN_PROPERTY_VALUE",
   );
@@ -123,21 +140,36 @@ function runChain(
         return previous(specifier, nextContext);
       });
       if (typeof result !== "object" || result === null)
-        throw invalidResult(name, "return", "a synchronous result object");
-      if (result instanceof Promise)
-        throw unsupported("Module hooks must return synchronously");
+        throw invalidResult(
+          name,
+          "return",
+          "a synchronous result object",
+          result,
+        );
       if (!continued && result.shortCircuit !== true)
-        throw invalidResult(name, "shortCircuit", "true");
+        throw invalidResult(name, "shortCircuit", "true", result.shortCircuit);
       if (name === "resolve" && typeof result.url !== "string")
-        throw invalidResult(name, "url", "a URL string");
+        throw invalidResult(name, "url", "a URL string", result.url);
       if (result.format !== undefined && typeof result.format !== "string")
-        throw invalidResult(name, "format", "a string");
+        throw invalidResult(name, "format", "a string", result.format);
       if (
         result.importAttributes !== undefined &&
         (typeof result.importAttributes !== "object" ||
           result.importAttributes === null)
       )
-        throw invalidResult(name, "importAttributes", "an object");
+        throw invalidResult(
+          name,
+          "importAttributes",
+          "an object",
+          result.importAttributes,
+        );
+      if (result instanceof Promise)
+        throw invalidResult(
+          name,
+          "return",
+          "a synchronous result object",
+          result,
+        );
       return result;
     };
   }
@@ -154,7 +186,7 @@ function dispatch(
   ) => string | undefined,
   isLoaded: (url: string) => boolean,
 ): string {
-  const conditions = ["node", "import"];
+  const conditions = ["node", "import", "module-sync", "node-addons"];
   const resolveContext: HookContext = {
     parentURL,
     conditions,
@@ -174,7 +206,8 @@ function dispatch(
     },
   );
   const url = resolved.url;
-  if (url === undefined) throw invalidResult("resolve", "url", "a URL string");
+  if (url === undefined)
+    throw invalidResult("resolve", "url", "a URL string", url);
   if (resolveCaptured(url, undefined) !== url) throw missingModule(url);
   checkFormat(resolved.format, url);
   const attributes =
@@ -250,6 +283,40 @@ export function setSourceMapsSupport(
   sourceMaps = sourceMapsState(enabled, nodeModules, generatedCode);
 }
 
+export function findSourceMap(_path?: unknown): SourceMap | undefined {
+  return undefined;
+}
+
+export interface EnableCompileCacheResult {
+  readonly status: number;
+  readonly message?: string;
+  readonly directory?: string;
+}
+
+export function enableCompileCache(
+  options?: unknown,
+): EnableCompileCacheResult {
+  if (options !== undefined && typeof options !== "string") {
+    if (typeof options !== "object" || options === null)
+      throw invalidArgument("options", "a string or an object", options);
+    const directory: unknown = Reflect.get(options, "directory");
+    if (directory !== undefined && typeof directory !== "string")
+      throw invalidArgument("options.directory", "a string", directory);
+  }
+  return {
+    status: constants.compileCacheStatus.DISABLED,
+    message: "Compile cache is not supported in AOT-compiled Tint images",
+  };
+}
+
+export function getCompileCacheDir(): string | undefined {
+  return undefined;
+}
+
+export function flushCompileCache(): void {
+  // No-op: AOT-compiled Tint images do not use a runtime compile cache.
+}
+
 export const constants = Object.freeze({
   __proto__: null,
   compileCacheStatus: Object.freeze({
@@ -267,7 +334,11 @@ export default {
   registerHooks,
   register,
   SourceMap,
+  findSourceMap,
   constants,
+  enableCompileCache,
+  getCompileCacheDir,
+  flushCompileCache,
   getSourceMapsSupport,
   setSourceMapsSupport,
 };
