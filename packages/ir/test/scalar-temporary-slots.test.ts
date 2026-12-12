@@ -55,3 +55,30 @@ test("bounded analysis falls back rather than publishing partial layouts", () =>
   assert.equal(planTemporarySlots(fn, new Uint8Array([1, 1, 1]), 0), undefined);
   assert.equal(planTemporarySlots(fn, new Uint8Array([1])), undefined);
 });
+test("large sequential blocks collapse to peak live temporary slots in linear work", () => {
+  const count = 4000;
+  const instructions: FunctionIR["blocks"][number]["instructions"][number][] =
+    [];
+  for (let i = 0; i < count; i++) {
+    instructions.push(
+      i === 0
+        ? { kind: "record-new", id: 0, record: 0, arguments: [], ...s }
+        : { kind: "reference-wrap", id: i, value: i - 1, ...s },
+    );
+  }
+  const bigFn: FunctionIR = {
+    ...fn,
+    blocks: [
+      {
+        id: 0,
+        instructions,
+        terminator: { kind: "return", value: count - 1, ...s },
+      },
+    ],
+  };
+  const classes = new Uint8Array(count).fill(1);
+  const plan = planTemporarySlots(bigFn, classes, 100000);
+  assert.ok(plan);
+  assert.equal(plan.references[0], 2);
+  assert.equal(plan.generals[0], 0);
+});

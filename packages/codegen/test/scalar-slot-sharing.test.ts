@@ -415,3 +415,58 @@ test("dense occupancy bit-row promotion preserves exact coloring across >1024 bl
   assert.equal(withOwners.otherLiveIn(8, 500), true);
   assert.equal(withOwners.otherLiveIn(9, 1024), true);
 });
+
+test("strictly block-local slots with disjoint intra-block ranges share a frame offset", () => {
+  // 500 sequential store/load pairs in one block collapse to 1 group, while
+  // two overlapping block-local slots stay distinct.
+  const count = 500;
+  const slots = Array.from({ length: count + 2 }, () => "reference");
+  const ops: Instruction[] = [];
+  for (let i = 0; i < count; i++) {
+    ops.push(store(i), load(i));
+  }
+  // Overlapping pair at the end: store(A), store(B), load(A), load(B).
+  ops.push(store(count), store(count + 1), load(count), load(count + 1));
+  const ir = fn(slots, [{ ops, term: end }]);
+  const sharing = shareFrameSlots(ir, () => true, 1_000_000);
+  assert.ok(sharing);
+  assert.equal(sharing.colors, 2);
+  for (let i = 1; i < count; i++)
+    assert.equal(sharing.color[i], sharing.color[0]);
+  assert.notEqual(sharing.color[count], sharing.color[count + 1]);
+});
+
+test("block-local lanes still share across blocks when 64 probed candidates are saturated", () => {
+  // 70 long-lived multi-block slots occupy B0..B2, saturating the 64 probed
+  // candidates; block-local slots in B1 and B2 must still reuse one lane.
+  const longLived = 70;
+  const localPerBlock = 30;
+  const totalSlots = longLived + localPerBlock * 2;
+  const slots = Array.from({ length: totalSlots }, () => "reference");
+  const b0Ops: Instruction[] = [];
+  const b1Ops: Instruction[] = [];
+  const b2Ops: Instruction[] = [];
+  for (let i = 0; i < longLived; i++) {
+    b0Ops.push(store(i));
+    b2Ops.push(load(i));
+  }
+  for (let i = 0; i < localPerBlock; i++) {
+    const s1 = longLived + i;
+    const s2 = longLived + localPerBlock + i;
+    b1Ops.push(store(s1), load(s1));
+    b2Ops.push(store(s2), load(s2));
+  }
+  const ir = fn(slots, [
+    { ops: b0Ops, term: jump(1) },
+    { ops: b1Ops, term: jump(2) },
+    { ops: b2Ops, term: end },
+  ]);
+  const sharing = shareFrameSlots(ir, () => true, 1_000_000);
+  assert.ok(sharing);
+  // 70 long-lived groups + 1 shared local group across B1 and B2.
+  assert.equal(sharing.colors, longLived + 1);
+  assert.equal(
+    sharing.color[longLived],
+    sharing.color[longLived + localPerBlock],
+  );
+});

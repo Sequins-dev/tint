@@ -80,7 +80,13 @@ export function shareFrameSlots(
   }
   // Block + 1 of the latest store/reference per slot; zero is none.
   const storedIn = new Uint32Array(slotCount),
-    referencedIn = new Uint32Array(slotCount);
+    referencedIn = new Uint32Array(slotCount),
+    localFirst = new Uint32Array(slotCount),
+    localLast = new Uint32Array(slotCount);
+  function markLocal(slot: number, position: number): void {
+    if (localFirst[slot] === 0) localFirst[slot] = position;
+    localLast[slot] = position;
+  }
   function reference(slot: number, block: number): void {
     if (referencedIn[slot] === block + 1) return;
     referencedIn[slot] = block + 1;
@@ -97,12 +103,16 @@ export function shareFrameSlots(
   for (let index = 0; index < blockCount; index++) {
     const block = fn.blocks[index];
     if (block === undefined || block.id !== index) return undefined;
-    for (const op of block.instructions) {
+    for (let opIndex = 0; opIndex < block.instructions.length; opIndex++) {
+      const op = block.instructions[opIndex];
       if (op === undefined) throw "slot sharing instruction invariant";
       if (++work > budget) return undefined;
-      if (op.kind === "load") use(op.slot, index);
-      else if (op.kind === "store") {
+      if (op.kind === "load") {
+        use(op.slot, index);
+        markLocal(op.slot, opIndex + 1);
+      } else if (op.kind === "store") {
         reference(op.slot, index);
+        markLocal(op.slot, opIndex + 1);
         if (storedIn[op.slot] !== index + 1) {
           storedIn[op.slot] = index + 1;
           defs[op.slot]?.push(index);
@@ -123,6 +133,7 @@ export function shareFrameSlots(
       const reads = term.operation === "read";
       if (reads) reference(term.slot, index);
       else use(term.slot, index);
+      markLocal(term.slot, block.instructions.length + 1);
       const distinct = term.alternate !== term.consequent;
       link(index, term.consequent, reads && distinct ? term.slot : -1, 0);
       if (distinct) link(index, term.alternate, -1, 0);
@@ -130,6 +141,112 @@ export function shareFrameSlots(
     const handler = block.exception;
     if (handler !== undefined) link(index, handler.target, -1, 1);
   }
+  // Pack strictly block-local eligible slots (accessed in one block only and
+  // never read before a store in that block) into disjoint intra-block lanes
+  // per kind using a min-heap interval partitioner. Only one representative
+  // slot per (block, kind, lane) enters cross-block coloring, collapsing
+  // thousands of unoptimized block-local temporaries into peak-liveness lanes.
+  const localRep = new Int32Array(slotCount).fill(-1),
+    isLocalRep = new Uint8Array(slotCount),
+    localHead = new Int32Array(blockCount).fill(-1),
+    localNext = new Int32Array(slotCount).fill(-1),
+    eligibleRow = new Uint32Array(slotCount);
+  for (let slot = 0; slot < slotCount; slot++) {
+    if (!eligible(slot)) continue;
+    const slotRefs = refs[slot],
+      slotSeeds = seeds[slot];
+    if (
+      slotRefs !== undefined &&
+      slotRefs.length === 1 &&
+      slotSeeds !== undefined &&
+      slotSeeds.length === 0
+    ) {
+      const block = slotRefs[0] ?? 0;
+      localNext[slot] = localHead[block] ?? -1;
+      localHead[block] = slot;
+    } else {
+      eligibleRow[slot] = 1;
+    }
+  }
+  const blockLocals: number[] = [];
+  const laneHeaps = new Map<
+    string,
+    { readonly ends: number[]; readonly reps: number[] }
+  >();
+  for (let block = 0; block < blockCount; block++) {
+    let cur = localHead[block] ?? -1;
+    if (cur < 0) continue;
+    if ((localNext[cur] ?? -1) < 0) {
+      isLocalRep[cur] = 1;
+      eligibleRow[cur] = 1;
+      continue;
+    }
+    blockLocals.length = 0;
+    while (cur >= 0) {
+      blockLocals.push(cur);
+      cur = localNext[cur] ?? -1;
+    }
+    blockLocals.sort(
+      (a, b) => (localFirst[a] ?? 0) - (localFirst[b] ?? 0) || a - b,
+    );
+    laneHeaps.clear();
+    for (let i = 0; i < blockLocals.length; i++) {
+      if (++work > budget) return undefined;
+      const slot = blockLocals[i] ?? 0,
+        start = localFirst[slot] ?? 0,
+        end = localLast[slot] ?? start,
+        type = kind === undefined ? (fn.slots[slot] ?? "") : kind(slot);
+      let heap = laneHeaps.get(type);
+      if (heap === undefined) {
+        heap = { ends: [], reps: [] };
+        laneHeaps.set(type, heap);
+      }
+      const ends = heap.ends,
+        reps = heap.reps;
+      if (ends.length > 0 && (ends[0] ?? 0) < start) {
+        const rep = reps[0] ?? 0;
+        localRep[slot] = rep;
+        ends[0] = end;
+        let idx = 0;
+        const len = ends.length;
+        while (true) {
+          const left = idx * 2 + 1,
+            right = left + 1;
+          let smallest = idx;
+          if (left < len && (ends[left] ?? 0) < (ends[smallest] ?? 0))
+            smallest = left;
+          if (right < len && (ends[right] ?? 0) < (ends[smallest] ?? 0))
+            smallest = right;
+          if (smallest === idx) break;
+          const tmpEnd = ends[idx] ?? 0,
+            tmpRep = reps[idx] ?? 0;
+          ends[idx] = ends[smallest] ?? 0;
+          reps[idx] = reps[smallest] ?? 0;
+          ends[smallest] = tmpEnd;
+          reps[smallest] = tmpRep;
+          idx = smallest;
+        }
+      } else {
+        isLocalRep[slot] = 1;
+        eligibleRow[slot] = 1;
+        let idx = ends.length;
+        ends.push(end);
+        reps.push(slot);
+        while (idx > 0) {
+          const parent = (idx - 1) >>> 1;
+          if ((ends[parent] ?? 0) <= (ends[idx] ?? 0)) break;
+          const tmpEnd = ends[parent] ?? 0,
+            tmpRep = reps[parent] ?? 0;
+          ends[parent] = ends[idx] ?? 0;
+          reps[parent] = reps[idx] ?? 0;
+          ends[idx] = tmpEnd;
+          reps[idx] = tmpRep;
+          idx = parent;
+        }
+      }
+    }
+  }
+  laneHeaps.clear();
   // Per-slot liveness; slot + 1 stamps avoid clearing per-block scratch.
   // Flat typed buffers avoid per-slot managed NumberList overhead on large functions.
   // Start in a sparse block list (Uint16Array when blockCount <= 65536) and
@@ -138,14 +255,13 @@ export function shareFrameSlots(
   const liveStamp = new Uint32Array(blockCount),
     defStamp = new Uint32Array(blockCount),
     stack = new Uint32Array(blockCount),
-    eligibleRow = new Uint32Array(slotCount),
     first = new Uint32Array(slotCount).fill(blockCount),
     last = new Uint32Array(slotCount),
     occStart = new Uint32Array(slotCount + 1),
     liveStart = new Uint32Array(trackOwners ? slotCount + 1 : 0);
   let eligibleCount = 0;
   for (let slot = 0; slot < slotCount; slot++)
-    if (eligible(slot)) eligibleRow[slot] = ++eligibleCount;
+    if (eligibleRow[slot] !== 0) eligibleRow[slot] = ++eligibleCount;
   const blockWords = (blockCount + 31) >>> 5,
     summaryWords = (blockWords + 31) >>> 5,
     narrowBlocks = blockCount <= 65536,
@@ -318,6 +434,13 @@ export function shareFrameSlots(
     string,
     { readonly group: number; readonly bits: Uint32Array }[]
   >();
+  // When the 64 probed candidates of a kind are saturated by long-lived
+  // multi-block slots, single-block local representatives still share across
+  // blocks in ascending block order via this per-kind list.
+  const localGroupsByType = new Map<
+    string,
+    { readonly group: number; lastBlock: number }[]
+  >();
   for (let orderIndex = 0; orderIndex < orderCount; orderIndex++) {
     const slot = order[orderIndex] ?? 0;
     const type = kind === undefined ? (fn.slots[slot] ?? "") : kind(slot);
@@ -374,13 +497,34 @@ export function shareFrameSlots(
       }
     }
     if (chosen < 0) {
-      chosen = groupCount++;
-      if (candidates.length < 64) {
-        chosenBits = new Uint32Array(blockWords);
-        candidates.push({ group: chosen, bits: chosenBits });
+      if (isLocalRep[slot] === 1 && candidates.length >= 64) {
+        const block = first[slot] ?? 0;
+        let localGroups = localGroupsByType.get(type);
+        if (localGroups === undefined) {
+          localGroups = [];
+          localGroupsByType.set(type, localGroups);
+        }
+        for (let i = 0; i < localGroups.length; i++) {
+          const entry = localGroups[i];
+          if (entry !== undefined && entry.lastBlock < block) {
+            chosen = entry.group;
+            entry.lastBlock = block;
+            break;
+          }
+        }
+        if (chosen < 0) {
+          chosen = groupCount++;
+          localGroups.push({ group: chosen, lastBlock: block });
+        }
+      } else {
+        chosen = groupCount++;
+        if (candidates.length < 64) {
+          chosenBits = new Uint32Array(blockWords);
+          candidates.push({ group: chosen, bits: chosenBits });
+        }
+        work += blockCount >>> 3;
+        if (work > budget) return undefined;
       }
-      work += blockCount >>> 3;
-      if (work > budget) return undefined;
     }
     if (chosenBits !== undefined) {
       if (dense) {
@@ -406,6 +550,10 @@ export function shareFrameSlots(
     }
     color[slot] = chosen + 1;
   }
+  for (let slot = 0; slot < slotCount; slot++) {
+    const rep = localRep[slot] ?? -1;
+    if (rep >= 0) color[slot] = color[rep] ?? 0;
+  }
   // Release occupancy scratch before returning so no temporary coloring buffers
   // stay live if the caller later queries `otherLiveIn`.
   occ16 = new Uint16Array(0);
@@ -413,6 +561,7 @@ export function shareFrameSlots(
   occBits = new Uint32Array(0);
   occSummary = new Uint32Array(0);
   probedByType.clear();
+  localGroupsByType.clear();
   return {
     color,
     colors: groupCount,
