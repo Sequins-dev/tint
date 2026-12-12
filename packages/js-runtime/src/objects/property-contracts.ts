@@ -160,6 +160,7 @@ export interface ObjectShapeContract {
   unionObjectMember?: ObjectShapeContract | undefined;
   cachedRealm?: ErrorRealm | undefined;
   hasResultCheckedFields?: boolean | undefined;
+  needsContractView?: boolean | undefined;
   assignableLastTargetId?: number | undefined;
   assignableLastResult?: boolean | undefined;
   cachedContract?:
@@ -1508,8 +1509,9 @@ function isDeclaredRuleAssignableTo(
         const tRes = targetSchema.types[tCallRes];
         if (tRes !== undefined && tRes.kind !== "unknown") {
           const sCallRes = sRule.callResult;
-          if (sCallRes === undefined || sCallRes < 0) return false;
           if (
+            sCallRes !== undefined &&
+            sCallRes >= 0 &&
             !isDeclaredRuleAssignableTo(
               sourceSchema,
               sCallRes,
@@ -1572,15 +1574,15 @@ function isDeclaredRuleAssignableTo(
       const tRes = targetSchema.types[tResIdx];
       if (tRes !== undefined && tRes.kind !== "unknown") {
         const sResIdx = sRule.result;
-        if (sResIdx === undefined || sResIdx < 0) return false;
-        return isDeclaredRuleAssignableTo(
-          sourceSchema,
-          sResIdx,
-          targetSchema,
-          tResIdx,
-          depth + 1,
-          false,
-        );
+        if (sResIdx !== undefined && sResIdx >= 0)
+          return isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sResIdx,
+            targetSchema,
+            tResIdx,
+            depth + 1,
+            false,
+          );
       }
     }
     return true;
@@ -1599,15 +1601,15 @@ function isDeclaredRuleAssignableTo(
         const tRes = targetSchema.types[tCallRes];
         if (tRes !== undefined && tRes.kind !== "unknown") {
           const sResIdx = sRule.result;
-          if (sResIdx === undefined || sResIdx < 0) return false;
-          return isDeclaredRuleAssignableTo(
-            sourceSchema,
-            sResIdx,
-            targetSchema,
-            tCallRes,
-            depth + 1,
-            false,
-          );
+          if (sResIdx !== undefined && sResIdx >= 0)
+            return isDeclaredRuleAssignableTo(
+              sourceSchema,
+              sResIdx,
+              targetSchema,
+              tCallRes,
+              depth + 1,
+              false,
+            );
         }
       }
     }
@@ -1623,15 +1625,15 @@ function isDeclaredRuleAssignableTo(
       const tRes = targetSchema.types[tResIdx];
       if (tRes !== undefined && tRes.kind !== "unknown") {
         const sCallRes = sRule.callResult;
-        if (sCallRes === undefined || sCallRes < 0) return false;
-        return isDeclaredRuleAssignableTo(
-          sourceSchema,
-          sCallRes,
-          targetSchema,
-          tResIdx,
-          depth + 1,
-          false,
-        );
+        if (sCallRes !== undefined && sCallRes >= 0)
+          return isDeclaredRuleAssignableTo(
+            sourceSchema,
+            sCallRes,
+            targetSchema,
+            tResIdx,
+            depth + 1,
+            false,
+          );
       }
     }
     return true;
@@ -4189,27 +4191,38 @@ function createContractView(
 }
 
 function schemaNeedsContractView(schema: ObjectShapeContract): boolean {
+  const cached = schema.needsContractView;
+  if (cached !== undefined) return cached;
+  let needed = false;
   const root = schema.types[schema.root];
-  if (root === undefined) return false;
-  if (root.kind === "object") return true;
-  if (root.kind === "function" && root.result !== undefined && root.result >= 0)
-    return true;
-  if (root.kind === "union") {
-    const members = root.members;
-    for (let i = 0; i < members.length; i++) {
-      const m = members[i];
-      if (m === undefined) continue;
-      const mRule = schema.types[m];
-      if (
-        mRule?.kind === "object" ||
-        (mRule?.kind === "function" &&
-          mRule.result !== undefined &&
-          mRule.result >= 0)
-      )
-        return true;
+  if (root !== undefined) {
+    if (root.kind === "object") needed = true;
+    else if (
+      root.kind === "function" &&
+      root.result !== undefined &&
+      root.result >= 0
+    )
+      needed = true;
+    else if (root.kind === "union") {
+      const members = root.members;
+      for (let i = 0; i < members.length; i++) {
+        const m = members[i];
+        if (m === undefined) continue;
+        const mRule = schema.types[m];
+        if (
+          mRule?.kind === "object" ||
+          (mRule?.kind === "function" &&
+            mRule.result !== undefined &&
+            mRule.result >= 0)
+        ) {
+          needed = true;
+          break;
+        }
+      }
     }
   }
-  return false;
+  schema.needsContractView = needed;
+  return needed;
 }
 
 function wrapIfContractViewNeeded(
@@ -4222,7 +4235,10 @@ function wrapIfContractViewNeeded(
   if (rawObj === undefined) return value;
   if ((rawObj.internalFlags & objectFlagContractView) !== 0) {
     const existing = rawObj.internalRareSlots?.internalContractView?.schema;
-    if (existing !== undefined && sameSchema(existing, declaredSchema))
+    if (
+      existing !== undefined &&
+      (existing === declaredSchema || sameSchema(existing, declaredSchema))
+    )
       return value;
   }
   return createContractView(rawObj, declaredSchema, realm);

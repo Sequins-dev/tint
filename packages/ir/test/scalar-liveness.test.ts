@@ -678,9 +678,22 @@ test("dense live rows hold the list form's sets, order and work", () => {
   }
 });
 test("dense live rows are limited to a bounded table", () => {
-  const fn = {
-    blocks: { length: 65536 },
-  } as unknown as FunctionIR;
+  const emptyBlock = {
+    id: 0,
+    instructions: [],
+    terminator: { kind: "return" as const, value: undefined, ...span },
+  };
+  const blocks = new Array<typeof emptyBlock>(65536).fill(emptyBlock);
+  const fn: FunctionIR = {
+    id: 0,
+    name: "dense",
+    exported: false,
+    parameters: [],
+    slots: [],
+    returnType: "void",
+    entry: 0,
+    blocks,
+  };
   assert.equal(fitsLiveRows(fn, 8192), true);
   assert.equal(fitsLiveRows(fn, 8193), false);
 });

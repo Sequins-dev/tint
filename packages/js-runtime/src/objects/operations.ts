@@ -3834,6 +3834,12 @@ export function lookupCachedScriptProperty(
   global: ScriptPropertyStubCache,
   slotWord: number,
 ): ScriptObject | undefined {
+  if ((object.internalFlags & objectFlagContractView) !== 0) {
+    const cv = object.internalRareSlots?.internalContractView;
+    if (cv === undefined || cv.schema.hasResultCheckedFields === true)
+      return undefined;
+    object = cv.target;
+  }
   const shape = cacheableShape(object, key);
   if (shape === undefined) return undefined;
   const stubIndex = ((shape.hash ^ cache.nameHash) >>> 0) & 255;
@@ -4303,6 +4309,26 @@ export function getProperty<Key, Value>(
   hooks: ObjectHooks<Value>,
 ): Value {
   let cursor: OrdinaryObject<Key, Value> | undefined = object;
+  if ((cursor.internalFlags & objectFlagContractView) !== 0) {
+    const cv = cursor.internalRareSlots?.internalContractView;
+    if (cv !== undefined && cv.schema.hasResultCheckedFields !== true) {
+      const target = cv.target;
+      if (
+        target.internalMethods === undefined &&
+        (target.internalFlags & objectFlagDictionary) === 0
+      ) {
+        const shape = target.internalShape;
+        const index =
+          shape === undefined ? -1 : shapeKeyIndex<Key, Value>(shape, key);
+        if (
+          shape !== undefined &&
+          index >= 0 &&
+          ((shape.kinds[index] ?? 0) & propertyAccessor) === 0
+        )
+          return fastValue<Key, Value>(target, shape, index);
+      }
+    }
+  }
   while (cursor !== undefined) {
     const method = cursor.internalMethods?.get;
     if (method !== undefined) return method(cursor, key, receiver, hooks);
