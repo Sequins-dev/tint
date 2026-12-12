@@ -996,3 +996,182 @@ test("lazy local channels use zero fds, auto-close unwatched peers, prune regist
   assert.equal(host.regions.size, 0);
   assert.equal(host.openFds.size, 0);
 });
+
+test("MessagePort inherits NodeEventTarget -> EventTarget, delivers MessageEvent, updates ref, and throws DOMException/ERR_INVALID_ARG_TYPE", () => {
+  const host = createFakeHost();
+  const { realm, hooks } = createRealmAndHooks();
+  const module = createNodeWorkerThreads({
+    realm,
+    control: undefined,
+    shared: undefined,
+    reactor: host.reactor,
+    memory: host.memory,
+    parking: host.parking,
+    threads: host.threads,
+    packets: host.packets,
+    threadId: 0,
+    prepare: (_filename, limits) => ({
+      resourceLimits: limits,
+      launch: () => ({
+        threadId: 1,
+        ref() {},
+        unref() {},
+        hasRef: () => false,
+        requestStop() {},
+      }),
+    }),
+  });
+  try {
+    function callMethod(
+      receiver: ObjectValue,
+      name: string,
+      args: readonly unknown[] = [],
+    ): unknown {
+      const fn = o.getProperty(receiver, name, receiver, hooks) as ObjectValue;
+      const res = o.callObject(fn, receiver, args, undefined);
+      if (res.error !== "none") throw res.value;
+      return res.value;
+    }
+    function newChannel(): { port1: ObjectValue; port2: ObjectValue } {
+      const constructed = o.constructObject(
+        module.MessageChannel,
+        [],
+        { value: module.MessageChannel, object: module.MessageChannel },
+        undefined,
+      );
+      assert.equal(constructed.error, "none");
+      const channel = constructed.value as ObjectValue;
+      return {
+        port1: o.getProperty(channel, "port1", channel, hooks) as ObjectValue,
+        port2: o.getProperty(channel, "port2", channel, hooks) as ObjectValue,
+      };
+    }
+
+    const { port1, port2 } = newChannel();
+    // Prototype chain: MessagePort -> NodeEventTarget -> EventTarget
+    const portProto = port1.prototype!;
+    const netProto = portProto.prototype!;
+    const etProto = netProto.prototype!;
+    const netCtor = o.getProperty(
+      netProto,
+      "constructor",
+      netProto,
+      hooks,
+    ) as ObjectValue;
+    const etCtor = o.getProperty(
+      etProto,
+      "constructor",
+      etProto,
+      hooks,
+    ) as ObjectValue;
+    assert.equal(
+      o.getProperty(netCtor, "name", netCtor, hooks),
+      "NodeEventTarget",
+    );
+    assert.equal(o.getProperty(etCtor, "name", etCtor, hooks), "EventTarget");
+
+    // hasRef sequence: [false, true, false, true, false]
+    const noop = o.createCallableObject(
+      realm.functionPrototype,
+      () => undefined,
+      realm.executionContext,
+    );
+    const seq: unknown[] = [callMethod(port1, "hasRef")];
+    callMethod(port1, "on", ["message", noop]);
+    seq.push(callMethod(port1, "hasRef"));
+    callMethod(port1, "unref");
+    seq.push(callMethod(port1, "hasRef"));
+    callMethod(port1, "ref");
+    seq.push(callMethod(port1, "hasRef"));
+    callMethod(port1, "off", ["message", noop]);
+    seq.push(callMethod(port1, "hasRef"));
+    assert.deepEqual(seq, [false, true, false, true, false]);
+
+    // onmessage auto-starts port and delivers MessageEvent
+    const seen: unknown[] = [];
+    const omHandler = o.createCallableObject(
+      realm.functionPrototype,
+      (_receiver, args) => {
+        const ev = args[0] as ObjectValue;
+        seen.push({
+          type: o.getProperty(ev, "type", ev, hooks),
+          data: o.getProperty(ev, "data", ev, hooks),
+          origin: o.getProperty(ev, "origin", ev, hooks),
+          lastEventId: o.getProperty(ev, "lastEventId", ev, hooks),
+          source: o.getProperty(ev, "source", ev, hooks),
+        });
+        return undefined;
+      },
+      realm.executionContext,
+    );
+    o.setProperty(
+      port2,
+      "onmessage",
+      omHandler,
+      { value: port2, object: port2 },
+      hooks,
+    );
+    assert.equal(callMethod(port2, "hasRef"), true);
+    callMethod(port1, "postMessage", ["hello-om"]);
+    host.drainTasks();
+    assert.deepEqual(seen, [
+      {
+        type: "message",
+        data: "hello-om",
+        origin: "",
+        lastEventId: "",
+        source: null,
+      },
+    ]);
+    o.setProperty(
+      port2,
+      "onmessage",
+      null,
+      { value: port2, object: port2 },
+      hooks,
+    );
+    assert.equal(callMethod(port2, "hasRef"), false);
+    assert.equal(callMethod(port2, "listenerCount", ["message"]), 0);
+
+    // DataCloneError is a real DOMException with code 25
+    let caught: unknown;
+    try {
+      callMethod(port1, "postMessage", [noop]);
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught !== undefined);
+    const errObj = caught as ObjectValue;
+    assert.equal(
+      o.getProperty(errObj, "name", errObj, hooks),
+      "DataCloneError",
+    );
+    assert.equal(o.getProperty(errObj, "code", errObj, hooks), 25);
+
+    // receiveMessageOnPort bad arg throws ERR_INVALID_ARG_TYPE
+    let badRecvCaught: unknown;
+    try {
+      o.callObjectValue(
+        module.receiveMessageOnPort,
+        undefined,
+        [o.createObject(realm.objectPrototype)],
+        realm.objectPrototype,
+      );
+    } catch (e) {
+      badRecvCaught = e;
+    }
+    assert.ok(badRecvCaught !== undefined);
+    const badRecvErr = badRecvCaught as ObjectValue;
+    assert.equal(
+      o.getProperty(badRecvErr, "code", badRecvErr, hooks),
+      "ERR_INVALID_ARG_TYPE",
+    );
+
+    callMethod(port1, "close");
+    callMethod(port2, "close");
+  } finally {
+    module.close();
+  }
+  assert.equal(host.regions.size, 0);
+  assert.equal(host.openFds.size, 0);
+});

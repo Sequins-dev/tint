@@ -739,5 +739,16 @@ export { parseJSON, tryParseJSONStringLiteral } from "./json-parse.ts";
 export { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
 
 export { installTextEncodingIntrinsics } from "./text-encoding-intrinsics.ts";
-export { installWebEventIntrinsics } from "./web-events.ts";
+export {
+  addWebEventTargetListener,
+  createWebCustomEvent,
+  createWebMessageEvent,
+  finishWebEventDispatch,
+  getWebEventTargetState,
+  initWebEventTarget,
+  installWebEventIntrinsics,
+  removeWebEventTargetListener,
+  type WebEventListenerEntry,
+  type WebEventTargetState,
+} from "./web-events.ts";
 export { installURLIntrinsics } from "./url-intrinsics.ts";

@@ -536,6 +536,292 @@ async function verifyChannelLifecycle(filename) {
   return 42;
 }
 
+async function verifyMessagePortSurface() {
+  // Note: this file intentionally never references DOMException, EventTarget,
+  // or MessageEvent by global name so native builds prove those intrinsics are
+  // installed automatically for worker_threads programs.
+  const { port1, port2 } = new MessageChannel();
+  try {
+    // 1. Prototype chain and surface
+    const netProto = Object.getPrototypeOf(MessagePort.prototype);
+    const etProto = Object.getPrototypeOf(netProto);
+    if (
+      netProto?.constructor?.name !== "NodeEventTarget" ||
+      etProto?.constructor?.name !== "EventTarget"
+    )
+      return 50;
+    const expectedMethods = [
+      "addEventListener",
+      "removeEventListener",
+      "dispatchEvent",
+      "on",
+      "once",
+      "off",
+      "addListener",
+      "removeListener",
+      "emit",
+      "listenerCount",
+      "removeAllListeners",
+      "eventNames",
+      "setMaxListeners",
+      "getMaxListeners",
+    ];
+    for (const name of expectedMethods) {
+      if (typeof port1[name] !== "function") return 51;
+    }
+    if (!("onmessage" in port1) || !("onmessageerror" in port1)) return 52;
+    if (port1.onmessage !== null || port1.onmessageerror !== null) return 53;
+
+    // 2. onmessage auto-starts port and delivers MessageEvent shape
+    let omEvent = null;
+    const omDone = new Promise((resolve) => {
+      port2.onmessage = (e) => {
+        omEvent = {
+          type: e.type,
+          data: e.data,
+          ctor: e.constructor?.name,
+          origin: e.origin,
+          lastEventId: e.lastEventId,
+          source: e.source,
+          portsLen: Array.isArray(e.ports) ? e.ports.length : -1,
+          portsFrozen: Object.isFrozen(e.ports),
+          targetMatch: e.target === port2,
+          currentTargetMatch: e.currentTarget === port2,
+        };
+        resolve();
+      };
+    });
+    port1.postMessage("om");
+    await omDone;
+    if (
+      omEvent === null ||
+      omEvent.type !== "message" ||
+      omEvent.data !== "om" ||
+      omEvent.ctor !== "MessageEvent" ||
+      omEvent.origin !== "" ||
+      omEvent.lastEventId !== "" ||
+      omEvent.source !== null ||
+      omEvent.portsLen !== 0 ||
+      !omEvent.portsFrozen ||
+      !omEvent.targetMatch ||
+      !omEvent.currentTargetMatch
+    )
+      return 54;
+    port2.onmessage = null;
+    if (port2.onmessage !== null || port2.hasRef() !== false) return 55;
+
+    // 3. onmessage with transferred ports (both in data and outside data)
+    {
+      const chA = new MessageChannel();
+      const chB = new MessageChannel();
+      let seen = null;
+      const done = new Promise((resolve) => {
+        port2.onmessage = (e) => {
+          seen = {
+            dataIsPort: e.data === e.ports[0],
+            portsLen: e.ports.length,
+            frozen: Object.isFrozen(e.ports),
+          };
+          e.ports[0].close();
+          e.ports[1].close();
+          resolve();
+        };
+      });
+      port1.postMessage(chA.port1, [chA.port1, chB.port1]);
+      await done;
+      chA.port2.close();
+      chB.port2.close();
+      port2.onmessage = null;
+      if (
+        seen === null ||
+        !seen.dataIsPort ||
+        seen.portsLen !== 2 ||
+        !seen.frozen
+      )
+        return 56;
+    }
+
+    // 4. addEventListener + on + listenerCount + eventNames + emit + maxListeners
+    const aeGot = [];
+    const onGot = [];
+    const aeHandler = (e) =>
+      aeGot.push({ type: e.type, data: e.data, ctor: e.constructor?.name });
+    const onHandler = (d) => onGot.push(d);
+    port2.addEventListener("message", aeHandler);
+    port2.on("message", onHandler);
+    if (port2.listenerCount("message") !== 2) return 57;
+    if (!port2.eventNames().includes("message")) return 58;
+    const bothDone = new Promise((resolve) => {
+      port2.once("message", () => resolve());
+    });
+    port1.postMessage("ae");
+    await bothDone;
+    if (
+      aeGot.length !== 1 ||
+      aeGot[0].type !== "message" ||
+      aeGot[0].data !== "ae" ||
+      aeGot[0].ctor !== "MessageEvent" ||
+      onGot.length !== 1 ||
+      onGot[0] !== "ae"
+    )
+      return 59;
+    port2.removeEventListener("message", aeHandler);
+    if (port2.listenerCount("message") !== 1) return 60;
+    port2.removeAllListeners("message");
+    if (port2.listenerCount("message") !== 0) return 61;
+
+    const customGot = [];
+    port2.on("custom", (v) => customGot.push("on:" + String(v)));
+    port2.addEventListener("custom", (e) =>
+      customGot.push("ae:" + String(e.detail)),
+    );
+    if (port2.emit("custom", 77) !== true) return 62;
+    if (customGot.join(",") !== "on:77,ae:77") return 63;
+    if (port2.emit("none") !== false) return 64;
+    if (port2.getMaxListeners() !== 10) return 65;
+    if (port2.setMaxListeners(20) !== undefined) return 66;
+    if (port2.getMaxListeners() !== 20) return 67;
+    let badMaxOk = false;
+    try {
+      port2.setMaxListeners(-1);
+    } catch (e) {
+      badMaxOk = e instanceof RangeError && e.code === "ERR_OUT_OF_RANGE";
+    }
+    if (!badMaxOk) return 68;
+  } finally {
+    port1.close();
+    port2.close();
+  }
+
+  // 5. hasRef sequence: EventEmitter style and Web style
+  {
+    const { port1: p1, port2: p2 } = new MessageChannel();
+    try {
+      const seq = [p1.hasRef()];
+      const fn = () => {};
+      p1.on("message", fn);
+      seq.push(p1.hasRef());
+      p1.unref();
+      seq.push(p1.hasRef());
+      p1.ref();
+      seq.push(p1.hasRef());
+      p1.off("message", fn);
+      seq.push(p1.hasRef());
+      if (seq.join(",") !== "false,true,false,true,false") return 69;
+
+      const webSeq = [p2.hasRef()];
+      p2.addEventListener("message", fn);
+      webSeq.push(p2.hasRef());
+      p2.removeEventListener("message", fn);
+      webSeq.push(p2.hasRef());
+      p2.onmessage = fn;
+      webSeq.push(p2.hasRef());
+      p2.onmessage = null;
+      webSeq.push(p2.hasRef());
+      if (webSeq.join(",") !== "false,true,false,true,false") return 70;
+    } finally {
+      p1.close();
+      p2.close();
+    }
+  }
+
+  // 6. postMessage transferList: options bag, Set iterable, null, invalid iterables
+  {
+    const { port1: p1, port2: p2 } = new MessageChannel();
+    try {
+      p1.postMessage(1, null);
+      p1.postMessage(1, {});
+      p1.postMessage(1, { transfer: [] });
+      p1.postMessage(1, { transfer: undefined });
+
+      const b1 = new ArrayBuffer(8);
+      p1.postMessage(b1, { transfer: [b1] });
+      if (b1.byteLength !== 0) return 71;
+
+      const b2 = new ArrayBuffer(8);
+      p1.postMessage(b2, new Set([b2]));
+      if (b2.byteLength !== 0) return 72;
+
+      const b3 = new ArrayBuffer(8);
+      p1.postMessage(b3, { transfer: new Set([b3]) });
+      if (b3.byteLength !== 0) return 73;
+
+      let strErr = null;
+      try {
+        p1.postMessage(1, "abc");
+      } catch (e) {
+        strErr = e;
+      }
+      if (
+        !(strErr instanceof TypeError) ||
+        strErr.code !== "ERR_INVALID_ARG_TYPE" ||
+        strErr.message !== "Optional transferList argument must be an iterable"
+      )
+        return 74;
+
+      let optErr = null;
+      try {
+        p1.postMessage(1, { transfer: 123 });
+      } catch (e) {
+        optErr = e;
+      }
+      if (
+        !(optErr instanceof TypeError) ||
+        optErr.code !== "ERR_INVALID_ARG_TYPE" ||
+        optErr.message !==
+          "Optional options.transfer argument must be an iterable"
+      )
+        return 75;
+
+      // 7. DataCloneError is a real DOMException (code 25) with V8 messages
+      const cloneChecks = [
+        [() => p1.postMessage(() => {}), "() => {} could not be cloned."],
+        [() => p1.postMessage(Symbol("s")), "Symbol(s) could not be cloned."],
+        [() => p1.postMessage(Symbol()), "Symbol() could not be cloned."],
+        [() => p1.postMessage(1, [{}]), "Found invalid value in transferList."],
+      ];
+      for (let i = 0; i < cloneChecks.length; i++) {
+        let caught = null;
+        try {
+          cloneChecks[i][0]();
+        } catch (e) {
+          caught = e;
+        }
+        if (
+          caught === null ||
+          caught.constructor?.name !== "DOMException" ||
+          caught.name !== "DataCloneError" ||
+          caught.code !== 25 ||
+          caught.message !== cloneChecks[i][1]
+        )
+          return 76 + i;
+      }
+
+      // 8. receiveMessageOnPort bad args throw ERR_INVALID_ARG_TYPE
+      for (const bad of [{}, null, undefined]) {
+        let caught = null;
+        try {
+          receiveMessageOnPort(bad);
+        } catch (e) {
+          caught = e;
+        }
+        if (
+          !(caught instanceof TypeError) ||
+          caught.code !== "ERR_INVALID_ARG_TYPE" ||
+          caught.message !==
+            'The "port" argument must be a MessagePort instance'
+        )
+          return 80;
+      }
+    } finally {
+      p1.close();
+      p2.close();
+    }
+  }
+
+  return 42;
+}
+
 /** Hosts give Worker the module designation for this same source. */
 export async function run(filename) {
   if (
@@ -547,6 +833,8 @@ export async function run(filename) {
     return 1;
   const local = await verifyLocalClone();
   if (local !== 42) return local;
+  const portSurface = await verifyMessagePortSurface();
+  if (portSurface !== 42) return portSurface;
   const large = await verifyLargeBufferClone();
   if (large !== 42) return large;
   const worker = await verifyWorker(filename);
