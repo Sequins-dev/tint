@@ -1,3 +1,4 @@
+import { AsyncResource } from "./async-hooks.ts";
 import {
   abortError,
   codedError,
@@ -530,6 +531,7 @@ function removeAllForName<Events>(
 
 class EventEmitterBase<Events = unknown> {
   static EventEmitter: typeof EventEmitterBase = EventEmitterBase;
+  static EventEmitterAsyncResource: typeof EventEmitterAsyncResource;
   static once = once;
   static on = on;
   static addAbortListener = addAbortListener;
@@ -1127,5 +1129,92 @@ export function setMaxListeners(n = defaultLimit, ...targets: unknown[]): void {
 export function listenerCount(emitter: EventEmitter, name: Name): number {
   return emitter.listenerCount(name);
 }
+
+export interface EventEmitterAsyncResourceOptions {
+  readonly name?: string;
+  readonly triggerAsyncId?: number;
+  readonly requireManualDestroy?: boolean;
+  readonly captureRejections?: boolean;
+}
+
+class EventEmitterReferencingAsyncResource<
+  Events = unknown,
+> extends AsyncResource {
+  readonly eventEmitter: EventEmitterAsyncResource<Events>;
+
+  constructor(
+    emitter: EventEmitterAsyncResource<Events>,
+    type: string,
+    options?: {
+      readonly triggerAsyncId?: number;
+      readonly requireManualDestroy?: boolean;
+    },
+  ) {
+    super(type, options);
+    this.eventEmitter = emitter;
+  }
+}
+
+export class EventEmitterAsyncResource<
+  Events = unknown,
+> extends EventEmitterBase<Events> {
+  readonly #asyncResource: EventEmitterReferencingAsyncResource<Events>;
+
+  constructor(options?: string | EventEmitterAsyncResourceOptions) {
+    let name: string;
+    let opts: EventEmitterAsyncResourceOptions;
+    if (typeof options === "string") {
+      name = options;
+      opts = {};
+    } else {
+      opts =
+        options !== null && options !== undefined && typeof options === "object"
+          ? options
+          : {};
+      if (opts.name === undefined) {
+        if (new.target === EventEmitterAsyncResource)
+          throw invalidArgument("options.name", "of type string", undefined);
+        name = new.target.name;
+      } else if (typeof opts.name !== "string") {
+        throw invalidArgument("options.name", "of type string", opts.name);
+      } else {
+        name = opts.name;
+      }
+    }
+    super(opts);
+    this.#asyncResource = new EventEmitterReferencingAsyncResource(
+      this,
+      name,
+      opts,
+    );
+  }
+
+  get asyncResource(): EventEmitterReferencingAsyncResource<Events> {
+    return this.#asyncResource;
+  }
+
+  get asyncId(): number {
+    return this.#asyncResource.asyncId();
+  }
+
+  get triggerAsyncId(): number {
+    return this.#asyncResource.triggerAsyncId();
+  }
+
+  emitDestroy(): void {
+    this.#asyncResource.emitDestroy();
+  }
+
+  override emit(name: Name, ...args: unknown[]): boolean {
+    return this.#asyncResource.runInAsyncScope(
+      EventEmitterBase.prototype.emit,
+      this,
+      name,
+      ...args,
+    );
+  }
+}
+
+EventEmitterBase.EventEmitterAsyncResource = EventEmitterAsyncResource;
 
 export default EventEmitter;

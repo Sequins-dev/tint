@@ -1632,9 +1632,18 @@ export async function run(): Promise<number> {
 `;
 
 export const m2p3ObservabilitySource = `
-import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import asyncHooks, {
+  AsyncLocalStorage,
+  AsyncResource,
+  asyncWrapProviders,
+  createHook,
+  executionAsyncId,
+  executionAsyncResource,
+  triggerAsyncId,
+} from "node:async_hooks";
 import diagnostics, { channel, tracingChannel } from "node:diagnostics_channel";
-import { nextTick } from "node:process";
+import EventEmitter, { EventEmitterAsyncResource } from "node:events";
+import proc, { nextTick } from "node:process";
 import { setImmediate } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -1643,6 +1652,236 @@ function expect(actual, expected) {
     throw new Error("Expected " + String(expected) + ", got " + String(actual));
 }
 export async function run(): Promise<number> {
+  const isTint = "tint" in proc.versions;
+  // Top-level ESM async IDs and resource before any await
+  expect(executionAsyncId(), 0);
+  expect(triggerAsyncId(), 0);
+  const topResource = executionAsyncResource();
+  expect(typeof topResource, "object");
+  expect(topResource !== null, true);
+  expect(executionAsyncResource(), topResource);
+  const resourceMap = new WeakMap();
+  resourceMap.set(topResource, "top");
+  expect(resourceMap.get(topResource), "top");
+
+  // Named + default + namespace exports parity
+  expect(asyncHooks.executionAsyncId, executionAsyncId);
+  expect(asyncHooks.triggerAsyncId, triggerAsyncId);
+  expect(asyncHooks.executionAsyncResource, executionAsyncResource);
+  expect(asyncHooks.createHook, createHook);
+  expect(asyncHooks.asyncWrapProviders, asyncWrapProviders);
+  expect(EventEmitter.EventEmitterAsyncResource, EventEmitterAsyncResource);
+
+  // asyncWrapProviders contract: frozen, null prototype, Node provider names
+  expect(Object.getPrototypeOf(asyncWrapProviders), null);
+  expect(Object.isFrozen(asyncWrapProviders), true);
+  expect(asyncWrapProviders.NONE, 0);
+  expect(typeof asyncWrapProviders.PROMISE, "number");
+  expect(typeof asyncWrapProviders.TCPWRAP, "number");
+  expect(typeof asyncWrapProviders.FSREQCALLBACK, "number");
+
+  // After await with no hooks enabled, executionAsyncId stays 0
+  await Promise.resolve();
+  expect(executionAsyncId(), 0);
+
+  // Timer/immediate/nextTick async IDs without hooks enabled
+  await new Promise<void>((resolve) => {
+    setTimeout(() => {
+      const timeoutId = executionAsyncId();
+      expect(timeoutId > 0, true);
+      expect(triggerAsyncId(), 0);
+      const timeoutRes = executionAsyncResource();
+      expect(typeof timeoutRes, "object");
+      resourceMap.set(timeoutRes, "timeout");
+      expect(resourceMap.get(timeoutRes), "timeout");
+      let done = 0;
+      const finish = () => {
+        done++;
+        if (done === 2) resolve();
+      };
+      nextTick(() => {
+        const tickId = executionAsyncId();
+        expect(tickId > 0 && tickId !== timeoutId, true);
+        expect(triggerAsyncId(), timeoutId);
+        finish();
+      });
+      setImmediate(() => {
+        const immId = executionAsyncId();
+        expect(immId > 0 && immId !== timeoutId, true);
+        expect(triggerAsyncId(), timeoutId);
+        finish();
+      });
+    }, 1);
+  });
+
+  // createHook validation
+  for (const field of ["init", "before", "after", "destroy", "promiseResolve"]) {
+    let failed = false;
+    try {
+      const bad: Record<string, unknown> = {};
+      bad[field] = 123;
+      createHook(bad as never);
+    } catch (error) {
+      failed = true;
+      expect(error instanceof TypeError, true);
+      expect((error as { code?: string }).code, "ERR_ASYNC_CALLBACK");
+    }
+    expect(failed, true);
+  }
+  {
+    let failed = false;
+    try {
+      createHook(null as never);
+    } catch (error) {
+      failed = true;
+      expect(error instanceof TypeError, true);
+    }
+    expect(failed, true);
+  }
+
+  // createHook lifecycle for AsyncResource, Timeout, clearTimeout, and Promise
+  {
+    const log: string[] = [];
+    let trackedResourceId = -1;
+    let trackedTimerId = -1;
+    let clearedTimerId = -1;
+    let promiseInitSeen = false;
+    let promiseResolveSeen = false;
+    const hook = createHook({
+      init(id, type, trigger, res) {
+        expect(typeof id, "number");
+        expect(typeof trigger, "number");
+        expect(typeof res === "object" && res !== null, true);
+        if (type === "TrackedResource") {
+          trackedResourceId = id;
+          log.push("init:res:" + trigger);
+        } else if (type === "Timeout") {
+          if (trackedTimerId === -1) {
+            trackedTimerId = id;
+            log.push("init:timer:" + trigger);
+          } else if (clearedTimerId === -1) {
+            clearedTimerId = id;
+            log.push("init:cleared");
+          }
+        } else if (type === "PROMISE") {
+          promiseInitSeen = true;
+        }
+      },
+      before(id) {
+        if (id === trackedResourceId) log.push("before:res");
+        else if (id === trackedTimerId) log.push("before:timer");
+      },
+      after(id) {
+        if (id === trackedResourceId) log.push("after:res");
+        else if (id === trackedTimerId) log.push("after:timer");
+      },
+      destroy(id) {
+        if (id === trackedResourceId) log.push("destroy:res");
+        else if (id === trackedTimerId) log.push("destroy:timer");
+        else if (id === clearedTimerId) log.push("destroy:cleared");
+      },
+      promiseResolve() {
+        promiseResolveSeen = true;
+      },
+    });
+    expect(hook.enable(), hook);
+    expect(hook.enable(), hook); // idempotent
+
+    const res = new AsyncResource("TrackedResource");
+    expect(res.asyncId(), trackedResourceId);
+    res.runInAsyncScope(() => {
+      expect(executionAsyncId(), trackedResourceId);
+      expect(triggerAsyncId(), res.triggerAsyncId());
+      expect(executionAsyncResource(), res);
+      log.push("body:res");
+    });
+    res.emitDestroy();
+
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        expect(executionAsyncId(), trackedTimerId);
+        log.push("body:timer");
+        resolve();
+      }, 1);
+    });
+    const cancelled = setTimeout(() => {
+      throw new Error("cancelled timer should not run");
+    }, 50);
+    clearTimeout(cancelled);
+
+    await new Promise<number>((resolve) => resolve(7)).then((v) => {
+      expect(v, 7);
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(hook.disable(), hook);
+    expect(hook.disable(), hook); // idempotent
+
+    expect(promiseInitSeen, true);
+    expect(promiseResolveSeen, true);
+    const resOrder = log.filter((e) => e.endsWith(":res") || e.startsWith("init:res:"));
+    expect(resOrder.join(","), "init:res:0,before:res,body:res,after:res,destroy:res");
+    const timerOrder = log.filter((e) => e.endsWith(":timer") || e.startsWith("init:timer:"));
+    expect(timerOrder.join(","), "init:timer:0,before:timer,body:timer,after:timer,destroy:timer");
+    const clearedOrder = log.filter((e) => e.endsWith(":cleared"));
+    expect(clearedOrder.join(","), "init:cleared,destroy:cleared");
+  }
+
+  // EventEmitterAsyncResource parity & ALS creation-time context
+  {
+    const als = new AsyncLocalStorage<string>();
+    const emitter = als.run("creator-ctx", () =>
+      new EventEmitterAsyncResource({
+        name: "MyEmitter",
+        requireManualDestroy: true,
+        captureRejections: true,
+      }),
+    );
+    expect(emitter instanceof EventEmitter, true);
+    expect(emitter.asyncResource instanceof AsyncResource, true);
+    expect(emitter.asyncResource.eventEmitter, emitter);
+    expect(emitter.asyncId, emitter.asyncResource.asyncId());
+    expect(emitter.triggerAsyncId, emitter.asyncResource.triggerAsyncId());
+    const seenStores: Array<string | undefined> = [];
+    emitter.on("ping", (tag) => {
+      seenStores.push(String(tag) + ":" + String(als.getStore()));
+      expect(executionAsyncId(), emitter.asyncId);
+      expect(executionAsyncResource(), emitter.asyncResource);
+    });
+    als.run("other-ctx", () => {
+      emitter.emit("ping", "inside-other");
+    });
+    emitter.emit("ping", "outside");
+    expect(seenStores.join(","), "inside-other:creator-ctx,outside:creator-ctx");
+
+    // captureRejections on EventEmitterAsyncResource
+    const caught = new Promise<string>((resolve) => {
+      emitter.on("error", (err) => resolve((err as Error).message));
+    });
+    emitter.on("fail", async () => {
+      throw new Error("eear-reject");
+    });
+    emitter.emit("fail");
+    expect(await caught, "eear-reject");
+    expect(emitter.emitDestroy(), undefined);
+
+    // Subclass defaults name to constructor name
+    class SubEmitter extends EventEmitterAsyncResource {}
+    const sub = new SubEmitter();
+    expect(sub.asyncId > 0, true);
+    sub.emitDestroy();
+
+    // Direct instantiation without name throws ERR_INVALID_ARG_TYPE
+    let threw = false;
+    try {
+      new EventEmitterAsyncResource();
+    } catch (error) {
+      threw = true;
+      expect(error instanceof TypeError, true);
+      expect((error as { code?: string }).code, "ERR_INVALID_ARG_TYPE");
+    }
+    expect(threw, true);
+  }
   const clock = performance;
   const perfName = "node:" + "perf_hooks";
   const perf = await import(perfName);
@@ -1705,6 +1944,25 @@ export async function run(): Promise<number> {
     expect(storage.getStore(), "inner");
   });
   expect(storage.getStore(), undefined);
+
+  // AsyncLocalStorage#withScope().dispose() (Node 26+ and Tint native)
+  if (isTint || typeof storage.withScope === "function") {
+    const scope = storage.withScope("scoped");
+    expect(storage.getStore(), "scoped");
+    expect(typeof scope.dispose, "function");
+    expect(typeof scope[Symbol.dispose], "function");
+    expect(scope.dispose(), undefined);
+    expect(storage.getStore(), undefined);
+    scope.dispose();
+    scope[Symbol.dispose]();
+    expect(storage.getStore(), undefined);
+    const scope2 = storage.withScope("scoped2");
+    expect(storage.getStore(), "scoped2");
+    scope2[Symbol.dispose]();
+    expect(storage.getStore(), undefined);
+    scope2.dispose();
+    expect(storage.getStore(), undefined);
+  }
 
   expect(channel, diagnostics.channel);
   expect((await import("node:diagnostics_channel")).channel, channel);
@@ -3832,6 +4090,7 @@ const coreCases: readonly {
     deps: [
       ["node:async_hooks", runtime + "async-hooks.ts"],
       ["node:diagnostics_channel", runtime + "diagnostics-channel.ts"],
+      ["node:events", runtime + "events.ts"],
       ["node:process", nodeProcessModule],
       ["node:timers", runtime + "timers.ts"],
       ["node:timers/promises", runtime + "timers-promises.ts"],

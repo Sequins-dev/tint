@@ -118,6 +118,18 @@ interface QueuedScriptJob {
   readonly execution: ObjectExecutionContext<unknown> | undefined;
   readonly scriptOrModule: unknown;
 }
+export interface AsyncHookDispatcher {
+  readonly init: (
+    asyncId: number,
+    type: string,
+    triggerAsyncId: number,
+    resource: unknown,
+  ) => void;
+  readonly before: (asyncId: number) => void;
+  readonly after: (asyncId: number) => void;
+  readonly destroy: (asyncId: number) => void;
+  readonly promiseResolve: (asyncId: number) => void;
+}
 export interface ScriptAgent {
   readonly pendingAtomicWaits: PendingAtomicWait[];
   /** Immutable host policy for this agent; other realms share the same agent. */
@@ -135,6 +147,13 @@ export interface ScriptAgent {
   activeContext: ScriptExecutionContext | undefined;
   /** Isolate-local host context, independent of the executing Script realm. */
   asyncContext: AsyncContextSnapshot;
+  /** Isolate-local monotonic async resource id counter and active execution ids. */
+  nextAsyncId: number;
+  executionAsyncId: number;
+  triggerAsyncId: number;
+  executionAsyncResource: unknown;
+  asyncHooksActive: boolean;
+  asyncHookDispatcher: AsyncHookDispatcher | undefined;
   /** Trace names of the active source execution contexts, innermost at the
    * top of a chain of reusable frames (see SourceCallFrame). Native
    * activation records interleave with them (see activations.ts). */
@@ -225,6 +244,12 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     registries: [],
     activeContext: undefined,
     asyncContext: { value: undefined },
+    nextAsyncId: 2,
+    executionAsyncId: 0,
+    triggerAsyncId: 0,
+    executionAsyncResource: undefined,
+    asyncHooksActive: false,
+    asyncHookDispatcher: undefined,
     executionNameBase,
     executionNameTop: executionNameBase,
     executionContextDepth: 0,

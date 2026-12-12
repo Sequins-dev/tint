@@ -177,5 +177,47 @@ export function createScriptPromiseHooks(
     rejectionTracker,
     checkRejection: (reason): unknown =>
       rejectEngineAbort(currentRealm(), reason),
+    onPromiseInit: (promise): void => {
+      const agent = realm.agent;
+      if (!agent.asyncHooksActive) return;
+      const asyncId = agent.nextAsyncId++;
+      const triggerAsyncId = agent.executionAsyncId;
+      promise.asyncId = asyncId;
+      promise.triggerAsyncId = triggerAsyncId;
+      const dispatcher = agent.asyncHookDispatcher;
+      if (dispatcher !== undefined)
+        dispatcher.init(asyncId, "PROMISE", triggerAsyncId, promise.promise);
+    },
+    onPromiseResolve: (promise): void => {
+      const agent = realm.agent;
+      if (!agent.asyncHooksActive) return;
+      const dispatcher = agent.asyncHookDispatcher;
+      if (dispatcher !== undefined) dispatcher.promiseResolve(promise.asyncId);
+    },
+    runPromiseReaction: (promise, action): void => {
+      const agent = realm.agent;
+      const prevAsyncId = agent.executionAsyncId;
+      const prevTriggerId = agent.triggerAsyncId;
+      const prevResource = agent.executionAsyncResource;
+      agent.executionAsyncId = promise.asyncId;
+      agent.triggerAsyncId = promise.triggerAsyncId;
+      agent.executionAsyncResource = promise.promise;
+      const dispatcher = agent.asyncHooksActive
+        ? agent.asyncHookDispatcher
+        : undefined;
+      if (dispatcher !== undefined) dispatcher.before(promise.asyncId);
+      try {
+        action();
+      } finally {
+        const afterDispatcher = agent.asyncHooksActive
+          ? agent.asyncHookDispatcher
+          : undefined;
+        if (afterDispatcher !== undefined)
+          afterDispatcher.after(promise.asyncId);
+        agent.executionAsyncId = prevAsyncId;
+        agent.triggerAsyncId = prevTriggerId;
+        agent.executionAsyncResource = prevResource;
+      }
+    },
   };
 }

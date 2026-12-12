@@ -8,6 +8,13 @@ interface NodeScheduling {
   readonly nextTick: unknown;
   readonly setImmediate: unknown;
   readonly clearImmediate: unknown;
+  readonly nextAsyncId: unknown;
+  readonly executionAsyncId: unknown;
+  readonly triggerAsyncId: unknown;
+  readonly executionAsyncResource: unknown;
+  readonly setAsyncExecution: unknown;
+  readonly setAsyncHooks: unknown;
+  readonly fatalAsyncHookError: unknown;
 }
 
 let scheduling: NodeScheduling | undefined = undefined;
@@ -55,6 +62,20 @@ export function schedulingFunction(name: string): unknown {
       return current.setImmediate;
     case "clearImmediate":
       return current.clearImmediate;
+    case "nextAsyncId":
+      return current.nextAsyncId;
+    case "executionAsyncId":
+      return current.executionAsyncId;
+    case "triggerAsyncId":
+      return current.triggerAsyncId;
+    case "executionAsyncResource":
+      return current.executionAsyncResource;
+    case "setAsyncExecution":
+      return current.setAsyncExecution;
+    case "setAsyncHooks":
+      return current.setAsyncHooks;
+    case "fatalAsyncHookError":
+      return current.fatalAsyncHookError;
   }
   return undefined;
 }

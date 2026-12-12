@@ -78,6 +78,7 @@ declare module "node:events" {
     static readonly errorMonitor: typeof errorMonitor;
     static readonly captureRejectionSymbol: typeof captureRejectionSymbol;
     static readonly EventEmitter: typeof EventEmitter;
+    static readonly EventEmitterAsyncResource: typeof EventEmitterAsyncResource;
     static readonly once: typeof once;
     static readonly on: typeof on;
     static readonly addAbortListener: typeof addAbortListener;
@@ -130,5 +131,37 @@ declare module "node:events" {
     Events extends EventMap<Events>,
     K extends Key<Events>,
   >(emitter: EventEmitter<Events>, name: K): number;
+  export interface EventEmitterAsyncResourceOptions {
+    name?: string;
+    triggerAsyncId?: number;
+    requireManualDestroy?: boolean;
+    captureRejections?: boolean;
+  }
+  export interface EventEmitterReferencingAsyncResource<
+    Events extends EventMap<Events> = DefaultEvents,
+  > {
+    readonly eventEmitter: EventEmitterAsyncResource<Events>;
+    runInAsyncScope<This, Args extends unknown[], Result>(
+      fn: (this: This, ...args: Args) => Result,
+      receiver?: This,
+      ...args: Args
+    ): Result;
+    bind<Fn extends (...args: never[]) => unknown>(
+      fn: Fn,
+      receiver?: ThisParameterType<Fn>,
+    ): Fn;
+    asyncId(): number;
+    triggerAsyncId(): number;
+    emitDestroy(): this;
+  }
+  export class EventEmitterAsyncResource<
+    Events extends EventMap<Events> = DefaultEvents,
+  > extends EventEmitter<Events> {
+    constructor(options?: string | EventEmitterAsyncResourceOptions);
+    readonly asyncResource: EventEmitterReferencingAsyncResource<Events>;
+    readonly asyncId: number;
+    readonly triggerAsyncId: number;
+    emitDestroy(): void;
+  }
   export default EventEmitter;
 }
