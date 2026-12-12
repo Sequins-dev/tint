@@ -279,6 +279,102 @@ export async function run(): Promise<number> {
     }
   }
 
+  // Error locations, displayErrors decoration, stack frames, offsets, and single-pass decoration.
+  try {
+    new Script("\\n\\nthrow new Error('boom')", { filename: "my.js", lineOffset: 10 }).runInThisContext();
+    return 74;
+  } catch (error) {
+    const lines = String((error as Error).stack).split("\\n");
+    if (lines[0] !== "my.js:13" || lines[1] !== "throw new Error('boom')" || lines[2] !== "^" || lines[3] !== "" || lines[4] !== "Error: boom") return 75;
+    if (!String((error as Error).stack).includes("my.js:13:7") || String((error as Error).stack).includes("my.js:11")) return 76;
+  }
+  try {
+    new Script("\\n\\nthrow new Error('boom')", { filename: "col2.js", columnOffset: 5 }).runInThisContext();
+    return 77;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    if (!stack.startsWith("col2.js:3\\nthrow new Error('boom')\\n^\\n\\nError: boom\\n") || !stack.includes("col2.js:3:7")) return 78;
+  }
+  try {
+    new Script("throw new Error('col')", { filename: "col1.js", columnOffset: 5 }).runInThisContext();
+    return 79;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    if (!stack.startsWith("col1.js:1\\nthrow new Error('col')\\n^\\n\\nError: col\\n") || !stack.includes("col1.js:1:12")) return 80;
+  }
+  try {
+    runInNewContext("throw new Error('col')", {}, { filename: "q.js", displayErrors: false });
+    return 81;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    const lines = stack.split("\\n");
+    if (lines[0] !== "Error: col" || stack.startsWith("q.js:") || !stack.includes("q.js:1:7")) return 82;
+  }
+  try {
+    runInNewContext("function inner() { throw new Error('deep'); }\\ninner();", {}, { filename: "frames.js" });
+    return 83;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    const lines = stack.split("\\n");
+    if (lines[0] !== "frames.js:1" || lines[1] !== "function inner() { throw new Error('deep'); }" || lines[2]?.trim() !== "^" || lines[3] !== "" || lines[4] !== "Error: deep") return 84;
+    if (!/at inner \\(frames\\.js:1:\\d+\\)/.test(stack) || !/at frames\\.js:2:1/.test(stack)) return 85;
+  }
+  try {
+    new Script("let a = 1;\\nlet b = ;", { filename: "bad.js" });
+    return 86;
+  } catch (error) {
+    const err = error as Error;
+    const lines = String(err.stack).split("\\n");
+    if (err.name !== "SyntaxError" || !(err instanceof SyntaxError) || lines[0] !== "bad.js:2" || lines[1] !== "let b = ;" || lines[2] !== "        ^" || lines[3] !== "" || !lines[4]?.startsWith("SyntaxError:")) return 87;
+  }
+  try {
+    compileFunction("\\n\\nreturn )", [], { filename: "cf.js" });
+    return 88;
+  } catch (error) {
+    const err = error as Error;
+    const lines = String(err.stack).split("\\n");
+    if (err.name !== "SyntaxError" || !(err instanceof SyntaxError) || lines[0] !== "cf.js:3" || lines[1] !== "return )" || lines[2] !== "       ^" || lines[3] !== "" || !lines[4]?.startsWith("SyntaxError:")) return 89;
+  }
+  try {
+    const cf = compileFunction("function inner() {\\n  throw new Error('cf');\\n}\\ninner();", [], { filename: "cfs.js" }) as () => void;
+    cf();
+    return 90;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    const lines = stack.split("\\n");
+    if (lines[0] !== "Error: cf" || !/at inner \\(cfs\\.js:2:\\d+\\)/.test(stack) || !/at cfs\\.js:4:1/.test(stack)) return 91;
+  }
+  try {
+    runInNewContext("\\nthrow new Error('s')", {}, "strname.js");
+    return 92;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    const lines = stack.split("\\n");
+    if (lines[0] !== "strname.js:2" || lines[1] !== "throw new Error('s')" || lines[2] !== "^" || !stack.includes("strname.js:2:7")) return 93;
+  }
+  try {
+    const repCtx = createContext({ e: new Error("rep") });
+    try {
+      runInContext("throw e;", repCtx, { filename: "rep.js" });
+    } catch {
+      runInContext("throw e;", repCtx, { filename: "rep.js" });
+    }
+    return 94;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    const lines = stack.split("\\n");
+    if (lines[0] !== "rep.js:1" || lines[1] !== "throw e;" || lines[2] !== "^" || stack.split("rep.js").length - 1 !== 1) return 95;
+  }
+  try {
+    const laterFn = runInContext("function boom() {\\n  throw new Error('later');\\n}\\nboom;", sandbox, { filename: "later.js" }) as () => void;
+    laterFn();
+    return 96;
+  } catch (error) {
+    const stack = String((error as Error).stack);
+    const lines = stack.split("\\n");
+    if (lines[0] !== "Error: later" || stack.startsWith("later.js:") || !/at boom \\(later\\.js:2:\\d+\\)/.test(stack)) return 97;
+  }
+
   return 42;
 }
 `;

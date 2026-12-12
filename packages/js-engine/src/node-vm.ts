@@ -57,7 +57,9 @@ import {
   type ObjectCall,
   type ObjectHooks,
   type OrdinaryObject,
+  type ScriptOrigin,
   type ScriptPropertyKey,
+  type ScriptSourceLocations,
 } from "@tint/js-runtime/objects";
 import {
   createDirectEvaluator,
@@ -82,6 +84,58 @@ interface ScriptSource {
   readonly produceCachedData: boolean;
   readonly sourceMapURL: string | undefined;
   readonly prepared?: PreparedScript;
+}
+function sourceLineAt(code: string, line: number): string {
+  if (line <= 0) return "";
+  let current = 1;
+  let index = 0;
+  while (current < line && index < code.length) {
+    const next = code.indexOf("\n", index);
+    if (next < 0) return "";
+    index = next + 1;
+    current++;
+  }
+  if (current !== line) return "";
+  let end = code.indexOf("\n", index);
+  if (end < 0) end = code.length;
+  if (end > index && code.charCodeAt(end - 1) === 13) end--;
+  return code.slice(index, end);
+}
+function countNewlines(text: string): number {
+  let count = 0;
+  let index = 0;
+  while (index < text.length) {
+    const next = text.indexOf("\n", index);
+    if (next < 0) break;
+    count++;
+    index = next + 1;
+  }
+  return count;
+}
+function formatDecoration(
+  filename: string,
+  displayLine: number,
+  sourceLine: string,
+  caretColumn: number,
+): string {
+  const indent = caretColumn > 1 ? " ".repeat(caretColumn - 1) : "";
+  return (
+    filename +
+    ":" +
+    String(displayLine) +
+    "\n" +
+    sourceLine +
+    "\n" +
+    indent +
+    "^\n\n"
+  );
+}
+function preparedLocations(
+  prepared: PreparedScript,
+): ScriptSourceLocations | undefined {
+  return prepared.kind === "lowered" || prepared.kind === "compiled"
+    ? prepared.locations
+    : undefined;
 }
 function extractSourceMapURL(code: string): string | undefined {
   let result: string | undefined;
@@ -398,13 +452,7 @@ export function createNodeVm(
     return getProperty<ScriptPropertyKey, unknown>(object, name, object, hooks);
   }
   function error(kind: string, message: string, code?: string): VmObject {
-    const result = createRuntimeError(realm, kind);
-    createDataProperty<ScriptPropertyKey, unknown>(
-      result,
-      "message",
-      message,
-      hooks,
-    );
+    const result = createRuntimeError(realm, kind, message);
     if (code !== undefined)
       createDataProperty<ScriptPropertyKey, unknown>(
         result,
@@ -580,18 +628,21 @@ export function createNodeVm(
     column: number,
   ): never {
     const failure = error("syntax", message);
-    createDataProperty<ScriptPropertyKey, unknown>(
-      failure,
-      "stack",
-      source.filename +
-        ":" +
-        String(source.lineOffset + line) +
-        ":" +
-        String(column + (line === 1 ? source.columnOffset : 0)) +
-        "\n\nSyntaxError: " +
-        message,
-      hooks,
+    const displayLine = source.lineOffset + line;
+    const sourceLine = sourceLineAt(source.code, line);
+    const header = formatDecoration(
+      source.filename,
+      displayLine,
+      sourceLine,
+      column,
     );
+    const slots = exoticSlots(failure);
+    const existing = slots.internalErrorStack;
+    slots.internalErrorStack =
+      existing === undefined
+        ? header + "SyntaxError: " + message
+        : header + existing;
+    slots.internalErrorDecorated = true;
     throw failure;
   }
   function prepare(code: unknown, options: unknown): ScriptSource {
@@ -621,20 +672,53 @@ export function createNodeVm(
       return invalid("options.displayErrors", "of type boolean");
     const prepared = source.prepared;
     if (prepared === undefined) throw "VM_PREPARED_SCRIPT_INVARIANT";
+    const locations = preparedLocations(prepared);
+    const origin: ScriptOrigin = {
+      filename: source.filename,
+      lineOffset: source.lineOffset,
+      columnOffset: source.columnOffset,
+      wrapperLineOffset: 0,
+      locations,
+    };
     try {
-      return runner.run(prepared, targetContext, source.importPolicy);
+      return runner.run(prepared, targetContext, source.importPolicy, origin);
     } catch (cause) {
       if (display !== false) {
         const object = viewObjectValue(cause, global.object);
         if (object !== undefined) {
           const data = object.internalRareSlots?.internalExoticSlots;
-          if (data !== undefined && data.internalErrorData) {
-            // Preserve the thrown object and the engine's existing stack.
-            const location =
-              source.filename + ":" + String(1 + source.lineOffset);
+          if (
+            data !== undefined &&
+            data.internalErrorData &&
+            !data.internalErrorDecorated
+          ) {
+            let rawLine = 1;
+            let rawCol = 1;
+            if (
+              data.internalErrorOrigin === origin &&
+              data.internalErrorThrowLine > 0
+            ) {
+              rawLine = data.internalErrorThrowLine;
+              rawCol =
+                data.internalErrorThrowColumn > 0
+                  ? data.internalErrorThrowColumn
+                  : 1;
+            } else if (locations !== undefined) {
+              const top = locations.topLevel;
+              const fallback = top.throwSite ?? top.errorSite ?? top.start;
+              rawLine = fallback.line;
+              rawCol = fallback.column;
+            }
+            const header = formatDecoration(
+              source.filename,
+              rawLine + source.lineOffset,
+              sourceLineAt(source.code, rawLine),
+              rawCol,
+            );
             const stack = data.internalErrorStack;
             data.internalErrorStack =
-              stack === undefined ? location : location + "\n" + stack;
+              stack === undefined ? header : header + stack;
+            data.internalErrorDecorated = true;
           }
         }
       }
@@ -1039,8 +1123,25 @@ export function createNodeVm(
         );
       },
     );
+    const paramNewlines = countNewlines(parameters.join(","));
+    const wrapperLineOffset = 2 + paramNewlines;
     const parsed = parseDynamicFunction("normal", parameters, code);
-    if (!parsed.ok) return syntax(source, parsed.error.message, 1, 1);
+    if (!parsed.ok) {
+      const rawLine = parsed.error.position.line;
+      const bodyLines = countNewlines(code) + 1;
+      const offset =
+        rawLine <= 2
+          ? 0
+          : paramNewlines > 0 && rawLine - 2 > bodyLines
+            ? wrapperLineOffset
+            : 2;
+      return syntax(
+        source,
+        parsed.error.message,
+        Math.max(1, rawLine - offset),
+        parsed.error.position.column,
+      );
+    }
     const expression = parsed.value.parseText.replace(
       "function anonymous",
       "function",
@@ -1048,8 +1149,25 @@ export function createNodeVm(
     const evalPrepared = (wrapped: string): unknown => {
       const prepared = runner.prepare(wrapped);
       if (!prepared.ok)
-        return syntax(source, prepared.message, prepared.line, prepared.column);
-      return runner.run(prepared.value, evalContext, source.importPolicy);
+        return syntax(
+          source,
+          prepared.message,
+          Math.max(1, prepared.line - wrapperLineOffset),
+          prepared.column,
+        );
+      const origin: ScriptOrigin = {
+        filename: source.filename,
+        lineOffset: source.lineOffset,
+        columnOffset: source.columnOffset,
+        wrapperLineOffset,
+        locations: preparedLocations(prepared.value),
+      };
+      return runner.run(
+        prepared.value,
+        evalContext,
+        source.importPolicy,
+        origin,
+      );
     };
     if (extensions.length === 0) {
       const fn = evalPrepared(expression);

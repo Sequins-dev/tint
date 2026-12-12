@@ -1543,6 +1543,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-engine",
     },
     {
+      id: "packages/js-engine/src/script-locations.ts",
+      packageId: "js-engine",
+    },
+    {
       id: "packages/js-runtime/src/bytes/index.ts",
       packageId: "js-runtime",
     },

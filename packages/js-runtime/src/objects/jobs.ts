@@ -37,6 +37,31 @@ import {
 import type { ScriptPropertyKey } from "./symbols.ts";
 import { viewObjectValue } from "./values.ts";
 
+export interface ScriptPosition {
+  readonly line: number;
+  readonly column: number;
+}
+export interface ScriptScopeLocations {
+  readonly start: ScriptPosition;
+  readonly errorSite: ScriptPosition | undefined;
+  readonly throwSite: ScriptPosition | undefined;
+  readonly errorSitesByName: ReadonlyMap<string, ScriptPosition> | undefined;
+  readonly throwSitesByName: ReadonlyMap<string, ScriptPosition> | undefined;
+  readonly callSites: ReadonlyMap<string, ScriptPosition> | undefined;
+  readonly firstCallSite: ScriptPosition | undefined;
+}
+export interface ScriptSourceLocations {
+  readonly topLevel: ScriptScopeLocations;
+  readonly functions: ReadonlyMap<string, ScriptScopeLocations>;
+  readonly anonymous: ScriptScopeLocations | undefined;
+}
+export interface ScriptOrigin {
+  readonly filename: string;
+  readonly lineOffset: number;
+  readonly columnOffset: number;
+  readonly wrapperLineOffset: number;
+  readonly locations: ScriptSourceLocations | undefined;
+}
 /** Host identity for one successfully parsed Script, independent of compiled
  * code identity. Eval and dynamic functions inherit the active record. */
 export interface ScriptRecord {
@@ -49,11 +74,13 @@ export interface ScriptRecord {
   /** String-literal values of this parse when its compiled entry is shared by
    * other parses that differ only in those values (see getScriptLiteral). */
   readonly literals: readonly string[];
+  readonly origin: ScriptOrigin | undefined;
 }
 export function createScriptRecord(
   realm: ErrorRealm,
   hostDefined: unknown,
   literals: readonly string[] = [],
+  origin?: ScriptOrigin,
 ): ScriptRecord {
   return {
     kind: "script",
@@ -62,6 +89,7 @@ export function createScriptRecord(
     loadedRequests: [],
     templateSites: [],
     literals,
+    origin,
   };
 }
 /** A shared compiled entry reads this parse's string-literal values by
@@ -127,6 +155,8 @@ export interface ScriptAgent {
   moduleAsyncEvaluationCount: number;
   /** Next agent-unique object identity; identities are assigned on demand. */
   nextObjectIdentity: number;
+  /** Bounded map from ScriptRecord identity to script origin metadata for stack traces. */
+  readonly scriptOrigins: Map<unknown, ScriptOrigin>;
   readonly jobs: JobQueue<QueuedScriptJob>;
 }
 /** Reusable caller-reflection frame. Frames form a chain from the agent's
@@ -147,9 +177,14 @@ export interface SourceCallFrame {
 /** Reusable execution-context trace-name frame, chained like SourceCallFrame. */
 export interface ExecutionNameFrame {
   name: string | undefined;
+  scriptOrModule: unknown;
   nativeTop: number;
   readonly previous: ExecutionNameFrame | undefined;
   next: ExecutionNameFrame | undefined;
+}
+export interface ExecutionTraceFrame {
+  readonly name: string;
+  readonly scriptOrModule: unknown;
 }
 function sourceCallFrame(
   previous: SourceCallFrame | undefined,
@@ -168,7 +203,13 @@ function sourceCallFrame(
 function executionNameFrame(
   previous: ExecutionNameFrame | undefined,
 ): ExecutionNameFrame {
-  return { name: undefined, nativeTop: 0, previous, next: undefined };
+  return {
+    name: undefined,
+    scriptOrModule: undefined,
+    nativeTop: 0,
+    previous,
+    next: undefined,
+  };
 }
 export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
   const sourceCallBase = sourceCallFrame(undefined),
@@ -193,8 +234,39 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     sourceCallDepth: 0,
     moduleAsyncEvaluationCount: 0,
     nextObjectIdentity: 1,
+    scriptOrigins: new Map<unknown, ScriptOrigin>(),
     jobs: createJobQueue<QueuedScriptJob>(),
   };
+}
+const maxScriptOrigins = 1024;
+export function registerScriptOrigin(
+  agent: ScriptAgent,
+  scriptOrModule: unknown,
+  origin: ScriptOrigin,
+): void {
+  const origins = agent.scriptOrigins;
+  origins.delete(scriptOrModule);
+  origins.set(scriptOrModule, origin);
+  while (origins.size > maxScriptOrigins) {
+    let oldest: unknown;
+    let found = false;
+    for (const [candidate, unused] of origins) {
+      if (unused === undefined) throw "SCRIPT_ORIGIN_CACHE_INVARIANT";
+      oldest = candidate;
+      found = true;
+      break;
+    }
+    if (!found) break;
+    origins.delete(oldest);
+  }
+}
+export function lookupScriptOrigin(
+  agent: ScriptAgent,
+  scriptOrModule: unknown,
+): ScriptOrigin | undefined {
+  if (scriptOrModule === undefined || agent.scriptOrigins.size === 0)
+    return undefined;
+  return agent.scriptOrigins.get(scriptOrModule);
 }
 /** Track the visible caller. Hidden frames can share the nearest barrier.
  * Pair every entry with `exitSourceCall` in a finally block. */
@@ -360,46 +432,62 @@ export function activeSourceArguments(
   }
   return undefined;
 }
-/** Trace names of the active source execution contexts, innermost first:
+/** Trace frames of the active source execution contexts, innermost first:
  * heap name frames merged with native records of entries called with
  * actual operands (named by their callee's register entry). */
-export function activeExecutionNames(
+export function activeExecutionFrames(
   agent: ScriptAgent,
   witness: OrdinaryObject<ScriptPropertyKey, unknown>,
-): string[] {
-  const names: string[] = [];
+): ExecutionTraceFrame[] {
+  const frames: ExecutionTraceFrame[] = [];
   let frame = agent.executionNameTop,
     record = activationTop();
   for (;;) {
     while (record !== 0 && activationKind(record) === 0)
       record = activationPrevious(record);
     const previous = frame.previous;
-    if (previous === undefined && record === 0) return names;
+    if (previous === undefined && record === 0) return frames;
     if (
       previous !== undefined &&
       (record === 0 || youngerThanActivation(frame.nativeTop, record))
     ) {
       const name = frame.name;
-      if (name !== undefined) names.push(name);
+      if (name !== undefined)
+        frames.push({ name, scriptOrModule: frame.scriptOrModule });
       frame = previous;
     } else {
       const entry = activationEntry(record, witness);
-      if (entry !== undefined) names.push(entry.traceName);
+      if (entry !== undefined)
+        frames.push({
+          name: entry.traceName,
+          scriptOrModule: entry.context.scriptOrModule,
+        });
       record = activationPrevious(record);
     }
   }
+}
+export function activeExecutionNames(
+  agent: ScriptAgent,
+  witness: OrdinaryObject<ScriptPropertyKey, unknown>,
+): string[] {
+  const frames = activeExecutionFrames(agent, witness);
+  const names: string[] = [];
+  for (const frame of frames) names.push(frame.name);
+  return names;
 }
 
 /** Reuse the named frame while a same-Script register entry executes inline. */
 export function enterExecutionName(
   agent: ScriptAgent,
   name: string,
+  scriptOrModule?: unknown,
 ): ExecutionNameFrame {
   const top = agent.executionNameTop;
   const reused = top.next;
   const frame = reused === undefined ? executionNameFrame(top) : reused;
   if (reused === undefined) top.next = frame;
   frame.name = name;
+  frame.scriptOrModule = scriptOrModule;
   frame.nativeTop = activationTop();
   agent.executionNameTop = frame;
   return top;
@@ -409,6 +497,7 @@ export function leaveExecutionName(
   previous: ExecutionNameFrame,
 ): void {
   agent.executionNameTop.name = undefined;
+  agent.executionNameTop.scriptOrModule = undefined;
   agent.executionNameTop = previous;
 }
 /** The agent state `enterScriptContext` replaced, for `leaveScriptContext`. */
@@ -606,12 +695,14 @@ export function createSourceExecutionContext(
           named = reused === undefined ? executionNameFrame(top) : reused;
         if (reused === undefined) top.next = named;
         named.name = "";
+        named.scriptOrModule = context.scriptOrModule;
         named.nativeTop = activationTop();
         agent.executionNameTop = named;
         try {
           return runScriptContext<unknown>(agent, context, action);
         } finally {
           named.name = undefined;
+          named.scriptOrModule = undefined;
           agent.executionNameTop = top;
         }
       },
@@ -628,6 +719,7 @@ export function createSourceExecutionContext(
         named = reused === undefined ? executionNameFrame(top) : reused;
       if (reused === undefined) top.next = named;
       named.name = traceName;
+      named.scriptOrModule = context.scriptOrModule;
       named.nativeTop = activationTop();
       agent.executionNameTop = named;
       // Raw class and suspended-body drivers form a caller privacy barrier.
@@ -636,6 +728,7 @@ export function createSourceExecutionContext(
         return runScriptContext<unknown>(agent, context, action);
       } finally {
         named.name = undefined;
+        named.scriptOrModule = undefined;
         agent.executionNameTop = top;
         if (barrier >= 0) exitSourceCall(agent, barrier);
       }

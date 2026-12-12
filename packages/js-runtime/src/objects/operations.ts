@@ -37,7 +37,7 @@ import type { ScriptPropertyKey } from "./symbols.ts";
 import type { ObjectShapeContract } from "./property-contracts.ts";
 import type { RegExpData } from "./regexp-data.ts";
 import type { PromiseRecord } from "../promises/index.ts";
-import type { ScriptExecutionContext } from "./jobs.ts";
+import type { ScriptExecutionContext, ScriptOrigin } from "./jobs.ts";
 import type {
   AsyncGeneratorRecord,
   AsyncGeneratorHooks,
@@ -271,6 +271,14 @@ export interface ExoticObjectSlots {
   internalErrorData: boolean;
   /** Creation-time logical stack, independent of the public stack property. */
   internalErrorStack: string | undefined;
+  /** Whether a VM displayErrors location header has already been prepended. */
+  internalErrorDecorated: boolean;
+  /** VM script origin where this error was constructed, if any. */
+  internalErrorOrigin: ScriptOrigin | undefined;
+  /** 1-based raw source line of the throw/error site within internalErrorOrigin (0 if unknown). */
+  internalErrorThrowLine: number;
+  /** 1-based raw source column of the throw/error site within internalErrorOrigin (0 if unknown). */
+  internalErrorThrowColumn: number;
   /** Typed error operations supplied by a mixed-program boundary adapter. */
   internalTypedErrorAccess: ((operation: string) => unknown) | undefined;
   internalDisposableStack: DisposalStack<unknown> | undefined;
@@ -771,6 +779,10 @@ function createExoticSlots(): ExoticObjectSlots {
     internalShadowRealm: undefined,
     internalErrorData: false,
     internalErrorStack: undefined,
+    internalErrorDecorated: false,
+    internalErrorOrigin: undefined,
+    internalErrorThrowLine: 0,
+    internalErrorThrowColumn: 0,
     internalTypedErrorAccess: undefined,
     internalDisposableStack: undefined,
     internalAsyncDisposableStack: undefined,
