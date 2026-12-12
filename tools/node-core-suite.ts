@@ -1999,6 +1999,106 @@ export async function run(): Promise<number> {
   try { await trace.tracePromise(async () => { throw broken; }); } catch (error) { expect(error, broken); }
   expect(failure, broken);
 
+  // Channel#withStoreScope, BoundedChannel, boundedChannel (Node 26+ and Tint native)
+  if (isTint || typeof diagnostics.boundedChannel === "function") {
+    const scopeAls = new AsyncLocalStorage();
+    const scopeCh = channel("tint-store-scope");
+    const scopeLog: string[] = [];
+    scopeCh.bindStore(scopeAls, (d: any) => d.tag);
+    const scopeSub = (d: any) => scopeLog.push("pub:" + d.tag + ":" + scopeAls.getStore());
+    scopeCh.subscribe(scopeSub);
+    {
+      using _s = scopeCh.withStoreScope({ tag: "alpha" });
+      scopeLog.push("in:" + scopeAls.getStore());
+    }
+    scopeLog.push("out:" + scopeAls.getStore());
+    expect(scopeLog.join(","), "pub:alpha:alpha,in:alpha,out:undefined");
+    // Idempotent manual dispose
+    const manualScope = scopeCh.withStoreScope({ tag: "beta" });
+    expect(scopeAls.getStore(), "beta");
+    manualScope[Symbol.dispose]();
+    expect(scopeAls.getStore(), undefined);
+    manualScope[Symbol.dispose]();
+    expect(scopeAls.getStore(), undefined);
+    expect(scopeCh.unsubscribe(scopeSub), true);
+    expect(scopeCh.unbindStore(scopeAls), true);
+
+    // BoundedChannel / boundedChannel
+    const BoundedCtor = diagnostics.BoundedChannel;
+    expect(typeof BoundedCtor, "function");
+    const bc = diagnostics.boundedChannel("tint-bounded");
+    expect(bc instanceof BoundedCtor, true);
+    expect(bc.start.name, "tracing:tint-bounded:start");
+    expect(bc.end.name, "tracing:tint-bounded:end");
+    expect(bc.hasSubscribers, false);
+    const bcAls = new AsyncLocalStorage();
+    const bcLog: string[] = [];
+    bc.start.bindStore(bcAls, (d: any) => d.id);
+    const bcHandlers = {
+      start: (d: any) => bcLog.push("start:" + d.id + ":" + bcAls.getStore()),
+      end: (d: any) => bcLog.push("end:" + d.id + ":" + bcAls.getStore()),
+    };
+    bc.subscribe(bcHandlers);
+    expect(bc.hasSubscribers, true);
+    const bcRes = bc.run({ id: 7 }, function (this: any, x: number) {
+      bcLog.push("fn:" + this + ":" + bcAls.getStore() + ":" + x);
+      return x * 2;
+    }, "CTX", 21);
+    expect(bcRes, 42);
+    bcLog.push("after:" + bcAls.getStore());
+    expect(bcLog.join(","), "start:7:7,fn:CTX:7:21,end:7:7,after:undefined");
+    // BoundedChannel#withScope with using + end-before-store-exit
+    bcLog.length = 0;
+    {
+      using _bs = bc.withScope({ id: 9 });
+      bcLog.push("body:" + bcAls.getStore());
+    }
+    bcLog.push("after:" + bcAls.getStore());
+    expect(bcLog.join(","), "start:9:9,body:9,end:9:9,after:undefined");
+    // BoundedChannel#run still publishes end on throw
+    bcLog.length = 0;
+    let bcCaught = false;
+    try {
+      bc.run({ id: 11 }, () => {
+        bcLog.push("throw:" + bcAls.getStore());
+        throw new Error("bc-boom");
+      });
+    } catch {
+      bcCaught = true;
+    }
+    expect(bcCaught, true);
+    expect(bcAls.getStore(), undefined);
+    expect(bcLog.join(","), "start:11:11,throw:11,end:11:11");
+    expect(bc.unsubscribe(bcHandlers), true);
+    expect(bc.start.unbindStore(bcAls), true);
+    expect(bc.hasSubscribers, false);
+
+    // Built-in console.* diagnostics channels
+    const cSeen: string[] = [];
+    const cSubs: Array<[string, (msg: any) => void]> = [];
+    for (const m of ["log", "info", "debug", "warn", "error"]) {
+      const fn = (args: any) => {
+        expect(Array.isArray(args), true);
+        cSeen.push(m + ":" + args.join("|"));
+      };
+      diagnostics.subscribe("console." + m, fn);
+      cSubs.push(["console." + m, fn]);
+    }
+    try {
+      console.log("dc-log", 1);
+      console.info("dc-info");
+      console.debug("dc-debug");
+      console.warn("dc-warn");
+      console.error("dc-error");
+    } finally {
+      for (const [name, fn] of cSubs) diagnostics.unsubscribe(name, fn);
+    }
+    expect(
+      cSeen.join(","),
+      "log:dc-log|1,info:dc-info,debug:dc-debug,warn:dc-warn,error:dc-error",
+    );
+  }
+
   expect(clock.timeOrigin > 0 && clock.now() >= 0, true);
   const entries = new Promise<string>((resolve) => {
     const observer = new PerformanceObserver((list, current) => {

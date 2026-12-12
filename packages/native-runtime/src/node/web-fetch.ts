@@ -1,6 +1,8 @@
+import { Buffer } from "node:buffer";
 import { request as httpRequest } from "./http-client.ts";
 import { request as httpsRequest } from "./https.ts";
 import { addAbortListener } from "./events.ts";
+import { channel } from "./diagnostics-channel.ts";
 import { codedError } from "./coded-errors.ts";
 import { ReadableStream } from "./stream-web-core.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
@@ -24,6 +26,49 @@ const cloneExportSymbol = Symbol.for("tint.web.cloneExport");
 const cloneBlobSymbol = Symbol.for("tint.web.cloneBlob");
 const cloneFileSymbol = Symbol.for("tint.web.cloneFile");
 const defaultUserAgent = "node";
+
+const undiciRequestCreate = channel("undici:request:create");
+const undiciRequestBodyChunkSent = channel("undici:request:bodyChunkSent");
+const undiciRequestBodySent = channel("undici:request:bodySent");
+const undiciRequestHeaders = channel("undici:request:headers");
+const undiciRequestBodyChunkReceived = channel(
+  "undici:request:bodyChunkReceived",
+);
+const undiciRequestTrailers = channel("undici:request:trailers");
+const undiciRequestError = channel("undici:request:error");
+const undiciClientBeforeConnect = channel("undici:client:beforeConnect");
+const undiciClientConnected = channel("undici:client:connected");
+const undiciClientConnectError = channel("undici:client:connectError");
+const undiciClientSendHeaders = channel("undici:client:sendHeaders");
+
+interface UndiciRequestInfo {
+  readonly origin: string;
+  readonly method: string;
+  readonly path: string;
+  readonly headers: string[];
+  addHeader(name: string, value: string): void;
+}
+
+function hasUndiciRequestSubscribers(): boolean {
+  return (
+    undiciRequestCreate.hasSubscribers ||
+    undiciRequestBodyChunkSent.hasSubscribers ||
+    undiciRequestBodySent.hasSubscribers ||
+    undiciRequestHeaders.hasSubscribers ||
+    undiciRequestBodyChunkReceived.hasSubscribers ||
+    undiciRequestTrailers.hasSubscribers ||
+    undiciRequestError.hasSubscribers ||
+    undiciClientSendHeaders.hasSubscribers
+  );
+}
+
+function hasUndiciConnectSubscribers(): boolean {
+  return (
+    undiciClientBeforeConnect.hasSubscribers ||
+    undiciClientConnected.hasSubscribers ||
+    undiciClientConnectError.hasSubscribers
+  );
+}
 
 function defineStringTag(
   ctor: { readonly prototype: object },
@@ -1835,9 +1880,60 @@ function dispatch(
     if (!headers.has("sec-fetch-mode")) outgoing["sec-fetch-mode"] = mode;
     if (!headers.has("user-agent")) outgoing["user-agent"] = defaultUserAgent;
     const submit = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const trackRequest = hasUndiciRequestSubscribers();
+    const trackConnect = hasUndiciConnectSubscribers();
+    let undiciReq: UndiciRequestInfo | undefined = undefined;
+    if (trackRequest) {
+      const flatHeaders: string[] = [];
+      for (const [k, v] of Object.entries(outgoing)) {
+        if (Array.isArray(v)) {
+          for (const item of v) flatHeaders.push(k, item);
+        } else {
+          flatHeaders.push(k, v);
+        }
+      }
+      undiciReq = {
+        origin: url.origin,
+        method,
+        path: url.pathname + url.search,
+        headers: flatHeaders,
+        addHeader(name: string, value: string): void {
+          flatHeaders.push(name, value);
+          const key = name.toLowerCase();
+          const existing = outgoing[key];
+          if (existing === undefined) outgoing[key] = value;
+          else if (Array.isArray(existing)) existing.push(value);
+          else outgoing[key] = [existing, value];
+        },
+      };
+      if (undiciRequestCreate.hasSubscribers)
+        undiciRequestCreate.publish({ request: undiciReq });
+    }
+    let connectParams:
+      | {
+          readonly host: string;
+          readonly hostname: string;
+          readonly protocol: string;
+          readonly port: string;
+          readonly servername: string | null;
+          readonly localAddress: string | null;
+        }
+      | undefined = undefined;
+    if (trackConnect) {
+      connectParams = {
+        host: url.host,
+        hostname: url.hostname,
+        protocol: url.protocol,
+        port: url.port || (url.protocol === "https:" ? "443" : "80"),
+        servername: url.protocol === "https:" ? url.hostname : null,
+        localAddress: null,
+      };
+      if (undiciClientBeforeConnect.hasSubscribers)
+        undiciClientBeforeConnect.publish({ connectParams });
+    }
     const client = submit(
       url,
-      { method, headers: outgoing, signal },
+      { method, headers: outgoing, signal, _diagnostics: false },
       (incoming) => {
         const fields: Entry[] = [];
         for (let i = 0; i < incoming.rawHeaders.length; i += 2)
@@ -1847,6 +1943,29 @@ function dispatch(
           ]);
         const responseHeaders = new Headers(fields);
         const status = incoming.statusCode ?? 0;
+        if (undiciReq !== undefined && undiciRequestHeaders.hasSubscribers) {
+          const rawBufs: Buffer[] = [];
+          for (let i = 0; i < incoming.rawHeaders.length; i++)
+            rawBufs.push(Buffer.from(incoming.rawHeaders[i] ?? ""));
+          undiciRequestHeaders.publish({
+            request: undiciReq,
+            response: {
+              statusCode: status,
+              statusText: incoming.statusMessage ?? "",
+              headers: rawBufs,
+            },
+          });
+        }
+        if (undiciReq !== undefined && undiciRequestTrailers.hasSubscribers) {
+          const reqRef = undiciReq;
+          incoming.once("end", () => {
+            if (!undiciRequestTrailers.hasSubscribers) return;
+            const trailers: Buffer[] = [];
+            for (let i = 0; i < incoming.rawTrailers.length; i++)
+              trailers.push(Buffer.from(incoming.rawTrailers[i] ?? ""));
+            undiciRequestTrailers.publish({ request: reqRef, trailers });
+          });
+        }
         const noBody = method === "HEAD" || [204, 205, 304].includes(status);
         const coding = noBody
           ? null
@@ -1922,13 +2041,20 @@ function dispatch(
                         throw new TypeError("Expected HTTP response bytes");
                       const chunk = result.value;
                       if (chunk.byteLength !== 0) {
-                        controller.enqueue(
-                          new Uint8Array(
-                            chunk.buffer,
-                            chunk.byteOffset,
-                            chunk.byteLength,
-                          ),
+                        const view = new Uint8Array(
+                          chunk.buffer,
+                          chunk.byteOffset,
+                          chunk.byteLength,
                         );
+                        if (
+                          undiciReq !== undefined &&
+                          undiciRequestBodyChunkReceived.hasSubscribers
+                        )
+                          undiciRequestBodyChunkReceived.publish({
+                            request: undiciReq,
+                            chunk: view,
+                          });
+                        controller.enqueue(view);
                         return;
                       }
                     }
@@ -1964,14 +2090,64 @@ function dispatch(
         );
       },
     );
-    client.once("error", (cause: unknown) =>
-      reject(signal.aborted ? signal.reason : failure(cause)),
-    );
+    if (connectParams !== undefined || undiciReq !== undefined) {
+      const cp = connectParams;
+      const reqRef = undiciReq;
+      client.once("socket", (socket: unknown) => {
+        if (socket instanceof Socket) {
+          if (cp !== undefined) {
+            if (!socket.connecting) {
+              if (undiciClientConnected.hasSubscribers)
+                undiciClientConnected.publish({ connectParams: cp, socket });
+            } else {
+              const onConnect = (): void => {
+                socket.off("error", onConnectError);
+                if (undiciClientConnected.hasSubscribers)
+                  undiciClientConnected.publish({ connectParams: cp, socket });
+              };
+              const onConnectError = (error: unknown): void => {
+                socket.off("connect", onConnect);
+                if (undiciClientConnectError.hasSubscribers)
+                  undiciClientConnectError.publish({
+                    connectParams: cp,
+                    error,
+                  });
+              };
+              socket.once("connect", onConnect);
+              socket.once("error", onConnectError);
+            }
+          }
+          if (reqRef !== undefined && undiciClientSendHeaders.hasSubscribers) {
+            let wireHeaders =
+              reqRef.method + " " + reqRef.path + " HTTP/1.1\r\n";
+            for (let i = 0; i < reqRef.headers.length; i += 2)
+              wireHeaders +=
+                (reqRef.headers[i] ?? "") +
+                ": " +
+                (reqRef.headers[i + 1] ?? "") +
+                "\r\n";
+            wireHeaders += "\r\n";
+            undiciClientSendHeaders.publish({
+              request: reqRef,
+              headers: wireHeaders,
+              socket,
+            });
+          }
+        }
+      });
+    }
+    client.once("error", (cause: unknown) => {
+      if (undiciReq !== undefined && undiciRequestError.hasSubscribers)
+        undiciRequestError.publish({ request: undiciReq, error: cause });
+      reject(signal.aborted ? signal.reason : failure(cause));
+    });
     client.once("upgrade", (_message, socket) => {
       if (socket instanceof Socket) socket.destroy();
       reject(failure(new Error("unexpected upgrade")));
     });
     if (body === null) {
+      if (undiciReq !== undefined && undiciRequestBodySent.hasSubscribers)
+        undiciRequestBodySent.publish({ request: undiciReq });
       client.end();
       return;
     }
@@ -1984,6 +2160,8 @@ function dispatch(
         while (!signal.aborted) {
           const chunk = await reader.read();
           if (chunk.done) {
+            if (undiciReq !== undefined && undiciRequestBodySent.hasSubscribers)
+              undiciRequestBodySent.publish({ request: undiciReq });
             client.end();
             break;
           }
@@ -1995,8 +2173,18 @@ function dispatch(
               err ? fail(err) : complete(),
             ),
           );
+          if (
+            undiciReq !== undefined &&
+            undiciRequestBodyChunkSent.hasSubscribers
+          )
+            undiciRequestBodyChunkSent.publish({
+              request: undiciReq,
+              chunk: data,
+            });
         }
       } catch (error) {
+        if (undiciReq !== undefined && undiciRequestError.hasSubscribers)
+          undiciRequestError.publish({ request: undiciReq, error });
         reject(signal.aborted ? signal.reason : failure(error));
         client.destroy();
       } finally {

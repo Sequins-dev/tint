@@ -20,6 +20,7 @@ declare module "node:diagnostics_channel" {
       transform: (data: Data) => Value,
     ): void;
     unbindStore(store: object): boolean;
+    withStoreScope(data?: Data): Disposable;
     runStores<This, Args extends unknown[], Result>(
       data: Data,
       fn: (this: This, ...args: Args) => Result,
@@ -37,6 +38,34 @@ declare module "node:diagnostics_channel" {
     name: ChannelName,
     subscriber: Subscriber<Data>,
   ): boolean;
+
+  export type BoundedEvent = "start" | "end";
+  export type BoundedChannelSet<Data extends object = object> = {
+    readonly [Event in BoundedEvent]: Channel<Data>;
+  };
+  export type BoundedChannelSubscribers<Data extends object = object> = Partial<
+    Record<BoundedEvent, Subscriber<Data>>
+  >;
+  export class BoundedChannel<
+    Data extends object = object,
+  > implements BoundedChannelSet<Data> {
+    constructor(nameOrChannels: string | BoundedChannelSet<Data>);
+    readonly start: Channel<Data>;
+    readonly end: Channel<Data>;
+    readonly hasSubscribers: boolean;
+    subscribe(handlers: BoundedChannelSubscribers<Data>): void;
+    unsubscribe(handlers: BoundedChannelSubscribers<Data>): boolean;
+    withScope(data?: Data): Disposable;
+    run<This, Args extends unknown[], Result>(
+      data: Data,
+      fn: (this: This, ...args: Args) => Result,
+      receiver?: This,
+      ...args: Args
+    ): Result;
+  }
+  export function boundedChannel<Data extends object = object>(
+    nameOrChannels: string | BoundedChannelSet<Data>,
+  ): BoundedChannel<Data>;
 
   export type TraceContext<Data extends object = object> = Data & {
     result?: unknown;
@@ -81,7 +110,9 @@ declare module "node:diagnostics_channel" {
   ): TracingChannel<Data>;
   const diagnostics: {
     Channel: typeof Channel;
+    BoundedChannel: typeof BoundedChannel;
     channel: typeof channel;
+    boundedChannel: typeof boundedChannel;
     hasSubscribers: typeof hasSubscribers;
     subscribe: typeof subscribe;
     unsubscribe: typeof unsubscribe;

@@ -39,13 +39,17 @@ function nodeBuiltinDeps(
     nodeModules +
       (builtin === "async_hooks"
         ? "async-hooks"
-        : builtin === "crypto"
-          ? "crypto-streams"
-          : builtin === "dns/promises"
-            ? "dns-promises"
-            : builtin === "stream/web"
-              ? "stream-web"
-              : builtin) +
+        : builtin === "diagnostics_channel"
+          ? "diagnostics-channel"
+          : builtin === "child_process"
+            ? "child-process"
+            : builtin === "crypto"
+              ? "crypto-streams"
+              : builtin === "dns/promises"
+                ? "dns-promises"
+                : builtin === "stream/web"
+                  ? "stream-web"
+                  : builtin) +
       ".ts",
   ]);
 }
@@ -3477,6 +3481,264 @@ export {
   m4p4WebApisParitySource,
 };
 
+export const m4p4DiagnosticsChannelsSource = `
+import diagnostics from "node:diagnostics_channel";
+import http from "node:http";
+import http2 from "node:http2";
+import net from "node:net";
+import dgram from "node:dgram";
+import cp, { ChildProcess } from "node:child_process";
+import proc from "node:process";
+
+function expect(actual: unknown, expected: unknown, label = ""): void {
+  if (!Object.is(actual, expected))
+    throw new Error(
+      (label ? label + ": " : "") +
+        "Expected " +
+        String(expected) +
+        ", got " +
+        String(actual),
+    );
+}
+
+export async function run(): Promise<number> {
+  const isTint = "tint" in proc.versions;
+  const hasNode26 = isTint || typeof diagnostics.boundedChannel === "function";
+  const counts: Record<string, number> = Object.create(null);
+  const subs: Array<[string, (msg: any) => void]> = [];
+  const watch = (name: string, fn?: (msg: any) => void) => {
+    counts[name] = 0;
+    const handler = (msg: any) => {
+      counts[name] = (counts[name] ?? 0) + 1;
+      fn?.(msg);
+    };
+    diagnostics.subscribe(name, handler);
+    subs.push([name, handler]);
+  };
+
+  const httpOrder: string[] = [];
+  let sawServerReqStartSync = false;
+  let serverHeaderSeen = "";
+  const server = http.createServer((req, res) => {
+    httpOrder.push("listener:request");
+    if (req.url === "/fetch") {
+      serverHeaderSeen = String(req.headers["x-dc-injected"] ?? "");
+    }
+    res.writeHead(200, { "x-reply": "ok" });
+    res.end("pong");
+  });
+
+  watch("http.client.request.created", (m) => {
+    expect(m.request instanceof http.ClientRequest, true);
+  });
+  watch("http.client.request.start", (m) => {
+    expect(m.request instanceof http.ClientRequest, true);
+  });
+  watch("http.client.request.error", (m) => {
+    expect(m.request instanceof http.ClientRequest, true);
+    expect(m.error instanceof Error, true);
+  });
+  watch("http.client.response.finish", (m) => {
+    expect(m.request instanceof http.ClientRequest, true);
+    expect(m.response instanceof http.IncomingMessage, true);
+  });
+  watch("http.server.response.created", (m) => {
+    expect(m.request instanceof http.IncomingMessage, true);
+    expect(m.response instanceof http.ServerResponse, true);
+  });
+  watch("http.server.request.start", (m) => {
+    httpOrder.push("dc:server.request.start");
+    expect(m.request instanceof http.IncomingMessage, true);
+    expect(m.response instanceof http.ServerResponse, true);
+    expect(m.socket instanceof net.Socket, true);
+    expect(m.server, server);
+    sawServerReqStartSync = true;
+  });
+  watch("http.server.response.finish", (m) => {
+    expect(m.request instanceof http.IncomingMessage, true);
+    expect(m.response instanceof http.ServerResponse, true);
+    expect(m.socket instanceof net.Socket, true);
+    expect(m.server, server);
+  });
+  watch("net.client.socket", (m) => {
+    expect(m.socket instanceof net.Socket, true);
+  });
+  watch("net.server.socket", (m) => {
+    expect(m.socket instanceof net.Socket, true);
+  });
+  watch("tracing:net.server.listen:asyncStart", (m) => {
+    expect(m.server instanceof net.Server, true);
+  });
+  watch("tracing:net.server.listen:asyncEnd", (m) => {
+    expect(m.server instanceof net.Server, true);
+  });
+  watch("tracing:net.server.listen:error", (m) => {
+    expect(m.server instanceof net.Server, true);
+    expect(m.error instanceof Error, true);
+  });
+  watch("undici:request:create", (m) => {
+    expect(typeof m.request.origin, "string");
+    expect(m.request.method, "POST");
+    expect(m.request.path, "/fetch");
+    expect(typeof m.request.addHeader, "function");
+    m.request.addHeader("x-dc-injected", "yes");
+  });
+  watch("undici:request:headers", (m) => {
+    expect(m.response.statusCode, 200);
+    expect(Array.isArray(m.response.headers), true);
+  });
+  watch("undici:request:bodySent");
+  watch("undici:request:bodyChunkSent");
+  watch("undici:request:bodyChunkReceived");
+  watch("undici:request:trailers");
+  watch("undici:client:beforeConnect");
+  watch("undici:client:connected");
+  watch("undici:client:sendHeaders");
+  watch("udp.socket", (m) => {
+    expect(m.socket instanceof dgram.Socket, true);
+  });
+  watch("child_process", (m) => {
+    expect(m.process instanceof ChildProcess, true);
+  });
+  watch("tracing:child_process.spawn:start", (m) => {
+    expect(m.process instanceof ChildProcess, true);
+  });
+  watch("tracing:child_process.spawn:end", (m) => {
+    expect(m.process instanceof ChildProcess, true);
+  });
+  watch("http2.client.stream.created");
+  watch("http2.client.stream.start");
+  watch("http2.client.stream.finish");
+  watch("http2.client.stream.close");
+  watch("http2.server.stream.created");
+  watch("http2.server.stream.start");
+  watch("http2.server.stream.finish");
+  watch("http2.server.stream.close");
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const port = addr.port;
+
+    // 1. HTTP client request
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path: "/one" }, (res) => {
+        res.resume();
+        res.on("end", () => resolve());
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    expect(sawServerReqStartSync, true);
+    expect(httpOrder[0], "dc:server.request.start");
+    expect(httpOrder[1], "listener:request");
+    expect(counts["http.client.request.created"], 1);
+    expect(counts["http.client.request.start"], 1);
+    expect(counts["http.client.response.finish"], 1);
+    expect(counts["http.server.response.created"], 1);
+    expect(counts["http.server.request.start"], 1);
+    expect(counts["http.server.response.finish"], 1);
+
+    // 2. HTTP client request error
+    await new Promise<void>((resolve) => {
+      const errReq = http.request({ host: "127.0.0.1", port, path: "/err" });
+      errReq.on("error", () => resolve());
+      errReq.destroy(new Error("forced-error"));
+    });
+    expect(counts["http.client.request.error"] >= 1, true);
+
+    // 3. fetch (undici channels + addHeader)
+    const fetchRes = await fetch("http://127.0.0.1:" + port + "/fetch", {
+      method: "POST",
+      body: "payload",
+    });
+    expect(await fetchRes.text(), "pong");
+    expect(serverHeaderSeen, "yes");
+    expect(counts["undici:request:create"], 1);
+    expect(counts["undici:request:headers"], 1);
+    expect(counts["undici:request:bodySent"], 1);
+    expect(counts["undici:request:bodyChunkSent"] >= 1, true);
+    expect(counts["undici:request:bodyChunkReceived"] >= 1, true);
+    expect(counts["undici:request:trailers"], 1);
+    expect(counts["undici:client:beforeConnect"] >= 1, true);
+    expect(counts["undici:client:connected"] >= 1, true);
+    expect(counts["undici:client:sendHeaders"] >= 1, true);
+    expect(counts["http.client.request.created"], 2);
+    expect(counts["http.server.request.start"], 2);
+
+    // 4. net.server.listen error (EADDRINUSE)
+    const dupServer = net.createServer();
+    await new Promise<void>((resolve) => {
+      dupServer.once("error", () => resolve());
+      dupServer.listen(port, "127.0.0.1");
+    });
+    if (hasNode26) {
+      expect(counts["tracing:net.server.listen:asyncStart"] >= 2, true);
+      expect(counts["tracing:net.server.listen:asyncEnd"] >= 1, true);
+      expect(counts["tracing:net.server.listen:error"] >= 1, true);
+    }
+
+    server.close();
+    expect(counts["net.client.socket"] >= 1, true);
+    expect(counts["net.server.socket"] >= 1, true);
+
+    // 5. dgram udp.socket
+    const udp = dgram.createSocket("udp4");
+    udp.close();
+    expect(counts["udp.socket"], 1);
+
+    // 6. child_process + child_process.spawn
+    await new Promise<void>((resolve) => {
+      const child = cp.spawn("/bin/sh", ["-c", "exit 0"]);
+      child.once("close", () => resolve());
+    });
+    expect(counts["child_process"], 1);
+    if (hasNode26) {
+      expect(counts["tracing:child_process.spawn:start"], 1);
+      expect(counts["tracing:child_process.spawn:end"], 1);
+    }
+
+    // 7. http2 client/server streams
+    const h2s = http2.createServer();
+    let resolveServerClosed: (() => void) | undefined;
+    const serverClosed = new Promise<void>((resolve) => {
+      resolveServerClosed = resolve;
+    });
+    h2s.on("stream", (stream) => {
+      stream.resume();
+      stream.once("close", () => resolveServerClosed?.());
+      stream.respond({ ":status": 200 });
+      stream.end("h2ok");
+    });
+    await new Promise<void>((resolve) => h2s.listen(0, "127.0.0.1", resolve));
+    const h2port = (h2s.address() as { port: number }).port;
+    const h2c = http2.connect("http://127.0.0.1:" + h2port);
+    await new Promise<void>((resolve) => {
+      const st = h2c.request({ ":path": "/h2" });
+      st.resume();
+      st.once("close", () => resolve());
+      st.end();
+    });
+    await serverClosed;
+    h2c.close();
+    h2s.close();
+    if (hasNode26) {
+      expect(counts["http2.client.stream.created"] >= 1, true, "h2.c.created");
+      expect(counts["http2.client.stream.start"] >= 1, true, "h2.c.start");
+      expect(counts["http2.client.stream.finish"] >= 1, true, "h2.c.finish");
+      expect(counts["http2.client.stream.close"] >= 1, true, "h2.c.close");
+      expect(counts["http2.server.stream.created"] >= 1, true, "h2.s.created");
+      expect(counts["http2.server.stream.start"] >= 1, true, "h2.s.start");
+      expect(counts["http2.server.stream.finish"] >= 1, true, "h2.s.finish");
+      expect(counts["http2.server.stream.close"] >= 1, true, "h2.s.close");
+    }
+  } finally {
+    for (const [name, fn] of subs) diagnostics.unsubscribe(name, fn);
+  }
+  return 42;
+}
+`;
+
 export type NodeNetSuiteCaseName =
   | "m4p1-typed"
   | "m4p1-dns"
@@ -3495,7 +3757,8 @@ export type NodeNetSuiteCaseName =
   | "m4p4-http-formdata-typed"
   | "m4p4-http-ws"
   | "m4p4-http-tls-perf"
-  | "m4p4-web-apis-parity";
+  | "m4p4-web-apis-parity"
+  | "m4p4-diagnostics-channels";
 
 const netCases: readonly {
   readonly name: NodeNetSuiteCaseName;
@@ -3659,6 +3922,23 @@ const netCases: readonly {
     id: "fixture:m4p4-web-apis-parity",
     text: m4p4WebApisParitySource,
     deps: nodeBuiltinDeps(["http", "crypto", "events", "buffer", "stream/web"]),
+  },
+  {
+    name: "m4p4-diagnostics-channels",
+    specifier: "./m4p4-diagnostics-channels.ts",
+    id: "fixture:m4p4-diagnostics-channels",
+    text: m4p4DiagnosticsChannelsSource,
+    deps: [
+      ["node:process", nodeProcessModule],
+      ...nodeBuiltinDeps([
+        "diagnostics_channel",
+        "http",
+        "http2",
+        "net",
+        "dgram",
+        "child_process",
+      ]),
+    ],
   },
 ];
 

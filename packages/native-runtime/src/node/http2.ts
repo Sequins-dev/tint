@@ -17,6 +17,22 @@ import {
 import { codedError } from "./coded-errors.ts";
 import { validateHeaderName, validateHeaderValue } from "./http-message.ts";
 import { HpackDecoder, encodeHpack } from "./http2-hpack.ts";
+import { channel } from "./diagnostics-channel.ts";
+
+const onH2ClientStreamCreated = channel("http2.client.stream.created");
+const onH2ClientStreamStart = channel("http2.client.stream.start");
+const onH2ClientStreamBodyChunkSent = channel(
+  "http2.client.stream.bodyChunkSent",
+);
+const onH2ClientStreamBodySent = channel("http2.client.stream.bodySent");
+const onH2ClientStreamFinish = channel("http2.client.stream.finish");
+const onH2ClientStreamError = channel("http2.client.stream.error");
+const onH2ClientStreamClose = channel("http2.client.stream.close");
+const onH2ServerStreamCreated = channel("http2.server.stream.created");
+const onH2ServerStreamStart = channel("http2.server.stream.start");
+const onH2ServerStreamFinish = channel("http2.server.stream.finish");
+const onH2ServerStreamError = channel("http2.server.stream.error");
+const onH2ServerStreamClose = channel("http2.server.stream.close");
 
 export const constants = Object.freeze({
   NGHTTP2_NO_ERROR: 0,
@@ -412,10 +428,15 @@ export class Http2Stream extends Duplex {
         new RangeError("Invalid status code: " + String(fields[":status"])),
         "ERR_HTTP2_STATUS_INVALID",
       );
-    this._headers(
-      fields,
-      options.endStream === true || status === 204 || status === 304,
-    );
+    const endStream =
+      options.endStream === true || status === 204 || status === 304;
+    this._headers(fields, endStream);
+    if (onH2ServerStreamFinish.hasSubscribers)
+      onH2ServerStreamFinish.publish({
+        stream: this,
+        headers: fields,
+        flags: endStream ? 5 : 4,
+      });
     if (this.#localClosed) this.end();
   }
   additionalHeaders(headers: OutgoingHttpHeaders): void {
@@ -483,8 +504,17 @@ export class Http2Stream extends Duplex {
     if (!first) {
       this._onTrailers?.(headers, raw);
       this.emit("trailers", headers, flags, raw);
-    } else if (this.#server) this.session._incoming(this, headers, flags, raw);
-    else this.emit("response", headers, flags, raw);
+    } else if (this.#server) {
+      if (onH2ServerStreamCreated.hasSubscribers)
+        onH2ServerStreamCreated.publish({ stream: this, headers });
+      if (onH2ServerStreamStart.hasSubscribers)
+        onH2ServerStreamStart.publish({ stream: this, headers });
+      this.session._incoming(this, headers, flags, raw);
+    } else {
+      if (onH2ClientStreamFinish.hasSubscribers)
+        onH2ClientStreamFinish.publish({ stream: this, headers, flags });
+      this.emit("response", headers, flags, raw);
+    }
     if ((flags & 1) !== 0 && !this.destroyed) this._receiveEnd();
   }
   _receiveData(data: Buffer, wireBytes: number): void {
@@ -525,6 +555,11 @@ export class Http2Stream extends Duplex {
     const data = Buffer.isBuffer(chunk)
       ? chunk
       : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (!this.#server && onH2ClientStreamBodyChunkSent.hasSubscribers)
+      onH2ClientStreamBodyChunkSent.publish({
+        stream: this,
+        writevChunks: [{ chunk: data }],
+      });
     this.#write = { data, offset: 0, done };
     this._flushData();
   }
@@ -589,6 +624,8 @@ export class Http2Stream extends Duplex {
     }
     if (this.#server && !this.headersSent) this.respond();
     this.#localClosed = true;
+    if (!this.#server && onH2ClientStreamBodySent.hasSubscribers)
+      onH2ClientStreamBodySent.publish({ stream: this });
     this.session._send(0, 1, this.id, empty, done);
   }
   override _destroy(error: Error | null, done: Completion): void {
@@ -597,6 +634,16 @@ export class Http2Stream extends Duplex {
       !this.#remoteClosed || !this.#localClosed,
       this.#rstCode || constants.NGHTTP2_CANCEL,
     );
+    if (error !== null) {
+      const errorCh = this.#server
+        ? onH2ServerStreamError
+        : onH2ClientStreamError;
+      if (errorCh.hasSubscribers) errorCh.publish({ stream: this, error });
+    }
+    const closeCh = this.#server
+      ? onH2ServerStreamClose
+      : onH2ClientStreamClose;
+    if (closeCh.hasSubscribers) closeCh.publish({ stream: this });
     done(error);
   }
   _reset(code: number): void {
@@ -783,11 +830,19 @@ export class Http2Session extends EventEmitter {
     this.#next += 2;
     const stream = new Http2Stream(this, id, false);
     this.#streams.set(id, stream);
+    if (onH2ClientStreamCreated.hasSubscribers)
+      onH2ClientStreamCreated.publish({ stream, headers: fields });
     const end =
       options.endStream ??
       (method === "GET" || method === "HEAD" || method === "DELETE");
     stream._headers(fields, end);
-    if (end) stream.end();
+    if (onH2ClientStreamStart.hasSubscribers)
+      onH2ClientStreamStart.publish({ stream, headers: fields });
+    if (end) {
+      if (onH2ClientStreamBodySent.hasSubscribers)
+        onH2ClientStreamBodySent.publish({ stream });
+      stream.end();
+    }
     if (options.signal !== undefined) {
       const signal = options.signal;
       const abort = (): void => stream.close(constants.NGHTTP2_CANCEL);
