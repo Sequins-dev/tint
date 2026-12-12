@@ -71,6 +71,7 @@ export const unsafeForeignMemoryModules: readonly string[] = [
   "packages/native-runtime/src/node/openssl.ts",
   "packages/native-runtime/src/node/os-darwin-host.ts",
   "packages/native-runtime/src/node/os-linux-host.ts",
+  "packages/native-runtime/src/node/path-cwd.ts",
 ];
 /** Check package contracts. `unsafeModules` lists the source paths that may
  * import `tint:ffi/unsafe` (in packages declaring bindings); a listed path

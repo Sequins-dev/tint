@@ -59,6 +59,34 @@ function expectSyncThrow(
 }
 
 export async function run(): Promise<number> {
+  if (argv[2] === "--deleted-cwd-probe" && typeof argv[3] === "string") {
+    fs.rmdirSync(argv[3]);
+    let caught: unknown = undefined;
+    try {
+      process.cwd();
+    } catch (err) {
+      caught = err;
+    }
+    const err = caught as {
+      name?: string;
+      code?: string;
+      errno?: number;
+      syscall?: string;
+      message?: string;
+    };
+    check(caught instanceof Error, "deleted cwd throws Error");
+    check(err.name === "Error", "deleted cwd error name");
+    check(err.code === "ENOENT", "deleted cwd error code");
+    check(err.errno === -2, "deleted cwd error errno");
+    check(err.syscall === "uv_cwd", "deleted cwd error syscall");
+    check(
+      typeof err.message === "string" &&
+        err.message.includes("ENOENT") &&
+        err.message.includes("uv_cwd"),
+      "deleted cwd error message",
+    );
+    return 42;
+  }
   const base = argv[1] && argv[1].startsWith("/") ? argv[1] : "/tmp";
   const dir = fs.mkdtempSync(base + "/tint-fs-parity-");
   const isNode24 =
@@ -715,6 +743,58 @@ export async function run(): Promise<number> {
       });
     } finally {
       fs.chmodSync(lockedDir, 0o700);
+    }
+
+    stage = "cwd-cache-and-deleted-error";
+    const cwd1 = process.cwd();
+    const cwd2 = process.cwd();
+    check(cwd1 === cwd2 && cwd1.startsWith("/"), "process.cwd cached consistency");
+    check(
+      fs.realpathSync(".") === fs.realpathSync(cwd1),
+      "realpathSync relative matches cwd",
+    );
+    const doomedDir = dir + "/doomed-cwd";
+    fs.mkdirSync(doomedDir);
+    if (typeof process.versions?.tint === "string") {
+      const probe = spawnSync(
+        process.execPath,
+        ["m3p6-node-fs-parity", "--deleted-cwd-probe", doomedDir],
+        { cwd: doomedDir, encoding: "utf8" },
+      );
+      check(
+        probe.status === 42,
+        "deleted-cwd child probe exited 42, got " +
+          String(probe.status) +
+          " stderr=" +
+          String(probe.stderr) +
+          " stdout=" +
+          String(probe.stdout),
+      );
+    } else {
+      const origCwd = process.cwd();
+      process.chdir(doomedDir);
+      fs.rmdirSync(doomedDir);
+      try {
+        let caught: unknown = undefined;
+        try {
+          process.cwd();
+        } catch (err) {
+          caught = err;
+        }
+        const err = caught as {
+          name?: string;
+          code?: string;
+          errno?: number;
+          syscall?: string;
+          message?: string;
+        };
+        check(caught instanceof Error, "node deleted cwd throws Error");
+        check(err.code === "ENOENT", "node deleted cwd error code");
+        check(err.errno === -2, "node deleted cwd error errno");
+        check(err.syscall === "uv_cwd", "node deleted cwd error syscall");
+      } finally {
+        process.chdir(origCwd);
+      }
     }
   } catch (err) {
     console.log("PARITY FAIL at " + stage + ": " + String(err));
