@@ -404,6 +404,8 @@ const MAX_DNS_TCP_BYTES = 65535;
 const MAX_COMPRESSION_JUMPS = 64;
 const EAGAIN = networkNumber("EAGAIN");
 const EINPROGRESS = networkNumber("EINPROGRESS");
+const EALREADY = networkNumber("EALREADY");
+const EISCONN = networkNumber("EISCONN");
 const ECONNREFUSED = networkNumber("ECONNREFUSED");
 const ECONNRESET = networkNumber("ECONNRESET");
 const utf8Encoder = new TextEncoder();
@@ -1154,19 +1156,30 @@ export class WireResolver {
         return total;
       };
 
-      watcher = watch(tcpFd, writeReady | readReady, (flags) => {
+      let connecting = connectStatus === EINPROGRESS;
+      watcher = watch(tcpFd, writeReady, (flags) => {
         if (settled) return;
+        if (connecting) {
+          const err = socketError(tcpFd);
+          if (err === EINPROGRESS || err === EALREADY) return;
+          if (err < 0 && err !== EISCONN) {
+            failTcp(err);
+            return;
+          }
+          if ((flags & failed) !== 0) {
+            failTcp(ECONNREFUSED);
+            return;
+          }
+          connecting = false;
+          flushWrite();
+          return;
+        }
         if ((flags & failed) !== 0) {
           const err = socketError(tcpFd);
           failTcp(err < 0 ? err : ECONNREFUSED);
           return;
         }
         if ((flags & writeReady) !== 0 && writeOffset < frame.length) {
-          const err = socketError(tcpFd);
-          if (err < 0) {
-            failTcp(err);
-            return;
-          }
           if (!flushWrite()) return;
         }
         if ((flags & (readReady | peerEOF | hangup)) !== 0) {
@@ -1221,6 +1234,9 @@ export class WireResolver {
             advanceOrFail("EBADRESP", false);
         }
       });
+      if (!connecting) {
+        if (!flushWrite() || settled) return;
+      }
       timer = setTimeout(() => {
         advanceOrFail("ETIMEOUT", false);
       }, effectiveTimeout);
