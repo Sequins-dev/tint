@@ -584,7 +584,13 @@ export function compilerBuildRequest(
     override?.threadedEntry ?? "packages/compiler/src/cli-threaded.ts";
   const threadedStart = override?.threadedStart ?? "mainThreaded";
   const nativeSpawnModule = "packages/platform/src/native-spawn.ts";
-  const selectedIds: string[] = [clock, shared, packet, nativeSpawnModule];
+  const selectedIds: string[] = [
+    clock,
+    memory,
+    shared,
+    packet,
+    nativeSpawnModule,
+  ];
   if (cliThreaded.length > 0) selectedIds.push(cliThreaded);
   const selected = requestModules(request, selectedIds);
   const runtimes = request.runtimes.slice(),
@@ -603,6 +609,14 @@ export function compilerBuildRequest(
   const memoryExports: string[] = [];
   function pushMemoryExport(name: string): void {
     if (!memoryExports.includes(name)) memoryExports.push(name);
+  }
+  if (hasProjectFunction(selected, memory, "setManagedSoftLimit")) {
+    pushMemoryExport("setManagedSoftLimit");
+    hostBindings.push({
+      module: memory,
+      name: "setManagedSoftLimit",
+      operation: "set-managed-soft-limit",
+    });
   }
   if (hasProjectFunction(selected, nativeSpawnModule, "runNativeProcess")) {
     const loadedIds = new Set<string>();

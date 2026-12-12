@@ -6,6 +6,7 @@ import {
   adaptiveMinGrowthFactor,
   computeDynamicInitialSoftOldLimit,
   computeDynamicSoftOldLimit,
+  computeFixedSoftOldLimit,
   dynamicDefaultMaxYoungBytes,
   dynamicDefaultMinYoungBytes,
   dynamicEffectiveMaxYoungCapacity,
@@ -251,6 +252,65 @@ test("adaptive growth factor and soft old-space limit follow GC time fraction an
   assert.equal(
     computeDynamicSoftOldLimit(1 * MiB, 128 * KiB, 6 * MiB, 2.0),
     6 * MiB,
+  );
+
+  // Explicit softOldCeiling caps growth below oldCapacity while preserving
+  // 2 * nursery headroom when survivors approach or exceed the ceiling.
+  const largeOld = 32 * GiB;
+  assert.equal(
+    computeDynamicSoftOldLimit(800 * MiB, 128 * MiB, largeOld, 3.0, 1536 * MiB),
+    1536 * MiB,
+  );
+  // 0 restores default oldCapacity ceiling (non-compiler parity).
+  assert.equal(
+    computeDynamicSoftOldLimit(800 * MiB, 128 * MiB, largeOld, 3.0, 0),
+    2400 * MiB,
+  );
+  // Survivors near/above softOldCeiling still get 2 * nursery headroom (no thrash/OOM).
+  assert.equal(
+    computeDynamicSoftOldLimit(
+      1450 * MiB,
+      128 * MiB,
+      largeOld,
+      2.0,
+      1536 * MiB,
+    ),
+    1706 * MiB,
+  );
+  assert.equal(
+    computeDynamicSoftOldLimit(
+      2000 * MiB,
+      128 * MiB,
+      largeOld,
+      2.0,
+      1536 * MiB,
+    ),
+    2256 * MiB,
+  );
+  // Fixed-nursery soft ceiling respects 1 * nursery (256 MiB) headroom and hard oldCapacity.
+  assert.equal(
+    computeFixedSoftOldLimit(
+      900 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    1280 * MiB,
+  );
+  assert.equal(
+    computeFixedSoftOldLimit(
+      1200 * MiB,
+      256 * MiB,
+      largeOld,
+      512 * MiB,
+      1280 * MiB,
+    ),
+    1456 * MiB,
+  );
+  assert.equal(
+    computeFixedSoftOldLimit(900 * MiB, 256 * MiB, largeOld, 512 * MiB, 0),
+    1800 * MiB,
   );
 });
 

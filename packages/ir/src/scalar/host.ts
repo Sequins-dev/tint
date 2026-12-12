@@ -12,6 +12,9 @@ export type HostOperation =
   /** Advisory idle memory reduction through the runtime allocator
    * (nativeAllocatorIdleRequest); a safepoint that may throw on exhaustion. */
   | "idle-collect"
+  /** Configure a soft old-space major-collection ceiling (bytes) in the
+   * isolate's identity page (0 clears the ceiling). Non-allocating, non-throwing. */
+  | "set-managed-soft-limit"
   | "monotonic-time"
   | "wall-clock-time"
   | "random-word"
@@ -292,6 +295,7 @@ export function hostParameters(
     case "memory-map":
     case "executable-map":
     case "executable-call-number":
+    case "set-managed-soft-limit":
       return ["number"];
     case "executable-call-managed":
       return ["number", "reference"];
@@ -566,6 +570,7 @@ export function hostReturnType(
     operation === "cpu-pause" ||
     operation === "collect-garbage" ||
     operation === "idle-collect" ||
+    operation === "set-managed-soft-limit" ||
     operation === "number-string-cache" ||
     operation === "string-index-cache" ||
     operation === "sha256-rounds" ||

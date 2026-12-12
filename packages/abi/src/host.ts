@@ -58,6 +58,10 @@ export const nativeIdentitySharedBlockHoldTableOffset = 72;
  * the managed allocator before throwing its preallocated OOM closure, read by
  * hosted startup when an uncaught throw reaches entry (0 = none). */
 export const nativeIdentityExhaustionReasonOffset = 80;
+/** Identity page word 11: optional soft old-space major-collection ceiling
+ * (bytes, u64) configured via `setManagedSoftLimit`, or 0 for none (default
+ * `oldCapacity` ceiling). */
+export const nativeIdentitySoftOldLimitOffset = 88;
 export const nativeExhaustionHeapBytes = 1;
 export const nativeExhaustionAllocationCapacity = 2;
 /** Hosted context words holding the managed mapping's base and byte length. */

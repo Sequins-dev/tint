@@ -9,6 +9,7 @@ import {
   nativeGenerationalYoungBaseOffset,
   nativeIdentityReleasableBaseOffset,
   nativeIdentityReleasableLengthOffset,
+  nativeIdentitySoftOldLimitOffset,
   nativeHeaderFlagsShift,
   nativeStackMapRegistryOffset,
   nativeStackMapSaveBlockOffset,
@@ -214,6 +215,31 @@ export function emitHostCall(request: HostCall): boolean {
       emit({ op: "mov", dst: rax, src: context });
       emit({ op: "mov", dst: rax, src: mem(0, nativeContextDomainOffset) });
       numberResult(rax);
+      return true;
+    }
+    case "set-managed-soft-limit": {
+      const clear = site + ":soft-limit-clear";
+      const store = site + ":soft-limit-store";
+      const done = site + ":soft-limit-done";
+      emit({ op: "mov", dst: r10, src: context });
+      emit({ op: "mov", dst: r10, src: mem(10, nativeContextDomainOffset) });
+      emit({ op: "test", dst: r10, src: r10 });
+      branch(emit, "e", done);
+      exactInteger(emit, argument(0), rax, clear);
+      emit({ op: "test", dst: rax, src: rax });
+      branch(emit, "le", clear);
+      emit({ op: "mov", dst: r11, src: bits(0xffffffff, 0x1fffff) });
+      emit({ op: "cmp", dst: rax, src: r11 });
+      branch(emit, "be", store);
+      emit({ op: "label", name: clear });
+      emit({ op: "xor", dst: eax, src: eax });
+      emit({ op: "label", name: store });
+      emit({
+        op: "mov",
+        dst: mem(10, nativeIdentitySoftOldLimitOffset),
+        src: rax,
+      });
+      emit({ op: "label", name: done });
       return true;
     }
     case "root-head": {

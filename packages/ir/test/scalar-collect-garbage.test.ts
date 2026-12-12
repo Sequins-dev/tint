@@ -107,3 +107,41 @@ test("idle-collect is a void zero-argument throwing safepoint that keeps layouts
   assert.equal(safe[1], 0);
   assert.equal(stableRecordLayouts(bound.value), true);
 });
+
+test("set-managed-soft-limit is a void single-number non-throwing operation that keeps layouts", () => {
+  const op = "set-managed-soft-limit" as HostOperation;
+  assert.deepEqual(hostParameters(op), ["number"]);
+  assert.equal(hostReturnType(op), "void");
+  const mod: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "setManagedSoftLimit",
+        exported: true,
+        parameters: [0],
+        slots: ["number"],
+        returnType: "void",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [],
+            terminator: { kind: "return", value: undefined, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  const bound = bindHostOperations(mod, [{ function: 0, operation: op }]);
+  assert.ok(bound.ok, JSON.stringify(bound));
+  assert.ok(verify(bound.value).ok);
+  const call = bound.value.functions[0]!.blocks[0]!.instructions[1]!;
+  assert.equal(call.kind, "host-call");
+  assert.equal(instructionMayThrow(call), false);
+  assert.equal(stableRecordLayouts(bound.value), true);
+  // Rejects zero-argument mismatch.
+  assert.equal(
+    bindHostOperations(fixture(), [{ function: 0, operation: op }]).ok,
+    false,
+  );
+});

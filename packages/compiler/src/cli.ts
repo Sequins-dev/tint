@@ -61,6 +61,7 @@ import {
   copyArgument,
 } from "@tint/native-runtime/intrinsics/process";
 import { monotonicMilliseconds } from "@tint/native-runtime/intrinsics/clock";
+import { setManagedSoftLimit } from "@tint/native-runtime/intrinsics/memory";
 import {
   formatPassJSON,
   formatPassTable,
@@ -88,6 +89,7 @@ import {
   parseCompilerArguments,
   type CompilerArguments,
 } from "./cli-arguments.ts";
+import { computeCompilerSoftOldLimitBytes } from "./parallel-policy.ts";
 import {
   formatBuildMetaJSON,
   formatCliErrorJSON,
@@ -2074,6 +2076,16 @@ export function runCompilerCli(
       report(compilerUsage);
       return 64;
     }
+
+    setManagedSoftLimit(
+      computeCompilerSoftOldLimitBytes(
+        parsed.memoryBudgetMiB === undefined
+          ? undefined
+          : parsed.memoryBudgetMiB * 1048576,
+        parsed.workers,
+        parsed.workerHeapMiB * 1048576,
+      ),
+    );
 
     const parsedArgs = parsed;
     const describeCache = new Map<string, GeneralDescribeResponse>();

@@ -15,6 +15,7 @@ import {
   nativeHeaderFlagsShift,
   nativeIdentityReleasableBaseOffset,
   nativeIdentityReleasableLengthOffset,
+  nativeIdentitySoftOldLimitOffset,
   nativeStackMapRegistryEntryBytes,
   nativeStackMapRegistryHeaderBytes,
   nativeStackMapRegistryOffset,
@@ -534,6 +535,7 @@ function emitHostCallVoid(
     callHelper,
     emit,
     exceptionalBranch,
+    floatLoad,
     imm,
     patchInstruction,
     pollWorkerStop,
@@ -581,6 +583,85 @@ function emitHostCallVoid(
     rawLoad(9, resultOffset + 16);
     emit({ op: "cbz", width: 64, rt: 9, displacement: 8 });
     emit({ op: "brk", immediate: 3 });
+    return true;
+  }
+  if (operation === "set-managed-soft-limit") {
+    // Store an optional soft old-space ceiling (bytes) into the isolate's
+    // identity page (word 11, nativeIdentitySoftOldLimitOffset). Non-finite,
+    // non-exact, non-positive, or out-of-range (>= 2^53) values store 0
+    // (disabled). Non-allocating, non-throwing.
+    rawLoad(10, contextOffset);
+    emit({
+      op: "ldr",
+      width: 64,
+      rt: 10,
+      rn: 10,
+      offset: nativeContextDomainOffset,
+    });
+    const noDomain = instructions.length;
+    emit({ op: "cbz", width: 64, rt: 10, displacement: 0 });
+    floatLoad(0, argument(0));
+    emit({ op: "fcvtzs-x-d", rd: 9, rn: 0 });
+    emit({ op: "scvtf-d-x", rd: 1, rn: 9 });
+    emit({ op: "fcmp", rn: 0, rm: 1 });
+    const notExact = instructions.length;
+    emit({ op: "b.cond", condition: "ne", displacement: 0 });
+    emit({
+      op: "sub-imm",
+      width: 64,
+      rd: "zr",
+      rn: 9,
+      immediate: 0,
+      shift: 0,
+      setFlags: true,
+    });
+    const nonPositive = instructions.length;
+    emit({ op: "b.cond", condition: "le", displacement: 0 });
+    imm(11, 0x1fffffffffffff);
+    emit({
+      op: "sub-reg",
+      width: 64,
+      rd: "zr",
+      rn: 9,
+      rm: 11,
+      shift: "lsl",
+      amount: 0,
+      setFlags: true,
+    });
+    const inRange = instructions.length;
+    emit({ op: "b.cond", condition: "ls", displacement: 0 });
+    const clear = instructions.length;
+    imm(9, 0);
+    const store = instructions.length;
+    emit({
+      op: "str",
+      width: 64,
+      rt: 9,
+      rn: 10,
+      offset: nativeIdentitySoftOldLimitOffset,
+    });
+    const done = instructions.length;
+    patchInstruction(noDomain, {
+      op: "cbz",
+      width: 64,
+      rt: 10,
+      displacement: (done - noDomain) * 4,
+    });
+    patchInstruction(notExact, {
+      op: "b.cond",
+      condition: "ne",
+      displacement: (clear - notExact) * 4,
+    });
+    patchInstruction(nonPositive, {
+      op: "b.cond",
+      condition: "le",
+      displacement: (clear - nonPositive) * 4,
+    });
+    patchInstruction(inRange, {
+      op: "b.cond",
+      condition: "ls",
+      displacement: (store - inRange) * 4,
+    });
     return true;
   }
   if (operation === "jit-debug-register") {

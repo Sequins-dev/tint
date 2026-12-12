@@ -479,6 +479,7 @@ const hostOps: readonly HostOperation[] = [
   "cpu-pause",
   "collect-garbage",
   "idle-collect",
+  "set-managed-soft-limit",
   "monotonic-time",
   "wall-clock-time",
   "random-word",

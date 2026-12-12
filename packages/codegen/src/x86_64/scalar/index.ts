@@ -6008,6 +6008,8 @@ export function emitModule(
         }
         case "host-call": {
           if (op.operation === "idle-collect" && !generational) return;
+          if (op.operation === "set-managed-soft-limit" && host === undefined)
+            return;
           if (
             generational &&
             (op.operation === "collect-garbage" ||

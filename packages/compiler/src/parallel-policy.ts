@@ -29,6 +29,51 @@ export const defaultWorkerStackBytes: number = 16 * MiB;
 export const defaultResultCreditBytes: number = 64 * MiB;
 /** Per-worker non-heap overhead reserve (GC metadata, stack guard, ports). */
 export const workerOverheadReserveBytes: number = 32 * MiB;
+/** Default soft old-space major-collection ceiling for the native compiler
+ * coordinator (1.25 GiB). Bounds old-space fill below the 32 GiB virtual hard
+ * ceiling so both serial (w0) and parallel (w4) self-compiles stay under
+ * 2,000 MiB peak RSS/footprint while keeping nursery headroom so large builds
+ * never thrash or OOM. */
+export const defaultCompilerSoftOldLimitBytes: number = 1280 * MiB;
+/** Minimum soft old-space ceiling derived from an explicit `--memory-budget-mb`. */
+export const minCompilerSoftOldLimitBytes: number = 256 * MiB;
+/** Coordinator nursery + metadata overhead reserved when deriving a soft
+ * old-space ceiling from an explicit `--memory-budget-mb`. */
+export const compilerCoordinatorOverheadBytes: number = 256 * MiB;
+
+/** Compute the coordinator's soft old-space ceiling from an optional
+ * `--memory-budget-mb` and worker configuration. Without an explicit budget,
+ * uses `defaultCompilerSoftOldLimitBytes` (1.5 GiB). With an explicit budget,
+ * subtracts coordinator overhead and worker reserves (falling back to half the
+ * budget when the full requested worker count cannot fit alongside the
+ * coordinator, matching the handoff GC ceilings and leaving worker admission to
+ * `admitEmissionWorkers`). */
+export function computeCompilerSoftOldLimitBytes(
+  memoryBudgetBytes: number | undefined,
+  requestedWorkers: number,
+  workerHeapBytes: number = defaultWorkerHeapMiB * MiB,
+  workerStackBytes: number = defaultWorkerStackBytes,
+  resultCreditBytes: number = defaultResultCreditBytes,
+): number {
+  if (memoryBudgetBytes === undefined) return defaultCompilerSoftOldLimitBytes;
+  if (requestedWorkers <= 0) {
+    return Math.max(
+      minCompilerSoftOldLimitBytes,
+      memoryBudgetBytes - compilerCoordinatorOverheadBytes,
+    );
+  }
+  const perWorkerReserve =
+    workerHeapBytes + workerStackBytes + workerOverheadReserveBytes;
+  const totalWorkerReserve =
+    requestedWorkers * perWorkerReserve + resultCreditBytes;
+  const remaining =
+    memoryBudgetBytes - totalWorkerReserve - compilerCoordinatorOverheadBytes;
+  if (remaining >= minCompilerSoftOldLimitBytes) return remaining;
+  return Math.max(
+    minCompilerSoftOldLimitBytes,
+    Math.floor(memoryBudgetBytes / 2),
+  );
+}
 /** Post-pack coordinator RSS + mapped wire ceiling above which a cohort
  * collects retired IR before mapping and faulting in the wire generation. */
 export const defaultCohortPreMapGcRssBytes: number = 1792 * MiB;

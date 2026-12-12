@@ -244,16 +244,46 @@ export function computeDynamicInitialSoftOldLimit(
 }
 
 /** Soft old-space limit after a major collection under dynamic policy:
- * `clamp(max(minOld, survivors * F), survivors + 2 * activeNursery, oldCapacity)`. */
+ * `clamp(min(ceiling, max(minOld, survivors * F)), survivors + 2 * activeNursery, oldCapacity)`.
+ * When `softOldCeiling` is unset (0 or >= `oldCapacity`), `ceiling` equals
+ * `oldCapacity` and non-compiler programs keep exact default behavior. When
+ * `survivors` approach or exceed `softOldCeiling`, the 2-nursery headroom floor
+ * still rises up to `oldCapacity` so large builds never thrash or OOM. */
 export function computeDynamicSoftOldLimit(
   survivors: number,
   activeYoungCapacity: number,
   oldCapacity: number,
   growthFactor: number,
+  softOldCeiling: number = oldCapacity,
 ): number {
-  const minOld = Math.min(oldCapacity, dynamicMinOldBytes);
-  const target = Math.max(minOld, Math.floor(survivors * growthFactor));
+  const ceiling =
+    softOldCeiling > 0 ? Math.min(oldCapacity, softOldCeiling) : oldCapacity;
+  const minOld = Math.min(ceiling, dynamicMinOldBytes);
+  const target = Math.min(
+    ceiling,
+    Math.max(minOld, Math.floor(survivors * growthFactor)),
+  );
   const floor = survivors + activeYoungCapacity * 2;
+  return Math.min(oldCapacity, Math.max(target, floor));
+}
+
+/** Soft old-space limit after a major collection under fixed-nursery policy.
+ * Fixed nurseries are already 256 MiB, so one full nursery of headroom avoids
+ * back-to-back majors without pushing the threshold 512 MiB above survivors. */
+export function computeFixedSoftOldLimit(
+  survivors: number,
+  maxYoungCapacity: number,
+  oldCapacity: number,
+  initialMajorThreshold: number,
+  softOldCeiling: number = oldCapacity,
+): number {
+  const ceiling =
+    softOldCeiling > 0 ? Math.min(oldCapacity, softOldCeiling) : oldCapacity;
+  const target = Math.min(
+    ceiling,
+    Math.max(initialMajorThreshold, survivors * 2),
+  );
+  const floor = survivors + maxYoungCapacity;
   return Math.min(oldCapacity, Math.max(target, floor));
 }
 
